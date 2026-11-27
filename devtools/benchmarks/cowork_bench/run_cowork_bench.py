@@ -241,6 +241,20 @@ def key_headroom(api_key: str) -> dict[str, Any]:
     return {"key_limit_remaining": remaining, "account_balance": balance, "effective": min(bounds) if bounds else None}
 
 
+def _public_meter_owns_credential(args: argparse.Namespace, settings: dict[str, Any], api_key: str) -> bool:
+    """Check the paid run's credential slot, not the operator's arbitrary environment-variable alias."""
+    from ouroboros.llm_routing import resolve_target
+    from ouroboros.openrouter_attribution import is_public_openrouter_api
+    from ouroboros.provider_models import PROVIDER_KINDS, parse_model_route
+
+    route = parse_model_route(args.model)
+    field = PROVIDER_KINDS["openrouter"].flat_key("api_key")
+    if not route.valid or route.kind != "openrouter" or route.connection or args.credential_setting != field:
+        return False
+    target = resolve_target(args.model, {**settings, field: api_key})
+    return target["api_key"] == api_key and is_public_openrouter_api(target["base_url"])
+
+
 def discover_tasks(bench_dir: pathlib.Path) -> list[str]:
     pool = bench_dir / "tasks" / "finalpool"
     return sorted(path.parent.name for path in pool.glob("*/task_config.json") if not path.parent.name.startswith("."))
@@ -900,6 +914,10 @@ def main(argv: list[str] | None = None) -> int:
         if not api_key:
             final.update({"outcome": "refused", "exit_code": 2,
                           "refusal": {"stage": "credential", "reason": f"${args.api_key_env} is empty"}})
+            return 2
+        if not _public_meter_owns_credential(args, settings, api_key):
+            final.update({"outcome": "refused", "exit_code": 2, "refusal": {
+                "stage": "credential", "reason": "campaign metering requires the built-in public OpenRouter key"}})
             return 2
         headroom = key_headroom(api_key)
         manifest["harness"]["credential"] = {

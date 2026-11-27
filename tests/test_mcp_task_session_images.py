@@ -89,13 +89,14 @@ def invoke(registry, tool, server_id="held"):
     return run(registry, name=f"mcp_{server_id}__{tool}", args={"n": 1}, timeout=40)
 
 
-def physical_request(registry, messages, recorder):
+def physical_request(registry, messages, recorder, monkeypatch):
     """The batch's history through the send projection and the real client, onto the recorder's socket."""
     from ouroboros.llm import LLMClient
     from ouroboros.loop_llm_call import _prepare_main_messages
 
     ctx = registry._ctx
-    llm = LLMClient(api_key="fixture-key", base_url=recorder.base_url)
+    monkeypatch.setattr("ouroboros.openrouter_attribution.OPENROUTER_BASE_URL", recorder.base_url)
+    llm = LLMClient(api_key="fixture-key")
     sent = _prepare_main_messages(messages, model=MODEL, llm=llm, accumulated_usage={}, drive_root=ctx.drive_root,
                                   task_id=ctx.task_id, task_attempt=ctx.task_attempt, event_queue=None, use_local=False)
     llm.chat(sent, model=MODEL, tools=None, max_tokens=16, no_proxy=True, timeout=20)
@@ -120,7 +121,7 @@ def test_held_and_per_call_images_reach_the_physical_request_as_the_same_pixels(
                 assert result.meta["mcp_image_owner"] == [registry._ctx.task_id, "1"]
                 messages, trace = _batch(env, [row])
                 assert _items(trace) == ("attached", [(1, "attached")])
-                wire_body = physical_request(registry, messages, recorder)
+                wire_body = physical_request(registry, messages, recorder, monkeypatch)
                 assert [hashlib.sha256(image).hexdigest() for image in _pixels(wire_body)] == [hashlib.sha256(PNG).hexdigest()]
                 assert _no_base64_text(json.dumps(wire_body)), "protocol image bytes never travel as model-facing text"
                 sources.setdefault(server_id, result.meta["mcp_response_source"]["sha256"])

@@ -447,7 +447,13 @@ class TestSupportedParametersFilter:
                 captured["client"] = kwargs
                 self.chat = types.SimpleNamespace(completions=_Completions())
 
-        monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=_OpenAI))
+        def _http_client(**kwargs):
+            captured["http_options"] = kwargs
+            return object()
+
+        monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(
+            OpenAI=_OpenAI, DefaultHttpxClient=_http_client,
+        ))
 
         openrouter_web_search_server_tool(
             api_key="key",
@@ -464,6 +470,7 @@ class TestSupportedParametersFilter:
 
         assert captured["client"]["default_headers"] == OPENROUTER_APP_HEADERS
         assert captured["client"]["max_retries"] == 0
+        assert captured["http_options"]["follow_redirects"] is False
 
     def test_historical_model_global_rows_never_mutate_dispatch(self, monkeypatch, tmp_path):
         from ouroboros.llm import LLMClient

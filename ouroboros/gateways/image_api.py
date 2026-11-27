@@ -149,7 +149,7 @@ def send_image_request(url: str, body: dict, api_key: str, headers: dict | None 
     reservation (``is_pre_dispatch_transport_failure``); the typed code mirrors that.
     """
     try:
-        with _client(physical_dispatch_timeout(llm_transport_timeout_sec())) as client:
+        with _client(physical_dispatch_timeout(llm_transport_timeout_sec()), follow_redirects=False) as client:
             with client.stream("POST", url, json=body,
                                headers={**(headers or {}), "Authorization": f"Bearer {api_key}"}) as response:
                 if response.status_code >= 400:
@@ -170,8 +170,8 @@ def send_image_request(url: str, body: dict, api_key: str, headers: dict | None 
 
 
 def fetch_image_models(base_url: str) -> list[dict]:
-    """Public OpenRouter image catalog; no credential/account health probe."""
-    with _client(llm_transport_timeout_sec()) as client:
+    """OpenRouter image catalog at this endpoint; no credential/account health probe."""
+    with _client(llm_transport_timeout_sec(), follow_redirects=False) as client:
         with client.stream("GET", base_url.rstrip("/") + "/images/models") as response:
             response.raise_for_status()
             payload = json.loads(_bounded_body(response, 8 * 1024 * 1024))

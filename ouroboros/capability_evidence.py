@@ -980,13 +980,21 @@ def _route_api_key(model: str) -> str:
         return ""
 
 
+def _uses_public_router_metadata(provider: str, model: str, base_url: str) -> bool:
+    from ouroboros.openrouter_attribution import is_public_openrouter_api
+
+    p = str(provider or "").strip().lower()
+    return ("openrouter" in p or (not p and "/" in str(model or ""))) and (
+        not base_url or is_public_openrouter_api(base_url))
+
+
 def _provider_metadata_window(
     provider: str, model: str, base_url: str, allow_fetch: bool, api_key: Optional[str] = None
 ) -> Tuple[int, str]:
     """Provider window and its observation time; cached facts keep their original date."""
     p = str(provider or "").strip().lower()
     # OpenRouter publishes context_length in /models (one cached fetch).
-    if "openrouter" in p or (not p and "/" in str(model or "")):
+    if _uses_public_router_metadata(provider, model, base_url):
         try:
             from ouroboros.llm import LLMClient
             from ouroboros.provider_models import parse_model_route
@@ -1005,17 +1013,13 @@ def _provider_metadata_window(
     return 0, ""
 
 
-def _metadata_fetch_transport_failed(provider: str, model: str, use_local: bool) -> bool:
+def _metadata_fetch_transport_failed(provider: str, model: str, base_url: str, allow_fetch: bool) -> bool:
     """True only when a metadata fetch was ATTEMPTED and failed at transport level
     (provider unreachable) — distinct from a route that simply has no metadata source.
     Only the OpenRouter /models fetch reports transport failure; the CW6 OpenAI-compatible
     probe instead fails closed to a 0 window (-> unprobeable -> owner-ack), so a flaky
     OpenAI-compatible endpoint reads as 'unknown', not as a hard connectivity error."""
-    if use_local:
-        return False  # local health is in-process; its absence is not an outage
-    p = str(provider or "").strip().lower()
-    is_openrouter = "openrouter" in p or (not p and "/" in str(model or ""))
-    if not is_openrouter:
+    if not allow_fetch or not _uses_public_router_metadata(provider, model, base_url):
         return False
     try:
         from ouroboros.llm import LLMClient
@@ -1191,7 +1195,7 @@ def _probe_window(
                 f"kept the record of {prior.get('ts') or 'unknown date'}: this read stated no window")), "failed"
         return _cached_evidence(prior, fp, model, provider, stale=True,
                                 detail="kept prior evidence (probe blip)"), "failed"
-    if _metadata_fetch_transport_failed(provider, model, use_local):
+    if _metadata_fetch_transport_failed(provider, model, base_url, allow_fetch):
         ev = CapabilityEvidence(0, STATUS_FAILED, SOURCE_NONE, fp, model, provider, ts=utc_now_iso(),
                                 detail="provider unreachable during probe")
     else:

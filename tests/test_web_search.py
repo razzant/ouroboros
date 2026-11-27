@@ -82,6 +82,11 @@ def patch_env(monkeypatch):
     monkeypatch.setitem(sys.modules, "ddgs", None)
 
 
+def _openai_stub(openai_class):
+    # The fake SDK never sends HTTP, but still accepts the explicit transport.
+    return types.SimpleNamespace(OpenAI=openai_class, DefaultHttpxClient=lambda **_kwargs: object())
+
+
 @pytest.fixture
 def mock_openai():
     """Inject a fake openai module so the lazy import inside _web_search works."""
@@ -224,7 +229,7 @@ def test_web_search_uses_official_openai_responses(monkeypatch):
             calls["base_url"] = base_url
             self.responses = _Responses()
 
-    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=_Client))
+    monkeypatch.setitem(sys.modules, "openai", _openai_stub(_Client))
     request_ctx = types.SimpleNamespace(pending_events=[])
 
     result = json.loads(
@@ -268,7 +273,7 @@ def test_web_search_falls_back_to_openrouter_server_tool(monkeypatch):
             calls["base_url"] = base_url
             self.chat = _Chat()
 
-    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=_Client))
+    monkeypatch.setitem(sys.modules, "openai", _openai_stub(_Client))
     ctx = types.SimpleNamespace(pending_events=[], emit_progress_fn=MagicMock(), task_metadata={})
 
     result = json.loads(search_module._web_search(ctx, "latest news", model="openai/gpt-5.5"))
@@ -589,7 +594,7 @@ def test_web_search_sanitizes_provider_errors(ctx, patch_env, monkeypatch):
         def __init__(self, api_key=None, base_url=None, **kwargs):  # v6.54.3: accepts timeout
             self.responses = _Responses()
 
-    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=_Client))
+    monkeypatch.setitem(sys.modules, "openai", _openai_stub(_Client))
 
     result = json.loads(_web_search(ctx, "error query"))
 
@@ -615,7 +620,7 @@ def test_dispatched_web_timeout_never_retries_or_cascades(ctx, patch_env, monkey
         calls["fallback"] += 1
         raise AssertionError("ambiguous work must not start another backend")
 
-    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=_Client))
+    monkeypatch.setitem(sys.modules, "openai", _openai_stub(_Client))
     monkeypatch.setattr(search_module, "_web_search_openrouter", forbidden)
     monkeypatch.setattr(search_module, "_web_search_anthropic", forbidden)
     monkeypatch.setattr(search_module, "_web_search_ddgs", forbidden)
@@ -640,7 +645,7 @@ def test_connect_phase_failure_releases_attempt_and_uses_fallback(ctx, patch_env
         def __init__(self, **_kwargs):
             self.responses = _Responses()
 
-    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=_Client))
+    monkeypatch.setitem(sys.modules, "openai", _openai_stub(_Client))
     monkeypatch.setenv("OPENROUTER_API_KEY", "openrouter-key")
     monkeypatch.setattr(
         search_module,
@@ -670,7 +675,7 @@ def test_fallback_read_timeout_keeps_its_dispatched_attempt_unresolved(
         def __init__(self, **_kwargs):
             self.responses = _Responses()
 
-    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=_Client))
+    monkeypatch.setitem(sys.modules, "openai", _openai_stub(_Client))
     monkeypatch.setenv("OPENROUTER_API_KEY", "openrouter-key")
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.setitem(sys.modules, "ddgs", None)
@@ -706,7 +711,7 @@ def test_spent_owner_deadline_does_not_start_web_search(ctx, patch_env, monkeypa
         def __init__(self, **_kwargs):
             calls.append(_kwargs)
 
-    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=_Client))
+    monkeypatch.setitem(sys.modules, "openai", _openai_stub(_Client))
     monkeypatch.setenv("OPENAI_API_KEY", "openai-key")
     ctx.task_metadata = {"deadline_at": "2000-01-01T00:00:00Z"}
 
@@ -742,7 +747,7 @@ def test_web_search_rechecks_owner_deadline_after_client_preparation(
             clock[0] = 101.0
             self.responses = _Responses()
 
-    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=_Client))
+    monkeypatch.setitem(sys.modules, "openai", _openai_stub(_Client))
 
     result = json.loads(_web_search(ctx, "expired after setup"))
 
@@ -980,7 +985,7 @@ def test_known_search_outcome_allows_one_safe_retry(ctx, patch_env, monkeypatch,
         def __init__(self, **_kwargs):
             self.responses = _Responses()
 
-    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=_Client))
+    monkeypatch.setitem(sys.modules, "openai", _openai_stub(_Client))
     result = json.loads(_web_search(ctx, "retry query"))
 
     assert calls == 2
@@ -1016,7 +1021,7 @@ def test_streamed_typed_overload_before_work_allows_one_retry(ctx, patch_env, mo
         def __init__(self, **_kwargs):
             self.responses = _Responses()
 
-    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=_Client))
+    monkeypatch.setitem(sys.modules, "openai", _openai_stub(_Client))
     result = json.loads(_web_search(ctx, "retry streamed failure"))
 
     assert calls == 2
@@ -1447,7 +1452,7 @@ def paid_leg(monkeypatch, tmp_path):
             def __init__(self, **_kwargs):
                 self.messages = types.SimpleNamespace(create=messages)
 
-        monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=_OpenAI))
+        monkeypatch.setitem(sys.modules, "openai", _openai_stub(_OpenAI))
         monkeypatch.setitem(sys.modules, "anthropic", types.SimpleNamespace(Anthropic=_Anthropic))
         ctx = types.SimpleNamespace(task_id="search", task_metadata={}, drive_root=tmp_path, pending_events=[],
                                     emit_progress_fn=None)

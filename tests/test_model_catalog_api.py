@@ -32,7 +32,7 @@ def test_model_catalog_tags_provider_values(monkeypatch):
         "DEEPSEEK_API_KEY": "deepseek-key",
     })
 
-    async def fake_openrouter(_client, _api_key, _cache_ttl=""):
+    async def fake_openrouter(_client, _api_key, _base_url, _cache_ttl=""):
         return [model_catalog_api._build_model_catalog_entry(
             "openrouter", "Anthropic", "anthropic/claude-sonnet-4-6", "Claude Sonnet 4.6",
             source="OpenRouter",
@@ -100,7 +100,7 @@ def test_model_catalog_returns_errors_nonfatally(monkeypatch):
         "OPENAI_COMPATIBLE_BASE_URL": "https://compat.example/v1",
     })
 
-    async def fake_openrouter(_client, _api_key, _cache_ttl=""):
+    async def fake_openrouter(_client, _api_key, _base_url, _cache_ttl=""):
         return [model_catalog_api._build_model_catalog_entry(
             "openrouter", "Anthropic", "anthropic/claude-opus", "Claude Opus", source="OpenRouter"
         )]
@@ -489,7 +489,7 @@ def _openrouter_items(records):
         async def get(self, url, **_kwargs):
             return _Response({"data": records})
 
-    return asyncio.run(model_catalog_api._fetch_openrouter_model_catalog(Client(), "or-key"))
+    return asyncio.run(model_catalog_api._fetch_openrouter_model_catalog(Client(), "or-key", "https://openrouter.ai/api/v1"))
 
 
 @pytest.mark.parametrize("pricing, expected", [
@@ -640,7 +640,7 @@ def _draft_catalog(monkeypatch, tmp_path, saved, draft, *, provider=None):
     monkeypatch.setattr(model_catalog_api, "_subscription_model_catalog", subscriptions)
     asked = []
 
-    async def openrouter(_client, api_key, cache_ttl=""):
+    async def openrouter(_client, api_key, _base_url, cache_ttl=""):
         asked.append(("openrouter", api_key))
         return [{**model_catalog_api._build_model_catalog_entry("openrouter", "Vendor", "vendor/model", "Model", source="OpenRouter"),
                  "price": {"input": 4.0, "output": 20.0}}]
@@ -661,7 +661,7 @@ def _draft_catalog(monkeypatch, tmp_path, saved, draft, *, provider=None):
 def test_exact_api_connection_preserves_its_price_and_leaves_other_sources_unread(monkeypatch):
     asked = []
 
-    async def catalog(_client, key, _ttl):
+    async def catalog(_client, key, _base_url, _ttl):
         asked.append(key)
         return [{**model_catalog_api._build_model_catalog_entry("openrouter", "Vendor", "vendor/model", "Model"),
                  "price": {"input": 3}, "context_window": 200_000}]
@@ -1142,7 +1142,7 @@ def test_each_api_row_carries_its_own_connections_transport_tiers(monkeypatch):
         "OPENROUTER_API_KEY": "or-key", "ANTHROPIC_API_KEY": "an-key", "LOCAL_MODEL_SOURCE": "org/repo",
         CONNECTIONS_KEY: [{"kind": "openai", "name": "work", "api_key": "oa-key"}]})
 
-    async def fake_openrouter(_client, _api_key, _cache_ttl=""):
+    async def fake_openrouter(_client, _api_key, _base_url, _cache_ttl=""):
         return [model_catalog_api._build_model_catalog_entry("openrouter", "OpenAI", "openai/gpt-x", "GPT X",
                                                              source="OpenRouter")]
 

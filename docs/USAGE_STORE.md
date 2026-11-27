@@ -474,9 +474,12 @@ observed generation ID as soon as headers or body expose it, so a later stream
 failure does not lose the price lookup identity; contradictory IDs record a conflict. The explicit GET
 uses the settings/route resolver and requires that exact endpoint/fingerprint,
 without rotating keys. Missing legacy bindings cannot be guessed from a peer,
-model, timestamp or arbitrary request ID. Custom endpoints supplied only through
-an embedded client's constructor need a matching caller-supplied target to the
-receipt producer; the source command resolves the configured OpenRouter route.
+model, timestamp or arbitrary request ID. Ordinary generation makes no `GET /generation`.
+Only `scripts/reconcile_openrouter_cost.py --fetch` does, at the recorded endpoint after the credential check. For a custom
+server use an `openai-compatible` connection with its own `base_url`; it creates
+no OpenRouter reconciliation binding. `LLMClient(base_url=...)` and
+`resolve_target(openrouter_base_url=...)` were removed. Source variants can edit
+`OPENROUTER_BASE_URL` in `openrouter_attribution.py`; named connections stay public.
 
 Received prices, zero included, outrank absent token counters and error shape.
 A price is what the reply consumed, whichever wallet paid

@@ -37,6 +37,32 @@ def test_settings_land_before_the_lane_without_a_key_heuristic():
         assert 'os.environ.get("ANTHROPIC_API_KEY"' not in source
 
 
+@pytest.mark.parametrize('gateway_key', [None, 'explicit-gateway-key'])
+def test_operator_gateway_never_inherits_public_pool_key(tmp_path, monkeypatch, gateway_key):
+    from unittest.mock import patch
+
+    from ouroboros import openrouter_attribution as endpoint
+    from ouroboros.response_limits import dispatch_target
+    import scripts.run_external_review as module
+
+    gateway = 'https://gateway.invalid/api/v1'
+    pool_file = tmp_path / 'keys.txt'
+    pool_file.write_text('openrouter: public-pool-key\n', encoding='utf-8')
+    monkeypatch.setattr(endpoint, 'OPENROUTER_BASE_URL', gateway)
+    monkeypatch.setattr(module, '_keys_file', lambda: pool_file)
+    monkeypatch.setattr(module, '_settings_document', lambda **_kw: (None, ''))
+    monkeypatch.setattr(module, '_resolved_review_config', lambda **_kw: {'pool_slots': []})
+    monkeypatch.setattr(module, '_pinned_default_panel_view', lambda _profile: None)
+    args = SimpleNamespace(contributor=False)
+    credential = {'OPENROUTER_API_KEY': gateway_key} if gateway_key else {}
+    with patch.dict(os.environ, credential, clear=True):
+        _, _, view = module._prepare_review_configuration(args)
+        target = dispatch_target('openrouter::vendor/example', view.settings)
+        assert target['base_url'] == gateway
+        assert (target['api_key'] or None) == gateway_key
+        assert os.environ.get('OPENROUTER_API_KEY') == gateway_key
+
+
 def _operator_fixture(tmp_path: Path, monkeypatch, order: list | None = None, *, scout_enabled: bool = True,
                       preflight_answer: str = _PREFLIGHT_ANSWER) -> tuple[Path, list[dict]]:
     """An installed body with a staged README edit; the operator lane's paid seam

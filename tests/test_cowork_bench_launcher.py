@@ -668,8 +668,9 @@ def test_meter_http_read_requests_uncached_data_with_remaining_timeout(monkeypat
     def response(request, *, timeout):
         received.append((dict(request.header_items()), timeout))
         return io.BytesIO(b'{"data":{"usage":123.5}}')
-    monkeypatch.setattr(budgets.urllib.request, "urlopen", response)
-    assert budgets._read_usage_http("not-a-real-key", budgets._KEY_USAGE_URL, timeout=2.25) == 123.5
+    opener = SimpleNamespace(open=response)
+    monkeypatch.setattr(budgets.urllib.request, "build_opener", lambda *_handlers: opener)
+    assert budgets._read_usage_http("not-a-real-key", "https://openrouter.ai/api/v1/key", timeout=2.25) == 123.5
     assert received[0][0]["Cache-control"] == "no-cache"
     assert received[0][1] == 2.25
 
@@ -891,3 +892,26 @@ def test_late_valid_confirmation_is_not_accepted_even_if_reader_returns_it(super
     assert budget.record["last_usage"] == 100
     assert diagnostics[0]["observed_usage"] == 101
     assert diagnostics[0]["accepted"] is False
+
+
+
+def test_public_meter_requires_matching_credential_slot_even_with_env_alias(monkeypatch):
+    from types import SimpleNamespace
+    import pytest
+    from devtools.benchmarks.cowork_bench import run_cowork_bench as launcher
+    from devtools.benchmarks.common import manifests
+    from ouroboros import openrouter_attribution as endpoint
+
+    args = SimpleNamespace(model='openrouter::fixture', credential_setting='OPENROUTER_API_KEY',
+                           api_key_env='OPERATOR_KEY_ALIAS')
+    monkeypatch.setattr(endpoint, 'OPENROUTER_BASE_URL', 'https://openrouter.ai:443/api/v1/')
+    assert launcher._public_meter_owns_credential(args, {}, 'synthetic')
+    assert manifests.public_openrouter_billing_endpoint() == 'https://openrouter.ai:443/api/v1'
+    args.credential_setting = 'OPENAI_API_KEY'
+    assert not launcher._public_meter_owns_credential(args, {}, 'synthetic')
+    args.credential_setting = 'OPENROUTER_API_KEY'
+    monkeypatch.setattr(endpoint, 'OPENROUTER_BASE_URL', 'https://openrouter.ai/other/v1')
+    assert not launcher._public_meter_owns_credential(args, {}, 'synthetic')
+    monkeypatch.setattr(manifests, 'open_without_redirects', lambda *a, **kw: pytest.fail('unexpected send'))
+    with pytest.raises(manifests.OpenRouterBillingUnavailable):
+        manifests.openrouter_key_remaining('synthetic')

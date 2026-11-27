@@ -22,8 +22,8 @@ class ResponseLimit:
         return min(requested, self.max_output_tokens) if self.max_output_tokens > 0 and not self.stale else requested
 
 
-# Dispatch reaches one fixed endpoint for these providers (llm_routing); Claudexor's
-# URL is a locality fact. A configured base URL there identifies nothing.
+# These providers derive the endpoint from dispatch, not a preview's URL.
+# Only OpenRouter can dispatch its built-in and named routes to different endpoints.
 SINGLE_ENDPOINT_PROVIDERS = frozenset({"openai", "anthropic", "deepseek", "openrouter", "claudexor"})
 # The source suffix of a record a failed metadata read wrote: no statement (``capability_evidence._later_statement``).
 FAILED_READ = "metadata read failed"
@@ -51,7 +51,12 @@ def _response_fingerprint(*, provider, model, base_url="", options=None):
             model = local_artifact_key(settings.get("LOCAL_MODEL_SOURCE"), settings.get("LOCAL_MODEL_FILENAME"))
             port = settings.get("LOCAL_MODEL_PORT") or 8766
         base_url = f"http://127.0.0.1:{int(port)}/v1"
-    if provider in SINGLE_ENDPOINT_PROVIDERS:
+    if provider == "openrouter":
+        from ouroboros.openrouter_attribution import is_public_openrouter_api
+
+        if is_public_openrouter_api(base_url):
+            base_url = ""  # Preserve existing public catalog and acknowledgement identities.
+    elif provider in SINGLE_ENDPOINT_PROVIDERS:
         base_url = ""  # Never reaches a send; Claudexor's account options bind its route.
     # Route spellings (``kind[@name]::`` selection, ``kind/`` usage label) identify the same
     # endpoint/model: a connection's key changes no maximum, its endpoint stays in base_url.
@@ -121,10 +126,13 @@ def record_response_ack(drive_root, *, provider, model, base_url="", options=Non
     from ouroboros.capability_evidence import (_load, _save, _store_transaction,
                                               _claudexor_metadata_evidence)
     from ouroboros.utils import utc_now_iso
+    from ouroboros.openrouter_attribution import is_public_openrouter_api, openrouter_base_url
 
     maximum = positive_limit(max_output_tokens)
     if not isinstance(max_output_tokens, int) or maximum != max_output_tokens or isinstance(max_output_tokens, bool):
         raise ValueError("Maximum response must be Auto (0) or a positive integer")
+    if provider == "openrouter" and not base_url:
+        base_url = openrouter_base_url()
     fp = _response_fingerprint(provider=provider, model=model, base_url=base_url, options=options)
     if expected_route_fp and fp != expected_route_fp:
         raise ValueError("Response acknowledgement route changed; refresh it")
@@ -138,7 +146,12 @@ def record_response_ack(drive_root, *, provider, model, base_url="", options=Non
     with _store_transaction(drive_root):  # a busy store raises TimeoutError: never reported as saved
         data = _load(drive_root)
         acks = data.setdefault("response_acks", {})
-        if maximum:
+        if provider == "openrouter" and is_public_openrouter_api(base_url):
+            # Keep the old record readable after rollback. Explicit Auto is a public assertion
+            # of no override, not an invitation to read that old record again.
+            acks[f"openrouter-public:{fp}"] = record
+        elif maximum or provider == "openrouter":
+            # An explicit gateway Auto must not fall back to the old shared cap.
             acks[fp] = record
         else:
             acks.pop(fp, None)
@@ -149,15 +162,44 @@ def record_response_ack(drive_root, *, provider, model, base_url="", options=Non
 
 def resolve_response_limit(drive_root, *, provider, model, base_url="", options=None,
                            allow_fetch=False, api_key=None, read_failed=False, observed=None) -> ResponseLimit:
-    """``observed``: the limit the caller's own metadata read just stated, which a second read could only repeat."""
-    from ouroboros.capability_evidence import (_read, _age_seconds,
-        _CONFIRMED_TTL_SEC, _FAILED_TTL_SEC, _openai_compatible_metadata_window, _claudexor_metadata_evidence)
+    """Resolve the owner's limit or the metadata just read for this route."""
+    from ouroboros.capability_evidence import _read
+    from ouroboros.openrouter_attribution import is_public_openrouter_api, openrouter_base_url
 
     fp = _response_fingerprint(provider=provider, model=model, base_url=base_url, options=options)
     data = _read(drive_root)
-    ack = data.get("response_acks", {}).get(fp)
-    if ack:
+    acks = data.get("response_acks", {})
+    ack = acks.get(fp)
+    legacy_ceiling = 0
+    if provider == "openrouter":
+        builtin_url = openrouter_base_url()
+        split = not is_public_openrouter_api(builtin_url)
+        if not base_url or is_public_openrouter_api(base_url):
+            ack = acks.get(f"openrouter-public:{fp}", None if split else ack)
+        if split and ack is None:
+            # Only the public route and the dispatched built-in gateway shared the old key.
+            # The number is still an owner ceiling, but says nothing about either endpoint.
+            legacy_fp = _response_fingerprint(provider=provider, model=model, options=options)
+            legacy = acks.get(legacy_fp)
+            if legacy and (fp == legacy_fp or fp == _response_fingerprint(
+                    provider=provider, model=model, base_url=builtin_url, options=options)):
+                legacy_ceiling = positive_limit(legacy.get("max_output_tokens"))
+    if ack and ack.get("max_output_tokens"):
         return ResponseLimit(**ack)
+    limit = _resolve_metadata_limit(drive_root, data, fp, provider=provider, model=model, base_url=base_url,
+                                    options=options, allow_fetch=allow_fetch, api_key=api_key,
+                                    read_failed=read_failed, observed=observed)
+    if legacy_ceiling and (limit.stale or not limit.max_output_tokens or legacy_ceiling <= limit.max_output_tokens):
+        return ResponseLimit(legacy_ceiling, "reconfirmation_required", "legacy_owner_ceiling", route_fp=fp)
+    return limit
+
+
+def _resolve_metadata_limit(drive_root, data, fp, *, provider, model, base_url, options,
+                            allow_fetch, api_key, read_failed, observed) -> ResponseLimit:
+    from ouroboros.capability_evidence import (_read, _age_seconds,
+        _CONFIRMED_TTL_SEC, _FAILED_TTL_SEC, _openai_compatible_metadata_window, _claudexor_metadata_evidence)
+    from ouroboros.openrouter_attribution import is_public_openrouter_api
+
     if observed:
         ttl = _CONFIRMED_TTL_SEC if observed.get("max_output_tokens") else _FAILED_TTL_SEC
         return ResponseLimit(**{**observed, "stale": _age_seconds(observed.get("observed_at", "")) > ttl})
@@ -175,7 +217,7 @@ def resolve_response_limit(drive_root, *, provider, model, base_url="", options=
             elif provider in {"openai-compatible", "minimax"}:
                 _openai_compatible_metadata_window(model, base_url, True, api_key, provider=provider,
                                                   evidence_root=drive_root)
-            elif provider == "openrouter":
+            elif provider == "openrouter" and (not base_url or is_public_openrouter_api(base_url)):
                 from ouroboros.llm import LLMClient
                 # The process window cache answers a listed model without reading; an absent or
                 # expired output record needs the catalog itself, observed now (one bounded GET),
@@ -278,7 +320,7 @@ def _dispatch_route(route: dict, *, target: dict | None = None) -> tuple:
         target = dispatch_target(route["model"])
     except (ValueError, ConnectionUnavailable):
         target = {}  # A malformed identity or a refused connection reaches no send; the route keeps its own facts.
-    if not base_url or provider in SINGLE_ENDPOINT_PROVIDERS:
+    if not base_url or provider in SINGLE_ENDPOINT_PROVIDERS - {"openrouter"}:
         base_url = str(target.get("base_url") or "")
     return provider, base_url, key if key is not None else target.get("api_key")
 

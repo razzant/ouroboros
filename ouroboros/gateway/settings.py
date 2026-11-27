@@ -742,6 +742,23 @@ def _api_owner_context_mode_sync(request: Request, body: Any) -> JSONResponse:
     return JSONResponse({"ok": True, "project_id": project_id, "context_mode": next_mode, "cognition": cognition, **receipt})
 
 
+def _capability_ack_base_url(provider: str, model: str, body: dict, *, output: bool) -> str:
+    """For an omitted OpenRouter URL, bind the same endpoint as the selected connection."""
+    base_url = str(body.get("base_url") or "").strip()
+    if provider.strip().lower() != "openrouter" or base_url:
+        return base_url
+    from ouroboros.llm_attempt import ConnectionUnavailable
+    from ouroboros.llm_routing import resolve_target
+
+    try:
+        target = resolve_target(model)
+    except ConnectionUnavailable as exc:
+        raise ValueError("OpenRouter connection is unavailable; refresh the selected route") from exc
+    if target.get("provider") != "openrouter":
+        raise ValueError("OpenRouter acknowledgement must name an OpenRouter model")
+    return target["capability_route"]["dispatch_base_url" if output else "base_url"]
+
+
 async def api_acknowledge_capability(request: Request) -> JSONResponse:
     """Acknowledge a context window or response maximum for an exact route.
     Provider, model, endpoint and applicable headers/options bind the assertion;
@@ -758,8 +775,9 @@ async def api_acknowledge_capability(request: Request) -> JSONResponse:
     if "max_output_tokens" in (body or {}):
         from ouroboros.response_limits import record_response_ack
         try:
+            base_url = _capability_ack_base_url(provider, model, body, output=True)
             record = await asyncio.to_thread(record_response_ack, request_drive_root(request),
-                provider=provider, model=model, base_url=str(body.get("base_url") or ""),
+                provider=provider, model=model, base_url=base_url,
                 options=body.get("options"), max_output_tokens=body["max_output_tokens"],
                 expected_route_fp=str(body.get("route_fp") or ""))
             _owner_audit(request, "response_cap_ack", record)
@@ -776,7 +794,7 @@ async def api_acknowledge_capability(request: Request) -> JSONResponse:
         return json_error("'window_tokens' must be a non-negative integer", 400)
     try:
         from ouroboros.capability_evidence import record_owner_ack, revoke_owner_ack, route_fingerprint
-        route = dict(provider=provider, model=model, base_url=str(body.get("base_url") or ""),
+        route = dict(provider=provider, model=model, base_url=_capability_ack_base_url(provider, model, body, output=False),
                      headers=body.get("headers") if isinstance(body.get("headers"), dict) else None,
                      options=body.get("options") if isinstance(body.get("options"), dict) else None)
         fp = route_fingerprint(**route)

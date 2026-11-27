@@ -26,6 +26,7 @@
               "X-OpenRouter-Categories": "personal-agent,programming-app",
               "X-OpenRouter-Metadata": "enabled"
             },
+            "follow_redirects": false,
             "supports_openrouter_extensions": true,
             "supports_generation_cost": true,
             "provider_routing": null,
@@ -37,7 +38,7 @@
               "dispatch_base_url": "https://openrouter.ai/api/v1"
             }
           },
-          "value_sha256": "63fea2c8c3a2af94cc6b338e0d42482fc6272052c6a43bd12b67265b9cb3a3ae"
+          "value_sha256": "43555e942ebf68b0260ca355224aad989963e90a1c5c54607d957259da14fcb8"
         },
         "sends": [],
         "unused_script_steps": 0
@@ -69,6 +70,7 @@
               "X-OpenRouter-Categories": "personal-agent,programming-app",
               "X-OpenRouter-Metadata": "enabled"
             },
+            "follow_redirects": false,
             "supports_openrouter_extensions": true,
             "supports_generation_cost": true,
             "provider_routing": null,
@@ -80,7 +82,7 @@
               "dispatch_base_url": "https://openrouter.ai/api/v1"
             }
           },
-          "value_sha256": "bf6c14c68eb106e71c327d8bbdfb4db0bc3e05bfc91119f155dab2c38a4ef235"
+          "value_sha256": "faeb95694b9115966c393149435e675c20e92b9c50dc6fefb1730669d752c8a7"
         },
         "sends": [],
         "unused_script_steps": 0
@@ -88,15 +90,15 @@
     },
     {
       "id": "target.openrouter_client_override",
-      "route": "constructor api_key/base_url override the env-resolved route",
+      "route": "constructor api_key and built-in endpoint override keep the gateway route unlabelled",
       "spec": {
         "env": {
           "OPENROUTER_API_KEY": "or-fixture-key"
         },
         "client": {
-          "api_key": "explicit-fixture-key",
-          "base_url": "https://proxy.invalid/v1"
+          "api_key": "explicit-fixture-key"
         },
+        "builtin_openrouter_endpoint": "https://proxy.invalid/v1",
         "call": {
           "kind": "resolve_target",
           "model": "x-ai/grok-4.5"
@@ -110,14 +112,10 @@
             "usage_model": "x-ai/grok-4.5",
             "api_key": "explicit-fixture-key",
             "base_url": "https://proxy.invalid/v1",
-            "default_headers": {
-              "HTTP-Referer": "https://ouroboros-agent.ai/",
-              "X-OpenRouter-Title": "Ouroboros",
-              "X-OpenRouter-Categories": "personal-agent,programming-app",
-              "X-OpenRouter-Metadata": "enabled"
-            },
+            "default_headers": {},
+            "follow_redirects": false,
             "supports_openrouter_extensions": true,
-            "supports_generation_cost": true,
+            "supports_generation_cost": false,
             "provider_routing": null,
             "connection": "",
             "capability_route": {
@@ -127,7 +125,7 @@
               "dispatch_base_url": "https://proxy.invalid/v1"
             }
           },
-          "value_sha256": "6be61975bb7596db08c021ade04145d64cfdbf09704327e003d962897061f82a"
+          "value_sha256": "92b8231c06165ee5b7ced23852bb7d6e47eae4bb2ebb6250a8a4103fbc77ee29"
         },
         "sends": [],
         "unused_script_steps": 0

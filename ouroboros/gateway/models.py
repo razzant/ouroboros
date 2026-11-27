@@ -98,13 +98,11 @@ def _build_model_catalog_entry(
 
 async def _fetch_openrouter_model_catalog(
     client: httpx.AsyncClient,
-    api_key: str,
+    api_key: str, base_url: str,
     cache_ttl: str = "",
 ) -> list[dict]:
-    response = await client.get(
-        "https://openrouter.ai/api/v1/models",
-        headers={"Authorization": f"Bearer {api_key}"},
-    )
+    response = await client.get(base_url.rstrip("/") + "/models",
+                                headers={"Authorization": f"Bearer {api_key}"}, follow_redirects=False)
     response.raise_for_status()
     data = response.json()
     raw_models = data.get("data", []) or []
@@ -272,10 +270,10 @@ _CATALOG_LABELS = {"openai": "OpenAI", "minimax": "MiniMax", "deepseek": "DeepSe
 
 
 def _connection_loader(kind: str, target: dict, record_image_input: bool, cache_ttl: str = ""):
-    """The live ``/models`` read of one connection, from its resolved target (key and endpoint)."""
+    """Read ``/models`` using one resolved key and endpoint."""
     key, base = str(target.get("api_key") or "").strip(), str(target.get("base_url") or "")
     if kind == "openrouter":
-        return lambda client: _fetch_openrouter_model_catalog(client, key, cache_ttl)
+        return lambda client: _fetch_openrouter_model_catalog(client, key, base, cache_ttl)
     if kind == "anthropic":
         return lambda client: _fetch_anthropic_model_catalog(client, key, record_image_input=record_image_input)
     if kind == "gigachat":
@@ -283,7 +281,7 @@ def _connection_loader(kind: str, target: dict, record_image_input: bool, cache_
         # client and uses the gigachat library directly (auth via key or basic).
         return lambda _client: _fetch_gigachat_model_catalog(
             key, target["scope"], base, target["verify_ssl_certs"], target["user"], target["password"])
-    # These routes share the OpenAI list shape; each request uses the connection's own key.
+    # These routes share the OpenAI list shape.
     record = {"record_image_input": True} if record_image_input and kind in {"deepseek", "openai-compatible"} else {}
     return lambda client: _fetch_openai_compatible_model_catalog(client, kind, _CATALOG_LABELS[kind], key, base, **record)
 

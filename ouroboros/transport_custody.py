@@ -12,7 +12,7 @@ import socket
 from typing import Any, Dict, Mapping
 from urllib.parse import urlsplit
 
-from ouroboros.openrouter_attribution import OPENROUTER_BASE_URL
+from ouroboros.openrouter_attribution import is_public_openrouter_api
 
 log = logging.getLogger(__name__)
 
@@ -488,8 +488,10 @@ def processing_transport_modes(target: Mapping[str, Any]) -> tuple[str, ...] | N
 def provider_reported_cost_only(target: Mapping[str, Any]) -> bool:
     """A compatible endpoint does not share the public provider's tariff or prompt cache."""
     provider = target.get("provider")
+    if provider == "openrouter":
+        return not is_public_openrouter_api(target.get("base_url"))
     public_base = {
-        "openrouter": OPENROUTER_BASE_URL, "openai": "https://api.openai.com/v1",
+        "openai": "https://api.openai.com/v1",
         "anthropic": "https://api.anthropic.com/v1", "cloudru": "https://foundation-models.api.cloud.ru/v1",
     }.get(provider)
     return provider == "openai-compatible" or (

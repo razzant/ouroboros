@@ -669,6 +669,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         if (!model || model.endsWith('::')) { note.textContent = 'Choose a model to check its max output tokens.'; return; }
         const identity = JSON.stringify([model, row.local, row.account, row.context]);
         const draft = field.value;
+        const edited = responseEdits.has(field);
         const sequence = row.responseSequence = (row.responseSequence || 0) + 1;
         if (apply) row.responseApplying = sequence;
         const current = () => !destroyed && sequence === row.responseSequence && node.isConnected
@@ -684,7 +685,9 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             updateCatalogViews();  // the role line says this window
             node.querySelector('[data-window-clear]').hidden = !data.window_ack;
             let evidence = data.response_limit;
-            if (apply) {
+            // Apply can arrive before the preview. Show an unseen inherited cap; don't clear it or confirm it unseen.
+            const confirm = apply && (draft !== '' || edited || evidence.source !== 'legacy_owner_ceiling');
+            if (confirm) {
                 const result = await apiClient.ownerCapabilityAck({ ...data.route, route_fp: evidence.route_fp, max_output_tokens: value });
                 if (!current()) return;
                 if (!result.ok) throw new Error(result.error || 'Max output tokens could not be saved');
@@ -692,9 +695,12 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
                 saved = true;
             }
             // Edits can precede the deferred toggle which starts this read.
-            if (!apply && !responseEdits.has(field) && field.value === draft) field.value = evidence.source === 'owner_ack' ? String(evidence.max_output_tokens || '') : '';
+            if (!confirm && !responseEdits.has(field) && field.value === draft) {
+                field.value = ['owner_ack', 'legacy_owner_ceiling'].includes(evidence.source) ? String(evidence.max_output_tokens || '') : '';
+            }
             field.setAttribute('aria-invalid', 'false');
-            const source = evidence.source === 'owner_ack' ? 'your maximum' : 'model metadata';
+            const source = evidence.source === 'owner_ack' ? 'your maximum'
+                : evidence.source === 'legacy_owner_ceiling' ? 'previous cap kept; confirm for this server' : 'model metadata';
             const endpoint = data.route.base_url ? new URL(data.route.base_url) : null;
             const server = endpoint ? ` Server: ${endpoint.host}${endpoint.pathname.replace(/\/$/, '')}.` : '';
             note.textContent = `${evidence.max_output_tokens && !evidence.stale ? `${evidence.max_output_tokens.toLocaleString('en-US')} tokens · ${source}` : 'Auto: max output tokens unknown'}.${server} Context window is separate.${data.route.provider === 'claudexor' ? ' Planning allowance only; the native engine controls its response.' : ''}`;

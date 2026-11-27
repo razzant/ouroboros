@@ -287,7 +287,9 @@ def test_task_snapshot_does_not_become_explicit_probe_settings(monkeypatch):
            "OPENAI_COMPATIBLE_BASE_URL": "https://compatible.invalid/v1", "OPENROUTER_API_KEY": "router"}
     for key, value in env.items():
         monkeypatch.setenv(key, value)
-    client = LLMClient(base_url="https://custom-router.invalid/v1")
+    endpoint = "https://custom-router.invalid/v1"
+    monkeypatch.setattr("ouroboros.openrouter_attribution.OPENROUTER_BASE_URL", endpoint)
+    client = LLMClient()
     models = ("openai::model", "openai-compatible::model", "openrouter::model")
     before = [client._resolve_remote_target(model) for model in models]
     snapshot = task_settings_snapshot(env, env)
@@ -300,7 +302,7 @@ def test_task_snapshot_does_not_become_explicit_probe_settings(monkeypatch):
         explicit = client._resolve_remote_target("openai-compatible::model", settings=env)
         assert explicit["api_key"] == ""  # Request-local probe pair semantics unchanged.
         explicit = client._resolve_remote_target("openrouter::model", settings=env)
-        assert explicit["base_url"] == "https://openrouter.ai/api/v1"
+        assert explicit["base_url"] == before[2]["base_url"] == endpoint
         assert LLMClient(api_key="explicit-key")._resolve_remote_target("openrouter::model")["api_key"] == "explicit-key"
 
 

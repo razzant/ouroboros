@@ -494,20 +494,66 @@ test('the window a route is sized with is said before the one its catalog publis
     doc.body.append(host);
     Object.defineProperty(host, 'innerHTML', { set(html) { host.replaceChildren(); appendHtml(host, html); }, get: () => '' });
     const preview = apiClient.responseLimitPreview;
-    apiClient.responseLimitPreview = async () => ({ route: { model: OPUS.value }, window_ack: false,
-        response_limit: { route_fp: 'fp', max_output_tokens: 0, source: 'auto' }, window: { tokens: 400000, source: 'provider_metadata' } });
+    const acknowledge = apiClient.ownerCapabilityAck;
+    const acked = [];
+    let limit = { route_fp: 'fp', max_output_tokens: 3000, source: 'legacy_owner_ceiling' };
+    let releasePreview;
+    let pending = new Promise(resolve => { releasePreview = resolve; });
+    const settle = () => new Promise(resolve => setImmediate(resolve));
+    apiClient.responseLimitPreview = async () => {
+        await pending;
+        return { route: { model: OPUS.value, base_url: 'https://openrouter.ai/api/v1' },
+            window_ack: false, response_limit: limit, window: { tokens: 400000, source: 'provider_metadata' } };
+    };
+    apiClient.ownerCapabilityAck = async ({ route_fp, max_output_tokens }) => {
+        acked.push([route_fp, max_output_tokens]);
+        const ack = { route_fp, max_output_tokens, source: 'owner_ack' };
+        limit = max_output_tokens ? ack : { route_fp, max_output_tokens: 32000, source: 'provider_metadata' };
+        return { ok: true, ack };
+    };
     try {
         const editor = createModelRolesEditor({ hostId: 'roles', doc, showContext: true,
             store: { snapshot: {}, accountsKnown: false, subscribe: () => () => {}, refresh: async () => {}, read: async () => {} },
             catalogFetch: async () => ({ items: [], model_sources: [] }) });
         editor.load({ OPENROUTER_API_KEY: 'k', OUROBOROS_MODEL: OPUS.value }, contract);
         editor.adoptCatalog({ model_sources: [], items: [{ ...OPUS, context_window: 1000000 }] });
-        for (let turn = 0; turn < 6; turn += 1) await new Promise((resolve) => setImmediate(resolve));
-        assert.equal(host.querySelector('[data-model-role-group="main"] [data-model-role-status]').textContent,
+        const main = host.querySelector('[data-model-role-group="main"]');
+        const maximum = main.querySelector('[data-response-limit]');
+        maximum.validity = { badInput: false };
+        const apply = () => main.querySelector('[data-response-apply]').dispatchEvent(new Event('click'));
+        const note = () => main.querySelector('[data-response-note]').textContent;
+        apply(); // The first preview has not displayed the inherited number yet.
+        releasePreview();
+        await settle();
+        assert.equal(main.querySelector('[data-model-role-status]').textContent,
             '$4 in / $20 out per 1M tokens · 400K window');
+        assert.equal(maximum.value, '3000');
+        assert.match(note(), /3,000 tokens · previous cap kept; confirm for this server/);
+        assert.deepEqual(acked, []);
+        apply();
+        await settle();
+        assert.deepEqual(acked, [['fp', 3000]]);
+        assert.match(note(), /3,000 tokens · your maximum/);
+
+        pending = new Promise(resolve => { releasePreview = resolve; });
+        const details = main.querySelector('.model-role-details');
+        details.open = true;
+        details.dispatchEvent(new Event('toggle'));
+        maximum.value = '';
+        maximum.dispatchEvent(new Event('input'));
+        releasePreview();
+        await settle();
+        assert.equal(maximum.value, '', 'a preview does not refill a deliberate clear');
+        assert.deepEqual(acked, [['fp', 3000]], 'editing does not acknowledge');
+        apply();
+        await settle();
+        assert.deepEqual(acked, [['fp', 3000], ['fp', 0]]);
+        assert.match(note(), /32,000 tokens · model metadata/);
+        assert.equal(maximum.value, '', 'metadata does not become an owner draft');
         editor.destroy();
     } finally {
         apiClient.responseLimitPreview = preview;
+        apiClient.ownerCapabilityAck = acknowledge;
     }
 });
 

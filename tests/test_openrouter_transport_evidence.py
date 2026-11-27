@@ -647,7 +647,7 @@ def test_valid_alternate_price_outranks_invalid_cost(isolated, monkeypatch, pric
 
 
 def test_absent_price_still_permits_tariff_estimate(isolated, monkeypatch):
-    from ouroboros.llm_routing import OPENROUTER_BASE_URL
+    from ouroboros.openrouter_attribution import OPENROUTER_BASE_URL
 
     body = {"choices": [{"message": {"content": "usable"}}],
             "usage": {"prompt_tokens": 10, "cost": None, "cost_invalid": True}}

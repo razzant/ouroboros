@@ -595,6 +595,10 @@ def _observe(spec: Dict[str, Any]) -> Dict[str, Any]:
             write_legacy_capability_rows(root, **durable)
 
         _install_fakes(stack, recorder, spec)
+        if "builtin_openrouter_endpoint" in spec:
+            from ouroboros import openrouter_attribution
+
+            stack.enter_context(mock.patch.object(openrouter_attribution, "OPENROUTER_BASE_URL", spec["builtin_openrouter_endpoint"]))
 
         client_args = spec.get("client") or {}
         client = LLMClient(**client_args)

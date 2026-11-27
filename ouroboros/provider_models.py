@@ -825,9 +825,8 @@ _FINGERPRINT_ENDPOINT_FIELD = {"openai-compatible": "base_url", "cloudru": "base
 
 
 def capability_base_url(model: str, settings: Mapping[str, Any] | None = None) -> str:
-    """The base URL Capability Evidence fingerprints ``model``'s route by — not always
-    the dispatch URL. Built-in OpenAI keeps the legacy base URL it always used; a named
-    connection reads the same field from its row; one that cannot serve has none."""
+    """Capability fingerprint endpoint; legacy OpenAI and public fixed routes keep their keys."""
+    from ouroboros.openrouter_attribution import openrouter_capability_base_url, openrouter_connection_base_url
     from ouroboros.llm_attempt import ConnectionUnavailable
     from ouroboros.provider_connections import connection_values, settings_view
 
@@ -845,6 +844,8 @@ def capability_base_url(model: str, settings: Mapping[str, Any] | None = None) -
         return resolve_zai_base_url(get("plan") or "")
     if route.kind == "openai":
         return "" if route.connection else str(read("OPENAI_BASE_URL", "") or "")
+    if route.kind == "openrouter":
+        return openrouter_capability_base_url(openrouter_connection_base_url(route.connection))
     field = _FINGERPRINT_ENDPOINT_FIELD.get(route.kind)
     return str(get(field) or "") if field else ""
 

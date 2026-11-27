@@ -383,7 +383,7 @@ def test_explicit_settings_mapping_is_authoritative(monkeypatch, model, settings
     for key in ALL_PROVIDER_CREDENTIAL_KEYS:
         monkeypatch.setenv(key, "environment-value")
     original = copy.deepcopy(settings)
-    client = LLMClient(api_key="constructor-key", base_url="https://constructor.example/v1")
+    client = LLMClient(api_key="constructor-key")
     target = client._resolve_remote_target(model, settings=settings)
     for key, value in expected.items():
         assert target[key] == value

@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Tuple
 
 import logging
 
-from ouroboros.provider_models import normalize_model_identity, parse_model_route, provider_for_model
+from ouroboros.provider_models import connection_id, normalize_model_identity, parse_model_route, provider_for_model
 from ouroboros.utils import utc_now_iso
 from ouroboros.config import runtime_setting
 
@@ -852,8 +852,13 @@ def spend_coverage(settings: Mapping[str, Any], subagents: Any = None) -> Tuple[
     except Exception:
         log.debug("Could not resolve the web search route for the spend gaps", exc_info=True)
         legs = []
-    sources = {str(leg.get("source") or "") for leg in legs} - {"", "ddgs"}
-    said = condition([price_source(name, settings, search=True) for name in sources])
+    search_prices = []
+    for leg in legs:
+        if (name := leg.get("source")) not in (None, "", "ddgs"):
+            price = price_source(name, settings, search=True)
+            route = connection_id(name, leg.get("connection", "")) + "::" + (leg.get("model") or "search")
+            search_prices.append("unknown" if price == "catalog" and private_base(route) else price)
+    said = condition(search_prices)
     if said:
         groups.append(("Web search", said))
     routes = [row.get("route") for row in _subagent_rows(subagents if subagents is not None

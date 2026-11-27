@@ -26,7 +26,6 @@ from ouroboros.openai_responses import (
     REPLY_FACT_KEYS, attach_reply_facts, completion_view, responses_payload, responses_route,
 )
 from ouroboros.usage_accounting import UsageScope, usage_scope
-from ouroboros.openrouter_attribution import OPENROUTER_APP_HEADERS
 from ouroboros.opencode_go import go_chat_headers, is_go_chat_route
 from ouroboros.llm_capability_policy import (
     _EFFORT_CLAMP_CVAR,
@@ -730,9 +729,10 @@ def openrouter_web_search_server_tool(
     """Run OpenRouter's provider-owned web_search server tool.
 
     ``target`` is the search leg's resolved connection (``llm_routing.resolve_target``): the send carries its
-    endpoint, credential, headers, redirect rule, billing identity (``usage_model``) and provider routing, merged
+    endpoint, credential, billing identity (``usage_model``) and provider routing, merged
     as a chat send merges it (``_resolve_or_provider``), so a named connection's restrictions hold and it is
-    priced as that connection. Without one: the built-in public connection with ``api_key`` and the app identity.
+    priced as that connection. Wire policy follows the endpoint and denies redirects. Without a target:
+    the public OpenRouter endpoint and supplied ``api_key``.
     The tier is projected as on any send; the server tool's per-use charge leaves the reservation unknown
     (``llm_routing.carries_add_on_charge``)."""
 
@@ -741,11 +741,14 @@ def openrouter_web_search_server_tool(
     from ouroboros.usage_accounting import current_usage_scope
     from dataclasses import replace
 
-    from ouroboros.llm_routing import OPENROUTER_BASE_URL
+    from ouroboros.llm_routing import openrouter_transport
+    from ouroboros.openrouter_attribution import PUBLIC_OPENROUTER_BASE_URL
 
+    include_metadata = target is not None
     target = dict(target) if target is not None else {
         "provider": "openrouter", "usage_model": model, "resolved_model": model,
-        "base_url": OPENROUTER_BASE_URL, "api_key": api_key, "default_headers": dict(OPENROUTER_APP_HEADERS)}
+        "api_key": api_key, "base_url": PUBLIC_OPENROUTER_BASE_URL}
+    target.update(openrouter_transport(target["base_url"], include_metadata=include_metadata))
     target["processing_preference"] = resolve_processing_preference("websearch", override=processing_preference)
 
     client = web_search_openai_client(
@@ -753,7 +756,7 @@ def openrouter_web_search_server_tool(
         base_url=target["base_url"],
         timeout=timeout,
         default_headers=dict(target.get("default_headers") or {}),
-        follow_redirects=target.get("follow_redirects") is not False,
+        follow_redirects=False,
     )
     payload = dict(
         model=str(target.get("resolved_model") or model),
