@@ -1023,3 +1023,46 @@ def test_the_reviewer_index_carries_each_repeated_delivery_once_over_twenty_wave
     assert text.count('"root": "/copy-7"') == 2  # its round, and record_subjects once
     seats = sum(r["decision_kind"] == "review_part" for r in rows)
     assert text.count("OPEN CRITIC REASON " * 20) == 20 * (seats + 1)
+
+
+def test_a_parts_identity_follows_every_operative_fact_and_ignores_custody(tmp_path, monkeypatch):
+    """Both directions of a part's 6A identity (``content_identity``): a pending record with no decisions settling
+    as FAIL, a gap appearing and then repaired, an obligation opened and then resolved each append the part that
+    shows it; a revision and the seats' models churning alone (custody: the record's address entry and the
+    decisions' revision) append nothing."""
+    history = commit_history()
+    pending = {"review_record_id": "rec-4", "revision": 1, "surface": "change", "state": "pending",
+               "subject": {"root": "/copy", "snapshot_hash": "p" * 64}, "verdict": {"aggregate": "NOT_DISPATCHED"},
+               "reviewers": [], "author_decisions": [], "critical": [], "advisory": []}
+    history["rounds"].append(pending)
+    state = {"history": history}
+    _ctx, messages, update = _dispute_updates(tmp_path, monkeypatch, state)
+    assert ("commit", "record:rec-4") in update()
+    rec4 = [m for m in messages if view._review_index_identity(m) == ("commit", "record:rec-4")][-1]
+    shown = json.loads(rec4["content"].partition("\n")[2])["current"]
+    assert shown["decision_rows"] == [] and shown["review_record"] == {
+        "review_record_id": "rec-4", "surface": "change", "revision": 1, "state": "pending",
+        "aggregate": "NOT_DISPATCHED", "subject": pending["subject"]}  # its checkout inline, no decision says it
+
+    def changed(mutate):
+        state["history"] = deepcopy(state["history"])
+        mutate(state["history"])
+        return update()
+
+    settled = changed(lambda h: h["rounds"][-1].update(state="settled", verdict={"aggregate": "FAIL"}))
+    assert settled == [("commit", "record:rec-4")]
+    gap = {"code": "REVIEW_HISTORY_SOURCE_UNAVAILABLE", "reason": "a source became unreadable", "source": {"record_id": "rec-2"}}
+    assert changed(lambda h: h.update(gaps=[gap], status="source_unavailable")) == [("commit", "accounts")]
+    assert changed(lambda h: h.update(gaps=[], status="complete")) == [("commit", "accounts")]
+    obligation = {"obligation_id": "obl-2", "item": "tests", "severity": "critical", "reason": "NEW OBLIGATION"}
+    assert changed(lambda h: h["open_obligations"].append(obligation)) == [("commit", "accounts")]
+    assert changed(lambda h: h.update(open_obligations=h["open_obligations"][:1])) == [("commit", "accounts")]
+
+    def churn(h):  # custody alone: every record's revision, and the seats' models its address entry names
+        for wave in h["rounds"]:
+            wave["revision"] = (wave.get("revision") or 0) + 5
+            for seat in wave.get("reviewers") or []:
+                seat["requested"] = {"model": "another/model"}
+        for row in h["decision_rows"]:
+            row["revision"] = row["revision"] + 5
+    assert changed(churn) == []

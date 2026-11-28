@@ -145,6 +145,25 @@ def change_parts(mandatory: Mapping[str, Any]) -> list[tuple[str, dict]]:
             ("", accounts)]
 
 
+def _without(value: Any, *keys: str) -> Any:
+    return {key: item for key, item in value.items() if key not in keys} if isinstance(value, Mapping) else value
+
+
+def content_identity(view: Mapping[str, Any]) -> str:
+    """A part's 6A identity: the hash of every fact it shows except custody, which churns while the facts stand (the
+    address table, each decision's and attachment's address key, the record revision). So a new or repaired gap, an
+    obligation opened or resolved, a pending record settling (``review_record``: its state and aggregate verdict,
+    with or without decisions), a standing that moved or an author group's change appends the part, and a receipt,
+    address or revision churning alone appends nothing."""
+    facts = {key: value for key, value in view.items() if key not in ("addresses", *_DISPLAY_KEYS)}
+    facts["decision_rows"] = [_without(row, "source", "revision") for row in view.get("decision_rows") or []]
+    if isinstance(view.get("attachments"), list):
+        facts["attachments"] = [_without(item, "source") for item in view["attachments"]]
+    if "review_record" in view:
+        facts["review_record"] = _without(view["review_record"], "revision")
+    return _sha(facts)
+
+
 def _review_index_identity(row: dict) -> tuple[str, str] | None:
     """``(family, root)`` of a valid resident row, in either shape: the ``repo_root`` a row without the display
     names, or the ``checkout`` of a row in the display envelope (``_compact_envelope``), so the two shapes supersede

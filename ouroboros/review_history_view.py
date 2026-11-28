@@ -35,7 +35,7 @@ import json
 from typing import Any, Callable, Mapping, Sequence
 from ouroboros.review_resident_rows import (REVIEW_CONTEXT_INDEX_KEY, _bytes, _display_view, _hash,
                                             _resident_view, _review_index_identity, _sha, _whole_checkout,
-                                            change_parts, obsolete_review_index_positions)
+                                            change_parts, content_identity, obsolete_review_index_positions)
 from ouroboros.store import StoreError
 
 _DEFAULT_SELECTION = object()
@@ -404,9 +404,10 @@ CONTRIBUTION_RULE = (_RULE_CONTENT + _RULE_DISPLAY + "This task's change reviews
                      "author groups, rounds no record owns). A row supersedes earlier copies of the same record or "
                      "accounts, and a whole-checkout row from before these rows once the rows after it represent "
                      "everything it holds; it is not a new verdict.")
-RECORD_RULE = ("One review record's part of this task's change dispute: its decisions verbatim (`remark_field` names "
-               "the field of a decision's own `reason` that is its remark), its readers behind `addresses`; the task "
-               "accounts row states the whole rule. Not a new verdict.")
+RECORD_RULE = ("One review record's part of this task's change dispute: `review_record` names it and where it "
+               "stands, its decisions are verbatim (`remark_field` names the field of a decision's own `reason` that "
+               "is its remark), its readers behind `addresses`; the task accounts row states the whole rule. Not a "
+               "new verdict.")
 # Producer fields the resident row carries by address instead of verbatim.
 _INDEX_ADDRESSED = frozenset({"rounds", "decision_rows", "author_selections", "current_author_plan", "record_heads", "kind"})
 
@@ -582,6 +583,14 @@ def _index_message(mandatory: dict, family: str, repo: str = "", *, task_id: str
     makes it a part of the change dispute (``change_parts``): that record's (its id) or the task accounts (""), in
     the ``contribution`` envelope no reader from before parts recognizes, shown with the display when it saves."""
     current = review_index_view(mandatory, family, task_id=task_id)
+    if record:  # the record's own facts, typed: what it is and where it stands, its subject when no decision says it
+        wave = next((w for w in mandatory.get("rounds") or [] if isinstance(w, Mapping)), {})
+        verdict = wave.get("verdict")
+        current["review_record"] = {"review_record_id": record, "surface": wave.get("surface"),
+                                    "revision": wave.get("revision"), "state": wave.get("state"),
+                                    "aggregate": verdict.get("aggregate") if isinstance(verdict, Mapping) else verdict,
+                                    **({} if any(isinstance(row, Mapping) and "subject" in row for row in
+                                                 current["decision_rows"]) else {"subject": wave.get("subject")})}
     shown = _display_view(current)
     displayed = "display" in shown and "display" not in current
     if record is not None:
@@ -596,8 +605,8 @@ def _index_message(mandatory: dict, family: str, repo: str = "", *, task_id: str
     else:
         facts, meta = {"family": family, "current": current, "rule": INDEX_RULE}, {"family": family, "repo_root": repo}
     text = "[Current review decisions]\n" + json.dumps(facts, ensure_ascii=False, sort_keys=True)
-    return {"role": "user", "content": text, REVIEW_CONTEXT_INDEX_KEY: {
-        **meta, "sha256": review_index_identity(current),  # the full view's hash, whatever the display shows
+    return {"role": "user", "content": text, REVIEW_CONTEXT_INDEX_KEY: {  # the full view's hash, whatever is shown
+        **meta, "sha256": content_identity(current) if record is not None else review_index_identity(current),
         "visible_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}}
 
 
