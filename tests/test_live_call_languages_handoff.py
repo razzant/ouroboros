@@ -75,3 +75,57 @@ def test_a_language_request_expiring_before_its_write_is_never_sent_and_renews_a
             assert language_writes == [], 'a withdrawn request is never sent later'
             assert recognition_of(run.wire) == 'de-DE'
     asyncio.run(scenario())
+
+
+async def spin(flag):
+    while not flag.is_set():
+        await asyncio.sleep(.005)
+
+
+def test_gemini_languages_recorded_while_a_native_resume_opens_wait_and_cost_no_reconnection(host_world, monkeypatch):
+    """The language tool completes while Gemini is between connections (a loss covered by a handle). The engine's
+    setup-only declaration still holds there: no renewal for the list, so only the resume opens (two setups, not
+    three), and the tool says the list waits for a fresh connection."""
+    import threading
+    async def scenario():
+        batch_started, release_tool = threading.Event(), threading.Event()
+        opening, release_resume = threading.Event(), threading.Event()
+        async with stack(host_world, monkeypatch, 'gemini') as run:
+            real_batch, real_session = run.host.tool_batch, run.host.session
+            async def hold_batch(calls):
+                batch_started.set()
+                await spin(release_tool)
+                return await real_batch(calls)
+            async def hold_resume(consume, options):
+                if options.resume_handle:
+                    opening.set()
+                    await spin(release_resume)
+                return await real_session(consume, options)
+            monkeypatch.setattr(run.host, 'tool_batch', hold_batch)
+            monkeypatch.setattr(run.host, 'session', hold_resume)
+            old = run.wire
+            try:
+                old.tool('during-resume', 'set_call_languages', {'languages': ['de-DE']})
+                await run.wait(batch_started.is_set, timeout=10)
+                old.put({'sessionResumptionUpdate': {'resumable': True, 'newHandle': 'cover-tool'}})
+                await run.wait(lambda: run.host.state.get('resume_handle') == 'cover-tool', timeout=10)
+                await old.websocket.close(code=1012, reason='synthetic loss covered by a handle')
+                await run.wait(opening.is_set, timeout=10)
+                assert not run.call.connected.is_set()
+                release_tool.set()
+                await run.wait(lambda: 'during-resume' in run.host.executed, timeout=10)
+                result = str(run.host.executed['during-resume'])
+                assert not run.host.state.get('refit_after_answer')
+                release_resume.set()
+                await run.wait(lambda: len(run.provider.connections) >= 2 and run.call.connected.is_set(), timeout=10)
+                await run.quiet()
+                await asyncio.sleep(.3)
+                await run.quiet()
+                setups = [(w.sent[0]['setup']['sessionResumption'], w.sent[0]['setup']['inputAudioTranscription'])
+                          for w in run.provider.connections if w.sent]
+                assert 'only when it starts a fresh connection' in result, result
+                assert setups == [({}, {}), ({'handle': 'cover-tool'}, {})], setups  # the resume keeps its setting
+            finally:
+                release_tool.set()
+                release_resume.set()
+    asyncio.run(scenario())

@@ -281,6 +281,7 @@ class _Call:
         self.preparing = None
         self.preparing_options = None
         self.preparing_list = ()
+        self.language_policy = None
         self.failed_preparation_revision = None
         # What waits for a connection, in order: one connection-owned worker sends it (delivery).
         self.deferred_tool_outputs = []
@@ -420,6 +421,7 @@ class _Call:
     async def consume(self, session):
         previous = self.last_session
         self.session = self.last_session = session
+        self.language_policy = getattr(session, "languages_take_effect", None)  # read between connections too
         self.resume_tool_output = None
         self.expiry_announced = False
         if not self.resume or self.declared_anew(previous, session):
@@ -636,10 +638,11 @@ class _Call:
         None leaves them to a renewal. The wait ends at its answer, the connection's end or LANGUAGE_ECHO_S."""
         session, ended = self.session, self.session_ended
         update = getattr(session, "update_languages", None)
-        if not self.connected.is_set():
+        policy = getattr(session, "languages_take_effect", None) or self.language_policy
+        if update is None and policy == NEXT_CONNECTION:
+            return NEXT_CONNECTION  # setup-only engine, connected or between connections (a resume keeps its setting)
+        if update is None or not self.connected.is_set():
             return None
-        if update is None:
-            return NEXT_CONNECTION if getattr(session, "languages_take_effect", None) == NEXT_CONNECTION else None
         asked, gone = asyncio.ensure_future(update(languages)), asyncio.ensure_future(ended.wait())
         try:
             await asyncio.wait((asked, gone), timeout=LANGUAGE_ECHO_S, return_when=asyncio.FIRST_COMPLETED)
