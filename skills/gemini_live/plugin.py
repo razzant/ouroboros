@@ -33,7 +33,8 @@ RESUMPTIONS = {}
 RESUME_FIELDS = ('response', 'item', 'response_complete', 'native_response', 'completed_responses', 'last_done',
                  'text', 'calls', 'seen_calls', 'tool_results', 'caption_offsets',
                  'input_pending', 'input_final', 'input_boundary', 'output_pending', 'output_final', 'output_caption',
-                 'turn_busy', 'held_context', 'usage', 'interrupted', 'held_audio', 'prompt_peak', 'audio_growth', 'input_modalities')
+                 'turn_busy', 'held_context', 'usage', 'interrupted', 'held_audio', 'prompt_peak', 'audio_growth', 'input_modalities',
+                 'generated')
 INPUT_MODALITIES = frozenset({'text', 'audio', 'image', 'video'})
 
 # Google's prebuilt voices with the one-word style its speech docs give each
@@ -249,6 +250,7 @@ class GeminiSession(JsonSession):
         if len(self.events) > 1:
             self.input_modalities.add('image')
         self.renewal_announced = False
+        self.generated = False  # a generation (model output or usage) on this session; a native resume carries it
         self.held_audio = self.audio_growth = 0
         self.prompt_peak = None
         self.interrupted = False
@@ -310,8 +312,14 @@ class GeminiSession(JsonSession):
             handshake.extend(await self.convert(event))
             if 'setupComplete' in event:
                 break
-        for event in self.events[1:]:
-            await self.write(event)
+        for event in self.events[1:]:  # images after the acknowledgement: a refusal here reads as one too
+            try:
+                await self.write(event)
+            except ConnectionClosed as exc:
+                refused = self.refused_input(exc)
+                if refused is not None:
+                    raise refused from exc
+                raise
         self.resume_requested = False
         self.queue_events(LiveEvent('ready', {'input_rate': 16000, 'output_rate': 24000, 'vision': True}), *handshake)
 
@@ -340,6 +348,9 @@ class GeminiSession(JsonSession):
             self.resume_requested = lost and bool(self.resume_handle)
             rcvd = getattr(exc, 'rcvd', None)  # Google's close code and sentence (billing, policy) for the owner
             detail = ' '.join(part for part in (str(rcvd.code) if rcvd else '', (rcvd.reason or '') if rcvd else '') if part)
+            refused = self.refused_input(exc)
+            if refused is not None:
+                raise refused from exc
             result = []
             if self.response and not self.response_complete and not self.resume_requested:
                 result.append(LiveEvent('response_done', {'response_id': self.response,
@@ -350,6 +361,15 @@ class GeminiSession(JsonSession):
                                                   'transport_loss': lost,
                                                   **({'detail': detail} if detail else {})})]
         return await self.convert(event)
+
+    def refused_input(self, exc):
+        """Recorded 27.11.2026 (m08): Gemini answers setupComplete even for a setup above the model's input limit, then
+        closes 1007 before any generation with no error event and no usage. The engine refused this input after
+        accepting the setup: no retry. 1007 is Google's generic invalid-argument code, so nothing is learned from it."""
+        rcvd = getattr(exc, 'rcvd', None)
+        if rcvd is None or rcvd.code != 1007 or self.generated:
+            return None
+        return RealtimeSetupError('input_refused', ' '.join(filter(None, (str(rcvd.code), rcvd.reason or ''))))
 
     def normalized_usage(self):
         usage = normalize_usage(self.usage, absent_inputs=INPUT_MODALITIES - self.input_modalities)
@@ -404,6 +424,11 @@ class GeminiSession(JsonSession):
                 self.seen_calls[cid] = identity
                 self.hold_tool_call(cid, call['name'], canonical_json(call.get('args', {})))
                 calls.append(call)
+        # Only the model's own output or a usage receipt is a generation. The owner's recognised words and voice activity
+        # arrive before the refusal on the recorded m08 trace (27.11.2026) and generate nothing.
+        server = event.get('serverContent') or {}
+        self.generated |= bool(event.get('toolCall') or 'usageMetadata' in event or any(
+            server.get(key) for key in ('modelTurn', 'outputTranscription', 'turnComplete', 'generationComplete')))
         native_response = event.get('responseId', '')
         replayed_response = native_response and native_response in self.completed_responses
         if replayed_response:

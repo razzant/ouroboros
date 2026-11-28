@@ -29,7 +29,13 @@ total-window renewals; both use the same quiet boundary. Idle time alone does
 not renew. GoAway asks for server-side resumption.
 Session resumption is enabled; handle updates reach the feature, and transport
 loss is marked resumable only while a valid handle exists; otherwise the shared
-feature can continue through a fresh fitted session. Provider refusals remain terminal. A replacement using
+feature can continue through a fresh fitted session. Provider refusals remain terminal.
+A close 1007 after setupComplete and before any model output or usage on that
+session (the owner's recognised words and voice activity are not output; a native
+resume carries what was generated; the image write right after setupComplete is
+judged alike) is the engine refusing the input it accepted at setup: the call ends
+typed `input_refused`, with no retry and no window learned (1007 is Google's generic
+invalid-argument code). A replacement using
 that handle restores in-process caption, tool, held-context and usage state.
 Completed response ids, timestamped transcripts and function-call ids prevent
 identified replays from being counted twice; identical words without native
