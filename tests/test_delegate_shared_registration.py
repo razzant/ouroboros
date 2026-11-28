@@ -1213,13 +1213,22 @@ def _start_in_folder(w, folder, task, invocation):
             preparation=preparation, used_workspace=folder)
         assert custody.record_start_requested(w.root, gateway=w.engine, run_id="", task_id=task, route="r",
             idempotency_key=invocation, invocation_id=invocation, project_id=project, project_owned=bool(owned),
-            request=body, project_resolution=resolution, **policy.engine_facts(w.engine))
+            request=body, registration_resolution=resolution, **policy.engine_facts(w.engine))
         return project, w.engine.start_run(body, idempotency_key=invocation)
 
 
-@pytest.mark.parametrize("engine_type", [Engine, LegacyEngine])
-def test_an_unrelated_start_can_send_while_a_cold_registry_lookup_waits(w, monkeypatch, engine_type):
-    from contextlib import ExitStack
+@pytest.mark.parametrize("engine_type,windows_keys", [
+    pytest.param(Engine, False, id="Engine"),
+    pytest.param(LegacyEngine, False, id="LegacyEngine"),
+    pytest.param(LegacyEngine, True, id="LegacyEngine-WindowsKeys"),
+])
+def test_an_unrelated_start_can_send_while_a_cold_registry_lookup_waits(w, monkeypatch, engine_type, windows_keys):
+    if windows_keys:
+        import ntpath
+
+        # Exercise Windows comparison keys without changing the host's actual fixture paths.
+        monkeypatch.setattr(policy, "os", SimpleNamespace(path=SimpleNamespace(
+            realpath=policy.os.path.realpath, normcase=ntpath.normcase)))
 
     engine = w.use(engine_type())
     established = _start(w.root, "t-c")
@@ -1256,6 +1265,9 @@ def test_an_unrelated_start_can_send_while_a_cold_registry_lookup_waits(w, monke
             assert reading.wait(WAIT)
             assert _start_in_folder(w, established_root, "t-b", "b")[0] == established_id
             assert engine.run_posts == [established["invocation_id"], "b"]
+            [request] = _rows(w.root, custody.START_REQUESTED, "t-b")
+            assert request["invocation_id"] == "b" and request["project_id"] == established_id
+            assert not _rows(w.root, custody.START_REQUESTED, "t-a")
             assert not first.done(), "B reached START before the unrelated lookup returned"
         finally:
             release.set()
