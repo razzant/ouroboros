@@ -915,7 +915,7 @@ def test_the_maps_parts_point_at_what_their_actor_can_read(tmp_path, monkeypatch
     price = lambda forms: memory_floor.view_tokens(forms.get("body_map", body.full_text)) + 1_000  # noqa: E731
     over = price({}) + RESERVE - 500  # the physical window is 500 tokens short of the request beside the whole Map
     marker = {"retained": "omitted for the physical window; retained full text: read_file(root='artifact_store', path='kept.md').]",
-              "source": f"omitted for the physical window; its source: {source}.]"}
+              "source": f"omitted for the physical window; each part's opening is at its address above; the book's entry: {source}.]"}
     for stepped in (memory_floor._host_steps([body], [], measure=price, window=over, reserve=RESERVE, ratio=1.0, saving=0,
                                              root=root, task_id="t")[0],
                     memory_floor.lowered_maps([body], core, [])):

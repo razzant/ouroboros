@@ -77,13 +77,14 @@ def relocated_text(section: HostSection, reader: str, *, start_room: Union[bool,
     a mode name says the owner's budget for that mode framed it, ``True`` the start's own room. An empty ``reader``:
     this actor can open no pointer (``memory_floor.OPTIONAL_STEPS`` alone step so), and the section keeps only its
     heading and that it is unavailable to this actor: no path or reading instruction it could not follow. A reader
-    that is the section's own (``section.reader``: no capture was retained for this actor) is named as its source."""
+    that is the section's own (``section.reader``: no capture was retained for this actor) is named as the book's
+    entry, beside the addresses above that hold each part's opening."""
     soft = f"the owner's {start_room.capitalize()} mode budget" if isinstance(start_room, str) else "this start's room"
     bound = f"{soft}, not for the physical window" if start_room else "the physical window"
     if not reader:
         heading = next((line for line in section.full_text.splitlines() if line.startswith("## ")), section.section_id)
         return f"{heading}\n\n[Omitted for {bound}; unavailable to this actor.]"
-    held = "its source" if reader == section.reader else "retained full text"
+    held = "each part's opening is at its address above; the book's entry" if reader == section.reader else "retained full text"
     return section.operative_view + "\n\n" + f"[Host section details omitted for {bound}; {held}: {reader}.]"
 
 

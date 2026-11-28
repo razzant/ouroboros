@@ -1522,7 +1522,7 @@ def diff_pulse(
              f"HEAD (contribution diff from {named} unavailable)" if merge_base else "HEAD (contribution base unavailable)")
     sizes = [f"{module.path} {module.line_count} (+{plus}/-{minus})" for module, plus, minus in modules]
     fact = (f"Diff pulse since {since}: files {len(changed)}, lines +{added}/-{deleted} (net {added - deleted:+d}); "
-            f"new files: {listed(new)}; module lines (target {TARGET_MODULE_LINES}, cap {MAX_MODULE_LINES}): "
+            f"added paths: {listed(new)}; module lines (target {TARGET_MODULE_LINES}, cap {MAX_MODULE_LINES}): "
             f"{listed(sizes)}{suite}.")
     # Where the body is touched the host names its manuals (BIBLE P1): owners per file, the directory fact (it
     # follows the shown files like its siblings; Git's own rename detection tells a move), then the prose that left.

@@ -67,7 +67,7 @@ def test_the_pulse_counts_every_wave_since_the_contribution_base(tmp_path):
     fact, shape, question = diff_pulse(repo, ["ouroboros/core.py"]).split("\n")  # an edit's own file: no directory fact
     assert fact.startswith(f"Diff pulse since canonical/ouroboros merge-base {base[:12]}: ")
     assert "files 3, lines +295/-0 (net +295)" in fact
-    assert "new files: ouroboros/custody.py, ouroboros/fresh.py;" in fact
+    assert "added paths: ouroboros/custody.py, ouroboros/fresh.py;" in fact
     assert fact.endswith("module lines (target 1000, cap 1600): ouroboros/core.py 16 (+6/-0).")
     assert shape == "Code shape: module handles +0/-0, calls through them +0/-0, re-exported names +0/-0."
     assert question == DIFF_PULSE_QUESTION
@@ -75,7 +75,7 @@ def test_the_pulse_counts_every_wave_since_the_contribution_base(tmp_path):
     # The index a commit or a review subject holds: the untracked module is not in it.
     _git(repo, "add", "ouroboros/core.py")
     staged = diff_pulse(repo, staged=True)
-    assert "files 2, lines +291/-0 (net +291); new files: ouroboros/custody.py;" in staged
+    assert "files 2, lines +291/-0 (net +291); added paths: ouroboros/custody.py;" in staged
     assert "ouroboros/custody.py 285 (+285/-0), ouroboros/core.py 16 (+6/-0)." in staged
     assert "fresh.py" not in staged
 
@@ -214,10 +214,10 @@ def test_list_bounds_are_presentation_and_count_what_they_leave_out(tmp_path):
     for index in range(3):
         _write(repo, f"ouroboros/m{index}.py", index + 1)
     bounded = diff_pulse(repo, limit=2)
-    assert "files 3, lines +6/-0 (net +6); new files: ouroboros/m0.py, ouroboros/m1.py (+1 more);" in bounded
+    assert "files 3, lines +6/-0 (net +6); added paths: ouroboros/m0.py, ouroboros/m1.py (+1 more);" in bounded
     assert "ouroboros/m2.py 3 (+3/-0), ouroboros/m1.py 2 (+2/-0) (+1 more)." in bounded  # most grown first
     whole = diff_pulse(repo)
-    assert "new files: ouroboros/m0.py, ouroboros/m1.py, ouroboros/m2.py;" in whole and "more" not in whole
+    assert "added paths: ouroboros/m0.py, ouroboros/m1.py, ouroboros/m2.py;" in whole and "more" not in whole
 
 
 SUITE = """import pytest
@@ -636,7 +636,7 @@ def test_a_staged_change_after_an_earlier_commit_reads_its_own_manuals_directory
     _git(repo, "add", "-A")
     pulse = diff_pulse(repo, staged=True)
     assert f"Diff pulse since canonical/ouroboros merge-base {base[:12]}: files 5," in pulse  # the contribution's totals
-    assert "new files: ouroboros/early.py, ouroboros/late.py" in pulse
+    assert "added paths: ouroboros/early.py, ouroboros/late.py" in pulse
     assert (f"{heading} {head[:12]} (the totals above and the books' balance below are the contribution's):\n"
             "Owning manuals") in pulse
     assert ("- ouroboros/core.py: docs/architecture/01-core.md (not in this change), docs/DESIGN.md (not in this "
