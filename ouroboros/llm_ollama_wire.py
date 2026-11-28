@@ -142,7 +142,9 @@ def image_context(payload, urls):
 def payload_for(target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature,
                 *, stream, response_format, window, image_urls=None):
     from ouroboros.llm_attempt import bound_reply_allowance
+    from ouroboros.llm_messages import split_local_system_prefix
     from ouroboros.openai_chat_dispatch import sanitize_function_tools
+    messages = split_local_system_prefix(messages)[0]  # a local server: its cache resumes at message boundaries
     logical = {"model": target["resolved_model"], "messages": messages, "max_tokens": max_tokens}
     if tools and tool_choice != "none":
         if tool_choice != "auto":

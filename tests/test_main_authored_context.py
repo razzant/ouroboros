@@ -86,14 +86,15 @@ def main_loop(tmp_path, monkeypatch):
     return f
 
 
-@pytest.mark.parametrize("carrier", ["messages", "anthropic_system", "local_string", "split_before_task"])
+@pytest.mark.parametrize("carrier", ["messages", "anthropic_system", "local_string", "split_before_task",
+                                     "local_compatible"])
 @pytest.mark.parametrize("carried_in_accepted_input", [True, False])
 def test_late_helper_delivery_uses_the_first_accepted_owner_words(
         main_loop, tmp_path, carried_in_accepted_input, carrier):
     from ouroboros import context, dialogue_store, owner_relay
     from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.llm import LLMClient
-    from ouroboros.llm_messages import split_leading_system_prefix
+    from ouroboros.llm_messages import split_leading_system_prefix, split_local_system_prefix
     from ouroboros.chat_uploads import store_upload
     from ouroboros.task_results import write_task_result
     from tests.test_doc_context import _make_env_and_memory
@@ -144,6 +145,10 @@ def test_late_helper_delivery_uses_the_first_accepted_owner_words(
         if carrier == "split_before_task":  # the Codex/OpenAI projection: leading items, then one notice row
             sent, moved = split_leading_system_prefix(source, placement="before_task")
             assert moved, "the fixture's composed system message declares no splittable stable prefix"
+            return {**candidate, "messages": sent}
+        if carrier == "local_compatible":  # a local server's /v1 copy: one system row of blocks, then the notice
+            sent, moved = split_local_system_prefix(source)
+            assert moved, "the fixture's composed system message declares no changing rest to move"
             return {**candidate, "messages": sent}
         return candidate
 

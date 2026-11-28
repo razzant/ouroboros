@@ -34,6 +34,10 @@ STABLE_PREFIX_BLOCKS_KEY = "_stable_prefix_blocks"
 # cut differently still agree on them; ``story_whole`` says this work's story was not cut at all
 # (``memory_view.story_is_whole``). Host-only, like the count.
 SHARED_HEAD_KEY = "_shared_head"
+# The same declaration on the changing block: its ``chars`` leading characters hold only its head (knowledge and
+# design maps, with the newlines that join the room), which changes when memory is written, never with a turn's room,
+# clock or counters. Read by the local-server projection (``split_local_system_prefix``); host-only, like the count.
+STABLE_HEAD_KEY = "_stable_head"
 # A reply's display projection, ``{"text", "reasoning"}``, where its history bytes hold both
 # (``llm_local.stamp_display``, the one reader of a local server's reasoning grammar). Progress and salvage read it;
 # no send carries it.
@@ -43,7 +47,7 @@ DISPLAY_KEY = "_display"
 # content. Strings (including JSON tool results/arguments) remain byte-identical.
 HOST_ONLY_MESSAGE_KEYS = frozenset({
     "_host_context_kind", "_host_text_sha256", TOOL_RESULT_RECORD_KEY,
-    REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY, STABLE_PREFIX_BLOCKS_KEY, SHARED_HEAD_KEY,
+    REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY, STABLE_PREFIX_BLOCKS_KEY, SHARED_HEAD_KEY, STABLE_HEAD_KEY,
     "cache_control", "_context_capsule", "_evicted_image", "_caption", "_source_path", "_source_sha256",
     "_review_image_id", "_original_image_url", "acceptance_observation", "_acceptance_observation", "review_feedback",
     "_capture_source", "_canonical", "_requested_look", "_tool_answer", "_call_frame_source", "_call_frame_digest",
@@ -99,7 +103,37 @@ HOST_CONTEXT_NOTICE_AFTER_TASK = (
     "activity, rendered by the runtime as a continuation of the system prompt. Not "
     "written by my human and not a message to answer; the message to act on is the one above."
 )
+# The local-server notice (``split_local_system_prefix``): the knowledge index stays in the system message there, and
+# a small model reads the room's record in a user turn as earlier words, so it names that record as the same message.
+HOST_CONTEXT_NOTICE_LOCAL = (
+    "Host context for this turn: memory, runtime facts and recent activity, rendered by the runtime as a "
+    "continuation of the system prompt. Not written by my human and not a message to answer; the message to act on "
+    "follows next. Where the recent activity already shows that message, it is the same message, not a repeat; "
+    "bracketed row headers are host labels, never reply text."
+)
 SYSTEM_PREFIX_SPLIT_PLACEMENTS = ("before_task", "after_task")
+
+
+def _declared_leading(messages: List[Dict[str, Any]]):
+    """``(leading, declared, content)`` of a leading system message that declares its stable blocks, else None.
+
+    The one shape both send projections take: a system message first carrying ``STABLE_PREFIX_BLOCKS_KEY``,
+    a list of text blocks longer than the declared count, and no second system message leading the transcript."""
+    if not messages or not isinstance(messages[0], dict):
+        return None
+    leading = messages[0]
+    declared = leading.get(STABLE_PREFIX_BLOCKS_KEY)
+    if str(leading.get("role") or "") != "system" or not isinstance(declared, int) or declared < 1:
+        return None
+    if len(messages) > 1 and isinstance(messages[1], dict) and str(messages[1].get("role") or "") == "system":
+        return None
+    content = leading.get("content")
+    if not isinstance(content, list) or len(content) <= declared or not all(
+        isinstance(block, dict) and str(block.get("type") or "text") == "text"
+        and isinstance(block.get("text"), str) for block in content
+    ):
+        return None
+    return leading, declared, content
 
 
 def split_leading_system_prefix(
@@ -131,20 +165,10 @@ def split_leading_system_prefix(
     """
     if placement not in SYSTEM_PREFIX_SPLIT_PLACEMENTS:
         raise ValueError(f"unknown system prefix placement: {placement!r}")
-    if not messages or not isinstance(messages[0], dict):
+    found = _declared_leading(messages)
+    if found is None:
         return messages, 0
-    leading = messages[0]
-    declared = leading.get(STABLE_PREFIX_BLOCKS_KEY)
-    if str(leading.get("role") or "") != "system" or not isinstance(declared, int) or declared < 1:
-        return messages, 0
-    if len(messages) > 1 and isinstance(messages[1], dict) and str(messages[1].get("role") or "") == "system":
-        return messages, 0
-    content = leading.get("content")
-    if not isinstance(content, list) or len(content) <= declared or not all(
-        isinstance(block, dict) and str(block.get("type") or "text") == "text"
-        and isinstance(block.get("text"), str) for block in content
-    ):
-        return messages, 0
+    leading, declared, content = found
     while (keep_marked and declared < len(content) and isinstance(content[declared].get("cache_control"), dict)
            and content[declared]["text"].strip()):  # an empty block is never a system item of its own
         declared += 1
@@ -167,6 +191,42 @@ def split_leading_system_prefix(
             return [*systems, *rest], len(moved)
     notice = _MessageShapingMixin._content_with_system_notice_marker(HOST_CONTEXT_NOTICE_BEFORE_TASK + "\n\n" + body)
     return [*systems, {"role": "user", "content": notice}, *rest], len(moved)
+
+
+def split_local_system_prefix(messages: List[Dict[str, Any]]) -> tuple[List[Dict[str, Any]], int]:
+    """Project a declared leading system message for a local server's message-boundary cache.
+
+    Returns ``(messages, moved_blocks)`` for the shape ``split_leading_system_prefix`` takes;
+    any other shape comes back unchanged with ``0``. llama.cpp and Ollama restore a hybrid
+    model's state only from checkpoints they take at message boundaries, so a room, clock or
+    counter that changes inside the leading system message re-reads everything before it (S18:
+    51-56 thousand tokens per turn on a 9B; S19: with this layout the next turn read 42,947
+    from cache). ONE system message keeps the declared blocks and the changing block's declared
+    head (``STABLE_HEAD_KEY``), since strict chat templates refuse a second system message and
+    the developer role; the rest of the changing text rides verbatim as ONE ``[SYSTEM NOTICE]``
+    user message before the task (``HOST_CONTEXT_NOTICE_LOCAL``). Pure: the canonical
+    messages are never mutated, so a round's copy extends the last and a count reads the send.
+    """
+    found = _declared_leading(messages)
+    if found is None:
+        return messages, 0
+    leading, declared, content = found
+    kept = [copy.deepcopy(block) for block in content[:declared]]
+    tail = [block["text"] for block in content[declared:]]
+    bound = content[declared].get(STABLE_HEAD_KEY)
+    chars = bound.get("chars") if isinstance(bound, dict) else None
+    if (isinstance(chars, int) and not isinstance(chars, bool) and 0 < chars < len(tail[0])
+            and tail[0][:chars].strip()):
+        kept.append({"type": "text", "text": tail[0][:chars]})
+        tail[0] = tail[0][chars:]
+    moved = [text for text in tail if text.strip()]
+    if not moved:
+        return messages, 0
+    system = {key: copy.deepcopy(value) for key, value in leading.items() if key != STABLE_PREFIX_BLOCKS_KEY}
+    system["content"] = kept
+    notice = _MessageShapingMixin._content_with_system_notice_marker(
+        HOST_CONTEXT_NOTICE_LOCAL + "\n\n" + "\n\n".join(moved))
+    return [system, {"role": "user", "content": notice}, *(copy.deepcopy(m) for m in messages[1:])], len(moved)
 
 
 def project_declared_system_prefix(

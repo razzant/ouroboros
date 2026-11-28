@@ -199,6 +199,7 @@ def _system_blocks(core: Any, governance: Tuple[Any, ...], story: str = "", room
     # handbook's chapter map at the head of B, spending no breakpoint; a compact mode's D is a direct requirement
     # (A' keeps its map). The mode picks the connections map's form in B. Never create an empty cache boundary.
     # B declares what of it other works share (``SHARED_HEAD_KEY``): its head, and its story when that is whole.
+    # C declares its own head (``STABLE_HEAD_KEY``): knowledge and design maps, unchanged until memory is written.
     addressed = addressed or {}
     common, *handbook = render_governance(governance, addressed)
     semi = render_sections(core.semi_stable_sections, core.semi_stable_text, addressed)
@@ -216,7 +217,22 @@ def _system_blocks(core: Any, governance: Tuple[Any, ...], story: str = "", room
     changing = "\n\n".join(part for part in (head, room, dynamic) if part)
     if trace is not None:
         trace((common, handbook, (semi, connections), story, head, room, dynamic, stable, changing))
-    return blocks + [{"type": "text", "text": changing}]
+    tail = {"type": "text", "text": changing}
+    if head and len(changing) > len(head):
+        from ouroboros.llm_messages import STABLE_HEAD_KEY
+
+        tail[STABLE_HEAD_KEY] = {"chars": len(head) + 2}
+    return blocks + [tail]
+
+
+def reheaded(block: Dict[str, Any], head: str, new_head: str) -> Dict[str, Any]:
+    """The changing block with its leading ``head`` replaced by ``new_head``; its declared head moves with it."""
+    from ouroboros.llm_messages import STABLE_HEAD_KEY
+
+    changed = {**block, "text": new_head + block["text"][len(head):]}
+    if isinstance(changed.get(STABLE_HEAD_KEY), dict):
+        changed[STABLE_HEAD_KEY] = {**changed[STABLE_HEAD_KEY], "chars": len(new_head) + 2}
+    return changed
 
 
 def capture_system_projection(core, governance, story, room, mode, addressed, receipts, whole, *, shown, facts):

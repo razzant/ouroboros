@@ -66,6 +66,7 @@ TESTS = (
     "tests/test_llm_ollama_policy.py",
     "tests/test_llm_ollama_gateway.py",
     "tests/test_llm_ollama_physical_admission.py",
+    "tests/test_llm_local_stable_prefix.py",
     "tests/test_llm_fallback.py",
     "tests/test_loop_llm_call.py",
     "tests/test_context_gate.py",

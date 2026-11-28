@@ -21,7 +21,7 @@ from ouroboros.llm_attempt import (
     _applied_payload_cache_ttl, apply_processing_preference, attach_processing_receipt, body_error_facts,
     openai_family_route, supports_message_cache_control,
 )
-from ouroboros.llm_messages import project_declared_system_prefix
+from ouroboros.llm_messages import project_declared_system_prefix, split_local_system_prefix
 from ouroboros.openai_responses import (
     REPLY_FACT_KEYS, attach_reply_facts, completion_view, responses_payload, responses_route,
 )
@@ -85,6 +85,30 @@ def _project_openai_family_system(target: Dict[str, Any], messages: List[Dict[st
     keep_marked = bool(target.get("supports_openrouter_extensions")) and supports_message_cache_control(
         str(target.get("resolved_model") or ""))
     return project_declared_system_prefix(target, messages, keep_marked=keep_marked)
+
+
+def local_server_route(target: Dict[str, Any]) -> bool:
+    """The local-server send-copy predicate (``llm_messages.split_local_system_prefix``): a compatible connection
+    to a private host (``server_window.private_host``: the person's own llama.cpp, Ollama or vLLM), never a public
+    gateway speaking the same API. The built-in model and native Ollama ``/api/chat`` project in their own lanes."""
+    from ouroboros.server_window import private_host
+
+    return (str(target.get("provider") or "").strip().lower() == "openai-compatible"
+            and private_host(str(target.get("base_url") or "")))
+
+
+def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """This route's send copy of a declared leading system message, for its builder and its fit alike.
+
+    A local server (``local_server_route``) gets one system message and the notice before the task
+    (``split_local_system_prefix``), stamped on ``target["wire_layout"]`` as the OpenAI-family split is;
+    every other route goes through ``_project_openai_family_system``, unchanged off that family."""
+    if not local_server_route(target):
+        return _project_openai_family_system(target, messages)
+    projected, moved_blocks = split_local_system_prefix(messages)
+    if moved_blocks:
+        target["wire_layout"] = {"local_stable_prefix": True, "moved_blocks": moved_blocks}
+    return projected
 
 
 def _bounded_response_metadata_label(value: Any) -> Optional[str]:
@@ -161,7 +185,7 @@ class _OpenAICompatibleLaneMixin:
         # Image blocks are encoded as received: whether this route gets pixels,
         # a caption or a marker was decided by the send policy (vision_routing),
         # never by this builder from a model name.
-        messages = _project_openai_family_system(target, messages)
+        messages = project_route_system(target, messages)
         if responses_route(target):  # the connection's own API: the same options in a Responses body
             return self._responses_kwargs(target, messages, max_tokens, tool_choice, temperature, tools,
                                           response_format, cache_affinity, stream)

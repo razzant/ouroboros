@@ -1297,7 +1297,7 @@ def _prefer_first_contact(core, preferred, normal, forms, target, tool_schemas, 
     from ouroboros.context_measurement import BOOK_NOTE_KEY
     from ouroboros.context_window import text_chat_rows
     from ouroboros.llm_messages import STABLE_PREFIX_BLOCKS_KEY
-    from ouroboros.llm_openai_compatible import _OpenAICompatibleLaneMixin, _project_openai_family_system
+    from ouroboros.llm_openai_compatible import _OpenAICompatibleLaneMixin, project_route_system
     from ouroboros.tool_policy import select_tool_schemas
 
     def raw(contents, mode):
@@ -1307,7 +1307,7 @@ def _prefer_first_contact(core, preferred, normal, forms, target, tool_schemas, 
             return 0
         rows[0][STABLE_PREFIX_BLOCKS_KEY] = max(1, len(system) - 1)
         schemas = list(select_tool_schemas(tool_schemas or [], context_mode=mode).schemas)
-        return bounded_prompt_tokens_for_payload({"messages": _project_openai_family_system(dict(target), rows),
+        return bounded_prompt_tokens_for_payload({"messages": project_route_system(dict(target), rows),
                                                   "tools": schemas}, 0) if schemas else 0
 
     def noted(contents, mode, maps=False):

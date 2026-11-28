@@ -84,7 +84,8 @@ def helper_owner_rows_in_system(ctx, messages, system=None) -> dict[str, str]:
     puts the room immediately after its captured dynamic head. The accepted send
     holds that system text in the layout its own lane produced: the leading system
     row's blocks, the one string a string-system lane folded them into, a native
-    request's top-level ``system`` blocks, or the OpenAI-family split of that row.
+    request's top-level ``system`` blocks, the OpenAI-family split of that row, or a
+    local server's one system row with its notice.
     Only the composed text at that layout's own position attests the placement; a
     printout of a stamp does not, and any other layout attests nothing.
     """
@@ -140,6 +141,21 @@ def helper_owner_rows_in_system(ctx, messages, system=None) -> dict[str, str]:
                    and block_texts(row.get("content")) == block_texts(sent[index].get("content"))
                    for index, row in enumerate(rows[:lead + 1]))
 
+    def local_matches(composed, rows):
+        """Whether the sealed rows open with a local server's projection of the composed message
+        (``llm_messages.split_local_system_prefix``): its one system row, as blocks or one lane's fold
+        of them, then the notice row before the task with the same text."""
+        from ouroboros.llm_messages import split_local_system_prefix
+
+        sent, moved = split_local_system_prefix([composed, {"role": "user", "content": ""}])
+        if not moved or len(rows) < 2 or not all(isinstance(row, dict) for row in rows[:2]):
+            return False
+        system, notice = rows[:2]
+        content, kept = system.get("content"), sent[0]["content"]
+        placed = folded_matches(content, kept) if isinstance(content, str) else block_texts(content) == block_texts(kept)
+        return (placed and system.get("role") == "system" and notice.get("role") == "user"
+                and block_texts(notice.get("content")) == block_texts(sent[1]["content"]))
+
     plan = getattr(ctx, "context_fit_plan", None)
     core = getattr(plan, "core", None)
     if not getattr(core, "memory_view_json", "") or core.section_task_id != getattr(ctx, "task_id", None):
@@ -158,9 +174,10 @@ def helper_owner_rows_in_system(ctx, messages, system=None) -> dict[str, str]:
         if leading is not None:
             content = leading.get("content")
             if isinstance(content, str):  # a string-system lane folded the declared blocks into one string
-                placed = folded_matches(content, composed.get("content"))
+                placed = folded_matches(content, composed.get("content")) or local_matches(composed, rows)
             else:
-                placed = last_text(content) == composed_tail or split_matches(composed, rows)
+                placed = (last_text(content) == composed_tail or split_matches(composed, rows)
+                          or local_matches(composed, rows))
         else:  # a native lane carries the request's system text outside the message list
             placed = last_text(system) == composed_tail
         if not placed:

@@ -19,7 +19,7 @@ from ouroboros.deadline_utils import physical_dispatch_timeout
 from ouroboros.model_concurrency import limit_physical_send, measurement_slot
 
 from ouroboros.context_budget import LocalContextTooLargeError  # the typed overflow lives with the overflow vocabulary
-from ouroboros.llm_messages import DISPLAY_KEY
+from ouroboros.llm_messages import DISPLAY_KEY, split_local_system_prefix
 from ouroboros.llm_stream import LATER_OUTPUT_LIMIT_USAGE_KEY
 from ouroboros.llm_attempt import (
     _attempt_request,
@@ -190,7 +190,7 @@ class _LocalLaneMixin:
         ``base_url`` names the endpoint the SDK will actually reach. When given, the
         candidate's serving facts are bound to that endpoint: a count from a manager
         listening elsewhere stays uncertain rather than describing another server."""
-        messages = self._normalize_system_message_placement(messages)
+        messages = split_local_system_prefix(self._normalize_system_message_placement(messages))[0]  # before the count
         clean_messages = self._strip_openrouter_roundtrip_metadata(
             self._copy_messages_with_cache_policy(
                 messages, allow_message_cache_control=False, flatten_tool_content_blocks=True,
