@@ -34,3 +34,24 @@ def test_a_cold_start_is_never_admitted_above_what_the_engine_accepts(host_world
     assert request.prompt_tokens_estimate + request.working_reserve_tokens <= facts.conversation_window_tokens
     stepped = any(row.get('rung') == 'physical_cut' for row in evidence.get('recovery', ()))
     assert stepped is engine_would_refuse, evidence.get('recovery')
+
+
+def test_a_real_first_receipt_between_the_window_and_the_accepted_input_asks_for_a_quiet_fresh_fit(host_world, packages):
+    """e01 (27.11.2026): admitted cold at 96,550 estimator units, the engine reported 118,821 prompt tokens. That is
+    physically possible (under the accepted 129,060) and must become held input, so the host asks for a fresh fit at
+    the learned density; a thinking selection's aggregated record (about 320,000) stays out (review seat astra)."""
+    from types import SimpleNamespace
+    from ouroboros import live_context_view
+    host, _ = gemini_host(host_world)
+    host._selected_raw_estimate, host._held_input, host._growth = 96_550, 0, 0
+    host._physical_context = SimpleNamespace(measurement_density=1.0)
+    host._history_at_receipt = host._history_estimate()
+    host._record_text_density = lambda *a: None
+    assert not host.renewal_due()
+    live_context_view.record_response_context(host, 'e01', {'text_input_tokens': 118_821 - 479, 'audio_input_tokens': 479},
+                                              {'promptTokenCount': 118_821}, 'completed')
+    assert host._held_input == 118_821 and host.renewal_due()
+    host._held_input = 0
+    live_context_view.record_response_context(host, 'spike', {'text_input_tokens': 320_899}, {'promptTokenCount': 320_899},
+                                              'completed')
+    assert host._held_input == 0

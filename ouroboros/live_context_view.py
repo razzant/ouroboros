@@ -184,8 +184,10 @@ def record_response_context(host, key, usage, raw_usage, status):
     facts = host.model.facts
     axes = [usage.get(axis) for axis in ('text_input_tokens', 'audio_input_tokens', 'image_input_tokens', 'video_input_tokens')]
     total = max(input_token_witness(raw_usage) or 0, sum(value for value in axes if type(value) is int and value >= 0))
-    supported = not (facts.basis == 'provider' and not facts.acceptance_can_raise
-                     and facts.conversation_window_tokens and total > facts.conversation_window_tokens)
+    # Physically possible: up to what the endpoint accepted, so a cold-admitted prompt above the window (e01, 118,821)
+    # still asks for a fresh fit; aggregated multi-pass records beyond the accepted input stay out.
+    ceiling = max(facts.conversation_window_tokens or 0, facts.accepted_input_tokens or 0)
+    supported = not (facts.basis == 'provider' and not facts.acceptance_can_raise and ceiling and total > ceiling)
     host._record_text_density(key, usage if supported else {}, raw_usage if supported else {})
     if status in {'completed', 'interrupted'}:
         record_live_exposure(host, key)
