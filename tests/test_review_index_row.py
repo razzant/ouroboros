@@ -1004,7 +1004,7 @@ def test_the_reviewer_index_carries_each_repeated_delivery_once_over_twenty_wave
     """A 20-record task-wide brief: a review part's remark equal to a field of its reason and a record's subject
     on each of its decisions are written once, so every finding's text appears once per seat that gave it and once
     in its record's verdict, however many waves the task ran; nothing is capped."""
-    from ouroboros.review_history import render_review_history
+    from ouroboros.review_history_brief import render_review_history
 
     history = commit_history()
     template = [r for r in history["rounds"] if r["review_record_id"] == "rec-3"][0]

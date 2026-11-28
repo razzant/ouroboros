@@ -183,7 +183,7 @@ def _comparison(ctx, result) -> dict:
 
 
 def _shown_to_every_seat(briefs: list, comparison: dict) -> None:
-    from ouroboros.review_history import render_comparison
+    from ouroboros.review_history_brief import render_comparison
     from tests.test_review_change_end_to_end import _brief_text
 
     text = render_comparison(comparison)
@@ -367,7 +367,7 @@ def test_commit_reviewed_compares_with_a_named_review_and_refuses_the_name_where
     [anchor] = comparison["anchors"]
     assert (anchor["review_record_id"], anchor["named"], anchor["relation"], anchor["changed"]) == (
         earlier["record_id"], True, "changed", ["M\tREADME.md"])
-    from ouroboros.review_history import render_comparison
+    from ouroboros.review_history_brief import render_comparison
     assert briefs and all(_brief_text(brief).count(render_comparison(comparison)) == 1 for brief in briefs)
     collected = git._commit_reviewed(ctx, "fix: proposal", review_reference=reference, since_review=earlier["record_id"])
     assert "cannot change its commit message, brief, panel or author disposition (changed: since_review)" in collected
@@ -384,7 +384,7 @@ def test_equal_bytes_judged_as_another_subject_are_never_called_the_same_subject
     """The subject's identity is more than its tree: the same staged bytes reviewed against
     another base, through another surface or as another kind are named as such, with what
     differs, and never as the same subject (only a new question on that identity is)."""
-    from ouroboros.review_history import render_comparison
+    from ouroboros.review_history_brief import render_comparison
     from ouroboros.tools.review_change import run_review_change
     from tests import _contributor_packet_shared as shared
     from tests.test_review_change_end_to_end import _foreign_project
@@ -664,7 +664,7 @@ def test_one_task_on_two_checkouts_and_another_repository_is_one_dispute_and_a_s
 
     history = review_dispute_history(drive_root=ctx.drive_root, repo_root=None, task_id=ctx.task_id)
     assert [r["review_record_id"] for r in history["rounds"]] == [core, second, third]
-    from ouroboros.review_history import render_review_history
+    from ouroboros.review_history_brief import render_review_history
     assert "CORE_FINDING" in render_review_history(history, drive_root=None, repo_root=project)  # its own: whole
     assert history["record_heads"] == [core, second, third]
     assert {row["history_role"] for row in history["decision_rows"] if row.get("review_record_id") == core} <= {
@@ -702,7 +702,8 @@ def test_a_rejoin_reports_what_its_paid_seats_were_given_and_a_wave_without_reta
     from types import SimpleNamespace
 
     from ouroboros import review_ledger as ledger
-    from ouroboros.review_history import prepare_history, render_review_history, review_dispute_history
+    from ouroboros.review_history import prepare_history, review_dispute_history
+    from ouroboros.review_history_brief import render_review_history
     from ouroboros.review_history_view import decision_entries, publish_review_history_view, retain_review_history_view
     from tests.test_review_history_view import capsule
     from tests.test_review_ledger import BOTH, _facts, _raw
@@ -952,7 +953,8 @@ def test_a_seats_parsed_answer_is_said_once_and_raw_only_commentary_stays_whole(
     import json
 
     from ouroboros import review_ledger as ledger
-    from ouroboros.review_history import render_review_history, review_dispute_history
+    from ouroboros.review_history import review_dispute_history
+    from ouroboros.review_history_brief import render_review_history
     from ouroboros.triad_review import parse_two_part_answer
     from tests.test_review_ledger import _facts, _raw
 
@@ -991,7 +993,8 @@ def test_a_brief_gives_whole_rounds_for_its_checkout_and_the_named_review_and_a_
     from types import SimpleNamespace
 
     from ouroboros import review_ledger as ledger
-    from ouroboros.review_history import render_review_history, review_dispute_history
+    from ouroboros.review_history import review_dispute_history
+    from ouroboros.review_history_brief import render_review_history
     from ouroboros.review_history_view import decision_entries, publish_review_history_view, retain_review_history_view
     from tests.test_review_history_view import capsule
     from tests.test_review_ledger import BOTH, _answer, _facts, _raw

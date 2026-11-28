@@ -648,7 +648,7 @@ def review_subject_pulse(review_root: Any, layer: str, managed: Any = None) -> s
 
 def review_history_brief(history: Any, *, drive_root: Any, repo_root: Any, task_id: str = "") -> str:
     """Public brief facade; the dispute owner joins the earlier rounds' sources."""
-    from ouroboros.review_history import render_review_history
+    from ouroboros.review_history_brief import render_review_history
     return render_review_history(history, drive_root=drive_root, repo_root=repo_root, task_id=task_id)
 
 

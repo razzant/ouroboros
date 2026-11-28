@@ -465,7 +465,7 @@ def change_brief_words(layer: str, *, packet: bool = True, retrieving: bool = Tr
     from ouroboros.reference_books import BOOK_GROWTH_RULE
     from ouroboros.review import DIFF_PULSE_QUESTION
     from ouroboros.review_evidence import evidence_material
-    from ouroboros.review_history import history_material
+    from ouroboros.review_history_brief import history_material
     from ouroboros.tools.review_brief_coupling import retrieving_material
     from ouroboros.tools.review_change import wave_label_material
     from ouroboros.tools.review_file_pack import pack_exclusion_note, pack_omission_note
