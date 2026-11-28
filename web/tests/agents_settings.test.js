@@ -530,16 +530,22 @@ test('discovery-only automatic chrome change falls back to full paint without st
 test('an agent\'s page names its source from a descriptor that arrives late, and the form keeps what the owner typed', async (t) => {
     const items = [api('sub', 'claudexor::agy-models=claude-x')];
     const meta = { setup_contract: { scopedModelCatalogs: true }, connections: [] };
+    // The descriptor arrives when the test lets it, after the owner typed: a fixed delay raced the page's own
+    // opening on a loaded runner, and the descriptor could land before the first look.
+    let arrive;
+    const late = new Promise((resolve) => { arrive = resolve; });
     const page = await open(t, 'agents/sub', { items, meta, catalog: async (url) => {
-        if (url.includes('view=sources')) await new Promise((resolve) => setTimeout(resolve, 40));
+        if (url.includes('view=sources')) await late;
         return response({ read_state: 'ok', items: [], errors: [], model_sources: url.includes('view=sources')
             ? [{ id: 'agy-models', label: 'Antigravity models', credentialHarness: 'agy' }] : [] });
     } });
+    t.after(arrive);
     const lead = () => page.container.querySelector('.settings-page-lead').textContent;
     assert.match(lead(), /agy-models/, 'before the descriptor the source names its own id');
     const purpose = page.container.querySelector('[data-subagent-field="recommended_use"]');
     purpose.value = 'my own words';
     await purpose.fire('input', { target: purpose });
+    arrive();
     await new Promise((resolve) => setTimeout(resolve, 140));
     await settle();
     assert.match(lead(), /Antigravity models/, 'the descriptor that arrived late names the program');
