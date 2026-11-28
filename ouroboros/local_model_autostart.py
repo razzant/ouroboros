@@ -26,7 +26,7 @@ def auto_start_local_model(settings: dict) -> None:
             )
             return
         port = int(settings.get("LOCAL_MODEL_PORT", 8766))
-        n_gpu_layers = int(settings.get("LOCAL_MODEL_N_GPU_LAYERS", 0))
+        n_gpu_layers = int(local_model_settings(settings)["LOCAL_MODEL_N_GPU_LAYERS"])
         n_ctx = int(local_model_settings(settings)["LOCAL_MODEL_CONTEXT_LENGTH"])
         chat_format = str(settings.get("LOCAL_MODEL_CHAT_FORMAT", "")).strip()
 

@@ -493,11 +493,12 @@ def build_initial_setup_state(settings: dict, host_mode: str = "desktop", docume
         local_context_length = int(raw_context_length if raw_context_length not in (None, "") else SETTINGS_DEFAULTS["LOCAL_MODEL_CONTEXT_LENGTH"])
     except (TypeError, ValueError):
         local_context_length = int(SETTINGS_DEFAULTS["LOCAL_MODEL_CONTEXT_LENGTH"])
+    default_gpu_layers = int(SETTINGS_DEFAULTS["LOCAL_MODEL_N_GPU_LAYERS"])
     try:
-        raw_gpu_layers = settings.get("LOCAL_MODEL_N_GPU_LAYERS", -1)
-        local_gpu_layers = int(raw_gpu_layers if raw_gpu_layers not in (None, "") else -1)
+        raw_gpu_layers = settings.get("LOCAL_MODEL_N_GPU_LAYERS", default_gpu_layers)
+        local_gpu_layers = int(raw_gpu_layers if raw_gpu_layers not in (None, "") else default_gpu_layers)
     except (TypeError, ValueError):
-        local_gpu_layers = -1
+        local_gpu_layers = default_gpu_layers
     budget_state: dict[str, float] = {}
     for field in _BUDGET_FIELDS:
         value, error = parse_budget_setting(field["settingKey"], settings.get(field["settingKey"]), use_default_for_blank=True)
@@ -768,7 +769,8 @@ def validate_setup_payload(data: dict, current_settings: dict) -> Tuple[dict, st
 
     try:
         local_context_length = int(data.get("LOCAL_MODEL_CONTEXT_LENGTH") or SETTINGS_DEFAULTS["LOCAL_MODEL_CONTEXT_LENGTH"])
-        local_gpu_layers = int(data.get("LOCAL_MODEL_N_GPU_LAYERS") if data.get("LOCAL_MODEL_N_GPU_LAYERS") is not None else -1)
+        local_gpu_layers = int(data.get("LOCAL_MODEL_N_GPU_LAYERS") if data.get("LOCAL_MODEL_N_GPU_LAYERS") is not None
+                               else SETTINGS_DEFAULTS["LOCAL_MODEL_N_GPU_LAYERS"])
     except (TypeError, ValueError):
         return {}, "Local model context length and GPU layers must be integers."
 

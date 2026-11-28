@@ -12,6 +12,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, Optional
 
+from ouroboros.local_model_server import RUNTIME_PROBE, gpu_startup_hint, served_gpu_layers, with_last_position_logits
 from ouroboros.platform_layer import (
     IS_MACOS, terminate_process_tree, kill_process_tree,
     subprocess_new_group_kwargs, subprocess_hidden_kwargs,
@@ -51,9 +52,6 @@ def local_artifact_key(source: str = "", filename: str = "", *, model_path: str 
     return f"hf:{source}:{resolved}"
 
 
-# What the owned server imports at start (``local_model_server`` runs ``llama_cpp.server``).
-RUNTIME_PROBE = "import llama_cpp, llama_cpp.server.app"
-
 def local_model_settings(values: dict) -> dict:
     """Effective launch values, shared by execution and saved/applied comparison."""
     from ouroboros.settings_defaults import SETTINGS_DEFAULTS
@@ -64,7 +62,8 @@ def local_model_settings(values: dict) -> dict:
         "LOCAL_MODEL_SOURCE": str(values.get("LOCAL_MODEL_SOURCE") or "").strip(),
         "LOCAL_MODEL_FILENAME": str(values.get("LOCAL_MODEL_FILENAME") or "").strip(),
         "LOCAL_MODEL_PORT": int(values.get("LOCAL_MODEL_PORT", _LOCAL_MODEL_DEFAULT_PORT)),
-        "LOCAL_MODEL_N_GPU_LAYERS": int(values.get("LOCAL_MODEL_N_GPU_LAYERS", 0)),
+        "LOCAL_MODEL_N_GPU_LAYERS": int(values.get("LOCAL_MODEL_N_GPU_LAYERS",
+                                                   SETTINGS_DEFAULTS["LOCAL_MODEL_N_GPU_LAYERS"])),
         "LOCAL_MODEL_CONTEXT_LENGTH": context if context > 0 else default,
         "LOCAL_MODEL_CHAT_FORMAT": str(values.get("LOCAL_MODEL_CHAT_FORMAT") or "").strip(),
     }
@@ -150,6 +149,7 @@ class LocalModelManager:
 
         self._serving_context_length: int = 0
         self._measurement_route: bool = False
+        self._served_gpu_layers: int = 0  # the --n_gpu_layers the current launch passed
         self._model_name: str = ""
         self._launch_settings: dict = {}
         self._applied_settings: dict = {}
@@ -506,23 +506,11 @@ class LocalModelManager:
             self._applied_settings = {}
             self._port = port = launch["LOCAL_MODEL_PORT"]
             n_gpu_layers, chat_format = launch["LOCAL_MODEL_N_GPU_LAYERS"], launch["LOCAL_MODEL_CHAT_FORMAT"]
-
-            cmd = [
-                sys.executable, "-m", "ouroboros.local_model_server",
-                "--model", model_path,
-                "--port", str(port),
-                "--n_gpu_layers", str(n_gpu_layers),
-            ]
-            if chat_format:
-                cmd.extend(["--chat_format", chat_format])
             effective_ctx = launch["LOCAL_MODEL_CONTEXT_LENGTH"]
             self._context_length = effective_ctx
 
             self._serving_context_length = effective_ctx
             self._measurement_route = True
-            cmd.extend(["--n_ctx", str(effective_ctx)])
-
-            log.info("Starting local model server: %s", " ".join(cmd))
 
             try:
                 probe = _run_runtime_probe()
@@ -539,13 +527,27 @@ class LocalModelManager:
                     self._error += f": {details[-500:]}"
                 raise RuntimeError(self._error)
 
+            # The applied settings keep the configured value; the command line carries what this runtime can serve.
+            self._served_gpu_layers = served_gpu_layers(n_gpu_layers, getattr(probe, "stdout", None))
+            cmd = [
+                sys.executable, "-m", "ouroboros.local_model_server",
+                "--model", model_path,
+                "--port", str(port),
+                "--n_gpu_layers", str(self._served_gpu_layers),
+            ]
+            if chat_format:
+                cmd.extend(["--chat_format", chat_format])
+            cmd.extend(["--n_ctx", str(effective_ctx)])
+
+            log.info("Starting local model server: %s", " ".join(cmd))
+
             try:
                 _popen_kwargs = {
                     "stdout": subprocess.DEVNULL,
                     "stderr": subprocess.PIPE,
                     "stdin": subprocess.DEVNULL,
-                    "env": {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, (
-                        str(pathlib.Path(__file__).resolve().parent.parent), os.environ.get("PYTHONPATH", ""))))},
+                    "env": with_last_position_logits({**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, (
+                        str(pathlib.Path(__file__).resolve().parent.parent), os.environ.get("PYTHONPATH", ""))))}),
                     **subprocess_new_group_kwargs(),
                 }
                 self._proc = subprocess.Popen(cmd, **_with_hidden_subprocess(_popen_kwargs))
@@ -587,7 +589,7 @@ class LocalModelManager:
 
     def _wait_for_healthy(self, timeout: float = 300.0) -> None:
         """Poll the local server until healthy or timed out."""
-        proc = self._proc
+        proc, served = self._proc, self._served_gpu_layers
         start = time.time()
         while time.time() - start < timeout:
             if self._proc is not proc:
@@ -604,6 +606,7 @@ class LocalModelManager:
                 self._error = f"Server process exited during startup (code {rc})"
                 if stderr_tail:
                     self._error += f": {stderr_tail}"
+                self._error += gpu_startup_hint(served)  # names the processor launch; never retries one itself
                 self._proc = None
                 return
             try:
