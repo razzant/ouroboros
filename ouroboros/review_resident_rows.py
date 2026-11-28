@@ -14,8 +14,10 @@ The change family is the task's one dispute (owner 6A, 09.10) kept as parts (``c
 record and one task accounts row, each in an envelope (``contribution``, no ``repo_root``, no ``checkout``) that no
 reader from before parts recognizes, so a rolled-back reader never retires records as copies of one row. A
 whole-checkout change row written before parts is superseded once the parts standing after it represent what it holds.
-Transcript identity only: nothing here reads producer state, so the renewal, the physical cut, the departure and the
-facts row read rows without the projection.
+The rows compare decisions by their exact source bindings (``_binding``, ``_note_bindings``) and tell one family's
+author group from the other's (``_foreign_group``), so those primitives live here too. Transcript identity only:
+nothing here reads producer state, so the renewal, the physical cut, the departure and the facts row read rows
+without the projection.
 """
 from __future__ import annotations
 
@@ -25,6 +27,7 @@ import json
 from typing import Any, Mapping, Sequence
 
 REVIEW_CONTEXT_INDEX_KEY = "_review_context_index"
+BODY_KIND = "review_history_body"
 _HEX = frozenset("0123456789abcdef")
 # A review part's remark is the first of these fields of its answer (``review_history.review_dispute_history``).
 _REMARK_FIELDS = ("items", "findings", "summary")
@@ -43,6 +46,58 @@ def _sha(value: Any) -> str:
 
 def _hash(value: Any) -> bool:
     return isinstance(value, str) and len(value) == 64 and set(value) <= _HEX
+
+
+def _immutable_ref(value: Any) -> dict | None:
+    """Identity only: display readers/absolute aliases do not change the source."""
+    if not isinstance(value, Mapping) or not _hash(value.get("sha256")):
+        return None
+    if not isinstance(value.get("path"), str) or not value["path"]:
+        return None
+    size = value.get("size", value.get("bytes"))
+    if type(size) is not int or size < 0:
+        return None
+    return {"kind": value.get("kind", "legacy_wave"), "root": value.get("root", ""),
+            "path": value["path"], "size": size, "sha256": value["sha256"]}
+
+
+def _binding(value: Any) -> dict:
+    if not isinstance(value, Mapping) or value.get("kind") != BODY_KIND:
+        raise ValueError("Invalid review body binding")
+    ref = _immutable_ref(value.get("source_ref"))
+    if ref is None or not isinstance(value.get("field"), str) or not value["field"] or not _hash(value.get("content_sha256")):
+        raise ValueError("Incomplete review body source identity")
+    return {"kind": BODY_KIND, "source_ref": ref, "field": value["field"],
+            "content_sha256": value["content_sha256"]}
+
+
+def _note_bindings(note: dict) -> list[dict]:
+    if not isinstance(note, dict) or ("bound_decision" in note) == ("bound_decisions" in note):
+        raise ValueError("Name one bound_decision or a group of bound_decisions")
+    values = note.get("bound_decisions") if "bound_decisions" in note else [note["bound_decision"]]
+    if not isinstance(values, list) or not values:
+        raise ValueError("Decision group needs exact source bindings")
+    bindings = [_binding(value) for value in values]
+    return list({_sha(binding): binding for binding in bindings}.values())
+
+
+# The decision kinds each family's producers name: the plan's, and a change review's (``review_dispute_history``).
+_FAMILY_KINDS = {"plan": frozenset({"plan_objection", "plan_finding", "plan_author", "plan_closure"}),
+                 "commit": frozenset({"review_part", "author_decision"})}
+_DECISION_KINDS = _FAMILY_KINDS["plan"] | _FAMILY_KINDS["commit"]
+
+
+def _foreign_group(note: Any, family: str) -> bool:
+    """A group that is wholly the other family's account: every member's decision kind (its binding's
+    ``decision:<kind>`` field) is that family's, as plan objections beside a change review or change decisions beside
+    the plan. Any other group is this family's, so a stale or unresolved one (a member reopened on a newer source, a
+    record unreadable now) stays a gap; an unreadable group is never proven foreign."""
+    try:
+        other = _FAMILY_KINDS["commit" if family == "plan" else "plan"] if family in _FAMILY_KINDS else None
+        return bool(other) and all(binding["field"] in {"decision:" + kind for kind in other}
+                                   for binding in _note_bindings(note))
+    except (ValueError, TypeError, AttributeError):
+        return False
 
 
 def _same_json(left: Any, right: Any) -> bool:

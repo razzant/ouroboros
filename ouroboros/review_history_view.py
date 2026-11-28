@@ -33,31 +33,19 @@ import copy
 import hashlib
 import json
 from typing import Any, Callable, Mapping, Sequence
-from ouroboros.review_resident_rows import (REVIEW_CONTEXT_INDEX_KEY, _bytes, _display_view, _hash,
-                                            _resident_view, _review_index_identity, _sha, _whole_checkout,
-                                            change_parts, content_identity, obsolete_review_index_positions)
+from ouroboros.review_resident_rows import (BODY_KIND, REVIEW_CONTEXT_INDEX_KEY, _DECISION_KINDS, _FAMILY_KINDS,
+                                            _binding, _bytes, _display_view, _foreign_group, _immutable_ref,
+                                            _note_bindings, _resident_view, _review_index_identity, _sha,
+                                            _whole_checkout, change_parts, content_identity,
+                                            obsolete_review_index_positions)
 from ouroboros.store import StoreError
 
 _DEFAULT_SELECTION = object()
 
 VIEW_KIND = "review_history_view"
-BODY_KIND = "review_history_body"
 REVIEW_HISTORY_MESSAGE_KEY = "_review_history_source"
 SELECTED_VIEW_FIELD = "selected_review_history_view"
 _VIEW_VERSION = 1
-
-
-def _immutable_ref(value: Any) -> dict | None:
-    """Identity only: display readers/absolute aliases do not change the source."""
-    if not isinstance(value, Mapping) or not _hash(value.get("sha256")):
-        return None
-    if not isinstance(value.get("path"), str) or not value["path"]:
-        return None
-    size = value.get("size", value.get("bytes"))
-    if type(size) is not int or size < 0:
-        return None
-    return {"kind": value.get("kind", "legacy_wave"), "root": value.get("root", ""),
-            "path": value["path"], "size": size, "sha256": value["sha256"]}
 
 
 def body_binding(source: Mapping[str, Any], field: str, value: Any) -> dict | None:
@@ -71,16 +59,6 @@ def body_binding(source: Mapping[str, Any], field: str, value: Any) -> dict | No
     if ref is None or not isinstance(field, str) or not field:
         return None
     return {"kind": BODY_KIND, "source_ref": ref, "field": field, "content_sha256": _sha(value)}
-
-
-def _binding(value: Any) -> dict:
-    if not isinstance(value, Mapping) or value.get("kind") != BODY_KIND:
-        raise ValueError("Invalid review body binding")
-    ref = _immutable_ref(value.get("source_ref"))
-    if ref is None or not isinstance(value.get("field"), str) or not value["field"] or not _hash(value.get("content_sha256")):
-        raise ValueError("Incomplete review body source identity")
-    return {"kind": BODY_KIND, "source_ref": ref, "field": value["field"],
-            "content_sha256": value["content_sha256"]}
 
 
 def _at(value: Any, path: Sequence[Any]) -> Any:
@@ -149,12 +127,6 @@ def split_review_history(history: dict, *, operative_subject: Any = None) -> dic
     if operative_subject is not None:
         mandatory["operative_subject"] = copy.deepcopy(operative_subject)
     return {"mandatory": mandatory, "bodies": bodies}
-
-
-# The decision kinds each family's producers name: the plan's, and a change review's (``review_dispute_history``).
-_FAMILY_KINDS = {"plan": frozenset({"plan_objection", "plan_finding", "plan_author", "plan_closure"}),
-                 "commit": frozenset({"review_part", "author_decision"})}
-_DECISION_KINDS = _FAMILY_KINDS["plan"] | _FAMILY_KINDS["commit"]
 
 
 def _decision_ref(source: Any) -> dict | None:
@@ -1166,31 +1138,8 @@ def resolve_observed_review_notes(notes: Sequence[dict], observed: dict) -> list
     return result
 
 
-def _note_bindings(note: dict) -> list[dict]:
-    if not isinstance(note, dict) or ("bound_decision" in note) == ("bound_decisions" in note):
-        raise ValueError("Name one bound_decision or a group of bound_decisions")
-    values = note.get("bound_decisions") if "bound_decisions" in note else [note["bound_decision"]]
-    if not isinstance(values, list) or not values:
-        raise ValueError("Decision group needs exact source bindings")
-    bindings = [_binding(value) for value in values]
-    return list({_sha(binding): binding for binding in bindings}.values())
-
-
 def _note_key(note: dict) -> str:
     return _sha(sorted(_sha(binding) for binding in _note_bindings(note)))
-
-
-def _foreign_group(note: Any, family: str) -> bool:
-    """A group that is wholly the other family's account: every member's decision kind (its binding's
-    ``decision:<kind>`` field) is that family's, as plan objections beside a change review or change decisions beside
-    the plan. Any other group is this family's, so a stale or unresolved one (a member reopened on a newer source, a
-    record unreadable now) stays a gap; an unreadable group is never proven foreign."""
-    try:
-        other = _FAMILY_KINDS["commit" if family == "plan" else "plan"] if family in _FAMILY_KINDS else None
-        return bool(other) and all(binding["field"] in {"decision:" + kind for kind in other}
-                                   for binding in _note_bindings(note))
-    except (ValueError, TypeError, AttributeError):
-        return False
 
 
 def _group_note_payload(note: dict) -> dict:
