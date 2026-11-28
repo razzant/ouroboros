@@ -425,21 +425,39 @@ def _data_root(ctx: Any) -> Any:
 
 def _own_task_drive(ctx: Any, task_id: str) -> str:
     """The scheduling task's own task drive as its tools address it (``task_drives/<id>`` of its active drive,
-    ``tool_access_roots.resource_root_path``), or ``""`` for an id that names no task."""
+    ``tool_access_roots.resource_root_path``), or ``""`` for an id that names no task. The active drive is the one its
+    running row (the context's, else the queue's) or its stored row records, else the canonical root; a store that
+    cannot be read raises, so this admission refuses with that cause instead of choosing another drive."""
     from ouroboros.task_results import validate_task_id
-    from supervisor.queue_timeouts import _task_drive_for_task
+    from ouroboros.task_store import task_drive_status
+    from supervisor import queue
 
     try:
         task_id = validate_task_id(task_id)
     except ValueError:
         return ""
-    row = ((getattr(ctx, "RUNNING", None) or {}).get(task_id) or {}).get("task") or {}
-    return str(_task_drive_for_task(row, task_id, canonical=_data_root(ctx)) / "task_drives" / task_id)
+    row = ((getattr(ctx, "RUNNING", None) or queue.RUNNING).get(task_id) or {}).get("task") or {}
+    drive = str(row.get("child_drive_root") or row.get("drive_root") or "").strip()
+    if not drive:
+        drive = task_drive_status(_data_root(ctx), [task_id]).get(task_id, ("", ""))[1]
+    return str(pathlib.Path(drive or _data_root(ctx)) / "task_drives" / task_id)
 
 
-def _validate_external_workspace(ctx, path: str, *, own_task_drive: str = "") -> str:
-    """Use the same ordinary-folder/Git geometry admission as project tasks. ``own_task_drive`` is given for a
-    worktree child's copy source, which may lie there (``validate_workspace_root``'s ``copy_source_area``)."""
+def _copy_source_area(ctx: Any, source: str, parent_task_id: str) -> str:
+    """The scheduling task's own task drive when a worktree child's copy ``source`` lies in runtime data, else ``""``:
+    a source elsewhere needs no area, so it never waits on the parent's row."""
+    from ouroboros.workspace_admission import folders_overlap
+
+    try:
+        inside = folders_overlap(pathlib.Path(str(source).strip()), _data_root(ctx)) == "inside"
+    except (OSError, ValueError, RuntimeError):
+        return ""  # an unresolvable address keeps the validator's own refusal
+    return _own_task_drive(ctx, parent_task_id) if inside else ""
+
+
+def _validate_external_workspace(ctx, path: str, *, own_task_drive: str = "", operation: str = "in_place") -> str:
+    """Use the same ordinary-folder/Git geometry admission as project tasks. ``operation="copy"`` is a worktree child's
+    copy source, which may lie in ``own_task_drive`` (``validate_workspace_root``'s ``copy_source_area``)."""
     from ouroboros.workspace_admission import WorkspaceRootError, child_source_hint, validate_workspace_root
     from ouroboros.tools.tool_resolution import system_repo_dir_for
 
@@ -451,7 +469,7 @@ def _validate_external_workspace(ctx, path: str, *, own_task_drive: str = "") ->
         if root is None:
             return "Subagent rejected: external_workspace path is required."
     except (WorkspaceRootError, OSError, ValueError) as exc:
-        hint = child_source_hint(exc, own_task_drive=own_task_drive)
+        hint = child_source_hint(exc, operation=operation, own_task_drive=own_task_drive)
         return f"Subagent rejected: invalid external workspace: {exc}{hint}"
     return ""
 
@@ -574,7 +592,8 @@ def _resolve_subagent_constraint(
 
             if not system_copy:
                 detail = _validate_external_workspace(
-                    ctx, copy_source, own_task_drive=_own_task_drive(ctx, parent_task_id))
+                    ctx, copy_source, operation="copy",
+                    own_task_drive=_copy_source_area(ctx, copy_source, parent_task_id))
                 if detail:
                     raise ValueError(detail)
             handle = subagent_worktrees.provision_worktree(

@@ -226,22 +226,26 @@ def test_a_worktree_child_copies_from_its_works_own_task_drive_and_other_writers
         tmp_path, monkeypatch):
     """A worktree child's copy source may lie in the scheduling work's own task drive, where a folderless root keeps its
     whole code copy (C11, 27.11: three fixers were refused there): its copy is written outside runtime data and the
-    source's HEAD, index and status stay as they were. Every other writing source in runtime data is still refused at
-    the same seam and hears what works, worded for the guard's own geometry and carried by its typed reason (Astra
-    rev1 C2): the same copy scheduled by another task, a child working in place in it, a folder holding the drive. An
-    address the validator cannot resolve keeps its structured refusal, surrounding spaces keep the hint, a source
-    overlapping the system repository keeps its plain refusal, and an ordinary folder outside both is admitted."""
+    source's HEAD, index and status stay as they were; a parent on its own prepared drive copies from that drive's
+    ``task_drives/<id>`` (its running row), and a linked worktree of a repository outside runtime data is admitted
+    there too. Every other writing source in runtime data is still refused at the same seam and hears what works, worded
+    for the guard's own geometry and carried by its typed reason (Astra rev1 C2): the same copy scheduled by another
+    task, the canonical counterpart of a prepared parent's drive, a folder in the own drive whose ``gitdir:`` names
+    another task's repository (its Git records would land there), a child working in place in it, a folder holding the
+    drive. An address the validator cannot resolve keeps its structured refusal, surrounding spaces keep the hint, a
+    source overlapping the system repository keeps its plain refusal, and an ordinary folder outside both is admitted."""
     from types import SimpleNamespace
 
     runtime, data, copy_, repo, outside = _overlapping_sources(tmp_path)
     for name, value in (("OUROBOROS_DATA_DIR", data), ("OUROBOROS_SUBAGENT_WORKTREE_ROOT", tmp_path / "copies"),
                         ("OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS", "1")):
         monkeypatch.setenv(name, str(value))
-    ctx = SimpleNamespace(REPO_DIR=repo, DRIVE_ROOT=data)
+    prepared = data / "state" / "headless_tasks" / "forked" / "data"
+    ctx = SimpleNamespace(REPO_DIR=repo, DRIVE_ROOT=data, RUNNING={"forked": {"task": {"child_drive_root": str(prepared)}}})
 
     def admit(surface, path, parent="parent"):
         return admission._resolve_subagent_constraint(
-            ctx, tid=f"child-of-{parent}", requested_constraint={
+            ctx, tid=f"child-of-{parent}-{pathlib.Path(path).name}", requested_constraint={
                 "mode": "acting_subagent", "surface": surface,
                 "write_root": path if surface == "external_workspace" else ""},
             workspace_root=path if surface == "self_worktree" else "", workspace_mode="", base_sha="",
@@ -255,9 +259,25 @@ def test_a_worktree_child_copies_from_its_works_own_task_drive_and_other_writers
     assert (error, mode) == ("", "self_worktree") and (pathlib.Path(folder) / "a.txt").read_bytes() == b"base\n"
     assert not pathlib.Path(folder).resolve().is_relative_to(data.resolve())  # the child writes outside runtime data
     assert state() == before
+    forked = seeded_repository(prepared / "task_drives" / "forked" / "candidate", {"a.txt": b"base\n"})
+    assert admit("self_worktree", str(forked), parent="forked")[3] == ""  # its own drive, as its tools address it
+    counterpart = seeded_repository(data / "task_drives" / "forked" / "candidate", {"a.txt": b"base\n"})
+    assert f"own task drive ({prepared / 'task_drives' / 'forked'})" in admit("self_worktree", str(counterpart), "forked")[3]
+    project = seeded_repository(tmp_path / "project", {"a.txt": b"base\n"})
+    linked = data / "task_drives" / "parent" / "linked"
+    git(project, "worktree", "add", "-q", "--detach", str(linked))
+    assert admit("self_worktree", str(linked))[3] == ""  # its Git store is outside runtime data, as any outside source
+    other = seeded_repository(data / "task_drives" / "other" / "repo", {"a.txt": b"other\n"})
+    spoof = data / "task_drives" / "parent" / "spoof"
+    spoof.mkdir()
+    (spoof / ".git").write_text(f"gitdir: {other / '.git'}\n", encoding="utf-8")
+    foreign = admit("self_worktree", str(spoof))[3]
+    assert "keeps its Git directory" in foreign and "since preparing the copy writes the child's Git records" in foreign
+    assert git(other, "for-each-ref", "--format=%(refname)", "refs/heads/subagent/") == b""  # nothing reached it
     elsewhere = admit("self_worktree", str(copy_), parent="other")[3]  # the same copy, another task's own drive
     assert ("overlap the Ouroboros data drive. In runtime data a worktree child copies only from this work's own task "
             f"drive ({data / 'task_drives' / 'other'})") in elsewhere and "input_files" in elsewhere
+    assert "writes the child's Git records (a worktree entry, a branch, the snapshot commit)" in elsewhere
     in_place = admit("external_workspace", str(copy_))[3]  # a child writing the root's own copy itself
     assert "overlap the Ouroboros data drive. A child working in place writes this folder itself" in in_place
     assert "write_surface='self_worktree'" in in_place and "input_files" in in_place
@@ -267,6 +287,7 @@ def test_a_worktree_child_copies_from_its_works_own_task_drive_and_other_writers
     assert spaced == in_place == admission._validate_external_workspace(ctx, str(copy_))
     around = admit("external_workspace", str(runtime))[3]
     assert "overlap the Ouroboros data drive. A folder that holds runtime data" in around and "input_files" in around
+    assert "prepare_self_change" in around
     assert "A folder that holds runtime data" in admit("self_worktree", str(runtime))[3]  # it holds the own drive too
     assert admit("external_workspace", str(repo / "sub"))[3] == (
         "Subagent rejected: invalid external workspace: workspace_root must not overlap the Ouroboros system repo")
@@ -280,7 +301,9 @@ def test_a_delegated_writer_hears_what_works_and_an_investigation_keeps_its_read
 
     from ouroboros.delegate_directory import prepare_directory_execution
 
-    runtime, data, copy_, repo, _outside = _overlapping_sources(tmp_path)
+    runtime, data, _copy, repo, _outside = _overlapping_sources(tmp_path)
+    copy_ = data / "task_drives" / "parent" / "plain"  # an ordinary folder: the delegated entry's own case
+    copy_.mkdir()
     ctx = SimpleNamespace(repo_dir=repo, drive_root=data, budget_drive_root=data)
 
     def refusal(path, *, investigation=False):
@@ -291,7 +314,8 @@ def test_a_delegated_writer_hears_what_works_and_an_investigation_keeps_its_read
 
     assert refusal(f" {copy_} ") == refusal(copy_) and "input_files" in refusal(copy_)
     assert refusal(runtime) != refusal(copy_)  # its own geometry: a folder holding the drive is not a copy kept in it
-    assert refusal(copy_).startswith("workspace_root must not overlap the Ouroboros data drive. A child working in place")
+    assert refusal(copy_).startswith("workspace_root must not overlap the Ouroboros data drive. A delegated writer's "
+                                     "results land in this folder")
     assert refusal(runtime).startswith("workspace_root must not overlap the Ouroboros data drive. A folder that holds")
     assert refusal(copy_, investigation=True) == (
         "workspace_root must not overlap the Ouroboros data drive; an evidence-only investigation has no private copy "
