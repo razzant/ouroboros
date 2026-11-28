@@ -1130,24 +1130,24 @@ def test_acceptance_request_messages_are_cache_blocked():
 # Warm capability cache under skip_capability_fetch
 # ---------------------------------------------------------------------------
 
-def test_warm_supported_params_cache_used_when_fetch_skipped(monkeypatch):
+def test_warm_supported_params_cache_used_when_fetch_skipped(monkeypatch, tmp_path):
+    from ouroboros import openrouter_attribution, request_wire_contract
     from ouroboros.request_wire_recovery import (
         prepare_wire_payload_for_send,
         request_wire_call_scope,
     )
 
+    # Exercise the public catalog even in gateway builds, without learned drop-field actions.
+    monkeypatch.setattr(openrouter_attribution, "OPENROUTER_BASE_URL", openrouter_attribution.PUBLIC_OPENROUTER_BASE_URL)
+    monkeypatch.setattr(request_wire_contract, "canonical_wire_evidence_root", lambda: tmp_path)
+    model = "anthropic/claude-fable-5"
     client = LLMClient(api_key="test")
+    target = client.resolve_remote_target(f"openrouter::{model}", settings={"OPENROUTER_API_KEY": "test"})
     monkeypatch.setattr(LLMClient, "_SUPPORTED_PARAMS_FETCHED", True)
+    monkeypatch.setattr(LLMClient, "_SUPPORTED_PARAMS_CACHE", {model: {"max_tokens", "tools"}})  # no temperature
     monkeypatch.setattr(
-        LLMClient, "_SUPPORTED_PARAMS_CACHE",
-        {"anthropic/claude-fable-5": {"max_tokens", "tools"}},  # no temperature
+        client, "_get_supported_parameters", lambda _model: pytest.fail("must use the warm cache directly"),
     )
-    target = {
-        "provider": "openrouter",
-        "resolved_model": "anthropic/claude-fable-5",
-        "usage_model": "anthropic/claude-fable-5",
-        "supports_openrouter_extensions": True,
-    }
     with request_wire_call_scope():
         kwargs = client._build_remote_kwargs(
             target, [{"role": "user", "content": "x"}], "high", 512, "auto", 0.2, None,
