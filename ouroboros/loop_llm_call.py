@@ -342,15 +342,13 @@ def _record_and_emit_empty_response(
     words = note_content_refusal(accumulated_usage, usage, msg) if refused else {}  # its own words, for its round's row
     log_msg = (f"The provider's content filter stopped this request (finish_reason={finish_reason})" if refused
                else _empty_response_log_msg(usage, is_provider_glitch, exhausted))
-    log.warning("%s, attempt %d/%d", log_msg, attempt + 1, transient_budget)
+    log.warning("%s%s", log_msg, "; not retried by this loop" if permanent else f", attempt {attempt + 1}/{transient_budget}")
     _emit_empty_response_events(
         event_type, event_queue=event_queue, drive_logs=drive_logs,
         base={"task_id": task_id, "execution_id": execution_id, "round_id": round_id, **_scope_lineage(),
               "llm_call_id": llm_call_id, "round": round_idx, "attempt": attempt + 1,
               "model": model, "finish_reason": finish_reason, "task_attempt": task_attempt,
-              # WHICH upstream endpoint served (or refused) this round, plus the typed class
-              # of an HTTP-200 body error (the shape issue #468 died on); a durable record
-              # naming only the MODEL cannot attribute a same-model provider incident.
+              # The endpoint and typed HTTP-200 error distinguish same-model provider incidents (#468).
               "response_provider": usage.get("response_provider"),
               "provider_error_kind": body_error.get("kind"),
               **words, **context_fit_event_fields, **({"refused_send": refused_send,

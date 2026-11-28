@@ -87,6 +87,10 @@ from smoke evidence before spending on that run. No provider pin is required.
 Reuse the **same campaign file and key** for all paid phases. If earlier probes
 predate the first campaign baseline, account for them once with
 `--prior-spend-usd` when creating the campaign.
+Paid runs require the launcher from the clean seed checkout and its built-in
+public OpenRouter connection. An image revision label alone does not establish
+where a different build would send its key; the launcher refuses before reading
+that key or querying its balance.
 
 `--budget-reserve-usd` is an explicit nonnegative allowance for delayed/in-flight
 provider charges, independent of concurrency. Per-task lifetime limits remain

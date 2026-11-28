@@ -99,6 +99,8 @@ def cost_period(data_dir: pathlib.Path, period: str, *, now: Optional[float] = N
     causes: Dict[Tuple[str, str], Dict[str, Any]] = {}
 
     def tariff(row: Dict[str, Any]) -> Optional[tuple]:
+        if row["provider_reported_cost_only"]:
+            return None  # the recorded total is real; public ratios cannot divide it
         model = row["model"]
         route = str(row["provider"] or provider_for_model(model) or "openrouter").strip().lower()
         if route == "openrouter":

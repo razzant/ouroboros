@@ -241,6 +241,21 @@ def key_headroom(api_key: str) -> dict[str, Any]:
     return {"key_limit_remaining": remaining, "account_balance": balance, "effective": min(bounds) if bounds else None}
 
 
+def _public_meter_owns_credential(args: argparse.Namespace, settings: dict[str, Any]) -> bool:
+    """Check the route and slot without resolving the operator's actual credential."""
+    from ouroboros.llm_routing import resolve_target
+    from ouroboros.openrouter_attribution import is_public_openrouter_api
+    from ouroboros.provider_models import PROVIDER_KINDS, parse_model_route
+
+    route = parse_model_route(args.model)
+    field = PROVIDER_KINDS["openrouter"].flat_key("api_key")
+    if not route.valid or route.kind != "openrouter" or route.connection or args.credential_setting != field:
+        return False
+    marker = "meter-route-check"
+    target = resolve_target(args.model, {**settings, field: marker})
+    return target["api_key"] == marker and is_public_openrouter_api(target["base_url"])
+
+
 def discover_tasks(bench_dir: pathlib.Path) -> list[str]:
     pool = bench_dir / "tasks" / "finalpool"
     return sorted(path.parent.name for path in pool.glob("*/task_config.json") if not path.parent.name.startswith("."))
@@ -847,6 +862,16 @@ def main(argv: list[str] | None = None) -> int:
         manifest["model_slots"] = actor["model_slots"]
         manifest["available_subagents"] = actor["available_subagents"]
         seed_head = str((manifest.get("source") or {}).get("head") or "")
+        if not args.dry_run:
+            # Image labels pin a revision, not the credential's recipient in a different build.
+            if args.repo_dir != repo_root_from_devtools() or not seed_head or not manifest["seed_gate"]["ok"]:
+                final.update({"outcome": "refused", "exit_code": 2, "refusal": {
+                    "stage": "credential", "reason": "paid metering requires running the launcher from the clean seed checkout"}})
+                return 2
+            if not _public_meter_owns_credential(args, settings):
+                final.update({"outcome": "refused", "exit_code": 2, "refusal": {
+                    "stage": "credential", "reason": "campaign metering requires the built-in public OpenRouter key"}})
+                return 2
         args.image = args.image or f"cowork-ouroboros:{seed_head[:12]}-{args.bench_commit[:7]}"
         config = bench_config(args, settings)
         manifest["harness"] = {
@@ -888,7 +913,6 @@ def main(argv: list[str] | None = None) -> int:
             final.update({"outcome": "nothing_remaining", "exit_code": 0})
             return 0
 
-        api_key = str(os.environ.get(args.api_key_env) or "").strip()
         command = ["bash", "run_parallel.sh", str(args.concurrency), *tasks]
         manifest["official_command"] = command
         if args.dry_run:
@@ -897,6 +921,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if not args.campaign_file:
             raise ValueError("--campaign-file is required for a paid run")
+        api_key = str(os.environ.get(args.api_key_env) or "").strip()
         if not api_key:
             final.update({"outcome": "refused", "exit_code": 2,
                           "refusal": {"stage": "credential", "reason": f"${args.api_key_env} is empty"}})

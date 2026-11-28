@@ -91,7 +91,7 @@ export function parseModelSource(value) {
 /**
  * A catalog entry's exact identity: the `provider_id` and opaque `id` the catalog states (the wire shape of
  * `gateway/models._build_model_catalog_entry`), else the legacy value read by the route grammar. The explicit pair
- * is authoritative: an OpenRouter model whose id holds `::` is listed bare, and reparsing that value would name
+ * is authoritative: a legacy OpenRouter row can list an opaque id containing `::` bare, where reparsing would name
  * another connection's model. A subscription's entry names its source, not the engine; the local lane's entry
  * names the local lane, never a provider.
  */
@@ -337,12 +337,34 @@ export function routeModelFields(route, modelSources = [], { providerProfiles = 
         harness: subscription ? String(descriptor?.credentialHarness || '') : '' };
 }
 
-/** The editor composes the stored spelling; the owner never types a `::` prefix. */
-export function routeTargetFromModel(route, model) {
+function catalogTarget(current, source, model, selectionValue, saved) {
+    const { source: pickedSource, model: pickedModel, valid } = parseModelSource(selectionValue);
+    if (valid === false || pickedSource !== source || pickedModel !== model) return current;
+    // Filtering changes the editable draft, not the spelling of the route we loaded.
+    const matches = (value) => {
+        const before = parseModelSource(value);
+        return before.valid !== false && before.source === source && before.model === model;
+    };
+    return matches(saved) ? saved : matches(current) ? current : selectionValue;
+}
+
+/** Catalog input: undefined for typing; null for a stale or unchanged pick, restoring the field's native text. */
+export function routeCatalogPick(event, current, source = parseModelSource(current).source, saved) {
+    const selection = event.detail?.selectionValue;
+    if (!selection) return undefined;
+    const target = catalogTarget(current, source, event.target.value, selection, saved);
+    if (target !== current) return target;
+    event.target.value = parseModelSource(current).model;
+    return null;
+}
+
+/** The editor composes the stored spelling for manual input, including explicitly typed routes. */
+export function routeTargetFromModel(route, model, selectionValue) {
     if (route?.kind === ROUTE_KIND_AGENT_SESSION) {
         return composeSessionTarget(splitSessionTarget(route.target_id).harness, model);
     }
     const { source, subscription, provider } = routeModelFields(route);
+    if (selectionValue) return catalogTarget(route.target_id, subscription ? `subscription:${source}` : provider, model, selectionValue);
     if (subscription) {
         return composeModelSource(`subscription:${source}`, model) || `claudexor::${source}=`;
     }
@@ -370,7 +392,7 @@ function routeCatalogItems(route, items = []) {
     // The Local row is a model with no route: `use_local` reaches it, never a spelling a route could store, so a
     // route's chooser never offers it — whatever its value happens to parse to.
     return items.filter((item) => !item?.use_local
-        && (!wanted || parseModelSource(item?.value || item?.id || item).source === wanted)
+        && (!wanted || catalogEntryIdentity(item).source === wanted)
         && (!pin || !item?.credential_profile_id || item.credential_profile_id === pin));
 }
 
@@ -470,7 +492,8 @@ export function catalogModelOptions(items = []) {
     for (const item of items) {
         const value = String(item?.value || item?.id || item);
         const name = String(item?.name || item?.label || '');
-        if (!values.has(value)) values.set(value, { value, label: value, named: false, live: false, resolved: new Set(), prices: new Set() });
+        if (!values.has(value)) values.set(value, { value, label: value, named: false, live: false, resolved: new Set(),
+            prices: new Set(), selectionValue: item?.selectionValue });
         const current = values.get(value);
         if (name && !current.named) Object.assign(current, { label: name, named: true });
         if (item?.origin !== 'hint') current.live = true;
@@ -478,26 +501,33 @@ export function catalogModelOptions(items = []) {
         if (typeof resolved === 'string' && resolved && resolved !== value) current.resolved.add(resolved);
         current.prices.add(modelPriceWords(item));
     }
-    return [...values.values()].map(({ value, label, live, resolved, prices }) => {
+    return [...values.values()].map(({ value, label, live, resolved, prices, selectionValue }) => {
         const named = resolved.size === 1 ? `${value} → ${[...resolved][0]}` : label;
         const meta = prices.size === 1 ? [...prices][0] : '';
-        return { value, label: live ? named : `${named} (shipped list)`, ...(meta ? { meta } : {}) };
+        return { value, label: live ? named : `${named} (shipped list)`, ...(meta ? { meta } : {}),
+            ...(selectionValue ? { selectionValue } : {}) };
     });
 }
 
-/** Suggestions carry the model alone; the source select already names the provider. */
+/** Native names shown under the selected source. */
 export function routeModelSuggestions(route, items = []) {
-    return routeCatalogItems(route, items)
-        .map((item) => parseModelSource(String(item?.value || item?.id || item)).model);
+    return routeCatalogItems(route, items).map((item) => catalogEntryIdentity(item).model);
+}
+
+/** A route editor displays the native name; a catalog pick carries the exact binding beside it. */
+export function catalogRouteModelOption(item) {
+    const value = String(item?.value || item?.id || item);
+    const { source, model } = catalogEntryIdentity(item);
+    const parsed = parseModelSource(value);
+    const selectionValue = parsed.valid !== false && parsed.source === source && parsed.model === model
+        ? value : source.startsWith('subscription:') ? `claudexor::${source.slice(13)}=${model}` : `${source}::${model}`;
+    return { ...(typeof item === 'object' ? item : {}), value: model, selectionValue };
 }
 
 /** Catalog suggestions, not an entitlement or context claim for the selected account. */
 export function routeModelInputHtml(attrs, route, items, listId, { placeholder = 'Choose a model', programs = [] } = {}) {
-    const values = catalogModelOptions(routeCatalogItems(route, items).map((item) => {
-        const value = String(item?.value || item?.id || item);
-        return { ...(typeof item === 'object' ? item : {}), value: parseModelSource(value).model };
-    }));
-    return modelChooserHtml(attrs, routeModelFields(route).model, listId, values, { placeholder, programs });
+    const values = routeCatalogItems(route, items).map(catalogRouteModelOption);
+    return modelChooserHtml(attrs, routeModelFields(route).model, listId, catalogModelOptions(values), { placeholder, programs });
 }
 
 /** Catalog repaint owns suggestions and native option labels, never a draft node. */

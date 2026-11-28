@@ -16,6 +16,7 @@ import types
 
 import re
 
+import httpx
 import pytest
 
 from ouroboros import net_transport
@@ -283,25 +284,17 @@ def test_provider_test_names_the_trust_bundle_failure():
 
 def test_openrouter_ground_truth_verifies_against_the_owner_bundle(monkeypatch, tmp_path):
     """The supervisor's OpenRouter usage check is a provider call too: it must carry the trust context."""
-    import io
-    import urllib.request
-
     from supervisor.state import check_openrouter_ground_truth
 
     seen: dict = {}
 
-    class _Resp(io.BytesIO):
-        def __enter__(self):
-            return self
+    def fake_get(url, *, follow_redirects, verify=None, **_kwargs):
+        assert follow_redirects is False
+        seen["context"] = verify
+        return httpx.Response(200, json={"data": {"usage": 1.5, "usage_daily": 0.5}},
+                              request=httpx.Request("GET", url))
 
-        def __exit__(self, *exc):
-            return False
-
-    def fake_urlopen(req, timeout=None, context=None):
-        seen["context"] = context
-        return _Resp(b'{"data": {"usage": 1.5, "usage_daily": 0.5}}')
-
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(httpx, "get", fake_get)
     monkeypatch.setenv("OPENROUTER_API_KEY", "k")
     assert check_openrouter_ground_truth() == {"total_usd": 1.5, "daily_usd": 0.5}
     assert seen["context"] is None

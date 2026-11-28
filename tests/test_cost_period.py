@@ -38,7 +38,7 @@ def root(tmp_path, monkeypatch):
 
 
 def _call(data, *, model=OPUS, provider="openrouter", prompt, read=0, write=0, output=0, cost, ttl="1h",
-          prefix=None, settle=True, dispatch=True):
+          prefix=None, settle=True, dispatch=True, provider_reported_cost_only=False):
     physical = PhysicalAttemptContext(
         profile="owner_max", rendered_mode="max", measurement_basis="fresh_route_usage", route_fp="fp",
         round_id="exec:round:1", target_total_tokens=None, capacity_total_tokens=1_000_000, context_target_miss=False,
@@ -47,7 +47,8 @@ def _call(data, *, model=OPUS, provider="openrouter", prompt, read=0, write=0, o
         model=model, provider=provider, reservation_usd=5.0, global_limit_usd=1000.0, drive_root=data,
         task_id="task", root_task_id="root", category="task", source="test.period", prompt_cache_ttl=ttl,
         candidate_measurement_kind="canonical_json_v1", candidate_raw_sha256="0" * 64, candidate_context_sha256="1" * 64,
-        candidate_raw_size_bytes=2, candidate_context_size_bytes=1, physical_context=physical))
+        candidate_raw_size_bytes=2, candidate_context_size_bytes=1, physical_context=physical,
+        provider_reported_cost_only=provider_reported_cost_only))
     if dispatch:
         ua.mark_dispatched(attempt)
     if settle:
@@ -99,6 +100,21 @@ def test_a_model_the_catalog_does_not_price_keeps_its_tokens_and_gets_no_split(r
     assert (unlisted["write_price_in_reads"], unlisted["write_price_lifetime"]) == (None, "1h")
     # A model none of whose calls has a recorded price has an unknown cost, never $0.
     assert (by_model[OPUS]["calls"], by_model[OPUS]["cost"], by_model[OPUS]["open_rows"]) == (1, None, 1)
+
+
+def test_reported_only_attempt_never_borrows_public_tariff_ratios(root):
+    # One model name can have an old public bill and a new gateway bill. Use the
+    # fact captured on the billed attempt, not the endpoint configured today.
+    _call(root, prompt=500, read=100, write=50, output=7, cost=0.30)
+    _call(root, prompt=500, read=100, write=50, output=7, cost=0.40, provider_reported_cost_only=True)
+    view = cost_period.cost_period(root, "24h")
+    model, = view["models"]
+    assert model["cost"] == pytest.approx(0.70)
+    assert sum(model["by_class"].values()) == pytest.approx(0.30)
+    assert (model["unshared_calls"], model["unshared_cost"]) == (1, 0.40)
+    assert model["write_price_in_reads"] is None
+    cause, = view["cache_writes"]
+    assert (cause["write_tokens"], cause["shared_write_tokens"], cause["unshared_calls"]) == (100, 50, 1)
 
 
 @pytest.mark.parametrize("routes", [("anthropic", "openrouter"), ("openrouter", "anthropic")])

@@ -269,7 +269,8 @@ class TestWrapupAffordability:
         monkeypatch.setattr(usage_accounting, "estimate_cost_optional",
                             lambda *a, **kw: pytest.fail("private model reached the public estimator"))
         monkeypatch.setattr("ouroboros.pricing._fetch_live_rows", lambda *args: pytest.fail("private catalog lookup"))
-        client = LLMClient(api_key="fixture", base_url="https://private.invalid/v1")
+        monkeypatch.setattr("ouroboros.openrouter_attribution.OPENROUTER_BASE_URL", "https://private.invalid/v1")
+        client = LLMClient(api_key="fixture")
         with _scoped("wrapup", "wrapup"):
             assert task_pacing.wrapup_reservation_fits(
                 llm=client, messages=messages, model="vendor/synthetic-wrapup", prompt_tokens=200,

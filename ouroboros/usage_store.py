@@ -542,7 +542,7 @@ class Txn:
         """The same range's settled calls one by one, for sharing each call's cost out by its own tokens: every
         call with a recorded cost or a cache write, its dispatch time, and for a write what it did to its route's
         cached start (``physical_context.prefix``, absent on rows written before that record) and the provider's
-        split of its writes by lifetime, the processing mode that qualifies the display tariff, and whether the
+        split of its writes by lifetime, the pricing policy and processing mode that qualify the display tariff, and whether the
         row retains usage its four text counts cannot carry (``retained_usage``: settlement's ``cost_evidence.usage``)."""
         return [dict(record) for record in self.conn.execute(
             "SELECT COALESCE(model, '') AS model, COALESCE(provider, '') AS provider, "
@@ -551,6 +551,7 @@ class Txn:
             "json_type(extra, '$.cost_evidence.usage') IS NOT NULL AS retained_usage, "
             "json_extract(extra, '$.cache_write_tokens_invalid') AS cache_write_tokens_invalid, "
             "json_extract(extra, '$.service_tier') AS service_tier, "
+            "json_type(extra, '$.provider_reported_cost_only')='true' AS provider_reported_cost_only, "
             "CASE WHEN COALESCE(json_type(extra, '$.processing'), 'null')='null' THEN 1 ELSE "
             "json_extract(extra, '$.processing.observed')='standard' AND json_array_length(extra, '$.processing.observedNative')=1 "
             "AND json_extract(extra, '$.processing.observedNative[0]')='default' END AS base_router_processing, "

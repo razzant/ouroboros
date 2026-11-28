@@ -16,7 +16,7 @@ import { harnessIdentityMarkup, identityPartsHtml } from './harness_presentation
 import {
     EFFORT_CHOICES, ROUTE_KIND_AGENT_SESSION, ROUTE_KIND_API_MODEL,
     compoundSessionEffort, compoundSessionEffortConflict, apiConnections, configuredApiProviders, changeRouteChoice, routeModelFields,
-    routeModelInputHtml, routeTargetFromModel, routeSupportsAccount, effortSelectHtml,
+    routeModelInputHtml, routeCatalogPick, routeTargetFromModel, routeSupportsAccount, effortSelectHtml,
     encodeRouteChoice, indexProfilesByHarness, mintStableId, profileOptionsFor,
     routeChoiceGroups, sameEngineAs, selectHtml, serializeRouteSpec, sessionModelOptions, subagentHandle, updateRouteControlOptions,
     PROCESSING_CHOICES, PROCESSING_PREFERENCE_KEY, processingDetailsHtml, processingIntentLabel, accountScopedModelCatalog,
@@ -1026,8 +1026,11 @@ export function createAvailableSubagentsEditor({
                 paint();
             });
             rowElement.querySelector('[data-subagent-field="model"]')?.addEventListener('input', (event) => {
+                const saved = state.loadedItems.find((item) => item.subagent_id === row.subagent_id);
+                const picked = routeCatalogPick(event, row.route.target_id, undefined, saved?.route.target_id);
+                if (picked === null) return;
                 const previous = encodeRouteChoice(row);
-                row.route.target_id = routeTargetFromModel(row.route, event.target.value);
+                row.route.target_id = picked ?? routeTargetFromModel(row.route, event.target.value);
                 if (namedRowEffort(row)) delete row.effort;  // the owner's pick of a named model retires the pin
                 const structural = previous !== encodeRouteChoice(row);
                 if (structural) delete row.route.credential_profile_id;

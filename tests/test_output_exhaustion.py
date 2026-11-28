@@ -166,7 +166,7 @@ def test_body_errors_and_overflow_keep_precedence_over_the_output_limit():
     assert _classify_empty_response({"response_finish_reason": "stop"}, {}) == ("llm_empty_response", False, False)
 
 
-def test_incident_reply_is_sent_once_and_stamped_as_exhaustion(tmp_path, no_sleep):
+def test_incident_reply_is_sent_once_and_stamped_as_exhaustion(tmp_path, no_sleep, caplog):
     """The six recorded replies are no longer six same-request attempts: the first one ends
     the call, as output exhaustion — no cooldown kind, no bypass, no spent wall, not infra."""
     llm = _ScriptedLLM(*[_incident_reply(index) for index in range(6)], receipts=[_receipt(216)])
@@ -175,6 +175,9 @@ def test_incident_reply_is_sent_once_and_stamped_as_exhaustion(tmp_path, no_slee
 
     assert msg is None and cost == pytest.approx(0.002)
     assert llm.calls == 1 and no_sleep == []
+    assert [record.getMessage() for record in caplog.records if record.name == call_mod.__name__
+            and "output limit" in record.getMessage()] == [
+        "LLM reply ended on its output limit before any visible text or tool call; not retried by this loop"]
     assert [call["bypass_response_cache"] for call in llm.requests] == [False]
     rows = _events(tmp_path, "llm_empty_response")
     assert [(row["finish_reason"], row["attempt"]) for row in rows] == [("length", 1)]
@@ -203,7 +206,7 @@ def test_anthropic_max_tokens_exhaustion_reports_no_invented_reasoning(tmp_path,
     assert usage["_last_llm_output_exhausted"] == {"sent_allowance_tokens": 4096, "reasoning_tokens": None}
 
 
-def test_absent_finish_keeps_the_glitch_path_unchanged(tmp_path, no_sleep):
+def test_absent_finish_keeps_the_glitch_path_unchanged(tmp_path, no_sleep, caplog):
     """Quiet side: no finish fact anywhere is still the transient glitch — every attempt of the
     budget, a fresh-response request on each retry, the cooldown kind and a spent wall."""
     budget = transient_retry_max(3)
@@ -213,6 +216,10 @@ def test_absent_finish_keeps_the_glitch_path_unchanged(tmp_path, no_sleep):
     assert _call(llm, tmp_path, usage)[0] is None
 
     assert llm.calls == budget and len(no_sleep) == budget - 1
+    assert [record.getMessage() for record in caplog.records if record.name == call_mod.__name__
+            and record.getMessage().startswith("Provider returned incomplete response")] == [
+        f"Provider returned incomplete response (finish_reason=null), attempt {attempt}/{budget}"
+        for attempt in range(1, budget + 1)]
     assert [call["bypass_response_cache"] for call in llm.requests] == [False] + [True] * (budget - 1)
     assert len(_events(tmp_path, "provider_incomplete_response")) == budget
     assert _events(tmp_path, "llm_empty_response") == []

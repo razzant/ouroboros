@@ -152,7 +152,8 @@ def test_private_router_uses_only_its_own_reported_price(transport, monkeypatch,
 
     root, _, _ = transport
     slug = "anthropic/synthetic-tariff-scope" + suffix
-    client = LLMClient(api_key="synthetic-private-key", base_url="https://private.invalid/v1")
+    monkeypatch.setattr("ouroboros.openrouter_attribution.OPENROUTER_BASE_URL", "https://private.invalid/v1")
+    client = LLMClient(api_key="synthetic-private-key")
     lookup, sent = [], []
 
     def foreign_estimate(*args, **kwargs):
@@ -267,7 +268,7 @@ def test_ultrafast_receipt_uses_only_this_responses_or_router_reply(transport, m
     if provider == "openai":
         assert binding["api_surface"] == "responses" and binding["endpoint"] == "https://api.openai.com/v1"
     else:
-        assert binding["endpoint"] == "https://openrouter.ai/api/v1"
+        assert binding["endpoint"] == "https://openrouter.ai/api/v1/"  # SDK base used to append a resource
 
 
 @pytest.mark.parametrize(("provider", "base", "surface", "expected"), [
@@ -1060,7 +1061,8 @@ def test_named_openrouter_search_sends_and_bills_on_its_own_resolved_connection(
     though a token tariff is at hand; the event carries the reply's own normalized price and finality, never a
     second tariff read, and no secret."""
     import ouroboros.tools.search as search
-    from ouroboros.llm_routing import OPENROUTER_BASE_URL, OPENROUTER_METADATA_HEADERS
+    from ouroboros.llm_routing import OPENROUTER_METADATA_HEADERS
+    from ouroboros.openrouter_attribution import OPENROUTER_BASE_URL
     from ouroboros.openrouter_attribution import OPENROUTER_APP_HEADERS
     from ouroboros.provider_models import CONNECTIONS_KEY
 
@@ -1168,16 +1170,15 @@ def test_plain_chat_can_still_reask_a_router_verdict(transport, monkeypatch):
 
 def test_search_on_a_custom_openrouter_endpoint_is_sent_there_and_never_priced_by_the_public_tariff(
         transport, monkeypatch):
-    """The OpenRouter kind names no endpoint of its own (``PROVIDER_KINDS``): every configured leg, a named one too,
-    resolves the public base. The custom variant is a target resolved on a client's own base: its send goes there with
-    that target's key and headers, and only its report prices it, an unknown amount staying unknown."""
+    """A changed dispatch endpoint is not OpenRouter public pricing or attribution evidence."""
     from ouroboros import llm
     from ouroboros.provider_models import PROVIDER_KINDS
 
     root, _client, _sent = transport
     assert [field for field, _flat, _secret in PROVIDER_KINDS["openrouter"].fields] == ["api_key"]
     base = "https://private.invalid/v1"
-    target = LLMClient(api_key="custom-secret", base_url=base).resolve_remote_target("openai/gpt-5.5")
+    monkeypatch.setattr("ouroboros.openrouter_attribution.OPENROUTER_BASE_URL", base)
+    target = LLMClient(api_key="custom-secret").resolve_remote_target("openai/gpt-5.5")
     for module in (ua, pricing):
         monkeypatch.setattr(module, "estimate_cost_optional", lambda *a, **kw: pytest.fail("the public tariff was read"))
     sent, clients = _search_client_double(monkeypatch, {"prompt_tokens": 7, "completion_tokens": 3})
