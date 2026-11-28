@@ -28,7 +28,13 @@ def test_workflow_filters_cover_the_lane_and_request_builders():
                  # the call start's seam (tests/test_live_call_start_fit.py): the agent hands nano_base to the fit
                  "ouroboros/agent.py", "ouroboros/live_conversation.py",
                  "ouroboros/llm_ollama.py", "ouroboros/llm_ollama_wire.py", "ouroboros/llm_ollama_policy.py",
-                 "ouroboros/llm_ollama_guard.py", "tests/_ollama.py", "tests/test_local_tool_parsing.py"):
+                 "ouroboros/llm_ollama_guard.py", "tests/_ollama.py", "tests/test_local_tool_parsing.py",
+                 # what a Nano start's capacity depends on (the capacity lane): its producers and the route it resolves
+                 "ouroboros/route_choice.py", "ouroboros/chronicle_store.py", "ouroboros/knowledge.py",
+                 "ouroboros/held_notes.py", "ouroboros/skill_catalogue.py", "ouroboros/reference_books.py",
+                 "ouroboros/subagent_runtime.py", "ouroboros/send_clock.py", "ouroboros/context_layout.py",
+                 "ouroboros/capability_evidence.py", "scripts/nano_reference_capacity.py",
+                 "scripts/nano_reference_requirements.txt"):
         assert any(fnmatchcase(path, pattern) for pattern in paths), path
     assert not any(fnmatchcase("web/styles.css", pattern) for pattern in paths)
     # Owner, 27.11.2026: a pull request that changes only a live call's files runs the gate too; nothing wider.
@@ -47,6 +53,12 @@ def test_workflow_filters_cover_the_lane_and_request_builders():
     assert "secrets." not in text and "persist-credentials: false" in text
     assert "python scripts/context_gate.py" in text
     assert "--workers 2" in text
+    # The Nano capacity lane: pinned public tokenizer wheels by hash, its own step; the battery still runs if it fails.
+    assert "python scripts/nano_reference_capacity.py --cache" in text and "--fetch" in text
+    assert "--require-hashes" in text and "--no-deps" in text
+    steps = jobs[0]["steps"]
+    battery = next(step for step in steps if "context_gate.py" in step.get("run", ""))
+    assert battery["if"] == "${{ !cancelled() && steps.environment.outcome == 'success' }}"
     general = yaml.load((ROOT / ".github/workflows/ci.yml").read_text(), Loader=yaml.BaseLoader)
     assert "pull_request" not in general["on"] and set(general["on"]["push"]) == {"tags"}
 

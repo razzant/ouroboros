@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Keyless context PR gate; the same file list and retry policy run locally and in CI.
 
-``context-gate.yml`` selects request/tool/prompt/book changes and their test owners.
+``context-gate.yml`` selects request/tool/prompt/book changes and their test owners; its job first runs
+``nano_reference_capacity.py``, the Nano capacity lane on pinned public tokenizers (its docstring).
 No model calls or provider secrets are needed. TESTS accepts modules and node IDs:
 provider refusals, serving windows, authority histories, whole-input and recovery
 contracts, helper/reviewer budgets, first contact, and inventory source checks.
@@ -22,6 +23,8 @@ from pathlib import Path
 TESTS = (
     "tests/test_llm_extraction.py",
     "tests/test_nano_local_exact.py",
+    "tests/test_nano_reference_capacity.py",
+    "tests/test_context_local_density.py",
     "tests/test_local_context_evidence.py",
     "tests/test_llm_provider_golden.py",
     "tests/test_size_refusal.py",

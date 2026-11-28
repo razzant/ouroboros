@@ -9,6 +9,16 @@ on:
       - 'ouroboros/llm*.py'
       - 'ouroboros/loop*.py'
       - 'ouroboros/memory*.py'
+      # The Nano start's producers and planner inputs (capacity lane): marks, story, knowledge, held notes,
+      # always-on skills, book maps, catalogs, the clock row and the route a start resolves.
+      - 'ouroboros/chronicle*.py'
+      - 'ouroboros/knowledge*.py'
+      - 'ouroboros/held_notes.py'
+      - 'ouroboros/skill_catalogue.py'
+      - 'ouroboros/reference_books.py'
+      - 'ouroboros/subagent_runtime.py'
+      - 'ouroboros/send_clock.py'
+      - 'ouroboros/route_choice.py'
       - 'ouroboros/local*.py'
       - 'ouroboros/model*.py'
       - 'ouroboros/config*.py'
@@ -79,6 +89,8 @@ on:
       - 'tests/conftest.py'
       - 'tests/ci_evidence.py'
       - 'scripts/context_gate.py'
+      - 'scripts/nano_reference_capacity.py'
+      - 'scripts/nano_reference_requirements.txt'
       - 'scripts/safe_test.py'
       - 'scripts/ci_retry.py'
       - 'pyproject.toml'
@@ -126,6 +138,15 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-python-env
+        id: environment
+      - name: Nano capacity at 80k (pinned Qwen and Gemma tokenizers, no generation)
+        shell: bash
+        run: |
+          python -m pip --isolated --disable-pip-version-check install --no-deps --require-hashes \
+            --target "$RUNNER_TEMP/nano-reference-wheels" -r scripts/nano_reference_requirements.txt
+          TMPDIR="$RUNNER_TEMP" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$RUNNER_TEMP/nano-reference-wheels" \
+            python scripts/nano_reference_capacity.py --cache "$RUNNER_TEMP/nano-reference-assets" --fetch
       - name: Refusals, serving windows, reply budgets and first contact
+        if: ${{ !cancelled() && steps.environment.outcome == 'success' }}
         shell: bash
         run: TMPDIR="$RUNNER_TEMP" PYTHONDONTWRITEBYTECODE=1 python scripts/context_gate.py --workers 2 --evidence-dir "$RUNNER_TEMP/context-gate"

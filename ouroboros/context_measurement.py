@@ -116,6 +116,48 @@ def messages_carry_native_images(messages: Any) -> bool:
     return False
 
 
+def cold_start_witness(root: Any, route_fp: str, model: str, view_kind: str, request: Any,
+                       sendable: Optional[int] = None) -> None:
+    """A cold local start's density, from its own serving instance before any view is chosen.
+
+    ``request`` is a start's ``(route, rows, schemas, chars)``: its uncut request with one-letter memory texts and
+    the fit estimator's characters of it; ``sendable`` the estimate its density then multiplies. A local route with
+    no fresh witness counts those rows once on the instance (bounded, non-generating; a busy slot or a server that
+    cannot count leaves the start cold, as before) and records the count as the route's ordinary witness, so the
+    start's walk and its round size forms at this tokenizer's density rather than chars/4, which under-counts
+    Cyrillic, code and JSON (owner 15.11 and 28.11: the minimum Nano view is priced by an exact count on this
+    computer). An uncut request over the window is still counted exactly; a witness the resolver could not compare
+    with ``sendable`` (more than twice apart) is not asked for."""
+    if not request or str((request[0] or {}).get("provider") or "") != "local" or not route_fp:
+        return
+    from ouroboros.capability_evidence import MAIN_DENSITY_BASIS, record_token_density, resolve_main_token_density
+
+    _route, rows, schemas, chars = request
+    estimate = max(1, (int(chars) + 3) // 4)
+    if sendable and not sendable / 2 <= estimate <= sendable * 2:
+        return
+    if resolve_main_token_density(root, route_fp, model, estimate_tokens=estimate, view_kind=view_kind)[1] != "cold_estimate":
+        return
+    from ouroboros.context_budget import LocalContextTooLargeError
+    from ouroboros.llm import LLMClient
+    from ouroboros.loop_llm_call import MAIN_LOOP_MAX_TOKENS
+    from ouroboros.send_clock import MainSendClock
+
+    try:
+        with MainSendClock(None).bound():  # a planning count stamps no clock line of a Main call
+            target, _candidate = LLMClient()._prepared_local_candidate(rows, schemas, MAIN_LOOP_MAX_TOKENS, "auto", None, "")
+        measured = target.get("local_input_measurement") or {}
+        exact = int(measured.get("input_tokens") or 0) if measured.get("input_is_exact") else 0
+    except LocalContextTooLargeError as refused:
+        exact = int((refused.refused_candidate or {}).get("input_tokens") or 0)
+    if exact > 0:
+        from ouroboros.provider_models import normalize_model_identity
+
+        record_token_density(root, normalize_model_identity(model), prompt_chars=estimate * 4, prompt_tokens=exact,
+                             source="local_start_count", route_fp=route_fp, basis=MAIN_DENSITY_BASIS,
+                             view_kind=view_kind)
+
+
 def estimate_context_prompt_tokens(
     messages: List[Dict[str, Any]],
     tools: Optional[List[Dict[str, Any]]] = None,

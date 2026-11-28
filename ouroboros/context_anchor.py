@@ -5,7 +5,8 @@ accepted in this task gives the provider-reported input U, the estimator count B
 it was sent and the estimate P of the transcript they were prepared from (a captioned image
 differs); the next candidate is ``U + (P' - P) * U / B``. Before this task has an
 anchor, ``context_fit`` uses fresh exact-route/model/view evidence only at comparable raw input size;
-otherwise it stays cold (a 97k helper must not calibrate a 900k task). The largest
+otherwise it stays cold (a 97k helper must not calibrate a 900k task), except that a cold local route's instance
+first counts the start's own request (``context_measurement.cold_start_witness``). The largest
 input a route accepted here is a lower bound for planning, never evidence of reply room. A size refusal clears predicted free room; only room below an accepted input
 remains a lower bound. All live in the task's usage, so a working checkpoint keeps
 them; a new execution has no task anchor. Data and arithmetic only; the loop records them.

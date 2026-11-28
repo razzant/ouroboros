@@ -504,18 +504,17 @@ def _route_calibration_ratio(
     route_fp: str,
     model: str,
     estimate_tokens: Optional[int] = None,
-    *, view_kind: str = "",
+    *, view_kind: str = "", local: Any = None,
 ) -> float:
-    """Fresh comparable-input exact-route/model witness, never an orphan maximum.
-
-    ``None`` reads the canonical host evidence root (one observation store).
-    """
+    """Fresh comparable-input exact-route/model witness, never an orphan maximum. ``None`` reads the canonical host
+    evidence root (one observation store); ``local``: a start's whole request, which a cold local route's instance
+    counts first (``context_measurement.cold_start_witness``)."""
     try:
-        from ouroboros.capability_evidence import (
-            canonical_evidence_root, resolve_main_token_density,
-        )
+        from ouroboros.capability_evidence import canonical_evidence_root, resolve_main_token_density
+        from ouroboros.context_measurement import cold_start_witness
 
         root = drive_root if drive_root is not None else canonical_evidence_root()
+        cold_start_witness(root, route_fp, model, view_kind, local, estimate_tokens)
         return float(resolve_main_token_density(root, route_fp, model, estimate_tokens=estimate_tokens,
                                                view_kind=view_kind)[0])
     except Exception:
@@ -1421,8 +1420,8 @@ def build_context_fit_plan(
             sized[provider] = estimate_context_prompt_tokens(rows, schemas, provider=provider,
                                                              reasoning_effort=reasoning_effort, chars=True)
         sendable = min(max(1, (sized[provider] + memory_chars + 3) // 4), window_record.usable or math.inf)
-        ratio = 1.0 if window_basis == "estimator" else _route_calibration_ratio(
-            None, str(evidence.route_fp or ""), str(route["model"] or ""), sendable, view_kind=view_kind)
+        ratio = 1.0 if window_basis == "estimator" else _route_calibration_ratio(None, str(evidence.route_fp or ""),
+            str(route["model"] or ""), sendable, view_kind=view_kind, local=(route, rows, schemas, sized[provider]))
         limits = tuple((limit.tokens, limit.kind) if limit else None for limit in (window_record.input, window_record.total))
         return SimpleNamespace(route=route, evidence=evidence, output_reserve=output_reserve, working_reserve=working_reserve,
                                window_basis=window_basis, bound=bound, window_record=window_record, ratio=ratio,
