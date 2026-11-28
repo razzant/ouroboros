@@ -33,6 +33,7 @@ from ouroboros.llm_capability_policy import (
     normalize_reasoning_effort,
 )
 from ouroboros.llm_routing import _resolve_or_provider, openrouter_chat_routing
+from ouroboros.openrouter_attribution import is_public_openrouter_api
 from ouroboros.provider_models import (
     normalize_deepseek_reasoning_effort,
     normalize_minimax_reasoning_effort,
@@ -371,28 +372,19 @@ class _OpenAICompatibleLaneMixin:
             if tool_choice != "auto":
                 kwargs["tool_choice"] = tool_choice
 
-        # With require_parameters, unsupported params cause OpenRouter 404s.
-        # Unknown capabilities mean no stripping.
-        if skip_capability_fetch:
-            # "Skip" means skip the NETWORK fetch (no_proxy fork-safety), not
-            # ignore an already-warm capability cache. The cache is per-process:
-            # a process that already ran its one-shot /models fetch keeps
-            # stripping unsupported params proactively instead of paying a
-            # reactive 404 + retry on every reviewer call, while a freshly
-            # spawned worker starts cold and strips nothing until its own fetch.
-            supported = (
-                self._SUPPORTED_PARAMS_CACHE.get(resolved_model)
-                if self._SUPPORTED_PARAMS_FETCHED
-                else None
-            )
-        else:
-            supported = self._get_supported_parameters(resolved_model)
-        if supported is not None:
-            unsupported = [
-                optional_param for optional_param in _OPTIONAL_DROPPABLE_PARAMS
-                if optional_param not in supported and optional_param in kwargs
-            ]
-            note_provider_metadata_drop_fields(unsupported)
+        # The public /models catalogue doesn't describe another API namespace,
+        # even when both use OpenRouter's dialect and the same model id.
+        if provider == "openrouter" and is_public_openrouter_api(target.get("base_url")):
+            # A no-proxy worker uses only its already-warm public cache. The ordinary
+            # path may also adopt the recorded public catalogue. Unknown means no stripping.
+            supported = None
+            if not skip_capability_fetch:
+                supported = self._get_supported_parameters(resolved_model)
+            elif self._SUPPORTED_PARAMS_FETCHED:
+                supported = self._SUPPORTED_PARAMS_CACHE.get(resolved_model)
+            if supported is not None:
+                note_provider_metadata_drop_fields([param for param in _OPTIONAL_DROPPABLE_PARAMS
+                                                    if param not in supported and param in kwargs])
         apply_processing_preference(target, kwargs)
         if allow_message_cache and cache_model.startswith("anthropic/"):
             self._cache_declared_system_context(messages, kwargs)

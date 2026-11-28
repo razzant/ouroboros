@@ -16,6 +16,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ouroboros.config import DATA_DIR
 from ouroboros.contracts.schema_versions import SCHEMA_VERSION_KEY
+from ouroboros.openrouter_attribution import PUBLIC_OPENROUTER_BASE_URL, is_public_openrouter_api, openrouter_base_url
 from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
 from ouroboros.utils import append_jsonl, assert_test_data_path, utc_now_iso, write_bytes_atomic  # noqa: F401 -- assert_test_data_path re-exported: the guard moved to the utils leaf so append_jsonl shares it; state.assert_test_data_path callers keep working
 
@@ -789,21 +790,19 @@ def _openrouter_ledger_settled(breakdown: Optional[Dict[str, Any]] = None) -> Op
 
 
 def check_openrouter_ground_truth(api_key: Optional[str] = None) -> Optional[Dict[str, float]]:
-    """Return usage for a public OpenRouter key; a gateway has no public total.
-
-    Standalone calls may omit the key; diagnostics pass the captured key to
-    avoid rereading settings after a reload."""
+    """Public OpenRouter key usage; a gateway has no public total. Standalone calls may omit the key;
+    diagnostics pass the captured key to avoid rereading settings after a reload."""
     try:
         import httpx
         from ouroboros.net_transport import verify_kwargs
-        from ouroboros.openrouter_attribution import is_public_openrouter_api, openrouter_base_url
 
-        endpoint = openrouter_base_url().rstrip("/")
-        api_key = os.environ.get("OPENROUTER_API_KEY", "").strip() if api_key is None else api_key
-        if not api_key or not is_public_openrouter_api(endpoint):
+        if not is_public_openrouter_api(openrouter_base_url()):  # as configured, before any key is read
             return None
-        resp = httpx.get(endpoint + "/auth/key", headers={"Authorization": f"Bearer {api_key}"}, timeout=10,
-                         follow_redirects=False, **verify_kwargs())
+        api_key = os.environ.get("OPENROUTER_API_KEY", "").strip() if api_key is None else api_key
+        if not api_key:
+            return None
+        resp = httpx.get(PUBLIC_OPENROUTER_BASE_URL + "/auth/key", headers={"Authorization": f"Bearer {api_key}"},
+                         timeout=10, follow_redirects=False, **verify_kwargs())
         resp.raise_for_status()
         key = resp.json().get("data", {})
         # Dollars, not cents. Like the ledger, the key's consumption includes its BYOK share.
@@ -854,7 +853,8 @@ class _OpenRouterDiagnostic:
                 and not (self.stop_requested and self.stop_requested()))
 
     def start(self, st: Dict[str, Any]) -> None:
-        api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+        eligible = is_public_openrouter_api(openrouter_base_url())  # a gateway: no key read, no thread
+        api_key = os.environ.get("OPENROUTER_API_KEY", "").strip() if eligible else ""
         if not api_key or not self.current() or not self.latch.acquire(blocking=False):
             return
         try:

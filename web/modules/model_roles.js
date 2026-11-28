@@ -233,6 +233,8 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
     const descriptors = () => sources?.model_sources ?? catalog.model_sources;
     const visibleRows = () => only ? [soleRow()].filter(Boolean) : rows;
     const responseEdits = new WeakSet();
+    // The saved maximum a read last showed for a field's route ('' none or Auto); absent until that read.
+    const responseSaved = new WeakMap();
     const host = () => getDoc()?.getElementById(hostId);
 
     const withId = (row) => ({ ...row, id: row.slot.slot === 'fallback' ? mintStableId('fallback', rows.map((entry) => entry.id)) : row.slot.slot });
@@ -536,20 +538,20 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             if (!node) continue;
             const responseIdentity = JSON.stringify([responseModel(row), row.local, row.account]);
             const windowIdentity = JSON.stringify([responseIdentity, row.context]);
+            if (row.responseIdentity && row.responseIdentity !== responseIdentity) {
+                row.bindingRevision = (row.bindingRevision || 0) + 1;
+                row.ultrafastFor = null;
+                const field = node.querySelector('[data-response-limit]');
+                if (field) { field.value = ''; responseEdits.delete(field); responseSaved.delete(field); }
+                const note = node.querySelector('[data-response-note]');
+                if (note) note.textContent = 'Route changed; open details to read its maximum, or apply a new value.';
+            }
+            row.responseIdentity = responseIdentity;
             if (row.windowIdentity !== windowIdentity) {
                 row.windowPreview = null;
                 if (showContext) void responseLimit(row, node);
                 row.windowIdentity = windowIdentity;
             }
-            if (row.responseIdentity && row.responseIdentity !== responseIdentity) {
-                row.bindingRevision = (row.bindingRevision || 0) + 1;
-                row.ultrafastFor = null;
-                const field = node.querySelector('[data-response-limit]');
-                if (field) { field.value = ''; responseEdits.delete(field); }
-                const note = node.querySelector('[data-response-note]');
-                if (note) note.textContent = 'Route changed; open details to read its maximum, or apply a new value.';
-            }
-            row.responseIdentity = responseIdentity;
             const source = node.querySelector('[data-model-role-source]');
             const sourceHtml = selectHtml('', sourceGroupsFor(row, {
                 catalogKnown: (sources?.read_state ?? catalog.sources_read_state) === 'ok', accountsKnown: store.accountsKnown,
@@ -670,6 +672,11 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         const identity = JSON.stringify([model, row.local, row.account, row.context]);
         const draft = field.value;
         const edited = responseEdits.has(field);
+        const read = responseSaved.has(field);
+        // Apply confirms a number the field shows, typed or read, and clears only a saved number the
+        // owner was shown and deliberately emptied. An unread or untouched blank writes nothing: it waits for the read.
+        const write = apply && (draft !== '' || (edited && read && responseSaved.get(field) !== ''));
+        if (!read) note.textContent = 'Reading…';
         const sequence = row.responseSequence = (row.responseSequence || 0) + 1;
         if (apply) row.responseApplying = sequence;
         const current = () => !destroyed && sequence === row.responseSequence && node.isConnected
@@ -685,27 +692,32 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             updateCatalogViews();  // the role line says this window
             node.querySelector('[data-window-clear]').hidden = !data.window_ack;
             let evidence = data.response_limit;
-            // Apply can arrive before the preview. Show an unseen inherited cap; don't clear it or confirm it unseen.
-            const confirm = apply && (draft !== '' || edited || evidence.source !== 'legacy_owner_ceiling');
-            if (confirm) {
+            // The owner's saved number, apart from the effective maximum (smaller metadata may govern the send).
+            let ceiling = data.response_ceiling || (['owner_ack', 'legacy_owner_ceiling'].includes(evidence.source)
+                ? evidence : { max_output_tokens: 0, source: 'none' });
+            if (write) {
                 const result = await apiClient.ownerCapabilityAck({ ...data.route, route_fp: evidence.route_fp, max_output_tokens: value });
                 if (!current()) return;
                 if (!result.ok) throw new Error(result.error || 'Max output tokens could not be saved');
-                evidence = result.ack;
+                evidence = ceiling = result.ack;
                 saved = true;
             }
+            const shown = String(ceiling.max_output_tokens || '');
+            responseSaved.set(field, shown);
             // Edits can precede the deferred toggle which starts this read.
-            if (!confirm && !responseEdits.has(field) && field.value === draft) {
-                field.value = ['owner_ack', 'legacy_owner_ceiling'].includes(evidence.source) ? String(evidence.max_output_tokens || '') : '';
-            }
+            if (!write && !responseEdits.has(field) && field.value === draft) field.value = shown;
             field.setAttribute('aria-invalid', 'false');
+            const words = (count) => `${count.toLocaleString('en-US')} tokens`;
             const source = evidence.source === 'owner_ack' ? 'your maximum'
                 : evidence.source === 'legacy_owner_ceiling' ? 'previous cap kept; confirm for this server' : 'model metadata';
+            const kept = ceiling.source === 'legacy_owner_ceiling' && evidence.source !== 'legacy_owner_ceiling'
+                ? ` Previous cap ${words(ceiling.max_output_tokens)} kept; confirm for this server.` : '';
             const endpoint = data.route.base_url ? new URL(data.route.base_url) : null;
             const server = endpoint ? ` Server: ${endpoint.host}${endpoint.pathname.replace(/\/$/, '')}.` : '';
-            note.textContent = `${evidence.max_output_tokens && !evidence.stale ? `${evidence.max_output_tokens.toLocaleString('en-US')} tokens · ${source}` : 'Auto: max output tokens unknown'}.${server} Context window is separate.${data.route.provider === 'claudexor' ? ' Planning allowance only; the native engine controls its response.' : ''}`;
-        } catch (error) { if (current()) note.textContent = error.message; }
-        finally {
+            note.textContent = `${evidence.max_output_tokens && !evidence.stale ? `${words(evidence.max_output_tokens)} · ${source}` : 'Auto: max output tokens unknown'}.${kept}${server} Context window is separate.${data.route.provider === 'claudexor' ? ' Planning allowance only; the native engine controls its response.' : ''}`;
+        } catch (error) {
+            if (current()) note.textContent = responseSaved.has(field) ? error.message : `Could not be read. ${error.message}`;
+        } finally {
             if (row.responseApplying === sequence) row.responseApplying = 0;
             if (saved && current()) void responseLimit(row, node);
         }
@@ -744,7 +756,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             input.addEventListener('input', () => {
                 row.model = input.value;
                 const cap = node.querySelector('[data-response-limit]');
-                if (cap) { cap.value = ''; responseEdits.delete(cap); }
+                if (cap) { cap.value = ''; responseEdits.delete(cap); responseSaved.delete(cap); }
                 const capNote = node.querySelector('[data-response-note]');
                 if (capNote) capNote.textContent = 'Route changed; open details to read its maximum, or apply a new value.';
                 if (row.source === 'inherit' && row.model) row.source = effectiveSource(row);

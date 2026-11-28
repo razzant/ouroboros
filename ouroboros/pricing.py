@@ -63,11 +63,11 @@ def _pricing_ttl_sec() -> float:
         return 21600.0
 
 
-def _fetch_live_rows(provider: str, model: str = "") -> PriceRows | PartialEndpointCatalog:
+def _fetch_live_rows(provider: str, route_model: str = "") -> PriceRows | PartialEndpointCatalog:
     if provider == "openrouter":
-        if model:
+        if route_model:
             from ouroboros.llm_pricing import fetch_openrouter_endpoint_pricing
-            return fetch_openrouter_endpoint_pricing(model, timeout_sec=5.0)
+            return fetch_openrouter_endpoint_pricing(route_model, timeout_sec=5.0)
         from ouroboros.llm import fetch_openrouter_pricing
         return fetch_openrouter_pricing(timeout_sec=5.0)
     if provider == "cloudru":
@@ -106,10 +106,11 @@ def _read_endpoint_catalog(model: str, allow_live_fetch: bool = True) -> PriceRo
     from ouroboros.llm_pricing import openrouter_endpoint_slug
 
     slug = openrouter_endpoint_slug(model)
-    return _read_catalog(("openrouter", slug), slug, allow_live_fetch) if slug else {}
+    # The public slug is the cache key, not the route that authorized the read.
+    return _read_catalog(("openrouter", slug), model, allow_live_fetch) if slug else {}
 
 
-def _read_catalog(key: str | tuple[str, str], slug: str,
+def _read_catalog(key: str | tuple[str, str], route_model: str,
                   allow_live_fetch: bool) -> PriceRows | PartialEndpointCatalog:
     """One catalog through the shared cache: ``key`` is a provider (its all-model catalog) or
     ``(provider, slug)`` (one model's endpoints, never answered stale)."""
@@ -121,10 +122,10 @@ def _read_catalog(key: str | tuple[str, str], slug: str,
             time.time() - _pricing_fetched_at[key]
         ) < _pricing_ttl_sec()
         if not allow_live_fetch or fresh or retry_later or key in _pricing_fetch_in_progress:
-            return {} if slug and not fresh else cached
+            return {} if route_model and not fresh else cached
         _pricing_fetch_in_progress.add(key)
     try:
-        rows = _fetch_live_rows(provider, slug) if slug else _fetch_live_rows(provider)
+        rows = _fetch_live_rows(provider, route_model) if route_model else _fetch_live_rows(provider)
     except Exception as exc:
         log.warning("Failed to fetch %s pricing catalog: %s", provider, exc)
         rows = {}
@@ -399,13 +400,16 @@ def estimate_cost_optional(model: str, prompt_tokens: Optional[int], completion_
     route = str(provider or provider_for_model(raw_model) or "openrouter").strip().lower()
     if route == "local":
         return 0.0
+    if route == "openrouter":
+        from ouroboros.llm_pricing import is_public_openrouter_route
+
+        if not is_public_openrouter_route(raw_model):
+            return None  # even the model-level reference tariff belongs only to the public API
     if processing_mode:
         from ouroboros.llm_pricing import openrouter_endpoint_slug
 
-        catalog_model = parse_model_route(raw_model)
         mode = _POOL_MODES.get(processing_mode)
-        if (route != "openrouter" or catalog_model.kind != "openrouter" or not catalog_model.valid
-                or not openrouter_endpoint_slug(catalog_model.model)
+        if (route != "openrouter" or not openrouter_endpoint_slug(raw_model)
                 or (mode is None and processing_mode != "ordinary")):
             return None  # no public slug: nothing to price it by, and no scan of the whole catalogue
         endpoints = get_pricing(provider=route, model=raw_model, allow_live_fetch=allow_live_fetch)

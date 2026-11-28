@@ -223,6 +223,25 @@ def _canonical_options(options: Optional[Dict[str, Any]]) -> Tuple[Tuple[str, st
     return tuple(sorted((k, str(options[k])) for k in relevant if k in options))
 
 
+def _fingerprint_endpoint(base_url: Any, provider: Any) -> str:
+    """An endpoint as route identity: scheme and host without case. An OpenRouter gateway keeps its path's case,
+    which can name a different gateway on one host; every other provider keeps its shipped lower-cased key."""
+    text = str(base_url or "").strip().rstrip("/")
+    if str(provider or "").strip().lower() != "openrouter":
+        return text.lower()
+    scheme, sep, rest = text.partition("://") if "://" in text else ("", "", text)
+    host = re.match(r"[^/?#]*", rest).group(0)
+    return f"{scheme.lower()}{sep}{host.lower()}{rest[len(host):]}"
+
+
+def _ack_names_endpoint(ack: Any, provider: Any, base_url: Any) -> bool:
+    """Whether a window confirmation was written for this endpoint (its record keeps the URL it named).
+
+    An older OpenRouter key folded path case, so a record under this key may name another gateway: no proof here."""
+    stored = ((ack or {}).get("route") or {}).get("base_url") if isinstance(ack, dict) else None
+    return stored is None or _fingerprint_endpoint(stored, provider) == _fingerprint_endpoint(base_url, provider)
+
+
 def route_fingerprint(
     *,
     provider: str,
@@ -236,7 +255,7 @@ def route_fingerprint(
     so an owner-ack can never silently outlive the configuration it approved."""
     payload = json.dumps({
         "provider": str(provider or "").strip().lower(),
-        "base_url": str(base_url or "").strip().rstrip("/").lower(),
+        "base_url": _fingerprint_endpoint(base_url, provider),
         "model": str(model or "").strip(),
         "headers": _canonical_headers(headers),
         "options": _canonical_options(options),
@@ -1325,6 +1344,8 @@ def probe(drive_root: Any, *, ask: Optional[Dict[str, Any]] = None, target: Opti
         lent = None if pool else _pinned_record(drive_root, route, identity)
         evidence = pool or lent or evidence
     ack = _read(drive_root).get("owner_acks", {}).get(evidence.route_fp)
+    if not _ack_names_endpoint(ack, route.get("provider", ""), route.get("base_url", "")):
+        ack = None  # an older key folded path case: the confirmation was another gateway's, never this one's
     options = {**(route.get("options") or {}), **{key: getattr(evidence, key) for key in (
         "source_id", "credential_profile_id", "account_fingerprint") if getattr(evidence, key)}}
     bound = route["provider"] != "claudexor" or all(options.get(key) for key in (

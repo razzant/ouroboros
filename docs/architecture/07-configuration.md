@@ -2,11 +2,11 @@
 
 This part gives me my settings and environment: provider routes, model roles, context mode, budgets and paths. Settings have one home and default; the table projects `config.SETTINGS_DEFAULTS`, never a second authority. Owner edits commit through `gateway/owner_settings.py`; a stored setting is not yet the effective value, which environment, defaults and policy normalization decide.
 
-`ouroboros/config.py` re-exports paths, settings/env I/O, normalization, runtime mode, skills location and PID lock while leaves own defaults and vocabularies (§10.3): `settings_scales.setting_effect` owns the six presentation timings (§3, outside actor snapshots) and `update_channels.py` owns update defaults.
+`ouroboros/config.py` re-exports paths, settings/env I/O, normalization, runtime mode, skills location and PID lock while leaves own defaults and vocabularies (§10 invariant 3): `settings_scales.setting_effect` owns the six presentation timings (§3, outside actor snapshots) and `update_channels.py` owns update defaults.
 
 Paths use `OUROBOROS_*` overrides or `launch_roots`' pre-import `APP_ROOT` (`~/Ouroboros`). A direct server defaults `REPO_DIR` to its checkout; with only `APP_ROOT`, it refuses (`AmbiguousDataRoot`) if `~/Ouroboros/data` may contain memory. `resolve_port_file` relocates only the hosting root's port file. Unset work roots follow the initialization witness basis (`home` = `~/Ouroboros`, `app_root` = `APP_ROOT`); an `unknown` basis refuses (`WorkRootUnavailable`) while the two candidates differ. `settings.json` under the data root requires its lock for writes. `secret_masking.py` repairs only disk-recognized placeholders before env precedence, never real env credentials. Under `OUROBOROS_SETTINGS_SHA256`, `settings_integrity.py` treats the isolated child's seeded snapshot as an owner-authored trust root: reads verify every byte without a sibling lock and all writers refuse.
 
-`openrouter_attribution.py` owns app identity (URL, title, categories; forks own theirs), sent only to `https://openrouter.ai`:443 without userinfo on a no-redirect client, else unlabelled.
+`openrouter_attribution.py` owns endpoint and app identity (URL, title, categories; forks own theirs). Built-in requests use its editable base, named keys the public API; no redirects. App headers need `https://openrouter.ai`:443 without userinfo; public tariffs, billing and operator key probes need the canonical `/api/v1` as configured. Chat-only gateway: `openai-compatible` plus `openrouter@<name>` search.
 
 ### Reading and writing the settings document
 

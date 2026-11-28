@@ -6,6 +6,26 @@ import pytest
 from tests.test_place_focus import focus as focus
 
 
+def test_public_inventory_never_suggests_models_on_a_private_builtin_route(monkeypatch):
+    from ouroboros.tools.control_models import known_models, resolve_model
+
+    monkeypatch.setattr("ouroboros.openrouter_attribution.OPENROUTER_BASE_URL", "https://gateway.invalid/v1")
+    monkeypatch.setattr("ouroboros.provider_connections.configured_connections",
+                        lambda: [("openrouter", ""), ("openrouter", "team")])
+    monkeypatch.setattr("ouroboros.config.get_fallback_models", lambda: [])
+    monkeypatch.setattr("ouroboros.route_choice.following_route", lambda role: ("vendor/private-configured", False))
+    monkeypatch.setattr("ouroboros.settings_integrity.runtime_catalog_settings", lambda: {})
+    monkeypatch.setattr("ouroboros.settings_integrity.runtime_setting", lambda *_: "")
+    monkeypatch.setattr("ouroboros.llm_capability_policy.recorded_openrouter_catalog",
+                        lambda: ({"vendor/public-model": {}}, "2026-11-28"))
+    assert {row["model"]: row["source"] for row in known_models()} == {
+        "vendor/private-configured": "local configuration",
+        "openrouter@team::vendor/public-model": "host's cached OpenRouter catalogue (observed 2026-11-28)",
+    }
+    choice, note = resolve_model("vendor/public-model", model_as_typed=True)
+    assert choice["model"] == "vendor/public-model" and "not verified" in note
+
+
 @pytest.mark.parametrize("failure", ["policy", "storage", None])
 def test_cited_main_write_distinguishes_refusal_uncertainty_and_success(model_start, monkeypatch, failure):
     from ouroboros.deployment_policy import DeploymentPolicyRefusal

@@ -63,6 +63,59 @@ def test_operator_gateway_never_inherits_public_pool_key(tmp_path, monkeypatch, 
         assert os.environ.get('OPENROUTER_API_KEY') == gateway_key
 
 
+@pytest.mark.parametrize('base_url,public', [
+    ('https://openrouter.ai/api/v1', True), ('https://openrouter.ai/api/v1/', True),
+    ('https://openrouter.ai/api/v1//', False), ('https://openrouter.ai/api/v1/example', False),
+    ('https://openrouter.ai/api', False), ('https://openrouter.ai/api/v1?tenant=x', False),
+    ('https://gateway.invalid/api/v1', False)])
+def test_operator_key_meters_require_the_configured_canonical_public_api(tmp_path, monkeypatch, base_url, public):
+    """Only the public ``/api/v1``, as configured, meets pool keys; elsewhere none is selected, listed or sent."""
+    from unittest.mock import patch
+
+    import httpx
+
+    import scripts.run_external_review as module
+    from ouroboros import openrouter_attribution as endpoint
+
+    sent = []
+
+    def peer(method):
+        def call(url, **kwargs):
+            assert public and kwargs['follow_redirects'] is False
+            sent.append((method, url, kwargs['headers']['Authorization']))
+            return httpx.Response(200, json={'data': {'limit': None}, 'choices': [{}]},
+                                  request=httpx.Request(method, url))
+        return call
+
+    pool_file = tmp_path / 'keys.txt'
+    pool_file.write_text('openrouter: public-pool-key\n', encoding='utf-8')
+    monkeypatch.setattr(endpoint, 'OPENROUTER_BASE_URL', base_url)
+    monkeypatch.setattr(module, '_keys_file', lambda: pool_file)
+    monkeypatch.setattr(module, '_settings_document', lambda **_kw: (None, ''))
+    monkeypatch.setattr(httpx, 'get', peer('GET'))
+    monkeypatch.setattr(httpx, 'post', peer('POST'))
+    if not public:
+        monkeypatch.setattr(module, '_openrouter_pool', lambda: pytest.fail('ineligible endpoint listed the pool'))
+    with patch.dict(os.environ, {}, clear=True):
+        module._load_settings_into_env()
+        assert os.environ.get('OPENROUTER_API_KEY') == ('public-pool-key' if public else None)
+        os.environ['OPENROUTER_API_KEY'] = 'configured-key'
+        probe = {'probe_models': ['vendor/model']}
+        assert module._select_healthy_openrouter_key(**probe) is public
+        if public:
+            assert module._select_healthy_openrouter_key(required=True, **probe) is True
+        else:
+            with pytest.raises(RuntimeError, match='public OpenRouter key probes are unavailable'):
+                module._select_healthy_openrouter_key(required=True, **probe)
+            unavailable = (False, 'public_openrouter_key_probe_unavailable')
+            assert module._openrouter_key_health('public-pool-key', **probe) == unavailable
+            assert module._probe_model_for_key('public-pool-key', 'vendor/model') == unavailable
+        assert os.environ['OPENROUTER_API_KEY'] == 'configured-key'
+    one_run = [('GET', 'https://openrouter.ai/api/v1/key', 'Bearer configured-key'),
+               ('POST', 'https://openrouter.ai/api/v1/chat/completions', 'Bearer configured-key')]
+    assert sent == (one_run * 2 if public else [])
+
+
 def _operator_fixture(tmp_path: Path, monkeypatch, order: list | None = None, *, scout_enabled: bool = True,
                       preflight_answer: str = _PREFLIGHT_ANSWER) -> tuple[Path, list[dict]]:
     """An installed body with a staged README edit; the operator lane's paid seam

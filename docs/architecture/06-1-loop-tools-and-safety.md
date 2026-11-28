@@ -84,7 +84,7 @@ Credential, Bible and identity fences use physical owner locations (`credential_
 
 #### Web access mechanisms (three distinct paths — do not conflate)
 
-`search_routes.py` resolves built-in Source/Model (Auto or strict; DeepSeek strict only; blank: `SEARCH_MODELS`) apart from skills/MCP; only `kind@name::` uses a connection's key. A call's model is mandatory: its legs or a stated failure. `unavailable_reason` feeds Settings; the registry hides the tool only if no call can run. The Anthropic pin keeps a saved bare id's legacy default. Paths:
+`search_routes.py` resolves built-in Source/Model (Auto or strict; DeepSeek strict only; blank: `SEARCH_MODELS`) apart from skills/MCP; only `kind@name::` uses a connection's key (§7). A call's model is mandatory: its legs or a stated failure. `unavailable_reason` feeds Settings; the registry hides the tool only if no call can run. The Anthropic pin keeps a saved bare id's legacy default. Paths:
 
 | path | reasoning model | fetch authority | evidence |
 |---|---|---|---|
@@ -126,13 +126,13 @@ Tool-less forced finalization skips this admission; unbound Auto inherits no acc
 
 `tool_result_record.py` binds outcomes to invocation and text digest across cache wrappers; `not_started` has no invocation. Changed or opaque results stay unknown; empty ones stay exact. `delegate_output.py` credits each reader's actual ranges of the recorded file (retained or `delegated_runs/<run>.json`, never previews) by invocation, source hash and reader.
 
-`llm_attempt.bound_reply_allowance` caps sends at the fresh route maximum (`response_limits.py`) apart from the window; unknown/stale never caps; mode ceilings still apply; summaries it cuts keep raw sources; owner acknowledgements win. `local_model.local_artifact_key` binds local maxima to the expanded file path or `hf:<repo>:<full repo-relative path>` via `_resolve_hf_path` metadata, never a download; the serving artifact outranks pending settings.
+`llm_attempt.bound_reply_allowance` caps sends at the fresh route maximum (`response_limits.py`) apart from the window; unknown/stale metadata never caps; mode ceilings still apply; summaries it cuts keep raw sources; owner acknowledgements win (legacy split ceilings only lower). `local_model.local_artifact_key` binds local maxima to the expanded file path or `hf:<repo>:<full repo-relative path>` via `_resolve_hf_path` metadata, never a download; the serving artifact outranks pending settings.
 
 History adapts on send: OpenAI Chat's custom/function/none ladder (`openai_chat_custom.py`), route-bound native replay (`anthropic_native_custody.py`, `openai_responses_custody.py`), OpenRouter `strict: false` without neutral `tool_choice` (`llm_openai_compatible.py`). `request_wire_recovery.py` repairs one credential-free route/profile and learns `state/request_wire_compatibility.json` only from success bound to settled capture; error prose never reroutes.
 
 Before output, `llm_fallback.py` retries attempted OpenRouter providers once if none shares its final status, else configured fallback. Leading system messages govern; later ones become user notices. Proven no-send is $0; a proven pre-work tier refusal counts as sent, its price needs a receipt, and a preference permits one Standard retry. Any turn can interrupt `network_wait` for idle relief without stopping thought. Expiry never resends; Kill/Panic/crash/hard-Stop silence proves no outcome.
 
-`provider_outcome_unknown` keeps liability: `loop_transport.new_generation_after_unknown` needs ended receiving, no viable rejoin and host input binding the new attempt to the old identity, route and charge; contradictory tier refusals block it. Earlier tool results stay; only the accepted reply runs later tools. A live leaf parks its nanny in supervised wait (`delegate_hold.py`). Sends use `execute_physical_attempt`; `transport_custody` composes one-send policy and pending/end tracking; retry owners stay.
+`provider_outcome_unknown` keeps liability: `loop_transport.new_generation_after_unknown` needs ended receiving, no viable rejoin and host input binding the new attempt to the old identity, route and charge; contradictory tier refusals block it. Earlier tool results stay; only the accepted reply runs later tools. A live leaf parks its nanny in supervised wait (`delegate_hold.py`). Sends use `execute_physical_attempt` (`transport_custody`); retry owners stay.
 
 | Rail | Owner | Bound | What it repeats |
 |---|---|---|---|
@@ -145,9 +145,9 @@ Before output, `llm_fallback.py` retries attempted OpenRouter providers once if 
 | capability retry | `llm_substitution.CapabilityRetry` | one, only on `retryOnOtherAccount`; none under pin or spent budget/window | the same input on another account, new key (`retryOfOperationId`) |
 | review physical rail | `review_substrate.py`, `review_native_episode.py` | `review_native_episode.native_or_packet_attempt_rail`; native-retrieval slots count no send | a released review send, never an unknown one |
 
-`net_transport.py` gives OpenAI-compatible, no-proxy and web-search clients TCP keepalive on Linux/Darwin against dead NAT/VPN mappings in silent reasoning; proxies, native Anthropic `requests` and other platforms lack it. `OUROBOROS_EXTRA_CA_BUNDLE` joins certifi for first-party clients and httpx's trust for HTTPS MCP with sign-in; bad files raise `ExtraCaBundleError`, no silent fallback. `OUROBOROS_LLM_TRANSPORT_READ_TIMEOUT_SEC` bounds a dead socket, not reasoning; deadline, money, cancellation and absolute ceilings stay independent.
+`net_transport.py` gives OpenAI-compatible, no-proxy and web-search clients TCP keepalive on Linux/Darwin against dead NAT/VPN mappings in silent reasoning (uncovered lanes: docstring). `OUROBOROS_EXTRA_CA_BUNDLE` extends first-party and HTTPS MCP trust; bad files raise `ExtraCaBundleError`, no silent fallback. `OUROBOROS_LLM_TRANSPORT_READ_TIMEOUT_SEC` bounds a dead socket, not reasoning; deadline, money, cancellation and absolute ceilings stay independent.
 
-`_usage_response.py` classifies finishes (`reply_usability`): commentary continues; refusals, failed or non-limit incomplete terminals yield no result. In the ordinary loop an explicit output-limit cut starts no calls. Only confirmed, complete function calls may escape literal LF/CR/TAB in string values before normal checks; exact replay and custom receipts stay untouched. `loop_output_exhaustion.py` documents the recovery order and retained inputs. Exact children stay exact; unsent work resumes. Exhaustion leaves incomplete work for Continue, without a recap.
+`_usage_response.py::reply_usability`: commentary continues; refusals, failures and non-limit incomplete replies yield no result. Explicit output cuts start no calls in the ordinary loop. Escape LF/CR/TAB literals only in confirmed, complete function-call strings before checks, never in exact replays or custom receipts. `output_recovery_reply` links a usable reply's step to the first empty call, not task completion. Exact children stay exact; unsent work resumes. Exhausted work stays incomplete for Continue, no recap (`loop_output_exhaustion.py`).
 
 A round's `llm_round` carries its `work` and `host_steps` (docs/MODEL_SEND_OBSERVABILITY.md §8).
 

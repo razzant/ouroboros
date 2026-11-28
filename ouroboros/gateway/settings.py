@@ -514,14 +514,20 @@ def _unrecognised_review_models(models: Any) -> list:
     catalog is reported loudly: a truncated slot value (e.g. ``-5``) otherwise looks
     valid on save and only surfaces later as three waves of ``400 <id> is not a valid
     model ID``, which destroys the review quorum. Nothing is rejected or rewritten —
-    the fetch may be unavailable, so this is a WARNING, never a save gate."""
+    the fetch may be unavailable, so this is a WARNING, never a save gate.
+
+    Only an id the public catalog speaks for is judged: a named connection's, and the built-in
+    connection's while it sends to the public API. A gateway there may serve ids the catalog omits."""
     try:
         from ouroboros.llm import LLMClient
+        from ouroboros.openrouter_attribution import is_public_openrouter_api, openrouter_connection_base_url
         from ouroboros.provider_models import parse_model_route
 
         candidates = [str(m or "").strip() for m in (models or []) if str(m or "").strip()]
+        routes = {m: parse_model_route(m) for m in candidates}
         # The catalog lists native ids; ``openrouter[@name]::`` spells the same model on a key.
-        openrouter = {m: parse_model_route(m).model for m in candidates if parse_model_route(m).kind == "openrouter"}
+        openrouter = {m: route.model for m, route in routes.items() if route.kind == "openrouter"
+                      and is_public_openrouter_api(openrouter_connection_base_url(route.connection))}
         if not openrouter:
             return []
         LLMClient.openrouter_context_length(next(iter(openrouter.values())), allow_fetch=True)
@@ -743,10 +749,16 @@ def _api_owner_context_mode_sync(request: Request, body: Any) -> JSONResponse:
 
 
 def _capability_ack_base_url(provider: str, model: str, body: dict, *, output: bool) -> str:
-    """For an omitted OpenRouter URL, bind the same endpoint as the selected connection."""
+    """For an omitted OpenRouter URL, bind the same endpoint as the selected connection.
+
+    An explicit public URL is the reader's public identity (``openrouter_capability_base_url``),
+    so a window ack reaches the route it names; any other endpoint is kept exactly as written."""
     base_url = str(body.get("base_url") or "").strip()
-    if provider.strip().lower() != "openrouter" or base_url:
+    if provider.strip().lower() != "openrouter":
         return base_url
+    if base_url:
+        from ouroboros.openrouter_attribution import openrouter_capability_base_url
+        return base_url if output else openrouter_capability_base_url(base_url)
     from ouroboros.llm_attempt import ConnectionUnavailable
     from ouroboros.llm_routing import resolve_target
 

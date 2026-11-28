@@ -14,7 +14,7 @@ try:  # Python 3.11+
 except ImportError:  # pragma: no cover - CI supports Python 3.10.
     from typing_extensions import Literal, NotRequired, TypedDict  # type: ignore[assignment]
 
-__all__ = ["WebSearchLeg", "WebSearchRoute", "ResponseLimit", "ResponseLimitRoute",
+__all__ = ["WebSearchLeg", "WebSearchRoute", "ResponseLimit", "ResponseCeiling", "ResponseLimitRoute",
            "ResponseLimitPreview", "ResponseLimitAckResponse", "CapabilityAckRequest",
            "ContextWindowAck", "ContextWindowAckResponse"]
 
@@ -57,6 +57,15 @@ class ResponseLimit(TypedDict):
     route_fp: str
 
 
+class ResponseCeiling(TypedDict):
+    """``response_limits.saved_response_ceiling``: the number the owner saved for this route, apart from the
+    effective ``ResponseLimit`` (a smaller current metadata maximum still governs the send)."""
+
+    max_output_tokens: int  # 0 = none saved, or an explicit Auto when source is owner_ack
+    source: str  # owner_ack, legacy_owner_ceiling (an older shared number to confirm or clear), or none
+    route_fp: str
+
+
 class ResponseLimitRoute(TypedDict):
     """The endpoint and account the previewed model's send reaches."""
 
@@ -71,7 +80,8 @@ class ResponseLimitPreview(TypedDict):
     """``GET /api/settings?response_limit_preview=1``: stores nothing."""
 
     route: ResponseLimitRoute
-    response_limit: ResponseLimit
+    response_limit: ResponseLimit  # the effective maximum a send uses
+    response_ceiling: ResponseCeiling  # what Settings shows in the field and Apply confirms or clears
     window: Dict[str, Any]  # context_view_facts.window_projection
     window_route: Dict[str, Any]  # the window acknowledgement's independent fingerprint
     window_ack: bool  # Whether a confirmation can be cleared.

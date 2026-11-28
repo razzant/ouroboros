@@ -363,17 +363,23 @@ def openrouter_pool_sort(model: str) -> str:
     return variant if colon and variant in _POOL_SHORTCUTS else ""
 
 
+def is_public_openrouter_route(model: str) -> bool:
+    """Whether the model's connection can use the public OpenRouter catalogue."""
+    from ouroboros.openrouter_attribution import is_public_openrouter_api, openrouter_connection_base_url
+    from ouroboros.provider_models import parse_model_route
+
+    route = parse_model_route(model)
+    return (route.valid and route.kind == "openrouter"
+            and is_public_openrouter_api(openrouter_connection_base_url(route.connection)))
+
+
 def openrouter_endpoint_slug(model: str) -> str:
     """The slug OpenRouter's endpoints API lists a route under, or '' when it is no public OpenRouter slug.
 
     An OpenRouter route's model, a sort shortcut dropped (``openrouter_pool_sort``). Any other head, a ``::`` left
     inside (an unknown kind stays an opaque id: ``parse_model_route``) or a character no public slug has is none,
     so nothing private is sent to the public catalogue, and its case is kept: two spellings are two models."""
-    from ouroboros.openrouter_attribution import is_public_openrouter_api, openrouter_connection_base_url
-    from ouroboros.provider_models import parse_model_route
-
-    route = parse_model_route(str(model or "").strip())
-    if not is_public_openrouter_api(openrouter_connection_base_url(route.connection)):
+    if not is_public_openrouter_route(model):
         return ""
     slug = _openrouter_route_model(model)
     if openrouter_pool_sort(model):

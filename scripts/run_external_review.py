@@ -56,7 +56,8 @@ if str(REPO) not in sys.path:
 from ouroboros.preflight_receipts import capture_executing_source_baseline  # noqa: E402
 
 capture_executing_source_baseline()
-from ouroboros.openrouter_attribution import OPENROUTER_APP_HEADERS, is_openrouter_endpoint, openrouter_base_url  # noqa: E402
+from ouroboros.openrouter_attribution import (  # noqa: E402
+    OPENROUTER_APP_HEADERS, PUBLIC_OPENROUTER_BASE_URL, is_public_openrouter_api, openrouter_base_url)
 # Stdlib-only leaves: nothing may import ``ouroboros.config`` before isolation.
 from ouroboros.review_run_isolation import (  # noqa: E402
     PINNED_PANEL_KEYS, isolate_review_data, parse_run_cap, retire_comma_lists, run_cap_from_env)
@@ -211,7 +212,8 @@ def _load_settings_into_env() -> None:
                 os.environ.pop(key, None)
 
     def _fallback(env_name: str, prefix: str) -> None:
-        if os.environ.get(env_name, "").strip() or (prefix == "openrouter" and not is_openrouter_endpoint(openrouter_base_url())):
+        if os.environ.get(env_name, "").strip() or (
+                prefix == "openrouter" and not is_public_openrouter_api(openrouter_base_url())):
             return
         f1 = _keys_file()
         if f1 is None:
@@ -393,12 +395,12 @@ def _probe_model_for_key(token: str, model: str) -> tuple[bool, str]:
 
     from ouroboros import llm_probe, usage_accounting
 
-    endpoint = openrouter_base_url().rstrip("/")
-    if not is_openrouter_endpoint(endpoint):
+    if not is_public_openrouter_api(openrouter_base_url()):
         return False, "public_openrouter_key_probe_unavailable"
 
     def send(payload: dict) -> httpx.Response:
-        response = httpx.post(endpoint + "/chat/completions", json=payload, timeout=60, follow_redirects=False,
+        response = httpx.post(PUBLIC_OPENROUTER_BASE_URL + "/chat/completions", json=payload, timeout=60,
+                              follow_redirects=False,
                               headers={"Authorization": f"Bearer {token}", **OPENROUTER_APP_HEADERS})
         if response.status_code != 200:  # charge unknown
             raise httpx.HTTPStatusError("model probe refused", request=response.request, response=response)
@@ -432,13 +434,12 @@ def _openrouter_key_health(
     probe_models: list[str],
 ) -> tuple[bool, str]:
     """Check the key limit, then probe the reviewer model."""
-    endpoint = openrouter_base_url().rstrip("/")
-    if not is_openrouter_endpoint(endpoint):
+    if not is_public_openrouter_api(openrouter_base_url()):
         return False, "public_openrouter_key_probe_unavailable"
     try:
         import httpx
 
-        response = httpx.get(endpoint + "/key", headers={"Authorization": f"Bearer {token}"},
+        response = httpx.get(PUBLIC_OPENROUTER_BASE_URL + "/key", headers={"Authorization": f"Bearer {token}"},
                              timeout=15, follow_redirects=False)
     except Exception as exc:
         return False, f"probe_error:{type(exc).__name__}"
@@ -475,7 +476,8 @@ def _select_healthy_openrouter_key(
     probe_models: list[str],
 ) -> bool:
     """Pick the first healthy key from the allowed pool (values never printed)."""
-    pool = _openrouter_pool()
+    public = is_public_openrouter_api(openrouter_base_url())
+    pool = _openrouter_pool() if public else []  # a gateway never enumerates the public pool
     for name, token in pool:
         healthy, detail = _openrouter_key_health(
             token,
@@ -486,8 +488,9 @@ def _select_healthy_openrouter_key(
         if healthy:
             os.environ["OPENROUTER_API_KEY"] = token
             return True
-    message = ("no healthy OpenRouter key in the allowed pool; fix keys and rerun (exit 3 class)"
-               if pool else "no OpenRouter key candidates found")
+    message = ("no healthy OpenRouter key in the allowed pool; fix keys and rerun (exit 3 class)" if pool
+               else "no OpenRouter key candidates found" if public
+               else "public OpenRouter key probes are unavailable: the built-in endpoint is not public /api/v1")
     if required:
         raise RuntimeError(message)
     print(f"WARN: {message}.", file=sys.stderr)

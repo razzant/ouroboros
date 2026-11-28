@@ -77,6 +77,44 @@ def _response_fingerprint(*, provider, model, base_url="", options=None):
     return route_fingerprint(provider=provider, model=model, base_url=base_url, options=options)
 
 
+def _owner_record(acks, *, provider, model, base_url="", options=None) -> tuple:
+    """``(fp, the owner's own record for this route or None, a legacy ceiling to reconfirm or 0)``.
+
+    A legacy ceiling is the older owner number a split installation's public route and built-in gateway
+    shared under the public key: it only ever lowers an allowance and is never either route's acknowledgement."""
+    from ouroboros.openrouter_attribution import is_public_openrouter_api, openrouter_base_url
+
+    fp = _response_fingerprint(provider=provider, model=model, base_url=base_url, options=options)
+    ack = acks.get(fp)
+    legacy = 0
+    if provider == "openrouter":
+        builtin_url = openrouter_base_url()
+        split = not is_public_openrouter_api(builtin_url)
+        if not base_url or is_public_openrouter_api(base_url):
+            ack = acks.get(f"openrouter-public:{fp}", None if split else ack)
+        if split and ack is None:
+            # Only the public route and the dispatched built-in gateway shared the old key.
+            legacy_fp = _response_fingerprint(provider=provider, model=model, options=options)
+            if fp == legacy_fp or fp == _response_fingerprint(provider=provider, model=model,
+                                                              base_url=builtin_url, options=options):
+                legacy = positive_limit((acks.get(legacy_fp) or {}).get("max_output_tokens"))
+    return fp, ack, legacy
+
+
+def saved_response_ceiling(drive_root, *, provider, model, base_url="", options=None) -> dict:
+    """The owner's saved maximum for this route, apart from the effective one a send uses.
+
+    ``owner_ack`` (0 is an explicit Auto), ``legacy_owner_ceiling`` (kept until confirmed or cleared
+    for this server) or ``none``; never metadata, which is not a number the owner chose."""
+    from ouroboros.capability_evidence import _read
+
+    fp, ack, legacy = _owner_record(_read(drive_root).get("response_acks", {}), provider=provider,
+                                    model=model, base_url=base_url, options=options)
+    if ack is not None:
+        return {"max_output_tokens": positive_limit(ack.get("max_output_tokens")), "source": "owner_ack", "route_fp": fp}
+    return {"max_output_tokens": legacy, "source": "legacy_owner_ceiling" if legacy else "none", "route_fp": fp}
+
+
 def metadata_limit(*, provider, model, base_url="", options=None, maximum=0,
                    source="provider_metadata", observed_at="") -> ResponseLimit:
     from ouroboros.utils import utc_now_iso
@@ -164,26 +202,11 @@ def resolve_response_limit(drive_root, *, provider, model, base_url="", options=
                            allow_fetch=False, api_key=None, read_failed=False, observed=None) -> ResponseLimit:
     """Resolve the owner's limit or the metadata just read for this route."""
     from ouroboros.capability_evidence import _read
-    from ouroboros.openrouter_attribution import is_public_openrouter_api, openrouter_base_url
 
-    fp = _response_fingerprint(provider=provider, model=model, base_url=base_url, options=options)
     data = _read(drive_root)
-    acks = data.get("response_acks", {})
-    ack = acks.get(fp)
-    legacy_ceiling = 0
-    if provider == "openrouter":
-        builtin_url = openrouter_base_url()
-        split = not is_public_openrouter_api(builtin_url)
-        if not base_url or is_public_openrouter_api(base_url):
-            ack = acks.get(f"openrouter-public:{fp}", None if split else ack)
-        if split and ack is None:
-            # Only the public route and the dispatched built-in gateway shared the old key.
-            # The number is still an owner ceiling, but says nothing about either endpoint.
-            legacy_fp = _response_fingerprint(provider=provider, model=model, options=options)
-            legacy = acks.get(legacy_fp)
-            if legacy and (fp == legacy_fp or fp == _response_fingerprint(
-                    provider=provider, model=model, base_url=builtin_url, options=options)):
-                legacy_ceiling = positive_limit(legacy.get("max_output_tokens"))
+    # A legacy number is still an owner ceiling, but says nothing about this endpoint's capacity.
+    fp, ack, legacy_ceiling = _owner_record(data.get("response_acks", {}), provider=provider, model=model,
+                                            base_url=base_url, options=options)
     if ack and ack.get("max_output_tokens"):
         return ResponseLimit(**ack)
     limit = _resolve_metadata_limit(drive_root, data, fp, provider=provider, model=model, base_url=base_url,
@@ -366,6 +389,15 @@ def response_limit_preview(drive_root, route: dict, *, account="", settings=None
     if observed is not None and evidence.response_limit.get("source") != "owner_ack":
         evidence.response_limit = observed  # This read's catalog fact, shown without being stored.
     response = evidence.response_limit
+    ceiling = saved_response_ceiling(drive_root, provider=provider, model=model, base_url=base_url,
+                                     options={**options, **{key: getattr(evidence, key) for key in (
+                                         "source_id", "credential_profile_id", "account_fingerprint")
+                                         if getattr(evidence, key)}} if provider == "claudexor" else None)
+    if ceiling["route_fp"] != response.get("route_fp"):
+        # Another binding answered the effective read: say only an owner number that read itself returned.
+        owner = response.get("source") in {"owner_ack", "legacy_owner_ceiling"}
+        ceiling = {"max_output_tokens": int(response.get("max_output_tokens") or 0) if owner else 0,
+                   "source": response.get("source") if owner else "none", "route_fp": response.get("route_fp", "")}
     window = int(model_role_option(MODEL_CONTEXT_WINDOWS_KEY, role, settings=settings)) if window is None else int(window)
     evidence = ce.with_role_window(evidence, window)
     reserve = main_output_reserve_tokens(use_local=bool(route.get("use_local")), evidence=evidence)
@@ -381,10 +413,11 @@ def response_limit_preview(drive_root, route: dict, *, account="", settings=None
     record = resolve_window(evidence, reserve, root=drive_root, observation_fp=scope, publish=False,
                             bound=provider != "claudexor" or bool(account))
     window_route.pop("use_local", None)
+    window_ack = data.get("owner_acks", {}).get(evidence.route_fp)
     return {"route": {**route, "provider": provider, "base_url": base_url, "options": options or None},
-            "response_limit": response, "window": window_projection(record, under_way=role == "main"),
+            "response_limit": response, "response_ceiling": ceiling, "window": window_projection(record, under_way=role == "main"),
             "window_route": {**window_route, "route_fp": evidence.route_fp},
-            "window_ack": bool(data.get("owner_acks", {}).get(evidence.route_fp))}
+            "window_ack": bool(window_ack) and ce._ack_names_endpoint(window_ack, provider, window_route.get("base_url", ""))}
 
 
 def response_allowance(model: str, requested: int, *, use_local=False, model_role="", credential_profile_id=None,

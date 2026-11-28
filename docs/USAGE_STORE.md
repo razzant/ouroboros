@@ -471,15 +471,14 @@ least one selected attempt could not complete the requested action.
 `openrouter_cost.py` owns generation metadata parsing and private receipt CAS.
 New sends bind the original endpoint and credential SHA-256, then the first
 observed generation ID as soon as headers or body expose it, so a later stream
-failure does not lose the price lookup identity; contradictory IDs record a conflict. The explicit GET
-uses the settings/route resolver and requires that exact endpoint/fingerprint,
-without rotating keys. Missing legacy bindings cannot be guessed from a peer,
-model, timestamp or arbitrary request ID. Ordinary generation makes no `GET /generation`.
-Only `scripts/reconcile_openrouter_cost.py --fetch` does, at the recorded endpoint after the credential check. For a custom
-server use an `openai-compatible` connection with its own `base_url`; it creates
-no OpenRouter reconciliation binding. `LLMClient(base_url=...)` and
-`resolve_target(openrouter_base_url=...)` were removed. Source variants can edit
-`OPENROUTER_BASE_URL` in `openrouter_attribution.py`; named connections stay public.
+failure does not lose the price lookup identity; contradictory IDs record a conflict.
+Ordinary generation makes no `GET /generation`; `--fetch` does, at the recorded
+endpoint (public or not), only when the settings/route resolver supplies that exact
+endpoint/fingerprint, without rotating keys. Missing legacy bindings cannot be
+guessed from a peer, model, timestamp or arbitrary request ID. Source variants edit
+the built-in endpoint (`openrouter_attribution.OPENROUTER_BASE_URL`; named
+connections stay public). A chat-only server is an `openai-compatible` connection,
+which binds no OpenRouter receipt.
 
 Received prices, zero included, outrank absent token counters and error shape.
 A price is what the reply consumed, whichever wallet paid
@@ -494,6 +493,9 @@ stay unknown despite available tariffs. The host-derived `cost_invalid` fact
 survives settlement, loop and Safety telemetry. Valid alternate evidence wins. Absent prices permit nonfinal
 text-token estimates, never text tariffs for media usage. A sealed OpenRouter request
 with an `unpriced_add_on` requires a reported total even after reconciliation.
+`provider_reported_cost_only` attempts (non-public namespaces, compatible or
+relocated endpoints) get no tariff reservation or estimate, and Costs splits no
+such total by public ratios. Older unflagged rows are neither guessed nor repriced.
 
 On the exact OpenCode Go Chat route, only a valid `usage.cost` supplies a price.
 `usage.opencode.estimated` marks an estimate; list price, plan allowance and
