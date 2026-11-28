@@ -269,8 +269,10 @@ def row_facts(view: Mapping[str, Any]) -> dict:
     (``decision_ref`` -> its words and standing), the decisions with no binding, the review records it names (its
     ``review_record`` or a ledger reader in its address table), the author groups (``group_ref`` -> the account) with
     their members and the groups its record is in, every other field's items, and whether a source is unavailable.
-    A gap a row states for an author group of the plan's decisions (``_foreign_group``) is the plan's fact."""
-    facts: dict = {"decisions": {}, "unbound": set(), "records": set(), "groups": {}, "members": set(),
+    A seat's answer to one part of one record has a place (``places``: ``decision_ref`` -> record, seat, part) that a
+    later revision of that answer takes. A gap a row states for an author group of the plan's decisions
+    (``_foreign_group``) is the plan's fact."""
+    facts: dict = {"decisions": {}, "places": {}, "unbound": set(), "records": set(), "groups": {}, "members": set(),
                    "grouped": set(view.get("grouped_in") or []), "other": {},
                    "unavailable": view.get("status") == "source_unavailable"}
     for row in view.get("decision_rows") or []:
@@ -279,6 +281,8 @@ def row_facts(view: Mapping[str, Any]) -> dict:
             facts["members"].update(str(m.get("decision_ref")) for m in row.get("members") or [] if isinstance(m, Mapping))
         elif isinstance(row, Mapping) and isinstance(row.get("decision_ref"), str):
             facts["decisions"][row["decision_ref"]] = _sha(_without(row, "source", "revision"))
+            if row.get("decision_kind") == "review_part":
+                facts["places"][row["decision_ref"]] = (row.get("review_record_id"), row.get("seat_id"), row.get("part"))
         else:
             facts["unbound"].add(_sha(_comparable(_without(row, "source", "revision"))))
     for entry in (view.get("addresses") or {}).values():
@@ -318,10 +322,10 @@ def _row_facts(row: Mapping[str, Any]) -> dict | None:
 
 
 def _union(rows: Sequence[dict]) -> dict:
-    union: dict = {"decisions": {}, "unbound": set(), "records": set(), "groups": {}, "members": set(),
+    union: dict = {"decisions": {}, "places": {}, "unbound": set(), "records": set(), "groups": {}, "members": set(),
                    "grouped": set(), "other": {}, "unavailable": any(row["unavailable"] for row in rows)}
     for row in rows:
-        for key in ("decisions", "groups"):
+        for key in ("decisions", "places", "groups"):
             union[key].update(row[key])
         for key in ("unbound", "records", "members", "grouped"):
             union[key] |= row[key]
@@ -332,15 +336,42 @@ def _union(rows: Sequence[dict]) -> dict:
 
 def represented(old: dict, later: Sequence[dict]) -> bool:
     """Whether the parts standing after a whole-checkout row (``later``, their ``row_facts``) represent every fact the
-    row holds: each bound decision (held by a part, or a member of a group a part holds), each decision with no
-    binding, each review record (a part of its own), each author group, every other field's items (gaps, open
-    obligations, unapplied selections, rounds no record owns, unknown fields) and an unavailable source. A fact
-    nothing after it shows is not represented, so the row and its exact reader stay."""
+    row holds: each bound decision (held by a part, a member of a group a part holds, or a seat's answer whose later
+    revision a part holds in its place), each decision with no binding, each review record (a part of its own), each
+    author group, every other field's items (gaps, open obligations, unapplied selections, rounds no record owns,
+    unknown fields) and an unavailable source. A fact nothing after it shows is not represented, so the row and its
+    exact reader stay."""
     union = _union(later)
-    return (set(old["decisions"]) <= set(union["decisions"]) | union["members"] and old["unbound"] <= union["unbound"]
+    held, places = set(union["decisions"]) | union["members"], set(union["places"].values())
+    return (all(ref in held or old["places"].get(ref, ()) in places for ref in old["decisions"])
+            and old["unbound"] <= union["unbound"]
             and old["records"] <= union["records"] and set(old["groups"]) <= set(union["groups"])
             and all(items <= union["other"].get(key, set()) for key, items in old["other"].items())
             and (union["unavailable"] or not old["unavailable"]))
+
+
+def shown_by(part: dict, older: Sequence[dict]) -> bool:
+    """Whether standing whole-checkout rows (``older``, their ``row_facts``) already show every fact a part shows the
+    same way, so an ordinary turn need not send it while they stand: each decision with its words and standing, each
+    author group with its account and each group the record is in, each decision with no binding, the record, every
+    other field's items and an unavailable source. A record's part with neither a decision nor a group shows its
+    state alone, which no older row states typed: it is not shown."""
+    union = _union(older)
+    if not older or (part["records"] and not (part["decisions"] or part["grouped"])):
+        return False
+    return (part["records"] <= union["records"] and part["unbound"] <= union["unbound"]
+            and all(union["decisions"].get(ref) == sha for ref, sha in part["decisions"].items())
+            and all(union["groups"].get(ref) == sha for ref, sha in part["groups"].items())
+            and part["grouped"] <= set(union["groups"])
+            and all(items <= union["other"].get(key, set()) for key, items in part["other"].items())
+            and (union["unavailable"] or not part["unavailable"]))
+
+
+def standing_checkout_rows(messages: Sequence[dict]) -> list[int]:
+    """Positions of the whole-checkout change rows from before parts that still stand (none superseded yet)."""
+    obsolete = set(obsolete_review_index_positions(messages))
+    return [index for index, row in enumerate(messages) if index not in obsolete
+            and (identity := _review_index_identity(row)) is not None and _whole_checkout(identity)]
 
 
 def _covered(messages: Sequence[dict], at: int, latest: Mapping[tuple, int]) -> bool:

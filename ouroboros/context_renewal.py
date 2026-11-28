@@ -221,9 +221,14 @@ def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
         usage[REQUIRED_BOOK_UNFIT_KEY] = capacity is not None
         return _cannot_help(limit_ctx, plan)
     usable = capacity - reserve if capacity is not None else None
-    seed, record = renewal_view(messages, observation=getattr(tools._ctx, "_last_context_observation", None),
+    from ouroboros.review_history_view import materialize_change_parts
+    # Whole-checkout review rows hand over to their parts here, so the seed keeps the parts and they leave; when
+    # nothing renews, the cut works on what stands (never parts beside the rows they replace).
+    seed, record = renewal_view(materialize_change_parts(tools._ctx, list(messages)),
+                                observation=getattr(tools._ctx, "_last_context_observation", None),
                                 drive_root=root, task_id=limit_ctx.task_id, measure=measure, usable_input=usable,
                                 density=density)
+    seed = seed if record else messages
     if capacity is not None and measure(seed) - book + reserve > capacity:
         seed, cut = physical_window_cut(seed, drive_root=root, task_id=limit_ctx.task_id,
                                         measure=lambda rows: measure(rows) - book, usable=usable, density=density)

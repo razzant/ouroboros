@@ -1390,14 +1390,18 @@ def _run_emergency_address_pass(ctx: Any, disposition: Any, *, rung: str, goal_t
     def measure_candidate(messages: list) -> int:
         return _measure_trial_candidate(ctx, messages).measurement.estimated_input_tokens
 
+    messages = ctx.messages
+    if rung == "host_copies":  # whole-checkout review rows hand over to their parts and leave in this same pass
+        from ouroboros.review_history_view import materialize_change_parts
+        messages = materialize_change_parts(tool_ctx, list(messages))
     request = ContextReclaimRequest(
         route_fp=measurement.route_fp, round_id=measurement.round_id,
-        transcript_sha256=context_reclaim_transcript_sha256(ctx.messages),
+        transcript_sha256=context_reclaim_transcript_sha256(messages),
         measurement_basis=measurement.measurement_basis, measurement_density=measurement.measurement_density,
         reclaim_goal_tokens=int(goal_tokens) if goal_tokens else WHOLE_CATEGORY, allow_partial_shrink=True,
     )
     rebuilt, receipt = emergency_address_view(
-        ctx.messages, request, rung=rung, cause=cause,
+        messages, request, rung=rung, cause=cause,
         observation=getattr(tool_ctx, "_last_context_observation", {}) or {},
         measure_candidate=measure_candidate,
         trace_refs_by_tool_call_id=reclaim_trace_refs(tool_ctx),

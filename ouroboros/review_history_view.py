@@ -37,7 +37,7 @@ from ouroboros.review_resident_rows import (BODY_KIND, REVIEW_CONTEXT_INDEX_KEY,
                                             _binding, _bytes, _display_view, _foreign_group, _immutable_ref,
                                             _note_bindings, _resident_view, _review_index_identity, _row_facts,
                                             _sha, _whole_checkout, change_parts, content_identity,
-                                            obsolete_review_index_positions)
+                                            obsolete_review_index_positions, shown_by, standing_checkout_rows)
 from ouroboros.store import StoreError
 
 _DEFAULT_SELECTION = object()
@@ -1031,8 +1031,8 @@ def _project_for_context(ctx, history, operative, selection):
         source_reader=lambda ref: read_actor_source_bytes(root, str(ctx.task_id), ref))
 
 
-def review_context_updates(ctx: Any, *, families: Mapping[str, str] | None = None,
-                           messages: Sequence[dict] = (), selection: Any = _DEFAULT_SELECTION) -> list:
+def review_context_updates(ctx: Any, *, families: Mapping[str, str] | None = None, messages: Sequence[dict] = (),
+                           selection: Any = _DEFAULT_SELECTION, materialize: bool = False) -> list:
     """Typed producer updates, measured with the whole batch before delivery.
 
     Exact bodies already in canonical messages are not appended twice. A row is appended only when its 6A identity
@@ -1041,7 +1041,10 @@ def review_context_updates(ctx: Any, *, families: Mapping[str, str] | None = Non
     receipts or addresses, or a display change alone, append nothing. The change family is the task's one dispute
     read from the attempt rows, the producing records ``families`` names (``record:<id>``) and the records already
     resident, without a pass over the ledger index. Copies are never rewritten in place here; the superseded ones are
-    host state (``obsolete_review_index_positions``).
+    host state (``obsolete_review_index_positions``). While whole-checkout rows from before parts stand, a part none
+    of whose copies stands and whose every fact they show the same way (``shown_by``) counts as shown and is not sent;
+    new or changed decisions and newly operative accounts are. ``materialize`` (a rewrite that admits those rows,
+    ``materialize_change_parts``) sends the task accounts whether or not they show it, as their representation needs.
     """
     pending = dict(families if families is not None else getattr(ctx, "_pending_review_context", {}) or {})
     if not pending:
@@ -1063,11 +1066,17 @@ def review_context_updates(ctx: Any, *, families: Mapping[str, str] | None = Non
                                          include_records=[*named, *_resident_records(messages)])
         view = _project_for_context(ctx, history, None, selection)
         views.append((view, _change_rows(view["mandatory"], task)))
+    older = [facts for i in standing_checkout_rows(messages) if (facts := _row_facts(messages[i])) is not None]
     updates = []
     for view, rows in views:
         for row in rows:
-            earlier = last.get(_review_index_identity(row))
-            if earlier is None or earlier[REVIEW_CONTEXT_INDEX_KEY].get("sha256") != row[REVIEW_CONTEXT_INDEX_KEY]["sha256"]:
+            identity = _review_index_identity(row)
+            earlier = last.get(identity)
+            if earlier is not None:
+                if earlier[REVIEW_CONTEXT_INDEX_KEY].get("sha256") != row[REVIEW_CONTEXT_INDEX_KEY]["sha256"]:
+                    updates.append(row)
+            elif not (older and not (materialize and identity == ("commit", "accounts"))
+                      and shown_by(_row_facts(row) or {}, older)):
                 updates.append(row)
         for body in view["bodies"]:
             ident = _sha(body["binding"])
@@ -1075,6 +1084,28 @@ def review_context_updates(ctx: Any, *, families: Mapping[str, str] | None = Non
                 updates.append(_body_message(body, task))
                 known.add(ident)
     return updates
+
+
+def materialize_change_parts(ctx: Any, messages: list, *, start: int = 0) -> list:
+    """At the first rewrite that admits them (``start``: where this candidate is rewritten or departs from the last
+    send), the whole-checkout change rows from before parts at or after ``start`` hand over: the parts they and the
+    rows after them do not yet show are written right after the last of them, so each is represented
+    (``obsolete_review_index_positions``) in this same candidate, before its fit check, and leaves with the
+    rewrite's other superseded host rows. A part an earlier row the rewrite does not admit shows stays unsent. All or
+    nothing: unless every admitted row is then represented, or when the producer cannot be read, ``messages`` is
+    returned as it is (BIBLE P1: the decision list never leaves before its replacement stands)."""
+    admitted = [i for i in standing_checkout_rows(messages) if i >= start]
+    if not admitted or not getattr(ctx, "task_id", ""):
+        return messages
+    try:
+        rows = [row for row in review_context_updates(ctx, families={"commit": ""}, materialize=True,
+                messages=[row for i, row in enumerate(messages) if i not in admitted]) if _review_index_identity(row)]
+    except Exception:  # noqa: BLE001 -- an unread producer leaves every row as it stands
+        return messages
+    at = admitted[-1] + 1
+    candidate = [*messages[:at], *rows, *messages[at:]]
+    covered = set(obsolete_review_index_positions(candidate))
+    return candidate if rows and all(i in covered for i in admitted) else messages
 
 
 def attachment_transfer_options(ctx: Any) -> dict:
@@ -1323,6 +1354,13 @@ def refresh_compacted_review_context(ctx: Any, candidate: list, *, selection: An
     desired = {_review_index_identity(row): row for row in updates if _review_index_identity(row) is not None}
     positions = {identity: [i for i, row in enumerate(candidate) if _review_index_identity(row) == identity]
                  for identity in desired}
+    standing = standing_checkout_rows(candidate)  # a part no copy of which stands, shown by an old row this fold
+    held = [facts for i in standing if floor is not None and i < floor  # keeps (before its floor), stays unsent
+            if (facts := _row_facts(candidate[i])) is not None]
+    for identity in [identity for identity, indices in positions.items() if not indices and held]:
+        if (identity != ("commit", "accounts") or len(held) == len(standing)) and shown_by(
+                _row_facts(desired[identity]) or {}, held):
+            del desired[identity]
     replacements, removed = {}, set()
     for identity, indices in positions.items():
         if not indices:

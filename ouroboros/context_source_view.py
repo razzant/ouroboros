@@ -102,21 +102,30 @@ def retire_superseded_at_departure(slot: Any, messages: list, tools: Any, *, dri
     reads them again (a disclosed residual, C2 S6). Their exact rows are retained first; one host record names what left and
     where it is. Nothing before the departure moves, and a round that only appends keeps its
     cached prefix: this never starts a rewrite, it only rides one. Without a recorded send nothing
-    proves the provider's cached prefix is gone, so nothing leaves.
+    proves the provider's cached prefix is gone, so nothing leaves. Whole-checkout review rows from
+    before parts hand over here too: their parts are written right after them
+    (``review_history_view.materialize_change_parts``), so they leave in this same request.
     """
+    from ouroboros.review_history_view import materialize_change_parts
+    from ouroboros.review_resident_rows import standing_checkout_rows
     from ouroboros.transcript_prefix import departure
     from ouroboros.utils import estimate_tokens
 
     superseded = _obsolete_host_rows(messages)  # the cheap scan first: most rounds have nothing to retire
-    found = departure(slot, messages, tools) if superseded else None
+    old = standing_checkout_rows(messages)  # whole-checkout review rows waiting for a rewrite to hand over
+    found = departure(slot, messages, tools) if superseded or old else None
     if found is None or found[1] == "no_baseline":
         return messages, None
     start, cause = found
+    original = messages  # what stands when nothing leaves: never parts beside rows that stay
+    if old and old[-1] >= start:  # their parts are written after them here, so they leave with this departure
+        messages = materialize_change_parts(slot, messages, start=start)
+        superseded = _obsolete_host_rows(messages)
     first_user = next((i for i, row in enumerate(messages) if row.get("role") == "user"), -1)
     positions = sorted(i for i in superseded if i >= start and i != first_user
                        and messages[i].get(HOST_CONTEXT_KIND_KEY) != HOST_STATE_RETIRED_NAME)
     if not positions:
-        return messages, None
+        return original, None
     # One record names what left: earlier records from the departure on join its exact rows.
     positions = sorted({*positions, *(i for i, row in enumerate(messages) if i >= start and host_row_intact(row)
                                       and row.get(HOST_CONTEXT_KIND_KEY) == HOST_STATE_RETIRED_NAME)})
@@ -131,7 +140,7 @@ def retire_superseded_at_departure(slot: Any, messages: list, tools: Any, *, dri
                                        extension="json")
     except Exception:
         log.warning("Superseded host state kept: its exact rows could not be retained", exc_info=True)
-        return messages, None
+        return original, None
     kinds = Counter(str(row.get(HOST_CONTEXT_KIND_KEY) or "") for row in rows)
     tokens = sum(estimate_tokens(str(row.get("content") or "")) for row in rows)
     address = {key: ref[key] for key in ("kind", "root", "path", "size", "sha256") if key in ref}
