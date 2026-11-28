@@ -181,9 +181,11 @@ def _handle_review_status(
     from ouroboros.review_cycles import CODE_REVIEW_TOOLS, allowance_field
     from ouroboros.tools.commit_gate import resolve_root_task_id
 
-    if (not repo_key or repo_key == checkout) and (not tool_name or tool_name in CODE_REVIEW_TOOLS):
-        # The work's code-review allowance beside this checkout's code-review status, read like the commit gate reads
-        # it (canonical root, no migration); another checkout's or another kind's filter reads nothing more for it.
+    if ((not repo_key or repo_key == checkout) and (not tool_name or tool_name in CODE_REVIEW_TOOLS)
+            and (not task_id or task_id == str(getattr(ctx, "task_id", "") or ""))):
+        # The work's code-review allowance beside the current task's code-review status in this checkout, read like the
+        # commit gate reads it (canonical root, no migration); a filter for another checkout, another kind of review
+        # or another task reads nothing more for it.
         projection.update(allowance_field(ctx, resolve_root_task_id(ctx), "commit_reviewed"))
     payload = build_review_status_payload(projection, next_step=_next_step(), include_raw=include_raw)
     return json.dumps(payload, ensure_ascii=False, indent=2)
@@ -231,8 +233,9 @@ _REVIEW_STATUS_DESCRIPTION = (
     "(`predecessor_attempts_gap` names any not read), with the last matching attempt's block reason and guidance; the newest preflight look (`preflight`) and whether the worktree "
     "moved since it (`stale_from_edit`, its editor when a tool recorded the edit); where this drive keeps the "
     "retired advisory lane's and obligation layer's rows (`advisory_run_archive`, `obligation_archive`, history "
-    "only); beside this checkout's code-review status, this work's paid code-review allowance (`code_review_allowance`: "
-    "one count for its task tree and the Continue episodes it continues, across every checkout, copy and repository); "
+    "only); beside the current task's code-review status in this checkout (no task_id, or its own), this work's paid "
+    "code-review allowance (`code_review_allowance`: one count for its task tree and the Continue episodes it "
+    "continues, across every checkout, copy and repository); "
     "and a next_step. Pass include_raw=true for the targeted attempt's full per-actor evidence (triad_raw_results, "
     "scope_raw_result)."
 )
