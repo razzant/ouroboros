@@ -1,7 +1,7 @@
 ---
 name: gemini_live
 description: Gemini native Live audio and image provider for Live Conversation.
-version: 0.1.23
+version: 0.1.24
 type: extension
 runtime: python3
 entry: plugin.py
@@ -22,8 +22,9 @@ memory or summary. An unexplained drop in the speech Gemini retains (its usage
 shows earlier audio gone without a compression that explains it), or a
 tool-catalog change, asks the host for a fresh refit after pending work
 finishes. The latest unexplained drop is the learned span; there is no fixed
-span. Context-window compression is on: the catalog window triggers it and the
-window minus the working reserve is its target. The host also owns usage-driven
+span. Context-window compression is on as a provider safety net above the declared
+window: its trigger (128,000) and sliding target (118,000) are this adapter's own
+wire constants, measured 2026-11-27. The host also owns usage-driven
 total-window renewals; both use the same quiet boundary. Idle time alone does
 not renew. GoAway asks for server-side resumption.
 Session resumption is enabled; handle updates reach the feature, and transport
@@ -57,9 +58,12 @@ reasoning without a level control. Respond opens a host-labelled greeting fact.
 Silent tool results use native SILENT scheduling on the ordinary model; the
 extended-thinking model does not support scheduling, so the feature must finish
 hangup locally. Tool-schema changes coalesce into one pending fresh renewal.
-The catalog offers both models and 30 prebuilt voices. Its 92k o200k window is
-measured for the ordinary model and a labelled hypothesis for extended thinking;
-the documented 131,072 provider-token input limit is a separate quantity.
+The catalog offers both models and 30 prebuilt voices. Both declare a 118,000
+provider-token window with a 10,000 reserve (setups to about 108,000), under the
+128,000 trigger: one five-minute call kept the spoken fact from 105k to 115k, setups
+at 118.8-120.6k kept it in two of three calls, and the extended-thinking numbers
+stand on two sessions (2026-11-27). 129,060 is recorded as accepted input; the
+documented 131,072 provider-token input limit is a separate quantity.
 Every completed response reports modality usage, cached input and thinking units
 where Gemini supplies them, with raw evidence and status. Sparse modality lists
 prove omitted zeroes when their counts cover the reported total, or for an input
@@ -73,7 +77,7 @@ Installing or granting it does not enable the Live Conversation beta.
 
 Wire reference: https://ai.google.dev/api/live (updated 2026-10-09 UTC), model
 pages and capabilities guide (read 2026-10-21). Live-provider probes remain
-necessary to verify the deployed dialect and the labelled retention hypotheses.
+necessary to verify the deployed dialect and the measured retention limits.
 
 This provider declares silent context updates: fitted catch-up history with
 `respond=False` does not open an answer, allowing the host to prepare a successor.
