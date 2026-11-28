@@ -121,11 +121,11 @@
             "capability_route": {
               "provider": "openrouter",
               "model": "x-ai/grok-4.5",
-              "base_url": "https://proxy.invalid/v1",
+              "base_url": "https://proxy.invalid/v1/",
               "dispatch_base_url": "https://proxy.invalid/v1"
             }
           },
-          "value_sha256": "e4e6cfdaeafc767507048199cc21ee9fb640ad62dc82a29b2f0453102230235b"
+          "value_sha256": "4628ce3fe431e82949f549f4940492a4df52fa7850558e8a616f2dd6a3951393"
         },
         "sends": [],
         "unused_script_steps": 0

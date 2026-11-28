@@ -16,7 +16,7 @@ except ImportError:  # pragma: no cover - CI supports Python 3.10.
 
 __all__ = ["WebSearchLeg", "WebSearchRoute", "ResponseLimit", "ResponseCeiling", "ResponseLimitRoute",
            "ResponseLimitPreview", "ResponseLimitAckResponse", "CapabilityAckRequest",
-           "ContextWindowAck", "ContextWindowAckResponse"]
+           "ContextWindowAck", "ContextWindowClear", "ContextWindowAckResponse"]
 
 
 class WebSearchLeg(TypedDict):
@@ -88,7 +88,7 @@ class ResponseLimitPreview(TypedDict):
 
 
 class ResponseLimitAckResponse(TypedDict):
-    """``POST /api/owner/capability-ack`` with ``max_output_tokens`` (0 removes the owner's maximum)."""
+    """``POST /api/owner/capability-ack`` with ``max_output_tokens`` (0 = Auto, explicit on OpenRouter)."""
 
     ok: Literal[True]
     ack: ResponseLimit
@@ -96,10 +96,10 @@ class ResponseLimitAckResponse(TypedDict):
 
 class CapabilityAckRequest(TypedDict):
     """``POST /api/owner/capability-ack``: the owner vouches for one exact route. With
-    ``max_output_tokens`` present it records that route's maximum response (0 removes it);
+    ``max_output_tokens`` present it records that route's maximum response (0 = Auto, explicit on OpenRouter);
     otherwise ``window_tokens`` records its context window (0 removes its matching acknowledgement).
     With no OpenRouter ``base_url``, ``route_fp`` must match the connection's current endpoint
-    when supplied, or the request is refused (400). An explicit URL names that endpoint directly.
+    when supplied, or the request is refused (400; refresh the preview). An explicit URL names that endpoint directly.
     It writes acknowledgement evidence, never settings; repeating it overwrites the same record."""
 
     provider: str
@@ -125,8 +125,16 @@ class ContextWindowAck(TypedDict):
     binding_evidence: NotRequired[Dict[str, Any]]  # a subscription route's current account binding
 
 
+class ContextWindowClear(TypedDict):
+    """The receipt for a zero-window request, with no assertion fields."""
+
+    route_fp: str
+    window_tokens: Literal[0]
+    removed: bool
+
+
 class ContextWindowAckResponse(TypedDict):
     """``POST /api/owner/capability-ack`` with ``window_tokens``."""
 
     ok: Literal[True]
-    ack: ContextWindowAck
+    ack: ContextWindowAck | ContextWindowClear

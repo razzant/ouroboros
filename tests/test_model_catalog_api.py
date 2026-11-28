@@ -508,7 +508,9 @@ def test_openrouter_catalog_uses_sdk_path_and_keeps_gateway_native_ids(base, pat
 
     def handle(request):
         seen.append((request.url, request.headers["Authorization"]))
-        return httpx.Response(200, json={"object": "list", "data": [{"id": "vendor/model"}, {"id": "native-id"}]})
+        return httpx.Response(200, json={"object": "list", "data": [
+            {"id": "vendor/model"}, {"id": "native-id"}, {"id": "openai::foo"}, {"id": "claude-native"},
+        ]})
 
     async def catalog():
         async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
@@ -519,9 +521,12 @@ def test_openrouter_catalog_uses_sdk_path_and_keeps_gateway_native_ids(base, pat
         sdk.models.list()
     items = asyncio.run(catalog())
     assert seen[0] == seen[1] and seen[1][0].raw_path == path
-    assert [item["value"] for item in items] == (["vendor/model"] if public else ["vendor/model", "native-id"])
+    assert [(item["id"], item["value"]) for item in items] == (
+        [("vendor/model", "vendor/model")] if public else
+        [(native, f"openrouter::{native}") for native in ("vendor/model", "native-id", "openai::foo", "claude-native")]
+    )
     if not public:
-        assert items[-1]["label"] == "OpenRouter · native-id"
+        assert items[1]["label"] == "OpenRouter · native-id"
 
 
 @pytest.mark.parametrize("pricing, expected", [

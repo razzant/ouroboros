@@ -2,6 +2,7 @@
 change no transport payload or unrelated route key."""
 
 import copy
+import hashlib
 import json
 
 import pytest
@@ -225,7 +226,8 @@ def test_openrouter_settings_ack_uses_selected_endpoint_when_url_is_omitted(tmp_
         assert ack(model='openrouter@missing::fixture', max_output_tokens=9000).status_code == 400
     ev = ce.probe(tmp_path, **before, base_url=foreign, allow_fetch=False)
     assert (ev.window_tokens, ev.response_limit['max_output_tokens']) == (30000, 2000)
-    assert ce._read(tmp_path)['owner_acks'][old_window['route_fp']]['window_tokens'] == 60000
+    assert any(ack['route_fp'] == old_window['route_fp'] and ack['window_tokens'] == 60000
+               for ack in ce.list_owner_acks(tmp_path))
     assert response_limits.resolve_response_limit(tmp_path, **before, base_url=public).max_output_tokens == 4000
 
 
@@ -575,19 +577,42 @@ def test_a_fresh_gateway_ack_is_neither_kept_nor_inherited_across_path_case(tmp_
                                                   base_url=host + read)['source'] == 'none'
 
 
-def test_window_confirmation_is_not_borrowed_across_path_case(tmp_path):
+def _shipped_window_ack(model, base_url, *, headers=(), options=()):
+    # 523b4a6c's route_fingerprint lowers the FULL old URL; record_owner_ack retains its spelling.
+    route = dict(provider='openrouter', model=model, base_url=base_url, headers=list(headers), options=list(options))
+    key = json.dumps({**route, 'base_url': base_url.strip().rstrip('/').lower()}, sort_keys=True, default=str)
+    return dict(route_fp=hashlib.sha256(key.encode()).hexdigest()[:24], window_tokens=200000,
+                owner='owner', ts='2026-11-25T00:00:00+00:00', note='', route=route)
+
+
+@pytest.mark.parametrize('url', ('https://GW.example/TeamA/v1/', 'https://GW.example:443/TeamA/v1/'))
+def test_window_confirmation_keeps_the_exact_shipped_route(tmp_path, monkeypatch, url):
+    from ouroboros import openrouter_attribution as endpoint
+
+    model = 'openrouter::m'
     upper, lower = 'https://gw.example/TeamA/v1', 'https://gw.example/teama/v1'
-    # An older OpenRouter key lowercased the whole endpoint: this record sits under the lower-case route's key.
-    shared = ce.route_fingerprint(provider='openrouter', model='m', base_url=lower)
-    ack = {'route_fp': shared, 'window_tokens': 200000, 'owner': 'owner', 'ts': ce.utc_now_iso(), 'note': '',
-           'route': {'provider': 'openrouter', 'base_url': upper, 'model': 'm', 'headers': [], 'options': []}}
-    assert ce._save(tmp_path, {'owner_acks': {shared: ack}})
-    for base_url in (upper, lower):
-        ev = ce.probe(tmp_path, provider='openrouter', model='m', base_url=base_url, allow_fetch=False)
-        assert ev.source != ce.SOURCE_OWNER_ACK, base_url
-    ce.record_owner_ack(tmp_path, provider='openrouter', model='m', base_url=lower, window_tokens=90000)
-    assert ce.probe(tmp_path, provider='openrouter', model='m', base_url=lower,
-                    allow_fetch=False).window_tokens == 90000
+    headers, options = {'X-Route': 'fixture'}, {'tenant': 'alpha'}
+    ack = _shipped_window_ack(model, url, headers=[['x-route', 'fixture']], options=[['tenant', 'alpha']])
+    assert ce._save(tmp_path, {'owner_acks': {ack['route_fp']: ack}})
+    monkeypatch.setattr(endpoint, 'OPENROUTER_BASE_URL', url)
+    target = dispatch_target(model, {'OPENROUTER_API_KEY': 'fixture'})
+    resolved = target['capability_route']['base_url']
+    assert resolved == upper + '/'
+
+    def window(base_url, hdr=headers, opt=options):
+        return ce.probe(tmp_path, provider='openrouter', model=model, base_url=base_url,
+                        headers=hdr, options=opt, allow_fetch=False)
+
+    assert (window(resolved).window_tokens, window(resolved).source) == (200000, ce.SOURCE_OWNER_ACK)
+    for unrelated in (lower, resolved + '/', 'https://gw.example:444/TeamA/v1'):
+        assert window(unrelated).source != ce.SOURCE_OWNER_ACK
+    assert window(resolved, {}, options).source != ce.SOURCE_OWNER_ACK
+    assert window(resolved, headers, {}).source != ce.SOURCE_OWNER_ACK
+    ce.record_owner_ack(tmp_path, provider='openrouter', model=model, base_url=lower, window_tokens=90000,
+                        headers=headers, options=options)
+    assert window(lower).window_tokens == 90000
+    assert window(resolved).window_tokens == 200000
+    assert ce._read(tmp_path)['owner_acks'][ack['route_fp']] == ack
     # Another provider's confirmation keeps its shipped case-folded reading.
     ce.record_owner_ack(tmp_path, provider='openai-compatible', model='m', base_url=upper, window_tokens=70000)
     assert ce.probe(tmp_path, provider='openai-compatible', model='m', base_url=lower,
@@ -624,36 +649,58 @@ def test_explicit_public_window_ack_reaches_the_reader_and_gateway_keeps_path_ca
 
 
 def test_window_clear_keeps_a_legacy_record_for_a_different_namespace(tmp_path, monkeypatch):
+    import typing
     from starlette.applications import Starlette
     from starlette.routing import Route
     from starlette.testclient import TestClient
+    from ouroboros import openrouter_attribution as endpoint
+    from ouroboros.gateway import model_route_contracts as contracts
     from ouroboros.gateway import settings as gateway
 
     provider, model = 'openrouter', 'vendor/fixture'
-    lower = 'https://gw.example/teama/v1'
+    upper, lower = 'https://gw.example:443/TeamA/v1/', 'https://gw.example/teama/v1'
     fp = ce.route_fingerprint(provider=provider, model=model, base_url=lower)
-    old = {'route_fp': fp, 'window_tokens': 200000, 'owner': 'owner', 'ts': ce.utc_now_iso(), 'note': '',
-           'route': {'provider': provider, 'base_url': 'https://gw.example/TeamA/v1', 'model': model,
-                     'headers': [], 'options': []}}
-    assert ce._save(tmp_path, {'owner_acks': {fp: old}})
+    old = _shipped_window_ack(model, upper)
+    collision = _shipped_window_ack(model, 'https://gw.example/TeamA/v1')
+    assert collision['route_fp'] == fp
+    assert ce._save(tmp_path, {'owner_acks': {old['route_fp']: old, fp: collision}})
     before = ce._store_path(tmp_path).read_bytes()
     app = Starlette(routes=[Route('/api/owner/capability-ack', gateway.api_acknowledge_capability, methods=['POST'])])
     app.state.drive_root = tmp_path
     monkeypatch.setattr(gateway, '_owner_audit', lambda *_: None)
+    settings = _split_openrouter(tmp_path, monkeypatch, builtin=upper)
     with TestClient(app) as api:
-        def clear(url, route_fp=fp):
+        def post(url, route_fp=fp, window_tokens=0):
             return api.post('/api/owner/capability-ack', json=dict(provider=provider, model=model,
-                            window_tokens=0, base_url=url, route_fp=route_fp))
+                            window_tokens=window_tokens, base_url=url, route_fp=route_fp))
 
-        assert clear(lower + '/').json()['ack']['removed'] is False
-        assert clear('https://gw.example/teama/v1//').status_code == 400
-        assert clear('https://openrouter.ai/api/v1?q=synthetic').status_code == 400
+        projection = _preview(tmp_path, model, settings)
+        assert projection['window_ack'] is True
+        assert projection['window_route']['base_url'] == 'https://gw.example/TeamA/v1/'
+        different_clear = post(lower + '/').json()
+        assert set(different_clear) == set(typing.get_type_hints(contracts.ContextWindowAckResponse))
+        assert set(different_clear['ack']) == set(typing.get_type_hints(contracts.ContextWindowClear))
+        assert different_clear['ack']['removed'] is False
+        assert post('https://gw.example/teama/v1//').status_code == 400
+        assert post('https://openrouter.ai/api/v1?q=synthetic').status_code == 400
         assert ce._store_path(tmp_path).read_bytes() == before
-        # The same historical key may genuinely belong to the lowercase endpoint; that Clear still works.
-        old['route']['base_url'] = lower
-        assert ce._save(tmp_path, {'owner_acks': {fp: old}})
-        assert clear('https://GW.example/teama/v1/').json()['ack']['removed'] is True
+        assert post(lower, window_tokens=90000).status_code == 200
+        assert post(lower).json()['ack']['removed'] is True
+        assert ce._load(tmp_path)['owner_acks'] == {old['route_fp']: old, fp: collision}
+        current_bytes = ce._store_path(tmp_path).read_bytes()
+        monkeypatch.setattr(endpoint, 'OPENROUTER_BASE_URL', lower)
+        moved = post('', projection['window_route']['route_fp'])
+        assert moved.status_code == 400 and 'refresh' in moved.json()['error']
+        assert ce._store_path(tmp_path).read_bytes() == current_bytes
+        assert post(upper, projection['window_route']['route_fp']).json()['ack']['removed'] is True
         assert ce.list_owner_acks(tmp_path) == []
+
+
+def test_disabled_openrouter_preview_names_the_real_refusal(tmp_path, monkeypatch):
+    settings = _split_openrouter(tmp_path, monkeypatch, builtin='https://openrouter.ai/api/v1')
+    settings['OUROBOROS_CONNECTIONS'][0]['enabled'] = False
+    with pytest.raises(ValueError, match='connection is disabled; refresh'):
+        _preview(tmp_path, 'openrouter@lab::vendor/fixture', settings)
 
 
 def test_output_ack_pin_rechecks_current_connection_before_mutating(tmp_path, monkeypatch):

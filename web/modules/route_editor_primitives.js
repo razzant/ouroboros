@@ -91,7 +91,7 @@ export function parseModelSource(value) {
 /**
  * A catalog entry's exact identity: the `provider_id` and opaque `id` the catalog states (the wire shape of
  * `gateway/models._build_model_catalog_entry`), else the legacy value read by the route grammar. The explicit pair
- * is authoritative: an OpenRouter model whose id holds `::` is listed bare, and reparsing that value would name
+ * is authoritative: a legacy OpenRouter row can list an opaque id containing `::` bare, where reparsing would name
  * another connection's model. A subscription's entry names its source, not the engine; the local lane's entry
  * names the local lane, never a provider.
  */

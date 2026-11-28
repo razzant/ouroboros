@@ -555,11 +555,12 @@ def infer_api_key_type(model: str, provider: Optional[str] = None) -> str:
                          "minimax", "deepseek", "zai", "claudexor"}:
         return provider_name
     raw_model = str(model or "").strip()
-    direct_provider = provider_for_model(raw_model)
-    # ``openrouter::``-prefixed and un-prefixed ids both bill OpenRouter and
-    # fall through to the normalized-identity heuristics below.
-    if direct_provider not in ("openrouter",):
-        return direct_provider
+    route = parse_model_route(raw_model)
+    if route.kind != "openrouter":
+        return route.kind
+    head, separator, _ = raw_model.partition("::")
+    if separator and head.partition("@")[0] == "openrouter" and route.valid:
+        return "openrouter"  # An explicit connection outranks heuristics about its native model name.
     normalized = normalize_model_identity(raw_model)
     if normalized.startswith("openai/"):
         return "openrouter"

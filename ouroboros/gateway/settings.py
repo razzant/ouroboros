@@ -811,10 +811,9 @@ async def api_acknowledge_capability(request: Request) -> JSONResponse:
                      options=body.get("options") if isinstance(body.get("options"), dict) else None)
         fp = route_fingerprint(**route)
         if body.get("route_fp") and body["route_fp"] != fp:
-            raise ValueError("Capability acknowledgement route fingerprint mismatch")
+            raise ValueError("Capability acknowledgement route changed; refresh it")
         if window_tokens == 0:
-            removed = await asyncio.to_thread(revoke_owner_ack, request_drive_root(request), fp,
-                                              provider=provider, base_url=route["base_url"])
+            removed = await asyncio.to_thread(revoke_owner_ack, request_drive_root(request), fp, **route)
             record = {"route_fp": fp, "window_tokens": 0, "removed": removed}
         else:
             record = await asyncio.to_thread(record_owner_ack, request_drive_root(request), **route,

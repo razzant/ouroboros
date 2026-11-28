@@ -69,19 +69,13 @@ def _provider_label_from_model_id(model_id: str) -> str:
     }.get(prefix, prefix.title() if prefix else "Other")
 
 
-def _tagged_model_value(provider_id: str, model_id: str) -> str:
-    model_value = str(model_id or "").strip()
-    if provider_id == "openrouter":
-        return model_value
-    return f"{provider_id}::{model_value}"
-
-
 def _build_model_catalog_entry(
     provider_id: str,
     provider_label: str,
     model_id: str,
     display_name: str,
     source: str | None = None,
+    *, qualify_openrouter: bool = False,
 ) -> dict[str, str]:
     raw_id = str(model_id or "").strip()
     name = str(display_name or "").strip() or raw_id
@@ -92,7 +86,7 @@ def _build_model_catalog_entry(
         "source": source_label,
         "id": raw_id,
         "name": name,
-        "value": _tagged_model_value(provider_id, raw_id),
+        "value": raw_id if provider_id == "openrouter" and not qualify_openrouter else f"{provider_id}::{raw_id}",
         "label": f"{source_label} · {name}",
     }
 
@@ -123,6 +117,7 @@ async def _fetch_openrouter_model_catalog(
             model_id,
             str(item.get("name", "") or "").strip() or model_id.partition("/")[2] or model_id,
             source="OpenRouter",
+            qualify_openrouter=not public,
         )
         price = openrouter_catalog_price(item, cache_ttl)  # only this source's rows: a direct key's same id stays unpriced
         # The provider's published window, for display beside the price: sizing reads its own evidence.

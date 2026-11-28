@@ -371,12 +371,19 @@ def response_limit_preview(drive_root, route: dict, *, account="", settings=None
     from ouroboros.model_slots import MODEL_CONTEXT_WINDOWS_KEY, model_role_option
 
     model = route["model"]
-    provider, base_url, _key = _dispatch_route(route)
-    if provider == "openrouter":
+    target = None
+    if route["provider"] == "openrouter" and not route.get("use_local"):
+        from ouroboros.llm_attempt import ConnectionUnavailable
         from ouroboros.openrouter_attribution import normalized_openrouter_api_base
 
-        if not normalized_openrouter_api_base(base_url):
+        try:
+            target = dispatch_target(model, settings)
+        except ConnectionUnavailable as exc:
+            reason = exc.reason.replace("_", " ")
+            raise ValueError(f"The selected OpenRouter connection is {reason}; refresh the selected route") from exc
+        if not normalized_openrouter_api_base(target.get("base_url", "")):
             raise ValueError("The selected OpenRouter connection has no valid API endpoint")
+    provider, base_url, _key = _dispatch_route(route, target=target)
     options = ce.model_account_options(model, credential_profile_id=account, settings=settings) if provider == "claudexor" else {}
     data = ce._read(drive_root)
     observed = None
@@ -390,7 +397,9 @@ def response_limit_preview(drive_root, route: dict, *, account="", settings=None
             pass  # Unread account capacity remains unknown, never a fabricated cap.
     window_route = {key: route[key] for key in ("provider", "model", "base_url", "use_local") if key in route}
     window_route.update(provider=provider, options=options)
-    evidence = ce.probe(drive_root, **window_route, allow_fetch=False)
+    if target is not None:
+        window_route["base_url"] = target["capability_route"]["base_url"]
+    evidence = ce.probe(drive_root, **window_route, allow_fetch=False, target=target)
     if observed is not None and evidence.response_limit.get("source") != "owner_ack":
         evidence.response_limit = observed  # This read's catalog fact, shown without being stored.
     response = evidence.response_limit
@@ -418,11 +427,11 @@ def response_limit_preview(drive_root, route: dict, *, account="", settings=None
     record = resolve_window(evidence, reserve, root=drive_root, observation_fp=scope, publish=False,
                             bound=provider != "claudexor" or bool(account))
     window_route.pop("use_local", None)
-    window_ack = data.get("owner_acks", {}).get(evidence.route_fp)
+    window_ack = ce.stored_window_ack(data, evidence.route_fp, **window_route)
     return {"route": {**route, "provider": provider, "base_url": base_url, "options": options or None},
             "response_limit": response, "response_ceiling": ceiling, "window": window_projection(record, under_way=role == "main"),
             "window_route": {**window_route, "route_fp": evidence.route_fp},
-            "window_ack": bool(window_ack) and ce._ack_names_endpoint(window_ack, provider, window_route.get("base_url", ""))}
+            "window_ack": bool(window_ack)}
 
 
 def response_allowance(model: str, requested: int, *, use_local=False, model_role="", credential_profile_id=None,
