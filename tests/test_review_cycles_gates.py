@@ -408,6 +408,34 @@ def test_one_wave_is_counted_once_however_many_drives_hold_its_row(tmp_path):
     assert paid() == 3
 
 
+def test_a_canonical_note_stands_for_its_own_send_and_never_hides_another_one(tmp_path):
+    """Local attempt numbers are per drive: two paid sends of one task can share a number and a retry key on the
+    canonical drive and on its own drive. The canonical note of the own-drive send hides only that drive's row of it
+    (and a copy of its record elsewhere), never the other send: two waves, not one and not three."""
+    from ouroboros.review_cycles import note_paid_code_wave
+    from ouroboros.review_state import make_repo_key
+    from ouroboros.tools.commit_gate import count_paid_review_cycles
+
+    repo, canonical, fork = tmp_path / "repo", tmp_path / "data", tmp_path / "fork"
+    (repo / ".git").mkdir(parents=True)
+    own = canonical / "state" / "headless_tasks" / "root-1" / "data"
+    own.mkdir(parents=True)
+    ctx = types.SimpleNamespace(repo_dir=repo, drive_root=own, task_id="root-1", _current_review_tool_name="commit_reviewed",
+                                task_metadata={"budget_drive_root": str(canonical)})
+
+    def paid():
+        return count_paid_review_cycles(ctx, root_task_id="root-1")
+
+    _paid_row(canonical, "commit_reviewed", "root-1", 1, repo=repo, record="rl-canonical", started="2026-11-20T10:00:00+00:00")
+    _paid_row(own, "commit_reviewed", "root-1", 1, repo=repo, record="rl-own", started="2026-11-21T10:00:00+00:00")
+    assert paid() == 2
+    note_paid_code_wave(ctx, own, repo_key=make_repo_key(repo), tool_name="commit_reviewed", task_id="root-1", attempt=1)
+    assert paid() == 2, "the note of the own-drive send hides no other send under its local number"
+    _paid_row(fork, "commit_reviewed", "root-1", 1, repo=repo, record="rl-own", started="2026-11-21T12:00:00+00:00")
+    ctx.drive_root = fork  # the caller's drive holds a copy of the noted send's record, with its own copy time
+    assert paid() == 2, "a copy of the noted send's record is that send"
+
+
 def test_a_paid_commit_wave_on_a_tasks_own_drive_stays_counted_after_that_drive_is_retired(tmp_path):
     """The paid stamp of a commit wave on a task's own drive leaves one canonical fact: a Continue successor still
     counts the wave once its predecessor's drive is retired, a parent counts its child's, and the fact is no attempt

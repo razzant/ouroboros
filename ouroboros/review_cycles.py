@@ -245,8 +245,9 @@ def _code_waves(ctx: Any, root: str, tool: str) -> tuple[Dict[Any, Any], tuple[s
     ``note_paid_code_wave``'s row for a commit wave bought on a task's own drive), then, for rows older than those
     notes, from the calling drive and the retained own drives of the work's roots. One wave is counted once: by its
     review record where its row names one, else by its identity tuple (checkout, tool, task, attempt) with its retry
-    key and start, so a copy of a recorded wave is that wave while two real legacy waves in two checkouts stay two;
-    and never again from a drive whose wave was noted."""
+    key and start, so a copy of a recorded wave is that wave while two real legacy waves in two checkouts stay two.
+    A canonical note stands for its exact send only (identity tuple, retry key and start; its record where both name
+    one): its drive's own row is not counted again, while another send under the same local number stays another."""
     from ouroboros.review_ledger import ledger_root
     from ouroboros.review_state import AdvisoryReviewState, CommitAttemptRecord, _load_state_unlocked
     from ouroboros.review_state_records import _attempt_identity_tuple
@@ -271,21 +272,25 @@ def _code_waves(ctx: Any, root: str, tool: str) -> tuple[Dict[Any, Any], tuple[s
         key = str(drive.resolve(strict=False))
         if key not in states:
             states[key] = load(drive)
-    noted = [CommitAttemptRecord(ts="", commit_message="", status="reviewed", paid=True,
-                                 **{name: wave[name] for name in _PAID_WAVE_FIELDS if name in wave})
-             for wave in states[str(canonical)].paid_code_waves]
+    def counted(item: Any) -> bool:
+        return bool(item.paid) and item.root_task_id in roots and item.tool_name in CODE_REVIEW_TOOLS
+
+    def send(item: Any) -> tuple:  # one physical send: its local identity, retry key and start
+        return (*_attempt_identity_tuple(item), item.review_retry_key, item.started_ts)
+
+    notes = {send(note): note for note in (CommitAttemptRecord(ts="", commit_message="", status="reviewed", paid=True,
+                                                               **{name: wave[name] for name in _PAID_WAVE_FIELDS if name in wave})
+                                           for wave in states[str(canonical)].paid_code_waves) if counted(note)}
+    bound = {key: note.review_record_id for key, note in notes.items()}  # a note's send -> the record its row names
     waves: Dict[Any, Any] = {}
-    held: set = set()
-    for is_note, item in (*((True, item) for item in noted),
-                          *((False, item) for state in states.values() for item in state.attempts)):
-        if not item.paid or item.root_task_id not in roots or item.tool_name not in CODE_REVIEW_TOOLS:
+    for item in (item for state in states.values() for item in state.attempts if counted(item)):
+        key = send(item)
+        if key in bound and (not bound[key] or not item.review_record_id or bound[key] == item.review_record_id):
+            bound[key] = bound[key] or item.review_record_id  # its drive's own row of the noted send, not another one
             continue
-        local = (*_attempt_identity_tuple(item), item.review_retry_key)
-        if is_note:
-            held.add(local)
-        elif local in held:
-            continue  # its drive's own row of a wave already noted
-        waves.setdefault(("record", item.review_record_id) if item.review_record_id else (*local, item.started_ts), item)
+        waves.setdefault(("record", item.review_record_id) if item.review_record_id else key, item)
+    for key, record in bound.items():  # a noted send counts once, under its record where a row names one
+        waves.setdefault(("record", record) if record else key, notes[key])
     return waves, roots, unread
 
 
