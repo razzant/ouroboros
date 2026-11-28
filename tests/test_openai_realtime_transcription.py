@@ -282,3 +282,45 @@ def test_a_language_request_cancelled_before_its_write_is_never_sent(providers, 
         finally:
             await adapter.close()
     asyncio.run(run())
+
+
+ODD_SHAPES = [{"audio": None}, {"audio": "x"}, {"audio": {"input": None}}, {"audio": {"input": 3}},
+              {"audio": {"input": {"transcription": None}}}, {"audio": {"input": {"transcription": []}}}]
+
+
+@pytest.mark.parametrize("odd", ODD_SHAPES + [None, "x"])
+def test_echoes_of_an_unexpected_shape_are_not_confirmed_on_either_adapter(providers, odd):
+    """A null or non-object at each step of audio -> input -> transcription reads as "not confirmed" (the renewal
+    way), never as a failure of the reader."""
+    import importlib
+    live = importlib.import_module(providers["openai"].module.__name__ + ".live")
+    hint_echoed = providers["grok"].module.hint_echoed
+    session = odd if odd is None or isinstance(odd, str) else {"voice": "eve", **odd}
+    assert live.echoed_transcription(session) is None or not isinstance(live.echoed_transcription(session), dict)
+    for requested in ({"model": "gpt-4o-transcribe", "language": "ru"}, {"model": "gpt-4o-transcribe"}):
+        assert live.transcription_echoed(requested, live.echoed_transcription(session)) is False
+    assert hint_echoed("ru-RU", session) is False and hint_echoed(None, session) is False
+
+
+@pytest.mark.parametrize("odd", [None, [], "x"])
+def test_an_openai_echo_whose_transcription_is_not_an_object_keeps_the_call(providers, odd):
+    """Through the adapter: the language update reads as not applied and the call goes on."""
+    async def run():
+        wire = language_wire()
+        adapter = await opened(providers, wire)
+        downstream = wire.events.put_nowait  # after the recorded shaping: only the echo's transcription changes
+        def reshape(event):
+            if event.get("type") == "session.updated" and adapter.language_update is not None:
+                event = copy.deepcopy(event)
+                event["session"]["audio"]["input"]["transcription"] = odd
+            downstream(event)
+        wire.events.put_nowait = reshape
+        try:
+            update = asyncio.create_task(adapter.update_languages(("ru-RU",)))
+            await asyncio.sleep(0.01)
+            events = await asyncio.wait_for(adapter.receive(), 2)
+            assert not any(event.kind == "closed" for event in events) and not wire.closed
+            assert await asyncio.wait_for(update, 1) is None and adapter.renewal_ready
+        finally:
+            await adapter.close()
+    asyncio.run(run())

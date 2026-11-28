@@ -62,6 +62,13 @@ def transcription(languages):
     return config
 
 
+def echoed_transcription(session):
+    """audio -> input -> transcription of an echo; a step that is null or not an object reads as absent, never fails."""
+    for key in ("audio", "input", "transcription"):
+        session = session.get(key) if isinstance(session, dict) else None
+    return session
+
+
 def transcription_echoed(requested, echoed):
     # The echo carries the whole object with "prompt": null added; an omitted language reads back null.
     return isinstance(echoed, dict) and all(echoed.get(key) == requested.get(key) for key in ("model", "language"))
@@ -337,7 +344,7 @@ class OpenAISession(JsonSession):
             elif self.language_update is not None:
                 _, config, applied, done = self.language_update
                 self.language_update = None
-                taken = transcription_echoed(config, actual.get("audio", {}).get("input", {}).get("transcription"))
+                taken = transcription_echoed(config, echoed_transcription(actual))
                 if not done.done():
                     done.set_result(applied if taken else None)
         if kind == "conversation.item.done":

@@ -90,8 +90,9 @@ def hint_echoed(hint, session):
     """A live language echo confirms only with positive evidence (28.11.2026 probes): the transcription object carrying
     the requested hint, or for automatic detection the cleared object (xAI echoes a null hint as {}). An echo without
     audio, or without a session, confirms nothing."""
-    audio = session.get('audio') if isinstance(session, dict) else None
-    transcription = audio.get('input', {}).get('transcription') if isinstance(audio, dict) else None
+    transcription = session
+    for key in ('audio', 'input', 'transcription'):  # any step null or not an object: not confirmed, never a crash
+        transcription = transcription.get(key) if isinstance(transcription, dict) else None
     if not isinstance(transcription, dict):
         return False
     return transcription.get('language_hint') is None if hint is None else transcription.get('language_hint') == hint
