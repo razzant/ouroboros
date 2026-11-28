@@ -100,13 +100,15 @@ def test_three_versions_recover_sources_and_author_facts_in_every_delivery(stage
         from types import SimpleNamespace
 
         from ouroboros.context import _task_authority_projection
-        from ouroboros.review_history_view import review_context_updates, review_note_options
+        from ouroboros.review_history_view import REVIEW_CONTEXT_INDEX_KEY, review_context_updates, review_note_options
 
         env = SimpleNamespace(drive_root=own, budget_drive_root=str(drive), repo_dir=root)
         shown = _task_authority_projection(env, {"id": TASK})["commit_review_authority"]
         assert [r["review_record_id"] for r in shown[0]["dispute_history"]["rounds"]] == records
-        updates, identities = review_context_updates(ctx, families={"commit": str(root)})
-        assert identities["commit"] and all(rid in json.dumps(updates) for rid in records)
+        updates = review_context_updates(ctx, families={"commit": ""})
+        parts = [u[REVIEW_CONTEXT_INDEX_KEY] for u in updates if REVIEW_CONTEXT_INDEX_KEY in u]
+        assert [part.get("record") for part in parts] == [*records, None]  # one row per record, then the accounts
+        assert all(rid in json.dumps(updates) for rid in records)
         assert review_note_options(ctx)["entries"]
 
     # The newest exact link carries predecessors even without their hot attempt rows.

@@ -405,8 +405,8 @@ def review_settles(monkeypatch):
     def updates(ctx, *, families=None, messages=(), selection=None):
         pending = families if families is not None else getattr(ctx, "_pending_review_context", {})
         if not pending or any(row.get(REVIEW_CONTEXT_INDEX_KEY) == meta for row in messages):
-            return [], {}
-        return [{"role": "user", "content": "[Current review decisions] " + REFUTATION, REVIEW_CONTEXT_INDEX_KEY: dict(meta)}], {}
+            return []
+        return [{"role": "user", "content": "[Current review decisions] " + REFUTATION, REVIEW_CONTEXT_INDEX_KEY: dict(meta)}]
 
     monkeypatch.setattr("ouroboros.review_history_view.review_context_updates", updates)
 

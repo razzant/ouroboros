@@ -22,6 +22,7 @@ from ouroboros.tools.compact_context import _compact_context, record_context_vie
 from tests import _legacy_plan_shared as legacy
 from tests.test_main_authored_context import call
 from tests.test_review_view_integration import _three, _capture, _index, harness as _harness, staged_body as _staged_body
+from tests.test_review_history_view import record_view
 from tests.test_plan_dispute_history import _state, RATIONALE, OWNER_CHOICES
 
 harness = _harness
@@ -370,9 +371,11 @@ def test_an_old_settled_fail_outside_the_selected_group_survives_another_history
     after, receipt, _ = apply_local(ctx, _capture(ctx), FIRST, all_units=True, review_notes=[
         {"bound_decisions": group, "remark": "The closed experiment.", "reason": "I retained its useful conclusion separately from the unresolved parser."}])
     assert receipt["status"] == "applied"
-    shown = _index(after)[-1]
+    shown = record_view(after, records[0])  # the older record's own contribution keeps its FAIL in full
     assert "OPEN CRITIC REASON" in str(shown)
-    assert any(r["decision_kind"] == "actor_history_group" for r in shown["decision_rows"])
+    accounts = _index(after)[-1]  # the task accounts row holds the author's group once
+    assert any(r["decision_kind"] == "actor_history_group" for r in accounts["decision_rows"])
+    assert all(r["decision_kind"] != "actor_history_group" for r in shown["decision_rows"])
     prior = next(e for e in shown["addresses"].values() if e["read"].get("arguments", {}).get("ids") == [records[0]])
     assert "aggregate verdict FAIL" in prior["what"] and "rounds" not in shown
     assert [review_ledger.load_record(drive, rid) for rid in records] == canonical

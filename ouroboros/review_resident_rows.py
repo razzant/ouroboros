@@ -9,6 +9,11 @@ before the display, which rebuilds bindings from the visible decisions, recogniz
 out is written as that reader wrote it. The envelope alone decides how a row is read (``_resident_view``). Both
 shapes are one identity (family, root) (``_review_index_identity``), and every copy but the newest of an identity is
 superseded host state (``obsolete_review_index_positions``) that the host retires at its rewrite boundaries.
+
+The change family is the task's one dispute (owner 6A, 09.10) kept as parts (``change_parts``): one row per review
+record and one task accounts row, each in an envelope (``contribution``, no ``repo_root``, no ``checkout``) that no
+reader from before parts recognizes, so a rolled-back reader never retires records as copies of one row. A
+whole-checkout change row written before parts is superseded once the parts standing after it represent what it holds.
 Transcript identity only: nothing here reads producer state, so the renewal, the physical cut, the departure and the
 facts row read rows without the projection.
 """
@@ -120,15 +125,42 @@ def _resident_view(row: Mapping[str, Any]) -> Mapping[str, Any]:
     return _expanded_view(current) if _compact_envelope(row.get(REVIEW_CONTEXT_INDEX_KEY)) else current
 
 
+def change_parts(mandatory: Mapping[str, Any]) -> list[tuple[str, dict]]:
+    """The task's change dispute as resident parts, in the producer's order: ``(record id, part)`` for each review
+    record (its round and its own decisions), then ``("", accounts)``: every other field (task-wide status and gaps,
+    author groups, rounds and decisions no record owns, unknown fields). Nothing is dropped: the parts together hold
+    the mandatory part."""
+    rounds: dict = {}
+    for wave in mandatory.get("rounds") or []:
+        rid = wave.get("review_record_id") if isinstance(wave, Mapping) else None
+        rounds.setdefault(rid if isinstance(rid, str) and rid else "", []).append(wave)
+    rows: dict = {}
+    for row in mandatory.get("decision_rows") or []:
+        rid = row.get("review_record_id") if isinstance(row, Mapping) else None
+        own = isinstance(rid, str) and rid and rid in rounds and row.get("decision_kind") != "actor_history_group"
+        rows.setdefault(rid if own else "", []).append(row)
+    accounts = {key: value for key, value in mandatory.items() if key not in ("rounds", "decision_rows")}
+    accounts.update(rounds=rounds.pop("", []), decision_rows=rows.pop("", []))
+    return [*((rid, {"rounds": waves, "decision_rows": rows.get(rid, [])}) for rid, waves in rounds.items()),
+            ("", accounts)]
+
+
 def _review_index_identity(row: dict) -> tuple[str, str] | None:
     """``(family, root)`` of a valid resident row, in either shape: the ``repo_root`` a row without the display
     names, or the ``checkout`` of a row in the display envelope (``_compact_envelope``), so the two shapes supersede
-    each other; any other tag is an unknown row, never retired."""
+    each other; ``("commit", "record:<id>")`` and ``("commit", "accounts")`` for the change dispute's parts
+    (``contribution``); any other tag is an unknown row, never retired."""
     meta, text = row.get(REVIEW_CONTEXT_INDEX_KEY), row.get("content")
     if (not isinstance(meta, dict) or meta.get("family") not in {"plan", "commit"} or not _hash(meta.get("sha256"))
             or not isinstance(text, str)
             or meta.get("visible_sha256") != hashlib.sha256(text.encode("utf-8")).hexdigest()):
         return None
+    part = meta.get("contribution")
+    if part is not None:
+        record = meta.get("record")
+        if meta["family"] == "commit" and part == "record" and isinstance(record, str) and record:
+            return "commit", "record:" + record
+        return ("commit", "accounts") if meta["family"] == "commit" and part == "accounts" else None
     if _compact_envelope(meta):
         root = meta.get("checkout")
     elif "display" not in meta:
@@ -138,9 +170,28 @@ def _review_index_identity(row: dict) -> tuple[str, str] | None:
     return (meta["family"], root) if isinstance(root, str) else None
 
 
+def _whole_checkout(identity: tuple[str, str]) -> bool:
+    """A change row written before parts: one checkout's whole dispute."""
+    return identity[0] == "commit" and identity[1] != "accounts" and not identity[1].startswith("record:")
+
+
+def _covered(messages: Sequence[dict], at: int, latest: Mapping[tuple, int]) -> bool:
+    """The whole-checkout row at ``at`` is represented once a part of every record it holds and the task accounts
+    stand after it. An unreadable or unknown shape never is."""
+    if latest.get(("commit", "accounts"), -1) <= at:
+        return False  # no reading of the row before parts follow it
+    try:
+        records = {str(row["review_record_id"]) for row in _resident_view(messages[at])["decision_rows"]
+                   if row.get("decision_kind") != "actor_history_group"}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return False
+    return all(latest.get(("commit", "record:" + rid), -1) > at for rid in records)
+
+
 def obsolete_review_index_positions(messages: Sequence[dict]) -> tuple[int, ...]:
-    """The superseded copies of the resident review row: every valid copy of one
-    (family, root) identity (``_review_index_identity``) except the newest in ``messages``, as sorted positions.
+    """The superseded copies of the resident review rows, as sorted positions: every valid copy of one identity
+    (``_review_index_identity``) except the newest in ``messages``, and a whole-checkout change row from before parts
+    once the parts after it represent it (``_covered``).
 
     The newest copy is never named; a row whose visible text no longer matches its
     binding is unknown and stays whole. Superseded copies are typed host state: the
@@ -156,4 +207,6 @@ def obsolete_review_index_positions(messages: Sequence[dict]) -> tuple[int, ...]
             if identity in latest:
                 obsolete.append(latest[identity])
             latest[identity] = index
+    obsolete += [index for identity, index in latest.items()
+                 if _whole_checkout(identity) and _covered(messages, index, latest)]
     return tuple(sorted(obsolete))

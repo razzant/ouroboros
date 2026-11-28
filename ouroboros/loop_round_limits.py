@@ -550,7 +550,7 @@ def _run_round_compaction(messages: List[Dict[str, Any]], ctx: _CompactionRoundC
     # also covers a typed producer notification published outside a tool batch.
     if getattr(ctx.tools._ctx, "_pending_review_context", None):
         from ouroboros.review_history_view import review_context_updates
-        updates, _ = review_context_updates(ctx.tools._ctx, messages=messages)
+        updates = review_context_updates(ctx.tools._ctx, messages=messages)
         messages = [*messages, *updates]
         ctx.tools._ctx._pending_review_context = {}
     if not authored:  # an authored view retires host rows in its own checkpointed fold

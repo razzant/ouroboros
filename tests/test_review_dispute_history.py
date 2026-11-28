@@ -489,16 +489,18 @@ def test_an_unreadable_review_state_is_a_named_gap_beside_the_supplied_history(t
         assert said in unreadable and said in readable
 
 
-def test_a_record_with_one_decision_keeps_the_full_row_an_older_reader_binds(tmp_path):
-    """A review record with no seat and one author decision repeats nothing (its subject appears once), so its
-    resident row is the full writer's row, exactly what the reader before the display wrote, and that reader binds
-    its reference."""
+def test_a_record_with_one_decision_is_one_full_part_whose_reference_binds_from_the_row(tmp_path):
+    """A review record with no seat and one author decision repeats nothing (its subject appears once), so its part
+    of the change dispute is written in full (no display flag) beside the task accounts, and its reference binds from
+    the row alone. A reader from before parts recognizes neither row: after a rollback it retires none of them and
+    resolves references from its own capture (the disclosed downgrade limit)."""
     import json
 
     from ouroboros import review_ledger as ledger
     from ouroboros.review_history import review_dispute_history
-    from ouroboros.review_history_view import REVIEW_CONTEXT_INDEX_KEY, capture_review_history_messages, project_review_history
-    from tests.test_review_index_row import _old_index_bindings, _old_index_message, _old_review_index_identity
+    from ouroboros.review_history_view import REVIEW_CONTEXT_INDEX_KEY, _index_bindings, capture_review_history_messages
+    from ouroboros.review_resident_rows import _resident_view, _review_index_identity
+    from tests.test_review_index_row import _old_review_index_identity
     from tests.test_review_ledger import _facts
 
     facts = _facts([], blocked=True, block_reason="review_not_performed", dispatch_refusal={"reason": "No reviewer reached"})
@@ -509,12 +511,15 @@ def test_a_record_with_one_decision_keeps_the_full_row_an_older_reader_binds(tmp
                                      previous_records=[stored["record_id"]])
     assert stored["rows"] == [] and [row["decision_kind"] for row in history["decision_rows"]] == ["author_decision"]
     _, captured = capture_review_history_messages(
-        {"commit_review_authority": [{"repo_root": "/nowhere", "dispute_history": history}]}, task_id="task-1")
-    row = next(message for message in captured if REVIEW_CONTEXT_INDEX_KEY in message)
-    assert row == _old_index_message(project_review_history(history)["mandatory"], "commit", "/nowhere", task_id="task-1")
+        {"commit_review_authority": [{"repo_root": "", "dispute_history": history}]}, task_id="task-1")
+    rows = [message for message in captured if REVIEW_CONTEXT_INDEX_KEY in message]
+    assert [_review_index_identity(row) for row in rows] == [("commit", "record:" + stored["record_id"]),
+                                                             ("commit", "accounts")]
+    row = rows[0]
     current = json.loads(row["content"].partition("\n")[2])["current"]
-    assert _old_review_index_identity(row) == ("commit", "/nowhere") and "subject" in current["decision_rows"][0]
-    assert set(_old_index_bindings(current)) == {current["decision_rows"][0]["decision_ref"]}
+    assert "display" not in row[REVIEW_CONTEXT_INDEX_KEY] and "subject" in current["decision_rows"][0]
+    assert set(_index_bindings(_resident_view(row))) == {current["decision_rows"][0]["decision_ref"]}
+    assert all(_old_review_index_identity(r) is None for r in rows)
 
 
 def test_an_authors_group_on_a_record_unreadable_now_stays_a_stated_gap(tmp_path):
@@ -563,3 +568,150 @@ def test_an_authors_group_on_a_record_unreadable_now_stays_a_stated_gap(tmp_path
     finally:
         offline.rename(path)
     assert groups() == (False, 1, [])
+
+
+# ------------------------------------------------- one dispute per task, every checkout
+
+
+def _marked(marker):
+    """The golden seat's answer with ``marker`` as its first finding's reason."""
+    import json
+
+    def answer(request, slot, actor, **_kwargs):
+        value = json.loads(actor.raw_text)
+        change = value if isinstance(value, list) else value["change"]
+        (change or value["coupling"])[0]["reason"] = f"{marker} from {slot.slot_id}"
+        actor.raw_text = json.dumps(value)
+        return actor
+    return answer
+
+
+def test_one_task_on_two_checkouts_and_another_repository_is_one_dispute_and_a_sibling_stays_out(tmp_path, monkeypatch):
+    """Owner 6A (09.10): one dispute for every round of this task, the same for author and reviewers. A review of a
+    second copy of the repository and one of another repository, both by this task, show their seats the earlier
+    copy's findings, rebuttal and the author's decision; each new record succeeds only its own checkout's series,
+    so the core record stays current beside them, and the automatic comparison names only that series. A sibling
+    task's review of the same repository never joins: named by ``since_review`` it is compared, never imported.
+    The author's note options and a cold capture reach every checkout's record, also one whose attempt row is gone."""
+    import json
+    from types import SimpleNamespace
+
+    from ouroboros import review_ledger
+    from ouroboros.context import _task_authority_projection
+    from ouroboros.review_history import review_dispute_history
+    from ouroboros.review_history_view import decision_entries, review_note_options
+    from ouroboros.review_state import load_state, save_state
+    from ouroboros.tools.registry import ToolContext
+    from ouroboros.tools.review_change import run_review_change
+    from tests import _contributor_packet_shared as shared
+    from tests.test_review_change_end_to_end import _brief_text, _foreign_project
+
+    ctx, project = _foreign_project(tmp_path, monkeypatch)
+    monkeypatch.setenv("OUROBOROS_REVIEW_MAX_CYCLES", "10")
+
+    def on(root, task=ctx.task_id):
+        return ToolContext(repo_dir=ctx.repo_dir, system_repo_dir=ctx.system_repo_dir, drive_root=ctx.drive_root,
+                           workspace_root=root, workspace_mode="external", task_id=task)
+
+    def review(context, marker, briefs=None, **ask):
+        _recording_seam(monkeypatch, briefs if briefs is not None else [], [], answer=_marked(marker))
+        return run_review_change(context, subject="index", goal="Bump", scope="the change", **ask)
+
+    (project / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    shared.git(project, "add", "app.py")
+    core = review(ctx, "CORE_FINDING", review_rebuttal="CORE_REBUTTAL_WORDS")["record_id"]
+    review_ledger.note_author_decision(ctx.drive_root, core, {"disposition": "rejected",
+                                                              "rationale": "CORE_AUTHOR_RATIONALE"})
+    sibling = review(on(project, "task-sibling"), "SIBLING_FINDING")["record_id"]
+
+    copy = (tmp_path / "work" / "copy").resolve()
+    shared.git(project, "worktree", "add", "-q", "--detach", str(copy))
+    (copy / "app.py").write_text("VALUE = 3\n", encoding="utf-8")
+    shared.git(copy, "add", "app.py")
+    copy_briefs: list = []
+    second = review(on(copy), "COPY_FINDING", copy_briefs)["record_id"]
+
+    hub = (tmp_path / "work" / "hub").resolve()
+    hub.mkdir()
+    shared.git(hub, "init", "-q")
+    (hub / "x.py").write_text("X = 1\n", encoding="utf-8")
+    shared.git(hub, "add", "-A")
+    shared.git(hub, "commit", "-q", "-m", "base")
+    shared.git(hub, "remote", "add", "origin", "https://example.com/third-party/hub.git")
+    (hub / "x.py").write_text("X = 2\n", encoding="utf-8")
+    shared.git(hub, "add", "x.py")
+    hub_briefs: list = []
+    third = review(on(hub), "HUB_FINDING", hub_briefs, since_review=sibling)["record_id"]
+
+    for briefs, earlier in ((copy_briefs, ("CORE_FINDING",)), (hub_briefs, ("CORE_FINDING", "COPY_FINDING"))):
+        assert briefs
+        for brief in briefs:
+            text = _brief_text(brief)
+            for said in (*earlier, "CORE_REBUTTAL_WORDS", "CORE_AUTHOR_RATIONALE", core):
+                assert said in text, (brief["slot_id"], said)
+            assert "SIBLING_FINDING" not in text, "another task's rounds never join"
+    inputs = {rid: review_ledger.load_record(ctx.drive_root, rid)["brief"]["dispute_input"] for rid in (second, third)}
+    assert inputs[second]["previous_records"] == [] and inputs[second]["presented_records"] == [core]
+    assert inputs[third]["previous_records"] == [] and inputs[third]["presented_records"] == [core, second]
+    assert inputs[second].get("comparison") is None  # no automatic diff against another checkout's record
+    [named] = inputs[third]["comparison"]["anchors"]
+    assert (named["review_record_id"], named["named"]) == (sibling, True) and "findings" not in named
+
+    history = review_dispute_history(drive_root=ctx.drive_root, repo_root=None, task_id=ctx.task_id)
+    assert [r["review_record_id"] for r in history["rounds"]] == [core, second, third]
+    assert history["record_heads"] == [core, second, third]
+    assert {row["history_role"] for row in history["decision_rows"] if row.get("review_record_id") == core} <= {
+        "current", "open"}, "seeing a record demotes nothing"
+    assert review_dispute_history(drive_root=ctx.drive_root, repo_root=copy, task_id=ctx.task_id)["record_heads"] == [second]
+
+    options = review_note_options(ctx)["entries"]  # ctx.repo_dir is the body, not any reviewed checkout
+    reached = {json.dumps(entry["bound_decision"], sort_keys=True) for entry in options if entry["bound_decision"]}
+    for rid in (core, second, third):
+        rows = [row for row in history["decision_rows"] if row.get("review_record_id") == rid]
+        bound = [entry["bound_decision"] for entry in decision_entries({"decision_rows": rows}) if entry["bound_decision"]]
+        assert bound and all(json.dumps(binding, sort_keys=True) in reached for binding in bound), rid
+
+    # Cold: the copies' attempt rows are gone; the ledger index still names this task's three records.
+    state = load_state(ctx.drive_root)
+    state.attempts = [a for a in state.attempts if a.review_record_id not in (second, third)]
+    save_state(ctx.drive_root, state)
+    env = SimpleNamespace(drive_root=ctx.drive_root, budget_drive_root=None, repo_dir=ctx.repo_dir)
+    [shown] = _task_authority_projection(env, {"id": ctx.task_id})["commit_review_authority"]
+    assert [r["review_record_id"] for r in shown["dispute_history"]["rounds"]] == [core, second, third]
+    ordinary = review_dispute_history(drive_root=ctx.drive_root, repo_root=None, task_id=ctx.task_id)
+    assert [r["review_record_id"] for r in ordinary["rounds"]] == [core]  # an ordinary update reads attempts only
+    named = review_dispute_history(drive_root=ctx.drive_root, repo_root=None, task_id=ctx.task_id, include_records=[third])
+    assert [r["review_record_id"] for r in named["rounds"]] == [core, third]  # ... and the records it names
+
+
+def test_a_rejoin_renders_exactly_the_records_its_seats_were_shown_and_a_pre_update_wave_its_own_series(tmp_path):
+    """A paid wave's pinned membership: with ``presented_records`` its rejoin shows those records even after the
+    task's dispute grew; a wave pinned before that field keeps the reading it was dispatched with (its own
+    checkout's series), never today's task-wide world."""
+    from types import SimpleNamespace
+
+    from ouroboros import review_ledger as ledger
+    from ouroboros.review_history import prepare_history
+    from tests.test_review_ledger import BOTH, _facts, _raw
+
+    def record(root, task="task-1"):
+        rid = ledger.write_record(tmp_path, ledger.build_commit_gate_record(
+            _facts([_raw("ok", "m1", parts=BOTH, raw_text="Answer\nEND")]), drive_root=tmp_path))["record_id"]
+        ledger.revise_record(tmp_path, rid, lambda r: {**r, "task_id": task, "subject": {**r["subject"], "root": str(root)}})
+        return rid
+
+    here, there = tmp_path / "here", tmp_path / "there"
+    here.mkdir()
+    there.mkdir()
+    older, other, later = record(here), record(there), record(there)
+    wave = record(here)
+
+    def rejoin(inputs):
+        ledger.revise_record(tmp_path, wave, lambda r: {**r, "brief": {**r["brief"], "dispute_input": inputs}})
+        ctx = SimpleNamespace(drive_root=tmp_path, task_id="task-1", repo_dir=here, _current_review_record_id=wave,
+                              _review_reconcile_only=True, _current_review_attempt_number=0)
+        return [r["review_record_id"] for r in prepare_history(ctx, None, "")["rounds"]]
+
+    assert rejoin({"previous_records": [older], "presented_records": [older, other], "gaps": []}) == [older, other]
+    assert later not in rejoin({"previous_records": [older], "presented_records": [older, other], "gaps": []})
+    assert rejoin({"previous_records": [older], "gaps": []}) == [older]  # pre-Update: its own checkout's series

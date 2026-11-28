@@ -1470,7 +1470,7 @@ def process_tool_results(
     if ctx is not None and getattr(ctx, "_pending_review_context", None):
         from ouroboros.review_history_view import review_context_updates
         review_pending = dict(ctx._pending_review_context)
-        review_updates, _ = review_context_updates(ctx, families=review_pending, messages=messages)
+        review_updates = review_context_updates(ctx, families=review_pending, messages=messages)
     from ouroboros.tools.owner_delivery import pending_owner_dialogue, acknowledge_owner_dialogue
     dialogue_updates = pending_owner_dialogue(ctx)
     # Eviction sees old + new images on one private candidate. Adopt that exact

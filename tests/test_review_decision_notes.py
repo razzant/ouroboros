@@ -17,6 +17,7 @@ from ouroboros.tools.compact_context import _compact_context, record_context_vie
 from tests import _legacy_plan_shared as legacy
 from tests.test_plan_dispute_history import _state
 from tests.test_review_view_integration import _apply, _capture, _index, harness as _harness, staged_body as _staged_body
+from tests.test_review_history_view import record_view
 
 harness, staged_body = _harness, _staged_body
 
@@ -197,7 +198,7 @@ def test_structured_critic_answer_shrinks_known_mirrors_but_keeps_typed_ids(stag
     assert canonical['verdict']['aggregate'] == ('FAIL' if severity == 'critical' else 'PASS')
     assert any(LONG in review_ledger.read_source(ctx.drive_root, TASK, seat['response']['source']).decode('utf-8')
                for seat in history['rounds'][0]['reviewers'] if seat.get('response'))
-    shown = _index(after)[-1]
+    shown = record_view(after, rid)
     # The record's exact answers and verdict mirrors are behind its one address; each seat's part keeps its
     # typed identity and recorded statuses in its decision row beside the actor's note.
     (entry,) = [e for e in shown['addresses'].values() if e['read'].get('tool') == 'query_data']
@@ -290,7 +291,9 @@ def test_ordinary_note_discloses_full_decisions_and_lost_selection_restores_them
     sub = harness.install({})
     after, receipt, _ = _apply(ctx, _capture(ctx))
     assert receipt['status'] == 'applied' and LONG in str(after)
-    assert not receipt['review_notes']['applied'] and receipt['review_notes']['unshortened']
+    # A fold that names no decision builds no option list (inspect lists them): every decision stays full.
+    assert 'review_notes' not in receipt
+    assert all(e['representation'] == 'full' for e in view.review_note_options(ctx)['entries'])
     short, receipt, _ = _apply(ctx, after, review_notes=notes_for(ctx))
     assert receipt['status'] == 'applied' and LONG not in str(short)
     ref = receipt['selected_review_history_view']['source_ref']

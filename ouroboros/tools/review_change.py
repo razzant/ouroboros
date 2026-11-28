@@ -803,7 +803,8 @@ def _settle(ctx: ToolContext, wave: _Wave, facts: Dict[str, Any], outcome: Dict[
     result["durable"] = durable
     if wave.request.surface not in SINGLE_QUESTION:
         from ouroboros.review_history_view import queue_review_history_context
-        queue_review_history_context(ctx, family="commit", repo_root=wave.root)
+        queue_review_history_context(ctx, family="commit", repo_root=wave.root,
+                                     record_id=str(payload.get("record_id") or ""))
     return result
 
 
