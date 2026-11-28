@@ -8,9 +8,17 @@ import { documentScope, provenScope, dropPaintedPreviews } from './chat_preview.
  * the next open; `send(..., {queue: false})` skips the queue. A watchdog checks
  * every 10 s and closes a socket that has delivered no inbound message for 45 s,
  * which enters the normal reconnect path. That close carries WATCHDOG_CLOSE_CODE
- * and a reason the core records field by field (gateway/ws.py): the silence, the
- * gap since the watchdog's previous tick (far above 10 s: this page's timers were
- * suspended) and whether the page was hidden; nothing else.
+ * and a reason the core records field by field (gateway/ws.py): the silence and
+ * whether the page was hidden when it closes, and the gap between the tick that
+ * found the silence and the tick before it (far above 10 s: this page's timers
+ * were suspended); nothing else. A hidden page first waits WATCHDOG_WAKE_GRACE_MS,
+ * since a runtime that suspended it runs the check on waking before the frames
+ * received meanwhile: a frame within the wait keeps the socket, and a wait that
+ * itself ran late (the page slept again) leaves the verdict to the next tick. A
+ * second overdue wait with no frame since the first one's wake closes it, assuming
+ * frames could arrive between them: true where only timers are throttled; a
+ * suspending runtime that hands over no frame on two consecutive short wakes is
+ * closed too, never a socket the 45 s rule alone would keep.
  * Panic returns `intercepted`: an emergency control, never a sent chat or queued submission.
  *
  * A scoped document names its own profile on chat frames. Its current socket's first
@@ -40,11 +48,21 @@ const POST_OPEN_RETRY_MAX_MS = 30000;
 const WATCHDOG_TICK_MS = 10000;
 const WATCHDOG_SILENCE_MS = 45000;
 export const WATCHDOG_CLOSE_CODE = 4408;
+// How long a hidden page that woke into that silence waits before judging: the frames received
+// while it slept are already in its receive buffer and need only its next turns.
+const WATCHDOG_WAKE_GRACE_MS = 2000;
+
+// The longest duration the core keeps: ten digits (gateway/ws.py `_WATCHDOG_REASON_FIELDS`); it drops a longer one.
+const WATCHDOG_REASON_MAX_MS = 9_999_999_999;
 
 /** The watchdog's close reason: three bounded integers, well under the 123-byte limit. */
 export function watchdogCloseReason(silentMs, tickGapMs, hidden) {
-    return `silent_ms=${Math.max(0, Math.round(silentMs))} tick_gap_ms=${Math.max(0, Math.round(tickGapMs))} `
-        + `hidden=${hidden ? 1 : 0}`;
+    const ms = value => Math.min(WATCHDOG_REASON_MAX_MS, Math.max(0, Math.round(value)));
+    return `silent_ms=${ms(silentMs)} tick_gap_ms=${ms(tickGapMs)} hidden=${hidden ? 1 : 0}`;
+}
+
+function pageHidden(doc = globalThis.document) {
+    return doc?.hidden === true || doc?.visibilityState === 'hidden';
 }
 
 /**
@@ -133,6 +151,8 @@ export class WS {
         // its late resolution belongs to a dead episode and discard itself.
         this._recoveryEpisode = 0;
         this._watchdogTimer = null;
+        this._watchdogGraceTimer = null;  // a hidden page's one pending wait after waking into silence
+        this._watchdogUnprovenWake = null;  // the wake of the earliest late wait that saw no frame, unanswered
         this._recoveryHealthyProbes = 0;
         this._recoveryReloadFired = false;
         // Socket attempts started; how many had started when the core first answered in the current
@@ -198,6 +218,11 @@ export class WS {
             clearInterval(this._watchdogTimer);
             this._watchdogTimer = null;
         }
+        if (this._watchdogGraceTimer) {
+            clearTimeout(this._watchdogGraceTimer);
+            this._watchdogGraceTimer = null;
+        }
+        this._watchdogUnprovenWake = null;
     }
 
     _freshWindowUrl(reason = '') {
@@ -335,16 +360,46 @@ export class WS {
             if (this.ws !== socket || socket.readyState !== WebSocket.OPEN) return;
             const silent = now - this._lastMessageAt;
             if (silent < WATCHDOG_SILENCE_MS) return;
-            console.warn('WebSocket watchdog forcing reconnect after stale inbound stream');
-            const doc = globalThis.document;
-            const hidden = doc?.hidden === true || doc?.visibilityState === 'hidden';
-            // A runtime that refuses the reason still sends the code; one that refuses both closes plainly.
-            try { socket.close(WATCHDOG_CLOSE_CODE, watchdogCloseReason(silent, tickGap, hidden)); } catch {
-                try { socket.close(WATCHDOG_CLOSE_CODE); } catch {
-                    try { socket.close(); } catch {}
-                }
+            if (!pageHidden()) {
+                this._closeSilent(socket, silent, tickGap, false);
+            } else if (!this._watchdogGraceTimer) {
+                this._watchdogGraceTimer = setTimeout(() => {
+                    this._watchdogGraceTimer = null;
+                    this._judgeAfterWake(socket, now, tickGap);
+                }, WATCHDOG_WAKE_GRACE_MS);
             }
         }, WATCHDOG_TICK_MS);
+    }
+
+    /** The end of a hidden page's wait: a frame since it woke keeps the socket. A wait that ran more than one grace
+     *  late (the page slept again before it could read) leaves the verdict to the next tick, unless an earlier late
+     *  wait has had no frame since its own wake either. Closing on two overdue, unanswered waits assumes frames could
+     *  arrive between them: true where only timers are throttled (messages arrive on time); a suspending runtime that
+     *  hands over no frame on two consecutive short wakes is closed too, never a socket the 45 s rule would keep.
+     *  Otherwise nothing arrived: close, with the silence and visibility of now and the tick gap that started this
+     *  wait. */
+    _judgeAfterWake(socket, wokeAt, tickGap) {
+        if (this.ws !== socket || socket.readyState !== WebSocket.OPEN) return;
+        if (this._lastMessageAt >= wokeAt) return;
+        const now = Date.now();
+        if (now - wokeAt > 2 * WATCHDOG_WAKE_GRACE_MS) {
+            const unproven = this._watchdogUnprovenWake;
+            if (unproven === null || this._lastMessageAt >= unproven) {
+                this._watchdogUnprovenWake = wokeAt;
+                return;
+            }
+        }
+        this._closeSilent(socket, now - this._lastMessageAt, tickGap, pageHidden());
+    }
+
+    _closeSilent(socket, silent, tickGap, hidden) {
+        console.warn('WebSocket watchdog forcing reconnect after stale inbound stream');
+        // A runtime that refuses the reason still sends the code; one that refuses both closes plainly.
+        try { socket.close(WATCHDOG_CLOSE_CODE, watchdogCloseReason(silent, tickGap, hidden)); } catch {
+            try { socket.close(WATCHDOG_CLOSE_CODE); } catch {
+                try { socket.close(); } catch {}
+            }
+        }
     }
 
     _scheduleReconnect() {
