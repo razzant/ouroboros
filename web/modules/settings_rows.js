@@ -88,7 +88,7 @@ export const ROWS = [
         more: 'After the last one it may still correct its work. Counts paid review waves, a failed one included: result review '
             + 'per task; code review per task with its subtasks, across every copy and repository it reviews (a change review '
             + 'and a commit review spend the same count, and Continue carries it on); skill review per task or snapshot. '
-            + 'Collecting and replaying a review is free. ∞ removes the count; deadlines and budgets still apply.',
+            + 'Collecting and replaying a review is free. ∞ removes the ceiling (waves are still counted); deadlines and budgets still apply.',
         control: { kind: 'strip', options: [{ value: '1', label: '1' }, { value: '2', label: '2' }, { value: '3', label: '3' },
             { value: '5', label: '5' }, { value: 'unlimited', label: '∞' }] },
         aliases: ['Paid review rounds for one change', 'no limit', 'unlimited'],

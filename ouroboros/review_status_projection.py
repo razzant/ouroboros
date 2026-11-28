@@ -394,6 +394,26 @@ def _attempt_records_reviewer_evidence(attempt: Any) -> bool:
     return False
 
 
+def _spent_allowance_words(attempt: Any, projection: Dict[str, Any]) -> str:
+    """A recorded exhaustion, in the past tense and in its own kind's words: a result or skill row keeps its own count
+    and never points to the code allowance. Present guidance only when the code allowance this status carries is
+    spent now (an unlimited or raised cap shows what is left instead)."""
+    if getattr(attempt, "tool_name", "") in ("review_result", "review_skill"):
+        return ("The paid allowance of this kind of review was spent when this attempt was refused "
+                "(OUROBOROS_REVIEW_MAX_CYCLES; it keeps its own count).")
+    spent = ("The paid code-review allowance was spent when this attempt was refused (OUROBOROS_REVIEW_MAX_CYCLES; one "
+             "allowance per work, across its checkouts, copies, repositories and Continue episodes).")
+    fact = projection.get("code_review_allowance") or {}
+    if not fact:
+        return spent
+    remaining = fact.get("remaining")
+    if remaining == 0:
+        return (f"{spent} It is spent now (code_review_allowance): decide whether what was reviewed is enough: finish, "
+                "or land with a plain statement of what was not reviewed.")
+    bound = "at most " if fact.get("floor") and isinstance(remaining, int) else ""
+    return f"{spent} code_review_allowance now: remaining {bound}{remaining}."
+
+
 def _review_status_message(projection: Dict[str, Any]) -> str:
     ca = projection.get("selected_attempt")
     current = f"Current advisory: {projection['effective_status']}"
@@ -434,10 +454,7 @@ def _review_status_message(projection: Dict[str, Any]) -> str:
             "overlap_guard": "Another reviewed attempt is still active. Wait or expire it before retrying.",
             "attempt_cap_reached": "The same staged diff was review-blocked repeatedly. Change the diff or rebut via review_rebuttal.",
             "identical_diff_refused": "This exact staged diff was already review-blocked. Change the diff or supply a NEW review_rebuttal (identical bytes are never re-reviewed for pay).",
-            "review_cycles_exhausted": ("The paid review allowance is spent (OUROBOROS_REVIEW_MAX_CYCLES; code review has one allowance per "
-                                        "work, across its checkouts, copies, repositories and Continue episodes: code_review_allowance). "
-                                        "Decide whether what was reviewed is enough: finish, or land with a plain statement of what "
-                                        "was not reviewed."),
+            "review_cycles_exhausted": _spent_allowance_words(ca, projection),
             "review_subject_binding_mismatch": "The reviewed managed subject is not the tree this commit would write. Re-stage the intended candidate and retry so review and commit describe the same tree.",
         }
         label = "BLOCKED" if ca.status == "blocked" else "FAILED"
