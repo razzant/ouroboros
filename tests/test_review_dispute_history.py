@@ -767,3 +767,36 @@ def test_a_code_wave_succeeds_only_the_code_records_of_its_own_checkout_whicheve
     assert result_wave["previous_records"] == [background["result"]] and "comparison" not in result_wave
     gate = prepared("commit_reviewed")
     assert gate["previous_records"] == [later] and gate["comparison"]  # compared (here: a stated gap without Git)
+
+
+def test_a_damaged_index_row_is_a_stated_gap_of_cold_discovery_and_a_task_without_an_index_is_plain_emptiness(tmp_path):
+    """Astra R4, both directions. A record named only in the index (no attempt row), whose index rows sit in a rotated
+    segment beside a damaged row, is found and the damaged row is a stated gap of the cold read (never memoized as a
+    complete read: asked again, the gap stays); the same index whole gives no gap. A task with no index at all, and
+    a task without reviews in a whole index, are plain emptiness."""
+    from ouroboros import review_ledger as ledger
+    from ouroboros.review_history import review_dispute_history
+    from tests.test_review_ledger import BOTH, _facts, _raw
+
+    assert review_dispute_history(drive_root=tmp_path, repo_root=None, task_id="task-1", discover=True)["gaps"] == []
+    rid = ledger.write_record(tmp_path, ledger.build_commit_gate_record(
+        _facts([_raw("s1", "m1", parts=BOTH, raw_text="Answer")]), drive_root=tmp_path))["record_id"]
+    hot = ledger.index_path(tmp_path)
+    segment = hot.with_name("index.20261101T000000.jsonl")
+    segment.write_text(hot.read_text(encoding="utf-8"), encoding="utf-8")  # rotated: the hot index is empty now
+    hot.write_text("", encoding="utf-8")
+
+    def cold(task="task-1"):
+        return review_dispute_history(drive_root=tmp_path, repo_root=None, task_id=task, discover=True)
+    whole = cold()
+    assert [r["review_record_id"] for r in whole["rounds"]] == [rid]
+    assert not [g for g in whole["gaps"] if "index" in g["reason"]]
+    segment.write_text(segment.read_text(encoding="utf-8") + "{not json\n", encoding="utf-8")
+    for _ in range(2):  # asked again, the partial read is not taken for a complete one
+        damaged = cold()
+        assert [r["review_record_id"] for r in damaged["rounds"]] == [rid] and damaged["status"] == "source_unavailable"
+        assert [g["reason"] for g in damaged["gaps"] if "index" in g["reason"]] == [
+            "the review ledger index was read in part (malformed_jsonl): a record named only in a damaged row is "
+            "missing here"]
+    segment.write_text(segment.read_text(encoding="utf-8").replace("{not json\n", ""), encoding="utf-8")
+    assert not [g for g in cold()["gaps"] if "index" in g["reason"]] and cold("task-without-reviews")["gaps"] == []

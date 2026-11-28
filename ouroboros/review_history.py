@@ -55,29 +55,33 @@ def _attempts(drive_root: Any, repo_root: Any, task_id: str, attempts_root: Any 
 
 # Review records that belong to a task's change dispute: every ledger surface but the plan family's intentions.
 _PLAN_SURFACES = frozenset({"intention"})
-_TASK_RECORDS: dict = {}   # (drive, task) -> (index stamp, ids): one parse of the index per change of its bytes
+_TASK_RECORDS: dict = {}   # (drive, task) -> (index stamp, ids, parse gaps): one parse per change of its bytes
 _TASK_RECORDS_HELD = 16
 
 
-def task_record_ids(drive_root: Any, task_id: str) -> list:
-    """Every review record of this exact task in the ledger index, hot and rotated segments, oldest first: one
-    pass over the index (never the first page, never ``recent_records``, which also matches descendants), memoized
-    under ``review_ledger.index_stamp`` so the readers of one round share it. A cold build finds here a record
-    whose attempt row is gone; an ordinary update names its producing record instead."""
+def task_record_ids(drive_root: Any, task_id: str) -> tuple[list, set]:
+    """Every review record of this exact task in the ledger index, hot and rotated segments, oldest first, and the
+    parse gaps of the segments read (``utils.iter_jsonl_objects``: a damaged row can hide a record named only there):
+    one pass over the index (never the first page, never ``recent_records``, which also matches descendants),
+    memoized with its gaps under ``review_ledger.index_stamp`` so the readers of one round share it and a partial
+    read is never taken for a complete one. A missing index of a task without reviews is plain emptiness. A cold build
+    finds here a record whose attempt row is gone; an ordinary update names its producing record instead."""
     from ouroboros import review_ledger
 
     if drive_root is None or not task_id:
-        return []
+        return [], set()
     key, stamp = (str(drive_root), task_id), review_ledger.index_stamp(drive_root)
     held = _TASK_RECORDS.get(key)
     if held is not None and held[0] == stamp:
-        return list(held[1])
-    ids = [str(row["record_id"]) for row in reversed(review_ledger._index_rows(drive_root, task_id=task_id, exact_task=True))
-           if str(row.get("surface") or "") not in _PLAN_SURFACES]
+        return list(held[1]), set(held[2])
+    reasons: set = set()
+    ids = [str(row["record_id"]) for row in reversed(review_ledger._index_rows(
+        drive_root, task_id=task_id, exact_task=True, gap_reasons=reasons))
+        if str(row.get("surface") or "") not in _PLAN_SURFACES]
     while len(_TASK_RECORDS) >= _TASK_RECORDS_HELD:
         _TASK_RECORDS.pop(next(iter(_TASK_RECORDS)))
-    _TASK_RECORDS[key] = (stamp, tuple(ids))
-    return ids
+    _TASK_RECORDS[key] = (stamp, tuple(ids), frozenset(reasons))
+    return ids, reasons
 
 
 def _source_text(drive_root: Any, task_id: str, source: dict, seen: dict, gaps: list) -> dict:
@@ -210,7 +214,11 @@ def review_dispute_history(history: Any = (), *, drive_root: Any, repo_root: Any
             found += [str(rid) for rid in include_records or () if rid]
             if discover:
                 try:
-                    found += task_record_ids(drive_root, task_id)
+                    listed, reasons = task_record_ids(drive_root, task_id)
+                    found += listed
+                    if reasons:  # a damaged row may hide a record named only there: stated, never taken as complete
+                        gaps.append(_gap("the review ledger index was read in part (" + ", ".join(sorted(reasons))
+                                         + "): a record named only in a damaged row is missing here", task_id=task_id))
                 except (OSError, TypeError, ValueError) as exc:
                     gaps.append(_gap(f"the review ledger index could not be read ({type(exc).__name__})", task_id=task_id))
         ids = [rid for rid in dict.fromkeys(found) if rid != exclude_record_id]
