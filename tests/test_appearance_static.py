@@ -56,7 +56,7 @@ def test_every_first_party_window_uses_a_persistent_profile():
     calls = sum(_assert_persistent_webview_starts(_read(rel), rel) for rel in WEBVIEW_HOSTS)
     # The count is asserted so that a NEW window added without the flag fails
     # here rather than silently using the library default.
-    assert calls == 5, f"expected 5 first-party webview.start() calls, found {calls}"
+    assert calls == 6, f"expected 6 first-party webview.start() calls, found {calls}"
 
 
 def test_persistent_profile_guard_reads_multiline_calls_and_ignores_non_calls():
@@ -196,16 +196,19 @@ def test_a_host_charts_default_series_are_the_approved_tokens_of_each_theme():
 
 
 def test_windows_before_the_server_wear_the_interface_not_a_fixed_palette():
-    """Every launcher window whose page is a string is built by ``_window_page`` (theme.js and ui.css inlined)
-    and opens in the room colour of macOS (``paint_room``); no colour is written into those pages."""
-    tree = ast.parse(_read("launcher.py"))
-    pages = [keyword.value for node in ast.walk(tree) if isinstance(node, ast.Call)
-             and getattr(node.func, "attr", "") == "create_window" for keyword in node.keywords if keyword.arg == "html"]
-    assert len(pages) == 3, "already running, Git required, startup failed"
-    assert all(isinstance(page, ast.Call) and getattr(page.func, "id", "") == "_window_page" for page in pages)
-    painted = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "paint_room"]
-    assert len(painted) == len(pages)
+    """Every launcher window whose page is a string is built by ``standalone_page.window_page`` (theme.js and
+    ui.css inlined) and opens in the room colour of macOS (``paint_room``); no colour is written into those pages."""
+    # (host, its name for the builder, its string pages, its served windows also painted: the setup window)
+    for rel, builder, expected, served in (("launcher.py", "_window_page", 3, 0),  # already running, Git, failed
+                                           ("ouroboros/launcher_onboarding.py", "window_page", 1, 1)):  # no setup
+        tree = ast.parse(_read(rel))
+        pages = [keyword.value for node in ast.walk(tree) if isinstance(node, ast.Call)
+                 and getattr(node.func, "attr", "") == "create_window" for keyword in node.keywords if keyword.arg == "html"]
+        assert len(pages) == expected, rel
+        assert all(isinstance(page, ast.Call) and getattr(page.func, "id", "") == builder for page in pages), rel
+        painted = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "paint_room"]
+        assert len(painted) == len(pages) + served, rel
     source = _read("launcher.py")
-    window_css = _constant("launcher.py", "_WINDOW_CSS")
+    window_css = _constant("ouroboros/standalone_page.py", "_WINDOW_CSS")
     assert not re.search(r"#[0-9a-fA-F]{3,6}\b", window_css)
     assert "background:#0f0f11" not in source and "color:#efeff2" not in source

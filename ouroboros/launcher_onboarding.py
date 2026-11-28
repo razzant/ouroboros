@@ -3,12 +3,17 @@
 Extracted from ``launcher.py`` (which stays the process/window orchestrator)
 because the wizard is no longer a detached pre-server document: the gateway
 starts first and this module only opens a window onto its ``/onboarding`` page.
+That core can be older than this launcher (a preserved checkout): one without
+the page keeps its setup in its own main page (``_setup_page_absent``), and one
+serving neither page gets a readable notice, never its 404.
 """
 
 from __future__ import annotations
 
+import http.client
 import logging
 import sys
+import urllib.parse
 from collections.abc import Callable
 
 from ouroboros import config as _config
@@ -20,10 +25,58 @@ from ouroboros.launcher_appearance import NativeAppearance
 from ouroboros.launcher_window_chrome import fit_to_work_area, paint_room
 from ouroboros.server_runtime import apply_runtime_provider_defaults, has_startup_ready_provider
 from ouroboros.settings_integrity import skill_settings
+from ouroboros.standalone_page import window_page
 
 # The launcher's own logger: these lines belong in launcher.log next to the
 # startup sequence they are part of.
 log = logging.getLogger("launcher")
+
+# A transport bound for one local answer, never a verdict: no answer is not absence.
+_PROBE_TIMEOUT_SEC = 5
+
+# Launcher dialogs stay English; launcher.log keeps the answers behind them.
+_SETUP_ON_MAIN_PAGE = ("This Ouroboros core has no separate setup page. If setup is still needed, it opens on "
+                       "this page. After setup, change providers in Settings.")
+_NO_SETUP = ("Setup cannot open", "The local Ouroboros server answered, but neither the setup page nor the main "
+             "page was found.", "Before reopening Ouroboros, check that its repository contains web/index.html. "
+             "See logs/launcher.log in the Ouroboros data directory for details. Keep the repository and data "
+             "directory in place.")
+
+
+def _answer(port: int, method: str, path: str) -> int | None:
+    """The status the core on loopback ``port`` gives ``method path``; None without an answer.
+    Plain ``http.client`` follows no redirect and takes no proxy: the answer is the core's own."""
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=_PROBE_TIMEOUT_SEC)
+    try:
+        connection.request(method, path)
+        return connection.getresponse().status
+    except (OSError, http.client.HTTPException):
+        return None
+    finally:
+        connection.close()
+
+
+def _setup_page_absent(port: int) -> bool:
+    """Whether the core on ``port`` definitively serves no ``/onboarding`` page.
+
+    Cores before that page build their setup inside their main page from ``/api/onboarding``,
+    whose GET (and so HEAD) may write settings, so it is never asked. ``OPTIONS`` is answered by
+    routing alone, without running a page's handler: a mounted page answers 405, an unrouted path
+    404. Only that 404 is absence; any other answer, a refusal or no answer keeps the page in use.
+    """
+    return _answer(port, "OPTIONS", "/onboarding") == 404
+
+
+def _main_page_absent(port: int) -> bool:
+    """Whether such a core's main page, its place of setup, is missing too: ``HEAD /`` is the main
+    window's own request without its body, and again only a 404 is absence."""
+    return _answer(port, "HEAD", "/") == 404
+
+
+def _shows_main_page(window, port: int) -> bool:
+    """Whether ``window`` shows the main page of the core on ``port``, whose typed entries a load would lose."""
+    shown = urllib.parse.urlsplit(window.get_current_url() or "")
+    return (shown.scheme, shown.hostname, shown.port, shown.path or "/") == ("http", "127.0.0.1", port, "/")
 
 
 def setup_recovery_menu(window, read_port: Callable[[], int | None]) -> list:
@@ -35,7 +88,13 @@ def setup_recovery_menu(window, read_port: Callable[[], int | None]) -> list:
     Foreign code that froze the page is not this menu's to rescue: a hung web view
     commits no new load until the loop ends, so the way out is Quit and reopen, and
     the start ledger (web/modules/holds.js) keeps the code that did not finish its
-    start from running again by itself.
+    start from running again by itself. A core without ``/onboarding`` gets its own
+    main page, its place of setup: it has no setup to force once it is configured.
+    Over that page, already shown, a native note says where setup is, where a reload
+    would lose entries typed and not saved; a core serving neither page gets a note
+    saying so, never its 404.
+    The action runs off the main thread; after the probe the window and the server
+    generation must still be the ones it asked about.
     """
     if sys.platform != "darwin":
         return []
@@ -45,17 +104,32 @@ def setup_recovery_menu(window, read_port: Callable[[], int | None]) -> list:
         return []
     from webview.menu import Menu, MenuAction
 
-    def open_page(path: str) -> None:
+    def current() -> bool:
+        return window in webview.windows and webview.active_window() is window
+
+    def open_setup() -> None:
         try:
-            if window not in webview.windows or webview.active_window() is not window:
+            port = read_port() if current() else None
+            if not port:
                 return
-            port = read_port()
-            if port:
+            path, note = "/onboarding?builtin=1", None
+            if _setup_page_absent(port):
+                path, seen = "/", "opening its main page"
+                if _main_page_absent(port):
+                    note, seen = "\n\n".join(_NO_SETUP[1:]), "its main page answers 404 too"
+                elif _shows_main_page(window, port):
+                    note, seen = _SETUP_ON_MAIN_PAGE, "this window already shows its main page"
+                log.info("The core on port %d has no /onboarding page; %s.", port, seen)
+            if not (current() and read_port() == port):
+                return
+            if note:
+                window.create_confirmation_dialog("Ouroboros", note)  # a note: either button keeps the page
+            else:
                 window.load_url(f"http://127.0.0.1:{port}{path}")
         except Exception:
-            log.warning("Could not open %s in this window.", path, exc_info=True)
+            log.warning("Could not open setup in this window.", exc_info=True)
 
-    return [Menu("Help", [MenuAction("Open built-in setup", lambda: open_page("/onboarding?builtin=1"))])]
+    return [Menu("Help", [MenuAction("Open built-in setup", open_setup)])]
 
 
 def prepare_first_run_settings() -> tuple[dict, bool]:
@@ -87,7 +161,7 @@ def prepare_first_run_settings() -> tuple[dict, bool]:
 def present_first_run_onboarding(
     settings: dict, port: int, *, open_external_url: Callable[[str], dict],
     headless: bool = False, read_port: Callable[[], int | None] | None = None, attach: Callable | None = None,
-) -> dict:
+) -> dict | None:
     """Show first-run onboarding served by the ALREADY-RUNNING managed gateway.
 
     D-8: one wizard on every host. The setup window loads the same live
@@ -101,7 +175,10 @@ def present_first_run_onboarding(
     through the lifecycle bridge, not written here: this module persists
     nothing. Closing the window without saving stays non-fatal: startup
     continues and the main window's blocking overlay still offers the same
-    wizard.
+    wizard. A core without ``/onboarding`` gets no setup window: its own main
+    page offers its setup and saves it, with nothing reported here. A core
+    serving neither page gets a terminal notice; ``None`` tells the launcher
+    to end startup on dismissal instead of opening the known missing main page.
 
     ``settings`` is the launcher's already-normalized snapshot. It is no longer
     read (the completion endpoint reloads and validates for itself) and is kept
@@ -124,8 +201,25 @@ def present_first_run_onboarding(
             flush=True,
         )
         return outcome
+    unrouted = _setup_page_absent(port)
+    if unrouted and not _main_page_absent(port):
+        log.info("The core on port %d has no /onboarding page; its own setup "
+                 "opens in the main window.", port)
+        return outcome
 
     import webview
+
+    if unrouted:
+        log.warning("The core on port %d answers 404 for /onboarding and for its main page (its checkout may lack "
+                    "web/index.html); the setup window says why setup cannot open.", port)
+        heading, message, hint = _NO_SETUP
+        notice = webview.create_window("Ouroboros — Setup", html=window_page("Ouroboros — Setup", (
+            f'<h2>{heading}</h2><p>{message}</p><p class="muted">{hint}</p>')), width=520, height=300)
+        if attach is not None:
+            attach(notice)  # the setup window's app-level Quit: a Quit here never falls through to the main window
+        paint_room(notice)
+        webview.start(private_mode=False, menu=setup_recovery_menu(notice, read_port or (lambda: port)))
+        return None
 
     appearance = NativeAppearance()  # this window's own caption tint (the main window keeps its own)
 
@@ -179,6 +273,9 @@ def present_first_run_onboarding(
     # Share persistent local UI storage with the same-origin main window.
     # This includes cookies and website data, not only the appearance choice.
     webview.start(private_mode=False, menu=setup_recovery_menu(window, read_port or (lambda: port)))
+    if not outcome["saved"]:
+        log.info("Setup was closed without saving. Launching anyway "
+                 "(the blocking onboarding overlay and Settings remain available).")
     return outcome
 
 

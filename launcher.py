@@ -94,7 +94,7 @@ from ouroboros.launcher_server_reaper import QuitEngineStop, reap_same_install_s
 from ouroboros.launcher_context_menu import attach_every_window, enable_quote_menu
 from ouroboros.launcher_readiness import wait_for_server as _wait_for_server
 from ouroboros.launcher_window_chrome import paint_room, transfer_when_windowed
-from ouroboros.standalone_page import themed_page
+from ouroboros.standalone_page import window_page as _window_page
 from ouroboros.launcher_windows_runtime import (  # noqa: F401  (re-exported: same objects, prior launcher surface)
     _prepare_windows_webview_runtime,
     _show_windows_message,
@@ -202,24 +202,6 @@ def _bundle_dir() -> pathlib.Path:
     if getattr(sys, "frozen", False):
         return pathlib.Path(sys._MEIPASS)
     return _external_seed_bundle or pathlib.Path(__file__).parent
-
-
-# The layout of a window shown before the server, on the interface's tokens (standalone_page).
-_WINDOW_CSS = """
-body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
-  background: var(--bg-primary, Canvas); color: var(--text-primary, CanvasText); font-family: var(--font-sans, system-ui); }
-.window { box-sizing: border-box; max-width: 460px; padding: 24px; text-align: center; }
-.window h2 { margin: 0 0 12px; font-size: var(--type-page, 24px); font-weight: 600; line-height: var(--line-title); }
-.window p { margin: 0; font-size: var(--type-body); line-height: var(--line-body); overflow-wrap: anywhere; }
-.window .muted { margin-top: 10px; font-size: var(--type-meta); line-height: var(--line-meta); }
-"""
-
-
-def _window_page(title: str, body: str) -> str:
-    """A window shown before the server: no saved choice can reach it, so it follows the device (macOS),
-    in the web/ shipped with this launcher's own code (the app's when frozen, the checkout's otherwise)."""
-    code_dir = pathlib.Path(sys._MEIPASS) if getattr(sys, "frozen", False) else pathlib.Path(__file__).parent
-    return themed_page(code_dir / "web", title, f'<div class="window">{body}</div>', _WINDOW_CSS)
 
 
 def _already_running_window(line: str) -> None:
@@ -1361,6 +1343,7 @@ def main(argv=()):
 
     server_ready, actual_port = _await_server_ready(port, _shutdown_event, lifecycle_thread)
 
+    setup_unavailable = False
     if server_ready and onboarding_required and not _shutdown_event.is_set():
         # The gateway is live and, with no provider configured, runs WITHOUT a
         # supervisor — the supported state that lets the wizard reach /api/*.
@@ -1368,12 +1351,8 @@ def main(argv=()):
             onboarding_settings, actual_port, headless=_headless, attach=background and background.attach_setup,
             open_external_url=_open_external_url, read_port=lambda: _generation_port,
         )
-        if not onboarding["saved"]:
-            log.info(
-                "Setup was closed without saving. Launching anyway "
-                "(the blocking onboarding overlay and Settings remain available)."
-            )
-        if onboarding["restart_required"] and not _shutdown_event.is_set():
+        setup_unavailable = onboarding is None  # a terminal notice, not an unsaved wizard
+        if onboarding is not None and onboarding["restart_required"] and not _shutdown_event.is_set():
             # Recycle the owned server to adopt boot-pinned settings instead of leaving a restart nag.
             _request_agent_restart()
             server_ready, actual_port = _await_server_ready(port, _shutdown_event, lifecycle_thread)
@@ -1386,6 +1365,11 @@ def main(argv=()):
         _startup_teardown("startup_abort", stop_agent())  # Quit only; a desktop closer's outcome is shared
         # atexit releases on sys.exit; a second release could unlink a newer launcher's lock.
         sys.exit(0)
+
+    if setup_unavailable:
+        _shutdown_event.set()  # no successor window (or server generation) after this close
+        background.ended_before_main(lambda: _startup_teardown("setup_unavailable", stop_agent()))
+        return
 
     if not server_ready:
         log.error("Agent failed to become healthy on port %d; aborting UI startup.", actual_port)
