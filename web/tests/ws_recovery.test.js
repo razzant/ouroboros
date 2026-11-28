@@ -1583,5 +1583,9 @@ test('a socket that keeps receiving frames is never closed by the watchdog', asy
 
 test('watchdogCloseReason clamps and rounds into three bounded integers', () => {
     assert.equal(watchdogCloseReason(45000.6, -3, 0), 'silent_ms=45001 tick_gap_ms=0 hidden=0');
+    // Each duration stops at the ten digits the core keeps (gateway/ws.py), so a long one is never dropped there.
+    assert.equal(watchdogCloseReason(1e12, 1e12, true), 'silent_ms=9999999999 tick_gap_ms=9999999999 hidden=1');
+    assert.equal(watchdogCloseReason(10_000_001_999, 9_999_999_999, true),  // a wait that crossed the boundary
+        'silent_ms=9999999999 tick_gap_ms=9999999999 hidden=1');
     assert.equal(watchdogCloseReason(1e12, 1e12, true).length <= 123, true);
 });

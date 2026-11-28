@@ -52,10 +52,13 @@ export const WATCHDOG_CLOSE_CODE = 4408;
 // while it slept are already in its receive buffer and need only its next turns.
 const WATCHDOG_WAKE_GRACE_MS = 2000;
 
+// The longest duration the core keeps: ten digits (gateway/ws.py `_WATCHDOG_REASON_FIELDS`); it drops a longer one.
+const WATCHDOG_REASON_MAX_MS = 9_999_999_999;
+
 /** The watchdog's close reason: three bounded integers, well under the 123-byte limit. */
 export function watchdogCloseReason(silentMs, tickGapMs, hidden) {
-    return `silent_ms=${Math.max(0, Math.round(silentMs))} tick_gap_ms=${Math.max(0, Math.round(tickGapMs))} `
-        + `hidden=${hidden ? 1 : 0}`;
+    const ms = value => Math.min(WATCHDOG_REASON_MAX_MS, Math.max(0, Math.round(value)));
+    return `silent_ms=${ms(silentMs)} tick_gap_ms=${ms(tickGapMs)} hidden=${hidden ? 1 : 0}`;
 }
 
 function pageHidden(doc = globalThis.document) {
