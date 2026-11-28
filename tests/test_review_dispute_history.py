@@ -800,3 +800,44 @@ def test_a_damaged_index_row_is_a_stated_gap_of_cold_discovery_and_a_task_withou
             "missing here"]
     segment.write_text(segment.read_text(encoding="utf-8").replace("{not json\n", ""), encoding="utf-8")
     assert not [g for g in cold()["gaps"] if "index" in g["reason"]] and cold("task-without-reviews")["gaps"] == []
+
+
+def test_a_continue_successor_reviews_with_the_rounds_of_the_roots_it_continues(tmp_path, monkeypatch):
+    """Fable D2, both directions: a root dies of context overflow and its Continue successor reviews the same
+    checkout. The dispute follows the chain the paid pool follows (``continuation_ancestry``): the successor's cold
+    read and its first wave show the predecessor's rounds, the wave succeeds the predecessor's head on that checkout,
+    and its capture holds the predecessor's record; a sibling task outside the chain stays out."""
+    from types import SimpleNamespace
+
+    from ouroboros import review_ledger as ledger
+    from ouroboros.context import _task_authority_projection
+    from ouroboros.review_history import prepare_history, review_dispute_history
+    from tests.test_review_ledger import BOTH, _facts, _raw
+
+    here = tmp_path / "here"
+    (here / ".git").mkdir(parents=True)
+    chains = {"successor": ("successor", "first")}
+    monkeypatch.setattr("supervisor.continuation_admission.continuation_ancestry",
+                        lambda drive, task: chains.get(task, (task,)))
+
+    def record(task):
+        rid = ledger.write_record(tmp_path, ledger.build_commit_gate_record(
+            _facts([_raw("s1", "m1", parts=BOTH, raw_text="Answer")], task_id=task), drive_root=tmp_path))["record_id"]
+        ledger.revise_record(tmp_path, rid, lambda r: {**r, "surface": "change", "subject": {**r["subject"], "root": str(here)}})
+        return rid
+
+    first, sibling = record("first"), record("sibling")
+    cold = review_dispute_history(drive_root=tmp_path, repo_root=None, task_id="successor", discover=True)
+    assert [r["review_record_id"] for r in cold["rounds"]] == [first]
+    assert review_dispute_history(drive_root=tmp_path, repo_root=None, task_id="sibling", discover=True)[
+        "rounds"][0]["review_record_id"] == sibling  # a sibling's own dispute is its own
+    ctx = SimpleNamespace(drive_root=tmp_path, task_id="successor", repo_dir=here, _current_review_record_id="",
+                          _current_review_attempt_number=0, _current_review_tool_name="review_change")
+    prepare_history(ctx, None, "")
+    assert ctx._review_dispute_input["previous_records"] == [first]
+    assert ctx._review_dispute_input["presented_records"] == [first]
+    env = SimpleNamespace(drive_root=tmp_path, budget_drive_root=None, repo_dir=here)
+    [shown] = _task_authority_projection(env, {"id": "successor"})["commit_review_authority"]
+    assert [r["review_record_id"] for r in shown["dispute_history"]["rounds"]] == [first]
+    alone = review_dispute_history(drive_root=tmp_path, repo_root=None, task_id="first", discover=True)
+    assert [r["review_record_id"] for r in alone["rounds"]] == [first]  # the predecessor reads no successor

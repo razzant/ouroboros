@@ -19,14 +19,16 @@ def _gap(reason: str, **source: Any) -> dict:
     return {"code": "REVIEW_HISTORY_SOURCE_UNAVAILABLE", "reason": reason, "source": source}
 
 
-def _attempts(drive_root: Any, repo_root: Any, task_id: str, attempts_root: Any = None, unread: list | None = None) -> list:
+def _attempts(drive_root: Any, repo_root: Any, task_id: str, attempts_root: Any = None, unread: list | None = None,
+              tasks: Any = ()) -> list:
     """This task's attempt rows: on the checkout ``repo_root`` names, or on every checkout of the task when it is
     ``None``. A task with its own data folder keeps its commit gate's rows there (``attempts_root``) and its
     ``review_change`` rows in the canonical folder: both are its history, joined as
     ``review_status_projection.with_canonical_change_attempts`` joins them (the canonical row wins an identity both
     folders hold, in the loader's own order; an identity names its checkout, so equal attempt numbers of two
     checkouts stay two rows). With ``unread``, a folder whose state cannot be read is named there and the other
-    folder's rows stay; without it the failure is the caller's."""
+    folder's rows stay; without it the failure is the caller's. ``tasks`` widens the exact task to the roots it
+    continues (``_member_tasks``); one paid attempt is always looked up on its own task."""
     from ouroboros.review_state import _load_state_unlocked, make_repo_key
     from ouroboros.review_state_records import _attempt_identity_tuple, _attempt_order_key
 
@@ -48,9 +50,32 @@ def _attempts(drive_root: Any, repo_root: Any, task_id: str, attempts_root: Any 
             unread.append((folder if len(folders) > 1 else None, exc))
             continue
         for row in held:
-            if row.task_id == task_id and (key is None or row.repo_key == key):
+            if (row.task_id in tasks if tasks else row.task_id == task_id) and (key is None or row.repo_key == key):
                 rows.setdefault(_attempt_identity_tuple(row), row)
     return sorted(rows.values(), key=_attempt_order_key)
+
+
+_MEMBERS: dict = {}  # (drive, task) -> the task and the roots it continues: proved once, at its admission
+_MEMBERS_HELD = 16
+
+
+def _member_tasks(drive_root: Any, task_id: str) -> tuple:
+    """The tasks whose reviews are this task's one dispute: the task and the roots it continues, nearest first
+    (``continuation_admission.continuation_ancestry``, the chain the paid review pool already follows), so a Continue
+    successor's first panel and resident rows see the rounds its predecessors ran. A sibling or a child is never one;
+    an unprovable hop ends the chain there."""
+    key = (str(drive_root), task_id)
+    if key not in _MEMBERS:
+        try:
+            from supervisor.continuation_admission import continuation_ancestry
+
+            chain = tuple(continuation_ancestry(drive_root, task_id)) or (task_id,)
+        except Exception:  # noqa: BLE001 -- an unreadable chain is this task alone, as the walk itself ends
+            chain = (task_id,)
+        while len(_MEMBERS) >= _MEMBERS_HELD:
+            _MEMBERS.pop(next(iter(_MEMBERS)))
+        _MEMBERS[key] = chain
+    return _MEMBERS[key]
 
 
 # Review records that belong to a task's change dispute: every ledger surface but the plan family's intentions.
@@ -182,7 +207,8 @@ def review_dispute_history(history: Any = (), *, drive_root: Any, repo_root: Any
                            series_root: Any = None, series_surface: str = "change") -> dict:
     """One shared projection/index for packet, native, session and retrieving briefs and the author's view.
 
-    ``repo_root=None`` is the task's one dispute: every record bound to an attempt of this task on any checkout,
+    ``repo_root=None`` is the task's one dispute (the task and the roots it continues, ``_member_tasks``): every
+    record bound to an attempt of it on any checkout,
     the records ``include_records`` names (a producer's own record, the records already resident) and, with
     ``discover``, every record of this exact task in the ledger index (``task_record_ids``); each record keeps its
     own subject. A ``repo_root`` reads that checkout's series alone. ``previous_records`` pins a saved packet's
@@ -200,8 +226,9 @@ def review_dispute_history(history: Any = (), *, drive_root: Any, repo_root: Any
         return copy.deepcopy(history)
     rounds, gaps, seen_text, records, done, visiting = [], [], {}, {}, set(), set()
     unread: list = []
+    tasks = _member_tasks(drive_root, task_id) if repo_root is None and drive_root is not None and task_id else (task_id,)
     try:
-        attempts = _attempts(drive_root, repo_root, task_id, attempts_root, unread)
+        attempts = _attempts(drive_root, repo_root, task_id, attempts_root, unread, tasks=tasks)
     except (OSError, TypeError, ValueError) as exc:
         attempts, unread = [], [(None, exc)]
     gaps.extend(_gap(f"attempt bindings could not be read ({type(exc).__name__})", task_id=task_id,
@@ -214,7 +241,10 @@ def review_dispute_history(history: Any = (), *, drive_root: Any, repo_root: Any
             found += [str(rid) for rid in include_records or () if rid]
             if discover:
                 try:
-                    listed, reasons = task_record_ids(drive_root, task_id)
+                    listed, reasons = [], set()
+                    for member in tasks:
+                        ids_of, gaps_of = task_record_ids(drive_root, member)
+                        listed, reasons = [*ids_of, *listed], reasons | gaps_of  # the earliest root's rounds first
                     found += listed
                     if reasons:  # a damaged row may hide a record named only there: stated, never taken as complete
                         gaps.append(_gap("the review ledger index was read in part (" + ", ".join(sorted(reasons))
@@ -240,7 +270,7 @@ def review_dispute_history(history: Any = (), *, drive_root: Any, repo_root: Any
             record = load_record(drive_root, rid)
             if not record:
                 raise ValueError("known review record is unavailable")
-            if record.get("task_id") != task_id or (repo_root is not None and pathlib.Path(
+            if record.get("task_id") not in tasks or (repo_root is not None and pathlib.Path(
                     (record.get("subject") or {}).get("root") or "").resolve() != pathlib.Path(repo_root).resolve()):
                 raise ValueError("review record task/checkout identity does not match")
             records[rid] = record
