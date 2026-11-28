@@ -1282,12 +1282,19 @@ def prepare_review_view(ctx: Any, candidate: list, receipt: dict, transfers: Seq
     if review_notes or transfers:
         chosen_notes, note_gaps, options = _available_review_notes(
             ctx, [*old_notes, *review_notes], requested_from=len(old_notes))
-    else:  # an ordinary fold names no decision: the earlier selections carry over as written, none rechecked here
+    else:  # an ordinary fold names no decision: the earlier selections carry over as written, not revalidated
         chosen_notes, note_gaps, options = [], [], None  # (the projection still applies only what stays bound)
         for note in old_notes:
             kept = {key: copy.deepcopy(note[key]) for key in ("bound_decision", "bound_decisions", "remark", "reason")
                     if isinstance(note, dict) and key in note}
+            try:
+                _note_bindings(kept)
+            except (ValueError, TypeError, AttributeError) as exc:
+                note_gaps.append({"selection": copy.deepcopy(note), "reason": str(exc)})
+                continue
             chosen_notes.append(kept)
+        if chosen_notes:  # said, not counted as applied: this fold read no option list (Astra R13)
+            receipt["review_notes"] = {"carried_without_revalidation": len(chosen_notes)}
     # Origin is stamped at validation, before inherited and unselected entries
     # become the historical receipt. Never infer a request failure from that list.
     receipt["request_exceptions"] = [

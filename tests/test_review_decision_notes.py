@@ -297,6 +297,11 @@ def test_ordinary_note_discloses_full_decisions_and_lost_selection_restores_them
     short, receipt, _ = _apply(ctx, after, review_notes=notes_for(ctx))
     assert receipt['status'] == 'applied' and LONG not in str(short)
     ref = receipt['selected_review_history_view']['source_ref']
+    # A later ordinary fold carries the earlier notes as written and says so: carried, not revalidated (Astra R13).
+    carried, again, _ = _apply(ctx, short)
+    assert again['status'] == 'applied' and again['review_notes'] == {
+        'carried_without_revalidation': len(notes_for(ctx))} and again['inherited_selections_unapplied'] == 0
+    ref = (again.get('selected_review_history_view') or receipt['selected_review_history_view'])['source_ref']
     (task_artifact_dir_path(ctx.drive_root, ctx.task_id, create=False) / ref['path']).unlink()
     cold = _capture(harness.make_ctx())
     assert LONG in str(cold) and 'REVIEW_HISTORY_VIEW_SOURCE_UNAVAILABLE' in str(cold)
