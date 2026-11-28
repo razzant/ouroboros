@@ -203,3 +203,32 @@ def test_the_fake_wire_keeps_its_records_and_answers_in_the_recorded_dialects(en
         echoed = second_echo['session']['audio']['input']['transcription']
         assert echoed == ({'model': 'gpt-4o-transcribe', 'language': None, 'prompt': None} if engine == 'openai' else {})
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('engine', ['openai', 'grok'])
+def test_a_second_language_call_while_the_switch_is_armed_says_the_call_reconnects_now(host_world, monkeypatch, engine):
+    """One batch, two language calls; the first is written and never answered, so the call switches now. The second
+    meets the pending update: it too says the call reconnects now, owes no later renewal, and its list is the one the
+    fresh connection starts with (one switch)."""
+    async def scenario():
+        async with stack(host_world, monkeypatch, engine) as run:
+            short_bound(run, monkeypatch, .08)
+            old = run.wire
+            downstream = old.put
+            monkeypatch.setattr(old, 'put', lambda event: None if event.get('type') == 'session.updated' else downstream(event))
+            old.begin()
+            old.complete(output=[
+                {'type': 'function_call', 'call_id': 'lang-a', 'name': 'set_call_languages',
+                 'arguments': json.dumps({'languages': ['fr-FR']})},
+                {'type': 'function_call', 'call_id': 'lang-b', 'name': 'set_call_languages',
+                 'arguments': json.dumps({'languages': ['de-DE']})}])
+            await run.wait(lambda: run.host.connection_number >= 2 and run.call.connected.is_set(), timeout=20)
+            await run.quiet()
+            first, second = (run.host.executed[cid][1][0]['content'] for cid in ('lang-a', 'lang-b'))
+            assert 'reconnects now' in first and 'reconnects now' in second, (first, second)
+            assert 'next pause' not in second and not run.host.state.get('refit_after_answer')
+            assert len(run.provider.connections) == 2
+            assert recognition_of(run.wire) == ('de' if engine == 'openai' else 'de-DE')
+            assert run.host.state['recognition'] == ('de-DE',)
+        assert run.result[1]['execution_status'] == 'ok', run.result
+    asyncio.run(scenario())

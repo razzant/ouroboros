@@ -639,6 +639,8 @@ class _Call:
             return NEXT_CONNECTION  # setup-only engine, connected or between connections (a resume keeps its setting)
         if update is None or not self.connected.is_set():
             return None
+        if getattr(session, "language_update_unanswered", False) and self.host.state.get("refit"):
+            return RECONNECTING  # an earlier unanswered update is already switching: the fresh connection takes this list
         asked, gone = asyncio.ensure_future(update(languages)), asyncio.ensure_future(ended.wait())
         try:
             await asyncio.wait((asked, gone), timeout=LANGUAGE_ECHO_S, return_when=asyncio.FIRST_COMPLETED)
