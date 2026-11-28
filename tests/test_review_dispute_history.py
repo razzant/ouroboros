@@ -887,3 +887,51 @@ def test_a_continue_successor_reviews_with_the_rounds_of_the_roots_it_continues(
     assert [r["review_record_id"] for r in shown["dispute_history"]["rounds"]] == [first]
     alone = review_dispute_history(drive_root=tmp_path, repo_root=None, task_id="first", discover=True)
     assert [r["review_record_id"] for r in alone["rounds"]] == [first]  # the predecessor reads no successor
+
+
+@pytest.mark.parametrize("retrieves", [False, True], ids=["packet", "retrieving"])
+def test_the_public_brief_finds_a_ledger_only_record_cold_and_passes_a_prepared_history_intact(
+        staged_body, tmp_path, monkeypatch, retrieves):
+    """Astra R7, both directions, for a packet and a retrieving seat. Built cold (no prepared history), the public
+    two-part brief reads the task's dispute as the gate prepares a new wave: a record whose attempt row is gone, found
+    only in the ledger index, reaches the seat. Given a prepared history (a paid frontier), it passes intact: a record
+    written after that preparation stays out."""
+    from types import SimpleNamespace
+
+    from ouroboros import capability_evidence, reviewer_window
+    from ouroboros import review_ledger as ledger
+    from ouroboros.review_history import prepare_history
+    from ouroboros.tools.registry import ToolContext
+    from ouroboros.tools.review_admission import build_two_part_brief
+    from ouroboros.tools.review_subject import ReviewSubjectSpec, freeze_subject
+    from tests.test_review_ledger import BOTH, _answer, _facts, _raw
+
+    monkeypatch.setattr(reviewer_window, "reviewer_context_window", lambda *a, **k: 1_000_000)
+    monkeypatch.setattr(capability_evidence, "probe", lambda *a, **k: None)
+    root = Path(staged_body["repo"])
+    drive = tmp_path / "data"
+    frozen = freeze_subject(ToolContext(repo_dir=root, drive_root=drive), ReviewSubjectSpec(
+        root_kind="system_repo", root=str(root), kind="index", governance_root=str(root), surface="change", layer="body"))
+
+    def record(words):
+        answers = {"change": _answer("change", "FAIL", [{"item": "parser", "verdict": "FAIL", "severity": "critical",
+                                                          "reason": words}]), "coupling": _answer("coupling")}
+        rid = ledger.write_record(drive, ledger.build_commit_gate_record(_facts(
+            [_raw("s1", "m1", parts=BOTH, raw_text=words, answers=answers)], task_id="public-task"), drive_root=drive))[
+            "record_id"]
+        ledger.revise_record(drive, rid, lambda r: {**r, "surface": "change", "subject": {**r["subject"], "root": str(root)}})
+        return rid
+
+    def brief(history):
+        return build_two_part_brief(frozen, {"slot_id": "fresh", "model": "fake/reviewer", "route": "api_chat",
+                                             "retrieves": retrieves}, drive_root=drive, task_id="public-task",
+                                    review_history=history)["system"]
+    record("LEDGER ONLY FINDING")  # no attempt row anywhere: only the index names it
+    assert "LEDGER ONLY FINDING" in brief([])
+    ctx = SimpleNamespace(drive_root=drive, task_id="public-task", repo_dir=root, _current_review_record_id="",
+                          _current_review_attempt_number=0, _current_review_tool_name="review_change")
+    prepared = prepare_history(ctx, None, "")
+    record("WRITTEN AFTER THE FRONTIER")
+    frontier = brief(prepared)
+    assert "LEDGER ONLY FINDING" in frontier and "WRITTEN AFTER THE FRONTIER" not in frontier
+    assert "WRITTEN AFTER THE FRONTIER" in brief([])
