@@ -53,6 +53,30 @@ def _tasks(status):
     return [(row["task_id"], row["attempt"]) for row in reversed(status["attempts"])]  # oldest first
 
 
+def test_status_carries_the_works_code_review_allowance_across_checkouts_and_the_episode_it_continues(chain, tmp_path):
+    """Owner 2A: the status of this checkout's code review carries the work's allowance: the predecessor's paid wave on
+    its own drive and a paid wave in another checkout count with this work, by episode and by checkout. The read writes
+    nothing; another kind's filter carries no allowance and reads nothing more for it."""
+    import dataclasses
+
+    ctx, key, pred_root, fork, put = chain
+    canonical = ctx.budget_drive_root
+    other = tmp_path / "hand-made-clone"
+    (other / ".git").mkdir(parents=True)
+    put(pred_root, dataclasses.replace(_row(key, PRED, 1, "2026-11-20T10:00:00+00:00", "pred", status="reviewed"), paid=True))
+    put(canonical, dataclasses.replace(_row(make_repo_key(other), SUCC, 1, "2026-11-21T10:00:00+00:00", "clone", status="reviewed"),
+                                       tool_name="review_change", paid=True))
+    states = [root / _STATE_RELPATH for root in (canonical, pred_root, fork) if (root / _STATE_RELPATH).exists()]
+    before = {path: path.read_bytes() for path in states}
+    allowance = _status(ctx)["code_review_allowance"]
+    assert (allowance["scope"], allowance["paid"], allowance["continues"]) == ("work", 2, [PRED]), allowance
+    assert allowance["by_root"] == {SUCC: 1, PRED: 1}
+    here = str(ctx.repo_dir.resolve())
+    assert allowance["by_checkout"] == {here: 1, str(other.resolve()): 1} and allowance["checkout_paid"] == 1
+    assert {path: path.read_bytes() for path in states} == before, "a status read writes nothing"
+    assert "code_review_allowance" not in _status(ctx, tool_name="review_result")
+
+
 def test_a_predecessor_row_takes_its_place_by_time_not_in_front_of_the_local_ones(chain):
     ctx, key, pred_root, fork, put = chain
     put(pred_root, _row(key, PRED, 1, "2026-11-20T10:00:00+00:00", "pred"))
@@ -290,7 +314,9 @@ def test_another_checkouts_filter_keeps_a_shared_drives_rows_and_opens_no_other_
         assert str(pred_root) in _status(ctx)["predecessor_attempts_gap"]
     probes = _drive_probes(monkeypatch)
     _status(ctx)  # and lists its drives: the listing the probes must also see were another checkout's filter to make it
-    assert set(probes["listed"]) == {PRED}, probes
+    # PRED's for its commit rows; both episodes' for the work's code-review allowance, which only an unfiltered (or this
+    # checkout's code-review) status carries.
+    assert set(probes["listed"]) == {PRED, SUCC}, probes
     probes["listed"].clear()
     probes["asked"].clear()
     expected = [(SUCC, 1)] if layout == "fork" else [(PRED, 1), (SUCC, 1)]

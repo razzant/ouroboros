@@ -285,9 +285,9 @@ def build_review_status_payload(projection: Dict[str, Any], *, next_step: str, i
         payload["canonical_attempts_unreadable"] = projection["canonical_attempts_unreadable"]
     if projection.get("predecessor_attempts_gap"):
         payload["predecessor_attempts_gap"] = projection["predecessor_attempts_gap"]
-    for archive in ("advisory_run_archive", "obligation_archive"):
-        if projection.get(archive):
-            payload[archive] = projection[archive]
+    for key in ("advisory_run_archive", "obligation_archive", "code_review_allowance"):  # optional facts, when present
+        if projection.get(key):
+            payload[key] = projection[key]
     payload["message"] = payload["status_summary"]
     # Persistent advisory-enforcement visibility (BIBLE P3 loud-advisory bound):
     # how many blocking-grade signals advisory enforcement waved through.
@@ -434,7 +434,10 @@ def _review_status_message(projection: Dict[str, Any]) -> str:
             "overlap_guard": "Another reviewed attempt is still active. Wait or expire it before retrying.",
             "attempt_cap_reached": "The same staged diff was review-blocked repeatedly. Change the diff or rebut via review_rebuttal.",
             "identical_diff_refused": "This exact staged diff was already review-blocked. Change the diff or supply a NEW review_rebuttal (identical bytes are never re-reviewed for pay).",
-            "review_cycles_exhausted": "This task tree spent its paid review cycles (OUROBOROS_REVIEW_MAX_CYCLES). Decide whether what was reviewed is enough; the owner can raise the cap (Settings, Max Review Cycles).",
+            "review_cycles_exhausted": ("The paid review allowance is spent (OUROBOROS_REVIEW_MAX_CYCLES; code review counts once for the "
+                                        "whole work, every checkout, copy, repository and Continue episode: code_review_allowance). "
+                                        "Decide whether what was reviewed is enough: finish, or land with a plain statement of what "
+                                        "was not reviewed."),
             "review_subject_binding_mismatch": "The reviewed managed subject is not the tree this commit would write. Re-stage the intended candidate and retry so review and commit describe the same tree.",
         }
         label = "BLOCKED" if ca.status == "blocked" else "FAILED"

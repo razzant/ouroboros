@@ -150,7 +150,7 @@ def _free_cycle_gate(
     emit_review_cycles_exhausted(
         getattr(ctx, "event_queue", None), ctx.drive_root,
         surface="commit_gate", task_id=str(getattr(ctx, "task_id", "") or ""),
-        cycles_paid=int(ceiling["cycles_paid"]), cap=int(ceiling["cap"]),
+        cycles_paid=int(ceiling["cycles_paid"]), cap=int(ceiling["cap"]), allowance=ceiling.get("allowance"),
         enforcement=RECORDED_REVIEW_AUTHORITY, root_task_id=root_task_id, fingerprint=str(fp),
     )
     # The spent allowance is a free replay: the outcome returns for the author's explicit decision.

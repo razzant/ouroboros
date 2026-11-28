@@ -696,13 +696,24 @@ def test_the_settled_record_is_bound_to_the_seats_own_execution_rows(
     assert {seat: last[seat].get("review_record_id") for seat in pool} == {seat: result["record_id"] for seat in pool}
 
 
-def test_the_ceiling_is_shared_by_every_subject_of_one_root(h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_ceiling_is_shared_by_every_subject_and_repository_of_one_work(h: Harness,
+                                                                          monkeypatch: pytest.MonkeyPatch) -> None:
+    """Owner 2A: every subject the work reviews, in any repository, spends ONE allowance. Each answer carries the
+    work's allowance fact; the wave after the cap is refused at $0, in a repository the work never reviewed too,
+    which the refusal names; a settled verdict is still reused free; another work's gate wave is not this work's,
+    this work's own is; and the paid row still pins its budget owner (the key a rollback reads)."""
+    from ouroboros import review_cycles
     from ouroboros.review_state import CommitAttemptRecord, make_repo_key, update_state
 
-    monkeypatch.setattr(commit_gate, "review_max_cycles", lambda: 1)
+    monkeypatch.setattr(commit_gate, "review_max_cycles", review_cycles.review_max_cycles)  # the setting, as shipped
+    monkeypatch.setenv("OUROBOROS_REVIEW_MAX_CYCLES", "1")
+    project, system = str(h.project.resolve()), str(h.system.resolve())
     base = _git(h.project, "rev-parse", "HEAD")
     head = _commit(h.project, "feature.py", "x = 1\n")
-    h.run(subject="base..head", base=base, head=head)
+    paid = h.run(subject="base..head", base=base, head=head)
+    assert {key: paid["code_review_allowance"][key] for key in ("scope", "paid", "cap", "remaining", "checkout_paid")} == {
+        "scope": "work", "paid": 1, "cap": 1, "remaining": 0, "checkout_paid": 1}, paid["code_review_allowance"]
+    assert [row.review_budget_repo_key for row in h.attempts(h.project)] == [project]
     _stage(h.project, "other.py", "y = 2\n")
     refused = h.run(subject="index")
 
@@ -710,24 +721,33 @@ def test_the_ceiling_is_shared_by_every_subject_of_one_root(h: Harness, monkeypa
     assert refused["dispatch_refusal"]["kind"] == "review_cycles_exhausted" and refused["message"]
     assert refused["aggregate"] == rl.VERDICT_NOT_DISPATCHED and refused["rows"] == []
     assert rl.load_record(h.drive, refused["record_id"])["dispatch_refusal"]["kind"] == "review_cycles_exhausted"
+    assert refused["code_review_allowance"]["paid"] == 1
     text = h.tool(subject="index")
     assert text.startswith(refused["message"]) and '"kind": "review_cycles_exhausted"' in text
-    assert h.run(subject="base..head", base=base, head=head)["reused"] is True
+    reused = h.run(subject="base..head", base=base, head=head)
+    assert reused["reused"] is True and reused["code_review_allowance"]["paid"] == 1
     assert len(h.wave.calls) == 1
 
-    # Another repository of the root has its own allowance, which the commit gate's wave there spends too;
-    # another root's gate wave is not this root's.
+    # Another repository of the same work: the same allowance, refused, and the refusal says it was never reviewed.
+    _stage(h.system, "body.py", "z = 3\n")
+    elsewhere = h.run(root="system_repo", subject="index")
+    assert elsewhere["dispatch_refusal"]["kind"] == "review_cycles_exhausted" and len(h.wave.calls) == 1
+    allowance = elsewhere["code_review_allowance"]
+    assert (allowance["by_checkout"], allowance["checkout"], allowance["checkout_paid"]) == ({project: 1}, system, 0)
+    assert f"this checkout ({system}) had no paid code review in this work" in elsewhere["message"]
+
+    # Another work's gate wave is not this work's; this work's own gate wave is.
     def gate_wave(root_task_id: str) -> None:
         update_state(h.drive, lambda state: state.record_attempt(CommitAttemptRecord(
             ts="2026-10-07T00:00:00+00:00", commit_message="gate", task_id=root_task_id, root_task_id=root_task_id,
             repo_key=make_repo_key(h.system.resolve()), tool_name="commit_reviewed", status="reviewed", paid=True, attempt=1)))
 
     gate_wave("another-root")
-    _stage(h.system, "body.py", "z = 3\n")
-    assert h.run(root="system_repo", subject="index")["reused"] is False
-    assert len(h.wave.calls) == 2
-    monkeypatch.setattr(commit_gate, "review_max_cycles", lambda: 2)
+    monkeypatch.setenv("OUROBOROS_REVIEW_MAX_CYCLES", "3")
     gate_wave("task-rc")
+    bought = h.run(root="system_repo", subject="index")
+    assert bought["reused"] is False and len(h.wave.calls) == 2
+    assert (bought["code_review_allowance"]["paid"], bought["code_review_allowance"]["remaining"]) == (3, 0)
     _stage(h.system, "more.py", "w = 4\n")
     spent = h.run(root="system_repo", subject="index")
     assert spent["dispatch_refusal"]["kind"] == "review_cycles_exhausted" and len(h.wave.calls) == 2

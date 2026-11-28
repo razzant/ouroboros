@@ -11,7 +11,8 @@ import logging
 import pathlib
 from typing import Any, Dict, List, Optional, Sequence
 
-from ouroboros.review_cycles import CODE_REVIEW_TOOLS, REASON_REVIEW_CYCLES_EXHAUSTED, paid_review_pool, review_max_cycles
+from ouroboros.review_cycles import (REASON_REVIEW_CYCLES_EXHAUSTED, allowance_field, allowance_words,
+                                     code_review_allowance, paid_review_pool, review_max_cycles)
 from ouroboros.review_owner_custody import stamp_paid_review_owner
 from ouroboros.review_state import (
     _attempt_has_active_review_custody,
@@ -278,38 +279,43 @@ def check_review_cycles_ceiling(
     ctx: ToolContext, *, root_task_id: str, held: int = 0,
 ) -> Optional[Dict[str, Any]]:
     """``None`` allows a paid dispatch; otherwise typed exhaustion facts
-    (message/cycles_paid/cap) for the pool's paid-cycle ceiling
+    (message/cycles_paid/cap, and a code pool's ``allowance``: the work's
+    ``review_cycles.code_review_allowance``, read once with the count it decides on)
+    for the pool's paid-cycle ceiling
     (``review_max_cycles()``; ``None``/unknown root = unlimited). ``held`` waves are
     kept for a wave the caller is about to buy from the same pool (the commit panel
     behind its named preflight), so one call never spends past the ceiling. Fail-open on
     ledger errors — a cost guard, not a safety gate. DISCLOSED RESIDUAL
     (skill-5): the check is read-at-gate-time with no reservation, so
     concurrent dispatches sharing one pool can each read ``paid < cap`` and
-    overshoot by the concurrency width; the write-ahead paid stamp at first
-    physical dispatch narrows but does not close that window."""
+    overshoot by the concurrency width (one work's checkouts, children and
+    Continue episodes now share one pool, owner 2A); the write-ahead paid stamp at
+    first physical dispatch narrows but does not close that window."""
     cap = review_max_cycles()
     root = str(root_task_id or "")
     if cap is None or not root:
         return None
+    tool = _current_review_tool_name(ctx)
     try:
-        paid, roots = paid_review_pool(ctx, root, _current_review_tool_name(ctx))
+        allowance = code_review_allowance(ctx, root, tool, cap=cap)  # ``None``: a result or skill pool
+        paid, roots = (allowance["paid"], (root, *allowance["continues"])) if allowance else paid_review_pool(ctx, root, tool)
     except Exception:
         log.debug("paid review-cycle count failed (fail-open)", exc_info=True)
         return None
     if paid + held < cap:
         return None
-    pool = ("code review of this repository (review_change and the commit gate spend one allowance)"
-            if _current_review_tool_name(ctx) in CODE_REVIEW_TOOLS else "this kind of review")
+    pool = "code review by this work" if allowance else "this kind of review by this task tree"
     earlier = f", the episode(s) it continues ({', '.join(roots[1:])}) included," if len(roots) > 1 else ""
-    spent = (f"⚠️ REVIEW_CYCLES_EXHAUSTED: {pool} by this task tree (root {root}){earlier} already spent "
-             f"{paid} of {cap} paid review wave(s) (OUROBOROS_REVIEW_MAX_CYCLES)")
+    spent = (f"⚠️ REVIEW_CYCLES_EXHAUSTED: {pool} (root {root}){earlier} already spent "
+             f"{paid} of {cap} paid review wave(s) (OUROBOROS_REVIEW_MAX_CYCLES){allowance_words(allowance)}")
     if paid < cap:  # only the held wave is left
         message = f"{spent}; the rest is kept for the commit panel this call asks next. This look was not bought."
     else:
         message = (f"{spent}. Refusing to buy another review.\n"
                    "The paid review allowance is spent. Decide whether what was reviewed is enough: finish, "
                    "or land with a plain statement of what was not reviewed.")
-    return {"message": message, "cycles_paid": paid, "cap": cap, **({"held": held} if held else {})}
+    return {"message": message, "cycles_paid": paid, "cap": cap, **({"held": held} if held else {}),
+            **({"allowance": allowance} if allowance else {})}
 
 
 def resolve_commit_review_reference(ctx: ToolContext, reference: Any, *, state: Any = None) -> Any:
@@ -996,7 +1002,8 @@ def _return_commit_feedback(ctx: ToolContext, message: str, started: float, befo
     text = ("Review outcome returned before commit" + (": reviewers are still running. " if pending else ". ") + note + choice +
             "Current files are preserved; no commit, tag or push occurred.\n" + json.dumps({"review_reference": reference,
             **({"seat_verdicts": seats} if seats else {}),
-            "review_outcome": asdict(row) if row is not None else {}, **({"continuable_seats": offers} if offers else {})},
+            "review_outcome": asdict(row) if row is not None else {}, **({"continuable_seats": offers} if offers else {}),
+            **allowance_field(ctx, resolve_root_task_id(ctx), _current_review_tool_name(ctx))},
             ensure_ascii=False, default=str))
     return {"status": "reviewed", "message": text, "review_reference": reference,
             "pre_fingerprint": before, "post_fingerprint": after}
