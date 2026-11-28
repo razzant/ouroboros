@@ -219,6 +219,10 @@ def layout(selected, options):
 
 class GeminiSession(JsonSession):
     silent_context_updates = True
+    # Provider tokens per host estimator unit, the highest measured on this engine (1.21-1.29 over seven spoken
+    # sessions of memory-shaped text, 27.11.2026). Before any receipt teaches the route's density the host prices at
+    # 1.0; a start whose estimate times this density passes the accepted input would be refused by the engine.
+    cold_token_density = 1.29
     # Recognition languages live only in a fresh session's setup (languageCodes): the documented Live API offers no
     # in-place change, and no document says a resumed session accepts a changed setup (read 2026-11-28). A newly
     # recorded list waits for the next fresh connection or call; the driver asks for no renewal for it.

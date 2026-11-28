@@ -367,6 +367,12 @@ def measure_session_wire(host, plan, messages, schemas, factory, options, *, _ro
             raise RealtimeSetupError("output_bound", "provider output bound must be positive or unknown")
         raw = max(canonical, estimate_context_prompt_tokens([session.wire]))
         ratio, basis = _session_density(host, plan, raw)
+        cold = getattr(session, 'cold_token_density', None)  # the engine's highest measured density, by getattr
+        if (basis == 'cold_estimate' and cold and facts.accepted_input_tokens
+                and math.ceil(raw * cold) > facts.accepted_input_tokens):
+            # Before any receipt the route's density is unknown: a start the engine would refuse at its own measured
+            # density is priced at it, so the fit steps down or refuses before any socket instead of the engine.
+            ratio, basis = cold, 'cold_engine_ceiling'
         measured, book = math.ceil(raw * ratio), math.ceil(raw_book * ratio)
         working = max(facts.working_reserve_tokens or plan.output_reserve_tokens, bound or 0)
         request = AttemptRequest(model=host.turn.model, provider=host.turn.route.accounting_provider,

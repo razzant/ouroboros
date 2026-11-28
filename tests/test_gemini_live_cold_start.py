@@ -1,0 +1,36 @@
+"""#4415 Gemini half, review finding (Opus F1): before any receipt a Gemini route's density is unknown and the host
+prices at 1.0, while 1.21-1.29 provider tokens per estimator unit were measured (27.11.2026). A start the engine would
+refuse (its estimate at the engine's measured density passes the accepted 129,060) is not admitted; a start the size
+of the owner's (about 87,000 units) still is."""
+import pytest
+
+from ouroboros.context_budget import bound_host_row
+from tests._live_world import host_world as host_world
+from tests.test_live_conversation import packages as packages
+
+
+def gemini_host(host_world):
+    from ouroboros.realtime_setup import loaded_provider
+    host = host_world.host
+    provider = loaded_provider('gemini_live:gemini')
+    host.model = provider['catalog'].models[0]
+    host.turn.native_model = host.model.id
+    host._session_opened = True
+    return host, provider
+
+
+@pytest.mark.parametrize('replies,engine_would_refuse', [(330, True), (150, False)])
+def test_a_cold_start_is_never_admitted_above_what_the_engine_accepts(host_world, packages, replies, engine_would_refuse):
+    from ouroboros.contracts.live_conversation import LiveOptions
+    from ouroboros.realtime_setup import session_candidate
+    host, provider = gemini_host(host_world)
+    host.messages.extend(bound_host_row('owner_dialogue', f'Reply {i}: ' + 'Exact whole line, never rewritten. ' * 50)
+                         for i in range(replies))
+    host.messages.append(bound_host_row('owner_words', 'Newest question'))
+    _, request, evidence = session_candidate(host, provider['session'], LiveOptions())
+    facts, density = host.model.facts, 1.29  # the adapter's cold_token_density
+    raw = request.prompt_tokens_bounded_estimate
+    assert raw * density <= facts.accepted_input_tokens, (raw, evidence['fit'])
+    assert request.prompt_tokens_estimate + request.working_reserve_tokens <= facts.conversation_window_tokens
+    stepped = any(row.get('rung') == 'physical_cut' for row in evidence.get('recovery', ()))
+    assert stepped is engine_would_refuse, evidence.get('recovery')
