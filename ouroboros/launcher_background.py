@@ -433,6 +433,7 @@ class Background:
         self._sealed = False  # the terminal exit made its last Quit decision: no exit is admitted after it
         self._admitted = False  # an exit reached the close body, which decides Quit (``ended_before_main``)
         self._closer_lock = threading.Lock()
+        self._setup_notice = None  # exact two-404 window and its readiness-bound close request
         self._terminal = threading.Lock()  # orders the ordinary exit against an accepted Panic; held for no I/O
         self.read_port = read_port
         self.panic_child = panic_child  # snapshot of this launcher's Popen and optional Job, not a PID scan
@@ -509,13 +510,39 @@ class Background:
         return window
 
     def register_setup_notice(self, create):
-        """Order a terminal notice's pywebview registration against Quit's close-body admission.
+        """Bind the two-404 notice to Quit before native startup can show it.
 
-        On the launcher thread create only registers the Python window. Rendering, native
-        startup and destroy are outside the lock; the closer can visit every admitted notice.
+        On the launcher thread create only registers the Python window. Quit's close body
+        may finish before the native window is shown; do not use destroy's finite wait to
+        carry that request. Neither path calls native code while holding the lock.
         """
         with self._closer_lock:
-            return None if self.shutdown.is_set() else create()
+            if self.shutdown.is_set():
+                return None
+            notice = create()
+            requested_windows, dispatched = None, False
+
+            def close_when_ready(*, live_windows=None):
+                nonlocal requested_windows, dispatched
+                if live_windows is None:
+                    # pywebview 5.4 starts the shown handler's thread just before setting the bit.
+                    notice.events.shown.wait()
+                with self._closer_lock:
+                    if dispatched:
+                        return
+                    if live_windows is not None:
+                        requested_windows = live_windows
+                    if requested_windows is None or not notice.events.shown.is_set():
+                        return
+                    dispatched = True
+                    still_registered = notice in requested_windows
+                    requested_windows = None
+                if still_registered:
+                    notice.destroy()
+
+            notice.events.shown += close_when_ready
+            self._setup_notice = notice, close_when_ready
+            return notice
 
     def quit_app(self) -> None:
         """AppKit's terminate before the main window (Cmd+Q, Dock Quit, logout), answered ``NSTerminateLater``: the
@@ -531,8 +558,12 @@ class Background:
         their ``webview.start`` returns to main."""
         if self.app_quit.is_set():
             self.leave(release_lock)  # returns only when an accepted Panic owns the exit
+        notice = self._setup_notice
         for window in list(windows):
-            window.destroy()
+            if notice is not None and notice[0] is window:
+                notice[1](live_windows=windows)
+            else:
+                window.destroy()
 
     def _attach_app(self) -> None:
         try:

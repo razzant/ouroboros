@@ -278,8 +278,8 @@ def present_first_run_onboarding(
         if attach is not None:
             attach(notice)  # the setup window's app-level Quit: a Quit here never falls through to the main window
         paint_room(notice)
-        # Once registered, this window belongs to the startup closer. pywebview's destroy
-        # waits for shown; skipping the loop here would leave a registered window it cannot close.
+        # Once registered, this window still needs its native loop: the startup closer
+        # dispatches its close at shown if teardown gets there before the backend.
         webview.start(private_mode=False)  # no recovery menu on a terminal explanation
         return None
 

@@ -641,17 +641,35 @@ def test_terminal_setup_notice_is_not_started_if_quit_arrives_during_render(monk
     assert not created and not webview.windows
 
 
-def test_quit_during_terminal_notice_registration_closes_it_at_native_readiness(monkeypatch):
+@pytest.mark.parametrize("order", ["shown-first", "teardown-first", "callback-before-bit", "already-closed"])
+def test_quit_during_terminal_notice_registration_closes_it_at_native_readiness(monkeypatch, order):
     from ouroboros import launcher_onboarding as host
     from ouroboros.launcher_background import Background
 
     _, webview = _install_fake_webview(monkeypatch, real_probe=True)
     monkeypatch.setattr(host, "_answer", lambda *_: 404)
-    stop, shown, closed = threading.Event(), threading.Event(), threading.Event()
+    stop, finish_teardown, teardown_done = threading.Event(), threading.Event(), threading.Event()
+    shown_latch, callback_reached = threading.Event(), threading.Event()
+    attempts = []
+
+    class Shown(_FakeHook):
+        def is_set(self):
+            return shown_latch.is_set()
+
+        def wait(self):
+            callback_reached.set()
+            assert shown_latch.wait(3), "the native event sets the bit after launching its callbacks"
+
+    shown = Shown()
 
     def close_startup():
-        background.end_setup(lambda: None, webview.windows)
-        closed.set()
+        assert finish_teardown.wait(3)
+        try:
+            background.end_setup(lambda: None, webview.windows)
+        except TimeoutError:
+            pass  # a pre-ready destroy timed out. The attempted dispatch remains in attempts.
+        finally:
+            teardown_done.set()
 
     background = Background(close_startup, lambda: 0, stop)
     register = webview.create_window
@@ -661,27 +679,63 @@ def test_quit_during_terminal_notice_registration_closes_it_at_native_readiness(
         quit_thread.start()
         assert stop.wait(2), "Quit latches even while registration holds the admission lock"
         notice = register(*args, **kwargs)
+        notice.events.shown = shown
 
         def destroy():
-            assert shown.wait(2), "pywebview 5.4's destroy waits for native readiness"
-            webview.windows.remove(notice)
+            attempts.append(shown_latch.is_set())
+            if not shown_latch.is_set():
+                raise TimeoutError("model the pywebview 5.4 wait(20) expiring before shown")
+            # An asynchronous native close need not remove the notice on this same Python turn.
 
         notice.destroy = destroy
         return notice
 
+    def run_shown_handlers():
+        try:
+            for handler in shown.handlers:
+                handler()
+        finally:
+            callback_reached.set()
+
     def start(**kwargs):
-        shown.set()
-        assert closed.wait(2), "the owner must not have to close the notice"
+        (notice,) = webview.windows
+        worker = threading.Thread(target=run_shown_handlers, daemon=True)
+        if order == "shown-first":
+            shown_latch.set()
+            run_shown_handlers()
+            assert not attempts, "showing the notice cannot interrupt Quit's teardown"
+        elif order == "callback-before-bit":
+            worker.start()  # pywebview starts the callback thread before it sets shown's wait bit
+            assert callback_reached.wait(3)
+        finish_teardown.set()
+        assert teardown_done.wait(3), "Quit's teardown does not wait on the notice being shown"
+        if order == "already-closed":
+            webview.windows.remove(notice)  # the native close removes it before delivering the closed event
+        shown_latch.set()
+        if order == "callback-before-bit":
+            worker.join(3)
+            assert not worker.is_alive()
+        elif order != "shown-first":
+            run_shown_handlers()
+        if order == "already-closed":
+            assert attempts == [], "do not dispatch close to a disappeared notice"
+        else:
+            assert attempts == [True], "one close after native readiness; no owner retry"
+            background.end_setup(lambda: None, webview.windows)  # another close body before the backend removes it
+            assert attempts == [True], "a native close already dispatched is not sent again"
+            webview.windows.remove(notice)
 
     monkeypatch.setattr(webview, "create_window", create_window)
     monkeypatch.setattr(webview, "start", start)
     try:
-        host.present_first_run_onboarding({}, 8765, open_external_url=lambda _url: {}, stopping=stop.is_set,
-                                          register_notice=background.register_setup_notice)
+        assert host.present_first_run_onboarding({}, 8765, open_external_url=lambda _url: {}, stopping=stop.is_set,
+                                                  register_notice=background.register_setup_notice) is None
     finally:
+        finish_teardown.set()
+        shown_latch.set()
         if quit_thread.ident is not None:
             quit_thread.join(2)
-    assert shown.is_set() and closed.is_set() and not webview.windows
+    assert shown_latch.is_set() and teardown_done.is_set() and not webview.windows
 
 
 def _answering(status: int):
@@ -696,8 +750,7 @@ def _answering(status: int):
 def _closed_port():
     with socket.socket() as reserved:
         reserved.bind(("127.0.0.1", 0))
-        port = reserved.getsockname()[1]
-    yield port
+        yield reserved.getsockname()[1]  # keep ownership without listening throughout the probe
 
 
 @contextlib.contextmanager

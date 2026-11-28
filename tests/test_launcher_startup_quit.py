@@ -321,6 +321,7 @@ def test_a_macos_app_quit_over_a_window_before_the_main_one_is_the_owners_quit(n
     def start(**kwargs):
         for shown in list(webview.windows):
             fire(shown, "before_show")  # pywebview: on the main thread, its own delegate already set
+            shown.events.shown.is_set = lambda: True  # these gestures take place over a native window
         if gesture == "completed":
             created["js_api"].onboarding_finished({"ok": True, "restart_required": True})
             return
