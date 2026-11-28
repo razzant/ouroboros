@@ -795,6 +795,11 @@
             "metadata_task_attempt": null
           }
         },
+        "completion_notice": {
+          "neutral": false,
+          "detail": "",
+          "phase": "done"
+        },
         "target_label": "Ouroboros Autonomous Exploration",
         "terminal_origin": "model_final",
         "status": "completed",
@@ -940,6 +945,11 @@
             "metadata_attempt": null,
             "metadata_task_attempt": null
           }
+        },
+        "completion_notice": {
+          "neutral": false,
+          "detail": "",
+          "phase": "done"
         },
         "target_label": "Проверил состояние системы и сохранил наблюдения; нового решения от тебя не тре…",
         "terminal_origin": "model_final",
@@ -1088,6 +1098,11 @@
             "metadata_attempt": null,
             "metadata_task_attempt": null
           }
+        },
+        "completion_notice": {
+          "neutral": false,
+          "detail": "",
+          "phase": "done"
         },
         "target_label": "Ouroboros Autonomous Exploration",
         "terminal_origin": "model_final",
@@ -1607,6 +1622,11 @@
               "metadata_task_attempt": null
             }
           },
+          "completion_notice": {
+            "neutral": false,
+            "detail": "",
+            "phase": "done"
+          },
           "target_label": "Ouroboros Autonomous Exploration",
           "terminal_origin": "model_final",
           "status": "completed",
@@ -1851,6 +1871,11 @@
               "metadata_attempt": null,
               "metadata_task_attempt": null
             }
+          },
+          "completion_notice": {
+            "neutral": false,
+            "detail": "",
+            "phase": "done"
           },
           "target_label": "Ouroboros Autonomous Exploration",
           "terminal_origin": "model_final",
