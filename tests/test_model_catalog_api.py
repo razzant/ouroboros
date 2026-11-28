@@ -523,7 +523,8 @@ def test_openrouter_catalog_uses_sdk_path_and_keeps_gateway_native_ids(base, pat
     assert seen[0] == seen[1] and seen[1][0].raw_path == path
     assert [(item["id"], item["value"]) for item in items] == (
         [("vendor/model", "vendor/model")] if public else
-        [(native, f"openrouter::{native}") for native in ("vendor/model", "native-id", "openai::foo", "claude-native")]
+        [("vendor/model", "vendor/model"), *[(native, f"openrouter::{native}")
+         for native in ("native-id", "openai::foo", "claude-native")]]
     )
     if not public:
         assert items[1]["label"] == "OpenRouter · native-id"

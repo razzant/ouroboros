@@ -69,6 +69,17 @@ def _provider_label_from_model_id(model_id: str) -> str:
     }.get(prefix, prefix.title() if prefix else "Other")
 
 
+def _api_model_value(provider_id: str, native: str, *, qualify_openrouter: bool = False) -> str:
+    """Persist a known pair, not a user-entered route. Keep unambiguous OpenRouter slugs bare."""
+    if not native:
+        return ""
+    if provider_id == "openrouter" and not (qualify_openrouter and "/" not in native):
+        route = parse_model_route(native)
+        if route.kind == "openrouter" and route.valid and not route.connection and route.model == native:
+            return native
+    return f"{provider_id}::{native}"
+
+
 def _build_model_catalog_entry(
     provider_id: str,
     provider_label: str,
@@ -86,7 +97,7 @@ def _build_model_catalog_entry(
         "source": source_label,
         "id": raw_id,
         "name": name,
-        "value": raw_id if provider_id == "openrouter" and not qualify_openrouter else f"{provider_id}::{raw_id}",
+        "value": _api_model_value(provider_id, raw_id, qualify_openrouter=qualify_openrouter),
         "label": f"{source_label} · {name}",
     }
 
@@ -297,7 +308,7 @@ def _labelled_loader(loader, source: ModelCatalogApiSource, *, named: bool):
             return items
         source_id, display = source["id"], source["label"]
         return [{**item, "provider_id": source_id, "provider": source_id, "provider_label": display, "source": display,
-                 "value": f"{source_id}::{item['id']}", "label": f"{display} · {item['name']}"} for item in items]
+                 "value": _api_model_value(source_id, item["id"]), "label": f"{display} · {item['name']}"} for item in items]
     return load
 
 
@@ -955,9 +966,7 @@ def _provider_test_model(provider_id: str, settings: dict, connection: str = "")
     if not native:
         default = OPENROUTER_DEFAULTS if provider_id == "openrouter" else profile  # its connection's own profile
         native = parse_model_route(str(default.get("main") or "").strip()).model.strip()
-    if not native or (provider_id == "openrouter" and not connection):
-        return native
-    return f"{connection_id(provider_id, connection)}::{native}"
+    return _api_model_value(connection_id(provider_id, connection), native)
 
 
 def _discover_provider_test_model(source_id: str, settings: dict) -> str:

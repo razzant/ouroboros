@@ -72,6 +72,38 @@ def _post(payload):
     return response.status_code, json.loads(response.body.decode("utf-8"))
 
 
+@pytest.mark.parametrize('connection, setting, base, native, key', [
+    ('', 'openrouter::openai::foo', 'https://gateway.invalid/Tenant', 'openai::foo', 'fixture-gateway-key'),
+    ('', 'openrouter::claude-native', 'https://gateway.invalid/Tenant', 'claude-native', 'fixture-gateway-key'),
+    ('', 'vendor/model', 'https://gateway.invalid/Tenant', 'vendor/model', 'fixture-gateway-key'),
+    ('published', 'openrouter@published::vendor/model', 'https://openrouter.ai/api/v1', 'vendor/model', 'fixture-public-key'),
+])
+def test_provider_test_preserves_the_openrouter_binding_on_wire(install, monkeypatch, connection, setting, base, native, key):
+    from ouroboros import net_transport, openrouter_attribution
+
+    document = {
+        'OUROBOROS_MODEL': setting,
+        'OPENROUTER_API_KEY': 'fixture-gateway-key', 'OPENAI_API_KEY': 'fixture-unselected-key',
+        'OUROBOROS_CONNECTIONS': [{'kind': 'openrouter', 'name': 'published', 'api_key': 'fixture-public-key'}],
+    }
+    install.write_text(json.dumps(document))
+    before = install.read_bytes()
+    monkeypatch.setattr(openrouter_attribution, 'OPENROUTER_BASE_URL', 'https://gateway.invalid/Tenant')
+    observed = []
+
+    def answer(request):
+        observed.append((str(request.url), json.loads(request.content)['model'], request.headers['Authorization']))
+        return httpx.Response(200, json={'object': 'chat.completion', 'choices': [
+            {'index': 0, 'finish_reason': 'stop', 'message': {'role': 'assistant', 'content': 'OK'}}]})
+
+    transport = httpx.MockTransport(answer)
+    monkeypatch.setattr(net_transport, 'keepalive_http_client', lambda **_kwargs: httpx.Client(transport=transport))
+    status, body = _post({'provider_id': 'openrouter', **({'connection': connection} if connection else {})})
+    assert observed == [(base + '/chat/completions', native, f'Bearer {key}')]
+    assert status == 200 and body == {'ok': True}
+    assert install.read_bytes() == before
+
+
 def _bypass_accounting(monkeypatch):
     # The v7 split moved the candidate executor out of llm.py: `_execute_candidate`
     # lives in llm_attempt.py and reads `execute_physical_attempt` from THAT module,

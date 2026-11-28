@@ -1027,7 +1027,15 @@ export function createAvailableSubagentsEditor({
             });
             rowElement.querySelector('[data-subagent-field="model"]')?.addEventListener('input', (event) => {
                 const previous = encodeRouteChoice(row);
-                row.route.target_id = routeTargetFromModel(row.route, event.target.value);
+                const selection = event.detail?.selectionValue;
+                row.route.target_id = routeTargetFromModel(row.route, event.target.value, selection);
+                if (selection) {
+                    const native = routeModelFields(row.route).model;
+                    if (event.target.value !== native) {
+                        event.target.value = native;  // a stale suggestion belongs to the previous source
+                        return;
+                    }
+                }
                 if (namedRowEffort(row)) delete row.effort;  // the owner's pick of a named model retires the pin
                 const structural = previous !== encodeRouteChoice(row);
                 if (structural) delete row.route.credential_profile_id;

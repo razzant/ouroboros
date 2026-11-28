@@ -78,22 +78,25 @@ def open_models(ui, slot='main'):
 
 
 @pytest.mark.parametrize('stock_public', [False, True])
-def test_model_picker_roundtrips_openrouter_native_model_and_connection(role_ui, monkeypatch, stock_public):
+@pytest.mark.parametrize('surface', ['main', 'agents'])
+def test_model_picker_roundtrips_openrouter_native_model_and_connection(role_ui, monkeypatch, tmp_path, stock_public, surface):
     import asyncio
     from concurrent.futures import ThreadPoolExecutor
     from functools import partial
 
     import httpx
-    from ouroboros import net_transport, openrouter_attribution
+    from ouroboros import capability_evidence as ce, net_transport, openrouter_attribution
     from ouroboros.gateway.models import _api_catalog
     from ouroboros.llm import LLMClient
     from ouroboros.llm_routing import _create_fn, resolve_target
     from ouroboros.pricing import infer_api_key_type, infer_provider_from_model
+    from tests.test_capability_route import _shipped_window_ack
 
-    gateway = 'https://gateway.invalid/tenant'
+    gateway = 'https://gateway.invalid:443/Tenant'
+    gateway_wire = 'https://gateway.invalid/Tenant'
     public = 'https://openrouter.ai/api/v1'
     direct = 'https://api.openai.com/v1'
-    models = {gateway: ['openai::foo', 'claude-native'], public: ['vendor/model'], direct: ['foo']}
+    models = {gateway_wire: ['openai::foo', 'claude-native', 'vendor/model'], public: ['vendor/model'], direct: ['foo']}
     seen = []
 
     def sink(request):
@@ -111,46 +114,86 @@ def test_model_picker_roundtrips_openrouter_native_model_and_connection(role_ui,
                     OPENAI_API_KEY='fixture-direct-key', OUROBOROS_CONNECTIONS=[
                         {'kind': 'openrouter', 'name': 'public', 'api_key': 'fixture-public-key'},
                     ])
+    obsolete = _shipped_window_ack('vendor/model', gateway)
+    assert ce._save(tmp_path, {'owner_acks': {obsolete['route_fp']: obsolete}})
+    if surface == 'agents':
+        settings['OUROBOROS_SUBAGENTS'] = {'enabled': True, 'items': [
+            {'subagent_id': agent, 'recommended_use': 'Inspect the project.',
+             'route': {'kind': 'api_model', 'target_id': value}}
+            for agent, value in [('sample', 'another/model'), ('legacy', 'vendor/model')]
+        ]}
     monkeypatch.setattr(openrouter_attribution, 'OPENROUTER_BASE_URL', public if stock_public else gateway)
     with monkeypatch.context() as mocks, ThreadPoolExecutor(max_workers=1) as executor:
         mocks.setattr(httpx, 'AsyncClient', partial(httpx.AsyncClient, transport=transport))
         catalog = executor.submit(asyncio.run, _api_catalog(settings, None, None)).result()
     assert not catalog['errors']
-    builtin = {'vendor/model'} if stock_public else {'openrouter::openai::foo', 'openrouter::claude-native'}
-    assert {item['value'] for item in catalog['items']} == builtin | {'openai::foo', 'openrouter@public::vendor/model'}
+    builtin = {'vendor/model'} if stock_public else {'vendor/model', 'openrouter::openai::foo', 'openrouter::claude-native'}
     ui['backend']['catalog_response'] = catalog
     monkeypatch.setattr(net_transport, 'keepalive_http_client', lambda **_kwargs: httpx.Client(transport=transport))
-    page = open_models(ui)
-    main = page.locator('[data-model-role="main"]')
-    source = main.locator('[data-model-role-source]')
-    field = main.locator('[data-model-role-model]')
     cases = [('openrouter', 'vendor/model', 'vendor/model', 'vendor/model', public, 'fixture-gateway-key')] if stock_public else [
-        ('openrouter', 'openrouter::openai::foo', 'openrouter::openai::foo', 'openai::foo', gateway, 'fixture-gateway-key'),
-        ('openrouter', 'openrouter::claude-native', 'openrouter::claude-native', 'claude-native', gateway, 'fixture-gateway-key'),
+        ('openrouter', 'openrouter::openai::foo', 'openrouter::openai::foo', 'openai::foo', gateway_wire, 'fixture-gateway-key'),
+        ('openrouter', 'openrouter::claude-native', 'openrouter::claude-native', 'claude-native', gateway_wire, 'fixture-gateway-key'),
+        ('openrouter', 'vendor/model', 'vendor/model', 'vendor/model', gateway_wire, 'fixture-gateway-key'),
     ]
     cases += [
         ('openrouter@public', 'openrouter@public::vendor/model', 'openrouter@public::vendor/model', 'vendor/model', public, 'fixture-public-key'),
         ('openai', 'foo', 'openai::foo', 'foo', direct, 'fixture-direct-key'),
     ]
     for lane, option, setting, ident, base, key in cases:
-        source.select_option('api:' + lane)
+        agent = 'legacy' if lane == 'openrouter' and ident == 'vendor/model' else 'sample'
+        if surface == 'agents':
+            row = open_agent(ui, agent, fresh=False) if seen else open_agent(ui, agent)
+            page = ui['page']
+            source = row.locator('[data-subagent-field="route"]')
+            field = row.locator('[data-subagent-field="model"]')
+            option = ident
+        else:
+            if agent == 'legacy':
+                settings['OUROBOROS_MODEL'] = 'vendor/model'
+            page = open_models(ui)
+            row = page.locator('[data-model-role="main"]')
+            source = row.locator('[data-model-role-source]')
+            field = row.locator('[data-model-role-model]')
+        if source.input_value() != 'api:' + lane:
+            source.select_option('api:' + lane)
+        elif agent != 'legacy':
+            field.fill('')  # keep the desired suggestion within the editable field's search
         field.click()
         popup = page.locator('[role="listbox"]:visible')
         popup.locator(f'[data-model-value="{option}"]').click()
         assert field.input_value() == ident
-        assert press_editor_save(page).startswith('Saved')
-        assert settings_saves(ui)[-1]['OUROBOROS_MODEL'] == setting
-        open_settings(page, 'models')
-        open_settings(page, 'models/role/main')
+        result = press_editor_save(page)
+        if surface == 'main' and agent == 'legacy':
+            assert result == 'Nothing to save.'
+        else:
+            assert result.startswith('Saved')
+        if surface == 'agents':
+            saved = next(row['route']['target_id'] for row in saved_catalog(ui)['items'] if row['subagent_id'] == agent)
+            open_agent(ui, agent, fresh=False)
+            if ident == 'openai::foo':
+                capture(page, 'agents-native-id-reopened')
+        else:
+            saved = settings['OUROBOROS_MODEL'] if agent == 'legacy' else settings_saves(ui)[-1]['OUROBOROS_MODEL']
+            open_settings(page, 'models')
+            open_settings(page, 'models/role/main')
+        assert saved == setting
         assert source.input_value() == 'api:' + lane and field.input_value() == ident
         provider = lane.split('@')[0]
-        saved = settings['OUROBOROS_MODEL']
         target = resolve_target(saved, settings)
         assert target['provider'] == infer_api_key_type(saved) == infer_provider_from_model(saved) == provider
         with LLMClient._new_remote_client(target) as sdk:
             _create_fn(sdk, target)(model=target['resolved_model'], messages=[{'role': 'user', 'content': '2+2?'}])
         assert seen[-1] == (f'{base}/chat/completions', ident, f'Bearer {key}')
+        if ident == 'vendor/model':
+            route = target['capability_route']
+            window = ce.probe(tmp_path, provider=route['provider'], model=saved, base_url=route['base_url'], allow_fetch=False)
+            if base == gateway_wire:
+                assert (window.window_tokens, window.source) == (200000, ce.SOURCE_OWNER_ACK)
+            else:
+                assert window.source != ce.SOURCE_OWNER_ACK
     assert len(seen) == len(cases)
+    assert {item['value'] for item in catalog['items']} == builtin | {'openai::foo', 'openrouter@public::vendor/model'}
+    assert ce._read(tmp_path)['owner_acks'][obsolete['route_fp']] == obsolete
 
 
 def open_agents(ui):
