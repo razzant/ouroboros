@@ -16,9 +16,9 @@ These tests pin the startup REORDERING and the single wizard host:
   fresh-install `OUROBOROS_SAFETY_MODE=light` while the generic save path still
   cannot lower safety;
 * closing the setup window without saving stays non-fatal;
-* both setup entries follow the core they reach: a core without the page (older
-  than the launcher) keeps its setup in its main window, whose typed entries Help
-  never reloads away, and one serving neither page gets a notice, never its 404.
+* both setup entries follow the core they reach: an older core keeps setup in
+  its main window, Help reloads only with consent, and two missing pages give a
+  terminal notice, never a 404 or a main window without its bridge.
 """
 
 from __future__ import annotations
@@ -34,6 +34,8 @@ import sys
 import threading
 import time
 import types
+import urllib.error
+import urllib.request
 
 import pytest
 from starlette.applications import Starlette
@@ -58,13 +60,14 @@ class _FakeHook:
 
 
 class _FakeWindow:
-    """pywebview 5.4's window surface the setup host touches (the caption tint hooks and native dialog included).
+    """pywebview's window surface plus its AppKit sheet.
     ``typed`` stands for entries typed into the page and not saved: a load replaces the page and loses them."""
 
     def __init__(self, url=None) -> None:
         self.destroyed = False
         self.loaded_urls = []
         self.current_url, self.typed, self.dialogs = url, "", []
+        self.native, self.sheet = self, None
         self.events = types.SimpleNamespace(before_show=_FakeHook(), closed=_FakeHook())
 
     def destroy(self) -> None:
@@ -74,15 +77,42 @@ class _FakeWindow:
         self.loaded_urls.append(url)
         self.current_url, self.typed = url, ""
 
-    def get_current_url(self):
-        return self.current_url
+    def attachedSheet(self):
+        return self.sheet
 
-    def create_confirmation_dialog(self, title, message) -> bool:
-        self.dialogs.append(message)
-        return True
+    def answer_sheet(self, accepted):
+        callback, self.sheet = self.sheet, None
+        callback(1000 if accepted else 1001)
 
 
-def _install_fake_webview(monkeypatch, on_start=None, *, real_probe=False):
+class _FakeAlert:
+    @classmethod
+    def alloc(cls):
+        return cls()
+
+    def init(self):
+        self.buttons = []
+        return self
+
+    def setAlertStyle_(self, style):
+        self.style = style
+
+    def setMessageText_(self, title):
+        self.title = title
+
+    def setInformativeText_(self, message):
+        self.message = message
+
+    def addButtonWithTitle_(self, title):
+        self.buttons.append(title)
+
+    def beginSheetModalForWindow_completionHandler_(self, native, callback):
+        assert not native.destroyed and native.sheet is None
+        native.dialogs.append((self.title, self.message, self.buttons))
+        native.sheet = callback
+
+
+def _install_fake_webview(monkeypatch, on_start=None, *, real_probe=False, ui_jobs=None):
     """``real_probe=False`` answers "a current core" without a request: fixed test ports may hold anything."""
     if not real_probe:
         from ouroboros import launcher_onboarding
@@ -115,6 +145,10 @@ def _install_fake_webview(monkeypatch, on_start=None, *, real_probe=False):
     fake.start = start
     monkeypatch.setitem(sys.modules, "webview", fake)
     monkeypatch.setitem(sys.modules, "webview.menu", fake.menu)
+    call_after = ui_jobs.append if ui_jobs is not None else lambda func: func()
+    monkeypatch.setitem(sys.modules, "PyObjCTools", types.SimpleNamespace(AppHelper=types.SimpleNamespace(callAfter=call_after)))
+    monkeypatch.setitem(sys.modules, "AppKit", types.SimpleNamespace(
+        NSAlert=_FakeAlert, NSAlertStyleWarning=0, NSAlertFirstButtonReturn=1000))
     return created, fake
 
 
@@ -304,10 +338,10 @@ def test_macos_recovery_uses_the_live_window_and_current_gateway_after_setup(mon
 
     monkeypatch.setattr(sys, "platform", "darwin")
     created, webview = _install_fake_webview(monkeypatch)
-    gateway = {"port": 8899}
-    read_port = lambda: gateway["port"]
+    gateway, process = {"port": 8899}, object()
+    read_endpoint = lambda: (gateway["port"], process) if gateway["port"] is not None else None
     outcome = host.present_first_run_onboarding(
-        {}, 8765, open_external_url=lambda url: {"ok": True}, read_port=read_port,
+        {}, 8765, open_external_url=lambda url: {"ok": True}, read_endpoint=read_endpoint,
     )
     setup = created["window"]
     assert webview.app_menu[0].title == "Help"
@@ -339,7 +373,7 @@ def test_macos_recovery_uses_the_live_window_and_current_gateway_after_setup(mon
     failed.destroy()
 
     main = webview.create_window("Ouroboros", url="http://127.0.0.1:8901")
-    webview.start(menu=host.setup_recovery_menu(main, read_port))
+    webview.start(menu=host.setup_recovery_menu(main, read_endpoint))
     (main_action,) = webview.app_menu[0].items
     assert main_action is not setup_action, "the main GUI loop replaces the old binding"
     main_action.function()
@@ -364,8 +398,32 @@ def test_launcher_binds_both_recovery_menus_to_its_generation_endpoint():
     import launcher
 
     source = inspect.getsource(launcher.main)
-    assert "open_external_url=_open_external_url, read_port=lambda: _generation_port" in source
-    assert "menu=setup_recovery_menu(window, lambda: _generation_port)" in source
+    assert "read_endpoint=_ready_setup_endpoint" in source
+    assert "menu=setup_recovery_menu(window, _ready_setup_endpoint)" in source
+
+
+def test_a_ready_setup_endpoint_keeps_the_process_identity_and_excludes_stop(monkeypatch):
+    import launcher
+
+    process = types.SimpleNamespace(poll=lambda: None)
+    shutdown = threading.Event()
+    monkeypatch.setattr(launcher, "_agent_proc", process)
+    monkeypatch.setattr(launcher, "_generation_port", 8765)
+    monkeypatch.setattr(launcher, "_agent_stopping", None)
+    monkeypatch.setattr(launcher, "_agent_start", None)
+    monkeypatch.setattr(launcher, "_shutdown_event", shutdown)
+    assert launcher._ready_setup_endpoint() == (8765, process)
+    new = types.SimpleNamespace(poll=process.poll)
+    monkeypatch.setattr(launcher, "_agent_proc", new)
+    assert launcher._ready_setup_endpoint()[1] is new
+    monkeypatch.setattr(launcher, "_agent_stopping", new)
+    assert launcher._ready_setup_endpoint() is None
+    monkeypatch.setattr(launcher, "_agent_stopping", None)
+    shutdown.set()
+    assert launcher._ready_setup_endpoint() is None
+    shutdown.clear()
+    new.poll = lambda: 1
+    assert launcher._ready_setup_endpoint() is None
 
 
 # --------------------------------------------------------------------------
@@ -400,14 +458,14 @@ def _current_core(tmp_path):
     return NetworkAuthGate(Starlette(routes=collect_routes(data_dir=tmp_path)))
 
 
-def _older_core(setup_reads: list, *, main_page: bool = True):
+def _older_core(setup_reads: list, *, main_page: bool = True, fail_first: bool = False):
     """A core before ``/onboarding`` (v6.87.5's routes): its main page builds setup from ``/api/onboarding``,
     whose GET may write settings, so every run of that handler is recorded. Without ``web/index.html`` that
     core's ``/`` answers 404 (v6.87.5 ``server_web.make_index_page``) while its API keeps serving."""
 
     async def legacy_setup(request):
         setup_reads.append(request.method)
-        return PlainTextResponse("legacy wizard")
+        return PlainTextResponse("legacy wizard", status_code=500 if fail_first and len(setup_reads) == 1 else 200)
 
     async def index_page(_request):
         if main_page:
@@ -421,9 +479,9 @@ def _older_core(setup_reads: list, *, main_page: bool = True):
 def test_both_setup_entries_follow_the_core_they_reach(monkeypatch, tmp_path, caplog, core):
     """#4411: a launcher can start a preserved checkout's older core, which has no /onboarding. First run then
     opens no setup window (that core's own main window offers its setup), and Help over that main page, where
-    entries may be typed into its wizard and not saved, explains instead of reloading them away. A core whose
-    main page is missing too gets a readable notice in setup's place and from Help, never its 404. A current
-    core keeps both entries as they were. No entry runs the older core's setup read."""
+    entries may be typed but not saved, only reloads after consent. A core with neither page gets a terminal
+    notice with no Help binding. A real main window's Help can still explain two 404s without navigating. A
+    current core keeps both entries as they were. Neither probe runs the older core's setup read."""
     from ouroboros import launcher_onboarding as host
 
     monkeypatch.setattr(sys, "platform", "darwin")
@@ -431,15 +489,29 @@ def test_both_setup_entries_follow_the_core_they_reach(monkeypatch, tmp_path, ca
     app = _current_core(tmp_path) if core == "current" else _older_core(setup_reads, main_page=core == "older")
     with _served(app) as port, caplog.at_level(logging.INFO, logger="launcher"):
         created, webview = _install_fake_webview(monkeypatch, real_probe=True)
+        process = object()
+        read_endpoint = lambda: (port, process)
         outcome = host.present_first_run_onboarding({}, port, open_external_url=lambda url: {"ok": True},
-                                                    attach=attached.append)
+                                                    read_endpoint=read_endpoint, attach=attached.append)
         first_run = dict(created)
-        if first_run:  # that window's own Help, while it is the active one
+        if core == "current":  # that window's own Help, while it is the active one
             webview.app_menu[0].items[0].function()
+        else:
+            assert webview.app_menu == []  # no menu was bound to a terminal notice
         main = webview.create_window("Ouroboros", url=f"http://127.0.0.1:{port}")
         main.typed = "sk-typed-not-saved"
-        (help_action,) = host.setup_recovery_menu(main, lambda: port)[0].items
+        (help_action,) = host.setup_recovery_menu(main, read_endpoint)[0].items
         help_action.function()
+        if core != "current":
+            title, message, buttons = main.dialogs[0]
+            assert (main.loaded_urls, main.typed) == ([], "sk-typed-not-saved")
+            if core == "older":
+                assert "Reload" in title and "unsaved entries" in message and buttons == ["OK", "Cancel"]
+                main.answer_sheet(False)
+                assert (main.loaded_urls, main.typed) == ([], "sk-typed-not-saved")
+            else:
+                assert title == "Setup cannot open" and "web/index.html" in message and buttons == ["OK"]
+                main.answer_sheet(True)
 
     assert outcome == (None if core == "older-without-main-page" else {"saved": False, "restart_required": False})
     assert setup_reads == []
@@ -453,12 +525,45 @@ def test_both_setup_entries_follow_the_core_they_reach(monkeypatch, tmp_path, ca
     assert main.loaded_urls == [] and main.typed == "sk-typed-not-saved"
     if core == "older":
         assert first_run == {} and attached == []
-        assert main.dialogs == [host._SETUP_ON_MAIN_PAGE]
         return
-    notice, why = first_run["window"], "\n\n".join(host._NO_SETUP[1:])
-    assert (first_run["title"], first_run["url"], attached) == ("Ouroboros — Setup", None, [notice])
+    notice = first_run["window"]
+    assert (first_run["title"], first_run["url"], first_run["js_api"], attached) == ("Ouroboros — Setup", None, None, [notice])
     assert all(part in first_run["html"] for part in host._NO_SETUP) and first_run["started"]
-    assert (notice.loaded_urls, notice.dialogs, main.dialogs) == ([], [why], [why])
+    assert (notice.loaded_urls, notice.dialogs) == ([], [])
+
+
+def test_help_retries_an_old_overlay_that_failed_its_only_read(monkeypatch):
+    """A loopback core in the shape of v6.87.5; the fake window runs its one setup read per main-page load."""
+    from ouroboros import launcher_onboarding as host
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    setup_reads = []
+    with _served(_older_core(setup_reads, fail_first=True)) as port:
+        _created, webview = _install_fake_webview(monkeypatch, real_probe=True)
+        origin, process = f"http://127.0.0.1:{port}", object()
+        main = webview.create_window("Ouroboros", url=origin)
+        page = []
+        navigate = main.load_url
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+        def load(url):
+            navigate(url)
+            assert url == origin + "/"
+            try:
+                with opener.open(origin + "/api/onboarding", timeout=2) as response:
+                    page.append(response.read())
+            except urllib.error.HTTPError as exc:
+                page.append(exc.code)
+                exc.close()
+
+        main.load_url = load
+        load(origin + "/")  # starts the page; its first and only overlay read fails
+        (help_action,) = host.setup_recovery_menu(main, lambda: (port, process))[0].items
+        help_action.function()
+        assert page == [500] and setup_reads == ["GET"]
+        main.answer_sheet(True)
+        assert main.loaded_urls == [origin + "/", origin + "/"]
+        assert page == [500, b"legacy wizard"] and setup_reads == ["GET", "GET"]
 
 
 def _answering(status: int):
@@ -520,34 +625,64 @@ def test_a_proxy_never_answers_for_the_core(monkeypatch):
         assert (host._setup_page_absent(port), host._main_page_absent(port)) == (False, False)
 
 
-@pytest.mark.parametrize("moved", ["generation", "window"])
-def test_help_loads_nothing_when_its_target_moved_during_the_probe(monkeypatch, moved):
-    """The action runs off the main thread and its probe can be slow: a server that restarted on another
-    port, or a window no longer active, keeps the click from loading or saying anything in the wrong place;
-    a later click reaches the new generation, whose main page this window does not show yet."""
+@pytest.mark.parametrize("moved", ["generation", "stopped", "closed", "inactive"])
+@pytest.mark.parametrize("when", ["options", "head", "delivery", "confirmation"])
+def test_help_loads_nothing_when_its_target_moved(monkeypatch, moved, when):
+    """Snapshot process identity even on a reused port; judge the window on the Cocoa turn and after the sheet."""
     from ouroboros import launcher_onboarding as host
 
     monkeypatch.setattr(sys, "platform", "darwin")
-    _created, webview = _install_fake_webview(monkeypatch)
-    gateway = {"port": 8899}
+    jobs, first = [], types.SimpleNamespace(pid=100)
+    _created, webview = _install_fake_webview(monkeypatch, ui_jobs=jobs)
+    gateway = {"endpoint": (8899, first)}
     main = webview.create_window("Ouroboros", url="http://127.0.0.1:8899")
-    (help_action,) = host.setup_recovery_menu(main, lambda: gateway["port"])[0].items
+    (help_action,) = host.setup_recovery_menu(main, lambda: gateway["endpoint"])[0].items
 
-    def slow_probe(_port):
+    def move():
         if moved == "generation":
-            gateway["port"] = 8900
-        else:
+            gateway["endpoint"] = (8899, types.SimpleNamespace(pid=100))  # same port, even same PID, different handle
+        elif moved == "stopped":
+            gateway["endpoint"] = None
+        elif moved == "closed":
+            main.destroy()
             webview.windows.remove(main)
+        else:
+            webview.create_window("Successor")
+
+    def options(_port):
+        if when == "options":
+            move()
         return True
 
-    monkeypatch.setattr(host, "_setup_page_absent", slow_probe)
-    monkeypatch.setattr(host, "_main_page_absent", lambda _port: False)  # no request to the fixed ports
+    def head(_port):
+        if when == "head":
+            move()
+        return False
+
+    monkeypatch.setattr(host, "_setup_page_absent", options)
+    monkeypatch.setattr(host, "_main_page_absent", head)
+    main.typed = "unsaved"
     help_action.function()
-    assert (main.loaded_urls, main.dialogs) == ([], [])
-    if moved == "generation":
+    if when == "delivery":
+        move()
+    while jobs:
+        jobs.pop(0)()
+    if when == "confirmation":
+        assert main.sheet is not None
+        main.answer_sheet(True)  # the confirmed continuation is queued but cannot navigate by itself
+        move()
+        jobs.pop(0)()
+    else:
+        assert main.dialogs == []
+    assert (main.loaded_urls, main.typed) == ([], "unsaved")
+    if moved == "generation":  # a fresh click on that same window reaches the reused port
         monkeypatch.setattr(host, "_setup_page_absent", lambda _port: True)
+        monkeypatch.setattr(host, "_main_page_absent", lambda _port: False)
         help_action.function()
-        assert (main.loaded_urls, main.dialogs) == (["http://127.0.0.1:8900/"], [])
+        jobs.pop(0)()
+        main.answer_sheet(True)
+        jobs.pop(0)()
+        assert main.loaded_urls == ["http://127.0.0.1:8899/"]
 
 
 # --------------------------------------------------------------------------

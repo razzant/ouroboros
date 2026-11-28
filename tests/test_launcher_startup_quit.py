@@ -18,7 +18,10 @@ def _finish_quit():
             assert not thread.is_alive(), "the startup close body must return"
 
 
-@pytest.mark.parametrize(("identity", "door"), [("ours", "tray"), ("foreign", "abort"), ("unknown", "setup_tray")])
+@pytest.mark.parametrize(("identity", "door"), [
+    ("ours", "tray"), ("foreign", "abort"), ("unknown", "setup_tray"),
+    ("ours", "setup_options"), ("ours", "setup_head"),
+])
 def test_startup_quit_only_cleans_owned_or_identity_proven_server(native_guard, monkeypatch, tmp_path, door, identity):
     import launcher
     from ouroboros import claudexor_daemon, launcher_background as background, launcher_bootstrap as boot
@@ -44,7 +47,7 @@ def test_startup_quit_only_cleans_owned_or_identity_proven_server(native_guard, 
         return instance
 
     def awaited(*args):
-        if door == "setup_tray":
+        if door.startswith("setup_"):
             return True, 8124
         if door == "tray":
             owners[0].request_quit()  # returns at once; its body stops the owned server off this thread
@@ -60,6 +63,7 @@ def test_startup_quit_only_cleans_owned_or_identity_proven_server(native_guard, 
     webview.windows = []
 
     def create_window(title, **kwargs):
+        assert door == "setup_tray", "a Quit accepted during a setup probe must not open a window"
         assert title == "Ouroboros — Setup" and kwargs['url'] == 'http://127.0.0.1:8124/onboarding'
         assert launcher._webview_window is None  # setup owns this window, not the main shell
         def destroy():
@@ -86,7 +90,18 @@ def test_startup_quit_only_cleans_owned_or_identity_proven_server(native_guard, 
     monkeypatch.setattr(launcher_onboarding, 'paint_room', lambda window: None)  # the macOS leaf; no events here
     monkeypatch.setattr(launcher_onboarding, 'fit_to_work_area', lambda window: None)  # the same leaf, on Windows
     monkeypatch.setattr(launcher_onboarding, 'setup_recovery_menu', lambda *a: [])
-    monkeypatch.setattr(launcher_onboarding, '_setup_page_absent', lambda _port: False)  # a current core
+    def answer(_port, method, path):
+        events.append((method, path))
+        if (method, door) in {("OPTIONS", "setup_options"), ("HEAD", "setup_head")}:
+            assert webview.windows == []
+            owners[0].request_quit()
+            _finish_quit()  # the close body has already seen no windows while the probe was in flight
+            assert shutdown.is_set() and owners[0].quit.is_set()
+        if method == "OPTIONS":
+            return 405 if door == "setup_tray" else 404
+        return 404
+
+    monkeypatch.setattr(launcher_onboarding, '_answer', answer)
     real_thread = threading.Thread  # only the lifecycle thread is held back; the quit's closer really runs
     monkeypatch.setattr(launcher.threading, "Thread", lambda **kw: real_thread(**kw) if kw.get("name") == "ouroboros-quit"
                         else SimpleNamespace(start=lambda: None, join=lambda **kw: None, is_alive=lambda: False))
@@ -103,7 +118,7 @@ def test_startup_quit_only_cleans_owned_or_identity_proven_server(native_guard, 
         "stop_tray_before_exit": lambda release: release(),
         "remember_loaded_checkout": lambda *a, **kw: "", "check_git": lambda: True, "bootstrap_repo": lambda: True,
         "launcher_sources_changed": lambda *a, **kw: False,
-        "_prepare_first_run_settings": lambda: ({}, door == "setup_tray"),
+        "_prepare_first_run_settings": lambda: ({}, door.startswith("setup_")),
         "_requested_server_port": lambda: 0, "_await_server_ready": awaited,
         "stop_agent": lambda: events.append("owned server stop"), "_server_process_record_path": lambda: record,
         "_recorded_server_identity": lambda row: identity, "_retained_shared_daemon_pids": lambda: set(),
@@ -119,14 +134,19 @@ def test_startup_quit_only_cleans_owned_or_identity_proven_server(native_guard, 
     assert events.count("engine stop") == (door != "abort")
     servers = [index for index, event in enumerate(events) if event == "owned server stop"]
     assert door == "abort" or servers[0] < events.index("engine stop") < servers[1]
-    assert [e for e in events if isinstance(e, tuple)] == ([("proven server", 42)] if identity == "ours" else [])
+    assert [e for e in events if isinstance(e, tuple) and e[0] == "proven server"] == (
+        [("proven server", 42)] if identity == "ours" else [])
     assert record.exists() == (identity == "unknown")
     assert json.loads((state_dir / "extension_companions.json").read_text()) == stale
-    if door in {"tray", "setup_tray"}:
+    if door != "abort":
         assert "bootstrap stop" in events
     if door == "setup_tray":
         assert [e for e in events if isinstance(e, str) and e.startswith('setup')] == [
             "setup window open", "setup window destroyed", "setup loop returned"]
+    if door in {"setup_options", "setup_head"}:
+        assert webview.windows == []
+        assert [e for e in events if isinstance(e, tuple) and e[0] in {"OPTIONS", "HEAD"}] == (
+            [("OPTIONS", "/onboarding")] + ([("HEAD", "/")] if door == "setup_head" else []))
     assert not (state_dir / 'panic_stop.flag').exists()
 
 

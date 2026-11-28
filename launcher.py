@@ -890,6 +890,15 @@ def _await_server_ready(port: int, abort_event=None, lifecycle_thread=None) -> t
     return False, _generation_port or port
 
 
+def _ready_setup_endpoint() -> tuple[int, subprocess.Popen] | None:
+    """The ready endpoint and its owned generation, not just a port the next server can reuse."""
+    with _agent_lock:
+        port, process = _generation_port, _agent_proc
+        if port is None or process is None or _agent_stopping is process or _agent_start is not None or _shutdown_event.is_set():
+            return None
+    return (port, process) if process.poll() is None else None
+
+
 _load_settings = load_settings
 
 
@@ -1349,7 +1358,7 @@ def main(argv=()):
         # supervisor — the supported state that lets the wizard reach /api/*.
         onboarding = _present_first_run_onboarding(
             onboarding_settings, actual_port, headless=_headless, attach=background and background.attach_setup,
-            open_external_url=_open_external_url, read_port=lambda: _generation_port,
+            open_external_url=_open_external_url, read_endpoint=_ready_setup_endpoint, stopping=_shutdown_event.is_set,
         )
         setup_unavailable = onboarding is None  # a terminal notice, not an unsaved wizard
         if onboarding is not None and onboarding["restart_required"] and not _shutdown_event.is_set():
@@ -1562,7 +1571,7 @@ def main(argv=()):
     enable_quote_menu(window, url)
     _webview_window = attach_media_permissions(background.attach(window), url)  # Persist cookies and website data (ouroboros.theme); rebuild/limits: ARCHITECTURE §3.
     webview.start(func=background.run, debug=False, private_mode=False,
-                  menu=setup_recovery_menu(window, lambda: _generation_port))
+                  menu=setup_recovery_menu(window, _ready_setup_endpoint))
 
 
 if __name__ == "__main__":

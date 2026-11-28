@@ -13,7 +13,6 @@ from __future__ import annotations
 import http.client
 import logging
 import sys
-import urllib.parse
 from collections.abc import Callable
 
 from ouroboros import config as _config
@@ -33,10 +32,11 @@ log = logging.getLogger("launcher")
 
 # A transport bound for one local answer, never a verdict: no answer is not absence.
 _PROBE_TIMEOUT_SEC = 5
+_SetupEndpointReader = Callable[[], tuple[int, object] | None]
 
 # Launcher dialogs stay English; launcher.log keeps the answers behind them.
-_SETUP_ON_MAIN_PAGE = ("This Ouroboros core has no separate setup page. If setup is still needed, it opens on "
-                       "this page. After setup, change providers in Settings.")
+_RELOAD_MAIN = ("Reload the main page?", "This core opens setup on its main page if setup is needed. "
+                                        "Reloading discards unsaved entries in this window.")
 _NO_SETUP = ("Setup cannot open", "The local Ouroboros server answered, but neither the setup page nor the main "
              "page was found.", "Before reopening Ouroboros, check that its repository contains web/index.html. "
              "See logs/launcher.log in the Ouroboros data directory for details. Keep the repository and data "
@@ -73,13 +73,31 @@ def _main_page_absent(port: int) -> bool:
     return _answer(port, "HEAD", "/") == 404
 
 
-def _shows_main_page(window, port: int) -> bool:
-    """Whether ``window`` shows the main page of the core on ``port``, whose typed entries a load would lose."""
-    shown = urllib.parse.urlsplit(window.get_current_url() or "")
-    return (shown.scheme, shown.hostname, shown.port, shown.path or "/") == ("http", "127.0.0.1", port, "/")
+def _show_legacy_setup_alert(window, *, missing_main: bool, reload: Callable[[], None]) -> None:
+    """Use a window sheet on the AppKit thread: pywebview 5.4's blocking confirmation can outlive its window."""
+    import AppKit
+    from PyObjCTools import AppHelper
+
+    native = window.native
+    if native.attachedSheet() is not None:
+        return  # a previous click already opened a sheet (or another native question is open)
+    title, message = (_NO_SETUP[0], "\n\n".join(_NO_SETUP[1:])) if missing_main else _RELOAD_MAIN
+    alert = AppKit.NSAlert.alloc().init()
+    alert.setAlertStyle_(AppKit.NSAlertStyleWarning)
+    alert.setMessageText_(title)
+    alert.setInformativeText_(message)
+    alert.addButtonWithTitle_("OK")
+    if not missing_main:
+        alert.addButtonWithTitle_("Cancel")
+
+    def answered(code):
+        if not missing_main and code == AppKit.NSAlertFirstButtonReturn:
+            AppHelper.callAfter(reload)  # the next turn judges the parent window after the sheet goes away
+
+    alert.beginSheetModalForWindow_completionHandler_(native, answered)
 
 
-def setup_recovery_menu(window, read_port: Callable[[], int | None]) -> list:
+def setup_recovery_menu(window, read_endpoint: _SetupEndpointReader) -> list:
     """macOS recovery outside the selected page; other hosts keep their existing chrome.
 
     pywebview 5.4 retains its application menu across GUI loops. Each normal
@@ -90,11 +108,10 @@ def setup_recovery_menu(window, read_port: Callable[[], int | None]) -> list:
     the start ledger (web/modules/holds.js) keeps the code that did not finish its
     start from running again by itself. A core without ``/onboarding`` gets its own
     main page, its place of setup: it has no setup to force once it is configured.
-    Over that page, already shown, a native note says where setup is, where a reload
-    would lose entries typed and not saved; a core serving neither page gets a note
-    saying so, never its 404.
-    The action runs off the main thread; after the probe the window and the server
-    generation must still be the ones it asked about.
+    Reloading that page can retry a failed setup overlay, but needs confirmation
+    so typed entries stay until the owner chooses. No navigation goes to either 404.
+    Probe off the AppKit thread; act on that thread only while the window and the
+    generation still match, even when a replacement runs on the same port.
     """
     if sys.platform != "darwin":
         return []
@@ -104,28 +121,48 @@ def setup_recovery_menu(window, read_port: Callable[[], int | None]) -> list:
         return []
     from webview.menu import Menu, MenuAction
 
-    def current() -> bool:
+    def active() -> bool:
         return window in webview.windows and webview.active_window() is window
 
     def open_setup() -> None:
         try:
-            port = read_port() if current() else None
-            if not port:
+            endpoint = read_endpoint() if window in webview.windows else None
+            if endpoint is None:
                 return
-            path, note = "/onboarding?builtin=1", None
-            if _setup_page_absent(port):
-                path, seen = "/", "opening its main page"
-                if _main_page_absent(port):
-                    note, seen = "\n\n".join(_NO_SETUP[1:]), "its main page answers 404 too"
-                elif _shows_main_page(window, port):
-                    note, seen = _SETUP_ON_MAIN_PAGE, "this window already shows its main page"
-                log.info("The core on port %d has no /onboarding page; %s.", port, seen)
-            if not (current() and read_port() == port):
+            port, process = endpoint
+
+            def still_bound() -> bool:
+                current = read_endpoint()
+                return current is not None and current[0] == port and current[1] is process
+
+            legacy = _setup_page_absent(port)
+            if window not in webview.windows or not still_bound():
                 return
-            if note:
-                window.create_confirmation_dialog("Ouroboros", note)  # a note: either button keeps the page
-            else:
-                window.load_url(f"http://127.0.0.1:{port}{path}")
+            missing_main = legacy and _main_page_absent(port)
+
+            def reload() -> None:
+                try:
+                    if active() and still_bound():
+                        window.load_url(f"http://127.0.0.1:{port}/")
+                except Exception:
+                    log.warning("Could not reload setup in this window.", exc_info=True)
+
+            def show() -> None:
+                try:
+                    if not active() or not still_bound():
+                        return
+                    if legacy:
+                        log.info("The core on port %d has no /onboarding page; %s.", port,
+                                 "its main page answers 404 too" if missing_main else "setup lives on its main page")
+                        _show_legacy_setup_alert(window, missing_main=missing_main, reload=reload)
+                    else:
+                        window.load_url(f"http://127.0.0.1:{port}/onboarding?builtin=1")
+                except Exception:
+                    log.warning("Could not open setup in this window.", exc_info=True)
+
+            from PyObjCTools import AppHelper
+
+            AppHelper.callAfter(show)
         except Exception:
             log.warning("Could not open setup in this window.", exc_info=True)
 
@@ -160,7 +197,8 @@ def prepare_first_run_settings() -> tuple[dict, bool]:
 
 def present_first_run_onboarding(
     settings: dict, port: int, *, open_external_url: Callable[[str], dict],
-    headless: bool = False, read_port: Callable[[], int | None] | None = None, attach: Callable | None = None,
+    headless: bool = False, read_endpoint: _SetupEndpointReader | None = None, attach: Callable | None = None,
+    stopping: Callable[[], bool] = lambda: False,
 ) -> dict | None:
     """Show first-run onboarding served by the ALREADY-RUNNING managed gateway.
 
@@ -180,9 +218,9 @@ def present_first_run_onboarding(
     serving neither page gets a terminal notice; ``None`` tells the launcher
     to end startup on dismissal instead of opening the known missing main page.
 
-    ``settings`` is the launcher's already-normalized snapshot. It is no longer
-    read (the completion endpoint reloads and validates for itself) and is kept
-    only so the launcher's call site stays untouched.
+    ``settings`` is the already-normalized snapshot, unused here: completion
+    reloads and validates for itself. A stop latched while probing creates no
+    window and leaves the existing startup-abort path in charge.
     """
     outcome = {"saved": False, "restart_required": False}
 
@@ -201,11 +239,18 @@ def present_first_run_onboarding(
             flush=True,
         )
         return outcome
-    unrouted = _setup_page_absent(port)
-    if unrouted and not _main_page_absent(port):
-        log.info("The core on port %d has no /onboarding page; its own setup "
-                 "opens in the main window.", port)
+    if stopping():
         return outcome
+    unrouted = _setup_page_absent(port)
+    if stopping():
+        return outcome
+    if unrouted:
+        missing_main = _main_page_absent(port)
+        if stopping():
+            return outcome
+        if not missing_main:
+            log.info("The core on port %d has no /onboarding page; its own setup opens in the main window.", port)
+            return outcome
 
     import webview
 
@@ -218,7 +263,7 @@ def present_first_run_onboarding(
         if attach is not None:
             attach(notice)  # the setup window's app-level Quit: a Quit here never falls through to the main window
         paint_room(notice)
-        webview.start(private_mode=False, menu=setup_recovery_menu(notice, read_port or (lambda: port)))
+        webview.start(private_mode=False)  # no recovery menu on a terminal explanation
         return None
 
     appearance = NativeAppearance()  # this window's own caption tint (the main window keeps its own)
@@ -272,7 +317,7 @@ def present_first_run_onboarding(
     paint_room(window)  # macOS: opens in the Mac's room colour until its page paints the saved choice
     # Share persistent local UI storage with the same-origin main window.
     # This includes cookies and website data, not only the appearance choice.
-    webview.start(private_mode=False, menu=setup_recovery_menu(window, read_port or (lambda: port)))
+    webview.start(private_mode=False, menu=setup_recovery_menu(window, read_endpoint) if read_endpoint else [])
     if not outcome["saved"]:
         log.info("Setup was closed without saving. Launching anyway "
                  "(the blocking onboarding overlay and Settings remain available).")
