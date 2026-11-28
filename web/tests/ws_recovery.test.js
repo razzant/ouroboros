@@ -1432,7 +1432,7 @@ test('a hidden page whose wait itself ran late leaves the verdict to the next ti
     }
 });
 
-test('a second late wait with no frame since the first one woke closes: frames were deliverable between them', async () => {
+test("a second overdue wait with no frame since the first one's wake closes, assuming frames could arrive between them", async () => {
     installEnv([{ body: { sha: 'abc' } }]);
     const h = watchdogHarness({ hidden: true });
     try {
