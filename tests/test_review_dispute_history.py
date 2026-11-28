@@ -589,7 +589,8 @@ def _marked(marker):
 def test_one_task_on_two_checkouts_and_another_repository_is_one_dispute_and_a_sibling_stays_out(tmp_path, monkeypatch):
     """Owner 6A (09.10): one dispute for every round of this task, the same for author and reviewers. A review of a
     second copy of the repository and one of another repository, both by this task, show their seats the earlier
-    copy's findings, rebuttal and the author's decision; each new record succeeds only its own checkout's series,
+    copy's findings, rebuttal and the author's decision (an answer given on the second copy reaches the third panel:
+    the tool says so, Fable D10); each new record succeeds only its own checkout's series,
     so the core record stays current beside them, and the automatic comparison names only that series. A sibling
     task's review of the same repository never joins: named by ``since_review`` it is compared, never imported.
     The author's note options and a cold capture reach every checkout's record, also one whose attempt row is gone."""
@@ -629,7 +630,7 @@ def test_one_task_on_two_checkouts_and_another_repository_is_one_dispute_and_a_s
     (copy / "app.py").write_text("VALUE = 3\n", encoding="utf-8")
     shared.git(copy, "add", "app.py")
     copy_briefs: list = []
-    second = review(on(copy), "COPY_FINDING", copy_briefs)["record_id"]
+    second = review(on(copy), "COPY_FINDING", copy_briefs, review_rebuttal="COPY_REBUTTAL_WORDS")["record_id"]
 
     hub = (tmp_path / "work" / "hub").resolve()
     hub.mkdir()
@@ -643,7 +644,7 @@ def test_one_task_on_two_checkouts_and_another_repository_is_one_dispute_and_a_s
     hub_briefs: list = []
     third = review(on(hub), "HUB_FINDING", hub_briefs, since_review=sibling)["record_id"]
 
-    for briefs, earlier in ((copy_briefs, (core,)), (hub_briefs, (core, second))):
+    for briefs, earlier in ((copy_briefs, (core,)), (hub_briefs, (core, second, "COPY_REBUTTAL_WORDS"))):
         assert briefs
         for brief in briefs:
             text = _brief_text(brief)
@@ -651,7 +652,8 @@ def test_one_task_on_two_checkouts_and_another_repository_is_one_dispute_and_a_s
                 assert said in text, (brief["slot_id"], said)
             # Another checkout's round is its record, standing and the author's answer, its decisions in the index:
             # the golden seats' PASS explanations live only in their raw letters, named there by their sources.
-            assert text.count("another checkout's round") == len(earlier) and "CORE_FINDING" not in text
+            assert text.count("another checkout's round") == len([e for e in earlier if e.startswith("rl-")])
+            assert "CORE_FINDING" not in text
             assert "SIBLING_FINDING" not in text, "another task's rounds never join"
     inputs = {rid: review_ledger.load_record(ctx.drive_root, rid)["brief"]["dispute_input"] for rid in (second, third)}
     assert inputs[second]["previous_records"] == [] and inputs[second]["presented_records"] == [core]
