@@ -44,6 +44,8 @@ EMPTY_CALL_GRACE_S = 15
 LANGUAGE_ECHO_S = 10
 # A session declaring ``languages_take_effect = NEXT_CONNECTION`` takes a new list only in a fresh connection's setup.
 NEXT_CONNECTION = "next_connection"
+# A written language update its engine never answered: the call switches now to a fresh connection holding the list.
+RECONNECTING = "reconnecting"
 
 CALL_INSTRUCTIONS = """## Live calls
 
@@ -157,7 +159,7 @@ def call_tools(state_dir):
             host.state["refit_after_answer"] = True
         else:  # held in place, or left to the engine's next fresh connection: no renewal for this list
             host.state.pop("refit_after_answer", None)
-            if taken != NEXT_CONNECTION:
+            if taken not in (NEXT_CONNECTION, RECONNECTING):  # a fresh open records what it opens with
                 host.state["recognition"] = languages
         return languages_result(languages, taken)
 
@@ -183,6 +185,9 @@ def languages_result(languages, taken):
     listed = ", ".join(languages)
     if taken == "unchanged":
         return f"Recorded: unchanged ({listed or 'no languages'}); later calls start with it."
+    if taken == RECONNECTING:
+        return (f"Recorded: {listed or 'no languages'}. The engine did not confirm the change, so the call reconnects "
+                "now; the new connection starts with the list, and later calls start with it.")
     if taken == NEXT_CONNECTION:
         return (f"Recorded: {listed or 'no languages'}. This engine takes the list only when it starts a fresh "
                 "connection for another reason, or on the next call; until then recognition keeps the setting this "
@@ -643,7 +648,12 @@ class _Call:
                 task.cancel()
             await asyncio.gather(asked, gone, return_exceptions=True)
         if asked.cancelled() or asked.exception() is not None or self.session is not session:
-            return None  # a refused write is the reader's to classify; the list goes the renewal way
+            if self.session is session and getattr(session, "language_update_unanswered", False):
+                # Written and never answered: what waits behind it (this result included) is released only with this
+                # connection, so the withheld-result refit switches now and the old socket retires with its late echo.
+                self.host.state["refit"] = True
+                return RECONNECTING
+            return None  # unsent, refused or replaced: the list goes the renewal way
         return asked.result()
 
     def promised(self, handle):

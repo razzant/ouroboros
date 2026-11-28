@@ -1,0 +1,77 @@
+"""#4426: a call's recorded languages across acknowledgement failures and connection handoffs, over the real
+host, the real OpenAI and Grok adapters and the loopback native wire. Shapes are the recorded ones of 28.11.2026
+(probes/languages): OpenAI echoes the whole transcription object; xAI refuses with an error and a trailing echo."""
+import asyncio
+import json
+
+import pytest
+
+from tests._extension_loader_shared import _clear_loader_state  # noqa: F401
+from tests._live_stack import stack
+from tests._live_world import host_world as host_world
+
+
+def short_bound(run, monkeypatch, seconds=.12):
+    monkeypatch.setitem(run.call.take_languages.__func__.__globals__, 'LANGUAGE_ECHO_S', seconds)
+
+
+def recognition_of(wire):
+    first = wire.sent[0]['session']['audio']['input'].get('transcription') or {}
+    return first.get('language', first.get('language_hint'))
+
+
+@pytest.mark.parametrize('engine', ['openai', 'grok'])
+def test_an_unanswered_language_update_switches_now_and_the_fresh_connection_holds_result_and_list(
+        host_world, monkeypatch, engine):
+    """The update was written and its echo never came: the adapter must hold what waits behind it, so only a fresh
+    connection releases the call. It opens at once with the tool result in its history and the list in its setup."""
+    async def scenario():
+        async with stack(host_world, monkeypatch, engine) as run:
+            short_bound(run, monkeypatch)
+            old, swallowed = run.wire, []
+            downstream = old.put
+            def silence(event):
+                if event.get('type') == 'session.updated':
+                    swallowed.append(event)
+                    return
+                downstream(event)
+            monkeypatch.setattr(old, 'put', silence)
+            old.tool('missing-echo', 'set_call_languages', {'languages': ['de-DE']})
+            await run.wait(lambda: run.host.connection_number >= 2 and run.call.connected.is_set(), timeout=20)
+            await run.quiet()
+            result = run.host.executed['missing-echo'][1][0]['content']
+            assert swallowed and 'reconnects now' in result, result
+            new = run.wire
+            assert new is not old and recognition_of(new) == ('de' if engine == 'openai' else 'de-DE')
+            assert 'reconnects now' in json.dumps(new.sent, ensure_ascii=False), 'the result rides the fresh fit'
+            assert 'missing-echo' not in old.outputs  # never released onto the retired socket
+            run.provider.script.append(('say', 'Synthetic answer on the fresh connection.'))
+            await run.owner_says('Synthetic owner words after the switch.')
+            await run.quiet()
+            assert run.host.state['recognition'] == ('de-DE',) and not run.host.state.get('refit_after_answer')
+        assert run.result[1]['execution_status'] == 'ok', run.result
+    asyncio.run(scenario())
+
+
+def test_a_language_request_expiring_before_its_write_is_never_sent_and_renews_as_today(host_world, monkeypatch):
+    """Grok issues the call while its response is still open, so the request waits for the gate. When the bound expires
+    first, nothing is ever written for it; the list goes to the ordinary renewal at the next pause."""
+    async def scenario():
+        async with stack(host_world, monkeypatch, 'grok') as run:
+            short_bound(run, monkeypatch)
+            old = run.wire
+            old.begin()
+            call = {'type': 'function_call', 'call_id': 'early-args', 'name': 'set_call_languages',
+                    'arguments': json.dumps({'languages': ['de-DE']})}
+            old.put({**call, 'type': 'response.function_call_arguments.done'})
+            await run.wait(lambda: 'early-args' in run.host.executed, timeout=10)
+            assert run.host.state.get('refit_after_answer')
+            assert 'short reconnection at the next pause' in run.host.executed['early-args'][1][0]['content']
+            old.complete(output=[call])
+            await run.wait(lambda: run.host.connection_number >= 2 and run.call.connected.is_set(), timeout=20)
+            await run.quiet()
+            language_writes = [event for event in old.sent if event.get('type') == 'session.update'
+                               and set(event.get('session', {})) == {'audio'}]
+            assert language_writes == [], 'a withdrawn request is never sent later'
+            assert recognition_of(run.wire) == 'de-DE'
+    asyncio.run(scenario())

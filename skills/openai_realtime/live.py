@@ -210,21 +210,29 @@ class OpenAISession(JsonSession):
         await self.advance_context()
         return events
 
+    @property
+    def language_update_unanswered(self):
+        """A recognition-language update was written and its answer has not arrived: only this connection's
+        retirement releases what waits behind it (#4426)."""
+        return self.language_update is not None
+
     async def update_languages(self, languages):
         """Change recognition in place: the tags it takes from now on (() = it detects each utterance), or None when the
         engine refused or echoed something else. Instructions, tools and history are untouched, so the cached prefix
         stays cached (28.11.2026: the next response read 31,488 of 31,635 input tokens from the cache, as without it)."""
-        if not self.ready:
+        if not self.ready or self.language_request is not None or self.language_update is not None:
             return None
         tags = tuple(languages)
         request = (transcription(tags), tags if len(tags) == 1 else (), asyncio.get_running_loop().create_future())
         self.language_request = request
-        await self.advance_context()
-        try:
+        try:  # a request cancelled before it was written is withdrawn, never sent later
+            await self.advance_context()
             return await request[2]
         finally:
             if self.language_request is request:
                 self.language_request = None
+            if not request[2].done():
+                request[2].cancel()
 
     def language_refused(self, error):
         """28.11.2026: an invalid code is refused naming our event id; an unsupported field names none, only its param."""

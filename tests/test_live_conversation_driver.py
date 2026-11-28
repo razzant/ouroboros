@@ -322,35 +322,77 @@ def test_language_tool_takes_languages_in_place_or_renews_and_later_calls_start_
     asyncio.run(scenario())
 
 
-def test_language_change_that_gets_no_acknowledgement_goes_the_renewal_way(tmp_path, monkeypatch):
+@pytest.mark.parametrize('engine', ['openai', 'grok'])
+def test_language_update_written_and_never_answered_switches_to_a_fresh_connection(tmp_path, monkeypatch, engine):
+    """The real adapters hold everything behind an unanswered update (the tool result included), so the call must not
+    wait for a quiet moment that cannot come: it switches now, and the fresh connection starts with the list."""
+    import importlib.util
     import json
+    import pathlib
+    import sys
     from skills.live_conversation import driver
-    from ouroboros.contracts.live_conversation import ToolOutputs
+    from tests.test_grok_openai_protocol import Wire, selected
     monkeypatch.setattr(driver, 'LANGUAGE_ECHO_S', .05)
+    directory = pathlib.Path(driver.__file__).resolve().parents[2] / 'skills' / (engine + '_realtime')
+    spec = importlib.util.spec_from_file_location('_unanswered_' + engine, directory / 'plugin.py',
+                                                  submodule_search_locations=[str(directory)])
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, '_unanswered_' + engine, module)
+    spec.loader.exec_module(module)
+    registered = {}
+    module.register(SimpleNamespace(register_realtime_provider=lambda name, **kw: registered.update(kw),
+                                    get_settings=lambda _: {}))
+
+    class FirstLanguageUnanswered(Wire):
+        def __init__(self, drop):
+            super().__init__(engine)
+            self.drop = drop
+
+        async def send(self, raw):
+            event = json.loads(raw)
+            if (self.drop and event.get('type') == 'session.update'
+                    and 'transcription' in event['session'].get('audio', {}).get('input', {})
+                    and set(event['session']) <= {'type', 'audio'}):
+                self.sent.append(event)  # written; the engine never answers it
+                return
+            await super().send(raw)
+
     async def scenario():
         host = Host()
         host.model = replace(host.model, honours=frozenset({'languages'}))
-        never = asyncio.Event()
-        class Silent(Session):
-            async def update_languages(self, languages):
-                await never.wait()
-        opened = host.session
-        async def session(consume, options):
-            original, globals()['Session'] = Session, Silent
-            try:
-                return await opened(consume, options)
-            finally:
-                globals()['Session'] = original
-        host.session = session
         install_tools(host, tmp_path)
-        task, session = await started(host, state_dir=tmp_path)
+        results, batch = [], host.tool_batch
+        async def recorded(calls):
+            outcome = await batch(calls)
+            results.extend(row['content'] for row in outcome)
+            return outcome
+        host.tool_batch = recorded
+        wires = []
+        async def open_real(consume, options):
+            wires.append(wire := FirstLanguageUnanswered(drop=not wires))
+            session = registered['session'](selected(tools=host.schemas), options, connect=wire.connect,
+                                            observe=lambda *_: None)
+            host.sessions.append(session)
+            host.options.append(options)
+            await session.open()
+            try:
+                return await consume(session)
+            finally:
+                await session.close()
+        host.session = open_real
+        task, _ = await started(host, state_dir=tmp_path)
         try:
-            session.emit('ready', input_rate=24000, output_rate=24000)
-            session.emit('tool_call', call_id='lang', name='set_call_languages', arguments=json.dumps({'languages': ['de-DE']}))
-            await until(lambda: any(isinstance(x, ToolOutputs) for x in session.sent))
-            outputs = next(x for x in session.sent if isinstance(x, ToolOutputs))
-            assert 'after a short reconnection at the next pause' in outputs.messages[0]['content']
-            assert host.state.get('refit_after_answer')
+            await asyncio.sleep(.05)
+            wires[0].put({'type': 'response.created', 'response': {'id': 'r1'}})
+            wires[0].put({'type': 'response.done', 'response': {'id': 'r1', 'status': 'completed', 'usage': {},
+                'output': [{'type': 'function_call', 'call_id': 'lang-1', 'name': 'set_call_languages',
+                            'arguments': '{"languages":["ru-RU"]}'}]}})
+            await until(lambda: len(host.sessions) == 2)
+            assert host.options[1].languages == ('ru-RU',) and host.state['recognition'] == ('ru-RU',)
+            assert results and 'reconnects now' in results[0], results
+            setup = wires[1].sent[0]['session']['audio']['input']['transcription']
+            assert setup.get('language', setup.get('language_hint')) == ('ru' if engine == 'openai' else 'ru-RU')
+            assert not host.state.get('refit_after_answer')
         finally:
             host.hub.ended_by_owner = True
             await asyncio.wait_for(task, 2)

@@ -1,7 +1,7 @@
 ---
 name: openai_realtime
 description: OpenAI native Realtime audio, images and tools over the host's ordinary selected context.
-version: 0.1.12
+version: 0.1.13
 type: extension
 runtime: python3
 entry: plugin.py
@@ -33,7 +33,10 @@ translated the speech into it), and an instruction line says so. A call that
 records new languages changes transcription in place (`update_languages`): its own
 session.update, alone on the wire until echoed; instructions, tools and history are
 not rewritten, so the cached prefix stays cached (measured 2026-11-28). A refusal or a
-disagreeing echo leaves the session as it was and reports nothing applied. Pause maps
+disagreeing echo leaves the session as it was and reports nothing applied; a
+request withdrawn before its write is never sent, and a written one that is never
+answered keeps holding the wire (`language_update_unanswered`) until the call
+replaces the connection. Pause maps
 to server-VAD silence duration (300/500/1000 ms); interruptions follow the owner's
 option. Responses remain host-driven, after setup and context/tool ACKs. `Respond`
 opens the greeting; silent tool outputs request no answer.

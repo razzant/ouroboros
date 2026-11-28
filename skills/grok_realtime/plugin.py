@@ -329,22 +329,30 @@ class GrokSession(JsonSession):
         await self.advance_context()
         return events
 
+    @property
+    def language_update_unanswered(self):
+        """A recognition-language update was written and its answer has not arrived: only this connection's
+        retirement releases what waits behind it (#4426)."""
+        return self.language_update is not None
+
     async def update_languages(self, languages):
         """Change the recognition hint in place: the tags it takes from now on (() = it detects each utterance), or None
         when xAI refused the update or echoed something else. Instructions, tools and history are untouched."""
-        if not self.ready:
+        if not self.ready or self.language_request is not None or self.language_update is not None:
             return None
         tags = tuple(languages)
         hint = language_hint(tags)
         request = ({'audio': {'input': {'transcription': {'language_hint': hint}}}}, tags if hint else (),
                    asyncio.get_running_loop().create_future())
         self.language_request = request
-        await self.advance_context()
-        try:
+        try:  # a request cancelled before it was written is withdrawn, never sent later
+            await self.advance_context()
             return await request[2]
         finally:
             if self.language_request is request:
                 self.language_request = None
+            if not request[2].done():
+                request[2].cancel()
 
     def settle_language(self, taken):
         _, done = self.language_update

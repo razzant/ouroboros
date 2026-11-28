@@ -16,16 +16,16 @@
   "version": "0.1.23"
  },
  "grok_realtime": {
-  "content_hash": "3f5d4a37371d89c8f829f329bd54e7460d1c9888b06138b82688f820549b6a0e",
-  "version": "0.1.17"
+  "content_hash": "d01f8d27d9f163b02fb4fc36d07e6e9e4d65db8b08cb0c9f107179db934543fe",
+  "version": "0.1.18"
  },
  "live_conversation": {
-  "content_hash": "356b95e01f60059abaf52be8c450cde0377326d75809d3424a81962dad2416a6",
-  "version": "0.1.42"
+  "content_hash": "2444f7d8c847fd5742f390ee1af5c0edbbd5b4c91afe6660d781f9b63faa9a40",
+  "version": "0.1.43"
  },
  "openai_realtime": {
-  "content_hash": "28075eb7d62922b1c5a10bb9200f5fe432887d59857ae26adb6172f9922b8811",
-  "version": "0.1.12"
+  "content_hash": "934965184dca605b10a02d16b5b3138e15d1a0e173f0cfb2c1616c62bb113f4c",
+  "version": "0.1.13"
  },
  "telegram": {
   "content_hash": "a85cd530d81808668f31d666a4b7d766a97a61a31b9173f4607a4f7e35c18494",

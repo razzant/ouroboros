@@ -1,7 +1,7 @@
 ---
 name: grok_realtime
 description: xAI Grok Voice provider for Live Conversation.
-version: 0.1.17
+version: 0.1.18
 type: extension
 runtime: python3
 entry: plugin.py
@@ -29,7 +29,9 @@ there is no hint and the engine detects each utterance). A call that records new
 languages changes the hint in place (`update_languages`): its own session.update,
 alone on the wire until echoed and judged by the adapter's echo check (a requested
 null hint echoes as cleared); a refusal or a disagreeing echo leaves the session as it
-was and reports nothing applied (probes 2026-11-28). Silent tool outputs do not request
+was and reports nothing applied (probes 2026-11-28); a written update that is never
+answered keeps holding the wire (`language_update_unanswered`) until the call
+replaces the connection. Silent tool outputs do not request
 another response.
 Selected history containing tool calls is carried as ordered, quoted JSON in
 instructions, preserving arguments and results without reissuing those calls.

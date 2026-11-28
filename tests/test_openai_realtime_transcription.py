@@ -248,3 +248,37 @@ def test_a_session_not_ready_takes_no_languages(providers):
         adapter, wire = make(providers, "openai")
         assert await adapter.update_languages(("ru-RU",)) is None and not wire.sent
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("engine", ["openai", "grok"])
+def test_a_language_request_cancelled_before_its_write_is_never_sent(providers, engine):
+    """The request waits for the context lock; cancelled there, it is withdrawn and nothing is written later."""
+    async def run():
+        if engine == "openai":
+            wire = language_wire()
+            adapter = await opened(providers, wire)
+        else:
+            from tests.test_grok_realtime_events import grok_opened, hint_wire
+            wire = hint_wire()
+            adapter = await grok_opened(providers, wire)
+        try:
+            async with adapter.context_lock:
+                change = asyncio.create_task(adapter.update_languages(("de-DE",)))
+                await asyncio.sleep(.015)
+                assert adapter.language_request is not None and not adapter.renewal_ready
+                change.cancel()
+                await asyncio.gather(change, return_exceptions=True)
+            before = len(wire.sent)
+            await adapter.advance_context()
+            assert wire.sent[before:] == [] and adapter.language_request is None
+            assert not adapter.language_update_unanswered and adapter.renewal_ready
+            # A second request while one is pending is refused at once; afterwards a new one goes through.
+            pending = asyncio.create_task(adapter.update_languages(("ru-RU",)))
+            await asyncio.sleep(.01)
+            assert adapter.language_update_unanswered
+            assert await asyncio.wait_for(adapter.update_languages(("en-US",)), 1) is None
+            await adapter.receive()
+            assert await asyncio.wait_for(pending, 1) == ("ru-RU",)
+        finally:
+            await adapter.close()
+    asyncio.run(run())
