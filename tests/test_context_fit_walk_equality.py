@@ -420,7 +420,7 @@ def test_one_shot_tool_names_are_read_where_each_note_read_them():
 
 def test_a_transient_publication_failure_reads_alike_with_and_without_the_memo(tmp_path):
     """A source whose first publication fails once (a transient write error): today's walk meets it in the Low frame it
-    then leaves, Nano publishes that source again and the start fits at 82,260 (and keeps its pointer at 120,000). The
+    then leaves, Nano publishes that source again and the start fits at 82,752 (and keeps its pointer at 120,000). The
     fit with the memo reads exactly as the fit without it, each over its own empty store: a shortcut that skipped the Low
     walk would move that failure into Nano, keep the section whole and refuse this start (review K14REV1, Astra 1)."""
     from ouroboros import artifacts
@@ -445,7 +445,8 @@ def test_a_transient_publication_failure_reads_alike_with_and_without_the_memo(t
         assert len(failed) == 1
         return result
 
-    for window in (82_260, 120_000):
+    for window in (82_752, 120_000):  # the first window this start fits at (82,260 before the resident Body Map: this
+        # fixture's stand-in for the books was one file whose shortest list was a few tokens; the Map's parts name every chapter)
         fit = fit_on(_env(core), core, window=window, mode="low")
         now = faulted(lambda: outcome(fit))
         with cold():
@@ -457,7 +458,8 @@ def test_a_transient_publication_failure_reads_alike_with_and_without_the_memo(t
 
 def test_a_repeated_section_id_reads_alike_with_and_without_the_memo(tmp_path):
     """Two captured sections under one id (the first long with a shorter form, the second one character, no reader to
-    publish): today's walk keeps both whole and holds Low at 26,462. The fit with the memo reads as the fit without it
+    publish): today's walk keeps both whole and holds Low at 26,474 (26,462 before the resident Body Map: this frame's rows are a
+    dozen tokens longer). The fit with the memo reads as the fit without it
     there and one token narrower, where Nano follows; a bound that priced the first row's shorter form against the
     second row's whole text would send this start to Nano (review K14REV1, Astra 2)."""
     from ouroboros.section_floor import HostSection, capture_sections
@@ -465,11 +467,11 @@ def test_a_repeated_section_id_reads_alike_with_and_without_the_memo(tmp_path):
     parts = capture_sections((HostSection("runtime", "r" * 24_000, "q" * 16_000), HostSection("runtime", "r")),
                              prefix="dynamic")
     core = cf.ContextCore(base_prompt="Identity", bible_md="Principles", body_map="", development_md="",
-                          docs_need_development=False, semi_stable_text="", dynamic_text="\n\n".join(parts),
+                          semi_stable_text="", dynamic_text="\n\n".join(parts),
                           dynamic_sections=tuple(parts), section_root="", section_task_id="k14-review",
                           memory_view_json="", user_content_json=json.dumps("hi"),
                           connections=("C" * 8_000, "C" * 40))
-    for window, mode in ((26_461, "nano"), (26_462, "low")):
+    for window, mode in ((26_473, "nano"), (26_474, "low")):
         now, then, _shipped, _before = both(fit_on(SimpleNamespace(drive_root=tmp_path), core, window=window, mode="low"))
         assert now == then and now[0] == "plan" and now[1].initial_mode == mode, window
 

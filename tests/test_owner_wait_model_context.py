@@ -290,7 +290,10 @@ def test_a_cold_continuation_fits_its_start_in_the_effort_it_resumes_on(tmp_path
             low, high = (low, middle) if holds(middle) else (middle + 1, high)
         _WHOLE_EDGE[key] = edge = high
     assert not holds(edge - 1) and holds(edge)  # also prove a newly searched edge in this case's own world
-    window[0] = edge
+    # The restored request is measured with the registry's own schemas, which need not equal this ladder to the
+    # token (three tokens apart when this was written; a tool description's wording moves it): the route stands a
+    # few tokens above the start's edge, far below what the longer ladder needs, so both sides below still hold.
+    window[0] = edge = edge + 64
     ideal, started = fit("none"), fit("high")
     assert whole(ideal) and not whole(started)  # its start effort's longer ladder folds memory in this window
     before = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)._ctx  # the process that moved high -> none
