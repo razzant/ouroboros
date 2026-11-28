@@ -14,7 +14,8 @@ import { documentScope, provenScope, dropPaintedPreviews } from './chat_preview.
  * waits WATCHDOG_WAKE_GRACE_MS, since a runtime that suspended it runs the check on
  * waking before the frames received meanwhile: a frame within the wait keeps the
  * socket, and a wait that itself ran late (the page slept again) leaves the verdict
- * to the next tick.
+ * to the next tick, unless an earlier late wait has had no frame since its own
+ * wake either.
  * Panic returns `intercepted`: an emergency control, never a sent chat or queued submission.
  *
  * A scoped document names its own profile on chat frames. Its current socket's first
@@ -145,6 +146,7 @@ export class WS {
         this._recoveryEpisode = 0;
         this._watchdogTimer = null;
         this._watchdogGraceTimer = null;  // a hidden page's one pending wait after waking into silence
+        this._watchdogUnprovenWake = null;  // the wake of the earliest late wait that saw no frame, unanswered
         this._recoveryHealthyProbes = 0;
         this._recoveryReloadFired = false;
         // Socket attempts started; how many had started when the core first answered in the current
@@ -214,6 +216,7 @@ export class WS {
             clearTimeout(this._watchdogGraceTimer);
             this._watchdogGraceTimer = null;
         }
+        this._watchdogUnprovenWake = null;
     }
 
     _freshWindowUrl(reason = '') {
@@ -362,14 +365,22 @@ export class WS {
         }, WATCHDOG_TICK_MS);
     }
 
-    /** The end of a hidden page's wait: a frame since it woke keeps the socket; a wait that ran more than one grace
-     *  late (the page slept again before it could read) leaves the verdict to the next tick; a page that stayed awake
-     *  and received nothing closes the socket, naming the tick gap that started the wait. */
+    /** The end of a hidden page's wait: a frame since it woke keeps the socket. A wait that ran more than one grace
+     *  late (the page slept again before it could read) leaves the verdict to the next tick, unless an earlier late
+     *  wait has had no frame since its own wake either: frames were deliverable between them (a runtime that throttles
+     *  only timers delivers messages on time), so the silence is the socket's. Otherwise nothing arrived: close,
+     *  naming the tick gap that started this wait. */
     _judgeAfterWake(socket, wokeAt, tickGap) {
         if (this.ws !== socket || socket.readyState !== WebSocket.OPEN) return;
         if (this._lastMessageAt >= wokeAt) return;
         const now = Date.now();
-        if (now - wokeAt > 2 * WATCHDOG_WAKE_GRACE_MS) return;
+        if (now - wokeAt > 2 * WATCHDOG_WAKE_GRACE_MS) {
+            const unproven = this._watchdogUnprovenWake;
+            if (unproven === null || this._lastMessageAt >= unproven) {
+                this._watchdogUnprovenWake = wokeAt;
+                return;
+            }
+        }
         this._closeSilent(socket, now - this._lastMessageAt, tickGap, pageHidden());
     }
 

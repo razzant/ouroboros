@@ -1384,13 +1384,85 @@ test('a hidden page whose wait itself ran late leaves the verdict to the next ti
         h.tick(1_070_000);
         h.grace(1_130_000);  // the page slept again before the wait could run: far more than one grace late
         assert.deepEqual(h.socket.closes, [], 'a late wait does not judge');
-        h.tick(1_130_000);  // the next tick, still hidden and still silent
+        h.tick(1_130_000);  // the next tick, on the same wake: still hidden and still silent
         assert.equal(h.graces.length, 2, 'it waits again');
-        assert.deepEqual(h.socket.closes, []);
-        h.grace(1_134_000);  // at most one grace late still judges: nothing arrived, so a dead socket is caught
+        h.frame(1_130_500);  // then the page reads the frames that had waited for it
+        h.grace(1_132_000);
+        assert.deepEqual(h.socket.closes, [], 'the socket was alive');
+        h.tick(1_180_000);  // silent again after the next sleep, and this time nothing comes
+        h.grace(1_184_000);  // at most one grace late still judges: a dead socket is caught
         assert.equal(h.socket.closes.length, 1);
         assert.equal(h.socket.closes[0][0], WATCHDOG_CLOSE_CODE);
-        assert.deepEqual(reasonFields(h.socket.closes[0][1]), { silent_ms: '134000', tick_gap_ms: '60000', hidden: '1' });
+        assert.deepEqual(reasonFields(h.socket.closes[0][1]), { silent_ms: '53500', tick_gap_ms: '50000', hidden: '1' });
+    } finally {
+        h.restore();
+        await teardown(h.ws);
+    }
+});
+
+test('a second late wait with no frame since the first one woke closes: frames were deliverable between them', async () => {
+    installEnv([{ body: { sha: 'abc' } }]);
+    const h = watchdogHarness({ hidden: true });
+    try {
+        // A runtime that throttles only a hidden page's timers runs every wait about a minute late,
+        // while messages keep arriving on time: here none arrives.
+        h.tick(1_070_000);
+        h.grace(1_130_000);
+        assert.deepEqual(h.socket.closes, [], 'one late wait proves nothing');
+        h.tick(1_130_000);
+        h.grace(1_190_000);
+        assert.equal(h.socket.closes.length, 1, 'the second, with nothing since the first one woke, closes');
+        assert.equal(h.socket.closes[0][0], WATCHDOG_CLOSE_CODE);
+        assert.deepEqual(reasonFields(h.socket.closes[0][1]), { silent_ms: '190000', tick_gap_ms: '60000', hidden: '1' });
+    } finally {
+        h.restore();
+        await teardown(h.ws);
+    }
+});
+
+test('a frame between two late waits makes the second count as a first', async () => {
+    installEnv([{ body: { sha: 'abc' } }]);
+    const h = watchdogHarness({ hidden: true });
+    try {
+        h.tick(1_070_000);
+        h.grace(1_130_000);  // late, nothing yet
+        h.frame(1_131_000);  // then the page read a frame after all
+        h.tick(1_180_000);  // silent again for 49 s
+        assert.equal(h.graces.length, 2);
+        h.grace(1_240_000);  // late, nothing since this wake
+        assert.deepEqual(h.socket.closes, [], 'the frame answered the earlier late wait: this one is a first');
+        h.tick(1_240_000);
+        h.grace(1_300_000);  // late, nothing since the previous late wait woke
+        assert.equal(h.socket.closes.length, 1);
+        assert.deepEqual(reasonFields(h.socket.closes[0][1]), { silent_ms: '169000', tick_gap_ms: '60000', hidden: '1' });
+    } finally {
+        h.restore();
+        await teardown(h.ws);
+    }
+});
+
+test('a new socket does not inherit an unproven wake from the socket before it', async () => {
+    installEnv([{ body: { sha: 'abc' } }]);
+    const h = watchdogHarness({ hidden: true });
+    try {
+        h.tick(1_070_000);
+        h.grace(1_130_000);  // late and frameless: unproven
+        h.socket.readyState = FakeSocket.CLOSED;
+        h.socket.onclose();
+        assert.equal(h.ws._watchdogUnprovenWake, null, 'the close forgets it');
+        h.ws.connect();
+        const next = FakeSocket.instances.at(-1);
+        next.closes = [];
+        next.close = (...args) => { next.closes.push(args); };
+        next.readyState = FakeSocket.OPEN;
+        next.onopen();
+        h.tick(1_180_000);  // the new socket: hidden and silent for 50 s
+        h.grace(1_240_000);
+        assert.deepEqual(next.closes, [], "the new socket's own first late wait proves nothing");
+        h.tick(1_240_000);
+        h.grace(1_300_000);
+        assert.equal(next.closes.length, 1, 'its own second one closes');
+        assert.deepEqual(reasonFields(next.closes[0][1]), { silent_ms: '170000', tick_gap_ms: '60000', hidden: '1' });
     } finally {
         h.restore();
         await teardown(h.ws);
