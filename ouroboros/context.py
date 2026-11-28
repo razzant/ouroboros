@@ -402,10 +402,12 @@ def _task_authority_projection(env: Any, task: Dict[str, Any]) -> Dict[str, Any]
         projection["plan_review_authority"] = plan_review_source_gap(task_id, exc, source=source)
     from ouroboros.review_history import review_dispute_history
 
-    for repo in dict.fromkeys(str(p) for p in (task.get("workspace_root"), getattr(env, "repo_dir", None)) if p):
-        history = review_dispute_history(drive_root=canonical_root, repo_root=repo, task_id=task_id, attempts_root=env.drive_root)
-        if history.get("rounds") or history.get("gaps"):
-            projection.setdefault("commit_review_authority", []).append({"repo_root": repo, "dispute_history": history})
+    # The task's one change dispute (owner 6A): every record of this exact task, whatever checkout or task-drive
+    # copy it reviewed, found cold in the ledger index as well as through the attempt rows.
+    history = review_dispute_history(drive_root=canonical_root, repo_root=None, task_id=task_id,
+                                     attempts_root=env.drive_root, discover=True)
+    if history.get("rounds") or history.get("gaps"):
+        projection["commit_review_authority"] = [{"repo_root": "", "dispute_history": history}]
     return projection
 
 

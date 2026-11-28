@@ -743,8 +743,8 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
     goal_section = build_goal_section(goal_text, scope, commit_message, owner_words, execution, pulse)
     scope_section = build_scope_section(scope)
     rebuttal_section = build_rebuttal_section(review_rebuttal)
-    review_history = review_dispute_history(review_history, drive_root=drive_root, repo_root=frozen_subject.spec.root,
-                                            task_id=task_id)
+    review_history = review_dispute_history(review_history, drive_root=drive_root, repo_root=None,
+                                            task_id=task_id)  # the task's one dispute, as the gate prepares it
     history_section = review_history_brief(review_history, drive_root=drive_root,
                                            repo_root=frozen_subject.spec.root, task_id=task_id)
     model, slot_id = str(_field("model") or ""), str(_field("slot_id") or "")

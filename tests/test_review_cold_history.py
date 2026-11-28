@@ -92,7 +92,8 @@ def test_three_versions_recover_sources_and_author_facts_in_every_delivery(stage
                       REBUTTAL.replace("\n", "\\n"), "Middle-version argument", versions[0], versions[1]):
             assert value in text, (brief["slot_id"], value[:60])
         assert "Recorded review dispute index" in text
-        indexes.append(json.loads(text.split("### Recorded review dispute index\n\n```json\n", 1)[1].split("\n```", 1)[0]))
+        index = text.split("### Recorded review dispute index\n\n", 1)[1].split("```json\n", 1)[1].split("\n```", 1)[0]
+        indexes.append(json.loads(index))
     assert all(index == indexes[0] for index in indexes)
     if surface == "commit":
         # The task's own resident index and its note options read the same attempt rows as the next wave's brief.
@@ -163,6 +164,29 @@ def test_legacy_missing_binding_is_a_gap_and_other_tasks_are_not_swept_in(tmp_pa
     assert history["status"] == "source_unavailable"
     assert "review-record binding" in text and "Available legacy argument" in text
     assert "UNRELATED_DO_NOT_INCLUDE" not in text
+
+
+def test_legacy_attempts_of_two_checkouts_stay_two_attributed_rounds_in_the_task_dispute(tmp_path):
+    """Attempt numbers repeat across checkouts: the task-wide dispute keeps attempt 1 of each copy as its own
+    round and gap, each naming its checkout; a checkout's own series reading is unchanged."""
+    from ouroboros.review_state import AdvisoryReviewState, CommitAttemptRecord, make_repo_key, save_state
+
+    drive, roots = tmp_path / "data", [tmp_path / "repo", tmp_path / "copy"]
+    for root in roots:
+        root.mkdir()
+    state = AdvisoryReviewState()
+    state.attempts = [CommitAttemptRecord(ts=f"2026-10-09T00:0{n}:00Z", commit_message="earlier", status="reviewed",
+        task_id=TASK, repo_key=make_repo_key(root), attempt=1, paid=True,
+        critical_findings=[{"reason": f"Legacy argument {n}"}], triad_raw_results=[{"raw_text": f"raw {n}"}])
+        for n, root in enumerate(roots)]
+    save_state(drive, state)
+    history = review_dispute_history(drive_root=drive, repo_root=None, task_id=TASK)
+    assert [(r["attempt"], r["subject"]["checkout"]) for r in history["rounds"]] == [
+        (1, make_repo_key(root)) for root in roots]
+    assert [g["source"]["checkout"] for g in history["gaps"]] == [make_repo_key(root) for root in roots]
+    series = review_dispute_history(drive_root=drive, repo_root=roots[1], task_id=TASK)
+    assert len(series["rounds"]) == 1 and "checkout" not in series["rounds"][0]["subject"]
+    assert "Legacy argument 1" in json.dumps(series) and "Legacy argument 0" not in json.dumps(series)
 
 
 def _two_waves_one_retry_key(tmp_path):

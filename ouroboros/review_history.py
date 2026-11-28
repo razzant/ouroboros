@@ -1,8 +1,11 @@
 """Cold dispute inputs over the existing review ledger and attempt state.
 
-Only known record identities of this task and checkout are followed. Original
-responses live in the ledger's task sources; prompt packs are never recursively
-inlined. This view records evidence, not new decisions or review authority.
+One dispute per task (owner decision 6A, 09.10): every review record of this exact
+task, from any checkout or repository, each keeping its own subject as attribution;
+another task's records join only through an explicit comparison (``since_review``),
+never as rounds. A caller that names a checkout reads that checkout's series alone.
+Original responses live in the ledger's task sources; prompt packs are never
+recursively inlined. This view records evidence, not new decisions or review authority.
 """
 from __future__ import annotations
 
@@ -17,17 +20,19 @@ def _gap(reason: str, **source: Any) -> dict:
 
 
 def _attempts(drive_root: Any, repo_root: Any, task_id: str, attempts_root: Any = None, unread: list | None = None) -> list:
-    """This task's attempt rows on this checkout. A task with its own data folder keeps its commit gate's rows
-    there (``attempts_root``) and its ``review_change`` rows in the canonical folder: both are its history, joined
-    as ``review_status_projection.with_canonical_change_attempts`` joins them (the canonical row wins an identity
-    both folders hold, in the loader's own order). With ``unread``, a folder whose state cannot be read is named
-    there and the other folder's rows stay; without it the failure is the caller's."""
+    """This task's attempt rows: on the checkout ``repo_root`` names, or on every checkout of the task when it is
+    ``None``. A task with its own data folder keeps its commit gate's rows there (``attempts_root``) and its
+    ``review_change`` rows in the canonical folder: both are its history, joined as
+    ``review_status_projection.with_canonical_change_attempts`` joins them (the canonical row wins an identity both
+    folders hold, in the loader's own order; an identity names its checkout, so equal attempt numbers of two
+    checkouts stay two rows). With ``unread``, a folder whose state cannot be read is named there and the other
+    folder's rows stay; without it the failure is the caller's."""
     from ouroboros.review_state import _load_state_unlocked, make_repo_key
     from ouroboros.review_state_records import _attempt_identity_tuple, _attempt_order_key
 
-    if drive_root is None or repo_root is None or not task_id:
+    if drive_root is None or not task_id:
         return []
-    key = make_repo_key(pathlib.Path(repo_root))
+    key = make_repo_key(pathlib.Path(repo_root)) if repo_root is not None else None
     folders = [pathlib.Path(drive_root)]
     if attempts_root and pathlib.Path(attempts_root).resolve() != folders[0].resolve():
         folders.append(pathlib.Path(attempts_root))
@@ -43,9 +48,36 @@ def _attempts(drive_root: Any, repo_root: Any, task_id: str, attempts_root: Any 
             unread.append((folder if len(folders) > 1 else None, exc))
             continue
         for row in held:
-            if row.task_id == task_id and row.repo_key == key:
+            if row.task_id == task_id and (key is None or row.repo_key == key):
                 rows.setdefault(_attempt_identity_tuple(row), row)
     return sorted(rows.values(), key=_attempt_order_key)
+
+
+# Review records that belong to a task's change dispute: every ledger surface but the plan family's intentions.
+_PLAN_SURFACES = frozenset({"intention"})
+_TASK_RECORDS: dict = {}   # (drive, task) -> (index stamp, ids): one parse of the index per change of its bytes
+_TASK_RECORDS_HELD = 16
+
+
+def task_record_ids(drive_root: Any, task_id: str) -> list:
+    """Every review record of this exact task in the ledger index, hot and rotated segments, oldest first: one
+    pass over the index (never the first page, never ``recent_records``, which also matches descendants), memoized
+    under ``review_ledger.index_stamp`` so the readers of one round share it. A cold build finds here a record
+    whose attempt row is gone; an ordinary update names its producing record instead."""
+    from ouroboros import review_ledger
+
+    if drive_root is None or not task_id:
+        return []
+    key, stamp = (str(drive_root), task_id), review_ledger.index_stamp(drive_root)
+    held = _TASK_RECORDS.get(key)
+    if held is not None and held[0] == stamp:
+        return list(held[1])
+    ids = [str(row["record_id"]) for row in reversed(review_ledger._index_rows(drive_root, task_id=task_id, exact_task=True))
+           if str(row.get("surface") or "") not in _PLAN_SURFACES]
+    while len(_TASK_RECORDS) >= _TASK_RECORDS_HELD:
+        _TASK_RECORDS.pop(next(iter(_TASK_RECORDS)))
+    _TASK_RECORDS[key] = (stamp, tuple(ids))
+    return ids
 
 
 def _source_text(drive_root: Any, task_id: str, source: dict, seen: dict, gaps: list) -> dict:
@@ -129,15 +161,20 @@ def _record_view(drive_root: Any, record: dict, seen: dict, gaps: list) -> dict:
 
 def review_dispute_history(history: Any = (), *, drive_root: Any, repo_root: Any, task_id: str,
                            previous_records: list | None = None, exclude_record_id: str = "",
-                           attempts_root: Any = None) -> dict:
-    """One shared projection/index for packet, native, session and retrieving briefs.
+                           attempts_root: Any = None, include_records: Any = (), discover: bool = False,
+                           series_root: Any = None) -> dict:
+    """One shared projection/index for packet, native, session and retrieving briefs and the author's view.
 
-    ``previous_records`` pins a saved packet's inputs. Otherwise use only exact
-    task/checkout attempt bindings. Links survive heavy-payload retirement; a
-    legacy missing link remains a gap beside whatever the attempt still knows.
-    Records, sources and ``review_change`` attempt rows are the canonical folder's
-    (``drive_root``); ``attempts_root`` names the task's own data folder, where the
-    commit gate writes its attempt rows, read beside them when it is another folder.
+    ``repo_root=None`` is the task's one dispute: every record bound to an attempt of this task on any checkout,
+    the records ``include_records`` names (a producer's own record, the records already resident) and, with
+    ``discover``, every record of this exact task in the ledger index (``task_record_ids``); each record keeps its
+    own subject. A ``repo_root`` reads that checkout's series alone. ``previous_records`` pins a saved packet's
+    inputs. A record is current until a later record of its series names it in ``previous_records``: seeing a
+    record demotes nothing. Links survive heavy-payload retirement; a legacy missing link remains a gap beside
+    whatever the attempt still knows. Records, sources and ``review_change`` attempt rows are the canonical folder's
+    (``drive_root``); ``attempts_root`` names the task's own data folder, where the commit gate writes its attempt
+    rows, read beside them when it is another folder. ``series_root`` (a new wave's preparation) adds
+    ``series_heads``, the heads of that checkout's own series, and ``presented_records``, the records shown.
     """
     if isinstance(history, dict) and history.get("kind") == "review_dispute_history":
         return copy.deepcopy(history)
@@ -149,8 +186,18 @@ def review_dispute_history(history: Any = (), *, drive_root: Any, repo_root: Any
         attempts, unread = [], [(None, exc)]
     gaps.extend(_gap(f"attempt bindings could not be read ({type(exc).__name__})", task_id=task_id,
                      **({"folder": str(folder)} if folder else {})) for folder, exc in unread)
-    ids = list(previous_records) if previous_records is not None else list(dict.fromkeys(
-        row.review_record_id for row in attempts if row.review_record_id and row.review_record_id != exclude_record_id))
+    if previous_records is not None:
+        ids = list(previous_records)
+    else:
+        found = [row.review_record_id for row in attempts if row.review_record_id]
+        if repo_root is None:
+            found += [str(rid) for rid in include_records or () if rid]
+            if discover:
+                try:
+                    found += task_record_ids(drive_root, task_id)
+                except (OSError, TypeError, ValueError) as exc:
+                    gaps.append(_gap(f"the review ledger index could not be read ({type(exc).__name__})", task_id=task_id))
+        ids = [rid for rid in dict.fromkeys(found) if rid != exclude_record_id]
     stack = [(rid, False) for rid in reversed(ids)]
     while stack:
         rid, expanded = stack.pop()
@@ -169,7 +216,8 @@ def review_dispute_history(history: Any = (), *, drive_root: Any, repo_root: Any
             record = load_record(drive_root, rid)
             if not record:
                 raise ValueError("known review record is unavailable")
-            if record.get("task_id") != task_id or pathlib.Path((record.get("subject") or {}).get("root") or "").resolve() != pathlib.Path(repo_root).resolve():
+            if record.get("task_id") != task_id or (repo_root is not None and pathlib.Path(
+                    (record.get("subject") or {}).get("root") or "").resolve() != pathlib.Path(repo_root).resolve()):
                 raise ValueError("review record task/checkout identity does not match")
             records[rid] = record
             prior = ((record.get("brief") or {}).get("dispute_input") or {}).get("previous_records") or []
@@ -193,10 +241,12 @@ def review_dispute_history(history: Any = (), *, drive_root: Any, repo_root: Any
                 continue
             if not (row.paid or row.critical_findings or row.advisory_findings or row.author_disposition or row.triad_raw_results):
                 continue
+            # Across checkouts attempt numbers repeat: a task-wide round names its checkout.
+            checkout = {"checkout": row.repo_key} if repo_root is None else {}
             gaps.append(_gap("attempt has no readable review-record binding", task_id=task_id, attempt=row.attempt,
-                             tool_name=row.tool_name, record_id=row.review_record_id))
+                             tool_name=row.tool_name, record_id=row.review_record_id, **checkout))
             rounds.append({"attempt": row.attempt, "commit_message": row.commit_message,
-                "subject": {"snapshot_hash": row.snapshot_hash, "binding": row.pre_review_fingerprint},
+                "subject": {"snapshot_hash": row.snapshot_hash, "binding": row.pre_review_fingerprint, **checkout},
                 "critical": copy.deepcopy(row.critical_findings), "advisory": copy.deepcopy(row.advisory_findings),
                 "author_decisions": [copy.deepcopy(row.author_disposition)] if row.author_disposition else [],
                 "legacy_responses": [{k: copy.deepcopy(v) for k, v in raw.items() if k in
@@ -225,8 +275,17 @@ def review_dispute_history(history: Any = (), *, drive_root: Any, repo_root: Any
                                   "history_role": "open" if decision.get("disposition") in {"partial", "deferred"} else role,
                                   **history_author_fields(decision)})
     from ouroboros.review_history_view import canonical_decision_projection
-    return canonical_decision_projection({"kind": "review_dispute_history", "status": "source_unavailable" if gaps else "complete",
+    result = canonical_decision_projection({"kind": "review_dispute_history", "status": "source_unavailable" if gaps else "complete",
             "rounds": rounds, "decision_rows": decision_rows, "gaps": gaps, "record_heads": heads})
+    if series_root is not None:
+        from ouroboros.review_state import make_repo_key
+
+        key = make_repo_key(pathlib.Path(series_root))
+        own = dict.fromkeys(row.review_record_id for row in attempts if row.repo_key == key
+                            and row.review_record_id and row.review_record_id != exclude_record_id)
+        result["series_heads"] = [rid for rid in own if rid not in referenced]
+        result["presented_records"] = list(ids)
+    return result
 
 
 def retain_author_decision(drive_root: Any, record: dict, decision: dict) -> dict:
@@ -247,9 +306,13 @@ def retain_author_decision(drive_root: Any, record: dict, decision: dict) -> dic
 def prepare_history(ctx: Any, frozen: Any, rebuttal: str) -> dict:
     """Bind the history actually prepared, and exact rebuttal, before dispatch.
 
-    Commit already has an attempt row here; review_change binds this same value
-    in its wave facts (its paid attempt does not exist until physical dispatch).
-    Neither path creates an attempt or changes custody/paid accounting.
+    The seats are shown the task's one dispute (every record of this task, any checkout); ``dispute_input`` pins
+    what they saw (``presented_records``) apart from what this wave succeeds (``previous_records``: the heads of
+    this checkout's own series, as before), and the automatic Git comparison uses those heads and the author's
+    named review alone. A rejoin re-renders exactly the pinned records; a wave pinned before this field keeps its
+    own series reading. Commit already has an attempt row here; review_change binds this same value in its wave
+    facts (its paid attempt does not exist until physical dispatch). Neither path creates an attempt or changes
+    custody/paid accounting, and the paid identities never hash the presented list.
     """
     from ouroboros.review_ledger import ledger_root, load_record, retain_text_source
     from ouroboros.review_state import make_repo_key, update_state
@@ -274,15 +337,22 @@ def prepare_history(ctx: Any, frozen: Any, rebuttal: str) -> dict:
         if inputs is None:
             source_gaps.append(_gap("paid wave has no saved dispute-input binding", record_id=rid))
             inputs = {"previous_records": [], "gaps": source_gaps}
-    history = review_dispute_history(getattr(ctx, "_review_history", ()), drive_root=drive, repo_root=root, task_id=task,
-        previous_records=inputs.get("previous_records", []) if inputs is not None else None, exclude_record_id=rid,
-        attempts_root=own)
+    supplied = getattr(ctx, "_review_history", ())
+    if inputs is None:  # a new wave: the task's whole dispute, found cold
+        history = review_dispute_history(supplied, drive_root=drive, repo_root=None, task_id=task, exclude_record_id=rid,
+                                         attempts_root=own, discover=True, series_root=root)
+    elif isinstance(inputs.get("presented_records"), list):  # a rejoin: exactly what its seats were shown
+        history = review_dispute_history(supplied, drive_root=drive, repo_root=None, task_id=task,
+                                         previous_records=inputs["presented_records"], attempts_root=own)
+    else:  # a wave pinned before the task-wide dispute keeps its own checkout's reading
+        history = review_dispute_history(supplied, drive_root=drive, repo_root=root, task_id=task,
+                                         previous_records=inputs.get("previous_records", []), attempts_root=own)
+    heads, presented = history.pop("series_heads", []), history.pop("presented_records", [])
     if inputs is None:
         source = retain_text_source(drive, task, record_id=rid or str(getattr(ctx, "_current_review_retry_key", "") or "preparation"),
                                     seat_id="author", role="rebuttal", text=rebuttal)
-        inputs = {"previous_records": history["record_heads"], "rebuttal": source, "gaps": []}
-        comparison = subject_comparison(ctx, frozen, history["record_heads"],
-                                        named=str(getattr(ctx, "_review_since", "") or ""))
+        inputs = {"previous_records": heads, "presented_records": presented, "rebuttal": source, "gaps": []}
+        comparison = subject_comparison(ctx, frozen, heads, named=str(getattr(ctx, "_review_since", "") or ""))
         if comparison:
             inputs["comparison"] = comparison
         if source.get("status") == "unavailable":
@@ -410,10 +480,11 @@ def _anchor(ctx: Any, drive: Any, rid: str, now: dict, *, named: bool, excerpt: 
 def subject_comparison(ctx: Any, frozen: Any, heads: list, *, named: str = "") -> dict:
     """What changed since earlier reviews, frozen into the dispute input before dispatch.
 
-    Anchors: every head this task and checkout already bound (``record_heads``, the same
-    subject included) and the review the author named (``since_review``: any task or copy
-    of this repository). Each keeps the earlier record's identity, surface, state and
-    verdict label (which covered its own bytes only) apart from the author's recorded
+    Anchors: every head of this checkout's own series (``series_heads``, the same subject
+    included; a record of another checkout in the task's dispute earns no comparison) and the
+    review the author named (``since_review``: any task or copy of this repository). Each keeps
+    the earlier record's identity, surface, state and verdict label (which covered its own
+    bytes only) apart from the author's recorded
     disposition, and its relation to the current subject: ``same_subject`` (same checkout,
     kind, base, head, tree and surface), ``same_tree_other_subject`` (equal bytes judged as
     another subject, ``differs`` naming how), ``changed`` (paths and a bounded excerpt; a
@@ -502,7 +573,7 @@ def wave_history_input(drive_root: Any, facts: dict, subject: dict, record_id: s
     task, root, own = str(facts.get("task_id") or ""), subject.get("root"), facts.get("attempts_root") or None
     try:
         number, tool = facts.get("attempt"), facts.get("tool_name")
-        rows = [a for a in _attempts(drive_root, root, task, own)
+        rows = [a for a in (_attempts(drive_root, root, task, own) if root is not None else [])  # a subject's own checkout
                 if (not retry or a.review_retry_key == retry) and (not tool or a.tool_name == tool)]
         candidates = [a for a in rows if record_id and a.review_record_id == record_id]
         if not candidates and tool and number:
@@ -685,16 +756,22 @@ def read_original_run_answers(ctx, task, rows):
 # The prior-rounds section's own words beside the history it renders.
 _HISTORY_WORDS = {
     "authored": "\n### Author's selected account of earlier review sources\n\n{view}\n",
-    "index": "\n### Recorded review dispute index\n\n```json\n{index}\n```\n",
+    "index": "\n### Recorded review dispute index\n\nA subject a review record repeats is written once in "
+             "`record_subjects` (by `review_record_id`); a decision's `remark_field` names the field of its own "
+             "`reason` that is its remark.\n\n```json\n{index}\n```\n",
 }
 
 
 def render_review_history(history: Any, *, drive_root: Any, repo_root: Any, task_id: str = "") -> str:
     """The prior-rounds section — the ONE owner for every brief that carries history: the gate's packet,
     the retrieving seats' brief and the public builder, so a brief rebuilt outside the gate reads the
-    history the seat was sent. This task's earlier rounds on this checkout reach the next wave as
-    recorded; an unreadable source is a gap in the index, never an empty history. Not a verdict gate."""
-    dispute = review_dispute_history(history, drive_root=drive_root, repo_root=repo_root, task_id=task_id)
+    history the seat was sent. This task's earlier rounds on every checkout reach the next wave as
+    recorded (``repo_root`` is the brief's own subject, not a filter); an unreadable source is a gap in the
+    index, never an empty history. The index carries each repeated delivery once, as the author's resident rows
+    do (``review_history_view._display_view``; the host's ``display`` marker is left out). Not a verdict gate."""
+    from ouroboros.review_history_view import _display_view
+
+    dispute = review_dispute_history(history, drive_root=drive_root, repo_root=None, task_id=task_id)
     comparison = dispute.get("comparison")
     if task_id and drive_root is not None:
         from ouroboros.review_history_view import selected_review_history
@@ -705,9 +782,11 @@ def render_review_history(history: Any, *, drive_root: Any, repo_root: Any, task
         section += _HISTORY_WORDS["authored"].format(view=json.dumps(dispute["authored_view"], ensure_ascii=False,
                                                                      sort_keys=True))
     if dispute["decision_rows"] or dispute["gaps"]:
-        section += _HISTORY_WORDS["index"].format(index=json.dumps({
-            "status": dispute["status"], "decision_rows": dispute["decision_rows"], "gaps": dispute["gaps"]},
-            ensure_ascii=False, sort_keys=True, default=str))
+        index = _display_view({"status": dispute["status"], "decision_rows": dispute["decision_rows"],
+                               "gaps": dispute["gaps"]})
+        index.pop("display", None)
+        section += _HISTORY_WORDS["index"].format(index=json.dumps(index, ensure_ascii=False, sort_keys=True,
+                                                                   default=str))
     return section + render_comparison(comparison)
 
 
