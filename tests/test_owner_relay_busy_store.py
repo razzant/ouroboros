@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import owner_relay, task_store, working_checkpoint
+from ouroboros import owner_held_state, owner_relay, task_store, working_checkpoint
 from ouroboros.loop_round_limits import _drain_incoming_messages
 from ouroboros.owner_relay import flush_held_state, held_owner_messages, persist_held_state, quote_rows, write_relay
 from ouroboros.store import StoreBusy, StoreLost
@@ -133,3 +133,52 @@ def test_the_terminal_save_flushes_a_dirty_held_state_even_without_pending_acks(
     caplog.set_level(logging.WARNING, logger=owner_relay.__name__)
     working_checkpoint.save_terminal(limit)
     assert ctx._held_state_dirty is True and any("not persisted" in rec.message for rec in caplog.records)
+
+
+def test_same_work_restore_keeps_exact_rows_through_a_deferred_persist(tmp_path, store):
+    row, _handle = source(tmp_path)
+    target = {"chat_id": 1, "ts": "2026-10-01T00:01:00Z", "direction": "out", "text": "Use the blue chart."}
+    reply = {"address": owner_relay.owner_row_address(target), "excerpt": {"text": "the blue chart", "start_utf16": 4}}
+    row = {**row, "reply_to": reply}
+    address = owner_relay.owner_row_address(row)
+    addressed = {**row, "carried": {"went_to": "", "from": "root"}}
+    source_copy = {**reply, "text": target["text"]}
+    later_copy = {**row, "carried": {"went_to": "root", "context_only": True}, "_owner_reply_target": source_copy}
+    durable = {**row, "ts": "2026-10-01T00:02:00Z", "text": "Use the same column order."}
+    durable_address = owner_relay.owner_row_address(durable)
+    store.current["held_owner_messages"] = {durable_address: durable}
+    ctx = context(tmp_path)
+    held = ctx._held_owner_messages = {address: later_copy}
+    ctx._open_relays = {}
+    state = {"task_id": ctx.task_id, "held_owner_messages": {address: addressed}}
+    owner_held_state.restore_held_rows(ctx, state)
+    assert ctx._held_owner_messages is held and held[address] == {**addressed, "_owner_reply_target": source_copy}
+
+    store.refusals = [_busy()]
+    persist_held_state(ctx)
+    assert ctx._held_state_dirty and store.current["held_owner_messages"] == {durable_address: durable}
+    flush_held_state(ctx)
+    assert not ctx._held_state_dirty and set(held) == {address, durable_address}
+    assert held == store.current["held_owner_messages"]
+    held[durable_address]["_owner_reply_target"] = source_copy  # the same selected passage now has its source bytes
+    assert "_owner_reply_target" not in store.current["held_owner_messages"][durable_address]
+    persist_held_state(ctx)
+    persist_held_state(ctx)
+    assert len(store.written) == 2 and store.current["held_owner_messages"] == held
+
+
+def test_an_unbuilt_held_map_stays_absent_until_its_own_record_can_be_read(tmp_path, monkeypatch, store):
+    row, handle = source(tmp_path)
+    ctx = context(tmp_path)
+    ctx._open_relays = {}
+    legacy = {"task_id": ctx.task_id}
+    monkeypatch.setattr(owner_held_state, "read_held_state", lambda _: None)
+    owner_held_state.restore_held_rows(ctx, legacy)
+    assert owner_held_state.capture_held_rows(ctx) == {}
+    monkeypatch.setattr(owner_held_state, "read_held_state", lambda _: {"held_owner_messages": {handle: row}})
+    owner_held_state.restore_held_rows(ctx, legacy)
+    assert owner_held_state.capture_held_rows(ctx) == {"held_owner_messages": {handle: row}}
+    # Recovery of held words is not a new write of this work's old reply-map snapshot.
+    store.current["open_relays"] = {"unrelated": {"relay_id": "unrelated"}}
+    flush_held_state(ctx)
+    assert store.calls == 0 and set(store.current["open_relays"]) == {"unrelated"}

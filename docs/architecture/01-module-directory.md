@@ -338,7 +338,7 @@ ouroboros/ — agent core and shared runtime (§6)
   review_status_projection.py, review_overrides.py — status projection over `review_state` (via review_evidence.py); owner-visible trace of FAIL/no verdict (skills left on included) (§6 Own-body candidates)
   onboarding_wizard.py, subscription_install_presets.py — desktop/web onboarding; all-or-nothing sibling install compilers (§2)
   settings_setup_contract.py — setup SSOT, `resolve_total_budget_usd` (`TOTAL_BUDGET`; §2; §7)
-  owner_relay.py — `tell_task` relays (`relay_entry`), `carry_to_members` (§10.26)
+  owner_relay.py, owner_held_state.py — relays, carriage and held rows (§10.26)
   owner_mailbox.py — per-task mailbox: revocation-aware drain, proven-empty peek
   peer_roster.py — live roots/Presence (hidden included), waits, `forward_to_worker` mailboxes (§12)
   plan_intention_ledger.py — ask `intention` record; never a verdict

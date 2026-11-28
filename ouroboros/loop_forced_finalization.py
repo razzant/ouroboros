@@ -24,9 +24,9 @@ import hashlib
 import logging
 import pathlib
 import queue
-import time
 
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
+from ouroboros.deadline_utils import owner_deadline_exhausted
 from ouroboros.finalization_timing import finalization_child_scope
 from ouroboros._usage_wait import receiver_abandonable
 from ouroboros.loop_llm_call import (
@@ -1102,16 +1102,18 @@ def _forced_fallback_result(
     provider_terminal: bool = False,
     host_words: Optional[bool] = None,
     provider_notice: str = "",
+    fresh: bool = False,
 ) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
     """Compose fallback. ``host_words`` is the caller's fact about ``fallback_text`` on the
     provider-death rail: the host's own notice (``host_notice``) or retained model bytes
-    (``host_salvage``); ``None`` keeps the rail's previous provenance.
+    (``host_salvage``); ``None`` keeps the rail's previous provenance. ``fresh``: this rail's own new reply.
 
     Every no-call exit is admitted here, so a rail stamps its own reason before calling:
     while Stop now holds an inline Presence turn (``presence_stop_now``), any rail ends on
     the hard stop's terminal instead, its retained answer kept on the row and never sent.
     The hard stop and Wrap up compose here under the owner's own reason, not read again."""
     tool_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
+    from ouroboros.loop_completion_schema import RECOVERED_REVISION_NOTICE, ends_before_revision
     from supervisor.owner_stop import presence_stop_now
 
     _close_forced_intake(ctx)  # a rail ending without its call reads nothing new either
@@ -1129,10 +1131,8 @@ def _forced_fallback_result(
     set_terminal_plan_review_open(ctx.accumulated_usage, plan_suffix)
     set_terminal_host_notice(ctx.accumulated_usage, suffix, provider_notice)
     live_candidate = _loop()._live_delivery_candidate(ctx)
-    fallback_is_retained_model_text = (
-        isinstance(live_candidate, _loop().DeliveryCandidate)
-        and fallback_text == live_candidate.full_text
-    )
+    fresh = fresh and getattr(tool_ctx, "_restored_owner_revision", None) is not None  # a recovery episode's reply only
+    fallback_is_retained_model_text = not fresh and live_candidate is not None and fallback_text == live_candidate.full_text
     candidate = _loop()._current_delivery_candidate(ctx, llm_trace)
     if candidate is not None:
         composed = (
@@ -1159,17 +1159,18 @@ def _forced_fallback_result(
             ctx,
             llm_trace,
             reason_code=reason_code,
-            source=(
-                f"{retained_source}_with_host_suffix"
-                if retained_source else "retained_candidate_with_host_suffix"
-            ) if replaced else retained_source or "retained_candidate",
+            source=(retained_source or "retained_candidate") + ("_with_host_suffix" if replaced else ""),
             candidate=candidate,
         )
         if not replaced:
             accept_preserved_handover_stop(tool_ctx, llm_trace)
         return (composed if replaced else candidate.full_text), ctx.accumulated_usage, llm_trace
 
-    if fallback_is_retained_model_text and live_candidate is not None:
+    if not fresh and ends_before_revision(tool_ctx, live_candidate, reason_code, ctx.deadline_ts):
+        draft = (getattr(tool_ctx, "_recovered_tool_draft", None)
+                 if reason_code in {"deadline_local", "finalization_grace"} else None)
+        fallback_text, fallback_is_retained_model_text, host_words = draft or RECOVERED_REVISION_NOTICE, False, not draft
+    elif fallback_is_retained_model_text and live_candidate is not None:
         candidate = _publish_stale_forced_candidate(
             ctx,
             llm_trace,
@@ -1195,9 +1196,8 @@ def _forced_fallback_result(
 
     # Model bytes stay exact; a host notice quoting a provider sanitized that quote where
     # it was composed (``loop_transport``).
-    composed = fallback_text
     candidate = _publish_model_forced_candidate(
-        ctx, llm_trace, composed, reason_code,
+        ctx, llm_trace, fallback_text, reason_code,
     )
     if fallback_is_retained_model_text:
         ctx.accumulated_usage["_best_effort_extracted"] = True
@@ -1211,7 +1211,7 @@ def _forced_fallback_result(
         source=source,
         candidate=candidate,
     )
-    return composed, ctx.accumulated_usage, llm_trace
+    return fallback_text, ctx.accumulated_usage, llm_trace
 
 
 def _resolve_forced_delivery_control(
@@ -1396,7 +1396,8 @@ def _forced_final_answer(
             tools_ctx._forced_work_replies_pending = None
         from ouroboros.loop_round_limits import _handle_direct_turn_hard_stop
         return _handle_direct_turn_hard_stop(ctx)
-    if ctx.deadline_ts is not None and time.time() >= float(ctx.deadline_ts):
+    if owner_deadline_exhausted(deadline_ts=ctx.deadline_ts) or (
+        reason_code == "finalization_grace" and getattr(tools_ctx, "_recovered_tool_draft", None)):
         ctx.accumulated_usage.update(execution_status="failed", reason_code=reason_code)
         return _loop()._forced_fallback_result(
             ctx, llm_trace, fallback_text, reason_code,
@@ -1546,7 +1547,7 @@ def _forced_final_answer(
     if not stop_now and preamble:
         return _loop()._forced_fallback_result(
             ctx, llm_trace, extracted or fallback_text, reason_code,
-            source="forced_model_incomplete", candidate_reason=control_degraded,
+            source="forced_model_incomplete", candidate_reason=control_degraded, fresh=bool(extracted),
             provider_terminal=provider_terminal, host_words=None if extracted else fallback_host_words)
     if keep_reply and not stop_now:
         ctx.accumulated_usage["_best_effort_extracted"] = True

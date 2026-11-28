@@ -18,36 +18,22 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from ouroboros import owner_held_state
 from ouroboros.chat_chain import _FULL_DIGEST, _row_chat_id, format_address, row_address
 from ouroboros.chat_uploads import row_attachments, upload_specs
 from ouroboros.context_budget import OWNER_WORDS_KIND
+from ouroboros.owner_held_state import flush_held_state as flush_held_state
+from ouroboros.owner_held_state import owner_row_identity as owner_row_identity
+from ouroboros.owner_held_state import owner_source_row as owner_source_row
+from ouroboros.owner_held_state import persist_held_state as persist_held_state
+from ouroboros.owner_held_state import takes_source as takes_source
+from ouroboros.owner_held_state import uncarried as _uncarried
 from ouroboros.safety_evidence import CLOSED_STAMP, UNKINDED_STAMP
 
 KIND_RELAY = "relay_entry"
 # A carried row's ``went_to`` when no work was delivered it: a head of the room routed it. A typed marker, never a
 # task id (an id carries no colon) and never the empty value that means ``reached this work``.
 ROUTED_BY_HEAD = "routed:head"
-
-
-def _uncarried(row) -> dict:
-    """A held row without the carriage fact ``inject_carried`` keeps beside it: where the row reached its holder,
-    which no one it is told on to may inherit."""
-    return {key: value for key, value in (row or {}).items() if not (key == "carried" and isinstance(value, dict))}
-
-
-def owner_source_row(row) -> dict:
-    """The held row before local carriage, Reply annotations, or the corpus reconstruction mark."""
-    from ouroboros.place_arrivals import SourceProjection
-
-    if isinstance(row, SourceProjection):
-        row = row.source_body
-    return {key: value for key, value in _uncarried(row).items()
-            if key not in {"_owner_source_root", "_owner_reply_target", "_owner_corpus_rebuilt"}}
-
-
-def owner_row_identity(row) -> dict:
-    """Full canonical address before the holding work's delivery annotations."""
-    return row_address(owner_source_row(row))
 
 
 def owner_row_address(row) -> str:
@@ -206,43 +192,6 @@ def _held_copy(row, root):
     return {**copy.deepcopy(body), "_owner_source_root": str(root) if root else ""}
 
 
-def _own_held_state(ctx) -> dict | None:
-    """This work's own durable maps on its canonical record: a present field is this work's state, an empty map
-    included; an absent one leaves the inherited sources alone. ``None``: the record could not be read."""
-    task_id = str(getattr(ctx, "task_id", "") or "")
-    if not (task_id and getattr(ctx, "drive_root", None)):
-        return {}
-    from ouroboros.store import StoreError
-    from ouroboros.task_store import read_document
-    from ouroboros.tool_access import canonical_data_root
-    try:
-        record = read_document(canonical_data_root(ctx), task_id) or {}
-    except StoreError:  # a busy or unreadable store: the turn goes on, the record keeps what it holds
-        logging.getLogger(__name__).warning("Held owner rows: record of %s unreadable", task_id, exc_info=True)
-        return None
-    return {key: record[key] for key in ("held_owner_messages", "open_relays") if isinstance(record.get(key), dict)}
-
-
-def _settle_seed(ctx) -> bool:
-    """A first build that could not read the record left a partial view: no write replaces the record until a read
-    lands. It then keeps the record's rows and its open relays not inherited or still open here: an inherited relay
-    the record had closed, or this work answered since, stays closed (one only the record held comes back)."""
-    seed = getattr(ctx, "_held_state_seed", None)
-    if seed is None:
-        return True
-    own = _own_held_state(ctx)
-    if own is None:
-        return False
-    for key, row in (own.get("held_owner_messages") or {}).items():
-        ctx._held_owner_messages.setdefault(key, copy.deepcopy(row))
-    if "open_relays" in own:
-        mine, relays = own["open_relays"], ctx._open_relays
-        keep = (mine.keys() & relays.keys()) | (mine.keys() - seed) | (relays.keys() - seed)
-        ctx._open_relays = {key: relays[key] if key in relays else copy.deepcopy(mine[key]) for key in keep}
-    ctx._held_state_seed = None
-    return True
-
-
 def held_owner_messages(ctx, *, defer_persist=False) -> dict:
     held = getattr(ctx, "_held_owner_messages", None)
     if not isinstance(held, dict):
@@ -251,7 +200,7 @@ def held_owner_messages(ctx, *, defer_persist=False) -> dict:
         metadata = getattr(ctx, "task_metadata", None) or {}
         # Continue carries host-retained rows; it does not acquire arbitrary history.
         inherited = (metadata.get("continuation") or {}).get("owner_sources") or {}
-        own = _own_held_state(ctx)
+        own = owner_held_state.read_held_state(ctx)
         if not hasattr(ctx, "_open_relays"):
             ctx._open_relays = copy.deepcopy(own["open_relays"] if own and "open_relays" in own
                                              else inherited.get("open_relays") or {})
@@ -267,16 +216,20 @@ def held_owner_messages(ctx, *, defer_persist=False) -> dict:
             if quotable_owner_row(row, canonical_data_root(ctx)):
                 held[owner_row_address(row)] = _held_copy(row, canonical_data_root(ctx))
         held.update(copy.deepcopy((own or {}).get("held_owner_messages") or {}))
+        if owner_held_state.keep_restored_reply_state(ctx, held):
+            return held
+        ctx._held_prebuild_read_pending = own is None
         ctx._held_state_seed = set(ctx._open_relays) if own is None else None
         if not defer_persist:
             persist_held_state(ctx)
         elif own is None or (held, ctx._open_relays) != (own.get("held_owner_messages", {}), own.get("open_relays", {})):
-            _settle_seed(ctx)
+            owner_held_state.settle_seed(ctx)
             ctx._held_state_dirty = True
     return held
 
 
-def retain_owner_message(ctx, row=None, *, client_message_id="", source_ref=None, accounts=None, source_root=None):
+def retain_owner_message(ctx, row=None, *, client_message_id="", source_ref=None, accounts=None, source_root=None,
+                         direct=False, reply=None):
     """Hold one owner row of this turn by its address and return it (``None`` when nothing was held), so its corpus
     row can name the same room and time; ``accounts``: the caller's one place snapshot for its rows. A row named
     by its accepted ref is resolved exactly. An older delivery naming only a client id is looked up in the
@@ -303,67 +256,17 @@ def retain_owner_message(ctx, row=None, *, client_message_id="", source_ref=None
         canonical_data_root(ctx) if getattr(ctx, "drive_root", None) else None)
     if quotable_owner_row(row, root, accounts=accounts):
         held = _held_copy(row, root)
-        if row.get("_owner_reply_target"):
-            held["_owner_reply_target"] = copy.deepcopy(row["_owner_reply_target"])
-        held_owner_messages(ctx)[owner_row_address(row)] = held
+        if direct:
+            held[owner_held_state.DIRECT] = True
+        if target := row.get("_owner_reply_target") or (captured_selection(root, row, reply) if direct else None):
+            if takes_source(held, target):
+                held["_owner_reply_target"] = copy.deepcopy(target)
+                row = {**row, "_owner_reply_target": target}
+        rows, address = held_owner_messages(ctx), owner_row_address(row)
+        rows[address] = owner_held_state.merge_row(rows.get(address), held)
         persist_held_state(ctx)
         return row
     return None
-
-
-def persist_held_state(ctx) -> None:
-    """Retain sources and return addresses on an existing canonical task record.
-
-    The context's own maps are the turn's authority; the record is their durable copy for a
-    later Continue. Maps this context already persisted open no write transaction at all (the
-    write gate is the convoy's own contention point); a record that already holds them is not
-    rewritten. A store too busy to
-    take the write (``StoreBusy`` after a confirmed rollback: a reader convoy, never a lost
-    write) must not fail the owner's turn over bookkeeping: the maps stay, the gap is logged
-    once and marked, and the next persist or the loop's terminal save carries them. Other
-    store errors still raise.
-    """
-    if not (getattr(ctx, "task_id", "") and getattr(ctx, "drive_root", None)):
-        return
-    if not _settle_seed(ctx):  # the record stays as it is; the next persist or the terminal save reads it again
-        ctx._held_state_dirty = True
-        return
-    from ouroboros.store import StoreBusy
-    from ouroboros.task_store import patch_document
-    from ouroboros.tool_access import canonical_data_root
-    held = copy.deepcopy(getattr(ctx, "_held_owner_messages", None) or {})
-    relays = copy.deepcopy(getattr(ctx, "_open_relays", None) or {})
-    if getattr(ctx, "_held_state_persisted", None) == (held, relays) and not getattr(ctx, "_held_state_dirty", False):
-        return
-
-    def _mutate(current):
-        if not current or (current.get("held_owner_messages") == held and current.get("open_relays") == relays):
-            return None  # nothing to write: an unchanged record is not rewritten
-        return {**current, "held_owner_messages": held, "open_relays": relays}
-
-    try:
-        patch_document(canonical_data_root(ctx), ctx.task_id, _mutate)
-    except StoreBusy as exc:
-        if getattr(exc, "rollback_confirmed", False) is not True:
-            raise
-        if not getattr(ctx, "_held_state_dirty", False):
-            logging.getLogger(__name__).warning(
-                "Held owner sources of %s not persisted (store busy, %s); kept in memory until the next "
-                "persist or the terminal save", ctx.task_id, exc.reason)
-        ctx._held_state_dirty = True
-        return
-    ctx._held_state_dirty = False
-    ctx._held_state_persisted = (held, relays)
-
-
-def flush_held_state(ctx) -> None:
-    """Carry a held state a busy store refused earlier (``working_checkpoint.save_terminal``)."""
-    if getattr(ctx, "_held_state_dirty", False):
-        try:
-            persist_held_state(ctx)
-        except Exception:
-            logging.getLogger(__name__).warning("Held owner sources of %s still unpersisted at the terminal save",
-                                                getattr(ctx, "task_id", ""), exc_info=True)
 
 
 def quote_rows(ctx, handles) -> tuple[list, str]:
@@ -753,6 +656,7 @@ def inject_relay(ctx, entry: dict, messages: list) -> list:
         line = carried_quote_line(quote, address=address, input_source=source)
         content = quote_content(ctx, entry, row, _quote_body(row, line, living, source_root))
         loop._append_or_merge_user_message(messages, content, slot=ctx, kind=OWNER_WORDS_KIND)
+        owner_held_state.stamp_input(ctx, messages[-1], row, addressed=addressed)
         if source == OWNER_PRESS:
             mark_press_arrival(ctx, messages[-1])
         delivered.add(index)
@@ -861,17 +765,6 @@ def words_unseen_in(ctx: Any, text: Any) -> list[dict[str, Any]]:
     return [row for row in rows if not (seen and held(row))]
 
 
-def takes_source(held: dict, late) -> bool:
-    """Whether ``late``, a later copy's captured source of a selected passage, completes the row ``held`` already holds:
-    that row replied to this very address and passage and holds no source (words or files) for it yet. Only the
-    source moves: what the row is to its holder (``carried``) and its words stay as they were."""
-    from ouroboros.chat_references import has_source
-
-    reply = held.get("reply_to") if isinstance(held.get("reply_to"), dict) else {}
-    return (has_source(late) and not has_source(held.get("_owner_reply_target")) and bool(reply.get("excerpt"))
-            and (late.get("address"), late.get("excerpt")) == (reply.get("address"), reply.get("excerpt")))
-
-
 def _inherited_unread(field: dict, address: str, row: dict, *, earlier_ref: str = "") -> dict:
     """A later source can complete a birth-time citation, only for that same owner row and selection."""
     from ouroboros.chat_references import has_source
@@ -911,15 +804,17 @@ def inject_carried(ctx, entry: dict, messages: list) -> list:
               and getattr(ctx, "_configured_subagent_route_kind", "") != "agent_session")
     state = getattr(ctx, "_historical_author_inputs", None) or {}
     first = next(iter(state.get("anchors") or ()), {}) if state.get("task_id") == getattr(ctx, "task_id", None) else {}
+    recovering = getattr(ctx, "_restore_accepted_owner_mail", False)
+    restored = getattr(ctx, "_restored_owner_inputs", None)
     if helper:
         # A saved pin retains the first accepted view; neither the current system message nor a draft not yet
         # sent can stand for it.
         seen_rows = first.get("helper_owner_rows") if first.get("position") == "first" and first.get("source_ref") and (
             first.get("status") == "captured" and first.get("physical_source_status") == "observed_projection") else None
         seen_rows = seen_rows if isinstance(seen_rows, dict) else {}
-    else:
+    elif not recovering:
         stamps = first_request_stamps(messages)  # the other host carriage surfaces keep their own policy
-    addressed = []
+    addressed, addressed_here = [], owner_held_state.is_addressed(fact_of)
     for row, quote in _quotes_by_row(entry):
         source = quote.get("source") if isinstance(quote.get("source"), dict) else {}
         address = str(source.get("address") or "") or owner_row_address(row)
@@ -938,20 +833,25 @@ def inject_carried(ctx, entry: dict, messages: list) -> list:
                 held[address] = {**copy.deepcopy(row), "carried": {"went_to": standing, **birth_ref, **passive_facts(fact_of)}}
             continue
         retold = helper and same_prior and not went and (getattr(ctx, "_untold_carried", None) or {}).pop(address, False)  # once per address
-        if isinstance(prior, dict) and (not helper or same_prior) and not retold:
+        if isinstance(prior, dict) and (not helper or same_prior) and not (retold or recovering):
             if same_prior and takes_source(prior, row.get("_owner_reply_target")):
                 prior["_owner_reply_target"] = copy.deepcopy(row["_owner_reply_target"])
             prior_fact = prior.get("carried")
-            if went or (isinstance(prior_fact, dict) and not prior_fact.get("went_to")) or (
+            if went or (same_prior and owner_held_state.standing(prior) >= 2) or (
+                    isinstance(prior_fact, dict) and not prior_fact.get("went_to") and not addressed_here) or (
                     not helper and not isinstance(prior_fact, dict)):
                 continue  # the same standing, or addressed already: nothing more to show
-        held[address] = prior if retold else {**copy.deepcopy(row), "carried": {  # a retold row keeps the receipt it was held with
-            **fact_of, "from": str(entry.get("source_task_id") or ""), "went_to": went, "at": str(entry.get("ts") or "")}}
-        if same_prior and takes_source(held[address], prior.get("_owner_reply_target")):
-            held[address]["_owner_reply_target"] = copy.deepcopy(prior["_owner_reply_target"])  # addressed now: its source stays
-        if helper:
+        arrived = {**copy.deepcopy(row), "carried": {**fact_of, "from": str(entry.get("source_task_id") or ""),
+                                                    "went_to": went, "at": str(entry.get("ts") or "")}}
+        row = held[address] = prior if retold else owner_held_state.merge_row(prior, arrived)
+        in_transcript = restored is not None and digest in restored
+        if in_transcript:
+            seen, from_context = True, not restored[digest]
+        elif helper:
             standing = (context_input_selection.helper_owner_rows_in_system(ctx, messages) if retold else seen_rows).get(digest)
             seen, from_context = standing in ("context", "tree"), standing == "context"
+        elif recovering:  # no text-shaped evidence of an already injected owner row at a recovered position
+            seen, from_context = False, False
         else:
             refs = {address, _chat_ref(row) if row.get("client_message_id") else "", earlier_ref}
             sources = [stamps[ref] for ref in refs - {""} if ref in stamps]
@@ -964,16 +864,19 @@ def inject_carried(ctx, entry: dict, messages: list) -> list:
             body = _quote_body(row, line, living, source_root)
             loop._append_or_merge_user_message(messages, body if passive_mail(entry) else quote_content(ctx, entry, row, body),
                                                slot=ctx, kind=OWNER_WORDS_KIND)
+            owner_held_state.stamp_input(ctx, messages[-1], row, addressed=addressed_here)
             if kind == OWNER_PRESS:
                 mark_press_arrival(ctx, messages[-1])
         elif ctx is not None and not passive_mail(entry) and row_attachments(row, row.get("_owner_source_root") or entry.get("relay_canonical_root")):
             stage_quoted(ctx, entry, row)  # its words stand in the first request; its bytes are on this drive
-        if seen and (went or not from_context):
+        if seen and (not addressed_here or not from_context):
             continue  # shown at birth under the standing it has now: nothing more
         if seen:
+            location = "context" if in_transcript else "starting words"
             loop._append_or_merge_user_message(
-                messages, f"[Host fact: the row {address} in your starting words was addressed to this work]", slot=ctx)
-        if not went:
+                messages, f"[Host fact: the row {address} in your {location} was addressed to this work]", slot=ctx)
+            owner_held_state.stamp_input(ctx, messages[-1], row, addressed=True)
+        if addressed_here:
             addressed.append(address)
     if ctx is not None:
         persist_held_state(ctx)
@@ -1097,7 +1000,7 @@ def quote_content(ctx, entry, row, body):
 
 
 def select_return(ctx, relay_id: str) -> tuple[dict, str]:
-    if not _settle_seed(ctx):  # don't use an inherited address the unreadable record may have closed
+    if not owner_held_state.settle_seed(ctx):  # don't use an inherited address the unreadable record may have closed
         return {}, "RELAY_RETURN_UNRESOLVED: this start's own record could not be read; no return address is confirmed"
     relays = getattr(ctx, "_open_relays", None) or {}
     if relay_id and relay_id in relays:

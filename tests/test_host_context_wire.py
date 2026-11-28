@@ -101,18 +101,40 @@ def test_private_host_key_never_erases_real_names_or_nested_native_fields(monkey
     assert switched[1][key] == CONTEXT_FACTS_NAME  # checkpoint/model-switch history stays canonical
 
 
-@pytest.mark.parametrize("projection", ["physical", "wire", "wire-delivery", "claudexor", "estimate"])
-def test_selected_reply_source_binding_stays_canonical_and_never_enters_send_copies(monkeypatch, projection):
-    from ouroboros.loop_round_limits import _append_reply_context
+def _row_provenance(producer):
+    """Rows as their producers write row-only provenance: a selected Reply's source binding (``_append_reply_context``),
+    or my human's rendered words stamped with their full source row and standing (the drain's ``stamp_input``)."""
+    if producer == "reply_source":
+        from ouroboros.loop_round_limits import _append_reply_context
 
-    key = context_budget.REPLY_SOURCE_SHA_KEY
-    source = {"address": "row:1@source#0123456789ab", "author": "Mira",
-              "text": f'North trail. Literal "{key}" stays text.',
-              "attachments": [{"name": "map.pdf", "mime": "application/pdf", "size": 55}]}
-    rows = []
-    for text, offset in (("North", 0), ("trail", 6)):
-        _append_reply_context(rows, {**source, "excerpt": {"text": text, "start_utf16": offset}}, None)
-    assert len(rows) == 3 and rows[1][key] == rows[2][key] == rows[0][context_budget.HOST_TEXT_SHA_KEY]
+        key = context_budget.REPLY_SOURCE_SHA_KEY
+        source = {"address": "row:1@source#0123456789ab", "author": "Mira",
+                  "text": f'North trail. Literal "{key}" stays text.',
+                  "attachments": [{"name": "map.pdf", "mime": "application/pdf", "size": 55}]}
+        rows = []
+        for text, offset in (("North", 0), ("trail", 6)):
+            _append_reply_context(rows, {**source, "excerpt": {"text": text, "start_utf16": offset}}, None)
+        assert len(rows) == 3 and rows[1][key] == rows[2][key] == rows[0][context_budget.HOST_TEXT_SHA_KEY]
+        return key, rows
+    from ouroboros.loop_messages import _append_or_merge_user_content, _owner_marked_content
+    from ouroboros.owner_held_state import stamp_input
+
+    key, rows = context_budget.OWNER_INPUT_STAMP_KEY, []
+    for minute, words, addressed in (("01", "Use the blue chart.", False), ("02", f'Literal "{key}" stays text.', True)):
+        _append_or_merge_user_content(rows, _owner_marked_content(words), kind=context_budget.OWNER_WORDS_KIND)
+        stamp_input(None, rows[-1], {"chat_id": 1, "direction": "in", "ts": f"2026-11-28T08:{minute}:00+00:00",
+                                     "text": words}, addressed=addressed)
+    assert len(rows) == 2 and [row[key][1] for row in rows] == [False, True] and rows[0][key][0] != rows[1][key][0]
+    return key, rows
+
+
+@pytest.mark.parametrize("producer", ["reply_source", "owner_input"])
+@pytest.mark.parametrize("projection", ["physical", "wire", "wire-delivery", "claudexor", "estimate", "compact"])
+def test_row_only_host_provenance_stays_canonical_and_never_enters_send_copies(monkeypatch, projection, producer):
+    """Row-only provenance leaves every send copy, estimate and compact view of its outer row, and only there."""
+    from ouroboros.context_compaction import _visible_row
+
+    key, rows = _row_provenance(producer)
     # A same-named key inside someone else's native payload/schema/argument is opaque, not this row's binding.
     native = {"route": {"source": "codex", "model": "fixture-model"}, key: {key: "native continuation"}}
     rows[-1]["native_extension"] = {key: "provider value"}
@@ -131,11 +153,17 @@ def test_selected_reply_source_binding_stays_canonical_and_never_enters_send_cop
         payload = _wire(monkeypatch, rows, tools, native=native)
         sent = payload["messages"]
         assert payload["tools"] == tools and payload["nativeContinuation"] == native
+    elif projection == "compact":
+        shown = [_visible_row(row) for row in rows]
+        assert all(key not in row for row in shown) and shown[-2]["native_extension"] == {key: "provider value"}
+        sent = [{name: value for name, value in row.items() if name != "content"} for row in expected]
+        assert [{name: value for name, value in row.items() if name != "content"} for row in shown] == sent
     elif projection == "estimate":
         sent = expected
     else:
         sent = project_wire_messages(rows, delivery_marks=projection == "wire-delivery")
-    assert sent == expected
+    if projection != "compact":
+        assert sent == expected
     for provider in ("", "openai", "claudexor"):
         assert estimate_context_prompt_tokens(rows, tools, provider=provider, chars=True) == estimate_context_prompt_tokens(
             expected, tools, provider=provider, chars=True)
