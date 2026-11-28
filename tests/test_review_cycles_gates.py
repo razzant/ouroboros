@@ -357,7 +357,7 @@ def test_the_allowance_fact_counts_from_the_first_review_names_unread_states_and
                                 _current_review_tool_name="review_change")
     empty = code_review_allowance(ctx, "root-1")
     assert (empty["paid"], empty["cap"], empty["cap_source"], empty["by_checkout"]) == (0, 2, "shipped_default", {})
-    assert "unreadable" not in empty
+    assert "floor" not in empty and "unread" not in empty and "lineage" not in empty
     _paid_row(tmp_path, "review_change", "root-1", 1, repo=repo)
     monkeypatch.setenv(KEY, "5")
     assert code_review_allowance(ctx, "root-1") == {
@@ -371,7 +371,8 @@ def test_the_allowance_fact_counts_from_the_first_review_names_unread_states_and
     reader = types.SimpleNamespace(repo_dir=repo, drive_root=torn, task_id="root-1",
                                    task_metadata={"budget_drive_root": str(tmp_path)})
     floor = code_review_allowance(reader, "root-1")
-    assert floor["paid"] == 1 and floor["unreadable"] == [str(torn)], floor
+    assert (floor["paid"], floor["floor"], floor["unread"]) == (1, True, [{"source": "attempt_state", "at": str(torn)}])
+    assert "lineage" not in floor, floor
     monkeypatch.setenv(KEY, "unlimited")
     for attempt in range(2, 9):
         _paid_row(tmp_path, "commit_reviewed", "root-1", attempt, repo=repo)
@@ -384,6 +385,56 @@ def test_the_allowance_fact_counts_from_the_first_review_names_unread_states_and
     assert code_review_allowance(ctx, "root-1", "review_result") is None
     assert code_review_allowance(ctx, "", "review_change") is None
     assert allowance_field(ctx, "root-1", "review_skill") == {}
+
+
+def test_an_unread_source_never_proves_that_a_checkout_was_never_reviewed(tmp_path, monkeypatch):
+    """RQ2 A4: with every source read, a checkout holding none of the work's paid waves is said to have had none.
+    When an attempt state cannot be read (torn, or valid JSON of another shape) or a retained drive's placement
+    cannot be checked, the count is a floor naming that source, and the words only say that none was found in the
+    states that could be read; the refusal itself still stands on the known count."""
+    import errno
+    import ouroboros.source_retention as source_retention
+    from ouroboros.review_state import _STATE_RELPATH
+    from ouroboros.tools.commit_gate import check_review_cycles_ceiling
+
+    monkeypatch.setenv(KEY, "1")
+    body, fresh = tmp_path / "body", tmp_path / "fresh"
+    for path in (body, fresh):
+        (path / ".git").mkdir(parents=True)
+    _paid_row(tmp_path, "review_change", "root-1", 1, repo=body)
+    certain, uncertain = ("; this checkout had no paid code review in this work",
+                          "; no paid code review of this checkout was found in the states that could be read")
+
+    def refusal(drive):
+        return check_review_cycles_ceiling(types.SimpleNamespace(
+            repo_dir=fresh, drive_root=drive, task_id="root-1", _current_review_tool_name="commit_reviewed",
+            task_metadata={"budget_drive_root": str(tmp_path)}), root_task_id="root-1")
+
+    read = refusal(tmp_path)
+    assert certain in read["message"] and uncertain not in read["message"], read["message"]
+    assert "floor" not in read["allowance"] and "unread" not in read["allowance"], read["allowance"]
+    for name, text in (("torn", "{not json"), ("other-shape", "[]")):
+        drive = tmp_path / name
+        (drive / _STATE_RELPATH).parent.mkdir(parents=True)
+        (drive / _STATE_RELPATH).write_text(text, encoding="utf-8")
+        partial = refusal(drive)
+        assert (partial["cycles_paid"], partial["allowance"]["checkout_paid"], partial["allowance"]["floor"]) == (1, 0, True)
+        assert partial["allowance"]["unread"] == [{"source": "attempt_state", "at": str(drive)}], partial["allowance"]
+        assert uncertain in partial["message"] and certain not in partial["message"], partial["message"]
+    hidden = tmp_path / "task_drives" / "root-1"
+    hidden.mkdir(parents=True)
+    real_child = source_retention.retained_child_root
+
+    def unchecked(canonical, path, task_id="", **kwargs):
+        if pathlib.Path(path).name == "root-1" and pathlib.Path(path).parent.name == "task_drives":
+            raise OSError(errno.EIO, "placement unreadable")
+        return real_child(canonical, path, task_id, **kwargs)
+
+    monkeypatch.setattr(source_retention, "retained_child_root", unchecked)
+    placed = refusal(tmp_path)
+    assert placed["allowance"]["floor"] is True and uncertain in placed["message"], placed
+    assert [gap["source"] for gap in placed["allowance"]["unread"]] == ["retained_drive"], placed["allowance"]
+    assert pathlib.Path(placed["allowance"]["unread"][0]["at"]).resolve() == hidden.resolve()
 
 
 def test_one_wave_is_counted_once_however_many_drives_hold_its_row(tmp_path):

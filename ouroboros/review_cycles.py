@@ -235,7 +235,9 @@ def paid_review_pool(ctx: Any, root_task_id: str, tool: str) -> tuple[int, tuple
 def _code_waves(ctx: Any, root: str, tool: str) -> tuple[Dict[Any, Any], tuple[str, ...], list]:
     """Every distinct paid code-review wave of the work ``root`` heads, by wave identity → the row holding it, the
     work's roots (``continuation_admission.continuation_ancestry``: ``root`` first, then the episodes it continues)
-    and the attempt states that could not be read (counted as holding no wave, as ever, and named: never a silent 0).
+    and the sources that could not be read, each ``{"source", "at"}``: an attempt state (torn, or not the shape its
+    writer keeps), a retained drive's placement, a Continue hop. They count as holding no wave, as ever, and are
+    named: never a silent 0.
 
     Code review is ONE pool per WORK (owner 2A, 28.11): ``review_change`` and the commit gate spend the same allowance
     in every checkout, copy and repository, the tree's children included (their rows carry the root's id), and a
@@ -258,20 +260,25 @@ def _code_waves(ctx: Any, root: str, tool: str) -> tuple[Dict[Any, Any], tuple[s
     unread: list = []
 
     def load(drive: pathlib.Path) -> Any:
-        try:
-            return _load_state_unlocked(drive)
+        try:  # the shape check every locked writer applies: a state of another shape is unread, not empty
+            return _load_state_unlocked(drive, strict_attempt_authority=True)
         except Exception as exc:
             log.warning("review attempt state of %s unreadable for the paid count: %s", drive, exc)
-            unread.append(str(drive))
+            unread.append({"source": "attempt_state", "at": str(drive)})
             return AdvisoryReviewState()
 
     canonical = pathlib.Path(review_state_root(ctx) if tool == "review_change" else ledger_root(ctx)).resolve(strict=False)
-    roots = continuation_ancestry(canonical, root)
+    lineage: list = []
+    roots = continuation_ancestry(canonical, root, lineage)
+    unread.extend({"source": "continue_lineage", "at": episode} for episode in lineage)
     states = {str(canonical): load(canonical)}
-    for drive in (pathlib.Path(ctx.drive_root), *(d for member in roots for d in retained_task_roots(canonical, member))):
+    hidden: list = []
+    for drive in (pathlib.Path(ctx.drive_root),
+                  *(d for member in roots for d in retained_task_roots(canonical, member, gaps=hidden))):
         key = str(drive.resolve(strict=False))
         if key not in states:
             states[key] = load(drive)
+    unread.extend({"source": "retained_drive", "at": path} for path in hidden)
     def counted(item: Any) -> bool:
         return bool(item.paid) and item.root_task_id in roots and item.tool_name in CODE_REVIEW_TOOLS
 
@@ -305,8 +312,10 @@ def code_review_allowance(ctx: Any, root_task_id: str, tool: str = "commit_revie
     tree) and ``by_checkout``, whose key is the row's pinned budget owner (``review_budget_repo_key``: a host copy with
     its source; a row older than the pin resolves its checkout now), and whether ``checkout`` (default
     ``ctx.repo_dir``) holds any of it (``checkout_paid``). ``cap`` is the number a caller already decided on, else
-    the effective ``review_max_cycles()``. ``None`` for another kind of review or an unknown root. An attempt state
-    that cannot be read is named in ``unreadable`` (``paid`` is then a floor); any other failure raises
+    the effective ``review_max_cycles()``. ``None`` for another kind of review or an unknown root. A source that
+    could not be read (``_code_waves``) makes the count incomplete: ``floor`` is set, ``unread`` names each source,
+    ``paid`` and ``checkout_paid`` count only what was read (``remaining`` is then at most what it says), and a Continue
+    hop that could not be read sets ``lineage: "unproven"``, never a fresh work's proved zero. Any other failure raises
     (``allowance_field`` turns it into an absent fact, the gate fails open)."""
     root = str(root_task_id or "")
     if tool not in CODE_REVIEW_TOOLS or not root:
@@ -340,7 +349,8 @@ def code_review_allowance(ctx: Any, root_task_id: str, tool: str = "commit_revie
             "remaining": UNLIMITED if limit is None else max(int(limit) - paid, 0),
             "by_checkout": by_checkout, "by_root": {member: by_root[member] for member in roots if member in by_root},
             "checkout": here, "checkout_paid": by_checkout.get(here, 0),
-            **({"unreadable": unread} if unread else {})}  # ``paid`` is then a floor: those states hold no counted wave
+            **({"floor": True, "unread": unread} if unread else {}),
+            **({"lineage": "unproven"} if any(gap["source"] == "continue_lineage" for gap in unread) else {})}
 
 
 def allowance_field(ctx: Any, root_task_id: str, tool: str, *, checkout: Any = None) -> Dict[str, Any]:
@@ -356,11 +366,13 @@ def allowance_field(ctx: Any, root_task_id: str, tool: str, *, checkout: Any = N
 
 
 def allowance_words(fact: Optional[Dict[str, Any]]) -> str:
-    """The exhaustion's words for a code pool (owner 2A): the work-wide scope and, when true, that this checkout had
-    none of its waves; ``""`` without a fact. No path or breakdown: where the waves went is the fact's alone, so a
-    refusal carries it once and no folder name can break the JSON that follows these words."""
+    """The exhaustion's words for a code pool (owner 2A): the work-wide scope and whether this checkout had any of
+    its waves, said as never only when every source was read; ``""`` without a fact. No path or breakdown: where the
+    waves went is the fact's alone, so a refusal carries it once and no folder name can break the JSON after it."""
     if not fact:
         return ""
-    here = "" if fact["checkout_paid"] else "; this checkout had no paid code review in this work"
+    here = ("" if fact["checkout_paid"] else
+            "; no paid code review of this checkout was found in the states that could be read" if fact.get("floor")
+            else "; this checkout had no paid code review in this work")
     return (": review_change and the commit gate, its named look included, share one allowance across every "
             f"checkout, copy and repository the work reviews{here}")

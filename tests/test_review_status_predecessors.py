@@ -77,6 +77,27 @@ def test_status_carries_the_works_code_review_allowance_across_checkouts_and_the
     assert "code_review_allowance" not in _status(ctx, tool_name="review_result")
 
 
+def test_a_continue_hop_that_cannot_be_read_leaves_the_allowance_unproven_never_fresh(chain, monkeypatch):
+    """RQ2 A7: when the Continue walk cannot read a hop, the work's allowance is a floor whose lineage is unproven
+    and names the gap, never a fresh work's proved zero; a readable walk carries neither mark."""
+    import dataclasses
+    import ouroboros.task_results as task_results
+
+    ctx, key, pred_root, fork, put = chain
+    put(pred_root, dataclasses.replace(_row(key, PRED, 1, "2026-11-20T10:00:00+00:00", "pred", status="reviewed"), paid=True))
+    proved = _status(ctx)["code_review_allowance"]
+    assert (proved["paid"], proved["continues"]) == (1, [PRED]), proved
+    assert not {"floor", "unread", "lineage"} & set(proved), proved
+
+    def busy(*args, **kwargs):
+        raise StoreBusy("current store busy", reason="contention")
+
+    monkeypatch.setattr(task_results, "load_task_result", busy)
+    unproven = _status(ctx)["code_review_allowance"]
+    assert (unproven["paid"], unproven["continues"], unproven["floor"], unproven["lineage"]) == (0, [], True, "unproven")
+    assert {"source": "continue_lineage", "at": SUCC} in unproven["unread"], unproven
+
+
 def test_a_predecessor_row_takes_its_place_by_time_not_in_front_of_the_local_ones(chain):
     ctx, key, pred_root, fork, put = chain
     put(pred_root, _row(key, PRED, 1, "2026-11-20T10:00:00+00:00", "pred"))
