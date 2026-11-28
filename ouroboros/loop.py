@@ -27,7 +27,7 @@ from ouroboros.tool_policy import CAPABILITY_OMISSION_HEADER, format_capability_
 from ouroboros.tools.registry import ToolRegistry
 from ouroboros.llm_claudexor import ModelTurnState
 from ouroboros.model_wait import ModelWaitInterrupted
-from ouroboros.loop_completion_schema import refused_door_end, resolve_completion_selection
+from ouroboros.loop_completion_schema import append_ordinary_tool_reply, drain_before_completion, refused_door_end, resolve_completion_selection
 from ouroboros._usage_wait import receiver_abandonable
 from ouroboros import loop_output_exhaustion as output_recovery, working_checkpoint
 from ouroboros.context import build_user_content  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
@@ -443,7 +443,8 @@ def _reset_turn_state(ctx: Any) -> None:
     """Clear the per-turn state this turn owns; nothing durable is touched."""
     # A reused context cannot acknowledge a previous turn's unsaved mail.
     # Its durable mailbox will deliver those entries to the next real consumer.
-    ctx._pending_content_acks = []
+    ctx._pending_content_acks, ctx._restore_accepted_owner_mail = [], False
+    ctx._restored_owner_revision, ctx._restored_owner_inputs, ctx._restored_held_read_pending = None, None, False
     ctx._presence_completion, ctx._presence_completion_accepted = None, False
     ctx._presence_forced_declaration = ctx._presence_forced_pending = ctx._forced_completion = None
     ctx._completion_request = ctx._completion_selected = ctx._completion_observation = None
@@ -452,7 +453,7 @@ def _reset_turn_state(ctx: Any) -> None:
     ctx._result_review_request_asked = []
     ctx._owner_reply_revision = ctx._answered_reply_rows = None  # no reply of an earlier turn answers this turn's rows
     ctx._delivery_candidate, ctx._delivery_candidate_revision, ctx._delivery_control_required = None, 0, False
-    ctx._selected_answer_context = None
+    ctx._selected_answer_context = ctx._recovered_tool_draft = None
     ctx._delivery_evidence_revision, ctx._delivery_evidence_fingerprint = 0, ""
     ctx.model_turn_state, ctx._authoring_handover, ctx._pending_handover_reason = ModelTurnState(), None, None
     ctx.route_wait_on_primary, ctx.active_role_override, ctx._route_facts_pending = False, None, ""
@@ -653,11 +654,7 @@ def run_llm_loop(
 
             # Tuple, not a sum: an APPENDED short owner message must also read as new input (final-pair fable F1).
             _pre_drain_sig = transcript_growth_signature(messages)
-            _controls = _drain_incoming_messages(
-                messages, incoming_messages, drive_root, task_id, event_queue,
-                _owner_msg_seen, owner_ctx=ctx, defer_content_ack=True, place_live_runs=True)
-            if pending_candidate and _controls.get("owner_carried_addressed"):
-                ctx._delivery_candidate.finalization_control = "owner_revision_required"
+            _controls = drain_before_completion(tools, limit_ctx, pending_candidate=pending_candidate, drain=_drain_incoming_messages)
             if _controls.get("agent_note"):
                 pending_candidate = False  # a ready answer is context, not consideration of new mail
             active_model, active_use_local, active_effort, context_fit_plan, active_context_mode = after_mail(
@@ -808,6 +805,8 @@ def run_llm_loop(
             # anchor here, before the batch's saves or a park (a cold tail replays none).
             _note_nanny_delegate_activity(tools._ctx, round_idx, accumulated_usage, tool_calls)
             if not tool_calls:
+                if ctx._recovered_tool_draft and _last_assistant_text([{"role": "assistant", **msg}]):
+                    ctx._recovered_tool_draft = None  # newer prose supersedes the tool-round draft
                 final_result = (None if output_recovery.intermediate_reply(limit_ctx, msg, emit_progress)
                                 else _finalize_loop_candidate(content, limit_ctx, tools, emit_progress, assistant_message=msg))
                 if final_result is None:
@@ -817,8 +816,7 @@ def run_llm_loop(
                     continue
                 return final_result
 
-            assistant_msg = dict(msg, role=msg.get("role", "assistant"))
-            messages.append(assistant_msg)
+            append_ordinary_tool_reply(ctx, messages, msg)
             _emit_round_progress(content, msg, emit_progress, llm_trace)
             limit_ctx.budget_tail = "tool"
             working_checkpoint.save_before_effects(limit_ctx)  # no tool starts over an unsaved batch

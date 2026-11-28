@@ -148,6 +148,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/api_continuation.py" = "D01"
 "ouroboros/chat_references.py" = "D11"
 "ouroboros/gateway/reference_contracts.py" = "D19"
+"ouroboros/owner_held_state.py" = "D01"
 "ouroboros/owner_relay.py" = "D01"
 "ouroboros/question_answers.py" = "D11"
 "ouroboros/room_reader.py" = "D11"

@@ -1501,6 +1501,27 @@ def test_only_a_reply_eligible_as_a_final_latches_its_marker(tmp_path, loop_env,
         assert (result, llm.calls) == ("done", 2) and derive_loop_outcome(result, usage, trace)["final_answer"] == ""
 
 
+def test_final_marker_reads_only_visible_assistant_text():
+    from ouroboros.llm_messages import DISPLAY_KEY
+
+    ctx = SimpleNamespace(tools=SimpleNamespace(_ctx=SimpleNamespace()), llm_trace={"tool_calls": []})
+    msg = {"role": "assistant", "tool_calls": [_note_call(LITERAL_NOTE)], "content": [
+        {"type": "text", "text": "Checking the chart.\nFINAL "},
+        {"type": "thinking", "text": "\nFINAL ANSWER: hidden\n"},
+        {"text": "ANSWER: Blue"},
+    ]}
+    raw = copy.deepcopy(msg)
+    recovery.latch_final_marker(ctx, msg)
+    assert ctx.llm_trace["best_valid_final_answer"] == "Blue"
+    assert msg == raw
+
+    recovery.latch_final_marker(ctx, {**msg, "content": "FINAL ANSWER: hidden", DISPLAY_KEY: {"text": ""}})
+    assert ctx.llm_trace["best_valid_final_answer"] == "Blue"
+
+    recovery.latch_final_marker(ctx, {**msg, "content": [{"text": "FINAL ANSWER: "}]})
+    assert "best_valid_final_answer" not in ctx.llm_trace
+
+
 @pytest.mark.parametrize(("boundary", "reason"), [("deadline", "deadline_local"), ("budget", "budget_exhausted")])
 def test_a_commentary_marker_is_no_answer_at_a_deadline_or_a_budget_end(tmp_path, loop_env, no_sleep, monkeypatch,
                                                                        boundary, reason):
