@@ -734,7 +734,8 @@ def test_the_ceiling_is_shared_by_every_subject_and_repository_of_one_work(h: Ha
     assert elsewhere["dispatch_refusal"]["kind"] == "review_cycles_exhausted" and len(h.wave.calls) == 1
     allowance = elsewhere["code_review_allowance"]
     assert (allowance["by_checkout"], allowance["checkout"], allowance["checkout_paid"]) == ({project: 1}, system, 0)
-    assert f"this checkout ({system}) had no paid code review in this work" in elsewhere["message"]
+    assert "; this checkout had no paid code review in this work" in elsewhere["message"]
+    assert system not in elsewhere["message"] and project not in elsewhere["message"]
 
     # Another work's gate wave is not this work's; this work's own gate wave is.
     def gate_wave(root_task_id: str) -> None:

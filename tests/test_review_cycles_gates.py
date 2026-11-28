@@ -303,12 +303,13 @@ def test_code_review_spends_one_allowance_per_work_and_result_and_skill_waves_ke
 def test_the_wave_after_the_cap_is_refused_in_every_checkout_of_the_work_and_says_where_it_went(tmp_path, monkeypatch):
     """The ceiling counts the work (owner 2A): the commit panel's held wave is kept across checkouts; at the cap the
     next code wave is refused in each checkout, one it never reviewed included, a child's wave in its own copy
-    counting for its root; the refusal carries the work-wide fact and says when THIS checkout was never reviewed;
-    an independent work on the same repository keeps its own count."""
+    counting for its root; the refusal carries the work-wide fact and says when THIS checkout was never reviewed,
+    with no path or breakdown in its words (a ``{`` in a folder name cannot reach the JSON after them); an
+    independent work on the same repository keeps its own count."""
     from ouroboros.tools.commit_gate import check_review_cycles_ceiling
 
     monkeypatch.setenv(KEY, "3")
-    body, clone, child_copy, fresh = (tmp_path / name for name in ("body", "clone", "child-copy", "fresh"))
+    body, clone, child_copy, fresh = (tmp_path / name for name in ("body", "clone", "child-copy", "fresh{copy}"))
     for path in (body, clone, child_copy, fresh):
         (path / ".git").mkdir(parents=True)
     _paid_row(tmp_path, "commit_reviewed", "root-1", 1, repo=body)
@@ -331,8 +332,11 @@ def test_the_wave_after_the_cap_is_refused_in_every_checkout_of_the_work_and_say
         assert "share one allowance across every checkout, copy and repository" in refused["message"]
     never, here = ceiling(fresh), ceiling(body)
     assert never["allowance"]["checkout_paid"] == 0, never
-    assert f"this checkout ({fresh.resolve()}) had no paid code review in this work" in never["message"]
+    assert "; this checkout had no paid code review in this work" in never["message"]
+    assert "{" not in never["message"] and "by checkout" not in never["message"], never["message"]
+    assert never["allowance"]["checkout"] == str(fresh.resolve())  # the path is the fact's alone
     assert here["allowance"]["checkout_paid"] == 1 and "had no paid code review" not in here["message"]
+    assert not any(str(path.resolve()) in here["message"] for path in (body, clone, child_copy)), here["message"]
     assert here["allowance"]["by_checkout"] == {str(path.resolve()): 1 for path in (body, clone, child_copy)}
     assert here["allowance"]["by_root"] == {"root-1": 3}
     assert ceiling(body, root="root-2") is None  # the independent work: 1 of 3
@@ -621,7 +625,7 @@ def test_free_cycle_gate_spent_ceiling_replays_with_a_typed_event(tmp_path, monk
     assert "Decide whether what was reviewed is enough" in outcome["advisory_replay"]
     assert "escalate to the owner" not in outcome["advisory_replay"]
     here = pathlib.Path(tmp_path).resolve()
-    assert f"this checkout ({here}) had no paid code review in this work" in outcome["advisory_replay"]
+    assert "; this checkout had no paid code review in this work" in outcome["advisory_replay"]
     events = [json.loads(line) for line in
               (pathlib.Path(tmp_path) / "logs" / "events.jsonl").read_text(encoding="utf-8").splitlines()]
     exhausted = [e for e in events if e["type"] == "review_cycles_exhausted"]

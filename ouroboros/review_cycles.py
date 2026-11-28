@@ -356,11 +356,11 @@ def allowance_field(ctx: Any, root_task_id: str, tool: str, *, checkout: Any = N
 
 
 def allowance_words(fact: Optional[Dict[str, Any]]) -> str:
-    """The exhaustion's words for a code pool (owner 2A): the work-wide scope, where its waves went and, when true,
-    that this checkout had none of them; ``""`` without a fact."""
+    """The exhaustion's words for a code pool (owner 2A): the work-wide scope and, when true, that this checkout had
+    none of its waves; ``""`` without a fact. No path or breakdown: where the waves went is the fact's alone, so a
+    refusal carries it once and no folder name can break the JSON that follows these words."""
     if not fact:
         return ""
-    spent = ", ".join(f"{key} {count}" for key, count in fact["by_checkout"].items()) or "none paid yet"
-    here = "" if fact["checkout_paid"] else f"; this checkout ({fact['checkout']}) had no paid code review in this work"
+    here = "" if fact["checkout_paid"] else "; this checkout had no paid code review in this work"
     return (": review_change and the commit gate, its named look included, share one allowance across every "
-            f"checkout, copy and repository the work reviews; by checkout: {spent}{here}")
+            f"checkout, copy and repository the work reviews{here}")

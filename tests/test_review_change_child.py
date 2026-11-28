@@ -341,7 +341,8 @@ def test_cycle_pools_join_the_code_tools_and_every_checkout_of_the_work_and_keep
     assert (refused.get('dispatch_refusal') or {}).get('kind') == 'review_cycles_exhausted', refused
     allowance = refused['code_review_allowance']
     assert (allowance['paid'], allowance['by_checkout'], allowance['checkout_paid']) == (1, {str(project): 1}, 0), allowance
-    assert f'this checkout ({unrelated.resolve()}) had no paid code review in this work' in refused['message']
+    assert '; this checkout had no paid code review in this work' in refused['message']
+    assert str(unrelated.resolve()) not in refused['message'] and str(project) not in refused['message']
     assert len(_starts()) == 1
     next_tree = dataclasses.replace(parent, task_id='different-root', workspace_root=unrelated,
                                     task_metadata={'root_task_id': 'different-root'})
