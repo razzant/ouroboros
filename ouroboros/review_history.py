@@ -855,22 +855,61 @@ _HISTORY_WORDS = {
 }
 
 
+def _scalars(value: Any) -> set:
+    """Every string and number a JSON value holds (booleans and nulls are structure here)."""
+    if isinstance(value, dict):
+        return set().union(*(_scalars(item) for item in value.values())) if value else set()
+    if isinstance(value, list):
+        return set().union(*(_scalars(item) for item in value)) if value else set()
+    if isinstance(value, bool) or value is None:
+        return set()
+    return {json.dumps(value, ensure_ascii=False)}
+
+
+def _seat_words_once(rounds: list, rows: list) -> list:
+    """The rounds a brief carries, each seat's raw answer said once (Astra R10): a source-bound answer whose every
+    string and number its parsed parts (the decision rows' ``reason``) hold is the same words twice, so the round
+    names its exact reader instead and the index keeps the operative words, readable by a seat without tools. Raw-only
+    commentary (prose around the JSON, a field the parser drops) keeps the answer whole, as does an unbound one."""
+    from ouroboros.review_history_view import _decision_ref, _reader
+    from ouroboros.triad_review import _whole_json
+
+    parsed: dict = {}
+    for row in rows:
+        if isinstance(row, dict) and row.get("decision_kind") == "review_part":
+            parsed.setdefault((row.get("review_record_id"), row.get("seat_id")), []).append(row.get("reason"))
+    shown = copy.deepcopy(rounds)
+    for wave in shown:
+        for seat in wave.get("reviewers") or [] if isinstance(wave, dict) else []:
+            response = seat.get("response") if isinstance(seat, dict) else None
+            text = response.get("text") if isinstance(response, dict) else None
+            ref = _decision_ref((response or {}).get("source"))
+            reasons = parsed.get((wave.get("review_record_id"), seat.get("seat_id")))
+            value = _whole_json(text) if isinstance(text, str) and ref and reasons else None
+            if value is not None and _scalars(value) and _scalars(value) <= _scalars(reasons):
+                response.pop("text")
+                response["same_words_as"] = "this seat's decision rows in the index below"
+                response["read"] = _reader(response.get("source") or {}, ref)
+    return shown
+
+
 def render_review_history(history: Any, *, drive_root: Any, repo_root: Any, task_id: str = "") -> str:
     """The prior-rounds section — the ONE owner for every brief that carries history: the gate's packet,
     the retrieving seats' brief and the public builder, so a brief rebuilt outside the gate reads the
     history the seat was sent. This task's earlier rounds on every checkout reach the next wave as
     recorded (``repo_root`` is the brief's own subject, not a filter); an unreadable source is a gap in the
     index, never an empty history. The index carries each repeated delivery once, as the author's resident rows
-    do (``review_resident_rows._display_view``; the host's ``display`` marker is left out). Not a verdict gate."""
+    do (``review_resident_rows._display_view``; the host's ``display`` marker is left out), and a seat's raw answer
+    its parsed parts already hold is named by its reader, not repeated (``_seat_words_once``). Not a verdict gate."""
     from ouroboros.review_resident_rows import _display_view
 
     dispute = review_dispute_history(history, drive_root=drive_root, repo_root=None, task_id=task_id)
-    comparison = dispute.get("comparison")
+    comparison, parsed = dispute.get("comparison"), dispute["decision_rows"]  # the producer's words, before notes
     if task_id and drive_root is not None:
         from ouroboros.review_history_view import selected_review_history
         dispute = selected_review_history(dispute, drive_root=drive_root, task_id=task_id)["history"]
     from ouroboros.tools.review_helpers import build_review_history_section
-    section = build_review_history_section(dispute["rounds"])
+    section = build_review_history_section(_seat_words_once(dispute["rounds"], parsed))
     if dispute.get("paid_briefs"):
         section += _HISTORY_WORDS["paid"].format(briefs=json.dumps(dispute["paid_briefs"], ensure_ascii=False,
                                                                    sort_keys=True))

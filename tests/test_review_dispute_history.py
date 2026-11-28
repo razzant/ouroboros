@@ -935,3 +935,40 @@ def test_the_public_brief_finds_a_ledger_only_record_cold_and_passes_a_prepared_
     frontier = brief(prepared)
     assert "LEDGER ONLY FINDING" in frontier and "WRITTEN AFTER THE FRONTIER" not in frontier
     assert "WRITTEN AFTER THE FRONTIER" in brief([])
+
+
+def test_a_seats_parsed_answer_is_said_once_and_raw_only_commentary_stays_whole(tmp_path):
+    """Astra R10, both directions, through the real parser. A seat's raw answer whose every string and number its
+    parsed answer holds is the same words twice: the round names its exact reader instead and the index keeps the
+    operative words, which a seat without tools reads in its own brief. A raw answer with a field the parser drops,
+    or with prose around its JSON, stays whole. Rounds are named by their record, not "Round ?"."""
+    import json
+
+    from ouroboros import review_ledger as ledger
+    from ouroboros.review_history import render_review_history, review_dispute_history
+    from ouroboros.triad_review import parse_two_part_answer
+    from tests.test_review_ledger import _facts, _raw
+
+    def seat(slot, raw):
+        answers = parse_two_part_answer(raw, ["change"], model_label="m-" + slot, slot_id=slot) or {}
+        for answer in answers.values():
+            answer.pop("items", None)  # as the seat parser records it
+        return _raw(slot, "m-" + slot, "responded" if answers else "parse_failure", parts=("change",), raw_text=raw,
+                    **({"answers": answers} if answers else {"answers": None}))
+
+    finding = {"item": "parser", "verdict": "FAIL", "severity": "critical", "reason": "THE PARSED REASON STANDS"}
+    raws = [seat("s1", json.dumps({"change": [finding]})),
+            seat("s2", json.dumps({"change": [{**finding, "reason": "SECOND REASON", "file": "ouroboros/dropped.py"}]})),
+            seat("s3", "COMMENTARY AROUND THE JSON\n```json\n" + json.dumps({"change": [finding]}) + "\n```")]
+    rid = ledger.write_record(tmp_path, ledger.build_commit_gate_record(_facts(raws, task_id="words-task"),
+                                                                        drive_root=tmp_path))["record_id"]
+    history = review_dispute_history(drive_root=tmp_path, repo_root=None, task_id="words-task", previous_records=[rid])
+    assert {(r["seat_id"], r["part"]) for r in history["decision_rows"] if r["decision_kind"] == "review_part"
+            and r["status"]["response_status"] == "responded"} >= {("s1", "change"), ("s2", "change")}
+    text = render_review_history(history, drive_root=None, repo_root=None)
+    assert text.count("THE PARSED REASON STANDS") == 2  # s1's words once, in the index; s3's raw stays whole
+    assert "COMMENTARY AROUND THE JSON" in text and "ouroboros/dropped.py" in text
+    assert text.count('"same_words_as"') == 1 and f"### Round {rid}" in text and "### Round ?" not in text
+    index = json.loads(text.split("### Recorded review dispute index", 1)[1].split("```json\n", 1)[1].split("\n```", 1)[0])
+    [s1] = [r for r in index["decision_rows"] if r.get("seat_id") == "s1" and r.get("part") == "change"]
+    assert s1["status"]["recorded_verdict"] == "FAIL" and s1["reason"]["findings"][0]["reason"] == finding["reason"]
