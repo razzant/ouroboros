@@ -980,8 +980,8 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
         return self._client.stream("GET", f"/v2/runs/{run_id}/events", headers={"Last-Event-ID": str(int(after_seq))}, timeout=httpx.Timeout(timeout_sec, connect=min(_CONNECT_TIMEOUT_SEC, timeout_sec)))
 
     @timed_phase("custody_daemon_request", within="release_task_runs")
-    def get_run_artifact(self, run_id: str, path: str) -> bytes:
-        """GET /v2/runs/:id/artifacts/<path> — the FULL artifact body, raw bytes.
+    def get_run_artifact(self, run_id: str, path: str, *, timeout_sec: Optional[float] = None) -> bytes:
+        """GET /v2/runs/:id/artifacts/<path> — the FULL artifact body, raw bytes (``timeout_sec``: ``_request_timeout``).
 
         The run detail's ``primaryOutput.text`` is a bounded 256 KiB PREVIEW
         (control-api ``PRIMARY_OUTPUT_PREVIEW_BYTES``) with ``bytes``/``truncated``
@@ -994,7 +994,7 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
         """
         try:
             response = self._client.request(
-                "GET", f"/v2/runs/{quote(str(run_id), safe='')}/artifacts/{quote(str(path), safe='/')}")
+                "GET", f"/v2/runs/{quote(str(run_id), safe='')}/artifacts/{quote(str(path), safe='/')}", **_request_timeout(timeout_sec))
         except httpx.HTTPError as exc:
             raise ClaudexorUnavailable(
                 "daemon_unreachable",

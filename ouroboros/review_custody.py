@@ -1110,7 +1110,7 @@ def _settle_review_attempt(
                 plan_wave = copy.deepcopy(roster)  # counted completion may precede physical adviser completion
             if all(roster["slots"].values()):
                 _RELEASED_WAVES.pop(entry.wave_key)  # every seat settled: the wave's roster is done
-        if replayable and usage_ctx is not None and (late or explicit_retry):
+        if replayable and not failure_custody.get("earlier_answer_read_pending") and usage_ctx is not None and (late or explicit_retry):
             settled = getattr(usage_ctx, "_review_settled_attempts", None)
             if not isinstance(settled, dict):
                 settled = {}
