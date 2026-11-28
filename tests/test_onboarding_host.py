@@ -117,7 +117,7 @@ def _install_fake_webview(monkeypatch, on_start=None, *, real_probe=False, ui_jo
     if not real_probe:
         from ouroboros import launcher_onboarding
 
-        monkeypatch.setattr(launcher_onboarding, "_setup_page_absent", lambda _port: False)
+        monkeypatch.setattr(launcher_onboarding, "_setup_page_status", lambda _port: 405)
     fake = types.ModuleType("webview")
     fake.windows = []
     fake.active_window = lambda: next((window for window in reversed(fake.windows) if not window.destroyed), None)
@@ -566,6 +566,112 @@ def test_help_retries_an_old_overlay_that_failed_its_only_read(monkeypatch):
         assert page == [500, b"legacy wizard"] and setup_reads == ["GET", "GET"]
 
 
+@pytest.mark.parametrize("unanswered", ["OPTIONS", "HEAD", 503, 401, 303])
+def test_help_keeps_the_document_until_the_same_core_answers(monkeypatch, unanswered):
+    from ouroboros import launcher_onboarding as host
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(host, "_PROBE_TIMEOUT_SEC", 0.2)
+    setup_reads, requests = [], []
+    old = _older_core(setup_reads)
+
+    async def recovering(scope, receive, send):
+        if scope["type"] == "http":
+            method = scope["method"]
+            requests.append((method, scope["path"]))
+            if requests.count(requests[-1]) == 1:
+                if method == unanswered:
+                    await asyncio.sleep(0.5)
+                elif method == "OPTIONS" and isinstance(unanswered, int):
+                    await Response(status_code=unanswered, headers={"Location": "/auth/login"})(scope, receive, send)
+                    return
+        await old(scope, receive, send)
+
+    with _served(recovering) as port:
+        _, webview = _install_fake_webview(monkeypatch, real_probe=True)
+        origin, process = f"http://127.0.0.1:{port}/", object()
+        main = webview.create_window("Ouroboros", url=origin)
+        main.typed = "unsaved"
+        (action,) = host.setup_recovery_menu(main, lambda: (port, process))[0].items
+        action.function()
+        assert (main.current_url, main.typed, main.loaded_urls, main.dialogs) == (origin, "unsaved", [], [])
+        action.function()
+        assert main.dialogs[0][2] == ["OK", "Cancel"]
+        assert main.typed == "unsaved" and not main.loaded_urls
+        main.answer_sheet(True)
+        assert main.loaded_urls == [origin]
+        assert setup_reads == []  # the launcher never reads the old settings-writing endpoint
+
+
+def test_terminal_setup_notice_is_not_started_if_quit_arrives_during_render(monkeypatch):
+    from ouroboros import launcher_onboarding as host
+    from ouroboros.launcher_background import Background
+
+    created, webview = _install_fake_webview(monkeypatch, real_probe=True)
+    monkeypatch.setattr(host, "_answer", lambda *_: 404)
+    stop = threading.Event()
+    closed = threading.Event()
+
+    def close_startup():
+        background.end_setup(lambda: None, webview.windows)
+        closed.set()
+
+    background = Background(close_startup, lambda: 0, stop)
+
+    def render(*_):
+        background.request_quit()
+        assert closed.wait(2), "the closer has already visited the window registry"
+        return "setup unavailable"
+
+    monkeypatch.setattr(host, "window_page", render)
+    host.present_first_run_onboarding({}, 8765, open_external_url=lambda _url: {}, stopping=stop.is_set,
+                                      register_notice=background.register_setup_notice)
+    assert not created and not webview.windows
+
+
+def test_quit_during_terminal_notice_registration_closes_it_at_native_readiness(monkeypatch):
+    from ouroboros import launcher_onboarding as host
+    from ouroboros.launcher_background import Background
+
+    _, webview = _install_fake_webview(monkeypatch, real_probe=True)
+    monkeypatch.setattr(host, "_answer", lambda *_: 404)
+    stop, shown, closed = threading.Event(), threading.Event(), threading.Event()
+
+    def close_startup():
+        background.end_setup(lambda: None, webview.windows)
+        closed.set()
+
+    background = Background(close_startup, lambda: 0, stop)
+    register = webview.create_window
+    quit_thread = threading.Thread(target=background.request_quit)
+
+    def create_window(*args, **kwargs):
+        quit_thread.start()
+        assert stop.wait(2), "Quit latches even while registration holds the admission lock"
+        notice = register(*args, **kwargs)
+
+        def destroy():
+            assert shown.wait(2), "pywebview 5.4's destroy waits for native readiness"
+            webview.windows.remove(notice)
+
+        notice.destroy = destroy
+        return notice
+
+    def start(**kwargs):
+        shown.set()
+        assert closed.wait(2), "the owner must not have to close the notice"
+
+    monkeypatch.setattr(webview, "create_window", create_window)
+    monkeypatch.setattr(webview, "start", start)
+    try:
+        host.present_first_run_onboarding({}, 8765, open_external_url=lambda _url: {}, stopping=stop.is_set,
+                                          register_notice=background.register_setup_notice)
+    finally:
+        if quit_thread.ident is not None:
+            quit_thread.join(2)
+    assert shown.is_set() and closed.is_set() and not webview.windows
+
+
 def _answering(status: int):
     """A server answering every request with ``status`` (and a Location, for a redirect)."""
     async def answer(_request):
@@ -590,23 +696,22 @@ def _silent_port():
         yield listener.getsockname()[1]
 
 
-@pytest.mark.parametrize("probe", ["_setup_page_absent", "_main_page_absent"])
-@pytest.mark.parametrize("serve, absent", [
-    pytest.param(lambda: _answering(404), True, id="the-cores-404"),
-    pytest.param(lambda: _answering(401), False, id="auth-refusal"),
-    pytest.param(lambda: _answering(303), False, id="redirect-not-followed"),
-    pytest.param(lambda: _answering(500), False, id="server-error"),
-    pytest.param(_closed_port, False, id="no-listener"),
-    pytest.param(_silent_port, False, id="no-answer"),
+@pytest.mark.parametrize("probe", ["_setup_page_status", "_main_page_status"])
+@pytest.mark.parametrize("serve, status", [
+    pytest.param(lambda: _answering(404), 404, id="the-cores-404"),
+    pytest.param(lambda: _answering(401), 401, id="auth-refusal"),
+    pytest.param(lambda: _answering(303), 303, id="redirect-not-followed"),
+    pytest.param(lambda: _answering(500), 500, id="server-error"),
+    pytest.param(_closed_port, None, id="no-listener"),
+    pytest.param(_silent_port, None, id="no-answer"),
 ])
-def test_only_the_cores_404_reads_as_a_missing_page(monkeypatch, probe, serve, absent):
-    """Unknown is not absence: a refusal, a redirect, a server error, a closed port or a silent one keeps the
-    page in use; only the core's own 404 says it is missing."""
+def test_setup_probes_keep_exact_answers(monkeypatch, probe, serve, status):
+    """The current core's answer reaches the Help policy without being collapsed into present/absent."""
     from ouroboros import launcher_onboarding as host
 
     monkeypatch.setattr(host, "_PROBE_TIMEOUT_SEC", 0.3)
     with serve() as port:
-        assert getattr(host, probe)(port) is absent
+        assert getattr(host, probe)(port) == status
 
 
 def test_a_proxy_never_answers_for_the_core(monkeypatch):
@@ -622,7 +727,7 @@ def test_a_proxy_never_answers_for_the_core(monkeypatch):
     with _answering(404) as proxy, _served(core) as port:
         for name in ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"):
             monkeypatch.setenv(name, f"http://127.0.0.1:{proxy}")
-        assert (host._setup_page_absent(port), host._main_page_absent(port)) == (False, False)
+        assert (host._setup_page_status(port), host._main_page_status(port)) == (405, 200)
 
 
 @pytest.mark.parametrize("moved", ["generation", "stopped", "closed", "inactive"])
@@ -652,15 +757,15 @@ def test_help_loads_nothing_when_its_target_moved(monkeypatch, moved, when):
     def options(_port):
         if when == "options":
             move()
-        return True
+        return 404
 
     def head(_port):
         if when == "head":
             move()
-        return False
+        return 200
 
-    monkeypatch.setattr(host, "_setup_page_absent", options)
-    monkeypatch.setattr(host, "_main_page_absent", head)
+    monkeypatch.setattr(host, "_setup_page_status", options)
+    monkeypatch.setattr(host, "_main_page_status", head)
     main.typed = "unsaved"
     help_action.function()
     if when == "delivery":
@@ -676,8 +781,8 @@ def test_help_loads_nothing_when_its_target_moved(monkeypatch, moved, when):
         assert main.dialogs == []
     assert (main.loaded_urls, main.typed) == ([], "unsaved")
     if moved == "generation":  # a fresh click on that same window reaches the reused port
-        monkeypatch.setattr(host, "_setup_page_absent", lambda _port: True)
-        monkeypatch.setattr(host, "_main_page_absent", lambda _port: False)
+        monkeypatch.setattr(host, "_setup_page_status", lambda _port: 404)
+        monkeypatch.setattr(host, "_main_page_status", lambda _port: 200)
         help_action.function()
         jobs.pop(0)()
         main.answer_sheet(True)

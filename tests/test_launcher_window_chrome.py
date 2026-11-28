@@ -2109,7 +2109,7 @@ def desktop_windows(monkeypatch, native):
     fake.create_window, fake.start = create_window, lambda *args, **kwargs: None
     monkeypatch.setitem(sys.modules, "webview", fake)
     monkeypatch.setitem(sys.modules, "webview.menu", menu)
-    monkeypatch.setattr(launcher_onboarding, "_setup_page_absent", lambda _port: False)  # no request to port 1
+    monkeypatch.setattr(launcher_onboarding, "_setup_page_status", lambda _port: 405)  # no request to port 1
     launcher_onboarding.present_first_run_onboarding({}, 1, open_external_url=lambda url: {"ok": False})
     return background, main, fake.windows[0]
 

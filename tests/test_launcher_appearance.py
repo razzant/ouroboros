@@ -314,7 +314,7 @@ def _desktop_windows(monkeypatch, create=None):
 
     fake.create_window, fake.start = create_window, lambda *args, **kwargs: None
     monkeypatch.setitem(sys.modules, "webview", fake)
-    monkeypatch.setattr(launcher_onboarding, "_setup_page_absent", lambda _port: False)  # no request to port 1
+    monkeypatch.setattr(launcher_onboarding, "_setup_page_status", lambda _port: 405)  # no request to port 1
     launcher_onboarding.present_first_run_onboarding({}, 1, open_external_url=lambda url: {"ok": False})
     return main, created["window"]
 
@@ -449,7 +449,7 @@ def test_each_desktop_window_owns_its_appearance_and_bridge(windows, monkeypatch
 
     fake.create_window, fake.start = create_window, lambda *args, **kwargs: None
     monkeypatch.setitem(sys.modules, "webview", fake)
-    monkeypatch.setattr(launcher_onboarding, "_setup_page_absent", lambda _port: False)  # no request to port 1
+    monkeypatch.setattr(launcher_onboarding, "_setup_page_status", lambda _port: 405)  # no request to port 1
     launcher_onboarding.present_first_run_onboarding({}, 1, open_external_url=lambda url: {"ok": False})
     setup = created["window"]
     assert created["js_api"].set_native_appearance("dark", PAGE_A, 1) == {"ok": True, "state": "pending"}

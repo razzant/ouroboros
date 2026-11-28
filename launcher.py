@@ -1359,6 +1359,7 @@ def main(argv=()):
         onboarding = _present_first_run_onboarding(
             onboarding_settings, actual_port, headless=_headless, attach=background and background.attach_setup,
             open_external_url=_open_external_url, read_endpoint=_ready_setup_endpoint, stopping=_shutdown_event.is_set,
+            register_notice=background and background.register_setup_notice,
         )
         setup_unavailable = onboarding is None  # a terminal notice, not an unsaved wizard
         if onboarding is not None and onboarding["restart_required"] and not _shutdown_event.is_set():

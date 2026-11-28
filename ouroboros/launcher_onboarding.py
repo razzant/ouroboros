@@ -4,7 +4,7 @@ Extracted from ``launcher.py`` (which stays the process/window orchestrator)
 because the wizard is no longer a detached pre-server document: the gateway
 starts first and this module only opens a window onto its ``/onboarding`` page.
 That core can be older than this launcher (a preserved checkout): one without
-the page keeps its setup in its own main page (``_setup_page_absent``), and one
+the page keeps its setup in its own main page, and one
 serving neither page gets a readable notice, never its 404.
 """
 
@@ -56,21 +56,20 @@ def _answer(port: int, method: str, path: str) -> int | None:
         connection.close()
 
 
-def _setup_page_absent(port: int) -> bool:
-    """Whether the core on ``port`` definitively serves no ``/onboarding`` page.
+def _setup_page_status(port: int) -> int | None:
+    """Probe the route without invoking its handler or a settings-writing legacy read.
 
     Cores before that page build their setup inside their main page from ``/api/onboarding``,
     whose GET (and so HEAD) may write settings, so it is never asked. ``OPTIONS`` is answered by
     routing alone, without running a page's handler: a mounted page answers 405, an unrouted path
-    404. Only that 404 is absence; any other answer, a refusal or no answer keeps the page in use.
+    404. Only that 404 is absence; it is not the same as a refused or unanswered probe.
     """
-    return _answer(port, "OPTIONS", "/onboarding") == 404
+    return _answer(port, "OPTIONS", "/onboarding")
 
 
-def _main_page_absent(port: int) -> bool:
-    """Whether such a core's main page, its place of setup, is missing too: ``HEAD /`` is the main
-    window's own request without its body, and again only a 404 is absence."""
-    return _answer(port, "HEAD", "/") == 404
+def _main_page_status(port: int) -> int | None:
+    """Ask an older core for its main page without the body; only 404 proves absence."""
+    return _answer(port, "HEAD", "/")
 
 
 def _show_legacy_setup_alert(window, *, missing_main: bool, reload: Callable[[], None]) -> None:
@@ -109,7 +108,8 @@ def setup_recovery_menu(window, read_endpoint: _SetupEndpointReader) -> list:
     start from running again by itself. A core without ``/onboarding`` gets its own
     main page, its place of setup: it has no setup to force once it is configured.
     Reloading that page can retry a failed setup overlay, but needs confirmation
-    so typed entries stay until the owner chooses. No navigation goes to either 404.
+    so typed entries stay until the owner chooses. If a probe is inconclusive,
+    keep the current document; another Help press can retry.
     Probe off the AppKit thread; act on that thread only while the window and the
     generation still match, even when a replacement runs on the same port.
     """
@@ -135,10 +135,17 @@ def setup_recovery_menu(window, read_endpoint: _SetupEndpointReader) -> list:
                 current = read_endpoint()
                 return current is not None and current[0] == port and current[1] is process
 
-            legacy = _setup_page_absent(port)
+            status = _setup_page_status(port)
             if window not in webview.windows or not still_bound():
                 return
-            missing_main = legacy and _main_page_absent(port)
+            legacy = status == 404
+            if legacy:
+                status = _main_page_status(port)
+            # A redirect may be the sign-in gate, not evidence that the destination is mounted.
+            if status not in ((200, 404) if legacy else (405,)):
+                log.info("Setup probe on port %d is inconclusive (%s); keeping the current page.", port, status)
+                return
+            missing_main = legacy and status == 404
 
             def reload() -> None:
                 try:
@@ -198,7 +205,7 @@ def prepare_first_run_settings() -> tuple[dict, bool]:
 def present_first_run_onboarding(
     settings: dict, port: int, *, open_external_url: Callable[[str], dict],
     headless: bool = False, read_endpoint: _SetupEndpointReader | None = None, attach: Callable | None = None,
-    stopping: Callable[[], bool] = lambda: False,
+    stopping: Callable[[], bool] = lambda: False, register_notice: Callable | None = None,
 ) -> dict | None:
     """Show first-run onboarding served by the ALREADY-RUNNING managed gateway.
 
@@ -241,11 +248,11 @@ def present_first_run_onboarding(
         return outcome
     if stopping():
         return outcome
-    unrouted = _setup_page_absent(port)
+    unrouted = _setup_page_status(port) == 404
     if stopping():
         return outcome
     if unrouted:
-        missing_main = _main_page_absent(port)
+        missing_main = _main_page_status(port) == 404
         if stopping():
             return outcome
         if not missing_main:
@@ -258,11 +265,21 @@ def present_first_run_onboarding(
         log.warning("The core on port %d answers 404 for /onboarding and for its main page (its checkout may lack "
                     "web/index.html); the setup window says why setup cannot open.", port)
         heading, message, hint = _NO_SETUP
-        notice = webview.create_window("Ouroboros — Setup", html=window_page("Ouroboros — Setup", (
-            f'<h2>{heading}</h2><p>{message}</p><p class="muted">{hint}</p>')), width=520, height=300)
+        page = window_page("Ouroboros — Setup", f'<h2>{heading}</h2><p>{message}</p><p class="muted">{hint}</p>')
+        if stopping():
+            return outcome
+
+        def create_notice():
+            return webview.create_window("Ouroboros — Setup", html=page, width=520, height=300)
+
+        notice = register_notice(create_notice) if register_notice is not None else create_notice()
+        if notice is None:
+            return outcome
         if attach is not None:
             attach(notice)  # the setup window's app-level Quit: a Quit here never falls through to the main window
         paint_room(notice)
+        # Once registered, this window belongs to the startup closer. pywebview's destroy
+        # waits for shown; skipping the loop here would leave a registered window it cannot close.
         webview.start(private_mode=False)  # no recovery menu on a terminal explanation
         return None
 

@@ -343,8 +343,8 @@ def test_a_macos_app_quit_over_a_window_before_the_main_one_is_the_owners_quit(n
     monkeypatch.setattr(launcher_onboarding, 'NativeAppearance', lambda: SimpleNamespace(attach=lambda window: None))
     monkeypatch.setattr(launcher_onboarding, 'paint_room', lambda window: None)
     monkeypatch.setattr(launcher_onboarding, 'setup_recovery_menu', lambda *a: [])
-    monkeypatch.setattr(launcher_onboarding, '_setup_page_absent', lambda _port: window == "notice")
-    monkeypatch.setattr(launcher_onboarding, '_main_page_absent', lambda _port: window == "notice")
+    monkeypatch.setattr(launcher_onboarding, '_setup_page_status', lambda _port: 404 if window == "notice" else 405)
+    monkeypatch.setattr(launcher_onboarding, '_main_page_status', lambda _port: 404 if window == "notice" else 200)
     monkeypatch.setattr(launcher.tempfile, "gettempdir", lambda: str(tmp_path))
     awaited = []
 

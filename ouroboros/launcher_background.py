@@ -508,6 +508,15 @@ class Background:
             window.events.before_show += self._attach_app
         return window
 
+    def register_setup_notice(self, create):
+        """Order a terminal notice's pywebview registration against Quit's close-body admission.
+
+        On the launcher thread create only registers the Python window. Rendering, native
+        startup and destroy are outside the lock; the closer can visit every admitted notice.
+        """
+        with self._closer_lock:
+            return None if self.shutdown.is_set() else create()
+
     def quit_app(self) -> None:
         """AppKit's terminate before the main window (Cmd+Q, Dock Quit, logout), answered ``NSTerminateLater``: the
         owner's Quit, whose startup close body ends the process (``end_setup``); that exit answers AppKit, so a
