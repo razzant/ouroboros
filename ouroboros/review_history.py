@@ -159,26 +159,42 @@ def _record_view(drive_root: Any, record: dict, seen: dict, gaps: list) -> dict:
     return view
 
 
+def _series_class(surface: Any) -> str:
+    """The records a record can succeed: the code surfaces (``_CHANGE_SURFACES``) one another, any other surface (a
+    result, a skill, a whole-system report) only its own kind."""
+    return "code" if surface in _CHANGE_SURFACES else str(surface or "")
+
+
+def _checkout(record: dict) -> str:
+    from ouroboros.review_state import make_repo_key
+
+    root = (record.get("subject") or {}).get("root")
+    return make_repo_key(pathlib.Path(root)) if root else ""
+
+
 def review_dispute_history(history: Any = (), *, drive_root: Any, repo_root: Any, task_id: str,
                            previous_records: list | None = None, exclude_record_id: str = "",
                            attempts_root: Any = None, include_records: Any = (), discover: bool = False,
-                           series_root: Any = None) -> dict:
+                           series_root: Any = None, series_surface: str = "change") -> dict:
     """One shared projection/index for packet, native, session and retrieving briefs and the author's view.
 
     ``repo_root=None`` is the task's one dispute: every record bound to an attempt of this task on any checkout,
     the records ``include_records`` names (a producer's own record, the records already resident) and, with
     ``discover``, every record of this exact task in the ledger index (``task_record_ids``); each record keeps its
     own subject. A ``repo_root`` reads that checkout's series alone. ``previous_records`` pins a saved packet's
-    inputs. A record is current until a later record of its series names it in ``previous_records``: seeing a
-    record demotes nothing. Links survive heavy-payload retirement; a legacy missing link remains a gap beside
-    whatever the attempt still knows. Records, sources and ``review_change`` attempt rows are the canonical folder's
-    (``drive_root``); ``attempts_root`` names the task's own data folder, where the commit gate writes its attempt
-    rows, read beside them when it is another folder. ``series_root`` (a new wave's preparation) adds
-    ``series_heads``, the heads of that checkout's own series, and ``presented_records``, the records shown.
+    inputs. A record is current until a later record of its series (``_series_class``: code reviews one another,
+    any other kind its own) names it in ``previous_records``: seeing a record demotes nothing, and a result, skill
+    or system record shown beside a code dispute is attributed background no code record makes historical. Links
+    survive heavy-payload retirement; a legacy missing link remains a gap beside whatever the attempt still knows.
+    Records, sources and ``review_change`` attempt rows are the canonical folder's (``drive_root``);
+    ``attempts_root`` names the task's own data folder, where the commit gate writes its attempt rows, read beside
+    them when it is another folder. ``series_root`` (a new wave's preparation, of kind ``series_surface``) adds
+    ``series_heads``: the heads of that checkout's own series, whichever entrance found them (an attempt, the index,
+    a name), and ``presented_records``, the records shown.
     """
     if isinstance(history, dict) and history.get("kind") == "review_dispute_history":
         return copy.deepcopy(history)
-    rounds, gaps, seen_text, records, done, visiting, referenced = [], [], {}, {}, set(), set(), set()
+    rounds, gaps, seen_text, records, done, visiting = [], [], {}, {}, set(), set()
     unread: list = []
     try:
         attempts = _attempts(drive_root, repo_root, task_id, attempts_root, unread)
@@ -221,7 +237,6 @@ def review_dispute_history(history: Any = (), *, drive_root: Any, repo_root: Any
                 raise ValueError("review record task/checkout identity does not match")
             records[rid] = record
             prior = ((record.get("brief") or {}).get("dispute_input") or {}).get("previous_records") or []
-            referenced.update(prior)
             visiting.add(rid)
             stack.append((rid, True))
             stack.extend((p, False) for p in reversed(prior))
@@ -253,7 +268,12 @@ def review_dispute_history(history: Any = (), *, drive_root: Any, repo_root: Any
                     {"slot_id", "model", "model_id", "status", "text", "raw_text", "findings", "items"}}
                     for raw in row.triad_raw_results if isinstance(raw, dict)]})
     rounds.extend(copy.deepcopy(list(history or [])))
-    heads = [rid for rid in ids if rid not in referenced]
+    # A record succeeds only its own series' kind: a link an older wave wrote across kinds demotes nothing.
+    referenced = {p for record in records.values()
+                  for p in ((record.get("brief") or {}).get("dispute_input") or {}).get("previous_records") or []
+                  if p in records and _series_class(records[p].get("surface")) == _series_class(record.get("surface"))}
+    heads = [rid for rid in dict.fromkeys(r.get("review_record_id") for r in rounds) if rid in records
+             and rid not in referenced]
     from ouroboros.review_doctrine import history_author_fields
 
     decision_rows = []
@@ -280,10 +300,9 @@ def review_dispute_history(history: Any = (), *, drive_root: Any, repo_root: Any
     if series_root is not None:
         from ouroboros.review_state import make_repo_key
 
-        key = make_repo_key(pathlib.Path(series_root))
-        own = dict.fromkeys(row.review_record_id for row in attempts if row.repo_key == key
-                            and row.review_record_id and row.review_record_id != exclude_record_id)
-        result["series_heads"] = [rid for rid in own if rid not in referenced]
+        key, kind = make_repo_key(pathlib.Path(series_root)), _series_class(series_surface)
+        result["series_heads"] = [rid for rid in heads if rid != exclude_record_id
+                                  and _series_class(records[rid].get("surface")) == kind and _checkout(records[rid]) == key]
         result["presented_records"] = list(ids)
     return result
 
@@ -338,9 +357,11 @@ def prepare_history(ctx: Any, frozen: Any, rebuttal: str) -> dict:
             source_gaps.append(_gap("paid wave has no saved dispute-input binding", record_id=rid))
             inputs = {"previous_records": [], "gaps": source_gaps}
     supplied = getattr(ctx, "_review_history", ())
+    surface = {"commit_reviewed": "commit_gate", "review_result": "result", "review_skill": "skill"}.get(
+        tool, str(getattr(getattr(frozen, "spec", None), "surface", "") or "change"))  # the kind this wave records
     if inputs is None:  # a new wave: the task's whole dispute, found cold
         history = review_dispute_history(supplied, drive_root=drive, repo_root=None, task_id=task, exclude_record_id=rid,
-                                         attempts_root=own, discover=True, series_root=root)
+                                         attempts_root=own, discover=True, series_root=root, series_surface=surface)
     elif isinstance(inputs.get("presented_records"), list):  # a rejoin: exactly what its seats were shown
         history = review_dispute_history(supplied, drive_root=drive, repo_root=None, task_id=task,
                                          previous_records=inputs["presented_records"], attempts_root=own)
@@ -352,7 +373,8 @@ def prepare_history(ctx: Any, frozen: Any, rebuttal: str) -> dict:
         source = retain_text_source(drive, task, record_id=rid or str(getattr(ctx, "_current_review_retry_key", "") or "preparation"),
                                     seat_id="author", role="rebuttal", text=rebuttal)
         inputs = {"previous_records": heads, "presented_records": presented, "rebuttal": source, "gaps": []}
-        comparison = subject_comparison(ctx, frozen, heads, named=str(getattr(ctx, "_review_since", "") or ""))
+        comparison = subject_comparison(ctx, frozen, heads if _series_class(surface) == "code" else [],
+                                        named=str(getattr(ctx, "_review_since", "") or ""))  # a Git delta: code alone
         if comparison:
             inputs["comparison"] = comparison
         if source.get("status") == "unavailable":

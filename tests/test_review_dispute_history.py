@@ -715,3 +715,55 @@ def test_a_rejoin_renders_exactly_the_records_its_seats_were_shown_and_a_pre_upd
     assert rejoin({"previous_records": [older], "presented_records": [older, other], "gaps": []}) == [older, other]
     assert later not in rejoin({"previous_records": [older], "presented_records": [older, other], "gaps": []})
     assert rejoin({"previous_records": [older], "gaps": []}) == [older]  # pre-Update: its own checkout's series
+
+
+def test_a_code_wave_succeeds_only_the_code_records_of_its_own_checkout_whichever_entrance_found_them(tmp_path):
+    """Astra R6 and Carbon F2, both directions. The task's result, skill and system records, on this checkout and on
+    another, are shown as attributed background (``presented_records``), never succeeded: a code wave's
+    ``series_heads`` are the code records of its own checkout alone, found here only by the ledger index (no attempt
+    row). A link an older wave wrote from a code record to a result record demotes nothing; the code record it names
+    beside it becomes historical. A result wave's series is the result records of its checkout, and no wave but a
+    code wave spends an automatic Git comparison."""
+    from types import SimpleNamespace
+
+    from ouroboros import review_ledger as ledger
+    from ouroboros.review_history import prepare_history, review_dispute_history
+    from tests.test_review_ledger import BOTH, _facts, _raw
+
+    here, there = tmp_path / "here", tmp_path / "there"
+    for root in (here, there):
+        (root / ".git").mkdir(parents=True)
+
+    def record(root, surface, previous=()):
+        rid = ledger.write_record(tmp_path, ledger.build_commit_gate_record(
+            _facts([_raw("s1", "m1", parts=BOTH, raw_text="Answer")]), drive_root=tmp_path))["record_id"]
+        ledger.revise_record(tmp_path, rid, lambda r: {**r, "surface": surface, "subject": {**r["subject"], "root": str(root)},
+            "brief": {**r["brief"], "dispute_input": {"previous_records": list(previous), "gaps": []}}})
+        return rid
+
+    code = record(here, "change")
+    background = {surface: record(here, surface) for surface in ("result", "skill", "system")}
+    elsewhere = [record(there, "change"), record(there, "result")]
+
+    def dispute(surface="change"):
+        return review_dispute_history(drive_root=tmp_path, repo_root=None, task_id="task-1", discover=True,
+                                      series_root=here, series_surface=surface)
+    first = dispute()
+    assert first["series_heads"] == [code]  # the index found it; no attempt row exists
+    assert set(first["presented_records"]) == {code, *background.values(), *elsewhere}
+    later = record(here, "change", previous=[code, background["result"]])  # as an older binary linked them
+    second = dispute()
+    roles = {r["review_record_id"]: r["history_role"] for r in second["decision_rows"] if r["decision_kind"] == "review_part"}
+    assert roles[code] == "historical" and roles[background["result"]] == "current" and roles[later] == "current"
+    assert second["series_heads"] == [later] and dispute("result")["series_heads"] == [background["result"]]
+    assert dispute("commit_gate")["series_heads"] == [later]  # the gate and a change review are one code series
+
+    def prepared(tool):
+        ctx = SimpleNamespace(drive_root=tmp_path, task_id="task-1", repo_dir=here, _current_review_tool_name=tool,
+                              _current_review_record_id="", _current_review_attempt_number=0)
+        prepare_history(ctx, None, "")
+        return ctx._review_dispute_input
+    result_wave = prepared("review_result")
+    assert result_wave["previous_records"] == [background["result"]] and "comparison" not in result_wave
+    gate = prepared("commit_reviewed")
+    assert gate["previous_records"] == [later] and gate["comparison"]  # compared (here: a stated gap without Git)
