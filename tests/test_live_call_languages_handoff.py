@@ -182,3 +182,24 @@ def test_a_successor_prepared_before_a_list_change_is_refitted_with_the_newest_l
                 trigger.clear()
                 permit.set()
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('engine', ['openai', 'grok'])
+def test_the_fake_wire_keeps_its_records_and_answers_in_the_recorded_dialects(engine):
+    """A later update must not rewrite an earlier request or echo; echoes follow the recorded dialects."""
+    from collections import deque
+    from tests._live_stack_wire import NativeWire
+    async def scenario():
+        wire = NativeWire(engine, 1, deque())
+        first = {'model': 'gpt-4o-transcribe', 'language': 'de'} if engine == 'openai' else {'language_hint': 'de'}
+        start = {'type': 'session.update', 'session': {'audio': {'input': {'transcription': first}}}}
+        await wire.send(json.dumps(start))
+        first_echo = await wire.events.get()
+        snapshot = json.dumps([wire.sent[0], first_echo], sort_keys=True)
+        cleared = {'model': 'gpt-4o-transcribe'} if engine == 'openai' else {'language_hint': None}
+        await wire.send(json.dumps({'type': 'session.update', 'session': {'audio': {'input': {'transcription': cleared}}}}))
+        second_echo = await wire.events.get()
+        assert json.dumps([wire.sent[0], first_echo], sort_keys=True) == snapshot
+        echoed = second_echo['session']['audio']['input']['transcription']
+        assert echoed == ({'model': 'gpt-4o-transcribe', 'language': None, 'prompt': None} if engine == 'openai' else {})
+    asyncio.run(scenario())

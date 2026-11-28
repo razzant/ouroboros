@@ -73,6 +73,20 @@ def test_first_call_recording_its_languages_keeps_one_connection_on_every_engine
             hint = ({'model': 'gpt-4o-transcribe', 'language': 'en'} if engine == 'openai' else {'language_hint': 'en-US'})
             assert [update['audio']['input']['transcription'] for update in updates][-1] == hint
             assert 'accepted en-US for speech recognition now' in result
+            # Two tags, then a clear, over the recorded echo dialects of the fake wire: both mean detection.
+            for cid, languages, said in (('two-tags', ['ru-RU', 'en-US'], 'takes one language at a time'),
+                                         ('cleared', [], 'detects the language of each utterance')):
+                run.wire.tool(cid, 'set_call_languages', {'languages': languages})
+                await run.wait(lambda: cid in run.wire.outputs)
+                await run.quiet()
+                output = run.wire.outputs[cid]
+                assert said in str(output.get('output', output) if isinstance(output, dict) else output)
+            updates = [event['session']['audio']['input']['transcription'] for event in run.wire.sent
+                       if event.get('type') == 'session.update'
+                       and 'transcription' in event['session'].get('audio', {}).get('input', {})]
+            automatic = {'model': 'gpt-4o-transcribe'} if engine == 'openai' else {'language_hint': None}
+            assert updates[-2:] == [automatic, automatic] and updates[-3] == hint  # records never rewritten
+            assert len(run.provider.connections) == 1 and run.host.state['recognition'] == ()
         assert run.result[1]['execution_status'] == 'ok', run.result
     asyncio.run(scenario())
 
