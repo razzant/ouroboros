@@ -51,21 +51,65 @@ def _project_lock_path(drive_root, project_id, engine):
     return pathlib.Path(drive_root) / "state" / "delegate_project_retirements" / f"{digest}.lock"
 
 
-def _take_project_lock(path, timeout):
+def _take_project_lock(path, timeout, **facts):
+    """``facts``: ``metadata`` (the holder's stamp, its ``pid=`` first) and ``outcome`` (why none was taken)."""
     from ouroboros.platform_layer import acquire_exclusive_file_lock
 
-    return acquire_exclusive_file_lock(path, timeout_sec=timeout, stale_sec=120.0, owner_aware_stale=True)
+    return acquire_exclusive_file_lock(path, timeout_sec=timeout, stale_sec=120.0, owner_aware_stale=True, **facts)
+
+
+class LockRefused(OSError):
+    """A registration lock the system refused (no contention): nothing ran under it, and it is never busy."""
+
+
+def _operation(frame) -> str:
+    """The function that entered the lock, past ``contextlib``'s frames and the typed-entry helper
+    (``delegate_workspace_hold.acquired``): the holder's name when none is given."""
+    while frame is not None and (frame.f_code.co_filename.endswith("contextlib.py")
+                                 or frame.f_code.co_name == "acquired"):
+        frame = frame.f_back
+    return frame.f_code.co_name if frame is not None else "unnamed"
+
+
+def _holder(lock_path) -> str:
+    """Who holds ``lock_path`` as its stamp says (``op=`` and ``pid=``), "" when it says nothing readable."""
+    try:
+        fields = dict(field.split("=", 1) for field in lock_path.read_text("utf-8", "replace").split() if "=" in field)
+    except OSError:
+        return ""
+    return " ".join(f"{key} {fields[key]}" for key in ("op", "pid") if fields.get(key))
+
+
+def _require_project_lock(path, timeout, *, purpose, **facts):
+    """Normalize just acquisition, including OS errors before the platform helper can report its outcome."""
+    outcome: Dict[str, Any] = {}
+    try:
+        fd = _take_project_lock(path, timeout, outcome=outcome, **facts)
+    except OSError as exc:
+        raise LockRefused(exc.errno or 0, f"{purpose} lock could not be taken: {exc.strerror or str(exc)}") from exc
+    if fd is not None:
+        return fd
+    reason = outcome.get("reason") or "unknown"
+    if reason != "contention":
+        raise LockRefused(outcome.get("errno") or 0, f"{purpose} lock could not be taken: {reason}")
+    holder = _holder(path)
+    raise TimeoutError(f"{purpose} lock is unavailable" + (f" (held by {holder})" if holder else ""))
 
 
 @contextmanager
-def project_retirement_lock(drive_root: Any, project_id: str, *, engine=None, timeout_sec=20.0):
-    """Cross-process lock for one project's settlement/retirement decision."""
+def project_retirement_lock(drive_root: Any, project_id: str, *, engine=None, timeout_sec=20.0, operation=""):
+    """Cross-process lock for one project's settlement/retirement decision. Its file names the operation holding it
+    (``operation``, else the function that entered it), so a busy refusal names its holder; only contention is busy
+    (``TimeoutError``); a lock the system refuses is ``LockRefused``, never a busy registration."""
+    import os
+    import sys
+
     from ouroboros.platform_layer import release_exclusive_file_lock
 
     lock_path = _project_lock_path(drive_root, project_id, engine)
-    fd = _take_project_lock(lock_path, timeout_sec)
-    if fd is None:
-        raise TimeoutError("project retirement lock is unavailable")
+    name = "".join(ch if ch.isalnum() or ch in "_-." else "_" for ch in (operation or _operation(sys._getframe(1))))
+    fd = _require_project_lock(lock_path, timeout_sec, purpose="project retirement",
+                               metadata=f"pid={os.getpid()} ts={time.time()} op={name}\n")
     try:
         yield
     finally:
@@ -91,9 +135,7 @@ def project_preparation(drive, project_id, engine, invocation_id):
     folder = _project_lock_path(drive, project_id, engine).with_suffix(".preparing")
     token = hashlib.sha256(invocation_id.encode("utf-8")).hexdigest()[:24]
     path = folder / f"{_preparation_store(engine)}-{token}-{uuid.uuid4().hex[:16]}.lock"
-    fd = _take_project_lock(path, 0)
-    if fd is None:
-        raise TimeoutError("registration preparation could not be held")
+    fd = _require_project_lock(path, 0, purpose="registration preparation")
     try:
         yield
     finally:

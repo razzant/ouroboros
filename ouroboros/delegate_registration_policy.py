@@ -28,7 +28,7 @@ only under the registration's lock and only once nothing else on that engine use
 (``owe_registration``) to the custody sweep, and an adopter's start request is
 written while the registration is held (``registration_held``). A release keeps the
 registration and its folder marked until a definite answer; after a lost one, a later pass
-sends the same bound release (``remove_registration``).
+sends the same bound release (``mark_release``, then ``send_release``).
 """
 
 from __future__ import annotations
@@ -216,7 +216,7 @@ def ephemeral_scope(gateway: Any, *, thread: bool = False) -> bool:
 
 
 def resolve_registration(gateway, scope_root: str, execution_root: str, access: str, *, minted: bool = False,
-                         thread: bool = False, resolution=None, before_post=None):
+                         thread: bool = False, resolution=None, before_lookup=None, before_post=None):
     """Register (or adopt) the scope root and decide the markers in one step.
 
     Returns ``(project_id, owned_project_id, project_persistent, ephemeral)``. A
@@ -229,7 +229,8 @@ def resolve_registration(gateway, scope_root: str, execution_root: str, access: 
     ``GET /v2/projects`` over every project); until then the previous flow runs,
     and on an unobserved engine one optional POST beside a found root learns it.
     A gateway without ``project_registration`` (an older client or a test double)
-    keeps the previous flow exactly. ``before_post`` runs right before any request that may create the
+    keeps the previous flow exactly. ``before_lookup`` acquires the legacy scope lock only on the branch that
+    looks up the root. ``before_post`` runs right before any request that may create the
     registration; what it raises sends nothing, and a registration the lookup already found is adopted.
     """
     from ouroboros.execution_domain import is_work_ref
@@ -243,6 +244,10 @@ def resolve_registration(gateway, scope_root: str, execution_root: str, access: 
     receipt = getattr(gateway, "project_registration_receipt", None)
     identity = (version, str(getattr(gateway, "engine_build_sha", "") or ""))
     reported = _CREATED_REPORTED.get(identity) if register or receipt else False
+    if not reported and before_lookup is not None:
+        before_lookup()
+        # The previous owner of the scope lock may have learned the reply shape while we waited.
+        reported = _CREATED_REPORTED.get(identity) if register or receipt else False
     existing = "" if reported else gateway.find_project_id(scope_root)
     if not (register or receipt) or (existing and reported is False):
         if not existing and before_post is not None:
@@ -277,7 +282,7 @@ def resolve_registration(gateway, scope_root: str, execution_root: str, access: 
 
 def resolve_for_start(drive, gateway, root, execution_root, access, *, minted=False, thread=False,
                       persistent=False, task_id="", invocation_id="", preparation=None, used_workspace="",
-                      bound_project_id="", bound_resolution=None):
+                      bound_project_id="", bound_resolution=None, _replaced=False):
     """Claim preparation on the scope and explicit workspace, each lock held only for its own decision.
 
     ``bound_project_id`` continues a thread that already owns its scope and never registers a
@@ -285,42 +290,45 @@ def resolve_for_start(drive, gateway, root, execution_root, access, *, minted=Fa
     the same id and engine — never a creator's ``project_resolution``: the successor adopts it, owes
     no retirement, and ``registration_held`` still re-verifies the binding once it changed.
 
-    A start whose registration no persistence keeps may create a temporary one. It holds its route's workspace lock
-    once (``delegate_workspace_hold.creation_fence``) around its folder's hold, the live uses observed before any
-    request that may create, that request, and the created registration's owed duty with those uses and its own
-    preparation: no claim lands between the observation and the duty, and the duty stands before the confirming read,
-    which may refuse (the refusal carries no id back to the caller). That lock is released before the project lock is
-    taken, the order every retirer keeps (project, then workspace). An unobservable fence or a busy lock sends nothing,
-    typed; a registration the lookup already found is adopted.
+    A start whose registration no persistence keeps may create a temporary one: its folder's hold first
+    (``prepare_workspace_use``), then any legacy scope-root lock and lookup outside the route lock. The route's
+    workspace lock (``delegate_workspace_hold.creation_fence``) is entered only around the live uses
+    observed before any request that may create, that request, and the created registration's owed duty with those
+    uses and its own preparation: no claim lands between the observation and the duty, and the duty stands before the
+    confirming read, which may refuse (the refusal carries no id back to the caller). No hold of that lock waits for
+    another one; it is released before the project lock is taken, the order every retirer keeps (project, then
+    workspace). An unobservable fence or a busy lock sends nothing, typed; a registration the lookup found is adopted.
+
+    Once, a fresh adopter of a scope nothing binds (not its creator, ``owned_id``, nor a continued thread) refused
+    ``registration_replaced`` with nothing of it recorded resolves again, as a start after that release would.
     """
     from ouroboros.delegate_custody_current import registration_revision
     from ouroboros.delegate_custody_usage import project_preparation, project_retirement_lock
     from ouroboros.delegate_workspace_hold import acquired, creation_fence, prepare_workspace_use
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
     engine, folder, prepared = engine_facts(gateway), used_workspace or execution_root, False
+    prepare_workspace_use(drive, gateway, folder, engine, invocation_id, preparation)
     if minted and ephemeral_scope(gateway, thread=thread):
-        prepare_workspace_use(drive, gateway, folder, engine, invocation_id, preparation)
         return "", "", persistent, True, None
     if bound_project_id:  # a continued thread already owns its scope; never register a substitute
-        prepare_workspace_use(drive, gateway, folder, engine, invocation_id, preparation)
         project_id, owned_id, stable, ephemeral, resolution = bound_project_id, "", True, False, bound_resolution
     else:
         stable = persistent or persistent_registration(execution_root, access)
-        identity = (str(getattr(gateway, "engine_version", "") or ""), str(getattr(gateway, "engine_build_sha", "") or ""))
-        legacy = not ((getattr(gateway, "project_registration_receipt", None) or getattr(gateway, "project_registration", None))
-                      and _CREATED_REPORTED.get(identity))
         with contextlib.ExitStack() as held:
-            observe = uses = None
-            if stable:  # no duty can follow: the folder's hold alone
-                prepare_workspace_use(drive, gateway, folder, engine, invocation_id, preparation)
-            else:
-                observe, uses = held.enter_context(creation_fence(drive, gateway, folder, engine, invocation_id, preparation))
-            if legacy:
-                acquired(held, project_retirement_lock(drive, "root:" + os.path.normcase(os.path.realpath(root)),
-                                                       engine=engine), "The folder's registration is busy")
+            uses = ()
+
+            def before_lookup():
+                lock = project_retirement_lock(drive, "root:" + os.path.normcase(os.path.realpath(root)), engine=engine)
+                acquired(held, lock, "Could not lock the folder's registration")
+
+            def before_post():
+                nonlocal uses
+                uses = held.enter_context(creation_fence(drive, engine, invocation_id))
+
             resolution = {"removal_stamp": registration_revision(drive), **engine}
             project_id, owned_id, _, ephemeral = resolve_registration(gateway, root, execution_root, access,
-                                                                      resolution=resolution, before_post=observe)
+                resolution=resolution, before_lookup=before_lookup, before_post=None if stable else before_post)
             if owned_id and not stable:  # created: its duty, then its preparation, before the fence lets go
                 changed = engine != engine_facts(resolution)
                 if not owe_registration(drive, project_id, resolution, task_id=task_id, invocation_id=invocation_id,
@@ -330,17 +338,26 @@ def resolve_for_start(drive, gateway, root, execution_root, access, *, minted=Fa
                 resolution["creator_invocation"] = invocation_id
                 if preparation is not None:
                     acquired(preparation, project_preparation(drive, project_id, resolution, invocation_id),
-                             "The registration's preparation is busy")
+                             "Could not hold the registration's preparation")
                     prepared = True
     if preparation is not None or (owned_id and not stable):
         claim = {"project_id": project_id, "invocation_id": invocation_id, "request": {"scope": {"root": root}}}
-        with checked_registration(drive, gateway, claim, resolution):
-            resolution = claim["project_resolution"]
-            if preparation is not None and project_id and not prepared:
-                # The project lock orders admission and retirement; preparations share the
-                # registration without keeping that lock across each other's imports.
-                acquired(preparation, project_preparation(drive, project_id, resolution, invocation_id),
-                         "The registration's preparation is busy")
+        try:
+            with checked_registration(drive, gateway, claim, resolution):
+                resolution = claim["project_resolution"]
+                if preparation is not None and project_id and not prepared:
+                    # The project lock orders admission and retirement; preparations share the
+                    # registration without keeping that lock across each other's imports.
+                    acquired(preparation, project_preparation(drive, project_id, resolution, invocation_id),
+                             "Could not hold the registration's preparation")
+        except ClaudexorUnavailable as exc:  # once, for a fresh unrun adopter only (the docstring's last paragraph)
+            if (_replaced or bound_project_id or owned_id or exc.code != "registration_replaced"
+                    or "creator_invocation" in (resolution or {})
+                    or not getattr(exc, "delegated_start_unrequested", False)):
+                raise
+            return resolve_for_start(drive, gateway, root, execution_root, access, minted=minted, thread=thread,
+                                     persistent=persistent, task_id=task_id, invocation_id=invocation_id,
+                                     preparation=preparation, used_workspace=used_workspace, _replaced=True)
     return project_id, owned_id, stable, ephemeral, resolution
 
 
@@ -448,8 +465,23 @@ def bind_registration_owner(drive, entry, request):
             raise OSError("the original registration could not be retained")
 
 
-def remove_registration(root, gateway, project_id, engine, *, registration_root="", lane="custody"):
-    """Under the project and folder locks, release the bound registration its caller has just proven unused.
+def _offered(gateway, engine, registration_root):
+    """Before a hold of the workspace lock, where ``mark_release`` would read it: whether the engine offers the bound
+    operations (its catalog may be a request); a failed read is returned and raised where the release decides."""
+    from ouroboros.execution_domain import registration_engine
+    from ouroboros.gateways.claudexor_maintenance import bound_registration_supported
+
+    try:
+        return bool(registration_root and registration_engine(engine)[1]) and bound_registration_supported(gateway)
+    except Exception as exc:  # a release held earlier never meets it
+        return exc
+
+
+def mark_release(root, gateway, project_id, engine, *, registration_root="", lane="custody", offered=None):
+    """Under the project lock and a short hold of the route's workspace lock, local reads and writes only: whether
+    the bound release may go, and its marks. ``(outcome, None)``: it does not go and ``outcome`` is final;
+    ``(None, pending)``: the marks are set, and ``send_release`` sends it once the workspace lock went. ``offered``:
+    the bound operations' support read before the hold (``None``: read here; a failed read: raised here).
 
     The registration and its folder stay marked from before the request until a definite answer: no start adopts
     the one or uses the other meanwhile (``registration_held``, ``delegate_workspace_hold``), and while another
@@ -473,19 +505,33 @@ def remove_registration(root, gateway, project_id, engine, *, registration_root=
     pending, _ = removal_status(root, project_id, engine)
     if pending == "custody_kept" and lane == "custody":
         raise ClaudexorUnavailable(PROJECT_HAS_THREADS, "The engine kept this project", status_code=409)
-    supported = registration_root and store_id and bound_registration_supported(gateway)
+    if registration_root and store_id and isinstance(offered, Exception):  # its read before the hold failed
+        raise offered
+    if offered is None:
+        offered = bool(registration_root and store_id) and bound_registration_supported(gateway)
+    supported = registration_root and store_id and offered
     holder = folder_release(root, registration_root, engine) if supported else ""  # unreadable: raised, nothing sent
     if pending and not (supported and (pending == lane or (lane == "custody" and pending == "historical"
                                                            and holder == project_id))):
         raise ClaudexorUnavailable("registration_unconfirmed", "An earlier release is unconfirmed")
     if not supported:
-        return "kept", "registration_unproven"
+        return ("kept", "registration_unproven"), None
     if holder not in ("", project_id):
         raise ClaudexorUnavailable("registration_unconfirmed", "Another release of this folder is unconfirmed")
-    if not pending:
+    if not pending:  # one step under the one hold: the registration's mark, then its folder's
         mark_removal(root, project_id, engine, lane)
     if not holder:
         mark_folder_release(root, registration_root, engine, project_id)
+    return None, pending
+
+
+def send_release(root, gateway, project_id, engine, *, registration_root, lane="custody", pending=""):
+    """Outside the workspace lock (the project lock and the Keep gates still held): the bound release ``mark_release``
+    marked, and its answer recorded. A lost answer leaves both marks for the next pass."""
+    from ouroboros.execution_domain import registration_engine
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    store_id = registration_engine(engine)[1]
     try:
         reply = gateway.bound_registration(project_id, store_id, registration_root, release=True)
     except ClaudexorUnavailable as exc:
@@ -548,27 +594,56 @@ def fresh_root_key(path, engine):
 
 
 def remove_custody_registration(drive, gateway, project_id, engine, use, *, live_task_ids=None, recoverable_handles=()):
-    """Project lock first, then the route's workspace lock, under which a preparation (a creating start installs its
-    own there, an adopting one under the project lock) is read; a held workspace or a busy or unreadable Keep gate
-    sends no release. A Keep already on the registration's own tasks holds it before its folder's uses ask the engine;
-    every gate (its own tasks', each related ended user's) is still taken once, right before the release."""
+    """Under the project lock, in short local holds of the route's workspace lock: each reads a preparation of this
+    registration (a creating start's is installed under that lock, an adopter's under the project lock), an early Keep
+    on its own tasks and its folder's uses (``folder_uses``). Once the lock went an older use's request body is read
+    (its uses read again) or the engine is asked about them, each run it matched to the folder kept in the owed duty
+    before anything else (``matched``); a use read after a question is asked again (``ROUNDS`` at most, then held).
+    Under the last hold the uses decide, every Keep gate (its own tasks', each related ended user's) is taken without
+    waiting and the release is marked; it goes once that hold ended, its gates held until its answer is recorded. A
+    held workspace or a busy or unreadable gate sends no release."""
     from ouroboros.delegate_custody_usage import project_preparing
-    from ouroboros.delegate_workspace_hold import workspace_holds, workspace_lock
+    from ouroboros.delegate_workspace_hold import (
+        ROUNDS, Bodies, ask_folders, folder_uses, judged, matched, unasked, workspace_lock,
+    )
     from ouroboros.owner_keep import OWNER_KEEP, gate, is_kept
 
-    with workspace_lock(drive, engine), contextlib.ExitStack() as gates:
-        if project_preparing(drive, project_id, engine):
-            return "held", REGISTRATION_IN_USE
-        if any(is_kept(drive, task_id) for task_id in use.tasks):  # an early read: the gates below still decide
-            return "held", OWNER_KEEP
-        in_use, tasks = workspace_holds(drive, gateway, project_id, use.registration_root, engine,
-                                        live_task_ids=live_task_ids, recoverable_handles=recoverable_handles)
-        if in_use:
-            return "held", REGISTRATION_IN_USE
-        for task_id in sorted(tasks.union(use.tasks)):
-            if why := gates.enter_context(gate(drive, task_id, timeout_sec=0)):
-                return "held", why
-        return remove_registration(drive, gateway, project_id, engine, registration_root=use.registration_root)
+    root, answers, bodies, durable = use.registration_root, {}, Bodies(), set()
+    offered = _offered(gateway, engine, root)  # before any hold
+    with contextlib.ExitStack() as gates:  # opened before the last hold, closed after the release's answer
+        for round_ in range(ROUNDS + 1):
+            with workspace_lock(drive, engine):
+                if project_preparing(drive, project_id, engine):
+                    return "held", REGISTRATION_IN_USE
+                if any(is_kept(drive, task_id) for task_id in use.tasks):  # an early read: the gates below still decide
+                    return "held", OWNER_KEEP
+                uses = folder_uses(drive, project_id, root, engine, live_task_ids=live_task_ids,
+                                   recoverable_handles=recoverable_handles, bodies=bodies, durable=durable)
+                if uses is None:
+                    return "held", REGISTRATION_IN_USE
+                if not bodies.cold and not unasked(uses, answers):
+                    in_use, tasks = judged(drive, uses, answers, live_task_ids=live_task_ids,
+                                           recoverable_handles=recoverable_handles)
+                    if in_use:
+                        return "held", REGISTRATION_IN_USE
+                    for task_id in sorted(tasks.union(use.tasks)):
+                        if why := gates.enter_context(gate(drive, task_id, timeout_sec=0)):
+                            return "held", why
+                    done, pending = mark_release(drive, gateway, project_id, engine, registration_root=root,
+                                                 offered=offered)
+                    break
+                if round_ == ROUNDS:  # uses keep arriving: held, asked again next pass
+                    return "held", REGISTRATION_IN_USE
+            if bodies.cold:
+                bodies.read(drive)
+                continue
+            verdicts = {}
+            holds = ask_folders(gateway, project_id, root, engine, uses, answers, classifications=verdicts)
+            if not matched(drive, project_id, root, engine, verdicts, durable) or holds:
+                return "held", REGISTRATION_IN_USE
+        if done is not None:
+            return done
+        return send_release(drive, gateway, project_id, engine, registration_root=root, pending=pending)
 
 
 def registration_use(drive_root, record, *, live_task_ids=None, recoverable_handles=(), continuable=True) -> Optional[RegistrationUse]:
@@ -663,10 +738,11 @@ def retire_unstarted(drive_root: Any, gateway: Any, project_id: str, *, task_id:
     (``registration_use``: another start whose POST may land, an unsettled run, a Continue offer); an adopter
     whose row is not written yet checks the removal itself (``registration_held``). A persistent sharer keeps it
     (#362). Other uses and unconfirmed removals leave a duty with the refusal or its own custody event.
-    On lock timeout the caller only records the duty. The sweep checks all uses again before removal.
+    On lock contention or OS refusal settle the unsent start without releasing, retaining its duty. The sweep
+    checks all uses again before removal.
     """
     from ouroboros import delegate_custody as custody
-    from ouroboros.delegate_custody_usage import project_retirement_lock
+    from ouroboros.delegate_custody_usage import LockRefused, project_retirement_lock
 
     engine = engine_facts(resolution if resolution is not None else gateway)
     origin = {**engine, **registration_proof(resolution or {})}
@@ -682,10 +758,11 @@ def retire_unstarted(drive_root: Any, gateway: Any, project_id: str, *, task_id:
     with contextlib.ExitStack() as held:
         try:
             held.enter_context(project_retirement_lock(drive_root, project_id, engine=engine))
-        except TimeoutError:
+        except (TimeoutError, LockRefused) as exc:
             # A preparation already has its own durable duty; a stale caller must not mint it again.
-            close("retirement_owed", owes=resolution is None or "creator_invocation" not in resolution)
-            return False, "retirement_owed"
+            reason = "retirement_lock_refused" if isinstance(exc, LockRefused) else "retirement_owed"
+            close(reason, owes=resolution is None or "creator_invocation" not in resolution)
+            return False, reason
         if invocation_id:
             from ouroboros import store
             from ouroboros.delegate_invocation import _read as read_invocation
@@ -736,8 +813,8 @@ def registration_held(drive, gateway, row, resolution=None) -> Iterator[Dict[str
     workspace = str(row.get("registration_workspace") or "") or start_workspace(request, row.get("execution_root"))
     if gateway is not None and workspace:
         try:
-            if why := fence_refusal(drive, gateway, workspace, engine_facts(gateway)):
-                folder = {"reason": "registration_unconfirmed", "detail": why}
+            if refused := fence_refusal(drive, gateway, workspace, engine_facts(gateway)):
+                folder = {"reason": refused[0], "detail": refused[1]}
         except Exception as exc:
             folder = {"reason": "registration_unconfirmed", "detail": f"The folder could not be confirmed: {exc}. Nothing was sent."}
     if folder or gateway is None or not project_id or scope.get("ephemeral") or not scope.get("root"):
