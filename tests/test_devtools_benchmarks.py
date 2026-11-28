@@ -1913,7 +1913,9 @@ def test_terminal_bench_openrouter_credit_preflight_uses_authoritative_limit_rem
         # A body that the DEAD credits arithmetic would have read as $10 of headroom.
         return _Response(b'{"data":{"limit_remaining":0.25,"total_credits":10,"total_usage":0}}')
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    from devtools.benchmarks.common import manifests
+
+    monkeypatch.setattr(manifests, "open_without_redirects", fake_urlopen)
     monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
     agent = tb_agent.OuroborosTerminalBenchAgent(logs_dir=tmp_path, openrouter_min_credit_usd=1.0)
 
@@ -1940,7 +1942,9 @@ def test_terminal_bench_openrouter_preflight_admits_an_uncapped_key(tmp_path, mo
         def read(self):
             return b'{"data":{"limit":null,"usage":123.0}}'
 
-    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=0: _Response())
+    from devtools.benchmarks.common import manifests
+
+    monkeypatch.setattr(manifests, "open_without_redirects", lambda req, timeout=0: _Response())
     monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
     agent = tb_agent.OuroborosTerminalBenchAgent(logs_dir=tmp_path, openrouter_min_credit_usd=1.0)
 
@@ -4816,6 +4820,7 @@ def test_openrouter_key_remaining_uses_authoritative_field(monkeypatch):
     """`limit_remaining` is the source of truth; `limit - usage` is only a FALLBACK, and an
     uncapped key is None (not 0.0, not 'plenty'). The credit-endpoint arithmetic this replaces
     lied on a nearly exhausted key and burned half a run."""
+    from devtools.benchmarks.common import manifests
     from devtools.benchmarks.common.manifests import openrouter_key_remaining
 
     bodies: list[bytes] = []
@@ -4835,7 +4840,7 @@ def test_openrouter_key_remaining_uses_authoritative_field(monkeypatch):
         assert req.headers["Authorization"] == "Bearer or-key"
         return _Resp()
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(manifests, "open_without_redirects", fake_urlopen)
 
     bodies.append(b'{"data":{"limit":100,"usage":97.5,"limit_remaining":0.23}}')
     assert openrouter_key_remaining("or-key") == 0.23

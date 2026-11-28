@@ -818,18 +818,23 @@ def test_bodies_pay_the_excess_and_the_measured_floor_owns_the_books_decision(mo
     assert calls[-1] == ("floor", 18_887, 0, False)  # a capacity estimate alone doesn't change unsized refusal order
 
 
-def test_a_failed_candidates_walk_keeps_the_rounds_refusal_and_the_conversation_facts():
-    """Review r2 (18.10): restoring the primary's route-fit state after a failed fallback erased the round's
-    size-refusal stamp (so the renewal never ran) and the per-model anchors. Route-fit keys still restore."""
+@pytest.mark.parametrize("acting_refused", [False, True])
+def test_a_failed_candidates_walk_keeps_the_rounds_refusal_and_the_conversation_facts(acting_refused):
+    """Restore the primary's renewal authority, keeping the candidate's evidence and per-route anchors."""
     from ouroboros.context_anchor import ACCEPTED_INPUTS_KEY, INPUT_ANCHOR_KEY, REFUSED_INPUTS_KEY
 
     usage = {"_context_capacity_total_tokens": 872_000, INPUT_ANCHOR_KEY: {"a": {}}}
+    if acting_refused:
+        usage[lmc.CONTEXT_REFUSAL_ROUND_KEY] = 7
     snapshot = lmc._snapshot_context_fit_usage(usage)
+    spare_size = {"round": 7, "route_fp": "b", "tokens": 130_000}
     usage.update({"_context_capacity_total_tokens": 128_000, lmc.CONTEXT_REFUSAL_ROUND_KEY: 7,
+                  lmc.SIZE_REFUSAL_KEY: spare_size,
                   INPUT_ANCHOR_KEY: {"a": {}, "b": {}}, ACCEPTED_INPUTS_KEY: {"b": 90_000}, REFUSED_INPUTS_KEY: {"b": 130_000}})
     lmc._restore_context_fit_usage(usage, snapshot)
     assert usage["_context_capacity_total_tokens"] == 872_000  # route-fit state is the primary's again
-    assert usage[lmc.CONTEXT_REFUSAL_ROUND_KEY] == 7 and set(usage[INPUT_ANCHOR_KEY]) == {"a", "b"}
+    assert usage.get(lmc.CONTEXT_REFUSAL_ROUND_KEY) == (7 if acting_refused else None)
+    assert usage[lmc.SIZE_REFUSAL_KEY] is spare_size and set(usage[INPUT_ANCHOR_KEY]) == {"a", "b"}
     assert usage[ACCEPTED_INPUTS_KEY] == {"b": 90_000} and usage[REFUSED_INPUTS_KEY] == {"b": 130_000}
 
 

@@ -128,7 +128,9 @@ test("the model chooser lists the chosen key's own catalog; the same model on tw
     assert.deepEqual(routeModelSuggestions(api(''), catalog), ['anthropic/claude-opus-5.5']);
     assert.deepEqual(routeModelSuggestions(api('openai-compatible@local-vllm::'), catalog), ['qwen3-coder']);
     const html = routeModelInputHtml('data-model', api('openrouter@claude-credits::'), catalog, 'models');
-    assert.doesNotMatch(html, /openrouter@|::|qwen3/, 'the chooser shows models only, of this key only');
+    assert.match(html, /data-model-selection-value="openrouter@claude-credits::openai\/gpt-6"/);
+    assert.doesNotMatch(html.replace(/ data-model-selection-value="[^"]*"/g, ''), /openrouter@|::|qwen3/,
+        'the chooser shows models only, of this key only');
 });
 
 test("a route names its key in the owner's words: the chip, and the task card's model line", () => {

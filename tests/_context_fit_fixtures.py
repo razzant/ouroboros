@@ -94,3 +94,35 @@ def _refusal_ctx(tmp_path, plan):
                           event_queue=None, drive_logs=tmp_path)
     tool_ctx.messages = ctx.messages
     return ctx
+
+
+def _projection(mode: str):
+    from ouroboros.context_fit import ContextFitProjection
+
+    return ContextFitProjection(
+        mode=mode,
+        system_content_json=json.dumps(f"{mode.upper()}_SYSTEM"),
+        estimated_tokens=10,
+        calibrated_tokens=10,
+        calibration_ratio=1.0,
+    )
+
+
+def _plan(*, preferred="low", window=500_000):
+    from ouroboros.context_fit import ContextFitPlan
+
+    return ContextFitPlan(
+        core_sha256="a" * 64,
+        preferred_mode=preferred,
+        initial_mode=preferred,
+        model="openai/test-model",
+        provider="openai",
+        route_fp="route-a",
+        status="confirmed",
+        stale=False,
+        window_tokens=window,
+        output_reserve_tokens=65_536,
+        user_content_json=json.dumps("go"),
+        max_projection=_projection("max"),
+        low_projection=_projection("low"),
+    )

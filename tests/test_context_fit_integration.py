@@ -2,44 +2,11 @@
 
 from __future__ import annotations
 
-import json
-
 from ouroboros.context_anchor import InputAnchor
+from tests._context_fit_fixtures import _plan as _plan, _projection as _projection
 
 # This conversation's own anchor at density 1.0 (the estimate is its raw count, measured).
 _ANCHOR = InputAnchor(input_tokens=1_000_000, estimate_tokens=1_000_000, round=1)
-
-
-def _projection(mode: str):
-    from ouroboros.context_fit import ContextFitProjection
-
-    return ContextFitProjection(
-        mode=mode,
-        system_content_json=json.dumps(f"{mode.upper()}_SYSTEM"),
-        estimated_tokens=10,
-        calibrated_tokens=10,
-        calibration_ratio=1.0,
-    )
-
-
-def _plan(*, preferred="low", window=500_000):
-    from ouroboros.context_fit import ContextFitPlan
-
-    return ContextFitPlan(
-        core_sha256="a" * 64,
-        preferred_mode=preferred,
-        initial_mode=preferred,
-        model="openai/test-model",
-        provider="openai",
-        route_fp="route-a",
-        status="confirmed",
-        stale=False,
-        window_tokens=window,
-        output_reserve_tokens=65_536,
-        user_content_json=json.dumps("go"),
-        max_projection=_projection("max"),
-        low_projection=_projection("low"),
-    )
 
 
 def test_target_miss_is_non_terminal_fit_evidence(monkeypatch, tmp_path):

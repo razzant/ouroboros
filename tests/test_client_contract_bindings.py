@@ -90,6 +90,28 @@ def test_the_file_browser_journey_answers_its_published_shapes(client):
     assert escape.status_code == 400 and assert_bound("GET /api/files/read", escape) == "ErrorResponse"
 
 
+@pytest.mark.parametrize("with_incident", [False, True])
+def test_task_detail_matches_its_published_shape_with_optional_completion_notice(client, with_incident):
+    from tests._store_shared import seed_result
+
+    task_id = "provider-stopped"
+    detail = {"task_id": task_id, "status": "failed", "reason_code": "provider_unavailable",
+              "terminal_origin": "host_notice", "result": "Saved output"}
+    short = "The model provider reported a server timeout. Any files written so far are preserved."
+    if with_incident:
+        detail.update(terminal_provider_cause="server_timeout", terminal_provider_notice=f"⚠️ {short}\nDetails")
+    seed_result(client.app.state.drive_root, task_id, detail)
+    response = client.get(f"/api/tasks/{task_id}")
+    # The route carries an open retained work record beside its typed fields.
+    assert assert_bound("GET /api/tasks/{task_id}", response, closed=False) == "TaskDetailResponse"
+    assert "completion_notice" in _declared("TaskDetailResponse")
+    notice = response.json().get("completion_notice")
+    if with_incident:
+        assert notice["provider_incident"] == short
+    else:
+        assert notice is None
+
+
 def test_the_project_journey_answers_its_published_shapes(client):
     created = client.post("/api/projects", json={"name": "Trip planning"})
     assert assert_bound("POST /api/projects", created) == "ProjectCreateResponse"

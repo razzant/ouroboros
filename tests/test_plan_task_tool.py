@@ -148,6 +148,80 @@ def _write(ctx, **over):
     return _call(ctx, **fields)
 
 
+@pytest.mark.parametrize("delivery", ["live", "late", "unavailable", "valid_final", "legacy", "long_utf8"])
+def test_plan_can_open_a_saved_earlier_report_without_accepting_it(harness, delivery):
+    from ouroboros.observability import persist_call
+    from ouroboros.review_verdict_extraction import transcript_provenance
+    from ouroboros.tools.plan_review_runtime import _plan_row_from_actor
+    from ouroboros.tools.query_data import _query_data
+
+    slot, = harness.state["slots"] = _slots(("s1", "m/a", "session"))
+    ctx = harness.make_ctx()
+    initial = _reply(objections=[("old", "The bar is not observable.")])
+    _write(ctx)
+    harness.install({"s1": initial})
+    _call(ctx, ask="council")
+
+    # The earlier report withdraws the real objection and lists a new one. Neither is a plan action.
+    earlier = {"text": _reply(objections=[("draft", "Draft only.")], withdrawn=[("old", "Reconsidered.")])}
+    if delivery == "long_utf8":
+        earlier["text"] += "\nСообщение 🙂" * 8000
+    final = CLEAN if delivery in {"valid_final", "long_utf8"} else "14 tests passed"
+    observed = {"unavailable": "transport"} if delivery == "unavailable" else earlier
+    ref = persist_call(harness.drive, task_id=ctx.task_id, call_id="review_a2_response", call_type="plan_review_collected",
+                       payload={"message": {"content": final, "earlier_assistant_output": observed}})
+    actor = {"slot_id": "s1", "status": "ok", "raw_text": final, "response_ref": ref, "operation_id": "op-s1-1",
+             "usage": {"verdict_provenance": transcript_provenance(final, {} if delivery == "legacy" else observed)}}
+    harness.install({"s1": {"operation_state": "in_flight"} if delivery == "late" else actor})
+    _call(ctx, ask="council", message="Reconsider the proposal.")
+    if delivery == "late":
+        plan_ask.record_reply(ctx, state_root=harness.drive, task_id=ctx.task_id,
+                              ask_id=_record(harness)["asks"][-1]["ask_id"], seat_id="s1",
+                              row=_plan_row_from_actor(actor, slot))
+
+    record = _record(harness)
+    ask = record["asks"][-1]
+    text, _ = _call(ctx)
+    assert [o["id"] for o in plan_record.fold_objections(record) if o["open"]] == ["old"]
+    saved = ask["participants"][0]["reply_ref"]["ref"]
+    assert plan_record.read_reply_source(harness.drive, ctx.task_id, ask["ask_id"], "s1", role="response", part="",
+                                         sha256=saved["sha256"]) == final.encode()
+    if delivery in {"live", "late", "valid_final", "long_utf8"}:
+        digest = ref["redacted_projection_ref"]["sha256"]
+        selector = {"op": "blob", "sha256": digest, "select": "message.earlier_assistant_output.text",
+                    "max_bytes": max(256, ref["redacted_projection_ref"]["size"])}
+        assert digest in text and selector["select"] in text
+        assert json.loads(_query_data(ctx, **selector))["data"] == earlier["text"]
+    else:
+        assert "query_data(" not in text
+        assert ("earlier report unavailable" in text.lower()) == (delivery == "unavailable")
+
+
+def test_a_reply_never_readable_whole_fails_and_keeps_its_earlier_report_as_evidence(harness):
+    """The engine never served the official reply whole: the seat did not answer, its earlier report stays one exact
+    read away in the author's record view, never a reply or an objection, and the owner's line names no selector."""
+    from ouroboros.observability import persist_call
+    from ouroboros.review_verdict_extraction import transcript_provenance
+
+    harness.state["slots"] = _slots(("s1", "m/a", "session"))
+    ctx = harness.make_ctx()
+    _write(ctx)
+    earlier = {"text": _reply(objections=[("draft", "Draft only.")]), "official_final_unavailable": "http_404: gone",
+               "official_final_retry": "changed_input"}
+    ref = persist_call(harness.drive, task_id=ctx.task_id, call_id="review_unreadable_response",
+                       call_type="plan_review_collected", payload={"message": {"content": "", "earlier_assistant_output": earlier}})
+    harness.install({"s1": {"status": "empty", "raw_text": "", "response_ref": ref,
+                            "usage": {"verdict_provenance": transcript_provenance("", earlier)}}})
+    _call(ctx, ask="council")
+    record = _record(harness)
+    participant = record["asks"][-1]["participants"][0]
+    assert participant["status"] == "failed" and "could not be read whole (http_404: gone)" in participant["error"]
+    assert not [o for o in plan_record.fold_objections(record) if o["open"]]
+    text, _ = _call(ctx)
+    assert ref["redacted_projection_ref"]["sha256"] in text and "message.earlier_assistant_output.text" in text
+    assert not [line for line in harness.progress if "query_data(" in line]
+
+
 # ---------------------------------------------------------------- refusals write nothing
 
 def test_old_form_is_refused_at_zero_cost_naming_the_new_form(harness):

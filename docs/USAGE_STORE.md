@@ -471,12 +471,28 @@ least one selected attempt could not complete the requested action.
 `openrouter_cost.py` owns generation metadata parsing and private receipt CAS.
 New sends bind the original endpoint and credential SHA-256, then the first
 observed generation ID as soon as headers or body expose it, so a later stream
-failure does not lose the price lookup identity; contradictory IDs record a conflict. The explicit GET
-uses the settings/route resolver and requires that exact endpoint/fingerprint,
-without rotating keys. Missing legacy bindings cannot be guessed from a peer,
-model, timestamp or arbitrary request ID. Custom endpoints supplied only through
-an embedded client's constructor need a matching caller-supplied target to the
-receipt producer; the source command resolves the configured OpenRouter route.
+failure does not lose the price lookup identity; contradictory IDs record a conflict.
+Ordinary generation makes no `GET /generation`; `--fetch` requires the recorded
+SDK API base (repeated separators kept) and exact key fingerprint. Legacy bindings
+stripped all trailing slashes, even on canonical-looking public records. They do
+not establish a new GET's path. For one nonfinal attempt with no retained price,
+inspection or an unconfirmed fetch can show `legacy_endpoint_candidate`: the full
+GET address without a query, if exactly one configured recipient matches the old
+projection and original key fingerprint. Check that address against the original
+connection, then copy it exactly for that attempt:
+
+```bash
+python scripts/reconcile_openrouter_cost.py --attempt-id ID --fetch \
+  --confirm-legacy-endpoint 'https://router.example/api/v1//generation'
+```
+
+Confirmation authorizes only that invocation's GET and cannot set its destination.
+The legacy binding stays as recorded; the actual GET recipient and explicit
+confirmation are retained separately, including for a non-price outcome. A new GET
+after a non-price outcome still needs a new explicit confirmation. Existing valid
+prices/receipts require no key or confirmation. Missing, incompatible or ambiguous
+bindings are not guessed. The built-in base is source-editable; named connections stay public.
+`openai-compatible` connections bind no OpenRouter receipt.
 
 Received prices, zero included, outrank absent token counters and error shape.
 A price is what the reply consumed, whichever wallet paid
@@ -491,6 +507,9 @@ stay unknown despite available tariffs. The host-derived `cost_invalid` fact
 survives settlement, loop and Safety telemetry. Valid alternate evidence wins. Absent prices permit nonfinal
 text-token estimates, never text tariffs for media usage. A sealed OpenRouter request
 with an `unpriced_add_on` requires a reported total even after reconciliation.
+`provider_reported_cost_only` attempts (non-public namespaces, compatible or
+relocated endpoints) get no tariff reservation or estimate, and Costs splits no
+such total by public ratios. Older unflagged rows are neither guessed nor repriced.
 
 On the exact OpenCode Go Chat route, only a valid `usage.cost` supplies a price.
 `usage.opencode.estimated` marks an estimate; list price, plan allowance and

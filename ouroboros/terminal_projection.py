@@ -307,6 +307,7 @@ def completion_notice(record: dict) -> dict:
     """
     from ouroboros import project_dialogue as dialogue
     from ouroboros.review_overrides import WORK_KEY, card_line
+    from ouroboros.task_finalization import provider_incident_line
     axes = record.get("outcome_axes") or {}
     execution, objective = axes.get("execution") or {}, axes.get("objective") or {}
     delivery = record.get("terminal_delivery") or {}
@@ -318,8 +319,19 @@ def completion_notice(record: dict) -> dict:
     neutral = (not detail and bool(full) and execution.get("status") == "ok"
                and objective.get("status") in {"pass", "not_evaluated"} and phase in {"done", "warn"})
     gate = card_line(record.get(WORK_KEY))
+    incident = provider_incident_line(record)
     return {"neutral": neutral, "detail": detail or ("" if neutral else full or str(record.get("reason_detail") or "")), "phase": phase,
-            **({"review_gate": gate} if gate else {})}
+            **({"review_gate": gate} if gate else {}), **({"provider_incident": incident} if incident else {})}
+
+
+def provider_completion_fields(record: dict) -> dict:
+    """A card can recover this attempt's typed incident without replacing ordinary completion facts."""
+    from ouroboros.task_finalization import provider_incident_line
+
+    if (record.get("status") == "failed" and record.get("reason_code") == "provider_unavailable"
+            and provider_incident_line(record)):
+        return {"completion_notice": completion_notice(record)}
+    return {}
 
 
 def completion_event_view(root: Any, event: dict, record: dict, *, receipts=None) -> dict:

@@ -6,6 +6,7 @@ without creating a test-to-test import dependency.
 
 from __future__ import annotations
 
+import json
 import pathlib
 import subprocess
 
@@ -93,3 +94,34 @@ def map_saving(core) -> int:
     section = context_layout.body_map_section(core.body_map, core.body_map_parts, steppable=True)
     reader = f"read_file(root='artifact_store', path='source_handles/context_checkpoints/host-body_map-{'0' * 64}.md')"
     return memory_floor.view_tokens(section.full_text) - memory_floor.view_tokens(relocated_text(section, reader))
+
+
+RESERVE = 65_536
+RATIO = 1.25
+SCHEMAS = [{"type": "function", "function": {"name": name, "description": "d", "parameters": {"type": "object"}}}
+           for name in ("read_file", "enable_tools", "compact_context", "list_available_tools", *(f"x{i}" for i in range(40)))]
+
+
+MAP_PARTS = ("## Body map (parts and addresses)\n\n- Core: `docs/architecture/core.md`\n\n"
+             "Each reads with `read_file(root=\"system_repo\", path=...)`.")
+
+
+def _core(root, *, required=False, book_tokens=40_000, assignment="Do the work.", memory=True,
+          arch_words=4_000, page_chars=16_000):
+    """A real capture shape over synthetic memory: pages, rows and task lines the floor can walk. ``arch_words`` sizes
+    the resident Body Map; its parts and addresses are short, and the capture keeps a reader for its full text
+    (``section_root``), so a frame the window lowered from Max may stand it at its parts (``memory_floor.lowered_maps``)."""
+    from ouroboros import context_fit as fit, memory_view
+    from tests import _memory_view_synthetic as syn
+
+    lane = [*(syn.spoken(i, "ouroboros", 8_000) for i in range(2, 8)),
+            {**syn.spoken(1, "human", 200), "owner_side": True, "immune": True}]
+    snapshot = syn.snapshot(room_facts=syn.room("1", lane1=lane, lane2=6, legacy=4, legacy_chars=8_000),
+                            story=syn.pages(12, page_chars), conversations=[syn.conversation(i) for i in range(4)], mark_count=2)
+    return fit.ContextCore(
+        base_prompt="SYSTEM", bible_md="BIBLE", body_map="## Body map\n\n" + "body " * arch_words,
+        body_map_parts=MAP_PARTS if arch_words else "",
+        development_md="# Development\n\n## Review\n\n" + "handbook " * (book_tokens * 4 // 9),
+        semi_stable_text="IDENTITY", dynamic_text="", user_content_json=json.dumps(assignment),
+        development_required=required, section_root=str(root), section_task_id="t",
+        memory_view_json=memory_view.snapshot_json(snapshot) if memory else "")

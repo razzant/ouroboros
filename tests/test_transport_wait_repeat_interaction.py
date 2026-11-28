@@ -381,7 +381,7 @@ def test_context_overflow_with_no_episode_keeps_the_overflow_salvage(tmp_path, m
     )
     assert "Context-size recovery" in result and "exact transcript" in result
     # Nothing substantive could leave the view, so no renewal was sent and the refusal names the frame, as counted.
-    assert "a renewed view could not make it fit (largest parts: " in result
+    assert "Current facts (largest parts: " in result
     assert " by raw estimate of the current view)" in result
 
 

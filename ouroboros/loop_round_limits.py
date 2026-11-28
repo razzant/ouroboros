@@ -20,6 +20,7 @@ from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, OWNER_WORDS_KIND, WH
 from ouroboros.deadline_utils import parse_deadline_ts
 from ouroboros.llm import LLMClient
 from ouroboros.loop_llm_call import REFUSED_CANDIDATE_KEY, TRANSPORT_DEATHS_KEY
+from ouroboros.loop_messages import _append_addressed_reply_context, _append_reply_context
 from ouroboros.loop_tool_execution import prune_reclaim_trace_refs, reclaim_trace_refs
 from ouroboros.loop_transport import TransportWaitEpisode, finalize_now_transport_terminal as _finalize_now_transport_terminal
 from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
@@ -76,7 +77,7 @@ def _arrival(row: Any = None, received: Any = "", *, held: bool = False) -> Dict
 
 def _stamp_owner_delivery(
     owner_ctx: Any, *, msg_id: str, client_message_id: str, text: str, ts: str, source_ref: Any = None,
-    origin_suppressed: bool = False,
+    origin_suppressed: bool = False, reply: Any = None,
 ) -> Any:
     """Record the latest owner message this turn actually DRAINED (latest wins); returns the chat row held for it.
 
@@ -94,7 +95,7 @@ def _stamp_owner_delivery(
     from ouroboros.owner_relay import owner_row_identity, retain_owner_message
     from ouroboros.chat_chain import format_address
     held = (None if origin_suppressed else
-            retain_owner_message(owner_ctx, client_message_id=client_message_id, source_ref=source_ref))
+            retain_owner_message(owner_ctx, client_message_id=client_message_id, source_ref=source_ref, direct=True, reply=reply))
     identity = owner_row_identity(held) if held else None
     owner_ctx.last_owner_delivery = {
         "msg_id": msg_id, "client_message_id": client_message_id, "text": text, "ts": ts,
@@ -109,43 +110,7 @@ def _stamp_row(owner_ctx: Any, row: Dict[str, Any]) -> Any:
     return _stamp_owner_delivery(
         owner_ctx, msg_id=str(row.get("msg_id") or ""), client_message_id=str(row.get("client_message_id") or ""),
         text=str(row.get("text") or ""), ts=str(row.get("ts") or ""), source_ref=row.get("origin_message_ref"),
-        origin_suppressed=row.get("origin_suppressed") is True)
-
-
-def _append_reply_context(messages, target, owner_ctx, *, root=None, owner_row=None):
-    from ouroboros.chat_uploads import attachment_reply_context
-    from ouroboros.context_budget import HOST_TEXT_SHA_KEY, REPLY_CITATION_KIND, REPLY_SOURCE_SHA_KEY, bound_host_row, host_row_intact
-    from ouroboros.dialogue_provenance import excerpt_citation, program_reply_text
-
-    if program := program_reply_text(target, root=root, owner_row=owner_row, room=getattr(owner_ctx, "current_chat_id", None)):
-        messages.append(bound_host_row(REPLY_CITATION_KIND, program))
-    elif not (citation := excerpt_citation(target)):
-        if source := attachment_reply_context(target):
-            messages.append(bound_host_row(REPLY_CITATION_KIND, source))
-    else:
-        from ouroboros.owner_words import attachments_line
-
-        # The full source is a host row of its own, bound to its exact text (address, author, words and files). A later
-        # citation of the same source adds only its own selection while a row bound to that same text is still exactly as
-        # produced; with no such proof (a file known later, a read that now succeeds) the source is shown whole again.
-        source = bound_host_row(REPLY_CITATION_KIND, "\n".join(part for part in (
-            f"[Full source from {target.get('author') or 'author not recorded'} at {target['address']}]",
-            target["text"] or "(source unavailable)", attachments_line(target.get("attachments"))) if part))
-        if not any(row.get(HOST_CONTEXT_KIND_KEY) == REPLY_CITATION_KIND
-                   and row.get(HOST_TEXT_SHA_KEY) == source[HOST_TEXT_SHA_KEY] and host_row_intact(row) for row in messages):
-            messages.append(source)
-        _loop()._append_or_merge_user_message(messages, citation, slot=owner_ctx, kind=REPLY_CITATION_KIND)
-        messages[-1][REPLY_SOURCE_SHA_KEY] = source[HOST_TEXT_SHA_KEY]
-
-
-def _append_addressed_reply_context(messages, owner_ctx, drive_root, reference, *, owner_row=None):
-    """Cite the addressed row for direct input and program notes in the same room store."""
-    from ouroboros.owner_words import reply_target
-
-    root = getattr(owner_ctx, "budget_drive_root", None) or drive_root
-    target = reply_target(root, reference)
-    _append_reply_context(messages, target, owner_ctx, root=root, owner_row=owner_row)
-    return target
+        origin_suppressed=row.get("origin_suppressed") is True, reply=row.get("reply_reference"))
 
 
 def _append_direct_input(messages, owner_ctx, drive_root, task_id, injected):
@@ -165,6 +130,9 @@ def _append_direct_input(messages, owner_ctx, drive_root, task_id, injected):
         origin=_arrival(held or injected, held=bool(held)), msg_id=str(injected.get("client_message_id") or injected.get("msg_id") or ""),
         reply_to=target or None)
     _loop()._append_or_merge_user_content(messages, _loop()._owner_marked_content(owner_content), slot=owner_ctx, kind=OWNER_WORDS_KIND)
+    from ouroboros.owner_held_state import stamp_input
+
+    stamp_input(owner_ctx, messages[-1], held, addressed=True)
     _note_owner_contribution(owner_ctx, messages[-1], "direct_input", attachment_facts)
 
 
@@ -226,6 +194,14 @@ def _drain_incoming_messages(
     controls: Dict[str, Any] = {}
     arrivals: List[int] = []  # positions of my human's rows this drain delivered (typed, never merged)
     from ouroboros.answer_facts import mark_press_arrival
+    from ouroboros.loop_messages import owner_input_revision
+    from ouroboros.owner_held_state import input_standings, read_restored_rows, stamp_input
+
+    recovering = bool(getattr(owner_ctx, "_restore_accepted_owner_mail", False))
+    revision = owner_input_revision(owner_ctx) if recovering else None
+    read_restored_rows(owner_ctx)  # deferred own-row join; independent of first transcript recovery
+    if recovering:
+        owner_ctx._restored_owner_inputs = input_standings(messages)
     start = len(messages)  # this drain's rows follow: the facts row stands before the first of my human's words
 
     def ack_saved(entry: Dict[str, Any]) -> None:
@@ -372,7 +348,9 @@ def _drain_incoming_messages(
                 ack_content(entry)
                 continue
             if kind == KIND_QUIZ_ANSWER:
-                source, source_address = _record_quiz_delivery(owner_ctx, entry, dmsg)
+                from ouroboros.owner_relay import owner_row_address
+
+                source, held = _record_quiz_delivery(owner_ctx, entry, dmsg)
                 attachment_facts: Dict[str, Any] = {}
                 # A Reply's staged image reaches the asker as owner mail's does (this delivery's manifest only).
                 content = (
@@ -388,10 +366,11 @@ def _drain_incoming_messages(
                     _loop()._append_or_merge_user_message(messages, text, slot=owner_ctx, kind=OWNER_WORDS_KIND),
                 )
                 arrivals.append(len(messages) - 1)
+                stamp_input(owner_ctx, messages[-1], held, addressed=True)
                 if attachment_facts:
                     _note_owner_contribution(
                         owner_ctx, messages[-1], "mailbox_input", attachment_facts,
-                        owner_words=False, source_address=source_address,
+                        owner_words=False, source_address=owner_row_address(held) if held else "",
                     )
                 if source == OWNER_PRESS:
                     mark_press_arrival(owner_ctx, messages[-1])
@@ -423,6 +402,7 @@ def _drain_incoming_messages(
             held = _stamp_row(owner_ctx, entry)  # the chat row is held first: its corpus row names the same room and time
             source = living.get("source") or row_source(entry, "owner_mailbox", chats)
             target = (living.get("reply_to") or answered_card_reply(*answered_card_source(entry, chats))
+                      or (held or {}).get("_owner_reply_target")
                       or reply_target(chats, entry.get("reply_reference")))
             ref = entry.get("origin_message_ref")
             _append_reply_context(messages, target, owner_ctx, root=chats,
@@ -448,6 +428,7 @@ def _drain_incoming_messages(
                             or delivery_manifest_refs(entry.get("attachment_manifest"))) if fact else None),
             )
             arrivals.append(_append_owner_mail_input(messages, owner_ctx, entry, owner_content, fact, wordless=bool(fact and not model_msg)))
+            stamp_input(owner_ctx, messages[arrivals[-1]], held, addressed=True)
             _note_owner_contribution(owner_ctx, messages[arrivals[-1]], "mailbox_input", attachment_facts, owner_words=not bool(fact and not model_msg))
             if source == OWNER_PRESS:
                 mark_press_arrival(owner_ctx, messages[arrivals[-1]])
@@ -457,6 +438,8 @@ def _drain_incoming_messages(
                     event_queue.put_nowait({"type": "owner_message_injected", "task_id": task_id, "text": dmsg})
                 except Exception:
                     pass
+    if getattr(owner_ctx, "_recovered_tool_draft", None) is not None and (arrivals or controls.get("owner_carried_addressed")):
+        owner_ctx._recovered_tool_draft = None  # this draft did not see the new owner arrival
     if arrivals:  # my human's words or press reached this work: the host's facts close the last row of theirs
         from ouroboros.arrival_notes import mark_arrival
         mark_arrival(owner_ctx, messages, arrivals)  # by position, before the facts row below shifts them
@@ -472,6 +455,14 @@ def _drain_incoming_messages(
             for line in place_rows_into_runs(owner_ctx):
                 _loop()._append_or_merge_user_message(messages, line, slot=owner_ctx)
     _show_held_quote_handles(owner_ctx, messages)
+    if recovering:
+        owner_ctx._restore_accepted_owner_mail, owner_ctx._restored_owner_inputs = False, None
+        if controls.get("owner_carried_addressed") or owner_input_revision(owner_ctx) != revision:
+            # Carried words do not join the direct owner corpus. Advance the shared evidence clock so even
+            # a no-call exit cannot mistake the parked answer for one prepared after this input.
+            value = int(getattr(owner_ctx, "_delivery_evidence_revision", 0) or 0) + 1
+            owner_ctx._delivery_evidence_revision = owner_ctx._restored_owner_revision = value
+            controls["restored_owner_input_changed"] = True
     return controls
 
 
@@ -499,11 +490,11 @@ def _show_held_quote_handles(owner_ctx: Any, messages: List[Dict[str, Any]]) -> 
             owner_ctx._quote_handles_shown = handles
 
 
-def _record_quiz_delivery(ctx, entry: dict, text: str) -> Tuple[str, str]:
-    """Record the live answer and its card before delivery. Return its input type and verified row address."""
+def _record_quiz_delivery(ctx, entry: dict, text: str) -> Tuple[str, Any]:
+    """Record the live answer and its card before delivery; return its input type and held source, if any."""
     from ouroboros.answer_facts import answer_source
     from ouroboros.owner_quiz import late_answer_owner_text
-    from ouroboros.owner_relay import owner_row_address, retain_owner_message
+    from ouroboros.owner_relay import retain_owner_message
     from ouroboros.owner_words import answered_card_reply
 
     delivery = entry.get("quiz_delivery") or {}
@@ -511,7 +502,7 @@ def _record_quiz_delivery(ctx, entry: dict, text: str) -> Tuple[str, str]:
     held = None
     if isinstance(answer, dict):
         text = late_answer_owner_text(answer)
-        held = retain_owner_message(ctx, (answer.get("delivery") or {}).get("answer_row"))
+        held = retain_owner_message(ctx, (answer.get("delivery") or {}).get("answer_row"), direct=True)
     source = answer_source(answer)
     _loop()._record_owner_directive(
         ctx, source=source, content=text, msg_id=str(entry.get("msg_id") or ""),
@@ -520,7 +511,7 @@ def _record_quiz_delivery(ctx, entry: dict, text: str) -> Tuple[str, str]:
         reply_to=answered_card_reply(answer, delivery.get("task_id")),
         attachments=answer.get("attachments") if isinstance(answer, dict) else None,  # a Reply's file, words or none
     )
-    return source, owner_row_address(held) if isinstance(held, dict) else ""
+    return source, held
 
 
 def _context_overflow_retries(tool_ctx: Any, record: str = "_context_overflow_retries") -> set:
@@ -1236,6 +1227,11 @@ def _maybe_deadline_local_finalize(
     remaining = local_deadline_remaining(tools._ctx, ctx)
     if remaining is None or remaining > task_pacing.effective_finalization_reserve_sec(tools._ctx):
         return None
+    from ouroboros.loop_completion_schema import ends_before_revision
+
+    if remaining <= 0.0 and ends_before_revision(tools._ctx, _loop()._live_delivery_candidate(ctx), "deadline_local"):
+        from ouroboros.model_wait import ModelWaitInterrupted
+        return _handle_model_wait_control(ctx, ModelWaitInterrupted("deadline"))
     prompt = (f"[DEADLINE] The task's remaining time is ~{max(0.0, remaining)/60:.1f} min "
               f"and the run will stop at it. {_best_effort_tail(urgent=True)}")
     fallback = "⚠️ Task reached its deadline; local finalization produced no answer."

@@ -168,10 +168,24 @@ def test_unwritten_capture_publication_rejoins_prepared_bytes(tmp_path, monkeypa
             return False
         return emit(root, event, facts, **kwargs)
 
+    from tests._terminal_answer_pair import PairEngine, transient
+
+    class EarlierReadOnly(PairEngine):
+        """The run's engine as the one read the retained final still owes (its earlier answer, failing for now) may
+        reach it: retained output and ready capture never use it, so any other call fails the test."""
+
+        def close(self):
+            """Attached for a read: nothing to stop."""
+
+        def _used(self, *_args, **_kwargs):
+            pytest.fail("retained output or ready capture used the engine")
+
+        get_run = get_run_artifact = decide_run = apply_run = cancel_run = start_run = _used
+
+    engine = EarlierReadOnly(terminal(entry.run_id), read_error=transient())
     with monkeypatch.context() as unavailable:
         unavailable.setattr(custody, "emit", fail)
-        unavailable.setattr("ouroboros.claudexor_daemon.read_owned_gateway",
-                            lambda: pytest.fail("retained output or ready capture opened the engine"))
+        unavailable.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda: engine)
         wakes.clear()
         result = body.collect_terminal(root, entry.run_id, background=True, generation="one")
         failed = current.run(root, entry.run_id)
@@ -184,6 +198,7 @@ def test_unwritten_capture_publication_rejoins_prepared_bytes(tmp_path, monkeypa
         response = call(ctx, "delegate_wait", run_id=entry.run_id)
         delivery = json.loads(response.text)
         assert delivery["primary_output"]["text"] == "complete answer"
+        assert [read[0] for read in engine.calls] == ["catalog", "get_earlier"], "only the owed earlier answer's read"
         assert delivery["collection"]["status"] == "pending"
         block = delivery["workspace_capture"]
         assert block["status"] == result["workspace_capture"]["status"]

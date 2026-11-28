@@ -106,6 +106,34 @@ def configured_loop(tmp_path, monkeypatch, client, *, sources=False, exact=False
     return kw, notes
 
 
+def _assert_recovery_reply(tmp_path, step):
+    first, *_ = _events(tmp_path, "llm_empty_response")
+    returned, = _events(tmp_path, "llm_round")
+    row, = _events(tmp_path, "output_recovery_reply")
+    assert row == {
+        "ts": row["ts"], "type": "output_recovery_reply", "task_id": returned["task_id"],
+        "step": step, "first_llm_call_id": first["llm_call_id"],
+        # Only remote size refusals currently expose physical IDs on llm_empty_response.
+        "first_physical_attempt_id": row["first_physical_attempt_id"],
+        **{name: returned[name] for name in ("execution_id", "round_id", "llm_call_id", "physical_attempt_id")},
+    }
+    assert row["physical_attempt_id"] and row["first_physical_attempt_id"]
+    assert row["physical_attempt_id"] != row["first_physical_attempt_id"]
+    assert row["llm_call_id"] != row["first_llm_call_id"]
+
+
+@pytest.mark.parametrize("recovering", [False, True], ids=["ordinary", "informed"])
+def test_reply_diagnostic_only_on_recovery(tmp_path, monkeypatch, isolated, endpoint, recovering):
+    client, sent = endpoint(["empty", "answer"] if recovering else ["answer"])
+    kw, _notes = configured_loop(tmp_path, monkeypatch, client)
+    text, _usage, _trace = loop.run_llm_loop(**kw)
+    assert text == "done" and len(sent) == 1 + recovering
+    if recovering:
+        _assert_recovery_reply(tmp_path, "informed")
+    else:
+        assert not _events(tmp_path, "output_recovery_reply")
+
+
 @pytest.mark.parametrize("stream", [False, True])
 def test_informed_chance_then_one_smaller_real_request_preserves_sources(tmp_path, monkeypatch, isolated, endpoint, stream):
     client, sent = endpoint(["empty", "empty", "answer"], stream=stream)
@@ -128,6 +156,7 @@ def test_informed_chance_then_one_smaller_real_request_preserves_sources(tmp_pat
     assert any(BODY == r.get("content") for snap in snapshots for r in snap["messages"])
     assert recovery.KEY not in usage and "forced_finalization" not in trace
     assert any("smaller request" in note for note in notes)
+    _assert_recovery_reply(tmp_path, "smaller_request")
 
 
 @pytest.mark.parametrize("tail", [["answer"], ["empty", "answer"], ["400", "answer"]])
@@ -140,6 +169,7 @@ def test_configured_fallbacks_are_disclosed_and_tried_once(tmp_path, monkeypatch
     assert len([n for n in notes if "Fallback: trying" in n]) == len(tail)
     assert [n for n in notes if "active route" in n] == [f"⚡ Fallback: openai-compatible::{sent[-1]['model']} is now the active route; it answered."]
     assert recovery.KEY not in usage
+    _assert_recovery_reply(tmp_path, "fallback")
 
 
 def test_a_reply_that_spent_its_allowance_is_adopted_as_no_answer_until_the_primary_returns(
@@ -431,6 +461,7 @@ def test_unknown_after_an_empty_reply_uses_existing_no_resend_rail(tmp_path, mon
     assert llm.calls == 2
     assert trace["forced_finalization"]["source"] == "provider_outcome_unknown_no_resend"
     assert usage["_last_llm_error_kind"] == "provider_outcome_unknown"
+    assert not _events(tmp_path, "output_recovery_reply")
 
 
 def test_usable_tool_round_resets_recovery_without_replaying_tool(tmp_path, monkeypatch, no_sleep):

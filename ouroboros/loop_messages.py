@@ -161,6 +161,42 @@ def _append_or_merge_user_content(
     move_contributions(slot, prior_row, messages[-1])
 
 
+def _append_reply_context(messages, target, owner_ctx, *, root=None, owner_row=None):
+    from ouroboros.chat_uploads import attachment_reply_context
+    from ouroboros.context_budget import REPLY_CITATION_KIND, REPLY_SOURCE_SHA_KEY, host_row_intact
+    from ouroboros.dialogue_provenance import excerpt_citation, program_reply_text
+
+    if program := program_reply_text(target, root=root, owner_row=owner_row, room=getattr(owner_ctx, "current_chat_id", None)):
+        messages.append(bound_host_row(REPLY_CITATION_KIND, program))
+    elif not (citation := excerpt_citation(target)):
+        if source := attachment_reply_context(target):
+            messages.append(bound_host_row(REPLY_CITATION_KIND, source))
+    else:
+        from ouroboros.owner_words import attachments_line
+
+        # The full source is a host row of its own, bound to its exact text (address, author, words and files). A later
+        # citation of the same source adds only its own selection while a row bound to that same text is still exactly as
+        # produced; with no such proof (a file known later, a read that now succeeds) the source is shown whole again.
+        source = bound_host_row(REPLY_CITATION_KIND, "\n".join(part for part in (
+            f"[Full source from {target.get('author') or 'author not recorded'} at {target['address']}]",
+            target["text"] or "(source unavailable)", attachments_line(target.get("attachments"))) if part))
+        if not any(row.get(HOST_CONTEXT_KIND_KEY) == REPLY_CITATION_KIND
+                   and row.get(HOST_TEXT_SHA_KEY) == source[HOST_TEXT_SHA_KEY] and host_row_intact(row) for row in messages):
+            messages.append(source)
+        _loop()._append_or_merge_user_message(messages, citation, slot=owner_ctx, kind=REPLY_CITATION_KIND)
+        messages[-1][REPLY_SOURCE_SHA_KEY] = source[HOST_TEXT_SHA_KEY]
+
+
+def _append_addressed_reply_context(messages, owner_ctx, drive_root, reference, *, owner_row=None):
+    """Cite the addressed row for direct input and program notes in the same room store."""
+    from ouroboros.owner_words import reply_target
+
+    root = getattr(owner_ctx, "budget_drive_root", None) or drive_root
+    target = (owner_row or {}).get("_owner_reply_target") or reply_target(root, reference)
+    _append_reply_context(messages, target, owner_ctx, root=root, owner_row=owner_row)
+    return target
+
+
 def _owner_marked_content(content: Any) -> Any:
     """Mark direct owner injections with the same priority tag as mailbox messages."""
     prefix = "[Message from my human]: "
@@ -764,7 +800,7 @@ def _latch_final_answer_marker(llm_trace: Dict[str, Any], content: str | None) -
     llm_trace["best_valid_final_answer_tools"] = len(llm_trace.get("tool_calls") or [])
 
 
-def _visible_round_text(content: Any) -> str:
+def _visible_round_text(content: Any, *, strip: bool = True) -> str:
     """The round's visible assistant text as a plain string. ``content`` may be
     a string OR a list of typed blocks; collect the ``text`` of every block
     EXCEPT reasoning ones (Anthropic ``thinking``/``redacted_thinking``,
@@ -773,14 +809,13 @@ def _visible_round_text(content: Any) -> str:
     ``type``, so key on the ABSENCE of a reasoning marker (not ``type ==
     'text'``) to avoid dropping real answer text; a non-empty block list never
     stringifies to a raw repr, and a thinking-only list correctly reads as 'no
-    visible text' (narration falls back to readable reasoning)."""
-    if isinstance(content, str):
-        return content.strip()
+    visible text' (narration falls back to readable reasoning). Salvage can keep
+    the exact whitespace."""
     if isinstance(content, list):  # reasoning/thinking blocks are display reasoning, not visible answer text
-        return "".join(b["text"] for b in content if isinstance(b, dict) and isinstance(b.get("text"), str)
-                       and str(b.get("type") or "") not in ("thinking", "reasoning", "redacted_thinking")
-                       and b.get("thought") is not True).strip()
-    return ""
+        content = "".join(b["text"] for b in content if isinstance(b, dict) and isinstance(b.get("text"), str)
+                          and str(b.get("type") or "") not in ("thinking", "reasoning", "redacted_thinking")
+                          and b.get("thought") is not True)
+    return (content.strip() if strip else content) if isinstance(content, str) else ""
 
 
 def _emit_round_progress(content: Any, msg: Dict[str, Any], emit_progress, llm_trace: Dict[str, Any]) -> None:
@@ -1057,7 +1092,8 @@ def cached_tariff_text(model: str, provider: str, prompt: Optional[int], *, unkn
         from ouroboros.pricing import get_pricing, pricing_at_prompt
         from ouroboros.provider_models import normalize_model_identity
 
-        model, provider = normalize_model_identity(str(model or "")), str(provider or "")
+        provider = str(provider or "")
+        model = str(model or "") if provider == "openrouter" else normalize_model_identity(str(model or ""))
         catalog = get_pricing(provider=provider, model=model if provider == "openrouter" else "", allow_live_fetch=False)
         rows = list(catalog.values()) if provider == "openrouter" else [catalog[model]] if model in catalog else []
         quoted = []

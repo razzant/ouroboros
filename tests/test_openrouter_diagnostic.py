@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import contextlib
-import io
+import os
 import threading
 from types import SimpleNamespace
-import urllib.request
 
+import httpx
 import pytest
 
+from ouroboros import openrouter_attribution as endpoint
 from supervisor import state
 
 
@@ -36,7 +37,7 @@ def sample(tmp_path, monkeypatch):
     monkeypatch.setattr(accounting, "usage_writer_snapshot", lambda *_a, **_k: dict(ledger))
     monkeypatch.setattr(accounting, "usage_breakdown", lambda *_a, **_k: dict(ledger))
     # Even a missing test double cannot reach a real provider.
-    monkeypatch.setattr(urllib.request, "urlopen", lambda *_a, **_k: pytest.fail("unexpected HTTP"))
+    monkeypatch.setattr(httpx, "get", lambda *_a, **_k: pytest.fail("unexpected HTTP"))
     yield ledger
     state.init(prior_root, prior_budget)
 
@@ -114,10 +115,20 @@ def test_failed_initialization_sample_rebaselines_later_instead_of_comparing_wit
     assert result["budget_drift_pct"] is None and result["budget_drift_alert"] is False
 
 
-def test_no_key_starts_no_thread_at_boot_or_crossing(sample, monkeypatch):
-    monkeypatch.delenv("OPENROUTER_API_KEY")
+@pytest.mark.parametrize("base_url", [
+    None, "https://openrouter.ai/api/v1//", "https://openrouter.ai/api/v1/example", "https://gateway.invalid/api/v1",
+])
+def test_no_key_or_ineligible_endpoint_starts_no_thread_at_boot_or_crossing(sample, monkeypatch, base_url):
+    if base_url is None:
+        monkeypatch.delenv("OPENROUTER_API_KEY")
+    else:  # a saved key beside an endpoint with no public total is not even read
+        monkeypatch.setattr(endpoint, "OPENROUTER_BASE_URL", base_url)
+        read = os.environ.get
+        monkeypatch.setattr(os.environ, "get", lambda name, *rest: pytest.fail("key read")
+                            if name == "OPENROUTER_API_KEY" else read(name, *rest))
+        assert state.check_openrouter_ground_truth() is None
     monkeypatch.setattr(state, "threading", SimpleNamespace(
-        Lock=threading.Lock, Thread=lambda **_kwargs: pytest.fail("no-key diagnostic started"),
+        Lock=threading.Lock, Thread=lambda **_kwargs: pytest.fail("ineligible diagnostic started"),
     ))
     assert state.init_state().quality == "current"
     assert state.update_budget_from_usage({}) is True
@@ -167,7 +178,7 @@ def test_busy_crossing_is_consumed_and_late_result_uses_its_paired_ledger(sample
 
 
 def test_request_uses_the_captured_key_even_if_settings_change_before_http(sample, monkeypatch):
-    queued, headers = [], []
+    queued, observed_headers = [], []
 
     class QueuedThread:
         def __init__(self, *, target, args, **_kwargs):
@@ -176,17 +187,18 @@ def test_request_uses_the_captured_key_even_if_settings_change_before_http(sampl
         def start(self):
             queued.append(self)
 
-    def fetch(request, **_kwargs):
-        headers.append(request.get_header("Authorization"))
-        return io.BytesIO(b'{"data": {"usage": 5000, "usage_daily": 50}}')
+    def fetch(url, *, headers: dict, **_kwargs):
+        observed_headers.append(headers["Authorization"])
+        return httpx.Response(200, json={"data": {"usage": 5000, "usage_daily": 50}},
+                              request=httpx.Request("GET", url))
 
     monkeypatch.setattr(state, "threading", SimpleNamespace(Lock=threading.Lock, Thread=QueuedThread))
-    monkeypatch.setattr(urllib.request, "urlopen", fetch)
+    monkeypatch.setattr(httpx, "get", fetch)
     assert state.update_budget_from_usage({}) is True
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key-B")
     request = queued.pop(0)
     request.target(*request.args)
-    assert headers == ["Bearer test-key-A"]
+    assert observed_headers == ["Bearer test-key-A"]
     rejected = state.load_state()
     assert rejected["session_total_snapshot"] == 1000.0
     assert "openrouter_last_check_at" not in rejected
@@ -196,7 +208,7 @@ def test_request_uses_the_captured_key_even_if_settings_change_before_http(sampl
     request = queued.pop(0)
     request.target(*request.args)
     result = state.load_state()
-    assert headers == ["Bearer test-key-A", "Bearer test-key-B"]
+    assert observed_headers == ["Bearer test-key-A", "Bearer test-key-B"]
     assert result["session_total_snapshot"] == 5000.0
     assert result["session_openrouter_key_fp"] == state._openrouter_key_fingerprint()
     assert result["budget_drift_pct"] is None
@@ -205,12 +217,15 @@ def test_request_uses_the_captured_key_even_if_settings_change_before_http(sampl
 def test_ground_truth_counts_the_keys_byok_consumption_like_the_ledger(monkeypatch):
     """The ledger books a BYOK reply at gateway charge + provider-billed share, so the key's
     side of the comparison is its credit usage plus its separately kept ``byok_usage``."""
-    monkeypatch.setattr(urllib.request, "urlopen", lambda *_a, **_k: io.BytesIO(
-        b'{"data": {"usage": 1.5, "usage_daily": 0.5, "byok_usage": 3.25, "byok_usage_daily": 1.25}}'))
+    data = {"usage": 1.5, "usage_daily": 0.5, "byok_usage": 3.25, "byok_usage_daily": 1.25}
+    urls = []
+    monkeypatch.setattr(endpoint, "OPENROUTER_BASE_URL", endpoint.PUBLIC_OPENROUTER_BASE_URL + "/")
+    monkeypatch.setattr(httpx, "get", lambda url, **_kwargs: urls.append(url) or httpx.Response(
+        200, json={"data": data}, request=httpx.Request("GET", url)))
     assert state.check_openrouter_ground_truth("test-key-A") == {"total_usd": 4.75, "daily_usd": 1.75}
-    monkeypatch.setattr(urllib.request, "urlopen", lambda *_a, **_k: io.BytesIO(
-        b'{"data": {"usage": 1.5, "usage_daily": 0.5, "byok_usage": null}}'))
+    data.update(byok_usage=None, byok_usage_daily=None)
     assert state.check_openrouter_ground_truth("test-key-A") == {"total_usd": 1.5, "daily_usd": 0.5}
+    assert urls == ["https://openrouter.ai/api/v1/auth/key"] * 2
 
 
 @pytest.mark.parametrize("changed", [
@@ -290,7 +305,7 @@ def test_fetch_failure_keeps_previous_observation_and_money(sample, monkeypatch,
     def unavailable(*_args, **_kwargs):
         raise OSError("network unavailable")
 
-    monkeypatch.setattr(urllib.request, "urlopen", unavailable)
+    monkeypatch.setattr(httpx, "get", unavailable)
     assert state.update_budget_from_usage({}) is True
     _settled(state._OPENROUTER_DIAGNOSTIC)
     result = state.load_state()

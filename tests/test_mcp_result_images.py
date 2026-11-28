@@ -258,7 +258,8 @@ def test_registered_screenshot_reaches_the_physical_request_as_pixels(mcp, monke
     messages, trace = _batch(mcp, [_row(result)])
     monkeypatch.setenv("OUROBOROS_IMAGE_INPUT_MODE", mode)
     with Recorder() as recorder:
-        llm = LLMClient(api_key="fixture-key", base_url=recorder.base_url)
+        monkeypatch.setattr("ouroboros.openrouter_attribution.OPENROUTER_BASE_URL", recorder.base_url)
+        llm = LLMClient(api_key="fixture-key")
         sent = _prepare_main_messages(messages, model="openrouter::fixture/vision", llm=llm, accumulated_usage={},
                                       drive_root=mcp.data, task_id=TASK, task_attempt=ATTEMPT, event_queue=None,
                                       use_local=False)

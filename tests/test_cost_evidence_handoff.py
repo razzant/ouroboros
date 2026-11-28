@@ -41,7 +41,7 @@ def _attempt(amount, knowledge="exact"):
 def test_attach_only_cash_reaches_actor_persisted_event_and_live_frame_once(
     tmp_path, monkeypatch, forbid_effects, attempts, summary, amount, estimated, partial, state, output_failure,
 ):
-    from ouroboros import review_execution, review_operation
+    from ouroboros import review_operation, review_session_custody
     from supervisor.events_budget import _handle_llm_usage
 
     monkeypatch.setattr("ouroboros.delegate_custody_usage._EMITTED_SESSION_USAGE", {})
@@ -54,14 +54,14 @@ def test_attach_only_cash_reaches_actor_persisted_event_and_live_frame_once(
     calls = _observe(monkeypatch, detail)
     _started(tmp_path, run_id="run-cash")
     run, ctx = _session_run(), _ctx(tmp_path)
-    if output_failure:
-        original = review_execution._full_session_text
+    if output_failure:  # the collector's own reader of the run's answers fails, as an unreadable daemon makes it
+        original = review_session_custody.full_session_answer
         def fail_output(*a, **kw):
             raise OSError("output temporarily unreadable")
-        monkeypatch.setattr(review_execution, "_full_session_text", fail_output)
+        monkeypatch.setattr(review_session_custody, "full_session_answer", fail_output)
         assert _collect(run, tmp_path, ctx)[1] == review_operation.DEFERRED
         assert ctx.event_queue.qsize() == 1  # terminal usage precedes the fallible output read
-        monkeypatch.setattr(review_execution, "_full_session_text", original)
+        monkeypatch.setattr(review_session_custody, "full_session_answer", original)
     actor, fact = _collect(run, tmp_path, ctx)
     assert fact == review_operation.COLLECTED
     assert actor["status"] == ("ok" if state == "succeeded" else "error")

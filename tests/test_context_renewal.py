@@ -176,7 +176,7 @@ def test_the_size_terminal_names_the_kinds_and_the_largest_unit_once(tmp_path):
     long_reply, short = {"role": "assistant", "content": "My long analysis. " * 1500}, {"role": "assistant", "content": "Short."}
     unit = next(u for u in cc.context_units([*head, long_reply], scope="dialogue") if u.start == len(head))
     text = terminal([*head, long_reply, short, _owner(OWNER_LATER)])
-    assert "could not make it fit (largest parts: review decisions ×4 ~" in text and ", my replies ×2 ~" in text
+    assert "largest parts: review decisions ×4 ~" in text and ", my replies ×2 ~" in text
     assert f"; largest single {unit.unit_id} ~{unit.context_size_tokens:,} by raw estimate of the current view)" in text
     text = terminal([*head, long_reply, _owner(OWNER_LATER)])
     assert f", my replies ({unit.unit_id}) ~{unit.context_size_tokens:,}" in text and "largest single" not in text

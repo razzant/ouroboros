@@ -5,6 +5,7 @@ Source invocation: python scripts/reconcile_openrouter_cost.py --attempt-id ID
 Repeat --attempt-id to select more rows. --fetch permits one bounded metadata GET
 per distinct ID with no retained price; --apply separately permits accounting.
 Neither flag implies the other. No flags means no network or monetary writes.
+Legacy endpoint confirmation only applies with --fetch and one --attempt-id.
 An existing usage.sqlite is required; this command never scans or imports history.
 """
 from __future__ import annotations
@@ -38,8 +39,7 @@ def _target() -> dict:
 
 
 def _target_for(row: dict) -> dict:
-    """The saved OpenRouter key the attempt was bought with (its recorded fingerprint), else the built-in one,
-    whose GET then refuses as credential_mismatch: a key that did not buy the row is never sent."""
+    """Select the saved matching key and route; a legacy route must be unambiguous."""
     from ouroboros import openrouter_cost as cost
     from ouroboros.llm_attempt import ConnectionUnavailable
     from ouroboros.llm_routing import resolve_target
@@ -52,8 +52,12 @@ def _target_for(row: dict) -> dict:
         builtin = {"provider": "openrouter", "base_url": "", "api_key": ""}
     binding = cost.generation_binding(row) or {}
     wanted = {key: binding.get(key) for key in ("endpoint", "credential_sha256")}
+    legacy = bool(binding) and not binding["endpoint"].endswith("/")
+    candidates = {}
     if cost.binding_for_target(builtin) == wanted:
         return builtin
+    if legacy and (recipient := cost.legacy_lookup_recipient(row, builtin)):
+        candidates[recipient] = builtin
     settings = _saved_settings()
     for added in connection_rows(settings.get(CONNECTIONS_KEY)):
         if added.get("kind") != "openrouter":
@@ -64,6 +68,10 @@ def _target_for(row: dict) -> dict:
             continue  # A turned-off or unknown key stays unsent.
         if cost.binding_for_target(target) == wanted:
             return target
+        if legacy and (recipient := cost.legacy_lookup_recipient(row, target)):
+            candidates[recipient] = target
+    if legacy:
+        return next(iter(candidates.values())) if len(candidates) == 1 else {}
     return builtin
 
 
@@ -107,10 +115,14 @@ def _custody(root: Path, row: dict) -> str | None:
     return None
 
 
-def reconcile_selected(root: Path, attempt_ids: list[str], *, fetch: bool = False, apply: bool = False) -> list[dict]:
+def reconcile_selected(root: Path, attempt_ids: list[str], *, fetch: bool = False, apply: bool = False,
+                       confirmed_legacy_recipient: str | None = None) -> list[dict]:
     """Addressed inspect → retained source → optional GET → optional CAS application."""
     from ouroboros import openrouter_cost as cost, usage_store
 
+    single = len(attempt_ids) == 1
+    if confirmed_legacy_recipient is not None and (not single or not fetch):
+        raise ValueError("legacy_confirmation_requires_one_attempt_and_fetch")
     root = root.resolve()
     outcomes = []
     for attempt_id in dict.fromkeys(attempt_ids):
@@ -133,28 +145,38 @@ def reconcile_selected(root: Path, attempt_ids: list[str], *, fetch: bool = Fals
                 continue
             receipt = cost.read_retained_receipt(root, row)
             outcome["receipt_available"] = receipt is not None
+            binding = cost.generation_binding(row)
+            legacy = bool(binding) and not binding["endpoint"].endswith("/")
+            eligible = row["state"] in {"dispatched", "unresolved", "settled"}
             if not fetch and not apply:
-                outcomes.append({**outcome, "status": "inspect", "binding_available": cost.generation_binding(row) is not None,
+                if single and legacy and receipt is None and row.get("cost_final") is not True and eligible:
+                    if not _custody(root, row) and (recipient := cost.legacy_lookup_recipient(row, _target_for(row))):
+                        outcome["legacy_endpoint_candidate"] = recipient
+                outcomes.append({**outcome, "status": "inspect", "binding_available": binding is not None,
                                  "receipt_cost_usd": receipt.get("cost_usd") if receipt else None})
                 continue
             blocked = _custody(root, row)
             if blocked:
                 outcomes.append({**outcome, "status": blocked})
                 continue
-            if row["state"] not in {"dispatched", "unresolved", "settled"}:
+            if not eligible:
                 outcomes.append({**outcome, "status": "ineligible"})
                 continue
             if receipt is None and fetch:
                 if row.get("cost_final") is True:
                     outcomes.append({**outcome, "status": "already_final"})
                     continue
-                receipt = cost.fetch_generation_receipt(root, row, _target_for(row))
+                if legacy and not single:
+                    outcomes.append({**outcome, "status": "legacy_endpoint_unverified"})
+                    continue
+                receipt = cost.fetch_generation_receipt(root, row, _target_for(row),
+                                                        confirmed_legacy_recipient=confirmed_legacy_recipient)
             if receipt is None:
                 outcomes.append({**outcome, "status": "receipt_unavailable"})
                 continue
             if receipt.get("status") != "price":
-                outcomes.append({**outcome, **{key: receipt[key] for key in ("status", "status_code", "retry_after")
-                                             if key in receipt}})
+                outcomes.append({**outcome, **{key: receipt[key] for key in (
+                    "status", "status_code", "retry_after", "legacy_endpoint_candidate") if key in receipt}})
                 continue
             outcome.update(receipt_available=True, receipt_cost_usd=receipt["cost_usd"])
             if apply:
@@ -185,10 +207,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--data-root", type=Path, help="existing data root; defaults to OUROBOROS_DATA_DIR")
     parser.add_argument("--fetch", action="store_true", help="permit one bounded generation GET per selected ID")
     parser.add_argument("--apply", action="store_true", help="apply retained exact receipts through accounting")
+    parser.add_argument("--confirm-legacy-endpoint", action="append", metavar="URL",
+                        help="confirm the exact previewed legacy GET address for a single attempt with --fetch")
     args = parser.parse_args(argv)
+    confirmation = args.confirm_legacy_endpoint
+    if confirmation is not None and (len(confirmation) != 1 or len(args.attempt_id) != 1 or not args.fetch):
+        parser.error("--confirm-legacy-endpoint must be supplied once with one --attempt-id and --fetch")
     from ouroboros import config
 
-    outcomes = reconcile_selected(args.data_root or config.DATA_DIR, args.attempt_id, fetch=args.fetch, apply=args.apply)
+    outcomes = reconcile_selected(args.data_root or config.DATA_DIR, args.attempt_id, fetch=args.fetch, apply=args.apply,
+                                  confirmed_legacy_recipient=confirmation[0] if confirmation else None)
     print(json.dumps({"fetch": args.fetch, "apply": args.apply, "outcomes": outcomes}, sort_keys=True))
     return 0 if all(row["status"] in {"inspect", "retained", "applied", "duplicate", "already_final"}
                     for row in outcomes) else 1

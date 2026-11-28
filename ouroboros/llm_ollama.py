@@ -211,6 +211,11 @@ def _version_number(doc):
 
 class OllamaUpgradeRequired(OllamaRouteUnsettledError):
     code, kind, retryable = "ollama_guard_unavailable", "bad_request", False
+    route_withheld = True  # nothing was sent: its upgrade sentence is the owner's way out (``loop_transport.note_withheld_route``)
+
+    def __init__(self, message: str):
+        super().__init__(message)
+        self.route_caution = message
 
 
 # Wire fact (External facts, docs/development/02-naming-and-boundaries.md): the lower bound 0.12.6 comes
@@ -398,6 +403,7 @@ def _load_window(target, requested, *, sizing_only=False):
         error = OllamaRouteUnsettledError(
             "Ollama did not state the selected model's context maximum. Pull the model or use Auto in Settings.")
         error.code, error.kind, error.retryable = "ollama_window_unavailable", "bad_request", False
+        error.presend_guidance = str(error)
         raise error
     target["ollama_thinking_mode"] = record.get("thinking_mode")
     window = min(requested, record.get("maximum") or 0)

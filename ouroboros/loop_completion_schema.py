@@ -253,6 +253,70 @@ def resolve_completion_selection(tools: Any, limit_ctx: Any, content: Any, *, em
                                                         emit_progress=emit_progress)
 
 
+def drain_before_completion(tools: Any, ctx: Any, *, pending_candidate: bool, drain=None) -> dict:
+    """Round-top mail comes before either a retained prose answer or its saved tool tail."""
+    from ouroboros.delivery_seal import _release_for_owner_followup
+    from ouroboros.loop_delivery import _arm_delivery_control, _void_presence_completion, observe_completion_hold
+    from ouroboros.loop_messages import _append_or_merge_user_message
+    from ouroboros.loop_round_limits import _drain_incoming_messages
+
+    live = tools._ctx
+    staged = getattr(live, "_completion_request", None)
+    selected = getattr(live, "_completion_selected", None)
+    controls = (drain or _drain_incoming_messages)(ctx.messages, ctx.incoming_messages, ctx.drive_root, ctx.task_id,
+        ctx.event_queue, ctx.owner_msg_seen, owner_ctx=live, defer_content_ack=True, place_live_runs=True)
+    candidate = getattr(live, "_delivery_candidate", None)
+    if pending_candidate and controls.get("owner_carried_addressed") and candidate is not None:
+        candidate.finalization_control = "owner_revision_required"
+    if not controls.get("restored_owner_input_changed") or not (
+            pending_candidate or selected or isinstance(staged, dict) and not staged.get("reply_later")):
+        if controls.get("restored_owner_input_changed") and candidate is None:
+            live._restored_owner_revision = None  # nothing prepared waits to be revised (``ends_before_revision``)
+        return controls
+
+    live._completion_request = live._completion_selected = None
+    live._completion_conflict = live._presence_completion_accepted = False
+    _void_presence_completion(live, ctx.messages)
+    if candidate is not None:
+        candidate.finalization_control = "owner_revision_required"
+    if not pending_candidate or controls.get("agent_note"):  # neither reaches the restored candidate's hold in the loop
+        _release_for_owner_followup(live, ctx.llm_trace)
+        if selected or getattr(candidate, "control_episode_seen", False):
+            _arm_delivery_control(tools, ctx, ctx.llm_trace, control="owner_revision_required")
+        else:
+            _append_or_merge_user_message(ctx.messages, "[SYSTEM NOTICE] Completion held: My human wrote after this "
+                "answer was prepared. Consider their update before selecting an answer again.", slot=live)
+        observe_completion_hold(tools, ctx, "resume" if pending_candidate else "selection", "owner_input_changed")
+    return controls
+
+
+RECOVERED_REVISION_NOTICE = "⚠️ The task stopped before it could revise its answer using your recovered clarification."
+
+
+def append_ordinary_tool_reply(tool_ctx: Any, messages: list, reply: dict) -> None:
+    """Keep the last visible tool-round draft (including a batch that did not start), never as a selected answer."""
+    from ouroboros.llm_messages import shown_content
+    from ouroboros.loop_messages import _visible_round_text
+
+    row = dict(reply, role=reply.get("role", "assistant"))
+    messages.append(row)
+    if getattr(tool_ctx, "_restored_owner_revision", None) is not None:
+        draft = _visible_round_text(shown_content(row), strip=False)
+        if draft.strip():
+            tool_ctx._recovered_tool_draft = draft
+
+
+def ends_before_revision(tool_ctx: Any, candidate: Any, reason_code: str, deadline_ts: Any = None) -> bool:
+    """Whether a rail ends at the deadline while recovered owner input still waits for the answer prepared before it to
+    be revised: the live candidate predates that input, or none is left beside a selection it voided. Then the deadline
+    buys no further call and the host's notice stands for the older words; an answer prepared since ends the wait."""
+    from ouroboros.deadline_utils import owner_deadline_exhausted
+
+    revision = getattr(tool_ctx, "_restored_owner_revision", None)
+    return revision is not None and (candidate is None or candidate.evidence_revision < revision) and (
+        reason_code in {"deadline_local", "finalization_grace"} or owner_deadline_exhausted(deadline_ts=deadline_ts))
+
+
 def fixed_arguments(ctx: Any) -> list[str]:
     """The selection arguments the ceiling fixes on this schedule's door: a fixed report is never the author's act.
     Any other frozen binding (the older call's ``outcome``) is applied at dispatch like a Presence call's."""

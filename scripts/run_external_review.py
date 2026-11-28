@@ -56,7 +56,8 @@ if str(REPO) not in sys.path:
 from ouroboros.preflight_receipts import capture_executing_source_baseline  # noqa: E402
 
 capture_executing_source_baseline()
-from ouroboros.openrouter_attribution import OPENROUTER_APP_HEADERS  # noqa: E402
+from ouroboros.openrouter_attribution import (  # noqa: E402
+    OPENROUTER_APP_HEADERS, PUBLIC_OPENROUTER_BASE_URL, is_public_openrouter_api, openrouter_base_url)
 # Stdlib-only leaves: nothing may import ``ouroboros.config`` before isolation.
 from ouroboros.review_run_isolation import (  # noqa: E402
     PINNED_PANEL_KEYS, isolate_review_data, parse_run_cap, retire_comma_lists, run_cap_from_env)
@@ -186,8 +187,7 @@ def _settings_document(*, warn: bool = True) -> tuple[dict | None, str]:
 
 
 def _load_settings_into_env() -> None:
-    """Load data/settings.json scalars into env; never print secret values. The subagent catalog rides no
-    environment (``config.SETTINGS_KEYS_NOT_EXPORTED_TO_ENV``): ``_review_view`` carries the panel."""
+    """Load scalars without logging secrets; ``_review_view`` carries the catalog."""
     from ouroboros.settings_integrity import SettingsDocumentUnknown
 
     try:
@@ -212,7 +212,8 @@ def _load_settings_into_env() -> None:
                 os.environ.pop(key, None)
 
     def _fallback(env_name: str, prefix: str) -> None:
-        if os.environ.get(env_name, "").strip():
+        if os.environ.get(env_name, "").strip() or (
+                prefix == "openrouter" and not is_public_openrouter_api(openrouter_base_url())):
             return
         f1 = _keys_file()
         if f1 is None:
@@ -389,20 +390,19 @@ def _openrouter_pool() -> list[tuple[str, str]]:
 
 
 def _probe_model_for_key(token: str, model: str) -> tuple[bool, str]:
-    """One-token completion on the EXACT reviewer model.
-
-    `limit_remaining` alone is documented to lie (a ToS-blocked or nearly drained key
-    passes it and then 403s/starves the real panel), so a key is healthy only after the
-    actual model answered through it, paid in an isolated review's own run-capped ledger.
-    """
+    """Probe the exact reviewer model; balance alone does not prove access."""
     import httpx
 
     from ouroboros import llm_probe, usage_accounting
 
+    if not is_public_openrouter_api(openrouter_base_url()):
+        return False, "public_openrouter_key_probe_unavailable"
+
     def send(payload: dict) -> httpx.Response:
-        response = httpx.post("https://openrouter.ai/api/v1/chat/completions", json=payload, timeout=60,
+        response = httpx.post(PUBLIC_OPENROUTER_BASE_URL + "/chat/completions", json=payload, timeout=60,
+                              follow_redirects=False,
                               headers={"Authorization": f"Bearer {token}", **OPENROUTER_APP_HEADERS})
-        if response.status_code != 200:  # no completion: the ledger keeps its money unknown
+        if response.status_code != 200:  # charge unknown
             raise httpx.HTTPStatusError("model probe refused", request=response.request, response=response)
         return response
 
@@ -410,7 +410,7 @@ def _probe_model_for_key(token: str, model: str) -> tuple[bool, str]:
     try:
         response = send(payload) if run_cap_from_env() is None else llm_probe.accounted_one_shot(
             {"provider": "openrouter", "resolved_model": model, "processing_preference": ""}, payload, send,
-            source="review_key_probe")  # no run cap: the operator lane, whose review ledger is not created yet
+            source="review_key_probe")  # uncapped operator probes have no ledger yet
     except usage_accounting.UsageAccountingError:  # the run cap's refusal or custody, never a key's
         raise
     except httpx.HTTPStatusError as exc:
@@ -433,15 +433,14 @@ def _openrouter_key_health(
     probe_all_models: bool = False,
     probe_models: list[str],
 ) -> tuple[bool, str]:
-    """Probe `limit_remaining`, then the exact reviewer model. (healthy, detail)."""
+    """Check the key limit, then probe the reviewer model."""
+    if not is_public_openrouter_api(openrouter_base_url()):
+        return False, "public_openrouter_key_probe_unavailable"
     try:
         import httpx
 
-        response = httpx.get(
-            "https://openrouter.ai/api/v1/key",
-            headers={"Authorization": f"Bearer {token}"},
-            timeout=15,
-        )
+        response = httpx.get(PUBLIC_OPENROUTER_BASE_URL + "/key", headers={"Authorization": f"Bearer {token}"},
+                             timeout=15, follow_redirects=False)
     except Exception as exc:
         return False, f"probe_error:{type(exc).__name__}"
     if response.status_code == 403:
@@ -459,13 +458,10 @@ def _openrouter_key_health(
             return False, "unreadable_limit"
         if remaining < _OPENROUTER_MIN_REMAINING_USD:
             return False, f"remaining_below_${_OPENROUTER_MIN_REMAINING_USD:g}"
-    models = list(probe_models)
-    if not models:
+    if not probe_models:
         return True, "limit_ok_no_probe_model"
-    if not probe_all_models:
-        models = models[:1]
     details: list[str] = []
-    for model in models:
+    for model in probe_models if probe_all_models else probe_models[:1]:
         healthy, detail = _probe_model_for_key(token, model)
         details.append(detail)
         if not healthy:
@@ -480,7 +476,8 @@ def _select_healthy_openrouter_key(
     probe_models: list[str],
 ) -> bool:
     """Pick the first healthy key from the allowed pool (values never printed)."""
-    pool = _openrouter_pool()
+    public = is_public_openrouter_api(openrouter_base_url())
+    pool = _openrouter_pool() if public else []  # a gateway never enumerates the public pool
     for name, token in pool:
         healthy, detail = _openrouter_key_health(
             token,
@@ -491,8 +488,9 @@ def _select_healthy_openrouter_key(
         if healthy:
             os.environ["OPENROUTER_API_KEY"] = token
             return True
-    message = ("no healthy OpenRouter key in the allowed pool; fix keys and rerun (exit 3 class)"
-               if pool else "no OpenRouter key candidates found")
+    message = ("no healthy OpenRouter key in the allowed pool; fix keys and rerun (exit 3 class)" if pool
+               else "no OpenRouter key candidates found" if public
+               else "public OpenRouter key probes are unavailable: the built-in endpoint is not public /api/v1")
     if required:
         raise RuntimeError(message)
     print(f"WARN: {message}.", file=sys.stderr)

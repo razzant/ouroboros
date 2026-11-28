@@ -266,10 +266,13 @@ def _typed_facts_from(source: Any, get: Any) -> Dict[str, Any]:
 
 def _plan_row_from_actor(actor: Dict[str, Any], slot: Any) -> dict:
     usage = actor.get("usage") or {}
+    provenance = usage.get("verdict_provenance") or {}
     text = actor.get("raw_text") or ""
     error = actor.get("error") or ""
     if actor.get("status") not in {"ok", "empty"} and not error:
         error = str(actor.get("status") or "review failed")
+    if not text and not error and provenance.get("raw_transcript_gap"):  # beside its earlier report, kept as evidence
+        error = f"the reply could not be read whole ({provenance['raw_transcript_gap']})"
     session = slot_is_session(slot) if slot is not None else False
     physical_attempt_state = str(
         usage.get("physical_attempt_state")
@@ -310,6 +313,10 @@ def _plan_row_from_actor(actor: Dict[str, Any], slot: Any) -> dict:
         "error": error or None,
         "prompt_ref": actor.get("prompt_ref") or {},
         "response_ref": actor.get("response_ref") or {},
+        "earlier_report": ("observed" if provenance.get("earlier_transcript_sha256") else
+                           "unavailable" if provenance.get("earlier_transcript_gap") or provenance.get("earlier_transcript_unknown") else ""),
+        "earlier_report_gap": str(provenance.get("earlier_transcript_gap") or provenance.get("earlier_transcript_unknown") or ""),
+        "ask_answer_framed": provenance.get("ask_answer_framed") is True,
         "tokens_in": usage.get("prompt_tokens", 0),
         "tokens_out": usage.get("completion_tokens", 0),
         "cost": reported_review_cost(usage),

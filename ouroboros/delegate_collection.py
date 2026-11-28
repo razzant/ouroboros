@@ -312,24 +312,42 @@ def _emit_session_usage(root, entry, summary, observed, attempt_id):
         log.warning("Delegated usage event unavailable for %s", entry.run_id, exc_info=True)
 
 
-def _retain_output(root, entry, detail, gateway, staging_task_id="", output_authority=None):
-    from ouroboros.delegate_output import retain_terminal_bytes, _resolve_full_primary_output
+def earlier_answer_owed(entry, full):
+    """A published, bound whole final can still owe this one explicit read of its earlier answer."""
+    from ouroboros.delegate_output import earlier_read_retry
+
+    return (not output_owed(entry) and isinstance(full, dict) and not full.get("content_withheld")
+            and full.get("run_id") == entry.run_id and full.get("state") == entry.terminal_state == "succeeded"
+            and earlier_read_retry(full.get("primary_output")) == "transient")
+
+
+def _retain_output(root, entry, detail, gateway, staging_task_id="", output_authority=None, *, retained=None):
+    from ouroboros.delegate_output import refresh_terminal_primary, retain_terminal_bytes
+    from ouroboros.gateways.claudexor import SHORT_POLL_TIMEOUT_SEC
     from ouroboros.tools.delegate_terminal_evidence import resolved_terminal_payload
 
-    full = retained_payload(root, entry, require_complete=False)
+    full = retained if retained is not None else retained_payload(root, entry, require_complete=False)
     if full is None or full.get("content_withheld") or _content_withheld(detail):
         # A legacy row has no captured grant, and a content-withheld Stop stub must never be
         # promoted to complete by reusing its empty primary_output.
         authority = _shape(entry) if entry.access or output_authority is None else output_authority
-        full, complete, disclosure = resolved_terminal_payload(entry.run_id, detail, authority, entry, gateway)
+        full, complete, disclosure = resolved_terminal_payload(entry.run_id, detail, authority, entry, gateway,
+                                                               timeout_sec=SHORT_POLL_TIMEOUT_SEC)
     else:
-        # The same observed terminal already has an exact presentation source.
-        # Retrying its missing output does not re-derive its grant/containment.
-        full["primary_output"], complete, disclosure = _resolve_full_primary_output(
-            gateway, entry.run_id, full.get("primary_output"))
-        full.pop("primary_output_full", None)
+        # The same observed terminal already has an exact presentation source. Retrying what it still owes (the
+        # final's whole text, an earlier answer whose read failed for now) does not re-derive its grant/containment;
+        # a final already whole keeps the disclosure of how it was verified.
+        previous = full.get("primary_output")
+        primary, complete, disclosure = refresh_terminal_primary(
+            gateway, entry.run_id, detail, previous, timeout_sec=SHORT_POLL_TIMEOUT_SEC,
+            disclosure=full.get("primary_output_full"))
+        if retained is not None and primary == previous:
+            return {"complete": True, "published": True, "retry": ""}  # no new bytes, even for a new reader
+        full["primary_output"] = primary
     if disclosure is not None:
         full["primary_output_full"] = disclosure
+    # An earlier read still owed leaves the final complete. No reader can use the
+    # updated primary until its artifact and publication have both been confirmed.
     text = json.dumps(full, ensure_ascii=False, indent=2)
     artifact = retain_terminal_bytes(root, staging_task_id or entry.task_id, entry.run_id, text, text.encode("utf-8"))
     if artifact is None:
@@ -358,13 +376,16 @@ def directory_discard_owed(entry) -> bool:
 def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = None,
                      allow_review: bool = False, staging_task_id: str = "", stopped=None, failures=None,
                      output_authority=None, recapture=False, generation=GENERATION, background=False,
-                     output_retry=False, gateway_factory=None) -> dict:
+                     output_retry=False, gateway_factory=None, earlier_reader=None) -> dict:
     """One result-owner entry for foreground collection and the body, including recovered debt.
 
     A contending caller reads committed facts; it never times out an integration
     or evicts a live collector. No queue/root/money lock is held at this entry.
     ``output_retry`` is an explicit wait: owed output and money retry even when this generation's
     attempt already ran; capture and named evidence still follow ``collection_due``.
+    ``earlier_reader`` attaches, where no gateway is in hand, for the one read a whole final may still owe (its
+    earlier answer's): that gateway serves the output's retention alone, never capture, evidence or a disposition.
+    A pass attaches to the run's engine at most once: when ``gateway_factory`` was already tried, its answer stands.
     """
     from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
     from ouroboros.delegate_continuation import disposition_refusal
@@ -392,7 +413,7 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
     capture, accepted, transient = None, False, False
     retention = {}
     errors = []
-    owned_gateway = None
+    owned_gateway = earlier_gateway = None
     try:
         entry = current.run(root, run_id)
         if entry is None:
@@ -405,23 +426,37 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
                or (discard_owed and entry.patch_captured
                    and (gateway is not None or (output_retry and gateway_factory is not None)))
                or collection_due(entry, generation=generation, recapture=recapture))
-        if not due and not (output_retry and (output_owed(entry) or not entry.settled)):
+        # Reread the publication under the lock: an intervening successful read
+        # or a failed COLLECTION_ATTEMPTED write cannot decide this retry.
+        final_owed = output_owed(entry)
+        retained = retained_payload(root, entry) if output_retry and not final_owed else None
+        earlier_only = earlier_answer_owed(entry, retained)
+        if not due and not (output_retry and (final_owed or earlier_only or not entry.settled)):
             return {"status": "pending" if collection_pending(entry) else "collected",
                     "workspace_capture": capture_projection(root, entry, reader_task_id=staging_task_id), "errors": []}
         output_attempt = entry.collection_attempt.get("output") or {}
-        retry_output = output_owed(entry) and (output_retry or recapture or not output_attempt
+        retry_final = final_owed and (output_retry or recapture or not output_attempt
             or output_attempt.get("terminal_sha") != entry.terminal_source.get("sha256")
             or (output_attempt.get("retry") == "transient" and output_attempt.get("generation") != generation))
-        if (gateway is None and gateway_factory is not None
-                and (retry_output or (due and discard_owed)
-                     or (not background and not prepared and capture_required(entry)))):
+        retry_output = earlier_only or retry_final
+        attached = (gateway is None and gateway_factory is not None
+                    and (retry_final or (due and discard_owed)
+                         or (not background and not prepared and capture_required(entry))))
+        if attached:
             try:  # the run's own engine (``execution_domain``), else the caller's discovery
                 owned_gateway = gateway = run_gateway(entry, gateway_factory)
             except Exception:
                 pass  # Retained output, local capture and money do not require transport.
+        if earlier_only and gateway is None:
+            try:  # only an earlier answer's read is owed: with no transport to take it, it stays owed
+                earlier_gateway = (run_gateway(entry, earlier_reader)
+                                   if earlier_reader is not None and not attached else None)
+            except Exception:
+                pass
+            retry_output = earlier_gateway is not None
         retry_capture = recapture or legacy_cap(entry) or (entry.collection_attempt.get("generation") != generation
             and (entry.named_evidence.get("retry") == "transient" or entry.capture_job.get("retry") == "transient"))
-        if (background and retry_output and gateway is not None and entry.collection_attempt
+        if (background and retry_final and gateway is not None and entry.collection_attempt
                 and entry.collection_attempt.get("generation") != generation):
             # One new body may refresh owed output. Money alone never needs engine I/O.
             from ouroboros.gateways.claudexor import SHORT_POLL_TIMEOUT_SEC
@@ -450,7 +485,8 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
                 _collection_failure(entry, "observation", exc, failures)
         if retry_output:
             try:
-                retention = _retain_output(root, entry, detail, gateway, staging_task_id, output_authority)
+                retention = _retain_output(root, entry, detail, gateway if gateway is not None else earlier_gateway,
+                                           staging_task_id, output_authority, retained=retained if earlier_only else None)
             except Exception as exc:
                 errors.append(f"output:{type(exc).__name__}")
                 retention = {"retry": failure_retry(exc)}
@@ -458,8 +494,9 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
             else:
                 if failures is not None:
                     failures.pop("output", None)
-            output_attempt = {"terminal_sha": entry.terminal_source.get("sha256"),
-                              "generation": generation, "retry": retention.get("retry", "")}
+            if retry_final:
+                output_attempt = {"terminal_sha": entry.terminal_source.get("sha256"), "generation": generation,
+                                  "retry": retention.get("retry", "")}
         transient |= output_attempt.get("retry") == "transient"
         entry = current.run(root, run_id)
         closing = stopped is not None and stopped()
@@ -520,7 +557,7 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
             named = fresh.named_evidence
             retry = ("transient" if closing or transient or not fresh.settled
                      or named.get("retry") == "transient" else "changed_input" if output_owed(fresh) else "")
-            if due or retry_output:
+            if due or retry_final:
                 record_attempt(root, fresh, generation=generation, retry=retry, errors=errors, output=output_attempt)
             shown = capture
             if capture and not is_in_place_run(fresh) and fresh.resource_ref.get("workspace_kind") != "directory":
@@ -539,8 +576,9 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
         if background and capture and capture.get("status") == "pending":
             from ouroboros.maintenance import child
             child.request()  # Its zero-wait lookup must follow our final store publication.
-        if owned_gateway is not None:
-            owned_gateway.close()
+        for opened in (owned_gateway, earlier_gateway):
+            if opened is not None:
+                opened.close()
 
 
 def retained_payload(root, entry, *, require_complete: bool = True) -> dict | None:

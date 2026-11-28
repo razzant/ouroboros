@@ -62,9 +62,12 @@ from ouroboros.review_session_custody import (
     recorded_review_shape,
     review_recovery_facts, continuation_send_admitted, rejoin_recorded_review,
     continuation_send_source, refuse_budget_pausing_send, continuation_held,
-    join_recorded_review_continuation, stopped_review_failure, full_session_text as _full_session_text,
+    join_recorded_review_continuation, stopped_review_failure, full_session_answer,
 )
-from ouroboros.review_session_preparation import prepare_review_session_request, render_review_session_prompt
+from ouroboros.review_session_preparation import (
+    prepare_review_session_request, render_review_session_prompt, sent_review_output_schema,
+)
+from ouroboros.review_seat_outcome import contract_parts
 from ouroboros.review_session_usage import (review_event_identity, session_custody_attribution,
                                              session_failure_identity, session_invocation_fields, session_usage_facts, session_usage_chain,
                                              combined_session_usage as _combined_session_usage)
@@ -542,9 +545,8 @@ def review_session_output_schema(surface: str, shape: str = "") -> Optional[Dict
     """The session verdict schema, shaped to the SURFACE's own clean contract.
 
     The shared schema admits ``{"findings": []}`` — the honest clean verdict for an
-    ordinary advisory reviewer. Skill Review's matrix contract requires all checklist
-    rows (PASS included): its schema demands ``minItems: 1`` and the downstream parser
-    still verifies exact item coverage. The commit gate's ``two_part`` shape asks for
+    ordinary advisory reviewer. Skill Review's structured findings schema has
+    ``minItems: 1``; its plain contract also accepts ``[]``. The commit gate's ``two_part`` shape asks for
     contract B's one object; a ``report`` surface for NO schema — its prose passes verbatim.
     ``shape`` is the request's own when it names one (``triad_review.request_output_shape``).
     """
@@ -563,13 +565,11 @@ def review_session_output_schema(surface: str, shape: str = "") -> Optional[Dict
     shaped["properties"]["findings"]["minItems"] = 1
     return shaped
 
-# Verdict canonicalization lives in its own module (altitude, P7): both the
-# session route and the native tool-round route consume it.
 from ouroboros.review_verdict_extraction import (  # noqa: F401 — re-exported seam surface
     _EXTRACT_MAX_CHARS,
     _extract_verdict_via_light_model,
     _strictly_parseable,
-    canonicalize_session_verdict,
+    canonicalize_session_verdict, successful_ask_answer, verdict_disclosure,
 )
 
 
@@ -721,7 +721,6 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                 raise ReviewRouteUnavailable(
                     f"delegated review session has no configured session route ({REVIEW_SESSION_ROUTE_ENV} / "
                     "OUROBOROS_SUBAGENT_HARNESS are empty or `off`)", code="session_route_unconfigured")
-            project_id, existing_project, key, schema_asked = "", "", "", False
         if invocation.reconcile_only and not recovering:
             raise ReviewRouteUnavailable("the exact delegated review invocation is no longer available for "
                 "reconciliation; refusing to start a second paid run", code="review_custody_lost")
@@ -888,22 +887,24 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
             checking["evidence"] = checking.get("legacy_capture_gap") or terminal_seat_evidence(custody_drive, task_id,  # a gap: never an old receipt
                 str(invocation.operation_id or ""), detail, hold=run_state != "succeeded" and bool(summary.get("resumable") or detail.get("resumable")))
         settlement = custody.settle_run(custody_drive, gateway, entry, detail)
-        if run_state != "succeeded":
-            state.pop("pending_invocation_id", None)
-            state.pop("delegated_run_id", None)
-            raise stopped_review_failure(gateway, run_id, detail, summary)
-        text = _full_session_text(gateway, run_id, detail, checkpoint=(custody_drive, entry, invocation.answer_binding if custody_durable else None))
-        spend, estimated, combined_summary = _combined_session_usage(custody, stopped_details, detail)
-        thread_receipt: Dict[str, Any] = {}
-        if use_thread:
-            thread_receipt, thread_id, turn_id = _session_thread_receipt(gateway, thread_id, run_id, turn_id, route, observed,
-                continued=bool(continuations), run_names=custody.held_run_names(detail, run_id))
+        if run_state == "succeeded":
+            text, earlier = full_session_answer(gateway, run_id, detail, checkpoint=(custody_drive, entry, invocation.answer_binding if custody_durable else None), timeout_sec=poll_deadline - time.monotonic())
+            spend, estimated, combined_summary = _combined_session_usage(custody, stopped_details, detail)
+            thread_receipt: Dict[str, Any] = {}
+            if use_thread:
+                thread_receipt, thread_id, turn_id = _session_thread_receipt(gateway, thread_id, run_id, turn_id, route, observed,
+                    continued=bool(continuations), run_names=custody.held_run_names(detail, run_id))
         state.pop("pending_invocation_id", None)
         state.pop("delegated_run_id", None)
+        if run_state != "succeeded":
+            raise stopped_review_failure(gateway, run_id, detail, summary)
         return {
             "run_id": run_id, "thread_id": thread_id, "turn_id": turn_id, "thread_receipt": thread_receipt,
-            "profile_continuity_receipt": thread_receipt.get("profile_continuity") or {}, "text": text,
+            "profile_continuity_receipt": thread_receipt.get("profile_continuity") or {}, "earlier_assistant_output": earlier,
+            "text": text, "ask_answer_framed": bool(text and successful_ask_answer(detail, run_id)),
+            "answer_read_invocation_id": entry.invocation_id if custody_durable else "",
             "conformance": str(summary.get("outputConformance") or "").strip().lower(), "schema_asked": schema_asked,
+            "sent_output_schema": sent_review_output_schema(run_request),
             "custody_durable": custody_durable, "idempotent_recovery": recovering,
             "late_success_accepted": late_success, "settlement": settlement,
             "review_source_delivery": delivery_facts, "review_continuations": continuations,
@@ -914,10 +915,9 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                                          summary=summary, attempt_execution=attempt_execution,
                                          combined_summary=combined_summary, previous=session_usages),
             "spend": spend, "spend_estimated": estimated,
-            # D22/D29 applied facts are verbatim telemetry, never inferred.
+            # Applied account/access are verbatim telemetry; request echo is not proof.
             "applied_profile": observed.get("profile_id", ""),
             "auth_route_receipt": summary.get("authRoute") or {},
-            # Only effectiveAccess witnesses applied access; request echo is insufficient.
             "applied_access": str(summary.get("effectiveAccess") or ""),
             "requested_access": shape.access, "checking_evidence": checking.get("evidence") or {},
         }
@@ -1230,7 +1230,12 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
         super().__init__(assignment, llm=llm)
         self._session_prompt: Optional[str] = None
         self._raw_transcript: Optional[str] = None
+        self._earlier_assistant_output: dict = {}
+        self._paired_verdict: Optional[ReviewAttemptResult] = None
+        self._sent_output_schema: Optional[dict] = None
+        self._answer_read_invocation_id = ""
         self._conformance_passed = False
+        self._ask_answer_framed = False
         self._run_id = ""
         self._session_usage: Dict[str, Any] = {}
         self._deltas: List[Dict[str, Any]] = []
@@ -1374,10 +1379,10 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
         facts = run_delegated_review_session(prompt=prompt, root=root, custody_drive=drive, invocation=invocation)
         self._run_id = facts["run_id"]
         conformance = facts["conformance"]
-        self._conformance_passed = conformance == "passed"
-        # Array/object surfaces REQUEST the structured verdict; a report surface
-        # asks for no schema, so neither its absence nor its non-conformance is
-        # a landing of any reason.
+        self._sent_output_schema = facts.get("sent_output_schema")
+        self._conformance_passed = conformance == "passed" and self._sent_output_schema != {}
+        self._ask_answer_framed = facts.get("ask_answer_framed") is True
+        # No schema was requested for prose reports; its absence is not a downgrade.
         schema_requested = review_session_output_schema(request.surface, request_output_shape(request)) is not None
         if schema_requested and not facts["schema_asked"]:
             # An effective transport that cannot carry the schema is a landing
@@ -1451,41 +1456,40 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
         # PAID EVIDENCE: the transcript always feeds the parser whole. A profile
         # continuity `cannot_verify` is telemetry, never a reason to blank it.
         self._raw_transcript = facts["text"]
+        self._earlier_assistant_output = facts.get("earlier_assistant_output") or {}
+        self._answer_read_invocation_id = str(facts.get("answer_read_invocation_id") or "")
 
     def _verdict_result(self, force_extraction: bool = False) -> ReviewAttemptResult:
+        if self._paired_verdict is not None:
+            return self._paired_verdict  # no second Light send for the same two source texts
         text = self._raw_transcript or ""
         if text.strip() and self.answer_observer:
             self.answer_observer()
+        request, slot = self.assignment.request, self.assignment.slot
         canonical, method, extraction_usage = canonicalize_session_verdict(
             text,
             conformance_passed=self._conformance_passed and not force_extraction,
             contract=self._output_contract(),
             llm=self.llm,
-            deadline_at=getattr(self.assignment.request, "deadline_at", "") or "",
-            transport_timeout_sec=getattr(self.assignment.slot, "transport_timeout_sec", None),
-            shape=request_output_shape(self.assignment.request),
+            deadline_at=getattr(request, "deadline_at", "") or "",
+            transport_timeout_sec=getattr(slot, "transport_timeout_sec", None),
+            shape=request_output_shape(request),
+            earlier_assistant_output=self._earlier_assistant_output,
+            parts=tuple(contract_parts(request, slot)),
+            severity_policy=(request.policy or {}).get("severity_policy"),
+            ask_answer_framed=self._ask_answer_framed,
+            output_schema=self._sent_output_schema,
         )
-        usage = dict(self._session_usage)
-        deltas = list(self._deltas)
-        if method == "light_model_extraction":
-            usage["extraction"] = extraction_usage
-            deltas = deltas + [{
-                "kind": "capability_delta",
-                "requested": "structured verdict from the session",
-                "effective": "light-model extraction over the collected transcript",
-                "reason": "extraction_instead_of_schema",
-            }]
-        elif method == "extraction_incomplete":
-            deltas = deltas + [{
-                "kind": "capability_delta",
-                "requested": "structured verdict from the session",
-                "effective": (
-                    f"no verdict: transcript ({len(text)} chars) exceeds the "
-                    "single-send extraction bound"
-                ),
-                "reason": "extraction_incomplete_transcript_exceeds_bound",
-            }]
+        provenance, landed = verdict_disclosure(text, self._earlier_assistant_output, canonical, method,
+                                                extraction_usage, ask_answer_framed=self._ask_answer_framed)
+        usage = {**self._session_usage, **({"extraction": extraction_usage} if extraction_usage else {})}
+        deltas = list(self._deltas) + landed
         usage["verdict_method"] = method
+        if (not canonical and method == "paired_verdict_unavailable"
+                and self._earlier_assistant_output.get("retry") == "transient"
+                and self._answer_read_invocation_id):
+            # The physical run ended; only reading its already-paid answer is owed.
+            usage.update(pending_invocation_id=self._answer_read_invocation_id, earlier_answer_read_pending=True)
         # P1: the cognitive artifact is the SESSION's own output, and canonicalization
         # legitimately destroys it — a schema-conformant `{"findings": []}` becomes `[]`
         # and light extraction replaces the narrative wholesale. Keeping the transcript
@@ -1494,13 +1498,9 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
         # persist_call (redacted projection, no truncation), and the provenance below
         # says exactly which text produced which verdict.
         usage["verdict_provenance"] = {
-            "raw_transcript_chars": len(text),
-            "raw_transcript_sha256": hashlib.sha256(text.encode("utf-8", "replace")).hexdigest(),
-            "canonical_chars": len(canonical),
-            "canonical_sha256": hashlib.sha256(canonical.encode("utf-8", "replace")).hexdigest(),
+            **provenance,
             "output_conformance": self._session_usage.get("output_conformance") or "",
             "conformance_trusted": bool(self._conformance_passed and not force_extraction),
-            "verdict_method": method,
             "raw_transcript_carrier": "message.session_transcript (durable response_ref)",
         }
         if deltas:
@@ -1510,6 +1510,7 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
             "content": canonical,
             # The unmodified session output, persisted alongside the canonical form.
             "session_transcript": text,
+            **({"earlier_assistant_output": self._earlier_assistant_output} if self._earlier_assistant_output else {}),
             "delegated_run_id": self._run_id,
             "verdict_method": method,
         }
@@ -1518,7 +1519,10 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
             # native episode carries it: a consumer reading the text alone must
             # still see that a required source went unread.
             message["native_incomplete"] = usage["native_incomplete"]
-        return ReviewAttemptResult(message=message, usage=usage, raw_text=canonical)
+        result = ReviewAttemptResult(message=message, usage=usage, raw_text=canonical)
+        if self._earlier_assistant_output and not usage.get("earlier_answer_read_pending"):
+            self._paired_verdict = result
+        return result
     def _emit_capability_delta(self, deltas: List[Dict[str, Any]], method: str) -> None:
         """Durable half of the disclosure (D4): every landing below what was
         asked reaches the event log, not only the actor record."""

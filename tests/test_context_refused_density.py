@@ -578,6 +578,13 @@ def test_a_failed_walk_names_each_size_refusal_with_its_own_route(round_call, mo
               "prediction": f"request input estimated {size:,} tokens (host prediction before sending, no provider "
                             "response)"}.get(refused, f"request input {size:,} tokens (provider stated)")
     named = f"{stated} on {refuser.model}; assumed window {window:,} total: "
+    if fallback == "prediction" and primary == "size":
+        assert f"\nThe last alternative was not sent: {named}" in text
+        assert (f"\nrequest input {sizes[primary_plan.model][0]:,} tokens (provider stated) on {primary_plan.model}; "
+                f"assumed window {sizes[primary_plan.model][1]:,} total: ") in text
+        assert "without it" not in text  # only a host prediction could decompose the deciding request
+        assert usage[lmc.SIZE_REFUSAL_KEY]["route_fp"] == fallback_plan.route_fp  # latest evidence survived
+        return
     if kind == "context_overflow":
         assert f"\n{named}" in text
         # A prediction is never a refused size; a provider's refusal is that model's smallest.
