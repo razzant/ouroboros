@@ -129,3 +129,56 @@ def test_gemini_languages_recorded_while_a_native_resume_opens_wait_and_cost_no_
                 release_tool.set()
                 release_resume.set()
     asyncio.run(scenario())
+
+
+def refuse_language_once(old, engine, monkeypatch):
+    """Answer the next language update with the recorded refusal (OpenAI: the field error; xAI: error + trailing echo)."""
+    from tests.test_grok_realtime_events import REFUSED
+    from tests.test_openai_realtime_transcription import REFUSED_FIELD
+    downstream, done = old.put, []
+    def refuse(event):
+        if event.get('type') == 'session.updated' and not done:
+            done.append(event)
+            downstream(REFUSED_FIELD if engine == 'openai' else REFUSED)
+            if engine == 'openai':
+                return
+        downstream(event)
+    monkeypatch.setattr(old, 'put', refuse)
+
+
+@pytest.mark.parametrize('outcome', ['refused', 'taken in place'])
+@pytest.mark.parametrize('engine', ['openai', 'grok'])
+def test_a_successor_prepared_before_a_list_change_is_refitted_with_the_newest_list(
+        host_world, monkeypatch, engine, outcome):
+    """A renewal for another reason captured the old options; the list changes before its history capture. Whether the
+    in-place update was refused (a renewal is owed for the list) or taken (the serving connection already holds it),
+    the old-list successor is discarded and the fresh fit carries the newest list (plain equality of promised options)."""
+    import threading
+    async def scenario():
+        trigger, captured, permit = threading.Event(), threading.Event(), threading.Event()
+        async with stack(host_world, monkeypatch, engine) as run:
+            old, saved_prepare, renewal_due = run.wire, run.host.prepare_session, run.host.renewal_due
+            async def delayed_prepare(options):
+                captured.set()
+                trigger.clear()
+                await spin(permit)
+                return await saved_prepare(options)
+            monkeypatch.setattr(run.host, 'prepare_session', delayed_prepare)
+            monkeypatch.setattr(run.host, 'renewal_due', lambda: trigger.is_set() or renewal_due())
+            if outcome == 'refused':
+                refuse_language_once(old, engine, monkeypatch)
+            try:
+                trigger.set()
+                await run.wait(captured.is_set, timeout=10)
+                old.tool('during-prepare', 'set_call_languages', {'languages': ['de-DE']})
+                await run.wait(lambda: 'during-prepare' in run.host.executed, timeout=10)
+                assert bool(run.host.state.get('refit_after_answer')) is (outcome == 'refused')
+                permit.set()
+                await run.wait(lambda: run.host.connection_number >= 2 and run.call.connected.is_set(), timeout=15)
+                await run.quiet()
+                assert recognition_of(run.wire) == ('de' if engine == 'openai' else 'de-DE')
+                assert run.host.state['recognition'] == ('de-DE',) and not run.host.state.get('refit_after_answer')
+            finally:
+                trigger.clear()
+                permit.set()
+    asyncio.run(scenario())

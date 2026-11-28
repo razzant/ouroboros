@@ -1664,23 +1664,13 @@ def test_a_newer_transcript_landing_first_never_releases_an_older_answer(monkeyp
     asyncio.run(scenario())
 
 
-def test_a_resume_keeps_the_recognition_its_session_holds_and_a_list_change_spares_a_prepared_connection():
-    """#4426 Gemini: a resume sends the setup its session was created with; a prepared successor promised before a list
-    the serving connection did not take is still adopted, while one that would undo an in-place change is not."""
-    from skills.live_conversation.driver import _Call, session_options
+def test_a_resume_keeps_the_recognition_its_session_holds_and_a_fresh_connection_takes_the_list():
+    """#4426 Gemini: a resume sends the setup its session was created with; a fresh connection takes the recorded list."""
+    from skills.live_conversation.driver import session_options
     host = Host()
     host.model = replace(host.model, honours=frozenset({'languages'}))
-    call = _Call(host)
     host.state.update(languages=(), recognition=())
-    call.preparing_options = session_options(host, '')
     host.state['languages'] = ('ru-RU',)  # recorded on an engine that takes it only with a fresh connection
     assert session_options(host, 'handle').languages == ()
     assert 'no languages recorded' in session_options(host, 'handle').instructions
     assert session_options(host, '').languages == ('ru-RU',)
-    assert call.promised('')
-    host.state['recognition'] = ('ru-RU',)  # taken in place: a successor promised the old list would undo it
-    assert not call.promised('')
-    call.preparing_options = session_options(host, '')
-    assert call.promised('')
-    host.config = replace(host.config, voice='other-voice')  # any other promise still counts
-    assert not call.promised('')

@@ -204,14 +204,12 @@ def languages_result(languages, taken):
     return f"Recorded {listed} for these calls. This engine's recognition {now}; later calls start with the list."
 
 
-def session_options(host, resume_handle="", languages=None):
+def session_options(host, resume_handle=""):
     """A native resume keeps the recognition its session holds (``recognition``): no vendor documents a changed setup
     on resume, so a newer recorded list waits for a fresh connection or the next call."""
     config, honours = host.config, host.model.honours
-    if languages is None:
-        key = "recognition" if resume_handle and "recognition" in host.state else "languages"
-        languages = host.state.get(key, ())
-    languages = tuple(languages)
+    key = "recognition" if resume_handle and "recognition" in host.state else "languages"
+    languages = tuple(host.state.get(key, ()))
     knobs = {key: getattr(config, key) for key in ("pause", "interruptions", "thinking", "search") if key in honours}
     if "thinking" in knobs and knobs["thinking"] not in host.model.thinking_levels:
         knobs["thinking"] = host.model.thinking_default or host.model.thinking_levels[0]
@@ -280,7 +278,6 @@ class _Call:
         self.session_ended = asyncio.Event()  # set when the current connection is gone
         self.preparing = None
         self.preparing_options = None
-        self.preparing_list = ()
         self.language_policy = None
         self.failed_preparation_revision = None
         # What waits for a connection, in order: one connection-owned worker sends it (delivery).
@@ -384,13 +381,13 @@ class _Call:
                     from ouroboros.realtime_session import transport_loss
                     if not transport_loss(exc):
                         raise RealtimeSetupError('provider_closed', 'provider refused the prepared connection') from exc
-            if lease is not None and not self.promised(handle):
+            if lease is not None and self.preparing_options != session_options(self.host, handle):
                 await lease.close()
                 lease = None  # promised options changed: one sequential fit with current values
             opening = self.session_ended
             try:
                 if lease is not None:
-                    self.host.state["recognition"] = self.preparing_list
+                    self.host.state["recognition"] = tuple(self.host.state.get("languages", ()))  # its promise held
                     try:
                         result = await lease.run(self.consume)
                         if result or self.preparing is None or not self.preparation_ready():
@@ -627,7 +624,6 @@ class _Call:
                     and getattr(self.session, 'silent_context_updates', False)):
                 self.preparing_revision = getattr(self.host, "_history_version", 0)
                 self.preparing_options = session_options(self.host, '')
-                self.preparing_list = tuple(self.host.state.get("languages", ()))
                 self.preparing = asyncio.create_task(prepare(self.preparing_options))
         if within is not None:
             deadline = time.monotonic() + float(within)
@@ -658,14 +654,6 @@ class _Call:
                 return RECONNECTING
             return None  # unsent, refused or replaced: the list goes the renewal way
         return asked.result()
-
-    def promised(self, handle):
-        """A prepared connection keeps its promise if its options are the current ones, or those of the list the
-        serving recognition holds: a list recorded meanwhile that the serving connection did not take waits for a later
-        fresh connection instead of discarding this one; one it took in place must not be undone by this one."""
-        recognition = self.host.state.get("recognition", ())
-        return self.preparing_options in (session_options(self.host, handle),
-                                          session_options(self.host, handle, languages=recognition))
 
     def preparation_ready(self):
         return self.preparing is None or (self.preparing.done() and not self.preparing.cancelled()
