@@ -26,7 +26,6 @@ from ouroboros.openai_responses import (
     REPLY_FACT_KEYS, attach_reply_facts, completion_view, responses_payload, responses_route,
 )
 from ouroboros.usage_accounting import UsageScope, usage_scope
-from ouroboros.openrouter_attribution import OPENROUTER_APP_HEADERS
 from ouroboros.opencode_go import go_chat_headers, is_go_chat_route
 from ouroboros.llm_capability_policy import (
     _EFFORT_CLAMP_CVAR,
@@ -34,6 +33,7 @@ from ouroboros.llm_capability_policy import (
     normalize_reasoning_effort,
 )
 from ouroboros.llm_routing import _resolve_or_provider, openrouter_chat_routing
+from ouroboros.openrouter_attribution import is_public_openrouter_api
 from ouroboros.provider_models import (
     normalize_deepseek_reasoning_effort,
     normalize_minimax_reasoning_effort,
@@ -372,28 +372,19 @@ class _OpenAICompatibleLaneMixin:
             if tool_choice != "auto":
                 kwargs["tool_choice"] = tool_choice
 
-        # With require_parameters, unsupported params cause OpenRouter 404s.
-        # Unknown capabilities mean no stripping.
-        if skip_capability_fetch:
-            # "Skip" means skip the NETWORK fetch (no_proxy fork-safety), not
-            # ignore an already-warm capability cache. The cache is per-process:
-            # a process that already ran its one-shot /models fetch keeps
-            # stripping unsupported params proactively instead of paying a
-            # reactive 404 + retry on every reviewer call, while a freshly
-            # spawned worker starts cold and strips nothing until its own fetch.
-            supported = (
-                self._SUPPORTED_PARAMS_CACHE.get(resolved_model)
-                if self._SUPPORTED_PARAMS_FETCHED
-                else None
-            )
-        else:
-            supported = self._get_supported_parameters(resolved_model)
-        if supported is not None:
-            unsupported = [
-                optional_param for optional_param in _OPTIONAL_DROPPABLE_PARAMS
-                if optional_param not in supported and optional_param in kwargs
-            ]
-            note_provider_metadata_drop_fields(unsupported)
+        # The public /models catalogue doesn't describe another API namespace,
+        # even when both use OpenRouter's dialect and the same model id.
+        if provider == "openrouter" and is_public_openrouter_api(target.get("base_url")):
+            # A no-proxy worker uses only its already-warm public cache. The ordinary
+            # path may also adopt the recorded public catalogue. Unknown means no stripping.
+            supported = None
+            if not skip_capability_fetch:
+                supported = self._get_supported_parameters(resolved_model)
+            elif self._SUPPORTED_PARAMS_FETCHED:
+                supported = self._SUPPORTED_PARAMS_CACHE.get(resolved_model)
+            if supported is not None:
+                note_provider_metadata_drop_fields([param for param in _OPTIONAL_DROPPABLE_PARAMS
+                                                    if param not in supported and param in kwargs])
         apply_processing_preference(target, kwargs)
         if allow_message_cache and cache_model.startswith("anthropic/"):
             self._cache_declared_system_context(messages, kwargs)
@@ -730,9 +721,10 @@ def openrouter_web_search_server_tool(
     """Run OpenRouter's provider-owned web_search server tool.
 
     ``target`` is the search leg's resolved connection (``llm_routing.resolve_target``): the send carries its
-    endpoint, credential, headers, redirect rule, billing identity (``usage_model``) and provider routing, merged
+    endpoint, credential, billing identity (``usage_model``) and provider routing, merged
     as a chat send merges it (``_resolve_or_provider``), so a named connection's restrictions hold and it is
-    priced as that connection. Without one: the built-in public connection with ``api_key`` and the app identity.
+    priced as that connection. Wire policy follows the endpoint and denies redirects. Without a target:
+    the public OpenRouter endpoint and supplied ``api_key``.
     The tier is projected as on any send; the server tool's per-use charge leaves the reservation unknown
     (``llm_routing.carries_add_on_charge``)."""
 
@@ -741,11 +733,14 @@ def openrouter_web_search_server_tool(
     from ouroboros.usage_accounting import current_usage_scope
     from dataclasses import replace
 
-    from ouroboros.llm_routing import OPENROUTER_BASE_URL
+    from ouroboros.llm_routing import openrouter_transport
+    from ouroboros.openrouter_attribution import PUBLIC_OPENROUTER_BASE_URL
 
+    include_metadata = target is not None
     target = dict(target) if target is not None else {
         "provider": "openrouter", "usage_model": model, "resolved_model": model,
-        "base_url": OPENROUTER_BASE_URL, "api_key": api_key, "default_headers": dict(OPENROUTER_APP_HEADERS)}
+        "api_key": api_key, "base_url": PUBLIC_OPENROUTER_BASE_URL}
+    target.update(openrouter_transport(target["base_url"], include_metadata=include_metadata))
     target["processing_preference"] = resolve_processing_preference("websearch", override=processing_preference)
 
     client = web_search_openai_client(
@@ -753,7 +748,7 @@ def openrouter_web_search_server_tool(
         base_url=target["base_url"],
         timeout=timeout,
         default_headers=dict(target.get("default_headers") or {}),
-        follow_redirects=target.get("follow_redirects") is not False,
+        follow_redirects=False,
     )
     payload = dict(
         model=str(target.get("resolved_model") or model),

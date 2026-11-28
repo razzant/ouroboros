@@ -46,6 +46,7 @@ def test_the_real_producers_emit_exactly_the_declared_fields(tmp_path, monkeypat
     assert set(preview) == _py_fields(contracts.ResponseLimitPreview)
     assert set(preview["route"]) == _py_fields(contracts.ResponseLimitRoute)
     assert set(preview["response_limit"]) == _py_fields(contracts.ResponseLimit)
+    assert set(preview["response_ceiling"]) == _py_fields(contracts.ResponseCeiling)
     ack = record_response_ack(tmp_path, provider="openai-compatible", model="openai-compatible::m",
                               base_url="https://compatible.invalid/v1", max_output_tokens=4096)
     assert set(ack) == _py_fields(contracts.ResponseLimit)

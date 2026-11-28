@@ -1057,7 +1057,8 @@ def cached_tariff_text(model: str, provider: str, prompt: Optional[int], *, unkn
         from ouroboros.pricing import get_pricing, pricing_at_prompt
         from ouroboros.provider_models import normalize_model_identity
 
-        model, provider = normalize_model_identity(str(model or "")), str(provider or "")
+        provider = str(provider or "")
+        model = str(model or "") if provider == "openrouter" else normalize_model_identity(str(model or ""))
         catalog = get_pricing(provider=provider, model=model if provider == "openrouter" else "", allow_live_fetch=False)
         rows = list(catalog.values()) if provider == "openrouter" else [catalog[model]] if model in catalog else []
         quoted = []

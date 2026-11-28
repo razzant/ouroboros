@@ -31,6 +31,7 @@ def known_models() -> list[dict]:
     from ouroboros.configured_subagents import SUBAGENTS_SETTING, parse_configured_subagents
     from ouroboros.llm_capability_policy import recorded_openrouter_catalog
     from ouroboros.model_slots import MODEL_ROLE_SETTINGS
+    from ouroboros.openrouter_attribution import is_public_openrouter_api, openrouter_connection_base_url
     from ouroboros.provider_connections import configured_connections
     from ouroboros.provider_models import route_on_connection
     from ouroboros.route_choice import following_route
@@ -59,7 +60,8 @@ def known_models() -> list[dict]:
             rows.setdefault((choice["model"], choice["use_local"]), {
                 "model": choice["model"], "use_local": choice["use_local"],
                 "source": "configured review-pool row" if row.review_eligible else "configured subagent row"})
-    connections = [name for kind, name in configured_connections() if kind == "openrouter"]
+    connections = [name for kind, name in configured_connections()
+                   if kind == "openrouter" and is_public_openrouter_api(openrouter_connection_base_url(name))]
     if connections:
         models, observed = recorded_openrouter_catalog()
         source = "host's cached OpenRouter catalogue (" + (f"observed {observed}" if observed else "date unavailable") + ")"

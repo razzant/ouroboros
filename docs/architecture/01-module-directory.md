@@ -204,7 +204,7 @@ ouroboros/ — agent core and shared runtime (§6)
   llm_stream.py — SSE assembly inside one attempt (§6 Streams and transport waits)
   send_clock.py — Main prep clocks, candidate binding
   transport_custody.py — physical-attempt transport facts
-  openrouter_attribution.py — OpenRouter app identity (§7)
+  openrouter_attribution.py — endpoint and app identity (§7)
   llm_observability.py — public call projections (private sidecars stripped)
   llm_probe.py — non-generating Provider Test (§3)
   net_transport.py — shared httpx transport: TCP keepalive, `OUROBOROS_EXTRA_CA_BUNDLE` (§7)

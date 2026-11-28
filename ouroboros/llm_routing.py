@@ -21,7 +21,10 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 from ouroboros.request_wire_recovery import request_wire_scoped
 from ouroboros.model_wait import dispatch_deadline_remaining_sec
 from ouroboros.opencode_go import is_go_chat_route
-from ouroboros.openrouter_attribution import OPENROUTER_APP_HEADERS, OPENROUTER_BASE_URL, is_openrouter_endpoint
+from ouroboros.openrouter_attribution import (
+    OPENROUTER_APP_HEADERS, is_openrouter_endpoint, is_public_openrouter_api, openrouter_capability_base_url,
+    openrouter_connection_base_url,
+)
 from ouroboros.transport_custody import (  # noqa: F401 -- the names this module published before they moved
     apply_processing_preference, attempt_pricing_fields, carries_add_on_charge, processing_transport_modes,
     provider_reported_cost_only, routing_admits_any_endpoint, sealed_provider_routing, submitted_processing_mode,
@@ -119,8 +122,7 @@ def _resolver_route(model: str) -> RouteParts:
 
 
 def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
-                   api_key_override: Optional[str] = None,
-                   openrouter_base_url: str = OPENROUTER_BASE_URL) -> Dict[str, Any]:
+                   api_key_override: Optional[str] = None) -> Dict[str, Any]:
     """The provider target for ``model``: provider, endpoint, credential and headers.
 
     The route names its connection (``provider_models.parse_model_route``); the
@@ -156,7 +158,7 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
             "supports_generation_cost": False, "connection": "",
         }
     # Only the runtime view of a saved document names a connection; a mapping or an override may hold any key.
-    overridden = explicit_settings or api_key_override is not None or openrouter_base_url != OPENROUTER_BASE_URL
+    overridden = explicit_settings or api_key_override is not None
     witnessed = None if overridden else settings_snapshot()
     get = connection_values(route, configured, connection_rows(configured(CONNECTIONS_KEY, None)))
     if provider == "anthropic":
@@ -165,8 +167,7 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
                    else _ProviderRoutingMixin._qualified_model_name(provider, resolved_model))
     target = {"provider": provider, "resolved_model": resolved_model, "usage_model": usage_model,
             **_kind_target(provider, get, route.connection, configured,
-                           api_key_override=None if explicit_settings else api_key_override,
-                           openrouter_base_url=OPENROUTER_BASE_URL if explicit_settings else openrouter_base_url),
+                           api_key_override=None if explicit_settings else api_key_override),
             "connection": route.connection}
     from ouroboros.provider_models import capability_base_url
 
@@ -176,8 +177,11 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
         # Metadata's legacy alias is not a dispatch read (deployment policy tracks those).
         read = dict(settings).get if explicit_settings else runtime_setting
         snapshot["OPENAI_BASE_URL"] = copy.deepcopy(read("OPENAI_BASE_URL", ""))
+    endpoint = target["base_url"]
+    capability_endpoint = (openrouter_capability_base_url(endpoint) if provider == "openrouter"
+                           else capability_base_url(model, snapshot))
     target["capability_route"] = {"provider": provider, "model": model,
-        "base_url": capability_base_url(model, snapshot), "dispatch_base_url": target["base_url"]}
+        "base_url": capability_endpoint, "dispatch_base_url": endpoint}
     if witnessed is not None and settings_snapshot() == witnessed:  # every read above was of that one document
         if account := connection_dispatch_account(route, witnessed):
             target["dispatch_account"] = account
@@ -185,6 +189,16 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
 
 
 _DIRECT_LANE = {"supports_openrouter_extensions": False, "supports_generation_cost": False}
+
+
+def openrouter_transport(base_url: str, *, include_metadata: bool = True) -> Dict[str, Any]:
+    """The OpenRouter wire contract can be relayed; only the public origin gets vendor headers."""
+    public = is_openrouter_endpoint(base_url)
+    headers = dict(OPENROUTER_APP_HEADERS) if public else {}
+    if public and include_metadata:
+        headers.update(OPENROUTER_METADATA_HEADERS)
+    return {"base_url": base_url, "default_headers": headers, "follow_redirects": False,
+            "supports_openrouter_extensions": True, "supports_generation_cost": is_public_openrouter_api(base_url)}
 
 
 def _create_fn(client: Any, target: Dict[str, Any]) -> Any:
@@ -211,15 +225,17 @@ def _reply_dict(response: Any, target: Dict[str, Any]) -> Dict[str, Any]:
 def _remote_http_client(target: Dict[str, Any], *, async_client: bool = False) -> Tuple[Any, Dict[str, str]]:
     """The keepalive client and default headers for ``target``'s SDK client.
 
-    If the SDK cannot disable redirects, omit optional OpenRouter attribution and
-    keep its route/key. OpenCode Go requires its conversation header, so cannot use
-    that fallback; neither identity may be carried to a redirect destination."""
+    Dedicated OpenRouter binds credentials and identity to its endpoint; OpenCode Go
+    cannot omit its conversation header. Only other routes keep the old unlabelled
+    SDK fallback if a redirect-free transport cannot be built."""
     from ouroboros.net_transport import keepalive_http_client
 
     refuses = target.get("follow_redirects") is False
     http_client = keepalive_http_client(async_client=async_client, follow_redirects=not refuses)
     headers = dict(target.get("default_headers") or {})
     if http_client is None and refuses:
+        if target.get("provider") == "openrouter":
+            raise RuntimeError("the OpenAI SDK cannot build a redirect-free client for OpenRouter")
         if is_go_chat_route(target.get("provider"), target.get("base_url")):
             # Go requires the conversation headers, so the SDK's ordinary fallback
             # (which may follow redirects) cannot serve this route.
@@ -231,7 +247,7 @@ def _remote_http_client(target: Dict[str, Any], *, async_client: bool = False) -
 
 
 def _kind_target(provider: str, get: Any, connection: str, configured: Any, *,
-                 api_key_override: Optional[str], openrouter_base_url: str) -> Dict[str, Any]:
+                 api_key_override: Optional[str]) -> Dict[str, Any]:
     """One kind's transport facts from its connection's fields (``get``)."""
     if provider == "openai":
         # The connection's own API (``api_surface``): a never-chosen one keeps Chat Completions; an unreadable
@@ -312,9 +328,7 @@ def _kind_target(provider: str, get: Any, connection: str, configured: Any, *,
                 **_DIRECT_LANE}
     return {
         "api_key": get("api_key", "") if connection or api_key_override is None else api_key_override,
-        "base_url": openrouter_base_url,
-        "default_headers": {**OPENROUTER_APP_HEADERS, **OPENROUTER_METADATA_HEADERS},
-        "supports_openrouter_extensions": True, "supports_generation_cost": True,
+        **openrouter_transport(openrouter_connection_base_url(connection)),
         "provider_routing": get("provider_routing", None) if connection else None,
     }
 
@@ -645,8 +659,7 @@ class _ProviderRoutingMixin:
         model: str,
         settings: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        return resolve_target(model, settings, api_key_override=self._api_key_override,
-                              openrouter_base_url=self._base_url)
+        return resolve_target(model, settings, api_key_override=self._api_key_override)
 
     # Non-chat provider facets share the same route, credential and header owner.
     resolve_remote_target = _resolve_remote_target

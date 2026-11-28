@@ -12,10 +12,10 @@ import { registerSettingsPage } from './settings_pages.js';
 import { HAND_WRITTEN, rowsOf } from './settings_rows.js';
 import { setResult } from './ui_primitives.js';
 import { accountRows, bindStatusSurface, claudexorStatus } from './claudexor_status_store.js';
-import { parseModelSource, composeModelSource, apiConnections, configuredApiProviders, indexProfilesByHarness,
+import { parseModelSource, composeModelSource, catalogEntryIdentity, apiConnections, configuredApiProviders, indexProfilesByHarness,
     profileOptionsFor, routeChoiceGroups, selectHtml, mintStableId, unavailableConnectionState, API_CHOICE_PREFIX,
     DEFAULT_API_PROVIDER, PROCESSING_PREFERENCE_KEY, MODEL_PROCESSING_PREFERENCES_KEY, MODEL_ACCOUNTS_KEY, PROCESSING_CHOICES,
-    processingSelectHtml, processingIntentLabel, catalogModelOptions, modelPriceWords, withoutPrice, tierPriced,
+    processingSelectHtml, processingIntentLabel, catalogModelOptions, catalogRouteModelOption, routeCatalogPick, modelPriceWords, withoutPrice, tierPriced,
     KEY_PROBLEM_WORDS, PRICE_UNKNOWN, routeKeyProblem, keyProblemLine, apiProviderLabel } from './route_editor_primitives.js';
 import { buildModelIndex, describeRoute, windowWords } from './chat_model_routes.js';
 import { CONNECTION_CONDITION, dropTransport, modelCatalog, revisionIn, watchModelCatalog } from './model_catalog_store.js';
@@ -120,6 +120,8 @@ export function safetyChain(entries, valueOf) {
     return '';
 }
 
+const modelRoleValue = (row) => row.routeValue || composeModelSource(row.source, row.model);
+
 function modelRoleRow(settings, slot, value, index = -1) {
     const option = (key) => {
         const held = modelRoleMap(settings[key])[slot.slot];
@@ -128,7 +130,9 @@ function modelRoleRow(settings, slot, value, index = -1) {
     const parsed = parseModelSource(value);
     if (!parsed.model && !['main', 'fallback'].includes(slot.slot)) parsed.source = 'inherit';
     const local = settings[`USE_LOCAL_${slot.slot.toUpperCase()}`];
-    return { slot, ...parsed, account: String(option(MODEL_ACCOUNTS_KEY) || ''), context: option(MODEL_CONTEXT_KEY) || 0,
+    const routeValue = parsed.valid !== false && parsed.model ? String(value).trim() : '';
+    return { slot, ...parsed, routeValue, savedRouteValue: routeValue,
+        account: String(option(MODEL_ACCOUNTS_KEY) || ''), context: option(MODEL_CONTEXT_KEY) || 0,
         processing_preference: String(option(MODEL_PROCESSING_PREFERENCES_KEY) || ''), local: local === true || local === 'true' };
 }
 
@@ -233,6 +237,8 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
     const descriptors = () => sources?.model_sources ?? catalog.model_sources;
     const visibleRows = () => only ? [soleRow()].filter(Boolean) : rows;
     const responseEdits = new WeakSet();
+    // The saved maximum a read last showed for a field's route ('' none or Auto); absent until that read.
+    const responseSaved = new WeakMap();
     const host = () => getDoc()?.getElementById(hostId);
 
     const withId = (row) => ({ ...row, id: row.slot.slot === 'fallback' ? mintStableId('fallback', rows.map((entry) => entry.id)) : row.slot.slot });
@@ -247,7 +253,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         for (const slot of slots) {
             const matching = rows.filter((row) => row.slot.slot === slot.slot);
             const fallback = slot.slot === 'fallback';
-            const values = matching.map((row) => composeModelSource(row.source, row.model));
+            const values = matching.map(modelRoleValue);
             result[slot.settingKey] = fallback ? values.join(', ') : values[0] || '';
             const pins = matching.map((row) => sourceId(row) ? row.account : '');
             const contexts = matching.map((row) => Number(row.context || 0));
@@ -304,7 +310,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
     const sourceRevision = (row) => (heldLocal(row) ? '' : revisionIn(settings, { model: responseModel(row), use_local: false }));
     function responseModel(row) {
         const selected = row.source === 'inherit' ? inheritedRow(row) : row;
-        return selected ? composeModelSource(selected.source, selected.model) : '';
+        return selected ? modelRoleValue(selected) : '';
     }
     function sourceId(row) { const source = effectiveSource(row); return source.startsWith('subscription:') ? source.slice(13) : ''; }
     function catalogKey(row) {
@@ -344,7 +350,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         if (!row.local && Object.hasOwn(connectionLists, source)) return connectionLists[source];
         if (row.source === 'inherit' && !sourceId(row)) return [];
         const items = scoped?.items ?? catalog.items;
-        return items.filter(item => !item.use_local && parseModelSource(item.value || item.id).source === source
+        return items.filter(item => !item.use_local && catalogEntryIdentity(item).source === source
             && (!sourceId(row) || !row.account || item.credential_profile_id === row.account
                 || (scoped && !item.credential_profile_id)));
     }
@@ -429,8 +435,8 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
     function currentItem(row) {
         const model = row.source === 'inherit' ? inheritedRow(row)?.model : row.model;
         // An account pins a subscription's rows; an API source's rows name none, so a stale pin never hides them.
-        const matches = itemsFor(row).filter((item) => (parseModelSource(item.value || item.id).model === model
-            || item.id === model) && (!row.account || !sourceId(row) || item.credential_profile_id === row.account));
+        const matches = itemsFor(row).filter((item) => catalogEntryIdentity(item).model === model
+            && (!row.account || !sourceId(row) || item.credential_profile_id === row.account));
         return matches.length === 1 ? matches[0] : undefined;
     }
 
@@ -536,20 +542,20 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             if (!node) continue;
             const responseIdentity = JSON.stringify([responseModel(row), row.local, row.account]);
             const windowIdentity = JSON.stringify([responseIdentity, row.context]);
+            if (row.responseIdentity && row.responseIdentity !== responseIdentity) {
+                row.bindingRevision = (row.bindingRevision || 0) + 1;
+                row.ultrafastFor = null;
+                const field = node.querySelector('[data-response-limit]');
+                if (field) { field.value = ''; responseEdits.delete(field); responseSaved.delete(field); }
+                const note = node.querySelector('[data-response-note]');
+                if (note) note.textContent = 'Route changed; open details to read its maximum, or apply a new value.';
+            }
+            row.responseIdentity = responseIdentity;
             if (row.windowIdentity !== windowIdentity) {
                 row.windowPreview = null;
                 if (showContext) void responseLimit(row, node);
                 row.windowIdentity = windowIdentity;
             }
-            if (row.responseIdentity && row.responseIdentity !== responseIdentity) {
-                row.bindingRevision = (row.bindingRevision || 0) + 1;
-                row.ultrafastFor = null;
-                const field = node.querySelector('[data-response-limit]');
-                if (field) { field.value = ''; responseEdits.delete(field); }
-                const note = node.querySelector('[data-response-note]');
-                if (note) note.textContent = 'Route changed; open details to read its maximum, or apply a new value.';
-            }
-            row.responseIdentity = responseIdentity;
             const source = node.querySelector('[data-model-role-source]');
             const sourceHtml = selectHtml('', sourceGroupsFor(row, {
                 catalogKnown: (sources?.read_state ?? catalog.sources_read_state) === 'ok', accountsKnown: store.accountsKnown,
@@ -565,10 +571,9 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             const accountHtml = selectHtml('', [{ options: profileOptionsFor(profiles[credentialHarness], row.account, { accountsKnown: store.accountsKnown && Boolean(credentialHarness), labelled: Boolean(only) }) }], row.account);
             const accountOptions = accountHtml.slice(accountHtml.indexOf('>') + 1, accountHtml.lastIndexOf('</select>'));
             if (account.innerHTML !== accountOptions) account.innerHTML = accountOptions;
-            updateModelChooser(node.querySelector('[data-model-role-model]'), catalogModelOptions(itemsFor(row).map((item) => ({
-                ...withoutPrice(item, { tiered: tieredProcessing(row), media: row.slot.slot === 'vision' }),
-                value: parseModelSource(item.value || item.id).model,
-            }))), row.local ? [] : catalogPrograms(catalogs.get(catalogKey(row)), {source: sourceId(row), profile: row.account, sources: descriptors()}));
+            updateModelChooser(node.querySelector('[data-model-role-model]'), catalogModelOptions(itemsFor(row).map(item =>
+                catalogRouteModelOption(withoutPrice(item, { tiered: tieredProcessing(row), media: row.slot.slot === 'vision' })))),
+            row.local ? [] : catalogPrograms(catalogs.get(catalogKey(row)), {source: sourceId(row), profile: row.account, sources: descriptors()}));
             if (showContext) node.querySelector('[data-model-context-note]').textContent = modelContextNote(row.windowPreview);
             const heldTier = heldOption(row, 'processing_preference');  // a Safety Supervisor's from the role it uses
             const effectiveTier = row.processing_preference || heldTier || (row.slot.slot === 'fallback' ? mainTier() : processingPreference);
@@ -669,6 +674,12 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         if (!model || model.endsWith('::')) { note.textContent = 'Choose a model to check its max output tokens.'; return; }
         const identity = JSON.stringify([model, row.local, row.account, row.context]);
         const draft = field.value;
+        const edited = responseEdits.has(field);
+        const shownBefore = responseSaved.get(field);
+        // Apply confirms a number the field shows, typed or read, and clears only a saved number the
+        // owner was shown and deliberately emptied. An unread or untouched blank writes nothing: it waits for the read.
+        const write = apply && (draft !== '' || (edited && Boolean(shownBefore?.value)));
+        if (!shownBefore) note.textContent = 'Reading…';
         const sequence = row.responseSequence = (row.responseSequence || 0) + 1;
         if (apply) row.responseApplying = sequence;
         const current = () => !destroyed && sequence === row.responseSequence && node.isConnected
@@ -684,22 +695,42 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             updateCatalogViews();  // the role line says this window
             node.querySelector('[data-window-clear]').hidden = !data.window_ack;
             let evidence = data.response_limit;
-            if (apply) {
-                const result = await apiClient.ownerCapabilityAck({ ...data.route, route_fp: evidence.route_fp, max_output_tokens: value });
+            // The owner's saved number, apart from the effective maximum (smaller metadata may govern the send).
+            let ceiling = data.response_ceiling || (['owner_ack', 'legacy_owner_ceiling'].includes(evidence.source)
+                ? evidence : { max_output_tokens: 0, source: 'none' });
+            const { provider, model: routeModel, base_url, options } = data.route;
+            const liveEndpoint = provider === 'openrouter';
+            const moved = shownBefore && shownBefore.fp !== evidence.route_fp;
+            const needsRead = liveEndpoint && (!shownBefore || !evidence.route_fp);
+            if (write && !moved && !needsRead) {
+                // OpenRouter Apply targets the connection as it stands at POST, but only at the previewed fingerprint.
+                // An explicitly named URL would instead edit that old route even if the connection had since moved.
+                const result = await apiClient.ownerCapabilityAck({ provider, model: routeModel, options,
+                    ...(!liveEndpoint && { base_url }), route_fp: evidence.route_fp, max_output_tokens: value });
                 if (!current()) return;
                 if (!result.ok) throw new Error(result.error || 'Max output tokens could not be saved');
-                evidence = result.ack;
+                evidence = ceiling = result.ack;
                 saved = true;
             }
-            // Edits can precede the deferred toggle which starts this read.
-            if (!apply && !responseEdits.has(field) && field.value === draft) field.value = evidence.source === 'owner_ack' ? String(evidence.max_output_tokens || '') : '';
+            const shown = String(ceiling.max_output_tokens || '');
+            responseSaved.set(field, { value: shown, fp: evidence.route_fp });
+            // A draft for the former route cannot become a draft for the new one. Same-route reads leave edits alone.
+            if (moved) { field.value = shown; responseEdits.delete(field); }
+            else if (!saved && !responseEdits.has(field) && field.value === draft) field.value = shown;
             field.setAttribute('aria-invalid', 'false');
-            const source = evidence.source === 'owner_ack' ? 'your maximum' : 'model metadata';
-            const endpoint = data.route.base_url ? new URL(data.route.base_url) : null;
-            const server = endpoint ? ` Server: ${endpoint.host}${endpoint.pathname.replace(/\/$/, '')}.` : '';
-            note.textContent = `${evidence.max_output_tokens && !evidence.stale ? `${evidence.max_output_tokens.toLocaleString('en-US')} tokens · ${source}` : 'Auto: max output tokens unknown'}.${server} Context window is separate.${data.route.provider === 'claudexor' ? ' Planning allowance only; the native engine controls its response.' : ''}`;
-        } catch (error) { if (current()) note.textContent = error.message; }
-        finally {
+            const words = (count) => `${count.toLocaleString('en-US')} tokens`;
+            const source = evidence.source === 'owner_ack' ? 'your maximum'
+                : evidence.source === 'legacy_owner_ceiling' ? 'previous cap kept; confirm for this server' : 'model metadata';
+            const kept = ceiling.source === 'legacy_owner_ceiling' && evidence.source !== 'legacy_owner_ceiling'
+                ? ` Previous cap ${words(ceiling.max_output_tokens)} kept; confirm for this server.` : '';
+            const endpoint = base_url ? new URL(base_url) : null;
+            const server = endpoint ? ` Server: ${endpoint.host}${endpoint.pathname}.` : '';
+            const changedRoute = moved ? 'Route changed. Check the new maximum before applying. ' :
+                write && needsRead ? 'Check this server before applying. ' : '';
+            note.textContent = `${changedRoute}${evidence.max_output_tokens && !evidence.stale ? `${words(evidence.max_output_tokens)} · ${source}` : 'Auto: max output tokens unknown'}.${kept}${server} Context window is separate.${provider === 'claudexor' ? ' Planning allowance only; the native engine controls its response.' : ''}`;
+        } catch (error) {
+            if (current()) note.textContent = responseSaved.has(field) ? error.message : `Could not be read. ${error.message}`;
+        } finally {
             if (row.responseApplying === sequence) row.responseApplying = 0;
             if (saved && current()) void responseLimit(row, node);
         }
@@ -714,7 +745,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
                 changed(row.slot.slot); updateCatalogViews(); void refreshRow(row);
             });
             node.querySelector('[data-model-role-source]').addEventListener('change', (event) => {
-                row.source = sourceFromChoice(event.target.value); row.model = ''; row.account = ''; row.context = 0;
+                row.source = sourceFromChoice(event.target.value); row.model = ''; row.routeValue = ''; row.account = ''; row.context = 0;
                 changed(row.slot.slot); render();
                 host()?.querySelector(`[data-model-role="${row.id}"] [data-model-role-model]`)?.focus();
             });
@@ -735,17 +766,29 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             node.querySelector('[data-response-apply]')?.addEventListener('click', () => { void responseLimit(row, node, true); });
             node.querySelector('[data-response-limit]')?.addEventListener('input', (event) => { responseEdits.add(event.target); });
             const input = getDoc().getElementById(inputIdFor(row));
-            input.addEventListener('input', () => {
+            input.addEventListener('input', (event) => {
+                const picked = routeCatalogPick(event, modelRoleValue(row), effectiveSource(row), row.savedRouteValue);
+                if (picked === null) return;
                 row.model = input.value;
+                row.routeValue = '';
                 const cap = node.querySelector('[data-response-limit]');
-                if (cap) { cap.value = ''; responseEdits.delete(cap); }
+                if (cap) { cap.value = ''; responseEdits.delete(cap); responseSaved.delete(cap); }
                 const capNote = node.querySelector('[data-response-note]');
                 if (capNote) capNote.textContent = 'Route changed; open details to read its maximum, or apply a new value.';
                 if (row.source === 'inherit' && row.model) row.source = effectiveSource(row);
                 if (!row.model && !['main', 'fallback'].includes(row.slot.slot)) row.source = 'inherit';
-                if (row.model.includes('::')) Object.assign(row, parseModelSource(row.model));
+                if (picked !== undefined || row.model.includes('::')) {
+                    const route = (picked ?? row.model).trim();
+                    const parsed = parseModelSource(route);
+                    Object.assign(row, parsed);
+                    if (parsed.valid !== false && parsed.model) row.routeValue = route;
+                }
                 changed(row.slot.slot); updateCatalogViews();
                 for (const item of visibleRows()) void refreshRow(item);
+            });
+            // An explicitly typed route stays stored as typed; show its native name after editing.
+            input.addEventListener('change', () => {
+                if (row.routeValue && input.value.trim() === row.routeValue) input.value = row.model;
             });
             node.querySelector('[data-model-role-account]').addEventListener('change', (event) => {
                 row.account = event.target.value; changed(row.slot.slot); updateCatalogViews(); void refreshRow(row);
@@ -831,7 +874,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             const fallback = only?.slot === 'fallback' && slots.find((slot) => slot.slot === 'fallback');
             if (fallback && !soleRow()) rows.push(Object.assign(rowState(fallback, '', rows.length), { account: '', context: 0, processing_preference: '' }));
             const at = kept ? rows.indexOf(soleRow()) : -1;
-            if (at >= 0) rows[at] = Object.assign(kept, { slot: rows[at].slot });
+            if (at >= 0) rows[at] = Object.assign(kept, { slot: rows[at].slot, savedRouteValue: rows[at].savedRouteValue });
             loaded = true;
             // A kept draft includes the browser's unfinished number, selection and open Details, not just row values.
             if (at >= 0 && host()?.querySelector(`[data-model-role="${kept.id}"]`)) {
@@ -884,7 +927,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         /** The one role of `only` as its Save writes it, its refusals (said under it), and the slot a deployment fixes. */
         entry() {
             const row = only && loaded ? soleRow() : null;
-            return row && { value: composeModelSource(row.source, row.model), account: sourceId(row) ? row.account : '',
+            return row && { value: modelRoleValue(row), account: sourceId(row) ? row.account : '',
                 context: Number(row.context || 0), processing: row.processing_preference, local: Boolean(row.local),
                 errors: rowErrors(row).map(({ message }) => message), slot: row.slot,
                 // the revision of the key its route sends to, as this page shows it ('' none, null not named)

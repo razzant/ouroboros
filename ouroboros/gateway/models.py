@@ -25,6 +25,7 @@ from ouroboros.llm_pricing import openrouter_catalog_price
 from ouroboros.net_transport import ExtraCaBundleError, extra_ca_bundle, verify_kwargs
 from ouroboros.gateway._helpers import json_error, json_exception, run_sync_to_completion
 from ouroboros.observability import redact_projection
+from ouroboros.openrouter_attribution import is_public_openrouter_api, normalized_openrouter_api_base
 from ouroboros.provider_connections import (
     connection_configured, connection_display, connection_routes, connection_rows, direct_provider_defaults, find_row,
     seed_new_api_surfaces,
@@ -68,11 +69,15 @@ def _provider_label_from_model_id(model_id: str) -> str:
     }.get(prefix, prefix.title() if prefix else "Other")
 
 
-def _tagged_model_value(provider_id: str, model_id: str) -> str:
-    model_value = str(model_id or "").strip()
-    if provider_id == "openrouter":
-        return model_value
-    return f"{provider_id}::{model_value}"
+def _api_model_value(provider_id: str, native: str, *, qualify_openrouter: bool = False) -> str:
+    """Persist a known pair, not a user-entered route. Keep unambiguous OpenRouter slugs bare."""
+    if not native:
+        return ""
+    if provider_id == "openrouter" and not (qualify_openrouter and "/" not in native):
+        route = parse_model_route(native)
+        if route.kind == "openrouter" and route.valid and not route.connection and route.model == native:
+            return native
+    return f"{provider_id}::{native}"
 
 
 def _build_model_catalog_entry(
@@ -81,6 +86,7 @@ def _build_model_catalog_entry(
     model_id: str,
     display_name: str,
     source: str | None = None,
+    *, qualify_openrouter: bool = False,
 ) -> dict[str, str]:
     raw_id = str(model_id or "").strip()
     name = str(display_name or "").strip() or raw_id
@@ -91,20 +97,22 @@ def _build_model_catalog_entry(
         "source": source_label,
         "id": raw_id,
         "name": name,
-        "value": _tagged_model_value(provider_id, raw_id),
+        "value": _api_model_value(provider_id, raw_id, qualify_openrouter=qualify_openrouter),
         "label": f"{source_label} · {name}",
     }
 
 
 async def _fetch_openrouter_model_catalog(
     client: httpx.AsyncClient,
-    api_key: str,
+    api_key: str, base_url: str,
     cache_ttl: str = "",
 ) -> list[dict]:
-    response = await client.get(
-        "https://openrouter.ai/api/v1/models",
-        headers={"Authorization": f"Bearer {api_key}"},
-    )
+    base = normalized_openrouter_api_base(base_url)
+    if not base:
+        raise ValueError("OpenRouter catalog requires an absolute API base without user info, query or fragment")
+    public = is_public_openrouter_api(base_url)
+    response = await client.get(base + "models",
+                                headers={"Authorization": f"Bearer {api_key}"}, follow_redirects=False)
     response.raise_for_status()
     data = response.json()
     raw_models = data.get("data", []) or []
@@ -112,14 +120,15 @@ async def _fetch_openrouter_model_catalog(
     models: list[dict] = []
     for item in raw_models:
         model_id = str(item.get("id", "") or "").strip()
-        if not model_id or "/" not in model_id:
+        if not model_id or (public and "/" not in model_id):
             continue
         entry = _build_model_catalog_entry(
             "openrouter",
-            _provider_label_from_model_id(model_id),
+            _provider_label_from_model_id(model_id) if "/" in model_id else "OpenRouter",
             model_id,
-            str(item.get("name", "") or "").strip() or model_id.split("/", 1)[1],
+            str(item.get("name", "") or "").strip() or model_id.partition("/")[2] or model_id,
             source="OpenRouter",
+            qualify_openrouter=not public,
         )
         price = openrouter_catalog_price(item, cache_ttl)  # only this source's rows: a direct key's same id stays unpriced
         # The provider's published window, for display beside the price: sizing reads its own evidence.
@@ -272,10 +281,10 @@ _CATALOG_LABELS = {"openai": "OpenAI", "minimax": "MiniMax", "deepseek": "DeepSe
 
 
 def _connection_loader(kind: str, target: dict, record_image_input: bool, cache_ttl: str = ""):
-    """The live ``/models`` read of one connection, from its resolved target (key and endpoint)."""
+    """Read ``/models`` using one resolved key and endpoint."""
     key, base = str(target.get("api_key") or "").strip(), str(target.get("base_url") or "")
     if kind == "openrouter":
-        return lambda client: _fetch_openrouter_model_catalog(client, key, cache_ttl)
+        return lambda client: _fetch_openrouter_model_catalog(client, key, base, cache_ttl)
     if kind == "anthropic":
         return lambda client: _fetch_anthropic_model_catalog(client, key, record_image_input=record_image_input)
     if kind == "gigachat":
@@ -283,7 +292,7 @@ def _connection_loader(kind: str, target: dict, record_image_input: bool, cache_
         # client and uses the gigachat library directly (auth via key or basic).
         return lambda _client: _fetch_gigachat_model_catalog(
             key, target["scope"], base, target["verify_ssl_certs"], target["user"], target["password"])
-    # These routes share the OpenAI list shape; each request uses the connection's own key.
+    # These routes share the OpenAI list shape.
     record = {"record_image_input": True} if record_image_input and kind in {"deepseek", "openai-compatible"} else {}
     return lambda client: _fetch_openai_compatible_model_catalog(client, kind, _CATALOG_LABELS[kind], key, base, **record)
 
@@ -299,7 +308,7 @@ def _labelled_loader(loader, source: ModelCatalogApiSource, *, named: bool):
             return items
         source_id, display = source["id"], source["label"]
         return [{**item, "provider_id": source_id, "provider": source_id, "provider_label": display, "source": display,
-                 "value": f"{source_id}::{item['id']}", "label": f"{display} · {item['name']}"} for item in items]
+                 "value": _api_model_value(source_id, item["id"]), "label": f"{display} · {item['name']}"} for item in items]
     return load
 
 
@@ -957,9 +966,7 @@ def _provider_test_model(provider_id: str, settings: dict, connection: str = "")
     if not native:
         default = OPENROUTER_DEFAULTS if provider_id == "openrouter" else profile  # its connection's own profile
         native = parse_model_route(str(default.get("main") or "").strip()).model.strip()
-    if not native or (provider_id == "openrouter" and not connection):
-        return native
-    return f"{connection_id(provider_id, connection)}::{native}"
+    return _api_model_value(connection_id(provider_id, connection), native)
 
 
 def _discover_provider_test_model(source_id: str, settings: dict) -> str:
