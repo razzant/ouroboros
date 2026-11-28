@@ -1584,8 +1584,19 @@ rpm2cpio() {
 }
 cpio() {
   IFS= read -r pkg_name
-  mkdir -p ./opt/ouroboros/bin ./usr/bin
+  # The rpm carries /opt/ouroboros's directories but not /usr/bin (the filesystem package owns it), and Ubuntu 22.04's
+  # cpio writes a symlink as a placeholder under --no-absolute-filenames, without -d's parents (LP: #2066157).
+  mkdir -p ./opt/ouroboros/bin
   printf '%s\\n' "$pkg_name" > ./opt/ouroboros/pkg.txt
+  case " $* " in
+    *" --no-absolute-filenames "*)
+      if ! : 2>/dev/null > ./usr/bin/ouroboros; then
+        echo "cpio: ./usr/bin/ouroboros: Cannot open: No such file or directory" >&2
+        return 2
+      fi
+      rm ./usr/bin/ouroboros ;;
+    *) mkdir -p ./usr/bin ;;
+  esac
   ln -s /opt/ouroboros/bin/ouroboros ./usr/bin/ouroboros
 }
 fake_syft() {
