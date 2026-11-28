@@ -460,12 +460,13 @@ def _publish_room_reader(host, plan, prior, rows, schemas, factory, options, evi
     return session, request, sealed, window
 
 
-def _accept_session_candidate(host, plan, rows, options, physical_window, raw):
+def _accept_session_candidate(host, plan, rows, options, physical_window, raw, session):
     """Publish this privately fitted view; the serving canonical prefix changes at adoption."""
     facts = host.model.facts
     complete = [*rows, *([{"role": "system", "content": options.instructions}] if options.instructions else [])]
     host._renewal_window, host._renewal_facts = _renewal_window(physical_window, facts), facts
     host._session_instructions = options.instructions
+    host._engine_input_tokens = getattr(session, 'engine_input_tokens', None)  # one prompt's most, by getattr
     host._selected_text_estimate = text_input_estimate(complete, host.schemas)
     has_media = any(isinstance(row.get('content'), list) and any(
         not isinstance(part, dict) or part.get('type') != 'text' for part in row['content']) for row in complete)
@@ -633,7 +634,8 @@ def session_candidate(host, factory, options, *, observation_fp=None):
                 host._reselect_tools(schema_mode, selected=schemas)
                 if told is not None:
                     setattr(host.ctx, _TOLD, told)
-            _accept_session_candidate(host, plan, sent_rows, options, physical_window, evidence['fit']['measurement']['raw_input_tokens'])
+            _accept_session_candidate(host, plan, sent_rows, options, physical_window, evidence['fit']['measurement']['raw_input_tokens'],
+                                      session)
             return session, request, evidence
         rung = None if book_only else "floor" if top_up else next(steps, None)
         if rung is not None:

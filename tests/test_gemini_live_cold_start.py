@@ -68,3 +68,23 @@ def test_a_fresh_fit_at_the_admission_edge_keeps_its_reserve_and_is_not_renewed_
     assert not host.renewal_due()
     host._growth = 1
     assert host.renewal_due()
+
+
+@pytest.mark.parametrize('prompt,held', [(129_500, True), (131_073, False), (320_899, False)])
+def test_a_single_pass_prompt_up_to_the_documented_input_is_held(host_world, packages, monkeypatch, prompt, held):
+    """GWREV1 Neon DIAG_129500: a genuine prompt above the accepted 129,060 but within the engine's documented input
+    (131,072, carried by the adapter) is held and asks for a fresh fit; beyond it, or an aggregate, teaches nothing.
+    Acceptance evidence is still recorded only inside the window."""
+    from types import SimpleNamespace
+    from ouroboros import live_context_view, realtime_setup
+    from ouroboros.contracts.live_conversation import LiveOptions
+    host, provider = gemini_host(host_world)
+    realtime_setup.session_candidate(host, provider['session'], LiveOptions())  # the host carries what the adapter states
+    accepted = []
+    monkeypatch.setattr(realtime_setup, 'observe_live_input', lambda *a: accepted.append(a))
+    host._physical_context = SimpleNamespace(measurement_density=1.0)
+    host._held_input = host._growth = 0
+    live_context_view.record_response_context(host, 'heavy', {'text_input_tokens': prompt - 479, 'audio_input_tokens': 479},
+                                              {'promptTokenCount': prompt}, 'completed')
+    assert (host._held_input == prompt) is held and host.renewal_due() is held
+    assert not accepted

@@ -185,11 +185,12 @@ def record_response_context(host, key, usage, raw_usage, status):
     axes = [usage.get(axis) for axis in ('text_input_tokens', 'audio_input_tokens', 'image_input_tokens', 'video_input_tokens')]
     total = max(input_token_witness(raw_usage) or 0, sum(value for value in axes if type(value) is int and value >= 0))
     bounded = facts.basis == 'provider' and not facts.acceptance_can_raise
-    # Physically possible: up to what the endpoint accepted, so a cold-admitted prompt above the window (e01, 118,821)
-    # teaches the density and asks for a fresh fit; aggregated multi-pass records beyond it stay out. Acceptance is
-    # still learned only within the window. A route without a declared window bounds nothing (a past success is a floor).
+    # Physically possible: up to the engine's documented input (else what it accepted), so a cold-admitted prompt above
+    # the window (e01, 118,821) teaches the density and asks for a fresh fit; aggregated multi-pass records beyond it
+    # stay out. Acceptance is still learned only within the window. A route without a declared window bounds nothing.
     window = facts.conversation_window_tokens
-    supported = not (bounded and window and total > max(window, facts.accepted_input_tokens or 0))
+    single = getattr(host, '_engine_input_tokens', None) or facts.accepted_input_tokens or 0
+    supported = not (bounded and window and total > max(window, single))
     host._record_text_density(key, usage if supported else {}, raw_usage if supported else {})
     if status in {'completed', 'interrupted'}:
         record_live_exposure(host, key)
