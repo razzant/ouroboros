@@ -949,7 +949,7 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
     ``(rows, schemas, characters)`` for the same provider/effort shape. ``unsent_start``: a required handbook's yield.
     """
     from ouroboros import memory_floor as floor
-    from ouroboros.held_notes import HeldNoteSection, can_replay_frame, frame_key
+    from ouroboros.held_notes import HeldNoteSection, can_replay_frame, frame_key, head_steps
     from ouroboros.memory_view import FULL_VIEW, room_chars, snapshot_from_json, story_chars
 
     shown_mode = start or preferred
@@ -1134,7 +1134,6 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
         mode, low_maps = "low", map_parts(low_maps) if running_max_lost else low_maps
         sent, fixed, reserve, window, boundary, allowances = timed(f"fit.frame_{mode}", frame, mode)
 
-    running_shown = None
     def render(forms=None, *, level=None, telling_floor=False):
         if not snapshot:
             return floor.NO_VIEW
@@ -1192,7 +1191,7 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
         sent, fixed, reserve, window, boundary, allowances = timed(f"fit.frame_{mode}", frame, mode)
     if held_heads and mode == "nano" and overflows(shown):
         emergency_level = shown.level
-        if floor._held_note_steps(sections[mode], receipts, form="reader",
+        if head_steps(sections[mode], receipts, form="reader",
                                   fits=lambda forms: spare(render(forms, level=emergency_level), forms) >= 0):
             fixed = measure(mode, sent, section_views(sections[mode], receipts))
             shown = render()

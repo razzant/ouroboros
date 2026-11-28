@@ -1114,49 +1114,6 @@ TELLING_SPARED = ("return_facts", "return_facts_words")
 BOOK_MAPS = ("body_map",)
 
 
-def _held_note_steps(sections, receipts, fits, *, form="summary"):
-    """The last host forms to yield: the captured heads in address order, one at a time until ``fits``, a head only a
-    link holds (``carried_by``) before every claimed one.
-
-    In a map frame each steps to its authored summary beside its exact reader, once the physical window has left no
-    index or registry it could still outline and the request with memory at its shortest forms still exceeds the
-    heads' bound (``_host_steps``); there a claimed head without a summary stays whole, while a carried one whose
-    summary form saves no room (or that has none) keeps only its exact reader where that is shorter, so it still
-    yields first; a head shorter than its reader form stays whole. At the emergency floor only the exact reader
-    remains. A head whose reader the actor cannot open has no shorter form at either step: it stays whole.
-    """
-    from ouroboros.held_notes import HeldNoteSection
-
-    addressed = section_views(sections, receipts)
-    positions = {row["section_id"]: index for index, row in enumerate(receipts)}
-    entries = [part for part in sections if isinstance(part, HeldNoteSection)]
-    # At the emergency floor a resident summary already kept its meaning: spend the label's small saving last.
-    entries.sort(key=lambda part: (form == "reader" and part.section_id in positions
-                                   and part.summary_is_resident(addressed), not part.carried_by))
-    saved = 0
-    for part in entries:
-        position = positions.get(part.section_id)
-        if position is not None and (form != "reader" or receipts[position].get("held_note_form") != "summary"):
-            continue
-        row = part.window_receipt(form)
-        short = part.view_for_receipt(row, addressed)
-        if form == "summary" and part.carried_by and not part.summary_saves(addressed):  # its reader yields first
-            row = part.window_receipt("reader")
-            short = part.view_for_receipt(row, addressed)
-        current = addressed.get(part.section_id, part.full_text)
-        if short is None or (delta := view_tokens(current) - view_tokens(short)) <= 0:
-            continue
-        if fits(addressed):
-            break
-        addressed[part.section_id] = short
-        if position is None:
-            receipts.append({**row, "tokens_saved": delta})
-        else:
-            receipts[position] = {**row, "tokens_saved": receipts[position]["tokens_saved"] + delta}
-        saved += delta
-    return saved
-
-
 def _host_steps(sections, previous, *, measure, window, reserve, ratio, saving, root, task_id, allowance=None,
                 shortest=None, budget_mode=None, slack=0, bare=None, retain=None, window_bound=None, told=None,
                 held_least=None, held_bound=None, optional_fits=None, optional_walk=None, maps_told=None, listed=()):
@@ -1193,7 +1150,7 @@ def _host_steps(sections, previous, *, measure, window, reserve, ratio, saving, 
     ``BOOK_MAPS`` answer to ``maps_told(addressed)``, the frame's one test of the Map in every focus (``map_test``):
     True whole, False the window's step, a mode's name that mode's own budget's (the receipt's ``start_room``);
     ``listed``, the parts list a cold return's accepted view showed (``replay_book_maps``), stands as shown.
-    Held heads yield last (``_held_note_steps``). A map frame that holds them passes ``held_least(addressed,
+    Held heads yield last (``held_notes.head_steps``). A map frame that holds them passes ``held_least(addressed,
     physical)``, the request beside these host forms with memory at its shortest forms (``shortest``'s measure, for a
     view already sent too), and ``held_bound``, the window's own bound for a head: a start's keeps its work room, a
     view already sent has the window less its reply reserve. The indexes and the registry answer to the physical
@@ -1208,7 +1165,7 @@ def _host_steps(sections, previous, *, measure, window, reserve, ratio, saving, 
     new losses for the excerpt. If this fits the window but the whole-excerpt walk needs extra untold forms for the
     target, the map is the budget's (``start_room``), not the window's.
     """
-    from ouroboros.held_notes import HeldNoteSection
+    from ouroboros.held_notes import HeldNoteSection, head_steps
 
     receipts = [*previous, *listed]
     physical = floor_allowances(window_tokens=window or None, output_reserve_tokens=reserve,
@@ -1218,7 +1175,7 @@ def _host_steps(sections, previous, *, measure, window, reserve, ratio, saving, 
         if held_least is not None and physical is not None and not outline_left:
             def fits(forms):  # as the request stands first: memory is priced at its shortest forms only past the bound
                 return (measure is not None and measure(forms) <= held_bound) or held_least(forms, physical) <= held_bound
-            remaining = max(0, remaining - _held_note_steps(sections, receipts, fits))
+            remaining = max(0, remaining - head_steps(sections, receipts, fits))
         return receipts, remaining
 
     def keeps(part, addressed):  # True whole, False the window's map, else the budget's (``start_room``)

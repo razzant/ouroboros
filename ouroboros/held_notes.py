@@ -14,7 +14,7 @@ from ouroboros import knowledge, knowledge_versions
 from ouroboros.contracts.task_contract import task_input_sources
 from ouroboros.markdown_source import MarkdownSource
 from ouroboros.memory_view_events import situation_names
-from ouroboros.section_floor import HostSection
+from ouroboros.section_floor import HostSection, section_views
 
 log = logging.getLogger(__name__)
 _HEADING = "## Held knowledge notes"
@@ -102,7 +102,7 @@ class HeldNoteSection(HostSection):
         return summary is not None and view_tokens(summary) < view_tokens(self.full_text)
 
     def view_for_receipt(self, row: Mapping, addressed: Mapping) -> str | None:
-        if row.get("held_note_form") == "reader":  # a carried head no summary shortens takes it first (_held_note_steps)
+        if row.get("held_note_form") == "reader":  # a carried head no summary shortens takes it first (head_steps)
             why = (" at the physical window's emergency floor" if not self.carried_by or self.summary_saves(addressed)
                    else ": its summary form saves no room" if self.summary.strip()
                    else " for the physical window: this note has no authored summary")
@@ -477,3 +477,46 @@ def standing(root: Path) -> dict[str, dict[str, list[str]]]:
             for topic in linked_heads(carrier)[0]:
                 held.setdefault(topic, {})[address.topic] = names
     return held
+
+
+def head_steps(sections, receipts, fits, *, form="summary"):
+    """The last host forms to yield: the captured heads in address order, one at a time until ``fits``, a head only a
+    link holds (``carried_by``) before every claimed one.
+
+    In a map frame each steps to its authored summary beside its exact reader, once the physical window has left no
+    index or registry it could still outline and the request with memory at its shortest forms still exceeds the
+    heads' bound (``memory_floor._host_steps``); there a claimed head without a summary stays whole, while a carried one whose
+    summary form saves no room (or that has none) keeps only its exact reader where that is shorter, so it still
+    yields first; a head shorter than its reader form stays whole. At the emergency floor only the exact reader
+    remains. A head whose reader the actor cannot open has no shorter form at either step: it stays whole.
+    """
+    from ouroboros.memory_floor import view_tokens  # the request estimator's own count
+
+    addressed = section_views(sections, receipts)
+    positions = {row["section_id"]: index for index, row in enumerate(receipts)}
+    entries = [part for part in sections if isinstance(part, HeldNoteSection)]
+    # At the emergency floor a resident summary already kept its meaning: spend the label's small saving last.
+    entries.sort(key=lambda part: (form == "reader" and part.section_id in positions
+                                   and part.summary_is_resident(addressed), not part.carried_by))
+    saved = 0
+    for part in entries:
+        position = positions.get(part.section_id)
+        if position is not None and (form != "reader" or receipts[position].get("held_note_form") != "summary"):
+            continue
+        row = part.window_receipt(form)
+        short = part.view_for_receipt(row, addressed)
+        if form == "summary" and part.carried_by and not part.summary_saves(addressed):  # its reader yields first
+            row = part.window_receipt("reader")
+            short = part.view_for_receipt(row, addressed)
+        current = addressed.get(part.section_id, part.full_text)
+        if short is None or (delta := view_tokens(current) - view_tokens(short)) <= 0:
+            continue
+        if fits(addressed):
+            break
+        addressed[part.section_id] = short
+        if position is None:
+            receipts.append({**row, "tokens_saved": delta})
+        else:
+            receipts[position] = {**row, "tokens_saved": receipts[position]["tokens_saved"] + delta}
+        saved += delta
+    return saved
