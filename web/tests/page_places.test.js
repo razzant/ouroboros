@@ -217,8 +217,10 @@ test('a jump from a closed popup returns focus to its surviving trigger, not a h
 // box out of sight reads 0 for its scroll and its heights and takes no write, and the platform's scroll methods and
 // `scrollIntoView` do not pass through `scrollTop`. `engine` is what the engine's one probe answers; it is asked
 // after the scroll event that first needs it, which `scrolled` lets pass.
-function repaintWorld({ engine = true } = {}) {
+// With `frames`, the window paints frames that `frame` runs one at a time; without, it has none to follow motion by.
+function repaintWorld({ engine = true, frames = false } = {}) {
     let notify = null;
+    const queued = [];
     let observed = false;
     let asked = 0;
     const afterEvent = [];
@@ -249,6 +251,7 @@ function repaintWorld({ engine = true } = {}) {
     const pageShown = [];
     const win = { Element, addEventListener: (type, fn) => { if (type === 'ouro:page-shown') pageShown.push(fn); },
         getComputedStyle: (el) => ({ containerType: el.container ? 'inline-size' : 'normal' }),
+        ...(frames ? { requestAnimationFrame: (fn) => queued.push(fn) } : {}),
         MutationObserver: class { constructor(fn) { notify = fn; }
             observe(root, options) { assert.equal(root, content); assert.ok(options.childList && options.subtree); observed = true; } } };
     let inEvent = false;
@@ -264,7 +267,8 @@ function repaintWorld({ engine = true } = {}) {
     };
     const dropped = (box, to = 0) => { box.raw = to; };
     const changed = (...targets) => { assert.ok(observed, 'the document is watched'); notify(targets.map((target) => ({ target }))); };
-    return { content, element, scrolled, dropped, changed, shown: () => pageShown.forEach((fn) => fn({ detail: { page: 'any' } })),
+    return { content, element, scrolled, dropped, changed, frame: () => queued.splice(0).forEach((fn) => fn()),
+        shown: () => pageShown.forEach((fn) => fn({ detail: { page: 'any' } })),
         watched: () => observed, asked: () => asked, intoViewIsPlatforms: () => Element.prototype.scrollIntoView === platformIntoView };
 }
 
@@ -277,6 +281,25 @@ test('a box a repaint dropped goes back where the owner left it, in a size conta
     w.dropped(under, 910);             // part of the way: 1410 px of cards stand above the part drawn again
     w.changed(w.element(box), w.element(under), w.element(plain));
     assert.deepEqual([box.scrollTop, under.scrollTop, plain.scrollTop], [480, 2500, 0]);
+});
+
+test('while the engine still moves a box nothing is put back; the frame that finds it still decides', () => {
+    const w = repaintWorld({ frames: true });
+    const page = w.element(w.content, { container: true });
+    const goes = w.element(page), stops = w.element(page);
+    for (const box of [goes, stops]) { w.scrolled(box, 400); w.scrolled(box, 480); }  // the engine animates on
+    w.frame();
+    for (const box of [goes, stops]) w.dropped(box);
+    w.changed(w.element(goes), w.element(stops));
+    assert.deepEqual([goes.scrollTop, stops.scrollTop], [0, 0], 'a write would end the motion where it is');
+    w.scrolled(goes, 560);  // the motion goes on: the drop is the engine's to carry
+    w.scrolled(stops, 0);   // the drop's own scroll event: the motion had ended there
+    w.frame();
+    w.frame();
+    assert.deepEqual([goes.scrollTop, stops.scrollTop], [560, 480]);
+    w.dropped(stops);       // at rest a repaint puts back at once, as ever
+    w.changed(w.element(stops));
+    assert.equal(stops.scrollTop, 480);
 });
 
 test('a change outside a size container costs the box no layout read; inside one the box is read and put back', () => {

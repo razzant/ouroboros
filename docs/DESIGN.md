@@ -3743,7 +3743,9 @@ while it reconnects: the room's bar says Reconnecting….
 
 A page that draws again what it shows (a poll, a reconnect, a saved row)
 leaves every box where the owner scrolled it: only the owner, or the page on purpose, moves it, and a page that shows
-something else in the same box (another folder) sends it to its top itself. A page draws in one step, since a box
+something else in the same box (another folder) sends it to its top itself. While the engine still moves a box for the
+owner (an animated wheel or key, momentum), a repaint writes nothing, since a write ends that motion: the place is
+decided at the first frame that finds the box still. A page draws in one step, since a box
 emptied now and filled later has lost its place. Putting back a box that an engine drops as it is drawn again is one
 module's work, not each page's (`web/modules/page_places.js`); a room's feed and the Logs list keep their own reading
 place. In Accounts, More stays put through release, updates and close, even at the list's end.

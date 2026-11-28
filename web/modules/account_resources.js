@@ -3,6 +3,7 @@
 import { accountCapabilityMarks, accountName, quotaConstraintFact, resourceCapabilitiesRead,
     resetRecoverable, READ_OK } from './claudexor_status_store.js';
 import { openConfirmDialog } from './confirm_dialog.js';
+import { engineMoved, holdWhileMoving } from './page_places.js';
 import { isRestoringFocus, restoreFocusWithoutReveal } from './scroll_fade.js';
 import { formatRelativeAge } from './ui_helpers.js';
 import { escapeHtmlAttr as esc } from './utils.js';
@@ -409,6 +410,7 @@ export function createAccountResourcesController({ store }) {
     }
     function onScroll() {
         if (!mounted() || !noticeScroll()) return;
+        engineMoved(box);
         if (room.start || room.end) place(lastTop, lastTop, room.end);
     }
     function releaseStart() {
@@ -546,7 +548,7 @@ export function createAccountResourcesController({ store }) {
             update(control);
             return;
         }
-        noticeScroll();
+        if (noticeScroll()) engineMoved(box);
         const view = box.getBoundingClientRect();
         if (anchor && !visible(anchor.node.getBoundingClientRect(), view)) anchor = null;
         const anchors = readingAnchors(host, view).filter(node => node !== anchor?.node).map(node => snapshot(node));
@@ -562,13 +564,18 @@ export function createAccountResourcesController({ store }) {
             painting = false;
         }
         if (!mounted()) return;
-        restore(anchors, before);
-        const slip = held?.node.getClientRects().length ? held.node.getBoundingClientRect().top - held.top : 0;
-        if (Math.abs(slip) >= 1) {
-            place(box.scrollTop + slip, before);
-            if (anchor) anchor.top = anchor.node.getBoundingClientRect().top;
-        }
-        rehit();
+        const settle = () => {
+            restore(anchors, before);
+            const slip = held?.node.getClientRects().length ? held.node.getBoundingClientRect().top - held.top : 0;
+            if (Math.abs(slip) >= 1) {
+                place(box.scrollTop + slip, before);
+                if (anchor) anchor.top = anchor.node.getBoundingClientRect().top;
+            }
+            rehit();
+        };
+        // The engine still moving the box is the owner choosing a place (page_places.js): decided once it is still.
+        const at = box;
+        if (!holdWhileMoving(box, preserve, () => box === at && mounted() && settle())) settle();
     }
     function restore(anchors, before) {
         for (const saved of anchors) {

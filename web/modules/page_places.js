@@ -20,7 +20,9 @@
  *   - the box holds within a screen of what it held: the same thing drawn again. Something else shown in the box
  *     (another folder, a filtered list) is its page's to place.
  * A page that moves a remembered box itself (`scrollTop`, `scrollTo`, `scroll`, `scrollBy`, `scrollIntoView`: a new
- * circle's form at the top) has moved the place with it, so a repaint in the same moment never undoes that move. */
+ * circle's form at the top) has moved the place with it, so a repaint in the same moment never undoes that move. While
+ * the engine still moves a box for the owner, nothing is written: the place is decided at the frame that finds it still
+ * (`engineMoved`, `holdWhileMoving`), for this module and for a page that keeps its own (Accounts). */
 import { revealPastFade } from './scroll_fade.js';
 
 export const OWN_PLACE = '.chat-messages, #chat-messages, #page-logs';
@@ -47,6 +49,39 @@ export function dropsOnRedraw(doc = document) {
     const dropped = asked > 0 && box.scrollTop < asked;
     probe.remove();
     return dropped;
+}
+
+// The engine moving a box itself (a wheel or key it animates, a trackpad's momentum) is the owner choosing a place, and
+// a write meanwhile would end that motion where it is. From such a move, every frame looks where the box stands against
+// the last look; the motion ends at the first frame that finds it still. A repaint that meets the motion holds its
+// decision for that frame, from where the repaint left the box: the first one of each holder, in the order held (a page
+// keeping its own reading place, then the repair below). A box that moves on after it ends where the owner's motion
+// takes it, and nothing held is decided. A window without frames has no motion to follow.
+const motions = new WeakMap();  // a moving box → where the last look found it, and the decisions held for its stop
+export function engineMoved(box, win = box?.ownerDocument?.defaultView) {
+    if (!box || motions.has(box) || typeof win?.requestAnimationFrame !== 'function') return;
+    const watched = { top: null, held: new Map() };
+    motions.set(box, watched);
+    const look = () => {
+        if (motions.get(box) !== watched) return;
+        if (box.scrollTop !== watched.top) {
+            watched.top = box.scrollTop;
+            watched.held.clear();
+            win.requestAnimationFrame(look);
+            return;
+        }
+        motions.delete(box);
+        for (const decide of watched.held.values()) decide();
+    };
+    win.requestAnimationFrame(look);
+}
+/** While the engine moves `box`, `decide` waits for the frame that finds it still where it stands now. */
+export function holdWhileMoving(box, holder, decide) {
+    const watched = motions.get(box);
+    if (!watched) return false;
+    watched.top = box.scrollTop;
+    if (!watched.held.has(holder)) watched.held.set(holder, decide);
+    return true;
 }
 
 export function initPagePlaces({ doc = document, win = window, drops = () => dropsOnRedraw(doc),
@@ -115,12 +150,17 @@ export function initPagePlaces({ doc = document, win = window, drops = () => dro
             // A box out of sight reads 0 for all of it: a page drawing again while away tells nothing of its place.
             if (!targets.some(inContainer) || box.getClientRects?.().length === 0) continue;
             const [top, , held] = places.get(box);
-            const holds = box.scrollHeight;
-            // In place, moved on by the owner, or moved up only as far as what it holds got shorter: where it is now
-            // is its place.
-            if (top - box.scrollTop <= Math.max(0, held - holds) + 1) { remember(box); continue; }
-            if (Math.abs(holds - held) <= box.clientHeight) box.scrollTop = Math.min(top, holds - box.clientHeight);
+            if (!holdWhileMoving(box, repainted, () => box.getClientRects?.().length && putBack(box, top, held))) {
+                putBack(box, top, held);
+            }
         }
+    };
+    const putBack = (box, top, held) => {
+        const holds = box.scrollHeight;
+        // In place, moved on by the owner, or moved up only as far as what it holds got shorter: where it is now is its
+        // place.
+        if (top - box.scrollTop <= Math.max(0, held - holds) + 1) { remember(box); return; }
+        if (Math.abs(holds - held) <= box.clientHeight) box.scrollTop = Math.min(top, holds - box.clientHeight);
     };
     // Asked once, after the first scroll, when the page is laid out for certain; an engine that keeps the place gets
     // none of it. Not inside the scroll event: a document changed there loses the engine's own keeping of the reader's
@@ -145,6 +185,8 @@ export function initPagePlaces({ doc = document, win = window, drops = () => dro
         if (box?.nodeType !== 1 || box.matches(OWN_PLACE)) return;
         if (!asked) { asked = true; later(ask); }
         if (repairs && !places.has(box)) ownMoves(box);
+        // Not where the page put it nor where it was left: the engine moved it.
+        else if (repairs && box.scrollTop !== places.get(box)[0]) engineMoved(box, win);
         remember(box);
     };
     const onPage = (event) => restore(doc.getElementById(`page-${event.detail?.page}`));
