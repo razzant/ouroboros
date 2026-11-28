@@ -1270,13 +1270,22 @@ test('the replacement socket uses its own scope, not a late frame from the previ
 // The silence watchdog: its close names itself to the core (gateway/ws.py).
 // ---------------------------------------------------------------------------
 
-// A hand-driven watchdog: the interval callback and the clock are the test's, everything else is the real WS.
+// A hand-driven watchdog: the interval callback, the clock and a hidden page's wait are the test's, everything
+// else is the real WS. The one timer a tick itself starts is that wait: captured, run only by `grace(at)`.
 function watchdogHarness({ hidden = false, refuse = 0 } = {}) {
-    const saved = { setInterval: globalThis.setInterval, clearInterval: globalThis.clearInterval, now: Date.now };
+    const saved = {
+        setInterval: globalThis.setInterval, clearInterval: globalThis.clearInterval,
+        setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout, now: Date.now,
+    };
     const clock = { now: 1_000_000 };
     const ticks = [];
+    const graces = [];
     globalThis.setInterval = (fn, ms) => { ticks.push({ fn, ms }); return ticks.length; };
     globalThis.clearInterval = () => {};
+    globalThis.clearTimeout = (handle) => {
+        if (graces.includes(handle)) handle.cleared = true;
+        else saved.clearTimeout(handle);
+    };
     Date.now = () => clock.now;
     globalThis.document = { getElementById: () => null, hidden, visibilityState: hidden ? 'hidden' : 'visible' };
     const ws = new WS('ws://unused');
@@ -1289,13 +1298,25 @@ function watchdogHarness({ hidden = false, refuse = 0 } = {}) {
     };
     socket.readyState = FakeSocket.OPEN;
     socket.onopen();
-    const tick = (at) => { clock.now = at; ticks.at(-1).fn(); };
+    const tick = (at) => {
+        clock.now = at;
+        globalThis.setTimeout = (fn, ms) => {
+            const wait = { fn, ms, cleared: false };
+            graces.push(wait);
+            return wait;
+        };
+        try { ticks.at(-1).fn(); } finally { globalThis.setTimeout = saved.setTimeout; }
+    };
+    // The page runs a wait's callback at `at` (the newest by default; a cleared one only to prove its own guard).
+    const grace = (at, wait = graces.at(-1)) => { clock.now = at; wait.fn(); };
+    const frame = (at) => { clock.now = at; socket.onmessage({ data: JSON.stringify({ type: 'heartbeat' }) }); };
     const restore = () => {
         globalThis.setInterval = saved.setInterval;
         globalThis.clearInterval = saved.clearInterval;
+        globalThis.clearTimeout = saved.clearTimeout;
         Date.now = saved.now;
     };
-    return { ws, socket, clock, ticks, tick, restore };
+    return { ws, socket, clock, ticks, graces, tick, grace, frame, restore };
 }
 
 function reasonFields(reason) {
@@ -1312,19 +1333,112 @@ test('the watchdog closes a silent socket with its code and a reason naming sile
         h.tick(1_010_000);
         h.tick(1_020_000);
         assert.deepEqual(h.socket.closes, [], 'twenty silent seconds close nothing');
+        assert.equal(h.graces.length, 0, 'and start no wait');
         h.tick(1_110_000);  // the page's timers were suspended for 90 s
+        assert.deepEqual(h.socket.closes, [], 'a hidden page that woke does not close by its clock');
+        assert.deepEqual(h.graces.map(wait => wait.ms), [2000], 'it waits once for frames already received');
+        h.grace(1_112_000);  // on time: the page stayed awake through the wait and nothing arrived
         assert.equal(h.socket.closes.length, 1);
         const [code, reason] = h.socket.closes[0];
         assert.equal(code, WATCHDOG_CLOSE_CODE);
         assert.equal(WATCHDOG_CLOSE_CODE, 4408);
         assert.ok(new TextEncoder().encode(reason).length <= 123, reason);
-        assert.deepEqual(reasonFields(reason), { silent_ms: '110000', tick_gap_ms: '90000', hidden: '1' });
+        // The silence at the verdict; the tick gap that started the wait.
+        assert.deepEqual(reasonFields(reason), { silent_ms: '112000', tick_gap_ms: '90000', hidden: '1' });
         // Recovery is unchanged: the browser's close event enters the ordinary reconnect path.
         h.socket.readyState = FakeSocket.CLOSED;
         h.socket.onclose();
         assert.deepEqual(closes, [true]);
         assert.notEqual(h.ws._reconnectTimer, null, 'a reconnect is scheduled as before');
         assert.equal(h.ws.reconnectDelay, 1500, 'with the same backoff');
+    } finally {
+        h.restore();
+        await teardown(h.ws);
+    }
+});
+
+test('a hidden page that woke into silence keeps a socket that hands over a frame within its wait', async () => {
+    installEnv([{ body: { sha: 'abc' } }]);
+    const h = watchdogHarness({ hidden: true });
+    try {
+        h.tick(1_070_000);  // suspended 70 s: this tick runs before the frames received meanwhile
+        assert.deepEqual(h.socket.closes, [], 'no close at the tick');
+        assert.equal(h.graces.length, 1);
+        h.frame(1_070_400);  // the page's next turn dispatches a buffered heartbeat
+        h.grace(1_072_000);
+        assert.deepEqual(h.socket.closes, [], 'a socket that handed over a frame stays');
+        h.tick(1_080_000);
+        assert.equal(h.graces.length, 1, 'ten seconds after that frame there is nothing to wait for');
+        assert.deepEqual(h.socket.closes, []);
+        assert.equal(h.ws.ws, h.socket);
+    } finally {
+        h.restore();
+        await teardown(h.ws);
+    }
+});
+
+test('a hidden page whose wait itself ran late leaves the verdict to the next tick, which waits again', async () => {
+    installEnv([{ body: { sha: 'abc' } }]);
+    const h = watchdogHarness({ hidden: true });
+    try {
+        h.tick(1_070_000);
+        h.grace(1_130_000);  // the page slept again before the wait could run: far more than one grace late
+        assert.deepEqual(h.socket.closes, [], 'a late wait does not judge');
+        h.tick(1_130_000);  // the next tick, still hidden and still silent
+        assert.equal(h.graces.length, 2, 'it waits again');
+        assert.deepEqual(h.socket.closes, []);
+        h.grace(1_134_000);  // at most one grace late still judges: nothing arrived, so a dead socket is caught
+        assert.equal(h.socket.closes.length, 1);
+        assert.equal(h.socket.closes[0][0], WATCHDOG_CLOSE_CODE);
+        assert.deepEqual(reasonFields(h.socket.closes[0][1]), { silent_ms: '134000', tick_gap_ms: '60000', hidden: '1' });
+    } finally {
+        h.restore();
+        await teardown(h.ws);
+    }
+});
+
+test('a visible page closes a silent socket at the tick, without a wait', async () => {
+    installEnv([{ body: { sha: 'abc' } }]);
+    const h = watchdogHarness({ hidden: false });
+    try {
+        h.tick(1_090_000);  // its timers were suspended for 90 s while it was shown
+        assert.equal(h.graces.length, 0, 'a shown page never waits');
+        assert.equal(h.socket.closes.length, 1);
+        assert.equal(h.socket.closes[0][0], WATCHDOG_CLOSE_CODE);
+        assert.deepEqual(reasonFields(h.socket.closes[0][1]), { silent_ms: '90000', tick_gap_ms: '90000', hidden: '0' });
+    } finally {
+        h.restore();
+        await teardown(h.ws);
+    }
+});
+
+test('a pending wait closes nothing once its socket is gone, and hidden ticks never stack a second wait', async () => {
+    installEnv([{ body: { sha: 'abc' } }]);
+    const h = watchdogHarness({ hidden: true });
+    try {
+        h.tick(1_070_000);
+        assert.equal(h.graces.length, 1);
+        // The socket closes inside that wait: the close clears it, and even run on time it judges nothing.
+        h.clock.now = 1_071_000;
+        h.socket.readyState = FakeSocket.CLOSED;
+        h.socket.onclose();
+        assert.equal(h.graces[0].cleared, true, 'the close cleared the pending wait');
+        h.grace(1_072_000, h.graces[0]);
+        assert.deepEqual(h.socket.closes, [], 'a wait whose socket is gone closes nothing');
+        // The replacement socket: the old wait never reaches it, and it gets a wait of its own.
+        h.ws.connect();
+        const next = FakeSocket.instances.at(-1);
+        next.closes = [];
+        next.close = (...args) => { next.closes.push(args); };
+        next.readyState = FakeSocket.OPEN;
+        next.onopen();
+        h.tick(1_122_000);  // its own watchdog: hidden and silent for 50 s
+        assert.equal(h.graces.length, 2, 'the new socket has its own wait');
+        assert.equal(h.graces[1].cleared, false);
+        h.tick(1_132_000);  // ticks while that wait is pending (its timer was held up with the page)
+        h.tick(1_142_000);
+        assert.equal(h.graces.length, 2, 'one wait per socket');
+        assert.deepEqual(next.closes, [], 'and nothing closed it');
     } finally {
         h.restore();
         await teardown(h.ws);
