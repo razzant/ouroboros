@@ -1321,3 +1321,30 @@ def test_a_body_a_cut_removed_comes_back_with_its_own_records_news_and_never_wit
             row["history_role"] = "current"
     state["history"] = changed
     assert set(bodies({"commit": ""})) == {"rec-1"}  # rec-1's part is sent now, and its bodies with it
+
+
+
+def test_a_hand_over_reads_by_name_the_records_an_old_row_holds_that_no_attempt_binds(tmp_path):
+    """Repair 3 at the real producer: a whole-checkout row from before parts holds records the ledger index found
+    (no attempt row binds them, none is otherwise resident). The rewrite that admits it reads those records by name,
+    so their parts stand after it and it leaves in the same candidate; nothing else is written."""
+    from ouroboros import review_ledger as ledger
+    from ouroboros.review_history import review_dispute_history
+    from tests.test_review_ledger import BOTH, _facts, _raw
+
+    rids = []
+    for words in ("FIRST", "SECOND"):
+        rid = ledger.write_record(tmp_path, ledger.build_commit_gate_record(
+            _facts([_raw("s1", "m1", parts=BOTH, raw_text=words)], task_id=TASK), drive_root=tmp_path))["record_id"]
+        ledger.revise_record(tmp_path, rid, lambda r: {**r, "surface": "change", "subject": {**r["subject"], "root": "/repo"}})
+        rids.append(rid)
+    history = review_dispute_history(drive_root=tmp_path, repo_root=None, task_id=TASK, previous_records=rids)
+    old = view._index_message(view.selected_review_history(history, drive_root=tmp_path, task_id=TASK)["mandatory"],
+                              "commit", "/repo", task_id=TASK)
+    messages = [{"role": "system", "content": "Core"}, {"role": "user", "content": "Assignment"}, old,
+                {"role": "assistant", "content": "A reply."}]
+    ctx = SimpleNamespace(task_id=TASK, drive_root=tmp_path, _pending_review_context={})
+    handed = view.materialize_change_parts(ctx, deepcopy(messages))
+    added = [view._review_index_identity(m) for m in handed[3:-1]]
+    assert sorted(added[:-1]) == sorted(("commit", "record:" + rid) for rid in rids) and added[-1] == ("commit", "accounts")
+    assert resident.obsolete_review_index_positions(handed) == (2,)

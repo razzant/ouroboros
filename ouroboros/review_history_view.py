@@ -1107,9 +1107,11 @@ def materialize_change_parts(ctx: Any, messages: list, *, start: int = 0) -> lis
     admitted = [i for i in standing_checkout_rows(messages) if i >= start]
     if not admitted or not getattr(ctx, "task_id", ""):
         return messages
+    held = {rid for i in admitted for rid in (_row_facts(messages[i]) or {}).get("records", ())}  # read by name
     try:
-        rows = [row for row in review_context_updates(ctx, families={"commit": ""}, materialize=True,
-                messages=[row for i, row in enumerate(messages) if i not in admitted]) if _review_index_identity(row)]
+        rows = [row for row in review_context_updates(ctx, families={"commit": "", **{"record:" + rid: rid for rid in
+                sorted(held)}}, materialize=True, messages=[row for i, row in enumerate(messages) if i not in admitted])
+                if _review_index_identity(row)]
     except Exception:  # noqa: BLE001 -- an unread producer leaves every row as it stands
         return messages
     at = admitted[-1] + 1
