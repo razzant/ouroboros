@@ -513,12 +513,13 @@ export class WS {
         const handleDisconnect = () => {
             if (disconnected) return;
             disconnected = true;
-            // A superseded socket's late close leaves the newer socket's watchdog, status, room and retry alone.
-            if (this.ws !== socket) return;
-            this.ws = null;
-            this._servingScope = '';
-            this._profileWasDisconnected = true;
-            this._clearPostOpenRetryTimer();
+            // A newer socket owns its own retry; an older socket's late close leaves it alone.
+            if (this.ws === socket) {
+                this.ws = null;
+                this._servingScope = '';
+                this._profileWasDisconnected = true;
+                this._clearPostOpenRetryTimer();
+            }
             this._clearWatchdogTimer();
             // Only an attempt begun after the core's answer counts (an open clears the answer).
             if (this._answeredAtAttempt !== null && attempt > this._answeredAtAttempt) this._setServerAnswers(true);

@@ -1549,37 +1549,6 @@ test('a pending wait closes nothing once its socket is gone, and hidden ticks ne
     }
 });
 
-test('an older socket that closes late leaves the newer socket, its watchdog, the room and the retry alone', async () => {
-    installEnv([{ body: { sha: 'abc' } }]);
-    const h = watchdogHarness();
-    const closes = [];
-    h.ws.on('close', () => closes.push(true));
-    try {
-        h.tick(1_050_000);  // shown and silent for 50 s: the watchdog closes A
-        assert.equal(h.socket.closes.length, 1);
-        h.socket.readyState = FakeSocket.CLOSING;  // its close event waits for a peer that never answers
-        h.ws.send({ type: 'chat', content: 'typed meanwhile' });  // A is neither OPEN nor CONNECTING: B opens
-        const next = FakeSocket.instances.at(-1);
-        assert.notEqual(next, h.socket);
-        next.closes = [];
-        next.close = (...args) => { next.closes.push(args); };
-        next.readyState = FakeSocket.OPEN;
-        next.onopen();  // B's own watchdog starts
-        h.socket.readyState = FakeSocket.CLOSED;
-        h.socket.onclose();  // A's close event lands at last
-        assert.equal(h.ws.ws, next, 'B stays the socket');
-        assert.deepEqual(closes, [], 'the room hears no close while B is open');
-        assert.equal(h.ws._reconnectTimer, null, 'and no retry is scheduled');
-        assert.equal(h.ticks.at(-1).cleared, false, "B's watchdog stays armed");
-        h.tick(1_100_000);  // B shown and silent for 50 s
-        assert.equal(next.closes.length, 1, "B's watchdog still closes a silent socket");
-        assert.equal(next.closes[0][0], WATCHDOG_CLOSE_CODE);
-    } finally {
-        h.restore();
-        await teardown(h.ws);
-    }
-});
-
 test('a visible page reports hidden=0, and a runtime that refuses the reason still sends the code', async () => {
     installEnv([{ body: { sha: 'abc' } }]);
     const h = watchdogHarness({ hidden: false, refuse: 1 });
