@@ -31,8 +31,10 @@ never sent again):
   Continue successor inherits what the roots it continues spent, while a manual
   session, a follow-up task and every other independent task is a fresh root
   (``paid_review_pool``; ``code_review_allowance`` is the typed fact the mind is
-  shown with each code review's answer, by ``review_status`` and on exhaustion;
-  the pinned checkout key only breaks it down). The paid fact is recorded on the
+  shown beside every code-review answer: ``review_change``'s new, reused, refused
+  and collected (``review_reference``) code results, the commit gate's answers and
+  its read-only readback, ``review_status`` about the current task, and the
+  exhaustion event; the pinned checkout key only breaks it down). The paid fact is recorded on the
   attempt row AT DISPATCH and the count is derived from the attempt rows; the
   ceiling counts MONEY — every dispatched wave counts whatever its terminal,
   and only UNDISPATCHED attempts (free refusals/replays, preflight and
@@ -345,8 +347,9 @@ def code_review_allowance(ctx: Any, root_task_id: str, tool: str = "commit_revie
         return owners[key]
 
     path = ctx.repo_dir if checkout is None else checkout
-    try:
-        here = make_repo_key(pathlib.Path(path)) if path else UNKNOWN_CHECKOUT
+    try:  # a recorded wave's repository may be gone: its frozen key is then its address as it stands
+        here = (UNKNOWN_CHECKOUT if not path else make_repo_key(pathlib.Path(path)) if pathlib.Path(path).exists()
+                else frozen(path))
     except Exception:
         here = UNKNOWN_CHECKOUT
     by_checkout: Dict[str, int] = {}

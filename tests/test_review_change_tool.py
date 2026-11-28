@@ -755,6 +755,23 @@ def test_the_ceiling_is_shared_by_every_subject_and_repository_of_one_work(h: Ha
     assert "review_change and the commit gate" in spent["message"]
 
 
+def test_a_code_review_collected_by_its_reference_carries_the_works_allowance_at_no_cost(
+        h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    """RQ2 A3: review_change(review_reference=...) returns a settled code review free, and with it the work's
+    allowance for that review's own checkout, as the answer that bought it did; nothing is sent again."""
+    from ouroboros import review_cycles
+
+    monkeypatch.setattr(commit_gate, "review_max_cycles", review_cycles.review_max_cycles)
+    monkeypatch.setenv("OUROBOROS_REVIEW_MAX_CYCLES", "1")
+    base = _git(h.project, "rev-parse", "HEAD")
+    paid = h.run(subject="base..head", base=base, head=_commit(h.project, "feature.py", "x = 1\n"))
+    text = h.tool(review_reference={"record_id": paid["record_id"]})
+    collected = json.JSONDecoder().raw_decode(text[text.index("{"):])[0]
+    assert (collected["record_id"], collected["reused"], len(h.wave.calls)) == (paid["record_id"], True, 1), collected
+    assert collected["code_review_allowance"] == paid["code_review_allowance"], collected.get("code_review_allowance")
+    assert (collected["code_review_allowance"]["paid"], collected["code_review_allowance"]["checkout_paid"]) == (1, 1)
+
+
 # --- The call surface ---------------------------------------------------------------------
 
 def test_author_questions_reach_the_wave_and_the_record_verbatim(h: Harness) -> None:

@@ -1171,7 +1171,8 @@ def commit_readback_text(ctx, attempt, record, staged, result, lead):
     from ouroboros.review_waiting import publish_delivery, shown_outcomes
 
     payload = {**result, "review_reference": {**reference_for(record, attempt),
-                                              SHOWN_OUTCOMES: shown_outcomes(record, result.get("rows") or [])}}
+                                              SHOWN_OUTCOMES: shown_outcomes(record, result.get("rows") or [])},
+               **allowance_field(ctx, resolve_root_task_id(ctx), attempt.tool_name, checkout=attempt.repo_key)}
     gap = str(result.get("collection_gap") or "")
     running = not gap and (payload.get("state") != "settled" or open_additional_seats(record))
     sent = ("the continuation choice concerns only the original wave over its frozen subject"
