@@ -1291,3 +1291,33 @@ def test_a_rewrite_that_admits_the_old_row_hands_it_over_to_its_parts_in_one_can
     assert view.materialize_change_parts(ctx, deepcopy(messages)) == messages
     monkeypatch.setattr(review_history, "review_dispute_history", lambda *a, **k: (_ for _ in ()).throw(OSError("x")))
     assert view.materialize_change_parts(ctx, deepcopy(messages)) == messages
+
+
+def test_a_body_a_cut_removed_comes_back_with_its_own_records_news_and_never_with_anothers(tmp_path, monkeypatch):
+    """Astra R11, both directions: after a recorded cut took every selectable body, a notification naming rec-3
+    re-sends rec-3's own bodies and never rec-1's or rec-2's; a generic notification with nothing changed re-sends
+    none; a changed rec-1 brings rec-1's bodies back with its part."""
+    history = commit_history()
+    state = {"history": history}
+    ctx, messages, update = _dispute_updates(tmp_path, monkeypatch, state)
+    update()  # the parts
+    owners = {}
+    for row in view.review_context_updates(ctx, families={"commit": ""}, messages=[]):
+        if view.REVIEW_HISTORY_MESSAGE_KEY in row:
+            path = row[view.REVIEW_HISTORY_MESSAGE_KEY]["binding"]["source_ref"]["path"]
+            owners[path] = next(rid for rid in ("rec-1", "rec-2", "rec-3") if rid in path)
+    assert set(owners.values()) == {"rec-1", "rec-2", "rec-3"}
+
+    def bodies(families):
+        rows = view.review_context_updates(ctx, families=families, messages=messages)
+        return sorted(owners[r[view.REVIEW_HISTORY_MESSAGE_KEY]["binding"]["source_ref"]["path"]] for r in rows
+                      if view.REVIEW_HISTORY_MESSAGE_KEY in r)
+    about_rec3 = bodies({"commit": "", "record:rec-3": "rec-3"})
+    assert about_rec3 and set(about_rec3) == {"rec-3"}  # its own bodies, never another record's
+    assert bodies({"commit": ""}) == []  # a generic notification with nothing changed re-sends none
+    changed = deepcopy(history)
+    for row in changed["decision_rows"]:
+        if row["review_record_id"] == "rec-1":
+            row["history_role"] = "current"
+    state["history"] = changed
+    assert set(bodies({"commit": ""})) == {"rec-1"}  # rec-1's part is sent now, and its bodies with it

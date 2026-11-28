@@ -1045,6 +1045,8 @@ def review_context_updates(ctx: Any, *, families: Mapping[str, str] | None = Non
     of whose copies stands and whose every fact they show the same way (``shown_by``) counts as shown and is not sent;
     new or changed decisions and newly operative accounts are. ``materialize`` (a rewrite that admits those rows,
     ``materialize_change_parts``) sends the task accounts whether or not they show it, as their representation needs.
+    A change body travels with its record (named here, or its part sent now): a body a recorded cut removed comes back
+    for its own record's news, never for another's (Astra R11).
     """
     pending = dict(families if families is not None else getattr(ctx, "_pending_review_context", {}) or {})
     if not pending:
@@ -1067,20 +1069,26 @@ def review_context_updates(ctx: Any, *, families: Mapping[str, str] | None = Non
         view = _project_for_context(ctx, history, None, selection)
         views.append((view, _change_rows(view["mandatory"], task)))
     older = [facts for i in standing_checkout_rows(messages) if (facts := _row_facts(messages[i])) is not None]
-    updates = []
+    updates, named = [], {value for key, value in pending.items() if key.startswith("record:")}
     for view, rows in views:
+        sent = set(named)  # a change body travels with its record: named here, or its part sent now
         for row in rows:
             identity = _review_index_identity(row)
             earlier = last.get(identity)
             if earlier is not None:
-                if earlier[REVIEW_CONTEXT_INDEX_KEY].get("sha256") != row[REVIEW_CONTEXT_INDEX_KEY]["sha256"]:
-                    updates.append(row)
-            elif not (older and not (materialize and identity == ("commit", "accounts"))
-                      and shown_by(_row_facts(row) or {}, older)):
+                due = earlier[REVIEW_CONTEXT_INDEX_KEY].get("sha256") != row[REVIEW_CONTEXT_INDEX_KEY]["sha256"]
+            else:
+                due = not (older and not (materialize and identity == ("commit", "accounts"))
+                           and shown_by(_row_facts(row) or {}, older))
+            if due:
                 updates.append(row)
+                sent.add(identity[1].removeprefix("record:") if identity[0] == "commit" else None)
+        waves = view["history"].get("rounds") or []
         for body in view["bodies"]:
-            ident = _sha(body["binding"])
-            if ident not in known:
+            ident, at = _sha(body["binding"]), body["path"][1] if body["path"][0] == "rounds" else None
+            owner = (waves[at].get("review_record_id") or "accounts") if isinstance(at, int) and at < len(waves) \
+                and isinstance(waves[at], Mapping) else "accounts"
+            if ident not in known and (rows[0][REVIEW_CONTEXT_INDEX_KEY]["family"] == "plan" or owner in sent):
                 updates.append(_body_message(body, task))
                 known.add(ident)
     return updates
