@@ -3,7 +3,7 @@
 // Catalog arrival only enriches choices. It never authors an assignment.
 import { apiClient, fetchJson } from './api_client.js';
 import { SAFETY_MODEL_KEYS } from './consciousness_api.js';
-import { API_PROVIDER_LABELS, apiRouteParts, sourcePresentation } from './harness_presentation.js';
+import { API_PROVIDER_LABELS, sourcePresentation } from './harness_presentation.js';
 import { sourceMark } from './model_source_mark.js';
 import { bindSourcePickers } from './source_picker.js';
 import { createScopedModelCatalog, modelSlotCatalogQuery, catalogReadNote, invalidateModelCatalogReads, mergeModelCatalog, refreshModelCatalog, watchAccountModelCatalog, withConnectionCatalogs } from './settings_catalog.js';
@@ -15,7 +15,7 @@ import { accountRows, bindStatusSurface, claudexorStatus } from './claudexor_sta
 import { parseModelSource, composeModelSource, catalogEntryIdentity, apiConnections, configuredApiProviders, indexProfilesByHarness,
     profileOptionsFor, routeChoiceGroups, selectHtml, mintStableId, unavailableConnectionState, API_CHOICE_PREFIX,
     DEFAULT_API_PROVIDER, PROCESSING_PREFERENCE_KEY, MODEL_PROCESSING_PREFERENCES_KEY, MODEL_ACCOUNTS_KEY, PROCESSING_CHOICES,
-    processingSelectHtml, processingIntentLabel, catalogModelOptions, modelPriceWords, withoutPrice, tierPriced,
+    processingSelectHtml, processingIntentLabel, catalogModelOptions, catalogRouteModelOption, routeCatalogPick, modelPriceWords, withoutPrice, tierPriced,
     KEY_PROBLEM_WORDS, PRICE_UNKNOWN, routeKeyProblem, keyProblemLine, apiProviderLabel } from './route_editor_primitives.js';
 import { buildModelIndex, describeRoute, windowWords } from './chat_model_routes.js';
 import { CONNECTION_CONDITION, dropTransport, modelCatalog, revisionIn, watchModelCatalog } from './model_catalog_store.js';
@@ -120,13 +120,7 @@ export function safetyChain(entries, valueOf) {
     return '';
 }
 
-// A qualified OpenRouter choice keeps its outer route even when the model name is itself a route spelling.
-function openRouterRoleValue(value) {
-    const route = apiRouteParts(value);
-    return route.kind === 'openrouter' && !route.opaque && route.valid && route.model.trim() ? String(value).trim() : '';
-}
-
-const modelRoleValue = (row) => row.openRouterValue || composeModelSource(row.source, row.model);
+const modelRoleValue = (row) => row.routeValue || composeModelSource(row.source, row.model);
 
 function modelRoleRow(settings, slot, value, index = -1) {
     const option = (key) => {
@@ -136,7 +130,8 @@ function modelRoleRow(settings, slot, value, index = -1) {
     const parsed = parseModelSource(value);
     if (!parsed.model && !['main', 'fallback'].includes(slot.slot)) parsed.source = 'inherit';
     const local = settings[`USE_LOCAL_${slot.slot.toUpperCase()}`];
-    return { slot, ...parsed, openRouterValue: openRouterRoleValue(value), account: String(option(MODEL_ACCOUNTS_KEY) || ''), context: option(MODEL_CONTEXT_KEY) || 0,
+    const routeValue = parsed.valid !== false && parsed.model ? String(value).trim() : '';
+    return { slot, ...parsed, routeValue, account: String(option(MODEL_ACCOUNTS_KEY) || ''), context: option(MODEL_CONTEXT_KEY) || 0,
         processing_preference: String(option(MODEL_PROCESSING_PREFERENCES_KEY) || ''), local: local === true || local === 'true' };
 }
 
@@ -575,10 +570,9 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             const accountHtml = selectHtml('', [{ options: profileOptionsFor(profiles[credentialHarness], row.account, { accountsKnown: store.accountsKnown && Boolean(credentialHarness), labelled: Boolean(only) }) }], row.account);
             const accountOptions = accountHtml.slice(accountHtml.indexOf('>') + 1, accountHtml.lastIndexOf('</select>'));
             if (account.innerHTML !== accountOptions) account.innerHTML = accountOptions;
-            updateModelChooser(node.querySelector('[data-model-role-model]'), catalogModelOptions(itemsFor(row).map((item) => ({
-                ...withoutPrice(item, { tiered: tieredProcessing(row), media: row.slot.slot === 'vision' }),
-                value: openRouterRoleValue(item.value) || catalogEntryIdentity(item).model,
-            }))), row.local ? [] : catalogPrograms(catalogs.get(catalogKey(row)), {source: sourceId(row), profile: row.account, sources: descriptors()}));
+            updateModelChooser(node.querySelector('[data-model-role-model]'), catalogModelOptions(itemsFor(row).map(item =>
+                catalogRouteModelOption(withoutPrice(item, { tiered: tieredProcessing(row), media: row.slot.slot === 'vision' })))),
+            row.local ? [] : catalogPrograms(catalogs.get(catalogKey(row)), {source: sourceId(row), profile: row.account, sources: descriptors()}));
             if (showContext) node.querySelector('[data-model-context-note]').textContent = modelContextNote(row.windowPreview);
             const heldTier = heldOption(row, 'processing_preference');  // a Safety Supervisor's from the role it uses
             const effectiveTier = row.processing_preference || heldTier || (row.slot.slot === 'fallback' ? mainTier() : processingPreference);
@@ -750,7 +744,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
                 changed(row.slot.slot); updateCatalogViews(); void refreshRow(row);
             });
             node.querySelector('[data-model-role-source]').addEventListener('change', (event) => {
-                row.source = sourceFromChoice(event.target.value); row.model = ''; row.openRouterValue = ''; row.account = ''; row.context = 0;
+                row.source = sourceFromChoice(event.target.value); row.model = ''; row.routeValue = ''; row.account = ''; row.context = 0;
                 changed(row.slot.slot); render();
                 host()?.querySelector(`[data-model-role="${row.id}"] [data-model-role-model]`)?.focus();
             });
@@ -771,22 +765,29 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             node.querySelector('[data-response-apply]')?.addEventListener('click', () => { void responseLimit(row, node, true); });
             node.querySelector('[data-response-limit]')?.addEventListener('input', (event) => { responseEdits.add(event.target); });
             const input = getDoc().getElementById(inputIdFor(row));
-            input.addEventListener('input', () => {
+            input.addEventListener('input', (event) => {
+                const picked = routeCatalogPick(event, modelRoleValue(row), effectiveSource(row));
+                if (picked === null) return;
                 row.model = input.value;
-                row.openRouterValue = openRouterRoleValue(input.value);
+                row.routeValue = '';
                 const cap = node.querySelector('[data-response-limit]');
                 if (cap) { cap.value = ''; responseEdits.delete(cap); responseSaved.delete(cap); }
                 const capNote = node.querySelector('[data-response-note]');
                 if (capNote) capNote.textContent = 'Route changed; open details to read its maximum, or apply a new value.';
                 if (row.source === 'inherit' && row.model) row.source = effectiveSource(row);
                 if (!row.model && !['main', 'fallback'].includes(row.slot.slot)) row.source = 'inherit';
-                if (row.model.includes('::')) Object.assign(row, parseModelSource(row.model));
+                if (picked !== undefined || row.model.includes('::')) {
+                    const route = (picked ?? row.model).trim();
+                    const parsed = parseModelSource(route);
+                    Object.assign(row, parsed);
+                    if (parsed.valid !== false && parsed.model) row.routeValue = route;
+                }
                 changed(row.slot.slot); updateCatalogViews();
                 for (const item of visibleRows()) void refreshRow(item);
             });
-            // The picker carries the full binding through input; the field itself reads as the native name.
+            // An explicitly typed route stays stored as typed; show its native name after editing.
             input.addEventListener('change', () => {
-                if (row.openRouterValue && input.value.trim() === row.openRouterValue) input.value = row.model;
+                if (row.routeValue && input.value.trim() === row.routeValue) input.value = row.model;
             });
             node.querySelector('[data-model-role-account]').addEventListener('change', (event) => {
                 row.account = event.target.value; changed(row.slot.slot); updateCatalogViews(); void refreshRow(row);

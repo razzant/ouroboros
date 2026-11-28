@@ -337,20 +337,31 @@ export function routeModelFields(route, modelSources = [], { providerProfiles = 
         harness: subscription ? String(descriptor?.credentialHarness || '') : '' };
 }
 
-/** The editor composes the stored spelling; the owner never types a `::` prefix. */
+function catalogTarget(current, source, model, selectionValue) {
+    const { source: pickedSource, model: pickedModel, valid } = parseModelSource(selectionValue);
+    if (valid === false || pickedSource !== source || pickedModel !== model) return current;
+    const before = parseModelSource(current);
+    // A second pick of the same route isn't a rewrite of the saved identity (and its capability evidence).
+    return before.valid !== false && before.source === source && before.model === model ? current : selectionValue;
+}
+
+/** Catalog input: undefined for typing; null for a stale or unchanged pick, restoring the field's native text. */
+export function routeCatalogPick(event, current, source = parseModelSource(current).source) {
+    const selection = event.detail?.selectionValue;
+    if (!selection) return undefined;
+    const target = catalogTarget(current, source, event.target.value, selection);
+    if (target !== current) return target;
+    event.target.value = parseModelSource(current).model;
+    return null;
+}
+
+/** The editor composes the stored spelling for manual input, including explicitly typed routes. */
 export function routeTargetFromModel(route, model, selectionValue) {
     if (route?.kind === ROUTE_KIND_AGENT_SESSION) {
         return composeSessionTarget(splitSessionTarget(route.target_id).harness, model);
     }
     const { source, subscription, provider } = routeModelFields(route);
-    if (selectionValue) {
-        const before = parseModelSource(route.target_id);
-        const picked = parseModelSource(selectionValue);
-        if (picked.valid === false || picked.source !== (subscription ? `subscription:${source}` : provider)
-            || picked.model !== model) return route.target_id;
-        return before.valid !== false && before.source === picked.source && before.model === picked.model
-            ? route.target_id : selectionValue;
-    }
+    if (selectionValue) return catalogTarget(route.target_id, subscription ? `subscription:${source}` : provider, model, selectionValue);
     if (subscription) {
         return composeModelSource(`subscription:${source}`, model) || `claudexor::${source}=`;
     }
@@ -500,16 +511,19 @@ export function routeModelSuggestions(route, items = []) {
     return routeCatalogItems(route, items).map((item) => catalogEntryIdentity(item).model);
 }
 
+/** A route editor displays the native name; a catalog pick carries the exact binding beside it. */
+export function catalogRouteModelOption(item) {
+    const value = String(item?.value || item?.id || item);
+    const { source, model } = catalogEntryIdentity(item);
+    const parsed = parseModelSource(value);
+    const selectionValue = parsed.valid !== false && parsed.source === source && parsed.model === model
+        ? value : source.startsWith('subscription:') ? `claudexor::${source.slice(13)}=${model}` : `${source}::${model}`;
+    return { ...(typeof item === 'object' ? item : {}), value: model, selectionValue };
+}
+
 /** Catalog suggestions, not an entitlement or context claim for the selected account. */
 export function routeModelInputHtml(attrs, route, items, listId, { placeholder = 'Choose a model', programs = [] } = {}) {
-    const values = routeCatalogItems(route, items).map((item) => {
-        const value = String(item?.value || item?.id || item);
-        const { source, model } = catalogEntryIdentity(item);
-        const parsed = parseModelSource(value);
-        const selectionValue = parsed.valid !== false && parsed.source === source && parsed.model === model
-            ? value : source.startsWith('subscription:') ? `claudexor::${source.slice(13)}=${model}` : `${source}::${model}`;
-        return { ...(typeof item === 'object' ? item : {}), value: model, selectionValue };
-    });
+    const values = routeCatalogItems(route, items).map(catalogRouteModelOption);
     return modelChooserHtml(attrs, routeModelFields(route).model, listId, catalogModelOptions(values), { placeholder, programs });
 }
 
