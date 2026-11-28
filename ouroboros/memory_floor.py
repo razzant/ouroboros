@@ -1101,8 +1101,9 @@ def map_test(told, mode, budget, *, start, walk):
 WINDOW_ONLY = ("world",)
 # The facts beside my human's word (``return_facts``) and the people's newest words beside them (``return_facts_words``,
 # owner 18.11.2026, 1A): they stand while the window's start bound holds the request with memory at my shortest telling
-# and the Body Map as the frame holds it, whatever a target or a selected Low asks; past it the words step first to their
-# readers, then the facts to their totals, before the Map or a telling would (owner 15.11.2026, 4A: steps 3 and 4).
+# and the Body Map as the frame holds it, whatever a target or a selected Low asks; past it the Map takes its parts
+# (``_host_steps.map_first``), then the words step to their readers, then the facts to their totals, before a telling
+# would (owner 15.11.2026, 4A: steps 3 and 4; the Map before them as the chapter maps were, 28.11.2026).
 TELLING_SPARED = ("return_facts", "return_facts_words")
 # The resident Body Map where a frame may step it down to its parts and addresses (``context_layout.body_map_section``:
 # every frame but the owner's Max, which holds it whole). One order in every frame below Max (BIBLE P1; ``map_test``):
@@ -1148,7 +1149,9 @@ def _host_steps(sections, previous, *, measure, window, reserve, ratio, saving, 
     A ``TELLING_SPARED`` section steps only while the window cannot hold the request with memory at my shortest telling
     and the Body Map as the frame holds it (``told``: ``max_room_lost``'s own test), so before the Map or a telling.
     ``BOOK_MAPS`` answer to ``maps_told(addressed)``, the frame's one test of the Map in every focus (``map_test``):
-    True whole, False the window's step, a mode's name that mode's own budget's (the receipt's ``start_room``);
+    True whole, False the window's step, a mode's name that mode's own budget's (the receipt's ``start_room``). The
+    Map also yields before ``TELLING_SPARED`` and ``OPTIONAL_STEPS`` sections (``map_first``), which are priced again
+    beside its parts and step only where even those leave them no room;
     ``listed``, the parts list a cold return's accepted view showed (``replay_book_maps``), stands as shown.
     Held heads yield last (``held_notes.head_steps``). A map frame that holds them passes ``held_least(addressed,
     physical)``, the request beside these host forms with memory at its shortest forms (``shortest``'s measure, for a
@@ -1193,13 +1196,27 @@ def _host_steps(sections, previous, *, measure, window, reserve, ratio, saving, 
         return budget_mode if cuts - untold_forms(mapped.snapshot, mapped.level) else True
 
     rooted = bool(root and task_id)  # this actor reads a retained text back; else only the Map's own source reader
+
+    def map_first(addressed, start_room):
+        """The Map yields before my human's and people's returned words, the facts beside them and an optional excerpt:
+        where one of them would step beside the whole Map, the Map takes its parts and that section is priced again
+        beside them. Tokens the Map's step saved, 0 where it had none to take (no such test, no reader, already taken)."""
+        return sum(_address_optional(part, receipts, addressed, root=root, task_id=task_id, retain=retain, start_room=start_room)
+                   for part in sections if maps_told and part.section_id in BOOK_MAPS and part.section_id not in addressed
+                   and (rooted or part.reader))
+
     if measure is None or not window or not rooted:
         if optional_fits is not None:  # the only reference forms reachable without a measured window or a reader
             addressed = section_views(sections, receipts)
-            for part in sections:  # with no window fact the Map answers its test too: only the owner's target presses
+            # With no window fact the Map answers its own test first: only the owner's target presses there.
+            for part in sorted(sections, key=lambda p: p.section_id not in BOOK_MAPS):
                 mapped = part.section_id in BOOK_MAPS and maps_told and not window and (rooted or part.reader)
-                if part.section_id not in addressed and (part.section_id in OPTIONAL_STEPS or mapped) and (
-                        whole := maps_told(addressed) if mapped else keeps(part, addressed)) is not True:
+                if part.section_id in addressed or not (part.section_id in OPTIONAL_STEPS or mapped):
+                    continue
+                whole = maps_told(addressed) if mapped else keeps(part, addressed)
+                if whole is not True and not mapped and measure and not window and map_first(addressed, whole or False):
+                    whole = keeps(part, addressed)
+                if whole is not True:
                     saving = max(0, saving - _address_optional(part, receipts, addressed, root=root, task_id=task_id,
                                                                retain=retain, start_room=whole or False))
         if measure is None or not window:
@@ -1226,17 +1243,19 @@ def _host_steps(sections, previous, *, measure, window, reserve, ratio, saving, 
     fits = None  # what this start can send, uncovered owner words whole: priced when a step needs it
     outline_left = False  # an index or the registry the physical window still holds whole: a head waits for it
     order = {name: i for i, name in enumerate((*HOST_STEPS, *WHOLE_OR_OUTLINE_STEPS))}
-    # The Map's turn comes after every form that yields before a telling would (the words, the facts, an optional
-    # excerpt: owner 15.11.2026, 4A; 23.11.2026, 1) and before the outlines, which only the physical window takes.
-    for part in sorted(candidates, key=lambda p: (p.section_id in WHOLE_OR_OUTLINE_STEPS, p.section_id in BOOK_MAPS and (
-            maps_told is not None), order.get(p.section_id, len(HOST_STEPS)))):
+    for part in sorted(candidates, key=lambda p: (p.section_id in WHOLE_OR_OUTLINE_STEPS,
+                                               order.get(p.section_id, len(HOST_STEPS)))):
         if part.section_id in addressed:
             continue
         if (bound is None or current <= bound) and initial - current >= saving:
             break
         if part.section_id in OPTIONAL_STEPS and optional_fits is not None:
-            if (whole := keeps(part, addressed)) is not True and _address_optional(
-                    part, receipts, addressed, root=root, task_id=task_id, retain=retain, start_room=whole or False):
+            shown = len(receipts)
+            if (whole := keeps(part, addressed)) is not True and map_first(addressed, whole or False):
+                whole = keeps(part, addressed)
+            if whole is not True:
+                _address_optional(part, receipts, addressed, root=root, task_id=task_id, retain=retain, start_room=whole or False)
+            if len(receipts) > shown:
                 current, fits = measure(addressed), None
             continue
         if fits is None:
@@ -1252,6 +1271,9 @@ def _host_steps(sections, previous, *, measure, window, reserve, ratio, saving, 
             continue  # the window's start bound holds it beside memory's shortest forms: no soft frame shortens it
         test = maps_told if mapped else told
         whole = telling and (test(addressed) if test else window_bound is None or current <= window_bound)
+        if part.section_id in TELLING_SPARED and not whole and map_first(addressed, False):  # the Map yields first
+            current, fits = measure(addressed), None
+            whole = test(addressed) if test else window_bound is None or current <= window_bound
         if whole is True:
             continue  # the frame holds it beside my shortest telling (the Map: beside every item at one): it stays
         start_room = ((not spared and budget_mode or True) if soft and fits else False) \

@@ -216,6 +216,51 @@ def _installation(tmp_path, monkeypatch):
     return env, memory
 
 
+@pytest.mark.parametrize("preferred", ["nano", "max"])
+def test_a_tight_start_takes_the_body_map_to_its_parts_before_my_humans_returned_words_or_the_design_excerpt(
+        main_loop, tmp_path, monkeypatch, preferred):
+    """The real return producer and the shipped DESIGN excerpt on a real capture with the real tools, down a ladder of
+    tight windows (BIBLE P1; second delta review). The Map yields before my human's words from another room and before
+    the excerpt: neither is ever shortened beside a whole Map; each still arrives whole at windows where the Map
+    already stands at its parts; where even the parts leave no room it steps, as it did before the Map existed;
+    and where everything fits the Map is whole beside it."""
+    from ouroboros import context, places
+    from tests import test_return_facts as rf
+
+    monkeypatch.setattr(cf, "_route_calibration_ratio", lambda *_a, **_kw: 1.0)
+    env, memory = _installation(tmp_path / "world", monkeypatch)
+    schemas = main_loop.registry.schemas()
+    speech = "Keep the copper sample and the untouched control for tomorrow. " * 63 + "END OWNER QUOTE."
+    place = places.connect_place(env.drive_root, connector="bridge", provider="chat", account_id="qa", label="Team")
+    places.edit_place(env.drive_root, place.place_id, "confirm_owner_account", author="owner",
+                      platform_actor_id="jonas", account_id="qa")
+    rf._rows(env.drive_root, rf._owner("First.", rf.T0, cmid="a"), rf._arrival(place, "jonas", speech, rf.T0 + 5),
+             rf._owner("Return.", rf.T0 + 9, cmid="b"))
+    tasks = {"return_facts": {"id": "tight-chat", "type": "task", "text": "hello", "_is_direct_chat": True, "chat_id": 1,
+                              "origin_message_ref": {"chat_id": 1, "client_message_id": "b"}},
+             "design_bible": {"id": "tight-root", "type": "task", "text": "Assignment",
+                              "context_requires_self_body_docs": True}}
+    for section, task in tasks.items():
+        core = context._capture_context_core(env, memory, dict(task), None, None)
+        [watched] = [part for part in (*core.dynamic_head_sections, *core.dynamic_sections) if part.section_id == section]
+        assert len(watched.operative_view) < len(watched.full_text) and (section != "return_facts" or speech in watched.full_text)
+        seen = {}
+        for window in range(50_000, 90_001, 1_000):
+            plan = cf.build_context_fit_plan(env, core, task, preferred_mode=preferred, tool_schemas=schemas,
+                route_resolver=lambda *_a, **_kw: ({"provider": "openai", "model": "openai/test-model"},
+                    ce.CapabilityEvidence(window, "confirmed", "metadata", f"tight-{window}")))
+            text = "\n".join(part["text"] for part in json.loads(plan.projection(plan.initial_mode).system_content_json))
+            seen[window] = (watched.full_text in text, "## Body map\n" in text)
+            assert "## Body map\n" in text or "## Body map (parts and addresses)" in text
+        beside_whole_map = [window for window, (whole, mapped) in seen.items() if mapped and not whole]
+        assert not beside_whole_map, (section, beside_whole_map)  # never shortened so that the Map could stay whole
+        arrives = min(window for window, (whole, _mapped) in seen.items() if whole)
+        opens = min(window for window, (_whole, mapped) in seen.items() if mapped)
+        assert 50_000 < arrives < opens <= 90_000, (section, arrives, opens)  # whole first beside the parts
+        assert all(whole for window, (whole, _mapped) in seen.items() if window >= arrives), section
+        assert seen[90_000] == (True, True) and seen[50_000] == (False, False), section
+
+
 def _replies(core, count):
     """``core`` with the start's only synthetic part: one room of ``count`` short replies without a gist, in the real
     start's own work room (a root task keeps two eighths: ``memory_view.start_room``)."""

@@ -724,11 +724,12 @@ def test_one_order_for_the_body_map_in_every_owner_mode_at_one_window(tmp_path, 
     assert _map_form(tight) == "whole" and not _host_facts(tight)
 
 
-@pytest.mark.parametrize("preferred", ["max", "low"])
-def test_an_optional_excerpt_yields_before_the_body_map_and_the_map_only_when_that_is_not_enough(tmp_path, preferred):
-    """The Map's turn among the host forms comes after an optional excerpt (owner 23.11.2026, 1: optional maps, then
-    the Map). Where the excerpt's own map makes the room my tellings need, the Map stays whole; where it does not,
-    the Map takes its parts too, and in both no memory item goes below a telling."""
+def test_the_body_map_yields_before_an_optional_excerpt_and_the_excerpt_only_when_that_is_not_enough(tmp_path, preferred="low"):
+    """The Map yields before an optional excerpt (owner-written DESIGN guidance), as the chapter maps did before it:
+    where the Map's parts make the room my tellings need, the excerpt stays whole; where they do not, the excerpt
+    takes its map too; in both no memory item goes below a telling. Below Max, never the excerpt's map beside a
+    whole Map. Inside my human's Max the gate is unchanged (the Map whole, the excerpt answering to Max's own room);
+    the first frame the window lowers takes the Map's parts and keeps the excerpt whole."""
     excerpt = HostSection("design_bible", "## Design bible\n\n" + "A rule of the room. " * 1_200, "## Design bible (map)")
     core = booked(_core(tmp_path, head=[excerpt], snapshot=_mature_memory(30, 60, 6)), tmp_path, body="Its mechanism. " * 12)
     unstepping = dataclasses.replace(core, body_map_parts="", dynamic_head_sections=capture_sections(
@@ -749,10 +750,19 @@ def test_an_optional_excerpt_yields_before_the_body_map_and_the_map_only_when_th
     while holds - short > 1:
         middle = (short + holds) // 2
         short, holds = (short, middle) if told(middle) else (middle, holds)
-    first, both = (_plan(core, holds - gap, preferred) for gap in (excerpt_step // 2, excerpt_step + map_step // 2))
-    assert [row["section_id"] for row in _host_facts(first)] == ["design_bible"] and _map_form(first) == "whole"
-    assert [row["section_id"] for row in _host_facts(both)] == ["design_bible", "body_map"] and _map_form(both) == "parts"
+    whole, first, both = (_plan(core, holds - gap, preferred) for gap in (0, map_step // 2, map_step + excerpt_step // 2))
+    assert not _host_facts(whole) and _map_form(whole) == "whole" and excerpt.full_text in _text(whole)
+    assert [row["section_id"] for row in _host_facts(first)] == ["body_map"] and excerpt.full_text in _text(first)
+    assert [row["section_id"] for row in _host_facts(both)] == ["body_map", "design_bible"]
+    assert excerpt.full_text not in _text(both) and _map_form(both) == "parts"
     assert _below_a_telling(first, first.initial_mode) == _below_a_telling(both, both.initial_mode) == 0
+    lost, held = 12_000, 200_000
+    while held - lost > 1:
+        middle = (lost + held) // 2
+        lost, held = (lost, middle) if _plan(core, middle, "max").initial_mode == "max" else (middle, held)
+    lowered = _plan(core, lost, "max")
+    assert lowered.initial_mode == "low" and [row["section_id"] for row in _host_facts(lowered)] == ["body_map"]
+    assert excerpt.full_text in _text(lowered) and _below_a_telling(lowered, "low") == 0
 
 
 @pytest.mark.parametrize("focus", ["root-max", "child-max", "root-low", "child-low", "root-nano"])
@@ -1056,19 +1066,25 @@ def test_fresh_low_without_memory_keeps_the_body_map_below_the_desired_work_marg
 
 
 @pytest.mark.parametrize("memory", [False, True], ids=["no-snapshot", "with-tellings"])
-def test_low_map_work_margin_exception_never_spares_unrelated_return_facts(tmp_path, memory):
-    """The same request fits physically but misses desired work room: only the Body Map gets the exception.
-    Return facts retain their existing start-room rule, also without a memory snapshot."""
+def test_the_body_map_yields_before_returned_words_and_its_work_margin_exception_spares_none_of_them(tmp_path, memory):
+    """The same request fits physically but misses the desired work room. The Map's own exception (it stays whole
+    below a short work room when nothing needs its room) never spares the returned words: beside a Map that cannot
+    step they keep their start-room rule and take their readers, also without a memory snapshot. Beside a Map that
+    can step, the Map yields first: the people's words are not shortened so that the Map can stay whole, and they
+    stay whole where its parts make their room (they step after it where even the parts do not)."""
     returned = HostSection("return_facts_words", "A carried return fact. " * 500, "Return facts at their source.")
     core = dataclasses.replace(booked(_core(tmp_path, snapshot=syn.snapshot() if memory else None), tmp_path),
                                dynamic_sections=(returned,))
     whole = _plan(core, 2_000_000, "low").low_projection.estimated_tokens
     window = whole + RESERVE + 862
+    unstepping = _plan(dataclasses.replace(core, body_map_parts=""), window, "low")
+    assert unstepping.initial_mode == "low"
+    assert {row["section_id"] for row in _host_facts(unstepping, "low")} == {"return_facts_words"}
+    assert returned.full_text not in _text(unstepping, "low") and WHOLE_MAP in _text(unstepping, "low")
     shown = _plan(core, window, "low")
-    assert shown.initial_mode == "low"
-    assert {row["section_id"] for row in _host_facts(shown, "low")} == {"return_facts_words"}
-    assert returned.full_text not in _text(shown, "low")
-    assert WHOLE_MAP in _text(shown, "low")
+    stepped = [row["section_id"] for row in _host_facts(shown, "low")]
+    assert shown.initial_mode == "low" and stepped[0] == "body_map" and _map_form(shown, "low") == "parts"
+    assert (returned.full_text in _text(shown, "low")) is (stepped == ["body_map"]) is memory
 
 
 def test_a_cold_return_fits_as_its_fresh_start_did_with_the_maps_it_showed_whole(tmp_path):
