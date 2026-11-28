@@ -1380,6 +1380,35 @@ test('a hidden page that woke into silence keeps a socket that hands over a fram
     }
 });
 
+test("a frame stamped in the wake tick's own millisecond keeps the socket", async () => {
+    installEnv([{ body: { sha: 'abc' } }]);
+    const h = watchdogHarness({ hidden: true });
+    try {
+        h.tick(1_070_000);
+        h.frame(1_070_000);  // the first buffered frame runs in the same burst as the overdue tick
+        h.grace(1_072_000);
+        assert.deepEqual(h.socket.closes, [], 'a frame since the wake, that millisecond included, keeps it');
+    } finally {
+        h.restore();
+        await teardown(h.ws);
+    }
+});
+
+test('a page shown during the wait closes a silent socket with hidden=0 at the verdict', async () => {
+    installEnv([{ body: { sha: 'abc' } }]);
+    const h = watchdogHarness({ hidden: true });
+    try {
+        h.tick(1_070_000);  // hidden: the tick waits
+        Object.assign(globalThis.document, { hidden: false, visibilityState: 'visible' });  // shown before the verdict
+        h.grace(1_072_000);  // nothing arrived
+        assert.equal(h.socket.closes.length, 1);
+        assert.deepEqual(reasonFields(h.socket.closes[0][1]), { silent_ms: '72000', tick_gap_ms: '70000', hidden: '0' });
+    } finally {
+        h.restore();
+        await teardown(h.ws);
+    }
+});
+
 test('a hidden page whose wait itself ran late leaves the verdict to the next tick, which waits again', async () => {
     installEnv([{ body: { sha: 'abc' } }]);
     const h = watchdogHarness({ hidden: true });

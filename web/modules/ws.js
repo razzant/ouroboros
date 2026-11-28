@@ -8,14 +8,17 @@ import { documentScope, provenScope, dropPaintedPreviews } from './chat_preview.
  * the next open; `send(..., {queue: false})` skips the queue. A watchdog checks
  * every 10 s and closes a socket that has delivered no inbound message for 45 s,
  * which enters the normal reconnect path. That close carries WATCHDOG_CLOSE_CODE
- * and a reason the core records field by field (gateway/ws.py): the silence, the
- * gap since the watchdog's previous tick (far above 10 s: this page's timers were
- * suspended) and whether the page was hidden; nothing else. A hidden page first
- * waits WATCHDOG_WAKE_GRACE_MS, since a runtime that suspended it runs the check on
- * waking before the frames received meanwhile: a frame within the wait keeps the
- * socket, and a wait that itself ran late (the page slept again) leaves the verdict
- * to the next tick, unless an earlier late wait has had no frame since its own
- * wake either.
+ * and a reason the core records field by field (gateway/ws.py): the silence and
+ * whether the page was hidden when it closes, and the gap between the tick that
+ * found the silence and the tick before it (far above 10 s: this page's timers
+ * were suspended); nothing else. A hidden page first waits WATCHDOG_WAKE_GRACE_MS,
+ * since a runtime that suspended it runs the check on waking before the frames
+ * received meanwhile: a frame within the wait keeps the socket, and a wait that
+ * itself ran late (the page slept again) leaves the verdict to the next tick. A
+ * second overdue wait with no frame since the first one's wake closes it, assuming
+ * frames could arrive between them: true where only timers are throttled; a
+ * suspending runtime that hands over no frame on two consecutive short wakes is
+ * closed too, never a socket the 45 s rule alone would keep.
  * Panic returns `intercepted`: an emergency control, never a sent chat or queued submission.
  *
  * A scoped document names its own profile on chat frames. Its current socket's first
@@ -367,9 +370,11 @@ export class WS {
 
     /** The end of a hidden page's wait: a frame since it woke keeps the socket. A wait that ran more than one grace
      *  late (the page slept again before it could read) leaves the verdict to the next tick, unless an earlier late
-     *  wait has had no frame since its own wake either: frames were deliverable between them (a runtime that throttles
-     *  only timers delivers messages on time), so the silence is the socket's. Otherwise nothing arrived: close,
-     *  naming the tick gap that started this wait. */
+     *  wait has had no frame since its own wake either. Closing on two overdue, unanswered waits assumes frames could
+     *  arrive between them: true where only timers are throttled (messages arrive on time); a suspending runtime that
+     *  hands over no frame on two consecutive short wakes is closed too, never a socket the 45 s rule would keep.
+     *  Otherwise nothing arrived: close, with the silence and visibility of now and the tick gap that started this
+     *  wait. */
     _judgeAfterWake(socket, wokeAt, tickGap) {
         if (this.ws !== socket || socket.readyState !== WebSocket.OPEN) return;
         if (this._lastMessageAt >= wokeAt) return;
