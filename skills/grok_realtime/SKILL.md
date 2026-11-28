@@ -28,7 +28,9 @@ tag is also the session's `audio.input.transcription.language_hint` (with severa
 there is no hint and the engine detects each utterance). A call that records new
 languages changes the hint in place (`update_languages`): its own session.update,
 alone on the wire until echoed and judged by the adapter's echo check (a requested
-null hint echoes as cleared); a refusal or a disagreeing echo leaves the session as it
+null hint echoes as cleared); xAI refuses with an error and then a trailing
+session.updated, and the gate stays closed until that echo is consumed; a refusal
+or a disagreeing echo leaves the session as it
 was and reports nothing applied (probes 2026-11-28); a written update that is never
 answered keeps holding the wire (`language_update_unanswered`) until the call
 replaces the connection. Silent tool outputs do not request

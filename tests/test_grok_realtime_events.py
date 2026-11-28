@@ -359,9 +359,7 @@ def hint_wire(answer=None, echoed_hint="as sent"):
             event = json.loads(raw)
             transcription = event.get("session", {}).get("audio", {}).get("input", {}).get("transcription")
             if answer is not None and transcription is not None and set(event["session"]) == {"audio"}:
-                self.sent.append(event)
-                self.put(answer)
-                return
+                self.put(answer)  # recorded refusal: the error, then a trailing session.updated (grok-G1 852-853)
             await super().send(raw)
     return Recorded("grok")
 
@@ -415,8 +413,11 @@ def test_grok_refused_or_disagreeing_language_update_keeps_the_call_and_claims_n
             update = asyncio.create_task(adapter.update_languages(("ru-RU",)))
             await asyncio.sleep(0.01)
             events = await adapter.receive()
+            if answer == "refused":  # the error keeps the gate closed until the trailing echo
+                assert not update.done() and adapter.session_update is not None
+                events += await adapter.receive()
             assert not any(event.kind == "closed" for event in events) and not wire.closed
-            assert await update is None
+            assert await asyncio.wait_for(update, 1) is None
             assert adapter.renewal_ready and adapter.session_update is None
         finally:
             await adapter.close()
@@ -451,3 +452,29 @@ def test_grok_echo_check_reads_a_requested_null_leaf_as_absent_and_nothing_else(
             check(hinted, {"audio": {"input": {"transcription": echoed}}})
     with pytest.raises(RealtimeSetupError):
         check(cleared, {"audio": {"input": {"transcription": {"language_hint": "ru-RU"}}}})
+
+
+@pytest.mark.parametrize("queued", ["tools", "system row"])
+def test_grok_refusal_trailing_echo_is_not_taken_for_a_queued_update(providers, queued):
+    """xAI refuses with an error AND a trailing session.updated 1 ms later (grok-G1 events 852-853). An update queued
+    behind the refused one must wait for that trailing echo, then get and pass its own echo check."""
+    async def run():
+        wire = hint_wire(REFUSED)
+        adapter = await grok_opened(providers, wire)
+        try:
+            update = asyncio.create_task(adapter.update_languages(("ru-RU",)))
+            await asyncio.sleep(0.01)
+            tools = ({"type": "function", "function": {"name": "read_file", "description": "Read a file.",
+                                                        "parameters": {"type": "object", "properties": {}}}},)
+            row = {"role": "system", "content": "Synthetic host addition."}
+            await adapter.send(ToolOutputs((), tools) if queued == "tools" else ContextUpdate((row,), respond=False))
+            updates = lambda: [e for e in wire.sent if e["type"] == "session.update"]
+            count = len(updates())
+            await drain(adapter, wire)
+            assert await asyncio.wait_for(update, 1) is None and not wire.closed
+            assert len(updates()) == count + 1, "the queued update went out after the trailing echo"
+            assert ("tools" if queued == "tools" else "instructions") in updates()[-1]["session"]
+            assert adapter.session_update is None and adapter.renewal_ready
+        finally:
+            await adapter.close()
+    asyncio.run(run())

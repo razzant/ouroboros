@@ -231,6 +231,7 @@ class GrokSession(JsonSession):
         self.session_update = None
         # A recognition-language change: requested (update, tags it applies, future), then in flight (tags, future).
         self.language_request = self.language_update = None
+        self.language_refused = False  # its refusal arrived; its trailing echo has not
         self.context_lock = asyncio.Lock()
         self.response_requested = self.want_response = self.speech_active = self.vad_response_pending = False
         self.waiting_tools = set()
@@ -357,6 +358,7 @@ class GrokSession(JsonSession):
     def settle_language(self, taken):
         _, done = self.language_update
         self.language_update = self.session_update = None
+        self.language_refused = False
         if not done.done():
             done.set_result(taken)
 
@@ -365,7 +367,9 @@ class GrokSession(JsonSession):
         if (event.get('type') == 'error' and isinstance(error, dict) and self.language_update is not None
                 and str(error.get('message', '')).startswith('session.update')):
             # 28.11.2026: xAI names no client id; the gate makes ours the one session.update in flight. Nothing applied.
-            self.settle_language(None)
+            # The refusal is two frames (grok-G1 events 852-853): this error, then a session.updated 1 ms later. The
+            # gate stays closed until that trailing echo, which would otherwise be read as a queued update's echo.
+            self.language_refused = True
             return True
         if (event.get('type') != 'error' or not isinstance(error, dict) or not self.pending_cancel
                 or error.get('code') != 'response_cancel_not_active'
@@ -436,7 +440,9 @@ class GrokSession(JsonSession):
         kind, item = event.get('type'), event.get('item_id', '')
         if kind == 'response.function_call_arguments.done':
             return self.tool_call(event)
-        if kind == 'session.updated' and self.language_update is not None:
+        if kind == 'session.updated' and self.language_update is not None and self.language_refused:
+            self.settle_language(None)  # the refused update's trailing echo: consumed, nothing applied
+        elif kind == 'session.updated' and self.language_update is not None:
             try:
                 check_session_echo(self.session_update, event.get('session', {}))
                 self.settle_language(self.language_update[0])
