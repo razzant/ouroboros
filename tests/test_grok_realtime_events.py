@@ -439,19 +439,42 @@ def test_grok_error_while_no_language_update_is_in_flight_stays_fatal(providers)
     asyncio.run(run())
 
 
-def test_grok_echo_check_reads_a_requested_null_leaf_as_absent_and_nothing_else(providers):
-    check = providers["grok"].module.check_session_echo
-    cleared = {"audio": {"input": {"transcription": {"language_hint": None}}}}
-    check(cleared, {"audio": {"input": {"transcription": {}}}})
-    check(cleared, {"audio": {"input": {"transcription": {"language_hint": None}}}})
-    hinted = {"audio": {"input": {"transcription": {"language_hint": "ru-RU"}}}}
-    check(hinted, {"audio": {"input": {"transcription": {"language_hint": "ru-RU"}, "transport": "json"}}})
-    from ouroboros.contracts.realtime import RealtimeSetupError
+@pytest.mark.parametrize("direction", ["input", "output"])
+def test_grok_language_echo_needs_positive_evidence_and_audio_echoes_stay_exact(providers, direction):
+    """A live hint is confirmed only by the transcription object carrying it, automatic detection only by the cleared
+    object (xAI echoes a null hint as {}); an echo with no audio or no session confirms nothing. Every other audio
+    sub-object keeps #4386's exact comparison: a null leaf xAI might add to a format still refuses."""
+    module = providers["grok"].module
+    hint_echoed = module.hint_echoed
+    with_input = lambda transcription: {"audio": {"input": {"transcription": transcription}}}
+    assert hint_echoed("ru-RU", with_input({"language_hint": "ru-RU"}))
     for echoed in ({}, {"language_hint": "en-US"}, {"language_hint": None}):
-        with pytest.raises(RealtimeSetupError):
-            check(hinted, {"audio": {"input": {"transcription": echoed}}})
-    with pytest.raises(RealtimeSetupError):
-        check(cleared, {"audio": {"input": {"transcription": {"language_hint": "ru-RU"}}}})
+        assert not hint_echoed("ru-RU", with_input(echoed))
+    assert hint_echoed(None, with_input({})) and hint_echoed(None, with_input({"language_hint": None}))
+    assert not hint_echoed(None, with_input({"language_hint": "ru-RU"}))
+    for sparse in ({"voice": "eve"}, {"audio": {"output": {}}}, None, {}):
+        assert not hint_echoed("ru-RU", sparse) and not hint_echoed(None, sparse)
+    pcm = {"type": "audio/pcm", "rate": 24000}
+    assert not module.audio_echoed({direction: {"format": pcm}}, {direction: {"format": {**pcm, "channels": None}}},
+                                   module.ABSENT, module.ABSENT)
+    assert module.audio_echoed({direction: {"format": pcm}}, {direction: {"format": dict(pcm)}}, module.ABSENT, module.ABSENT)
+
+
+def test_grok_sparse_live_echo_does_not_confirm_a_hint(providers):
+    async def run():
+        wire = hint_wire()
+        adapter = await grok_opened(providers, wire)
+        downstream = wire.put
+        wire.put = lambda event: downstream({"type": "session.updated", "session": {"voice": "eve"}}
+                                            if event.get("type") == "session.updated" else event)
+        try:
+            update = asyncio.create_task(adapter.update_languages(("de-DE",)))
+            await asyncio.sleep(0.01)
+            await adapter.receive()
+            assert await asyncio.wait_for(update, 1) is None and adapter.renewal_ready
+        finally:
+            await adapter.close()
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("queued", ["tools", "system row"])

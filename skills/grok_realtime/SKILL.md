@@ -27,8 +27,10 @@ follow host system text; language tags add a recognition sentence, and one recor
 tag is also the session's `audio.input.transcription.language_hint` (with several
 there is no hint and the engine detects each utterance). A call that records new
 languages changes the hint in place (`update_languages`): its own session.update,
-alone on the wire until echoed and judged by the adapter's echo check (a requested
-null hint echoes as cleared); xAI refuses with an error and then a trailing
+alone on the wire until echoed; the echo confirms it only with positive evidence,
+the transcription object carrying the hint or, for automatic detection, the cleared
+object (xAI echoes a null hint as {}), and an echo without them confirms nothing.
+Every other audio field keeps the exact setup echo check. xAI refuses with an error and then a trailing
 session.updated, and the gate stays closed until that echo is consumed; a refusal
 or a disagreeing echo leaves the session as it
 was and reports nothing applied (probes 2026-11-28); a written update that is never

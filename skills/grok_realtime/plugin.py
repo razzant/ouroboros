@@ -86,9 +86,15 @@ def nested_turn_detection_echoed(requested, echoed):
         requested, nested['turn_detection'])
 
 
-def present(value):
-    """28.11.2026 probe: a requested null leaf (a cleared language_hint) is echoed as absent."""
-    return {k: v for k, v in value.items() if v is not None} if isinstance(value, dict) else value
+def hint_echoed(hint, session):
+    """A live language echo confirms only with positive evidence (28.11.2026 probes): the transcription object carrying
+    the requested hint, or for automatic detection the cleared object (xAI echoes a null hint as {}). An echo without
+    audio, or without a session, confirms nothing."""
+    audio = session.get('audio') if isinstance(session, dict) else None
+    transcription = audio.get('input', {}).get('transcription') if isinstance(audio, dict) else None
+    if not isinstance(transcription, dict):
+        return False
+    return transcription.get('language_hint') is None if hint is None else transcription.get('language_hint') == hint
 
 
 def audio_echoed(requested, echoed, turn_detection, voice):
@@ -102,7 +108,7 @@ def audio_echoed(requested, echoed, turn_detection, voice):
             if actual != fields:
                 return False
             continue
-        if (any(k not in actual or present(actual[k]) != present(v) for k, v in fields.items())
+        if (any(k not in actual or actual[k] != v for k, v in fields.items())
                 or actual.get('transport', 'json') != fields.get('transport', 'json')
                 or (voice is not ABSENT and direction == 'output' and actual.get('voice', voice) != voice)):
             return False
@@ -443,11 +449,9 @@ class GrokSession(JsonSession):
         if kind == 'session.updated' and self.language_update is not None and self.language_refused:
             self.settle_language(None)  # the refused update's trailing echo: consumed, nothing applied
         elif kind == 'session.updated' and self.language_update is not None:
-            try:
-                check_session_echo(self.session_update, event.get('session', {}))
-                self.settle_language(self.language_update[0])
-            except RealtimeSetupError:
-                self.settle_language(None)  # the echo disagrees: nothing is claimed as applied
+            hint = self.session_update['audio']['input']['transcription']['language_hint']
+            confirmed = hint_echoed(hint, event.get('session'))  # no positive evidence: nothing is claimed as applied
+            self.settle_language(self.language_update[0] if confirmed else None)
         elif kind == 'session.updated' and self.session_update is not None:
             actual = event.get('session', {})
             check_session_echo(self.session_update, actual)
