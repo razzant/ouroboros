@@ -472,6 +472,9 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         "_provider_unavailable_result", "_record_owner_directive",
         "_soft_land_exhausted_ceiling", "_task_deadline_epoch",
         "provider_no_call_source", "utc_now",
+        # #4459 (#3869): a local deadline asks whether a revision of the live prepared
+        # answer ends before it, through the facade like the delivery leaves do.
+        "_live_delivery_candidate",
         # #1196: a budget-pause HOLD ended by control rejoins the model-wait rails and
         # merges its forced trace like every other controlled exit.
         "_merge_finalization_trace",
