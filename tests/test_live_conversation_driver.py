@@ -258,11 +258,11 @@ class NextConnectionSession(Session):
 
 
 @pytest.mark.parametrize('engine,languages,said,renews', [
-    ('no method', ['ru-RU'], 'expects ru-RU after a short reconnection at the next pause', True),
+    ('no method', ['ru-RU'], 'a short reconnection at the next pause applies it', True),
     ('next connection', ['ru-RU'], 'only when it starts a fresh connection for another reason, or on the next call', False),
-    ('refuses', ['ru-RU'], 'expects ru-RU after a short reconnection at the next pause', True),
-    ('takes', ['ru-RU'], 'now expects ru-RU, and later calls start with it', False),
-    ('takes', ['ru-RU', 'en-US'], 'detects the language of each utterance itself', False),
+    ('refuses', ['ru-RU'], 'a short reconnection at the next pause applies it', True),
+    ('takes', ['ru-RU'], 'The engine accepted ru-RU for speech recognition now', False),
+    ('takes', ['ru-RU', 'en-US'], 'takes one language at a time, so with several recorded it now detects', False),
 ])
 def test_language_tool_takes_languages_in_place_or_renews_and_later_calls_start_with_record(
         tmp_path, engine, languages, said, renews):
@@ -1674,3 +1674,20 @@ def test_a_resume_keeps_the_recognition_its_session_holds_and_a_fresh_connection
     assert session_options(host, 'handle').languages == ()
     assert 'no languages recorded' in session_options(host, 'handle').instructions
     assert session_options(host, '').languages == ('ru-RU',)
+
+
+def test_language_results_say_only_what_the_session_reported():
+    """The mind decides from these words: a retry promises no pin, an echo is an acceptance, several languages mean
+    per-utterance detection, and no branch is unreachable."""
+    from skills.live_conversation.driver import NEXT_CONNECTION, RECONNECTING, languages_result
+    several = ('ru-RU', 'en-US')
+    retry = languages_result(several, None)
+    assert 'saved' in retry and 'reconnection at the next pause applies it' in retry and 'expects' not in retry
+    assert languages_result(('ru-RU',), ('ru-RU',)) == (
+        'Recorded: ru-RU. The engine accepted ru-RU for speech recognition now; later calls start with it.')
+    detection = languages_result(several, ())
+    assert 'takes one language at a time' in detection and 'detects the language of each utterance' in detection
+    assert 'detects the language of each utterance' in languages_result((), ())
+    assert 'reconnects now' in languages_result(several, RECONNECTING)
+    assert 'only when it starts a fresh connection' in languages_result(several, NEXT_CONNECTION)
+    assert languages_result(several, 'unchanged') == 'Recorded: unchanged (ru-RU, en-US); later calls start with it.'

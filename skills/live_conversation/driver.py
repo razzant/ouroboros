@@ -180,28 +180,28 @@ def call_tools(state_dir):
 
 
 def languages_result(languages, taken):
-    """What the tool tells the mind, from what the serving session reported (``taken``: the tags recognition takes now,
-    None when nothing was applied yet, "unchanged"), never from the engine's name."""
-    listed = ", ".join(languages)
+    """What the tool tells the mind, from what the serving session reported (``taken``: the tags its engine accepted
+    now, () for detection; None when nothing was applied; "unchanged", RECONNECTING, NEXT_CONNECTION), never from the
+    engine's name. An echo proves the engine accepted a setting, so the words say "accepted"."""
+    listed = ", ".join(languages) or "no languages"
     if taken == "unchanged":
-        return f"Recorded: unchanged ({listed or 'no languages'}); later calls start with it."
+        return f"Recorded: unchanged ({listed}); later calls start with it."
     if taken == RECONNECTING:
-        return (f"Recorded: {listed or 'no languages'}. The engine did not confirm the change, so the call reconnects "
-                "now; the new connection starts with the list, and later calls start with it.")
+        return (f"Recorded: {listed}. The engine did not confirm the change, so the call reconnects now; the new "
+                "connection starts with the list, and later calls start with it.")
     if taken == NEXT_CONNECTION:
-        return (f"Recorded: {listed or 'no languages'}. This engine takes the list only when it starts a fresh "
-                "connection for another reason, or on the next call; until then recognition keeps the setting this "
-                "connection started with.")
+        return (f"Recorded: {listed}. This engine takes the list only when it starts a fresh connection for another "
+                "reason, or on the next call; until then recognition keeps the setting this connection started with.")
     if taken is None:
-        return (f"Recorded: speech recognition expects {listed} after a short reconnection at the next pause, and "
-                "later calls start with it." if languages else "Recorded: no languages. Speech recognition guesses "
-                "each utterance again after a short reconnection at the next pause.")
-    if tuple(taken) == languages:
-        return (f"Recorded: speech recognition now expects {listed}, and later calls start with it." if languages
-                else "Recorded: no languages. Speech recognition now guesses each utterance.")
-    now = (f"takes only {', '.join(taken)} of them now" if taken
-           else "takes no list, so it now detects the language of each utterance itself")
-    return f"Recorded {listed} for these calls. This engine's recognition {now}; later calls start with the list."
+        return (f"Recorded: {listed}. The list is saved; a short reconnection at the next pause applies it, and "
+                "later calls start with it.")
+    if taken:
+        return (f"Recorded: {listed}. The engine accepted {', '.join(taken)} for speech recognition now; later calls "
+                "start with it.")
+    if languages:
+        return (f"Recorded: {listed}. Speech recognition takes one language at a time, so with several recorded it now "
+                "detects the language of each utterance itself; later calls start with the list.")
+    return "Recorded: no languages. Speech recognition now detects the language of each utterance itself."
 
 
 def session_options(host, resume_handle=""):

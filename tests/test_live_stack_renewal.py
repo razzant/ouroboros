@@ -72,7 +72,7 @@ def test_first_call_recording_its_languages_keeps_one_connection_on_every_engine
                        and 'transcription' in event['session'].get('audio', {}).get('input', {})]
             hint = ({'model': 'gpt-4o-transcribe', 'language': 'en'} if engine == 'openai' else {'language_hint': 'en-US'})
             assert [update['audio']['input']['transcription'] for update in updates][-1] == hint
-            assert 'now expects en-US' in result
+            assert 'accepted en-US for speech recognition now' in result
         assert run.result[1]['execution_status'] == 'ok', run.result
     asyncio.run(scenario())
 
