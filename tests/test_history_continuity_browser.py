@@ -1012,20 +1012,11 @@ def test_feed_scrollbar_drag_to_the_live_edge_follows_new_replies(direct_server_
             browser.close()
 
 
-# A settled Main question copy retires after a delay (chat_decision.js settleMirror); held here so that
-# its retirement can run right after a scrollbar release.
-_HOLD_RETIREMENT = """() => {
-    const later = window.setTimeout;
-    window.setTimeout = (callback, ms, ...rest) => String(callback).includes('removeMirror')
-        ? (window.__retire = callback, 0) : later(callback, ms, ...rest);
-}"""
-
-
 @pytest.mark.parametrize('browser_engine', ['chromium', 'webkit'])
-def test_scrollbar_drag_released_away_stays_when_a_question_copy_below_retires(direct_server_with_data, browser_engine, tmp_path):
-    """#2266: a settled Main question copy below a passage a scrollbar drag left retires through the
-    app's own write; the browser clamps the shorter feed to its end. That is no scroll of the drag:
-    a new reply still stays below."""
+def test_scrollbar_drag_released_away_stays_when_last_question_copy_remains_visible(
+        direct_server_with_data, browser_engine, tmp_path):
+    """A scrollbar drag away from the end does not follow new replies. Expiry
+    cannot remove a still-visible last question and falsely clamp it to the end."""
     from urllib.parse import urlsplit
 
     from playwright.sync_api import sync_playwright
@@ -1047,7 +1038,6 @@ def test_scrollbar_drag_released_away_stays_when_a_question_copy_below_retires(d
         try:
             page = browser.new_page(viewport={'width': 1280, 'height': 850})
             page.add_init_script(f'({_FEED_EVENTS})({json.dumps("^chat-messages$")})')
-            page.add_init_script(f'({_HOLD_RETIREMENT})()')
             page.add_init_script(f'({_OBSERVE_STATE_READS})()')
             # Main keeps a question copy only while a complete census names it (chat_decision.js
             # syncCurrentQuestions); as on a real host, this one is named until it is answered.
@@ -1074,7 +1064,7 @@ def test_scrollbar_drag_released_away_stays_when_a_question_copy_below_retires(d
             assert copy.count() == 1, 'the census names the open copy: it stays'
             _emit_ws_frame(page, {'type': 'quiz_state', 'task_id': 'retire-task', 'quiz_id': 'retire-q',
                                   'state': 'answered', 'answered_index': 0})
-            page.wait_for_function("() => typeof window.__retire === 'function'")
+            copy.get_by_text('You answered', exact=True).wait_for()
             census['current_questions'] = []
             page.wait_for_function(census_since, arg=page.evaluate('() => window.__stateReadsSettled'))
             page.evaluate(_FRAMES)
@@ -1084,25 +1074,28 @@ def test_scrollbar_drag_released_away_stays_when_a_question_copy_below_retires(d
             assert feed.evaluate(end_gap) <= 2, 'Main opens at its newest message, the copy at the bottom'
             facts['copy_height'] = copy.evaluate('n => n.closest(".chat-bubble").getBoundingClientRect().height')
             # Released a little above the end, the thumb at rest first (WebKit then reports the
-            # drag's scrollend before the release); the copy's retirement runs right after the release.
+            # drag's scrollend before the release). The last question is still in the viewport.
             box = feed.bounding_box()
             x = box['x'] + box['width'] - bar / 2
             y = feed.evaluate("""n => n.getBoundingClientRect().top
                 + (n.scrollTop + n.clientHeight / 2) / n.scrollHeight * n.clientHeight""")
             ratio = feed.evaluate('n => n.scrollHeight / n.clientHeight')
-            page.evaluate("() => addEventListener('pointerup', () => setTimeout(() => window.__retire(), 0), {once: true})")
             page.mouse.move(x, y)
             page.mouse.down()
             page.mouse.move(x, y - 90 / ratio, steps=12)
             page.wait_for_timeout(300)
             page.mouse.up()
-            copy.wait_for(state='detached')
             page.evaluate(_FRAMES)
             facts['released_events'] = page.evaluate('() => window.__feedEvents.filter(e => e.type === "pointerup").length')
-            retired = facts['retired'] = feed.evaluate(end_gap)
-            assert retired <= 2 < facts['copy_height'], ('the retirement clamped the feed to its end', facts)
+            released = facts['released'] = feed.evaluate(end_gap)
+            assert 20 < released < facts['copy_height'], facts
+            assert copy.evaluate("""n => n.getBoundingClientRect().bottom > n.closest('#chat-messages').getBoundingClientRect().top
+                && n.getBoundingClientRect().top < n.closest('#chat-messages').getBoundingClientRect().bottom""")
             first = facts['first'] = feed.evaluate(_FIRST_VISIBLE)
-            _screenshot(page, tmp_path, f'scrollbar-retire-before-reply-{browser_engine}')
+            page.wait_for_timeout(5500)
+            assert copy.count() == 1, 'expiry alone removed the visible copy and clamped the feed'
+            assert abs(feed.evaluate(end_gap) - released) <= 2, facts
+            _screenshot(page, tmp_path, f'scrollbar-visible-quiz-before-reply-{browser_engine}')
             _emit_ws_frame(page, {'type': 'chat', 'role': 'user', 'chat_id': 1, 'content': 'A new reply after the retirement',
                                   'ts': '2026-09-01T11:30:00Z', 'client_message_id': 'main-after',
                                   'sender_session_id': 'other-tab'})
@@ -1111,8 +1104,8 @@ def test_scrollbar_drag_released_away_stays_when_a_question_copy_below_retires(d
             kept = facts['kept'] = feed.evaluate('(root, id) => root.querySelector(`[data-history-id="${id}"]`)'
                                                  '.getBoundingClientRect().top - root.getBoundingClientRect().top', first['id'])
             away = facts['away'] = feed.evaluate(end_gap)
-            _screenshot(page, tmp_path, f'scrollbar-retire-after-reply-{browser_engine}')
-            assert abs(kept - first['offset']) <= 2 and away > 20, ('a retirement below does not make the drag follow', facts)
+            _screenshot(page, tmp_path, f'scrollbar-visible-quiz-after-reply-{browser_engine}')
+            assert abs(kept - first['offset']) <= 2 and away > 20, ('a new reply does not make the drag follow', facts)
             assert page.evaluate('() => window.__historyReads.every(read => !read.cursor)'), 'a scrollbar drag pages nothing'
         finally:
             try:
