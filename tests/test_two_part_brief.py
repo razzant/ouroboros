@@ -232,8 +232,10 @@ MEASURED_DELIVERY = [
     (150, 220, 100_000, "diff"),
     (150, 279, 100_000, "diff"),     # the last size that holds all the inline share selected (that target: 305, then refused)
     (150, 280, 100_000, "diff"),     # one line more: the design bible gives way to its principles, nothing is refused
-    (150, 586, 100_000, "diff"),     # the last size this window reviews at all: every reviewer's rules and the whole diff
-    (150, 587, 100_000, "refused"),  # the irreducible packet: the control that keeps the boundary honest
+    (150, 400, 100_000, "diff"),     # the units return in the share's own order: the protocol first, no design form after it
+    (150, 583, 100_000, "diff"),     # the last size this window reviews at all: every reviewer's rules, the whole diff,
+                                     # and the line naming the protocol as left out (its price moved this from 586)
+    (150, 584, 100_000, "refused"),  # the irreducible packet: the control that keeps the boundary honest
     (286, 0, 100_000, "full"),       # the last whole-source size at this window (that target: 311)
     (312, 0, 100_000, "diff"),
     (900, 0, 256_000, "full"),       # roomy control
@@ -244,8 +246,28 @@ _PROTOCOL = "docs/development/05-review-and-commit-protocol.md"
 SELECTED = {
     (150, 279): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
     (150, 280): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
-    (150, 586): _RULES,
+    (150, 400): [*_RULES, _PROTOCOL],
+    (150, 583): _RULES,
 }
+# What a packet's seat is told of a matched unit it was not given (``governance_context.PACKET_LEFT_OUT``).
+LEFT_OUT = {(150, 279): None, (150, 400): None, (150, 583): _PROTOCOL, (900, 0): None}
+
+
+def _unit_holds_its_source(root: pathlib.Path, text: str, address: str) -> bool:
+    """Whether the packet carries, under ``address``, that unit's own source: a whole document's text, a section as
+    its file holds it, or (an excerpt) nothing but lines of the section it is cut from. A richer delivery than the
+    one named holds the shorter one's source too."""
+    path, _, title = address.partition("#")
+    if not title:
+        return (root / path).read_text(encoding="utf-8").strip() in text
+    if "(excerpt: " not in title:
+        return _source_section(root, address) in text
+    source = (root / path).read_text(encoding="utf-8")
+    if title.endswith("(excerpt: the whole section)"):
+        head = next(line for line in source.splitlines() if line.startswith("## " + title.split(" (excerpt", 1)[0]))
+        return _source_section(root, f"{path}#{head[3:]}") in text
+    lines = [line for line in _delivered_unit(text, address).splitlines() if line.strip()]
+    return len(lines) >= 9 and all(line in source for line in lines)
 
 
 FIXTURE_SENTINEL = "// fixture line 00007: "  # inside the source, outside the diff's hunk
@@ -288,6 +310,9 @@ def test_a_tool_less_packet_delivers_at_least_its_measured_delivery(tmp_path, mo
         except ValueError as refusal:
             assert delivered == "refused" and "REVIEW_BLOCKED" in str(refusal), where
             continue
+        # The irreducible control is refused, not merely "no better than refused": a rendering that delivers it has
+        # either passed the seat's bound or moved the boundary, and a moved boundary is re-measured one line past it.
+        assert delivered != "refused", where
         omitted = "Full post-change snapshots were omitted" in text
         got = "diff" if omitted else "full"
         assert RANK[got] >= RANK[delivered], where  # strictly better than measured is not a failure
@@ -295,6 +320,14 @@ def test_a_tool_less_packet_delivers_at_least_its_measured_delivery(tmp_path, mo
             import re
 
             assert re.findall(r"(?m)^## (docs/[^\n]*)$", text) == SELECTED[touched, added], where
+            for address in SELECTED[touched, added]:  # the unit's own source under its heading, not the heading alone
+                assert _unit_holds_its_source(root, text, address), (where, address)
+        if (touched, added) in LEFT_OUT:
+            from ouroboros.tools.governance_context import PACKET_LEFT_OUT
+
+            told = [line for line in text.splitlines() if line.startswith(PACKET_LEFT_OUT)]
+            withheld = LEFT_OUT[touched, added]
+            assert len(told) == bool(withheld) and (not withheld or f"`{withheld}`" in told[0]), (where, told)
         staged = text.split("## Staged diff\n\n", 1)[1].split("\n\n## Changed files", 1)[0].strip()
         # the delivered diff section is exactly the frozen full or -U0 rendering: headers, order and context included
         assert staged in (frozen.diff_text.strip(), frozen.render_prompt_diff(0).strip()), where
@@ -479,8 +512,14 @@ CI_CHANGE = {"docs/architecture/06-agent-core.md": (1, 1, 183_469), "ouroboros/c
 HISTORY = [
     ({"docs/DESIGN.md": (1, 1, 321_047), "web/ui.css": (0, 2, 120_198)}, 100_250, "diff", (UI_CONTRACTS, DIRECTORY_ROWS)),
     ({"docs/DESIGN.md": (1, 1, 317_362), "tests/test_phone_keyboard_recovery_browser.py": (5, 5, 81_942),
-      "tests/test_ui_coherence_browser.py": (1, 1, 89_734), "web/ui.css": (1, 1, 113_592)}, 101_250, "diff",
+      "tests/test_ui_coherence_browser.py": (1, 1, 89_734), "web/ui.css": (1, 1, 113_592)}, 101_350, "diff",
      (UI_CONTRACTS, DIRECTORY_ROWS)),
+    # the same change at 100,000, where no rendering holds all the share selected: its units return in its order, each
+    # against the packet's measured size, so the directory's rows (108 tokens) ride; a sum of standalone prices had
+    # left them out. The contracts (1,538, never the share's own here) do not fit beside them and are named as left out.
+    ({"docs/DESIGN.md": (1, 1, 317_362), "tests/test_phone_keyboard_recovery_browser.py": (5, 5, 81_942),
+      "tests/test_ui_coherence_browser.py": (1, 1, 89_734), "web/ui.css": (1, 1, 113_592)}, 100_000, "diff",
+     (DIRECTORY_ROWS,)),
     (CI_CHANGE, 340_892, "diff", (CI_TOPOLOGY,)),
     (CI_CHANGE, 344_811, "diff", (CI_TOPOLOGY,)),
 ]
@@ -563,6 +602,11 @@ def test_replayed_history_keeps_the_target_sections_and_directory_rows(tmp_path,
         trust = [row for row in _delivered_unit(text, CI_TOPOLOGY).splitlines()
                  if row.startswith(("| Context PRs", "| Read-only checks", "| Trusted skill matrix"))]
         assert len(trust) == 3, trust
+    if window == 100_000:
+        from ouroboros.tools.governance_context import PACKET_LEFT_OUT
+
+        [told] = [line for line in text.splitlines() if line.startswith(PACKET_LEFT_OUT)]
+        assert f"`{UI_CONTRACTS}`" in told and DIRECTORY_ROWS not in told
 
 
 def test_a_packet_sendable_with_the_resident_opening_selected_stays_sendable(monkeypatch):

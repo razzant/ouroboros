@@ -706,8 +706,8 @@ def governance_context(
         holds it."""
         nonlocal remaining
         cost = estimate_tokens(_render(title, text))
-        why = ("left out: with what the inline share selected, no rendering of this packet fits its reviewer's "
-               "input limit, and the room it has went to the units before this one" if settled.get(path) is False
+        why = (f"left out for fit: this packet does not hold it ({cost} tokens) within its reviewer's input "
+               "limit beside the units carried before it" if settled.get(path) is False
                else f"inline share exhausted ({cost} tokens needed, {remaining} of {budget} left)"
                if cost > remaining and settled.get(path) is not True else "")
         if why:
@@ -862,10 +862,15 @@ def governance_context(
             None if design_missing else design_text, source=DESIGN_PATH if packet else str(root / DESIGN_PATH),
             disclosure=_DESIGN_REVIEW_MAP[delivered], compact=packet)
     nav_heading, nav_words = NAVIGATION_WORDS[BODY_LAYER][PACKET_DELIVERY if packet else RETRIEVING_DELIVERY]
+    # A packet's seat cannot open what was matched and left out: it is told which addresses, on its own wire and at
+    # the packet's own price (the manifest alone reaches no reviewer). DESIGN's form is said by its own map above.
+    withheld = [path for path, _cost in left_out if path.split("#", 1)[0] not in (DESIGN_PATH, *inline_texts)]
     navigation = _join([
         nav_heading, nav_words,
         "\n".join(pointer for pointer in pointers if pointer),
         PACKET_INDEX if packet else "",
+        f"{PACKET_LEFT_OUT}: {'; '.join(f'`{path}`' for path in withheld)}. Their text is not in this packet and this "
+        "seat cannot open it: a judgment that one of them owns stays open, and the answer says which." if packet and withheld else "",
         design_map,
         *(_book_navigation(root, book_id, book, load_governance_doc, instructions=not packet,
                            inline="\n".join(text for _title, text in tier1 + selected)) for book_id, book in ((DEVELOPMENT_BOOK_ID, dev_book),
@@ -890,29 +895,38 @@ def governance_context(
     )
 
 
+PACKET_LEFT_OUT = "Matched to this change and left out of this packet for fit"
+
+
 def settled_by_fit(governance: Any, tokens: int, limit: int, measure: Any) -> Any:
     """The governance a packet sends once its own size has spoken (``review_admission.fit_triad_prompt``, on the
     rendering its ladder ended with: ``tokens`` of ``limit``; ``measure(candidate)`` is that rendering's size with
     another selection). The inline share orders and bounds a first selection, and by itself it makes delivery
     uneven in the window: a larger unit admitted a little higher up takes the room of a smaller one, or makes the
-    packet too large to send (#4419). The packet's physical room is the second word, in the same order: where no
-    rendering fits, every unit the share admitted is taken out first (a packet that still does not fit is the
-    irreducible one its refusal names); then, there and where the packet fit at once, the matched units not in it
-    are carried in the order they were considered while the packet holds them, displacing nothing already in it.
-    Unchanged for a context with nothing to settle (another layer, a selection the share did not bound)."""
+    packet too large to send (#4419). The packet's physical room is the second word, in the same order. Where no
+    rendering fits, every matched unit is taken out, the ones the share had refused too, so none of those rides in
+    an admitted one's place (a packet that still does not fit is the irreducible one its refusal names). Then, there
+    and where the packet fit at once, each matched unit not in it is tried against the packet's measured size, never
+    a sum of standalone prices, and carried where the packet holds it: first the units the share itself had
+    selected, in its order, then the others in the order they were considered (a smaller form offered in a refused
+    unit's place among them); a unit the packet cannot hold is passed over for the next. Unchanged for a context with nothing to settle (another layer, a selection the share did not bound)."""
     if getattr(governance, "resettle", None) is None:
         return governance
-    while tokens > limit and governance.share_admitted:  # a smaller form admitted in a unit's place goes the same way
-        governance = governance.resettle(dict.fromkeys((path for path, _cost in governance.share_admitted), False))
+    overflowed, shares = tokens > limit, {path for path, _cost in governance.share_admitted}
+    while overflowed and governance.share_admitted:  # a smaller form the share then admits in a unit's place goes too
+        governance = governance.resettle(dict.fromkeys(
+            (path for path, _cost in (*governance.share_admitted, *governance.left_out)), False))
         tokens = measure(governance)
-    carried, room = [], limit - tokens
-    for path, cost in governance.left_out:
-        if cost <= room:
-            carried.append(path)
-            room -= cost
-    while carried:
-        candidate = governance.resettle(dict.fromkeys(carried, True))
-        if measure(candidate) <= limit:
-            return candidate
-        carried.pop()
+    tried: set = set()
+    while tokens <= limit:
+        for path, _cost in sorted(governance.left_out, key=lambda unit: unit[0] not in shares):  # the share's own first
+            if path in tried:
+                continue
+            tried.add(path)
+            candidate = governance.resettle({path: True})
+            if (size := measure(candidate)) <= limit:
+                governance, tokens = candidate, size
+                break  # its smaller forms left the list with it: read the list again
+        else:
+            break
     return governance
