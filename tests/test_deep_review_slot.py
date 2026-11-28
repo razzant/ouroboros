@@ -354,6 +354,66 @@ def test_session_row_runs_through_the_session_executor_with_the_report_contract(
         assert (executor._logical_deadline_monotonic is None) == (expected is None)
 
 
+@pytest.mark.parametrize("gap", [False, True])
+def test_deep_report_offers_the_saved_a_or_its_gap_without_promoting_a(review_repo, review_drive, monkeypatch, gap):
+    import re
+
+    from ouroboros import review_execution
+    from ouroboros.tools.query_data import _query_data
+    from ouroboros.tools.tool_context import ToolContext
+
+    earlier = "Ранний отчёт — не ответ 🙂\n" * 5000
+
+    class _Pair(_FakeSessionExecutor):
+        def execute(self):
+            attempt = super().execute()
+            attempt.message["earlier_assistant_output"] = ({"unavailable": "artifact_unavailable"} if gap else {"text": earlier})
+            return attempt
+
+    monkeypatch.setattr(review_execution, "_review_route_executor", _Pair)
+    monkeypatch.setattr(deep_self_review, "_session_route_reason", lambda row: "")
+    text, _ = run_deep_self_review(review_repo, review_drive, object(), lambda _m: None,
+                                   task_id="dsr-pair", slot=_session_row())
+    assert text.endswith(_REPORT) and earlier[:100] not in text
+    if gap:
+        assert "Earlier report unavailable (artifact_unavailable)" in text
+    else:
+        match = re.search(r"sha256='([a-f0-9]{64})', select='(message\.earlier_assistant_output\.text)', max_bytes=(\d+)", text)
+        assert match, text
+        ctx = ToolContext(repo_dir=review_repo, drive_root=review_drive, task_id="dsr-pair")
+        answer = json.loads(_query_data(ctx, op="blob", sha256=match[1], select=match[2], max_bytes=int(match[3])))
+        assert answer["data"] == earlier
+
+
+def test_a_report_never_served_whole_fails_and_keeps_its_saved_a_addressable(review_repo, review_drive, monkeypatch):
+    import re
+
+    from ouroboros import review_execution
+    from ouroboros.tools.query_data import _query_data
+    from ouroboros.tools.tool_context import ToolContext
+
+    earlier = {"text": "Ранний отчёт — не ответ.", "official_final_unavailable": "http_413: over the artifact limit",
+               "official_final_retry": "changed_input"}
+
+    class _Unreadable(_FakeSessionExecutor):
+        def execute(self):
+            return ReviewAttemptResult(message={"content": "", "session_transcript": "", "earlier_assistant_output": earlier,
+                                                "delegated_run_id": "run-1", "verdict_method": "report"},
+                                       usage={"provider": "claudexor", "resolved_model": "gpt-5.6-sol"}, raw_text="")
+
+    monkeypatch.setattr(review_execution, "_review_route_executor", _Unreadable)
+    monkeypatch.setattr(deep_self_review, "_session_route_reason", lambda row: "")
+    text, usage = run_deep_self_review(review_repo, review_drive, object(), lambda _m: None,
+                                       task_id="dsr-unreadable", slot=_session_row())
+    assert usage["execution_status"] == "infra_failed" and "could not be read whole" in text
+    assert earlier["text"] not in text and "empty response" not in text
+    match = re.search(r"sha256='([a-f0-9]{64})', select='(message\.earlier_assistant_output\.text)', max_bytes=(\d+)", text)
+    assert match, text
+    ctx = ToolContext(repo_dir=review_repo, drive_root=review_drive, task_id="dsr-unreadable")
+    assert json.loads(_query_data(ctx, op="blob", sha256=match[1], select=match[2], max_bytes=int(match[3])))["data"] == (
+        earlier["text"])
+
+
 def test_retrieving_failure_is_typed_and_recorded_never_a_report(review_repo, review_drive, monkeypatch):
     import ouroboros.review_execution as review_execution
 

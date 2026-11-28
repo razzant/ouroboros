@@ -915,7 +915,7 @@ def _provider_terminal_text(
     (STATUS_INTERRUPTED means pre-requeue, not terminal). ``round_idx``: the ending
     round, whose own latest size refusal its size facts name (``context_view_facts``).
     """
-    from ouroboros.context_view_facts import refusal_frame_facts, request_window_fact
+    from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY, refusal_frame_facts, request_window_fact
     from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
     from supervisor.owner_stop import REASON_OWNER_STOPPED_DIRECT_TURN
 
@@ -933,15 +933,14 @@ def _provider_terminal_text(
                 f"{waited} No new summary request was sent. Any files written so far are preserved."
                 + (provider_recovery_hint(accumulated_usage) if unknown else ""))
     if wait_cause in PRIMARY_REFUSAL_KINDS and not unknown:
-        return ("⚠️ The primary provider kept refusing requests; its selected wait ended "
-                f"after {waited_sec / 60.0:.1f} min. No new summary request was sent. "
-                "Completed work and the original attempt-cost records are preserved.")
+        return ("⚠️ The primary provider kept refusing requests until its selected wait ended. "
+                "Completed work and the original attempt-cost records are preserved.\n"
+                f"Wait: {waited_sec / 60.0:.1f} min. No new summary request was sent.")
     if is_context_overflow:
         facts = refusal_frame_facts(accumulated_usage, round_idx)
         return (
             "⚠️ Context-size recovery ended without a fitting request; no further provider call was made. "
-            "The recovery passes, the configured fallback and a renewed view could not make it fit"
-            f"{f' ({facts})' if facts else ''}. The exact transcript and any files written so far are preserved."
+            f"{f'Current facts ({facts}). ' if facts else ''}The exact transcript and any files written so far are preserved."
             + request_window_fact(accumulated_usage, overflow=True, round_idx=round_idx) + _provider_quote(accumulated_usage)
         )
     if is_transport_wait:
@@ -982,8 +981,31 @@ def _provider_terminal_text(
             text += _unknown_terminal_recovery_hint(accumulated_usage) + UNKNOWN_ATTEMPT_COST_NOTE
         return text + request_window_fact(accumulated_usage, round_idx=round_idx, earlier_only=True)
     withheld = accumulated_usage.get("_last_llm_route_withheld")
-    if withheld and not unknown:  # the host sent nothing: its own words, with the one way out, are the whole reason
+    displaced = accumulated_usage.get(FALLBACK_PRESEND_SIZE_KEY) or {}
+    if withheld and not unknown and not displaced.get("reached"):  # no received alternative to report
         return f"⚠️ {withheld} Any files written so far are preserved in the workspace."
+    held = displaced.get("withheld")
+    held = f"\n{held}" if held and not any(skip.get("words") == held for skip in displaced.get("skipped", ())) else ""
+    if not unknown and not accumulated_usage.get("resource_refusal"):
+        if refusal := received_server_refusal(accumulated_usage):
+            problem = _SERVER_PROBLEM_WORDS.get(refusal, "returned a server error")
+            skipped = ""
+            if displaced and displaced.get("trailing_skip", True):
+                last = (displaced.get("skipped") or [{"size": True}])[-1]
+                why = " because the request did not fit its context window" if last.get("size") else ""
+                skipped = f" The last alternative was not sent{why}."
+            failure = deciding_failure(accumulated_usage)
+            pending = ""
+            if failure.get("reported_stream_timeout"):
+                nouns = "outcome" if failure.get("attempt_custody_state") == "settled" else "outcome and cost"
+                verb = "is" if nouns == "outcome" else "are"
+                pending = f" The request's {nouns} {verb} unconfirmed."
+            return (f"⚠️ The model provider {problem}.{pending}{skipped} Any files written so far are preserved."
+                    + request_window_fact(accumulated_usage, round_idx=round_idx) + held + "\n" + _DIAGNOSTIC_POINTER)
+        if failure := displaced.get("reached") or displaced.get("failure"):
+            kind = "rate_limit" if failure.get("status_code") == 429 else failure.get("failure_code") or "provider_error"
+            return (f"⚠️ A model request ended with {_failure_words(kind)}. Any files written so far are preserved."
+                    + request_window_fact(accumulated_usage, round_idx=round_idx) + held)
     released = accumulated_usage.get("_last_llm_attempt_custody") == "released" and not unknown
     return (
         ("⚠️ The model request did not start generation." if released else "⚠️ The model provider returned no usable response.")
@@ -1101,6 +1123,93 @@ def _provider_quote(accumulated_usage: Dict[str, Any]) -> str:
     if message:  # its producer or the SSOT cut it (the SSOT's anti-waste floor lets a small overflow through whole)
         return f" {speaker} said: \"{message[:_OWNER_QUOTE_LIMIT].rstrip()}…\" (shortened). {_DIAGNOSTIC_POINTER}"
     return ""
+
+
+def deciding_failure(usage: Dict[str, Any]) -> dict:
+    from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY
+
+    projection = usage.get(FALLBACK_PRESEND_SIZE_KEY) or {}
+    return projection.get("reached") or projection.get("failure") or usage.get("_last_llm_failure") or {}
+
+
+_SERVER_PROBLEM_WORDS = {"server_is_overloaded": "reported overload", "server_timeout": "reported a server timeout"}
+
+
+def ended_provider_failure(failure: dict) -> bool:
+    """Terminal wire evidence is independent of the attempt's accounting state; a received 408/504 is such an end,
+    a local timeout is not."""
+    state = failure.get("attempt_custody_state")
+    return (state in {"settled", "unresolved", "dispatched"}
+            and failure.get("attempt_end_known", state == "settled") is True and not failure.get("explicit_timeout"))
+
+
+def received_terminal_failure(failure: dict) -> bool:
+    """The wire gave a cause, even if its timeout frame does not prove the request ended."""
+    return ended_provider_failure(failure) or failure.get("reported_stream_timeout") is True
+
+
+def restorable_provider_failure(failure: dict) -> bool:
+    """The existing recovery rail restores raised refusals; returned bodies add diagnosis, not recovery rights."""
+    return not failure.get("reply_returned") and ended_provider_failure(failure)
+
+
+def _unsent_call(row):
+    return (row.get("attempt_custody_state") == "released" or row.get("size_refused_before_dispatch")
+            or row.get("provider_not_dispatched"))
+
+
+def fallback_trial_evidence(usage, before_size, first_ref, before_capture, capture, *, fresh, keep_request_refusal):
+    """Return (restore earlier cause, unsent presentation, latest potentially sent failure).
+
+    Preserve the sizing rail. A proved local request rejection cannot make an already rejected acting request
+    eligible for a recap; outage and wait rails are separate. A cleanup cannot cover a reply in the same trial,
+    and an unproven newer attempt breaks the older reply's attribution.
+    """
+    from ouroboros.context_view_facts import SIZE_REFUSAL_KEY
+
+    size = usage.get(SIZE_REFUSAL_KEY)
+    refs = usage.get("llm_call_refs", ())  # append-only here, not the retained trace's bounded projection
+    failure = usage.get("_last_llm_failure") or {}
+    if len(refs) < first_ref:
+        return False, None, {}
+    trial = refs[first_ref:]
+    locally_sized = (usage.get("_last_llm_error_kind") == "context_overflow" and size and size is not before_size
+                     and size.get("basis") in {"known_window_prediction", "exact_local_count"})
+    released = capture is before_capture or getattr(capture, "state", None) == "released"
+    if released and all(_unsent_call(row) for row in trial):
+        if locally_sized:
+            rail = all(row.get("attempt_custody_state") == "released" or row.get("size_refused_before_dispatch") for row in trial)
+            return rail, {"size": size}, {}
+        if fresh and _unsent_call(failure):
+            guidance = usage.get("_last_llm_route_withheld") or failure.get("presend_guidance")
+            words = guidance or f"The route ended with {_failure_words(failure.get('failure_code'))} before dispatch. {_DIAGNOSTIC_POINTER}"
+            restore = keep_request_refusal and failure.get("provider_not_dispatched") is True
+            return restore, {"words": words}, {}
+    if fresh and (locally_sized or _unsent_call(failure)):
+        return False, None, next((row for row in reversed(trial) if not _unsent_call(row)), {})
+    return False, None, failure if fresh else {}
+
+
+def server_refusal_cause(failure: dict) -> str:
+    """The server's own refusal, or its typed timeout frame without a known end."""
+    from ouroboros.loop_llm_call import RECEIVED_SERVER_CODES
+
+    if failure.get("reported_stream_timeout") is True:
+        return "server_timeout"
+    if failure.get("failure_code") != "provider_transient" or not ended_provider_failure(failure):
+        return ""
+    code = failure.get("provider_code")
+    status = failure.get("status_code") or failure.get("provider_body_status_code")
+    if status in {408, 504}:  # the server's own timeout reply, not an overload, size or unknown outcome
+        return "server_timeout"
+    if code in RECEIVED_SERVER_CODES and (not status or type(status) is int and 500 <= status < 600):
+        return code
+    return "server_error" if type(status) is int and 500 <= status < 600 else ""
+
+
+def received_server_refusal(usage: Dict[str, Any]) -> str:
+    """The deciding server reply, not the last physical attempt or an outage inference."""
+    return server_refusal_cause(deciding_failure(usage))
 
 
 def provider_failure_hint(accumulated_usage: Dict[str, Any]) -> str:

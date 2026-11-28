@@ -15,6 +15,10 @@ class TestEmptyArrayIsVerifiedClean:
     @pytest.mark.parametrize("raw,expected", [
         ("[]\nNO_FINDINGS", True),
         ("[] NO_FINDINGS", True),          # sentinel must never make it worse
+        ("[]NO_FINDINGS", True),           # the sentinel without a space
+        ("```[]```", True),                # a fence on one line
+        ("```\n[]\n```NO_FINDINGS", True),  # the sentinel against the closing fence
+        ("```json\n[]", True),             # a fence left open (only a paired reading needs it closed)
         ("[]\nNO_FINDINGS\nHope that helps!", False),
         ("```json\n[]\n```\nI cannot review this", False),
         ("prose ```[]``` NO_FINDINGS", False),

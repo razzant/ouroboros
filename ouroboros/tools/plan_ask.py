@@ -523,6 +523,7 @@ def reply_facts_from_row(row: Mapping[str, Any]) -> Dict[str, Any]:
         **{k: v for k, v in plan_row_typed_facts(dict(row)).items() if k in _PARTICIPANT_FACT_KEYS},
         **{k: row[k] for k in _PARTICIPANT_RECEIPT_KEYS if row.get(k)},
         **({"review_controller": dict(row["review_controller"])} if isinstance(row.get("review_controller"), dict) and row["review_controller"] else {}),
+        "earlier_report": row.get("earlier_report") or "", "earlier_report_gap": row.get("earlier_report_gap") or "",
     }
     state = str(row.get("operation_state") or "settled")
     facts["unresolved"] = False  # a settled row resolves an earlier unknown outcome; the pending branch below may re-raise it
@@ -536,7 +537,10 @@ def reply_facts_from_row(row: Mapping[str, Any]) -> Dict[str, Any]:
     elif row.get("error"):
         facts.update(status="failed")
     else:
-        reply, parse_error = plan_record.parse_reply(str(row.get("text") or ""))
+        from ouroboros.review_verdict_extraction import session_parsing_text
+
+        reply, parse_error = plan_record.parse_reply(session_parsing_text(
+            str(row.get("text") or ""), row.get("ask_answer_framed") is True))
         if reply is None:
             facts.update(status="unparseable", parse_error=parse_error)
         else:
@@ -688,7 +692,7 @@ def _announce_reply(ctx: Any, participant: Mapping[str, Any], facts: Mapping[str
         _progress(ctx, f"📐 Plan: {who} answered — {n_obj} objection{'' if n_obj == 1 else 's'}"
                        + (f", {n_with} withdrawn" if n_with else "")
                        + (f", {n_bad} malformed item{'' if n_bad == 1 else 's'} ignored" if n_bad else "") + ".")
-    elif status == "unparseable":
+    elif status == "unparseable":  # the earlier report's reader is the plan record's (plan_task), not this line
         _progress(ctx, f"📐 Plan: {who} answered, but the reply could not be read as the reply object; nothing changed.")
     elif status == "failed":  # typed facts, never the raw provider error with its retry coach
         _progress(ctx, f"📐 Plan: {who} didn't answer: {plan_packet.failure_tag({**participant, **facts})}.")
@@ -740,6 +744,8 @@ def _keep_late_reply_in_view(state_root: pathlib.Path, task_id: str, ask: Mappin
              "recorded after its task ended: advice for whoever continues this work, not a verdict; it holds nothing."]
     if facts.get("status") != "answered":
         lines.append("Its reply could not be read as the reply object; the full text is in its retained source.")
+    if earlier := plan_record.earlier_report_hint(facts).strip():
+        lines.append(earlier)
     lines += [f"Prose: {' '.join(str(reply['prose']).split())}"] if str(reply.get("prose") or "").strip() else []
     lines += [f"- objection {o.get('id')}: {' '.join(str(o.get('text') or '').split())}" for o in reply.get("objections") or []]
     late_review_marks.publish_late_review(state_root, {

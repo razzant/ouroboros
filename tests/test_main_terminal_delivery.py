@@ -95,7 +95,7 @@ def test_canonical_debt_survives_capacity_and_retry_limits_without_reset_or_scan
     from ouroboros.obligations import members
 
     # Its cache entry is oldest. Eviction does not erase the canonical envelope.
-    for index in range(delivery._PENDING_CAP):
+    for index in range(delivery.PENDING_CAP):
         delivery.register_pending_delivery(owed.root, {"delivery_id": f"other:{index}", "chat_id": 0,
                                                       "task_id": f"other-{index}", "text": "x"})
     assert owed.event["delivery_id"] not in {r["delivery_id"] for r in delivery.pending_deliveries(owed.root)}
@@ -408,12 +408,13 @@ def test_main_mirror_qualifies_source_delivery_without_mutating_result_axes(tmp_
 
 
 def test_capacity_eviction_of_main_cache_does_not_announce_final_abandonment(owed, monkeypatch):
+    from ouroboros import terminal_outbox
     from ouroboros.terminal_projection import _delivery_disposition
     from supervisor import message_bus
 
     notices = []
     monkeypatch.setattr(message_bus, "send_with_budget", lambda *a, **kw: notices.append((a, kw)))
-    monkeypatch.setattr(delivery, "_PENDING_CAP", 1)
+    monkeypatch.setattr(terminal_outbox, "PENDING_CAP", 1)
     delivery.register_pending_delivery(owed.root, {"type": "send_message", "delivery_id": "other",
         "task_id": "other", "chat_id": 1, "text": "Another message"})
     assert not notices

@@ -16,61 +16,12 @@ from ouroboros.llm_claudexor import cache_key_for_model
 from ouroboros.loop_model_call import _reprepare_waiting_main
 from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
 from ouroboros.send_clock import CLOCK_NOTE_PREFIX
-from ouroboros.tool_capabilities import META_TOOL_NAMES
-from tests.test_context_fit_integration import _plan
-from tests.test_llm_claudexor import MODEL, ROUTE, result, ledger, setup as gateway_fixture
-from tests.test_model_wait import live_wait as wait_fixture
+from tests._native_model_testing import (
+    MODEL, ROUTE, ROUTE_B, live_wait as live_wait, main_call as main_call, result, setup as setup,
+)
+from tests.test_llm_claudexor import ledger
 from tests._usage_store_testing import dispatched_attempts
 from tests._shared import saved_settings
-
-setup = gateway_fixture
-live_wait = wait_fixture
-ROUTE_B = {**ROUTE, "credentialProfileId": "account-b", "accountFingerprint": "fingerprint-b"}
-
-
-@pytest.fixture
-def main_call(live_wait, monkeypatch):
-    root, gateway, client, controller, events, decide = live_wait
-    plan = replace(_plan(preferred="max", window=900_000), model=MODEL,
-                   provider="claudexor", model_role="main", model_route=ROUTE,
-                   route_fp="capacity-account-a")
-    messages = [*plan.messages_for("max"), result()["message"],
-                {"role": "tool", "tool_call_id": "a", "content": "verified read A"},
-                {"role": "tool", "tool_call_id": "b", "content": "completed review B"}]
-    inner = SimpleNamespace(task_id="task-one", task_attempt=1, task_metadata={},
-                            active_model=MODEL, active_context_mode="max", messages=messages,
-                            context_fit_plan=plan, event_queue=events, drive_logs=lambda: root / "logs")
-    controller.tool_context = inner
-    # A Main registry: both discovery selectors are callable (``tool_policy.usable_selectors``); ``schemas`` answers
-    # the gateway check a cold rebind makes on the current tool list (``initial_tool_schemas`` → ``registry.schemas()``).
-    tools = SimpleNamespace(_ctx=inner, schemas=lambda: [{"type": "function", "function": {
-        "name": name, "description": "d", "parameters": {"type": "object"}}} for name in sorted(META_TOOL_NAMES)],
-                            callable_rows=lambda namespace="": [{"name": n} for n in META_TOOL_NAMES])
-    ctx = loop._RoundModelCallContext(
-        llm=client, messages=messages, tools=tools, context_fit_plan=plan,
-        active_model=MODEL, tool_schemas=[], active_effort="medium", max_retries=3,
-        drive_logs=root / "logs", task_id="task-one", round_idx=1, event_queue=events,
-        accumulated_usage={}, task_type="task", active_use_local=False,
-        active_context_mode="max", drive_root=root)
-    observations = []
-
-    def route_evidence(task, **_kwargs):
-        observations.append(deepcopy(task))
-        observed = task.get("model_route") or {}
-        account = task.get("credential_profile_id") or observed.get("credentialProfileId") or "account-b"
-        subscription = task["model"] == MODEL and not task["use_local_model"]
-        return ({"model": task["model"], "provider": "claudexor" if subscription else "local" if task["use_local_model"] else "openai"},
-                SimpleNamespace(route_fp=f"capacity-{account}" if subscription else "other-route", status="confirmed",
-                                stale=False, window_tokens=240_000 if subscription else 300_000,
-                                source_id="codex" if subscription else "", source="advertised",
-                                credential_profile_id=account if subscription else "",
-                                account_fingerprint="fingerprint-b" if subscription else ""))
-
-    from ouroboros import context
-    monkeypatch.setattr(context, "_context_fit_route", route_evidence)
-    monkeypatch.setattr(loop, "_server_web_allowed_by_task", lambda _ctx: False)
-    return ctx, gateway, controller, events, decide, observations
-
 
 def _without_context_facts(messages, *, physical=False):
     """Compare protocol/source bytes independently of the required, validated facts tail."""

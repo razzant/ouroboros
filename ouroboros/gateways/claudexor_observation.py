@@ -32,6 +32,11 @@ a refusal of the whole answer: unknown is not no.
 Attention is not a hold: ``question_attention`` judges a run's whole question set once, a
 ``delivery: async`` question leaves the agent working, and only a question that holds the
 agent ends a reviewer slot (``review_execution._poll_session_terminal``).
+
+One terminal reason has its own addressed read: a successful run's detail with the earlier
+assistant output beside its answer, for an engine whose catalog announces the parameter
+(``earlier_output_supported``, ``get_run_with_earlier_output``), taken once with the caller's
+bound; ``delegate_output.resolve_terminal_primary`` binds and checks what it returns.
 """
 
 from __future__ import annotations
@@ -377,6 +382,36 @@ class ClaudexorObservationGateway:
         if not isinstance(body, dict):
             raise ClaudexorUnavailable("malformed_response", "Claudexor run lookup returned no object")
         return body
+
+    def get_run_with_earlier_output(self, run_id: str, *, timeout_sec: Optional[float] = None) -> Dict[str, Any]:
+        """``GET /v2/runs/:id?includeEarlierAssistantOutput=true``: the addressed detail of a successful terminal
+        with its earlier assistant output beside the unchanged answer, from an engine whose catalog announces the
+        parameter (``earlier_output_supported``). A terminal read taken once on that reason, never a poll."""
+        from urllib.parse import quote
+
+        from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+        body = self._request("GET", f"/v2/runs/{quote(str(run_id), safe='')}?{EARLIER_OUTPUT_PARAMETER}=true",
+                             timeout_sec=timeout_sec)
+        if not isinstance(body, dict):
+            raise ClaudexorUnavailable("malformed_response", "Claudexor run detail returned no object")
+        return body
+
+
+# The run-detail operation as the catalog spells it, and its terminal opt-in (claudexor #756).
+RUN_DETAIL_OPERATION = ("get:runs.id", "GET", "/v2/runs/:id")
+EARLIER_OUTPUT_PARAMETER = "includeEarlierAssistantOutput"
+
+
+def earlier_output_supported(operations: List[Dict[str, Any]]) -> bool:
+    """Does this engine's own catalog announce the run-detail query parameter for the earlier assistant output?
+    Negotiated structurally, like every route here: an engine that does not announce it has none."""
+    return any(
+        (operation.get("id"), operation.get("method"), operation.get("path")) == RUN_DETAIL_OPERATION
+        and isinstance(operation.get("parameters"), list)
+        and any(isinstance(row, dict) and row.get("location") == "query" and row.get("name") == EARLIER_OUTPUT_PARAMETER
+                for row in operation["parameters"])
+        for operation in operations if isinstance(operation, dict))
 
 
 @dataclass

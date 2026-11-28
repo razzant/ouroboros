@@ -26,7 +26,7 @@ from ouroboros.context_budget import (
     HOST_CONTEXT_KIND_KEY,
     HOST_TEXT_SHA_KEY,
     PROGRAM_HISTORY_KIND,
-    REPLY_SOURCE_SHA_KEY,
+    ROW_ONLY_HOST_KEYS,
     ContextReclaimReceipt,
     ContextReclaimRequest,
     ReclaimStatus,
@@ -152,7 +152,7 @@ def _visible_row(message: Mapping[str, Any]) -> Dict[str, Any]:
     its fields (``_ROUTE_REASONING_KEYS``) and what ``shown_content`` omits from an assistant's content (a lane's plan,
     reasoning blocks, thought parts, signatures). Only row keys and blocks are read; nested names are data."""
     from ouroboros.llm_messages import HOST_ONLY_MESSAGE_KEYS, shown_content
-    hidden = HOST_ONLY_MESSAGE_KEYS | _ROUTE_REASONING_KEYS | {REPLY_SOURCE_SHA_KEY}
+    hidden = HOST_ONLY_MESSAGE_KEYS | _ROUTE_REASONING_KEYS | ROW_ONLY_HOST_KEYS
     row, shown = {key: value for key, value in message.items() if key not in hidden}, shown_content(message)
     return row if shown is None and "content" not in message else {**row, "content": shown}
 

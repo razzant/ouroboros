@@ -42,7 +42,7 @@ from ouroboros.host_notice import phrase, view as _notice_view
 from ouroboros.gateway.completion_gist import short_gist
 from ouroboros.post_task_checkpoint import post_task_synthesis_is_open
 from ouroboros.project_completion_facts import (
-    attach_current_outcomes, copy_task_summary_metadata as _copy_task_summary_metadata,
+    apply_current_ending, attach_current_outcomes, copy_task_summary_metadata as _copy_task_summary_metadata,
     matches_history_attempt, matches_result_attempt, recorded_attempt, remember_terminal, same_attempt_ending,
 )
 from ouroboros.project_dialogue import ORIGIN_ADDRESSED_NOTICE_TYPES
@@ -553,7 +553,7 @@ def _annotate_terminal_task_truth(
                     message.pop("task_terminal_status", None)
                 message.update(task_phase="finalizing", outcome_final=False)
                 if same_attempt:
-                    message.update(truth)
+                    apply_current_ending(message, truth)
             elif (task_id in unread_tasks and not message.get("is_progress")
                   and (message.get("task_terminal_status") or is_summary)):
                 # #2801: an unread result confirms no outcome; the row's own status is a claim, never Done, and a
@@ -584,7 +584,7 @@ def _annotate_terminal_task_truth(
             system_type = str(message.get("system_type") or "")
             final_row = not message.get("is_progress") and message.get("task_terminal_status")
             if same_attempt and (system_type == "task_summary" or final_row or (is_latest and task_id not in summary_anchors)):
-                message.update(truth)
+                apply_current_ending(message, truth)
             elif same_attempt and system_type == "subagent_terminal_notice" and "delegated_runs_unreconciled" in truth:
                 # Older terminal notices also state the current list, including an explicit [].
                 message["delegated_runs_unreconciled"] = truth["delegated_runs_unreconciled"]

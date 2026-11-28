@@ -238,12 +238,12 @@ def test_outbox_capacity_eviction_is_disclosed(tmp_path, monkeypatch):
         "supervisor.message_bus.send_with_budget",
         lambda chat_id, text, **kw: notices.append((chat_id, text, kw)),
     )
-    for i in range(td._PENDING_CAP):
+    for i in range(td.PENDING_CAP):
         td.register_pending_delivery(tmp_path, {
             "type": "send_message", "chat_id": 5, "task_id": f"cap{i}",
             "text": f"answer {i}", "delivery_id": td.delivery_id_for(f"cap{i}", f"answer {i}"),
         })
-    assert len(td.pending_deliveries(tmp_path)) == td._PENDING_CAP
+    assert len(td.pending_deliveries(tmp_path)) == td.PENDING_CAP
 
     td.register_pending_delivery(tmp_path, {
         "type": "send_message", "chat_id": 5, "task_id": "cap-new",

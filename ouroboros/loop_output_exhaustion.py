@@ -387,9 +387,13 @@ def latch_final_marker(ctx: Any, msg: dict) -> None:
     """Latch this round's FINAL ANSWER marker (``loop_messages._latch_final_answer_marker``) from a tool round or a
     reply the loop could deliver as final; a commentary or a cut, one with calls included, latches (and withdraws)
     nothing, since a deadline, budget end or Stop would publish the latched words as the answer."""
+    from ouroboros.llm_messages import shown_content
+    from ouroboros.loop_messages import _visible_round_text
+
     tool_ctx = ctx.tools._ctx
     if not (_intermediate(tool_ctx, msg) or unfinished_finish(tool_ctx, msg) or _cut_call_finish(tool_ctx, msg)):
-        _loop()._latch_final_answer_marker(ctx.llm_trace, msg.get("content"))
+        shown = shown_content({"role": "assistant", **msg})
+        _loop()._latch_final_answer_marker(ctx.llm_trace, _visible_round_text(shown, strip=False))
 
 
 def intermediate_reply(ctx: Any, msg: dict, emit_progress: Any) -> bool:
@@ -405,6 +409,7 @@ def intermediate_reply(ctx: Any, msg: dict, emit_progress: Any) -> bool:
     leave first; a task with no durable root saves nothing and waits for nothing, and a commentary's save stays the
     non-gating one of any ordinary round."""
     from ouroboros.llm_messages import DISPLAY_KEY
+    from ouroboros.loop_completion_schema import append_ordinary_tool_reply
     from ouroboros.loop_messages import _emit_round_progress, _visible_round_text
     from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY, make_not_started_tool_result_record
     from ouroboros.working_checkpoint import save_before_effects, save_or_log
@@ -421,7 +426,7 @@ def intermediate_reply(ctx: Any, msg: dict, emit_progress: Any) -> bool:
             f"[HOST NOTICE] NOT STARTED: the provider ended this reply {_unfinished_cause(finish)}, so none of its "
             "tool calls ran. Split or shorten the requests to fit, then repeat what is still needed."
         )
-        ctx.messages.append(dict(msg, role=msg.get("role", "assistant"), tool_calls=whole))
+        append_ordinary_tool_reply(ctx.tools._ctx, ctx.messages, dict(msg, tool_calls=whole))
         for index, call in enumerate(whole):
             content = base_notice + (omitted_tail if index == len(whole) - 1 else "")
             ctx.messages.append({

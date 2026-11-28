@@ -58,6 +58,11 @@ def finalize_seat_outcome(request: Any, slot: Any, actor: Any) -> dict:
                "read_provenance": usage.get("read_provenance") or usage.get("host_file_read_attestation")}
         record = parse_seat_answer(row, parts, severity_policy=policy.get("severity_policy"))
         status, answers, items = record.status, record.answers, record.parsed_items
+        if usage.get("verdict_method") == "paired_final_blocker":
+            for answer in answers.values():
+                if answer["verdict"] == "FAIL":
+                    answer["findings_incomplete"] = True
+                    answer["error"] = "The final answer proves a blocker; the combined list of findings could not be established."
         read_coverage, manifest = record.coverage, record.context_manifest
         findings = [finding for answer in answers.values() for finding in answer.get("findings", [])]
         usable = [answer for answer in answers.values() if answer.get("status") == "responded"]
@@ -175,7 +180,7 @@ def outcome_identity(record: Mapping[str, Any]) -> List[str]:
     return sorted(identity)
 
 
-def retain_collected_outcome(root, request, slot, actor, *, transcript="", transcript_gap=""):
+def retain_collected_outcome(root, request, slot, actor, *, transcript="", transcript_gap="", earlier_assistant_output=None):
     """Cold observation uses the saved contract and the same durable producer receipt (an unreadable
     output's named ``session_transcript_gap`` included)."""
     from ouroboros.observability import persist_call
@@ -189,6 +194,7 @@ def retain_collected_outcome(root, request, slot, actor, *, transcript="", trans
             root, task_id=request.task_id or "review", call_id=f"{actor.operation_id}_{suffix}",
             call_type=f"{request.surface}_review_collected",
             payload={"message": {"content": actor.raw_text, "session_transcript": transcript,
+                                 **({"earlier_assistant_output": earlier_assistant_output} if earlier_assistant_output else {}),
                                  **({"session_transcript_gap": transcript_gap} if transcript_gap else {})}, "usage": actor.usage,
                      "error": actor.error, "producer_outcome": {k: v for k, v in asdict(actor).items()
                          if k not in {"raw_text", "usage", "prompt_ref", "response_ref"}}},

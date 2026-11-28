@@ -423,6 +423,8 @@ def record_main_response(
     persist: Any = persist_observed_call, writer: Any = persist_call, now: Any = utc_now_iso,
 ) -> Dict[str, Any]:
     """Persist the Main call's response projection and append its call metadata to ``accumulated_usage``."""
+    from ouroboros.transport_custody import attempt_end_known
+
     response_ref = persist(
         drive_root,
         task_id=task_id,
@@ -442,6 +444,18 @@ def record_main_response(
         writer=writer,
     )
     attempt_id = (usage.get("ledger_attempt_ids") or [None])[-1]
+    bound = physical is not None and physical.attempt_id == attempt_id
+    wire: Dict[str, Any] = {"reply_returned": True}  # saving the artifact is not the observation
+    if bound:
+        wire.update(attempt_custody_state=physical.state, attempt_end_known=attempt_end_known(physical, None))
+    if isinstance(body_error := usage.get("provider_error"), dict) and body_error:
+        wire["provider_body_error"] = True
+        code = body_error.get("code")
+        typed = code if isinstance(code, str) and code else body_error.get("type")
+        if isinstance(typed, str):
+            wire["provider_code"] = typed.strip().lower()
+        if type(code) is int:
+            wire["provider_body_status_code"] = code  # the body's code, never the HTTP envelope's status
     _remember_llm_call(
         accumulated_usage,
         call_ids={
@@ -453,8 +467,8 @@ def record_main_response(
                 "dispatch_account": getattr(physical.physical_context, "dispatch_account", ""),
                 **({"processing_preference": physical.processing_preference}
                    if hasattr(physical, "processing_preference") else {}),
-            } if physical is not None and physical.state == "settled" and physical.attempt_id == attempt_id else {}),
-            **({"provider_body_error": True} if usage.get("provider_error") else {}),
+            } if bound and physical.state == "settled" else {}),
+            **wire,
         },
         model=model, display_model=display_model, provider=provider,
         request_ref=request_ref, response_ref=response_ref,

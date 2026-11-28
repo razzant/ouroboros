@@ -420,6 +420,7 @@ def attempt_custody_event_fields(error: BaseException) -> dict:
     if capture is not None:
         fields["physical_attempt_id"] = str(getattr(capture, "attempt_id", "") or "")
         fields["attempt_custody_state"] = str(getattr(capture, "state", "") or "")
+        fields["attempt_end_known"] = attempt_end_known(capture, error)
         if stream_incomplete_on_chain(error):
             fields["stream_incomplete"] = True
     provider_error_type = _provider_error_type(error, capture)

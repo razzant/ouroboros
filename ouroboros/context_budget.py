@@ -45,6 +45,10 @@ RETURN_FACTS_KIND = "return_facts"
 # before this binding, or changed since (an old merge), stays whole for the mind to fold.
 HOST_TEXT_SHA_KEY = "_host_text_sha256"
 REPLY_SOURCE_SHA_KEY = "_reply_source_sha256"  # A selection depends on this exact full-source host row.
+OWNER_INPUT_STAMP_KEY = "_held_owner_input"  # My human's rendered input: its full source row and addressed standing.
+# Provenance of the outer row only: every send copy, estimate and compact view drops these there, never inside native
+# payloads, schemas or tool arguments, where same-named fields stay opaque.
+ROW_ONLY_HOST_KEYS = frozenset({REPLY_SOURCE_SHA_KEY, OWNER_INPUT_STAMP_KEY})
 
 
 def bound_host_row(kind: str, text: str) -> Dict[str, Any]:
