@@ -269,7 +269,7 @@ class _Call:
         self.ever_attached = False
         self.peer_info = {}
         self.share_kinds = self.attention.kinds
-        self.renewing = self.resume = self.provider_closed = False
+        self.renewing = self.resume = self.provider_closed = self.language_switch = False
         self.connection_resumed = False
         self.renewal_deadline = None
         self.input_rate = self.output_rate = 0
@@ -652,7 +652,8 @@ class _Call:
             if self.session is session and getattr(session, "language_update_unanswered", False):
                 # Written and never answered: what waits behind it (this result included) is released only with this
                 # connection, so the withheld-result refit switches now and the old socket retires with its late echo.
-                self.host.state["refit"] = True
+                # Its batch's end requests the switch: a later language call in it may still change the list.
+                self.host.state["refit"] = self.language_switch = True
                 return RECONNECTING
             return None  # unsent, refused or replaced: the list goes the renewal way
         return asked.result()
@@ -1009,7 +1010,7 @@ class _Call:
             finally:
                 for _ in calls:
                     self.tool_queue.task_done()
-                self.tools_running = False
+                self.tools_running = self.language_switch = False
                 self.hub.send_activity("idle")
 
     async def write_admitted(self, output, conversation):
@@ -1322,8 +1323,7 @@ class _Call:
                     await self.rows.join()
                     if self.quiet() and await self.host.apply_context_view():
                         self.request_renewal()
-                # A refit armed inside a running batch (a language call) is requested at its end, its options settled.
-                if (self.host.renewal_due() or self.host.state.get("refit") and not self.tools_running
+                if (self.host.renewal_due() or self.host.state.get("refit") and not self.language_switch
                         or self.host.state.get("refit_after_answer") and self.quiet()):
                     self.request_renewal()
                 if self.renewing:
