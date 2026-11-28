@@ -437,6 +437,41 @@ def test_an_unread_source_never_proves_that_a_checkout_was_never_reviewed(tmp_pa
     assert pathlib.Path(placed["allowance"]["unread"][0]["at"]).resolve() == hidden.resolve()
 
 
+def test_a_row_naming_no_repository_is_an_unknown_checkout_never_a_path_under_the_current_directory(
+        tmp_path, monkeypatch):
+    """RQ2 A2: a paid row of the work that names no repository (the legacy sentinel, or an empty key) counts for the
+    work under the unknown checkout, never under a path built from the reader's current directory, and leaves
+    "never reviewed" unproven for a checkout without other waves; without such a row the claim stands."""
+    from ouroboros.review_cycles import UNKNOWN_CHECKOUT, code_review_allowance
+    from ouroboros.review_state import CommitAttemptRecord, update_state
+    from ouroboros.tools.commit_gate import check_review_cycles_ceiling
+
+    monkeypatch.setenv(KEY, "1")
+    body, fresh, elsewhere = (tmp_path / name for name in ("body", "fresh", "elsewhere"))
+    for path in (body, fresh):
+        (path / ".git").mkdir(parents=True)
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)  # what an old reader resolved a nameless row against
+    _paid_row(tmp_path, "review_change", "root-1", 1, repo=body)
+    ctx = types.SimpleNamespace(repo_dir=fresh, drive_root=tmp_path, task_id="root-1",
+                                _current_review_tool_name="commit_reviewed")
+    named = check_review_cycles_ceiling(ctx, root_task_id="root-1")
+    assert "; this checkout had no paid code review in this work" in named["message"], named["message"]
+    assert "checkout_unknown" not in named["allowance"], named["allowance"]
+    for attempt, key in ((1, "__legacy_current_repo__"), (2, "")):
+        update_state(tmp_path, lambda state: state.attempts.append(CommitAttemptRecord(
+            ts="2026-10-01T00:00:00+00:00", started_ts=f"2026-10-01T0{attempt}:00:00+00:00", commit_message="legacy",
+            status="reviewed", repo_key=key, tool_name="commit_reviewed", task_id="root-1", root_task_id="root-1",
+            attempt=attempt, paid=True)))
+    fact = code_review_allowance(ctx, "root-1")
+    assert (fact["paid"], fact["checkout_unknown"], fact["checkout_paid"]) == (3, 2, 0), fact
+    assert fact["by_checkout"] == {str(body.resolve()): 1, UNKNOWN_CHECKOUT: 2}, fact["by_checkout"]
+    assert not any(str(elsewhere.resolve()) in key for key in fact["by_checkout"]), fact["by_checkout"]
+    unknown = check_review_cycles_ceiling(ctx, root_task_id="root-1")
+    assert "had no paid code review in this work" not in unknown["message"], unknown["message"]
+    assert "; no paid code review of this checkout was found in the states that could be read" in unknown["message"]
+
+
 def test_one_wave_is_counted_once_however_many_drives_hold_its_row(tmp_path):
     """A task's fork can hold a copy of a numbered attempt beside the drive that owns it: the wave's record is its
     identity, so the copy adds nothing, while a second paid send that reuses the local number stays a second wave."""

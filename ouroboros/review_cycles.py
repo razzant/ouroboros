@@ -302,6 +302,7 @@ def _code_waves(ctx: Any, root: str, tool: str) -> tuple[Dict[Any, Any], tuple[s
 
 
 _READ_SETTING = object()  # ``code_review_allowance``'s cap: the effective setting, unless the caller decided on one
+UNKNOWN_CHECKOUT = "unknown checkout"  # a row naming no repository: never resolved against the current directory
 
 
 def code_review_allowance(ctx: Any, root_task_id: str, tool: str = "commit_reviewed", *, checkout: Any = None,
@@ -309,46 +310,62 @@ def code_review_allowance(ctx: Any, root_task_id: str, tool: str = "commit_revie
     """The work's code-review allowance as one typed fact (owner 2A), shown to the mind with a code review's answer,
     by ``review_status`` and in the exhaustion facts: ``paid`` waves of the work against ``cap`` (an int, or
     ``"unlimited"``) and its ``cap_source``, ``remaining``, the ``continues`` episodes, ``by_root`` (each episode's
-    tree) and ``by_checkout``, whose key is the row's pinned budget owner (``review_budget_repo_key``: a host copy with
-    its source; a row older than the pin resolves its checkout now), and whether ``checkout`` (default
-    ``ctx.repo_dir``) holds any of it (``checkout_paid``). ``cap`` is the number a caller already decided on, else
-    the effective ``review_max_cycles()``. ``None`` for another kind of review or an unknown root. A source that
-    could not be read (``_code_waves``) makes the count incomplete: ``floor`` is set, ``unread`` names each source,
-    ``paid`` and ``checkout_paid`` count only what was read (``remaining`` is then at most what it says), and a Continue
-    hop that could not be read sets ``lineage: "unproven"``, never a fresh work's proved zero. Any other failure raises
+    tree) and ``by_checkout``, a provenance breakdown keyed by the row's pinned budget owner
+    (``review_budget_repo_key``: a host copy under its source; a row older than the pin resolves its own repository's
+    owner now). ``checkout`` is this checkout's exact repository (default ``ctx.repo_dir``) and ``checkout_paid`` the
+    waves whose rows froze that very repository, so a managed copy's wave is never its source's. A row naming no
+    repository (the legacy ``__legacy_current_repo__`` sentinel, or none) is ``UNKNOWN_CHECKOUT``, counted in
+    ``checkout_unknown``. ``cap`` is the number a caller already decided on, else the effective
+    ``review_max_cycles()``. ``None`` for another kind of review or an unknown root. A source that could not be read
+    (``_code_waves``) makes the count incomplete: ``floor`` is set, ``unread`` names each source, ``paid`` and
+    ``checkout_paid`` count only what was read (``remaining`` is then at most what it says), and a Continue hop that
+    could not be read sets ``lineage: "unproven"``, never a fresh work's proved zero. Any other failure raises
     (``allowance_field`` turns it into an absent fact, the gate fails open)."""
     root = str(root_task_id or "")
     if tool not in CODE_REVIEW_TOOLS or not root:
         return None
+    from ouroboros.review_state import make_repo_key
+    from ouroboros.review_state_records import _LEGACY_CURRENT_REPO_KEY
     from ouroboros.tools.review_change_custody import paid_repo_key
 
     waves, roots, unread = _code_waves(ctx, root, tool)
     owners: Dict[str, str] = {}
 
-    def owner(path: Any) -> str:  # equal keys share one provenance read; an unreadable binding keeps the checkout
-        key = str(path)
+    def frozen(key: Any) -> str:  # the repository a row froze; a legacy or relative one is not a path to resolve
+        text = str(key or "")
+        return text if text != _LEGACY_CURRENT_REPO_KEY and pathlib.Path(text).is_absolute() else UNKNOWN_CHECKOUT
+
+    def owner(key: str) -> str:  # equal keys share one provenance read; an unreadable binding keeps the repository
         if key not in owners:
             try:
-                owners[key] = paid_repo_key(ctx, path)
+                owners[key] = key if key == UNKNOWN_CHECKOUT else paid_repo_key(ctx, key)
             except Exception:
                 log.debug("review copy provenance of %s unresolved", key, exc_info=True)
                 owners[key] = key
         return owners[key]
 
+    path = ctx.repo_dir if checkout is None else checkout
+    try:
+        here = make_repo_key(pathlib.Path(path)) if path else UNKNOWN_CHECKOUT
+    except Exception:
+        here = UNKNOWN_CHECKOUT
     by_checkout: Dict[str, int] = {}
     by_root: Dict[str, int] = {}
+    here_paid = unknown = 0
     for item in waves.values():
-        key = item.review_budget_repo_key or owner(item.repo_key)
+        repository = frozen(item.repo_key)
+        key = item.review_budget_repo_key or owner(repository)
         by_checkout[key] = by_checkout.get(key, 0) + 1
         by_root[item.root_task_id] = by_root.get(item.root_task_id, 0) + 1
-    here = owner(ctx.repo_dir if checkout is None else checkout)
+        here_paid += int(repository == here != UNKNOWN_CHECKOUT)
+        unknown += int(repository == UNKNOWN_CHECKOUT)
     limit = review_max_cycles() if cap is _READ_SETTING else cap
     paid = len(waves)
     return {"scope": "work", "root_task_id": root, "continues": list(roots[1:]), "paid": paid,
             "cap": UNLIMITED if limit is None else int(limit), "cap_source": review_max_cycles_source(),
             "remaining": UNLIMITED if limit is None else max(int(limit) - paid, 0),
             "by_checkout": by_checkout, "by_root": {member: by_root[member] for member in roots if member in by_root},
-            "checkout": here, "checkout_paid": by_checkout.get(here, 0),
+            "checkout": here, "checkout_paid": here_paid, **({"checkout_unknown": unknown} if unknown else {}),
             **({"floor": True, "unread": unread} if unread else {}),
             **({"lineage": "unproven"} if any(gap["source"] == "continue_lineage" for gap in unread) else {})}
 
@@ -367,12 +384,14 @@ def allowance_field(ctx: Any, root_task_id: str, tool: str, *, checkout: Any = N
 
 def allowance_words(fact: Optional[Dict[str, Any]]) -> str:
     """The exhaustion's words for a code pool (owner 2A): the work-wide scope and whether this checkout had any of
-    its waves, said as never only when every source was read; ``""`` without a fact. No path or breakdown: where the
-    waves went is the fact's alone, so a refusal carries it once and no folder name can break the JSON after it."""
+    its waves, said as never only when every source was read and every counted row names its repository; ``""``
+    without a fact. No path or breakdown: where the waves went is the fact's alone, so a refusal carries it once
+    and no folder name can break the JSON after it."""
     if not fact:
         return ""
-    here = ("" if fact["checkout_paid"] else
-            "; no paid code review of this checkout was found in the states that could be read" if fact.get("floor")
+    unproven = fact.get("floor") or fact.get("checkout_unknown")
+    here = ("" if fact["checkout_paid"] or fact["checkout"] == UNKNOWN_CHECKOUT else
+            "; no paid code review of this checkout was found in the states that could be read" if unproven
             else "; this checkout had no paid code review in this work")
     return (": review_change and the commit gate, its named look included, share one allowance across every "
             f"checkout, copy and repository the work reviews{here}")

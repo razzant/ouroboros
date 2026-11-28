@@ -357,7 +357,8 @@ def test_a_commit_wave_counts_for_its_work_and_its_pin_only_breaks_the_allowance
     """A commit-gate wave bought in a registered copy counts in the work's allowance (owner 2A), and still does once
     the copy's record is removed and even without its pin. The pinned budget owner (``review_budget_repo_key``, still
     written: the key a rollback to per-repository pools reads) only breaks the allowance down: by the copy's source
-    while it stands; a row written before the pin names the vanished copy's own path."""
+    while it stands; a row written before the pin names the vanished copy's own path. Whether a checkout had a wave
+    is read from the repository the row froze (RQ2 A2): the copy's wave is the copy's, never its source's."""
     from types import SimpleNamespace
     from ouroboros.review_cycles import code_review_allowance
     from ouroboros.review_state import update_state
@@ -380,6 +381,10 @@ def test_a_commit_wave_counts_for_its_work_and_its_pin_only_breaks_the_allowance
         return code_review_allowance(gate, parent.task_id)['by_checkout']
 
     assert source_pool('commit_reviewed') == source_pool('review_change') == 1 and breakdown() == {str(project): 1}
+    source = code_review_allowance(gate, parent.task_id)
+    assert (source['checkout'], source['checkout_paid']) == (str(project), 0), source
+    own = code_review_allowance(gate, parent.task_id, checkout=copy)
+    assert (own['checkout'], own['checkout_paid'], own['by_checkout']) == (str(copy), 1, {str(project): 1}), own
     assert remove_worktree(task_id=child.task_id, worktree_root=tmp_path / 'copies', data_dir=parent.drive_root)
     assert not copy.exists() and source_pool('commit_reviewed') == source_pool('review_change') == 1
     assert breakdown() == {str(project): 1}
