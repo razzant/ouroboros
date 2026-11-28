@@ -205,14 +205,26 @@ def test_the_fake_wire_keeps_its_records_and_answers_in_the_recorded_dialects(en
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize('order', ['as scheduled', 'peers between the calls'])
 @pytest.mark.parametrize('engine', ['openai', 'grok'])
-def test_a_second_language_call_while_the_switch_is_armed_says_the_call_reconnects_now(host_world, monkeypatch, engine):
+def test_a_second_language_call_while_the_switch_is_armed_says_the_call_reconnects_now(
+        host_world, monkeypatch, engine, order):
     """One batch, two language calls; the first is written and never answered, so the call switches now. The second
     meets the pending update: it too says the call reconnects now, owes no later renewal, and its list is the one the
-    fresh connection starts with (one switch)."""
+    fresh connection starts with (one switch, no successor prepared with the first list). The gated order holds the
+    second call until the peer loop has run whole passes with the switch armed (the hosted Windows order of 28.11)."""
+    import ouroboros.live_tool_lane as lane
     async def scenario():
         async with stack(host_world, monkeypatch, engine) as run:
             short_bound(run, monkeypatch, .08)
+            passes, track, dispatch = [], run.call.track_offer_wait, lane._dispatch_refusal
+            monkeypatch.setattr(run.call, 'track_offer_wait', lambda: (passes.append(1), track())[1])
+            async def peers_first(host):
+                if order != 'as scheduled' and host.state.get('refit'):
+                    seen = len(passes)
+                    await run.wait(lambda: len(passes) >= seen + 3, timeout=10)  # a whole pass began and ended
+                return await dispatch(host)
+            monkeypatch.setattr(lane, '_dispatch_refusal', peers_first)
             old = run.wire
             downstream = old.put
             monkeypatch.setattr(old, 'put', lambda event: None if event.get('type') == 'session.updated' else downstream(event))

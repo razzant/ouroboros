@@ -1322,7 +1322,8 @@ class _Call:
                     await self.rows.join()
                     if self.quiet() and await self.host.apply_context_view():
                         self.request_renewal()
-                if (self.host.renewal_due() or self.host.state.get("refit")
+                # A refit armed inside a running batch (a language call) is requested at its end, its options settled.
+                if (self.host.renewal_due() or self.host.state.get("refit") and not self.tools_running
                         or self.host.state.get("refit_after_answer") and self.quiet()):
                     self.request_renewal()
                 if self.renewing:
