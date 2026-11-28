@@ -115,10 +115,11 @@ class ObservingGateway:
         pytest.fail(f"pure collection called gateway.{name}")
 
 
-def _started(root, *, operation_id="op-session", slot_id="s", run_id=""):
+def _started(root, *, operation_id="op-session", slot_id="s", run_id="", wire_schema=None):
     custody.emit(root, custody.START_REQUESTED, {
         "invocation_id": f"inv-{operation_id}", "task_id": TASK, "operation_id": operation_id, "slot_id": slot_id,
-        "surface": SURFACE, "root_task_id": TASK, "request": {"prompt": "review", "harnesses": ["codex"]}})
+        "surface": SURFACE, "root_task_id": TASK, "request": {"prompt": "review", "harnesses": ["codex"],
+            **({"outputSchema": wire_schema} if wire_schema is not None else {})}})
     if run_id:
         custody.emit(root, custody.STARTED, {"run_id": run_id, "invocation_id": f"inv-{operation_id}",
                                              "task_id": TASK, "surface": SURFACE})
@@ -497,3 +498,258 @@ def test_cold_collection_reads_saved_question_and_never_current_contract(tmp_pat
     assert actor["outcome"]["parts"] == ["result"]
     assert actor["outcome"]["answers"]["result"]["verdict"] == "PASS"
     assert actor["parse_status"] == "valid" and actor["usage"]["collection"] == "attach_only_observation"
+
+
+class _PairReadingGateway(ObservingGateway):
+    """The owned daemon of an engine whose catalog announces the earlier-output opt-in: the collector's reads only."""
+
+    def __init__(self, detail, calls, answer, *, catalog=None, read_error=None):
+        from tests._terminal_answer_pair import ANNOUNCED
+
+        super().__init__(detail, calls)
+        self.answer, self.catalog, self.read_error = answer, ANNOUNCED if catalog is None else catalog, read_error
+
+    def operations(self, *, timeout_sec=None):
+        self.calls.append(("catalog", timeout_sec))
+        if isinstance(self.catalog, Exception):
+            raise self.catalog
+        return copy.deepcopy(self.catalog)
+
+    def get_run_with_earlier_output(self, run_id, *, timeout_sec=None):
+        self.calls.append(("get_earlier", run_id, timeout_sec))
+        if self.read_error is not None:
+            raise self.read_error
+        return copy.deepcopy(self.answer)
+
+
+def _paired_terminal(text, earlier, *, conformance=""):
+    from tests._terminal_answer_pair import A_PATH, B_PATH, meta, opted
+
+    detail = {"summary": {"id": "run-live", "state": "succeeded", "outputConformance": conformance}, "lastSeq": 17,
+              "attemptExecution": [{"attemptId": "a02"}], "primaryOutput": meta(B_PATH, text)}
+    return detail, opted(detail, meta(A_PATH, earlier))
+
+
+@pytest.mark.parametrize("case", ["legacy", "change", "coupling", "narrative"])
+def test_cold_paired_output_uses_only_the_saved_question_without_a_model(tmp_path, forbid_effects, monkeypatch, case):
+    from ouroboros.observability import read_call_payload
+    from ouroboros.tools.scope_review_contract import COUPLING_QUESTION_IDS
+
+    run_id = "run-live"
+    part = "coupling" if case == "coupling" else "change"
+    earlier = "The latch is missing (critical)."
+    if case == "coupling":
+        text = json.dumps([{"item": item, "verdict": "PASS", "reason": "Checked consumer"}
+                           for item in COUPLING_QUESTION_IDS])
+    else:
+        text = "Tests: 14 passed." if case == "narrative" else "[]\nNO_FINDINGS"
+    detail, opted = _paired_terminal(text, earlier)
+    calls = []
+    gateway = (ObservingGateway(detail, calls) if case == "legacy"
+               else _PairReadingGateway(detail, calls, opted))
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda: gateway)
+    _started(tmp_path, run_id=run_id)
+    run = _session_run()
+    run["request"]["policy"] = {"output_shape": "two_part", "parts": [part]}
+    actor, _ = _collect(run, tmp_path, _ctx(tmp_path))
+    assert actor["outcome"]["parts"] == [part]
+    message = read_call_payload(tmp_path, **actor["outcome"]["source_ref"])[1]["message"]
+    assert message["session_transcript"] == text
+    if case == "legacy":
+        assert calls == [("get_run", run_id), ("close",)]
+        assert "earlier_assistant_output" not in message
+    else:  # the catalog and the opt-in read take the observation's own bound
+        bound = review_operation._OBSERVE_TIMEOUT_SEC
+        assert calls == [("get_run", run_id), ("catalog", bound), ("get_earlier", run_id, bound), ("close",)]
+        assert message["earlier_assistant_output"] == {"text": earlier}
+        assert actor["usage"]["verdict_provenance"]["earlier_transcript_chars"] == len(earlier)
+    if case == "narrative":
+        assert actor["usage"]["verdict_method"] == "paired_verdict_unavailable"
+        assert actor["raw_text"] == "" and not actor["quorum_contribution"]
+    else:
+        assert actor["usage"]["verdict_method"] == "strict"
+        assert list(actor["outcome"]["answers"]) == [part]
+        assert actor["outcome"]["answers"][part]["verdict"] == "PASS"
+
+
+@pytest.mark.parametrize("conformance", ["passed", ""])
+@pytest.mark.parametrize("schema_sent", [True, False])
+@pytest.mark.parametrize(("part", "findings", "expected"), [
+    ("result", [], "PASS"),
+    ("result", [{"item": "latch", "verdict": "FAIL", "severity": "critical", "reason": "Missing latch"}], "FAIL"),
+    ("result", [{"item": "completeness", "verdict": "PASS", "reason": "14 tests passed"}], None),
+    ("skill", [{"item": "manifest_schema", "verdict": "FAIL", "severity": "critical", "reason": "Bad type"}], "FAIL"),
+    ("skill", [{"item": "test_count", "verdict": "FAIL", "severity": "advisory", "reason": "14 tests passed"}], None),
+])
+def test_cold_collection_takes_a_schema_conformant_final_beside_an_earlier_answer(
+        tmp_path, forbid_effects, monkeypatch, part, findings, expected, conformance, schema_sent):
+    """Only exact clean and separately proven blockers count; conformance is not scope."""
+    from ouroboros.review_execution import review_session_output_schema
+
+    initial = [{"item": "manifest_schema" if part == "skill" else "completeness", "verdict": "FAIL",
+                "severity": "critical", "reason": "The initial report found a defect."}]
+    detail, opted = _paired_terminal(json.dumps({"findings": findings}), json.dumps(initial), conformance=conformance)
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway",
+                        lambda: _PairReadingGateway(detail, [], opted))
+    _started(tmp_path, run_id="run-live", wire_schema=review_session_output_schema(SURFACE, "array") if schema_sent else None)
+    run = _session_run()
+    run["request"]["policy"] = {"output_shape": "array", "parts": [part]}
+    actor, fact = _collect(run, tmp_path, _ctx(tmp_path))
+    assert fact == "collected"
+    if expected is None or expected == "PASS" and not schema_sent:
+        assert actor["usage"]["verdict_method"] == "paired_verdict_unavailable"
+        assert not actor["raw_text"] and not actor["quorum_contribution"]
+        assert actor["enforcement_impact"] == "abstains"
+    else:
+        selected = "paired_final_blocker" if expected == "FAIL" else ("schema" if conformance else "strict")
+        assert actor["usage"]["verdict_method"] == selected
+        assert actor["quorum_contribution"] and json.loads(actor["raw_text"]) == findings
+        answer = actor["outcome"]["answers"][part]
+        assert answer["verdict"] == expected
+        assert bool(answer.get("findings_incomplete")) == (expected == "FAIL")
+
+
+@pytest.mark.parametrize("failure", ["catalog", "read"])
+def test_a_whole_final_settles_cold_collection_while_its_earlier_answer_cannot_be_read_now(
+        tmp_path, forbid_effects, monkeypatch, failure):
+    """A final complete for the saved question does not wait for its earlier answer; the gap stays named for later."""
+    from ouroboros.observability import read_call_payload
+    from tests._terminal_answer_pair import transient
+
+    detail, opted = _paired_terminal('[]', "The latch is missing (critical).")
+    gateway = _PairReadingGateway(detail, [], opted, catalog=transient() if failure == "catalog" else None,
+                                  read_error=transient() if failure == "read" else None)
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda: gateway)
+    _started(tmp_path, run_id="run-live")
+    run = _session_run()
+    run["request"]["policy"] = {"output_shape": "array", "parts": ["result"]}
+    actor, fact = _collect(run, tmp_path, _ctx(tmp_path))
+    assert fact == "collected" and actor["usage"]["verdict_method"] == "strict" and actor["quorum_contribution"]
+    message = read_call_payload(tmp_path, **actor["outcome"]["source_ref"])[1]["message"]
+    assert message["earlier_assistant_output"]["retry"] == "transient"
+
+
+@pytest.mark.parametrize("sibling", [False, True])
+@pytest.mark.parametrize("part", ["result", "skill", "change"])
+def test_cold_b_only_blocker_still_fails_a_settled_wave(tmp_path, forbid_effects, monkeypatch, part, sibling):
+    from ouroboros.review_ledger import reduce_verdict
+    from ouroboros.review_records import ReviewActorRecord
+    from ouroboros.review_seat_outcome import finalize_seat_outcome
+    from ouroboros.tools.scope_review_contract import COUPLING_QUESTION_IDS
+    from tests._terminal_answer_pair import LATCH, transient
+
+    finding = {**LATCH, "item": "manifest_schema"} if part == "skill" else LATCH
+    parts, shape = [part], "array"
+    # A PASS row without its reason beside the blocker: the gate's reader counts the FAIL, and so does the pair.
+    findings, clean = [finding, *([{"item": "tests", "verdict": "PASS"}] if sibling else [])], []
+    if part == "change":
+        # Change waves also require an answered coupling question. The other seats provide it;
+        # the incomplete seat must not manufacture its own coupling PASS from B.
+        parts, shape = ["change", "coupling"], "two_part"
+        coupling = [{"item": item, "verdict": "PASS", "reason": "Checked consumer"}
+                    for item in COUPLING_QUESTION_IDS]
+        findings = {"change": findings, "coupling": coupling}
+        clean = {"change": [], "change_clean": True, "coupling": coupling}
+    final, paired = _paired_terminal(json.dumps(findings), "Unrelated early report.")
+    gateway = _PairReadingGateway(final, [], paired, read_error=transient())
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda: gateway)
+    _started(tmp_path, run_id="run-live")
+    run = _session_run()
+    run["request"]["policy"] = {"output_shape": shape, "parts": parts}
+    blocker, fact = _collect(run, tmp_path, _ctx(tmp_path))
+    assert fact == "collected" and blocker["quorum_contribution"]
+    assert blocker["outcome"]["answers"][part]["findings_incomplete"] is True
+    if part == "change":
+        assert blocker["outcome"]["answers"]["coupling"]["status"] == "unanswered"
+    request = ReviewRequest(**run["request"])
+    rows = []
+    for model in ("second/model", "third/model"):
+        slot = ReviewSlot(slot_id=model, model=model, route=ReviewRouteKind.AGENT_SESSION)
+        seat = ReviewActorRecord(slot_id=model, model=model, status="ok", raw_text=json.dumps(clean), operation_id=model)
+        rows.append({**finalize_seat_outcome(request, slot, seat), "seat_id": model})
+    rows.append({**blocker["outcome"], "seat_id": blocker["slot_id"]})
+    wave = reduce_verdict(rows, pending=False)
+    assert sorted(wave["per_row"].values()) == ["FAIL", "PASS", "PASS"]
+    assert wave["quorum"]["responded"] == 3
+    expected = {"change": "FAIL", "coupling": "PASS"} if part == "change" else {part: "FAIL"}
+    assert wave["aggregate"] == "FAIL" and wave["per_question"] == expected
+
+
+@pytest.mark.parametrize("failure", ["catalog", "read"])
+@pytest.mark.parametrize("live_producer", [False, True])
+def test_an_earlier_answer_that_cannot_be_read_now_defers_cold_collection_until_it_can(
+        tmp_path, forbid_effects, monkeypatch, failure, live_producer):
+    """A paid verdict is not given up to a blip: the pass that cannot read the earlier answer defers and keeps nothing,
+    and the next pass takes that one read, beside the final, before the seat settles (without inferring a verdict)."""
+    from ouroboros.observability import read_call_payload
+    from tests._terminal_answer_pair import transient
+
+    early = "The latch is missing (critical)."
+    detail, opted = _paired_terminal("Tests: 14 passed.", early)
+    calls = []
+    broken = _PairReadingGateway(detail, calls, opted, catalog=transient() if failure == "catalog" else None,
+                                 read_error=transient() if failure == "read" else None)
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda: broken)
+    _started(tmp_path, run_id="run-live")
+    run = _session_run()
+    if live_producer:
+        monkeypatch.setattr(review_operation, "controller_state", lambda _identity: "alive")
+        row = run["actors"][0]
+        row.setdefault("usage", {}).update(earlier_answer_read_pending=True, review_controller={"pid": 1})
+    _actor, fact = _collect(run, tmp_path, _ctx(tmp_path))
+    assert fact == "deferred" and ("catalog", review_operation._OBSERVE_TIMEOUT_SEC) in calls
+    healed = _PairReadingGateway(detail, [], opted)
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda: healed)
+    actor, fact = _collect(run, tmp_path, _ctx(tmp_path))
+    assert fact == "collected" and actor["usage"]["verdict_method"] == "paired_verdict_unavailable"
+    assert not actor["quorum_contribution"] and [call[0] for call in healed.calls] == [
+        "get_run", "catalog", "get_earlier", "close"]
+    message = read_call_payload(tmp_path, **actor["outcome"]["source_ref"])[1]["message"]
+    assert message["session_transcript"] == "Tests: 14 passed." and message["earlier_assistant_output"] == {"text": early}
+
+
+@pytest.mark.parametrize("kept", ["before_the_look", "looked_none"])
+def test_a_saved_final_counts_only_once_its_earlier_answer_was_looked_for(tmp_path, forbid_effects, monkeypatch, kept):
+    """A checkpoint kept before the earlier answer was looked for proves nothing about it: cold collection takes that
+    one read against the run's own terminal before the seat counts. One that records its look reads nothing more."""
+    from ouroboros.observability import persist_call
+    from ouroboros.review_dispatch import review_operation_binding
+    from ouroboros.review_session_custody import _SESSION_ANSWER, delivered_answer
+
+    final = json.dumps([{"item": "completeness", "verdict": "PASS", "severity": "advisory", "reason": "14 tests passed"}])
+    detail, opted = _paired_terminal(final, "The latch is missing (critical).")
+    calls = []
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway",
+                        lambda: _PairReadingGateway(detail, calls, opted))
+    _started(tmp_path, run_id="run-live")
+    run = _session_run()
+    run["request"]["policy"] = {"output_shape": "array", "parts": ["result"]}
+    roster = run["slot_roster"][0]
+    slot = ReviewSlot(**{**roster, "route": ReviewRouteKind(roster["route"])})
+    binding = review_operation_binding(ReviewRequest(**copy.deepcopy(run["request"])), slot, "op-session")
+    persist_call(tmp_path, task_id=TASK, call_id=f"op-session_{_SESSION_ANSWER}", call_type=_SESSION_ANSWER,
+                 keep_raw=False, manifest={"review_operation_binding": binding,
+                                           "verified_answer": delivered_answer(detail["primaryOutput"], final)},
+                 payload={"run_id": "run-live", "invocation_id": "inv-op-session", "text": final,
+                          "conformance_passed": False,
+                          **({"earlier_assistant_output": {}} if kept == "looked_none" else {})})
+    actor, fact = _collect(run, tmp_path, _ctx(tmp_path))
+    assert fact == "collected"
+    if kept == "before_the_look":
+        assert ("get_earlier", "run-live", review_operation._OBSERVE_TIMEOUT_SEC) in calls
+        assert actor["usage"]["verdict_method"] == "paired_verdict_unavailable" and not actor["quorum_contribution"]
+    else:
+        assert not [call for call in calls if call[0] in {"catalog", "get_earlier"}]
+        assert actor["usage"]["verdict_method"] == "strict" and actor["outcome"]["answers"]["result"]["verdict"] == "PASS"
+
+
+def test_an_unreadable_catalog_never_turns_an_older_engines_answer_into_a_pair(tmp_path, forbid_effects, monkeypatch):
+    from tests._terminal_answer_pair import permanent
+
+    detail, opted = _paired_terminal("Looks fine overall, no blocking issues.", "unused")
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway",
+                        lambda: _PairReadingGateway(detail, [], opted, catalog=permanent("the catalog")))
+    _started(tmp_path, run_id="run-live")
+    actor, fact = _collect(_session_run(), tmp_path, _ctx(tmp_path))
+    assert fact == "collected" and actor["usage"]["verdict_method"] == "parse_unavailable"
+    assert "earlier_transcript_gap" not in actor["usage"]["verdict_provenance"]

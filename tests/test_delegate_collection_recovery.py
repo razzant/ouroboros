@@ -121,10 +121,16 @@ def test_actual_terminal_boundary_retries_money_without_an_extra_runtime(tmp_pat
 
 
 def test_public_wait_delivers_verified_local_output_without_any_gateway(tmp_path, monkeypatch, money):  # noqa: F811
+    """Verified local output that owes nothing (its collection read the engine's catalog, which offers no earlier
+    answer) answers the public wait with no transport at all; an earlier answer still owed is the one read an explicit
+    wait attaches for (``test_delegate_retained_recovery``)."""
     from ouroboros import delegate_supervision
+    from ouroboros.delegate_capture_attempt import output_owed
     from ouroboros.gateways import claudexor
+    from tests._terminal_answer_pair import SILENT, PairEngine
     entry = started(tmp_path)
-    body.collect_terminal(tmp_path, entry.run_id, detail=terminal())
+    body.collect_terminal(tmp_path, entry.run_id, detail=terminal(), gateway=PairEngine(terminal(), catalog=SILENT))
+    assert not output_owed(current.run(tmp_path, entry.run_id))
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id=entry.task_id)
     monkeypatch.setattr(claudexor, "ClaudexorGateway", lambda *a, **k: pytest.fail("available output opened transport"))
     result = json.loads(delegate_supervision.run_wait(ctx, entry.run_id).text)

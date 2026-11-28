@@ -270,13 +270,15 @@ def test_attach_only_emits_terminal_facts_even_when_output_is_temporarily_unread
     detail = {"summary": {"state": "succeeded", "runId": "run-output", "inputTokenUsage": SPLIT},
               "primaryOutput": {"text": PASS, "truncated": False}}
     _observe(monkeypatch, detail)
-    original = rx._full_session_text
+    from ouroboros import review_session_custody
+
+    original = review_session_custody.full_session_answer  # the attach-only collector's own reader of the answers
     def unreadable(*_a, **_kw):
         raise OSError("output temporarily unreadable")
-    monkeypatch.setattr(rx, "_full_session_text", unreadable)
+    monkeypatch.setattr(review_session_custody, "full_session_answer", unreadable)
     ctx, run = _ctx(tmp_path), _session_run()
     assert _collect(run, tmp_path, ctx)[1] == review_operation.DEFERRED
     assert list(ctx.event_queue.queue)[0]["usage"]["input_token_usage"] == SPLIT
-    monkeypatch.setattr(rx, "_full_session_text", original)
+    monkeypatch.setattr(review_session_custody, "full_session_answer", original)
     assert _collect(run, tmp_path, ctx)[1] == review_operation.COLLECTED
     assert ctx.event_queue.qsize() == 1
