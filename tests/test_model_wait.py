@@ -4,7 +4,6 @@ import contextvars
 from concurrent.futures import Future, ThreadPoolExecutor
 import asyncio
 import json
-import queue
 from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
 
@@ -14,13 +13,11 @@ from ouroboros import owner_mailbox as mailbox
 from ouroboros import dialogue_store, model_wait
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
 from ouroboros.task_results import load_task_result, write_task_result
-from tests.test_llm_claudexor import MODEL, result, ledger, setup as gateway_fixture
+from tests._native_model_testing import MODEL, live_wait as live_wait, result, setup as setup
+from tests.test_llm_claudexor import ledger
 from ouroboros.store import StoreError
 from tests._store_shared import result_signature, seed_result, unreadable_result
 from tests import _dialogue as dialogue_test
-
-setup = gateway_fixture
-
 
 def test_wait_controls_never_enter_owner_dialogue_or_steal_other_kinds(tmp_path):
     mailbox.write_owner_message(tmp_path, "change the answer", "task-one", msg_id="owner-one")
@@ -110,29 +107,6 @@ def test_existing_physical_context_requires_its_reprepare_callback(tmp_path, mon
     with pytest.raises(model_wait.ModelWaitInterrupted) as raised:
         controller.reprepare("main", {"messages": []})
     assert raised.value.control_reason == "model_wait_reprepare_required"
-
-
-@pytest.fixture
-def live_wait(setup, monkeypatch):
-    from supervisor import queue as task_queue
-    from ouroboros.gateway import task_model_wait as gateway
-
-    root, transport, client = setup
-    task = {"id": "task-one", "_attempt": 1, "drive_root": str(root)}
-    monkeypatch.setattr(task_queue, "RUNNING", {"task-one": {"task": task, "attempt": 1}})
-    monkeypatch.setattr(task_queue, "DRIVE_ROOT", root)
-    monkeypatch.setattr(client, "claudexor_model_sources", lambda: {
-        "sources": [{"id": "codex", "credentialHarness": "actual-harness", "label": "Fixture"}]})
-    catalog = {"source": "codex", "credentialProfileId": "account-a", "models": [{"id": "exact-model"}]}
-    monkeypatch.setattr(client, "claudexor_model_catalog", lambda *_, **_kw: catalog)
-    monkeypatch.setattr(model_wait, "time", SimpleNamespace(monotonic=__import__("time").monotonic,
-                                                            time=__import__("time").time,
-                                                            sleep=lambda _seconds: None))
-    write_task_result(root, "task-one", "running")
-    events = queue.Queue()
-    with model_wait.task_model_wait_scope(task=task, drive_root=root, event_queue=events,
-                                          worker_slot_held=True) as controller:
-        yield root, transport, client, controller, events, lambda body: gateway._decide(root, body)
 
 
 def _decision_clients(root):

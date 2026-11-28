@@ -1961,7 +1961,7 @@ def test_a_card_the_outbox_gave_up_is_said_and_sent_again_until_it_is_delivered(
     (event,) = world.ctx.pending_events
     assert card == {"status": "owed", "delivery_id": event["delivery_id"]}
     assert "not confirmed" not in _merge(world) and _receipts(world) == [first] and world.ctx.pending_events == [event]
-    for index in range(td._PENDING_CAP):
+    for index in range(td.PENDING_CAP):
         assert td.register_pending_delivery(world.root, {"type": "send_message", "delivery_id": f"newer:{index}",
                                                          "task_id": "merge-task", "chat_id": 7, "text": "newer"})
     registry = td._read_registry(world.root)

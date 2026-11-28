@@ -19,17 +19,17 @@ import re
 import time
 from typing import Any, Dict, List, Optional
 
-from ouroboros.observability import without_finalization_timing
 from ouroboros.store import bounded_wait
 from ouroboros.utils import update_json_locked, utc_now_iso
 from ouroboros.task_store import patch_document
 from ouroboros.terminal_outbox import (  # noqa: F401 — shared storage owner; historical patch surface
     _REGISTRY_CAP, _SCHEMA_VERSION, _registry_path, _mapping_rows, _registry_document, _read_registry,
-    _delivered_rows, _dispatch_attempts, _exhausted_row,
+    _delivered_rows, _dispatch_attempts, _exhausted_row, PENDING_CAP, evict_over_cap, owed_row,
 )
 from ouroboros.task_finalization import (
     HOST_AUTHORED_TERMINAL_ORIGINS, TERMINAL_ORIGIN_HOST_NOTICE, TERMINAL_ORIGIN_HOST_SALVAGE,
-    TERMINAL_ORIGIN_MODEL_FINAL, artifact_store_roots, rescued_files_fact, rescued_files_sentence, schedule_report_run,
+    TERMINAL_ORIGIN_MODEL_FINAL, artifact_store_roots, rescued_files_fact, rescued_files_sentence,
+    schedule_report_run, server_incident_view,
 )
 
 log = logging.getLogger(__name__)
@@ -37,11 +37,6 @@ log = logging.getLogger(__name__)
 # Bounded chat preview of the salvaged answer; the full copy is referenced by a
 # durable receipt, and the omitted tail is DISCLOSED (BIBLE P1), never silent.
 SALVAGE_PREVIEW_CHARS = 3500
-# Durable pending OUTBOX bound. A terminal answer is registered here BEFORE it is
-# enqueued and removed once the send succeeded, so a crash in that window replays
-# instead of losing the owner's answer forever (the incident class). Bounded the
-# same way the delivered registry is: newest kept.
-_PENDING_CAP = 64
 # A row younger than this is presumed still in flight through the event queue,
 # not lost; each row gets this many recorded replay dispatch entries before the
 # outbox gives up loudly. Queue admission never consumes this transport bound.
@@ -230,7 +225,7 @@ def register_delivery(drive_root: Any, delivery_id: str, *, emitted: Optional[Di
             pending.pop(did)
             replaced.extend(supersede_host_notices(drive_root, did, target, emitted, rows, pending, exhausted,
                                                    superseded))
-            evicted.extend(_evict_over_cap(pending, exhausted))
+            evicted.extend(evict_over_cap(pending, exhausted))
         # A real receipt retires only ITS exhausted or superseded mark: the message reached the chat after all.
         was_retired = any([marks.pop(did, None) is not None for marks in (exhausted, superseded)])
         new_receipt = receipt is not None and did not in receipts
@@ -333,8 +328,8 @@ def register_pending_delivery(drive_root: Any, event: Dict[str, Any], *, publica
             pending[did].update({key: event[key] for key in ("ts", "delivery_deferred", "emitted", "transport_failed")
                                  if key in event})
             return _registry_document(current, rows, pending, exhausted=exhausted)
-        pending[did] = _owed_row(event)
-        evicted.extend(_evict_over_cap(pending, exhausted))
+        pending[did] = owed_row(event)
+        evicted.extend(evict_over_cap(pending, exhausted))
         return _registry_document(current, rows, pending, exhausted=exhausted)
 
     try:
@@ -358,28 +353,6 @@ def register_pending_delivery(drive_root: Any, event: Dict[str, Any], *, publica
     for row in evicted:
         _disclose_exhausted_delivery(drive_root, row, reason="outbox_capacity")
     return True
-
-
-def _owed_row(event: Dict[str, Any]) -> Dict[str, Any]:
-    """A newly owed row: the event's exact bytes, when it was owed and (Main aside) a fresh dispatch allowance."""
-    row = {**without_finalization_timing(event), "registered_at": utc_now_iso()}
-    if not event.get("terminal_projection_token"):
-        row["dispatch_attempts"] = 0
-    row.pop("type", None)
-    return row
-
-
-def _evict_over_cap(pending: Dict[str, Any], exhausted: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Evict the oldest owed rows beyond the cap. An eviction is a TRANSITION of the same debt, payload
-    kept: the exhausted row is what the Done card reads; after the write, the disclosure seam
-    preserves a copy and emits the typed event (``_disclose_exhausted_delivery``)."""
-    evicted: List[Dict[str, Any]] = []
-    for stale in list(pending)[: max(0, len(pending) - _PENDING_CAP)]:
-        row = pending.pop(stale, None)
-        if isinstance(row, dict):
-            exhausted[str(stale)] = _exhausted_row(row, reason="outbox_capacity")
-            evicted.append({**exhausted[str(stale)], "delivery_id": str(stale)})
-    return evicted
 
 
 def withdraw_stop_episode(drive_root: Any, task_id: str) -> bool:
@@ -660,7 +633,7 @@ def _disclose_exhausted_delivery(
 
         copy_note = "a copy is saved" if preserved else "no copy could be saved"
         cause = (
-            f"its pending-outbox slot was taken by newer owed messages (capacity {_PENDING_CAP})"
+            f"its pending-outbox slot was taken by newer owed messages (capacity {PENDING_CAP})"
             if capacity else
             f"no send was confirmed after {attempts} recorded replay dispatch entries" if attempts is not None else
             "no send was confirmed; prior physical send history is unknown"
@@ -935,6 +908,7 @@ def build_completed_result_event(
         result_text=core_text,
         terminal_origin=TERMINAL_ORIGIN_HOST_NOTICE if quiet else (stored or {}).get("terminal_origin"),
         base_event=event, provider_notice=str((stored or {}).get("terminal_provider_notice") or ""),
+        provider_cause=str((stored or {}).get("terminal_provider_cause") or "") if not quiet else "",
     )
 
 
@@ -947,12 +921,14 @@ def project_terminal_result_event(
     terminal_origin: Any,
     base_event: Optional[Dict[str, Any]] = None,
     provider_notice: str = "",
+    provider_cause: str = "",
 ) -> Dict[str, Any]:
     """Project one terminal event from producer-stamped origin.
 
     ``host_salvage`` becomes one short keyed plain System receipt (inherited
     ``format``/``log_text`` dropped; the full bytes stay in task details); a
-    subagent's receipt also names its card placement, a root's does not.
+    subagent's receipt also names its card placement. Confirmed server refusals
+    keep diagnostics behind Details; a root's receipt stays standalone.
     ``host_notice`` is a text the host wrote alone, so it keeps its OWN words
     and inherited markdown and becomes a System row WITHOUT a system_type,
     which is what lets a replayed card conclude on it. ``model_final`` and a
@@ -970,8 +946,19 @@ def project_terminal_result_event(
     origin = str(terminal_origin or "")
     if origin in HOST_AUTHORED_TERMINAL_ORIGINS:
         salvage = origin == TERMINAL_ORIGIN_HOST_SALVAGE
-        receipt = (provider_notice + "\n\nThe full intermediate output and technical details are preserved "
-                   "in the task details.") if provider_notice else _HOST_SALVAGE_RECEIPT
+        meta = dict(event["progress_meta"]) if isinstance(event.get("progress_meta"), dict) else {}
+        server_line, server_notice = server_incident_view(provider_cause, provider_notice)
+        if not salvage and (provider_notice != core_text or "notice" in meta):
+            server_line = ""  # a different host notice never acquires the incident's words
+        if server_line:
+            meta.update(server_notice)
+            if not salvage:
+                event.update(text=server_line, log_text=server_line, terminal_record=core_text)
+        receipt = _HOST_SALVAGE_RECEIPT
+        if server_line:
+            receipt = server_line + " Intermediate output is saved in the task details."
+        elif provider_notice:
+            receipt = provider_notice + "\n\nThe full intermediate output and technical details are preserved in the task details."
         event.update({
             "text": receipt if salvage else (event.get("text") or core_text),
             "role": "system",
@@ -986,10 +973,13 @@ def project_terminal_result_event(
             # its replay all name one row.
             from ouroboros.subagent_messages import subagent_message_meta
 
-            meta = event.get("progress_meta") if isinstance(event.get("progress_meta"), dict) else {}
-            if subagent_message_meta(task) or subagent_message_meta(meta):
-                event["progress_meta"] = {**meta, "card_row": "timeline",
-                                          "card_row_id": event["delivery_id"] + ":terminal_incident"}
+            child = bool(subagent_message_meta(task) or subagent_message_meta(meta))
+        else:
+            child = False
+        if child:
+            meta.update(card_row="timeline", card_row_id=event["delivery_id"] + ":terminal_incident")
+        if meta:
+            event["progress_meta"] = meta
         return event
     if origin == TERMINAL_ORIGIN_MODEL_FINAL:
         event["terminal_origin"] = TERMINAL_ORIGIN_MODEL_FINAL

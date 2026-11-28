@@ -10,7 +10,7 @@
  */
 import { batch, measure } from './layout_batch.js';
 import { createSystemMessageActions } from './ui_helpers.js';
-import { tr } from './i18n.js';
+import { tr, tx } from './i18n.js';
 import { reasonCodesNote, taskPresentation } from './log_events.js';
 import { projectReference } from './project_reference.js';
 import { syncFoldStops } from './scroll_fade.js';
@@ -169,8 +169,10 @@ export function paintProjectEnding(message, { role = 'system', completionNotice 
 // The host's typed view of a Project ending. Older rows without cause keep their retained text, never parsed into fields.
 function endingNotice(notice) {
     if (!notice || typeof notice !== 'object' || typeof notice.cause !== 'string') return null;
+    const incident = notice.provider_incident;
     return {
-        phase: String(notice.phase || ''), cause: notice.cause,
+        phase: String(notice.phase || ''), cause: incident && notice.cause.startsWith(incident)
+            ? tx(incident) + notice.cause.slice(incident.length) : notice.cause,
         salvage: typeof notice.salvage === 'string' ? notice.salvage : '',
         codes: Array.isArray(notice.undescribed) ? notice.undescribed.map(String).filter(Boolean) : [],
     };

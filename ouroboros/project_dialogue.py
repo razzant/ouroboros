@@ -23,7 +23,7 @@ from ouroboros.chat_annotations import (  # noqa: F401 — receipt readers and w
     append_chat_annotation, chat_annotation_receipt, latest_chat_annotations, scoped_chat_annotations,
 )
 from ouroboros.review_records import recorded_author_stop
-from ouroboros.task_finalization import TERMINAL_ORIGIN_HOST_SALVAGE, schedule_report_run
+from ouroboros.task_finalization import TERMINAL_ORIGIN_HOST_SALVAGE, provider_incident_line, schedule_report_run
 from ouroboros import dialogue_store
 from ouroboros.utils import strip_markdown
 
@@ -1273,8 +1273,9 @@ def _completion_verdict(result: Dict[str, Any], event: Dict[str, Any], *, includ
         from ouroboros.working_checkpoint import delivered_answer_cause
         key = configured_actor_cause_key(_plan_review_key(result, event, reason) if reason == "plan_review_advisory"
                                          else delivered_answer_cause({**event, **result}, reason) or reason, execution)
+        incident = provider_incident_line(result) if phase == "error" and reason == "provider_unavailable" else ""
         clause = (" ".join(strip_markdown(str(detail)).split()) if detail
-                  else _cause_phrase(key, undescribed))
+                  else incident or _cause_phrase(key, undescribed))
         first_attempt = _cause_phrase(first_attempt_clause_key(reason, execution), undescribed)
     # The bypass sentence already names its rail; do not repeat the same cause.
     if review_cause and (reason == review_cause or ACCEPTANCE_BYPASS_REASON_BY_RAIL.get(reason) == review_cause):

@@ -10,6 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests._native_model_testing import _loop_tools as _loop_tools
+
 from ouroboros import cancel_intents, loop, model_wait, owner_mailbox, usage_accounting as ua
 from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
 from ouroboros.settings_integrity import task_settings_snapshot
@@ -136,18 +138,6 @@ def test_pinned_wait_rejects_other_catalog_account_before_new_generation(live_wa
     client.chat([], MODEL, model_role="light")
     assert len(polls) == 2 and len(gateway.accepted_operations) == 2
     assert all(payload["account"] == {"mode": "pin", "profileId": "account-a"} for payload, _key in gateway.uploads)
-
-
-def _loop_tools(ctx, owner):
-    from ouroboros.tools.registry import ToolRegistry
-
-    tools = ToolRegistry(repo_dir=ctx.drive_root, drive_root=ctx.drive_root)
-    tools._ctx.context_fit_plan = ctx.context_fit_plan
-    tools._ctx.task_model_override = MODEL
-    tools._ctx.task_attempt = 1
-    tools._ctx.task_metadata = {}
-    owner.tool_context = tools._ctx
-    return tools
 
 
 def test_main_quota_calls_configured_api_fallback_before_any_owner_wait(main_call, monkeypatch):

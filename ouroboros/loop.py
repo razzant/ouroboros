@@ -221,6 +221,13 @@ def _provider_unavailable_result(
     is_context_overflow = (kind == "context_overflow" and not (record or is_transport_wait)
                            and not ctx.accumulated_usage.get("resource_refusal") and TIMEOUT_REPEAT_KEY not in ctx.accumulated_usage)
     is_deadline_exhausted = kind == "deadline_exhausted" or str(ctx.accumulated_usage.get("_last_llm_error_kind") or "") == "deadline_exhausted"
+    from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY
+    from ouroboros.loop_transport import deciding_failure, received_server_refusal
+    walk = ctx.accumulated_usage.get(FALLBACK_PRESEND_SIZE_KEY) or {}
+    received_fault = not (unknown_outcome or is_deadline_exhausted or control_reason) and (
+        received_server_refusal(ctx.accumulated_usage) or (walk.get("trailing_skip")
+            and (walk.get("reached") or {}).get("failure_code") not in {None, "context_overflow"}))
+    show_overflow = is_context_overflow and not received_fault
     llm_trace = getattr(ctx, "llm_trace", None)
     llm_trace = llm_trace if isinstance(llm_trace, dict) else {}
 
@@ -229,13 +236,18 @@ def _provider_unavailable_result(
         # Use the final usage facts: a forced call can itself end unresolved.
         if str(usage.get("reason_code") or "") not in {"", "deadline_local"}:
             usage["terminal_provider_notice"] = notice = _provider_terminal_fallback_text(
-                usage, round_idx=ctx.round_idx, is_context_overflow=is_context_overflow, is_transport_wait=is_transport_wait,
+                usage, round_idx=ctx.round_idx, is_context_overflow=show_overflow, is_transport_wait=is_transport_wait,
                 waited_sec=waited_sec, interactive=interactive,
                 is_deadline_exhausted=is_deadline_exhausted, control_reason=control_reason, wait_cause=wait_cause,
             )
             local = "local_capacity" if capacity_refusal(usage) else "local_engine" if engine_unanswered(usage) else ""
             if is_transport_wait and not unknown_outcome and local:  # the install's own limit, no provider: the incident's words
                 usage["terminal_provider_cause"] = local
+            elif not (unknown_outcome or show_overflow or is_deadline_exhausted or control_reason or usage.get("resource_refusal")):
+                if server := received_server_refusal(usage):
+                    usage["terminal_provider_cause"] = server
+                elif deciding_failure(usage).get("failure_code") == "content_filter":
+                    usage["terminal_provider_cause"] = "content_filter"
             if (not salvaged and text == fallback != notice and usage.get("terminal_origin") == TERMINAL_ORIGIN_HOST_NOTICE
                     and round_failure_words(usage, ctx.round_idx)):  # any other round keeps the words of its own failure
                 text = notice  # a refusal round's host words, composed before a forced call that itself failed: now its facts too
@@ -256,7 +268,7 @@ def _provider_unavailable_result(
         fallback = salvaged
     else:
         fallback = _provider_terminal_fallback_text(
-            ctx.accumulated_usage, round_idx=ctx.round_idx, is_context_overflow=is_context_overflow,
+            ctx.accumulated_usage, round_idx=ctx.round_idx, is_context_overflow=show_overflow,
             is_transport_wait=is_transport_wait, waited_sec=waited_sec,
             interactive=interactive, is_deadline_exhausted=is_deadline_exhausted,
             control_reason=control_reason, wait_cause=wait_cause,
@@ -264,7 +276,7 @@ def _provider_unavailable_result(
     if is_context_overflow:
         from ouroboros.context_view_facts import size_refusal_cause  # a required handbook's known unfit keeps its cause
 
-        reason = size_refusal_cause(ctx.accumulated_usage)
+        reason = size_refusal_cause(ctx.accumulated_usage) if show_overflow else "provider_unavailable"
         # Stamped before composing, as every rail is: the composer may end it on the owner's Stop now.
         ctx.accumulated_usage.update(
             execution_status=RESULT_INFRA_FAILED,
@@ -272,8 +284,8 @@ def _provider_unavailable_result(
             _last_llm_error_kind="context_overflow",
         )
         text, usage, llm_trace = _forced_fallback_result(
-            ctx, llm_trace, fallback, "context_overflow",
-            source="context_overflow_local_salvage", host_words=not salvaged,
+            ctx, llm_trace, fallback, "context_overflow" if show_overflow else reason,
+            source="context_overflow_local_salvage" if show_overflow else "received_server_fault_no_resend", host_words=not salvaged,
         )
         return with_terminal_notice(text, usage, llm_trace)
     if is_transport_wait:
