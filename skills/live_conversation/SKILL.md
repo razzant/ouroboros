@@ -1,7 +1,7 @@
 ---
 name: live_conversation
 description: Talk with Ouroboros using this room's ordinary memory, tools and controls.
-version: 0.1.40
+version: 0.1.44
 type: extension
 runtime: python3
 entry: plugin.py
@@ -46,6 +46,15 @@ The ordinary shared spending limit is the only money limit; there is no call
 time cap or per-call reserve. The driver uses only LiveHost, greets once through
 Respond, and renews at a quiet boundary. Its call-local tools remember BCP-47
 recognition languages per owner/Presence binding and end after goodbye playback.
+A session that offers `update_languages` takes a newly recorded list in place
+and its tool result says what recognition took; one that declares
+`languages_take_effect = "next_connection"` gets no renewal for it: the list waits
+for its next fresh connection or call, and a native resume keeps the list its
+session was created with. Otherwise, or when the engine refuses an update or it
+is withdrawn unsent, a renewal at the next quiet moment applies the list; an
+update written and never acknowledged switches to a fresh connection at once
+(the withheld-result refit), since everything behind it waits on that socket.
+Later calls start with the recorded list.
 The engine-neutral Live calls instructions belong to this feature and precede
 the owner's call instructions on every connection.
 

@@ -301,7 +301,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     # plain preamble imports and declared only _emit).
     "ouroboros/tools/delegate_terminal_evidence.py": ("ouroboros/tools/delegate.py", "_delegate", frozenset({
         "_Breach", "_PAYLOAD_ENVELOPE_HEADROOM", "_emit", "_home_isolation_breach",
-        "_preview_payload", "_resolve_full_primary_output", "_stage_full_output",
+        "_preview_payload", "_stage_full_output",
         "_widened_access", "add_terminal_source_verification", "custody",
         "home_nested_under_operator_home", "tool_result_limit",
     })),

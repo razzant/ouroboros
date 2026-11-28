@@ -1,0 +1,296 @@
+"""Synthetic Claudexor operations and a full Main loop with controlled route and book facts."""
+from copy import deepcopy
+from dataclasses import replace
+import hashlib
+import json
+import queue
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from ouroboros import context, fallback_cooldown, loop, model_wait, usage_accounting as ua
+from ouroboros import llm_claudexor as transport
+from ouroboros.gateways.claudexor import ClaudexorUnavailable
+from ouroboros.llm import LLMClient
+from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+from ouroboros.task_results import write_task_result
+from ouroboros.tool_capabilities import META_TOOL_NAMES
+from tests._context_fit_fixtures import _plan
+
+
+MODEL = "claudexor::codex=exact-model"
+ROUTE = {"source": "codex", "credentialProfileId": "account-a", "accountFingerprint": "fingerprint-a", "model": "exact-model"}
+ROUTE_B = {**ROUTE, "credentialProfileId": "account-b", "accountFingerprint": "fingerprint-b"}
+ROUTE_C = {**ROUTE, "credentialProfileId": "account-c", "accountFingerprint": "fingerprint-c"}
+REF = {"resourceId": "res-one", "sha256": "sha256:" + "a" * 64, "sizeBytes": 99}
+
+
+def result(*, outcome="completed", cash=None, knowledge="unknown", route=None, problem=None):
+    route = dict(ROUTE if route is None else route)
+    return {"outcome": outcome, "message": {"role": "assistant", "content": "Ответ 🐍", "tool_calls": [
+        {"id": "a", "type": "function", "function": {"name": "read", "arguments": '{ "path": "a" }'}},
+        {"id": "b", "type": "function", "function": {"name": "read", "arguments": '{"path":"b"}'}},
+    ], "nativeContinuation": {"route": route, "format": "codex.responses.v1", "payload": [
+        {"type": "reasoning", "encrypted_content": "opaque+==\r\n", "_context_capsule": "not host metadata"},
+    ]}}, "route": route, "usage": {"input_tokens": 20, "output_tokens": 7, "cached_input_tokens": 12,
+                                    "cache_write_tokens": None, "reasoning_tokens": 3},
+        "cost": {"knowledge": knowledge, "cashUsd": cash, "estimatedUsd": None, "valuationUsd": 12.5,
+                 "valuationKnowledge": "exact", "billing": "unknown", "source": "provider", "provenance": ["fixture"]},
+        "appliedOptions": {"reasoningEffort": "high"}, "problem": problem}
+
+
+class Gateway:
+    def __init__(self, results=None, dispatch=None):
+        self.results = results or [result()]
+        self.dispatch = dispatch or ["response_received"] * len(self.results)
+        self.uploads = []
+        self.uploaded_bytes = []
+        self.accepted_operations = {}
+        self.creates = []
+        self.reads = []
+        self.acks = []
+        self.cancels = []
+        self.closed = 0
+        self.lose_create = False
+        self.ack_error = None
+        self.pending = False
+        self.read_error = False
+        self.raw_result = None
+        self.operation_catalog = []
+        self.catalog_reads = 0
+        self.capture_requests = []
+
+    def operations(self, **_kwargs):
+        self.catalog_reads += 1
+        return deepcopy(self.operation_catalog)
+
+    def upload_model_request(self, payload, *, idempotency_key, sha256, size_bytes):
+        assert isinstance(payload, bytes)
+        assert hashlib.sha256(payload).hexdigest() == sha256 and len(payload) == size_bytes
+        self.uploaded_bytes.append(payload)
+        payload = json.loads(payload)
+        self.uploads.append((deepcopy(payload), idempotency_key))
+        return REF
+
+    def create_model_operation(self, ref, *, idempotency_key, **options):
+        assert ref == REF
+        self.capture_requests.append(deepcopy(options))
+        self.creates.append(idempotency_key)
+        if idempotency_key not in self.accepted_operations:
+            self.accepted_operations[idempotency_key] = len(self.accepted_operations)
+        index = self.accepted_operations[idempotency_key]
+        if self.lose_create:
+            self.lose_create = False
+            raise ClaudexorUnavailable("daemon_unreachable", "lost create reply")
+        return self.detail(index)
+
+    def get_model_operation(self, operation_id, *, timeout_sec=None):
+        self.reads.append(operation_id)
+        if self.read_error:
+            raise ClaudexorUnavailable("daemon_unreachable", "control failed") from httpx.ConnectError("local dial failed")
+        return self.detail(int(operation_id.removeprefix("op-")))
+
+    def detail(self, index):
+        value = self.results[index]
+        succeeded = value["outcome"] == "completed" and value["message"] is not None
+        return {"id": f"op-{index}", "state": "running" if self.pending else "succeeded" if succeeded else "failed",
+                "dispatch": {"state": "started" if self.pending else self.dispatch[index], "route": value["route"]},
+                "response": {"state": "absent"} if self.pending else {"state": "ready", "ref": REF},
+                "problem": value["problem"]}
+
+    def get_model_result(self, operation_id, *, expected_ref, timeout_sec=None, raw_bytes=False):
+        assert expected_ref == REF
+        value = deepcopy(self.results[int(operation_id.removeprefix("op-"))])
+        if raw_bytes:
+            return self.raw_result or json.dumps(value, ensure_ascii=False).encode("utf-8")
+        return value
+
+    def acknowledge_model_result(self, operation_id, sha256):
+        self.acks.append((operation_id, sha256))
+        if self.ack_error:
+            raise self.ack_error
+        return {"id": operation_id, "response": {"state": "acknowledged", "ref": REF}}
+
+    def cancel_model_operation(self, operation_id, *, reason_code):
+        self.cancels.append((operation_id, reason_code))
+        return {"id": operation_id, "state": "running"}
+
+    def close(self):
+        self.closed += 1
+
+
+@pytest.fixture
+def setup(tmp_path, monkeypatch):
+    root = tmp_path / "data"
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(root))
+    monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(root / "settings.json"))
+    # ``config.DATA_DIR`` is bound once per xdist worker (conftest ``_bind_pytest_runtime_roots``), and a request's
+    # runtime section reads the queue snapshot and the reviewer-slot records under it: what earlier tests of the
+    # worker left there is some 530 tokens of every later capture, and a view fitted near a mode's line then starts
+    # in another mode. This test's requests read its own tree.
+    monkeypatch.setattr(transport.config, "DATA_DIR", root)
+    monkeypatch.setenv("TOTAL_BUDGET", "100")
+    monkeypatch.delenv(MODEL_ACCOUNTS_KEY, raising=False)
+    monkeypatch.setattr(transport.config, "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC", 0.001)
+    from ouroboros import pricing
+    monkeypatch.setattr(pricing, "_fetch_live_rows", lambda *_: pytest.fail("Claudexor must not fetch API pricing"))
+    gateway = Gateway()
+    monkeypatch.setattr(transport, "ensure_owned_gateway", lambda **_kw: gateway)
+    with ua.usage_scope(ua.UsageScope(drive_root=root, task_id="task-one", root_task_id="task-one")):
+        yield root, gateway, LLMClient()
+
+
+@pytest.fixture
+def live_wait(setup, monkeypatch):
+    from supervisor import queue as task_queue
+    from ouroboros.gateway import task_model_wait as gateway
+
+    root, transport, client = setup
+    task = {"id": "task-one", "_attempt": 1, "drive_root": str(root)}
+    monkeypatch.setattr(task_queue, "RUNNING", {"task-one": {"task": task, "attempt": 1}})
+    monkeypatch.setattr(task_queue, "DRIVE_ROOT", root)
+    monkeypatch.setattr(client, "claudexor_model_sources", lambda: {
+        "sources": [{"id": "codex", "credentialHarness": "actual-harness", "label": "Fixture"}]})
+    catalog = {"source": "codex", "credentialProfileId": "account-a", "models": [{"id": "exact-model"}]}
+    monkeypatch.setattr(client, "claudexor_model_catalog", lambda *_, **_kw: catalog)
+    monkeypatch.setattr(model_wait, "time", SimpleNamespace(monotonic=__import__("time").monotonic,
+                                                            time=__import__("time").time,
+                                                            sleep=lambda _seconds: None))
+    write_task_result(root, "task-one", "running")
+    events = queue.Queue()
+    with model_wait.task_model_wait_scope(task=task, drive_root=root, event_queue=events,
+                                          worker_slot_held=True) as controller:
+        yield root, transport, client, controller, events, lambda body: gateway._decide(root, body)
+
+
+@pytest.fixture
+def main_call(live_wait, monkeypatch):
+    root, gateway, client, controller, events, decide = live_wait
+    plan = replace(_plan(preferred="max", window=900_000), model=MODEL,
+                   provider="claudexor", model_role="main", model_route=ROUTE,
+                   route_fp="capacity-account-a")
+    messages = [*plan.messages_for("max"), result()["message"],
+                {"role": "tool", "tool_call_id": "a", "content": "verified read A"},
+                {"role": "tool", "tool_call_id": "b", "content": "completed review B"}]
+    inner = SimpleNamespace(task_id="task-one", task_attempt=1, task_metadata={},
+                            active_model=MODEL, active_context_mode="max", messages=messages,
+                            context_fit_plan=plan, event_queue=events, drive_logs=lambda: root / "logs")
+    controller.tool_context = inner
+    # A Main registry: both discovery selectors are callable (``tool_policy.usable_selectors``); ``schemas`` answers
+    # the gateway check a cold rebind makes on the current tool list (``initial_tool_schemas`` → ``registry.schemas()``).
+    tools = SimpleNamespace(_ctx=inner, schemas=lambda: [{"type": "function", "function": {
+        "name": name, "description": "d", "parameters": {"type": "object"}}} for name in sorted(META_TOOL_NAMES)],
+                            callable_rows=lambda namespace="": [{"name": n} for n in META_TOOL_NAMES])
+    ctx = loop._RoundModelCallContext(
+        llm=client, messages=messages, tools=tools, context_fit_plan=plan,
+        active_model=MODEL, tool_schemas=[], active_effort="medium", max_retries=3,
+        drive_logs=root / "logs", task_id="task-one", round_idx=1, event_queue=events,
+        accumulated_usage={}, task_type="task", active_use_local=False,
+        active_context_mode="max", drive_root=root)
+    observations = []
+
+    def route_evidence(task, **_kwargs):
+        observations.append(deepcopy(task))
+        observed = task.get("model_route") or {}
+        account = task.get("credential_profile_id") or observed.get("credentialProfileId") or "account-b"
+        subscription = task["model"] == MODEL and not task["use_local_model"]
+        return ({"model": task["model"], "provider": "claudexor" if subscription else "local" if task["use_local_model"] else "openai"},
+                SimpleNamespace(route_fp=f"capacity-{account}" if subscription else "other-route", status="confirmed",
+                                stale=False, window_tokens=240_000 if subscription else 300_000,
+                                source_id="codex" if subscription else "", source="advertised",
+                                credential_profile_id=account if subscription else "",
+                                account_fingerprint="fingerprint-b" if subscription else ""))
+
+    monkeypatch.setattr(context, "_context_fit_route", route_evidence)
+    monkeypatch.setattr(loop, "_server_web_allowed_by_task", lambda _ctx: False)
+    return ctx, gateway, controller, events, decide, observations
+
+
+def _loop_tools(ctx, owner):
+    from ouroboros.tools.registry import ToolRegistry
+
+    tools = ToolRegistry(repo_dir=ctx.drive_root, drive_root=ctx.drive_root)
+    tools._ctx.context_fit_plan = ctx.context_fit_plan
+    tools._ctx.task_model_override = MODEL
+    tools._ctx.task_attempt = 1
+    tools._ctx.task_metadata = {}
+    owner.tool_context = tools._ctx
+    return tools
+
+
+def _reply(route, message):
+    row = result(route=route)
+    row["message"] = message
+    return row
+
+
+def _bounded_creates(monkeypatch, gateway, maximum):
+    create = gateway.create_model_operation
+
+    def checked(*args, **kwargs):
+        if len(gateway.creates) >= maximum:
+            pytest.fail("unexpected extra model operation; the test must not retry into success")
+        return create(*args, **kwargs)
+
+    monkeypatch.setattr(gateway, "create_model_operation", checked)
+
+
+def _run_denial_loop(ctx, tools, events):
+    return loop.run_llm_loop(ctx.messages, tools, ctx.llm, ctx.drive_logs, lambda *_a, **_k: None, queue.Queue(),
+                             task_id="task-one", drive_root=ctx.drive_root, event_queue=events, initial_effort="high")
+
+
+def _capacity_main(monkeypatch, ctx, owner, *, fallback_window, third=False):
+    from ouroboros import context_fit as fit
+    from tests._reference_book_fixtures import RATIO, RESERVE, SCHEMAS, _core
+
+    primary_window = 400_000
+    monkeypatch.setattr("ouroboros.loop_llm_call._sleep_within_deadline", lambda *_a, **_kw: True)
+    for key, value in {"OUROBOROS_CONTEXT_MODE": "max", "OUROBOROS_TASK_REVIEW_MODE": "off", "MCP_ENABLED": "false",
+                       "OUROBOROS_MAX_ROUNDS": "4", "OUROBOROS_IMAGE_INPUT_MODE": "inline", "OUROBOROS_MODEL": MODEL,
+                       "OUROBOROS_MODEL_FALLBACKS": f"{MODEL},{MODEL}" if third else MODEL, "OUROBOROS_SAFETY_MODE": "off",
+                       "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "off"}.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.delenv("USE_LOCAL_MAIN", raising=False)
+    monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "fallback": ["account-b", "account-c"] if third else ["account-b"]}))
+    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_args: False)
+
+    def route_evidence(task, **_kwargs):
+        role = task["model_role"]
+        configured = {"main": "account-a", "fallback:0": "account-b", "fallback:1": "account-c"}[role]
+        explicit = task.get("credential_profile_id")
+        profile = (explicit if explicit is not None else configured) or "account-b"
+        window = primary_window if role == "main" or (third and role == "fallback:0") else fallback_window
+        return ({"model": MODEL, "provider": "claudexor"}, SimpleNamespace(
+            route_fp=f"capacity-{profile}", status="confirmed", stale=False, window_tokens=window, source_id="codex",
+            source="advertised", credential_profile_id=profile,
+            account_fingerprint=f"fingerprint-{profile.removeprefix('account-')}"))
+
+    monkeypatch.setattr(context, "_context_fit_route", route_evidence)
+    # A REAL plan over synthetic memory with the whole development handbook required (the #3775 composition: the
+    # primary holds the whole request, a smaller route cannot hold even the minimum view beside the handbook).
+    # Density is pinned so both routes measure the same request alike; the issue's density gap only widens it.
+    monkeypatch.setattr(fit, "main_output_reserve_tokens", lambda **_kw: RESERVE)
+    monkeypatch.setattr(fit, "_route_calibration_ratio", lambda *_a, **_kw: RATIO)
+    monkeypatch.setattr("ouroboros.capability_evidence.resolve_main_token_density",
+                        lambda *_a, **_kw: (RATIO, "fresh_route_usage"))
+    head = len(ctx.context_fit_plan.messages_for("max"))
+    core = _core(ctx.drive_root, required=True, book_tokens=82_000)
+    plan = fit.build_context_fit_plan(
+        SimpleNamespace(drive_root=ctx.drive_root), core, {"id": "task-one", "type": "task"}, preferred_mode="max",
+        tool_schemas=SCHEMAS, route_resolver=lambda *_a, **_kw: route_evidence({"model_role": "main"}))
+    plan = replace(plan, model=MODEL, provider="claudexor", model_role="main", model_route=deepcopy(ROUTE),
+                   route_fp="capacity-account-a")
+    tail = ctx.messages[head:]
+    ctx.messages[:] = [*plan.messages_for("max"), *tail]
+    ctx.context_fit_plan = plan
+    tools = _loop_tools(ctx, owner)
+    tools._ctx.context_fit_plan = plan
+    tools._ctx.messages = ctx.messages
+    tools._ctx.task_metadata = {"model_role": "main"}
+    tools._ctx.is_direct_chat = True
+    tools._ctx.model_wait_context = owner
+    owner.worker_slot_held = False
+    return tools

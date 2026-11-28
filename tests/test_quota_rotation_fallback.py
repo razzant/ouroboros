@@ -1005,10 +1005,12 @@ def test_presence_helper_roles_such_as_safety_refuse_at_once_instead_of_waiting(
 
 
 def test_main_retry_never_sleeps_to_a_reset_nor_resends_a_spent_window(tmp_path, monkeypatch):
+    from ouroboros.usage_accounting import PhysicalAttemptCapture
+
     monkeypatch.setattr(loop_llm_call, "_sleep_within_deadline", lambda *_a, **_kw: pytest.fail("slept to a reset"))
     refusal = transport.ClaudexorModelError(_vendor_quota()["problem"], route=ROUTE)
-    refusal.physical_attempt_capture = SimpleNamespace(state="settled", attempt_id="a-1", provider="claudexor",
-                                                       route_is_loopback=False)
+    refusal.physical_attempt_capture = PhysicalAttemptCapture(attempt_id="a-1", model=MODEL, provider="claudexor",
+        state="settled", candidate_measurement_kind="canonical_json_v1", provider_status_code=429)
     calls = []
 
     class Client:

@@ -361,7 +361,7 @@ def two_part_payload(payload: Any) -> Optional[Dict[str, Any]]:
 _FENCE_LINE_END = re.compile(r"\r\n|\r|\n")
 
 
-def _whole_json(raw_text: str) -> Any:
+def _whole_json(raw_text: str, *, unique_keys: bool = False) -> Any:
     """The response as ONE JSON value — bare, or inside one code fence that opens
     on the first line and closes on the last; prose around the value is a
     non-response (the same discipline as the array contract). The whole text is
@@ -369,10 +369,18 @@ def _whole_json(raw_text: str) -> Any:
     spelling inside a JSON string is content, never a split point. Lines end at
     CR/LF only and the body between the fence lines is parsed as written, so a
     U+0085/U+2028/U+2029 inside a JSON string (``str.splitlines`` cuts there) is
-    content too."""
+    content too. A binding over the whole paired verdict may demand unique keys,
+    so a duplicate in B cannot silently replace a finding or a scope block."""
+    def unique_object(pairs: list) -> dict:
+        value = dict(pairs)
+        if len(value) != len(pairs):
+            raise ValueError("duplicate JSON key")
+        return value
+
+    hook = unique_object if unique_keys else None
     text = str(raw_text or "").strip()
     try:
-        return json.loads(text)
+        return json.loads(text, object_pairs_hook=hook)
     except (json.JSONDecodeError, ValueError, TypeError):
         pass
     lines = _FENCE_LINE_END.split(text)
@@ -382,9 +390,14 @@ def _whole_json(raw_text: str) -> Any:
     if tag and not tag.isalnum():
         return None
     try:
-        return json.loads(text[len(lines[0]):len(text) - len(lines[-1])].strip())
+        return json.loads(text[len(lines[0]):len(text) - len(lines[-1])].strip(), object_pairs_hook=hook)
     except (json.JSONDecodeError, ValueError, TypeError):
         return None
+
+
+def finding_reason_value(entry: Dict[str, Any]) -> Any:
+    """Select the native finding's explanation before a reader validates or coerces it."""
+    return entry.get("reason") or entry.get("evidence") or ""
 
 
 def _change_items(entries: List[Dict[str, Any]], *, model_label: str, slot_id: str) -> List[Dict[str, Any]]:
@@ -397,7 +410,7 @@ def _change_items(entries: List[Dict[str, Any]], *, model_label: str, slot_id: s
         items.append({
             "item": item, "verdict": verdict,
             "severity": str(entry.get("severity") or "advisory").lower(),
-            "reason": str(entry.get("reason") or entry.get("evidence") or "").strip(),
+            "reason": str(finding_reason_value(entry)).strip(),
             "model": model_label, "slot_id": slot_id,
             **({"obligation_id": str(entry.get("obligation_id") or "")} if entry.get("obligation_id") else {}),
         })

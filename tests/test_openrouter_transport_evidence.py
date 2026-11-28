@@ -160,7 +160,7 @@ def test_generation_is_bound_before_stream_finishes_once(isolated, monkeypatch, 
             assert row["state"] == "dispatched"
             binding = row["provider_receipt_binding"]
             assert binding["generation_id"] == "gen-fixture"
-            assert binding["endpoint"] == "https://provider.invalid/v1"
+            assert binding["endpoint"] == "https://provider.invalid/v1/"  # SDK base used to append a resource
             assert binding["credential_sha256"] == hashlib.sha256(b"fixture-key").hexdigest()
             assert "fixture-key" not in json.dumps(row)
 
@@ -647,7 +647,7 @@ def test_valid_alternate_price_outranks_invalid_cost(isolated, monkeypatch, pric
 
 
 def test_absent_price_still_permits_tariff_estimate(isolated, monkeypatch):
-    from ouroboros.llm_routing import OPENROUTER_BASE_URL
+    from ouroboros.openrouter_attribution import OPENROUTER_BASE_URL
 
     body = {"choices": [{"message": {"content": "usable"}}],
             "usage": {"prompt_tokens": 10, "cost": None, "cost_invalid": True}}

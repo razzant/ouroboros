@@ -96,7 +96,7 @@ def test_a_restarted_helper_s_first_request_carries_its_held_owner_row_once(tmp_
                                   round_idx=1, tool_schemas=[], owner_msg_seen=ids, budget_tail="no_tool"))
     acks = [json.loads(line) for line in _ack_path(root, task_id).read_bytes().splitlines()]
     assert [(ack["msg_id"], ack.get("attempt_key")) for ack in acks] == [(entry["msg_id"], "1")]
-    receipt = owner_relay._own_held_state(first_ctx)["held_owner_messages"][address]["carried"]
+    receipt = owner_relay.owner_held_state.read_held_state(first_ctx)["held_owner_messages"][address]["carried"]
     retry = {**task, "_attempt": 2}
     if saved == "missing":
         wc.checkpoint_path(root, task_id, 1).unlink()  # the worker died with no saved working state
@@ -128,7 +128,7 @@ def test_a_restarted_helper_s_first_request_carries_its_held_owner_row_once(tmp_
     assert (first.count(quoted), first.count(told)) == ((0, 1) if place == "room" else (1, 0))
     assert ("could not be restored" in first) is (saved == "unreadable")
     assert ("continued from its working checkpoint" in first) is (saved == "healthy")
-    assert owner_relay._own_held_state(ctx)["held_owner_messages"][address]["carried"] == receipt  # kept, not restamped
+    assert owner_relay.owner_held_state.read_held_state(ctx)["held_owner_messages"][address]["carried"] == receipt
 
 
 @pytest.fixture

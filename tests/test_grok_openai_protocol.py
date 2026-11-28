@@ -148,14 +148,18 @@ def test_options_preserve_host_text_and_add_language_hints(providers, engine, la
             assert text.index("The owner opened this call") < text.index("Feature then owner rules.")
             if engine == "grok":
                 assert "languages" not in session and "language" not in session
+                assert "transcription" not in session["audio"]["input"]  # several: no hint (28.11.2026)
                 assert session["voice"] == "eve"
-                assert ("Speech recognition should expect: ru-RU, en-US." in text) is bool(languages)
+                assert "should expect" not in text  # several recorded: no hint, and the line says detection
+                assert ("detects the language of each utterance itself" in text) is bool(languages)
                 if languages:
                     assert text.index("Feature then owner rules.") < text.index("Speech recognition")
             else:
+                # Several recorded languages: gpt-4o-transcribe takes one code, so it detects each utterance (28.11.2026).
                 transcription = session["audio"]["input"]["transcription"]
-                assert transcription.get("language") == ("ru" if languages else None)
-                assert ("en-US" in text) is bool(languages)
+                assert transcription == {"model": "gpt-4o-transcribe"}
+                assert ("detects the language of each utterance itself" in text) is bool(languages)
+                assert "should also expect" not in text
                 assert session["audio"]["output"]["voice"] == "marin"
                 assert session["truncation"] == "disabled"
         finally:

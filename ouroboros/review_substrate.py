@@ -701,7 +701,7 @@ class ReviewCoordinator:
                             break
                         raise
                     _last_msg, _last_usage, _last_text, _has_prior = msg, usage, raw_text, True
-                    if raw_text.strip():
+                    if raw_text.strip() or (usage or {}).get("earlier_answer_read_pending"):
                         break
                     if actor_attempt + 1 >= actor_attempts:
                         break

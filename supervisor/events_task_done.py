@@ -402,6 +402,17 @@ def _stored_child(task_id: Any, result: Dict[str, Any]) -> bool:
     return lineage["delegation_role"] == "subagent" and not lineage["is_root_task"]
 
 
+def _push_terminal_log(ctx: Any, event: dict, result: dict) -> None:
+    from ouroboros.terminal_projection import provider_completion_fields
+
+    try:
+        for key, value in provider_completion_fields(result or {}).items():
+            event.setdefault(key, value)
+        ctx.bridge.push_log(event)
+    except Exception:
+        log.warning("Failed to forward task_done to live logs (card may not finalize)", exc_info=True)
+
+
 def _finish_task_done_dispatch(
     evt: Dict[str, Any],
     ctx: Any,
@@ -657,13 +668,7 @@ def _finish_task_done_dispatch(
             except Exception:
                 log.warning("Owner pause/continue settlement check failed for %s", tree_root, exc_info=True)
     ctx.persist_queue_snapshot(reason="task_done")
-    try:
-        ctx.bridge.push_log(task_done_event)
-    except Exception:
-        log.warning(
-            "Failed to forward task_done to live logs (card may not finalize)",
-            exc_info=True,
-        )
+    _push_terminal_log(ctx, task_done_event, final_task_result)
 
     _events()._maybe_notify_provider_death(ctx, task_id, task, final_task_result, task_done_event)
     try:

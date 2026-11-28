@@ -20,7 +20,9 @@ import urllib.request
 from contextlib import contextmanager
 from typing import Iterator
 
-_KEY_USAGE_URL = "https://openrouter.ai/api/v1/key"
+class _NoRedirect(urllib.request.HTTPRedirectHandler):  # The isolated -I -S worker imports no checkout modules.
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 class UsageCounterError(ValueError):
@@ -46,7 +48,7 @@ def _read_usage_http(api_key: str, url: str, *, timeout: float) -> float:
     request = urllib.request.Request(
         url, headers={"Authorization": f"Bearer {api_key}", "Cache-Control": "no-cache"},
     )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with urllib.request.build_opener(_NoRedirect()).open(request, timeout=timeout) as response:
         payload = json.loads(response.read().decode("utf-8"))
     return float(payload["data"]["usage"])
 
@@ -66,11 +68,14 @@ def _meter_worker() -> int:
 
 def key_usage(api_key: str, *, timeout: float = 15) -> float:
     """Bound the whole HTTP read, including headers/body/DNS and worker startup."""
+    from devtools.benchmarks.common.manifests import public_openrouter_billing_endpoint
+
+    endpoint = public_openrouter_billing_endpoint()
     deadline = time.monotonic() + timeout
     command = [sys.executable, "-I", "-S", str(pathlib.Path(__file__).resolve()), "--read-usage"]
     # Preserve the parent's isolated roots, but keep this credential on stdin only.
     env = {name: value for name, value in os.environ.items() if value != api_key}
-    payload = json.dumps({"api_key": api_key, "url": _KEY_USAGE_URL, "timeout": timeout})
+    payload = json.dumps({"api_key": api_key, "url": endpoint + "/key", "timeout": timeout})
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True, env=env) as worker:
         try:

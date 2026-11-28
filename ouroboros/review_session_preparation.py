@@ -17,8 +17,12 @@ from ouroboros.triad_review import default_output_contract, request_output_shape
 
 def render_review_session_prompt(request: Any, slot: Any, task: str) -> str:
     """The session wrapper, shared by source preparation's exact first-send measurement."""
-    contract = str((request.policy or {}).get("output_contract") or "")
-    contract = contract or default_output_contract(request_output_shape(request))
+    shape = request_output_shape(request)
+    contract = str((request.policy or {}).get("output_contract") or "") or default_output_contract(shape)
+    if shape not in ("report", "plan_reply"):
+        contract += ("\nA contract-clean final after a background event covers the whole assigned review; any other "
+                     "final is read together with your earlier report. Restate the full conclusion if you replace it; "
+                     "label a correction to only one part as partial.")
     access = str(getattr(slot, "session_access", "") or "readonly")
     return "\n".join((
         ("You are an independent Ouroboros reviewer slot running as a read-only agent session."
@@ -115,6 +119,14 @@ def seat_environment_facts(area: str, source: Any, data_root: Any, service: Any 
              else _ENVIRONMENT_NOTE["outside"])
     return session_environment_facts(area, data_root=data_root, body=body, service=service,
                                      environment_note=_ENVIRONMENT_NOTE["note"].format(where=where))
+
+
+def sent_review_output_schema(wire_request: Any) -> Optional[dict]:
+    """The schema from the exact request, {} for a known omission, None for unknown."""
+    if not isinstance(wire_request, dict) or not wire_request:
+        return None
+    schema = wire_request.get("outputSchema", {})
+    return schema if isinstance(schema, dict) else None
 
 
 def prepare_review_session_request(invocation: Any, route: Any, *,

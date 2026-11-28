@@ -27,7 +27,7 @@ from ouroboros.tool_policy import CAPABILITY_OMISSION_HEADER, format_capability_
 from ouroboros.tools.registry import ToolRegistry
 from ouroboros.llm_claudexor import ModelTurnState
 from ouroboros.model_wait import ModelWaitInterrupted
-from ouroboros.loop_completion_schema import refused_door_end, resolve_completion_selection
+from ouroboros.loop_completion_schema import append_ordinary_tool_reply, drain_before_completion, refused_door_end, resolve_completion_selection
 from ouroboros._usage_wait import receiver_abandonable
 from ouroboros import loop_output_exhaustion as output_recovery, working_checkpoint
 from ouroboros.context import build_user_content  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
@@ -221,6 +221,13 @@ def _provider_unavailable_result(
     is_context_overflow = (kind == "context_overflow" and not (record or is_transport_wait)
                            and not ctx.accumulated_usage.get("resource_refusal") and TIMEOUT_REPEAT_KEY not in ctx.accumulated_usage)
     is_deadline_exhausted = kind == "deadline_exhausted" or str(ctx.accumulated_usage.get("_last_llm_error_kind") or "") == "deadline_exhausted"
+    from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY
+    from ouroboros.loop_transport import deciding_failure, received_server_refusal
+    walk = ctx.accumulated_usage.get(FALLBACK_PRESEND_SIZE_KEY) or {}
+    received_fault = not (unknown_outcome or is_deadline_exhausted or control_reason) and (
+        received_server_refusal(ctx.accumulated_usage) or (walk.get("trailing_skip")
+            and (walk.get("reached") or {}).get("failure_code") not in {None, "context_overflow"}))
+    show_overflow = is_context_overflow and not received_fault
     llm_trace = getattr(ctx, "llm_trace", None)
     llm_trace = llm_trace if isinstance(llm_trace, dict) else {}
 
@@ -229,13 +236,18 @@ def _provider_unavailable_result(
         # Use the final usage facts: a forced call can itself end unresolved.
         if str(usage.get("reason_code") or "") not in {"", "deadline_local"}:
             usage["terminal_provider_notice"] = notice = _provider_terminal_fallback_text(
-                usage, round_idx=ctx.round_idx, is_context_overflow=is_context_overflow, is_transport_wait=is_transport_wait,
+                usage, round_idx=ctx.round_idx, is_context_overflow=show_overflow, is_transport_wait=is_transport_wait,
                 waited_sec=waited_sec, interactive=interactive,
                 is_deadline_exhausted=is_deadline_exhausted, control_reason=control_reason, wait_cause=wait_cause,
             )
             local = "local_capacity" if capacity_refusal(usage) else "local_engine" if engine_unanswered(usage) else ""
             if is_transport_wait and not unknown_outcome and local:  # the install's own limit, no provider: the incident's words
                 usage["terminal_provider_cause"] = local
+            elif not (unknown_outcome or show_overflow or is_deadline_exhausted or control_reason or usage.get("resource_refusal")):
+                if server := received_server_refusal(usage):
+                    usage["terminal_provider_cause"] = server
+                elif deciding_failure(usage).get("failure_code") == "content_filter":
+                    usage["terminal_provider_cause"] = "content_filter"
             if (not salvaged and text == fallback != notice and usage.get("terminal_origin") == TERMINAL_ORIGIN_HOST_NOTICE
                     and round_failure_words(usage, ctx.round_idx)):  # any other round keeps the words of its own failure
                 text = notice  # a refusal round's host words, composed before a forced call that itself failed: now its facts too
@@ -256,7 +268,7 @@ def _provider_unavailable_result(
         fallback = salvaged
     else:
         fallback = _provider_terminal_fallback_text(
-            ctx.accumulated_usage, round_idx=ctx.round_idx, is_context_overflow=is_context_overflow,
+            ctx.accumulated_usage, round_idx=ctx.round_idx, is_context_overflow=show_overflow,
             is_transport_wait=is_transport_wait, waited_sec=waited_sec,
             interactive=interactive, is_deadline_exhausted=is_deadline_exhausted,
             control_reason=control_reason, wait_cause=wait_cause,
@@ -264,7 +276,7 @@ def _provider_unavailable_result(
     if is_context_overflow:
         from ouroboros.context_view_facts import size_refusal_cause  # a required handbook's known unfit keeps its cause
 
-        reason = size_refusal_cause(ctx.accumulated_usage)
+        reason = size_refusal_cause(ctx.accumulated_usage) if show_overflow else "provider_unavailable"
         # Stamped before composing, as every rail is: the composer may end it on the owner's Stop now.
         ctx.accumulated_usage.update(
             execution_status=RESULT_INFRA_FAILED,
@@ -272,8 +284,8 @@ def _provider_unavailable_result(
             _last_llm_error_kind="context_overflow",
         )
         text, usage, llm_trace = _forced_fallback_result(
-            ctx, llm_trace, fallback, "context_overflow",
-            source="context_overflow_local_salvage", host_words=not salvaged,
+            ctx, llm_trace, fallback, "context_overflow" if show_overflow else reason,
+            source="context_overflow_local_salvage" if show_overflow else "received_server_fault_no_resend", host_words=not salvaged,
         )
         return with_terminal_notice(text, usage, llm_trace)
     if is_transport_wait:
@@ -431,7 +443,8 @@ def _reset_turn_state(ctx: Any) -> None:
     """Clear the per-turn state this turn owns; nothing durable is touched."""
     # A reused context cannot acknowledge a previous turn's unsaved mail.
     # Its durable mailbox will deliver those entries to the next real consumer.
-    ctx._pending_content_acks = []
+    ctx._pending_content_acks, ctx._restore_accepted_owner_mail = [], False
+    ctx._restored_owner_revision, ctx._restored_owner_inputs, ctx._restored_held_read_pending = None, None, False
     ctx._presence_completion, ctx._presence_completion_accepted = None, False
     ctx._presence_forced_declaration = ctx._presence_forced_pending = ctx._forced_completion = None
     ctx._completion_request = ctx._completion_selected = ctx._completion_observation = None
@@ -440,7 +453,7 @@ def _reset_turn_state(ctx: Any) -> None:
     ctx._result_review_request_asked = []
     ctx._owner_reply_revision = ctx._answered_reply_rows = None  # no reply of an earlier turn answers this turn's rows
     ctx._delivery_candidate, ctx._delivery_candidate_revision, ctx._delivery_control_required = None, 0, False
-    ctx._selected_answer_context = None
+    ctx._selected_answer_context = ctx._recovered_tool_draft = None
     ctx._delivery_evidence_revision, ctx._delivery_evidence_fingerprint = 0, ""
     ctx.model_turn_state, ctx._authoring_handover, ctx._pending_handover_reason = ModelTurnState(), None, None
     ctx.route_wait_on_primary, ctx.active_role_override, ctx._route_facts_pending = False, None, ""
@@ -641,11 +654,7 @@ def run_llm_loop(
 
             # Tuple, not a sum: an APPENDED short owner message must also read as new input (final-pair fable F1).
             _pre_drain_sig = transcript_growth_signature(messages)
-            _controls = _drain_incoming_messages(
-                messages, incoming_messages, drive_root, task_id, event_queue,
-                _owner_msg_seen, owner_ctx=ctx, defer_content_ack=True, place_live_runs=True)
-            if pending_candidate and _controls.get("owner_carried_addressed"):
-                ctx._delivery_candidate.finalization_control = "owner_revision_required"
+            _controls = drain_before_completion(tools, limit_ctx, pending_candidate=pending_candidate, drain=_drain_incoming_messages)
             if _controls.get("agent_note"):
                 pending_candidate = False  # a ready answer is context, not consideration of new mail
             active_model, active_use_local, active_effort, context_fit_plan, active_context_mode = after_mail(
@@ -796,6 +805,8 @@ def run_llm_loop(
             # anchor here, before the batch's saves or a park (a cold tail replays none).
             _note_nanny_delegate_activity(tools._ctx, round_idx, accumulated_usage, tool_calls)
             if not tool_calls:
+                if ctx._recovered_tool_draft and _last_assistant_text([{"role": "assistant", **msg}]):
+                    ctx._recovered_tool_draft = None  # newer prose supersedes the tool-round draft
                 final_result = (None if output_recovery.intermediate_reply(limit_ctx, msg, emit_progress)
                                 else _finalize_loop_candidate(content, limit_ctx, tools, emit_progress, assistant_message=msg))
                 if final_result is None:
@@ -805,8 +816,7 @@ def run_llm_loop(
                     continue
                 return final_result
 
-            assistant_msg = dict(msg, role=msg.get("role", "assistant"))
-            messages.append(assistant_msg)
+            append_ordinary_tool_reply(ctx, messages, msg)
             _emit_round_progress(content, msg, emit_progress, llm_trace)
             limit_ctx.budget_tail = "tool"
             working_checkpoint.save_before_effects(limit_ctx)  # no tool starts over an unsaved batch

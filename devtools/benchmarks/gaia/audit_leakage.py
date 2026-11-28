@@ -60,7 +60,8 @@ from devtools.benchmarks.gaia.inspect_solver import (  # noqa: E402
     GAIA_FORMAT_INSTRUCTION,
 )
 from devtools.benchmarks.gaia.leak_targets import LEAK_QUERY_RE, LEAK_URL_RE  # noqa: E402
-from ouroboros.openrouter_attribution import OPENROUTER_APP_HEADERS  # noqa: E402
+from devtools.benchmarks.common.manifests import open_without_redirects  # noqa: E402
+from ouroboros.openrouter_attribution import OPENROUTER_APP_HEADERS, is_openrouter_endpoint, openrouter_base_url  # noqa: E402
 
 # Web-ish Ouroboros tools whose args/results can carry URLs or retrieved text.
 # Every network-capable tool that stays ENABLED in the bench profiles must be
@@ -343,17 +344,18 @@ def _judge(sample_id: str, gold: str, acts: list, model: str, api_key: str) -> d
     )
     body = json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}],
                        "max_tokens": 200, "temperature": 0}).encode()
+    endpoint = openrouter_base_url().rstrip("/")
     req = urllib.request.Request(
-        "https://openrouter.ai/api/v1/chat/completions",
+        endpoint + "/chat/completions",
         data=body,
         headers={
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
-            **OPENROUTER_APP_HEADERS,
+            **(OPENROUTER_APP_HEADERS if is_openrouter_endpoint(endpoint) else {}),
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=90) as r:
+        with open_without_redirects(req, timeout=90) as r:
             txt = json.load(r)["choices"][0]["message"]["content"]
         m = re.search(r"\{.*\}", txt, re.DOTALL)
         return json.loads(m.group(0)) if m else {"verdict": "parse_error", "rationale": txt[:200]}

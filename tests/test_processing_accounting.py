@@ -150,8 +150,7 @@ def test_review_and_reserve_price_the_same_public_carrier_without_a_probe(data_r
     from ouroboros.llm_attempt import _attempt_request, apply_processing_preference
 
     slug = "vendor/synthetic-tariff-scope"
-    public = LLMClient()
-    private = LLMClient(base_url="https://private.invalid/v1")
+    client = LLMClient()
     calls = []
     monkeypatch.setenv("USE_LOCAL_MAIN", "0")
 
@@ -169,14 +168,15 @@ def test_review_and_reserve_price_the_same_public_carrier_without_a_probe(data_r
     calls.clear()
     for preference, expected in zip(options["processing_preferences"], wave["slot_bounds"]):
         payload = {"model": slug}
-        target = {**public.resolve_remote_target(slug), "processing_preference": preference}
+        target = {**client.resolve_remote_target(slug), "processing_preference": preference}
         apply_processing_preference(target, payload)
         request = _attempt_request(target, payload)
         assert ua._reservation_cost(request) == expected
         assert request.submitted_processing_mode == payload.get("service_tier", "")
     assert calls == [(slug, "ordinary", False), (slug, "default", True), (slug, "ultrafast", True)]
     calls.clear()
-    for resolver in (private.resolve_remote_target, lambda _: None):
+    monkeypatch.setattr("ouroboros.openrouter_attribution.OPENROUTER_BASE_URL", "https://private.invalid/v1")
+    for resolver in (client.resolve_remote_target, lambda _: None):
         wave = ua.review_wave_admission(data_root, resolve_target_for_model=resolver, **options)
         assert wave["fits"] and wave["slot_bounds"] == [None] * 3
         assert wave["unpriced_slots"] == 3 and calls == []
@@ -236,12 +236,13 @@ def test_named_router_cache_writes_use_its_tariff_and_only_its_own_warm_split(mo
         ua._reset_task_cache_splits()
 
 
-def test_private_router_cannot_report_a_free_error_by_reporting_only_zero_tokens(data_root):
+def test_private_router_cannot_report_a_free_error_by_reporting_only_zero_tokens(data_root, monkeypatch):
     from ouroboros.llm import LLMClient
     from ouroboros.llm_attempt import _attempt_request
     from dataclasses import replace
 
-    client = LLMClient(base_url="https://private.invalid/v1")
+    monkeypatch.setattr("ouroboros.openrouter_attribution.OPENROUTER_BASE_URL", "https://private.invalid/v1")
+    client = LLMClient()
     target = client.resolve_remote_target("vendor/synthetic-tariff-scope")
     request = replace(_attempt_request(target, {"model": target["resolved_model"]}), drive_root=data_root)
     ua.execute_physical_attempt(request, lambda: {"error": {"message": "rejected"},

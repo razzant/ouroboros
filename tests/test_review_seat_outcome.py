@@ -169,12 +169,12 @@ def test_retrieving_answer_progress_precedes_verdict_extraction(monkeypatch, kin
         observed.append("read")
         return text, "strict", {}
     monkeypatch.setattr(module, "canonicalize_session_verdict", canonicalize)
-    executor = SimpleNamespace(_raw_transcript="[]\nNO_FINDINGS", _conformance_passed=False,
-        answer_observer=lambda: observed.append("received"), _output_contract=lambda: "array",
-        llm=object(), assignment=SimpleNamespace(request=ReviewRequest(surface="multi_model_review", goal="g"),
-                                                 slot=ReviewSlot("s", "m")),
-        _session_usage={}, _episode_usage={}, _deltas=[], _episode_deltas=[], _run_id="run")
-    result = cls._verdict_result(executor)
+    request = ReviewRequest(surface="multi_model_review", goal="g", policy={"output_shape": "array"})
+    slot = ReviewSlot("s", "m", route=cls.route, native_retrieval_override=kind == "native")
+    executor = cls(review_execution.ReviewAssignment(request, slot), llm=object())
+    executor._raw_transcript = "[]\nNO_FINDINGS"
+    executor.answer_observer = lambda: observed.append("received")
+    result = executor._verdict_result()
     assert result.raw_text == "[]\nNO_FINDINGS" and observed == ["received", "read"]
 
 

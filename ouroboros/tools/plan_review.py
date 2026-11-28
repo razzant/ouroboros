@@ -507,6 +507,7 @@ def render_record(record: Mapping[str, Any], decision: Mapping[str, Any], legacy
             elif p["status"] == "pending" and p.get("unresolved"):
                 tag = ("pending — outcome unknown" + (f" ({p['error']})" if p.get("error") else "")
                        + "; a reply may still arrive, and a new ask to it may pay twice")
+            tag += p.get("earlier_report_hint") or ""
             parts.append(f"{p['seat_id']} ({p.get('model') or '?'}{'' if p.get('owner_marked') else ', added'}): {tag}{_room_facts(p)}")
         lines.append(f"- ask {ask['ask_id']} on {plan_record.ask_subject(ask['revision'])}"
                      + (f" — «{ask['message']}»" if ask.get("message") else "") + ": " + "; ".join(parts))

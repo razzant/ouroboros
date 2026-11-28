@@ -11,6 +11,7 @@ import time
 
 import pytest
 
+from devtools.benchmarks.common import manifests
 from devtools.benchmarks.cowork_bench import campaign
 
 
@@ -39,7 +40,7 @@ def meter_endpoint(header_delay, body_delay, usage):
     thread = threading.Thread(target=lambda: server.serve_forever(poll_interval=0.01), daemon=True)
     thread.start()
     try:
-        yield f"http://127.0.0.1:{server.server_port}/key", seen
+        yield f"http://127.0.0.1:{server.server_port}", seen
     finally:
         server.shutdown()
         server.server_close()
@@ -87,7 +88,7 @@ def meter_worker(monkeypatch, tmp_path):
 def test_delayed_headers_and_body_complete_inside_one_deadline(monkeypatch, meter_worker):
     key, workers = meter_worker
     with meter_endpoint(0.1, 0.15, 123.5) as (url, seen):
-        monkeypatch.setattr(campaign, "_KEY_USAGE_URL", url)
+        monkeypatch.setattr(manifests, "public_openrouter_billing_endpoint", lambda: url)
         assert campaign.key_usage(key, timeout=1.5) == 123.5
         assert seen[0]["Authorization"] == "Bearer " + key
         assert seen[0]["Cache-Control"] == "no-cache"
@@ -98,7 +99,7 @@ def test_headers_and_body_cannot_each_consume_the_full_timeout(monkeypatch, mete
     key, workers = meter_worker
     # Each delay is below 1.5 s; their sum is above it, reproducing the socket-timeout gap.
     with meter_endpoint(0.9, 0.9, 123.5) as (url, _seen):
-        monkeypatch.setattr(campaign, "_KEY_USAGE_URL", url)
+        monkeypatch.setattr(manifests, "public_openrouter_billing_endpoint", lambda: url)
         started = time.monotonic()
         with pytest.raises(TimeoutError, match="wall-clock deadline") as caught:
             campaign.key_usage(key, timeout=1.5)
@@ -111,7 +112,7 @@ def test_headers_and_body_cannot_each_consume_the_full_timeout(monkeypatch, mete
 def test_meter_worker_error_never_exposes_the_stdin_credential(monkeypatch, meter_worker):
     key, _workers = meter_worker
     with meter_endpoint(0, 0, key) as (url, _seen):
-        monkeypatch.setattr(campaign, "_KEY_USAGE_URL", url)
+        monkeypatch.setattr(manifests, "public_openrouter_billing_endpoint", lambda: url)
         with pytest.raises(RuntimeError) as caught:
             campaign.key_usage(key, timeout=1.5)
         assert key not in str(caught.value)

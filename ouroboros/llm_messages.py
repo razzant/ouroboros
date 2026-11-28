@@ -17,11 +17,11 @@ import copy
 from typing import Any, Dict, List
 
 from ouroboros.anthropic_native_custody import custody_private_key, scrub_native_custody
-from ouroboros.context_budget import REPLY_SOURCE_SHA_KEY
+from ouroboros.context_budget import ROW_ONLY_HOST_KEYS
 from ouroboros.llm_attempt import _VALID_CACHE_TTLS
 from ouroboros.provider_models import normalize_model_identity
+from ouroboros.review_history_view import REVIEW_CONTEXT_INDEX_KEY, REVIEW_HISTORY_MESSAGE_KEY
 from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
-from ouroboros.review_history_view import REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY
 
 # The Main context builder's declaration on its leading system message: how many leading
 # text blocks are byte-stable across conversations (governance and books; with a memory
@@ -71,7 +71,8 @@ def project_wire_messages(messages, *, delivery_marks=False):
     projected = project(messages)
     for message in projected:
         if isinstance(message, dict):
-            message.pop(REPLY_SOURCE_SHA_KEY, None)  # row metadata; same-named native fields stay opaque
+            for key in ROW_ONLY_HOST_KEYS:  # row metadata; same-named native fields stay opaque
+                message.pop(key, None)
     return projected
 
 

@@ -38,6 +38,10 @@ def _nano(window):
 
 @pytest.fixture
 def lane(data_root, monkeypatch):
+    return _local_lane(data_root, monkeypatch)
+
+
+def _local_lane(data_root, monkeypatch):
     """A fake owned server: ``count(payload)`` is its exact tokenizer; ``sent`` what reached it."""
     state = {"window": 16_384, "pid": 123, "count": lambda payload: 5_000, "measured": [], "sent": []}
     monkeypatch.setenv("LOCAL_MODEL_PORT", "1")  # the fake owns the endpoint even the bound lookahead names

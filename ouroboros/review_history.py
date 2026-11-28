@@ -517,29 +517,47 @@ def wave_history_input(drive_root: Any, facts: dict, subject: dict, record_id: s
             f"wave input binding could not be read ({type(exc).__name__})", record_id=record_id)]}
 
 
-def _needs_original_run_answer(seat):
-    """No retained words yet: none looked for, or only a named gap a later read may still fill."""
+def _needs_original_run_answer(seat, raw=None):
+    """Explicit history reads can fill a source gap, never recompute the seat's recorded verdict."""
     from ouroboros.review_ledger import seat_open
 
-    held = seat.get("original_run_answer")
+    held = seat.get("original_run_answer") or {}
+    earlier = (held.get("earlier_assistant_output") or {}) if isinstance(held, dict) else {}
+    if seat.get("operation_id") and earlier.get("retry") == "transient":
+        return True
+    evidence = ((raw or {}).get("usage") or {}).get("verdict_provenance") or {}
+    if (seat.get("operation_id") and not held
+            and (evidence.get("earlier_transcript_gap") or evidence.get("earlier_transcript_unknown"))):
+        return True  # only the exact checkpoint can distinguish a retryable gap from a lasting one
     return bool(seat.get("operation_id") and (not held or isinstance(held, dict) and _unavailable(held)) and (
         seat.get("failure_code") == "provider_outcome_unknown" or (
             (seat.get("requested") or {}).get("route") == "agent_session"
             and (seat_open(seat) or seat.get("status") in {"error", "empty", "unanswered"}))))
 
 
-_RUN_ANSWER_ROLE = "redacted_run_answer"  # the one retained role: every delivered answer is a masked copy
+_RUN_ANSWER_ROLE = "redacted_run_answer"  # a delivered final answer, kept as the masked copy it is
+_EARLIER_ANSWER_ROLE = "redacted_earlier_assistant_output"  # its earlier assistant output, kept the same way
 
 
 def _unavailable(answer):
     return answer.get("provenance") == "unavailable"
 
 
+def _comparable(answer):
+    """An answer's facts with its earlier answer named by its words, not by its text or the source that text became."""
+    earlier = answer.get("earlier_assistant_output") if isinstance(answer, dict) else None
+    if not isinstance(earlier, dict):
+        return answer
+    return {**answer, "earlier_assistant_output": {k: v for k, v in earlier.items() if k not in ("text", "source")}}
+
+
 def retain_original_run_answers(ctx, attempt, record, result):
     """Append only separately attested native output, already masked by its reader, as the masked copy it is
     (``review_session_custody.answer_words``: the source's bytes are never confirmed); a run that kept only a preview
-    leaves a named gap and no words. The record must bind this attempt: a commit gate's by the gate's staged
-    binding, any other wave's by its frozen subject. The review decision keeps its own sources and quorum."""
+    leaves a named gap and no words. An earlier assistant output is kept beside it as its own masked source, or as its
+    named gap; a source that could not be retained establishes nothing, so a later collection tries again. The record
+    must bind this attempt: a commit gate's by the gate's staged binding, any other wave's by its frozen subject. The
+    review decision keeps its own sources and quorum."""
     from ouroboros import review_ledger as ledger
     from ouroboros.review_operation import retained_original_run_answer
 
@@ -557,47 +575,59 @@ def retain_original_run_answers(ctx, attempt, record, result):
                 (attempt.review_retry_key, retry), (attempt.review_contract_fingerprint, contract),
                 (attempt.root_task_id, root_task)))):
         return None
-    interested = [s for s in result["rows"] if _needs_original_run_answer(s)]
-    if not interested:
-        return None
     task, rid = attempt.task_id, result["record_id"]
     roster = {}
     for row in attempt.triad_raw_results or []:
         if isinstance(row, dict):
             roster.setdefault(row.get("slot_id") or row.get("slot"), []).append(row)
     found = {}
-    for seat in interested:
+    for seat in result["rows"]:
+        if not seat.get("operation_id"):
+            continue
         sid, operation = seat["seat_id"], seat["operation_id"]
         matching = [r for r in roster.get(sid, []) if r.get("operation_id") == operation]
         if sid in roster and len(matching) != 1:
             continue
         raw = matching[0] if matching else {"slot_id": sid, "operation_id": operation}
+        if not _needs_original_run_answer(seat, raw):
+            continue
         try:
             answer = retained_original_run_answer(drive, task_id=task, surface="multi_model_review", row=raw,
                                                   retry_key=retry, root_task_id=root_task, review_contract=contract, usage_ctx=ctx)
         except (OSError, TypeError, ValueError, KeyError, RuntimeError):
             continue  # An unreadable or unbound source establishes no new fact.
-        if not answer or answer == seat.get("original_run_answer"):
-            continue  # nothing, or the gap the record already names
+        if not answer or _comparable(answer) == _comparable(seat.get("original_run_answer") or {}):
+            continue  # nothing, or the words (or gap) the record already names
+        earlier = answer.get("earlier_assistant_output") or {}
+        if earlier.get("text"):
+            earlier = dict(earlier)
+            earlier["source"] = ledger.retain_text_source(drive, task, record_id=rid, seat_id=sid,
+                                                           role=_EARLIER_ANSWER_ROLE, text=earlier.pop("text"))
+            if earlier["source"]["status"] != "retained":
+                continue
+            answer["earlier_assistant_output"] = earlier
         if not _unavailable(answer):
             source = ledger.retain_text_source(drive, task, record_id=rid, seat_id=sid,
                                                role=_RUN_ANSWER_ROLE, text=answer.pop("text"))
             if source["status"] != "retained":
                 continue
             answer["source"] = source
-        found[(sid, operation)] = answer
+        found[(sid, operation)] = (answer, raw)
     if not found:
         return None
 
     def append(current):
         changed = False
         for seat in current["rows"]:
-            answer = found.get((seat["seat_id"], seat.get("operation_id")))
-            if (answer and _needs_original_run_answer(seat) and current["subject"] == subject
-                    and answer != seat.get("original_run_answer")):
+            answer, raw = found.get((seat["seat_id"], seat.get("operation_id")), (None, None))
+            if (answer and _needs_original_run_answer(seat, raw) and current["subject"] == subject
+                    and _comparable(answer) != _comparable(seat.get("original_run_answer") or {})):
                 seat["original_run_answer"] = answer
-                if answer.get("source"):
+                if answer.get("source") and answer["source"] not in seat.get("source_refs", []):
                     seat.setdefault("source_refs", []).append(answer["source"])
+                if source := (answer.get("earlier_assistant_output") or {}).get("source"):
+                    if source not in seat.get("source_refs", []):
+                        seat.setdefault("source_refs", []).append(source)
                 changed = True
         if not changed:
             raise ledger.RecordUnchanged()
@@ -605,35 +635,51 @@ def retain_original_run_answers(ctx, attempt, record, result):
     return ledger.revise_record(drive, rid, append)
 
 
-def read_original_run_answers(ctx, task, rows):
-    """Read each retained run answer back whole. An entry whose provenance, role, operation, owner or the copy's own
-    identity (``copy_sha256``/``copy_chars`` against the retained source) disagrees proves nothing and is dropped; an
-    unreadable source stays a named gap, and so does a run that kept only a preview (``unavailable``), which carries
-    no words to read."""
+def _read_back(ctx, task, seat, words, role):
+    """``words`` with their text read back whole, ``None`` when their provenance, role, owner or the copy's own identity
+    (``copy_sha256``/``copy_chars`` against the retained source) disagrees, or with a ``source_gap`` when unreadable."""
     from ouroboros import review_ledger as ledger
 
+    source, named = words.get("source") or {}, words.get("copy_sha256")
+    if (words.get("provenance") != "redacted_copy" or source.get("role") != role
+            or source.get("task_id") != task or source.get("seat_id") != seat.get("seat_id")
+            or not isinstance(named, str) or not named or (source.get("ref") or {}).get("sha256") != named
+            or source.get("chars") != words.get("copy_chars")):
+        return None
+    try:
+        return {**words, "text": ledger.read_source(ledger.ledger_root(ctx), task, source).decode("utf-8")}
+    except (OSError, ValueError, KeyError) as exc:
+        return {**words, "source_gap": str(exc)}
+
+
+def read_original_run_answers(ctx, task, rows):
+    """Read each retained run answer back whole, its earlier assistant output too. An entry whose provenance, role,
+    operation, owner or the copy's own identity disagrees proves nothing and is dropped (an earlier answer's stays a
+    named gap beside its final); an unreadable source stays a named gap, and so does a run that kept only a preview
+    (``unavailable``), which carries no words to read."""
     for seat in rows:
         answer = seat.get("original_run_answer")
         if not answer:
             continue
-        if _unavailable(answer):
-            if answer.get("operation_id") != seat.get("operation_id") or {"source", "text"} & set(answer):
-                seat.pop("original_run_answer")
-            continue
-        source = answer.get("source") or {}
-        named = answer.get("copy_sha256")
-        if (answer.get("operation_id") != seat.get("operation_id") or answer.get("provenance") != "redacted_copy"
-                or source.get("role") != _RUN_ANSWER_ROLE
-                or source.get("task_id") != task or source.get("seat_id") != seat.get("seat_id")
-                or not isinstance(named, str) or not named or (source.get("ref") or {}).get("sha256") != named
-                or source.get("chars") != answer.get("copy_chars")):
+        if answer.get("operation_id") != seat.get("operation_id"):
             seat.pop("original_run_answer")
             continue
-        try:
-            text = ledger.read_source(ledger.ledger_root(ctx), task, source).decode("utf-8")
-            seat["original_run_answer"] = {**answer, "text": text}
-        except (OSError, ValueError, KeyError) as exc:
-            seat["original_run_answer"] = {**answer, "source_gap": str(exc)}
+        earlier = answer.get("earlier_assistant_output")
+        if isinstance(earlier, dict) and earlier.get("source"):
+            earlier = _read_back(ctx, task, seat, earlier, _EARLIER_ANSWER_ROLE) or {
+                "source_gap": "the retained earlier assistant output failed its identity check"}
+            answer = {**answer, "earlier_assistant_output": earlier}
+        if _unavailable(answer):
+            if {"source", "text"} & set(answer):
+                seat.pop("original_run_answer")
+            else:
+                seat["original_run_answer"] = answer
+            continue
+        final = _read_back(ctx, task, seat, answer, _RUN_ANSWER_ROLE)
+        if final is None:
+            seat.pop("original_run_answer")
+        else:
+            seat["original_run_answer"] = final
 
 
 # The prior-rounds section's own words beside the history it renders.

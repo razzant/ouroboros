@@ -131,6 +131,20 @@ def bind_gateway(monkeypatch, gateway):
     monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda: gateway)
 
 
+def test_retry_returns_standard_refusal_if_final_delivery_is_not_current(tmp_path, monkeypatch):
+    from ouroboros.tools import delegate_terminal_evidence as terminal
+
+    ctx = retry_context(tmp_path, monkeypatch)
+    held = durable_run(ctx)
+    mock_delivery_decisions = iter((True, False))
+    monkeypatch.setattr(terminal, "retained_terminal_result", lambda *_a, **_k: None)
+    monkeypatch.setattr(terminal, "_can_deliver_retry", lambda *_a: next(mock_delivery_decisions))
+    monkeypatch.setattr(terminal, "collect_and_deliver_terminal",
+                        lambda *_a, **_k: {"status": "terminal", "primary_output": "sample text"})
+    result = terminal.retry_terminal_result(ctx, held.run_id, gateway=TerminalGateway())
+    assert "run_not_owned" in result.text and "sample text" not in result.text
+
+
 @pytest.mark.parametrize(("owner", "chain", "state"), [
     pytest.param("retry-a", ("retry-a", "retry-b"), "succeeded", id='retry-a-chain0-succeeded'),
     pytest.param("retry-a", ("retry-a", "retry-b", "retry-c"), "cancelled", id='retry-a-chain1-cancelled'),
@@ -305,3 +319,130 @@ def test_successor_reads_canonical_capture_before_and_after_disposition(
     refused = call(ctx, "read_file", root="artifact_store", path=str(private))
     assert "unrelated owner notes" not in refused.text
     assert refused.status == "error", refused.text
+
+
+@pytest.mark.parametrize("surface", ["read_run", "delegate_wait"])
+@pytest.mark.parametrize("write_failure", [None, "no_artifact", "spill_refused", "spill_raised", "first_attempt_refused"])
+def test_a_confirmed_retry_takes_an_owed_earlier_answer_from_the_run_engine_once(tmp_path, monkeypatch, surface, write_failure):
+    """A confirmed retry reads its predecessor's finished run through the same retained reader (``retry_terminal_result``
+    behind ``_read_run``, or the registered ``delegate_wait``): an earlier answer the predecessor's collection could not
+    read for now is taken from the run's own engine, attached only, and shown with the whole final. Nothing is started
+    or handed over: the starter keeps the run, and a second read takes nothing."""
+    from ouroboros import delegate_collection as body
+    from ouroboros import usage_accounting
+    from ouroboros.delegate_capture_attempt import output_owed
+    from ouroboros.delegate_custody_current import run
+    from ouroboros.delegate_output import retain_terminal_bytes
+    from ouroboros.tools import delegate
+    from tests._terminal_answer_pair import PairEngine, detail, opted, transient
+
+    ctx = retry_context(tmp_path, monkeypatch, fixed_ownership_clock=True)
+    held = durable_run(ctx, state=None)
+    data = custody.custody_root(ctx)
+    observed = detail("14 tests passed", run=held.run_id, seq=19)
+    earlier = {"path": "final/earlier-assistant-output.md", "text": "The latch can fail.", "bytes": 19, "truncated": False}
+    engine = PairEngine(opted(observed, earlier), read_error=transient())
+    engine.close = lambda: None
+    monkeypatch.setattr(usage_accounting, "record_subscription_session", lambda *args, **kwargs: None)
+    with monkeypatch.context() as first:
+        if write_failure == "first_attempt_refused":
+            emit = custody.emit
+            first.setattr(custody, "emit", lambda root, kind, facts, **kwargs: (
+                False if kind == custody.COLLECTION_ATTEMPTED else emit(root, kind, facts, **kwargs)))
+        body.collect_terminal(data, held.run_id, detail=observed, gateway=engine)  # predecessor's own collection
+    custody._CUSTODY.clear()  # the successor must recover from published bytes
+    initial = run(data, held.run_id)
+    assert initial.output_complete and not output_owed(initial)
+    if write_failure == "first_attempt_refused":
+        assert not initial.collection_attempt
+    saved = body.retained_payload(data, initial)
+    assert saved["primary_output"]["text"] == observed["primaryOutput"]["text"]
+    assert body.earlier_answer_owed(initial, saved)
+    engine.read_error = None
+    engine.calls.clear()
+    bind_gateway(monkeypatch, engine)
+
+    def read():
+        if surface == "delegate_wait":
+            result = call(ctx, "delegate_wait", run_id=held.run_id)
+            assert result.status == "ok", result.text
+            return json.loads(result.text)
+        payload = json.loads(delegate._read_run(ctx, held.run_id))
+        assert payload["owner_task_id"] == "retry-a" and payload["terminal_result_only"]
+        return payload
+
+    if write_failure in {"no_artifact", "spill_refused", "spill_raised"}:
+        prior = run(data, held.run_id)
+        emit = custody.emit
+
+        def emit_or_fail(root, event, facts, **kwargs):
+            if event == custody.OUTPUT_SPILLED and facts["sha256"] != prior.output_sha:
+                if write_failure == "spill_raised":
+                    raise PermissionError("temporary access failure publishing pair")
+                return False
+            return emit(root, event, facts, **kwargs)
+
+        with monkeypatch.context() as failed:
+            if write_failure == "no_artifact":
+                def retain_or_fail(root, task, run_id, text, raw):
+                    return None if '"earlierAssistantOutput"' in text else retain_terminal_bytes(root, task, run_id, text, raw)
+
+                failed.setattr("ouroboros.delegate_output.retain_terminal_bytes", retain_or_fail)
+            else:
+                failed.setattr(custody, "emit", emit_or_fail)
+            stalled = read()
+        assert stalled["primary_output"]["text"] == observed["primaryOutput"]["text"]
+        assert "earlierAssistantOutput" not in stalled["primary_output"]
+        still = run(data, held.run_id)
+        assert still.output_sha == prior.output_sha and still.output_complete
+        assert body.earlier_answer_owed(still, body.retained_payload(data, still))
+        assert [call_[0] for call_ in engine.calls] == ["catalog", "get_earlier"]
+        engine.calls.clear()
+        # A different background generation must not take the explicit reader's debt.
+        body.collect_terminal(data, held.run_id, gateway=engine, background=True, generation="new-body")
+        assert not engine.calls
+
+    payload = read()
+    assert payload["primary_output"] == {**observed["primaryOutput"], "earlierAssistantOutput": earlier}
+    settled = run(data, held.run_id)
+    assert not body.earlier_answer_owed(settled, body.retained_payload(data, settled))
+    assert [call_[0] for call_ in engine.calls] == ["catalog", "get_earlier"]
+    again = json.loads(delegate._read_run(ctx, held.run_id))
+    assert again["primary_output"] == payload["primary_output"]
+    assert [call_[0] for call_ in engine.calls] == ["catalog", "get_earlier"], "a taken answer is not retaken"
+    status, replayed = custody.lookup(data, ctx.task_id, held.run_id)
+    assert status == custody.FOREIGN and replayed.task_id == "retry-a"
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_a_retry_whose_authority_changed_during_the_read_receives_nothing(tmp_path, monkeypatch, changed):
+    """The retry authority checked before an explicit read is checked again before delivery
+    (``delegate_shared.retry_result_status``): a successor that stopped being an owner of the result while that
+    collection ran receives no bytes; one that still is receives the refreshed result."""
+    from ouroboros import delegate_collection as body
+    from ouroboros import delegate_shared, usage_accounting
+    from ouroboros.tools.delegate_terminal_evidence import retained_terminal_result
+    from tests._terminal_answer_pair import PairEngine, detail, opted, transient
+
+    ctx = retry_context(tmp_path, monkeypatch, fixed_ownership_clock=True)
+    held = durable_run(ctx, state=None)
+    data = custody.custody_root(ctx)
+    observed = detail("14 tests passed", run=held.run_id, seq=19)
+    earlier = {"path": "final/earlier-assistant-output.md", "text": "The latch can fail.", "bytes": 19, "truncated": False}
+    engine = PairEngine(opted(observed, earlier), read_error=transient())
+    engine.close = lambda: None
+    monkeypatch.setattr(usage_accounting, "record_subscription_session", lambda *args, **kwargs: None)
+    body.collect_terminal(data, held.run_id, detail=observed, gateway=engine)  # the earlier answer stays owed
+    custody._CUSTODY.clear()
+    engine.read_error, engine.calls[:] = None, []
+    bind_gateway(monkeypatch, engine)
+    status, collect, moved = delegate_shared.retry_result_status, body.collect_terminal, []
+    monkeypatch.setattr(body, "collect_terminal", lambda *a, **k: (collect(*a, **k), moved.append(changed))[0])
+    monkeypatch.setattr(delegate_shared, "retry_result_status", lambda *a, **k: (
+        (custody.FOREIGN, None, "") if any(moved) else status(*a, **k)))
+    payload = retained_terminal_result(ctx, held.run_id, retry_money=True)
+    assert [call_[0] for call_ in engine.calls] == ["catalog", "get_earlier"] and moved == [changed]
+    if changed:
+        assert payload is None
+    else:
+        assert payload["primary_output"] == {**observed["primaryOutput"], "earlierAssistantOutput": earlier}

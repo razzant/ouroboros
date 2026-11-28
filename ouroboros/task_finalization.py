@@ -173,6 +173,29 @@ def terminal_notice_text(result: Dict[str, Any], *, include_empty: bool = False)
     ) if part)
 
 
+_SERVER_NOTICE_CODES = {"server_is_overloaded": "provider_overloaded", "server_error": "provider_server_error",
+                        "server_timeout": "provider_server_timeout"}
+
+
+def server_incident_view(cause: str, notice: str) -> tuple[str, dict]:
+    """Only a typed server refusal splits the host explanation from its diagnostics."""
+    from ouroboros.host_notice import fields
+
+    if not notice or not (code := _SERVER_NOTICE_CODES.get(cause)):
+        return "", {}
+    phrase, _, details = notice.partition("\n")
+    phrase = phrase.removeprefix("⚠️ ")
+    return phrase, fields(code, details=details)  # the whole exact displayed phrase localizes, including a salvage pointer
+
+
+def provider_incident_line(record: Dict[str, Any]) -> str:
+    """The short terminal cause, never the provider's diagnostic details."""
+    cause = str(record.get("terminal_provider_cause") or "")
+    if cause == "content_filter":
+        return "The provider's content filter stopped this request"
+    return server_incident_view(cause, str(record.get("terminal_provider_notice") or ""))[0]
+
+
 def send_provider_death_notice(
     ctx: Any, chat_id: int, task_id: Any, final_result: Dict[str, Any],
 ) -> bool:
@@ -189,12 +212,20 @@ def send_provider_death_notice(
     # One stable phrase from the terminal's typed cause (the install's own model slots or engine, else the provider)
     # and its step; the diagnostic (its last code and wait), the open plan review and the task's id are the notice's
     # details. The task's result keeps its own text.
+    cause = str(final_result.get("terminal_provider_cause") or "")
+    notice = str(final_result.get("terminal_provider_notice") or "")
     code, said = {"local_capacity": ("local_model_capacity", "This task stopped because no local model slot freed up for its last request"),
-                  "local_engine": ("local_engine_silent", "This task stopped because the local Claudexor engine did not answer")}.get(
-        str(final_result.get("terminal_provider_cause") or ""), ("provider_outage", "A model-provider outage stopped this task"))
-    details = "\n\n".join(part for part in (f"task {task_id}", str(final_result.get("terminal_provider_notice") or ""), plan_note) if part)
+                  "local_engine": ("local_engine_silent", "This task stopped because the local Claudexor engine did not answer"),
+                  "server_is_overloaded": ("provider_overloaded", "This task stopped after the model provider reported overload"),
+                  "server_error": ("provider_server_error", "This task stopped after the model provider returned a server error"),
+                  "server_timeout": ("provider_server_timeout", "This task stopped after the model provider reported a server timeout")}.get(
+        cause, ("provider_outage", "A model-provider outage stopped this task"))
+    phrase = provider_incident_line(final_result)
+    if cause == "content_filter":
+        code = "provider_content_refusal"
+    details = "\n\n".join(part for part in (f"task {task_id}", notice, plan_note) if part)
     ctx.send_with_budget(
-        chat_id, f"{said}; its partial work and workspace files are kept.",
+        chat_id, phrase or f"{said}; its partial work and workspace files are kept.",
         role="system", system_type="terminal_incident",
         progress_meta=fields(code, step="inspect_task", details=details),
     )
@@ -358,6 +389,7 @@ def prepare_terminal_send_event(
     return project_terminal_result_event(
         canonical_root, task, str(task.get("id") or ""),
         result_text=text, terminal_origin=origin, base_event=send_event, provider_notice=notice,
+        provider_cause=str(usage.get("terminal_provider_cause") or ""),
     )
 
 

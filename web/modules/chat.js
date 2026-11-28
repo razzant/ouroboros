@@ -740,7 +740,9 @@ export function createChatInstance({
         const line = record.finished && !record.isSubagent && record.wakeSummary ? closingLine(record, title) : record.collapsedActivity;
         if (record.titleEl.textContent !== title) { record.titleEl.textContent = title; portals.relabel(record); }
         paintOrigin(record);  // the name may already say the place
-        return renderCollapsedActivity(record, projectCollapsedActivity({ record, suggestedName: title, headline: line, body: line }));
+        // An untitled incident is not the title's duplicate: no other line in this card names its cause.
+        return renderCollapsedActivity(record, !title && record.causeHeld && record.showUntitledCause
+            ? line : projectCollapsedActivity({ record, suggestedName: title, headline: line, body: line }));
     }
 
     // Fold host facts; absent counters stay absent.
@@ -1048,7 +1050,7 @@ export function createChatInstance({
         return lifecycle.classification === 'source_incomplete' ? false : undefined;
     }
 
-    // Host keys place content without changing phase/expansion.
+    // Placement is independent of lifecycle; only a stamped early final holds the card.
     // Reviews rehydrate; failures retain rows, unkeyed rows stay bubbles.
     // Pass 2 uses pass-1 cards without a type allowlist.
     function attachCardRow(msg, rawTs = '', { suppressDomInsert = false } = {}) {
@@ -1621,6 +1623,7 @@ export function createChatInstance({
             record.collapsedActivity = boundActivityPreview(activityCandidate);
             record.collapsedActivityLead = summary.activityLead || '';  // a child's "Report to parent"
             record.causeHeld = !record.isSubagent;  // a root's line is its outcome's cause
+            record.showUntitledCause = asPanel && !isPortal(record) && Boolean(summary.providerIncident);
         } else if (summary.currentOutcome && record.causeHeld) {
             record.collapsedActivity = record.lastHumanHeadlineSource?.preview || '', record.causeHeld = false;
         }

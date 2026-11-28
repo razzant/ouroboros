@@ -387,9 +387,13 @@ def latch_final_marker(ctx: Any, msg: dict) -> None:
     """Latch this round's FINAL ANSWER marker (``loop_messages._latch_final_answer_marker``) from a tool round or a
     reply the loop could deliver as final; a commentary or a cut, one with calls included, latches (and withdraws)
     nothing, since a deadline, budget end or Stop would publish the latched words as the answer."""
+    from ouroboros.llm_messages import shown_content
+    from ouroboros.loop_messages import _visible_round_text
+
     tool_ctx = ctx.tools._ctx
     if not (_intermediate(tool_ctx, msg) or unfinished_finish(tool_ctx, msg) or _cut_call_finish(tool_ctx, msg)):
-        _loop()._latch_final_answer_marker(ctx.llm_trace, msg.get("content"))
+        shown = shown_content({"role": "assistant", **msg})
+        _loop()._latch_final_answer_marker(ctx.llm_trace, _visible_round_text(shown, strip=False))
 
 
 def intermediate_reply(ctx: Any, msg: dict, emit_progress: Any) -> bool:
@@ -405,6 +409,7 @@ def intermediate_reply(ctx: Any, msg: dict, emit_progress: Any) -> bool:
     leave first; a task with no durable root saves nothing and waits for nothing, and a commentary's save stays the
     non-gating one of any ordinary round."""
     from ouroboros.llm_messages import DISPLAY_KEY
+    from ouroboros.loop_completion_schema import append_ordinary_tool_reply
     from ouroboros.loop_messages import _emit_round_progress, _visible_round_text
     from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY, make_not_started_tool_result_record
     from ouroboros.working_checkpoint import save_before_effects, save_or_log
@@ -421,7 +426,7 @@ def intermediate_reply(ctx: Any, msg: dict, emit_progress: Any) -> bool:
             f"[HOST NOTICE] NOT STARTED: the provider ended this reply {_unfinished_cause(finish)}, so none of its "
             "tool calls ran. Split or shorten the requests to fit, then repeat what is still needed."
         )
-        ctx.messages.append(dict(msg, role=msg.get("role", "assistant"), tool_calls=whole))
+        append_ordinary_tool_reply(ctx.tools._ctx, ctx.messages, dict(msg, tool_calls=whole))
         for index, call in enumerate(whole):
             content = base_notice + (omitted_tail if index == len(whole) - 1 else "")
             ctx.messages.append({
@@ -507,6 +512,29 @@ class _StepAttempts:
             self.ended = capture.state
 
 
+def _record_recovery_reply(ctx: Any, attempts: _StepAttempts, msg: dict) -> None:
+    """Correlate a usable reply with the recovery step that owned its send, not with task completion."""
+    answered = ctx.accumulated_usage.get("_last_llm_call_meta") or {}
+    if (not attempts.ended or attempts.ended == "released"
+            or answered.get("physical_attempt_id") != attempts.attempt or not answered.get("llm_call_id")):
+        return
+    tool_ctx = ctx.tools._ctx
+    if _cut_call_finish(tool_ctx, msg) or unfinished_finish(tool_ctx, msg) or _intermediate(tool_ctx, msg):
+        return
+    from ouroboros.utils import append_jsonl, utc_now_iso
+
+    first = attempts.record.get("first_call") or {}
+    try:
+        append_jsonl(pathlib.Path(ctx.drive_logs) / "events.jsonl", {
+            "type": "output_recovery_reply", "ts": utc_now_iso(), "task_id": ctx.task_id,
+            "step": attempts.step, "first_llm_call_id": first.get("llm_call_id"),
+            "first_physical_attempt_id": first.get("physical_attempt_id"),
+            **{name: answered.get(name) for name in ("execution_id", "round_id", "llm_call_id", "physical_attempt_id")},
+        })
+    except OSError:
+        logging.getLogger(__name__).warning("Could not record the output recovery reply", exc_info=True)
+
+
 def _invoke(ctx: Any, send: Any, step: str, key: str = KEY) -> Any:
     """Track this step's physical attempts, so an unstarted Pause/budget wait spends nothing."""
     usage, record = ctx.accumulated_usage, ctx.accumulated_usage[key]
@@ -537,6 +565,8 @@ def _invoke(ctx: Any, send: Any, step: str, key: str = KEY) -> Any:
     elif attempts.attempt:  # no reply, no known end: the saved claim stands; only this execution heard the call return
         ctx.tools._ctx._output_recovery_returned_unknown = attempts.attempt
     if attempts.attempt and key == KEY:  # the empty episode's ladder; an informed turn stays owed until a reply
+        if result[0] is not None:
+            _record_recovery_reply(ctx, attempts, result[0])
         record["last_failure"] = dict(usage.get("_last_llm_failure") or {})
         record["last_failure_kind"] = usage.get("_last_llm_error_kind", "")
         if step != "informed" or usage.get("_last_llm_error_kind") != KIND:
@@ -575,8 +605,10 @@ def call(ctx: Any, ordinary_call: Any) -> tuple:
             _save_step(ctx)
         return msg, cost, mode
     if record is None:
+        first_call = usage.get("_last_llm_failure") or {}
         usage[KEY] = {"stage": "informed", "owner_revision": _owner_revision(ctx),
-                      "tried": [binding(ctx)], "first": dict(usage.get("_last_llm_output_exhausted") or {})}
+                      "tried": [binding(ctx)], "first": dict(usage.get("_last_llm_output_exhausted") or {}),
+                      "first_call": {name: first_call.get(name) for name in ("llm_call_id", "physical_attempt_id")}}
         _loop()._append_or_merge_user_message(ctx.messages, _loop()._output_exhausted_notice(usage[KEY]["first"]))
         _save_step(ctx)  # facts and allowance are one saved transition
         return msg, cost, mode

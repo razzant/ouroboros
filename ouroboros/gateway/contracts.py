@@ -333,7 +333,7 @@ class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNo
     completion_answer: NotRequired[str]  # a Project root's model-authored final answer, mirrored into Main (DESIGN)
     completion_reason: NotRequired[str]  # one recorded nonclean-outcome fact beside the answer
     wake_summary: NotRequired[str]  # a Project root's own closing sentence, for its Main portal
-    completion_notice: NotRequired[Dict[str, Any]]  # transport view: neutral/detail/phase/salvage; Main adds cause and undescribed codes
+    completion_notice: NotRequired[Dict[str, Any]]  # terminal view incl. typed provider_incident; Main adds cause and undescribed codes
     delivery_id: NotRequired[str]  # stable logical publication identity across transport retries
     set_at: NotRequired[str]  # a `reminder` row's provenance, live frame only (its text carries the signature): when written
     scheduled_for: NotRequired[str]  # a `reminder` row: the due point it was written for
@@ -1196,6 +1196,7 @@ class TaskDetailResponse(TypedDict, total=False):
     # Host switches after tool use: {from_model, to_model, status, selection?, work_observed?, reply_observed?}.
     # reply_observed=true confirms a reply; legacy rows may not say. Absent list means history unavailable.
     authoring_handovers: List[Dict[str, Any]]
+    completion_notice: Dict[str, Any]  # same terminal view as ChatOutbound; absent without recoverable notice facts
     place_origin: Dict[str, Any]  # ChatOutbound.place_origin's shape, from the task's own admitted focus; absent elsewhere
     requested_executor_route: RequestedExecutorRoute  # a child's selection frozen at scheduling (ChatOutbound's); absent if none
     error: str

@@ -136,6 +136,21 @@ def test_prompt_tier_starts_strictly_above_its_threshold(monkeypatch):
     assert "$2.00/M in" in cached_tariff_text("x/model", "openrouter", 100_001)
 
 
+def test_round_tariff_reads_public_named_connection_but_not_relocated_builtin(monkeypatch):
+    import time
+
+    from ouroboros import openrouter_attribution, pricing
+    from ouroboros.loop_messages import cached_tariff_text
+
+    monkeypatch.setattr(openrouter_attribution, "OPENROUTER_BASE_URL", "https://gateway.example/Tenant//")
+    key = ("openrouter", "vendor/model")
+    monkeypatch.setattr(pricing, "_cached_pricing", {key: {"bound-tag": (1.0, 0.1, None, 3.0)}})
+    monkeypatch.setattr(pricing, "_pricing_fetched_at", {key: time.time()})
+    monkeypatch.setattr(pricing, "_fetch_live_rows", lambda *args: pytest.fail("display must not fetch"))
+    assert cached_tariff_text("openrouter::vendor/model", "openrouter", 100) == "tariff unknown"
+    assert "$1.00/M in" in cached_tariff_text("openrouter@public::vendor/model", "openrouter", 100)
+
+
 def test_openrouter_catalog_accepts_arbitrary_model_family():
     response = MagicMock()
     response.raise_for_status.return_value = None
@@ -271,11 +286,15 @@ def test_priority_bound_includes_a_more_expensive_standard_fallback(endpoint_cat
     assert estimate_cost_optional("vendor/tier-model", 1000, 500, processing_mode="flex") == pytest.approx(0.0025)
 
 
-def test_named_router_connection_keeps_its_identity_after_tiered_settlement(endpoint_catalog, tmp_path, monkeypatch):
+@pytest.mark.parametrize("split", [False, True])
+def test_named_router_connection_keeps_its_identity_after_tiered_settlement(endpoint_catalog, tmp_path, monkeypatch,
+                                                                           split):
     from ouroboros import usage_accounting as ua, usage_store
 
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(tmp_path / "settings.json"))
+    if split:
+        monkeypatch.setattr("ouroboros.openrouter_attribution.OPENROUTER_BASE_URL", "https://gateway.invalid/v1")
     model = "openrouter@team::vendor/tier-model"
     request = ua.AttemptRequest(model=model, provider="openrouter", drive_root=tmp_path,
                                 processing_preference="fast", submitted_processing_mode="priority",
@@ -288,6 +307,73 @@ def test_named_router_connection_keeps_its_identity_after_tiered_settlement(endp
     assert row["model"] == model and row["provider"] == "openrouter"
     assert row["reservation_upper_bound_usd"] == pytest.approx(0.0115)
     assert row["cost_estimated"] and row["cost_usd"] == pytest.approx(0.0115)
+
+
+@pytest.mark.parametrize("mode,expected", [("ordinary", 0.0115), ("priority", 0.0115), ("default", 0.008)])
+def test_named_public_tariffs_survive_a_different_builtin_endpoint(endpoint_catalog, monkeypatch, mode, expected):
+    from ouroboros import usage_accounting as ua
+    from ouroboros.pricing import declared_token_limits
+
+    monkeypatch.setattr("ouroboros.openrouter_attribution.OPENROUTER_BASE_URL", "https://gateway.invalid/v1")
+    rows, fetch = endpoint_catalog
+    rows[0]["max_prompt_tokens"] = 123456
+    model = "vendor/tier-model"
+    named = f"openrouter@team::{model}"
+    pricing = {"processing_mode": mode, "routing_pinned": False}
+    assert estimate_cost_optional(named, 1000, 500, **pricing, allow_live_fetch=False) is None
+    assert estimate_cost_optional(named, 1000, 500, **pricing) == pytest.approx(expected)
+    assert estimate_cost_optional(named, 1000, 500, **pricing, allow_live_fetch=False) == pytest.approx(expected)
+    assert declared_token_limits("openrouter", named) == {123456: ("input", "the endpoint catalogue (vendor max_prompt_tokens)")}
+    assert declared_token_limits("openrouter", model) == {}
+    assert estimate_cost_optional(model, 1000, 500, processing_mode=mode) is None
+    request = ua.AttemptRequest(model=named, provider="openrouter", prompt_tokens_estimate=1000,
+                                max_completion_tokens=500, estimate_ordinary_pool=mode == "ordinary",
+                                submitted_processing_mode="" if mode == "ordinary" else mode,
+                                provider_routing_pinned=False, allow_live_fetch=False)
+    assert ua._reservation_cost(request) == pytest.approx(expected)
+    fetch.assert_called_once_with(f"https://openrouter.ai/api/v1/models/{model}/endpoints", timeout=5.0)
+
+
+def test_empty_processing_mode_uses_public_reference_prices_only_for_its_routes(monkeypatch):
+    monkeypatch.setattr("ouroboros.openrouter_attribution.OPENROUTER_BASE_URL", "https://gateway.invalid/v1")
+    model = "vendor/model"
+    named = f"openrouter@team::{model}"
+    with patch("ouroboros.llm.fetch_openrouter_pricing", return_value={model: (2.0, None, None, 8.0)}) as fetch:
+        assert estimate_cost_optional(model, 1000, 500) is None
+        fetch.assert_not_called()
+        assert estimate_cost_optional(named, 1000, 500) == pytest.approx(0.006)
+        assert estimate_cost_optional(named, 1000, 500, allow_live_fetch=False) == pytest.approx(0.006)
+        assert estimate_cost_optional(model, 1000, 500, allow_live_fetch=False) is None
+        assert estimate_cost_optional(f"openrouter@default::{model}", 1000, 500) is None
+        fetch.assert_called_once_with(timeout_sec=5.0)
+
+
+def test_processing_picker_and_attempt_accounting_share_the_public_endpoint_rows(endpoint_catalog, monkeypatch):
+    from ouroboros import usage_accounting as ua
+    from ouroboros.llm_attempt import _attempt_request
+    from ouroboros.llm_routing import resolve_target
+    from ouroboros.pricing import route_processing
+    from ouroboros.provider_models import CONNECTIONS_KEY
+
+    monkeypatch.setattr("ouroboros.openrouter_attribution.OPENROUTER_BASE_URL", "https://gateway.invalid/v1")
+    _, fetch = endpoint_catalog
+    model = "vendor/tier-model"
+    named = f"openrouter@team::{model}"
+    settings = {"OPENROUTER_API_KEY": "synthetic-gateway-key", CONNECTIONS_KEY: [
+        {"kind": "openrouter", "name": "team", "api_key": "synthetic-public-key"}]}
+
+    listing = route_processing(named, lambda: settings)["processing"]
+    assert listing["complete"] and listing["modes"] == ["standard", "fast", "economy"]
+    assert listing["endpoints"][0]["price"] == {"input": 2.0, "output": 8.0}
+    assert route_processing(model, lambda: settings)["processing"] == {"modes": [], "complete": False, "endpoints": []}
+    payload = {"model": model, "messages": [{"role": "user", "content": "Hello"}], "max_tokens": 500}
+    public = _attempt_request(resolve_target(named, settings), payload)
+    private = _attempt_request(resolve_target(model, settings), payload)
+    assert public.model == named and public.estimate_ordinary_pool and not public.provider_reported_cost_only
+    assert ua._reservation_cost(public) == pytest.approx(public.prompt_tokens_estimate * 4e-6 + 500 * 15e-6)
+    assert private.provider_reported_cost_only and not private.estimate_ordinary_pool
+    assert ua._reservation_cost(private) is None
+    fetch.assert_called_once()
 
 
 def test_flex_without_a_flex_endpoint_routes_as_the_ordinary_route_does(endpoint_catalog):

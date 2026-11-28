@@ -36,6 +36,7 @@ from ouroboros.native_task_wait import cursors_json
 from ouroboros.transcript_prefix import OBSERVER_STATE_ATTRS as _SEND_OBSERVER_KEYS  # a resumed task keeps the send observer's state
 from ouroboros.transcript_prefix import sanction_rewrite
 from ouroboros.observability import without_finalization_timing
+from ouroboros.owner_held_state import capture_held_rows, restore_held_rows
 from ouroboros.owner_mailbox import OwnerMailboxPeek
 from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, load_task_result
 from ouroboros.utils import utc_now_iso
@@ -260,9 +261,9 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
         # read against the beacon cursors the actor was shown.
         "pending_task_wait": getattr(ctx, "_pending_task_wait", None) or None,
         "wait_attention_cursors": cursors_json(getattr(ctx, "_wait_attention_cursors", None)),
-        "held_owner_messages": dict(getattr(ctx, "_held_owner_messages", None) or {}),
+        **capture_held_rows(ctx),
         "open_relays": dict(getattr(ctx, "_open_relays", None) or {}),
-        # A first build that could not read its record: the relays it inherited, settled at the next read (``owner_relay``).
+        # An unreadable record leaves an unsettled seed (``owner_held_state``).
         "held_state_seed": None if (seed := getattr(ctx, "_held_state_seed", None)) is None else sorted(seed),
         # Own routing acts still unconfirmed: a resumed turn reports their outcomes too.
         "unconfirmed_routing_acts": list(getattr(ctx, "unconfirmed_routing_acts", None) or []),
@@ -288,7 +289,7 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
         "delivery_candidate": asdict(candidate) if candidate is not None else None,
         "delivery": {key: getattr(ctx, key, None) for key in (
             "_delivery_candidate_revision", "_delivery_control_required",
-            "_delivery_evidence_revision", "_delivery_evidence_fingerprint",
+            "_delivery_evidence_revision", "_delivery_evidence_fingerprint", "_restored_owner_revision",
             "_delivery_effective_criteria", "_delivery_material_tool_indices",
             "_acceptance_ack_source_sha256", "_completion_request", "_completion_conflict", "_completion_selected",
             "_completion_observation", "_completion_held_sha256", "_completion_riding_send", "_presence_completion",
@@ -1279,13 +1280,8 @@ def restore_continuation_state(tools: Any, state: dict, messages: list, trace: d
     ctx._pending_task_wait = dict(state.get("pending_task_wait") or {}) or None  # a legacy state owes none
     ctx._wait_attention_cursors = cursors_json(state.get("wait_attention_cursors"))
     ctx._owner_directives = state["owner_directives"]
-    ctx._held_owner_messages = dict(state.get("held_owner_messages") or {})
     ctx._open_relays = dict(state.get("open_relays") or {})
-    if "held_owner_messages" in state:  # the parked maps; still partial while a first build's seed is unsettled
-        seed = state.get("held_state_seed")
-        ctx._held_state_seed = None if seed is None else set(seed)
-        ctx._held_state_dirty = seed is not None or getattr(ctx, "_held_state_persisted", None) != (
-            ctx._held_owner_messages, ctx._open_relays)  # written at the next persist unless the record has them
+    restore_held_rows(ctx, state)
     ctx.unconfirmed_routing_acts = [dict(act) for act in state.get("unconfirmed_routing_acts") or [] if isinstance(act, dict)]
     # The confirmed reply set survives only this same task's continuation: a successor (a different
     # task id, e.g. working_checkpoint's idle retry) borrows no reply authority. An empty or legacy

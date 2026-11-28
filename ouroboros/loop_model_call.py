@@ -28,7 +28,7 @@ from ouroboros.context_anchor import (CONTEXT_REFUSAL_ROUND_KEY, _restore_contex
                                       cited_limit_refusal, main_input_anchor, measured_units, record_input_anchor,
                                       refused_request_density, reservation_refusal)
 from ouroboros.context_budget import BOOK_YIELD_PASSES, REFUSAL_PASSES, WHOLE_CATEGORY  # one rung order; dispatch stays in this driver
-from ouroboros.context_view_facts import FRESH_FACTS_KEY, SIZE_REFUSAL_KEY, remember_size_refusal
+from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY, FRESH_FACTS_KEY, SIZE_REFUSAL_KEY, remember_size_refusal
 from ouroboros.extension_late_result import return_account, return_processing_preference, take_letter_send
 from ouroboros.llm import LLMClient
 from ouroboros.loop_llm_call import CODEX_CONTENT_POLICY_DENIED, REBOUND_PHYSICAL_CONTEXT_KEY, REFUSED_CANDIDATE_KEY, TIMEOUT_REPEAT_KEY, TRANSPORT_DEATHS_KEY
@@ -125,10 +125,11 @@ def _run_cross_model_fallback_chain(
     one (an accepted operation still readable) or a spent deadline stops the walk. A round whose own
     failure is an outage or an unknown outcome keeps that failure as its wait when none answers."""
     from ouroboros import fallback_cooldown as _fcd
-    from ouroboros.loop_transport import append_unknown_recovery_input, fallback_last_attempt_words, fallback_reason_text
+    from ouroboros.loop_transport import (append_unknown_recovery_input, fallback_last_attempt_words, fallback_reason_text,
+                                          fallback_trial_evidence, received_terminal_failure, restorable_provider_failure)
     from ouroboros.model_slots import task_model_binding, route_binding
     from ouroboros.model_wait import current_model_wait
-    from ouroboros.loop_llm_call import _COOLDOWN_ERROR_KINDS as _cooldown_kinds
+    from ouroboros.loop_llm_call import RETRY_ATTEMPTS_SPENT_KEY, RETRY_WALL_EXHAUSTED_KEY, _COOLDOWN_ERROR_KINDS as _cooldown_kinds
     from ouroboros.primary_route_observation import failure_facts, fallback_adoption_text, fallback_route_words, own_call_record, route_facts_text
     from ouroboros.route_choice import explicit
 
@@ -150,6 +151,13 @@ def _run_cross_model_fallback_chain(
         entry = waiter.overrides.get(role) if waiter is not None else None
         return bool(entry) and entry is not held_choices.get(role)
 
+    def round_cause():
+        kind = accumulated_usage.get("_last_llm_error_kind")
+        return {"failure": failure_facts(accumulated_usage), "restored": {
+            key: accumulated_usage.get(key) for key in ("_last_llm_error_kind", "reason_code",
+                RETRY_WALL_EXHAUSTED_KEY, RETRY_ATTEMPTS_SPENT_KEY)},
+            "size": accumulated_usage.get(SIZE_REFUSAL_KEY) if kind == "context_overflow" else None}
+
     waiter = current_model_wait()
     held_choices = dict(waiter.overrides) if waiter is not None else {}  # the role entries themselves, not copies
     _cooled(active_model, active_use_local, str(getattr(context_fit_plan, "model_role", "") or "main"))
@@ -158,7 +166,9 @@ def _run_cross_model_fallback_chain(
     # The round's own outage or unknown outcome remains its wait if no route answers.
     entry_model, entry_kind = active_model, str(accumulated_usage.get("_last_llm_error_kind") or "")
     own_wait = entry_kind in _ROUND_WAIT_KINDS
-    entry_failure = failure_facts(accumulated_usage)  # the failing attempt's own row, before any candidate adds one
+    entry = round_cause()
+    reached = entry_failure = entry["failure"]
+    deciding = entry if entry_kind == "context_overflow" or restorable_provider_failure(entry_failure) else None
     if entry_kind == "context_overflow" and entry_failure:  # the round's verdict (a recognition at the seam), not the first filing
         entry_failure = {**entry_failure, "failure_code": entry_kind}
     facts = failed_attempt_facts(accumulated_usage, active_model, active_use_local)  # each candidate reads its own predecessor's
@@ -231,14 +241,10 @@ def _run_cross_model_fallback_chain(
 
     rows = _route_candidates(tools._ctx, active_model, active_use_local,
                              str(getattr(context_fit_plan, "model_role", "") or ""), waiter)
-    tried = []
+    tried, skipped = [], []  # only proven local skips of this walk, not a request history
     recovering_output = output_recovery.ready_for_fallback(accumulated_usage)
-    # The notice names the model that was actually just tried. `active_model` stays the acting route until a
-    # candidate is adopted, so a second attempt would otherwise blame the primary beside B's predecessor's failure.
     previous_model, previous_use_local = active_model, active_use_local
-    msg, adopted, fresh = None, False, True  # fresh: the last call left a failure row of its own (fallback_reason_text)
-    # ABI-4: typed ResolvedModelTarget rows cross to strings only at the transport boundary; every chain
-    # row uses the single global USE_LOCAL_FALLBACK flag, the primary keeps its own locality.
+    msg, adopted, fresh, restore_cause, skip = None, False, True, False, None
     for index, (fallback_model, fallback_role, fallback_use_local, is_primary) in enumerate(rows):
         binding = route_binding(fallback_model, fallback_use_local, fallback_role, overrides=waiter.overrides if waiter else None)
         if _fcd.is_cooling_down(*binding) or (recovering_output and not output_recovery.fallback_untried(accumulated_usage, binding)):
@@ -247,13 +253,12 @@ def _run_cross_model_fallback_chain(
         if deadline and time.time() >= deadline:
             break
         reason = str(accumulated_usage.get("_last_llm_error_kind") or "")
-        # An attempt, never a result: adoption and the walk's end say what came of it.
         asked = fallback_route_words(tools._ctx, fallback_model, fallback_use_local, fallback_role, waiter, pin_note=True)
-        emit_progress(f"⚡ Fallback: trying {asked}{' (primary)' if is_primary else ''}"
-                      f"{fallback_reason_text(accumulated_usage, previous_model, previous_use_local, entry=not tried, fresh=fresh)}",  # the predecessor's class and own sentence
+        previous = (f" after the request to {skipped[-1]['route']} was not sent." if skip else
+                    fallback_reason_text(accumulated_usage, previous_model, previous_use_local, entry=not tried, fresh=fresh))
+        emit_progress(f"⚡ Fallback: trying {asked}{' (primary)' if is_primary else ''}{previous}",
                       incident={"task_incident": "model_lane_attempt", "toast_once": f"{task_id}:model_lane_attempt:{round_idx}:{fallback_model}"})
         _disclose_unknown(messages, "The previous attempt ended without a usable answer; the host is trying a configured alternative.")
-        # A candidate defers its resource wait only while a later route, the owner question or the round's own wait follows.
         defer = recovering_output or task_type == "presence" or own_wait or _asks_owner() or _route_follows(rows[index + 1:])
         candidate_call = prepare(fallback_model, fallback_use_local, fallback_role, is_primary, facts, defer=defer)
         if recovering_output and not output_recovery.fallback_untried(accumulated_usage, output_recovery.binding(candidate_call)):
@@ -261,14 +266,27 @@ def _run_cross_model_fallback_chain(
             continue  # preparation may outlive a change to an already-spent account; keep the existing late check
         tried.append(fallback_model)
         failure_before, meta_before = accumulated_usage.get("_last_llm_failure"), accumulated_usage.get("_last_llm_call_meta")
+        before_size, first_ref = accumulated_usage.get(SIZE_REFUSAL_KEY), len(accumulated_usage.get("llm_call_refs", ()))
+        before_capture = _loop().last_physical_attempt_capture()
         tools._ctx._pending_handover_reason = reason or "fallback"
         msg, _cost, candidate_mode = output_recovery.trial_call(candidate_call, restore_acting_view)
+        fresh = accumulated_usage.get("_last_llm_failure") is not failure_before  # a gate can keep the earlier attempt's row
+        if msg is None:
+            keep_refusal = bool(deciding and deciding["restored"]["_last_llm_error_kind"] in {"context_overflow", "bad_request"})
+            restore_cause, skip, candidate_failure = fallback_trial_evidence(
+                accumulated_usage, before_size, first_ref, before_capture, _loop().last_physical_attempt_capture(),
+                fresh=fresh, keep_request_refusal=keep_refusal)
+            if skip:
+                skipped.append({**skip, "route": asked})
+            else:
+                reached = candidate_failure
+            if withheld := accumulated_usage.get("_last_llm_route_withheld"):
+                deciding = deciding and {**deciding, "withheld": withheld}
+            elif fresh and not restore_cause and (deciding is not None or restorable_provider_failure(failure_facts(accumulated_usage))):
+                deciding = round_cause()
         previous_model, previous_use_local = candidate_call.active_model, candidate_call.active_use_local
-        fresh = accumulated_usage.get("_last_llm_failure") is not failure_before  # output recovery's gate sends nothing, keeps it
         if deferred is None and msg is None and not recovering_output:
-            # Each fallback clears the transient context slot before its own send. Keep the
-            # first actual resource refusal for this chain: a later bad request cannot
-            # erase evidence that an allowed route refused before generation.
+            # A later bad request cannot erase the first actual resource refusal.
             deferred = getattr(tools._ctx, "_deferred_resource_refusal", None)
             if deferred is not None:
                 deferred_candidate = candidate_call
@@ -285,9 +303,14 @@ def _run_cross_model_fallback_chain(
                 accumulated_usage.get("_last_llm_error_kind") or "") == "llm_output_exhausted"):
             break  # an exhausted candidate replied unusably: its outcome is the round's, no further route is dialed
         _cooled(fallback_model, fallback_use_local, fallback_role)
-    if tried and not adopted:  # this last attempt's own result, before any wait or re-aim; each earlier one opened the next attempt's row
-        emit_progress(f"⚡ Fallback: the last attempt, on {previous_model}{' (local)' if previous_use_local else ''}"
-                      f"{fallback_last_attempt_words(accumulated_usage, previous_model, fresh=fresh)}")
+    if tried and not adopted:  # before any wait or re-aim
+        route_name = f"{previous_model}{' (local)' if previous_use_local else ''}"
+        if skip:
+            why = " because it did not fit that context window" if skip.get("size") else ""
+            emit_progress(f"⚡ Fallback: the request to {route_name} was not sent{why}.")
+        else:
+            emit_progress(f"⚡ Fallback: the last attempt, on {route_name}"
+                          f"{fallback_last_attempt_words(accumulated_usage, previous_model, fresh=fresh)}")
     elif not tried and (unasked := unasked_refusal_row(accumulated_usage, active_model, active_use_local)):
         emit_progress(unasked)  # every configured route was passed over: the refusal's own row, no attempt claimed
     fenced = msg is None and _walk_fenced(tools._ctx, accumulated_usage)
@@ -302,9 +325,7 @@ def _run_cross_model_fallback_chain(
         resumed = deferred.ask_owner(waiter) or {}
         _disclose_unknown(messages, "The previous attempt ended without a usable answer; "
                                     "the host is preparing another request after the owner's answer.")
-        # An owner may select a DIFFERENT account on either the primary or a
-        # fallback model. Rebind the retained call before measurement and physical
-        # send; the pre-wait account's fingerprint/capacity is not evidence for B.
+        # Rebind before measurement; the pre-wait account's capacity is not evidence for a new account.
         failed = deferred_candidate
         role, account = task_model_binding({"model_role": getattr(failed, "model_role", ""),
             "task_metadata": getattr(slot, "task_metadata", {})}, context_fit_plan=context_fit_plan, overrides=waiter.overrides)
@@ -334,6 +355,17 @@ def _run_cross_model_fallback_chain(
           and accumulated_usage.get("_last_llm_error_kind") != CODEX_CONTENT_POLICY_DENIED):
         accumulated_usage[RESOURCE_REFUSAL_KEY] = deferred.terminal(
             fallbacks_tried=tried, owner_wait="not_asked" if _asks_owner() else "not_allowed")
+    if (msg is None and not adopted and not fenced and deferred is None and not recovering_output
+            and not accumulated_usage.get("_pending_transport_outcome")):
+        if restore_cause and deciding is not None:
+            accumulated_usage.update(deciding["restored"])
+            accumulated_usage[FALLBACK_PRESEND_SIZE_KEY] = {key: deciding.get(key) for key in ("failure", "size", "withheld")}
+        received = {"reached": reached} if received_terminal_failure(reached) else {}
+        if skipped and (received or FALLBACK_PRESEND_SIZE_KEY in accumulated_usage):
+            accumulated_usage.setdefault(FALLBACK_PRESEND_SIZE_KEY, {}).update(skipped=skipped, trailing_skip=bool(skip), **received)
+        for key in (RETRY_WALL_EXHAUSTED_KEY, RETRY_ATTEMPTS_SPENT_KEY):
+            if entry["restored"][key]:  # a recap would dial the still-acting route
+                accumulated_usage[key] = True
     return (
         msg,
         active_model,
@@ -461,8 +493,7 @@ def _rebind_context_fit_plan(
     }
     task["load_window_binding"] = native_load_window_binding(plan) if load_window_binding is None else load_window_binding
     try:
-        # An Ollama too old for its guard is such a failure too: the send's own read refuses it before any
-        # generation, as one configured route's failure, and a walk goes on (``llm_ollama.OllamaUpgradeRequired``).
+        # The send itself still owns Ollama's version guard.
         route, evidence = timed("rebind.route", _context_fit_route, task, allow_fetch=True)
     except Exception:
         log.debug("Route-switch capability probe failed; preserving unknown Max", exc_info=True)
@@ -1299,6 +1330,7 @@ def _call_round_model_once(ctx: _RoundModelCallContext) -> Tuple[Any, float, str
         ctx.tools._ctx._authored_memory_plan = None
     ctx.accumulated_usage.pop("_last_llm_failure", None)
     ctx.accumulated_usage.pop("_acting_route_failure", None)
+    ctx.accumulated_usage.pop(FALLBACK_PRESEND_SIZE_KEY, None)
     ctx.refused_density = None  # every call measures ordinarily; only a size refusal inside it sets one
     from ouroboros.primary_route_observation import observe_primary_route
     observation = observe_primary_route(ctx)

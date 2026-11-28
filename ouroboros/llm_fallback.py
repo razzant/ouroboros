@@ -312,11 +312,13 @@ class _RecoveryLadderMixin:
         from ouroboros._usage_response import provider_answer
         from ouroboros.context_budget import cited_declared_limit
         from ouroboros.loop_llm_call import classify_llm_exception
+        from ouroboros.openrouter_attribution import is_public_openrouter_api
         from ouroboros.pricing import declared_token_limits
-        model = str(kwargs.get("model") or target.get("resolved_model") or "")
-        if model and classify_llm_exception(exc).untyped and cited_declared_limit(
+        model = str(target.get("usage_model") or kwargs.get("model") or target.get("resolved_model") or "")
+        if (model and is_public_openrouter_api(target.get("base_url")) and classify_llm_exception(exc).untyped
+                and cited_declared_limit(
                 provider_answer(exc).said, int(kwargs.get("max_tokens") or kwargs.get("max_completion_tokens") or 0),
-                lambda: declared_token_limits("openrouter", model)):
+                lambda: declared_token_limits("openrouter", model))):
             return None
         retry_kwargs = self._reroute_same_model_kwargs(target, kwargs)
         if retry_kwargs is not None:
