@@ -114,7 +114,7 @@ def test_review_models_default_in_config():
     assert "OUROBOROS_REVIEW_MODELS" not in SETTINGS_DEFAULTS
     assert "OUROBOROS_REVIEW_MODELS" in RETIRED_SETTING_KEYS
     assert list(OPENROUTER_REVIEW_DEFAULTS["triad"]) == [
-        "google/gemini-3.8-flash",
+        "google/gemini-4-hydrogen",
         "openai/gpt-6.1-sol",
         "anthropic/claude-opus-5.5",
     ]
@@ -337,7 +337,8 @@ def test_apply_settings_ignores_the_retired_review_models_key(monkeypatch):
                 "OUROBOROS_SUBAGENTS": packet_pool(["vendor/selected"])}
     apply_settings_to_env(settings)
     assert "OUROBOROS_REVIEW_MODELS" not in os.environ
-    assert [slot.model for slot in review_pool_slots()] == ["vendor/selected"]
+    assert [slot.model for slot in review_pool_slots(settings)] == ["vendor/selected"]
+    assert "OUROBOROS_SUBAGENTS" not in os.environ
 
 
 def test_apply_settings_ignores_the_retired_review_enforcement_key(monkeypatch):

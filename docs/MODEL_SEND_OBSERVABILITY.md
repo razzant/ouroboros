@@ -8,6 +8,42 @@ audit, never launched by boot);
 `tests/test_model_send_seal.py` verifies it. The claim is deliberately narrow:
 a reconstruction mismatch is an observability fact, not a dispatch gate.
 
+## Local request inspection
+
+From a **separate matching source checkout** without an adoption pointer, run `python -m ouroboros.context_attempt_reader --data-root DATA TASK` to list a task's physical attempts, newest first, with their states and times; a delegated session, an unmetered dispatch or imported history is not one request, and selecting it says so (`not_one_attempt`). `TASK` is the task's own full ID. Dashboard › Logs shows it: open the task's entry, then one of its events; the record under the event names it as `subagent_task_id` when the event has one, else as `task_id`. The ID beside a Logs entry is cut to eight characters, and a Context Lens chart is named by a hash; neither is the full ID. Do not use the serving checkout: Python imports its startup hook before even `--help`, and may finish a pending body adoption. Pass the original installation's data root explicitly; one without `state/usage.sqlite` is named as such. Add `--attempt ID` to print the selected redacted body to standard output and its ledger state, exclusions and file trace to standard error; the recorded times, route and a failure's type come only with `--report`. The tool uses local OS file access; it is not an HTTP or extension API. The body is private even after default redaction, so keep it out of shared terminals and logs.
+
+If the selected body exceeds the 16 MiB default, or its sealed record (manifest) 2 MiB, the reader reports that size (the body also its redacted reference, the path relative to DATA) without printing a partial body. `--attempt ID --max-bytes N` only raises bounds: the request's to N, the record's too above 2 MiB. `over_limit` names the one N that admits both; `manifest_over_limit` can name only the record's size, so that run opens the record and learns the request's, and a request larger than the record then names its own N. Integrity verification still comes before output. A recorded candidate can have been released without dispatch. The reader never replaces a missing selection with a subsequent attempt and never reads the raw blob. A file trace names the captured `prompts/SYSTEM.md` SHA-256 when the leading system message still carries its exact normalized text. When the same prepared text carries the captured `BIBLE.md` at its governance boundary, its digest and location are recorded too. Witnesses travel beside physical context and are not ledger fields: only the manifest keeps validated `file_trace` rows. New rows give character ranges in the prepared text before redaction; older rows need not give a range. Unsupported layouts (including native top-level `system`), unmatched content and missing witnesses leave a gap; an unopened seal reports `not_read`. Digests describe the files at capture, not today's files. There are no offsets in the redacted JSON and no provider input receipt.
+
+An attempt without a ledger-bound capture reference reports `not_linked` (trace `not_read`), even if failed preparation left a manifest on disk; a usage-reported row (a live conversation's), `receipt_only` (trace `not_recorded`). Inspection declines an export-marked usage store without completing its handoff. SQLite may use its ordinary sidecars and locks. A packed body is read from its task's own pack first; the shared evidence index is only read, never rebuilt (the packing pass rebuilds it). A read that must consult it and finds it missing or damaged leaves `observability/packs/.index.sqlite.damaged` for that pass, and a place that cannot be learned now is `evidence_unavailable`, never a loss. None of this changes the recorded request or accounting rows. Diagnostics and the redacted body may still contain private text or paths.
+
+The optional bundled **Beautiful Context** skill (off by default; enable in Extensions → Browse) opens a locally selected report in an isolated widget frame on Widgets, not from a server archive route. On a supported Windows WebView2 shell, Dashboard › Logs also offers **Open recent requests**: a separate offline window finds attempts in the bounded recent Main or Project dialogue and usage indexes, then reads the selected sealed copy. The opener gets only status. There is no background indexer, raw-body selector, HTTP route or file export on that path. To open a report in a browser, generate one with the retained reader in a separate source checkout containing it, from a private local shell:
+
+```sh
+python -m ouroboros.context_attempt_reader --data-root LOCAL_DATA TASK_ID --attempt ATTEMPT_ID --report > "/path/to/private-directory/ATTEMPT_ID.json"
+```
+
+Use a byte-preserving shell (binary-safe stdout redirection, e.g. a POSIX shell or `cmd.exe`), a new file for each attempt in a private, non-synced directory outside both the checkout and Files, and discard failed exports. Reports can contain private text even after redaction and are not meant to be forwarded automatically. Open the JSON with **Beautiful Context → Open local report**; the frame neither uploads nor persists its selection; the bundled skill's own page (`skills/beautiful_context/SKILL.md`) says what leaving Widgets, the card's Stop and disabling the skill each do to the open report. A report belongs to one attempt: it carries that attempt's IDs, ledger state and what the ledger recorded of its times, route and a failure's type (never its words), so two attempts that sent the same body stay two reports. The page lists the request's messages and tools as rows that open into their whole text, and keeps the retained redacted host JSON literal and whole beside the recorded file versions. It is the host's historical copy, not a receipt of provider input, and a ledger state is accounting of the attempt's record, never proof of delivery or of a final price. A gap stays a gap: a report without a body (`not_linked`, `not_recorded`, `unavailable`, any reason above) is still written, the terminal names the gap, and the page says which one it is instead of showing an earlier result; an empty or cut file is refused as such. A request whose report would exceed the page's 48 MiB is `over_page_limit`: a bounded report of the attempt with a failure's type and its file trace, the request's size and the report's (a floor when the request alone exceeds the page, whose report is never built), and the reader's command that writes the request to a file without `--report`, which still writes the exact stored JSON bytes.
+
+The report's **How this request was built** view uses the selected attempt's
+ledger facts even when its body is unavailable. It shows the recorded context
+mode and sizing basis, such as recent route usage or a cold estimate, and any
+mode-change cause the host observed. The host's prefix comparison describes
+the logical view within the task, which a retry can inherit; it is neither a
+physical byte diff between two requests nor a provider cache verdict. The separate ledger token counters may contain normalized zeros; a displayed
+zero does not prove the provider reported that counter. File versions come from the sealed file
+trace, not the files currently on disk; it is not a complete block-to-source map.
+
+**Compare with another report** opens a second locally selected attempt without
+altering the first. It compares the UTF-8 text of the stored redacted copies,
+including order and whitespace, and lists top-level fields whose recorded value
+text changed. Changed ordered message, input and tool lists also show the first
+locatable item difference in their stored text. The two files together must fit the page's 48 MiB bound. The
+comparison reports each attempt's ledger counters separately. An identical
+redacted copy does not establish identical unmasked or provider inputs, and
+neither a common prefix nor a cache counter identifies a cache donor. The
+second file and its comparison do not leave the frame; replacing the first
+report clears them.
+
 ## 1. Scope of the claim
 
 The invariant binds exactly one object: **`model_send` — the physical
@@ -59,7 +95,7 @@ fact** on any inequality (§3.2 — a fact, not a refusal).
 
 The pre-dispatch gate compares exact raw/context identities without repeating token, clock or image measurement. Claudexor uploads those validated canonical bytes with their measured hash and length; the defensive send copy remains, and mutation after measurement refuses dispatch. Claudexor acceptance merges the operation identity and capture facts into its existing operational request manifest without rereading or serializing the payload. Raw/projection references and prior metadata survive; the separate pre-dispatch physical manifest and send seal remain immutable.
 
-A released Claudexor prepare failure repeats on the primary within `max_retries` (three sends, 4 s then 8 s) only with `ClaudexorModelNotDispatched`, provider `claudexor`, an empty operation ID and gateway code `daemon_unreachable`, `daemon_not_answering`, `daemon_starting` or `daemon_descriptor_changed`. The configured-route walk follows a spent bound. An open transport wait or held unknown-repeat record still prevents a new burst. Direct-API connect failures, undated credential-pool refusals and local slot refusals retain one attempt; a lost create reply remains unknown and rejoins the same invocation.
+A released Claudexor prepare failure repeats on the primary within `max_retries` (three sends, 4 s then 8 s) only with `ClaudexorModelNotDispatched`, provider `claudexor`, an empty operation ID and gateway code `daemon_unreachable`, `daemon_not_answering`, `daemon_starting` or `daemon_descriptor_changed` (`llm_claudexor.daemon_not_delivered`). A spent bound walks no configured route: the own daemon is no model failure, so the round's wait episode redials the same model (owner wait-first). An open transport wait or held unknown-repeat record still prevents a new burst. Direct-API connect failures, undated credential-pool refusals and local slot refusals retain one attempt; a lost create reply remains unknown and rejoins the same invocation.
 
 ## 3. The contract
 
@@ -126,6 +162,49 @@ AND written beside the seal (so it survives log rotation with its subject):
 ```
 
 No secret bytes ever enter the fact — digests and offsets only.
+
+### Beautiful Context source map
+
+The retained attempt can carry `assembly_source_map` from the chosen context
+render: logical sections, selected forms, bounded source addresses and captured
+book-file identities. A carrier digest binds a block to one supported placement;
+changed or ambiguous carriers keep their selected groups but no physical range.
+Ranges use Python Unicode positions before masking. They do not index the redacted
+body. Chapter identities attest the navigation's inputs, not delivery of whole
+chapter text. Conversation address samples are not a list of members or evidence
+that a captured archive window had no gaps.
+
+`prepared_inventory` separately counts prepared input and tool fields, regardless
+of whether the reader can open the stored body. An item with a located origin
+may also contain other material. Selection not recorded, position unverified,
+and text withheld are different facts; legacy manifests do not gain retroactive
+coverage. Neither map rereads current sources, changes the send, nor claims
+provider-side provenance. The local report keeps these facts visible when the
+saved request body is unavailable.
+
+`late_contributions` observes typed rows and selected schemas at Main's send
+boundary. In-process producer receipts on owner input, task mail, Presence
+reentry, result allocation and registry materialization stay off transcript and
+schemas. If still available, they identify the decision and safe source address
+or count. Attachment staging observes the files listed and composed as images;
+the image route binds caption, refusal or unavailable pixels to its actual
+replacement part beside the send copy. A unique comparable physical representation locates the containing
+row (not every part), or the exact schema. Changed, duplicate, unsupported or
+unobserved forms stay unverified. Limits are recorded; older attempts and cold
+restores lacking those receipts gain no historical attribution. None of the
+facts stores image bytes, caption text, schema bodies or underlying words.
+The report is private: source addresses and exact saved request previews are
+not anonymized, even when the existing request redactor masks credentials.
+
+`provider_token_receipt` is optional response evidence from the HTTP parser,
+separate from accounting. Chat and native Messages SSE resolve aliases in each
+actual usage object and keep the latest usable counters in arrival order,
+including on an unresolved attempt. An envelope price alone does not imply a
+usage object. The receipt holds no text, projected ledger zeros or counters from
+a neighboring attempt. Missing counters stay unknown; an empty receipt means an
+observed usage object supplied no usable count. The native input field keeps its
+provider-specific meaning. Legacy rows and engine-only paths without a parser
+witness have no receipt.
 
 ## 4. Typed exclusions (closed set)
 
@@ -234,7 +313,9 @@ only; nothing decides by them.
 
 - `work` (`context_timing.counted`): `secret_scan`, bytes of request-view parts
   the redaction worked out (once per part per task, §3.2); `new_parts`, bytes
-  of shared parts the CAS stored for the first time (`observability.write_parts`).
+  of shared parts the CAS stored for the first time (`observability.write_parts`);
+  `packed_reads`, blob reads an evidence pack answered (`evidence_packs.blob_bytes`),
+  none where the loose file did.
   R1 (`tests/test_cost_round.py`): round 2 scans exactly the bytes it adds, at
   any start size. A scan is keyed by the part's own key order and the CAS by its
   sorted bytes, so a part met in two orders is scanned twice and stored once.
@@ -242,9 +323,13 @@ only; nothing decides by them.
   (the batch's end to the model call), `model_call` (to the first record),
   `request_record`, `physical_candidate`, `daemon_upload`, `create_operation`
   (CPU null: it ends on the model sender's thread).
-- `host_steps.sections_ms`: wall ms of each record's `redact`, `blobs`,
-  `lock_wait` and `manifest_write`; `context_facts`;
-  `daemon.gateway|operations|upload|create`; `event_put`; `total` (the window).
+- `host_steps.sections_ms`: wall ms of each record's `redact`, `blobs` and
+  `manifest_write` (a manifest waits on no lock); `context_facts`;
+  `daemon.gateway|operations|upload|create`; `event_put`; `total` (the window);
+  `prologue` and `prologue.*`: host work measured before the window opened and
+  carried once, a start's restore, route rebind and tools, a retained answer's
+  post-batch `delivery_evidence` read and an authored view's receipt transfer
+  (`source_retention`), in one receipt.
 - `host_steps.rusage`: the process's voluntary and involuntary context
   switches, major faults and block writes since the batch's end; absent on
   Windows.
@@ -258,7 +343,16 @@ A provider keeps one cache per model and reads it in the wire order tools, syste
 blocks, messages. A cache mark closes a reuse scope: the shared blocks (tool schemas,
 governance A′, the handbook D, resident memory B) are reused across captures and so
 are bytes of their sources alone; the changing context C and the transcript are
-reused within one captured view (DEVELOPMENT "Cache-friendliness invariant"). Before
+reused within one captured view (DEVELOPMENT "Cache-friendliness invariant"). Resident
+memory is two scopes: its head (identity, the catalogue, the maps) follows the state of
+memory, the mode and the forms the host gave its sections, while my story after it is one
+text only until a work has it narrowed for its window. On Anthropic routes, where the
+transport gives the changing context the spare mark
+(`llm_messages._cache_declared_system_context`), the block goes as those two texts and its
+mark ends the story while that is whole, the head once it was narrowed
+(`llm_messages.SHARED_HEAD_KEY`), so a new work reads another work's start through the
+head. The cut is the transport's: the canonical messages, and with them the prefix fact
+below, do not see it. Before
 a Main candidate is dispatched, the host compares it with
 the last ANSWERED request of the same route in this task and writes the result on
 the attempt's ledger row (`transcript_prefix.attempt_prefix_fact` →
@@ -323,12 +417,19 @@ that reported both cache counts; the others are counted apart (`uncounted_calls`
 the same calls: `tokens_shared` are the tokens of the calls whose cost was shared (`tokens`
 counts every call), the cost no tariff or count could share is its own part with
 `unshared_calls`, and a cause row's `write_cost` is of its `shared_write_tokens`. A model
-none of whose calls has a recorded price has `cost: null`. `write_price_in_reads` is how many read tokens one
-written token costs at `write_price_lifetime` (the lifetime most of the model's
-tokens were written at, by the provider's split when it accounts for every write)
-at the model's base price.
+none of whose calls has a recorded price has `cost: null`. `write_price_lifetime` names the lifetime with the
+most written tokens, using the provider's split when it accounts for every write. `write_price_in_reads` divides
+that lifetime's base write rate by the base read rate. A missing rate or a zero read rate gives `null`.
+A zero write rate and a positive read rate give `0`.
 Delegated subscription sessions and unmetered dispatches carry no reservation time
 and are not in a period.
+A consciousness wake reads the 24-hour view once and carries its cache writes as one
+fact row of its message (`consciousness_view.cache_writes_text`): the calls that wrote,
+their tokens, the writes' share of recorded cost and every class in this view's order,
+without its detail. Dollars appear where the install holds a price list for the call's
+route (`pricing.display_tariffs`); any other call is counted as unsplit, and a route
+that reports no write count leaves no row. It is a fact for the mind's own judgment;
+nothing decides by it.
 The tariff is read without a fetch: what the process holds, else the install's
 dated catalogue record (`state/openrouter_models.json`), whose date the view
 names. Cache writes are listed by `prefix_class`. Nothing is stored and no

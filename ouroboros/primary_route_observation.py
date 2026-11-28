@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import time
+from typing import Any
 
 OBSERVATION_INTERVAL_SEC = 120.0
 OBSERVATION_TIMEOUT_SEC = 3.0
@@ -217,6 +218,65 @@ def route_facts_text(tool_ctx, *, model: str, use_local: bool, role: str, failed
             f"{'answered this round' if answered else 'is now acting without a usable answer this round'} after "
             f"{failure.get('model') or failed_model} failed with {code}{f' ({detail})' if detail else ''} at {failure.get('ts') or 'an unrecorded time'}"
             f"{f' (its engine dated a reset at {reset})' if reset else ''}.{meaning}{error} {answer} {before} {_SPARE_CLOSING}")
+
+
+#: How the host recognised a size refusal, in the continuing request's facts (``failed_attempt_facts``).
+_BASIS_WORDS = {"typed": "a typed size code", "frozen": "its wording", "status_413": "HTTP 413 alone"}
+
+
+def failed_attempt_facts(usage: dict, model: str, use_local: bool, *, fresh: bool = True) -> str:
+    """What the host knows of the attempt that just failed on ``model``, for the request that continues the round;
+    read while ``usage`` still holds that attempt's own stamp and measurement (a candidate's fit replaces them).
+
+    Who refused and when, the status, each party's own sentence and typed codes (an engine's typed fields stay
+    fields: no sentence is invented), the refused request's size as the host measured it with the window on
+    record, and what the host did. Never a cause the host did not establish, a unit the provider did not state,
+    advice, or the printed exception. "" unless the last failure row is this route's own (``fresh``:
+    ``loop_transport.fallback_reason_text``)."""
+    from ouroboros.loop_transport import _DIAGNOSTIC_POINTER, _OWNER_QUOTE_LIMIT, _failure_words
+
+    failure, answer = usage.get("_last_llm_failure") or {}, usage.get("_last_llm_provider_answer") or {}
+    if not fresh or failure.get("model") != model:
+        return ""
+    # The round's own verdict: the seam may have recognised size after the row was written (``cited_limit_refusal``).
+    kind = str(usage.get("_last_llm_error_kind") or failure.get("failure_code") or "")
+    fields = usage.get("_last_llm_provider_fields") or {}
+    words, codes = {}, {}
+    for who, text, history in answer.get("said") or ():  # the current path, and the quoted sentence wherever it stood
+        if not history or text == answer.get("sentence"):
+            words.setdefault(who, {})[text[:_OWNER_QUOTE_LIMIT] + ('" [cut here] "' if len(text) > _OWNER_QUOTE_LIMIT else "")] = None
+    for who, code in answer.get("codes") or ():
+        codes.setdefault(who, []).append(code)
+    said = [f'{who or "the provider"} said "{" / ".join(texts)}"' + (f' (code {", ".join(codes[who])})' if who in codes else "")
+            for who, texts in words.items()]
+    said += [f'its {label} was "{fields[key]}"' for key, label in (("code", "typed error code"), ("parameter", "parameter"))
+             if isinstance(fields.get(key), str) and fields[key].strip()]
+    estimate, raw, window = (usage.get(f"_context_{name}") for name in ("prompt_estimate", "raw_input_tokens", "window"))
+    density = ("at the density of this conversation's own last accepted request"
+               if usage.get("_context_anchor_input_tokens") is not None else "density not measured on this conversation")
+    size = (f" That request: input estimated {int(estimate):,} tokens from about {int(raw or 0) * 4:,} characters "
+            f"({density}), reply allowance {int(usage.get('_context_reply_allowance_tokens') or 0):,}"
+            f"{'; ' + window['text'] if isinstance(window, dict) and window.get('text') else ''}." if estimate else "")
+    if kind == "context_overflow":
+        basis = (f"a cited {answer['limit']:,} equal to the {answer.get('limit_kind')} limit of {answer.get('declaration')}"
+                 if answer.get("limit") else _BASIS_WORDS.get(str(answer.get("basis") or ""), "its own measurement"))
+        did = f"The host read it as a size refusal by {basis}; that route gave no answer."
+    else:
+        did = f"The host filed it as {_failure_words(kind)}, established no size cause and changed nothing in the request for it."
+    return (f"[ATTEMPT FACTS] The attempt before this request, on {model}{' (local)' if use_local else ''}, ended without "
+            f"a usable answer at {failure.get('ts') or 'an unrecorded time'}{' with HTTP ' + str(failure['status_code']) if failure.get('status_code') else ''}"
+            f"{': ' + '; '.join(said) if said else '; it carried no sentence the host can quote'}.{size} {did}"
+            + (f" {_DIAGNOSTIC_POINTER}" if "[cut here]" in "".join(said) else ""))
+
+
+def tell_failed_attempt(messages: list, facts: str, asked: str) -> dict | None:
+    """Put the previous attempt's ``facts`` into the request that continues on ``asked``, before its fit and send;
+    the row, which a failed candidate takes back out of a transcript it shared, or None without facts."""
+    if not facts:
+        return None
+    messages.append({"role": "user", "content": f"{facts} The host now asks {asked} with this view as it stands. "
+                                                "Facts, not an instruction."})
+    return messages[-1]
 
 
 def refusal_words(usage: dict, msg: dict) -> dict:
@@ -570,3 +630,70 @@ def hold_selection(owner, addresses, *, owner_note: bool) -> None:
         owner._primary_view = (held[0], select_view(held[1], held[1].initial_mode, addresses, owner_note=owner_note))
     except ValueError:
         owner._primary_view = None
+
+
+def _record_authoring_handover(
+    tool_ctx: Any,
+    *,
+    from_model: str,
+    to_model: str,
+    reason: str,
+    tool_calls_at_handover: int,
+) -> None:
+    """Open the successor’s handover after the predecessor used tools. Trace and usage share its row."""
+    source = str(from_model or "").strip()
+    target = str(to_model or "").strip()
+    if not source or not target or source == target or tool_calls_at_handover < 1:
+        return
+    row = {
+        "from_model": source,
+        "to_model": target,
+        "reason": str(reason or "host_route_change"),
+        "tool_calls_at_handover": int(tool_calls_at_handover),
+        "reply_observed": True,
+        "recovery_prompted": False,
+        "status": "pending",
+    }
+    tool_ctx._authoring_handover = row
+    usage = getattr(tool_ctx, "_accumulated_usage", None)
+    if isinstance(usage, dict):
+        handovers = usage.setdefault("authoring_handovers", [])
+        if isinstance(handovers, list):
+            handovers.append(row)
+    trace = getattr(tool_ctx, "_execution_trace", None)
+    if isinstance(trace, dict):
+        trace.setdefault("route_handovers", []).append(row)
+
+
+def observe_authoring_response(tool_ctx: Any, model: str, *, forced: bool = False) -> None:
+    """Only a reply transfers authorship. Failed attempts leave the host's reason for the next reply."""
+    reason = getattr(tool_ctx, "_pending_handover_reason", None)
+    tool_ctx._pending_handover_reason = None
+    handover = getattr(tool_ctx, "_authoring_handover", None) or {}
+    trace = getattr(tool_ctx, "_execution_trace", None) or {}
+    usage = getattr(tool_ctx, "_accumulated_usage", None) or {}
+    source = (getattr(tool_ctx, "_completion_observation", None) or {}).get("model")
+    if not handover and model and reason != "mind_switch":
+        # Restore reunites this execution's two copies, but an old route pair proves no reply. Only its target's
+        # actual reply attaches the row, and not after an author the pair does not name or a switch the mind made.
+        routes, rows = trace.get("route_handovers"), usage.get("authoring_handovers")
+        if (isinstance(routes, list) and routes and isinstance(rows, list) and rows
+                and (row := routes[-1]) is rows[-1] and isinstance(row, dict) and row.get("to_model") == model
+                and source in (None, row.get("from_model")) and row.get("reply_observed") is not True
+                and (row.get("status") == "pending" or (row.get("status") == "incomplete"
+                    and trace.get("authoring_handover_incomplete") is row))):
+            row["reply_observed"] = True
+            tool_ctx._authoring_handover = row
+            return
+    if not (reason or handover or forced):
+        return
+    if not source:  # A retry under a new ID retains the predecessor's accepted routes in the trace.
+        routes = usage.get("accepted_routes") or trace.get("accepted_routes") or []
+        previous = routes[-1].get("to_binding") if routes else None
+        source = previous[0] if previous else None
+    if reason == "mind_switch":
+        if handover and model != handover.get("to_model"):
+            tool_ctx._authoring_handover = None  # its previous author made no selection
+        return
+    _record_authoring_handover(tool_ctx, from_model=source, to_model=model, reason=reason or "route_change",
+                               tool_calls_at_handover=len(trace.get("tool_calls") or []))

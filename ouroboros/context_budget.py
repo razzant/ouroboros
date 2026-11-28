@@ -35,11 +35,20 @@ HOST_CONTEXT_KIND_KEY = "_host_context_kind"
 # merged with other content, and no host or helper rewrite takes them.
 OWNER_WORDS_KIND = "owner_words"
 OWNER_ROW_KINDS = frozenset({OWNER_WORDS_KIND, "owner_dialogue"})
+REPLY_CITATION_KIND = "reply_citation"  # Context immediately before the owner words that select it, not owner speech.
+PROGRAM_HISTORY_KIND = "program_history"  # Selected conversation memory, not an independently foldable turn.
+# The host's facts beside my human's words reaching running work (``return_facts``): one line of that run, never a word.
+RETURN_FACTS_KIND = "return_facts"
 
 # A host-produced state row (round facts, clock, roster) is bound to its visible text at
 # production. Only a row whose text still matches is retirable host state; a row written
 # before this binding, or changed since (an old merge), stays whole for the mind to fold.
 HOST_TEXT_SHA_KEY = "_host_text_sha256"
+REPLY_SOURCE_SHA_KEY = "_reply_source_sha256"  # A selection depends on this exact full-source host row.
+OWNER_INPUT_STAMP_KEY = "_held_owner_input"  # My human's rendered input: its full source row and addressed standing.
+# Provenance of the outer row only: every send copy, estimate and compact view drops these there, never inside native
+# payloads, schemas or tool arguments, where same-named fields stay opaque.
+ROW_ONLY_HOST_KEYS = frozenset({REPLY_SOURCE_SHA_KEY, OWNER_INPUT_STAMP_KEY})
 
 
 def bound_host_row(kind: str, text: str) -> Dict[str, Any]:
@@ -89,10 +98,14 @@ RECLAIM_LOW_WATER_DIVISOR = 8
 #: An unknown reclaim target: the step takes everything its category can give (the refusal passes).
 WHOLE_CATEGORY = 2**31 - 1
 # The owner's order (7A, 09.10.2026), sized step by step: superseded host rows, then bodies already shown, oldest
-# first, for the measured excess only, then memory detail for the rest and the return-after-fold slack (its floor
-# lowers the books only where memory cannot make room, BIBLE P1); books and unseen bodies after a further refusal,
+# first, for the measured excess only, then memory for the rest and slack (tellings, useful maps, then the remainder
+# at a measured Max wall, BIBLE P1). Any books still held and unseen bodies yield after a further refusal,
 # then memory's rest and a just-chosen body last (owner 2A, ``loop_model_call._apply_refusal_pass``).
 REFUSAL_PASSES = (("host_copies", "bodies", "floor"), ("books", "unseen_bodies"))
+# After them a directly required handbook's excess on the refused view takes one yield per further refusal: optional
+# maps, then the book's own map, then ARCHITECTURE's (owner 23.11.2026, 1), each offered on the view the provider or the
+# final sender actually refused (``loop_round_limits.book_yield_due``), so a Max start the passes lowered reaches them.
+BOOK_YIELD_PASSES = (("book_yield:1",), ("book_yield:2",), ("book_yield:3",))
 # A physical unfit of a directly required handbook is its owner's or caller's to resolve; the host switches nothing.
 # ``{}`` takes "; a Continue keeps it" exactly where that terminal's cause offers Continue (``owner_continue``).
 REQUIRED_BOOK_CHOICES = ("The choices are a route with a larger window, the owner's Context mode, or a new task "
@@ -134,6 +147,7 @@ def _reply_floor(caller_max_tokens: int, nano: bool) -> Tuple[int, int]:
 def reply_allowance_tokens(
     *, caller_max_tokens: int, nano: bool, owner_nano: bool, input_tokens: int,
     raw_input_tokens: Optional[int] = None, window_tokens: Optional[int] = None, exact: bool = False,
+    window_record: Any = None,
 ) -> int:
     """The one reply allowance of a prepared Main candidate (the wire ``max_tokens``).
 
@@ -144,10 +158,16 @@ def reply_allowance_tokens(
     and leaves a slack of ``W / RECLAIM_LOW_WATER_DIVISOR`` for estimate error; an
     exact count (the local server's tokenizer) needs no slack and may raise an
     over-cautious estimate. Without a window the owner's Nano target stands in for
-    it. Continuous in the input, never below ``R``, never above ``C``: a ceiling below
+    it. A known input-only limit leaves the entire reply ceiling; when both limits are
+    known only the total sizes the reply. Continuous in the input, never below ``R``, never above ``C``: a ceiling below
     the floor (a local lane's 2,048 or quarter window) is never raised.
     """
     ceiling, floor = _reply_floor(caller_max_tokens, nano)
+    if window_record is not None:
+        if window_record.total is not None:
+            window_tokens = window_record.total.tokens
+        elif window_record.input is not None:
+            return ceiling
     if window_tokens is not None and int(window_tokens) > 0:
         window = int(window_tokens)
         measured = int(input_tokens) if exact else max(int(input_tokens), int(raw_input_tokens or input_tokens))
@@ -241,11 +261,21 @@ OUTPUT_OR_BODY_SIZE_MARKERS = (
 
 
 def output_or_body_size_message(text: Any) -> bool:
-    """True for output/body limits, excluding the combined input+output window."""
+    """True for output/body limits, excluding the combined input+output window.
+
+    A sentence that names ``max_tokens`` is about the window, not the output limit, when it counts the request's
+    input under the window it names and no reply above it (Anthropic's «input length and max_tokens exceed context
+    limit», vLLM's «'max_tokens' … is too large: R. … maximum context length is W tokens and your request has I input
+    tokens»): shrinking the input makes the unchanged reply fit. A reply above the window it names is an output limit."""
     low = str(text or "").lower().replace("`", "")
     if "input length and max_tokens exceed context limit" in low:
         return False  # shrinking input can make the unchanged output reserve fit
-    return any(marker in low for marker in OUTPUT_OR_BODY_SIZE_MARKERS)
+    if not any(marker in low for marker in OUTPUT_OR_BODY_SIZE_MARKERS):
+        return False
+    from ouroboros.capability_evidence import _parse_ctx_requested
+
+    (stated_input, stated_reply, _), limit = _parse_ctx_requested(low), _parse_ctx_limit_number(low, server_forms=False)
+    return not (limit and 0 < stated_input < limit and stated_reply < limit)
 
 
 # Limit phrases share their parser with recovery. Generic lengths require token
@@ -260,13 +290,21 @@ _CTX_LIMIT_PATTERNS = tuple(re.compile(pattern, re.I) for pattern in (
 ))
 
 
-def _parse_ctx_limit_number(text: str) -> int:
-    """Extract a stated context-token limit, or 0 when its units are unknown."""
+def _parse_ctx_limit_number(text: str, *, server_forms: bool = True) -> int:
+    """Extract a stated context-token limit, or 0 when its units are unknown.
+
+    The patterns above first, unchanged; then the server forms of ``size_refusal.FORMS`` (llama.cpp, vLLM's decoder,
+    LM Studio), whose window counts only when it is stated in tokens."""
     for pattern in _CTX_LIMIT_PATTERNS:
         match = pattern.search(str(text or ""))
         if match:
             return int(match.group(1).replace(",", ""))
-    return 0
+    if not server_forms:
+        return 0  # keep legacy classification separate from broader fact extraction
+    from ouroboros.size_refusal import form_numbers
+
+    found = form_numbers(text)
+    return found.token_window if found is not None else 0
 
 
 def context_overflow_message(text: Any) -> bool:
@@ -281,7 +319,80 @@ def context_overflow_message(text: Any) -> bool:
     low = str(text or "").lower()
     if output_or_body_size_message(low):
         return False
-    return any(marker in low for marker in CONTEXT_OVERFLOW_MESSAGE_MARKERS) or _parse_ctx_limit_number(low) > 0
+    return any(marker in low for marker in CONTEXT_OVERFLOW_MESSAGE_MARKERS) or _parse_ctx_limit_number(low, server_forms=False) > 0
+
+
+LOCAL_CONTEXT_CODES = frozenset({"exceed_context_size_error", "ollama_context_length_exceeded"})  # native adapters
+SIZE_REFUSAL_STATUSES = frozenset({400, 413, 422})
+_PLAIN_INTEGER = re.compile(r"(?<![\w.,-])\d+(?![\w]|[.,]\d)")
+
+
+def size_refusal(answer: Any, status: Optional[int], typed: Any = (), printed: str = "") -> Optional[Tuple[str, str, str, str]]:
+    """How a refused request's answer (``_usage_response.provider_answer``) says a smaller input cures it:
+    ``(basis, code, speaker, sentence)``, else None.
+
+    The final status sets the family first: only a client refusal (400, 413, 422, or an answer that carries no
+    status) is read for size; any other status is its own family whatever its words say. Inside the family the
+    evidence counts from the current path first, then earlier upstream attempts when no current cause excludes it:
+    a typed size code (``typed``, also among the failure's own ``typed`` values), the documented Z.ai 1261 pair on
+    one current object (``paired_size_refusal``, #3858), then the frozen list, which is the phrase markers and the
+    unit-guarded parser above, never extended (``frozen``; a failure whose body does not carry the words still
+    speaks through its ``printed`` form, which is never quoted); HTTP 413 alone (``status_413``). The basis says
+    what the answer may teach (``context_window.record_refusal``). A caller that types causes of another kind
+    applies them first; Z.ai's 1214 parameter refusal citing an earlier response (``cited_size_refusal``) is none.
+    """
+    if status and status not in SIZE_REFUSAL_STATUSES:
+        return None
+    from ouroboros.size_refusal import cited_size_refusal, excludes_size, paired_size_refusal
+    if cited_size_refusal(answer):
+        return None
+    # The added local code must not retype a wrapper's unrelated named refusal.
+    generic = {"400", "badrequesterror", "invalid_request_error", "invalidrequesterror", "error"}
+    local_codes = LOCAL_CONTEXT_CODES if all(code.lower() in CONTEXT_OVERFLOW_CODES | LOCAL_CONTEXT_CODES | generic
+        for code in (*typed, *answer.own_codes())) else frozenset()
+    stated = next(((who, text) for who, text, history in answer.said if not history and context_overflow_message(text)), None)
+    for code in typed:
+        if code.lower() in CONTEXT_OVERFLOW_CODES | local_codes:
+            return "typed", code, *(stated or answer.innermost())
+    if pair := paired_size_refusal(answer):
+        return "typed", pair[2], pair[1], pair[3]
+    for speaker, code, history in answer.codes:
+        if not history and code.lower() in CONTEXT_OVERFLOW_CODES | local_codes:
+            own = [text for who, text, earlier in answer.said if (who, earlier) == (speaker, False)]
+            # Its sentence that states the size, else its last: a gateway's empty wrapper line is not the cause.
+            return "typed", code, speaker, next((text for text in own if context_overflow_message(text)), own[-1] if own else "")
+    for speaker, text, history in answer.said:
+        if not history and context_overflow_message(text):
+            return "frozen", "", speaker, text
+    current = [dict(obj.value, message=obj.message) for obj in answer.objects if not obj.history]
+    if not excludes_size(status, current):
+        for speaker, code, history in answer.codes:
+            if history and code.lower() in CONTEXT_OVERFLOW_CODES | local_codes:
+                return "typed", code, speaker, ""
+        for speaker, text, history in answer.said:
+            if history and context_overflow_message(text):
+                return "frozen", "", speaker, text
+    if printed and context_overflow_message(printed):
+        return "frozen", "", "", ""
+    return ("status_413", "", *answer.innermost()) if status == 413 else None
+
+
+def cited_declared_limit(said: Any, reply_allowance: int, *declarations: Any) -> Optional[Tuple[int, Any, str, str]]:
+    """``(N, its declaration, speaker, sentence)`` for a plain decimal integer a sentence of the attempt cites that
+    is above the reply allowance the refused request sent and EQUALS a token limit declared for the route.
+
+    Each of ``declarations`` maps a declared limit to what it declares; they are read in order, a callable one
+    only when a cited integer is still unmatched. Equality compares two statements of one party, so it needs no
+    interval and no acceptance history; an output cap refuses only a reply larger than itself, so the allowance
+    keeps it quiet without reading a word. Recognition only: the number states no unit and teaches no window."""
+    cited = [(int(match.group()), speaker, text) for speaker, text, _history in said
+             for match in _PLAIN_INTEGER.finditer(text) if int(match.group()) > reply_allowance]
+    for declared in declarations if cited else ():
+        declared = declared() if callable(declared) else declared
+        for number, speaker, text in cited:
+            if number in declared:
+                return number, declared[number], speaker, text
+    return None
 
 MeasurementBasis = Literal["fresh_route_usage", "fresh_model_usage", "refused_input", "cold_estimate"]
 ReclaimStatus = Literal[

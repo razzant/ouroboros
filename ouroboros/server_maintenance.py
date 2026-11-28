@@ -1,5 +1,5 @@
-"""Generation startup and periodic upkeep: custody, delegated runs, cancel latches,
-owed deliveries, orphaned results, held Continues and post-task synthesis. History-sized work runs
+"""Generation startup and periodic upkeep: custody, delegated runs, cancel latches, owed deliveries,
+orphaned results, held Continues, post-task synthesis and the subscription census. History-sized work runs
 off-loop; delegated-snapshot GC fails closed on an unreadable log."""
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from typing import Any, Callable, Dict, NamedTuple, Optional, Tuple
 
 from ouroboros.server_process import DATA_DIR, _restart_requested, _supervisor_stop, log
+from ouroboros import display_projections
 from ouroboros.config import BODY_MAINTENANCE_INTERVAL_SEC
 from ouroboros.utils import utc_now_iso
 
@@ -44,6 +45,7 @@ _QUESTION_SWEEP_LOCK = threading.Lock()
 _PAUSE_NOTICE_SWEEP_LOCK = threading.Lock()
 _USAGE_SWEEP_LOCK = threading.Lock()
 _SYNTHESIS_SWEEP_LOCK = threading.Lock()
+_WAL_CHECKPOINT_LOOK_LOCK = threading.Lock()  # the checkpoint lane's look (``store_checkpoint``)
 _OWNER_PAUSE_SWEEP_LOCK = threading.Lock()
 _CONTINUATION_SWEEP_LOCK = threading.Lock()
 _COLD_CUSTODY_SWEEP_LOCK = threading.Lock()
@@ -51,6 +53,7 @@ _LAST_COLD_CUSTODY_SWEEP = [0.0]
 _CUSTODY_SWEEP_LOCK = threading.Lock()
 _RECONCILE_SWEEP_LOCK = threading.Lock()
 _SCHEDULE_SWEEP_LOCK = threading.Lock()
+_CENSUS_SWEEP_LOCK = threading.Lock()  # the subscription census duty (``subscription_census.dispatch``)
 CUSTODY_SWEEP_SEC = 600  # the custody block's cadence (stamped at dispatch)
 RECONCILE_SWEEP_SEC = 300  # the reconcile block's cadence (stamped when its pass ends, issue #1230)
 
@@ -118,6 +121,12 @@ def _run_cold_custody(stop_event: Any, latch: Any) -> None:
         log.warning("Cold custody pass unavailable; existing ownership retained", exc_info=True)
     finally:
         latch.release()
+
+
+def _run_census_duty(stop_event: Any, latch: Any) -> None:
+    """One subscription census pass on this module's root (``subscription_census.duty_pass``; never raises)."""
+    from ouroboros.subscription_census import duty_pass
+    duty_pass(lambda: _stop_requested(stop_event), latch, root=DATA_DIR)
 
 
 @contextmanager
@@ -205,6 +214,9 @@ def _run_terminal_duty(drive_root: pathlib.Path, step: str, latch: Any,
                 drive_root, REPO_DIR, startup=False, owner_liveness=queue.task_settlement_liveness,
                 claim_guard=queue.task_settlement_interlock, stop_requested=lambda: _stop_requested(stop_event),
                 event_queue=workers.get_event_q(create=False))
+        elif step == "wal_checkpoint_look":  # the lane's own look reads the WAL logs' backlog (store_checkpoint)
+            from ouroboros.maintenance import child
+            child.request(lane="checkpoint")
         else:
             raise ValueError(f"unknown terminal duty: {step}")
         _step_recovered(step)
@@ -260,8 +272,9 @@ def _step_recovered(step: str) -> None:
 
 # Memory only: each latched off-loop pass's thread, start and stall-journal flag.
 # After its own cadence from START, a held latch records host_duty_stall with the
-# duty and current stack line; completion records host_duty_stall_end. Neither the
-# loop deadline nor the previous completion marker measures this pass's duration.
+# duty and current stack line; completion records host_duty_stall_end; the display-projection
+# duty writes both, in order, and after its last pass a duty that ends writes its own (``display_projections``).
+# Neither the loop deadline nor the previous completion marker measures this pass's duration.
 _DUTIES: Dict[int, Dict[str, Any]] = {}
 
 
@@ -269,46 +282,21 @@ def _duty_busy(latch: Any, cadence_sec: float) -> None:
     duty = _DUTIES.get(id(latch))
     if duty is None or duty["alerted"] or time.time() - duty["since"] < cadence_sec:
         return
-    duty["alerted"] = True
     from ouroboros.server_liveness import _loop_thread_stack
-    from supervisor.state import append_jsonl
 
-    flags: Dict[str, Any] = {}
-    stack = _loop_thread_stack(duty["ident"], facts=flags)
-    running = round(time.time() - duty["since"], 1)
-    log.warning("Off-loop duty %s has run %.0fs, past its %.0fs cadence; its thread is at: %s",
-                duty["name"], running, cadence_sec, stack[-1] if stack else "(stack unavailable)")
-    try:
-        append_jsonl(DATA_DIR / "logs" / "supervisor.jsonl", {
-            "ts": utc_now_iso(), "type": "host_duty_stall", "duty": duty["name"], "running_sec": running,
-            "cadence_sec": cadence_sec, **flags, **({"stack": stack} if stack else {})})
-    except Exception:
-        log.debug("host_duty_stall row failed", exc_info=True)
-    try:
-        from ouroboros.update_generation_facts import observe_duty_overrun
-
-        observe_duty_overrun(duty["name"])  # once per alerted pass: the after-update facts count it
-    except Exception:
-        log.debug("generation duty observation failed", exc_info=True)
+    flags: Dict[str, Any] = {}  # the stack at detection, read from memory: no disk on this loop
+    display_projections.journal_duty_stall(duty, cadence_sec, _loop_thread_stack(duty["ident"], facts=flags), flags)
 
 
 def _duty_ended(latch: Any, duty: Dict[str, Any]) -> None:
-    """Close THIS pass's duty. The pass released its latch before this runs, so the next pass
-    may already have registered its own entry: that one is put back, never dropped (it holds
-    the latch, so nothing registers again meanwhile)."""
+    """Close THIS pass's duty (the display projections' pass queued its closing row itself, still
+    holding its latch). The pass released its latch before this runs, so the next pass may already
+    have registered its own entry: that one is put back, never dropped (it holds the latch, so
+    nothing registers again meanwhile)."""
     current = _DUTIES.pop(id(latch), None)
     if current is not None and current is not duty:
         _DUTIES.setdefault(id(latch), current)
-    if not duty["alerted"]:
-        return
-    from supervisor.state import append_jsonl
-
-    try:
-        append_jsonl(DATA_DIR / "logs" / "supervisor.jsonl", {
-            "ts": utc_now_iso(), "type": "host_duty_stall_end", "duty": duty["name"],
-            "running_sec": round(time.time() - duty["since"], 1)})
-    except Exception:
-        log.debug("host_duty_stall_end row failed", exc_info=True)
+    display_projections.journal_duty_stall_end(duty)
 
 
 def _start_maintenance_thread(latch: Any, name: str, target: Any, args: tuple) -> bool:
@@ -336,13 +324,13 @@ def _start_maintenance_thread(latch: Any, name: str, target: Any, args: tuple) -
 
 
 def _periodic_supervisor_maintenance(
-    last_custody_reap: list, last_review_reconcile: list, *, stop_event: Any = None,
+    last_custody_reap: list, last_review_reconcile: list, *, stop_event: Any = None, ctx: Any = None,
 ) -> None:
     """Throttled upkeep on the supervisor tick, nothing history-sized inline (INV-24).
     A tick starts the schedule duty when a pass is due (``schedule_time.pass_due``)
-    and its previous pass ended;
-    the 20 s cadence independently starts cancel, delivery, question, notice, usage and synthesis duties,
-    plus the held-Continue re-check while a pending Continue waits under its writer hold, and owes the
+    and its previous pass ended; the 20 s cadence independently starts cancel, delivery,
+    question, notice, usage and synthesis duties and the WAL checkpoint lane's look, plus the
+    held-Continue re-check while a pending Continue waits under its writer hold, and owes the
     owner-Pause look (started by the tick that finds it owed, or that a member transition marked); every 600 s
     the custody block (reaping, delegated runs, the engine's route-health facts, then the working copies'
     retirers); every 300 s the reconcile
@@ -351,7 +339,9 @@ def _periodic_supervisor_maintenance(
     whose latch is still held journals the duty's stall once, with its thread's stack (``_duty_busy``).
     ``stop_event`` is the loop's per-generation token: both long passes stop mutating
     once it closes. History-sized work is the maintenance child's (``ouroboros/maintenance.py``):
-    a process's first tick, or a job scheduled since (``owed``), reserves its slot here."""
+    a process's first tick, or a job scheduled since (``owed``), reserves its slot here. Last, the
+    display projections the loop's event context ``ctx`` marked, and the stall rows this tick queued,
+    go to their duty (``dispatch_display_projections``)."""
     if _stop_requested(stop_event):
         return
     now = time.time()
@@ -388,6 +378,13 @@ def _periodic_supervisor_maintenance(
                                           (pathlib.Path(DATA_DIR), duty.name, duty.latch, stop_event))
             else:
                 _duty_busy(duty.latch, BODY_MAINTENANCE_INTERVAL_SEC)
+    try:  # once a remote session holds a permission, it renews on its own light rhythm, never behind a transfer
+        from ouroboros.remote_deadline import ensure_renewer
+        ensure_renewer()  # a listing of the live records' index each tick, never the sessions' history
+    except Exception:
+        import logging
+
+        logging.getLogger(__name__).warning("Remote permission renewal could not start", exc_info=True)
     # The host accepts a saved cold request while its actor is still RUNNING;
     # waiting for the park event would make release and acceptance wait on each other.
     from supervisor.active_activity import get_direct_activity_registry
@@ -398,6 +395,10 @@ def _periodic_supervisor_maintenance(
         _LAST_COLD_CUSTODY_SWEEP[0] = now
         _start_maintenance_thread(_COLD_CUSTODY_SWEEP_LOCK, "cold-custody", _run_cold_custody,
                                   (stop_event, _COLD_CUSTODY_SWEEP_LOCK))
+    from ouroboros.subscription_census import dispatch  # its own clock; running or direct actors, never a pending-only queue
+    dispatch(now, bool(queue.RUNNING or get_direct_activity_registry().actors()), _CENSUS_SWEEP_LOCK, DATA_DIR,
+             lambda: _start_maintenance_thread(_CENSUS_SWEEP_LOCK, "subscription-census", _run_census_duty,
+                                               (stop_event, _CENSUS_SWEEP_LOCK)), _duty_busy)
     # A cheap scheduling hint. The off-loop owner re-reads the exact fences and reads
     # nothing for a tree at rest; a network stop must never run on the assignment tick.
     from supervisor.owner_pause_control import settlement_look_owed
@@ -422,7 +423,7 @@ def _periodic_supervisor_maintenance(
                                            (last_review_reconcile, stop_event, latch)):
             last_review_reconcile[0] = time.time()  # a start that failed still waits out a cadence
     from ouroboros.maintenance import child as maintenance_child
-    if maintenance_child.owed():  # a process's first look, or a job scheduled since: reserve the slot only
+    if maintenance_child.owed():  # a process's first look, or a job scheduled since: reserve the owed lanes only
         _tick_maintenance_child()
     # When a pass has something new to decide (a due instant, a table write, rows waiting on other
     # facts: ``schedule_time.pass_due``), never merely per tick; a pass still running skips this one.
@@ -434,6 +435,14 @@ def _periodic_supervisor_maintenance(
                                   (stop_event, _SCHEDULE_SWEEP_LOCK))
     else:
         _duty_busy(_SCHEDULE_SWEEP_LOCK, BODY_MAINTENANCE_INTERVAL_SEC)
+    dispatch_display_projections(ctx)
+
+
+def dispatch_display_projections(ctx: Any = None) -> None:
+    """Start the display-projection pass when it has work (``display_projections.dispatch``): its snapshot
+    is taken on the calling thread, the loop's, at each tick's end (the exit's last pass: ``drain``); the
+    pass finds its watchdog entry here to queue its own closing row before it releases its latch."""
+    display_projections.dispatch(ctx, _start_maintenance_thread, _duty_busy, lambda latch: _DUTIES.get(id(latch)))
 
 
 def _run_periodic_custody_sweep(stop_event: Any = None, latch: Any = None) -> None:
@@ -566,7 +575,7 @@ def _reconcile_delegated_runs(running_task_ids: Any, *, stop_event: Any = None, 
             gateway_factory=lambda: (read_owned_gateway() if _stop_requested(stop_event)
                                      else ensure_owned_gateway(admission_wait_sec=0)),
             recoverable_handles=recoverable_handles(DATA_DIR) | continuation_handles(DATA_DIR, continued),
-            replay_pending=running, observe_pending=running, remote_engines=remote_engines,
+            replay_pending=running, observe_pending=running, remote_engines=remote_engines, attach_remote=running,
         )
         if outcomes:
             log.info("Delegated-run reconciliation handled %d orphan(s): %s", len(outcomes), outcomes)
@@ -1129,7 +1138,9 @@ def _run_periodic_reconcile_sweep(marker: list, stop_event: Any = None, latch: A
         except Exception as exc:  # the drive retirer's own fact; the sweep step still records its failure
             _retirer_threw("drive_settlement", "Drive custody pass failed", exc)
             raise
-        if not _stop_requested(stop_event):  # history-sized named jobs: the one maintenance child, never here
+        if not _stop_requested(stop_event):  # history-sized named jobs: the maintenance children, never here
+            from ouroboros.maintenance import child
+            child.request(retry=True)  # both lanes owe a look; trash retries unchanged entries atomically
             _tick_maintenance_child()
         _step_recovered("reconcile_sweep")
     except Exception:
@@ -1140,12 +1151,13 @@ def _run_periodic_reconcile_sweep(marker: list, stop_event: Any = None, latch: A
 
 
 def _tick_maintenance_child() -> None:
-    """The maintenance dispatcher: reserve the one child slot (``ouroboros/maintenance.py``); its
-    thread reads the job facts and spawns the child only when one is due."""
+    """The maintenance dispatcher: reserve each owed lane's child slot (``ouroboros/maintenance.py``); a lane's
+    thread reads the job facts and spawns its child only when one is due. No argument: the supervisor's patched
+    stand-ins and the cost contract call it bare, and a lane no producer asked for reserves no look."""
     from ouroboros.config import REPO_DIR
     from ouroboros.maintenance import child
 
-    child.tick(pathlib.Path(DATA_DIR), pathlib.Path(REPO_DIR))
+    child.tick(pathlib.Path(DATA_DIR), pathlib.Path(REPO_DIR), owed_only=True)
 
 
 class HostDuty(NamedTuple):
@@ -1174,6 +1186,7 @@ HOST_DUTIES: Tuple[HostDuty, ...] = (
     HostDuty("pause_notice_replay", _PAUSE_NOTICE_SWEEP_LOCK, _run_terminal_duty),
     HostDuty("abandoned_usage_reconciliation", _USAGE_SWEEP_LOCK, _run_terminal_duty),
     HostDuty("post_task_synthesis_recovery", _SYNTHESIS_SWEEP_LOCK, _run_terminal_duty),
+    HostDuty("wal_checkpoint_look", _WAL_CHECKPOINT_LOOK_LOCK, _run_terminal_duty),
     HostDuty("held_continuation_recheck", _CONTINUATION_SWEEP_LOCK, _run_terminal_duty),
     HostDuty("owner_pause_settlement", _OWNER_PAUSE_SWEEP_LOCK, _run_terminal_duty),
     HostDuty("cold-custody", _COLD_CUSTODY_SWEEP_LOCK, _run_cold_custody),
@@ -1181,8 +1194,10 @@ HOST_DUTIES: Tuple[HostDuty, ...] = (
     HostDuty("reconcile-maintenance", _RECONCILE_SWEEP_LOCK, _run_periodic_reconcile_sweep),
     HostDuty("maintenance-child", None, _tick_maintenance_child),
     HostDuty("schedule-admission", _SCHEDULE_SWEEP_LOCK, _run_schedule_duty),
+    HostDuty("subscription-census", _CENSUS_SWEEP_LOCK, _run_census_duty),
+    HostDuty(display_projections.DUTY_NAME, display_projections.LATCH, display_projections.project),
 )
-TWENTY_SECOND_DUTIES = HOST_DUTIES[:6]  # the one cadence stamped by _LAST_CANCEL_INTENT_SWEEP
+TWENTY_SECOND_DUTIES = HOST_DUTIES[:7]  # the one cadence stamped by _LAST_CANCEL_INTENT_SWEEP
 
 
 def host_duty(name: str) -> HostDuty:
@@ -1200,6 +1215,17 @@ def settlement_verdicts(root: pathlib.Path) -> Dict[str, Any]:
     with store.open_store(root, write=False) as txn:
         value = txn.meta(SETTLEMENT_VERDICTS)
     return {key: dict(item) for key, item in value.items() if isinstance(item, dict)} if isinstance(value, dict) else {}
+
+
+def _young_counted(report: Dict[str, Any]) -> Dict[str, Any]:
+    """A layout's prune report as the pass's event carries it: a copy with every field as returned, except that
+    the drives still inside the retention term (the rule, not a hold) leave ``skipped`` for
+    ``younger_than_retention_count``, so the row no longer grows with every young drive on every pass (#3237)."""
+    out = {**report, "younger_than_retention_count": 0}
+    if isinstance(report.get("skipped"), list):
+        out["skipped"] = [item for item in report["skipped"] if item.get("reason") != "younger_than_retention"]
+        out["younger_than_retention_count"] = len(report["skipped"]) - len(out["skipped"])
+    return out
 
 
 def _run_drive_custody_pass(stop_event: Any = None) -> None:
@@ -1287,7 +1313,8 @@ def _run_drive_custody_pass(stop_event: Any = None) -> None:
                 if skipped.get("reason") not in ("younger_than_retention", "custody_unchanged"):
                     holds.note(skipped.get("reason"), task_id)
         maintenance_jobs.record_pass(root, "drive_settlement", {**maintenance_jobs.pass_report(released, holds, errors),
-                                                                "headless": reports["headless"], "direct": reports["direct"],
+                                                                "headless": _young_counted(reports["headless"]),
+                                                                "direct": _young_counted(reports["direct"]),
                                                                 "mailboxes": mailboxes}, event="headless_task_drive_prune")
 
 
@@ -1438,6 +1465,8 @@ def _run_startup_task_recovery(
     no-provider lifespan calls it without spawning anything. There is no racing
     lifespan recovery once a supervisor can run. Unknown/live prior ownership
     defers the destructive work, without waiting or resurrecting a model task.
+    A completed pass then resumes the replies a restart left owed to linked
+    Ouroboroses (``server_boot.resume_peer_replies``); a deferred one leaves them owed.
     """
     report = {"recovered": [], "unresolved": [], "protected": [], "errors": []}
     if skip_live_data:
@@ -1512,4 +1541,7 @@ def _run_startup_task_recovery(
         report["unresolved"].append("*")
         report["errors"].append("unknown_obligations_unavailable")
         log.warning("Startup repair gaps unavailable; destructive pruning remains deferred", exc_info=True)
+    from ouroboros.server_boot import resume_peer_replies
+
+    resume_peer_replies(drive_root)  # their producers are reconciled above
     return report

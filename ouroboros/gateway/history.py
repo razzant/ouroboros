@@ -12,40 +12,52 @@ frontier (``<stream>_importing``) and older pages also leave it false.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import pathlib
+from functools import cache
 from typing import Any, Callable, Dict, Optional
-
-from starlette.requests import Request
-from starlette.responses import Response
 
 from ouroboros import dialogue_store as ds
 from ouroboros.checkpoint_waits import wait_episode
+from ouroboros.chat_annotations import HistoryPageReceipts, owner_row_receipt as _user_annotation
 from ouroboros.chat_uploads import attachment_views
-from ouroboros.contracts.chat_id_policy import is_a2a_chat_id
+from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID, is_a2a_chat_id
+from ouroboros.dialogue_provenance import agent_note_text, declared_author
+from ouroboros.project_registry_recovery import recovery_notice
+from ouroboros.room_archive import registry_reservations
 from ouroboros.gateway._helpers import coerce_int
 from ouroboros.gateway.cost_breakdown import make_cost_breakdown_endpoint  # noqa: F401 — historical import path (router)
 from ouroboros.gateway.history_paging import (
-    HistoryCursorError, deferred_before, delivered_history_gaps, history_page_coverage, history_page_tokens, progress_quota_predicate,
-    replay_evidence_rows, room_lens, room_view_fingerprint, select_history_page, latest_arrival, notes_stamp, parse_around,
+    HistoryCursorError, RegistryUnavailable, deferred_before, delivered_history_gaps, history_page_coverage, history_page_tokens, progress_quota_predicate,
+    replay_evidence_rows, room_lens, room_view_fingerprint, select_history_page,
+    latest_arrival, notes_stamp, parse_around, QUESTION_EVIDENCE_KINDS, QUESTION_HISTORY_KINDS,
     chat_quota_predicate, IMPORTING, PROJECTION_FAILED, _PROBE_ROWS, _RECENT_WINDOW_BYTES, _RECENT_WINDOW_ROWS,
 )
 from ouroboros.gateway.history_deliveries import delivery_fields
+from ouroboros.gateway.history_live import LIVE
+from ouroboros.gateway.history_response import make_history_endpoint
 from ouroboros.cost_projection import carry_cost_meta, live_root_cost_projection
-from ouroboros.outcomes import normalize_outcome_axes
-from ouroboros.history_retention import retention_summary
+from ouroboros.host_notice import phrase, view as _notice_view
 from ouroboros.gateway.completion_gist import short_gist
 from ouroboros.post_task_checkpoint import post_task_synthesis_is_open
-from ouroboros.project_dialogue import ORIGIN_ADDRESSED_NOTICE_TYPES, ROUTING_RECEIPT_FIELDS, historical_terminal_projection
+from ouroboros.project_completion_facts import (
+    apply_current_ending, attach_current_outcomes, copy_task_summary_metadata as _copy_task_summary_metadata,
+    matches_history_attempt, matches_result_attempt, recorded_attempt, remember_terminal, same_attempt_ending,
+)
+from ouroboros.project_dialogue import ORIGIN_ADDRESSED_NOTICE_TYPES
 from ouroboros.room_appearances import frame_project, room_project
 from ouroboros.store import StoreError, StoreMigrating
-from ouroboros.subagent_messages import SUBAGENT_MESSAGE_FIELDS, delegated_activity_meta, executor_observation_meta, initiator_meta, subagent_message_meta
+from ouroboros.subagent_messages import SUBAGENT_MESSAGE_FIELDS, delegated_activity_meta, executor_observation_meta, show_requested_executor_route, subagent_message_meta
 from ouroboros.task_results import TASK_COST_META_FIELDS as _TASK_COST_META_FIELDS
-from ouroboros.utils import strip_markdown, utc_now_iso
+from ouroboros.utils import json_dumps_utf8, strip_markdown, utc_now_iso
 
 log = logging.getLogger(__name__)
+
+
+def notice_view(row):
+    live = LIVE.get()
+    return _notice_view(row) if live is None else _notice_view(row, lang=live["language"])
 
 # Hard cap on binding-backed origin rows synthesized per /api/chat/history
 # response (realistically 1-3 per project; the cap keeps the endpoint's
@@ -88,6 +100,8 @@ _PROGRESS_META_FIELDS = (
     "artifact_status",
     "outcome_axes",
     "reason_code",
+    "delegated_runs_unreconciled",  # the current custody debt, an explicit [] included (a stamped code is not live debt)
+    "peer_letter_card",  # a letter's card in the room of the work that wrote it (place_projection.letter_card_fact)
     "review_projection",
     "worker_saturation_warning",
     "model_execution",
@@ -98,6 +112,7 @@ _PROGRESS_META_FIELDS = (
     # Phase 6: the resolved delegated route (a harness id), so a replayed
     # bubble keeps its executor chip instead of losing it on reload.
     "executor_route",
+    "requested_executor_route",  # the executor the delegation selected, so a queued card keeps it on reload
     # Recorded coordinator facts only; missing facts stay absent without result enrichment.
     "parent_cognitive_route", "coordinator_route", "use_local_model",
     "coordinator_billing", "coordinator_provenance",
@@ -113,12 +128,12 @@ _PROGRESS_META_FIELDS = (
     # A duplicate lifecycle call is a typed pointer/ack, not a task. Preserve
     # the pointer on reload while its outer task_id stays empty.
     "lifecycle_pointer",
-    "initiator", "continue_requester",  # the turn's origin label (a consciousness wake-up); who asked for its Continue
+    "initiator", "continue_requester", "place_origin",  # the turn's origin label (a consciousness wake-up; a place's work: where from and why); who asked for its Continue
     # The frame's voice: a replayed host note (or the model's display reasoning) must
     # stay what it was, or a reload would hand the card title back to a line live refused it.
     "narration", "reasoning", "spoken",
     "card_row", "card_row_id", "card_row_revision",
-    "checkpoint_kind", "episode_id", "phase", "elapsed_sec",
+    "checkpoint_kind", "episode_id", "phase", "elapsed_sec", "service_stop",
 )
 
 _SKILL_REVIEW_STRING_FIELDS = (
@@ -133,36 +148,44 @@ _SKILL_REVIEW_INT_FIELDS = ("review_round", "snapshot_attempt")
 _SKILL_REVIEW_BOOL_FIELDS = ("snapshot_revised",)
 
 
+def _skill_review_fields(source: Dict[str, Any], *, present_only: bool = False) -> Dict[str, Any]:
+    from ouroboros.review_execution_projection import normalize_review_executions
+
+    specs = ((_SKILL_REVIEW_STRING_FIELDS, lambda v: str(v or "")),
+             (_SKILL_REVIEW_INT_FIELDS, lambda v: coerce_int(v, 0)), (_SKILL_REVIEW_BOOL_FIELDS, bool))
+    fields = {key: cast(source.get(key)) for keys, cast in specs for key in keys if not present_only or key in source}
+    fields["executions"] = normalize_review_executions(source.get("executions"))
+    return fields
+
+
 def _stored_chat_id(value: Any, default: int = 1) -> int:
     """Coerce a stored route while preserving explicit panel chat zero."""
-    if value is None or value == "":
-        return int(default)
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return int(default)
+    return coerce_int(value, int(default))
 
 
 def _project_history_context(
     data_dir: pathlib.Path,
     thread_id: int,
     *, strict: bool = False,
-) -> tuple[set[int], list[dict], Dict[str, Any], Dict[str, int], Any, bool]:
+) -> tuple[set[int], list[dict], Dict[str, int], Any, bool]:
     """Read-only Project lenses and registry completeness, in the assembly worker.
 
     Preload bindings (the cursor fingerprint's explicit roots) and the room rule
     once per request; no per-row registry reads, no extra event-loop thread hops.
     ``strict`` (an exact row's destination) raises unreadable authority as StoreError.
     """
-    from ouroboros.projects_registry import reserved_project_chat_ids, readable_rooms, RoomResolver, all_task_bindings
+    from ouroboros.projects_registry import readable_rooms, RoomResolver, all_task_bindings
 
-    try:
-        project_chat_ids, classified = reserved_project_chat_ids(data_dir, strict=True), True
-    except Exception:  # the rooms its readable rows name are still Projects; any other is unknown
-        # One lenient read decides: unread or lost, Main's rows are unknown; the rooms it named stay Projects.
-        if strict or ((project_chat_ids := readable_rooms(data_dir)) is None and thread_id == 1):
-            raise StoreError("Project registry unavailable") from None
-        project_chat_ids, classified = project_chat_ids or set(), False
+    # The archive's own readiness answer: importing raises StoreMigrating, an unconfirmed profile StoreError.
+    reserved = registry_reservations(data_dir)
+    classified = reserved is not None
+    # Unclassified, the rooms its readable rows name are still Projects; any other is unknown.
+    project_chat_ids = reserved if classified else readable_rooms(data_dir) or set()  # logs a lost registry once
+    if not classified:
+        if thread_id == WEB_UI_CHAT_ID:  # Main needs the full set of reservations
+            raise RegistryUnavailable("Project registry unavailable")
+        if strict:
+            raise StoreError("Project registry unavailable")
     try:
         rooms = RoomResolver(data_dir, strict=strict)
     except ValueError:
@@ -177,52 +200,39 @@ def _project_history_context(
             if strict:
                 raise StoreError("Project origins unavailable") from None
             log.debug("Failed to load canonical Project source refs", exc_info=True)
-    try:
-        from ouroboros.project_dialogue import latest_chat_annotations
-
-        annotations = latest_chat_annotations(data_dir)
-    except Exception:
-        annotations = {}
-    return project_chat_ids, source_refs, annotations, all_task_bindings(data_dir), rooms, classified
+    return project_chat_ids, source_refs, all_task_bindings(data_dir), rooms, classified
 
 
-def _user_annotation(
-    role: str,
-    client_message_id: str,
-    annotations: Dict[str, Any],
-) -> Optional[Dict[str, Any]]:
-    annotation = annotations.get(client_message_id)
-    if role != "user" or not isinstance(annotation, dict):
-        return None
-    # The live frame's fields, so a reload paints what the frame did (#968), plus the row's `detail`.
-    return {key: annotation[key] for key in (*ROUTING_RECEIPT_FIELDS, "detail") if key in annotation}
-
-
-def _origin_fallback_rows(data_dir, thread_id: int, human_tail: list) -> list:
-    """Binding-backed context absent from this physical page, with disclosed cap.
-
-    The immutable source ref links it to canonical adoption, never ts alone; a
-    copy with recorded attachments renders as its row does (views, source, mark).
-    """
-    from ouroboros.project_dialogue import project_origin_rows
+def _origin_fallback_rows(data_dir, thread_id: int, human_tail: list, receipts=None, quotes=None) -> list:
+    """Render missing bound origins by source ref, with their files, receipt, question quote and any coverage gaps."""
+    from ouroboros.project_dialogue import opening_words, project_origin_rows
     from ouroboros.chat_references import origin_projection
 
-    origin_rows = project_origin_rows(data_dir, thread_id)
-    if not origin_rows:
-        return []
-    emitted_ids = {
-        str(m.get("client_message_id") or "")
-        for m in human_tail
-        if m.get("role") == "user" and m.get("client_message_id")
-    }
+    gaps = set()
+    origin_rows = project_origin_rows(data_dir, thread_id, gaps=gaps)
     emitted_origins = {m.get("origin_id") for m in human_tail if m.get("origin_id")}
     synthesized: list = []
+    omission = {
+        "role": "system", "ts": "", "is_progress": False, "system_type": "origin_omission",
+        "markdown": False, "source": "", "sender_label": "", "sender_session_id": "",
+        "client_message_id": "", "task_id": "",
+    }
     for index, row in enumerate(origin_rows):
         ref = row.get("ref") or {}
         cmid = str(ref.get("client_message_id") or "")
-        if (cmid and cmid in emitted_ids) or row["origin_id"] in emitted_origins:
+        if row["origin_id"] in emitted_origins:
             continue
+        # A retained copy can wear its exact receipt even if the physical row is gone.
+        original_chat = ref.get("chat_id") if type(ref.get("chat_id")) is int else None
+        from ouroboros.chat_chain import format_address
+        projection = origin_projection(data_dir, ref, thread_id, quotes, typed=row.get("source_input"))
+        address = format_address(ref) if ref.get("row_sha256") else projection.get("row_address", "")
+        annotation = None
+        if address and receipts is not None:
+            receipts.include_origin(cmid, origin_rows, index)
+            annotation = _user_annotation("user", cmid, receipts.rows, original_chat, address)
         synthesized.append({
+            **({"chat_id": original_chat} if original_chat is not None else {}),
             "text": str(row.get("text") or ""),
             "role": "user",
             "ts": str(ref.get("ts") or ""),
@@ -233,39 +243,31 @@ def _origin_fallback_rows(data_dir, thread_id: int, human_tail: list) -> list:
             "sender_label": "",
             "sender_session_id": "",
             "client_message_id": cmid,
+            **({"chat_annotation": annotation} if annotation is not None else {}),
             "task_id": "",
             "origin_projected": True,
-            "origin_id": row["origin_id"], **origin_projection(data_dir, ref),
+            "origin_id": row["origin_id"], **projection,
+            **({"source_row_address": address} if address else {}),
             **({"attachments": attachment_views(row["attachments"], data_dir)} if row.get("attachments") else {}),
             **({"text_placeholder": True} if row.get("text_placeholder") is True else {}),
+            **({"opening_input_kind": opening_words(row)["source"]} if row.get("source_input") else {}),
         })
         if len(synthesized) >= _ORIGIN_SYNTH_CAP:
-            omitted = sum(
-                1 for later in origin_rows[index + 1:]
-                if str(((later.get("ref") or {}).get("client_message_id")) or "")
-                not in emitted_ids
-            )
+            omitted = sum(later["origin_id"] not in emitted_origins for later in origin_rows[index + 1:])
             if omitted:
-                synthesized.append({
-                    "text": (
-                        f"⚠️ OMISSION NOTE: {omitted} more archived project origin "
-                        "message(s) not rendered; full copies live in "
-                        "state/project_task_bindings.json (source_text)."
-                    ),
-                    "role": "system", "ts": str(ref.get("ts") or ""),
-                    "is_progress": False, "system_type": "origin_omission",
-                    "markdown": False, "source": "", "sender_label": "",
-                    "sender_session_id": "", "client_message_id": "",
-                    "task_id": "",
+                text, said = phrase("origin_omission", "{n} more archived Project start message(s) are not shown here; their "
+                                    "full copies are kept.", details="state/project_task_bindings.json (source_text)", n=omitted)
+                synthesized.append({  # where they are kept is its notice's detail (DESIGN principle 7)
+                    "text": text, **notice_view({"text": text, **said}), **omission, "ts": str(ref.get("ts") or ""),
                 })
             break
+    synthesized.extend({"text": gap, **omission} for gap in sorted(gaps))
     return synthesized
 
 
 def _recent_entries(root: pathlib.Path, stream: str, want: int, counts) -> list:
-    """The stream's newest rows until ``want`` counted ones and at least the recent window, oldest
-    first (the private helpers' legacy call shape, without a room lens or stored identities: the
-    whole stream newest first through the store, as the rotated-file read answered)."""
+    """Newest rows through the recent window and ``want`` counted entries, oldest first; legacy private-helper shape.
+    No room lens or stored identities: read the stream newest first through the store, as the rotated-file read did."""
     entries, before, counted, seen = [], None, 0, 0
     while counted < want or (len(entries) < _RECENT_WINDOW_ROWS and seen < _RECENT_WINDOW_BYTES):
         rows = ds.newest(root, stream, limit=_PROBE_ROWS, before=before)
@@ -285,38 +287,7 @@ def _recent_entries(root: pathlib.Path, stream: str, want: int, counts) -> list:
 def _history_identity(entry):
     from ouroboros.chat_references import projection_fields
     return {**({"row_address": entry["row_address"]} if entry.get("row_address") else projection_fields(entry)),
-            **{key: entry[key] for key in ("history_id", "history_position", "reply_to", "relay", "reply_to_relay", "room_revisions") if key in entry}}
-
-
-def _copy_task_summary_metadata(rec: Dict[str, Any], entry: Dict[str, Any]) -> None:
-    """Copy terminal chat facts for task summaries."""
-    if entry.get("type") != "task_summary":
-        return
-    rec.update({key: entry[key] for key in ("wake_silent", "quiet_effective") if type(entry.get(key)) is bool})
-    for key in ("model_execution", "review_projection", "history_retention", "terminal_time", "cancel_origin"):
-        if isinstance(entry.get(key), dict):
-            rec[key] = dict(entry[key])
-    for key in ("suggested_name", "wake_summary", "schedule_name", "target_label"):
-        if entry.get(key): rec[key] = str(entry[key])
-    for key in ("tool_calls", "rounds", "tool_errors", "routing_tool_calls", "completion_tool_calls"):
-        if key in entry:
-            rec[key] = None if entry[key] is None else int(entry[key])
-    if "tool_call_counts" in entry:
-        rec["tool_call_counts"] = dict(entry["tool_call_counts"]) if isinstance(entry["tool_call_counts"], dict) else None
-    # The row's own direct-turn fact (pruned-result fallback; the persisted
-    # result overrides it) and the typed routing action as `addressing_only`.
-    if "_is_direct_chat" in entry:
-        rec["_is_direct_chat"] = bool(entry["_is_direct_chat"])
-    if entry.get("typed_routing_action"):
-        rec["addressing_only"] = str(entry["typed_routing_action"])
-    rec["outcome_axes"] = normalize_outcome_axes(entry)
-    if "reason_code" in entry:
-        rec["reason_code"] = str(entry.get("reason_code") or "")
-    # Row cost is a fallback; persisted result truth overrides it. ABI-3
-    # converts legacy pairs deprecated-wins, exposing only honest names.
-    rec.update(carry_cost_meta(entry))
-    # Live-card axes/origin are row fallbacks; persisted task_results override them.
-    rec.update({key: entry[key] for key in ("outcome_phase", "outcome_final", "initiator", "continue_requester") if key in entry})
+            **{key: entry[key] for key in ("history_id", "history_position", "reply_to", "relay", "reply_to_relay", "room_revisions", "reply_excerpt_disabled", "reply_author_label") if key in entry}}
 
 
 _READS = ("task_reads",)  # the request's batch reader inside its result cache (never a task id)
@@ -350,6 +321,8 @@ def _annotate_terminal_task_truth(
     deferred_lineage: Optional[set] = None,
     evidence_anchors: Optional[dict] = None,
     evidence_scope: Optional[Callable[[str], bool]] = None,
+    ending_rows: Optional[dict] = None,
+    exact_row: str = "",  # the history id of the row an exact ``around`` read lands on
 ) -> None:
     """Project task truth AFTER quotas, paying only for represented/current tasks.
 
@@ -359,19 +332,21 @@ def _annotate_terminal_task_truth(
     """
 
     try:
-        from ouroboros.late_review_marks import late_current_outcome
-        from ouroboros.project_dialogue import outcome_phase
+        from ouroboros.owner_continue import continuation_offer
         from ouroboros.projects_registry import task_presentation_name
         from ouroboros.task_status import FINAL_STATUSES
 
         cache = result_cache if result_cache is not None else {}
-        progress_task_ids, summary_task_ids, result_task_ids = set(), set(), set()
+        ending_rows = {} if ending_rows is None else ending_rows
+        summary_anchors, child_row_task_ids = set(), set()
+        result_task_ids = set(ending_rows)
         from ouroboros.tool_call_log import replay_evidence_for_tasks
 
         # Carriers are host projections after physical selection, not synthetic
         # conversation. A user's row keeps its authorship and physical identity.
         represented, tool_counts = {}, {}
-        carriers = {}
+        latest_progress_by_task, summaries, plain_finals = {}, {}, {}
+        letter_only_tasks = set()  # tasks whose only progress rows in this page are letter cards (never carriers)
         for message in combined:
             task_id = str(message.get("task_id") or "")
             if not task_id or message.get("system_type") in ("project_question_pointer", *ORIGIN_ADDRESSED_NOTICE_TYPES):
@@ -380,17 +355,33 @@ def _annotate_terminal_task_truth(
             # notice and lifecycle rows); tool evidence follows the task's own route.
             if evidence_scope is None or evidence_scope(task_id):
                 represented.setdefault(task_id, str(message.get("ts") or ""))
+            if message.get("system_type") == "subagent_admission_notice":
+                # A parent-addressed refusal carries its own request, not the result of a task with that child id.
+                continue
             if type(message.get("tool_calls")) is int:
                 tool_counts[task_id] = max(tool_counts.get(task_id, 0), message["tool_calls"])
             progress, summary = bool(message.get("is_progress")), message.get("system_type") == "task_summary"
-            if progress:
-                progress_task_ids.add(task_id)
             if summary:
-                summary_task_ids.add(task_id)
+                summary_anchors.add(task_id)
+            if str(message.get("delegation_role") or "").lower() == "subagent":
+                child_row_task_ids.add(task_id)
             if progress or summary or message.get("role") in {"assistant", "system"}:
                 result_task_ids.add(task_id)
-            if progress or summary:
-                carriers[task_id] = message
+            if summary:
+                ending_rows.setdefault(task_id, []).append(message)
+                latest = summaries
+            elif progress and message.get("peer_letter_card"):  # a letter's card: its own row, never the task's carrier
+                letter_only_tasks.add(task_id)
+                continue
+            elif progress:
+                latest = latest_progress_by_task
+            elif message.get("role") == "assistant" and not message.get("system_type") and not message.get("msg_type"):
+                latest = plain_finals
+            else:
+                continue
+            if str(message.get("ts") or "") >= str(latest.get(task_id, {}).get("ts") or ""):
+                latest[task_id] = message
+        carriers = {**latest_progress_by_task, **summaries}
         # A parent anchored by its child's row carries that row's ts; a census anchor has none.
         for task_id, ts in (evidence_anchors or {}).items():
             represented.setdefault(task_id, ts)
@@ -411,16 +402,32 @@ def _annotate_terminal_task_truth(
             # do. A parent anchored by its child's row is always carried (zero tools included): never a bare shell (A5).
             incomplete = (coverage.get("gaps") or max(known_calls, coverage.get("matched", 0)) > coverage.get("shown", 0))
             if task_id not in carriers and (evidence.get("observations") or evidence.get("legacy", {}).get("calls")
-                                            or incomplete or (evidence_anchors or {}).get(task_id)):
+                                            or incomplete or (evidence_anchors or {}).get(task_id)
+                                            or task_id in letter_only_tasks):
                 carrier = {"task_id": task_id, "ts": represented[task_id], "role": "system",
                            "system_type": "task_evidence", "text": "", "is_progress": False, "narration": False}
+                # This new row presents the current result; it is not a stamp on a physical history row.
+                if (attempt := recorded_attempt(result)) is not None:
+                    carrier["task_attempt"] = attempt
                 combined.append(carrier)
                 carriers[task_id] = carrier
                 result_task_ids.add(task_id)
-            if task_id in carriers:
-                carriers[task_id]["tool_evidence"] = evidence
-                if known_calls:
-                    carriers[task_id]["tool_calls"] = known_calls
+            if (carrier := carriers.get(task_id)) is not None:
+                carrier["tool_evidence"] = evidence
+                # The aggregate above is discovery/coverage for the whole task.
+                # In a numbered row only its own count or a matching result's
+                # count belongs to the attempt; a recorded null is not a hole.
+                if "tool_calls" not in carrier:
+                    observed, current = recorded_attempt(carrier), recorded_attempt(result)
+                    if observed == current and matches_result_attempt(carrier, current):
+                        count = (known_calls or None) if current is None else result.get("tool_calls")
+                        if type(count) is int and count >= 0:
+                            carrier["tool_calls"] = count
+        # On letter-only pages, use the evidence carrier for the task's own replay facts (cost, review, receipt).
+        for task_id in letter_only_tasks:
+            carrier = carriers.get(task_id)
+            if carrier is not None and task_id not in latest_progress_by_task:
+                latest_progress_by_task[task_id] = carrier
         terminal_status_by_task: Dict[str, str] = {}
         terminal_truth_by_task: Dict[str, Dict[str, Any]] = {}
         terminal_receipt_by_task: Dict[str, Dict[str, Any]] = {}
@@ -433,62 +440,47 @@ def _annotate_terminal_task_truth(
         unread_tasks: set = set()  # no answer from the store (``_load_terminal_result``'s {}): unknown, not absent
         for task_id in result_task_ids:
             result = _load_terminal_result(data_dir, task_id, cache)
+            endings = ending_rows.get(task_id, [])
+            if task_id not in summaries and (carrier := carriers.get(task_id) or plain_finals.get(task_id)):
+                endings = [*endings, carrier]
             if not result:
                 unread_tasks.add(task_id)
             if carriers.get(task_id, {}).get("system_type") == "task_evidence":
                 carriers[task_id]["_is_direct_chat"] = bool(result.get("_is_direct_chat"))
-            child_meta = subagent_message_meta(result, task_id=task_id)
-            if child_meta:
+            if child_meta := subagent_message_meta(result, task_id=task_id):
                 legacy_child_meta_by_task[task_id] = child_meta
             status = str(result.get("status") or "")
             checkpoint = result.get("root_phase_checkpoint")
-            synthesis = (
-                str(checkpoint.get("post_task_synthesis") or "")
-                if isinstance(checkpoint, dict) else ""
-            )
-            # An open post-task checkpoint is still finalizing, even with a stored final answer:
-            # plain roots may already say completed; split-drive roots stay scheduled/running until copy-back.
+            synthesis = checkpoint.get("post_task_synthesis") if isinstance(checkpoint, dict) else None
+            # An open post-task checkpoint still finalizes: plain roots may say completed; split-drive roots wait for copy-back.
             # Cancellation is terminal immediately; without a checkpoint the legacy semantics stand.
             checkpoint_open = post_task_synthesis_is_open(synthesis)
             if checkpoint_open and (status in {"completed", "failed"} or status not in FINAL_STATUSES):
                 finalizing_tasks.add(task_id)
             elif status in FINAL_STATUSES:
                 terminal_status_by_task[task_id] = status
-                if task_id in carriers and (current := late_current_outcome(data_dir, result)):
-                    carriers[task_id]["current_outcome"] = current  # children also need the stored revision on reload
             elif status:
                 unfinished_tasks.add(task_id)
                 if isinstance(result.get("review_overrides"), dict):
                     running_gate_by_task[task_id] = dict(result["review_overrides"])
-            if task_id in finalizing_tasks or task_id in terminal_status_by_task:
-                terminal_truth: Dict[str, Any] = {
-                    "outcome_axes": normalize_outcome_axes(result), "_is_direct_chat": bool(result.get("_is_direct_chat")),
-                    "outcome_phase": outcome_phase(result, {}), "outcome_final": task_id not in finalizing_tasks,
-                    **initiator_meta(result)}  # + the origin label, from the persisted metadata
-                for key in ("model_execution", "cancel_origin", "review_projection", "review_overrides"):
-                    if isinstance(result.get(key), dict):
-                        terminal_truth[key] = dict(result[key])
-                if isinstance(result.get("body_adoptions"), list):  # its settled adoptions, read beside its Reviews
-                    terminal_truth["body_adoptions"] = [dict(row) for row in result["body_adoptions"] if isinstance(row, dict)]
-                terminal_truth.update({key: str(result[key]) for key in ("wake_summary", "schedule_name") if result.get(key)})
-                if isinstance(result.get("delegated_runs_unreconciled"), list):  # the current debt (#1583)
-                    terminal_truth["delegated_runs_unreconciled"] = list(result["delegated_runs_unreconciled"])
-                retention = retention_summary(result)
-                rounds = ((result.get("loop_outcome") or {}).get("usage") or {}).get("total_rounds")
-                if type(rounds) is int and rounds >= 0:
-                    terminal_truth["rounds"] = rounds
-                if retention:
-                    terminal_truth["history_retention"] = retention
-                if result.get("reason_code"):
-                    terminal_truth["reason_code"] = str(result.get("reason_code") or "")
-                from ouroboros.owner_continue import continuation_offer
-
-                terminal_truth["continuation_offer"] = continuation_offer(result, task_id)
-                # Persisted cost truth overrides the row fallback via message.update().
-                # ABI-3 conversion resolves legacy pairs deprecated-wins and emits
-                # only honest names.
-                terminal_truth.update(carry_cost_meta(result))
-                terminal_truth_by_task[task_id] = terminal_truth
+            open_phase = "unfinished" if task_id in unfinished_tasks or not result else None
+            if task_id in finalizing_tasks:
+                open_phase = "finalizing"
+            # A receipt lookup may need the answer this compact view omitted. Bind that read to
+            # the same physical body. An overlaid replica needs its own recorded delivery identity.
+            reads = cache.get(_READS)
+            physical_id = result.get("task_id")
+            if reads and result.get("_result_text_present") and physical_id not in reads.replica_results:
+                result = {**result, "_history_write_seq": reads.versions.get(physical_id)}
+            has_ending = task_id in finalizing_tasks or task_id in terminal_status_by_task
+            offer = continuation_offer(result, task_id) if has_ending else None
+            current = attach_current_outcomes(endings, result, data_dir, offer=offer, open_phase=open_phase)
+            if has_ending or task_id in unfinished_tasks:
+                # An answered open result is its task's current truth too (its rows carry it with
+                # outcome_final False); an unread one stays unknown — no axis is invented for it.
+                terminal_truth_by_task[task_id] = same_attempt_ending(
+                    result, current, offer, final=has_ending and task_id not in finalizing_tasks)
+            if has_ending:
                 envelope = result.get("subagent_envelope")
                 evidence = (
                     envelope.get("execution_evidence")
@@ -511,108 +503,95 @@ def _annotate_terminal_task_truth(
             if suggested_name:
                 suggested_name_by_task[task_id] = suggested_name
             live = task_id in finalizing_tasks or (status and status not in FINAL_STATUSES)
-            if live and task_id in progress_task_ids:
+            if live and (progress := latest_progress_by_task.get(task_id)) and matches_result_attempt(progress, recorded_attempt(result)):
                 # Live/replay share the non-final subtree ceiling (#469);
                 # absent attributable rows remain unknown, never zero.
                 live_cost_by_task[task_id] = live_root_cost_projection(
                     task_id, result, {}, data_dir,
                 )
 
-        latest_progress_by_task: Dict[str, Dict[str, Any]] = {}
-        for message in combined:
-            task_id = str(message.get("task_id") or "")
-            if not task_id or not message.get("is_progress"):
-                continue
-            previous = latest_progress_by_task.get(task_id)
-            if previous is None or str(message.get("ts") or "") >= str(previous.get("ts") or ""):
-                latest_progress_by_task[task_id] = message
-
         # Answer first (agent_task_pipeline): a root's final is saved before its result is. Until the store
         # answers, its own status is a claim the saved nonterminal result refutes: its card holds Finalizing….
-        answered_unstored = {str(m.get("task_id") or "") for m in combined if not m.get("is_progress")
-                             and m.get("task_terminal_status") and str(m.get("task_id") or "") in unfinished_tasks}
+        answered_unstored = {m["task_id"] for m in combined if m.get("task_id") in unfinished_tasks and not m.get("is_progress")
+                             and m.get("task_terminal_status") and matches_history_attempt(m, recorded_attempt(cache[m["task_id"]]))}
         anchored = anchored_children or set()
+        # Keep the root's summary as its truth anchor; a child's card can settle from a later progress row.
+        summary_anchors.difference_update(anchored, legacy_child_meta_by_task, child_row_task_ids)
+        from ouroboros.merge_receipts import project_history_rows  # one receipt row of the page shows current truth
+        project_history_rows(data_dir, combined, lambda task_id: cache.get(task_id, {}).get("merge_receipts"),
+                             exact_row)
         for message in combined:
             task_id = str(message.get("task_id") or "")
-            if not task_id or message.get("system_type") in ("project_question_pointer", *ORIGIN_ADDRESSED_NOTICE_TYPES):
-                continue
+            if not task_id or message.get("peer_letter_card") or message.get("system_type") in (
+                    "subagent_admission_notice", "project_question_pointer", *ORIGIN_ADDRESSED_NOTICE_TYPES):
+                continue  # a letter's card carries only its own facts (place_projection), no task replay stamp
             if message.get("system_type") in {"project_started", "project_handoff"} and not message.get("task_name"):
                 message["task_name"] = task_presentation_name(  # a legacy row reuses this request's result read;
                     cache.get(task_id), fallback=message.get("project_name") or "Task")  # nameless: its Project
-            # Selected receipt events keep their physical identity, but show current task-result truth.
-            row_id = str(message.get("card_row_id") or "")
-            if message.get("card_row") == "reviews" and row_id.startswith("merge-receipt:"):
-                from ouroboros.merge_receipts import card_row_projection
-                try:
-                    receipt = next(r for r in cache.get(task_id, {}).get("merge_receipts", [])
-                                   if isinstance(r, dict) and row_id == f"merge-receipt:{r.get('receipt_id')}")
-                    revision = receipt.get("revision", 0)
-                    if type(revision) is not int or revision < int(message.get("card_row_revision") or 0):
-                        raise ValueError("canonical receipt revision unavailable")
-                    message.update(**card_row_projection(data_dir, receipt), card_row_revision=revision)
-                except (StopIteration, KeyError, TypeError, ValueError, AttributeError):
-                    message["text"] += "\nCurrent merge receipt unavailable; showing recorded event."
             if cache.get(task_id, {}).get("_history_result_absent"):
                 historical = (historical_terminals or {}).get(task_id)
-                if historical:
+                if historical and matches_history_attempt(message, historical.get("task_attempt")):
                     message["historical_terminal"] = dict(historical)
-            if message.get("system_type") == "task_model_wait":
+            truth = terminal_truth_by_task.get(task_id, {})
+            same_attempt = matches_history_attempt(message, recorded_attempt(cache.get(task_id, {})))
+            if same_attempt and message.get("system_type") == "task_model_wait":
                 if task_id in terminal_status_by_task:
                     message["task_terminal_status"] = terminal_status_by_task[task_id]
                 waits = cache.get(task_id, {}).get("model_waits")
                 if isinstance(waits, dict):
                     message["model_waits"] = waits
-            if str(message.get("system_type") or "") != "skill_review":
+            if same_attempt and message.get("system_type") != "skill_review":
                 for key, value in legacy_child_meta_by_task.get(task_id, {}).items():
                     message.setdefault(key, value)
-            # Every row of a finalizing task carries the typed phase so replay
-            # (progress cards AND the early final answer row) holds the card
-            # on "Finalizing…" instead of resolving it as done.
-            if task_id in finalizing_tasks:
-                message["task_phase"] = "finalizing"
-                message.update(terminal_truth_by_task[task_id])
-            elif task_id in answered_unstored:
-                message.pop("task_terminal_status", None)
+            is_summary = message.get("system_type") == "task_summary"
+            early = task_id in finalizing_tasks or task_id in answered_unstored
+            # The rows of an answer that came before its settled result carry the typed phase, so replay
+            # (progress cards AND the early final answer row) holds the card on "Finalizing…" instead of
+            # resolving it as done. Another attempt's summary is not that early answer: it falls through.
+            if early and (same_attempt or not is_summary):
+                if same_attempt and task_id in answered_unstored:
+                    message.pop("task_terminal_status", None)
                 message.update(task_phase="finalizing", outcome_final=False)
-            elif task_id in unread_tasks and not message.get("is_progress") and message.get("task_terminal_status"):
+                if same_attempt:
+                    apply_current_ending(message, truth)
+            elif (task_id in unread_tasks and not message.get("is_progress")
+                  and (message.get("task_terminal_status") or is_summary)):
                 # #2801: an unread result confirms no outcome; the row's own status is a claim, never Done, and a
                 # known absent result (``_history_result_absent``) keeps its legacy/historical terminal instead.
                 message.pop("task_terminal_status", None)
                 message["task_phase"] = "unfinished"
-            elif task_id in unfinished_tasks:
-                # A saved nonterminal result refutes the legacy "plain speech
-                # is a final" fallback; it does not attest current execution.
+            elif early or task_id in unfinished_tasks:
+                # A saved open result refutes this row as the card's conclusion (the legacy "plain speech is a
+                # final" fallback, another attempt's summary); the row keeps its recorded ending and attests
+                # no current execution.
                 message["task_phase"] = "unfinished"
-                if latest_progress_by_task.get(task_id) is message and task_id in running_gate_by_task:
+                if same_attempt and latest_progress_by_task.get(task_id) is message and task_id in running_gate_by_task:
                     message["review_overrides"] = running_gate_by_task[task_id]  # the card's line on a reload
-            if (message.get("is_progress") or message.get("system_type") == "task_evidence") and task_id in terminal_status_by_task:
+            is_latest = latest_progress_by_task.get(task_id) is message
+            plain_final = task_id not in carriers and plain_finals.get(task_id) is message
+            # #496: an anchored child whose progress rows fell out of the read tail keeps its executor receipt (its harness
+            # chip needs no "Load older") on one answer row: its selected summary of this attempt, else its selected plain words.
+            answer = task_id in anchored and task_id not in latest_progress_by_task and message is next(
+                (row for row in (summaries.get(task_id), plain_finals.get(task_id))
+                 if row is not None and matches_history_attempt(row, recorded_attempt(cache.get(task_id, {})))), None)
+            if (same_attempt and task_id in terminal_status_by_task
+                    and (message.get("is_progress") or is_summary or plain_final or message.get("system_type") == "task_evidence")):
                 message["task_terminal_status"] = terminal_status_by_task[task_id]
-                if latest_progress_by_task.get(task_id) is message:
+                if is_latest or answer:
                     message.update(terminal_receipt_by_task.get(task_id) or {})
-            elif latest_progress_by_task.get(task_id) is message:
-                message.update(live_cost_by_task.get(task_id) or {})
-            elif task_id in anchored and task_id not in latest_progress_by_task:
-                # #496: a still-anchored child whose progress rows fell out of the
-                # read tail keeps its executor receipt on the one final row the
-                # window still holds, so its harness chip needs no "Load older".
-                message.update(terminal_receipt_by_task.get(task_id) or {})
-            is_summary = str(message.get("system_type") or "") == "task_summary"
-            if is_summary or (not message.get("is_progress") and message.get("task_terminal_status")) or (
-                task_id not in summary_task_ids
-                and latest_progress_by_task.get(task_id) is message
-            ):
-                message.update(terminal_truth_by_task.get(task_id) or {})
-            if (message.get("is_progress") or is_summary or message.get("system_type") == "task_evidence") and task_id in suggested_name_by_task:
+            elif same_attempt and (is_latest or answer):
+                message.update((live_cost_by_task if is_latest else terminal_receipt_by_task).get(task_id) or {})
+            system_type = str(message.get("system_type") or "")
+            final_row = not message.get("is_progress") and message.get("task_terminal_status")
+            if same_attempt and (system_type == "task_summary" or final_row or (is_latest and task_id not in summary_anchors)):
+                apply_current_ending(message, truth)
+            elif same_attempt and system_type == "subagent_terminal_notice" and "delegated_runs_unreconciled" in truth:
+                # Older terminal notices also state the current list, including an explicit [].
+                message["delegated_runs_unreconciled"] = truth["delegated_runs_unreconciled"]
+            if same_attempt and (message.get("is_progress") or system_type in {"task_summary", "task_evidence"}) and task_id in suggested_name_by_task:
                 message["suggested_name"] = suggested_name_by_task[task_id]
-            # Floor-symmetric closed lineage window for chat FINALS: strip runs
-            # AFTER the legacy setdefault injection above as the LAST writer —
-            # a strip before the legacy_final_task_ids scan would re-qualify
-            # the de-roled row for revival. (The anchored_children clause is
-            # load-bearing for mid-run child SPEECH rows (every child chat row
-            # carries lineage, not only finals), symmetric with the progress
-            # anchor, and since #496 it is live for terminal finals too: a
-            # finished child under a represented or living parent keeps its
-            # identity. Do not "simplify" it away.)
+            # Strip stale chat lineage after legacy injection. Anchored children keep their
+            # identity on speech and finals alike, including under a represented or live parent (#496).
             stale = (
                 not message.get("is_progress")
                 and str(message.get("delegation_role") or "").lower() == "subagent"
@@ -630,6 +609,8 @@ def _annotate_terminal_task_truth(
         raise
     except Exception as exc:
         log.debug("Failed to annotate terminal task status in history: %s", exc)
+        if _READS in (result_cache or {}):  # rows sent again for a settled task must not miss their ending
+            result_cache[_READS].projection_failed = True
 
 
 def _stream_truncation_cause(filtered_rows: int, quota: int, reached_start: bool) -> Optional[str]:
@@ -665,7 +646,7 @@ def _make_thread_filter(
         return belongs(entry_chat, entry)
 
     def _question_project_chat(entry):
-        if thread_id != 1 or not isinstance(entry, dict) or entry.get("type") not in {"quiz", "quiz_answer", "quiz_closed"}:
+        if thread_id != 1 or not isinstance(entry, dict) or entry.get("type") not in QUESTION_HISTORY_KINDS:
             return 0
         quiz = entry.get("quiz")
         if not isinstance(quiz, dict):
@@ -676,6 +657,8 @@ def _make_thread_filter(
         chat = rooms(entry.get("task_id")) or _stored_chat_id(entry.get("chat_id"), 1)
         return chat if chat in project_chat_ids else 0
 
+    _row_matches_thread.chat_id = thread_id
+    _row_matches_thread.quotes = {}  # the read's shown quotes: one strict room read, each question looked up once
     _row_matches_thread.question_project_chat = _question_project_chat
     _row_matches_thread.evidence_matches = belongs
     _row_matches_thread.origin_identity = lambda entry: matching_project_origin(entry, project_source_refs)
@@ -692,6 +675,7 @@ def _collect_chat_rows(
     include_gaps: bool = False,
     historical_terminals: Optional[dict] = None,
     selected_entries: Optional[list] = None,
+    projection_entries: Optional[list] = None,
     entry_gaps: Optional[set] = None,
     replay_evidence: Optional[list] = None,
     reads: Any = None,
@@ -700,24 +684,26 @@ def _collect_chat_rows(
     request's ``TaskReads``, which reads every asking task's questions in one batch."""
     from supervisor.message_ingress import delivery_facts
 
-    # Quiz lifecycle merge (#Q-2b): the chat row froze the card at ask time ("open"); the durable
-    # truth is the owner_quiz task-result projection, read once per asking task in this call.
-    quiz_projection_cache: Dict[str, Dict[str, Any]] = {}
+    from ouroboros.secret_requests import quiz_history_view
+    from ouroboros.task_reads import TaskReads
+    reads = reads if reads is not None else TaskReads(chat_path.parent.parent)
+    from ouroboros.chat_references import question_key, saved_decisions, shown_reply_fields
+    def identity(entry):
+        return shown_reply_fields(chat_path.parent.parent, getattr(row_matches_thread, "chat_id", 1), entry,
+                                  _history_identity(entry), visibility=getattr(row_matches_thread, "quotes", {}))
+
     question_keys = set()
 
+    @cache
     def _quiz_source(task_id):
-        if task_id not in quiz_projection_cache:
-            from ouroboros.task_results import load_task_result
+        data = reads.load(chat_path.parent.parent, task_id) or {}
+        return {
+            "quizzes": data.get("owner_quiz") if isinstance(data.get("owner_quiz"), dict) else {},
+            "wait": data.get("owner_wait") if isinstance(data.get("owner_wait"), dict) else {},
+        }
 
-            if reads is not None:
-                reads.prefetch(row.get("task_id") for row in _chat_entries if row.get("type") == "quiz")
-            data = (reads.load(chat_path.parent.parent, task_id) if reads is not None
-                    else load_task_result(chat_path.parent.parent, task_id)) or {}
-            quiz_projection_cache[task_id] = {
-                "quizzes": data.get("owner_quiz") if isinstance(data.get("owner_quiz"), dict) else {},
-                "wait": data.get("owner_wait") if isinstance(data.get("owner_wait"), dict) else {},
-            }
-        return quiz_projection_cache[task_id]
+    current_quiz, quiz_answer_evidence = quiz_history_view(chat_path.parent.parent, _quiz_source)
+
     combined: list = []
     chat_quota_rows = 0
     stream_gaps: set[str] = set()
@@ -726,44 +712,39 @@ def _collect_chat_rows(
         _chat_entries = (_recent_entries(chat_path.parent.parent, "chat", n_human, _chat_counts_toward_quota)
                          if selected_entries is None else selected_entries)
         stream_gaps = set(entry_gaps or ())
+        reads.prefetch(row.get("task_id") for row in _chat_entries if row.get("type") == "quiz")
         # Window accounting for the response's truncation metadata: how many
         # read rows satisfy the SAME quota predicate the reader stopped on.
         chat_quota_rows = sum(1 for entry in _chat_entries if _chat_counts_toward_quota(entry))
-        # These facts are durable evidence, not another visible message. Reuse
-        # the already-read window to recover old cards after lifecycle GC.
-        answered = {(str(row.get("task_id") or ""), str(row["quiz"].get("quiz_id") or "")): row["quiz"]
-                    for row in _chat_entries if row.get("type") in {"quiz_answer", "quiz_closed"}
-                    and isinstance(row.get("quiz"), dict)}
+        # Exact navigation can retain one answer outside the page: evidence only, never quota or coverage.
+        def quiz_facts(rows):
+            return {(str(row.get("task_id") or ""), str(row["quiz"].get("quiz_id") or "")): row
+                    for row in rows if row.get("type") in {"quiz_answer", "quiz_closed"} and isinstance(row.get("quiz"), dict)}
+        selected_answers = quiz_facts(projection_entries or [])
+        answered = {**selected_answers, **quiz_facts(_chat_entries)}  # page and live facts still govern lifecycle
+        # A card whose block has gone, its answer on no page read, settles by the decision record saved for it.
+        unsettled = {key for row in _chat_entries if (key := question_key(row)) and key not in answered and key[1] not in _quiz_source(key[0])["quizzes"]}
+        answered = {**saved_decisions(chat_path.parent.parent, unsettled), **answered}
+        def saved(card):  # a saved card (a published question, a decision's snapshot) without the delivery it froze
+            return {key: value for key, value in card.items() if key not in ("delivery", "question_delivery")}
+        def _replay_row(entry, fields, tail=None):
+            replay_evidence.append({"text": "", "role": "system", "is_progress": False, **fields,
+                                    "task_id": str(entry.get("task_id") or ""), "ts": str(entry.get("ts") or ""),
+                                    **(tail or {}), **identity(entry)})
         for entry in _chat_entries:
-            if entry.get("type") in {"quiz_answer", "quiz_closed"}:
+            if entry.get("type") in QUESTION_EVIDENCE_KINDS:  # evidence, never a bubble
                 if (replay_evidence is not None and isinstance(entry.get("quiz"), dict)
-                        and row_matches_thread(_stored_chat_id(entry.get("chat_id"), 1), entry)):
-                    from ouroboros.owner_quiz import question_delivery_now  # as recorded; its delivery as it is now
-                    quiz, live = dict(entry["quiz"]), _quiz_source(str(entry.get("task_id") or ""))["quizzes"]
-                    quiz.update(question_delivery_now(live.get(str(quiz.get("quiz_id") or ""))))
-                    replay_evidence.append({"text": "", "role": "system", "is_progress": False,
-                                            "system_type": entry["type"], "quiz": quiz,
-                                            "task_id": str(entry.get("task_id") or ""),
-                                            "ts": str(entry.get("ts") or ""), **_history_identity(entry)})
+                        and row_matches_thread(_stored_chat_id(entry.get("chat_id"), 1), entry)
+                        and (quiz := quiz_answer_evidence(entry)) is not None):
+                    from ouroboros.chat_uploads import public_quiz_block
+                    _replay_row(entry, {"system_type": "quiz_closed" if entry["type"] == "quiz_closed" else "quiz_answer",
+                                        "quiz": public_quiz_block(quiz)})
                 continue
-            # Preserve only the typed terminal fact from this already-bounded
-            # pass, before the synthetic cognitive row is hidden. Only ids in
-            # the final visible window are annotated with it below.
-            historical = historical_terminal_projection(entry)
-            if historical and historical_terminals is not None:
-                historical.update({key: entry[key] for key in ("wake_silent", "quiet_effective")
-                                   if type(entry.get(key)) is bool})
-                tid = str(entry["task_id"])
-                previous = historical_terminals.get(tid, {})
-                if historical["ts"] >= previous.get("ts", ""):
-                    historical_terminals[tid] = historical
+            # Keep the typed receipt before the Main conversation filter hides the synthetic row.
+            if entry.get("type") == "task_summary" and historical_terminals is not None and (receipt := remember_terminal(historical_terminals, entry)):
                 belongs = getattr(row_matches_thread, "evidence_matches", row_matches_thread)
                 if replay_evidence is not None and belongs(_stored_chat_id(entry.get("chat_id"), 1), entry):
-                    replay_evidence.append({"text": "", "role": "system", "is_progress": False,
-                                            "system_type": "task_summary", "summary_kind": entry["summary_kind"],
-                                            "task_id": tid, "ts": historical["ts"],
-                                            "historical_terminal": dict(historical), **_history_identity(entry)})
-                    replay_evidence[-1].update({**{k: entry[k] for k in ("wake_silent", "quiet_effective") if type(entry.get(k)) is bool}, **{k: str(entry[k]) for k in ("suggested_name", "wake_summary", "schedule_name") if entry.get(k)}})
+                    _replay_row(entry, {"system_type": "task_summary", "summary_kind": entry["summary_kind"]}, receipt)
             # Skip A2A virtual chat_ids so A2A task traffic does not appear in human chat history.
             if is_a2a_chat_id(entry.get("chat_id", 1)):
                 continue
@@ -775,12 +756,11 @@ def _collect_chat_rows(
                 from ouroboros.project_dialogue import project_question_pointer
 
                 tid, qid = str(entry.get("task_id") or ""), str(entry["quiz"].get("quiz_id") or "")
-                source = _quiz_source(tid)
-                pointer = project_question_pointer(entry, source["quizzes"].get(qid) or answered.get((tid, qid)),
-                                                   room_project(chat_path.parent.parent, pointer_chat, strict=True), source["wait"])
+                pointer = project_question_pointer(entry, current_quiz(entry, answered.get((tid, qid))),
+                                                   room_project(chat_path.parent.parent, pointer_chat, strict=True), _quiz_source(tid)["wait"])
                 if pointer and (tid, qid) not in question_keys:
                     question_keys.add((tid, qid))
-                    pointer.update(_history_identity(entry))
+                    pointer.update(identity(entry))
                     combined.append(pointer)
                 continue
             direction = str(entry.get("direction", "")).lower()
@@ -799,22 +779,30 @@ def _collect_chat_rows(
                 "sender_session_id": str(entry.get("sender_session_id", "")),
                 "client_message_id": str(entry.get("client_message_id", "")),
                 "task_id": str(entry.get("task_id", "")),
-                **_history_identity(entry),
-                # ABI-3: the deprecated ``telegram_chat_id`` twin is no longer re-emitted; legacy chat.jsonl rows
-                # carrying it stay readable (the key is simply ignored), and ``transport`` is the provenance surface.
+                **identity(entry),
             }
-            if role == "user" and entry.get("subagents_mode") == "swarm":
+            author = declared_author(entry)
+            if role == "user" and not author and entry.get("subagents_mode") == "swarm":
                 rec["subagents_mode"] = "swarm"
-            if role == "user" and entry.get("ingress_accepted") is True:
+            if author:  # an agent's note: program data (literal body + author), never the stored receipt fact
+                rec["role"] = "user"
+                rec["text"] = agent_note_text(entry)
+                rec["declared_author"] = author
+                if entry.get("kind") == "room_echo":
+                    rec["kind"] = "room_echo"
+                if entry.get("late_report_id"):
+                    rec["late_report_id"] = entry["late_report_id"]
+            if rec["role"] == "user" and entry.get("ingress_accepted") is True:
                 rec["ingress_accepted"] = True
-                # Proven undispatched, entered, or this live process's and pending; an ended process's: nothing.
-                rec.update(delivery_facts(entry, entry_chat))
+                rec.update(delivery_facts(entry, entry_chat, drive_root=chat_path.parent.parent))
             if isinstance(entry.get("presence_contact"), dict):
                 rec["presence_contact"] = dict(entry["presence_contact"])
             if role == "user" and entry.get("attachments"):  # the same views the live echo carried
                 rec["attachments"] = attachment_views(entry["attachments"], chat_path.parent.parent)
             if role == "user" and entry.get("text_placeholder") is True:  # host-written text, not the owner's
                 rec["text_placeholder"] = True
+            if role == "user" and isinstance(entry.get("new_work"), dict):  # as its live echo said: taken as new work
+                rec["new_work"] = True
             if rec["system_type"] in {"project_started", "project_handoff", "project_completion_summary"}:
                 # Read-side plain normalization for lifecycle rows persisted
                 # before the producer stripped markdown; a no-op on new rows.
@@ -828,7 +816,7 @@ def _collect_chat_rows(
                     if key in entry:
                         rec[key] = str(entry.get(key) or "")
             rec.update(frame_project(chat_path.parent.parent, entry))
-            annotation = _user_annotation(role, rec["client_message_id"], chat_annotations)
+            annotation = None if author else _user_annotation(role, rec["client_message_id"], chat_annotations, entry_chat, rec.get("row_address", ""))
             if origin := getattr(row_matches_thread, "origin_identity", lambda entry: "")(entry):
                 rec["origin_id"] = origin
             if annotation is not None:
@@ -838,15 +826,7 @@ def _collect_chat_rows(
             # card can lazily fetch the full rendered review. Rows without a
             # job_id (legacy full-text rows) keep today's behavior.
             if rec["system_type"] == "skill_review":
-                for key in _SKILL_REVIEW_STRING_FIELDS:
-                    rec[key] = str(entry.get(key, "") or "")
-                for key in _SKILL_REVIEW_INT_FIELDS:
-                    rec[key] = coerce_int(entry.get(key), 0)
-                for key in _SKILL_REVIEW_BOOL_FIELDS:
-                    rec[key] = bool(entry.get(key))
-                from ouroboros.review_execution_projection import normalize_review_executions
-
-                rec["executions"] = normalize_review_executions(entry.get("executions"))
+                rec.update(_skill_review_fields(entry))
             if entry.get("type") == "routing_options":
                 # LLM-context grounding row (#198, decision 4=A): the web
                 # surface renders the richer picker card from the annotation,
@@ -856,19 +836,36 @@ def _collect_chat_rows(
             if delivery := delivery_fields(entry):
                 rec.update(delivery)
             elif entry.get("type") == "quiz" and isinstance(entry.get("quiz"), dict):
-                quiz = dict(entry["quiz"])
+                from ouroboros.chat_uploads import answer_files, public_quiz_block
+                quiz = saved(public_quiz_block(entry["quiz"]))  # as published: whatever delivery it then owed, only its block says now
                 _qtid = str(entry.get("task_id") or "")
                 if _qtid:
                     _qid = str(quiz.get("quiz_id") or "")
-                    _live = _quiz_source(_qtid)["quizzes"].get(_qid) or answered.get((_qtid, _qid))
+                    _live = current_quiz(entry, answered.get((_qtid, _qid)))
                     if isinstance(_live, dict):
-                        from ouroboros.owner_quiz import CLOSURE_FIELDS, SECRET_FIELDS, question_delivery_projection
-                        if delivery := question_delivery_projection(_live):
-                            quiz["question_delivery"] = delivery
+                        from ouroboros.owner_quiz import CLOSURE_FIELDS, SECRET_FIELDS, question_delivery_now
+                        quiz.update(question_delivery_now(_live))
                         quiz["state"] = str(_live.get("state") or quiz.get("state") or "open")
                         for key in ("answered_index", "comment", "wait_ended_at", *CLOSURE_FIELDS, "materials", *SECRET_FIELDS):
                             if key in _live:
                                 quiz[key] = _live[key]
+                        if _files := answer_files(_live.get("attachments")):  # a Reply's files, as its card states them
+                            quiz["attachments"] = _files
+                        selected = selected_answers.get((_qtid, _qid))
+                        answer = selected or answered.get((_qtid, _qid)) or (_live.get("delivery") or {}).get("answer_row") or {}
+                        if quiz["state"] == "answered" and answer.get("type") == "quiz_answer":  # DESIGN "Replies"
+                            quiz["answer_row_address"] = _history_identity(answer)["row_address"]  # its row, else its copy
+                            if selected and isinstance(selected.get("quiz"), dict):
+                                sel = public_quiz_block(selected["quiz"])
+                                sel_index = sel.get("answered_index")
+                                quiz.pop("answered_index", None)
+                                if isinstance(sel_index, int) and not isinstance(sel_index, bool):
+                                    quiz["answered_index"] = sel_index
+                                quiz["comment"] = sel.get("comment", "")
+                                if sel.get("attachments"):
+                                    quiz["attachments"] = sel["attachments"]
+                                else:
+                                    quiz.pop("attachments", None)
                         if _live.get("host_facts") and not quiz.get("host_facts"):
                             quiz["host_facts"] = str(_live["host_facts"])  # the ask-time sentence the block holds
                         if "wait_for_answer" not in _live:
@@ -883,13 +880,14 @@ def _collect_chat_rows(
                 rec.update(msg_type="quiz", quiz=quiz)
             if "task_terminal_status" in entry:
                 rec["task_terminal_status"] = str(entry.get("task_terminal_status") or "")
+            if (attempt := recorded_attempt(entry)) is not None:
+                rec["task_attempt"] = attempt
             _copy_task_summary_metadata(rec, entry)
-            # Lineage, the origin label, the host's card placement (card_row / card_row_id) and a late-review
-            # row's evidence pointer (#1369, stored on that type only) replay verbatim; an absent key is omitted.
-            for field in (*SUBAGENT_MESSAGE_FIELDS, "initiator", "continue_requester", "card_row", "card_row_id", "card_row_revision",
-                          "late_evidence", "narration"):
-                if field in entry:
-                    rec[field] = entry[field]
+            # Lineage, the origin label, the host's card placement (card_row / card_row_id), a late-review row's evidence
+            # pointer (#1369) and a call's spoken provenance (the live frame's caption identity) replay verbatim, or are absent.
+            rec.update({field: entry[field] for field in (*SUBAGENT_MESSAGE_FIELDS, "initiator", "continue_requester", "place_origin",
+                        "card_row", "card_row_id", "card_row_revision", "late_evidence", "narration", "spoken") if field in entry})
+            rec.update(notice_view(entry))  # a host notice's step and details, and its line in the install's language
             combined.append(rec)
     except StoreMigrating:
         raise  # the endpoint's own typed 503 (the store is importing), never a disclosed gap
@@ -962,14 +960,21 @@ def _collect_progress_rows(
                         rec[field] = str(entry.get(field) or "")
             if isinstance(entry.get("lifecycle"), dict):
                 rec["lifecycle"] = dict(entry.get("lifecycle") or {})
+            if (attempt := recorded_attempt(entry)) is not None:
+                rec["task_attempt"] = attempt
             for field in _PROGRESS_META_FIELDS:
                 if field in entry:
                     rec[field] = entry[field]
-            # Replay re-checks task-bound progress facts with the emitter's own validators.
-            for key, validate in (("executor_observation", executor_observation_meta),
-                                  ("delegated_activity", delegated_activity_meta)):
-                if key in rec and (value := validate(rec.pop(key), task_id=rec["task_id"])):
-                    rec[key] = value
+            rec.update(notice_view(entry))
+            # Keep the event's own attempt, including zero. The executor records it as a string.
+            if observation := executor_observation_meta(rec.pop("executor_observation", None), task_id=rec["task_id"], task_attempt=attempt):
+                rec["executor_observation"] = observation
+                if attempt is None and observation["task_attempt"].isdecimal():
+                    observed = coerce_int(observation["task_attempt"], -1)
+                    if observed >= 0:
+                        rec["task_attempt"] = observed
+            if activity := delegated_activity_meta(rec.pop("delegated_activity", None), task_id=rec["task_id"]):
+                rec["delegated_activity"] = activity
             # ABI-3: the whitelist passes only the honest cost names; a stored
             # legacy row's pair is CONVERTED here (deprecated-wins) instead of
             # being replayed under the retired spelling or silently dropped.
@@ -988,8 +993,6 @@ def _fold_task_bound_skill_reviews(combined: list[Dict[str, Any]]) -> list[Dict[
     replays Skill history and never claims an authoritative total beyond the
     references present in this Chat window.
     """
-    from ouroboros.review_execution_projection import normalize_review_executions
-
     groups: Dict[tuple[str, str, str], list[tuple[int, Dict[str, Any]]]] = {}
     for index, row in enumerate(combined):
         if row.get("is_progress") or str(row.get("system_type") or "") != "skill_review":
@@ -1027,51 +1030,27 @@ def _fold_task_bound_skill_reviews(combined: list[Dict[str, Any]]) -> list[Dict[
         ]
         attempts: list[Dict[str, Any]] = []
         for position, (_index, row) in enumerate(surviving_rows):
-            attempt = {
+            attempts.append({
                 "ts": str(row.get("ts") or ""),
                 "task_id": str(row.get("task_id") or ""),
                 # Legacy jobless rows have no exact-detail ref. Their compact
                 # terminal text is therefore the only useful attempt body.
                 "text": str(row.get("text") or ""),
                 "superseded": position < len(surviving_rows) - 1,
-                "executions": normalize_review_executions(row.get("executions")),
                 **_history_identity(row),
-            }
-            for key in _SKILL_REVIEW_STRING_FIELDS:
-                if key in row:
-                    attempt[key] = str(row.get(key) or "")
-            for key in _SKILL_REVIEW_INT_FIELDS:
-                if key in row:
-                    attempt[key] = coerce_int(row.get(key), 0)
-            for key in _SKILL_REVIEW_BOOL_FIELDS:
-                if key in row:
-                    attempt[key] = bool(row.get(key))
-            attempt.update(
-                skill=skill,
-                group_id=group_id,
-                presentation_owner_task_id=owner,
-            )
-            attempts.append(attempt)
+                **_skill_review_fields(row, present_only=True),
+                "skill": skill, "group_id": group_id, "presentation_owner_task_id": owner,
+            })
         latest_index, latest_source = surviving_rows[-1]
-        latest = dict(latest_source)
-        latest["group_id"] = group_id
-        latest["presentation_owner_task_id"] = owner
-        latest["review_group"] = {
-            "surface": "skill",
-            "id": group_id,
-            "skill": skill,
-            "presentation_owner_task_id": owner,
-            "projected_attempt_count": len(attempts),
-            "count_is_authoritative": False,
-            "attempts": attempts,
+        replacements[latest_index] = {
+            **latest_source, "group_id": group_id, "presentation_owner_task_id": owner,
+            "review_group": {
+                "surface": "skill", "id": group_id, "skill": skill, "presentation_owner_task_id": owner,
+                "projected_attempt_count": len(attempts), "count_is_authoritative": False, "attempts": attempts,
+            },
         }
-        replacements[latest_index] = latest
         removed.update(index for index, _row in indexed_rows if index != latest_index)
-    return [
-        replacements.get(index, row)
-        for index, row in enumerate(combined)
-        if index not in removed
-    ]
+    return [replacements.get(index, row) for index, row in enumerate(combined) if index not in removed]
 
 
 def _active_lifecycle_row(row_matches_thread) -> Optional[Dict[str, Any]]:
@@ -1080,13 +1059,14 @@ def _active_lifecycle_row(row_matches_thread) -> Optional[Dict[str, Any]]:
     try:
         from ouroboros.skill_lifecycle_queue import queue_snapshot
 
-        active = queue_snapshot().get("active")
+        live = LIVE.get()
+        active = queue_snapshot().get("active") if live is None else live["skill"]
         if isinstance(active, dict) and active.get("status") == "running":
             label = "stale" if active.get("stale") else "running"
-            detail = active.get("error") or active.get("message") or active.get("status") or ""
+            said = "" if active.get("error") else str(active.get("message") or "")  # a raw error: its notice's detail
             text = (
                 f"Skill {active.get('kind') or 'operation'}: `{active.get('target') or 'skill'}`"
-                f" — {label}{f' — {detail}' if detail else ''}"
+                f" — {label}{f' — {said}' if said else ''}"
             )
             lifecycle = dict(active)
             lifecycle["phase"] = label
@@ -1097,7 +1077,7 @@ def _active_lifecycle_row(row_matches_thread) -> Optional[Dict[str, Any]]:
             row = {
                 "text": text,
                 "role": "system", "system_type": "skill_lifecycle",
-                "ts": utc_now_iso(),
+                "ts": utc_now_iso() if live is None else live["observed_at"],
                 "is_progress": True,
                 "markdown": False,
                 "task_id": str(active.get("chat_task_id") or ""),
@@ -1112,6 +1092,10 @@ def _active_lifecycle_row(row_matches_thread) -> Optional[Dict[str, Any]]:
                 "lifecycle": lifecycle,
                 "lifecycle_virtual": True,
             }
+            if active.get("error"):  # the running job's raw error stays behind Details; the skill's name is never translated
+                row["text"], said = phrase("skill_operation_error", f"Skill {active.get('kind') or 'operation'}: `{{target}}` — "
+                                           f"{label}", details=str(active["error"]), target=active.get("target") or "skill")
+                row.update(notice_view({**row, **said}))
             if row_matches_thread(chat_id, row):
                 return row
     except Exception as exc:
@@ -1136,6 +1120,8 @@ def _apply_window_quotas(
     n_progress: int,
     result_cache: Optional[Dict[str, Dict[str, Any]]] = None,
     order: Optional[Callable[[dict], str]] = None,
+    receipts=None,
+    quotes=None,
 ) -> tuple[list, Dict[str, Dict[str, Any]], bool, bool, bool, str, set]:
     """Quota slicing, origin fallback, and the lineage floor/cap (perf2 P3). ``order``: the rows'
     sort key, ``ts`` unless the room reads by its reading key (``_reading_order``).
@@ -1148,7 +1134,9 @@ def _apply_window_quotas(
     from ouroboros.gateway.task_model_wait import history_wait_overlay
 
     order = order or (lambda m: m.get("ts", ""))
-    combined, model_wait_rows, model_wait_truncated = history_wait_overlay(combined, n_progress)
+    live = LIVE.get()
+    combined, model_wait_rows, model_wait_truncated = history_wait_overlay(
+        combined, n_progress, roles=None if live is None else live["managed_roles"])
     # Separate quotas protect conversation from telemetry bursts; recent child
     # lineage survives on top so the client can rebuild its cards. Older lineage
     # survives only under represented/live topology (#496), preventing orphaned
@@ -1211,7 +1199,7 @@ def _apply_window_quotas(
     # post-quota, identity-deduped, capped with disclosed omissions.
     if thread_id in project_chat_ids and n_human > 0:
         try:
-            synthesized = _origin_fallback_rows(data_dir, thread_id, list(human_tail))
+            synthesized = _origin_fallback_rows(data_dir, thread_id, human_tail, receipts, quotes)
             if synthesized:
                 human_tail = sorted(
                     human_tail + synthesized, key=order
@@ -1396,7 +1384,20 @@ def _assemble_history_response(
     thread_id: int,
     n_human: int,
     n_progress: int,
-    cursor: Optional[str] = None, around: Optional[str] = None,
+    cursor: Optional[str] = None, around: Optional[str] = None, profile_scope: str = "",
+    repair: str = "", *, live: dict | None = None,
+) -> bytes:
+    """Select from the stores with this request's serving facts (or local observations)."""
+    token = LIVE.set(live)
+    try:
+        return _render_history_response(data_dir, thread_id, n_human, n_progress, cursor, around, profile_scope, live, repair)
+    finally:
+        LIVE.reset(token)
+
+
+def _render_history_response(
+    data_dir: pathlib.Path, thread_id: int, n_human: int, n_progress: int,
+    cursor: Optional[str], around: Optional[str], profile_scope: str, live: dict | None, repair: str,
 ) -> bytes:
     """Select and project recent/archive history in the endpoint's one worker.
 
@@ -1409,21 +1410,18 @@ def _assemble_history_response(
     if around is not None and cursor:
         raise HistoryCursorError("history_around_invalid", 400)
     notes = notes_stamp(data_dir)  # before the annotations are read: a later change refuses ``after``
-    project_chat_ids, project_source_refs, chat_annotations, bindings_by_task, rooms, classified = (
+    project_chat_ids, project_source_refs, bindings_by_task, rooms, classified = (
         _project_history_context(data_dir, thread_id, strict=exact)
     )
     row_target = None
     if exact:
-        from ouroboros.chat_references import history_row_destination, resolve_history_row
-        row, row_target = resolve_history_row(data_dir, around)
-        try:
-            anchor = {"row_address": around, **(history_row_destination(
-                data_dir, row, thread_id, project_chat_ids, project_source_refs, rooms) if row is not None else row_target)}
-        except ValueError:
-            raise StoreError("Project room authority unavailable") from None
-        if anchor["state"] != "found":
+        from ouroboros.chat_references import history_row_anchor
+        anchor, row_target = history_row_anchor(data_dir, around, thread_id, project_chat_ids, project_source_refs, rooms)
+        anchor["row_address"] = around
+        if anchor["state"] != "found":  # a successful page too: it carries the serving scope like the payload
             return json.dumps({"messages": [], "anchor": anchor, "has_more": False, "next_cursor": None,
-                               "page_cursor": None, "window": {"complete": False, "truncated_by": []}}).encode()
+                               "page_cursor": None, "window": {"complete": False, "truncated_by": []},
+                               **({"profile_scope": profile_scope} if profile_scope else {})}).encode()
         from ouroboros.projects_registry import RoomResolver
         rooms = RoomResolver(data_dir)  # strict authority chose the room; its page reads rows as every page does
     row_matches_thread = _make_thread_filter(
@@ -1439,19 +1437,21 @@ def _assemble_history_response(
                                 "progress": progress_quota_predicate(row_matches_thread, _stored_chat_id)},
                                {"human": _MAX_N_HUMAN, "progress": _MAX_N_PROGRESS},
                                room_lens(data_dir, thread_id, project_chat_ids, project_source_refs, bindings_by_task),
-                               notes, rooms.warm, around, (row_matches_thread, _stored_chat_id), row_target)
+                               notes, rooms.warm, around, (row_matches_thread, _stored_chat_id), row_target, repair)
     selections, before, recent = page["selections"], page["before"], page["recent"]
     order = _reading_order(selections["chat"][0])
     n_human, n_progress = page["quotas"]["human"], page["quotas"]["progress"]
+    receipts = HistoryPageReceipts(data_dir, selections["chat"][0], project_source_refs if recent and n_human > 0 else ())
     historical_terminals: Dict[str, dict] = {}
     replay_evidence: list = []
     from ouroboros.task_reads import TaskReads
 
-    result_cache: Dict[Any, Any] = {_READS: TaskReads(data_dir)}  # every task result is read once, in batches
+    result_cache: Dict[Any, Any] = {_READS: TaskReads(data_dir, history_live=live)}  # each result read once, in batches
     combined, chat_quota_rows, chat_gaps = _collect_chat_rows(
-        chat_path, archive_dir, n_human, row_matches_thread, chat_annotations,
+        chat_path, archive_dir, n_human, row_matches_thread, receipts.rows,
         include_gaps=True, historical_terminals=historical_terminals,
         selected_entries=selections["chat"][0], entry_gaps=selections["chat"][2],
+        projection_entries=page.get("projection_entries"),
         replay_evidence=replay_evidence, reads=result_cache[_READS],
     )
     progress_rows, progress_quota_rows, progress_gaps = _collect_progress_rows(
@@ -1465,15 +1465,19 @@ def _assemble_history_response(
     lifecycle_row = _active_lifecycle_row(row_matches_thread) if not (cursor or around) or page["after"] else None
     if lifecycle_row is not None:
         combined.append(lifecycle_row)
-    result_cache[_READS].prefetch(row.get("task_id") for row in combined)
-    named = thread_id in project_chat_ids or (thread_id == 1 and classified)  # beside an invalid row Main reads on
+    ending_rows = {}
+    for row in replay_evidence:
+        if row.get("historical_terminal"):
+            ending_rows.setdefault(row["task_id"], []).append(row)
+    result_cache[_READS].prefetch([*ending_rows, *(row.get("task_id") for row in combined)])
+    named = thread_id in project_chat_ids or thread_id == WEB_UI_CHAT_ID  # an unclassifiable Main has already refused
     arrival = latest_arrival(combined, page, data_dir, row_matches_thread, _stored_chat_id, chat_gaps, lambda task_id: (
         _load_terminal_result(data_dir, task_id, result_cache))) if named else (
-        {} if classified or thread_id == 1 else {"latest_message": None})  # an unclassified room may be a Project
+        {} if classified else {"latest_message": None})  # an unclassified room may be a Project
     if recent:  # arrival is named above, before the tail and the annotation
-        (messages, result_cache, human_rows_dropped, lineage_truncated, review_overlays_truncated, floor,
-         anchored_children) = _apply_window_quotas(
-            data_dir, thread_id, project_chat_ids, combined, n_human, n_progress, result_cache, order)
+        (messages, result_cache, human_rows_dropped, lineage_truncated, review_overlays_truncated, floor, anchored_children) = _apply_window_quotas(
+            data_dir, thread_id, project_chat_ids, combined, n_human, n_progress, result_cache, order, receipts,
+            quotes=row_matches_thread.quotes)
         for source in ("chat", "progress"):
             before[source] = deferred_before(source, selections[source][0], candidates, messages, before[source])
     else:
@@ -1485,12 +1489,14 @@ def _assemble_history_response(
         human_rows_dropped = lineage_truncated = review_overlays_truncated = False
 
     # Annotate only emitted rows; an absent summary must not strand a card.
-    deferred_lineage: set = set()
+    deferred_lineage: set = page.setdefault("stripped", set())  # a child row shown without its lineage
+    page["lineage"] = rooms.lineage  # the facts its parents are anchored by below: no held rows for a child or parent
     evidence_anchors = {}
     if recent or page["after"]:  # current work has no history position: its evidence lands at the page end
         from ouroboros.gateway.state import current_work_in_room
         evidence_anchors = dict.fromkeys(current_work_in_room(
-            data_dir, bindings_by_task, row_matches_thread.evidence_matches), "")
+            data_dir, bindings_by_task, row_matches_thread.evidence_matches,
+            **({"copied": live["activities"]} if live is not None else {})), "")
     represented = {str(row.get("task_id") or "") for row in messages} | evidence_anchors.keys()
     # A notice names its target, never a speaker (no parent); a legacy child row's parent is in the facts index.
     parents = ["" if row.get("system_type") in ("project_question_pointer", *ORIGIN_ADDRESSED_NOTICE_TYPES) else str(
@@ -1508,31 +1514,43 @@ def _assemble_history_response(
     _annotate_terminal_task_truth(
         messages, data_dir, result_cache=result_cache,
         floor=floor, anchored_children=anchored_children,
-        historical_terminals=historical_terminals,
+        historical_terminals=historical_terminals, ending_rows=ending_rows,
         deferred_lineage=deferred_lineage,
         evidence_anchors=evidence_anchors,
         evidence_scope=lambda task_id: row_matches_thread.evidence_matches(
             rooms(task_id) or thread_id, {"task_id": task_id}),
+        exact_row=(page.get("anchor") or {}).get("history_id", "") if exact else "",  # the exact target, not its room
     )
     for source in ("chat", "progress"):
         before[source] = max([before[source], *(entry["_history_end"] for entry in selections[source][0] or ()
                                                if entry.get("history_id") in deferred_lineage)])
 
-    # Retired "bg-consciousness" progress has no task_result: replay treats it
-    # like any missing-result row; the client's durable task-detail read shows
-    # "Outcome unavailable". Never stamp it terminal here: no result is not Done.
+    # Progress without a result (including retired bg-consciousness) gets no terminal stamp;
+    # the client's detail read shows “Outcome unavailable”.
 
     from ouroboros.gateway.place_history import annotate_place_history
     annotate_place_history(messages, selections["chat"][0], data_dir, result_cache[_READS])
 
-    # Hidden source evidence shares ordinary keyed replay. It carries no new
-    # review/cost authority and never consumes the conversation quota.
-    messages.extend(replay_evidence_rows(messages, replay_evidence, result_cache, data_dir))
-    tokens = history_page_tokens(page, messages, result_cache[_READS])
+    # A visible summary used its source kind for the attempt join. Only a compact receipt carries
+    # that kind on the wire: it supplies replay evidence, not a bubble, quota row or fresh verdict.
+    for message in messages:
+        message.pop("summary_kind", None)
+        show_requested_executor_route(message)
+    messages.extend(replay_evidence_rows(messages, replay_evidence))
+    reads = result_cache[_READS]
+    partial = reads.failed or reads.projection_failed or PROJECTION_FAILED in (chat_gaps | progress_gaps)
+    tokens = history_page_tokens(page, messages, reads, partial)
     stream_gaps = delivered_history_gaps(data_dir, page, {
         "chat": chat_gaps | selections["chat"][2], "progress": progress_gaps | selections["progress"][2]})
-    if result_cache[_READS].failed or PROJECTION_FAILED in (stream_gaps["chat"] | stream_gaps["progress"]):
-        tokens.pop("after_cursor", None)  # a read that failed part-way is read whole again, never continued
+    if not classified and not named:  # direct-address reads can miss rows a Project would inherit
+        for gaps in stream_gaps.values():
+            gaps.add("room_unclassified")
+    unread = reads.failed and any(result_cache.get(row.get("task_id")) == {} for row in messages)  # no store answer
+    if reads.projection_failed or unread:  # a terminal projection cut short or a shown task unread: rows without truth
+        for gaps in stream_gaps.values():
+            gaps.add(PROJECTION_FAILED)
+    if partial:  # a read that failed part-way is read whole again, never continued: no settlement is answered either
+        tokens.pop("after_cursor", None)
     window = _window_metadata(
             chat_quota_rows, progress_quota_rows, n_human, n_progress,
             {source: selections[source][1] == 0 for source in ("chat", "progress")},
@@ -1549,51 +1567,16 @@ def _assemble_history_response(
         "messages": [short_gist(message) for message in messages],
         "window": {**window, **arrival},
         "coverage": history_page_coverage(page, stream_gaps),
-        **tokens,
+        **tokens, **({"profile_scope": profile_scope} if profile_scope else {}),  # the generation's frozen scope (#3294)
     }
-    # Same rendering options as starlette's JSONResponse — serialized here so
-    # the encode of a large payload also happens off the event loop.
-    return json.dumps(
+    if thread_id == WEB_UI_CHAT_ID and not (cursor or around) and recovery_notice(data_dir):
+        payload["project_registry"] = "restored"
+    # Encode the whole structured page off the loop, keeping local filename bytes as JSON escapes.
+    return json_dumps_utf8(
         payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")
     ).encode("utf-8")
 
 
-def make_chat_history_endpoint(data_dir: pathlib.Path):
-    async def api_chat_history(request: Request) -> Response:
-        """Return recent chat, system, and progress messages merged chronologically."""
-        def _int_param(name: str, default: int, cap: int) -> int:
-            try:
-                return max(0, min(int(request.query_params.get(name, default)), cap))
-            except (ValueError, TypeError):
-                return default
-
-        # Separate per-type quotas so a burst of progress/telemetry can never evict
-        # the user's real conversation from a single combined tail. Defaults are
-        # the module-level window constants — the web client's default request
-        # sends no quota params. The legacy `limit` parameter (shipped CLIs sent
-        # it while the server ignored it) is honored as the n_human default, so
-        # an old client that asks for N human rows finally gets N, within cap; a
-        # garbled or non-positive `limit` means "absent"; an explicit n_human wins.
-        n_human = _int_param("n_human", _int_param("limit", 0, _MAX_N_HUMAN) or _DEFAULT_N_HUMAN, _MAX_N_HUMAN)
-        n_progress = _int_param("n_progress", _DEFAULT_N_PROGRESS, _MAX_N_PROGRESS)
-        # Main is 1; each other room reads its own history. Place conversation
-        # ids exceed 32 bits but remain exactly representable by the web client.
-        thread_id = _int_param("chat_id", 1, 2**53 - 1) or 1
-        # ONE thread hop for the whole assembly (perf2 P3): reads, transforms,
-        # slicing, annotation, and the JSON encode all run off the event loop.
-        cursor, around = (request.query_params.get(name) for name in ("cursor", "around"))
-        try:
-            body = await asyncio.to_thread(_assemble_history_response, data_dir, thread_id, n_human, n_progress,
-                                           cursor, around)
-        except (HistoryCursorError, OSError, StoreError) as exc:
-            reason = (exc.reason if isinstance(exc, HistoryCursorError) else
-                      "migrating" if isinstance(exc, StoreMigrating) else "history_source_unavailable")
-            return Response(content=json.dumps({"messages": [], "error": reason, "reason_code": reason,
-                                                **({"detail": str(exc)} if type(exc) is StoreError else {}),
-                                                "next_cursor": cursor, "has_more": True,
-                                                "window": {"complete": False, "truncated_by": [reason]}}),
-                            status_code=exc.status if isinstance(exc, HistoryCursorError) else 503,
-                            media_type="application/json")
-        return Response(content=body, media_type="application/json")
-
-    return api_chat_history
+def make_chat_history_endpoint(data_dir):
+    return make_history_endpoint(data_dir, lambda *args, **kwargs: _assemble_history_response(*args, **kwargs),
+                                 (_DEFAULT_N_HUMAN, _MAX_N_HUMAN), (_DEFAULT_N_PROGRESS, _MAX_N_PROGRESS))

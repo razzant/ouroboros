@@ -5,13 +5,20 @@ from __future__ import annotations
 import base64
 import json
 import os
+import pathlib
 import re
+import shutil
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from types import SimpleNamespace
+from urllib.parse import parse_qs, urlparse, urlsplit
 
 import pytest
 
+from ouroboros import projects_registry as registry
+from tests._shared import producer_evidence_dir
+from tests.test_subscription_setup_browser import subscription_ui  # noqa: F401  pytest fixture: the real SPA over a static server
 from tests.test_ui_smoke_playwright import direct_server_with_data  # noqa: F401
+from tests.ui_console_errors import record_console_errors, record_failed_loads, unexpected_console_errors
 
 
 pytestmark = [pytest.mark.ui_browser]
@@ -448,6 +455,187 @@ def test_files_preview_modes_keep_write_capability_honest(direct_server_with_dat
             browser.close()
 
 
+@pytest.fixture(params=["webkit", "chromium"])
+def files_ui(request, monkeypatch):
+    monkeypatch.setenv("OUROBOROS_UI_BROWSER_ENGINE", request.param)
+    ui = request.getfixturevalue("subscription_ui")
+    ui["engine"] = request.param
+    return ui
+
+
+PREVIEW_FACTS = """() => {
+    const el = document.querySelector('#files-preview-content'), active = document.activeElement;
+    return {tabindex: el.getAttribute('tabindex'), role: el.getAttribute('role'), label: el.getAttribute('aria-label'),
+            overflows: el.scrollHeight > el.clientHeight + 1, scrollTop: el.scrollTop,
+            active: active === el ? 'preview' : active.classList.contains('files-editor') ? 'editor' : active.id || active.tagName};
+}"""
+FRAMES = "() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))"
+
+
+def test_a_read_only_files_preview_is_a_keyboard_region_while_it_overflows_and_no_other_preview_is(files_ui):
+    """A big file's truncated text is shown read-only: a scrollport with nothing in it to focus, which WebKit gives no
+    keyboard entry. While its extra text overflows it is a named region the keyboard enters and scrolls (the shared
+    binder's region, no second mechanism); once the window holds it all it is no stop. The editor keeps its one stop (its
+    textarea) in a window too short for it, and an image, a PDF and a note gain none."""
+    ui, engine = files_ui, files_ui["engine"]
+    tab = "Alt+Tab" if engine == "webkit" else "Tab"
+    page = ui["new_page"](viewport={"width": 1280, "height": 560})
+    fixture = _files_gateway(page)
+    fixture["content"]["large.txt"] = "\n".join(f"line {i:03d} of a read-only preview, longer than the box it is read in" for i in range(1, 81))
+    page.goto(ui["url"] + "/")
+    page.wait_for_selector("#page-chat")
+    page.click('[data-nav-page="files"]')
+    page.wait_for_selector("#page-files.active .files-entry")
+
+    def facts(step):
+        seen = page.evaluate(PREVIEW_FACTS)
+        print(f"FILES_PREVIEW {engine} {step} {json.dumps(seen)}")
+        return seen
+
+    def choose(name, shows):
+        page.locator(".files-entry").filter(has_text=name).click()
+        page.wait_for_function("t => document.querySelector('#files-preview-path').textContent.includes(t)", arg=name)
+        if shows:
+            page.wait_for_function(shows)
+        page.evaluate(FRAMES)
+
+    # 1. The overflowing read-only text: Tab from the header's last action enters it, a key scrolls it, and it is named.
+    choose("large.txt", "document.querySelector('#files-preview-content').textContent.startsWith('line 001')")
+    assert facts("read-only")["overflows"], "the window is too short for the text"
+    page.locator("#files-open-external").focus()
+    page.keyboard.press(tab)
+    entered = facts("entered")
+    assert entered["active"] == "preview", ("the keyboard enters the overflowing read-only text", entered)
+    _capture(page, f"files-{engine}-read-only-region-entered")
+    page.keyboard.press("PageDown")
+    page.wait_for_function("document.querySelector('#files-preview-content').scrollTop > 0")
+    named = facts("scrolled")
+    assert (named["tabindex"], named["role"], named["label"]) == ("0", "region", "File contents"), named
+
+    # 2. The stop lasts while the text overflows: a window that holds it all has none, and the short one has it again.
+    page.set_viewport_size({"width": 1280, "height": 2400})
+    page.wait_for_function("(() => { const el = document.querySelector('#files-preview-content'); return el.scrollHeight <= el.clientHeight + 1; })()")
+    page.evaluate(FRAMES)
+    fits = facts("fits")
+    assert not fits["overflows"] and (fits["tabindex"], fits["role"], fits["label"]) == (None, None, None), fits
+    page.set_viewport_size({"width": 1280, "height": 420})
+    page.wait_for_function("document.querySelector('#files-preview-content').getAttribute('tabindex') === '0'")
+
+    # 3. The editor of a small file in the same short window: the page overflows around its textarea, which stays the one stop.
+    choose("sample.txt", "document.querySelector('.files-editor')")
+    editor = facts("editor")
+    assert editor["overflows"], ("the short window overflows around the editor", editor)
+    assert (editor["tabindex"], editor["role"], editor["label"]) == (None, None, None), ("no second stop around the textarea", editor)
+    _capture(page, f"files-{engine}-editor-short-window")
+    page.locator(".files-editor").focus()
+    page.keyboard.press("Alt+Shift+Tab" if engine == "webkit" else "Shift+Tab")
+    assert facts("before-editor")["active"] != "preview", "the textarea's stop is not preceded by a second one"
+    page.locator("#files-open-external").focus()
+    page.keyboard.press(tab)
+    assert facts("into-editor")["active"] == "editor", "one Tab from the last header action reaches the textarea"
+
+    # 4. The read-only text takes its stop back; an image, a PDF and a note never gain one.
+    choose("large.txt", "document.querySelector('#files-preview-content').textContent.startsWith('line 001')")
+    page.wait_for_function("document.querySelector('#files-preview-content').getAttribute('tabindex') === '0'")
+    for name in ("picture.png", "paper.pdf", "archive.bin"):
+        choose(name, None)
+        other = facts(name)
+        assert (other["tabindex"], other["role"], other["label"]) == (None, None, None), (name, other)
+    assert fixture["writes"] == []
+
+
+FADE_PROBE_INIT = """(() => {
+    const probe = window.__fadeProbe = {records: [], seq: 0};
+    const idOf = (el) => (el.__fadeProbeId === undefined ? (el.__fadeProbeId = ++probe.seq) : el.__fadeProbeId);
+    for (const kind of ['ResizeObserver', 'MutationObserver']) {
+        const Original = window[kind];
+        if (!Original) continue;
+        const Wrapped = function (callback) {
+            const instance = new Original(callback);
+            const record = {kind, targets: [], disconnected: false};
+            probe.records.push(record);
+            const observe = instance.observe.bind(instance), disconnect = instance.disconnect.bind(instance);
+            instance.observe = (target, ...rest) => { record.targets.push(idOf(target)); return observe(target, ...rest); };
+            instance.disconnect = () => { record.disconnected = true; return disconnect(); };
+            return instance;
+        };
+        Wrapped.prototype = Original.prototype;
+        window[kind] = Wrapped;
+    }
+})()"""
+FADE_PROBE = """() => {
+    const el = document.querySelector('#files-preview-content');
+    return {previewId: el ? el.__fadeProbeId : null, above: el?.hasAttribute('data-scroll-above') || false,
+            below: el?.hasAttribute('data-scroll-below') || false, role: el?.getAttribute('role') || null,
+            label: el?.getAttribute('aria-label') || null,
+            records: (window.__fadeProbe?.records || []).map((r, i) => ({i, kind: r.kind, targets: r.targets, disconnected: r.disconnected}))};
+}"""
+
+
+def test_a_page_really_going_releases_the_preview_binding_the_last_file_left(files_ui):
+    """Files rebinds the preview's scroll decoration with every file shown, so at the end the binding live on it is
+    never the one the shell was handed at boot. A page kept for its return (bfcache) keeps that live binding; a page
+    really going releases it — the latest one — and the decoration stops publishing. Synthetic observers record which
+    bindings followed the preview and whether each was disconnected: the evidence is those runtime facts."""
+    ui, engine = files_ui, files_ui["engine"]
+    page = ui["new_page"](viewport={"width": 1280, "height": 560})
+    page.add_init_script(FADE_PROBE_INIT)
+    fixture = _files_gateway(page)
+    fixture["content"]["large.txt"] = "\n".join(f"line {i:03d} of a read-only preview, longer than the box it is read in" for i in range(1, 81))
+    page.goto(ui["url"] + "/")
+    page.wait_for_selector("#page-chat")
+    page.click('[data-nav-page="files"]')
+    page.wait_for_selector("#page-files.active .files-entry")
+
+    def choose(name, shows):
+        page.locator(".files-entry").filter(has_text=name).click()
+        page.wait_for_function("t => document.querySelector('#files-preview-path').textContent.includes(t)", arg=name)
+        if shows:
+            page.wait_for_function(shows)
+        page.evaluate(FRAMES)
+
+    def probe(step):
+        seen = page.evaluate(FADE_PROBE)
+        followed = [r for r in seen["records"] if seen["previewId"] in r["targets"]]
+        print(f"FILES_FADE {engine} {step} live={[(r['i'], r['kind']) for r in followed if not r['disconnected']]} "
+              f"spent={[(r['i'], r['kind']) for r in followed if r['disconnected']]} above={seen['above']} "
+              f"role={seen['role']} label={seen['label']}")
+        return seen, followed
+
+    # Three files in turn on the one preview: the boot binding Files swapped out and the two before the latest are
+    # spent; the newest one — the read-only text, named as a region while it overflows — is live.
+    choose("large.txt", "document.querySelector('#files-preview-content').textContent.startsWith('line 001')")
+    choose("sample.txt", "document.querySelector('.files-editor')")
+    choose("large.txt", "document.querySelector('#files-preview-content').textContent.startsWith('line 001')")
+    page.wait_for_function("document.querySelector('#files-preview-content').getAttribute('tabindex') === '0'")
+    seen, followed = probe("swapped")
+    live = [r for r in followed if not r["disconnected"]]
+    assert len(followed) >= 4, ("every binding that followed the preview is recorded", followed)
+    assert sorted(r["kind"] for r in live) == ["MutationObserver", "ResizeObserver"], ("only the newest binding is live", followed)
+    assert all(r["disconnected"] for r in followed[: -len(live)]), ("the boot and earlier bindings are spent", followed)
+
+    # A page kept for its return keeps it: the decoration still follows a scroll and the region stands.
+    page.evaluate("window.dispatchEvent(new PageTransitionEvent('pagehide', {persisted: true}))")
+    page.evaluate("document.querySelector('#files-preview-content').scrollTop = 12")
+    page.evaluate(FRAMES)
+    seen, followed = probe("kept")
+    assert [r["i"] for r in followed if not r["disconnected"]] == [r["i"] for r in live], ("a kept page keeps its live binding", followed)
+    assert seen["above"] and (seen["role"], seen["label"]) == ("region", "File contents"), seen
+
+    # A page really going releases the live binding — the last file's, not the spent boot one — and the decoration
+    # stops publishing even after another scroll.
+    page.evaluate("window.dispatchEvent(new PageTransitionEvent('pagehide', {persisted: false}))")
+    page.evaluate(FRAMES)
+    seen, followed = probe("gone")
+    assert all(r["disconnected"] for r in followed), ("the page really going releases every binding that followed the preview", followed)
+    assert not seen["above"] and not seen["below"] and (seen["role"], seen["label"]) == (None, None), seen
+    page.evaluate("document.querySelector('#files-preview-content').scrollTop = 20")
+    page.evaluate(FRAMES)
+    seen, _ = probe("after-scroll")
+    assert not seen["above"] and not seen["below"], ("a released binding no longer publishes edges", seen)
+    assert fixture["writes"] == []
+
+
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_project_sources_keep_selected_target(direct_server_with_data, engine):  # noqa: F811
     pytest.importorskip("playwright.sync_api")
@@ -486,7 +674,9 @@ def test_project_sources_keep_selected_target(direct_server_with_data, engine): 
                 page.locator("[data-np-name]").fill("Scoped project")
                 page.locator(f'input[name="np-source"][value="{source}"]').check()
                 expected = {"name": "Scoped project"}
-                if source == "genesis":
+                if source == "fileless":
+                    expected["no_folder"] = True  # the choice the dialog shows is the one it sends, never a default behind it
+                elif source == "genesis":
                     expected["with_workspace"] = True
                 elif source == "attach":
                     page.get_by_role("button", name="Chosen folder", exact=True).click()
@@ -594,7 +784,7 @@ def test_files_project_actions_fit_available_viewport(direct_server_with_data, e
                 page.evaluate("window.openGeometryProject(); undefined")
                 page.locator('[name="np-source"][value="attach"]').check()
                 expect(page.locator("[data-np-path]")).to_contain_text("long-folder-name")
-                for selector in [".new-project-dialog", "[data-np-create]", ".new-project-dialog .marketplace-modal-actions [data-np-cancel]"]:
+                for selector in [".new-project-dialog", "[data-np-create]", ".new-project-dialog .ui-modal-actions [data-np-cancel]"]:
                     result = _hit_target(page, selector)
                     if not result["visible"] or (selector != ".new-project-dialog" and not result["hit"]):
                         failures.append({"surface": "Project", "width": width, "height": height, "selector": selector, **result})
@@ -607,16 +797,19 @@ def test_files_project_actions_fit_available_viewport(direct_server_with_data, e
 
 _PANES = """() => {
     const shown = (el) => Boolean(el && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
+    // One column: the folder's list and its filter scroll in the list's pane, and a file shown alone takes the
+    // shell's round Back to that folder (docs/DESIGN.md "Page header").
     const list = document.querySelector('#files-list'), active = document.activeElement;
+    const back = document.querySelector('#page-files [data-shell-back]');
     return {view: document.querySelector('.files-layout').dataset.filesView,
         list: shown(document.querySelector('.files-sidebar')), file: shown(document.querySelector('.files-preview')),
-        back: shown(document.querySelector('[data-files-back]')), listHeight: list.getBoundingClientRect().height,
+        back: shown(back), listHeight: document.querySelector('.files-sidebar').getBoundingClientRect().height,
         status: shown(document.querySelector('#files-preview-status')) ? document.querySelector('#files-preview-status').textContent : '',
         statusAboveList: Boolean(document.querySelector('#files-preview-status').compareDocumentPosition(list)
             & Node.DOCUMENT_POSITION_FOLLOWING) && list.parentElement.contains(document.querySelector('#files-preview-status')),
         unsaved: [...document.querySelectorAll('.files-entry')].filter((row) => shown(row.querySelector('.files-entry-unsaved')))
             .map((row) => row.querySelector('.files-entry-name, .files-entry-untitled').textContent),
-        focus: active === document.body ? 'body' : (active.matches('[data-files-back]') ? 'back'
+        focus: active === document.body ? 'body' : (active === back ? 'back'
             : active.closest('.files-entry')?.querySelector('.files-entry-name, .files-entry-untitled')?.textContent
             || active.getAttribute('aria-label') || active.id || active.className),
         focusShown: shown(active), sideways: document.scrollingElement.scrollWidth > innerWidth + 1,
@@ -626,7 +819,7 @@ _PANES = """() => {
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_a_narrow_files_page_shows_the_list_first_and_back_keeps_the_draft(direct_server_with_data, engine):  # noqa: F811
-    """#7 on a phone: the list owns the page, a chosen file replaces it with Back to folder above it, Back keeps an
+    """#7 on a phone: the list owns the page, a chosen file replaces it with the round Back to its folder, Back keeps an
     unsaved draft that the file's row (or a new file's row) reopens, leaving it still asks, and the desk keeps both."""
     pytest.importorskip("playwright.sync_api")
     from playwright.sync_api import expect, sync_playwright
@@ -657,7 +850,7 @@ def test_a_narrow_files_page_shows_the_list_first_and_back_keeps_the_draft(direc
             expect(page.locator("#files-save")).to_be_enabled()
 
             # Back keeps the draft, says so on the file's row and returns focus there; nothing is asked or written.
-            page.get_by_role("button", name="Back to folder", exact=True).click()
+            page.get_by_role("button", name="Back to Files", exact=True).click()
             panes = page.evaluate(_PANES)
             assert (panes["view"], panes["list"], panes["file"], panes["focus"], panes["unsaved"], panes["layers"]) == (
                 "list", True, False, "sample.txt", ["sample.txt"], []), panes
@@ -667,7 +860,7 @@ def test_a_narrow_files_page_shows_the_list_first_and_back_keeps_the_draft(direc
             expect(editor).to_be_visible()
             _same_draft(page, "Draft typed on a phone")
             assert page.evaluate(_PANES)["focus"] == "back"
-            page.get_by_role("button", name="Back to folder", exact=True).click()
+            page.get_by_role("button", name="Back to Files", exact=True).click()
 
             # Leaving the draft for another file still asks; Stay keeps the list, the draft and its mark.
             page.locator(".files-entry").filter(has_text="other.txt").click()
@@ -693,7 +886,7 @@ def test_a_narrow_files_page_shows_the_list_first_and_back_keeps_the_draft(direc
             name.fill("phone-notes.md")
             editor.fill("A new draft")
             editor.evaluate("el => { window.filesEditor = el; }")
-            page.get_by_role("button", name="Back to folder", exact=True).click()
+            page.get_by_role("button", name="Back to Files", exact=True).click()
             panes = page.evaluate(_PANES)
             assert (panes["view"], panes["focus"], panes["unsaved"]) == ("list", "phone-notes.md", ["phone-notes.md"]), panes
             expect(page.locator(".files-entry").first).to_contain_text("phone-notes.md")
@@ -714,7 +907,7 @@ def test_a_narrow_files_page_shows_the_list_first_and_back_keeps_the_draft(direc
             assert (panes["view"], panes["list"], panes["file"], panes["back"]) == ("file", False, True, True), panes
             assert page.evaluate("document.activeElement === window.filesEditor")
             _same_draft(page, "A new draft")
-            page.get_by_role("button", name="Back to folder", exact=True).focus()
+            page.get_by_role("button", name="Back to Files", exact=True).focus()
             _resize(page, 1280, 800)
             panes = page.evaluate(_PANES)
             assert panes["focusShown"] and panes["focus"] != "body", panes
@@ -723,7 +916,7 @@ def test_a_narrow_files_page_shows_the_list_first_and_back_keeps_the_draft(direc
             assert (panes["view"], panes["focus"], panes["focusShown"]) == ("file", "back", True), panes
 
             # Without a draft, an image opens straight away and Back returns to its row.
-            page.get_by_role("button", name="Back to folder", exact=True).click()
+            page.get_by_role("button", name="Back to Files", exact=True).click()
             page.locator(".files-entry").filter(has_text="picture.png").click()
             page.get_by_role("button", name="Discard", exact=True).click()
             expect(page.locator(".files-preview-image")).to_be_visible()
@@ -731,14 +924,14 @@ def test_a_narrow_files_page_shows_the_list_first_and_back_keeps_the_draft(direc
             _capture(page, f"files-{engine}-390-image")
             # Another page put in front drops the file's layer with the page's watch; Files shown again re-reads its
             # panes and the file alone is a layer once more.
-            page.evaluate("document.querySelector('[data-nav-page=\"skills\"]').click()")
-            page.wait_for_function("document.querySelector('#page-skills').classList.contains('active')")
+            page.evaluate("document.querySelector('[data-nav-page=\"widgets\"]').click()")
+            page.wait_for_function("document.querySelector('#page-widgets').classList.contains('active')")
             assert page.evaluate("window.__ouroLayers.ids()") == []
             page.evaluate("document.querySelector('[data-nav-page=\"files\"]').click()")
             page.wait_for_function("window.__ouroLayers.ids().includes('files-file')")
             panes = page.evaluate(_PANES)
             assert (panes["view"], panes["list"], panes["file"], panes["back"]) == ("file", False, True, True), panes
-            page.get_by_role("button", name="Back to folder", exact=True).click()
+            page.get_by_role("button", name="Back to Files", exact=True).click()
             panes = page.evaluate(_PANES)
             assert (panes["view"], panes["focus"], panes["unsaved"], panes["sideways"]) == (
                 "list", "picture.png", [], False), panes
@@ -767,8 +960,8 @@ def test_a_files_draft_kept_across_pages_says_when_its_file_changed_meanwhile(di
             status = page.locator("#files-preview-status")
 
             def away_and_back():
-                page.evaluate("document.querySelector('[data-nav-page=\"skills\"]').click()")
-                page.wait_for_function("document.querySelector('#page-skills').classList.contains('active')")
+                page.evaluate("document.querySelector('[data-nav-page=\"widgets\"]').click()")
+                page.wait_for_function("document.querySelector('#page-widgets').classList.contains('active')")
                 page.evaluate("document.querySelector('[data-nav-page=\"files\"]').click()")
                 page.wait_for_function("document.querySelector('#page-files').classList.contains('active')")
 
@@ -844,3 +1037,400 @@ def test_a_file_read_landing_behind_the_phone_drawer_stays_under_it(direct_serve
             assert not errors, errors
         finally:
             browser.close()
+
+
+# --- The Project menu's Working folder… and the New Project dialog's No folder ---------------------------------------
+# Over the candidate server: the real menu, route and registry, in Chromium on a desktop window and WebKit on a
+# phone-wide touch screen. Projects come from the real API and New Project dialog; Save tests hold transport or inject
+# one refusal, then read the real registry. A folder is removed from disk. One picture needs
+# queued work no cheap live fixture produces (work moved into the room that has not restarted since): there the server
+# answers the page's read of the folder and only its ``work`` facts are replaced at the route
+# (``tests/test_project_folder.py`` proves those facts from a real queue publication and real bindings).
+
+MENU = "body > .project-row-menu:not([data-leaving])"
+DIALOG = ".project-folder-dialog"
+LONG_NAME = "Core defaults: weekly review of settings, models and limits after every update"[:80]  # the longest a name gets
+
+
+@pytest.fixture(params=[("chromium", 1280, 900, "dark", False), ("webkit", 390, 844, "light", True)],
+                ids=["chromium-1280-dark", "webkit-390-light-touch"])
+def room(request, direct_server_with_data, tmp_path):  # noqa: F811
+    engine, width, height, theme, touch = request.param
+    sync_api = pytest.importorskip("playwright.sync_api")
+    server = direct_server_with_data
+    frames = producer_evidence_dir(tmp_path / "frames", f"project-folder-{request.node.name}")
+    with sync_api.sync_playwright() as pw:
+        browser = getattr(pw, engine).launch()
+        try:  # each handle this fixture opened is closed by its own finally: a failed write or close skips no other
+            context = browser.new_context(viewport={"width": width, "height": height}, has_touch=touch,
+                                          color_scheme=theme)
+            try:
+                page = context.new_page()
+                page.add_init_script(f"localStorage.setItem('ouroboros.theme', {json.dumps(theme)})")
+                console, failed = record_console_errors(page), record_failed_loads(page)
+                ui = SimpleNamespace(page=page, url=server["url"], data=server["data_dir"], touch=touch, frames=frames,
+                                     home=pathlib.Path(server["env"]["HOME"]), expect=sync_api.expect, console=console,
+                                     failed=failed, tag=f"{engine}-{width}-{theme}",
+                                     facts={"engine": engine, "browser": browser.version, "viewport": [width, height],
+                                            "theme": theme, "candidate": server["candidate_identity"]})
+                try:
+                    yield ui
+                finally:
+                    (frames / "facts.json").write_text(json.dumps(ui.facts, indent=2, default=str), encoding="utf-8")
+            finally:
+                context.close()
+        finally:
+            browser.close()
+
+
+def _created(ui, **body) -> dict:
+    answer = ui.page.request.post(f"{ui.url}/api/projects", data=body)
+    assert answer.ok, answer.text()
+    return answer.json()["project"]
+
+
+def _open(ui) -> None:
+    ui.page.goto(ui.url, wait_until="domcontentloaded")
+    ui.page.wait_for_selector('#chat-messages[data-history-hydrated="true"]', state="attached")
+    if ui.touch:
+        ui.page.locator("#page-chat [data-mobile-nav-toggle]").click()
+        ui.page.locator("#primary-sidebar.open").wait_for()
+    ui.page.locator(".nav-project-item").first.wait_for()
+
+
+def _row(ui, project_id):
+    return ui.page.locator(f'.nav-project-item[data-nav-project-id="{project_id}"]')
+
+
+def _working_folder(ui, project_id):
+    """Open the row's menu as its device does (its ⋯ under a mouse, a long press on touch) and press Working folder…."""
+    row = _row(ui, project_id)
+    row.scroll_into_view_if_needed()
+    if ui.touch:
+        target = row.locator(".nav-project-row")
+        box = target.bounding_box()
+        finger = {"pointerType": "touch", "isPrimary": True, "pointerId": 41,
+                  "clientX": box["x"] + box["width"] / 2, "clientY": box["y"] + box["height"] / 2}
+        target.dispatch_event("pointerdown", finger)
+        ui.page.locator(MENU).wait_for()  # the long press, held still
+        target.dispatch_event("pointerup", finger)  # the next press acts at once (gesture_tail.js)
+    else:
+        row.hover()
+        row.locator(".nav-project-kebab").click()
+    menu = ui.page.locator(MENU)
+    ui.expect(menu).to_be_visible()
+    menu.evaluate("m => Promise.all(m.getAnimations().map((a) => a.finished.catch(() => null)))")
+    items = menu.locator('[role="menuitem"]').all_inner_texts()
+    assert items[-3:] == ["Rename…", "Working folder…", "Delete project…"], items
+    _shot(ui, f"menu-{project_id}")
+    menu.locator('[data-prm="folder"]').click()
+    dialog = ui.page.locator(DIALOG)
+    ui.expect(dialog).to_be_visible()
+    ui.expect(dialog.locator("[data-pf-state]")).not_to_have_text("Reading the folder…")
+    ui.expect(ui.page.locator(".project-row-menu")).to_have_count(0)  # the closed menu's picture has faded
+    assert dialog.evaluate("el => el.contains(document.activeElement)")  # the keyboard is inside the dialog
+    return dialog
+
+
+def _shot(ui, name) -> None:
+    index = len(ui.facts.setdefault("frames", []))
+    path = ui.frames / f"{index:02d}-{ui.tag}-{name}.png"
+    ui.page.screenshot(path=str(path))
+    ui.facts["frames"].append(path.name)
+
+
+def _geometry(ui, dialog) -> dict:
+    """What eyes miss: the dialog inside the window, no sideways scroll anywhere in it, every control reachable."""
+    facts = dialog.evaluate("""(el) => {
+        const box = el.getBoundingClientRect();
+        const body = el.querySelector('.ui-modal-body');
+        const wide = [...el.querySelectorAll('*')].filter((node) => node.scrollWidth > node.clientWidth + 1
+            && getComputedStyle(node).overflowX !== 'visible').map((node) => node.className || node.tagName);
+        const buttons = [...el.querySelectorAll('.ui-modal-actions button:not([hidden])')].map((button) => {
+            const b = button.getBoundingClientRect();
+            const hit = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
+            return {text: button.textContent.trim(), height: b.height, inside: b.left >= box.left - 0.5 && b.right <= box.right + 0.5,
+                    hit: button === hit || button.contains(hit)};
+        });
+        return {left: box.left, right: box.right, top: box.top, bottom: box.bottom, vw: innerWidth, vh: innerHeight,
+                page: document.documentElement.scrollWidth - innerWidth, bodyScroll: body.scrollWidth - body.clientWidth, wide, buttons};
+    }""")
+    assert facts["left"] >= -0.5 and facts["right"] <= facts["vw"] + 0.5, facts
+    assert facts["top"] >= -0.5 and facts["bottom"] <= facts["vh"] + 0.5, facts
+    assert facts["page"] <= 1 and facts["bodyScroll"] <= 1 and not facts["wide"], facts
+    assert all(button["inside"] and button["hit"] for button in facts["buttons"]), facts
+    return facts
+
+
+def _folder_row(ui, project_id) -> dict:
+    return registry.get_project(ui.data, project_id) or {}
+
+
+def _own_refusals(ui, statuses=(409,)) -> list[str]:
+    """Console errors left once the refusals this test asked for are set aside (a stale change answers 409)."""
+    asked = [(path, status) for path, status in ui.failed if path.endswith("/folder") and status in statuses]
+    left = unexpected_console_errors(ui.console, [entry for entry in ui.failed if entry not in asked])
+    for path, status in asked:
+        line = f"Failed to load resource: the server responded with a status of {status} "
+        match = next((text for text in left if text.startswith(line)), None)
+        if match is not None:
+            left.remove(match)
+    return left
+
+
+def test_a_missing_folder_is_shown_removed_and_replaced_through_the_project_menu(room, tmp_path):
+    ui = room
+    gone = tmp_path / "owner-folders" / "weekly-review-working-copy-of-the-october-helper"
+    gone.mkdir(parents=True)
+    project = _created(ui, name=LONG_NAME, path=str(gone))
+    gone = pathlib.Path(project["working_dir"])
+    shutil.rmtree(gone)  # the folder disappears behind the registry's back
+    replacement = ui.home / "Work" / "defaults-review"
+    replacement.mkdir(parents=True)
+    (replacement / "notes.md").write_text("the owner's own file", encoding="utf-8")
+    _open(ui)
+
+    # --- missing: shown with what one look found; nothing is chosen for the owner ---
+    dialog = _working_folder(ui, project["id"])
+    ui.expect(dialog.locator("[data-pf-name]")).to_have_text(LONG_NAME)
+    ui.expect(dialog.locator("[data-pf-path]")).to_have_text(str(gone))
+    state = dialog.locator("[data-pf-state]")
+    ui.expect(state).to_have_text("This folder is no longer on this computer.")
+    assert state.get_attribute("data-tone") == "danger"
+    ui.expect(dialog.locator("[data-pf-reason] pre")).to_contain_text("not a directory")
+    assert dialog.locator('input[name="pf-action"]').evaluate_all("els => els.map((el) => [el.value, el.checked])") == [
+        ["clear", False], ["choose", False]]
+    save = dialog.locator("[data-pf-save]")
+    ui.expect(save).to_be_disabled()
+    ui.expect(dialog.locator("[data-pf-cancel]")).to_have_text("Cancel")
+    ui.facts["missing"] = _geometry(ui, dialog)
+    _shot(ui, "missing")
+
+    # --- No folder: says what stays, saves the recorded choice, creates nothing at the lost address ---
+    dialog.locator('input[name="pf-action"][value="clear"]').check()
+    ui.expect(dialog.locator("[data-pf-help]")).to_contain_text("own temporary area")
+    ui.expect(dialog.locator("[data-pf-effects]")).to_contain_text("Only the link to this folder is removed.")
+    ui.expect(dialog.locator("[data-pf-browser]")).to_be_hidden()
+    ui.expect(save).to_be_enabled()
+    ui.expect(save).to_have_text("Remove folder")
+    _geometry(ui, dialog)
+    _shot(ui, "clear-chosen")
+    with ui.page.expect_response(lambda r: urlsplit(r.url).path.endswith(f"/api/projects/{project['id']}/folder")
+                                 and r.request.method == "POST") as posted:
+        save.click()
+    assert posted.value.status == 200 and posted.value.json()["receipt"]["actor"] == "owner"
+    ui.expect(ui.page.locator(DIALOG)).to_have_count(0)
+    row = _folder_row(ui, project["id"])
+    assert row["working_dir"] == "" and row["no_folder"]["by"] == "owner" and not gone.exists()
+
+    # --- the recorded No folder: one offered change, so the browser shows without a choice ---
+    dialog = _working_folder(ui, project["id"])
+    ui.expect(dialog.locator("[data-pf-state]")).to_have_text("No folder. Tasks in this project work in their own temporary area.")
+    assert re.fullmatch(r"Chosen by you on \d{1,2} [A-Z][a-z]{2} \d{4}\.", dialog.locator("[data-pf-chosen]").inner_text())
+    assert dialog.locator('input[name="pf-action"]').evaluate_all("els => els.map((el) => [el.value, el.checked])") == [
+        ["choose", True]]
+    ui.expect(dialog.locator("[data-pf-path]")).to_be_hidden()
+    browser = dialog.locator("[data-pf-browser]")
+    ui.expect(browser.locator("[data-np-path] strong")).to_have_text(str(ui.home.resolve()))
+    ui.expect(dialog.locator("[data-pf-save]")).to_be_disabled()
+    _shot(ui, "none-browser")
+
+    # Another window changes the choice meanwhile: this dialog's save is refused and shows the folder as it is now.
+    stale = ui.page.request.get(f"{ui.url}/api/projects/{project['id']}/folder").json()["folder"]["expected"]
+    elsewhere = ui.home / "Work" / "elsewhere"
+    elsewhere.mkdir()
+    answer = ui.page.request.post(f"{ui.url}/api/projects/{project['id']}/folder",
+                                  data={"action": "choose", "expected": stale, "path": str(elsewhere)})
+    assert answer.ok, answer.text()
+    browser.get_by_role("button", name="Work", exact=True).click()
+    browser.get_by_role("button", name="defaults-review", exact=True).click()
+    browser.get_by_role("button", name="Select this folder").click()
+    ui.expect(browser.locator("[data-np-selected]")).to_have_text(f"Selected folder: {replacement.resolve()}")
+    ui.expect(dialog.locator("[data-pf-trust]")).to_be_visible()
+    dialog.locator("[data-pf-save]").click()
+    ui.expect(dialog.locator("[data-pf-error]")).to_contain_text("The folder changed meanwhile. This is how it is now.")
+    ui.expect(dialog.locator("[data-pf-state]")).to_have_text("This folder is in place. New tasks in this project start there.")
+    ui.expect(dialog.locator("[data-pf-path]")).to_have_text(str(elsewhere.resolve()))
+    ui.expect(dialog.locator("[data-pf-save]")).to_be_hidden()
+    ui.expect(dialog.locator("[data-pf-cancel]")).to_have_text("Close")
+    assert _folder_row(ui, project["id"])["working_dir"] == str(elsewhere.resolve())
+    _geometry(ui, dialog)
+    _shot(ui, "changed-meanwhile-in-place")
+    ui.page.keyboard.press("Escape")
+    ui.expect(ui.page.locator(DIALOG)).to_have_count(0)
+
+    # --- the folder goes missing again; this time the owner replaces it with an existing folder ---
+    shutil.rmtree(elsewhere)
+    dialog = _working_folder(ui, project["id"])
+    dialog.locator('input[name="pf-action"][value="choose"]').check()
+    browser = dialog.locator("[data-pf-browser]")
+    ui.expect(dialog.locator("[data-pf-save]")).to_be_disabled()  # no folder is selected yet
+    browser.get_by_role("button", name="Work", exact=True).click()
+    browser.get_by_role("button", name="defaults-review", exact=True).click()
+    browser.get_by_role("button", name="Select this folder").click()
+    ui.expect(dialog.locator("[data-pf-save]")).to_be_enabled()
+    ui.expect(dialog.locator("[data-pf-save]")).to_have_text("Use this folder")
+    ui.facts["choose"] = _geometry(ui, dialog)
+    _shot(ui, "choose-selected")
+    dialog.locator("[data-pf-save]").click()
+    ui.expect(ui.page.locator(DIALOG)).to_have_count(0)
+    row = _folder_row(ui, project["id"])
+    assert row["working_dir"] == str(replacement.resolve()) and "no_folder" not in row and row["provenance"] == "attached"
+    assert (replacement / "notes.md").read_text(encoding="utf-8") == "the owner's own file" and not (replacement / ".git").exists()
+    events = [json.loads(line) for line in (ui.data / "logs" / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [(e["actor"], e["action"]) for e in events if e.get("type") == "project_folder_changed"] == [
+        ("owner", "clear"), ("owner", "choose"), ("owner", "choose")]
+    dialog = _working_folder(ui, project["id"])
+    ui.expect(dialog.locator("[data-pf-path]")).to_have_text(str(replacement.resolve()))
+    assert dialog.locator("[data-pf-state]").get_attribute("data-tone") == "ok"
+    _shot(ui, "in-place")
+    dialog.locator("[data-pf-cancel]").click()
+    assert _own_refusals(ui) == []
+
+
+@pytest.mark.parametrize(("dismiss", "applied"), [("close", True), ("escape", True), ("backdrop", False)])
+def test_stalled_folder_save_can_close_and_reopen_with_a_fresh_read(room, dismiss, applied):
+    """Hold only the POST response (or dispatch), never a timer: close remains live, a fresh GET tells the
+    current registry choice, and the old POST's eventual success cannot close or repaint the new dialog."""
+    ui = room
+    project = _created(ui, name="A stalled folder save")
+    _open(ui)
+    held, reads, writes = [], [], []
+
+    def intercept(route):
+        if route.request.method != "POST":
+            reads.append(route.request.url)
+            route.continue_()
+            return
+        writes.append(route.request.post_data_json)
+        response = route.fetch() if applied else None  # Real commit before the withheld reply, or still unsent.
+        held.append((route, response))
+        ui.page.evaluate("window.__folderWriteHeld = true")
+
+    ui.page.route(f"**/api/projects/{project['id']}/folder", intercept)
+    dialog = _working_folder(ui, project["id"])
+    dialog.locator('input[value="clear"]').check()
+    dialog.locator("[data-pf-save]").click()
+    ui.page.wait_for_function("window.__folderWriteHeld === true")
+    ui.expect(dialog.locator("[data-pf-save]")).to_be_disabled()
+    ui.expect(dialog.locator("[data-pf-cancel]")).to_have_text("Close")
+    ui.expect(dialog.locator("[data-pf-error]")).to_contain_text("closing does not cancel")
+    ui.facts["stalled"] = _geometry(ui, dialog)
+    _shot(ui, "save-stalled-close-available")
+    if dismiss == "close":
+        dialog.locator("[data-pf-cancel]").click()
+    elif dismiss == "escape":
+        ui.page.keyboard.press("Escape")
+    else:
+        ui.page.locator(".new-project-backdrop").click(position={"x": 2, "y": 2})
+    ui.expect(ui.page.locator(DIALOG)).to_have_count(0)
+    ui.expect(ui.page.locator(".toast-words")).to_contain_text("Save has not been confirmed")
+    assert len(writes) == 1 and ("no_folder" in _folder_row(ui, project["id"])) is applied
+
+    reopened = _working_folder(ui, project["id"])
+    assert len(reads) == 2 and len(writes) == 1
+    state = "No folder. Tasks in this project work in their own temporary area." if applied else (
+        "No folder chosen yet. The first task started in this project would create one.")
+    ui.expect(reopened.locator("[data-pf-state]")).to_have_text(state)
+    _shot(ui, "fresh-read-before-late-reply")
+    route, response = held.pop()
+    with ui.page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith(f"/projects/{project['id']}/folder")):
+        route.fulfill(response=response if response is not None else route.fetch())
+    ui.expect(reopened).to_be_visible()
+    ui.expect(reopened.locator("[data-pf-state]")).to_have_text(state)
+    ui.expect(reopened.locator("[data-pf-error]")).to_have_text("")
+    reopened.locator("[data-pf-cancel]").click()
+    final = _working_folder(ui, project["id"])
+    ui.expect(final.locator("[data-pf-state]")).to_have_text(
+        "No folder. Tasks in this project work in their own temporary area.")
+    assert len(reads) == 3 and len(writes) == 1
+    assert _folder_row(ui, project["id"])["no_folder"]["by"] == "owner"
+    final.locator("[data-pf-cancel]").click()
+    assert _own_refusals(ui) == []
+
+
+def test_folder_save_refusal_keeps_the_choice_for_an_explicit_successful_retry(room):
+    ui = room
+    project = _created(ui, name="Folder save refusal")
+    _open(ui)
+    writes = []
+
+    def refuse_once(route):
+        if route.request.method == "POST":
+            writes.append(route.request.post_data_json)
+            if len(writes) == 1:
+                route.fulfill(status=400, json={"error": "Folder change refused by this test", "reason_code": "invalid_folder"})
+                return
+        route.continue_()
+
+    ui.page.route(f"**/api/projects/{project['id']}/folder", refuse_once)
+    dialog = _working_folder(ui, project["id"])
+    dialog.locator('input[value="clear"]').check()
+    dialog.locator("[data-pf-save]").click()
+    ui.expect(dialog.locator("[data-pf-error]")).to_contain_text("Folder change refused by this test")
+    ui.expect(dialog.locator("[data-pf-save]")).to_be_enabled()
+    assert "no_folder" not in _folder_row(ui, project["id"]) and len(writes) == 1
+    _shot(ui, "save-refused")
+    dialog.locator("[data-pf-save]").click()  # The owner chooses to retry; the client never did it automatically.
+    ui.expect(ui.page.locator(DIALOG)).to_have_count(0)
+    assert len(writes) == 2 and writes[0] == writes[1]
+    assert _folder_row(ui, project["id"])["no_folder"]["by"] == "owner"
+    assert _own_refusals(ui, (400,)) == []
+
+
+def test_new_project_records_the_no_folder_it_shows_and_the_dialog_names_moved_work(room):
+    ui = room
+    legacy = _created(ui, name="Made by an older client")  # no flag: a room that made no choice
+    _open(ui)
+    ui.page.locator("#nav-projects-add").click()
+    creating = ui.page.locator(".new-project-dialog")
+    ui.expect(creating.locator('input[name="np-source"][value="fileless"]')).to_be_checked()
+    ui.expect(creating.locator("[data-np-help]")).to_contain_text("tasks work in their own temporary area")
+    creating.locator("[data-np-name]").fill("Reading notes")
+    _shot(ui, "new-project-no-folder")
+    with ui.page.expect_response(lambda r: urlsplit(r.url).path == "/api/projects" and r.request.method == "POST") as posted:
+        creating.locator("[data-np-create]").click()
+    assert posted.value.request.post_data_json == {"name": "Reading notes", "no_folder": True}
+    created = posted.value.json()["project"]
+    assert created["no_folder"]["by"] == "owner" and _folder_row(ui, created["id"])["no_folder"]["by"] == "owner"
+    assert "no_folder" not in _folder_row(ui, legacy["id"])
+    ui.expect(ui.page.locator(".new-project-backdrop")).to_have_count(0)
+    if ui.touch and not ui.page.locator("#primary-sidebar.open").count():  # the new room opened over the list
+        ui.page.locator("[data-mobile-nav-toggle]:visible").first.click()
+        ui.page.locator("#primary-sidebar.open").wait_for()
+
+    # A room that made no choice: both changes are offered, with the queue's work told apart by what the change means.
+    def with_moved_work(route):
+        answer = route.fetch()
+        body = answer.json()
+        body["folder"]["work"] = {"observed": True, "kept": 2, "moved_total": 2, "moved": [
+            {"task_id": "weekly", "name": "Weekly review of core defaults and model routes", "system_repo": True},
+            {"task_id": "notes", "name": "Reading notes for the next sprint", "system_repo": False}]}
+        route.fulfill(response=answer, json=body)
+
+    ui.page.route(f"**/api/projects/{legacy['id']}/folder", with_moved_work)
+    dialog = _working_folder(ui, legacy["id"])
+    ui.expect(dialog.locator("[data-pf-state]")).to_have_text(
+        "No folder chosen yet. The first task started in this project would create one.")
+    assert dialog.locator("[data-pf-state]").get_attribute("data-tone") == "muted"
+    dialog.locator('input[name="pf-action"][value="clear"]').check()
+    effects = dialog.locator("[data-pf-effects]")
+    ui.expect(effects).to_contain_text("2 tasks already running or waiting keep their folders. They are not moved.")
+    ui.expect(effects).to_contain_text("Moved here and not restarted yet: Weekly review of core defaults and model routes. "
+                                       "The next start stays on Ouroboros's own repository.")
+    ui.expect(effects).to_contain_text("Moved here and not restarted yet: Reading notes for the next sprint. "
+                                       "The next start gets no folder from this project")
+    ui.expect(effects).not_to_contain_text("Only the link")  # there is no folder to unlink
+    ui.expect(dialog.locator("[data-pf-save]")).to_have_text("Keep no folder")
+    ui.facts["moved"] = _geometry(ui, dialog)
+    _shot(ui, "unset-clear-with-moved-work")
+    dialog.locator('input[name="pf-action"][value="choose"]').check()
+    ui.expect(effects).to_contain_text("The next start works in the folder you choose, even if it already ran elsewhere.")
+    ui.expect(effects).to_contain_text("The next start would work in the folder you choose, not on Ouroboros's own "
+                                       "repository where it ran. No folder keeps it there.")
+    _geometry(ui, dialog)
+    _shot(ui, "unset-choose-with-moved-work")
+    ui.page.keyboard.press("Escape")
+    ui.expect(ui.page.locator(DIALOG)).to_have_count(0)
+    assert "no_folder" not in _folder_row(ui, legacy["id"])  # looking changed nothing
+    assert _own_refusals(ui) == []

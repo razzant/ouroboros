@@ -42,7 +42,6 @@ def test_finish_gist_rule_reaches_every_real_tool_projection(tmp_path, dialect):
         projected = LLMClient._sanitize_chat_completion_tools([schema])[0]["function"]
     elif dialect == "openai_custom":
         projected = project_function_tools_to_openai_custom([schema]).wire_tools()[0]["custom"]
-        assert field["description"] not in projected["description"]  # parameter prose really is stripped
     elif dialect == "anthropic":
         projected = LLMClient._build_anthropic_tools([schema])[0]
     elif dialect == "gigachat":
@@ -52,20 +51,17 @@ def test_finish_gist_rule_reaches_every_real_tool_projection(tmp_path, dialect):
                              {"model_account_override": ""})["tools"][0]["function"]
     assert projected["description"].startswith(expected)
 
-# Conditions the custom projection clipped, wholly or partly, from the schedule_subagent lead before
-# #502 (full and acting kept 2310 of its 3392 characters, readonly 2552 and so lost fewer), in the
-# wording that now reaches that consumer.
-_SCHEDULE_TAIL = (
-    "no child commits, grants itself tools or writes identity/scratchpad",
-    "Cyber-effective children inherit selected review/skill/runtime tools within explicit task restrictions",
-    "Nesting obeys configured depth/cap limits",
-    "Children scheduled in one round run concurrently",
-    "each sibling started before the first responds pays a full prefix write",
-    "Native children can address you, siblings or any task in their tree",
-    "need objective/constraints stating what is interim, whom to address and what ends participation",
-    "delegate_start(subagent_id=id, continue_from=run_id, prompt=''): new run, "
-    "same session if possible, else a new one with retained evidence",
-    "Retrieve the handoff with get_task_result, wait_task or wait_tasks before relying on it",
+# Conditions the custom projection clipped from the schedule_subagent tail before #502. Check the
+# instructions in the delivered lead, not the placement or exact wording of the old paragraph.
+_SCHEDULE_PRECALL = (
+    "no commits, tool self-grants or identity/scratchpad",
+    "Cyber children inherit review/skill/runtime tools, bounded",
+    "Same-round starts run concurrently",
+    "Cold parallel starts may cost a full prefix write if priced, either input",
+    "Native children message any task in their tree",
+    "name interim reports, recipients and when to stop",
+    "Continue: delegate_start(subagent_id=id, continue_from=run_id, prompt=''); work may repeat",
+    "read the handoff",
 )
 
 
@@ -80,30 +76,37 @@ def test_schedule_readonly_choice_survives_custom_projection(tmp_path, constrain
     registry._ctx.task_constraint = constraint
     schema = next(tool for tool in registry.schemas() if tool["function"]["name"] == "schedule_subagent")
     function = schema["function"]
-    # Normal/pruned function schemas carry parameter prose; the custom codec
-    # strips it and keeps the tool prose only as far as its description bound allows.
+    # Normal/pruned function schemas carry parameter prose; the custom codec sends a tool this large
+    # without it and keeps the tool prose only as far as its description bound allows.
     assert "Select readonly for read-only session execution" in function["parameters"]["properties"]["access"]["description"]
     catalog = project_function_tools_to_openai_custom([schema])
     description = catalog.wire_tools()[0]["custom"]["description"]
     assert description.startswith(" ".join(function["description"].split()) + "\n")
-    assert "access='readonly' selects read-only session execution" in description
-    assert "evidence-only private checking copy" in description
-    for condition in _SCHEDULE_TAIL:
+    assert "access='readonly' forces read-only" in description
+    assert "Non-acting sessions keep configured access in private evidence-only copies" in description
+    for condition in _SCHEDULE_PRECALL:
         assert condition in description, condition
     assert catalog.schema_binding("schedule_subagent").schema() == function["parameters"]
 
 
 @pytest.mark.parametrize("name,arguments,invalid_field,invalid_value", [
     ("schedule_subagent", {"subagent_id": "actor-1", "objective": "Inspect interfaces",
-                          "expected_output": "Findings", "role": "", "write_surface": "read_only"},
+                          "expected_output": "Findings", "role": "", "write_surface": "read_only",
+                          "computer": "local", "computer_confirmation": "q1",
+                          "knowledge_notes": [{"topic": "interfaces", "scope": "global"}]},
      "write_surface", "invented_surface"),
     ("plan_task", {"goal": "Repair interfaces", "plan": "Inspect and verify", "affected_paths": [],
                    "done_when": [{"id": "c1", "claim": "Interfaces remain compatible", "support": "run the suite"}],
                    "ask": "council", "message": "First look."},
      "ask", "everyone"),
     ("delegate_start", {"prompt": "New evidence", "subagent_id": "actor-1",
-                        "continue_from": "settled-run", "continue_carrier": "packet"},
+                        "continue_from": "settled-run", "continue_carrier": "packet",
+                        "knowledge_notes": [{"topic": "notes/changes"}]},
      "continue_carrier", "restart"),
+    ("delegate_start", {"prompt": "New evidence", "subagent_id": "actor-1",
+                        "computer": "local", "computer_confirmation": "q1",
+                        "knowledge_notes": [{"topic": "notes/changes"}]},
+     "computer_confirmation", 1),
     ("query_data", {"op": "jsonl", "kind": "events_log", "tail": 20}, "max_rows", 0),
 ])
 def test_edited_description_schemas_keep_representative_call_shapes(
@@ -138,13 +141,22 @@ _SQL_ONLY = "db, query, max_rows, snapshot and timeout_sec are op=sql only"
 # window stays distinguishable, PR1696 native task wait); before it c806a86311a0a965.
 # schedule_subagent: + memory_view (the fields a parent may widen a child's view by), #2924; its lead pays the
 # custom-tool budget again; before it 3d5b8e7b8e317503 / 2e04edea50ceb1b6.
+# delegate_wait: + sleep_mode (optional, in_slot|warm|cold: the task waits' choice), every profile; before it
+# 60ab2c0f421da812.
+# delegate_start and schedule_subagent: input_files also accepts git_range with nonempty base/head, its two
+# disjoint item shapes under anyOf.
+# Both starts add optional knowledge_notes (array of {topic, scope?}); removing that field recovers
+# the previous hashes in every profile, without changing previously published structure.
+# Both starts add optional computer (where a new session runs, only when my human named it, remote_placement);
+# without it: delegate_start f08b11bb73f9a737 / 722bc912841f2df4, schedule_subagent f770c5c50794d5a2 / 89f5c5b9ba37c901.
 _STRUCTURE = {
     "query_data": {"full": "d7100565e686c951", "readonly": "d7100565e686c951", "acting": "d7100565e686c951"},
-    "delegate_start": {"full": "a2f6fdb7a8bf6822", "readonly": "e7dcf92431326bc5", "acting": "e7dcf92431326bc5"},
-    "delegate_wait": {"full": "60ab2c0f421da812", "readonly": "60ab2c0f421da812", "acting": "60ab2c0f421da812"},
+    "delegate_start": {"full": "f4e4295d5c48857e", "readonly": "28495bc74dbc3f5a", "acting": "28495bc74dbc3f5a"},
+    "delegate_wait": {"full": "a5b3b83441b79479", "readonly": "a5b3b83441b79479", "acting": "a5b3b83441b79479"},
     "wait_tasks": {"full": "50667317e4bef21f", "readonly": "50667317e4bef21f", "acting": "50667317e4bef21f"},
-    # readonly prunes write_surface, write_root, protected_paths_grant and external_tool_grants.
-    "schedule_subagent": {"full": "f04afa9698352e6a", "readonly": "69f811a4b8ca2ba2", "acting": "f04afa9698352e6a"},
+    # readonly prunes write_surface, write_root, protected_paths_grant and external_tool_grants, and the
+    # write-side geometry workspace, directory_strategy and scope_paths (before those three: 89f5c5b9ba37c901).
+    "schedule_subagent": {"full": "2bb58993832cf642", "readonly": "0577ce360cb9e221", "acting": "2bb58993832cf642"},
 }
 
 
@@ -164,11 +176,17 @@ def test_prose_edits_keep_structure_and_deliver_conditions_in_every_profile(tmp_
     schemas = {tool["function"]["name"]: tool for tool in registry.schemas()}
     for name in _STRUCTURE:
         function = schemas[name]["function"]
-        structure = json.dumps(_without_prose(function["parameters"]), sort_keys=True, separators=(",", ":"))
+        stripped = _without_prose(function["parameters"])
+        if name in {"delegate_start", "schedule_subagent"}:
+            raw_field = function["parameters"]["properties"]["computer_confirmation"]
+            assert isinstance(raw_field.get("description"), str) and raw_field["description"].strip()
+            assert "computer_confirmation" not in stripped.get("required", ())
+            assert stripped["properties"].pop("computer_confirmation") == {"type": "string"}
+        structure = json.dumps(stripped, sort_keys=True, separators=(",", ":"))
         assert hashlib.sha256(structure.encode()).hexdigest()[:16] == _STRUCTURE[name][profile], name
         catalog = project_function_tools_to_openai_custom([schemas[name]])
         custom = catalog.wire_tools()[0]["custom"]["description"]
-        # The whole tool text survives the codec's bound; only parameter prose and defaults are dropped.
+        # The whole tool text survives the codec's bound, beside the whole schema or its bare structure.
         assert custom.startswith(" ".join(function["description"].split()) + "\n"), name
         assert catalog.schema_binding(name).schema() == function["parameters"]
         if name == "query_data":
@@ -193,8 +211,8 @@ _SCHEDULE_REMOVALS_CARRIED_BY = (
     ("forward_to_worker", "To wait for a reply without spending model rounds, call await_messages", _EVERY),
     ("delegate_answer", "Answer a delegated run's pending interactive question", _EVERY),
     ("chronicle_write", "publishes pages and parts only as drafts signed in its own name", _EVERY),
-    ("delegate_start", "A TOP-LEVEL task may select one existing user-managed skill via root='skill_payload', "
-                       "bucket and skill_name", _EVERY),
+    ("delegate_start", "Only a top-level task can edit one existing user-managed skill (root='skill_payload', "
+                       "bucket, skill_name)", _EVERY),
     # Only a caller that can request write_surface can schedule these children.
     ("integrate_subagent_patch", "Genesis is a standalone directory, not a repo patch", {"full", "acting"}),
     ("integrate_subagent_patch", "This never commits", {"full", "acting"}),
@@ -236,6 +254,9 @@ _SCHEDULE_REMOVALS_IN_SYSTEM = (
     "`start_task` begins only separate new work",
     "without candidate write authority its changes remain evidence and create no apply duty",
     "I verify the files and its recorded verdict instead of re-applying its patch",
+    # The lead's "nesting capped" and "Runtime data is never a write_surface" paid for its input_sources choice.
+    "Depth bounds how DEEP delegation goes",
+    "Runtime `data/` is never a `write_surface`",
 )
 
 
@@ -248,20 +269,22 @@ def test_nano_selected_schedule_lead_stands_without_other_delegation_leads(subte
         with subtests.test(profile=profile):
             from ouroboros.openai_chat_custom import project_function_tools_to_openai_custom
             from ouroboros.tool_connections import connection_views
-            from ouroboros.tool_policy import NANO_SCHEMA_META_NAMES, initial_tool_schemas
+            from ouroboros.tool_policy import NANO_RESIDENT_SCHEMA_NAMES, initial_tool_schemas
 
             registry = ToolRegistry(repo_dir=tmp_path / "repo", drive_root=tmp_path / "data")
             registry._ctx.task_constraint = _PROFILES[profile]
             schemas = initial_tool_schemas(registry, context_mode="nano", schema_names=["schedule_subagent"])
             names = {schema["function"]["name"] for schema in schemas}
-            assert "schedule_subagent" in names and names <= {"schedule_subagent", *NANO_SCHEMA_META_NAMES}, names
+            assert "schedule_subagent" in names and names <= {"schedule_subagent", *NANO_RESIDENT_SCHEMA_NAMES}, names
             function = next(schema["function"] for schema in schemas if schema["function"]["name"] == "schedule_subagent")
             custom = next(tool["custom"]["description"] for tool in project_function_tools_to_openai_custom(schemas).wire_tools()
                           if tool["custom"]["name"] == "schedule_subagent")
             assert custom.startswith(" ".join(function["description"].split()) + "\n")
-            for condition in (*_SCHEDULE_TAIL, "write_root, else the selected/inherited workspace_root, else one new Git tree",
-                              "Runtime data (installed skill payloads too) is never a write_surface",
-                              "access='readonly' selects read-only session execution", "evidence-only private checking copy"):
+            for condition in (*_SCHEDULE_PRECALL, "write_root, else workspace_root, else new Git tree",
+                              "Default native READ-ONLY", "no other writes or shell/review/runtime/skills",
+                              "ACTING write_surface: self_worktree",
+                              "Omit input_sources: normally shares room context, inherits declared; declared: deliberate blind starts only",
+                              "access='readonly' forces read-only", "private evidence-only copies"):
                 assert condition in custom, condition
             system = " ".join((pathlib.Path(__file__).resolve().parents[1] / "prompts" / "SYSTEM.md")
                               .read_text(encoding="utf-8").split())

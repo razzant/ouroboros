@@ -16,7 +16,7 @@ from ouroboros.delegate_recovery import remote_engines_named
 from ouroboros.server_control import _remote_panic_step
 
 _REF = {"kind": "remote", "connection": "removed", "ssh_host": "unreachable.invalid", "engine_home": "/engine",
-        "store": "s", "remote_root": "/copies"}
+        "store": "s", "principal": "SHA256:test-host-key/1000", "remote_root": "/copies"}
 
 
 @pytest.fixture
@@ -59,6 +59,8 @@ def test_a_sent_start_whose_answer_is_unknown_keeps_its_owed_stop(removed):
     assert custody.record_start_requested(
         removed, run_id="", task_id="test-owner", invocation_id="inv-sent", idempotency_key="inv-sent",
         request={"prompt": "p", "scope": {"kind": "project", "root": "/x"}}, route="codex", engine_ref=dict(_REF))
+    assert custody.emit(removed, custody.REMOTE_START_PHASE, {"run_id": "", "invocation_id": "inv-sent",
+                                                                "phase": "staging", "connection": "removed"})
     assert custody.emit(removed, custody.REMOTE_START_PHASE, {"run_id": "", "invocation_id": "inv-sent",
                                                                 "phase": "posting", "connection": "removed"})
     assert remote_engines_named(removed)

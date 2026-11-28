@@ -35,6 +35,7 @@ from ouroboros.config import (
 )
 from ouroboros.cost_projection import with_cost_aliases
 from ouroboros.model_slots import ResolvedModelTarget
+from ouroboros.subagent_work_order import ORIGINAL_INPUTS_FACT
 
 log = logging.getLogger(__name__)
 
@@ -496,8 +497,18 @@ def resolve_subagent_lane(
     else:
         resolved_from, provenance = intended_lane(requested, parent_lane), "inherited"
     effective = resolved_from
-    model = _lane_model(effective)
-    if lane_ran_on_main(effective, model):
+    if effective == "light":
+        from ouroboros.route_choice import following_route
+
+        # The Light slot's one rule: an empty slot is Main's route unless its own box, checked under a
+        # cloud Main, sends it to the local runtime. That box's lane is Light's own, never recorded as Main.
+        model, use_local = following_route("light")
+        on_main = lane_ran_on_main(effective, model) and use_local == _use_local_for_lane("main", model)
+    else:
+        model = _lane_model(effective)
+        on_main = lane_ran_on_main(effective, model)
+        use_local = _use_local_for_lane("main" if on_main else effective, model)
+    if on_main:
         # Report the slot the model ACTUALLY came from. Asking for Heavy on an
         # install with no Heavy slot gets the Main model, and calling that
         # `effective_lane="heavy"` made the record claim a strength nobody
@@ -507,7 +518,7 @@ def resolve_subagent_lane(
         requested_lane=requested,
         effective_lane=effective,
         model=model,
-        use_local_model=_use_local_for_lane(effective, model),
+        use_local_model=use_local,
         resolved_from=resolved_from,
         provenance=provenance,
     )
@@ -654,8 +665,12 @@ SUBAGENT_INTENT_FIELDS: tuple[str, ...] = (
     # A read-only child's explicit ``input_files``, retained at schedule time (DELEGATED_ADMISSION §3b):
     # the receipt its first input names and its first session start verifies. [] records an explicit none.
     "prepared_input_files",
+    ORIGINAL_INPUTS_FACT,
     # A parent's widening of its child's memory view by field (``schedule_subagent(memory_view=…)``); the child's start checks it.
     "memory_view",
+    # The first actual session start defaults to saved ``knowledge_notes``; later new starts send
+    # only explicitly selected notes. API children's first input lists addresses only.
+    "knowledge_notes",
     # The parent's resolved resource intent is required to preserve folderless scratch versus an explicit folder
     # through schedule admission; it is an authority fact, not a dispatch-derived decision.
     "resource_intent",
@@ -1130,8 +1145,8 @@ def envelope_from_task(
     """
     usage = usage or {}
     evidence = _execution_evidence_for_task(task, status)
-    # Unreadable custody log: zero counts are UNKNOWN — no substrate claim, no
-    # reduction amendment (docs/JSDoc contract; omission keeps the enum closed).
+    # Unreadable custody log: zero counts are UNKNOWN (delegate_evidence.py).
+    # Leave the substrate and reduction unclaimed; see ChatOutbound.execution_evidence.
     claimable = evidence is not None and not evidence.get("evidence_read_failed")
     substrate = actual_substrate(evidence) if claimable else ""
     capability_delta = task.get("capability_delta") if isinstance(task.get("capability_delta"), dict) else {}

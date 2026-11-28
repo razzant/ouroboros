@@ -5,10 +5,11 @@ and read back after a reload, the posted body is that one limit, and an unrelate
 row posts its own key and nothing else. Settings has no control for it, only the home's door to Costs.
 Under the field stands the clock's own 24-hour window, from spend seeded through the ledger itself: what it leaves
 out, a reached limit with its conditional room time in the viewer's named zone. A wake held at the allowance it started
-with, the Off switch and an unreadable ledger are said apart; the held state's snapshot is the consciousness
-producers' own (``hold_cause``, ``describe_consciousness_state``) over the server's answer, and the Consciousness tab
-and the chip's Shade say it and open Costs. Desktop and phone, light and dark, Chromium and WebKit; the frames go to
-``OUROBOROS_UI_EVIDENCE_DIR`` when it is set.
+with (and one whose host says the room a Resume would add beside what the total budget leaves of it), the Off switch and
+an unreadable ledger are said apart; the held state's snapshot is the consciousness producers' own (``hold_cause``,
+``describe_consciousness_state``) over the server's answer, and the Consciousness tab and the chip's Shade say it and
+open Costs. Desktop and phone, light and dark, Chromium and WebKit; the frames go to ``OUROBOROS_UI_EVIDENCE_DIR`` when
+it is set.
 """
 from __future__ import annotations
 
@@ -59,6 +60,12 @@ def _page(browser, engine, *, width=1440, height=900, theme="light"):
 
 def _nav(page, target: str) -> None:
     """A page of the shell from its navigation, through the phone's drawer where the bar is narrow."""
+    if page.evaluate("document.documentElement.dataset.layout === 'stack'"):
+        back = page.locator('.page.active [data-shell-back]:visible')
+        while back.count():
+            previous = page.evaluate("JSON.stringify(window.__ouroLayers.ids())")
+            back.click()
+            page.wait_for_function("previous => JSON.stringify(window.__ouroLayers.ids()) !== previous", arg=previous)
     toggle = page.locator(".page.active [data-mobile-nav-toggle]:visible")
     if toggle.count():
         toggle.first.click()
@@ -74,7 +81,7 @@ def _costs(page, url: str, *, load: bool = True) -> None:
     _nav(page, "dashboard")
     page.click('[data-dashboard-tab="costs"]')
     expect(page.locator(FIELD)).to_be_visible(timeout=30_000)
-    page.wait_for_function("document.getElementById('costs-allowance-spend').textContent.trim() !== 'Reading…'"
+    page.wait_for_function("document.getElementById('costs-allowance-spent').textContent.trim() !== 'Reading…'"
                            f" && document.getElementById('setting-{KEY}').value !== ''", timeout=30_000)
 
 
@@ -103,17 +110,19 @@ def _write_unrelated(page, data_dir: Path, posts: list, days: int) -> dict:
 
 
 def _switch(page, url: str, on: bool) -> None:
-    """Consciousness on or off through the Consciousness tab's own Start/Stop (this isolated server's switch)."""
+    """Consciousness on or off through the Consciousness tab's own switch (this isolated server has no place, so the
+    turn asks nothing); the headline names the switch's position by meaning (owner 15.11, 5A)."""
     from playwright.sync_api import expect
 
     _costs(page, url)
     page.locator("[data-costs-consciousness]").click()
     summary = page.locator("[data-cx-summary]")
-    expect(summary).to_contain_text("Consciousness · o", timeout=30_000)
+    expect(summary).to_contain_text("Consciousness · when Ouroboros acts", timeout=30_000)
     toggle = page.locator('[data-cx-act="toggle"]')
-    if toggle.inner_text() == ("Start" if on else "Stop"):
+    if toggle.inner_text() == ("Turn on" if on else "Turn off"):
         toggle.click()
-    expect(summary).to_contain_text(f"Consciousness · {'on' if on else 'off'}", timeout=30_000)
+    expect(summary.locator(".consciousness-headline")).to_contain_text(
+        "Also on its own" if on else "Only when you write to it", timeout=30_000)
 
 
 def _fits(page) -> None:
@@ -152,7 +161,7 @@ def test_the_allowance_is_edited_in_costs_alone_and_survives_an_unrelated_row_wr
             _switch(page, url, True)  # a fresh install starts it Off, which this card says first
             _costs(page, url)
             allowance = page.locator(FIELD)
-            expect(allowance).to_have_value("20")
+            expect(allowance).to_have_value("15")
             expect(page.locator(f"label[for=setting-{KEY}]")).to_have_text("Consciousness per 24 hours")
             # The keyboard reaches it after the per-task cap, as the card reads.
             page.focus("#setting-OUROBOROS_PER_TASK_COST_USD")
@@ -163,9 +172,9 @@ def test_the_allowance_is_edited_in_costs_alone_and_survives_an_unrelated_row_wr
                 allowance.press("Tab")  # leaving the field saves it
             status = page.locator(f"#setting-{KEY}-result")
             expect(status).to_contain_text("Saved", timeout=30_000)
-            # LANE A: with the server's receipt the line also says when it applies and "was 20", with Undo.
+            # LANE A: with the server's receipt the line also says when it applies and "was 15", with Undo.
             said = status.inner_text()
-            assert said == "Saved" or (said.startswith("Saved · ") and "was 20" in said), said
+            assert said == "Saved" or (said.startswith("Saved · ") and "was 15" in said), said
             assert posts[-1] == {KEY: 0}, posts
             assert float(_settings(data_dir)[KEY]) == 0
             expect(page.locator("#costs-allowance-state")).to_contain_text(
@@ -188,7 +197,12 @@ def test_the_allowance_is_edited_in_costs_alone_and_survives_an_unrelated_row_wr
             assert float(_settings(data_dir)[KEY]) == 12.75
             _costs(page, url)
             expect(allowance).to_have_value("12.75")
-            expect(page.locator("#costs-allowance-spend")).to_contain_text("of $12.75 in the last 24 hours")
+            # DESIGN.md:2729–2735: the card names the window, then separates spend, limit and room;
+            # a limit set with cents keeps cents. The old spend sentence is now the omissions line.
+            expect(page.locator("#costs-meter-consciousness")).to_have_text("Consciousness, last 24 hours")
+            expect(page.locator("#costs-allowance-spent")).to_have_text("$0.00")
+            expect(page.locator("#costs-allowance-of")).to_have_text("of $12.75")
+            expect(page.locator("#costs-allowance-left")).to_have_text("$12.75 left")
             # Another unrelated row keeps the decimal too.
             stored = _write_unrelated(page, data_dir, posts, 11)
             assert float(stored[KEY]) == 12.75, stored
@@ -206,7 +220,14 @@ def test_the_allowance_is_edited_in_costs_alone_and_survives_an_unrelated_row_wr
             door.click()
             expect(page.locator(FIELD)).to_be_visible(timeout=30_000)
             expect(allowance).to_have_value("12.75")
-            expect(page.locator("#dashboard-panel-costs > .dashboard-back")).to_have_text("Settings")
+            # Owner 14.11: a door from Settings keeps its return in the destination's header on every layout.
+            _shoot(page, f"{engine}-settings-costs-return")
+            back = page.locator('#page-dashboard > .app-page-header [data-shell-back]')
+            expect(back).to_be_visible()
+            expect(back).to_have_attribute('title', back.get_attribute('aria-label'))
+            assert back.get_attribute('aria-label').startswith('Back to Settings')
+            back.click()
+            expect(home).to_be_visible()
             assert page.errors.unexpected() == [], page.errors.report()
         finally:
             browser.close()
@@ -247,9 +268,11 @@ def _room_words(after: float, now: float) -> str:
     return f"{date}{at:%H:%M} GMT+3"
 
 
-def _held(bg: dict) -> dict:
-    """The server's snapshot with its own wake held at the allowance it started with, as the producers say it."""
-    from ouroboros.consciousness_view import describe_consciousness_state, hold_cause
+def _held(bg: dict, room: dict | None = None) -> dict:
+    """The server's snapshot with its own wake held at the allowance it started with, as the producers say it; ``room``
+    is what a host that estimates a Resume adds (``held_wake_cause``)."""
+    from ouroboros.consciousness_hold import hold_cause
+    from ouroboros.consciousness_view import describe_consciousness_state
     from ouroboros.consciousness_wake import wake_task_metadata
 
     pause = {"pause_id": "p", "state": "paused", "reason": "budget", "rail": "graceful_ceiling", "scope": "root",
@@ -259,7 +282,7 @@ def _held(bg: dict) -> dict:
                                          root_cost_ceiling_source="allowance"), pause)
     assert hold == {"cause": "allowance", "ceiling_usd": 2.99}
     return describe_consciousness_state({**bg, "live_wake_task_id": "wake-held", "live_wake_held": True,
-                                         "live_wake_hold": hold}, True)
+                                         "live_wake_hold": {**hold, **(room or {})}}, True)
 
 
 def _unreadable(bg: dict) -> dict:
@@ -307,6 +330,8 @@ def test_the_allowance_says_its_spend_hold_and_room_in_each_state(direct_server_
     server["stop_server"]()
     now = time.time()
     leaves = _seed_spend(data_dir, now)
+    settings = _settings(data_dir)  # this test's own limit: its numbers never follow the factory default
+    (data_dir / "settings.json").write_text(json.dumps({**settings, KEY: 20}), encoding="utf-8")
     server["start_server"]()
     with sync_playwright() as pw:
         browser = getattr(pw, engine).launch()
@@ -321,15 +346,37 @@ def test_the_allowance_says_its_spend_hold_and_room_in_each_state(direct_server_
                     _fits(page)
                     _shoot(page, f"{engine}-{width}-{theme}-{state}")
 
-            def spend_says(text):
-                return lambda page: expect(page.locator("#costs-allowance-spend")).to_have_text(text)
+            def meter_says(page, *, spent, of, left, share, reached, note):
+                # The limit card now separates its figure, limit, room and omissions (DESIGN: Limits).
+                for suffix, text in (("spent", spent), ("of", of), ("left", left), ("spend", note)):
+                    expect(page.locator(f"#costs-allowance-{suffix}")).to_have_text(text)
+                bar = page.locator("#costs-allowance-bar")
+                expect(bar).to_have_attribute("data-reached", "1" if reached else "0")
+                if share is None:
+                    expect(bar).to_be_hidden()
+                else:
+                    expect(bar).to_be_visible()
+                    assert bar.evaluate("el => el.style.getPropertyValue('--spend-share')") == share
+                expect(page.locator('[data-costs-consciousness]')).to_have_attribute("aria-label", "Open Consciousness")
 
             # 1. Room left: the server's own window, the unpriced call said, no condition line; last, the model its
             # wake-ups think with (this server's Main, the slot left empty), in every state but Off.
-            normal = "≥ $12.40 of $20.00 in the last 24 hours · 1 without a price · Consciousness ›"
-            model = "Thinks with mock-model (Main model)."
-            each("normal", lambda page: (spend_says(normal)(page),
+            normal = dict(spent="$13", of="of $20", left="$7 left", share="62.0%", reached=False,
+                          note="Not counted: 1 calls without a known price")
+            model = "Model: mock-model (Main model)."
+            each("normal", lambda page: (meter_says(page, **normal),
                                          expect(page.locator(".costs-allowance-line")).to_have_text([model])))
+            # 1b. Its wake held, on a host that says the room a Resume would add: the allowance's (no more than the $7 it has
+            # left), beside what the total budget leaves of it.
+            for page in pages.values():
+                _overlay(page, lambda bg: _held(bg, {"resume_additional_usd": 7.0, "resume_available_usd": 3.0}))
+            held_room = ("The consciousness wake-up is paused at its allowance ($2.99). Estimated room on Resume: $7.00 from the "
+                         "allowance, $3.00 available now because the total budget has less left; raising the limit alone "
+                         "resumes nothing. Stop now on its card ends it and frees the clock for its next check. Open in Main ↗")
+            each("held-room", lambda page: (meter_says(page, **normal),
+                                            expect(page.locator(".costs-allowance-line")).to_have_text([held_room, model])))
+            for page in pages.values():
+                _overlay(page, None)
             # 2. The limit reached: what waits, and when room returns if nothing more is charged, in the viewer's zone.
             page = pages[COMBOS[0]]
             with _saving(page):
@@ -341,35 +388,38 @@ def test_the_allowance_says_its_spend_hold_and_room_in_each_state(direct_server_
             assert abs(dt.datetime.fromisoformat(served["allowance_room_after"]).timestamp() - leaves) < 1, served
             reached = ("Consciousness limit reached: new wake-ups, replies in places and its own tasks wait. If its charges stay "
                        f"as they are, there is room again by {_room_words(leaves, now)}.")
-            each("reached", lambda page: (spend_says("≥ $12.40 of $10.00 in the last 24 hours · 1 without a price · "
-                                                     "Consciousness ›")(page),
+            exhausted = {**normal, "of": "of $10", "left": "Limit reached", "share": "100.0%", "reached": True}
+            each("reached", lambda page: (meter_says(page, **exhausted),
                                           expect(page.locator(".costs-allowance-line")).to_have_text([reached, model])))
             # 3. Its wake held at the allowance it started with: two facts, the window and the wake, with its card's door.
             for page in pages.values():
                 _overlay(page, _held)
-            held = ("The consciousness wake-up is paused at the allowance it had left when it started ($2.99). Resume keeps "
-                    "that limit, so it pauses again while its known spend is at it; room returning or a higher limit does "
-                    "not raise it. Stop now on its card ends it and frees the clock for its next check. Open in Main ↗")
-            each("held", lambda page: expect(page.locator(".costs-allowance-line")).to_have_text([reached, held, model]))
+            held = ("The consciousness wake-up is paused at its allowance ($2.99). No spending estimate is available "
+                    "for Resume. Raising the limit alone resumes nothing. Stop now on its card ends it and frees "
+                    "the clock for its next check. Open in Main ↗")
+            each("held", lambda page: (meter_says(page, **exhausted),
+                                       expect(page.locator(".costs-allowance-line")).to_have_text([reached, held, model])))
             page = pages[COMBOS[0]]
             opened = page.evaluate_handle("""() => { const seen = [];
                 window.addEventListener('ouro:open-task', (event) => seen.push(event.detail)); return seen; }""")
             page.locator(".costs-allowance-line [data-open-task]").click()
             assert opened.json_value() == [{"task_id": "wake-held", "chat_id": 1}]
-            # ... said on the Consciousness tab with the owner's mark and its allowance door, which opens that row in
-            # Costs, and in the Shade.
+            # ... said on the Consciousness tab with the owner's mark, in the held wake's own block under the headline
+            # (its allowance door there opens that row in Costs), and in the Shade.
+            note = ("No spending estimate is available for Resume. Raising the limit alone resumes nothing. "
+                    "Stop now ends it and frees the clock for its next check.")
             for (width, _height, theme), page in pages.items():
                 _costs(page, url)
                 page.locator("[data-costs-consciousness]").click()
-                headline = page.locator(".consciousness-headline")
-                expect(headline).to_contain_text("Wake-up wake-held stopped at the allowance it had left when it "
-                                                 "started ($2.99).", timeout=30_000)
+                headline = page.locator(".consciousness-headline")  # the switch's position and the owner's mark
+                block = page.locator("[data-cx-held] .cx-held")
+                expect(block.locator(".cx-held-text")).to_have_text("Its own wake-up stopped at its allowance ($2.99).",
+                                                                    timeout=30_000)
                 assert headline.locator(".status-mark").get_attribute("data-hue") == "owner"
-                expect(page.locator(".consciousness-headline-note")).to_have_text(
-                    "Resume keeps that limit, so it pauses again while its known spend is at it, and a higher allowance "
-                    "does not raise it. Stop now on its card ends it and frees the clock for its next check.")
+                expect(block.locator(".cx-held-note")).to_have_text(note)
+                expect(page.locator(".consciousness-headline-state")).to_have_count(0)  # said once, in the block
                 if (shot := _evidence(f"{engine}-{width}-{theme}-held-consciousness.png")) is not None:
-                    page.locator("[data-cx-summary]").screenshot(path=str(shot))
+                    page.locator("#page-dashboard [aria-label='Consciousness']").first.screenshot(path=str(shot))
                 page.locator('#page-dashboard [data-setting-row="consciousness-allowance"]').click()
                 expect(page.locator(FIELD)).to_be_focused(timeout=30_000)
                 _nav(page, "chat")
@@ -378,10 +428,13 @@ def test_the_allowance_says_its_spend_hold_and_room_in_each_state(direct_server_
                 expect(chip.locator(".cx-chip-mark")).to_have_attribute("data-hue", "owner", timeout=30_000)
                 chip.click()
                 shade = page.locator("#page-chat .cx-shade")
-                expect(shade.locator(".cx-state")).to_contain_text("stopped at the allowance it had left")
-                expect(shade.locator(".cx-state-note")).to_contain_text("Resume keeps that limit, so it pauses again")
-                costs = shade.locator(".cx-door", has_text="Costs ›")
+                expect(shade.locator(".cx-state")).to_have_text("Also on its own")  # the switch's position
+                expect(shade.locator(".cx-state-note")).to_be_hidden()  # the hold is the block's, said once
+                expect(shade.locator(".cx-held-text")).to_contain_text("stopped at its allowance")
+                expect(shade.locator(".cx-held-note")).to_contain_text("No spending estimate is available for Resume.")
+                costs = shade.locator(".cx-held-costs")
                 expect(costs).to_be_visible()
+                expect(shade.locator(".cx-door", has_text="Costs ›")).to_be_hidden()
                 page.wait_for_function("""() => [...document.querySelectorAll('#page-chat .cx-shade')].every((shade) =>
                     shade.getAnimations({ subtree: true }).every((animation) => animation.playState !== 'running'))""")
                 page.wait_for_timeout(250)  # the material's own fade-in, whatever drives it, settles before the frame
@@ -395,7 +448,8 @@ def test_the_allowance_says_its_spend_hold_and_room_in_each_state(direct_server_
             for page in pages.values():
                 _overlay(page, _unreadable)
             each("unknown", lambda page: (
-                spend_says("What it spent in the last 24 hours is unknown. · Consciousness ›")(page),
+                meter_says(page, spent="Unknown", of="", left="", share=None, reached=False,
+                           note="What it spent in the last 24 hours is unknown."),
                 expect(page.locator(".costs-allowance-line")).to_have_text(
                     ["The usage ledger could not be read, so whether consciousness has room is unknown.", model])))
             # 4b. A long model id with no break point of its own (no space, hyphen or slash: only the line's overflow-wrap
@@ -404,7 +458,7 @@ def test_the_allowance_says_its_spend_hold_and_room_in_each_state(direct_server_
             for page in pages.values():
                 _overlay(page, lambda bg: {**bg, "model_route": {"value": long_id, "layer": "consciousness", "local": False}})
             each("long-model", lambda page: expect(page.locator(".costs-allowance-line").last).to_have_text(
-                f"Thinks with {long_id}."))
+                f"Model: {long_id}."))
             # 5. Off, through the tab's own switch: nothing counts here until it is started again.
             for page in pages.values():
                 _overlay(page, None)

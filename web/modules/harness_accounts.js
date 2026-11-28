@@ -11,7 +11,7 @@
 // PER FACET and outranks the aggregate: `daemonAnswered` is the one predicate, and the status line asks the facets
 // before it repeats any runtime claim. Pure helpers up top are node-tested without a DOM.
 
-import { apiFetch } from './api_client.js';
+import { bindAccountAction, paintAccountFamilies } from './harness_account_rows.js';
 import { capabilityMarkup, createAccountResourcesController, resourcePanelId, resourceReadGap,
     resourceSummary, targetFor } from './account_resources.js';
 import {
@@ -41,9 +41,9 @@ import {
 import { createRestartController } from './claudexor_restart.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { planLabel } from './harness_presentation.js';
-import { createLoginCardController, normalizeProfileName, preserveCardFocus } from './harness_login_cards.js';
+import { createLoginCardController, normalizeProfileName } from './harness_login_cards.js';
 import { refreshMaintenanceCatalogs } from './settings_catalog.js';
-import { createHarnessMaintenanceController } from './harness_maintenance.js';
+import { createHarnessMaintenanceController, currentMissing, maintenanceOperationPending } from './harness_maintenance.js';
 import { formatRelativeAge } from './ui_helpers.js';
 import { absoluteTime, escapeHtmlAttr as escapeHtml } from './utils.js';
 
@@ -473,13 +473,12 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
     // own the line and the staged update is a footnote — "Engine X keeps
     // running" was a positive claim about a daemon that, in that window,
     // answered nothing, printed over a button offering to START it.
-    if (runtimeState === 'update_staged' && !unread.length) {
-        const target = runtime.staged_version || runtime.target_version || '?';
-        const current = daemon.engine_version || runtime.version || '?';
-        return { tone: 'warn', text: `Claudexor ${target} is ready and will activate after the daemon next restarts. Engine ${current} keeps running until then.` };
-    }
     if (runtimeState === 'update_staged') {
         const target = runtime.staged_version || runtime.target_version || '?';
+        if (!unread.length) {
+            const current = daemon.engine_version || runtime.version || '?';
+            return { tone: 'warn', text: `Claudexor ${target} is ready and will activate after the daemon next restarts. Engine ${current} keeps running until then.` };
+        }
         const gap = gapNames ? `${capitalize(gapNames)} were not read` : 'The status answer did not complete';
         return { tone: 'warn', text: `${gap}${daemon.last_error ? `: ${daemon.last_error}` : ''}. Claudexor ${target} is staged and activates after the daemon next restarts.` };
     }
@@ -488,7 +487,7 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
     // same facet gate decides whether the line may say what is serving.
     if (runtimeState === 'newer_serving') {
         const pinned = runtime.target_version || '?';
-        const refusal = `After Restart Claudexor, Panic or an engine exit, ${pinned} may refuse data a newer engine served.`;
+        const refusal = `After Quit, Restart Claudexor, Panic or an engine exit, ${pinned} may refuse data a newer engine served.`;
         if (!unread.length) {
             return { tone: 'warn', text: `Engine ${daemon.engine_version || '?'} keeps serving; this Ouroboros version pins older Claudexor ${pinned}. ${refusal}` };
         }
@@ -514,9 +513,9 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
         return { tone: recovering ? 'warn' : 'ok', text: `Claudexor ${recovering ? 'running' : 'ready'}`,
             version: `engine ${daemon.engine_version || '?'}` };
     }
+    const version = runtime.version ? ` ${runtime.version}` : '';
     if (status === 'not_provisioned') {
         if (runtimeState === 'ready') {
-            const version = runtime.version ? ` ${runtime.version}` : '';
             return { tone: 'muted', explainsUnread: true, text: `Claudexor${version} is ready. Connect an account to start Ouroboros’s own agent daemon.` };
         }
         return { tone: 'muted', explainsUnread: true, text: 'No accounts connected yet. Connect installs Claudexor and starts Ouroboros’s own agent daemon automatically.' };
@@ -525,7 +524,6 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
         // An idle owned home and an observed crash share this liveness state.
         // daemonStatusLine appends any saved exit fact without changing tone;
         // the next explicit wake or delegated run still owns restart policy.
-        const version = runtime.version ? ` ${runtime.version}` : '';
         return { tone: 'muted', explainsUnread: true, text: `Claudexor${version} is installed; the agent daemon is not running. It starts automatically on the next login or delegated run.` };
     }
     if (status === 'foreign_daemon') {
@@ -543,15 +541,12 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
     return { tone: 'error', text: `Daemon ${status}${daemon.last_error ? `: ${daemon.last_error}` : ''}` };
 }
 
-// The agent families a fresh install can connect BEFORE the daemon exists.
-// Discovery needs a running daemon, and on first run there is none — so with
-// nothing discovered the UI still offers a Connect affordance, and the first
-// Connect is exactly what provisions the owned daemon (D30). Presentation
-// only; the login flow itself stays harness-agnostic. agy (Antigravity) is
-// deliberately NOT bootstrapped: it has no engine-default credential store,
-// so a pre-discovery card could only refuse — its card appears from live
-// discovery the moment the engine answers.
-export const BOOTSTRAP_HARNESSES = ['codex', 'claude', 'cursor'];
+// The subscription families Ouroboros offers (the setup wizard's rows too), each
+// standing before and without discovery: a first run has no daemon, and the first
+// Connect provisions it (D30); discovery hides a family whose program is missing,
+// and Connect installs that program first. Antigravity keeps no default account,
+// so Connect asks for a name. Presentation only; the flow stays harness-agnostic.
+export const BOOTSTRAP_HARNESSES = ['codex', 'claude', 'cursor', 'agy'];
 
 // The display name comes from the store, which owns the payload it reads and is
 // imported by BOTH this tab and the onboarding wizard. Re-exported so this
@@ -687,7 +682,7 @@ export function accountGroups(payload, {
 } = {}) {
     // One group per family, in a stable order: discovered families first (the
     // engine's own order), then any bootstrap family still missing, so a fresh
-    // install shows all three cards and every one of them can be connected.
+    // install shows a card for every bootstrap family, each one connectable.
     // An engine on the retired account model lists nothing, held rows included.
     const rows = accountsUnsupported ? [] : accountRows(payload);
     const order = [];
@@ -708,7 +703,9 @@ export function accountGroups(payload, {
     });
 }
 
-export function familyActionLabel(group, payload) {
+const familyAccountCommand = group => group.rows.length ? 'named' : 'default';
+
+export function familyActionLabel(group, payload, missing = null, { rosterKnown = true } = {}) {
     // The card's OWN button, and the fix for "позиции кнопок нелогичные": the
     // add affordance lives in the family header instead of hanging off one
     // privileged row. An empty family connects its default CLI login first
@@ -724,8 +721,15 @@ export function familyActionLabel(group, payload) {
     // dropping the name step would remove the add intent this card exists for.
     // The repair is a PREREQUISITE, not the destination: the login card
     // performs it in the foreground and reports it there, and the tab's service
-    // banner already names the fault above.
-    return group.rows.length ? 'Add account' : runtimeActionLabel(payload);
+    // banner already names the fault above. A program read as absent (`missing`): Connect installs it first, so the
+    // button names both steps; one the engine cannot install here promises no sign-in, whatever accounts the family
+    // holds (they stay on the page): its program row says why and offers Check again.
+    if (missing && !missing.installable) return '';
+    if (familyAccountCommand(group) === 'named') return 'Add account';
+    // The no-install withhold above stands on the program's own read whatever the roster says. The naming does not:
+    // Install & connect claims a family read empty (unread accounts may hold one a first sign-in would duplicate),
+    // so an unread roster keeps the runtime's own words instead.
+    return missing && rosterKnown ? 'Install & connect' : runtimeActionLabel(payload);
 }
 
 export function rowActionLabel(row, payload) {
@@ -941,33 +945,6 @@ function serviceReadLine(store, { wakeError = '', wakeBusy = false } = {}) {
         { tone, text: `${sentences.join(' ')}${tail}` }), store.snapshot);
 }
 
-export async function removeAccount(harness, profileId, { fetchImpl = apiFetch } = {}) {
-    // The engine owns the account record, so removal is ITS contract. A failure
-    // is reported as a failure — nothing here pretends an account is gone.
-    const url = `/api/claudexor/credential-profiles/${encodeURIComponent(harness)}`
-        + `/${encodeURIComponent(profileId)}`;
-    const resp = await fetchImpl(url, { method: 'DELETE' });
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new Error(String(data?.error || `HTTP ${resp.status}`));
-    return data;
-}
-
-export async function setAccountEnabled(harness, profileId, enabled, { fetchImpl = apiFetch } = {}) {
-    // The Enabled toggle is the engine's own PATCH contract (the one
-    // user-settable routing control a registry row carries); a refusal is the
-    // answer, and nothing here pretends the pool changed.
-    const url = `/api/claudexor/credential-profiles/${encodeURIComponent(harness)}`
-        + `/${encodeURIComponent(profileId)}`;
-    const resp = await fetchImpl(url, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled: Boolean(enabled) }),
-    });
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new Error(String(data?.error || `HTTP ${resp.status}`));
-    return data;
-}
-
 export function removeAccountConfirmBody(name, family) {
     return `The Claudexor binding for ${family} account "${name}" will be removed. `
         + 'Vendor or OS credential storage may remain signed in and is not changed by '
@@ -976,7 +953,7 @@ export function removeAccountConfirmBody(name, family) {
         + 'unavailable until you repoint them.';
 }
 
-// A refused deletion stays an error (removeAccount throws). Only a receipt whose
+// A refused deletion stays an error, an unconfirmed one a notice (the store's removeAccount throws). Only a receipt whose
 // disposition is vendor-owned, left unchanged and scoped to the OS user yields the
 // retained-credential warning; any other receipt yields no notice.
 export function vendorCredentialRetainedNotice(receipt, name, family) {
@@ -995,7 +972,6 @@ export function vendorCredentialRetainedNotice(receipt, name, family) {
 const state = {
     store: claudexorStatus,
     loginCard: null,
-    loginFamily: '',
     resources: null,
     maintenance: null,
     disposers: [],
@@ -1014,7 +990,13 @@ const state = {
     family: '',    // the provider whose page is mounted ('' lists every family)
     path: '',      // that page's Settings path: its showing is the owner's act that may activate the read
     mark: null,    // the page's lead mark for a row: `({ row, badge, quota }) => html`
+    paintOverview: null, // the provider's own blocks above the list, inside the same reading-place capture
 };
+
+// One place clears the row-level notices: a new owner action supersedes the last one's wording.
+const clearNotices = () => { state.removeError = ''; state.removeNotice = ''; state.restart?.clear(); };
+// The provider's own name, as this page's store reads it.
+const providerName = (harness) => familyLabel(harness, state.store.snapshot || {}, { catalogKnown: state.store.catalogKnown });
 
 // The disclosure's quiet chevron (it turns when open).
 const DISCLOSURE_CARET = '<svg class="settings-disclosure-caret" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true" focusable="false"><path d="M3.5 2 7 5 3.5 8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></svg>';
@@ -1103,13 +1085,18 @@ function rowHtml(row, payload, facets = {}) {
     const action = facets.store?.resourceAction?.(targetFor(row)) || {};
     const { badge, quota, name, metaParts } = accountRowFacts(row, payload, { ...facets, action });
     const loginAction = rowLoginAction(row, payload);
-    const on = row.enabled !== false;
-    // Row ACTIONS follow the engine's own routes: every named registry row has the PATCH Enabled toggle (its place in
-    // rotation, a switch that acts at once) and DELETE Remove. Sign in stands in the row while the account is not
-    // signed in; what is rare (Sign in again, Remove) waits behind More with the account's resources. A login that
-    // is verified is the quiet case and says nothing: the card's first line counts them, and a row speaks of trouble.
+    const pending = facets.store?.profileAction?.(row.harness, row.profile_id);
+    const on = pending?.busy ? pending.requestedEnabled : row.enabled !== false;
+    // Row ACTIONS follow the engine's own routes: every named registry row has the PATCH Enabled
+    // toggle (its place in rotation, at once) and DELETE Remove; the switch and More keep the row's
+    // end at every width. Sign in stands on a line under the words while the account is not signed
+    // in; the rare (Sign in again, Remove) share that line with More, whose panel holds resources.
+    // A verified login is the quiet case: the first line counts them, and a row speaks of trouble.
     const rare = String(row?.status?.verification || '') === 'passed';
-    const login = `<button type="button" class="btn btn-default btn-sm" data-harness-login${rare ? ' data-rare' : ''}>${escapeHtml(loginAction.label)}</button>`;
+    // The engine cannot install a program a current read finds absent: the family promises no new
+    // sign-in (§7); Check status, the toggle, Remove and a job already running keep their controls.
+    const withheld = Boolean(facets.missing) && !facets.missing.installable && !loginAction.refresh;
+    const login = withheld ? '' : `<button type="button" class="btn btn-default btn-sm" data-login-command="${loginAction.refresh ? 'refresh' : 'login'}" data-harness-login${rare ? ' data-rare' : ''}>${escapeHtml(loginAction.label)}</button>`;
     return `
         <div class="ui-row harness-account-row${quota.exhausted ? ' harness-exhausted' : ''}" data-harness="${escapeHtml(row.harness)}" data-profile="${escapeHtml(row.profile_id)}" data-kind="${escapeHtml(row.kind)}"${on && badge.tone === 'error' ? ' data-tone="warn"' : ''}>
             <span class="harness-account-mark" aria-hidden="true">${facets.mark?.({ row, badge, quota }) || ''}</span>
@@ -1118,11 +1105,11 @@ function rowHtml(row, payload, facets = {}) {
                 ${badge.tone === 'ok' ? '' : `<span class="ui-status" data-tone="${badge.tone}">${escapeHtml(badge.label)}</span>`}
             </div>
             <div class="harness-account-meta muted">${metaParts.map((part) => `<span class="meta-fact"${part.tone ? ` data-tone="${part.tone}"` : ''}>${escapeHtml(part.text)}</span>`).join('')}${capabilityMarkup(row, payload)}</div>
-            <div class="harness-account-actions">${rare ? '' : login}
-                <label class="ui-switch"><input type="checkbox" role="switch" data-harness-toggle data-enabled="${on ? '1' : '0'}" aria-checked="${on}" aria-label="${escapeHtml(`Use ${name} in rotation`)}"${on ? ' checked' : ''}><span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></label>
+            <div class="harness-account-actions">
+                <label class="ui-switch"><input type="checkbox" role="switch" data-harness-toggle data-enabled="${on ? '1' : '0'}" aria-checked="${on}" aria-label="${escapeHtml(`Use ${name} in rotation`)}"${on ? ' checked' : ''}${pending?.busy ? ' disabled aria-busy="true"' : ''}><span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></label>
                 <button type="button" class="settings-disclosure ui-hit-area" data-resources aria-expanded="false" aria-controls="${escapeHtml(resourcePanelId(row))}">More${DISCLOSURE_CARET}</button>
-                ${rare ? login : ''}<button type="button" class="btn btn-danger btn-sm" data-harness-remove data-rare>Remove</button>
             </div>
+            <div class="harness-account-extra">${login}<button type="button" class="btn btn-danger btn-sm" data-harness-remove data-rare>Remove</button></div>
         </div>
     `;
 }
@@ -1134,15 +1121,19 @@ export function harnessFamilyMarkup(group, payload, facets) {
     const known = (facets?.accountsRead ?? READ_OK) === READ_OK;
     const body = [...group.rows].sort((a, b) => Number(needsSignIn(b, known)) - Number(needsSignIn(a, known)))
         .map((row) => rowHtml(row, payload, facets)).join('');
-    const nextUp = nextUpBadge(payload, group.harness,
-        { accountsRead: facets?.accountsRead ?? READ_OK });
+    const nextUp = nextUpBadge(payload, group.harness, { accountsRead: facets?.accountsRead ?? READ_OK });
+    // The account facts stay the accounts'; a missing program words the button (or withholds it: its card says why).
+    // The program's read decides the withhold on its own: an unread roster never turns a known-absent, un-installable
+    // program into a connectable one. Only the Install & connect naming waits for a roster read empty.
+    const action = group.maintenanceOnly || facets?.accountsUnsupported ? ''
+        : familyActionLabel(group, payload, facets?.missing, { rosterKnown: known });
     return `
         <section class="agent-family-card" data-family="${escapeHtml(group.harness)}">
             <div class="ui-card settings-card agent-family-program" data-family-maintenance="${escapeHtml(group.harness)}"></div>
             <div class="ui-card settings-card agent-family-accounts"${group.maintenanceOnly ? ' hidden' : ''}>
                 <div class="settings-card-head agent-family-head">
                     <h3 class="settings-card-title">Accounts</h3>
-                    ${group.maintenanceOnly || facets?.accountsUnsupported ? '' : `<button type="button" class="btn btn-default btn-sm" data-family-add>${escapeHtml(familyActionLabel(group, payload))}</button>`}
+                    ${action ? `<button type="button" class="btn btn-default btn-sm" data-family-command="${familyAccountCommand(group)}" data-family-add>${escapeHtml(action)}</button>` : ''}
                 </div>
                 <p class="settings-card-lead agent-family-id">
                     ${group.maintenanceOnly ? '' : `<span class="ui-status" data-tone="${group.status.tone}">${escapeHtml(group.status.label)}</span>`}
@@ -1168,7 +1159,27 @@ function paintServiceBanner() {
     paintServiceDiagnostics(line);
 }
 
+function preservePage(update) {
+    const host = document.getElementById('harness-accounts-groups');
+    if (host && state.resources) state.resources.preserve(host, control => update(host, control));
+    else update(host);
+}
+
 function renderRows() {
+    preservePage(paintRows);
+}
+
+// The family's program as this page's current reads say: absent (harness_maintenance.js `currentMissing`), else null.
+// A pending install of it stands as not installable: nothing on this page installs it a second time, also where a refused or shortened read proves no absence and no current read shows it installed.
+const programMissing = (harness) => {
+    const view = state.maintenance?.view(harness);
+    const missing = currentMissing(view);
+    const pending = Boolean(view?.request || maintenanceOperationPending(view?.operation || view?.entry?.operation));
+    if (!pending || (view?.entry?.selection?.path && view.listed !== false && !view.inspectionError && !view.inventoryError)) return missing;
+    return missing ? { ...missing, installable: false, pending: true } : { installable: false, failed: false, byHand: false, pending: true };
+};
+
+function paintRows(host, control) {
     // The wake error expires HERE, on the one condition that makes it moot: a
     // FRESH reading (store error retired) in which the daemon provably
     // answered. A refusal was only ever news while nothing answered; keeping
@@ -1177,7 +1188,6 @@ function renderRows() {
     if (state.wakeError && !state.store.error && daemonAnswered(state.store.snapshot)) {
         state.wakeError = '';
     }
-    const host = document.getElementById('harness-accounts-groups');
     paintServiceBanner();
     // The Refresh button says what pressing it does (one predicate feeds the
     // label AND the click — see initHarnessAccounts), and while a wake is in
@@ -1210,98 +1220,86 @@ function renderRows() {
     const accountsRead = state.store.facet(FACET_ACCOUNTS);
     const quotaRead = state.store.facet(FACET_QUOTA);
     const accountsUnsupported = Boolean(state.store.accountsUnsupported);
-    // The family-mounted login card lives INSIDE this container, so the
-    // innerHTML rebuild destroys a focused paste-code/name input before the
-    // card's own render can see it. The capture must therefore wrap the
-    // whole rebuild: same SSOT helper, one level up.
-    const repaint = () => preserveCardFocus(host, () => {
-        const groups = accountGroups(payload, {
-            accountsRead,
-            catalogKnown: state.store.catalogKnown,
-            accountsUnsupported,
-        });
-        for (const harness of state.maintenance?.harnesses || []) {
-            if (!groups.some((group) => group.harness === harness)) groups.push({
-                harness, label: familyLabel(harness, payload, { catalogKnown: state.store.catalogKnown }),
-                rows: [], maintenanceOnly: true,
-            });
-        }
-        host.innerHTML = groups.filter((group) => !state.family || group.harness === state.family)
-            .map((group) => harnessFamilyMarkup(group, payload,
-                { accountsRead, quotaRead, store: state.store, accountsUnsupported, mark: state.mark })).join('');
-        state.resources?.mount(host, accountsUnsupported ? [] : accountRows(payload), payload, quotaRead);
-        host.querySelectorAll('[data-harness-login]').forEach((button) => {
-            button.addEventListener('click', () => {
-                if (!state.initialized) return;
-                const row = button.closest('[data-harness]');
-                const rowData = row?.dataset || {};
-                const rowModel = accountRows(payload).find((candidate) =>
-                    String(candidate?.harness || '') === String(rowData.harness || '')
-                    && String(candidate?.profile_id || '') === String(rowData.profile || '')
-                );
-                const action = rowLoginAction(rowModel, payload);
-                if (action.refresh) {
-                    state.store.refresh();
-                    return;
-                }
-                startLogin(rowData.harness, rowData.profile);
-            });
-        });
-        host.querySelectorAll('[data-harness-remove]').forEach((button) => {
-            button.addEventListener('click', () => {
-                const row = button.closest('[data-harness]');
-                confirmRemoveAccount(row?.dataset.harness, row?.dataset.profile);
-            });
-        });
-        host.querySelectorAll('[data-harness-toggle]').forEach((button) => {
-            button.addEventListener('click', () => {
-                const row = button.closest('[data-harness]');
-                // The switch carries the state it RENDERED for, so a press flips exactly what the owner saw —
-                // never a re-read of a row the poll may have replaced mid-press. In flight it is disabled and busy.
-                Object.assign(button, { disabled: true }).setAttribute?.('aria-busy', 'true');
-                toggleAccountEnabled(row?.dataset.harness, row?.dataset.profile,
-                    button.dataset.enabled === '0');
-            });
-        });
-        host.querySelectorAll('[data-family-add]').forEach((button) => {
-            button.addEventListener('click', async () => {
-                if (!state.initialized) return;
-                // Captured before the await: the status poll replaces the cards
-                // while the dialog is open, detaching this button's section.
-                const card = button.closest('[data-family]');
-                const harness = card?.dataset.family;
-                const hasRows = Boolean(card?.querySelector('[data-harness]'));
-                if (!hasRows) { startLogin(harness, ''); return; }
-                const profile = await promptProfileName({
-                    family: familyLabel(harness, state.store.snapshot || {}, {
-                        catalogKnown: state.store.catalogKnown,
-                    }),
-                });
-                if (profile) startLogin(harness, profile);
-            });
-        });
-        state.loginCard?.render();
-        state.maintenance?.render();
+    state.paintOverview?.(payload, { accountsRead, quotaRead, accountsUnsupported });
+    const groups = accountGroups(payload, {
+        accountsRead,
+        catalogKnown: state.store.catalogKnown,
+        accountsUnsupported,
     });
-    if (state.resources) state.resources.preserve(host, repaint);
-    else repaint();
+    for (const harness of state.maintenance?.harnesses || []) {
+        if (!groups.some((group) => group.harness === harness)) groups.push({
+            harness, label: familyLabel(harness, payload, { catalogKnown: state.store.catalogKnown }),
+            rows: [], maintenanceOnly: true,
+        });
+    }
+    paintAccountFamilies(host, groups.filter((group) => !state.family || group.harness === state.family)
+        .map((group) => harnessFamilyMarkup(group, payload, { accountsRead, quotaRead, store: state.store,
+            accountsUnsupported, mark: state.mark, missing: programMissing(group.harness) })).join(''), control);
+    state.resources?.mount(host, accountsUnsupported ? [] : accountRows(payload), payload, quotaRead);
+    host.querySelectorAll('[data-harness-login]').forEach((button) => {
+        const command = button.dataset.loginCommand;
+        bindAccountAction(button, command, () => {
+            if (!state.initialized) return;
+            const { harness, profile } = button.closest('[data-harness]').dataset;
+            if (command === 'refresh') state.store.refresh();
+            else startLogin(harness, profile);
+        });
+    });
+    host.querySelectorAll('[data-harness-remove]').forEach((button) => {
+        button.onclick = () => {
+            const row = button.closest('[data-harness]');
+            confirmRemoveAccount(row?.dataset.harness, row?.dataset.profile);
+        };
+    });
+    host.querySelectorAll('[data-harness-toggle]').forEach((button) => {
+        const enabled = button.dataset.enabled === '0';
+        bindAccountAction(button, button.disabled ? 'busy' : enabled, () => {
+            if (!state.initialized || button.disabled) return;
+            const row = button.closest('[data-harness]');
+            Object.assign(button, { disabled: true }).setAttribute?.('aria-busy', 'true');
+            toggleAccountEnabled(row?.dataset.harness, row?.dataset.profile, enabled);
+        }, button.closest('label'));
+    });
+    host.querySelectorAll('[data-family-add]').forEach((button) => {
+        const command = button.dataset.familyCommand;
+        bindAccountAction(button, command, async () => {
+            if (!state.initialized) return;
+            const harness = button.closest('[data-family]')?.dataset.family;
+            if (command === 'default') { startLogin(harness, ''); return; }
+            const profile = await promptProfileName({ family: providerName(harness) });
+            if (profile) startLogin(harness, profile, { add: true });
+        });
+    });
+    state.loginCard?.render();
+    state.maintenance?.render();
 }
+
+// A host reason that is already a sentence keeps one stop when a row result quotes it.
+const reasonOf = (error) => String(error?.message || error).replace(/\.+$/, '');
+// A row result names the account as its row does, taken before the write (a removed row is gone after it).
+const rowName = (store, harness, profileId) => {
+    const row = accountRows(store.snapshot).find((candidate) =>
+        candidate.harness === harness && candidate.profile_id === profileId);
+    return row ? accountName(row) : profileId;
+};
 
 async function toggleAccountEnabled(harness, profileId, enabled) {
     // No confirm dialog: the toggle is reversible in one click and destroys
     // nothing (the login material stays). Failures ride the same inline error
     // box as removal, and the fresh read repaints the row from engine truth.
     if (!harness || !profileId) return;
-    state.removeError = '';
-    state.removeNotice = '';
-    state.restart?.clear();
+    const name = rowName(state.store, harness, profileId);
+    clearNotices();
     try {
-        await setAccountEnabled(harness, profileId, enabled);
+        const receipt = await state.store.setEnabled(harness, profileId, enabled);
+        const action = state.store.profileAction(harness, profileId);
+        if (!receipt && action.refused) throw new Error(action.error);
+        // A lost answer is no refusal: the change may be saved, and the read after it repaints the switch.
+        if (!receipt) state.removeNotice = `${enabled ? 'Enabling' : 'Disabling'} "${name}" is not confirmed`
+            + `${action.error ? `: ${reasonOf(action.error)}` : ''}.`;
     } catch (error) {
-        state.removeError = `Could not ${enabled ? 'enable' : 'disable'} "${profileId}": `
-            + `${error.message || error}. The account is unchanged.`;
+        state.removeError = `Could not ${enabled ? 'enable' : 'disable'} "${name}": ${reasonOf(error)}.`;
     }
-    await state.store.refresh();
     renderRows();
 }
 
@@ -1312,33 +1310,38 @@ async function toggleAccountEnabled(harness, profileId, enabled) {
  */
 export async function confirmRemoveAccount(harness, profileId, {
     dialogImpl = openConfirmDialog,
-    removeImpl = removeAccount,
     store = state.store,
+    // The engine owns the account record; the store orders its DELETE like the Enabled toggle.
+    removeImpl = (target, profile) => store.removeAccount(target, profile),
     renderImpl = renderRows,
 } = {}) {
     if (!harness || !profileId) return;
     const family = familyLabel(harness, store.snapshot || {}, {
         catalogKnown: store.catalogKnown,
     });
+    const name = rowName(store, harness, profileId);
     const answer = await dialogImpl({
         title: 'Remove account',
-        body: removeAccountConfirmBody(profileId, family),
+        body: removeAccountConfirmBody(name, family),
         confirmLabel: 'Remove',
         danger: true,
     });
     if (answer !== true) return;
-    state.removeError = '';
-    state.removeNotice = '';
-    state.restart?.clear();
+    clearNotices();
+    let refused = false;
     try {
         const receipt = await removeImpl(harness, profileId);
-        state.removeNotice = vendorCredentialRetainedNotice(
-            receipt, profileId, family);
+        state.removeNotice = vendorCredentialRetainedNotice(receipt, name, family);
     } catch (error) {
-        state.removeError = `Could not remove "${profileId}": ${error.message || error}. `
-            + 'The account is unchanged.';
+        // Only a refusal proves the account is unchanged: a lost answer may follow a removal, and the read below shows it.
+        refused = Boolean(error?.refused);
+        if (refused) {
+            state.removeError = `Could not remove "${name}": ${reasonOf(error)}. The account is unchanged.`;
+        } else state.removeNotice = `Removing "${name}" is not confirmed: ${reasonOf(error)}.`;
     }
-    await store.refresh();
+    // The result is said at once. A removal that happened, or may have, is read again without holding
+    // the list; a refusal changed nothing to read (as for the Enabled switch).
+    if (!refused) void store.refresh({ afterCurrent: true });
     renderImpl();
 }
 
@@ -1377,40 +1380,76 @@ function familyLoginSelector(harness) {
     return `[data-family-login="${String(harness).replace(/["\\]/g, '\\$&')}"]`;
 }
 
+// The surface of the sign-in that is open. A requested family does not own it
+// until the controller releases the old job and makes the new one active.
+function loginHost(harness) {
+    return (harness && document.querySelector?.(familyLoginSelector(harness)))
+        || document.getElementById('harness-login-card');
+}
+
 function ensureLoginCard() {
     if (state.loginCard && !state.loginCard.disposed) return state.loginCard;
     // `detach()` permanently fences one controller. Explicit Connect after a
     // destroy/re-init must therefore build a fresh controller instead of
     // reusing a cached disposed object whose start() correctly does nothing.
-    state.loginCard = null;
-    state.loginCard = createLoginCardController({
-        host: () => (
-            (state.loginFamily
-                && document.querySelector?.(familyLoginSelector(state.loginFamily)))
-            || document.getElementById('harness-login-card')
-        ),
+    let paintedHost;
+    const card = createLoginCardController({
+        host: () => {
+            const host = loginHost(card.active?.harness);
+            if (paintedHost && paintedHost !== host) paintedHost.replaceChildren();
+            return (paintedHost = host);
+        },
         store: state.store,
         // The Settings face is the FULL card: paste-code entry, engine detail,
         // the collapsed Advanced terminal fallback, Close.
         mode: 'full',
+        preservePlace: preservePage,
+        // The sign-in installs a program read as absent first, and each answer reads that program again;
+        // the open sign-in stays as it is. A program the engine cannot install withholds the sign-in
+        // outright — the rows' own decision, asked at every start and submit, a name face included.
+        installing: (harness) => (programMissing(harness)?.installable ? providerName(harness) : ''),
+        signInWithheld: (harness) => {
+            const missing = programMissing(harness);
+            const name = providerName(harness);
+            // An unresolved install is followed through ITS receipt, not a new sign-in that installs again: the sentence names that state, never an installer this page cannot currently see.
+            if (missing?.pending) return `An installation for ${name} is unresolved. Check its result in the program row above.`;
+            return missing && !missing.installable ? `${name} is not installed where Claudexor runs and cannot be installed here.` : '';
+        },
+        onAnswer: (harness) => {
+            const view = state.maintenance?.view(harness);  // not read installed now: the sign-in may have installed it
+            if (view && !(view.entry?.selection?.path && !view.inspectionError && !view.inventoryError)) void state.maintenance.refresh({ harness, fresh: true });
+        },
         onSettled: () => renderRows(),
     });
-    return state.loginCard;
+    return (state.loginCard = card);
 }
 
 /**
- * Start (or restart) a login for one account row. Exported because the account
- * rows, the Add-account dialog and the browser smoke tests all drive it.
+ * Start (or restart) a login for one account row: `profile` names the saved account it signs in ('' the family's
+ * default sign-in); `add` marks the name the Add-account dialog has just taken, which no roster lists yet. Exported
+ * because the account rows, the Add-account dialog and the browser smoke tests all drive it.
  */
-export async function startLogin(harness, profile) {
+export async function startLogin(harness, profile, { add = false } = {}) {
     if (!harness || !state.initialized) return;
-    state.loginFamily = String(harness);
+    // The command shows its card, or the open sign-in that would not yield, where the owner can act on it — or the
+    // card's refusal (§7), decided by the card at every start. The create's answer and every poll after it are
+    // ordinary repaints (DESIGN §10).
+    const show = state.resources?.command();
     const card = ensureLoginCard();
-    await card.start(harness, profile);
-    // The card mounts inside the clicked family's block; make sure a long
-    // account list has not left it above/below the viewport.
-    document.querySelector?.(familyLoginSelector(state.loginFamily))
-        ?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+    await (add ? card.addAccount : card.start)(harness, profile, '', paint => {
+        paint();
+        show?.(loginHost(card.active?.harness));
+    });
+}
+
+/** A list head's press (settings_accounts.js) on this family's page: `install` is the program row's Install (it stays an
+ *  install, whatever the page has read since), `connect` the ordinary Connect, which installs a missing program first.
+ *  False when no page of that family stands. */
+export function familyAction(harness, action) {
+    if (!state.initialized || state.family !== harness) return false;
+    if (action === 'install') void state.maintenance?.act(harness, 'install');
+    else void startLogin(harness, '');
+    return true;
 }
 
 /** Read the shared status once for passive consumers and first paint. */
@@ -1426,36 +1465,43 @@ export function refreshHarnessStatus() {
  * foreign ownership and repair remain behind Connect.
  */
 async function refreshHarnessStatusOnActivation() {
-    const snapshot = await state.store.refresh();
+    // The showing inspects the programs at once: their rows never wait for slow discovery.
+    const inspected = state.maintenance?.refresh({ fresh: true, checkLatest: true });
+    const lifecycle = state.store.snapshot?.daemon?.state;
+    // The passive paint and the owner's ONE lifecycle read start together; the read joins one in
+    // flight. A recent `running` or an earlier failed read is no evidence for or against a wake.
+    void state.store.observe?.();
+    const snapshot = await state.store.refresh({ afterCurrent: lifecycle === 'stale' });
     // The store deliberately retains the last answer after a failed GET so
     // the panel can keep useful context.  That retained snapshot is not fresh
     // evidence for an owner-triggered write: a transient outage must never
     // turn yesterday's `stale + ready` into a wake request.
-    if (state.store.error) return state.maintenance?.refresh({ fresh: true, checkLatest: true });
-    const daemon = snapshot?.daemon || state.store.snapshot?.daemon || {};
+    if (state.store.error) return undefined;
+    const daemon = snapshot?.daemon || {};
     if (String(daemon.state || '') === 'stale'
         && String(daemon.runtime?.state || '') === 'ready'
         && !daemon.ownership_problem) {
         await wakeDaemon();
+        // A stopped engine could not answer that inspection; the one just started can.
+        if (!(await inspected)) return state.maintenance?.refresh({ fresh: true, checkLatest: true });
     }
-    return state.maintenance?.refresh({ fresh: true, checkLatest: true });
+    return undefined;
 }
 
 /**
  * Mount the section. The exported destroy seam is an honest local detach, so
  * remount never waits on or invents daemon release proof.
  */
-export function initHarnessAccounts({ store = claudexorStatus, restartDeps = {}, family = '', path = '', mark = null } = {}) {
-    return _init(store, restartDeps, { family, path, mark });
+export function initHarnessAccounts({ store = claudexorStatus, restartDeps = {}, family = '', path = '', mark = null, paintOverview = null } = {}) {
+    return _init(store, restartDeps, { family, path, mark, paintOverview });
 }
 
 async function _init(store, restartDeps, page) {
     _destroy();
-    Object.assign(state, { store, family: String(page.family || ''), mark: page.mark,
+    Object.assign(state, { store, family: String(page.family || ''), mark: page.mark, paintOverview: page.paintOverview,
         path: String(page.path || `accounts/${page.family || ''}`) });
-    state.resources = createAccountResourcesController({ store, render: renderRows });
-    state.removeError = '';
-    state.removeNotice = '';
+    state.resources = createAccountResourcesController({ store });
+    clearNotices();
     state.wakeError = '';
     state.wakeBusy = false;
     // Restart Claudexor (`claudexor_restart.js`): preview, the in-app confirmation, then the restart.
@@ -1465,7 +1511,8 @@ async function _init(store, restartDeps, page) {
     state.maintenance = createHarnessMaintenanceController({
         host: () => document.getElementById('harness-accounts-groups'),
         onInventory: renderRows,
-        onInspectionProblem: paintServiceBanner,
+        preservePlace: preservePage,
+        onInspectionProblem: () => preservePage(paintServiceBanner),
         onSettled: refreshMaintenanceCatalogs,
         visible: () => !document.hidden
             && document.getElementById('harness-accounts-groups')?.offsetParent != null,
@@ -1489,9 +1536,9 @@ async function _init(store, restartDeps, page) {
     // says which Settings page is shown, and only the showing of this provider's page is the owner's act that reads
     // (and may start an idle daemon); the home and the list of providers never do.
     state.disposers.push(bindStatusSurface(state.store, {
-        listener: (view) => {
+        listener: () => {
             renderRows();
-            if (!view?.loading) state.maintenance?.poll();
+            state.maintenance?.poll();
         },
         elementId: 'harness-accounts-groups',
         activationEvents: [],
@@ -1503,20 +1550,24 @@ async function _init(store, restartDeps, page) {
     // The first read must not wait for the poll interval: init runs while the
     // page may not be visible yet, and the panel would sit on "Checking
     // daemon…" until the first tick (#125).
-    state.store.refresh();
+    if (state.store.lazyRefresh) void state.store.lazyRefresh();
+    else void state.store.refresh();
     renderRows();
     return true;
 }
 
 async function refreshAllAccounts() {
+    // The owner's Refresh renews every duty at once, none waiting for another:
+    // programs, full status (lifecycle/catalog) and the providers below.
     void state.maintenance?.refresh({ fresh: true });
     if (!state.store.refreshResources) return state.store.refresh();
+    void state.store.refresh({ afterCurrent: true });
     if (state.store.resourceAction(null).busy) return;
-    state.removeError = '';
-    state.restart?.clear();
+    // A new owner action ends the line about an earlier row request; that request's outcome stays unknown.
+    clearNotices();
     const result = await state.store.refreshResources();
     if (!result) state.removeError = state.store.resourceAction(null).error || 'Account refresh did not complete';
-    else await state.store.refresh();
+    else void (state.store.observe?.({ afterCurrent: true }) || state.store.refresh());
     renderRows();
 }
 
@@ -1535,6 +1586,9 @@ function _destroy() {
         try { dispose(); } catch (err) { /* a broken disposer must not block the rest */ }
     }
     state.initialized = false;
+    state.paintOverview = null;
+    state.resources?.dispose();
+    state.resources = null;
     state.maintenance?.dispose();
     state.maintenance = null;
     const card = state.loginCard;

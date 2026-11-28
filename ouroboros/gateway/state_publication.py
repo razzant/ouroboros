@@ -27,13 +27,16 @@ mid-production makes the next probe differ: one more production, never a stale b
 ``dialogue`` one aggregate over the dialogue store's rooms (unread/activity facts, Main's revision);
 ``bindings`` ``projects_registry.bindings_revision`` (bindings and registry files: the census names Projects too);
 ``files``    the identities of ``state.json`` (and its last-good copy), ``settings.json`` and the
-             evolution campaign; ``checkout`` the runtime checkout's identity;
+             evolution campaign; ``places`` those of the place store and the link registry, which the
+             consciousness state line reads (a linked Ouroboros that may start work names the switch's Off);
+             ``checkout`` the runtime checkout's identity;
 ``live``     the in-memory census inputs no revision covers: the direct turns (``_direct_turns_source``,
              the one seam for their source), the post-task owners still running, the budget limit;
 ``presence`` the live Presence authors' witnesses (``conversation_lease.live_presence_roots``): who holds one,
              and whether every held one could be read (a released unreadable one makes the census whole again),
              and the cancel intents (``state/cancel_intents.json``): a recorded Stop a live turn has not taken yet
              is its work's ``stop_requested``, which no queue or store revision announces.
+``panic_recovery_ready`` whether task startup and saved queue custody were established before the census.
 
 A component that cannot prove itself unchanged (a bindings file written within the clock tick, a
 service file likewise) makes the key unequal to every other, so it is never reused. A store that
@@ -45,8 +48,8 @@ body; ``task_bindings`` follows the request's ``bindings_since``, compared with 
 as the last production read them: the in-memory value ``/api/health`` serves without a store read.
 
 Display only: no mutation authority is derived from a publication (every door re-reads its own);
-its generation and age ride the response headers. Residual: a fact that changes by clock passage
-alone (the consciousness "due" wording, the rolling 24 h allowance) refreshes at the next revision move.
+its generation and age ride the response headers. A parked deadline bounds reuse on the ordinary state poll;
+other clock-only wording (consciousness due, rolling allowance) refreshes at the next revision move.
 """
 from __future__ import annotations
 
@@ -79,11 +82,26 @@ class Publication:
     roots: frozenset = frozenset()  # other data roots this production read: the next probe stamps them too
     jobs: Dict[str, Any] = field(default_factory=dict)  # the store's named-job rows this production read
     settings_revision: int = 0  # acknowledged app writes preceding this production
+    member_run_activity: dict = field(default_factory=dict)  # addressed observer facts used by nested cards
+    panic_recovery_complete: bool = False  # complete census, measured after task and queue readiness
+    park_clock_range: tuple[float | None, float | None] = (None, None)
+
+    def covers_clock(self, now: float) -> bool:
+        lower, upper = self.park_clock_range
+        return (lower is None or lower <= now) and (upper is None or now < upper)
 
 
 def encode(value: Any) -> bytes:
     """The same bytes ``JSONResponse`` renders (NaN refused, so a bad value fails as it did)."""
     return json.dumps(value, ensure_ascii=False, allow_nan=False, indent=None, separators=(",", ":")).encode("utf-8")
+
+
+def wire_bindings(bindings: Any) -> Dict[str, Dict[str, Any]]:
+    """The bindings map as a reader receives it: each bound task's Project id and room, without the Project's name.
+    The server's own map keeps the name for the census rows that show it; a reader opens only the id, and a name in
+    every entry made each rename a new map for every reader and tied the map's revision to the registry."""
+    return {str(task): {key: value for key, value in row.items() if key != "project_name"}
+            for task, row in (bindings if isinstance(bindings, dict) else {}).items() if isinstance(row, dict)}
 
 
 def map_revision(bindings: Any) -> str:
@@ -114,9 +132,10 @@ def _failure(exc: BaseException) -> Tuple[str, str]:
 
 
 def _queue_revision() -> Tuple[Any, ...]:
-    """The queue's revision, the live ids, and each RUNNING row's model activity, sent attempt context and start
-    step (``turn_phase``, #2862: in-memory facts the documents omit). Read without Q: ``list()`` copies a dict or
-    list whole."""
+    """The queue's revision, the live ids, each RUNNING row's model activity, sent attempt context and start
+    step (``turn_phase``, #2862: in-memory facts the documents omit), and the admission reservations (id and token:
+    one withholds an expired park's Close offer, and its arrival or release moves no document). Read without Q:
+    ``list()``/``dict()`` copy a dict or list whole."""
     from supervisor import queue
     from supervisor.queue_publication import queue_revision
 
@@ -129,7 +148,8 @@ def _queue_revision() -> Tuple[Any, ...]:
                             meta, dict) else None, meta.get("lead") if isinstance(meta, dict) else None,
                             meta.get("_lead_request_id") if isinstance(meta, dict) else None], sort_keys=True, default=str),
                         str(meta.get("turn_phase") or "") if isinstance(meta, dict) else ""))
-    return (queue_revision(), tuple(pending), tuple(running))
+    reserved = tuple(sorted((str(tid), str(token)) for tid, token in dict(queue.ADMISSION_RESERVATIONS).items()))
+    return (queue_revision(), tuple(pending), tuple(running), reserved)
 
 
 def _store_revision(root: str) -> Any:
@@ -206,6 +226,14 @@ def _service_files() -> Tuple[Any, ...]:
             _evolution_campaign_path())
 
 
+def _place_files(drive_root: str) -> Tuple[Any, ...]:
+    """The place store and the link registry of ``drive_root`` (``places.places_path``, ``peer_links.registry_path``)."""
+    from ouroboros.peer_links import registry_path
+    from ouroboros.places import places_path
+
+    return places_path(drive_root), registry_path(drive_root)
+
+
 def _direct_turns_source() -> Tuple[list, bool]:
     """The direct turns the census starts from, with whether the read was complete: the one seam for their
     source (today the process registry; the conversation lane's RUNNING rows replace it)."""
@@ -262,6 +290,7 @@ def probe(drive_root: str, roots=frozenset(), *, direct: Optional[Tuple[list, bo
         ("dialogue", _dialogue_revision(str(drive_root))),
         ("bindings", _bindings_revision(str(drive_root))),
         ("files", _file_stamps(_service_files())),
+        ("places", _file_stamps(_place_files(str(drive_root)))),
         ("checkout", _git_checkout_identity(REPO_DIR)),
         ("live", json.dumps(direct_rows, sort_keys=True, default=str), complete, _post_task_owners(str(drive_root)),
          TOTAL_BUDGET_LIMIT),
@@ -270,6 +299,19 @@ def probe(drive_root: str, roots=frozenset(), *, direct: Optional[Tuple[list, bo
 
 
 # ---- the single-flight publisher -------------------------------------------------------------
+
+def _panic_queue_ready(drive_root: str, tasks_ready: bool) -> bool:
+    from supervisor import queue
+    from supervisor.queue_snapshot import saved_queue_unowned
+
+    # A providerless boot may finish its file recovery without adopting the supervisor queue.
+    if not tasks_ready or not queue.owns_live_queue(drive_root):
+        return False
+    try:
+        return not saved_queue_unowned(require_readable=True)
+    except (OSError, ValueError):
+        return False
+
 
 class Publisher:
     """One data root's held publication and its one refresh in flight."""
@@ -288,14 +330,22 @@ class Publisher:
         with self._lock:
             self._settings_revision += 1
 
-    def refresh(self, produce: Callable[..., Dict[str, Any]]) -> Publication:
+    def refresh(self, produce: Callable[..., Dict[str, Any]], *, tasks_ready: bool = False) -> Publication:
         """Probe, then reuse the held publication or produce a new one (the executor job)."""
         with self._lock:
             held, settings_revision = self.held, self._settings_revision
+        panic_ready = _panic_queue_ready(self.drive_root, tasks_ready)
         direct = _direct_turns_source()
-        key = probe(self.drive_root, held.roots if held else frozenset(), direct=direct)
-        if held is not None and held.key == key and held.settings_revision == settings_revision:
-            return held
+        key = (*probe(self.drive_root, held.roots if held else frozenset(), direct=direct),
+               ("panic_recovery_ready", panic_ready))
+        if (held is not None and held.key == key and held.settings_revision == settings_revision
+                and held.covers_clock(time.time())):
+            if not held.member_run_activity:
+                return held
+            from ouroboros.delegate_feed import current_activities
+
+            if held.member_run_activity == current_activities(self.drive_root, held.member_run_activity):
+                return held
         produced = produce(direct)
         bindings = produced.pop("task_bindings") or {}
         with self._lock:
@@ -305,11 +355,14 @@ class Publisher:
                 key=key, generation=self._generation, published_at=time.time(), body=encode(produced["fields"]),
                 bindings=encode(bindings), bindings_revision=str(produced.get("task_bindings_revision") or ""),
                 roots=frozenset(map(str, produced.get("roots") or ())) - {self.drive_root},
-                jobs=dict(produced.get("jobs") or {}), settings_revision=settings_revision)
+                jobs=dict(produced.get("jobs") or {}), member_run_activity=produced.get("member_run_activity") or {},
+                settings_revision=settings_revision,
+                panic_recovery_complete=panic_ready and produced.get("panic_recovery_complete") is True,
+                park_clock_range=produced.get("park_clock_range", (None, None)))
             self.held = publication
         return publication
 
-    async def current(self, produce: Callable[..., Dict[str, Any]]) -> Publication:
+    async def current(self, produce: Callable[..., Dict[str, Any]], *, tasks_ready: bool = False) -> Publication:
         """Share a flight at least as new as this request's acknowledged settings; cancellation leaves it alive."""
         loop = asyncio.get_running_loop()
         with self._lock:
@@ -317,12 +370,12 @@ class Publisher:
         while True:
             flight = self._flight
             if flight is None or flight[0] is not loop or flight[1].done():
-                future = asyncio.ensure_future(asyncio.to_thread(self.refresh, produce))
+                future = asyncio.ensure_future(asyncio.to_thread(self.refresh, produce, tasks_ready=tasks_ready))
                 self._flight = (loop, future)
                 future.add_done_callback(_retrieve)
             else:
                 future = flight[1]
-            value = await asyncio.shield(future)
+            value = await asyncio.shield(future)  # a cancelled waiter leaves; the shared refresh goes on
             if value.settings_revision >= minimum:
                 return value
 
@@ -380,7 +433,7 @@ def _worker_counts() -> Tuple[int, int]:
         return 0, 0
 
 
-def live_fields(request: Any, jobs: Dict[str, Any]) -> Dict[str, Any]:
+def live_fields(request: Any, publication: Publication) -> Dict[str, Any]:
     """The process facts of ``StateResponse``, read per request without I/O: never part of the publication."""
     from ouroboros.config import get_context_mode, get_runtime_mode, get_safety_mode, get_skills_repo_path
     from ouroboros.gateway import state as gateway_state
@@ -390,13 +443,15 @@ def live_fields(request: Any, jobs: Dict[str, Any]) -> Dict[str, Any]:
     get_supervisor_error = gateway_state._state_attr(request, "get_supervisor_error")
     app_start = float(gateway_state._state_attr(request, "app_start", time.time()) or time.time())
     alive, total = _worker_counts()
+    boot = gateway_state._live_boot(request, publication.jobs)
     return {
         "uptime": int(time.time() - app_start),
         "workers_alive": alive,
         "workers_total": total,
         "supervisor_ready": bool(supervisor_ready.is_set()) if supervisor_ready else False,
         "supervisor_error": get_supervisor_error() if callable(get_supervisor_error) else None,
-        "boot": gateway_state._live_boot(request, jobs),  # the boot phases the header paints (Starting… → Online)
+        "boot": boot,
+        "panic_recovery_complete": publication.panic_recovery_complete and boot["tasks_ready"],
         "runtime_mode": get_runtime_mode(),
         "context_mode": get_context_mode(),
         # Frozen one-window compatibility field. Persistent auto-Low is retired.
@@ -468,7 +523,9 @@ def produced_fields(snap: Dict[str, Any]) -> Dict[str, Any]:
         "subagents_mode": snap["subagents_mode"],
         "subagents_availability": snap["subagents_availability"],
         "main_route": snap["main_route"],
-        "remote_execution": snap.get("remote_execution"),  # None: unread, never Off (remote_placement.state_view)
+        "computers": snap.get("computers"),  # None: unread (remote_placement.state_view)
+        "processing_tiers": snap.get("processing_tiers") or {"main": "", "default": ""},
+        "main_chat": snap.get("main_chat") or {"model_choice": {"kind": "main"}, "processing_choice": ""},
         "github_token_configured": snap["github_token_configured"],
         "accounting": _accounting_block(snap["accounting"], available, limit),
         "projects": snap["projects"],
@@ -480,6 +537,7 @@ def produced_fields(snap: Dict[str, Any]) -> Dict[str, Any]:
         "active_direct_turns": snap.get("active_direct_turns") or [],
         "active_chat_activities": snap.get("active_chat_activities") or [],
         "active_chat_activities_complete": snap.get("active_chat_activities_complete") is True,
+        "panic_recovery": snap.get("panic_recovery") or [],
         "current_questions": snap.get("current_questions") or [],
         "current_questions_complete": snap.get("current_questions_complete") is True,
         "current_questions_gaps": snap.get("current_questions_gaps") or [],

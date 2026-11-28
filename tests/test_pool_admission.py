@@ -8,16 +8,21 @@ Every guard is shown both ways in its test.
 from __future__ import annotations
 
 import json
+import pathlib
 import time
+import threading
+
+_REAL_THREAD = threading.Thread
 
 import pytest
 
-from ouroboros.host_memory import MemorySnapshot
-from supervisor import pool_admission, queue, worker_pool_lifecycle as lifecycle, workers
+from ouroboros.host_memory import DarwinVM, MemorySnapshot
+from supervisor import conversation_lane, pool_admission, queue, worker_pool_lifecycle as lifecycle, workers
 from tests.test_owner_wait_pool import InputQueue, Process, park, pool as pool  # noqa: F401 -- fixture
 from tests.worker_pool_support import affirm_ready
 
 GIB = 2 ** 30
+_REAL_LANE_RECONCILE = conversation_lane.reconcile_conversation_lane  # the pool fixture stubs the lane's maintenance
 
 
 @pytest.fixture
@@ -29,6 +34,7 @@ def assigning(pool, monkeypatch):  # noqa: F811 -- the imported fixture is this 
     monkeypatch.setenv("OUROBOROS_MAX_WORKERS", "")  # no number: the machine is the limit
     monkeypatch.setattr(pool_admission, "_READY", {"seq": 0, "generation": None, "rss_bytes": None})
     monkeypatch.setattr(pool_admission, "_FACTS", {})
+    monkeypatch.setattr(pool_admission, "_VM", {})
     return pool
 
 
@@ -40,12 +46,12 @@ def child(tid, parent="owner", depth=1):
     return task(tid, delegation_role="subagent", root_task_id="owner", parent_task_id=parent, depth=depth)
 
 
-def machine(monkeypatch, available_gib, *, total_gib=10, pressure=False, calls=None):
+def machine(monkeypatch, available_gib, *, total_gib=10, pressure=False, calls=None, vm=None):
     """The host reading: ``total_gib`` with ``available_gib`` reclaimable; a reserve of 10% (1 GiB of 10)."""
     def physical_memory():
         if calls is not None:
             calls.append((queue._queue_lock._is_owned(), lifecycle._WORKER_LIFECYCLE_LOCK._is_owned()))
-        return MemorySnapshot(int(total_gib * GIB), int(available_gib * GIB), pressure)
+        return MemorySnapshot(int(total_gib * GIB), int(available_gib * GIB), pressure, vm)
 
     monkeypatch.setattr(pool_admission, "physical_memory", physical_memory)
 
@@ -76,7 +82,7 @@ def test_one_readiness_park_leaves_a_waiting_parent_its_floor_and_two_stop_growt
     from ouroboros.engine_facts import engine_pool_line
 
     park(assigning)
-    machine(monkeypatch, 0.1, pressure=True)
+    machine(monkeypatch, 0.1)  # no room: the floor is the waiting parent's one start (critical pressure: below)
     assert starts() == 1
     memory_fact = pool_admission.facts()
     with queue._queue_lock:
@@ -191,22 +197,224 @@ def test_room_admits_k_starts_and_starting_processes_of_both_lanes_take_their_sh
         4 * GIB, GIB, GIB, 2, 1, "memory_room")
 
 
-def test_critical_pressure_admits_nothing_beside_acting_work_and_the_floor_one_start(assigning, monkeypatch):
-    """Pressure refuses only a new process; the floor (nothing acting, nothing starting) still admits exactly one,
-    with room or without, and one starting process takes it back."""
+def test_confirmed_critical_pressure_admits_no_start_and_an_unread_verdict_admits_as_before(assigning, monkeypatch):
+    """Pressure refuses only a new process. A confirmed critical verdict admits none, the floor included (owner
+    choice, 2026-11-14); without it the floor (nothing acting, nothing starting) still admits exactly one, with room
+    or without, and one starting process takes it back. An unread verdict (None) is published as unknown and admits
+    exactly what a reading without critical pressure admits: unknown is neither critical nor normal."""
     assigning.original.rss = {"rss_bytes": GIB, "rss_measure": "current"}
     machine(monkeypatch, 9, pressure=True)
     assert starts() == 0 and pool_admission.facts()["reason"] == "memory_pressure_critical"
     machine(monkeypatch, 0.5)  # no room at all
     assert starts() == 0 and pool_admission.facts()["reason"] == "memory_full"
+    for pressure, published in ((False, "not_critical"), (None, "unknown")):
+        machine(monkeypatch, 9, pressure=pressure)
+        facts = pool_admission.facts() if starts() == 8 else pytest.fail(f"room decides beside {published}")
+        assert (facts["pressure"], facts["reason"]) == (published, "memory_room")
     workers.RUNNING.clear()
     assigning.original.busy_task_id = None
     assigning.original.ready_identity = None  # not idle either: nothing acts, nothing starts
-    for pressure, available in ((True, 9), (False, 0.5)):
+    machine(monkeypatch, 9, pressure=True)
+    assert starts() == 0, "nothing acts or starts, and still a confirmed critical verdict admits no start"
+    facts = pool_admission.facts()
+    assert facts["read_at"] and (facts["pressure"], facts["starts_admitted"], facts["reason"]) == (
+        "critical", 0, "memory_pressure_critical")
+    for pressure, available in ((False, 0.5), (None, 0.5), (None, 9)):
         machine(monkeypatch, available, pressure=pressure)
-        assert starts() == 1, "the floor admits one start"
+        assert starts() == (1 if available < 1 else 8), "the floor admits one start; an unread verdict, as before"
+    machine(monkeypatch, 0.5)
     booting_slot(5)
     assert starts() == 0, "one starting process: the floor is spent"
+
+
+def test_a_waiting_parents_child_waits_out_critical_pressure_visibly_stoppably_and_starts_when_it_clears(
+        assigning, monkeypatch):
+    """The floor once started a new process for a parent that waits on its own process (holding its memory) for
+    its queued child, even under critical pressure. Now that child waits while the kernel confirms critical: no
+    process starts, the published facts date the wait and name its reason for the mind (runtime facts, the pool
+    line its schedule_subagent result carries) and the owner (/status), Stop settles a waiting row before it starts
+    as any queued row, the
+    conversation lane still gets its carrier, and the first pass whose reading is not critical starts the child
+    with no other actor's help. Reuse and a warm return never ask (``test_an_idle_process_and_a_warm_return_go_at_
+    zero_room``)."""
+    from ouroboros import cancel_intents
+    from ouroboros.context_runtime_facts import _queue_context_fact
+    from ouroboros.engine_facts import engine_pool_line
+    from ouroboros.task_results import load_task_result, write_task_result
+    from supervisor.state import status_text
+
+    monkeypatch.setattr(workers, "_emit_task_done_terminal", lambda *args, **kwargs: True)
+    park(assigning)  # the parent waits on its own process for what it queued
+    calls = []
+    machine(monkeypatch, 9, pressure=True, calls=calls)
+    for tid in ("child", "stopped"):
+        write_task_result(assigning.root, tid, "scheduled")
+        workers.PENDING.append(child(tid))
+    for _tick in range(3):
+        workers.assign_tasks()
+    assert not assigning.created and [row["id"] for row in workers.PENDING] == ["child", "stopped"]
+    assert calls == [(False, False)] * 3, "one reading a pass, outside Q and the serializer: no busy loop"
+    queue.persist_queue_snapshot("memory_pressure_wait")
+    fact = _queue_context_fact({"budget_drive_root": str(assigning.root)})["memory_admission"]
+    assert fact["read_at"] and (fact["pressure"], fact["starts_admitted"], fact["reason"]) == (
+        "critical", 0, "memory_pressure_critical")
+    line = engine_pool_line(assigning.root)
+    assert "kernel pressure critical" in line and "new processes admitted 0 (memory_pressure_critical)" in line
+    owner = status_text(workers.WORKERS, workers.PENDING, workers.RUNNING).splitlines()  # the owner's /status
+    assert f"memory_admission: no new project process starts: the kernel reports critical memory pressure (read " \
+           f"{fact['read_at']}); queued work that needs one waits and starts by itself once a reading is not " \
+           "critical; Stop ends a queued task" in owner and owner.index("pending: 2") + 1 == owner.index(
+               next(row for row in owner if row.startswith("memory_admission: ")))
+    cancel_intents.request_cancel(assigning.root, "stopped", reason="owner stop while it waited")
+    workers.assign_tasks()
+    assert [row["id"] for row in workers.PENDING] == ["child"] and not assigning.created
+    assert load_task_result(assigning.root, "stopped")["status"] == "cancelled", "Stop ended a waiting row"
+    monkeypatch.setattr(conversation_lane, "reconcile_conversation_lane", _REAL_LANE_RECONCILE)
+    monkeypatch.setattr(conversation_lane, "_ARMED_TABLE", id(workers.WORKERS))  # a started generation
+    lifecycle.reconcile_worker_capacity(lambda: 0, pool_admission.read())
+    lane = [slot for slot in workers.WORKERS.values() if slot.lane == "conversation"]
+    assert len(lane) == 1 and assigning.created == [lane[0].proc], "the conversation lane stays outside admission"
+    machine(monkeypatch, 9)  # the verdict clears
+    workers.assign_tasks()
+    assert len(assigning.created) == 2 and [row["id"] for row in workers.PENDING] == ["child"]
+    assert pool_admission.facts()["reason"] == "memory_room", "the next pass admitted the start on its own"
+    owner = status_text(workers.WORKERS, workers.PENDING, workers.RUNNING)
+    assert "no new project process starts" not in owner and "new project process(es) admitted (memory_room), " \
+           "kernel pressure not_critical (read " in owner
+
+
+def _held_rows(root) -> list:
+    path = root / "logs" / "supervisor.jsonl"
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+    return [row for row in rows if row.get("type") == "worker_replacement_held"]
+
+
+def _dies_idle(slot):
+    """The slot's process died with no task left on it (a crash, a reap, jetsam): the reaper's respawn comes next."""
+    slot.proc.alive = False
+    slot.busy_task_id = None
+    workers.RUNNING.pop("owner", None)
+
+
+def _lane_spare():
+    workers.WORKERS[7] = affirm_ready(workers.Worker(7, Process(507), InputQueue(), lane="conversation"))
+    return workers.WORKERS[7]
+
+
+def test_a_dead_project_slot_is_not_replaced_under_confirmed_critical_and_the_next_pass_admits_a_process(
+        assigning, monkeypatch):
+    """A replacement is bound to no task (once ready it takes the first queued row, new work included), so a confirmed
+    critical verdict holds it like any start. Through the reaper's own respawn the dead slot is forgotten on a reading
+    taken outside Q and the lifecycle serializer, and is never told as a refused respawn; the queued
+    retry and new work wait; the next ordinary pass whose reading is not critical starts a process by the old policy."""
+    from supervisor import task_reaper
+
+    monkeypatch.setattr(task_reaper, "_RESPAWN_REFUSALS", {})
+    spare, calls, original = _lane_spare(), [], assigning.original
+    machine(monkeypatch, 9, pressure=True, calls=calls)
+    _dies_idle(original)
+    task_reaper._respawn_after_reap(queue, workers, 0, expected_worker=original)
+    assert calls == [(False, False)], "one reading, outside both locks"
+    assert not assigning.created and 0 not in workers.WORKERS and workers.WORKERS == {7: spare}
+    assert task_reaper._RESPAWN_REFUSALS == {}, "a held replacement is no refused respawn"
+    assert [(row["outcome"], row["reason"]) for row in _held_rows(assigning.root)] == [
+        ("retired", "memory_pressure_critical")]
+    assert workers.worker_pool_admission_state()["available"], "the table keeps its member: the pool stays enabled"
+    workers.PENDING.extend([task("owner-retry", _attempt=2), task("new-work")])
+    for _tick in range(2):
+        workers.assign_tasks()
+    assert not assigning.created and pool_admission.facts()["reason"] == "memory_pressure_critical"
+    machine(monkeypatch, 9)  # the verdict clears: the ordinary pass admits, by the old policy
+    workers.assign_tasks()
+    (fresh,) = [slot for slot in workers.WORKERS.values() if slot.booting]
+    assert len(assigning.created) == 1 and fresh.lane == "project"
+    fresh.reaping = False
+    affirm_ready(fresh)
+    workers.assign_tasks()
+    assert workers.RUNNING["owner-retry"]["worker_id"] == fresh.wid
+
+
+@pytest.mark.parametrize("pressure, lane", [(None, "project"), (False, "project"), (True, "conversation")],
+                         ids=["unread-verdict", "not-critical", "conversation-lane"])
+def test_unknown_and_not_critical_replace_as_before_and_the_conversation_lane_is_never_held(
+        assigning, monkeypatch, pressure, lane):
+    from supervisor import task_reaper
+
+    calls, original = [], assigning.original
+    machine(monkeypatch, 9, pressure=pressure, calls=calls)
+    original.lane = lane
+    _dies_idle(original)
+    task_reaper._respawn_after_reap(queue, workers, 0, expected_worker=original)
+    fresh = workers.WORKERS[0]
+    assert fresh is not original and fresh.booting and len(assigning.created) == 1 and not _held_rows(assigning.root)
+    assert calls == ([] if lane == "conversation" else [(False, False)]), "the lane never reads the machine"
+
+
+def test_the_tables_last_member_stays_dead_through_critical_and_is_replaced_in_place_after_it(assigning, monkeypatch):
+    """Growth needs a member, so the table's dead last member is never forgotten: under a confirmed critical verdict
+    it stays, handed back to the crash detector (reaping cleared) and decided again each tick, one row for the whole
+    hold, the pool enabled; ``retire_or_replace_worker`` (an idle retirement, a dead sleeper) holds it alike; the first
+    reading that is not critical replaces it in place, as before."""
+    from supervisor import task_reaper
+
+    machine(monkeypatch, 9, pressure=True)
+    original = assigning.original
+    _dies_idle(original)
+    for _tick in range(2):
+        original.reaping = True  # the crash detector's hand-back
+        task_reaper._respawn_after_reap(queue, workers, 0, expected_worker=original)
+        assert workers.WORKERS == {0: original} and not original.reaping and not original.booting
+    assert lifecycle.retire_or_replace_worker(0, original) == "" and workers.WORKERS == {0: original}
+    assert [row["outcome"] for row in _held_rows(assigning.root)] == ["kept_last_member"]
+    assert not assigning.created and workers.worker_pool_admission_state()["available"]
+    machine(monkeypatch, 9)
+    task_reaper._respawn_after_reap(queue, workers, 0, expected_worker=original)
+    assert workers.WORKERS[0] is not original and workers.WORKERS[0].booting and len(assigning.created) == 1
+
+
+def test_a_failed_readiness_respawn_is_held_too_never_parked_or_counted_as_exhaustion(assigning, monkeypatch):
+    """Not the table's last member, it stays too: its spent attempt waits on it for the crash detector."""
+    _lane_spare()
+    machine(monkeypatch, 9, pressure=True)
+    slot = booting_slot(5)
+    slot.proc.alive = False  # its stop is confirmed; one attempt is spent
+    lifecycle._replace_or_park_unready_slot(5, slot, 0, 0.0, 1)
+    assert workers.WORKERS[5] is slot and not slot.readiness_exhausted and not assigning.created
+    assert not slot.booting and not slot.reaping and slot.replacement_ready_attempt == 2
+    assert workers._worker_pool_execution_state()["disabled_reason"] == ""
+    assert [row["outcome"] for row in _held_rows(assigning.root)] == ["kept_readiness_attempt"]
+
+
+def test_readiness_attempts_beside_a_lane_spare_count_through_critical_holds_and_park(assigning, monkeypatch):
+    """Astra r1: a non-last slot past its first readiness attempt was retired under critical and the next start
+    counted from 1, so a never-ready checkout restarted forever. Through the crash detector's own respawn its count
+    now reaches each replacement and the bound parks it as on a calm machine; one row per hold."""
+    from types import SimpleNamespace
+
+    from supervisor import task_reaper
+
+    workers.WORKERS.clear()
+    workers.RUNNING.clear()
+    lane, attempts = _lane_spare(), []
+    monkeypatch.setattr(lifecycle.threading, "Thread",
+                        lambda **kw: attempts.append(kw["args"][2]) or SimpleNamespace(start=lambda: None))
+    machine(monkeypatch, 9)
+    lifecycle.reconcile_worker_capacity(lambda: 1, pool_admission.read())
+    while True:
+        (slot,) = lifecycle.project_slots()
+        slot.proc.alive = False  # confirmed teardown after this readiness attempt timed out
+        machine(monkeypatch, 9, pressure=True)
+        lifecycle._replace_or_park_unready_slot(slot.wid, slot, 0, 0.0, attempts[-1])
+        if slot.readiness_exhausted:
+            break
+        assert workers.WORKERS == {lane.wid: lane, slot.wid: slot} and not slot.reaping
+        machine(monkeypatch, 9)
+        slot.reaping = True  # the crash detector's hand-back
+        task_reaper._respawn_after_reap(queue, workers, slot.wid, expected_worker=slot)
+    assert attempts == list(range(1, lifecycle.WORKER_READY_MAX_ATTEMPTS + 1))
+    assert workers._worker_pool_execution_state()["disabled_reason"]
+    assert [row["outcome"] for row in _held_rows(assigning.root)] == (
+        ["kept_readiness_attempt"] * (lifecycle.WORKER_READY_MAX_ATTEMPTS - 1))
 
 
 def test_an_unknown_reading_admits_one_starting_process_at_a_time_or_the_owners_cap(assigning, monkeypatch):
@@ -268,8 +476,10 @@ def test_an_idle_process_and_a_warm_return_go_at_zero_room(assigning, monkeypatc
 
 def test_the_machine_is_read_once_a_pass_outside_q_and_the_serializer_and_never_beside_an_idle_process(
         assigning, monkeypatch):
-    calls = []
-    machine(monkeypatch, 9, calls=calls)
+    calls, measured = [], []
+    machine(monkeypatch, 9, calls=calls, vm=DarwinVM(16384, {}, 1, 1.0))
+    monkeypatch.setattr(DarwinVM, "measurement", lambda self, previous=None: measured.append(
+        (queue._queue_lock._is_owned(), lifecycle._WORKER_LIFECYCLE_LOCK._is_owned())) or {})
     assigning.original.rss = {"rss_bytes": GIB, "rss_measure": "current"}
     workers.assign_tasks()
     assert calls == [], "nothing queued: nothing read"
@@ -279,6 +489,7 @@ def test_the_machine_is_read_once_a_pass_outside_q_and_the_serializer_and_never_
     workers.PENDING.extend(task(f"t{i}") for i in range(5))
     workers.assign_tasks()
     assert calls == [(False, False)], "one reading, outside Q and outside the lifecycle serializer"
+    assert measured == calls, "macOS's measurement is taken with it, outside both"
     assert len(assigning.created) == 5
     print(f"MEMORY_READINGS_PER_PASS {{'idle': 0, 'nothing_queued': 0, 'held_only': 0, 'growth': {len(calls)}}}")
     for slot in workers.WORKERS.values():
@@ -313,10 +524,46 @@ def test_byte_noise_keeps_the_census_and_a_changed_verdict_moves_it(assigning, m
     with queue._queue_lock:
         assert _census() == census, "byte noise moves no revision"
         assert _pool_counts()["memory_admission"]["available_bytes"] == int(5.003 * GIB), "the facts are fresh"
+    machine(monkeypatch, 5, vm=DarwinVM(16384, {"Swapouts": 1}, 2, 1.0))  # macOS's measurement beside the verdict
+    starts()
+    with queue._queue_lock:
+        assert _census() == census, "nor does a measurement"
+        assert _pool_counts()["memory_admission"]["vm_measurement"]["pressure_level"] == "warn", "it is published"
     machine(monkeypatch, 5, pressure=True)  # the verdict changes
     starts()
     with queue._queue_lock:
         assert _census() != census
+
+
+def test_a_macos_measurement_rides_the_dated_facts_and_admits_exactly_what_the_same_reading_admits(
+        assigning, monkeypatch):
+    """Issue #3397 is decided on numbers: a macOS reading's measurement-only figures (``host_memory.DarwinVM``) are
+    published with the dated facts, rated against this process's previous reading, and change nothing it decides:
+    with them or without, however alarming they read (an upper estimate under the reserve, heavy swapping, warn),
+    the same total, available and verdict admit the same starts and publish the same facts. A reading without them
+    (Linux, Windows, an unknown machine) publishes none."""
+    assigning.original.rss = {"rss_bytes": GIB, "rss_measure": "current"}
+    ticks = iter(range(1, 100))
+
+    def alarming():  # each reading a second after the one before, a GiB more swapped out
+        tick = next(ticks)
+        pages = {"Pages free": 0, "Pages speculative": 0, "Pages inactive": 9 * GIB // 16384, "File-backed pages": 0,
+                 "Swapouts": tick * GIB // 16384}
+        return DarwinVM(16384, pages, 2, float(tick))
+
+    for available, pressure in ((9, False), (0.5, False), (9, True), (9, None)):
+        machine(monkeypatch, available, pressure=pressure)
+        admitted, published = starts(), pool_admission.facts()
+        machine(monkeypatch, available, pressure=pressure, vm=alarming())
+        assert starts() == admitted, (available, pressure)
+        measured = pool_admission.facts()
+        figures = measured.pop("vm_measurement")
+        assert figures["file_bounded_upper_bytes"] == 0 < measured["reserve_bytes"]
+        assert {**measured, "read_at": None} == {**published, "read_at": None}, (available, pressure)
+    assert (figures["rate_interval_sec"], figures["rates_bytes_per_sec"]["swapouts"]) == (1.0, GIB), "since the last"
+    machine(monkeypatch, 9)
+    starts()
+    assert "vm_measurement" not in pool_admission.facts()
 
 
 def test_the_published_facts_reach_the_mind_dated_and_the_worker_never_reads_the_machine(assigning, monkeypatch,
@@ -337,6 +584,8 @@ def test_the_published_facts_reach_the_mind_dated_and_the_worker_never_reads_the
     assert memory == document["memory_admission"] and memory["read_at"]
     assert (memory["starts_admitted"], memory["starting_processes"], memory["reason"]) == (3, 0, "memory_room")
     assert fact["recorded_max_workers"] is None and fact["acting_worker_count"] == 1
+    # The shipped per-root subagent number is none: the fact says so as null, and the note says what null means.
+    assert fact["max_active_subagents_per_root"] is None and "max_active_subagents_per_root" in fact["note"]
     assert "owner cap none (the machine's memory is the limit)" in line
     assert "available 4.0 GiB of 10.0 GiB, reserve 1.0 GiB" in line and "new processes admitted 3 (memory_room)" in line
 
@@ -435,6 +684,41 @@ def test_the_root_child_limit_counts_acting_children(assigning, monkeypatch):
     assert len(assigning.created) == 1
 
 
+@pytest.mark.parametrize("number", [None, "6"])
+def test_the_shipped_default_admits_a_roots_seventh_child_through_scheduling_and_assignment(assigning, monkeypatch,
+                                                                                         number):
+    """No monkeypatched number: the getter reads the shipped default (no number) or the owner's 6, and both the
+    scheduling decision and worker selection take it as it is; no number holds nothing behind six acting children."""
+    from supervisor.events_schedule_task import _active_cap_state
+    from ouroboros.config import get_max_active_subagents_per_root
+
+    from ouroboros import config
+
+    monkeypatch.delenv("OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT", raising=False)
+    if number is None:  # a fresh install, as the server loads and projects it: the shipped default reaches the reader
+        monkeypatch.setattr(config, "SETTINGS_PATH", assigning.root / "absent-settings.json")
+        config.apply_settings_to_env(config.load_settings(), environ=(environ := {}))
+        if "OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT" in environ:
+            monkeypatch.setenv("OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT", environ["OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT"])
+    else:
+        monkeypatch.setenv("OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT", number)
+    machine(monkeypatch, 9)
+    assigning.original.rss = {"rss_bytes": GIB, "rss_measure": "current"}
+    for index in range(6):
+        workers.RUNNING[f"kid{index}"] = {**workers.RUNNING["owner"], "task": child(f"kid{index}"),
+                                          "worker_id": 20 + index}
+    seventh = child("seventh")
+    workers.PENDING.append(seventh)
+    blocked, refusal = _active_cap_state("owner", "owner", [], workers.RUNNING, get_max_active_subagents_per_root())
+    assert (blocked, refusal) == (number is not None, ""), "scheduling: queued only behind the owner's number"
+    workers.assign_tasks()
+    assert len(assigning.created) == (0 if number else 1), "assignment: the seventh starts while the pool admits it"
+    if number:  # the owner removes the number (No limit: the server's projection drops the variable)
+        monkeypatch.delenv("OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT")
+        workers.assign_tasks()
+        assert len(assigning.created) == 1, "the held seventh starts at the next pass"
+
+
 def test_a_slots_wait_flag_counts_the_same_for_the_owner_and_child_caps(assigning, monkeypatch):
     from ouroboros import config
 
@@ -456,65 +740,96 @@ def test_a_slots_wait_flag_counts_the_same_for_the_owner_and_child_caps(assignin
 
 # ---- the owner's number: optional, read live, migration A ----------------------------------------------------------
 
-@pytest.mark.parametrize(("saved", "marked", "read"), [
-    (10, False, None),  # the form's 10, saved on every save: no choice
-    ("10", False, None),
-    (40, False, 40),  # the owner's own number stays his cap
-    (1, False, 1),  # off Colab a 1 is a choice (Colab's first-launch 1: tests/test_colab_bootstrap.py)
-    ("", False, None),
-    ("abc", False, 10),  # a typo is finite, never "no cap"
-    (0, False, 10),
-    (10, True, 10),  # after the format marker, 10 is the owner's again
+_WORKERS, _PER_ROOT = "OUROBOROS_MAX_WORKERS", "OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT"
+
+
+@pytest.mark.parametrize(("key", "saved", "marked", "read"), [
+    (_WORKERS, 10, False, None),  # the form's 10, saved on every save: no choice
+    (_WORKERS, "10", False, None),
+    (_WORKERS, 40, False, 40),  # the owner's own number stays his cap
+    (_WORKERS, 1, False, 1),  # off Colab a 1 is a choice (Colab's first-launch 1: tests/test_colab_bootstrap.py)
+    (_WORKERS, "", False, None),
+    (_WORKERS, "abc", False, 10),  # a typo is finite, never "no cap"
+    (_WORKERS, 0, False, 10),
+    (_WORKERS, 10, True, 10),  # after the format marker, 10 is the owner's again
+    # The per-root subagent number: every save wrote the shipped 6 before it became optional.
+    (_PER_ROOT, 6, False, None),
+    (_PER_ROOT, "6", False, None),
+    (_PER_ROOT, 64, False, 64),  # the owner's own number stays
+    (_PER_ROOT, "", False, None),
+    (_PER_ROOT, "abc", False, 6),  # a typo is finite, never "no number"
+    (_PER_ROOT, 0, False, 6),
+    (_PER_ROOT, 6, True, 6),  # a 6 the new Settings saved carries the marker and is the owner's
 ])
-def test_a_saved_worker_number_reads_as_migration_a_says_and_never_repeats(tmp_path, monkeypatch, saved, marked,
+def test_a_saved_worker_number_reads_as_migration_a_says_and_never_repeats(tmp_path, monkeypatch, key, saved, marked,
                                                                          read):
     from ouroboros import config
-    from ouroboros.runtime_limits import get_max_workers
-    from ouroboros.settings_scales import OWNER_CAP_FORMAT_KEY
+    from ouroboros.runtime_limits import get_max_active_subagents_per_root, get_max_workers
+    from ouroboros.settings_scales import OWNER_CAP_FORMAT_KEY, SUBAGENT_CAP_FORMAT_KEY
 
+    marker, getter = {_WORKERS: (OWNER_CAP_FORMAT_KEY, get_max_workers),
+                      _PER_ROOT: (SUBAGENT_CAP_FORMAT_KEY, get_max_active_subagents_per_root)}[key]
     path = tmp_path / "settings.json"
-    path.write_text(json.dumps({"OUROBOROS_MAX_WORKERS": saved, **({OWNER_CAP_FORMAT_KEY: 1} if marked else {})}),
-                    encoding="utf-8")
+    path.write_text(json.dumps({key: saved, **({marker: 1} if marked else {})}), encoding="utf-8")
     monkeypatch.setattr(config, "SETTINGS_PATH", path)
-    monkeypatch.delenv("OUROBOROS_MAX_WORKERS", raising=False)
+    monkeypatch.delenv(key, raising=False)
     loaded = config.load_settings()
-    assert loaded[OWNER_CAP_FORMAT_KEY] == 1, "the view carries the marker into the next save"
+    assert loaded[marker] == 1, "the view carries the marker into the next save"
     config.apply_settings_to_env(loaded, environ=(environ := {}))
-    if "OUROBOROS_MAX_WORKERS" in environ:  # the server's projection, which the supervisor reads on every pass
-        monkeypatch.setenv("OUROBOROS_MAX_WORKERS", environ["OUROBOROS_MAX_WORKERS"])
-    assert get_max_workers() == read
+    if key in environ:  # the server's projection, which the supervisor reads on every pass
+        monkeypatch.setenv(key, environ[key])
+    assert getter() == read
     config.save_settings(loaded)  # a read stays a read; the first save writes the marker: never again
     stored = json.loads(path.read_text(encoding="utf-8"))
-    assert stored[OWNER_CAP_FORMAT_KEY] == 1 and config.load_settings()["OUROBOROS_MAX_WORKERS"] == (
-        "" if read is None else read)
+    assert stored[marker] == 1 and config.load_settings()[key] == ("" if read is None else read)
+
+
+@pytest.mark.parametrize("fixture", ["settings_v6.113.4.json", "settings_v6.87.5.json"])
+def test_an_earlier_release_document_reads_its_saved_six_as_no_number(tmp_path, monkeypatch, fixture):
+    from ouroboros import config
+    from ouroboros.settings_scales import SUBAGENT_CAP_FORMAT_KEY
+
+    document = json.loads((pathlib.Path(__file__).parent / "fixtures" / "nminus1" / fixture).read_text(encoding="utf-8"))
+    assert document[_PER_ROOT] == 6 and SUBAGENT_CAP_FORMAT_KEY not in document, "the release saved its default"
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    monkeypatch.setattr(config, "SETTINGS_PATH", path)
+    monkeypatch.delenv(_PER_ROOT, raising=False)
+    loaded = config.load_settings()
+    assert loaded[_PER_ROOT] == "" and loaded[SUBAGENT_CAP_FORMAT_KEY] == 1
+    config.save_settings(loaded)
+    assert config.load_settings()[_PER_ROOT] == "", "the next save keeps no number"
 
 
 @pytest.mark.parametrize("provenance", [False, True])
-def test_legacy_worker_cap_projection_does_not_undo_migration(tmp_path, monkeypatch, provenance):
+@pytest.mark.parametrize("key, legacy", [(_WORKERS, 10), (_PER_ROOT, 6)])
+def test_legacy_worker_cap_projection_does_not_undo_migration(tmp_path, monkeypatch, provenance, key, legacy):
     from ouroboros import config
-    from ouroboros.runtime_limits import get_max_workers
+    from ouroboros.runtime_limits import get_max_active_subagents_per_root, get_max_workers
     from ouroboros.settings_integrity import PROJECTED_SETTINGS_ENV
-    from ouroboros.settings_scales import OWNER_CAP_FORMAT_KEY
+    from ouroboros.settings_scales import OWNER_CAP_FORMAT_KEY, SUBAGENT_CAP_FORMAT_KEY
 
+    marker, getter = {_WORKERS: (OWNER_CAP_FORMAT_KEY, get_max_workers),
+                      _PER_ROOT: (SUBAGENT_CAP_FORMAT_KEY, get_max_active_subagents_per_root)}[key]
     path = tmp_path / "settings.json"
-    path.write_text(json.dumps({"OUROBOROS_MAX_WORKERS": 10}), encoding="utf-8")
+    path.write_text(json.dumps({key: legacy}), encoding="utf-8")
     monkeypatch.setattr(config, "SETTINGS_PATH", path)
     inherited = {}
-    config.apply_settings_to_env({**config.SETTINGS_DEFAULTS, "OUROBOROS_MAX_WORKERS": 10}, environ=inherited)
-    monkeypatch.setenv("OUROBOROS_MAX_WORKERS", inherited["OUROBOROS_MAX_WORKERS"])
+    config.apply_settings_to_env({**config.SETTINGS_DEFAULTS, key: legacy}, environ=inherited)
+    monkeypatch.setenv(key, inherited[key])
     monkeypatch.delenv(PROJECTED_SETTINGS_ENV, raising=False)
     if provenance:
         monkeypatch.setenv(PROJECTED_SETTINGS_ENV, inherited[PROJECTED_SETTINGS_ENV])
     loaded = config.load_settings()
-    assert loaded[OWNER_CAP_FORMAT_KEY] == 1 and loaded["OUROBOROS_MAX_WORKERS"] == ""
+    assert loaded[marker] == 1 and loaded[key] == ""
     config.apply_settings_to_env(loaded, environ=inherited)
-    assert "OUROBOROS_MAX_WORKERS" not in inherited
-    monkeypatch.delenv("OUROBOROS_MAX_WORKERS")
+    assert key not in inherited
+    monkeypatch.delenv(key)
     config.save_settings(loaded)
-    assert get_max_workers() is None
-    assert json.loads(path.read_text(encoding="utf-8"))["OUROBOROS_MAX_WORKERS"] == ""
-    config.save_settings({**loaded, "OUROBOROS_MAX_WORKERS": 10})
-    assert config.load_settings()["OUROBOROS_MAX_WORKERS"] == 10, "after migration, a chosen 10 stays chosen"
+    assert getter() is None
+    assert json.loads(path.read_text(encoding="utf-8"))[key] == ""
+    config.save_settings({**loaded, key: legacy})
+    assert config.load_settings()[key] == legacy, "after migration, a chosen legacy number stays chosen"
 
 
 def test_the_environment_configures_only_an_unauthored_worker_cap(tmp_path, monkeypatch):
@@ -534,3 +849,198 @@ def test_the_environment_configures_only_an_unauthored_worker_cap(tmp_path, monk
     _owner_update_settings(fields_on_saved_document({"OUROBOROS_MAX_WORKERS": ""}),
                            authored_keys=["OUROBOROS_MAX_WORKERS"])
     assert config.load_settings()["OUROBOROS_MAX_WORKERS"] == "", "a saved blank wins over the environment too"
+
+
+@pytest.mark.parametrize("door", ["reaper", "readiness", "deferred_readiness", "idle"])
+@pytest.mark.parametrize("change", ["fence", "replacement"])
+def test_slow_replacement_probe_holds_neither_lock_and_revalidates_identity(assigning, monkeypatch, door, change):
+    """A native read stalls; another thread can still stop/change the generation.
+    Returning a healthy reading never revives the captured old membership.
+    """
+    from supervisor import task_reaper
+
+    monkeypatch.setattr(threading, "Thread", _REAL_THREAD)
+    entered, release = threading.Event(), threading.Event()
+    old = assigning.original
+    _dies_idle(old)
+    old.booting = door == "readiness"
+    old.retiring = door == "idle"
+    old.quiescence_token = "owned"
+    job = {"worker": old, "worker_id": old.wid, "drive_root": str(assigning.root),
+           "owner_chat_id": 0, "started": 0, "attempt": 1, "token": "owned"}
+    def slow_read():
+        assert not queue._queue_lock._is_owned()
+        assert not lifecycle._WORKER_LIFECYCLE_LOCK._is_owned()
+        entered.set()
+        assert release.wait(10)
+        return pool_admission.Reading(MemorySnapshot(10 * GIB, 9 * GIB, False), "", "now")
+    monkeypatch.setattr(pool_admission, "read", slow_read)
+    starts = []
+    monkeypatch.setattr(lifecycle, "_spawn_worker_slot", lambda *a, **kw: starts.append(a))
+    errors = []
+    def run():
+        try:
+            if door == "reaper":
+                task_reaper._respawn_after_reap(queue, workers, old.wid, expected_worker=old)
+            elif door == "readiness":
+                lifecycle._replace_unready_slot(old.wid, old, 0, time.time(), 1)
+            elif door == "deferred_readiness":
+                lifecycle.finish_unready_teardown(job)
+            else:
+                lifecycle.reap_idle_worker(job)
+        except BaseException as exc:
+            errors.append(exc)
+    thread = _REAL_THREAD(target=run)
+    thread.start()
+    try:
+        assert entered.wait(5), errors
+        assert lifecycle._WORKER_LIFECYCLE_LOCK.acquire(timeout=1), "native probe blocks control"
+        try:
+            with queue._queue_lock:
+                if change == "fence":
+                    workers._WORKER_POOL_DISABLED_REASON = "managed_update"
+                else:
+                    workers.WORKERS[old.wid] = affirm_ready(workers.Worker(old.wid, Process(9876), InputQueue()))
+        finally:
+            lifecycle._WORKER_LIFECYCLE_LOCK.release()
+    finally:
+        release.set()
+        thread.join(10)
+    assert not thread.is_alive() and not errors and not starts
+    assert workers.WORKERS[old.wid] is old if change == "fence" else workers.WORKERS[old.wid] is not old
+
+
+def test_dead_last_parked_member_never_probes_on_warm_return_tick(assigning, monkeypatch):
+    from supervisor import worker_owner_wait, task_reaper
+
+    old = assigning.original
+    _dies_idle(old)
+    old.active_capacity = False
+    calls = []
+    machine(monkeypatch, 9, pressure=True, calls=calls)
+    worker_owner_wait.grant_warm_returns()
+    assert calls == [] and workers.WORKERS == {old.wid: old}
+    assert not old.reaping and not old.retiring
+    task_reaper._respawn_after_reap(queue, workers, old.wid, expected_worker=old)
+    assert calls == [(False, False)] and not assigning.created
+
+
+def test_readiness_attempt_survives_a_held_last_member(assigning, monkeypatch):
+    from supervisor import task_reaper
+    old = assigning.original
+    _dies_idle(old)
+    machine(monkeypatch, 9, pressure=True)
+    lifecycle._replace_or_park_unready_slot(old.wid, old, 0, 0.0, 1)
+    assert old.replacement_ready_attempt == 2
+    attempts = []
+    monkeypatch.setattr(lifecycle, "_spawn_worker_slot", lambda *a, **kw: attempts.append(kw["ready_attempt"]) or True)
+    machine(monkeypatch, 9)
+    task_reaper._respawn_after_reap(queue, workers, old.wid, expected_worker=old)
+    assert attempts == [2]
+
+
+def test_reaper_without_a_captured_slot_never_claims_a_later_replacement(assigning, monkeypatch):
+    from supervisor import task_reaper
+
+    workers.WORKERS.clear()
+    monkeypatch.setattr(workers, "respawn_worker", lambda *a, **k: pytest.fail("no captured slot to replace"))
+    task_reaper._respawn_after_reap(queue, workers, assigning.original.wid)
+
+
+@pytest.mark.parametrize("door", ["reaper", "stranded_cancel"])
+def test_failed_replacement_never_clears_a_new_slots_reaping_marker(assigning, monkeypatch, door):
+    from supervisor import task_reaper, task_lifecycle
+
+    old = assigning.original
+    _dies_idle(old)
+    old.busy_task_id, old.reaping = "settled", True
+    newer = workers.Worker(old.wid, Process(9876), InputQueue())
+    newer.reaping = True
+    def failed(wid, *, expected_worker):
+        assert expected_worker is old
+        with queue._queue_lock:
+            workers.WORKERS[wid] = newer
+        raise RuntimeError("controlled late replacement failure")
+    monkeypatch.setattr(workers, "respawn_worker", failed)
+    monkeypatch.setattr(task_lifecycle, "_reconcile_dead_review_owner", lambda *args: None)
+    monkeypatch.setattr(task_lifecycle, "_reaping_owner_abandoned", lambda intent: True)
+    if door == "reaper":
+        task_reaper._respawn_after_reap(queue, workers, old.wid)
+    else:
+        task_lifecycle._recover_stranded_reaping_slot(queue, "settled", {"claim_owner": "dead"})
+    assert workers.WORKERS[old.wid] is newer and newer.reaping
+
+
+def _held_after_its_crash(assigning, monkeypatch):
+    """The table's last member dies with its task; its crash retry moved the task back to PENDING (as
+    ``worker_health._readmit_crash_retry`` pops RUNNING and enqueues) and the reaper's respawn reads critical."""
+    from supervisor import task_reaper, workspace_preparation
+
+    monkeypatch.setattr(pool_admission, "_READY", {"seq": 1, "generation": workspace_preparation.current_generation(),
+                                                   "rss_bytes": GIB})  # this generation's worker size is known
+    held = assigning.original
+    machine(monkeypatch, 9, pressure=True)
+    held.proc.alive = False
+    workers.RUNNING.pop("owner")
+    workers.PENDING.append(task("owner", _attempt=2))
+    task_reaper._respawn_after_reap(queue, workers, 0, expected_worker=held)
+    return held
+
+
+@pytest.mark.parametrize("later", ["not_critical", "critical"])
+def test_a_held_slot_drops_its_settled_task_so_the_retry_elsewhere_never_strands_it(assigning, monkeypatch, later):
+    """Opus review: a held dead slot kept its crashed task's ``busy_task_id``. When the retry ran on a process grown on
+    a non-critical reading, the crash detector's next job for the held slot carried the retry's RUNNING row, was never
+    current, and the slot stayed ``reaping`` and dead in the table, never replaced or retired. Held, it starts as its
+    replacement would, with no task: the next job is current; beside the grown process a calm reading replaces it and
+    a critical one retires it, and the retry keeps its own process."""
+    from supervisor import worker_health
+
+    held = _held_after_its_crash(assigning, monkeypatch)
+    assert workers.WORKERS == {0: held} and not held.reaping
+    task_at_hold = held.busy_task_id  # the mechanism, checked after the outcome: a tree without it reaches the strand
+    machine(monkeypatch, 9)  # the dispatch pass reads calm and grows a process for the retry
+    workers.assign_tasks()
+    (fresh,) = [slot for slot in workers.WORKERS.values() if slot is not held]
+    fresh.reaping = False
+    affirm_ready(fresh)
+    workers.assign_tasks()
+    retry = workers.RUNNING["owner"]
+    assert retry["worker_id"] == fresh.wid and fresh.busy_task_id == "owner"
+    machine(monkeypatch, 9, pressure=later == "critical")
+    with queue._queue_lock:
+        workers._ensure_workers_healthy_locked(queue)
+    job = queue._reap_queue.get_nowait()
+    assert job["worker"] is held
+    worker_health.recover_confirmed_dead_worker(job)
+    with queue._queue_lock:
+        workers._ensure_workers_healthy_locked(queue)  # a stranded slot stays reaping: the detector skips it
+    stranded = workers.WORKERS.get(0) is held and held.reaping and not held.proc.alive
+    assert not stranded and workers.WORKERS.get(0) is not held, {  # replaced when calm, retired when critical
+        "stranded": stranded, "reaping": held.reaping, "busy_task_id": held.busy_task_id, "job_task_id": job["task_id"],
+        "detector_requeued": not queue._reap_queue.empty()}
+    assert (0 in workers.WORKERS) is (later == "not_critical")
+    assert task_at_hold is None and job["task_id"] == ""  # held as its replacement starts, so its job was current
+    assert workers.RUNNING["owner"] is retry and fresh.busy_task_id == "owner" and workers.WORKERS[fresh.wid] is fresh
+    assert [row["outcome"] for row in _held_rows(assigning.root)] == (
+        ["kept_last_member"] + (["retired"] if later == "critical" else []))
+    assert queue._reap_queue.empty() or queue._reap_queue.get_nowait()["worker"] is not fresh
+
+
+def test_a_held_slot_keeps_a_task_whose_running_row_still_names_it(assigning, monkeypatch):
+    """Ownership is never dropped while the task's RUNNING row still names the dead slot: held under critical, it
+    keeps the task, and the crash detector's next job is current, so its death is still recovered."""
+    from supervisor import worker_health
+
+    held = assigning.original
+    machine(monkeypatch, 9, pressure=True)
+    held.proc.alive = False
+    assert workers.RUNNING["owner"]["worker_id"] == 0
+    reading = pool_admission.read()
+    with lifecycle._WORKER_LIFECYCLE_LOCK:
+        assert lifecycle._replacement_waits(0, held, reading) is True
+    assert workers.WORKERS == {0: held} and held.busy_task_id == "owner" and not held.reaping
+    with queue._queue_lock:
+        workers._ensure_workers_healthy_locked(queue)
+        job = queue._reap_queue.get_nowait()
+        assert job["task_id"] == "owner" and worker_health._dead_job_is_current(job)

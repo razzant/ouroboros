@@ -13,29 +13,8 @@ from __future__ import annotations
 import pytest
 
 from tests._budget_pause_exact_helpers import _install_queue
+from tests._owner_continue_helpers import NONCE, _interrupted, _running_predecessor
 from tests._store_shared import delete_result, seed_result
-
-NONCE = "press-0001-abcdef"
-
-
-def _interrupted(tmp_path, task_id="pred-1", *, origin=None, reason_code="", **extra):
-    from ouroboros.task_results import STATUS_CANCELLED, STATUS_RUNNING, write_task_result
-
-    from ouroboros.usage_admission import original_group_limit
-    prior = original_group_limit(tmp_path, task_id)
-    initial = {} if prior["source"] == "ledger_first_row" else {"billing_group": {
-        "billing_group_id": task_id, "billing_group_limit_usd": 20.0,
-        "billing_group_limit_source": "initial_task_admission", "billing_group_limit_revision": "admission-1"}}
-    write_task_result(tmp_path, task_id, STATUS_RUNNING, chat_id=7, project_id="", **initial,
-                      origin_message_text="Write the Friday report",
-                      origin_message_ref={"chat_id": 7, "client_message_id": "m-1"},
-                      root_task_id=task_id, title="Friday report", deadline_at="2099-01-01T00:00:00+00:00")
-    fields = {"cancel_origin": origin if origin is not None else {"source": "snapshot_restore",
-                                                                   "reason": "server_shutdown"}}
-    if reason_code:
-        fields = {"reason_code": reason_code}
-    write_task_result(tmp_path, task_id, STATUS_CANCELLED if not reason_code else "failed",
-                      result="interrupted", **fields, **extra)
 
 
 def _owner_mail(tmp_path, task_id="pred-1"):
@@ -178,6 +157,129 @@ def test_an_accounting_expiry_never_outranks_a_stop_or_a_whole_work_bound(tmp_pa
 _STAMP = "delegated_custody_unreconciled"
 
 
+@pytest.mark.parametrize("carried,recorded,resumed,source,limits,earlier,refusal", [
+    ("budget_exhausted", "dated", False, "owner_restart", {}, "budget_exhausted", ""),
+    ("budget_exhausted", "", False, "owner_restart", {}, None, ""),
+    ("budget_exhausted", "dated", False, "http_single", {}, "budget_exhausted", "stopped_by_owner"),
+    ("", "", False, "owner_restart", {"deadline_at": "2000-01-01T00:00:00+00:00"}, None, "hard_limit_reached"),
+    ("budget_exhausted", "dated", True, "owner_restart", {}, "budget_exhausted", ""),
+    ("budget_exhausted", "undated", True, "owner_restart", {}, None, ""),
+], ids=["dated-pause-from-its-producer", "lonely-inherited-code", "owner-stop", "recorded-deadline",
+        "dated-pause-lifted-by-the-real-resume", "undated-pause-lifted-by-the-real-resume"])
+def test_pool_cancel_names_an_earlier_stop_only_where_the_row_recorded_one(
+        tmp_path, monkeypatch, carried, recorded, resumed, source, limits, earlier, refusal):
+    """#3210. The cancel states its own cause (``cancel_origin``; ``reason_code`` becomes ``cancelled``) and may name beside
+    it, as an observation only (``earlier_stop``, which Continue never reads), a budget pause THIS row recorded: the code with
+    its producer's dated pause record (``worker_assignment``: ``paused_before_dispatch``, ``paused_at``), or that dated record
+    as the real explicit Resume (``queue_transitions``) leaves it: status ``resumed``, code cleared. A code alone proves no
+    event (no writer of a running or interrupted row records a budget stop), nor does an undated record (an event-shaped
+    pause, or what a held selection writes): that is unknown, not an earlier stop. A Stop and a deadline the work recorded
+    decide Continue as ever, label or none."""
+    from types import SimpleNamespace
+
+    from ouroboros.cancel_intents import request_cancel
+    from ouroboros.outcomes import normalize_outcome_axes
+    from ouroboros.owner_continue import continuation_eligibility
+    from ouroboros.project_dialogue import _completion_verdict
+    from ouroboros.server_routing_context import _ended_work_facts
+    from ouroboros.task_results import (
+        STATUS_INTERRUPTED, STATUS_RUNNING, STATUS_SCHEDULED, load_task_result, write_task_result,
+    )
+    from supervisor.queue_transitions import resume_budget_paused_task
+
+    _, _, workers = _install_queue(tmp_path, monkeypatch)
+    events = []
+    monkeypatch.setattr(workers, "get_event_q", lambda: SimpleNamespace(put=events.append))
+    tid = "pred-1"
+    pause = {"status": "paused_before_dispatch", "scope": "global", "physical_calls": 0, "replay_safe": True,
+             "auto_resume": False, "resume_policy": "manual_same_generation",
+             **({"paused_at": "2026-11-17T09:00:00+00:00"} if recorded == "dated" else {})}
+    if carried:  # ``worker_assignment``'s pause (one write: the code and its record, explicit zero calls) or the code alone
+        write_task_result(tmp_path, tid, STATUS_SCHEDULED, reason_code=carried, **({"resource_limit": pause} if recorded else {}))
+    if resumed:  # the REAL explicit Resume lifts it: its record kept whole under status ``resumed``, the code cleared
+        workers.PENDING.append({"id": tid, "type": "task", "chat_id": 7, "_attempt": 1,
+                                "admitted_dispatch": "none", "_budget_pause": pause})
+        assert (outcome := resume_budget_paused_task(tid))["ok"], outcome
+    _running_predecessor(tmp_path, tid)
+    write_task_result(tmp_path, tid, STATUS_RUNNING, task_attempt=1, result="Task is running.", **limits)
+    write_task_result(tmp_path, tid, STATUS_INTERRUPTED, result="Worker process died mid-task (attempt 1). Retrying.")
+    held = load_task_result(tmp_path, tid)
+    assert held.get("reason_code", "") == ("" if resumed else carried), "the premise: the code only rode along"
+    if resumed:  # what the real writer left: the pause record whole under a lifted status
+        assert held["resource_limit"]["status"] == "resumed" and held["resource_limit"].get("paused_at") == pause.get("paused_at")
+    if source:
+        intent = request_cancel(tmp_path, tid, source=source, requested_stop_policy="immediate",
+                                reason="Owner restart" if source == "owner_restart" else "Owner requested a stop")
+    assert workers._settle_terminalization_task(
+        {"id": tid, "_attempt": 1}, status="cancelled", reason="External cancellation", trigger="worker_pool_kill",
+        stop_source="owner_restart" if source else "", reconcile_delegate_custody=False)
+    assert [(e["task_id"], e["status"]) for e in events if e["type"] == "task_done"] == [(tid, "cancelled")]
+    row = load_task_result(tmp_path, tid, strict=True)
+    axes = normalize_outcome_axes(row)
+    execution = axes["execution"]
+    assert row["status"] == row["reason_code"] == execution["status"] == execution["reason_code"] == "cancelled"
+    assert execution.get("earlier_stop") == _ended_work_facts(row, tid).get("earlier_stop") == earlier
+    assert ("Earlier recorded stop:" in _completion_verdict(row, {})) is bool(earlier)
+    if source:
+        assert row["cancel_origin"]["request_id"] == intent["request_id"]
+    assert (row.get("cancel_origin") or {}).get("source") == (source or None)
+    verdict = continuation_eligibility(row, tid)
+    assert (verdict["eligible"], verdict["refusal"]) == (not refusal, refusal)
+    view_only = {**row, "outcome_axes": {**axes, "execution": {k: v for k, v in execution.items() if k != "earlier_stop"}}}
+    assert continuation_eligibility(view_only, tid) == verdict, "an observation: Continue never reads it"
+
+
+@pytest.mark.parametrize("settled,stop_source,refusal", [
+    ({"status": "failed", "reason_code": "budget_exhausted",
+      "result": "Budget exhausted after prior dispatch; cancel or start a new run."}, "", "hard_limit_reached"),
+    ({"status": "cancelled", "cancel_origin": {"source": "http_single", "reason": "Stop now"},
+      "result": "Task cancelled by user/agent request."}, "owner_restart", "stopped_by_owner"),
+], ids=["recorded-hard-limit", "owner-stop"])
+def test_a_writer_that_settles_the_row_after_the_pool_pre_read_keeps_its_whole_row(
+        tmp_path, monkeypatch, settled, stop_source, refusal):
+    """The pool writer reads the row before it writes, and the reducer lets a rewrite with the SAME terminal status
+    through, so a writer that settled the task in that gap lost its result, cause, author and stop origin to the
+    pool's own (an owner Stop turned into a Restart, a hard limit into a worker failure). The gap is generated
+    without a process: the real pre-read, then the neighbour's real publication, then the pool's write."""
+    from ouroboros import task_results
+    from ouroboros.owner_continue import continuation_eligibility
+    from tests._store_shared import read_result, result_signature
+
+    _, _, workers = _install_queue(tmp_path, monkeypatch)
+    tid, status = "pred-1", settled["status"]
+    _running_predecessor(tmp_path, tid)
+    read, race = task_results.load_task_result, {"armed": True}
+
+    def read_then_lose_the_race(root, task_id, **kwargs):
+        seen = read(root, task_id, **kwargs)  # the row is still live: the pre-read passes
+        if race.pop("armed", False):
+            task_results.write_task_result(root, task_id, status, **{k: v for k, v in settled.items() if k != "status"})
+            race["after"] = (result_signature(root, task_id), read_result(root, task_id))
+        return seen
+
+    monkeypatch.setattr(task_results, "load_task_result", read_then_lose_the_race)
+    assert workers._write_failure_result(
+        tid, reason="External cancellation", status=status, stop_source=stop_source) == status
+    assert race["after"] == (result_signature(tmp_path, tid), read_result(tmp_path, tid)), "the pool's write left the row alone"
+    row = read_result(tmp_path, tid)
+    assert row["result"] == settled["result"] and row.get("cancel_origin") == settled.get("cancel_origin")
+    assert continuation_eligibility(row, tid)["refusal"] == refusal
+
+
+def test_legacy_cancel_with_its_own_technical_reason_still_admits_continue(tmp_path, monkeypatch):
+    from ouroboros.server_routing_context import _ended_work_facts
+    from ouroboros.task_results import load_task_result
+    from supervisor.continuation_admission import admit_continuation
+
+    _, _, workers = _install_queue(tmp_path, monkeypatch)
+    _interrupted(tmp_path, origin={})
+    row = seed_result(tmp_path, "pred-1", {**load_task_result(tmp_path, "pred-1"), "reason_code": "provider_failure"})
+    facts = _ended_work_facts(row, "pred-1")
+    assert facts["cause"] == "provider_failure" and "earlier_stop" not in facts
+    assert admit_continuation("pred-1", action_nonce=NONCE)["ok"]
+    assert workers.PENDING[0]["metadata"]["continuation"]["cause"] == "provider_failure"
+
+
 @pytest.mark.parametrize("stored,admitted,cause_or_refusal", [
     ({"reason_code": "provider_failure", "delegated_runs_unreconciled": ["run-open"],
       "outcome_axes": {"execution": {"status": "infra_failed", "reason_code": "provider_failure"}}},
@@ -256,6 +358,104 @@ def test_a_finished_answer_and_a_live_task_refuse_while_a_technical_limit_admits
     assert admit_continuation("live-1", action_nonce=NONCE)["error"] == "predecessor_live"
     _interrupted(tmp_path, "limit-1", reason_code="round_limit")
     assert admit_continuation("limit-1", action_nonce=NONCE)["ok"] is True
+
+
+def test_a_deep_self_review_refuses_continue_by_type_and_writes_nothing_while_an_ordinary_root_admits(
+        tmp_path, monkeypatch):
+    """A deep self-review keeps no saved midpoint: its Continue would start an ordinary task under its name. The
+    refusal is typed and early: no claim, no successor row, no offer on the card; the same record of an ordinary
+    root admits."""
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    from ouroboros.gateway.task_continue import api_task_continue
+    from ouroboros.owner_continue import continuation_offer
+    from ouroboros.task_results import load_task_result
+    from supervisor.continuation_admission import admit_continuation
+
+    _queue, _state, workers = _install_queue(tmp_path, monkeypatch)
+    for task_id, task_type in (("review-1", "deep_self_review"), ("ordinary-1", "task")):
+        _interrupted(tmp_path, task_id, task_contract={"task_type": task_type})
+    refused = {"eligible": False, "cause": "deep_self_review", "refusal": "deep_review_restart_required"}
+    assert continuation_offer(load_task_result(tmp_path, "review-1"), "review-1") == refused
+    assert admit_continuation("review-1", action_nonce=NONCE) == {
+        "ok": False, "error": "deep_review_restart_required", "cause": "deep_self_review"}
+    client = TestClient(Starlette(routes=[Route("/api/tasks/{task_id}/continue", api_task_continue,
+                                                methods=["POST"])]))
+    answer = client.post("/api/tasks/review-1/continue", json={"action_nonce": NONCE})
+    assert answer.status_code == 409 and answer.json()["reason_code"] == "deep_review_restart_required"
+    stored = load_task_result(tmp_path, "review-1")
+    assert not {"continued_by", "superseded_by", "retry_task_id"} & set(stored) and workers.PENDING == []
+    assert continuation_offer(load_task_result(tmp_path, "ordinary-1"), "ordinary-1")["eligible"] is True
+    assert admit_continuation("ordinary-1", action_nonce=NONCE)["ok"] is True
+    # A finished review and an owner-stopped one keep their own refusals (no "start it again" note on a success).
+    from ouroboros.task_results import write_task_result
+
+    write_task_result(tmp_path, "review-done", "completed", chat_id=7, root_task_id="review-done",
+                      task_contract={"task_type": "deep_self_review"}, result="report")
+    assert continuation_offer(load_task_result(tmp_path, "review-done"), "review-done")["refusal"] == "author_finished"
+    _interrupted(tmp_path, "review-stopped", origin={"source": "http_single", "reason": "Stop now"},
+                 task_contract={"task_type": "deep_self_review"})
+    assert continuation_offer(load_task_result(tmp_path, "review-stopped"), "review-stopped")["refusal"] == (
+        "stopped_by_owner")
+
+
+def test_an_older_bound_claim_on_a_deep_self_review_creates_no_successor_while_an_admitted_one_answers(
+        tmp_path, monkeypatch):
+    """A claim bound before this refusal, with no successor row yet, must not create an ordinary task on replay; a
+    successor that was really admitted is still answered with its receipt; an ordinary root's bound claim completes."""
+    from ouroboros.task_results import load_task_result
+    from supervisor.continuation_admission import admit_continuation
+
+    queue, _state, workers = _install_queue(tmp_path, monkeypatch)
+    real_persist = queue.persist_queue_snapshot
+    for task_id in ("bound-review", "bound-task"):
+        _interrupted(tmp_path, task_id, task_contract={"task_type": "task"})
+        monkeypatch.setattr(queue, "persist_queue_snapshot", lambda reason="": False)
+        assert admit_continuation(task_id, action_nonce=NONCE)["error"] == "queue_snapshot_persist_failed"
+        monkeypatch.setattr(queue, "persist_queue_snapshot", real_persist)
+        assert load_task_result(tmp_path, task_id)["continued_by"]["state"] == "bound"
+    # The first record names a deep self-review (an older admission, before the kind refusal).
+    seed_result(tmp_path, "bound-review", {**load_task_result(tmp_path, "bound-review"),
+                                            "task_contract": {"task_type": "deep_self_review"}})
+    assert admit_continuation("bound-review", action_nonce=NONCE) == {
+        "ok": False, "error": "deep_review_restart_required", "cause": "deep_self_review"}
+    assert workers.PENDING == []
+    assert admit_continuation("bound-task", action_nonce=NONCE)["ok"] is True  # the ordinary kind completes
+    _interrupted(tmp_path, "admitted-review", task_contract={"task_type": "task"})
+    admitted = admit_continuation("admitted-review", action_nonce=NONCE)
+    assert admitted["ok"] is True
+    seed_result(tmp_path, "admitted-review", {**load_task_result(tmp_path, "admitted-review"),
+                                               "task_contract": {"task_type": "deep_self_review"}})
+    again = admit_continuation("admitted-review", action_nonce=NONCE)
+    assert again["ok"] is True and again["successor_task_id"] == admitted["successor_task_id"]
+
+
+def test_a_deep_self_review_queued_through_the_real_admission_is_recognised_before_it_starts(tmp_path, monkeypatch):
+    """The kind is recorded at admission: the scheduled receipt carries the contract (in its metadata), so a review
+    interrupted before its first run is refused too."""
+    from ouroboros.owner_continue import continuation_eligibility, recorded_task_type
+    from ouroboros.task_results import load_task_result, write_task_result
+    from supervisor import queue as q
+
+    from tests.test_owner_wait_pool import InputQueue, Process
+    from tests.worker_pool_support import affirm_ready
+
+    _queue, _state, workers = _install_queue(tmp_path, monkeypatch)
+    slot = workers.Worker(0, Process(42), InputQueue())  # a started pool: the review needs one
+    affirm_ready(slot)
+    workers.WORKERS[0] = slot
+    said = []
+    monkeypatch.setattr(q, "send_with_budget", lambda *a, **k: said.append(a), raising=False)
+    monkeypatch.setattr(q, "load_state", lambda: {"owner_chat_id": 7}, raising=False)
+    tid = q.queue_deep_self_review_task(reason="owner:/review", force=True, chat_id=7)
+    assert tid, said
+    stored = load_task_result(tmp_path, tid)
+    assert stored["status"] == "scheduled" and recorded_task_type(stored) == "deep_self_review"
+    write_task_result(tmp_path, tid, "cancelled", result="interrupted",
+                      cancel_origin={"source": "snapshot_restore", "reason": "server_shutdown"})
+    assert continuation_eligibility(load_task_result(tmp_path, tid), tid)["refusal"] == "deep_review_restart_required"
 
 
 def test_the_continues_barriers_run_outside_q_and_its_record_is_written_with_the_row_still_queued(tmp_path, monkeypatch):
@@ -432,6 +632,11 @@ def _settled_with_corpus(tmp_path, *rows, unavailable=(), late=False):
     _interrupted(tmp_path, root_phase_checkpoint={}, child_ref_promotion={})
     _owner_mail(tmp_path)
     if late:
+        from ouroboros.owner_quiz import record_answered, record_asked
+
+        record_asked(tmp_path, "asker-1", quiz_id="q-1", question="Which sheet?", options=["Sheet B"])
+        record_answered(tmp_path, "asker-1", quiz_id="q-1", option_index=0, comment="Option B, please",
+                        request_id="sheet-answer")
         write_owner_message(tmp_path, "Option B, please", "pred-1", msg_id="late-1",
                             late_answer={"task_id": "asker-1", "quiz_id": "q-1"})
     assert settle_task_mailbox(tmp_path, "pred-1", tmp_path)
@@ -444,15 +649,21 @@ def test_the_retained_corpus_fallback_keeps_identity_provenance_and_dedup(tmp_pa
     Continue whose terminal row retained an owner corpus. Now each branch obeys ONE
     identity rule: a msg_id names one text (a duplicate is skipped, a rival text is a
     gap), the run's first text never becomes a "later" owner message, a task's words
-    are context, and a row of unknown provenance is never promoted to owner text."""
-    from ouroboros.owner_continue import owner_sources
+    are context, and a row of unknown provenance is never promoted to owner text.
+    The exact mailbox row keeps the bytes and identity it always had, its entry's time in
+    ``ts`` named beside it as the mailbox's receipt; what its delivered copy verified (the
+    chat row's room, client id, digest and time) is shown beside it, never adopted."""
+    import json
+
+    from ouroboros.owner_continue import owner_sources, row_identity, work_order_text
     from ouroboros.task_results import load_task_result
 
     _install_queue(tmp_path, monkeypatch)
+    delivered = {"chat_id": "7", "client_message_id": "cm-2", "row_sha256": "c" * 64, "ts": "2026-10-01T09:00:00+00:00"}
     _settled_with_corpus(
         tmp_path,
         {"source": "initial_user", "content": "Write the Friday report"},  # the original's projection
-        {"source": "owner_mailbox", "content": "Also add the charts", "msg_id": "owner-2"},  # captured twin
+        {"source": "owner_mailbox", "content": "Also add the charts", "msg_id": "owner-2", **delivered},  # captured twin
         {"source": "direct_incoming", "content": "And a summary slide", "msg_id": "cm-9"},  # only here
         {"source": "direct_incoming", "content": "And a summary slide"},  # same words, no id
         {"source": "principal_task_message", "content": "parent: numbers attached", "msg_id": "t-1",
@@ -465,9 +676,76 @@ def test_the_retained_corpus_fallback_keeps_identity_provenance_and_dedup(tmp_pa
     assert [(row["source"], row["content"]) for row in sources["later"]] == [
         ("owner_mailbox", "Also add the charts"), ("owner_mailbox", "Use last week's numbers"),
         ("direct_incoming", "And a summary slide")]
-    assert sources["later"][0]["exact_row"], "the exact mailbox row outranks its corpus projection"
+    charts, numbers = sources["later"][:2]
+    assert charts["exact_row"], "the exact mailbox row outranks its corpus projection"
+    for row, msg_id in ((charts, "owner-2"), (numbers, "owner-3")):
+        mailed = json.loads(row["exact_row"])["ts"]
+        assert {key: value for key, value in row.items() if key not in ("received", "delivered")} == {
+            "source": "owner_mailbox", "content": row["content"], "msg_id": msg_id, "ts": mailed,
+            "exact_row": row["exact_row"], "mail_kind": "owner_text"}, "the bytes the row always carried"
+        assert row_identity(row) == msg_id and row["received"] == mailed, "its identity, and its receipt named"
+    assert charts["delivered"] == delivered and "delivered" not in numbers, "the verified chat row, beside it"
+    order = work_order_text("pred-1", "cancelled", sources)
+    assert f"- {delivered['ts']} (received {charts['received']}) Also add the charts" in order
+    assert f"- received {numbers['received']} Use last week's numbers" in order
     assert [(row["source_task_id"], row["text"]) for row in sources["peer_context"]] == [
         ("", "peer says hi"), ("parent-x", "parent: numbers attached")]
+
+
+def test_a_delivered_copy_is_shown_only_beside_a_listed_row_whose_coordinates_agree(tmp_path, monkeypatch):
+    """A verified chat row joins a listed row of the same message (one delivery id) only beside it, and only when that
+    row names no other room or client id: a start corpus row carried under another client id keeps its own
+    coordinates and identity, and nothing is shown beside it."""
+    from ouroboros.owner_continue import owner_sources, row_identity
+    from ouroboros.task_results import load_task_result
+
+    _install_queue(tmp_path, monkeypatch)
+    _settled_with_corpus(tmp_path, {"source": "owner_mailbox", "content": "Also add the charts", "msg_id": "owner-2",
+                                    "chat_id": "7", "client_message_id": "cm-2", "row_sha256": "c" * 64,
+                                    "ts": "2026-10-01T09:00:00+00:00"})
+    result = load_task_result(tmp_path, "pred-1")
+    listed = {"source": "owner_mailbox", "content": "Also add the charts", "msg_id": "owner-2", "chat_id": "7",
+              "client_message_id": "cm-other"}
+    sources = owner_sources(tmp_path, {**result, "metadata": {**(result.get("metadata") or {}), "owner_corpus": [listed]}},
+                            "pred-1")
+
+    [charts] = [row for row in sources["later"] if row["msg_id"] == "owner-2"]
+    assert sources["gaps"] == [] and row_identity(charts) == "owner-2" and "delivered" not in charts
+    assert (charts["chat_id"], charts["client_message_id"]) == ("7", "cm-other") and "row_sha256" not in charts
+
+
+def test_a_successor_sees_where_and_when_a_delivered_reply_was_sent_beside_its_own_receipt(tmp_path, monkeypatch):
+    """The whole path to what the Safety check is shown (``owner_sources`` → ``owner_corpus_rows`` →
+    ``_initialize_owner_directives`` → ``safety._build_check_prompt``, whose ``occasion.sources`` it reads; no model is
+    called). A reply whose delivered copy verified its chat row (room 7, the time that room accepted it) shows that room
+    and time in ``delivered``, apart from its own id and the later time the mailbox received it, though the successor works
+    in another room (42); a reply with no verified copy shows none, and nothing is filled in."""
+    import json
+    from types import SimpleNamespace
+
+    from ouroboros import safety
+    from ouroboros.loop_messages import _initialize_owner_directives
+    from ouroboros.owner_continue import owner_corpus_rows, owner_sources
+    from ouroboros.task_results import load_task_result
+
+    _install_queue(tmp_path, monkeypatch)
+    delivered = {"chat_id": "7", "client_message_id": "cm-2", "row_sha256": "c" * 64, "ts": "2026-10-01T09:00:00+00:00"}
+    _settled_with_corpus(tmp_path, {"source": "initial_user", "content": "Write the Friday report"},
+                         {"source": "owner_mailbox", "content": "Also add the charts", "msg_id": "owner-2", **delivered})
+    sources = owner_sources(tmp_path, load_task_result(tmp_path, "pred-1"), "pred-1")
+    successor = SimpleNamespace(task_id="pred-1-c1", drive_root=tmp_path, current_chat_id=42, _owner_directives=[],
+                                task_metadata={"objective_author": {"kind": "continuation"},
+                                               "owner_corpus": owner_corpus_rows(sources)})
+    _initialize_owner_directives(successor, [])
+    prompt = safety._build_check_prompt("run_command", {"cmd": ["echo", "hello"]}, None, ctx=successor)
+    shown = {row["content"]: row for row in json.loads(
+        prompt.split("Host evidence (provenance is not consent):\n", 1)[1].split("\nProposed tool call:", 1)[0]
+    )["occasion"]["sources"]}
+
+    charts, numbers = shown["Also add the charts"], shown["Use last week's numbers"]
+    assert charts["msg_id"] == "owner-2" and charts["ts"] == charts["received"] != delivered["ts"], "its own id and receipt"
+    assert charts["delivered"] == {"chat_id": "7", "ts": delivered["ts"]}, "the room and time that room accepted it"
+    assert "delivered" not in numbers and "row_sha256" not in charts and "client_message_id" not in charts
 
 
 def test_continue_carries_my_humans_confirmed_place_words_citable_without_promoting_them(tmp_path, monkeypatch):
@@ -517,7 +795,8 @@ def test_continue_carries_my_humans_confirmed_place_words_citable_without_promot
         assert cited_owner_basis(ctx, other)[0] is None, other
     from ouroboros import own_sends
     from ouroboros.loop_messages import _record_owner_directive
-    from ouroboros.owner_words import PLACE_CONFIRMED, place_row_facts
+    from ouroboros.owner_words import PLACE_CONFIRMED
+    from ouroboros.presence_message_facts import place_row_facts
     seeded = next(row for row in ctx._owner_directives if row.get("source") == PLACE_CONFIRMED)
     assert (seeded["conversation_id"], seeded["message_id"]) == ("C7", "1793991999.000001"), "a next Continue reads it"
     receipt = f'MsgID,Channel,Text\n1793991999.000001,C7,"{words}"\n'
@@ -748,24 +1027,30 @@ def test_history_replays_the_offer_so_a_collapsed_card_needs_no_opening(tmp_path
     import json
     from types import SimpleNamespace
 
+    from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
     from ouroboros.gateway.history import make_chat_history_endpoint
+    from ouroboros.project_registry_recovery import initialize_new_root
     from ouroboros.task_results import write_task_result
     from supervisor.continuation_admission import admit_continuation
 
     _install_queue(tmp_path, monkeypatch)
-    _interrupted(tmp_path, "pred-1")
-    _interrupted(tmp_path, "pred-2")
-    write_task_result(tmp_path, "done-1", "completed", chat_id=7, root_task_id="done-1", result="done")
+    # A healthy Main already has its empty Project registry before the history is written.
+    initialize_new_root(tmp_path)
+    _interrupted(tmp_path, "pred-1", chat_id=WEB_UI_CHAT_ID)
+    _interrupted(tmp_path, "pred-2", chat_id=WEB_UI_CHAT_ID)
+    write_task_result(tmp_path, "done-1", "completed", chat_id=WEB_UI_CHAT_ID, root_task_id="done-1", result="done")
     (tmp_path / "logs").mkdir(exist_ok=True)
     (tmp_path / "logs" / "chat.jsonl").write_text("".join(json.dumps({
         "ts": f"2026-09-27T00:00:0{i}Z", "direction": "system", "type": "task_summary", "task_id": task_id,
-        "chat_id": 7, "text": "summary"}) + "\n" for i, task_id in enumerate(("pred-1", "pred-2", "done-1"))),
+        "chat_id": WEB_UI_CHAT_ID, "text": "summary"}) + "\n" for i, task_id in enumerate(("pred-1", "pred-2", "done-1"))),
         encoding="utf-8")
     (tmp_path / "logs" / "progress.jsonl").write_text("", encoding="utf-8")
     successor = admit_continuation("pred-2", action_nonce=NONCE)["successor_task_id"]
 
     endpoint = make_chat_history_endpoint(tmp_path)
-    payload = json.loads(asyncio.run(endpoint(SimpleNamespace(query_params={"limit": "20"}))).body)["messages"]
+    response = asyncio.run(endpoint(SimpleNamespace(query_params={"limit": "20"})))
+    assert response.status_code == 200, response.body
+    payload = json.loads(response.body)["messages"]
     offers = {row["task_id"]: row.get("continuation_offer") for row in payload if row.get("task_id")}
     assert offers["pred-1"] == {"eligible": True, "cause": "snapshot_restore", "refusal": ""}
     assert offers["pred-2"]["successor_task_id"] == successor and offers["pred-2"]["eligible"] is False
@@ -854,15 +1139,18 @@ def test_equal_unidentified_owner_and_peer_words_keep_both_sources(tmp_path, mon
     assert continuation["peer_context"][0]["text"] == "same words"
 
 
-def test_a_predecessor_that_heard_my_human_mid_turn_continues_while_its_mailbox_is_kept(tmp_path, monkeypatch):
+@pytest.mark.parametrize("sent_at", [None, "2025-12-01T08:30:00+00:00"], ids=["source_time_absent", "source_time_present"])
+def test_a_predecessor_that_heard_my_human_mid_turn_continues_while_its_mailbox_is_kept(tmp_path, monkeypatch, sent_at):
     """#2811: the drain records my human's mid-turn place words under the opening's id, never under their context
     mailbox row's id. One id is one text and one owner-ness, so Continue admits the predecessor while its mailbox is
-    still kept, and the successor carries their words."""
+    still kept, and the successor carries their words: with the provider identity of the message and the time the
+    work captured it (``received``), through completion's record and the Continue, beside the provider's send time
+    (``message.sent_at``) as ``ts`` when the connector recorded one, and no invented time when it did not."""
     import json
     from types import SimpleNamespace
 
-    from ouroboros.owner_continue import owner_sources
-    from ouroboros.owner_mailbox import write_task_message
+    from ouroboros.owner_continue import owner_corpus_rows, owner_sources
+    from ouroboros.owner_mailbox import _mailbox_path, write_task_message
     from ouroboros.review_evidence_sections import _accept_owner_directives
     from ouroboros.task_results import load_task_result, write_task_result
     from supervisor.continuation_admission import admit_continuation
@@ -870,11 +1158,14 @@ def test_a_predecessor_that_heard_my_human_mid_turn_continues_while_its_mailbox_
 
     _install_queue(tmp_path, monkeypatch)
     _interrupted(tmp_path, root_phase_checkpoint={}, child_ref_promotion={})
-    words = "Send the status to the leads"
+    words, provider = "Send the status to the leads", {"conversation_id": "C7", "message_id": "1793991999.000001"}
     assert write_task_message(tmp_path, json.dumps({"event": words}), "pred-1", source_task_id="presence-x",
                               provenance="place_event", msg_id="place-event:ident-1",
                               sender_origin={"place_id": "p1", "conversation_key": "chat:a:r"},
-                              place_arrival={"source_event_id": "e1", "message": {}, "wake": True, "owner_words": words})
+                              place_arrival={"source_event_id": "e1", "conversation_id": provider["conversation_id"],
+                                             "message": {"message_id": provider["message_id"],
+                                                         **({"sent_at": sent_at} if sent_at else {})},
+                                             "wake": True, "owner_words": words})
     reader = SimpleNamespace(task_id="pred-1", task_attempt=1, task_metadata={}, _loop_mailbox_seen_ids=set(),
                              _owner_directives=[{"source": "initial_user", "content": "Write the Friday report"}])
     _delivered(tmp_path, reader)
@@ -884,6 +1175,15 @@ def test_a_predecessor_that_heard_my_human_mid_turn_continues_while_its_mailbox_
     # A confirmed account's later place message is provenance the run may cite, never an owner directive of its own;
     # the Continue packet's owner rows therefore do not carry it (its words stay in the kept mailbox).
     assert sources["gaps"] == [] and sources["later"] == []
+    [arrival] = [json.loads(line) for line in _mailbox_path(tmp_path, "pred-1").read_text(encoding="utf-8").splitlines()]
+    [heard] = sources["confirmed_place"]
+    assert (heard["content"], {key: heard[key] for key in provider}) == (words, provider)
+    assert heard["received"] == arrival["ts"]  # when the work captured it
+    if sent_at:  # the provider's send time, beside the capture, never standing for it
+        assert heard["ts"] == sent_at != heard["received"]
+    else:  # the connector recorded none: no time stands in for it
+        assert "ts" not in heard
+    assert [row for row in owner_corpus_rows(sources) if row["source"] == "place_confirmed"] == [heard]
     assert admit_continuation("pred-1", action_nonce=NONCE)["ok"] is True
 
 
@@ -1176,3 +1476,635 @@ def test_a_carried_rendering_keeps_its_reference_and_its_words_through_each_cont
         write_task_result(tmp_path, successor["id"], "cancelled", result="interrupted", review_evidence={
             "task_inputs": inputs}, cancel_origin={"source": "snapshot_restore", "reason": "server_shutdown"})
         current, nonce = successor["id"], f"hop-{hop}-press-2941"
+
+
+from ouroboros.owner_continue import continuation_eligibility
+
+
+def test_both_size_refusal_endings_offer_continue():
+    for reason in ("llm_api_error", "context_overflow"):
+        verdict = continuation_eligibility({"status": "failed", "reason_code": reason}, "solo")
+        assert verdict == {"eligible": True, "cause": reason, "refusal": ""}, reason
+
+
+def test_an_owner_stop_after_a_size_refusal_still_refuses():
+    verdict = continuation_eligibility({"status": "cancelled", "reason_code": "context_overflow",
+                                        "cancel_origin": {"source": "owner_stop"}}, "solo")
+    assert verdict["eligible"] is False and verdict["refusal"] == "stopped_by_owner"
+    child = continuation_eligibility({"status": "failed", "reason_code": "context_overflow",
+                                      "parent_task_id": "root", "root_task_id": "root"}, "child")
+    assert child["refusal"] == "not_a_root_task"
+
+
+@pytest.mark.parametrize("comment", ["", "  only the blue tiles  "])
+def test_opening_answer_keeps_its_authorship_in_continue_and_start(tmp_path, monkeypatch, comment):
+    from types import SimpleNamespace
+
+    from ouroboros.loop_messages import _initialize_owner_directives
+    from ouroboros.owner_continue import owner_sources
+    from ouroboros.owner_words import carried_owner_corpus, owner_words_contain
+    from ouroboros.project_dialogue import build_owner_message_ref
+    from ouroboros.task_results import load_task_result
+    from supervisor.continuation_admission import admit_continuation
+
+    _, _, workers = _install_queue(tmp_path, monkeypatch)
+    label, asker, qid = "Turn the tiles", "tile-setter", "tile-order"
+    shown = comment or "1. " + label
+    ref = build_owner_message_ref(chat_id=7, client_message_id="tile-answer", ts="2040-01-01T00:00:00Z", text=shown)
+    block = {"state": "answered", "quiz_id": qid, "question": "Which side?", "options": [label],
+             "answered_index": 0, "comment": comment, "answered_after_terminal": True}
+    metadata = {"origin_message_text": shown, "origin_message_ref": ref,
+                "late_answer": {"task_id": asker, "quiz_id": qid, "answer_snapshot": {"task_id": asker, "quiz": block}}}
+    def opened(task_metadata, text):
+        ctx = SimpleNamespace(task_metadata=task_metadata, drive_root=tmp_path)
+        _initialize_owner_directives(ctx, [{"role": "user", "content": text}])
+        return ctx
+    head = opened(metadata, shown)
+    _interrupted(tmp_path, origin_message_text=shown, origin_message_ref=ref, metadata=metadata,
+                 owner_mailbox={"read_complete": True, "rows": []}, review_evidence=_corpus(*head._owner_directives))
+    before_capture = load_task_result(tmp_path, "pred-1")
+    before_capture.pop("review_evidence")
+    opening = owner_sources(tmp_path, before_capture, "pred-1")["original"]
+    assert opening["reply_to"]["text"].startswith("Which side?")
+    assert (opening.get("input_source") == "owner_press") == (not comment)
+    ack = admit_continuation("pred-1", action_nonce=NONCE)
+    assert ack.get("ok"), ack
+    [successor] = workers.PENDING
+    drafted = {"objective_author": {"kind": "task"}, "owner_corpus": carried_owner_corpus(head, shown)}
+    for ctx in (head, opened(successor["metadata"], successor["text"]), opened(drafted, "Draft the work")):
+        [opening] = ctx._owner_directives
+        assert opening["reply_to"]["text"].startswith("Which side?")
+        assert owner_words_contain(ctx, label) is False
+        assert opening["content"] == shown
+        if comment:
+            assert owner_words_contain(ctx, comment)
+        else:
+            assert opening["source"] == "owner_press"
+    if not comment:
+        assert "Owner's original instruction (verbatim):" not in successor["text"]
+        assert label in successor["text"] and "pressed" in successor["text"]
+    chained = load_task_result(tmp_path, successor["id"])
+    chained["owner_mailbox"] = {"read_complete": True, "rows": []}
+    assert not owner_sources(tmp_path, chained, successor["id"])["gaps"]
+
+
+@pytest.mark.parametrize("kind", ["press", "comment", "message"])
+def test_cold_opening_keeps_its_identity_through_a_routed_start(tmp_path, monkeypatch, kind):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from ouroboros.loop_messages import _initialize_owner_directives
+    from ouroboros.owner_words import owner_words_contain
+    from ouroboros.project_dialogue import build_owner_message_ref
+    from ouroboros.tools import control_routing
+    from ouroboros.tools.registry import ToolContext
+    from supervisor.continuation_admission import admit_continuation
+
+    _, _, workers = _install_queue(tmp_path, monkeypatch)
+    label, stamp = "Choose the blue tiles", "2040-01-01T00:00:00Z"
+    words = "  send a sample  " if kind == "comment" else label if kind == "message" else "1. " + label
+    ref = build_owner_message_ref(chat_id=7, client_message_id="cold-tiles", ts=stamp, text=words)
+    meta = {"origin_message_ref": ref, "origin_message_text": words}
+    if kind != "message":
+        block = {"state": "answered", "quiz_id": "tiles", "question": "Which tiles?", "options": [label],
+                 "answered_index": 0, "comment": words if kind == "comment" else "", "answered_after_terminal": True}
+        meta["late_answer"] = {"task_id": "tile-desk", "quiz_id": "tiles",
+                               "answer_snapshot": {"task_id": "tile-desk", "quiz": block}}
+    _interrupted(tmp_path, metadata=meta, origin_message_ref=ref, origin_message_text=words, owner_mailbox={"read_complete": True, "rows": []})
+    assert admit_continuation("pred-1", action_nonce=NONCE)["ok"]
+    [successor] = workers.PENDING
+    ctx = ToolContext(repo_dir=Path.cwd(), drive_root=tmp_path, task_metadata=successor["metadata"])
+    ctx.current_chat_id, ctx.task_id = 7, successor["id"]
+    _initialize_owner_directives(ctx, [{"role": "user", "content": successor["text"]}])
+    events = []
+    monkeypatch.setattr(control_routing, "_emit_and_wait_for_routing",
+                        lambda _ctx, event: (events.append(event) or "live", {"status": "scheduled"}))
+    monkeypatch.setattr(control_routing, "_promotion_pool_disabled_from_snapshot", lambda _ctx: "")
+    control_routing._start_task(ctx, "Read the building notes", title="Read notes")
+    [event] = events
+    routed = SimpleNamespace(task_metadata={"objective_author": event["objective_author"], "owner_corpus": event["owner_corpus"]})
+    _initialize_owner_directives(routed, [{"role": "user", "content": "Read the building notes"}])
+    for focus in (ctx, routed):
+        [row] = focus._owner_directives
+        assert row["content"] == words
+        assert (row["chat_id"], row["client_message_id"], row["ts"]) == ("7", "cold-tiles", stamp)
+        assert owner_words_contain(focus, words) is (kind != "press")
+        assert owner_words_contain(focus, label) is (kind == "message")
+
+
+
+@pytest.mark.parametrize("kind", ["press", "comment", "unavailable"])
+def test_a_reference_only_late_answer_keeps_its_type_on_every_opening(tmp_path, monkeypatch, kind):
+    from types import SimpleNamespace
+
+    from ouroboros.loop_messages import _initialize_owner_directives, owner_input_revision, owner_reply_owed
+    from ouroboros.owner_quiz import late_answer_model_text, record_answered, record_asked
+    from ouroboros.owner_words import carried_owner_corpus, cited_owner_basis, owner_words_contain
+    from ouroboros.project_dialogue import build_owner_message_ref
+    from supervisor.continuation_admission import admit_continuation
+
+    _, _, workers = _install_queue(tmp_path, monkeypatch)
+    asker, quiz, label = "fern-desk", "fern-card", "Use the fern chart"
+    comment = "  after moonrise  " if kind == "comment" else ""
+    bubble = comment or "1. " + label
+    reference = {"task_id": asker, "quiz_id": quiz}
+    if kind != "unavailable":
+        record_asked(tmp_path, asker, quiz_id=quiz, question="Which chart?", options=[label])
+        record_answered(tmp_path, asker, quiz_id=quiz, option_index=0, comment=comment, request_id="fern-choice")
+    ref = build_owner_message_ref(chat_id=7, client_message_id="fern-late", ts="2040-01-01T00:00:00Z", text=bubble)
+    meta = {"origin_message_text": bubble, "origin_message_ref": ref, "late_answer": reference}
+
+    def opened(metadata, frame):
+        ctx = SimpleNamespace(task_metadata=metadata, drive_root=tmp_path)
+        _initialize_owner_directives(ctx, [{"role": "user", "content": frame}])
+        return ctx
+
+    head = opened(meta, late_answer_model_text(tmp_path, reference, bubble))
+    assert owner_input_revision(head) == 1 and owner_reply_owed(head)
+    start = opened({"objective_author": {"kind": "task"}, "owner_corpus": carried_owner_corpus(head, bubble)}, "Read notes")
+    _interrupted(tmp_path, metadata=meta, origin_message_ref=ref, origin_message_text=bubble,
+                 owner_mailbox={"read_complete": True, "rows": []})
+    assert admit_continuation("pred-1", action_nonce=NONCE)["ok"]
+    [successor] = workers.PENDING
+    for focus in (head, start, opened(successor["metadata"], successor["text"])):
+        [row] = focus._owner_directives
+        assert not owner_words_contain(focus, label)
+        if kind == "unavailable":
+            assert row["source"] == "owner_card_input" and not cited_owner_basis(focus, label)[0]
+        else:
+            assert row["content"] == bubble and "Which chart?" in row["reply_to"]["text"]
+            if comment:
+                assert owner_words_contain(focus, comment)
+            else:
+                assert cited_owner_basis(focus, label)[0]["source"] == "owner_press"
+
+
+def test_continue_labels_a_later_unavailable_answer_and_preserves_the_words_around_it(tmp_path, monkeypatch):
+    from ouroboros.owner_mailbox import write_owner_message
+    from supervisor.continuation_admission import admit_continuation
+
+    _, _, workers = _install_queue(tmp_path, monkeypatch)
+    _interrupted(tmp_path)
+    notice = "Quiz answer received. Its accepted answer is unavailable."
+    after = "  keep the elm dates  "
+    assert write_owner_message(tmp_path, notice, "pred-1", msg_id="elm-copy")
+    assert write_owner_message(tmp_path, "1. Elm chart", "pred-1", msg_id="elm-late",
+                               late_answer={"task_id": "elm-desk", "quiz_id": "elm-chart"})
+    assert write_owner_message(tmp_path, after, "pred-1", msg_id="elm-after")
+    assert admit_continuation("pred-1", action_nonce=NONCE)["ok"]
+    [successor] = workers.PENDING
+    rows = successor["metadata"]["owner_corpus"]
+    assert [(row["msg_id"], row["source"], row["content"]) for row in rows if row.get("msg_id")] == [
+        ("elm-copy", "owner_mailbox", notice), ("elm-late", "owner_card_input", notice),
+        ("elm-after", "owner_mailbox", after)]
+    order = successor["text"]
+    assert "Other owner words in that task's record (verbatim, in order):" not in order
+    assert order.count(notice) == 2 and order.count(after) == 1
+    assert order.index("Owner words (verbatim): " + notice) < order.index("Host record: " + notice) < order.index(after)
+
+
+@pytest.mark.parametrize("has_snapshot", [True, False])
+def test_continue_reads_the_retained_form_opening(tmp_path, monkeypatch, has_snapshot):
+    from types import SimpleNamespace
+
+    from ouroboros.card_store import owner_press_text, record_submission, write_card
+    from ouroboros.loop_messages import _initialize_owner_directives
+    from ouroboros.owner_relay import origin_snapshot, owner_row_source
+    from ouroboros.owner_words import owner_words_contain
+    from ouroboros.projects_registry import bind_task_to_project, create_project, project_binding_for_task
+    from supervisor.continuation_admission import admit_continuation
+
+    _, _, workers = _install_queue(tmp_path, monkeypatch)
+    asker, label = "map-desk", "Save map notes"
+    values = {"notes": "line one\nline two", "copies": 2}
+    source = tmp_path / "source"
+    card = write_card(source, chat_id=1, task_id=asker, title="Map notes", fallback_text="Map notes",
+                      kind="components", body={"components": []})
+    record_submission(source, card["card_id"], request_id="notes-1", action_id="save", label=label,
+                      values=values, once=False, revision=1)
+    original = {"direction": "in", "chat_id": 1, "client_message_id": "map-form", "ts": "2040-01-01T00:00:00Z",
+                "text": owner_press_text(label, values), "card_press": {"task_id": asker,
+                    "card_id": card["card_id"], "request_id": "notes-1"}}
+    ref, display = owner_row_source(original)
+    snapshot = origin_snapshot({**original, "_owner_source_root": str(source)}, tmp_path, include_reply=True)
+
+    project = create_project(tmp_path, "notes")
+    bound = bind_task_to_project(tmp_path, "pred-1", project["id"], origin={"ref": ref, "text": display, "snapshot": snapshot})
+    meta = {"origin_message_ref": ref, "origin_message_text": display}
+    if has_snapshot:
+        meta["origin_message_snapshot"] = snapshot
+    _interrupted(tmp_path, metadata=meta,
+                 origin_message_ref=ref, origin_message_text=display, owner_mailbox={"read_complete": True, "rows": []})
+    receipt = admit_continuation("pred-1", action_nonce=NONCE)
+    assert receipt["ok"]
+    [successor] = workers.PENDING
+    assert successor["chat_id"] == project["chat_id"]
+    retained = project_binding_for_task(tmp_path, successor["id"])
+    assert retained["source_ref"] == ref and retained["source_text"] == display
+    assert retained["source_input"] == bound["source_input"] == snapshot["input"]
+    assert "Owner's original instruction (verbatim):\nline one\nline two\n2" in successor["text"]
+    assert '"notes": "line one\\nline two", "copies": 2' in successor["text"]
+    ctx = SimpleNamespace(task_metadata=successor["metadata"], drive_root=tmp_path)
+    _initialize_owner_directives(ctx, [{"role": "user", "content": successor["text"]}])
+    [row] = ctx._owner_directives
+    assert row["source"] == "owner_mailbox" and row["row_sha256"] == ref["row_sha256"] and row["ts"] == ref["ts"]
+    assert row["reply_to"]["submitted_values"] == values and row["reply_to"]["pressed_label"] == label
+    assert owner_words_contain(ctx, values["notes"]) and not owner_words_contain(ctx, label)
+
+
+@pytest.mark.parametrize("conflict", [None, "selection", "quiz_id", "comment"],
+                         ids=["released", "changed-option", "other-card", "trimmed-comment"])
+def test_continue_retypes_the_previous_releases_later_quiz_answers(tmp_path, monkeypatch, conflict):
+    from types import SimpleNamespace
+
+    from ouroboros.loop_messages import _initialize_owner_directives
+    from ouroboros.owner_mailbox import acknowledge_transcript_entry, write_owner_message
+    from ouroboros.owner_words import cited_owner_basis, owner_words_contain
+    from ouroboros.task_results import load_task_result
+    from supervisor.continuation_admission import admit_continuation
+
+    _, _, workers = _install_queue(tmp_path, monkeypatch)
+    asker, label, comment = "larch-desk", "Violet ledger", "  after the print proof  "
+    _interrupted(tmp_path, task_id=asker)
+    for quiz_id, question, options, typed in (
+        ("ledger", "Which ledger?", ["Amber ledger", label], ""),
+        ("print", "When?", ["Now", "Later"], comment),
+    ):
+        card = {"state": "answered", "quiz_id": quiz_id, "question": question, "options": options,
+                "answered_index": 1, **({"comment": typed} if typed else {})}
+        assert write_owner_message(tmp_path, typed or "2. " + label, asker, kind="quiz_answer",
+                                   msg_id=f"quiz_answer:{asker}:{quiz_id}", quiz_delivery={
+                                       "task_id": asker, "quiz_id": quiz_id, "answer_snapshot": card})
+        # The work read each answer: only a read answer rides into its Continue (no asker record holds these cards).
+        assert acknowledge_transcript_entry(tmp_path, asker, {"msg_id": f"quiz_answer:{asker}:{quiz_id}"})
+
+    # The previous Continue wrote both accepted cards and their corpus copies under owner_quiz_answer.
+    with monkeypatch.context() as previous:
+        previous.setattr("ouroboros.owner_continue.row_source", lambda entry, words_source: words_source)
+        first = admit_continuation(asker, action_nonce=NONCE)
+    assert first["ok"], first
+    predecessor = first["successor_task_id"]
+    assert not workers.WORKERS
+    assert workers.kill_workers(terminal_status="cancelled", result_reason="server shutdown", stop_source="server_shutdown")
+    record = load_task_result(tmp_path, predecessor)
+    press, words = record["metadata"]["continuation"]["owner_sources"]["later"]
+    assert press["source"] == words["source"] == "owner_quiz_answer"
+    assert press["content"] == "2. " + label and words["content"] == words["card"]["comment"] == comment
+    if conflict:
+        if conflict == "selection":
+            press["card"]["answered_index"] = 0
+        elif conflict == "quiz_id":
+            press["card"]["quiz_id"] = words["quiz_id"]
+        else:
+            words["card"]["comment"] = comment.strip()
+        seed_result(tmp_path, predecessor, record)
+        refused = admit_continuation(predecessor, action_nonce=NONCE)
+        assert refused == {"ok": False, "error": "owner_source_missing", "gaps": ["chained_owner_source_malformed"]}
+        assert not workers.PENDING and "continued_by" not in load_task_result(tmp_path, predecessor)
+        return
+
+    second = admit_continuation(predecessor, action_nonce=NONCE)
+    assert second["ok"], second
+    [successor] = workers.PENDING
+    meta = successor["metadata"]
+    focus = SimpleNamespace(task_metadata=meta)
+    _initialize_owner_directives(focus, [{"role": "user", "content": successor["text"]}])
+    assert not owner_words_contain(focus, label) and not owner_words_contain(focus, "ledger")
+    assert cited_owner_basis(focus, "ledger")[0] is None
+    whole = cited_owner_basis(focus, label)[0]
+    assert (whole["source"], whole["msg_id"], whole["cited"]) == ("owner_press", press["msg_id"], label)
+    assert owner_words_contain(focus, comment)
+    worded = cited_owner_basis(focus, "print proof")[0]
+    assert (worded["source"], worded["msg_id"], worded["content"]) == ("owner_quiz_answer", words["msg_id"], comment)
+    assert [(row["msg_id"], row["source"]) for row in meta["owner_corpus"] if row.get("quiz_id")] == [
+        (press["msg_id"], "owner_press"), (words["msg_id"], "owner_quiz_answer")]
+    assert meta["continuation"]["owner_sources"]["later"] == [{**press, "source": "owner_press"}, words]
+
+
+def test_continue_and_snapshot_gc_still_see_the_original_pending_writer(tmp_path, monkeypatch):
+    from tests._owner_pause_ended_helpers import _decide, _pending, _resume
+    from ouroboros import delegate_custody as custody
+    from tests._delegated_transport_shared import _rows
+    from ouroboros.task_results import write_task_result
+    from supervisor.continuation_admission import admit_continuation, release_settled_continuations
+
+    _install_queue(tmp_path, monkeypatch)
+    write_task_result(tmp_path, "pred-1", "running", root_task_id="pred-1")
+    start = _pending(tmp_path, "pred-1", "lost", tree="pred-1", snapshot_id="retained-copy")
+    assert _decide(tmp_path, start)
+    _interrupted(tmp_path)
+    successor = admit_continuation("pred-1", action_nonce=NONCE)
+    assert successor["ok"] and successor["held"]
+    assert any(b.get("invocation_id") == "lost" for b in successor["blockers"])
+    refused = _resume("owner", [start["choice_id"]], selected=successor["successor_task_id"])
+    assert refused["error"] == "predecessor_writers_unsettled" and not refused.get("acceptable_unknown")
+    assert release_settled_continuations("pred-1") == []
+    assert len(_rows(tmp_path, custody.START_RISK_ACCEPTED)) == 1
+    assert "retained-copy" in custody.open_snapshot_ids(tmp_path)
+
+
+def test_continue_and_owner_corpus_preserve_host_typed_closure_and_ignore_bad_mail_kind(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    from ouroboros.loop_messages import _initialize_owner_directives
+    from ouroboros.owner_continue import owner_corpus_rows, owner_sources, row_identity
+    from ouroboros.owner_mailbox import KIND_QUIZ_CLOSED, _mailbox_path, write_owner_message
+    from ouroboros.owner_words import safety_sources
+    from ouroboros.review_evidence_sections import _accept_owner_directives
+    from ouroboros.safety_evidence import with_author
+    from ouroboros.task_results import load_task_result
+    from supervisor.continuation_admission import admit_continuation
+
+    _, _, workers = _install_queue(tmp_path, monkeypatch)
+    closure_text = (
+        "[Owner question closed without answer] quiz q-ink — closed 2026-11-20T10:00:00+00:00. "
+        "Reason: Wait until Tuesday\n"
+        "This closes the question; no option was chosen and no approval was given."
+    )
+    _interrupted(
+        tmp_path, task_id="ink-desk",
+        metadata={
+            "owner_corpus": [{"source": "owner_mailbox", "content": closure_text, "msg_id": "quiz_closed:q-ink"}],
+            "continuation": {"predecessor_task_id": "ink-0", "owner_sources": {
+                "original": {"source": "origin_message", "content": "Write the Friday report",
+                             "origin_message_ref": {"chat_id": 7, "client_message_id": "m-1"}},
+                "later": [
+                    {"source": "owner_mailbox", "content": "Check the wax seal", "msg_id": "chained-bad",
+                     "mail_kind": {"unexpected": True}},
+                    {"source": "owner_mailbox", "content": "Trim the parchment", "msg_id": "chained-unknown",
+                     "mail_kind": "invented"},
+                ],
+            }},
+        },
+        review_evidence={"task_inputs": {"owner_requirements_and_decisions": [
+            {"source": "owner_mailbox", "content": "Fold the inserts", "msg_id": "corpus-bad", "mail_kind": 123},
+        ]}},
+    )
+    assert write_owner_message(tmp_path, closure_text, "ink-desk", msg_id="quiz_closed:q-ink", kind=KIND_QUIZ_CLOSED)
+    with _mailbox_path(tmp_path, "ink-desk").open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"msg_id": "legacy-ink-1", "text": "Keep the cream envelopes",
+                                 "ts": "2026-11-20T10:01:00+00:00"}) + "\n")
+
+    first = admit_continuation("ink-desk", action_nonce=NONCE)
+    assert first["ok"], first
+    [succ] = workers.PENDING
+    by_id = {row.get("msg_id"): row for row in succ["metadata"]["owner_corpus"]}
+    assert by_id["quiz_closed:q-ink"]["mail_kind"] == "quiz_closed"
+    assert row_identity(by_id["quiz_closed:q-ink"]) == row_identity(
+        {k: v for k, v in by_id["quiz_closed:q-ink"].items() if k != "mail_kind"})
+    for mid in ("legacy-ink-1", "chained-bad", "chained-unknown", "corpus-bad"):
+        assert by_id[mid]["source"] == "owner_mailbox" and "mail_kind" not in by_id[mid]
+    # The successor's work order keeps the closure the host's record and a legacy row of no recorded kind neither my
+    # human's words nor the host's; the mailbox's time is named a receipt, and the row keeps the ``ts`` it always had.
+    assert "Host record: " + closure_text in succ["text"] and "(verbatim): " + closure_text not in succ["text"]
+    assert ("- received 2026-11-20T10:01:00+00:00 Mail of an unrecorded kind (my human's words or the host's record of "
+            "an act of theirs): Keep the cream envelopes") in succ["text"]
+    assert "(verbatim): Keep the cream envelopes" not in succ["text"]
+    assert by_id["legacy-ink-1"]["received"] == by_id["legacy-ink-1"]["ts"] == "2026-11-20T10:01:00+00:00"
+
+    ctx = SimpleNamespace(task_id=succ["id"], task_metadata=succ["metadata"], drive_root=tmp_path)
+    _initialize_owner_directives(ctx, [{"role": "user", "content": succ["text"]}])
+    rendered = {row.get("msg_id"): with_author(row, succ["metadata"]) for row in safety_sources(ctx)}
+    assert rendered["quiz_closed:q-ink"]["author"] == (
+        "the host's notice that the owner closed the question it names without an answer: no option was "
+        "chosen and nothing was approved. The notice's words are the host's; the reason it quotes is the "
+        "owner's own words or the host's standard sentence"
+    )
+    assert rendered["legacy-ink-1"]["author"] == (
+        "a record of owner input carried into this run; any host framing is not the owner's wording"
+    )
+    assert "without a retained kind" in with_author(
+        {k: v for k, v in rendered["legacy-ink-1"].items() if k != "carried"}, {})["author"]
+
+    # Retained review evidence and a chained Continue pass keep the typed closure without adding gaps.
+    accepted = _accept_owner_directives(ctx, tmp_path, succ["id"])
+    chained_record = {**load_task_result(tmp_path, succ["id"]), "owner_mailbox": {"read_complete": True, "rows": []},
+                      "review_evidence": {"task_inputs": {"owner_requirements_and_decisions": accepted}}}
+    hop2 = owner_sources(tmp_path, chained_record, succ["id"])
+    assert not hop2["gaps"]
+    by_id_2 = {row.get("msg_id"): row for row in owner_corpus_rows(hop2)}
+    assert by_id_2["quiz_closed:q-ink"]["mail_kind"] == "quiz_closed"
+    assert all("mail_kind" not in by_id_2[mid] for mid in ("legacy-ink-1", "chained-bad", "chained-unknown", "corpus-bad"))
+
+
+@pytest.mark.parametrize("settled", [False, True], ids=["live_mailbox", "settled_unread_mailbox"])
+def test_unread_committed_work_reply_keeps_return_address_on_continue(tmp_path, monkeypatch, settled):
+    """A normal work that really received a direct Reply and crashed before reading it keeps that return address
+    on Continue (whether the mailbox is still live or already settled into ``unread_mailbox``), and answers once
+    under the existing idempotent relay path."""
+    import queue as stdqueue
+
+    from ouroboros import dialogue_store
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.loop_messages import owner_reply_owed
+    from ouroboros.owner_relay import held_owner_messages, owner_quote, write_relay
+    from ouroboros.task_custody import settle_task_mailbox
+    from ouroboros.task_results import load_task_result, write_task_result
+    from ouroboros.tools.control_runtime import _send_user_message, open_work_reply_ids
+    from ouroboros.tools.registry import ToolRegistry
+    from supervisor import terminal_delivery
+    from supervisor.continuation_admission import admit_continuation
+
+    _queue, _state, workers = _install_queue(tmp_path, monkeypatch)
+    owner_row = {"chat_id": 1, "direction": "in", "source": "web", "ts": "2026-11-24T10:00:00Z",
+                 "text": "Switch to the smaller cohort.", "client_message_id": "reply-crash-1", "attachments": []}
+    dialogue_store.append(tmp_path, "chat", owner_row)
+    address = format_address(row_address(owner_row))
+    rid = f"work-reply:{row_address(owner_row)['row_sha256']}"
+    did = f"relay-return:{rid}"
+
+    _running_predecessor(tmp_path, "pred-1", chat_id=7)
+    write_task_result(tmp_path, "pred-1", "running", open_relays={})  # persisted before the Reply arrived
+    entry, fresh = write_relay(tmp_path, "pred-1", relay_id=rid, note="",
+                               quotes=[owner_quote(tmp_path, owner_row, address=address)],
+                               chat_id=1, teller_task_id="", canonical_root=tmp_path, work_reply=True)
+    assert fresh and entry["work_reply"] is True
+    # Predecessor crashes before draining the mailbox.
+    write_task_result(tmp_path, "pred-1", "failed", reason_code="worker_crash_signal", result="crashed")
+    if settled:
+        assert settle_task_mailbox(tmp_path, "pred-1", tmp_path)
+
+    admitted = admit_continuation("pred-1", action_nonce=NONCE)
+    assert admitted["ok"] is True, admitted
+    successor_id = admitted["successor_task_id"]
+    [succ] = [row for row in workers.PENDING if row["id"] == successor_id]
+    owner_sources_meta = succ["metadata"]["continuation"]["owner_sources"]
+    assert list(owner_sources_meta["open_relays"]) == [rid]
+    carried = owner_sources_meta["open_relays"][rid]
+    assert carried["work_reply"] is True and carried["source"]["chat_id"] == 1 and carried["source"]["address"] == address
+    assert address in owner_sources_meta["held_owner_messages"]
+
+    registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
+    ctx = registry._ctx
+    ctx.task_id, ctx.current_chat_id, ctx.event_queue = successor_id, 7, stdqueue.Queue()
+    ctx.task_metadata = succ["metadata"]
+    ctx.pending_events = []
+    ctx.drive_logs = lambda: tmp_path / "logs"
+    (tmp_path / "logs").mkdir(parents=True, exist_ok=True)
+    write_task_result(tmp_path, successor_id, "running", chat_id=7, root_task_id=successor_id)
+    held_owner_messages(ctx)
+    assert open_work_reply_ids(registry) == (rid,) and owner_reply_owed(ctx)
+
+    receipt = _send_user_message(ctx, "Switched to the smaller cohort.", reply_to_relay=rid)
+    assert receipt.startswith(f"OK: answer to relay {rid} owed to Main (delivery {did});")
+    [event] = list(ctx.event_queue.queue)
+    assert (event["chat_id"], event["system_type"], event["delivery_id"],
+            event["progress_meta"]["reply_to"]["address"], event["progress_meta"]["reply_to_relay"]) == (
+        1, "relay_reply", did, address, rid)
+    assert not ctx._open_relays and (load_task_result(tmp_path, successor_id) or {}).get("open_relays") == {}
+
+    # A stale second attempt holding the same relay meets the first committed wording via the idempotent path.
+    ctx._open_relays = {rid: dict(carried)}
+    second = _send_user_message(ctx, "Different second wording.", reply_to_relay=rid)
+    assert "already has its first answer" in second and "these words were not sent" in second
+    assert ctx.event_queue.qsize() == 1 and not ctx._open_relays
+    owed = {item["delivery_id"]: item for item in terminal_delivery.pending_deliveries(tmp_path)}
+    assert owed[did]["text"] == "Switched to the smaller cohort."
+
+
+@pytest.mark.parametrize("settled", [False, True], ids=["live_mailbox", "settled_unread_mailbox"])
+def test_continue_does_not_reopen_acknowledged_handled_passive_teller_or_unverified_relays(tmp_path, monkeypatch, settled):
+    """Only an unread, host-verified active ``work_reply`` re-enters ``open_relays`` on Continue; acknowledged,
+    handled-fallback, passive-context, ordinary teller and unverified entries stay closed."""
+    from ouroboros import dialogue_store
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.owner_mailbox import _mailbox_path, acknowledge_transcript_entry
+    from ouroboros.owner_relay import ROUTED_BY_HEAD, owner_quote, write_relay
+    from ouroboros.task_custody import settle_task_mailbox
+    from ouroboros.task_results import write_task_result
+    from ouroboros.utils import append_jsonl
+    from supervisor.continuation_admission import admit_continuation
+
+    _queue, _state, workers = _install_queue(tmp_path, monkeypatch)
+
+    def _msg(cid, text):
+        row = {"chat_id": 1, "direction": "in", "source": "web", "ts": "2026-11-24T10:00:00Z",
+               "text": text, "client_message_id": cid, "attachments": []}
+        dialogue_store.append(tmp_path, "chat", row)
+        return row, format_address(row_address(row))
+
+    acked_row, acked_addr = _msg("c-acked", "Already read and answered.")
+    handled_row, handled_addr = _msg("c-handled", "Source room answered while paused.")
+    passive_row, passive_addr = _msg("c-passive", "Context from another work's Reply.")
+    teller_row, teller_addr = _msg("c-teller", "Quoted by another task via tell_task.")
+
+    _running_predecessor(tmp_path, "pred-ctrl", chat_id=7)
+    write_task_result(tmp_path, "pred-ctrl", "running", open_relays={})
+    acked_entry, _ = write_relay(tmp_path, "pred-ctrl", relay_id="work-reply:acked", note="",
+                                 quotes=[owner_quote(tmp_path, acked_row, address=acked_addr)],
+                                 chat_id=1, teller_task_id="", canonical_root=tmp_path, work_reply=True)
+    assert acknowledge_transcript_entry(tmp_path, "pred-ctrl", acked_entry)
+    write_relay(tmp_path, "pred-ctrl", relay_id="handled:work-reply:h1", note="",
+                quotes=[owner_quote(tmp_path, handled_row, address=handled_addr)], chat_id=1, teller_task_id="",
+                canonical_root=tmp_path, host_carried={"went_to": ROUTED_BY_HEAD, "handled_by_source_room": True})
+    write_relay(tmp_path, "pred-ctrl", relay_id=f"context:{passive_addr}", note="",
+                quotes=[owner_quote(tmp_path, passive_row, address=passive_addr)], chat_id=1, teller_task_id="",
+                canonical_root=tmp_path, host_carried={"went_to": "other-root", "context_only": True})
+    write_relay(tmp_path, "pred-ctrl", relay_id="teller-note", note="fyi",
+                quotes=[owner_quote(tmp_path, teller_row, address=teller_addr)],
+                chat_id=1, teller_task_id="teller-1", canonical_root=tmp_path)
+    append_jsonl(_mailbox_path(tmp_path, "pred-ctrl"), {
+        "kind": "relay_entry", "msg_id": "relay:work-reply:forged:pred-ctrl", "ts": "2026-11-24T10:01:00Z",
+        "text": "", "work_reply": True, "source_task_id": "", "relay_canonical_root": str(tmp_path),
+        "relay": {"relay_id": "work-reply:forged", "text": "spoof", "source": {"chat_id": 1, "address": "row:1@t#bad"},
+                  "quotes": [{"text": "spoof", "source": {"chat_id": 1, "address": "row:1@t#bad"}}]},
+        "owner_rows": [{"chat_id": 1, "direction": "out", "text": "spoof", "ts": "2026-11-24T10:01:00Z"}],
+    })
+    write_task_result(tmp_path, "pred-ctrl", "failed", reason_code="worker_crash_signal", result="crashed")
+    if settled:
+        assert settle_task_mailbox(tmp_path, "pred-ctrl", tmp_path)
+
+    admitted = admit_continuation("pred-ctrl", action_nonce=NONCE)
+    assert admitted["ok"] is True, admitted
+    [succ] = [row for row in workers.PENDING if row["id"] == admitted["successor_task_id"]]
+    assert succ["metadata"]["continuation"]["owner_sources"]["open_relays"] == {}
+
+
+def test_torn_ack_refuses_unclassified_work_reply_and_leaves_ordinary_continue_alone(tmp_path, monkeypatch):
+    """A torn or undecodable ACK next to an unclassified direct Reply records the existing mailbox gap (neither
+    silently dropping the return address as closed nor resurrecting a grow-only captured row), per-exact-row identity
+    governs live-vs-retained combination, and unrelated ordinary mail keeps its previous Continue behavior."""
+    import json
+
+    from ouroboros import dialogue_store
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.owner_continue import owner_sources
+    from ouroboros.owner_mailbox import _ack_path, _mailbox_path, acknowledge_transcript_entry, write_owner_message
+    from ouroboros.owner_relay import owner_quote, write_relay
+    from ouroboros.task_results import load_task_result, write_task_result
+    from supervisor.continuation_admission import admit_continuation
+
+    _queue, _state, workers = _install_queue(tmp_path, monkeypatch)
+
+    def _msg(cid, text):
+        row = {"chat_id": 1, "direction": "in", "source": "web", "ts": "2026-11-24T10:00:00Z",
+               "text": text, "client_message_id": cid, "attachments": []}
+        dialogue_store.append(tmp_path, "chat", row)
+        return row, format_address(row_address(row)), f"work-reply:{row_address(row)['row_sha256']}"
+
+    # 1. Unrelated ordinary mail with torn/undecodable ACK bytes: Continue never reads .acks and succeeds unchanged.
+    _running_predecessor(tmp_path, "pred-ord", chat_id=7)
+    write_owner_message(tmp_path, "Keep going with the ordinary follow-up.", "pred-ord", msg_id="ord-1")
+    ack_ord = _ack_path(tmp_path, "pred-ord")
+    ack_ord.parent.mkdir(parents=True, exist_ok=True)
+    ack_ord.write_bytes(b'\xff{"type":"task_message_acknowledged","msg_id":"torn')
+    write_task_result(tmp_path, "pred-ord", "failed", reason_code="worker_crash_signal", result="crashed")
+    ord_ok = admit_continuation("pred-ord", action_nonce=NONCE)
+    assert ord_ok["ok"] is True, ord_ok
+    [ord_succ] = [row for row in workers.PENDING if row["id"] == ord_ok["successor_task_id"]]
+    assert [r["content"] for r in ord_succ["metadata"]["continuation"]["owner_sources"]["later"]] == [
+        "Keep going with the ordinary follow-up."]
+    assert ord_succ["metadata"]["continuation"]["owner_sources"]["open_relays"] == {}
+
+    # 2. Direct Reply (live-only, no captured unread_mailbox) + torn ACK: cannot be treated as definitively closed.
+    row1, addr1, rid1 = _msg("torn-live-1", "Check the live return.")
+    _running_predecessor(tmp_path, "pred-torn-live", chat_id=7)
+    write_task_result(tmp_path, "pred-torn-live", "failed", reason_code="worker_crash_signal", open_relays={})
+    write_relay(tmp_path, "pred-torn-live", relay_id=rid1, note="",
+                quotes=[owner_quote(tmp_path, row1, address=addr1)], chat_id=1, teller_task_id="",
+                canonical_root=tmp_path, work_reply=True)
+    _ack_path(tmp_path, "pred-torn-live").write_text('{"msg_id":"relay:work-reply:torn', encoding="utf-8")
+    live_src = owner_sources(tmp_path, load_task_result(tmp_path, "pred-torn-live"), "pred-torn-live")
+    assert live_src["gaps"] == ["owner_mailbox_unreadable"] and live_src["open_relays"] == {}
+    live_refused = admit_continuation("pred-torn-live", action_nonce=NONCE)
+    assert live_refused == {"ok": False, "error": "owner_source_missing", "gaps": ["owner_mailbox_unreadable"]}
+
+    # 3. Direct Reply in BOTH grow-only unread_mailbox and live mailbox + undecodable ACK: cannot resurrect captured row.
+    row2, addr2, rid2 = _msg("torn-cap-1", "Check the captured return.")
+    _running_predecessor(tmp_path, "pred-torn-cap", chat_id=7)
+    write_task_result(tmp_path, "pred-torn-cap", "running", open_relays={})
+    write_relay(tmp_path, "pred-torn-cap", relay_id=rid2, note="",
+                quotes=[owner_quote(tmp_path, row2, address=addr2)], chat_id=1, teller_task_id="",
+                canonical_root=tmp_path, work_reply=True)
+    write_task_result(tmp_path, "pred-torn-cap", "failed", reason_code="worker_crash_signal", result="crashed")
+    assert load_task_result(tmp_path, "pred-torn-cap")["unread_mailbox"]["read_complete"] is True
+    _ack_path(tmp_path, "pred-torn-cap").write_bytes(b'\xff{"msg_id":"torn')
+    cap_src = owner_sources(tmp_path, load_task_result(tmp_path, "pred-torn-cap"), "pred-torn-cap")
+    assert cap_src["gaps"] == ["owner_mailbox_unreadable"] and cap_src["open_relays"] == {}
+    cap_refused = admit_continuation("pred-torn-cap", action_nonce=NONCE)
+    assert cap_refused == {"ok": False, "error": "owner_source_missing", "gaps": ["owner_mailbox_unreadable"]}
+
+    # 4. Per-exact-row identity: an intact live ACK closes exact row A even when grow-only unread_mailbox kept it,
+    #    without suppressing a distinct retained exact row B that reused the same msg_id.
+    row_a, addr_a, rid_a = _msg("exact-a", "Already read row A.")
+    row_b, addr_b, rid_b = _msg("exact-b", "Still unread row B.")
+    _running_predecessor(tmp_path, "pred-exact", chat_id=7)
+    write_task_result(tmp_path, "pred-exact", "running", open_relays={})
+    entry_a, _ = write_relay(tmp_path, "pred-exact", relay_id=rid_a, note="",
+                             quotes=[owner_quote(tmp_path, row_a, address=addr_a)], chat_id=1, teller_task_id="",
+                             canonical_root=tmp_path, work_reply=True)
+    quote_b = owner_quote(tmp_path, row_b, address=addr_b)
+    entry_b = {**entry_a, "ts": "2026-11-24T10:05:00Z", "owner_rows": [quote_b["owner_row"]],
+               "relay": {**{k: v for k, v in quote_b.items() if k != "owner_row"},
+                         "relay_id": rid_b, "quotes": [{k: v for k, v in quote_b.items() if k != "owner_row"}]}}
+    entry_a_line = _mailbox_path(tmp_path, "pred-exact").read_text(encoding="utf-8").strip()
+    write_task_result(tmp_path, "pred-exact", "failed", reason_code="worker_crash_signal",
+                      unread_mailbox={"schema": 1, "total": 2, "read_complete": True,
+                                      "captured_at": "2026-11-24T10:06:00Z",
+                                      "rows": [entry_a_line, json.dumps(entry_b, ensure_ascii=False)]})
+    assert acknowledge_transcript_entry(tmp_path, "pred-exact", entry_a)
+    exact_ok = admit_continuation("pred-exact", action_nonce=NONCE)
+    assert exact_ok["ok"] is True, exact_ok
+    [exact_succ] = [row for row in workers.PENDING if row["id"] == exact_ok["successor_task_id"]]
+    assert list(exact_succ["metadata"]["continuation"]["owner_sources"]["open_relays"]) == [rid_b]

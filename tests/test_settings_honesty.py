@@ -111,6 +111,18 @@ def test_a_float_setting_resent_as_text_is_not_a_change(monkeypatch, isolated_se
     assert data.get("next_task_changed") is True  # a real value change still counts
 
 
+def test_a_saved_choice_zero_is_a_change_from_its_blank(monkeypatch, isolated_settings):
+    """A setting whose blank says "not chosen" (the per-model limit) reads zero as a choice of its own: saving 0 over
+    the blank is a change the page hears, resending it is none, and the blank over the zero is a change again."""
+    key = "OUROBOROS_MODEL_MAX_CONCURRENCY"
+    stored = lambda: json.loads(isolated_settings.read_text(encoding="utf-8")).get(key)
+    first = _save(monkeypatch, isolated_settings, {key: 0})
+    assert not first.get("no_changes") and stored() == 0
+    assert _save(monkeypatch, isolated_settings, {key: 0}).get("no_changes") is True
+    back = _save(monkeypatch, isolated_settings, {key: ""})
+    assert not back.get("no_changes") and stored() == ""
+
+
 def test_write_preconditions_are_not_custom_settings(monkeypatch, isolated_settings):
     first = _save(monkeypatch, isolated_settings, {"TOTAL_BUDGET": 201, "SERVICE_API_KEY": "synthetic-key"})
     token = first["changes"]["TOTAL_BUDGET"]["token"]
@@ -270,7 +282,7 @@ def test_failed_task_start_reload_is_disclosed_loudly(monkeypatch):
 def test_corrupt_settings_file_is_disclosed_not_silently_defaulted(monkeypatch, tmp_path):
     """load_settings falls back to defaults+env on a malformed settings.json
     instead of raising — exactly the silence the wrapper exists to break. The
-    wrapper probes the file itself, so the common corruption case is loud."""
+    task-start reader is strict under its lock, so the common corruption case is loud."""
     from ouroboros import config as cfg
     from ouroboros import subagent_runtime
 
@@ -281,7 +293,7 @@ def test_corrupt_settings_file_is_disclosed_not_silently_defaulted(monkeypatch, 
     subagent_runtime.apply_task_start_settings_or_disclose("task-9", emit)
     assert len(events) == 1
     assert events[0]["type"] == "task_start_settings_reload_failed"
-    assert "JSONDecodeError" in events[0]["error"]
+    assert "SettingsDocumentUnknown" in events[0]["error"]
 
 
 def test_missing_settings_file_is_a_legitimate_defaults_install(monkeypatch, tmp_path):
@@ -364,9 +376,11 @@ def test_every_default_has_one_effect_without_changing_actor_snapshot_policy():
     from ouroboros.settings_integrity import _next_task_setting
     from ouroboros.settings_scales import setting_effect
 
-    # Target snapshot exclusions, independent of the presentation function (including the live worker cap).
+    # Target snapshot exclusions, independent of the presentation function (including the live worker and per-root
+    # subagent numbers, both read by the supervisor at every pass).
     original_live = {"TOTAL_BUDGET", "OUROBOROS_SUBAGENTS_MODE", "OUROBOROS_UI_LANGUAGE",
                      "OUROBOROS_TOOL_TIMEOUT_SEC", "OUROBOROS_MODEL_MAX_CONCURRENCY", "OUROBOROS_MAX_WORKERS",
+                     "OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT",
                      "GITHUB_TOKEN", "GITHUB_REPO",
                      "OUROBOROS_UPDATE_CHANNEL", "MCP_ENABLED", "MCP_SERVERS", "MCP_TOOL_TIMEOUT_SEC"}
     original_restart = {"OUROBOROS_SERVER_HOST", "OUROBOROS_HOST_SERVICE_PORT",
@@ -492,6 +506,14 @@ def test_worker_cap_applies_now_to_the_pool_without_changing_actor_snapshot_poli
             assert not response.json().get("next_task_changed") and not response.json().get("restart_required")
             assert acting_room({}, {}) == room  # real pool reader follows the save, even inside an old actor scope
             assert snapshot.settings[OWNER_CAP_KEY] == 2 and snapshot.environ[OWNER_CAP_KEY] == "2"
+        # The per-root subagent number: subagent admission and assignment run in this (the server's) process, which
+        # projects every save into its environment, so they read the saved number at once, as the pool reads its cap.
+        per_root = "OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT"
+        assert setting_effect(per_root) == "now" and _next_task_setting(per_root) is False
+        for value, number in ((4, 4), ("", None), (2, 2)):
+            response = client.post("/api/settings", json={per_root: value})
+            assert response.status_code == 200 and response.json()["immediate_changed"] is True, response.text
+            assert config.get_max_active_subagents_per_root() == number
 
 
 def test_metadata_covers_added_settings_but_never_tokens_a_new_secret(isolated_settings, monkeypatch):
@@ -503,7 +525,9 @@ def test_metadata_covers_added_settings_but_never_tokens_a_new_secret(isolated_s
     # A future ordinary key and a new custom secret must not need a second metadata inventory.
     added, secret = "OUROBOROS_TEST_SETTING", "NEW_SERVICE_API_KEY"
     monkeypatch.setitem(config.SETTINGS_DEFAULTS, added, 7)
-    isolated_settings.write_text(json.dumps({secret: "private-test-key"}), encoding="utf-8")
+    # A document an earlier release wrote still holds the queue's removed wait bound: a retired key is not served.
+    isolated_settings.write_text(json.dumps({secret: "private-test-key", "OUROBOROS_MODEL_SLOT_MAX_WAIT_SEC": 180}),
+                                 encoding="utf-8")
     app = _settings_app(monkeypatch, isolated_settings)
     app.routes.append(Route("/api/settings", settings.api_settings_get, methods=["GET"]))
     response = TestClient(app).get("/api/settings")
@@ -517,7 +541,8 @@ def test_metadata_covers_added_settings_but_never_tokens_a_new_secret(isolated_s
     assert meta["effects"][OWNER_CAP_KEY] == "now" and meta["tokens"][OWNER_CAP_KEY]
     assert secret in meta["effects"] and secret not in meta["tokens"]
     assert "private-test-key" not in response.text
-    assert not {"OUROBOROS_DELEGATE_WAIT_SEC", "OUROBOROS_DELEGATE_WAIT_MAX_SEC"} & shown.keys()
+    assert not {"OUROBOROS_DELEGATE_WAIT_SEC", "OUROBOROS_DELEGATE_WAIT_MAX_SEC",
+                "OUROBOROS_MODEL_SLOT_MAX_WAIT_SEC"} & shown.keys()
 
 
 @pytest.mark.parametrize("key,old,new", [

@@ -1,5 +1,6 @@
 import { isTerminalTaskDetail, taskPresentation, taskTerminalSummary } from './log_events.js';
-import { fmt, tr } from './i18n.js';
+import { cardExecutorChip } from './executor_card_facts.js';
+import { fmt, tr, tx } from './i18n.js';
 import { waitFacts } from './question_presentation.js';
 import { strokeIcon } from './page_icons.js';
 import { createStatusMark, markView, paintStatusMark } from './status_mark.js';
@@ -15,6 +16,26 @@ export function liveCardCountBits(notes, children) {
     if (notes >= 2) bits.push(fmt('{n} notes', { n: notes }));
     if (children) bits.push(fmt(children === 1 ? '{n} child' : '{n} children', { n: children }));
     return bits;
+}
+
+// The count beside Details says those bits for the card's own notes and its direct child cards (a nested card
+// counts its own), written only on change.
+function directSubagentCount(record) {
+    return record?.subagentsEl?.querySelectorAll(':scope > .chat-live-card.subagent').length || 0;
+}
+
+export function updateLiveCardCount(record) {
+    if (!record?.countEl) return;
+    const children = directSubagentCount(record);
+    // Children keep the card's opened facts and notes short (style.css), so they stay in reach below them.
+    const flagged = 'children' in record.root.dataset;
+    if (children > 0 && !flagged) record.root.dataset.children = '1';
+    else if (!children && flagged) delete record.root.dataset.children;
+    const bits = liveCardCountBits(record.items.length, children);
+    const hidden = bits.length === 0;
+    const text = bits.join(' · ');
+    if (record.countEl.hidden !== hidden) record.countEl.hidden = hidden;
+    if (record.countEl.textContent !== text) record.countEl.textContent = text;
 }
 const CHIP = {
     finalizing: () => tr('task.chip.finalizing', 'Finalizing…'),
@@ -142,7 +163,7 @@ export function modelActivityPresentation(activity) {
 // of its work (`work.owner`) or the owner's System message about this task (`ownerMove`).
 export function taskActivityPresentation({ phase = 'working', outcome = '', ended = false,
     finalizing = false, ownerWait = '', modelWaiting = false, modelOwnerAction = false, resumeAction = false,
-    ownerMove = false, hold = '', pauseCause = '', stopPolicy = '', finishingReviews = false, modelActivity = null,
+    ownerMove = false, hold = '', pauseCause = '', pauseReason = '', stopPolicy = '', finishingReviews = false, modelActivity = null,
     workView = null, work = null, quietEffective = false } = {}) {
     if (ended) return outcomeView(outcome, quietEffective);
     const theirs = Boolean(ownerMove || work?.owner);
@@ -153,9 +174,16 @@ export function taskActivityPresentation({ phase = 'working', outcome = '', ende
     }
     let current;
     const modelPhase = modelActivityPresentation(modelActivity);
-    if (phase === 'unknown') current = phaseView('unknown', CHIP.unconfirmed(), 'warn', { mark: CENSUS_MARKS.unknown });
+    // A recorded queue hold speaks where the server's view of the card cannot be confirmed: its label is the chip's
+    // word, parent and child alike, as in 7.11 (an unconfirmed work gave no view there, and children read no member
+    // state). The card's own parked unknown still outranks it, as it did then.
+    const holdSpeaks = Boolean(hold) && workView?.phase === 'unknown';
+    if (phase === 'unknown' && !holdSpeaks) {
+        current = phaseView('unknown', CHIP.unconfirmed(), 'warn', { mark: CENSUS_MARKS.unknown });
+        if (workView?.phase === 'unknown' && workView.secondary) current.secondary = workView.secondary;
+    }
     // The card of a work's current episode says the work's word and its line (work_status.cardWorkView).
-    else if (workView) current = { ...phaseView(workView.phase, workView.text, workView.classes, { mark: work?.mark,
+    else if (workView && !holdSpeaks) current = { ...phaseView(workView.phase, workView.text, workView.classes, { mark: work?.mark,
         tone: workView.tone, waiting: workView.waiting }), ...(workView.secondary ? { secondary: workView.secondary } : {}),
         // The exact call still explains the work's word in the card's details where both say the same word; a held
         // work's latest refused Resume (`note`, already dated and attributed) explains it there too.
@@ -164,7 +192,7 @@ export function taskActivityPresentation({ phase = 'working', outcome = '', ende
     else if (['budget_paused', 'budget_pausing'].includes(phase)) {
         // The chip says the word; what holds it, a hold and the reviews a settled Pause lets finish are its quieter
         // second fact.
-        const beside = [CAUSE_SENTENCES[pauseCause]?.() || '', hold,
+        const beside = [pauseCause === 'authority' && pauseReason ? tx(pauseReason) : CAUSE_SENTENCES[pauseCause]?.() || '', hold,
             phase === 'budget_paused' && finishingReviews ? reviewsFinishing() : ''].filter(Boolean);
         // A cold sleep wakes by itself: it waits, it is not paused.
         const mark = phase === 'budget_paused' && pauseCause === 'sleep' ? 'still' : CENSUS_MARKS[phase];
@@ -219,37 +247,48 @@ export function censusTaskPhase(activity, detail = null, connected = true, { wai
         phase: connected && activity && !activity._activityUnconfirmed ? activity.phase || 'unknown' : 'unknown',
         ownerWait: activityWaitPhase(activity || {}), modelWaiting: waiting, modelOwnerAction: waiting && ownerAction,
         resumeAction: activity?.can_resume === true && activity?.pause_cause !== 'owner',
-        hold: activity?.project_admission_hold?.label || '', pauseCause: activity?.pause_cause || '',
+        hold: activity?.project_admission_hold?.label || '', pauseCause: activity?.pause_cause || '', pauseReason: activity?.pause_reason || '',
         finishingReviews: Boolean(activity?.finishing_reviews),
         modelActivity: activity?.model_activity,
     });
 }
 
 function recordPhase(record = {}, terminalPhase = 'done') {
+    const finishingChild = record.isSubagent && record.finalizingHold;
+    const view = finishingChild && !record.workView?.finalizing ? null : record.workView;
+    if (!record.finished && record.root?.dataset?.portal === '1' && record.parkedPhase === 'unknown'
+        && !record.finalizingHold && record.observedOutcome && !record.cancelPendingPolicy) return outcomeView(record.observedOutcome);
+    const phase = record.isSubagent ? view?.phase || record.censusPhase || '' : record.censusPhase || 'working';
     // The card's one parked word also represents an optional question gap;
     // its observed census phase distinguishes that from unknown activity.
     const ownerWait = record.parkedPhase === 'owner_wait' ? 'owner_wait'
         : record.parkedPhase === 'unknown' && record.censusPhase && record.censusPhase !== 'unknown' ? 'unknown' : '';
     return taskActivityPresentation({
         phase: ownerWait ? record.censusPhase || 'working'
-            : record.parkedPhase || record.censusPhase || 'working',
+            : record.parkedPhase || (finishingChild ? 'finalizing' : phase),
         outcome: record.finished ? terminalPhase || 'done' : record.observedOutcome,
-        ended: Boolean(record.finished), finalizing: Boolean(record.finalizingHold),
+        ended: Boolean(record.finished), finalizing: Boolean(record.finalizingHold || view?.finalizing),
         quietEffective: record.quietEffective ?? record.historicalTerminal?.quiet_effective,
         ownerWait,
         modelWaiting: Boolean(record.modelWaiting), modelOwnerAction: Boolean(record.modelWaiting && record.modelOwnerAction),
         // The census's explicit Resume (main_waiting's rule): the owner's own Pause is not the owner's move.
         resumeAction: record.canResume === true && record.pauseCause !== 'owner',
-        ownerMove: Boolean(record.ownerMove), hold: record.projectHold,
-        pauseCause: record.pauseCause, stopPolicy: record.cancelPendingPolicy,
+        // The hold speaks for a card whose member state the server could not confirm, not for a card the client itself
+        // parked because it lost the connection (chat.js sets `parkedOffline` and a fresh connected queue read clears it).
+        ownerMove: Boolean(record.ownerMove), hold: record.parkedOffline && record.parkedPhase === 'unknown' ? '' : record.projectHold,
+        pauseCause: record.pauseCause, pauseReason: record.pauseReason, stopPolicy: record.cancelPendingPolicy,
         finishingReviews: Boolean(record.finishingReviews),
-        modelActivity: record.modelActivity, workView: record.workView, work: record.workLook,
+        modelActivity: record.modelActivity, workView: view, work: finishingChild && !view ? null : record.workLook,
     });
 }
 
 // The private chat record is an adapter, never the shared task-fact contract.
 export function desiredLiveCardPhase(record = {}, terminalPhase = 'done') {
     const view = recordPhase(record, terminalPhase);
+    if (record.expiredPark && !record.finished && record.parkedPhase === 'budget_paused' && !record.cancelPendingPolicy && !record.workView) {
+        return { phase: view.phase, text: tr('task.status.deadline_expired', 'Deadline expired'),
+            className: view.className, ...chipLook(view), ...(view.secondary ? { secondary: view.secondary } : {}) };
+    }
     // A detached work (FINAL_DESIGN D4) that is plainly running says so beside the chip: a fact the
     // chip's own words do not carry. Every other state keeps the chip's established wording.
     const secondary = view.secondary || (record.detached && !record.finished && view.text === CHIP.working()
@@ -267,11 +306,11 @@ function chipLook(view) {
 /**
  * Keep an unfinished card's chip on its task's census phase (`/api/state`
  * `active_chat_activities`): paused/pausing/unknown park it until a positive
- * phase releases it. true when the chip changed.
+ * phase releases it. true when the chip changed or a crossed attempt moved its line.
  */
-export function syncParkedPhase(record, phase = '', activity = {}) {
+export function syncParkedPhase(record, phase = '', activity = {}, observedFacts = null) {
     if (!record || record.finished) return false;
-    const facts = censusTaskFacts({ ...activity, phase: activity.phase || phase });
+    const facts = observedFacts || censusTaskFacts({ ...activity, phase: activity.phase || phase });
     if (facts.outcome) record.observedOutcome = facts.outcome;
     if (facts.finalizing) record.finalizingHold = true;
     if (activity._activityUnconfirmed) phase = 'unknown';
@@ -281,14 +320,123 @@ export function syncParkedPhase(record, phase = '', activity = {}) {
     const parked = ['budget_paused', 'budget_pausing', 'unknown', 'queued', 'owner_wait'].includes(observed) ? observed : '';
     const cause = ['budget_paused', 'budget_pausing'].includes(parked) ? String(activity.pause_cause || '') : '';
     record.parkedPhase = parked;
+    record.expiredPark = Boolean(activity.close_expired || activity.deadline_expired === true
+        || activity.attention_reason === 'deadline_expired');
     record.pauseCause = cause;
+    record.pauseReason = cause ? activity.pause_reason || '' : '';
     record.censusPhase = phase;
     record.canResume = activity.can_resume === true;  // a Resume only the owner gives, unless their own Pause holds it
     record.modelActivity = activity.model_activity || null;
     record.finishingReviews = parked === 'budget_paused' && Boolean(activity.finishing_reviews);
     record.detached = activity.detached === true;  // a detached work's census row (CONTRACTS K7/K8), in any room
+    const moved = Boolean(record.isSubagent && advanceChildAttempt(record, validAttempt(activity.task_attempt)).changed);
     const desired = desiredLiveCardPhase(record);
-    return setLiveCardPhase(record, desired.phase, desired.text, desired.className, desired.secondary);
+    const changed = setLiveCardPhase(record, desired.phase, desired.text, desired.className, desired.secondary);
+    if (moved) record.paintMeta?.();  // its line's clock and executor model moved with the attempt
+    return changed || moved;
+}
+
+// A fresh frame can settle a gap. An exact member projection still owns its published word and reason. true when the
+// card then agrees with this frame (a running member does); a recorded hold ignores it (work_status.applyCardWorkViews).
+export function observeChildPhase(record, phase) {
+    const parkedUnknown = record.parkedPhase === 'unknown';
+    if (!parkedUnknown && record.workView && record.workView.phase !== 'unknown') return record.workView.phase === 'working';
+    if (parkedUnknown || record.workView || record.censusPhase !== phase) {
+        record.workView = record.workLook = null;
+        syncParkedPhase(record, phase);
+    }
+    return true;
+}
+
+const validAttempt = (n) => (Number.isSafeInteger(n) && n >= 0 ? n : null);
+
+export function resetChildStart(record) {
+    if (!record) return;
+    record.startedAt = record.interruptedAt = 0;
+    record.startedAttempt = record.childAttempt = record.interruptedAttempt = null;
+    record.childRetried = false;
+}
+
+function validChildStart(record, attempt, at) {
+    if (!(at > 0) || at <= (record.interruptedAt || 0)) return false;
+    if (attempt === null) return !record.childRetried && (record.childAttempt === null || record.childAttempt <= 1);
+    return (record.childAttempt === null || attempt === record.childAttempt)
+        && (record.interruptedAttempt === null || attempt > record.interruptedAttempt);
+}
+
+function clearInvalidChildStart(record) {
+    if (!record?.startedAt || validChildStart(record, record.startedAttempt, record.startedAt)) return false;
+    record.startedAt = 0;
+    record.startedAttempt = null;
+    return true;
+}
+
+// A crossed boundary retires the start clock and the previous attempt's live executor report together
+// (executor_card_facts.cardExecutorChip): the line shows the frozen request until the new attempt reports.
+function retireExecutorReport(record) {
+    const placed = cardExecutorChip(record, null);
+    if (!record.executorChip || placed === record.executorChip) return false;
+    record.executorChip = placed;
+    return true;
+}
+
+function advanceChildAttempt(record, attempt) {
+    if (!record) return { ok: true, changed: false };
+    if (attempt === null) return { ok: true, changed: retireExecutorReport(record) };
+    const prior = record.childAttempt;
+    if (prior !== null && attempt < prior) return { ok: false, changed: false };
+    if (prior !== null && attempt > prior) record.childRetried = true;
+    record.childAttempt = attempt;
+    const cleared = clearInvalidChildStart(record);
+    return { ok: true, changed: retireExecutorReport(record) || cleared };
+}
+
+// Reconcile a child's start clock with its census member view (`queue_attempt`, 0 valid). Returns true when a held
+// start was retired, so `applyCardWorkViews` repaints the meta line even when the chip stayed `Working` across retries.
+export function observeChildMember(record, view) {
+    if (!record || record.isSubagent === false || !view) return false;
+    const attempt = validAttempt(view.queue_attempt);
+    let { changed } = advanceChildAttempt(record, attempt);
+    if (attempt === null && view.phase === 'queued'
+            && record.workView && !['queued', 'unknown'].includes(record.workView.phase)) {
+        record.childRetried = true;
+        const cleared = clearInvalidChildStart(record);
+        changed = retireExecutorReport(record) || cleared || changed;
+    }
+    return changed;
+}
+
+// The running agent's own typed note (agent.py `subagent_started`, with its host time and `task_attempt` when known) is
+// the one start a child's current attempt has. When an attempt boundary was crossed and a frame's attempt is older or
+// missing (ambiguous), neutral `since` wins over claiming a retry start.
+export function observeChildStart(record, frame) {
+    if (!record) return;
+    const attempt = validAttempt(frame?.task_attempt), at = Date.parse(String(frame?.ts || ''));
+    if (String(frame?.subagent_event || '').toLowerCase() === 'interrupted') {
+        record.childRetried = true;
+        if (attempt !== null) record.interruptedAttempt = Math.max(record.interruptedAttempt ?? -1, attempt);
+        else if (at > 0) record.interruptedAt = Math.max(record.interruptedAt || 0, at);
+        else { record.startedAt = 0; record.startedAttempt = null; }
+        advanceChildAttempt(record, attempt);
+        clearInvalidChildStart(record);
+        return;
+    }
+    if (!advanceChildAttempt(record, attempt).ok) return;
+    if (frame?.system_type !== 'subagent_started' || !validChildStart(record, attempt, at)) return;
+    record.startedAt = record.startedAttempt === attempt ? Math.max(Number(record.startedAt) || 0, at) : at;
+    record.startedAttempt = attempt;
+}
+
+// A live admission can fill a child's unknown phase, never override its later state. A leaf's
+// activity speaks for that executor alone; historical frames do not establish current work.
+export function frameObservesPhase(record, summary, live) {
+    if (!live || (record.isSubagent && summary.activity)) return false;
+    const phase = summary.phase;
+    if (phase === 'working' || phase === 'thinking') return true;
+    if (phase !== 'queued' || record.finished || !record.isSubagent) return false;
+    const known = record.workView ? record.workView.phase !== 'unknown'
+        : Boolean(record.censusPhase) && record.censusPhase !== 'unknown';
+    return !known;
 }
 
 // A replayed final may preserve only an already-terminal phase. Ordinary DOM
@@ -407,7 +555,7 @@ export function setLiveCardPhase(record, phase = 'working', text = '', className
 // expanded card says about its chip or amount, or its list of labelled facts.
 export function ownLiveDetail(record, key) {
     const own = node => Boolean(node?.dataset && key in node.dataset);
-    for (const node of record?.root?.children || []) {
+    for (const node of (record?.episodeDisclosure || record?.root)?.children || []) {
         if (own(node)) return node;
         if (node.classList?.contains('chat-live-details')) {
             const line = [...(node.children || [])].find(own);
@@ -430,6 +578,10 @@ export function paintLiveDetail(record, key, text = '') {
 function phaseSecondaryElement(record) {
     if (record.phaseSecondaryEl === undefined) {
         record.phaseSecondaryEl = record.root?.querySelector?.('[data-live-phase-secondary]') || null;
+    }
+    const el = record.phaseSecondaryEl;
+    if (record.isSubagent && el && record.summaryButtonEl && el.parentNode !== record.summaryButtonEl) {
+        record.summaryButtonEl.insertBefore(el, record.episodesEl || null);
     }
     return record.phaseSecondaryEl;
 }
@@ -481,7 +633,12 @@ export function setHistoricalUnavailable(record, enabled, held) {
 
 export function setHistoricalUnconfirmed(record) {
     if (!record || record.finished || record.reviewAnchor || record.historicalUnavailable
-            || record.historicalUnconfirmed) return false;
+            || record.historicalUnconfirmed
+            // A nested card its member state already speaks for is no quiet historical row: a known own
+            // phase, or its own external work observed beside an unknown one (the view's secondary line,
+            // the same fact taskActivityPresentation carries into the unconfirmed chip).
+            || (record.isSubagent && record.workView
+                && (record.workView.phase !== 'unknown' || record.workView.secondary))) return false;
     record.historicalUnconfirmed = true;
     setInertCardPresentation(record, true);
     return true;

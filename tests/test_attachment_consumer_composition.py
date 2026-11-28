@@ -704,7 +704,7 @@ def test_bundled_telegram_adapter_media_through_the_host_ingress_to_main(host_se
                                                                      "mime_type": "application/pdf", "file_size": len(_DOC)})])
             _poll_once(plugin, _SkillApi(state, "stale-token"), denied)
             assert not list((state / "inbox").iterdir()) and len(_inbound(data)) == 4 and len(_uploads(data)) == 4
-            assert any("Could not deliver" in text for _chat, text in denied.sent), denied.sent
+            assert any("Could not confirm" in text for _chat, text in denied.sent), denied.sent
 
             host_service_server["restart_server"]()
             phone = _phone(browser, engine)
@@ -894,7 +894,7 @@ def test_owner_uploads_and_delivered_documents_keep_their_own_doors(direct_serve
             _open(page, "room-brief.md", ready=".document-reader-markdown", feed=feed)
             page.evaluate(OPEN_ROOM, other)
             page.locator(f'#pchat-{other["id"]}-messages').wait_for(state="visible", timeout=30_000)
-            assert page.evaluate(LEFT_BEHIND, feed) == {"readers": 0, "open_dialogs": 0, "room": False, "focus_connected": True}
+            assert page.evaluate(LEFT_BEHIND, feed) == {"readers": 0, "open_dialogs": 0, "room_kept_away": True, "focus_connected": True}
             assert len([row for row in _inbound(data) if row.get("chat_id") == room["chat_id"]]) == 1, "saved once"
         finally:
             browser.close()

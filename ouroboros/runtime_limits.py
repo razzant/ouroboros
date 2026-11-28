@@ -52,6 +52,9 @@ EXTENSION_CHILD_CLEANUP_GRACE_SEC = 2
 # teardown — the terminal-custody write `kill_workers` — starts well inside the first. The pair is one
 # budget, not two knobs: raise the drain only with the launcher wait (which ships with a release).
 LAUNCHER_STOP_GRACE_SEC = 10.0
+# A warm macOS source handoff's wait for its windows to leave native full screen (about a second of animation);
+# it only delays a refusal. Panic and Quit never wait for it.
+MACOS_HANDOFF_FULLSCREEN_WAIT_SEC = 10.0
 SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_SEC = 3.0
 # A process-ending stop waits at most this long for launches and Resumes already writing their marks to hand
 # over to the still-running pool before it names returns and retires the pool (``pause_admission``). On Quit
@@ -60,6 +63,13 @@ STOP_ADMISSION_DRAIN_SEC = 2.0
 # A direct Restart's spawned successor (Windows, POSIX exec fallback) starts while its parent still
 # holds the data root: admission waits the same handoff the old port gets (find_free_port), no longer.
 SERVER_ADMISSION_WAIT_SEC = 10.0
+# The server's interpreter switch interval (CPython's default 0.005 s): a computing thread is asked to hand the lock
+# over after this long when another thread waits (owner, 14.11.2026, #3399; ``server_entrypoint``). No setting.
+SERVER_SWITCH_INTERVAL_SEC = 0.001
+# The server's young-generation collection threshold (CPython's default 700 net new container objects): a large
+# JSON decode no longer runs a collection under the interpreter lock every 700 objects (owner, 15.11.2026, #3399;
+# ``server_entrypoint``). The older generations keep CPython's thresholds. No setting.
+SERVER_GC_THRESHOLD0 = 20_000
 NESTED_SETTLEMENT_MARGIN_SEC = 30  # Structural ordering margin, not a cognition timeout.
 # Owner-note cadence while a task waits out a provider-connection outage; the effective interval is min(this, idle_timeout/2) so the notes also keep the idle rail alive.
 NETWORK_WAIT_NOTE_INTERVAL_SEC = 300
@@ -94,6 +104,9 @@ MCP_BROWSER_GUARD_WORKERS = 16
 MCP_BROWSER_GUARD_PENDING = 64
 MCP_STDIO_STDERR_TAIL_BYTES = 64 * 1024
 MCP_STDIO_STDERR_NOTE_BYTES = 2 * 1024  # the last words a failure shows; the log keeps the longer tail
+# The most a caller of the OAuth client (oauth_engine.current_token) may ask a token to stay valid: a stored
+# token that expires sooner is refreshed first (a transport bound, not a refresh schedule).
+OAUTH_MIN_VALID_MAX_SEC = 300.0
 # A remote MCP sign-in (mcp_oauth): one authorization-server request is bounded by HTTP_TIMEOUT; a refresh holds
 # its server's lock for one such request, so a second process waits at most LOCK_WAIT before it is told.
 MCP_OAUTH_HTTP_TIMEOUT_SEC = 30.0
@@ -366,12 +379,13 @@ REVIEW_GOVERNANCE_INLINE_SHARE = 0.20
 MAX_ACTIVE_SUBAGENTS_HARD_CAP, MAX_SUBAGENT_DEPTH_HARD_CAP = 500, 10
 
 
-def get_max_active_subagents_per_root() -> int:
-    return _bounded_positive_int_setting(
-        "OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT",
-        default=int(SETTINGS_DEFAULTS["OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT"]),
-        hard_max=MAX_ACTIVE_SUBAGENTS_HARD_CAP,
-    )
+def get_max_active_subagents_per_root() -> Optional[int]:
+    """The owner's optional number of one root's acting subagents, read live at every admission: None is no number
+    (how many to call is the mind's; the pool's memory admission and the hard cap still bound the tree); a typo reads
+    finite, never as no number (``settings_scales.optional_bound_value``); above the hard cap it reads as the cap."""
+    value = optional_bound_value("OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT",
+                                 runtime_setting("OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT"))
+    return None if value is None else min(value, MAX_ACTIVE_SUBAGENTS_HARD_CAP)
 
 
 def get_max_subagent_depth() -> int:

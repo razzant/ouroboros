@@ -12,6 +12,8 @@ import {
     openViaHostBridge,
     openExternalViaHostBridge,
 } from '../modules/ui_helpers.js';
+import { createLoginCardController } from '../modules/harness_login_cards.js';
+import { domDouble } from './dom_double.js';
 
 const BASE = 'http://127.0.0.1:8765/';
 
@@ -357,25 +359,10 @@ test('the parent pywebviewready listener is released when the framed document un
 
 // --- bridge refusal degrades to copy-link ---------------------------------
 
-// Minimal DOM the shared toast host needs; the copy path itself only needs
-// window.navigator.clipboard here.
+// Observe notices mounted in the document, not assignments to textContent.
 function toastDocument() {
-    const toasts = [];
-    const node = () => ({
-        classList: { add() {}, contains: () => false },
-        style: { setProperty() {} },
-        children: [],
-        offsetTop: 0, offsetWidth: 0, offsetHeight: 0,
-        setAttribute() {},
-        removeAttribute() {},
-        hasAttribute: () => false,
-        appendChild() {},
-        addEventListener() {},
-        remove() {},
-        set textContent(value) { toasts.push(value); },
-        get textContent() { return toasts.at(-1) || ''; },
-    });
-    return { toasts, doc: { getElementById: () => null, createElement: () => node(), body: { appendChild() {} } } };
+    const { doc } = domDouble();
+    return { doc, get toasts() { return doc.querySelectorAll('.toast').map((toast) => toast.textContent); } };
 }
 
 function bridgeRefusalWindow(api, copied) {
@@ -641,13 +628,55 @@ test('the page selection a copy disturbed is restored after focus returns, and a
     assert.equal(button.focuses, 1, 'a keyboard owner stays on the control that asked');
 });
 
-test('the agent login card never writes to the clipboard without a fallback', () => {
+test('the agent login card never writes to the clipboard without a fallback', async (t) => {
     const source = readFileSync(new URL('../modules/harness_login_cards.js', import.meta.url), 'utf8');
     // Copying the sign-in link, the device code, and the attach command are
     // STEPS of signing in; a bare optional-chained clipboard write is a control
     // that dies silently on every non-secure origin.
     assert.equal(source.includes('navigator.clipboard'), false);
-    assert.equal((source.match(/copyTextWithToast\(/g) || []).length, 3);
+    // So each of the three controls of a mounted card is pressed on a page with no async clipboard at all:
+    // its own fact goes through the shared copy's selection fallback, and the copy is said.
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const presses = new Map();
+    const host = {
+        innerHTML: '', contains: () => false, querySelectorAll: () => [],
+        querySelector(selector) {
+            if (!this.innerHTML.includes(selector.slice(1, -1))) return null;
+            return { addEventListener: (type, press) => type === 'click' && presses.set(selector, press) };
+        },
+    };
+    const answer = {
+        job_id: 'job-1', job: { state: 'waiting_for_input' }, attach_command: 'fixture-attach --job job-1',
+        disclosure_native: false,
+        deviceCode: { flow: 'chatgpt', verificationUrl: 'https://example.test/login', userCode: 'CODE-42' },
+    };
+    const card = createLoginCardController({ host, store: null, doc: null,
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => answer }) });
+    await card.start('codex', '');
+    const prior = { window: globalThis.window, document: globalThis.document };
+    const said = toastDocument();
+    const copied = [];
+    said.doc.execCommand = (command) => {
+        const field = said.doc.activeElement;
+        copied.push({ command, tag: field.tagName, text: field.selected ? field.value : '' });
+        return true;
+    };
+    try {
+        globalThis.window = { navigator: {} };
+        globalThis.document = said.doc;
+        for (const control of ['[data-copy-signin-link]', '[data-copy-device-code]', '[data-copy-attach]']) {
+            assert.ok(presses.has(control), `${control} is mounted and wired`);
+            presses.get(control)();
+            for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+        }
+    } finally {
+        globalThis.window = prior.window;
+        globalThis.document = prior.document;
+        card.detach();
+    }
+    assert.deepEqual(copied, ['https://example.test/login', 'CODE-42', 'fixture-attach --job job-1']
+        .map((text) => ({ command: 'copy', tag: 'TEXTAREA', text })));
+    assert.deepEqual(said.toasts, ['Sign-in link copied.', 'Code copied.', 'Command copied.']);
 });
 
 test('without a bridge the download fetches the canonical URL, not the compat form', async () => {
@@ -739,6 +768,28 @@ for (const streaming of [false, true]) {
         } finally { Object.assign(globalThis, prior); }
     });
 }
+
+test('a shell with neither file method hands an Open to the notice its caller names; a browser opens its own tab', async () => {
+    const prior = { window: globalThis.window, document: globalThis.document };
+    try {
+        const copied = [];
+        const opened = [];
+        globalThis.document = { createElement: () => ({ setAttribute() {}, select() {}, remove() {} }), body: { appendChild() {} } };
+        globalThis.window = { location: { href: BASE }, navigator: { clipboard: { writeText: async (text) => { copied.push(text); } } },
+            pywebview: { api: {} }, open: (...args) => { opened.push(args); return null; } };
+        const heard = [];
+        const result = await openViaHostBridge('/api/tasks/t/artifacts/chat-media-aa.png', 'a.png',
+            { browserUrl: '/api/tasks/t/artifacts/chat-media-aa.png', toast: (message, tone) => heard.push({ message, tone }) });
+        assert.deepEqual(result, { ok: false, native: false, degraded: 'copy-link' });
+        assert.deepEqual(copied, [`${BASE}api/tasks/t/artifacts/chat-media-aa.png`]);
+        assert.deepEqual(heard, [{ message: 'Link copied — open it in your browser.', tone: 'info' }], 'said where it was asked');
+        assert.deepEqual(opened, [], 'no tab in a shell that has none');
+        delete globalThis.window.pywebview;
+        assert.deepEqual(await openViaHostBridge('/api/tasks/t/artifacts/chat-media-aa.png', 'a.png', { toast: () => assert.fail('quiet') }),
+            { ok: true, native: false });
+        assert.deepEqual(opened, [['/api/tasks/t/artifacts/chat-media-aa.png', '_blank', 'noopener']]);
+    } finally { Object.assign(globalThis, prior); }
+});
 
 test('direct old-shell download propagates an unavailable copy fallback', async () => {
     const prior = { window: globalThis.window, document: globalThis.document, fetch: globalThis.fetch };

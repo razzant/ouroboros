@@ -57,7 +57,9 @@ export function renderSafeField(field = {}, savedValues = {}, options = {}) {
         // A multiline value the schema declares read-only (a status) is text, never an inert control: whole at any width,
         // selectable and reachable by keyboard, in the value's ink. `<output>` keeps its name in form.elements and its
         // text as `.value`, so collecting the form and refreshing the field in place work as for the control.
-        return `<label class="${fieldClass}${spanClass}"><span>${label}</span><output class="ui-control ui-control-readonly" name="${name}"${accessible} tabindex="0">${value}</output>${help}</label>`;
+        // The field's box keeps its border, fill and ring whole; the value's own body inside is the scrollport the
+        // shared fade masks, so a waiting edge fades text only, never the chrome around it.
+        return `<label class="${fieldClass}${spanClass}"><span>${label}</span><span class="ui-control ui-control-readonly"><output class="ui-readonly-body scroll-fade-y" name="${name}"${accessible} tabindex="0">${value}</output></span>${help}</label>`;
     }
     if (type === 'textarea') {
         return `<label class="${fieldClass}${spanClass}"><span>${label}</span><textarea class="ui-control" name="${name}"${accessible}${placeholder}${required}${disabled}>${value}</textarea>${help}</label>`;
@@ -131,6 +133,20 @@ function stopResultTimer(node) {
     }
 }
 
+/** The raw text behind one Details disclosure (ui.css details.ui-disclosure + .ui-result-details): the main view keeps
+ * the words, the codes and the raw error open from here by pointer, touch and keyboard (DESIGN principle 7). */
+export function rawDetails(doc, raw, label = 'Details') {
+    const disclosure = doc.createElement('details');
+    disclosure.className = 'ui-disclosure';
+    const summary = doc.createElement('summary');
+    summary.textContent = label;
+    const body = doc.createElement('pre');
+    body.className = 'ui-result-details';
+    body.textContent = String(raw ?? '');
+    disclosure.append(summary, body);
+    return disclosure;
+}
+
 /** Write a result into `node`: its words, its tone, the raw text behind one Details disclosure; `ends` lets a plain
  * acknowledgement clear itself after SAVE_ACK_MS. An empty result clears the node. */
 export function setResult(node, { text = '', tone = 'muted', details = '', ends = false } = {}) {
@@ -139,18 +155,7 @@ export function setResult(node, { text = '', tone = 'muted', details = '', ends 
     const words = String(text ?? '');
     const raw = String(details ?? '');
     node.textContent = words;
-    if (raw) {
-        const doc = node.ownerDocument;
-        const disclosure = doc.createElement('details');
-        disclosure.className = 'ui-disclosure';
-        const summary = doc.createElement('summary');
-        summary.textContent = 'Details';
-        const body = doc.createElement('pre');
-        body.className = 'ui-result-details';
-        body.textContent = raw;
-        disclosure.append(summary, body);
-        node.append(disclosure);
-    }
+    if (raw) node.append(rawDetails(node.ownerDocument, raw));
     if (!words && !raw) {
         delete node.dataset.tone;
         return;
@@ -166,6 +171,13 @@ export function setResult(node, { text = '', tone = 'muted', details = '', ends 
         }, SAVE_ACK_MS);
         RESULT_TIMERS.set(node, timer);
     }
+}
+
+/** A Settings row's meta words (`part`, inside its `.ui-row-meta`): every writer comes here, so the row says when its
+ *  line has none (`data-no-meta`, settings.css): WebKit does not re-match `:empty` inside `:has()` when words come later. */
+export function setRowMeta(part, text) {
+    if (part && part.textContent !== text) part.textContent = text;
+    part?.closest?.('.settings-row')?.toggleAttribute('data-no-meta', !part.closest('.ui-row-meta')?.textContent);
 }
 
 /** An edit in the same subject (the form or section the action belongs to) clears its result; returns the disposer. */

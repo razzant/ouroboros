@@ -3,11 +3,12 @@
 History imports keep their own narrower contract (``presence_history``)."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import json
 from typing import Any, Mapping, Sequence
 
 from ouroboros.dialogue_store import thread_references
-from ouroboros.presence_admission import PresenceAdmission
+from ouroboros.presence_admission import PresenceAdmission, origin_outside
 
 
 class PresenceTurnError(ValueError):
@@ -41,6 +42,11 @@ class PresenceEventInvalid(PresenceTurnError):
     def __init__(self, code: str, field: str, message: str) -> None:
         super().__init__(code, field)
         self.message = message
+
+
+def _invalid_facts():
+    return PresenceEventInvalid("presence_payload_invalid", "event.facts",
+                                "event.facts must be a list of declared wake facts")
 
 
 @dataclass(frozen=True)
@@ -77,29 +83,47 @@ def presence_event_origin(payload: Any) -> dict[str, str]:
 
 def outside_origin(admission: PresenceAdmission, event: Any) -> bool:
     """Whether an event's provider facts lie outside the owner-created place/binding origin it was admitted by."""
-    origin = admission.origin
-    return (event.provider != origin.transport or event.account_id != origin.account_id
-            or (origin.conversation_id != "*" and event.conversation_id != origin.conversation_id)
-            or bool(origin.thread_id and event.thread_id != origin.thread_id))
+    return origin_outside(admission.origin, event.provider, event.account_id, event.conversation_id, event.thread_id)
 
 
 _EVENT_KEYS = frozenset({"source_event_id", "provider", "account_id", "conversation_id", "thread_id",
                          "conversation_key", "actor", "conversation", "message", "text"})
+_REPLY_TARGET_KEYS = frozenset({"conversation", "effect", "match", "thread"})
 
 
-def parse_presence_event(payload: Any, *, vouched_facts: Any = (), staged_files: Any = None,
-                         reporting_version: int = 0, continuing: int = 0) -> PresenceTurnEvent:
-    """A connector's live event, checked whole before any admission; malformed is ``PresenceEventInvalid``.
+def reply_targets(message: Any) -> tuple[dict[str, str], ...] | None:
+    """``message.reply_targets``: the further literal addresses an automatic reply to this message reaches, as the
+    connector knows them (``[]``: none); None when absent, a message from a connector that sends none (the legacy
+    boundary). Each is ``{conversation, effect: "write", match: "scope"|"exact"|"exact_casefold", thread?}``: an id,
+    never a selector, met in the reply's own route (the reply place's connector, its retained destination's provider
+    and account, never the source event's). Anything else is ``ValueError``, never read as absent."""
+    from ouroboros.places import MATCHES
+    from ouroboros.tool_effects import EFFECT_WRITE
 
-    ``vouched_facts``: the declared connector signals admissible beside ``WAKE_FACTS``. A door takes them from
-    the authenticated connector's live publication (``places.declared_wake_signals``); a carrier re-admitting
-    the Host's event takes the facts the Host admitted, by value, never its own process's registry.
-    ``staged_files``: the files the event carries (a typed reaction carries none). The transport's claimed
-    conversation_key never chooses the host history or concurrency key; it comes from the provider facts,
-    which the admission then checks against the place (``outside_origin``).
-    """
+    if not isinstance(message, Mapping) or "reply_targets" not in message:
+        return None
+    raw, where = message["reply_targets"], "event.message.reply_targets"
+    if not isinstance(raw, list):
+        raise ValueError(f"{where} must be a list of addresses")
+    found = []
+    for index, item in enumerate(raw):
+        if not isinstance(item, Mapping) or not {"conversation", "effect", "match"} <= set(item) <= _REPLY_TARGET_KEYS:
+            raise ValueError(f"{where}[{index}] holds conversation, effect and match, and optionally thread")
+        if any(not isinstance(item.get(key, ""), str) for key in ("conversation", "thread")) or not item["conversation"].strip():
+            raise ValueError(f"{where}[{index}]: conversation is a non-empty string id, thread a string")
+        if item["effect"] != EFFECT_WRITE or item["match"] not in MATCHES:
+            raise ValueError(f"{where}[{index}]: effect is {EFFECT_WRITE!r} and match is {' or '.join(MATCHES)}")
+        thread = item.get("thread", "").strip()
+        found.append({"conversation": item["conversation"].strip(), "effect": EFFECT_WRITE, "match": item["match"],
+                      **({"thread": thread} if thread else {})})
+    return tuple({json.dumps(entry, sort_keys=True): entry for entry in found}.values())
+
+
+def parse_event_wire(payload: Any, *, staged_files: Any = None, reporting_version: int = 0,
+                     continuing: int = 0) -> PresenceTurnEvent:
+    """Validate the wire and derive its conversation key. A new intake also needs its connector's declaration."""
     from ouroboros.place_intake import reaction_refusal
-    from ouroboros.places import WAKE_FACTS, validate_presence_identity
+    from ouroboros.places import WAKE_FACTS, is_wake_signal, validate_presence_identity
     from ouroboros.presence_bindings import conversation_key
     from ouroboros.presence_history import source_order
 
@@ -115,15 +139,18 @@ def parse_presence_event(payload: Any, *, vouched_facts: Any = (), staged_files:
                                    message="actor must be an object; authenticated must be a boolean")
     if refusal := reaction_refusal(payload, staged_files):
         raise PresenceEventInvalid("presence_reaction_invalid", "event.message.reaction", message=refusal)
-    facts, allowed = payload.get("facts"), set(WAKE_FACTS) | set(vouched_facts or ())
-    if "facts" in payload and (not isinstance(facts, list)
-                               or any(not isinstance(fact, str) or fact not in allowed for fact in facts)):
-        raise PresenceEventInvalid("presence_payload_invalid", "event.facts",
-                                   message="event.facts must be a list of declared wake facts")
+    facts = payload.get("facts")
+    if "facts" in payload and (not isinstance(facts, list) or any(
+            not isinstance(fact, str) or (fact not in WAKE_FACTS and not is_wake_signal(fact)) for fact in facts)):
+        raise _invalid_facts()
     try:  # the provider's order, as history carries it
         source_order(payload["message"])
     except ValueError as exc:
         raise PresenceEventInvalid("presence_payload_invalid", "event.message.source_order", message=str(exc)) from None
+    try:  # an automatic reply's further addresses: absent is the legacy boundary, malformed never reads as absent
+        reply_targets(payload["message"])
+    except ValueError as exc:
+        raise PresenceEventInvalid("presence_payload_invalid", "event.message.reply_targets", message=str(exc)) from None
     provider, account_id, conversation_id, thread_id = presence_event_origin(payload).values()
     event = PresenceTurnEvent(
         source_event_id=str(payload["source_event_id"] or "").strip(),
@@ -146,6 +173,59 @@ def parse_presence_event(payload: Any, *, vouched_facts: Any = (), staged_files:
             raise PresenceEventInvalid("presence_payload_invalid", "event.conversation.transport_queue",
                                        message=str(exc)) from None
     return event
+
+
+def _unpublished_facts(event, declared):
+    from ouroboros.places import WAKE_FACTS
+
+    return set(event.facts or ()).difference(WAKE_FACTS, declared)
+
+
+def parse_presence_event(payload: Any, *, vouched_facts: Any = (), **wire) -> PresenceTurnEvent:
+    """A carrier re-admits the event against the facts vouched for by its Host."""
+    event = parse_event_wire(payload, **wire)
+    if _unpublished_facts(event, vouched_facts or ()):
+        raise _invalid_facts()
+    return event
+
+
+def connector_fact_labels(root, admission, event):
+    """After place/origin admission, distinguish pending publication from an undeclared signal."""
+    from ouroboros.extension_contributions import place_declarations_for_retry, place_fact_labels
+    from ouroboros.extension_registry_state import live_contribution_projection
+    from ouroboros.places import Place
+    from ouroboros.places_migration import matching_declarations
+    from ouroboros.presence_admission import WakeImportPending
+
+    place = admission.place or Place(admission.binding_id, admission.transport_skill, admission.origin.transport)
+    # Wire validity belongs to the connector's provider; a named contribution supplies this place's labels.
+    origin = replace(place, contribution_id="") if place.contribution_id else place
+    rows = matching_declarations(origin, live_contribution_projection())
+    declared = place_fact_labels(rows)
+    if _unpublished_facts(event, declared):
+        expected = {fact["id"] for row in place_declarations_for_retry(root, origin)
+                    for fact in row.get("facts", ()) if isinstance(fact, dict)}
+        rows = matching_declarations(origin, live_contribution_projection())  # publication can overtake the lookup
+        declared = place_fact_labels(rows)
+        if missing := _unpublished_facts(event, declared):
+            if missing <= expected:
+                raise WakeImportPending()
+            raise _invalid_facts()
+    from ouroboros.telegram_owner_bot import declaring_place
+    return place_fact_labels(matching_declarations(declaring_place(place), rows)) if place.contribution_id else declared
+
+
+def settled_resend(root, turn_id, event, identity, continuing):
+    """The saved answer of a settled arrival this event repeats, when its connector's declarations now refuse a signal
+    it carries (``connector_fact_labels``: retired since, or not published again yet). Only an event equal to the input
+    the Host retained for that arrival (``place_intake.retained_resend``) replays, through the ordinary identity-checked
+    replay. A fresh event, or an arrival whose input was not retained, gets None and the refusal stands."""
+    from ouroboros.place_intake import retained_resend
+    from ouroboros.presence_runner import presence_turn_replay
+
+    if not retained_resend(root, turn_id, identity, event):
+        return None
+    return presence_turn_replay(root, turn_id, event.conversation_key, identity, continuing)
 
 
 def presence_turn_event(payload: Any, admission: PresenceAdmission, *,

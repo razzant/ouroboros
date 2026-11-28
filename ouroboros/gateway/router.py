@@ -63,6 +63,47 @@ def _owner_answer_routes() -> list[BaseRoute]:
             Route("/api/decisions/secret", endpoint=api_secret_decision, methods=["POST"]), *card_routes()]
 
 
+def _room_reading_routes(data_dir: pathlib.Path) -> list[BaseRoute]:
+    """A room's saved messages as the owner's UI reads them from the dialogue store: its history pages
+    (``/api/chat/history``), the search of their words (``/api/chat/search``), the neighbour door, the
+    words reader over every room for a program on this computer (``/api/recall``), and, while Main's history
+    refuses for the Project registry, the read-only archive of what evidence places (``/api/chat/archive``)."""
+    from ouroboros.gateway.chat_archive import make_chat_archive_endpoint
+    from ouroboros.gateway.chat_search import make_chat_search_endpoint
+    from ouroboros.gateway.history import make_chat_history_endpoint
+    from ouroboros.gateway.history_attribution import recorded
+    from ouroboros.gateway.recall import make_recall_endpoint
+
+    # Each history GET is counted with why its client made it (history_attribution: in memory, telemetry only).
+    return [Route("/api/chat/history", endpoint=recorded(make_chat_history_endpoint(data_dir))),
+            Route("/api/chat/search", endpoint=make_chat_search_endpoint(data_dir)),
+            Route("/api/recall", endpoint=make_recall_endpoint(data_dir), methods=["GET"]),
+            Route("/api/chat/archive", endpoint=make_chat_archive_endpoint(data_dir))]
+
+
+def _setup_routes() -> list[BaseRoute]:
+    """What the setup wizard asks before and at its Finish: the preview of its draft and the draft's own model
+    catalog (neither saves), a connection card's token check (writes nothing), the one atomic owner-scoped completion
+    (D-8: it replaced the wizard's old POST /api/settings + POST /api/owner/runtime-mode pair) and the read-back of
+    one completion attempt."""
+    from ouroboros.gateway.onboarding import (
+        api_onboarding_complete,
+        api_onboarding_model_catalog,
+        api_onboarding_subagents_preview,
+    )
+    from ouroboros.gateway.onboarding_host import api_onboarding_attempt
+    from ouroboros.onboarding_connections import api_connection_identity, guard_completion
+
+    return [
+        Route("/api/onboarding/subagents/preview", endpoint=api_onboarding_subagents_preview, methods=["POST"]),
+        Route("/api/onboarding/model-catalog", endpoint=api_onboarding_model_catalog, methods=["POST"]),
+        Route("/api/onboarding/connection/identity", endpoint=api_connection_identity, methods=["POST"]),
+        # A connection card's code names an account's owner: never from the Telegram Mini App (onboarding_connections).
+        Route("/api/onboarding/complete", endpoint=guard_completion(api_onboarding_complete), methods=["POST"]),
+        Route("/api/onboarding/complete", endpoint=api_onboarding_attempt, methods=["GET"]),
+    ]
+
+
 def collect_routes(
     *,
     data_dir: pathlib.Path,
@@ -81,13 +122,12 @@ def collect_routes(
         api_extensions_index,
         api_skill_daemons,
         api_skill_delete,
-        api_skill_grants,
         api_owner_skill_attest_review,
         api_skill_lifecycle_queue,
-        api_skill_reconcile,
         api_skill_review,
         api_skill_review_history_detail,
         api_skill_toggle,
+        skill_setup_routes,
     )
     from ouroboros.gateway.widgets import api_widget_fault_post, api_widgets
     from ouroboros.gateway.widget_assets import api_widget_asset_lease, api_widget_bridge_script
@@ -97,7 +137,7 @@ def collect_routes(
         api_chat_upload_delete,
         file_browser_routes,
     )
-    from ouroboros.gateway.history import make_chat_history_endpoint, make_cost_breakdown_endpoint
+    from ouroboros.gateway.history import make_cost_breakdown_endpoint
     from ouroboros.gateway.logs import api_logs_raw, api_logs_tail
     from ouroboros.gateway.storage import storage_routes
     from ouroboros.gateway.marketplace import (
@@ -124,12 +164,9 @@ def collect_routes(
     from ouroboros.gateway.claudexor_quota import api_claudexor_account_reset, api_claudexor_quota_refresh
     from ouroboros.gateway.engine_connections import engine_connection_routes
     from ouroboros.gateway.harness_maintenance import harness_maintenance_routes
-    from ouroboros.gateway.onboarding import (
-        api_onboarding_complete,
-        api_onboarding_subagents_preview,
-    )
     from ouroboros.gateway.settings import api_review_pool
     from ouroboros.gateway.mcp import mcp_routes
+    from ouroboros.gateway.sign_in import sign_in_routes
     from ouroboros.gateway.models import (
         api_local_model_install_runtime,
         api_local_model_start,
@@ -159,6 +196,7 @@ def collect_routes(
     from ouroboros.gateway.projects import (
         api_fs_dirs,
         api_project_delete,
+        api_project_folder,
         api_project_from_task,
         api_project_update,
         api_projects_create,
@@ -179,7 +217,7 @@ def collect_routes(
         api_tasks_list,
     )
     from ouroboros.gateway import desktop_autostart as desktop_host
-    from ouroboros.gateway.onboarding_host import api_onboarding_attempt, api_onboarding_bootstrap, onboarding_page
+    from ouroboros.gateway.onboarding_host import api_onboarding_bootstrap, onboarding_page
     from ouroboros.gateway.owner_effort import owner_composer_routes
     from ouroboros.gateway.safety_settings import api_owner_safety_rules, api_owner_safety_model, api_owner_safety_mode
     from ouroboros.gateway.settings import (
@@ -192,6 +230,7 @@ def collect_routes(
     )
     from ouroboros.gateway.settings_secrets import api_settings_secret
     from ouroboros.gateway.places_api import places_routes
+    from ouroboros.gateway.peer_letters_api import peer_letter_routes
     from ouroboros.gateway.ws import ws_endpoint
     from ouroboros.gateway.call_ws import call_routes
     settings_handlers = settings_handlers or {}
@@ -233,8 +272,8 @@ def collect_routes(
         ),
         Route("/api/owner/skills/{skill}/attest-review", endpoint=api_owner_skill_attest_review, methods=["POST"]),
         *places_routes(),
-        Route("/api/skills/{skill}/grants", endpoint=api_skill_grants, methods=["POST"]),
-        Route("/api/skills/{skill}/reconcile", endpoint=api_skill_reconcile, methods=["POST"]),
+        *peer_letter_routes(),
+        *skill_setup_routes(),
         Route("/api/marketplace/clawhub/search", endpoint=api_marketplace_search, methods=["GET"]),
         Route("/api/marketplace/clawhub/installed", endpoint=api_marketplace_installed, methods=["GET"]),
         Route("/api/marketplace/ouroboroshub/installed", endpoint=api_hub_installed, methods=["GET"]),
@@ -252,12 +291,7 @@ def collect_routes(
         Route("/api/onboarding", endpoint=onboarding),
         # The same wizard bootstrap as JSON, for a client that renders its own setup.
         Route("/api/onboarding/bootstrap", endpoint=api_onboarding_bootstrap, methods=["GET"]),
-        # ONE atomic owner-scoped completion (D-8): replaces the wizard's old
-        # POST /api/settings + POST /api/owner/runtime-mode pair.
-        Route("/api/onboarding/subagents/preview", endpoint=api_onboarding_subagents_preview, methods=["POST"]),
-        Route("/api/onboarding/complete", endpoint=api_onboarding_complete, methods=["POST"]),
-        # Reads back one completion attempt by the id its client sent; writes nothing.
-        Route("/api/onboarding/complete", endpoint=api_onboarding_attempt, methods=["GET"]),
+        *_setup_routes(),
         Route("/api/settings", endpoint=settings_get, methods=["GET"]),
         Route("/api/settings", endpoint=settings_post, methods=["POST"]),
         Route("/api/settings/secret", endpoint=api_settings_secret, methods=["POST"]),
@@ -279,6 +313,7 @@ def collect_routes(
         Route("/api/projects/from-task", endpoint=api_project_from_task, methods=["POST"]),
         Route("/api/projects/{project_id}/update", endpoint=api_project_update, methods=["POST"]),
         Route("/api/projects/{project_id}/delete", endpoint=api_project_delete, methods=["POST"]),
+        Route("/api/projects/{project_id}/folder", endpoint=api_project_folder, methods=["GET", "POST"]),
         Route("/api/fs/dirs", endpoint=api_fs_dirs, methods=["GET"]),
         Route("/api/tasks", endpoint=api_tasks_create, methods=["POST"]),
         Route("/api/tasks", endpoint=api_tasks_list, methods=["GET"]),
@@ -297,7 +332,8 @@ def collect_routes(
         Route("/api/schedules/{schedule_id}/action", endpoint=api_schedules_action, methods=["POST"]),
         Route("/api/schedules/{schedule_id}", endpoint=api_schedules_delete, methods=["DELETE"]),
         Route("/api/command", endpoint=api_command, methods=["POST"]),
-        Route("/api/reset", endpoint=api_reset, methods=["POST"]),
+        Route("/api/reset", endpoint=api_reset, methods=["GET", "POST"]),
+        Route("/api/reset/v1", endpoint=api_reset, methods=["POST"]),
         Route("/api/git/log", endpoint=api_git_log),
         Route("/api/git/rollback", endpoint=api_git_rollback, methods=["POST"]),
         Route("/api/git/promote", endpoint=api_git_promote, methods=["POST"]),
@@ -309,7 +345,7 @@ def collect_routes(
         Route("/api/cost-breakdown", endpoint=make_cost_breakdown_endpoint(data_dir)),
         *storage_routes(data_dir), *_kept_service_routes(),
         Route("/api/evolution-data", endpoint=api_evolution_data),
-        Route("/api/chat/history", endpoint=make_chat_history_endpoint(data_dir)),
+        *_room_reading_routes(data_dir),
         Route("/api/logs/{name}", endpoint=api_logs_tail, methods=["GET"]),
         Route("/api/logs/{name}/raw", endpoint=api_logs_raw, methods=["GET"]),
         Route("/api/chat/upload", endpoint=api_chat_upload, methods=["POST"]),
@@ -326,6 +362,7 @@ def collect_routes(
             methods=["POST"],
         ),
         *mcp_routes(),
+        *sign_in_routes(),
         # Agent accounts (D30): thin proxies of the owned Claudexor daemon's
         # own account surface; zero auth logic on this side.
         Route("/api/review-pool", endpoint=api_review_pool, methods=["GET"]),

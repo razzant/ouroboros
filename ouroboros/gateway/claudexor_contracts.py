@@ -18,8 +18,10 @@ ClaudexorReadState = Literal["ok", "not_read", "failed"]
 class ClaudexorStatusReads(TypedDict):
     """Independent status facets: harnesses/catalog, profiles/accounts and quota.
     ok means authoritative (including empty); not_read means never asked, including
-    a discovery failure before fan-out; failed means no usable answer to a read.
-    The login-capability manifest filter fails open and is not a reported facet."""
+    a discovery failure before fan-out, or an answer discarded as older than a confirmed
+    account write or a newer held read; failed means no usable answer to a read.
+    The login-eligibility filter (the catalog's setupLogin, or the manifests when the
+    catalog is not current evidence) fails open and is not a reported facet."""
 
     catalog: ClaudexorReadState
     accounts: ClaudexorReadState
@@ -41,13 +43,19 @@ class ClaudexorStatusResponse(TypedDict, total=False):
     daemon: Dict[str, Any]
     config_dir: str
     harnesses: List[Dict[str, Any]]
+    # Full Accounts adds profiles.login_capable_harnesses (list[str] | None):
+    # login eligibility from the catalog's setupLogin (the manifests when the
+    # catalog is not current evidence); None retains the unread fail-open.
+    # A saved subscription account is NOT in this list: it keeps its own row
+    # (per profile, by credential_kind) while the list stays the capability,
+    # so an api_key profile of the same harness gains no sign-in from it.
     profiles: Dict[str, Any]
     quota: List[Dict[str, Any]]
     quota_absences: List[Dict[str, Any]]
-    resources: List[Dict[str, Any]]
-    availability_scope: Dict[str, Any]  # Optional engine binding {model, requestKind, basis: quota_block}.
-    resource_capabilities: Dict[str, bool]
-    resource_capabilities_read: ClaudexorReadState
+    resources: List[Dict[str, Any]]  # Engine resource facets retain decimal strings, units and independent observation times.
+    availability_scope: Dict[str, Any]  # Optional engine binding {model, requestKind, basis: quota_block}; model is a string or null, requestKind text or image.
+    resource_capabilities: Dict[str, bool]  # Catalog-negotiated read, refresh, reset and inspect_reset operations.
+    resource_capabilities_read: ClaudexorReadState  # Operations-catalog evidence, independent of reads.catalog (agent capabilities).
     reads: ClaudexorStatusReads
     # True when this read's roster is the unified account model (named rows, routing in
     # `profiles.accountPools`); a pre-unified roster fails `accounts` as `account_model_unsupported`.

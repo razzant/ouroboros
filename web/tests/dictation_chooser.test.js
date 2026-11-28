@@ -39,7 +39,7 @@ test('the chooser lists live engines, bundled engines that are off and Whisper, 
         ['live', 'Demo', 'On this computer', 'Chosen', false],
         ['live', 'Gone', 'Not here.', 'Use', true],
         ['offer', 'Browser speech', BROWSER_OFFER.title, 'Turn on and use', false],
-        ['hub', 'Whisper', 'On this computer · ~500 MB · OuroborosHub', 'Find Whisper in Skills', false],
+        ['hub', 'Whisper', 'On this computer · ~500 MB · OuroborosHub', 'Find Whisper in Extensions', false],
     ], 'an offer that is already live is not offered twice; the browser path is the skill\'s own words');
     const installed = chooserOptions({ speech, installed: [{ name: 'whisper-voice', enabled: false }], location: LOCAL });
     assert.equal(installed.rows.at(-1).hint, 'Open Whisper in Skills', 'installed but off: its Skills entry');
@@ -69,7 +69,7 @@ test('a built-in engine this install has not installed is found in Browse, never
     const absent = { ...BROWSER_OFFER, installed: false };
     const speech = hubReading({ offers: [absent] });
     const [row] = chooserOptions({ speech, installed: [], location: LOCAL }).rows;
-    assert.deepEqual([row.kind, row.hint], ['offer', 'Find Browser speech in Skills']);
+    assert.deepEqual([row.kind, row.hint], ['offer', 'Find Browser speech in Extensions']);
     const opened = [];
     assert.equal(await chooseOption(row, { speech, open: (detail) => opened.push(detail) }), '');
     assert.deepEqual(opened, [{ query: 'browser_speech' }]);
@@ -91,12 +91,14 @@ test('the chooser sheet says why a chosen engine cannot dictate and turns Browse
             notice: (text, tone) => notices.push([text, tone]) });
         const menu = doc.body.querySelector('.voice-chooser');
         assert.equal(menu.getAttribute('role'), 'menu');
-        assert.deepEqual(menu.children.slice(0, 2).map((node) => node.textContent),
+        const content = menu.querySelectorAll('.voice-menu-head, .voice-menu-note, [role^="menuitem"], [data-voice-option]');
+        assert.deepEqual(content.slice(0, 2).map((node) => node.textContent),
             ['Choose how to dictate', 'Your chosen engine cannot dictate here: Not here.']);
-        const options = menu.querySelectorAll('[data-voice-option]');
-        assert.deepEqual(options.map((node) => node.dataset.voiceOption), ['browser_speech:speech', 'hub:whisper-voice'],
+        const options = content.slice(2);
+        assert.deepEqual(options.map((node) => [node.getAttribute('role'), node.dataset.voiceOption]),
+            [['menuitem', 'browser_speech:speech'], ['menuitem', 'hub:whisper-voice']],
             'a failed Skills read still offers the Browse search');
-        options[0].click();
+        options.find((node) => node.dataset.voiceOption === 'browser_speech:speech').click();
         await new Promise((resolve) => setTimeout(resolve, 0));
         assert.deepEqual(speech.calls, [['enable', 'browser_speech']]);
         assert.deepEqual(notices, [['Browser speech is on. Press the mic to dictate.', 'ok']]);

@@ -7,6 +7,7 @@ the real history endpoint over the same data root. No runtime, provider or Teleg
 from __future__ import annotations
 
 from tests import _dialogue as dialogue_test
+from tests._room_browser_shared import recording_chat_bridge as _host, serve_chat_history as _serve_history
 
 import json
 import os
@@ -32,40 +33,6 @@ def _evidence(tmp_path) -> Path:
     return out
 
 
-def _host(tmp_path, monkeypatch):
-    """The real bridge and send seam over a disposable data root; broadcast frames are kept."""
-    from supervisor import message_bus
-
-    (tmp_path / "logs").mkdir(exist_ok=True)
-    bridge = message_bus.LocalChatBridge({})
-    frames: list = []
-    bridge._broadcast_fn = frames.append
-    monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(message_bus, "_BRIDGE", bridge)
-    monkeypatch.setattr(message_bus, "get_bridge", lambda: bridge)
-    monkeypatch.setattr(message_bus, "publish_event", lambda *_a, **_k: None)
-    monkeypatch.setattr(message_bus, "load_state", lambda: {"owner_id": 7, "owner_chat_id": 1})
-    return bridge, frames
-
-
-def _serve_history(page, data_root):
-    """The real history endpoint over the same data root (Playwright's routes run in its loop)."""
-    from starlette.applications import Starlette
-    from starlette.routing import Route
-    from starlette.testclient import TestClient
-
-    from ouroboros.gateway.history import make_chat_history_endpoint
-
-    client = TestClient(Starlette(routes=[Route("/api/chat/history", make_chat_history_endpoint(data_root))]))
-
-    def history(route):
-        url = urlsplit(route.request.url)
-        result = client.get(url.path + ("?" + url.query if url.query else ""))
-        route.fulfill(status=result.status_code, content_type="application/json", body=result.content)
-
-    page.route("**/api/chat/history**", history)
-
-
 def _push(mounted, frames, start=0):
     for frame in frames[start:]:
         mounted["sockets"][-1].send(json.dumps(frame))
@@ -80,7 +47,7 @@ def test_unrelated_system_rows_keep_working_and_sending(subscription_ui, tmp_pat
     ui, out = subscription_ui, _evidence(tmp_path)
     page = ui["page"]
     _bridge, frames = _host(tmp_path, monkeypatch)
-    _serve_history(page, tmp_path)
+    _serve_history(page, tmp_path, setup.PREVIEW_SCOPE)
     status = page.locator("#page-chat #chat-status")
 
     mounted = mount_sidebar(ui, 1360, theme, False, ROOM, [activity("turn-main")])
@@ -165,7 +132,7 @@ def test_reworded_host_rows_live_and_after_reload(engine_ui, tmp_path, monkeypat
     bridge, frames = _host(tmp_path, monkeypatch)
     # Each run is its own install: the process-wide delivered-id memo must not dedupe it.
     monkeypatch.setattr(events_chat_delivery, "_DELIVERED_MESSAGE_IDS", deque(maxlen=256))
-    _serve_history(page, tmp_path)
+    _serve_history(page, tmp_path, setup.PREVIEW_SCOPE)
     sender = SimpleNamespace(DRIVE_ROOT=tmp_path, task_registry={}, RUNNING={},
                              send_with_budget=message_bus.send_with_budget, append_jsonl=lambda *_a: None,
                              load_state=lambda: {"owner_chat_id": 1})
@@ -234,11 +201,17 @@ def test_reworded_host_rows_live_and_after_reload(engine_ui, tmp_path, monkeypat
         page.get_by_text(shown, exact=False).first.wait_for(state="attached")
 
     # 5. A message saved into a running task's mailbox: a write, not a read receipt.
+    from ouroboros.chat_references import projection_fields
+
     page.locator("#chat-input").fill("Add the appendix too.")
     page.locator("#chat-send").click()
-    cmid = page.locator(".chat-bubble.user[data-client-message-id]").last.get_attribute("data-client-message-id")
-    message_bus.log_chat("in", 1, 7, "Add the appendix too.", source="web", client_message_id=cmid,
-                         drive_root=tmp_path)
+    pending = page.locator(".chat-bubble.user[data-client-message-id]").last
+    cmid, session = (pending.get_attribute(f"data-{key}") for key in ("client-message-id", "sender-session-id"))
+    row = message_bus.log_chat("in", 1, 7, "Add the appendix too.", source="web", client_message_id=cmid,
+                               sender_session_id=session, drive_root=tmp_path)
+    frames.append({"type": "chat", "role": "user", "content": row["text"], "ts": row["ts"], "chat_id": 1,
+                   "source": "web", "client_message_id": cmid, "sender_session_id": session,
+                   "ingress_accepted": True, **projection_fields(row)})
     _record_routing_receipt(bridge, sender, chat_id=1, client_message_id=cmid, action="mailbox_delivery",
                             target="t-docs", target_label="Docs task", status="delivered")
     _push(mounted, frames, sent)
@@ -310,7 +283,7 @@ def test_stop_response_reaches_card_from_real_endpoints(subscription_ui, tmp_pat
         monkeypatch.setattr("ouroboros.cancel_intents.request_cancel", fail_write)
     write_task_result(tmp_path, tid, "running", chat_id=1, result="Checking the report.")
     _host(tmp_path, monkeypatch)
-    _serve_history(page, tmp_path)
+    _serve_history(page, tmp_path, setup.PREVIEW_SCOPE)
     mounted = mount_sidebar(subscription_ui, width, theme, False, ROOM, [activity(tid)])
     if width < 700:
         page.locator('#primary-sidebar [data-nav-page="chat"]').click()
@@ -393,7 +366,7 @@ def test_selected_claim_bytes_render_without_renderer_normalization(subscription
     page = ui["page"]
     _bridge, frames = _host(tmp_path, monkeypatch)
     monkeypatch.setattr(events_chat_delivery, "_DELIVERED_MESSAGE_IDS", deque(maxlen=256))
-    _serve_history(page, tmp_path)
+    _serve_history(page, tmp_path, setup.PREVIEW_SCOPE)
     sender = SimpleNamespace(DRIVE_ROOT=tmp_path, task_registry={}, RUNNING={},
                              send_with_budget=message_bus.send_with_budget, append_jsonl=lambda *_a: None)
     mounted = mount_sidebar(ui, 1360, "light", False, ROOM, [])
@@ -428,7 +401,7 @@ def test_project_ingress_refusal_settles_only_its_own_sending(subscription_ui, t
     from supervisor import message_bus
 
     page = subscription_ui["page"]
-    _serve_history(page, tmp_path)
+    _serve_history(page, tmp_path, setup.PREVIEW_SCOPE)
     mounted = mount_sidebar(subscription_ui, 1360, "light", False, ROOM, [activity("main-other")])
     page.locator('.nav-project-row[data-project-id="p-fixture"]').click()
     prefix = "pchat-p-fixture"
@@ -475,7 +448,7 @@ def test_initialization_notice_kept_send_controls_are_room_and_message_scoped(su
         "view": {"name": "plan.pdf", "kind": "file", "mime": "application/pdf", "size": 4,
                  "available": True, "url": f"/api/files/download?upload={upload}"},
     }))
-    _serve_history(page, tmp_path)
+    _serve_history(page, tmp_path, setup.PREVIEW_SCOPE)
     # Main accepts non-Project chat ids too; a foreign room must be a known Project.
     foreign = dict(id="p-foreign", name="Foreign room", chat_id=99, lifecycle="active", visible_revision=0)
     mounted = mount_sidebar(subscription_ui, 1360, "light", False, [*ROOM, foreign], [])

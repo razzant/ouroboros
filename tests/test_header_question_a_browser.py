@@ -14,6 +14,7 @@ import pytest
 
 from tests import test_subscription_setup_browser as setup_browser
 from tests._shared import answer_projects
+from tests.settings_section_helpers import open_extensions
 
 subscription_ui = setup_browser.subscription_ui
 pytestmark = [pytest.mark.ui_browser]
@@ -57,7 +58,8 @@ def _seed(page):
         own = {'role': 'assistant', 'msg_type': 'quiz', 'task_id': 'task-sound', 'chat_id': 42, 'ts': BLOCK['asked_at'],
                'text': BLOCK['question'], 'quiz': {k: v for k, v in BLOCK.items() if k != 'question'}}
         rows = [own] if chat == '42' else [_pointer(BLOCK)]
-        route.fulfill(json={'messages': rows, 'progress': []})
+        route.fulfill(json={'messages': rows, 'progress': [], 'has_more': False, 'page_cursor': 'recent',
+                            'profile_scope': setup_browser.PREVIEW_SCOPE})
     page.route('**/api/chat/history*', history)
     page.route('**/api/tasks/task-sound', lambda r: r.fulfill(json={
         'task_id': 'task-sound', 'project_id': PROJECT['id'], 'owner_quiz': {BLOCK['quiz_id']: BLOCK},
@@ -221,7 +223,8 @@ def _seed_settled(page):
     """Main holds one question its own task asked, answered by the owner (history replays the settled card)."""
     _seed(page)
     page.unroute('**/api/chat/history*')
-    page.route('**/api/chat/history*', lambda r: r.fulfill(json={'progress': [], 'messages': [{
+    page.route('**/api/chat/history*', lambda r: r.fulfill(json={'progress': [], 'has_more': False, 'page_cursor': 'recent',
+                                                               'profile_scope': setup_browser.PREVIEW_SCOPE, 'messages': [{
         'role': 'assistant', 'msg_type': 'quiz', 'task_id': 'task-settled', 'chat_id': 1, 'ts': SETTLED['asked_at'],
         'text': SETTLED['question'], 'quiz': {k: v for k, v in SETTLED.items() if k != 'question'}}]}))
 
@@ -316,71 +319,132 @@ BAR = """name => {
     const box = el => { const r = el.getBoundingClientRect(); return {x: r.x, y: r.y, h: r.height, bottom: r.bottom, cy: r.y + r.height / 2}; };
     const page = document.querySelector('#page-' + name), header = page.querySelector('.app-page-header');
     const lead = header.querySelector('.app-page-lead');
-    const items = [...header.querySelectorAll('.app-page-lead [role=tab], .app-page-lead .files-crumb, .app-page-toolbar button')]
-        .filter(el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
+    const items = [...header.querySelectorAll('.app-page-lead [role=tab], .app-page-lead .files-crumb, .app-page-lead-title, .app-page-toolbar button')]
+        .filter(el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).clipPath !== 'inset(50%)');
     const hb = box(header);
     const hit = document.elementFromPoint(hb.x + header.clientWidth / 2, hb.bottom + 8);
     return {lead: !!lead?.children.length, attrs: [...header.attributes].map(a => a.name).filter(a => a.startsWith('data-')),
         height: hb.h, centres: items.map(el => Math.round(box(el).cy * 2) / 2), first: items[0] ? box(items[0]).x - hb.x : null,
-        under: !!page.querySelector('.app-page-tabs > *'), hitsPage: !!hit && !hit.closest('.app-page-header'),
+        under: [...page.querySelectorAll('.app-page-tabs > *')].some(el => el.getClientRects().length && !el.closest('[hidden]')), hitsPage: !!hit && !hit.closest('.app-page-header'),
         display: getComputedStyle(header).display};
 }"""
 
 
 def _goto(page, name):
-    page.locator(f'[data-nav-page="{name}"]').click()
+    if name == 'skills':
+        open_extensions(page)  # through Settings' door: it has no place in the rail (owner 24.11)
+    else:
+        page.locator(f'[data-nav-page="{name}"]').click()
     page.locator(f'#page-{name}').wait_for(state='visible')
     page.evaluate('() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))')
 
 
 def test_page_bars_hold_their_navigation_on_a_desk_and_keep_it_under_the_row_on_a_phone(engine_ui):
     engine = engine_ui['engine']
-    page = _open(engine_ui, 956, 801)
+    page = _open(engine_ui, 1087, 801)
     try:
-        bars = {}
-        for name in ('dashboard', 'skills', 'files'):
+        extensions = page.locator('#page-skills')
+        rail = extensions.get_by_role('navigation', name='Extensions')
+        installed = rail.locator('[data-extensions-open="installed"]')
+        refresh = extensions.locator('#skills-refresh')
+        for name in ('skills', 'files'):
             _goto(page, name)
-            bars[name] = page.evaluate(BAR, name)
-            bar = bars[name]
-            # Two ends on Main's line: the page's tabs or location at the start, its actions at the end.
+            bar = page.evaluate(BAR, name)
             assert bar['lead'] and 'data-lead' in bar['attrs'] and not bar['under'], (name, bar)
-            assert bar['height'] <= 56 and bar['centres'] and max(bar['centres']) - min(bar['centres']) <= 1, (name, bar)
-            assert abs(bar['centres'][0] - 25) <= 1 and abs(bar['first'] - 20) <= 1, (name, bar)
+            assert bar['height'] == 66 and bar['centres'] and max(bar['centres']) - min(bar['centres']) <= 1, (name, bar)
+            assert abs(bar['centres'][0] - 33) <= 1, (name, bar)
+            if name == 'files':
+                assert abs(bar['first'] - 20) <= 1, bar  # the folder path starts the band
+            else:
+                assert rail.locator('.section-row-title').all_inner_texts() == ['Skills', 'MCP servers', 'Browse', 'Sources']
+                assert installed.is_visible() and installed.get_attribute('aria-current') == 'page'
+                assert extensions.get_by_role('tablist').count() == 0
+                assert extensions.locator('#skills-pane-installed').is_visible()
+                assert refresh.is_visible()
+                end = refresh.evaluate("""el => el.closest('.app-page-header').getBoundingClientRect().right
+                    - el.getBoundingClientRect().right""")
+                assert abs(end - 20) <= 1, end  # the page action ends the band beside the rail
             # The strip lends its shadows room below the bar but never takes a press meant for the page.
             assert bar['hitsPage'], (name, bar)
-            setup_browser.capture(page, f'bar-a-{name}-{engine}-956')
-        # Settings keeps no navigation in its bar: Back is the first row of each page, so its header stays empty.
+            setup_browser.capture(page, f'bar-a-{name}-{engine}-1087')
+        # Settings keeps Search in the band; its selected list row names the page.
         _goto(page, 'settings')
-        assert 'data-empty' in page.evaluate(BAR, 'settings')['attrs']
-        # The macOS window: the bar is the band, its controls centred on it; an empty header (Widgets) is only the
-        # window's handle over the page, and the page's first card sits one inset (not two) under the band.
+        settings_bar = page.evaluate(BAR, 'settings')
+        assert settings_bar['lead'] and 'data-lead' in settings_bar['attrs'] and 'data-empty' not in settings_bar['attrs']
+        assert settings_bar['height'] == 66, settings_bar
+        # The macOS window: the bar is the band, its controls centred on it; Widgets' band holds its name (owner
+        # 27.11.2026), and the page's first card sits one inset (not two) under the band.
+        for top in (66, 52, 33):
+            _band(page, top)
+            for name in ('skills', 'files'):
+                _goto(page, name)
+                native = page.evaluate(BAR, name)
+                assert native['height'] == top and all(abs(c - top / 2) <= 1 for c in native['centres']), (top, name, native)
         _band(page)
+        page.set_viewport_size({'width': 1280, 'height': 801})
         _goto(page, 'dashboard')
+        page.locator('#page-dashboard [data-dashboard-tab="costs"]').click()
         dashboard_band = page.evaluate(BAR, 'dashboard')
-        assert dashboard_band['height'] == 52 and abs(dashboard_band['centres'][0] - 26) <= 1, dashboard_band
+        assert dashboard_band['height'] == 52 and dashboard_band['centres'] == [], dashboard_band
         _goto(page, 'widgets')
         page.locator('.widgets-card').first.wait_for()
         widgets = page.evaluate("""() => ({bar: document.querySelector('#page-widgets .app-page-header').getBoundingClientRect().height,
             empty: document.querySelector('#page-widgets .app-page-header').hasAttribute('data-empty'),
+            name: document.querySelector('#page-widgets .app-page-title').getBoundingClientRect().width,
             card: document.querySelector('.widgets-card').getBoundingClientRect().top,
             margin: getComputedStyle(document.querySelector('#widgets-list')).marginTop})""")
-        assert widgets['empty'] and widgets['bar'] == 52 and widgets['margin'] == '0px', widgets
+        assert not widgets['empty'] and widgets['name'] > 1 and widgets['bar'] == 52 and widgets['margin'] == '0px', widgets
         assert abs(widgets['card'] - (52 + 16)) <= 1, widgets
         setup_browser.capture(page, f'bar-a-widgets-band-{engine}-956')
-        # A phone: the same nodes go back under the row, focus and identity kept; the desk takes them back.
+        # The Dashboard's vertical list keeps its nodes and focus through a resize. On a phone a row opens a
+        # page level; its header's Back returns to that same row. On a desk the list stands beside the page.
         _goto(page, 'dashboard')
-        page.evaluate("window.__strip = document.querySelector('#page-dashboard .app-tab-strip')")
+        page.evaluate("window.__strip = document.querySelector('#page-dashboard [role=tablist]')")
+        assert page.locator('#page-dashboard [role=tablist]').get_attribute('aria-orientation') == 'vertical'
+        assert page.locator('#page-dashboard [data-dashboard-tab]').count() == 7
+        page.locator('#page-dashboard [data-dashboard-tab="costs"]').click()
         page.locator('#page-dashboard [data-dashboard-tab="costs"]').focus()
         page.set_viewport_size({'width': 390, 'height': 844})
         page.wait_for_function("document.documentElement.dataset.layout === 'stack'")
         phone = page.evaluate(BAR, 'dashboard')
-        assert phone['under'] and not phone['lead'] and 'data-lead' not in phone['attrs'] and phone['height'] <= 56, phone
-        assert page.evaluate("""() => document.querySelector('#page-dashboard .app-page-tabs .app-tab-strip') === window.__strip
+        # One row whose controls stand 18px below a browser's top: 18 + 44 + the row's 5px foot.
+        assert not phone['under'] and phone['height'] <= 67, phone
+        # Residual guarantee: a chosen page survives narrowing. Return once to reach the retained list.
+        assert page.locator('#page-costs').is_visible()
+        page.locator('#page-dashboard .app-page-header [data-shell-back]').click()
+        assert page.evaluate("""() => document.querySelector('#page-dashboard .dashboard-rail [role=tablist]') === window.__strip
             && document.activeElement?.dataset.dashboardTab === 'costs'""")
+        page.locator('#page-dashboard [data-dashboard-tab="costs"]').click()
+        page.locator('#page-costs').wait_for(state='visible')
+        assert page.locator('#page-dashboard .app-page-header [data-dashboard-lead-name]').inner_text() == 'Costs'
+        assert page.evaluate(BAR, 'dashboard')['height'] <= 67
+        page.locator('#page-dashboard .app-page-header [data-shell-back]').click()
+        assert page.evaluate("document.activeElement?.dataset.dashboardTab === 'costs'")
         setup_browser.capture(page, f'bar-a-dashboard-{engine}-390')
-        page.set_viewport_size({'width': 956, 'height': 801})
+        page.set_viewport_size({'width': 1280, 'height': 801})
         page.wait_for_function("document.documentElement.dataset.layout === 'docked'")
-        assert page.evaluate("document.querySelector('#page-dashboard .app-page-lead .app-tab-strip') === window.__strip")
+        assert page.evaluate("document.querySelector('#page-dashboard .dashboard-rail [role=tablist]') === window.__strip")
+        assert page.locator('#page-costs').is_visible()
+        assert page.locator('#page-dashboard [role=tablist]').is_visible()
+
+        # Extensions by its own address, so no return to Settings stands under its levels (its sidebar row is gone,
+        # owner 24.11; entered through Settings' door it would be that jump's level).
+        page.evaluate("location.hash = 'skills'")
+        page.reload()  # the address is read when the page loads
+        extensions.wait_for(state='visible')
+        page.set_viewport_size({'width': 390, 'height': 844})
+        back = extensions.get_by_role('button', name='Back to Extensions', exact=True)
+        back.click()
+        installed.wait_for()
+        header = extensions.locator('.app-page-header')
+        band = header.bounding_box()
+        assert rail.bounding_box()['y'] >= band['y'] + band['height'] - 1
+        assert extensions.locator('#skills-pane-installed').is_hidden()
+        installed.click()
+        assert rail.is_hidden() and extensions.locator('#skills-pane-installed').is_visible()
+        assert header.get_by_role('heading', name='Skills', exact=True).is_visible()
+        assert back.is_visible() and refresh.is_visible()
+        assert page.evaluate(BAR, 'skills')['height'] <= 67
     finally:
         page.close()
 
@@ -414,12 +478,12 @@ BOARD_EDGES = """() => {
     const page = document.querySelector('#page-widgets'), band = page.querySelector('.app-page-header');
     const list = page.querySelector('.widgets-scroll'), style = getComputedStyle(list);
     const b = band.getBoundingClientRect(), l = list.getBoundingClientRect();
-    // Every point of the band across the board lands on the window's handle, never on a card or its frame, even
-    // while a card passes under it.
+    // Every point of the band across the board lands on the band (the window's handle, its name), never on a card or
+    // its frame: the board starts under it.
     const missed = [];
     for (let y = b.top + 1; y < b.bottom; y += 10) for (let x = l.left + 1; x < l.right; x += 20) {
         const hit = document.elementFromPoint(x, y);
-        if (hit !== band) missed.push([x, y, hit ? hit.className || hit.tagName : '']);
+        if (!band.contains(hit)) missed.push([x, y, hit ? hit.className || hit.tagName : '']);
     }
     const under = [...page.querySelectorAll('.widgets-card')].some((c) => {
         const r = c.getBoundingClientRect(); return r.top < b.bottom && r.bottom > b.top; });
@@ -433,13 +497,12 @@ BOARD_EDGES = """() => {
 
 
 @pytest.mark.parametrize('theme', ['light', 'dark'])
-def test_the_widgets_board_scrolls_with_crisp_edges_under_its_plain_band(engine_ui, theme):
+def test_the_widgets_board_scrolls_with_crisp_edges_under_its_named_band(engine_ui, theme):
     """The owner's window (1100 × 750, macOS band): scrolled, the board's live cards keep crisp edges where the list
-    cuts them, with no fade (DESIGN "Widgets board"), while other scroll bodies keep `.scroll-fade-y`. The band is
-    the window's, not a row of the page (owner 22.10: the empty strip cut the board): the board starts at the window's
-    top edge, its first row below the band, scrolled cards pass under the band, and a press anywhere in the band still
-    lands on the window's handle. A frame the owner keeps running is the same frame, never reloaded, across
-    scrolling, another page and a phone width."""
+    cuts them, with no fade (DESIGN "Widgets board"), while other scroll bodies keep `.scroll-fade-y`. The band holds
+    the place's name (owner 27.11.2026, place-name A), so the board starts under it and its cards stop at its edge,
+    crisp; a press anywhere in the band lands on the band (the window's handle), never on a card. A frame the owner
+    keeps running is the same frame, never reloaded, across scrolling, another page and a phone width."""
     engine = engine_ui['engine']
     settle = '() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))'
     loads = []
@@ -471,16 +534,24 @@ def test_the_widgets_board_scrolls_with_crisp_edges_under_its_plain_band(engine_
         setup_browser.capture(page, f'widgets-board-scrolled-{engine}-{theme}-1100')
         assert edges['scrolled'] == 300 and edges['room'] > 300, edges
         assert edges['mask'] in (None, 'none') and edges['webkitMask'] in (None, 'none'), 'no fade over the cards'
-        assert edges['empty'] and edges['band'] == 52 and edges['listTop'] == 0 and edges['cursor'] == 'auto', edges
-        assert edges['padTop'] >= 52 + 16 - 0.5 and edges['under'], edges
+        assert not edges['empty'] and edges['band'] == 52 and edges['listTop'] == 52 and edges['cursor'] == 'auto', edges
+        # A scrolled card reaches under the band only as clipped geometry: no point of the band lands on it (missed).
+        assert abs(edges['padTop'] - 16) <= 0.5 and edges['under'], edges
         assert not edges['missed'] and edges['frame'] and edges['page'] <= 0, edges
-        # A dragged card: the band lets the pointer through to the board's top edge, where the engine scrolls a drag
-        # upward, and is the window's handle again once the card is dropped.
-        through = """dragging => { const card = document.querySelector('#widgets-list .widgets-card');
-            card.toggleAttribute('data-widget-lifted', dragging); const l = document.querySelector('#page-widgets .widgets-scroll');
-            return Boolean(document.elementFromPoint(l.getBoundingClientRect().left + 40, 10)?.closest('.widgets-scroll')); }"""
-        assert page.evaluate(through, True), 'a drag reaches the board under the band'
-        assert not page.evaluate(through, False), 'at rest the band is the handle'
+        # A card carried up into the named band still scrolls the board under it (widget_reorder.js reads the
+        # scroller's box, the press holds the pointer), up to the board's top, and is dropped back unsaved by Escape.
+        head = page.locator('#widgets-list .widgets-card-head').nth(2)
+        head.scroll_into_view_if_needed()
+        page.locator('#page-widgets .widgets-scroll').evaluate("el => { el.scrollTop += 200; }")
+        box = head.bounding_box()
+        page.mouse.move(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)
+        page.mouse.down()
+        page.mouse.move(box['x'] + box['width'] / 2, 300, steps=8)
+        page.mouse.move(box['x'] + box['width'] / 2, 20, steps=12)
+        page.wait_for_function("document.querySelector('#page-widgets .widgets-scroll').scrollTop === 0", timeout=8000)
+        assert page.locator('#widgets-list [data-widget-lifted]').count() == 1, 'the card is still carried at the top'
+        page.keyboard.press('Escape')
+        page.mouse.up()
         # Another page's scroll body keeps the shared fade.
         _goto(page, 'settings')
         settings = page.locator('#page-settings [data-settings-home]').element_handle()  # the home is the scroll body
@@ -541,6 +612,16 @@ def _location(page, names):
     page.evaluate('() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))')
 
 
+# The last separator wholly in the location's view, and whether a pointer there lands on the location.
+SEPARATOR = """() => { const strip = document.querySelector('#page-files .app-page-lead > .files-breadcrumb');
+    const box = strip.getBoundingClientRect();
+    const r = [...strip.querySelectorAll('.files-crumb-sep')].map(n => n.getBoundingClientRect())
+        .filter(b => b.width > 0 && b.left >= box.left && b.right <= box.right).at(-1);
+    if (!r) return null;
+    const x = r.left + r.width / 2, y = r.top + r.height / 2;
+    return { x, y, hit: strip.contains(document.elementFromPoint(x, y)) }; }"""
+
+
 @pytest.mark.parametrize('width', [720, 1060])
 def test_files_location_keeps_every_folder_reachable_in_the_bar(engine_ui, width):
     # The bar is one row, so a location longer than its start scrolls there, as a tab strip does: it rests at its
@@ -555,14 +636,21 @@ def test_files_location_keeps_every_folder_reachable_in_the_bar(engine_ui, width
             rest = page.evaluate(LOCATION)
             print(json.dumps({'files_location': rest, 'kind': kind, 'engine': engine, 'width': width}))
             setup_browser.capture(page, f'files-location-{kind}-{engine}-{width}')
-            assert rest['names'] == names and rest['bar'] <= 56 and rest['page'] <= 0, rest
+            assert rest['names'] == names and rest['bar'] == 66 and rest['page'] <= 0, rest
             assert rest['seen'][-1] and rest['current'] <= rest['view'] + 0.5, 'the folder you are in, whole in view'
             assert not rest['cut'] or rest['ellipsis'] == 'ellipsis', rest
             if rest['hidden'] > 1:
                 assert rest['overflow'] in ('auto', 'scroll') and rest['fades'] == ['data-scroll-start'], rest
-            # A sideways wheel (a trackpad's swipe) scrolls the location to its start and back.
+            # A sideways wheel (a trackpad's swipe) scrolls the location to its start and back, from a separator as from
+            # a name: the band passes other presses to the list, but a location that scrolls takes the pointer whole.
             trail = page.locator('#page-files .app-page-lead > .files-breadcrumb')
-            trail.hover()
+            sep = page.evaluate(SEPARATOR)
+            if rest['hidden'] > 1:
+                assert sep and sep['hit'], ('a wheel on a separator reaches the location', sep)
+            if sep:
+                page.mouse.move(sep['x'], sep['y'])
+            else:
+                trail.hover()
             page.mouse.wheel(-4000, 0)
             page.wait_for_function("el => el.scrollLeft <= 1", arg=trail.element_handle())
             page.wait_for_function(f"() => ({LOCATION})().seen[0]")
@@ -584,30 +672,32 @@ def test_files_location_keeps_every_folder_reachable_in_the_bar(engine_ui, width
 
 @pytest.mark.parametrize('theme', ['light', 'dark'])
 def test_files_navigation_and_actions_survive_sidebar_resizing(engine_ui, theme):
-    """A docked 720px window can leave only 160px for Files; use its real resize handle."""
+    """A docked 720px window keeps Files' 320px floor during and after a drag; use its real resize handle."""
     page = _open(engine_ui, 720, 801)
     engine = engine_ui['engine']
     try:
-        page.evaluate("""theme => { document.documentElement.dataset.theme = theme;
-            document.documentElement.style.setProperty('--sidebar-width', '180px'); }""", theme)
+        page.evaluate("theme => { document.documentElement.dataset.theme = theme; }", theme)
         _goto(page, 'files')
         _location(page, DEEP)
         page.evaluate("""() => { window.__filesNodes = ['files-breadcrumb', 'files-new-file', 'files-new-dir']
             .map(id => document.getElementById(id)); document.getElementById('files-new-file').focus(); }""")
         handle = page.locator('#primary-sidebar > .resize-handle').bounding_box()
         start_x = handle['x'] + handle['width'] / 2
+        # Owner 14.11; DESIGN "Resizing": drag from the shown box, within the sidebar and room's bounds
+        # (8f5ea4856). Probe just above the room's floor during the drag, then overshoot the sidebar's cap.
+        start_width = page.locator('#primary-sidebar').bounding_box()['width']
         page.mouse.move(start_x, handle['y'] + handle['height'] / 2)
         page.mouse.down()
         # Check during the drag as well as after release, without a window resize event.
-        page.mouse.move(start_x + 545 - 180, handle['y'] + handle['height'] / 2, steps=12)
-        page.wait_for_function("Math.round(document.getElementById('content').getBoundingClientRect().width) === 175")
+        page.mouse.move(start_x + 385 - start_width, handle['y'] + handle['height'] / 2, steps=12)
+        page.wait_for_function("Math.round(document.getElementById('content').getBoundingClientRect().width) === 335")
         page.evaluate('() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))')
         setup_browser.capture(page, f'files-sidebar-drag-{engine}-{theme}')
-        assert page.locator('#files-breadcrumb').evaluate("el => el.closest('.files-browser-header') !== null")
+        assert page.locator('#files-breadcrumb').evaluate("el => el.closest('.app-page-lead') !== null")
         assert page.evaluate("document.activeElement === window.__filesNodes[1]")
-        page.mouse.move(start_x + 560 - 180, handle['y'] + handle['height'] / 2)
+        page.mouse.move(start_x + 560 - start_width, handle['y'] + handle['height'] / 2)
         page.mouse.up()
-        page.wait_for_function("Math.round(document.getElementById('content').getBoundingClientRect().width) === 160")
+        page.wait_for_function("Math.round(document.getElementById('content').getBoundingClientRect().width) === 320")
         # Reveal Paste through the real file menu, making the action group wider than the available column.
         page.locator('#files-list .files-entry').filter(has_text='notes.md').click(button='right')
         page.locator('#files-context-menu [data-action="copy"]').click()
@@ -618,12 +708,12 @@ def test_files_navigation_and_actions_survive_sidebar_resizing(engine_ui, theme)
             control.scroll_into_view_if_needed()
             assert control.evaluate("""el => { const r = el.getBoundingClientRect(), content = document.getElementById('content').getBoundingClientRect();
                 const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
-                return r.width > 0 && r.left >= content.left && r.right <= content.right + 1 && (hit === el || el.contains(hit)); }""")
+                return r.width > 0 && r.left >= content.left && r.right <= content.right + 1 && (hit === el || el.contains(hit)); }"""), control.evaluate("el => ({box: el.getBoundingClientRect().toJSON(), html: el.outerHTML})")
             control.click(trial=True)
             measured.append({'name': control.inner_text(), 'box': control.bounding_box()})
-        print(json.dumps({'files_narrow_controls': measured, 'engine': engine, 'theme': theme, 'content_width': 160}))
+        print(json.dumps({'files_narrow_controls': measured, 'engine': engine, 'theme': theme, 'content_width': 320}))
         assert page.evaluate('document.scrollingElement.scrollWidth <= innerWidth')
-        assert page.locator('#page-files .app-page-header').get_by_role('heading', name='Files', exact=True).count() == 1
+        assert page.locator('#page-files .app-page-title').evaluate("el => getComputedStyle(el).clipPath === 'inset(50%)'")
         page.locator('#files-new-file').scroll_into_view_if_needed()
         setup_browser.capture(page, f'files-sidebar-narrow-{engine}-{theme}')
         page.locator('#files-new-file').click()
@@ -647,7 +737,7 @@ def test_files_navigation_and_actions_survive_sidebar_resizing(engine_ui, theme)
         assert page.locator('.files-editor').input_value() == 'Draft kept while the sidebar and window change width.'
         # Back to the list, where `+ File` is shown: the same nodes and a focused action keep their place through the
         # same two moves.
-        page.locator('[data-files-back]').click()
+        page.locator('[data-shell-back]').click()
         page.locator('#files-new-file').focus()
         widen_then_phone()
         assert kept('window.__filesNodes[1]')
@@ -657,8 +747,9 @@ def test_files_navigation_and_actions_survive_sidebar_resizing(engine_ui, theme)
 
 
 @pytest.mark.parametrize('theme', ['light', 'dark'])
-def test_skills_tabs_and_existing_toolbar_survive_a_narrow_content_column(engine_ui, theme):
-    """Existing toolbar actions compete with navigation just like Files' moved actions."""
+def test_extensions_pages_and_existing_toolbar_survive_a_narrow_content_column(engine_ui, theme):
+    """Extensions (the place whose id stays `skills`): the skill view's actions end the band and stay inside the content
+    column when a sidebar drag narrows it; its pages are the list's rows, never tabs, and each row still opens its page."""
     page = _open(engine_ui, 720, 801)
     try:
         page.unroute('**/api/extensions')
@@ -669,32 +760,58 @@ def test_skills_tabs_and_existing_toolbar_survive_a_narrow_content_column(engine
              'update_available': {'digest': str(i) * 64, 'version': '2'}}} for i in (1, 2)], 'live': {}}))
         page.evaluate("theme => document.documentElement.dataset.theme = theme", theme)
         _goto(page, 'skills')
+        page.evaluate("() => window.dispatchEvent(new CustomEvent('ouro:open-skills', { detail: { skill: 'update-1' } }))")
         page.locator('#skills-update-all').wait_for()
-        page.evaluate("window.__skillsTabs = document.querySelector('#page-skills .app-tab-strip')")
-        page.locator('#page-skills [data-tab="installed"]').focus()
+        assert page.locator('#page-skills [role="tab"]').count() == 0
+        page.evaluate("window.__skillsViews = document.querySelector('[data-extensions-views]')")
         handle = page.locator('#primary-sidebar > .resize-handle').bounding_box()
         page.mouse.move(handle['x'] + handle['width'] / 2, handle['y'] + handle['height'] / 2)
         page.mouse.down()
         page.mouse.move(558, handle['y'] + handle['height'] / 2, steps=12)
         page.mouse.up()
-        page.wait_for_function("document.querySelector('#page-skills .app-page-header').hasAttribute('data-narrow')")
-        assert page.locator('#page-skills .app-page-header').get_by_role('heading', name='Skills', exact=True).count() == 1
-        strip = page.locator('#page-skills .app-page-tabs .app-tab-strip')
-        assert strip.evaluate('el => el === window.__skillsTabs && el.clientWidth > 80')
-        assert page.evaluate("document.activeElement.dataset.tab === 'installed'")
+        page.wait_for_function("document.getElementById('content').clientWidth === 320")
+        assert page.locator('#page-skills .app-page-title').evaluate("el => getComputedStyle(el).clipPath === 'inset(50%)'")
+        assert page.locator('[data-extensions-views]').evaluate('el => el === window.__skillsViews')
         for selector in ('#skills-update-all', '#skills-refresh'):
             button = page.locator(selector)
+            button.scroll_into_view_if_needed()
             assert button.evaluate("el => { const r=el.getBoundingClientRect(), c=document.getElementById('content').getBoundingClientRect(); return r.left >= c.left && r.right <= c.right; }")
             button.click(trial=True)
-        setup_browser.capture(page, f'skills-sidebar-narrow-{engine_ui["engine"]}-{theme}')
-        for name in ('sources', 'browse', 'installed'):
-            button = strip.locator(f'[data-tab="{name}"]')
-            button.click()
-            assert button.get_attribute('aria-selected') == 'true'
+        setup_browser.capture(page, f'extensions-sidebar-narrow-{engine_ui["engine"]}-{theme}')
+        for name, pane in (('sources', '#skills-pane-sources'), ('browse', '#skills-pane-browse'), ('installed', '#skills-pane-installed')):
+            row = page.locator(f'#page-skills [data-extensions-open="{name}"]')
+            if not row.is_visible():  # one column: Back returns to the list, whose row opens the page
+                page.locator('#page-skills [data-shell-back]').click()
+            row.click()
+            page.locator(pane).wait_for(state='visible')
         page.set_viewport_size({'width': 1280, 'height': 801})
-        page.wait_for_function("document.querySelector('#page-skills .app-page-header').hasAttribute('data-lead')")
-        assert page.locator('#page-skills .app-page-lead .app-tab-strip').evaluate('el => el === window.__skillsTabs')
+        page.wait_for_function("document.querySelector('#page-skills .extensions-shell').dataset.sectionView === 'page'")
+        assert page.locator('#page-skills [data-extensions-open="installed"]').get_attribute('aria-current') == 'page'
         assert page.evaluate('document.scrollingElement.scrollWidth <= innerWidth')
+        # The page column keeps a single round return and the existing toolbar, above/below 40rem.
+        for column in (488, 733):
+            page.set_viewport_size({'width': column + 297 + 40, 'height': 801})  # the column, its border and the rail's 40px
+            page.evaluate("document.documentElement.style.setProperty('--sidebar-width', '296px')")
+            _goto(page, 'settings')
+            page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+            assert page.evaluate("() => window.__ouroSettings.open('installed', { opener: document.querySelector('#page-settings [data-settings-open=\"page:skills\"]') })") is not False
+            page.locator('#page-skills [data-extensions-rail]').wait_for(state='visible' if column >= 640 else 'hidden')
+            page.locator('#skills-pane-installed').wait_for(state='visible')
+            lead = page.locator('#page-skills [data-shell-back]')
+            assert lead.get_attribute('aria-label') == lead.get_attribute('title') == 'Back to Settings'
+            # A return to another place names it (owner 27.11.2026): `‹ Settings`, then the page's own name, one line.
+            named = lead.evaluate("""n => ({words: n.querySelector('.shell-back-label')?.innerText.trim() || '',
+                wide: n.offsetWidth > n.offsetHeight, name: n.closest('.section-lead-page')
+                    .querySelector('[data-extensions-lead-name]').getBoundingClientRect().width})""")
+            assert named['words'] == 'Settings' and named['wide'] and named['name'] > 1, (column, named)
+            assert page.locator('#page-skills [data-shell-back]:visible').count() == 1
+            for selector in ('#skills-update-all', '#skills-refresh'):
+                button = page.locator(selector)
+                assert button.evaluate("el => { const r=el.getBoundingClientRect(), c=document.getElementById('content').getBoundingClientRect(); return r.left >= c.left && r.right <= c.right; }")
+                button.click(trial=True)
+            assert page.locator('#page-skills [role="tab"]').count() == 0
+            lead.click()
+            page.locator('#page-settings.active').wait_for(state='visible')
     finally:
         page.close()
 
@@ -732,7 +849,8 @@ def _seed_answered(page):
         'sha': 'browser-fixture', 'supervisor_ready': True, 'active_chat_activities': [], 'projects': [],
         'project_chat_ids': [], 'current_questions': [], 'current_questions_complete': True,
         'main_attention': [], 'main_attention_complete': True}))
-    page.route('**/api/chat/history*', lambda r: r.fulfill(json={'messages': [row(ANSWERED), row(WORDS)], 'progress': []}))
+    page.route('**/api/chat/history*', lambda r: r.fulfill(json={'messages': [row(ANSWERED), row(WORDS)], 'progress': [], 'has_more': False,
+                                                               'page_cursor': 'recent', 'profile_scope': setup_browser.PREVIEW_SCOPE}))
     page.route('**/api/tasks/task-sqlite', lambda r: r.fulfill(json={
         'task_id': 'task-sqlite', 'owner_quiz': {ANSWERED['quiz_id']: ANSWERED, WORDS['quiz_id']: WORDS}}))
 
@@ -767,5 +885,244 @@ def test_answered_question_keeps_its_choice_and_words_after_reload_without_the_h
         page.locator('#chat-messages .chat-quiz-card[data-quiz-id="q-chosen"]').evaluate(
             "el => el.scrollIntoView({block: 'center'})")
         setup_browser.capture(page, f'question-answered-{engine_ui["engine"]}-{width}-{theme}')
+    finally:
+        page.close()
+
+
+# What a header paints after a return: its Back's form, whether the destination's words show, the page's own name and
+# controls. `root` is the header; `name` its own title.
+RETURN_PAINT = """([root, name, control]) => {
+    const header = document.querySelector(root), back = header.querySelector('[data-shell-back]');
+    const box = (el) => { if (!el || !el.getClientRects().length) return null; const r = el.getBoundingClientRect(); return {x: r.x, w: r.width, h: r.height, right: r.right}; };
+    const words = back.querySelector('.shell-back-label');
+    const title = header.querySelector(name), act = control ? header.querySelector(control) : null;
+    const actBox = box(act);
+    return {back: box(back), words: words && getComputedStyle(words).display !== 'none' ? words.textContent : '',
+        wordsW: words && getComputedStyle(words).display !== 'none' ? words.getBoundingClientRect().width : 0,
+        title: box(title), titleWhole: title ? title.scrollWidth <= title.clientWidth + 0.5 : null, control: actBox,
+        right: header.getBoundingClientRect().right};
+}"""
+BETA = {**PROJECT, 'id': 'proj-beta', 'name': 'Beta', 'chat_id': 43}
+LONG_TOO = {**PROJECT, 'id': 'proj-long-too', 'name': 'Review the sidebar navigation and keyboard shortcuts for accessibility', 'chat_id': 45}
+NAMED_SETTINGS = {**PROJECT, 'id': 'proj-settings', 'name': 'Settings', 'chat_id': 44}
+ROOMS = [PROJECT, BETA, LONG_TOO, NAMED_SETTINGS]
+
+
+def _two_projects(page):
+    _seed(page)
+    page.route('**/api/projects', lambda r: r.fulfill(json={'projects': ROOMS}))
+    page.route('**/api/projects?id=*', lambda r: answer_projects(r, ROOMS))
+
+
+def _project(page, project):
+    page.evaluate("p => window.dispatchEvent(new CustomEvent('ouro:project-created', {detail: {project: p}}))", project)
+    page.wait_for_function("name => document.querySelector('.project-panel.open #project-panel-title')?.textContent === name",
+                           arg=project['name'])
+
+
+def test_a_named_return_yields_to_the_pages_own_name_and_controls(engine_ui):
+    """A return from a long-named Project (owner 27.11.2026: the return names where it leads; the page's own name and
+    controls win): on each side of the header's own width, for a section page (Dashboard › Logs, its filters and
+    Clear), a name-only header (Circles) and a room header (a Project opened from it), which Back form paints, whether
+    the destination's words show, and that the page's own name stays whole and its controls stay in the window."""
+    page = _open(engine_ui, 1280, 801, seed=_two_projects)
+    try:
+        _band(page, 66)
+        seen = {}
+        settle = '() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))'
+
+        def from_long_project(event, wait):
+            # A fresh start each time: Main by its sidebar row (a sidebar choice clears every return), the long Project.
+            page.locator('[data-nav-page="chat"]').click()
+            _project(page, PROJECT)
+            page.evaluate(event)
+            page.wait_for_function(wait)
+            page.evaluate(settle)
+
+        for width, sidebar in ((1280, ''), (1110, ''), (860, '600px')):  # the last: the room's 320px minimum column
+            page.set_viewport_size({'width': width, 'height': 801})
+            page.evaluate("w => w ? document.documentElement.style.setProperty('--sidebar-width', w) : null", sidebar)
+            from_long_project("() => window.dispatchEvent(new CustomEvent('ouro:open-dashboard', {detail: {tab: 'logs'}}))",
+                              "() => document.querySelector('#page-dashboard.active [data-shell-back]')")
+            logs = page.evaluate(RETURN_PAINT, ['#page-dashboard > .app-page-header', '[data-dashboard-lead-name]', '.logs-kinds button'])
+            logs['filters'] = page.evaluate("() => document.querySelector('#page-dashboard .logs-kinds').getBoundingClientRect().width")
+            logs['clear'] = page.evaluate("() => document.querySelector('#page-dashboard .logs-clear-list').getBoundingClientRect().right")
+            logs['content'] = page.evaluate("() => document.getElementById('content').getBoundingClientRect().width")
+            from_long_project("() => window.dispatchEvent(new CustomEvent('ouro:open-circles'))",
+                              "() => document.querySelector('#page-circles.active [data-shell-back]')")
+            circles = page.evaluate(RETURN_PAINT, ['#page-circles > .app-page-header', '.app-page-title', '.app-page-toolbar button'])
+            from_long_project(f"() => window.dispatchEvent(new CustomEvent('ouro:open-project', {{detail: {{project: {json.dumps(BETA)}}}}}))",
+                              "() => document.querySelector('.project-panel.open #project-panel-title')?.textContent === 'Beta'")
+            room = page.evaluate(RETURN_PAINT, ['.project-panel.open .project-panel-bar', '#project-panel-title', '[data-chat-command="panic"]'])
+            from_long_project("() => window.dispatchEvent(new CustomEvent('ouro:open-skills', {detail: {skill: 'fixture'}}))",
+                              "() => document.querySelector('#page-skills.active [data-shell-back]')")
+            skills = page.evaluate(RETURN_PAINT, ['#page-skills > .app-page-header', '[data-extensions-lead-name]', '#skills-refresh'])
+            # The page's own controls stay one line each beside the return (they never wrap because of it).
+            skills['wrapped'] = page.evaluate("""() => [...document.querySelectorAll('#page-skills > .app-page-header .extensions-toolbar button')]
+                .filter((b) => b.getClientRects().length && b.getBoundingClientRect().height > 31).map((b) => b.id)""")
+            seen[width] = {'logs': logs, 'circles': circles, 'room': room, 'skills': skills}
+        # Long names on both sides in a room bar at the widths around its threshold (a 1600 px window): once the panel
+        # has settled, Back's centre is Back's, it never overlaps the opened room's name, it is the round arrow or a
+        # capsule whose word reads, and a click on its centre returns to the first room.
+        page.set_viewport_size({'width': 1600, 'height': 801})
+        page.evaluate("() => document.documentElement.style.removeProperty('--sidebar-width')")
+        for panel in (670, 675, 700, 760):
+            page.evaluate("w => document.documentElement.style.setProperty('--project-panel-width', w + 'px')", panel)
+            from_long_project(f"() => window.dispatchEvent(new CustomEvent('ouro:open-project', {{detail: {{project: {json.dumps(LONG_TOO)}}}}}))",
+                              f"() => document.querySelector('.project-panel.open #project-panel-title')?.textContent === {json.dumps(LONG_TOO['name'])}")
+            page.wait_for_function("() => document.getAnimations().every((a) => a.playState !== 'running' || a.effect?.getComputedTiming?.().iterations === Infinity)")
+            page.evaluate(settle)
+            paint = page.evaluate(RETURN_PAINT, ['.project-panel.open .project-panel-bar', '#project-panel-title', '[data-chat-command="panic"]'])
+            paint['centre'] = page.evaluate("""() => { const b = document.querySelector('.project-panel.open [data-shell-back]').getBoundingClientRect();
+                const x = b.left + b.width / 2, y = b.top + b.height / 2;
+                return {x, y, mine: Boolean(document.elementFromPoint(x, y)?.closest('[data-shell-back]'))}; }""")
+            seen[f'room-{panel}'] = paint
+            page.mouse.click(paint['centre']['x'], paint['centre']['y'])
+            page.wait_for_function("name => document.querySelector('.project-panel.open #project-panel-title')?.textContent === name", arg=PROJECT['name'])
+        print(json.dumps({'named_return_paint': seen, 'engine': engine_ui['engine']}))
+        setup_browser.capture(page, f'named-return-yields-{engine_ui["engine"]}')
+        rooms = {key: seen.pop(key) for key in [k for k in seen if str(k).startswith('room-')]}
+        for width, places in seen.items():
+            for where, paint in places.items():
+                # Always: the page's own name whole, its controls inside the window, the return never wider than 16rem.
+                assert paint['title'] and paint['title']['w'] > 1 and paint['titleWhole'], (width, where, paint)
+                assert paint['back']['w'] <= 256.5 and paint['control']['right'] <= paint['right'] + 0.5, (width, where, paint)
+            assert seen[width]['logs']['filters'] >= 60 and seen[width]['logs']['clear'] <= width, (width, seen[width]['logs'])
+        # The wide side names where the return leads; the narrow side keeps the circle, its words gone.
+        wide, narrow = seen[1280], seen[860]
+        assert wide['logs']['words'].startswith('Notifications') and wide['circles']['words'].startswith('Notifications'), wide
+        assert narrow['logs']['content'] <= 330, narrow['logs']  # the room's minimum column
+        assert wide['logs']['back']['w'] > wide['logs']['back']['h'], wide
+        for where in ('logs', 'circles', 'room'):
+            assert narrow[where]['words'] == '' and abs(narrow[where]['back']['w'] - narrow[where]['back']['h']) < 1, (where, narrow)
+        for key, room in rooms.items():
+            back, title = room['back'], room['title']
+            assert room['centre']['mine'] and back['right'] <= title['x'] + 0.5, (key, room)
+            assert back['w'] >= back['h'] - 0.5, (key, room)  # never narrower than the round arrow
+            assert (room['wordsW'] >= 36) if room['words'] else abs(back['w'] - back['h']) < 1, (key, room)  # a word that reads, or round
+            assert title['w'] > back['w'] and room['control']['right'] <= room['right'] + 0.5, (key, room)
+        assert rooms['room-760']['words'].startswith('Notifications'), rooms['room-760']
+        for width, places in seen.items():
+            assert not places['skills']['wrapped'], (width, places['skills'])
+    finally:
+        page.close()
+
+
+DASHBOARD_PLACE = """() => {
+    const page = document.querySelector('#page-dashboard'), header = page.querySelector(':scope > .app-page-header');
+    const title = header.querySelector('.app-page-title').getBoundingClientRect(), rail = page.querySelector('.section-rail');
+    const row = rail.querySelector('.section-row').getBoundingClientRect(), body = page.querySelector('.dashboard-panel:not([hidden])');
+    return {titleX: title.x, titleY: title.y, headerBottom: header.getBoundingClientRect().bottom, position: getComputedStyle(header).position,
+        railTop: rail.getBoundingClientRect().top, row: row.top, panel: body ? body.getBoundingClientRect().top : null};
+}"""
+
+
+@pytest.mark.parametrize('band', [66, 0], ids=['mac-band', 'browser'])
+def test_dashboard_heading_stays_put_on_every_page(engine_ui, band):
+    """The Dashboard's name over its list (owner 27.11.2026) stands still while the chosen page changes, on all seven
+    pages, and the band is a row of the page (never laid over the rail, so a short window's scrolled rows never pass
+    behind the name)."""
+    page = _open(engine_ui, 1230, 520)
+    try:
+        if band:
+            _band(page, band)
+        _goto(page, 'dashboard')
+        tabs = page.locator('#page-dashboard [data-dashboard-tab]').evaluate_all('els => els.map(e => e.dataset.dashboardTab)')
+        assert len(tabs) == 7, tabs
+        seen = {}
+        for tab in tabs:
+            page.locator(f'#page-dashboard [data-dashboard-tab="{tab}"]').click()
+            page.evaluate('() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))')
+            seen[tab] = page.evaluate(DASHBOARD_PLACE)
+        page.locator('#page-dashboard .section-rail').evaluate('el => { el.scrollTop = el.scrollHeight; }')
+        scrolled = page.evaluate(DASHBOARD_PLACE)
+        print(json.dumps({'dashboard_place': seen, 'scrolled': scrolled, 'band': band, 'engine': engine_ui['engine']}))
+        first = next(iter(seen.values()))
+        for tab, place in seen.items():
+            assert place['position'] != 'absolute', (tab, place)
+            assert abs(place['titleX'] - first['titleX']) < 0.5 and abs(place['titleY'] - first['titleY']) < 0.5, (tab, seen)
+            assert abs(place['railTop'] - first['railTop']) < 0.5 and place['railTop'] >= place['headerBottom'] - 0.5, (tab, place)
+        assert scrolled['railTop'] >= scrolled['headerBottom'] - 0.5, scrolled
+    finally:
+        page.close()
+
+
+def test_widgets_named_row_in_a_browser_keeps_a_clearance_under_its_name(engine_ui):
+    """Without the macOS band Widgets' row is as low as its name needs plus a step of the spacing scale (owner
+    27.11.2026 named the place; its cards are not cut against the name's descenders)."""
+    page = _open(engine_ui, 1100, 750)
+    try:
+        _goto(page, 'widgets')
+        row = page.evaluate("""() => { const h = document.querySelector('#page-widgets > .app-page-header');
+            const t = h.querySelector('.app-page-title').getBoundingClientRect(), b = h.getBoundingClientRect();
+            const list = document.querySelector('#page-widgets .widgets-scroll').getBoundingClientRect();
+            return {titleBottom: t.bottom, headerBottom: b.bottom, height: b.height, listTop: list.top,
+                overflow: getComputedStyle(h).overflowY}; }""")
+        print(json.dumps({'widgets_browser_row': row, 'engine': engine_ui['engine']}))
+        assert row['listTop'] - row['titleBottom'] >= 8 - 0.5, row
+        assert row['height'] < 52 and row['overflow'] == 'visible', row
+    finally:
+        page.close()
+
+
+def test_names_a_person_gave_stay_as_written_in_backs_name_after_a_language_change(engine_ui):
+    """Back's tooltip and accessible name are composed once from the translated template and the names as written
+    (a Project named `Settings`), and the page's own translation pass, with a saved whole-sentence translation that
+    would match, never rewrites them after the language changes while the return is owed."""
+    page = _open(engine_ui, 1280, 801, seed=_two_projects)
+    try:
+        _project(page, NAMED_SETTINGS)
+        page.evaluate("() => window.dispatchEvent(new CustomEvent('ouro:open-circles'))")
+        back = page.locator('#page-circles.active [data-shell-back]')
+        back.wait_for(state='visible')
+        load = """async (entries) => (await import('/static/modules/i18n.js')).applyPayload({language: 'fr', english: false,
+            revision: Object.keys(entries).length, entries})"""
+        said = "b => ({aria: b.getAttribute('aria-label'), title: b.title, words: b.querySelector('.shell-back-label')?.textContent || ''})"
+        settle = '() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))'
+        # A memory with the whole English sentence saved but no template: the template stays English, the name as
+        # written, and the saved sentence must not replace it ("Retour à Réglages" would name another place).
+        page.evaluate(load, {'Settings': {'text': 'Réglages'}, 'Back to Settings': {'text': 'Retour à Réglages'}})
+        page.evaluate(settle)
+        without = back.evaluate(said)
+        # With the template: the template translated, the name still as written.
+        page.evaluate(load, {'Settings': {'text': 'Réglages'}, 'Back to {place}': {'text': 'Retour à {place}'},
+                             'Back to Settings': {'text': 'Retour à Réglages'}})
+        page.evaluate(settle)
+        with_template = back.evaluate(said)
+        print(json.dumps({'literal_back_name': [without, with_template], 'engine': engine_ui['engine']}))
+        assert without == {'aria': 'Back to Settings', 'title': 'Back to Settings', 'words': 'Settings'}, without
+        assert with_template == {'aria': 'Retour à Settings', 'title': 'Retour à Settings', 'words': 'Settings'}, with_template
+        # The page's translation pass never reports Back's composed sentence, nor a Project's name, as a missing string.
+        page.locator('[data-nav-page="chat"]').click()
+        _project(page, PROJECT)
+        page.evaluate("() => window.dispatchEvent(new CustomEvent('ouro:open-circles'))")
+        page.locator('#page-circles.active [data-shell-back]').wait_for(state='visible')
+        page.evaluate(settle)
+        misses = page.evaluate("async () => (await import('/static/modules/i18n.js')).pendingMisses()")
+        print(json.dumps({'misses_after_return': misses, 'engine': engine_ui['engine']}))
+        assert not [m for m in misses if 'Retour' in m or m.startswith('Back to') or PROJECT['name'][:20] in m], misses
+    finally:
+        page.evaluate("async () => (await import('/static/modules/i18n.js')).applyPayload({language: '', english: true, entries: {}})")
+        page.close()
+
+
+def test_back_points_to_the_inline_start_in_rtl(engine_ui):
+    """Back's chevron is mirrored in a right-to-left interface, as the capsule and as the round arrow."""
+    page = _open(engine_ui, 1280, 801, seed=_two_projects)
+    try:
+        _project(page, PROJECT)
+        page.evaluate("() => window.dispatchEvent(new CustomEvent('ouro:open-circles'))")
+        back = page.locator('#page-circles.active [data-shell-back]')
+        back.wait_for(state='visible')
+        page.evaluate("() => { document.documentElement.dir = 'rtl'; }")  # as i18n.js writes it for an RTL language
+        page.evaluate('() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))')
+        glyph = "b => ({dir: document.documentElement.dir, scale: getComputedStyle(b.querySelector('svg')).scale, named: getComputedStyle(b.querySelector('.shell-back-label')).display !== 'none'})"
+        capsule = back.evaluate(glyph)
+        page.evaluate("() => document.documentElement.style.setProperty('--sidebar-width', '600px')")
+        page.set_viewport_size({'width': 860, 'height': 801})
+        page.evaluate('() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))')
+        round_ = back.evaluate(glyph)
+        print(json.dumps({'rtl_back': [capsule, round_], 'engine': engine_ui['engine']}))
+        assert capsule == {'dir': 'rtl', 'scale': '-1 1', 'named': True} and round_ == {'dir': 'rtl', 'scale': '-1 1', 'named': False}, (capsule, round_)
     finally:
         page.close()

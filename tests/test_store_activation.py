@@ -22,6 +22,7 @@ from ouroboros import store, store_switch
 from ouroboros.store import StoreMigrating
 from ouroboros.store_import import ensure_current_store
 from ouroboros.task_results import write_task_result
+from tests.conversation_carrier_support import lone_host_world as lone_host_world  # noqa: F401 -- fixture
 from tests.test_store_import import fixture_root
 from tests.test_store_switch import Owner, git
 from tests.test_store_switch import target_repo as _switch_target_repo
@@ -94,6 +95,15 @@ def _migrating_body(response) -> dict:
     return body
 
 
+def _outstanding_segments(root) -> list:
+    """The chain segments the dialogue store still owes its import: read from the existing store, never a cutover."""
+    from ouroboros import dialogue_store as ds
+
+    with ds.transaction(root, write=False, existing_only=True) as conn:
+        return [record["name"] for record in conn.execute(
+            "SELECT name FROM import_ledger WHERE state='pending' ORDER BY stream, base")]
+
+
 def test_create_door_answers_migrating_inside_the_window_and_proceeds_outside(tmp_path):
     from ouroboros.gateway import tasks
 
@@ -142,6 +152,7 @@ def test_pause_door_answers_migrating_inside_the_window_and_proceeds_outside(tmp
     assert outside.status_code == 200 and calls == [("t1", "r1", None)], "a bare body declares nobody"
 
 
+@pytest.mark.usefixtures("lone_host_world")  # its Host serves alone over tmp_path
 def test_presence_door_answers_migrating_inside_the_window_and_proceeds_outside(tmp_path, monkeypatch):
     from ouroboros.gateway.host_service import create_host_service_app
     from tests.test_host_service_api import _seed_presence_behavior, _seed_token
@@ -177,8 +188,10 @@ def test_the_task_reading_gets_answer_503_migrating_instead_of_importing(tmp_pat
     """GET /api/tasks, GET /api/tasks/{id} and GET /api/chat/history on a root whose store is
     not published (never imported: the boot door owns the import) answer 503 ``migrating`` and
     import nothing; after publication they answer (a published store reads inside the window)."""
+    from ouroboros.dialogue_store import path as dialogue_path
     from ouroboros.gateway import tasks
     from ouroboros.gateway.history import make_chat_history_endpoint
+    from tests._dialogue import import_all, seed
 
     root = tmp_path / "data"
     (root / "task_results").mkdir(parents=True)
@@ -188,6 +201,11 @@ def test_the_task_reading_gets_answer_503_migrating_instead_of_importing(tmp_pat
     (root / "logs" / "chat.jsonl").write_text(json.dumps(  # a quiz card: the history reads its task's projection
         {"ts": "2026-10-10T00:00:00+00:00", "chat_id": 1, "direction": "out", "type": "quiz", "task_id": "t1",
          "quiz": {"quiz_id": "q1", "question": "Choose?", "state": "open", "options": ["a", "b"]}}) + "\n")
+    # The chain a legacy install leaves: that live file and an older, rotated segment. Publishing the task store cuts
+    # over the live file (its notice-receipt read opens the dialogue store); only the explicit import job takes the
+    # segment (``test_notice_import_does_not_block_current_store_and_late_receipts_are_found``).
+    seed(root, archives={"chat_20261009T000000.jsonl": [
+        {"ts": "2026-10-09T00:00:00+00:00", "chat_id": 1, "direction": "out", "text": "An older saved reply."}]})
     app = Starlette(routes=[Route("/api/tasks", tasks.api_tasks_list, methods=["GET"]),
                             Route("/api/tasks/{task_id}", tasks.api_task_get, methods=["GET"]),
                             Route("/api/chat/history", make_chat_history_endpoint(root), methods=["GET"])])
@@ -196,10 +214,22 @@ def test_the_task_reading_gets_answer_503_migrating_instead_of_importing(tmp_pat
         for path in ("/api/tasks", "/api/tasks/t1", "/api/chat/history"):
             _migrating_body(client.get(path))
         assert store.probe(root)[0] == "absent"  # no GET imported; the file stays where it was
+        assert not dialogue_path(root).exists()  # nor did one open the dialogue store: its chain files still wait
         ensure_current_store(root)
         assert [row["task_id"] for row in client.get("/api/tasks").json()["tasks"]] == ["t1"]
         assert client.get("/api/tasks/t1").json()["status"] == "completed"
-        assert client.get("/api/chat/history").status_code == 200
+        # Publishing the task store runs no segment import: the older segment still waits for it. A GET must not
+        # take over that job or offer registry recovery for an unexamined legacy file.
+        had_dialogue = dialogue_path(root).exists()
+        waiting = _outstanding_segments(root)
+        assert waiting == ["chat_20261009T000000.jsonl"]
+        refusal = _migrating_body(client.get("/api/chat/history"))
+        assert "project_registry" not in refusal and dialogue_path(root).exists() == had_dialogue
+        assert _outstanding_segments(root) == waiting  # the GET left that very segment outstanding
+        import_all(root)
+        history = client.get("/api/chat/history")
+        assert history.status_code == 200 and any(row.get("quiz", {}).get("quiz_id") == "q1"
+                                                  for row in history.json()["messages"])
 
 
 # ---- the boot door ---------------------------------------------------------------------------
@@ -382,6 +412,115 @@ def test_restart_census_refuses_a_maintenance_exit_until_confirmed(tmp_path, mon
         assert switches == []
     else:
         assert outcome["status"] == "switched" and len(switches) == 1
+
+
+def _background_owners(monkeypatch, tmp_path, order, armed):
+    """Fresh doubles bound at the owners' own exports, each by name, so a list that points elsewhere misses
+    one (a stop latches its owner for the process). Each stop is recorded in ``order``, the restart adoption's
+    census in ``armed``; the cleanup's other owners do nothing."""
+    import server
+    from ouroboros import maintenance, startup_historical_audit, storage, storage_free
+    from ouroboros.gateway import history_reader
+
+    owners = {"maintenance": maintenance.MaintenanceChild(), "count": storage.StorageCounter(),
+              "free": storage_free.FreeSpace(), "history": history_reader.HistoryReader()}
+    for module, name, key in ((maintenance, "child", "maintenance"), (storage, "count", "count"),
+                              (storage_free, "free", "free"), (history_reader, "reader", "history")):
+        owners[key].stop = lambda stop=owners[key].stop, key=key: (order.append(key), stop())[1]
+        monkeypatch.setattr(module, name, owners[key])
+    assert len(startup_historical_audit.BACKGROUND_CHILDREN) == len(owners)
+    monkeypatch.setattr(history_reader, "_HANDOFF_SECONDS", 0)
+    monkeypatch.setattr("ouroboros.local_model._manager", None)
+    monkeypatch.setattr(server, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(server, "begin_owned_stop", lambda *_, **__: None)
+    monkeypatch.setattr(server, "stop_owned_work", lambda *_: {"state": "completed"})
+    monkeypatch.setattr(server, "_stop_owned_daemon_for_new_pin", lambda: None)
+    monkeypatch.setattr("supervisor.workers.kill_workers", lambda **_: None)
+    monkeypatch.setattr("supervisor.workers.last_worker_exit_census", lambda: {"unconfirmed": []})
+    monkeypatch.setattr("multiprocessing.active_children", lambda: [])
+    monkeypatch.setattr("ouroboros.extension_companion.panic_kill_all", lambda: None)
+    monkeypatch.setattr("ouroboros.body_adoption.arm", lambda *_, live_children, **__: armed.append(live_children))
+    monkeypatch.setattr(server, "_restart_requested", threading.Event())
+    server._restart_requested.set()  # a restart: the adoption's census runs too
+    return owners
+
+
+@pytest.mark.parametrize("row", ["maintenance", "count", "free", "history"])
+def test_the_restart_cleanup_stops_and_counts_each_background_child(tmp_path, monkeypatch, row):
+    """Each owner is asked to stop and its live child
+    holds both of the cleanup's censuses, the body adoption's and the returned one (the store switch then
+    refuses); once that child and its owner thread are done both are empty. A row dropped, pointed at another
+    owner or moved fails here."""
+    import server
+
+    order, armed = [], []
+    owners = _background_owners(monkeypatch, tmp_path, order, armed)
+    owner, signals, release = owners[row], [], threading.Event()
+    child = SimpleNamespace(pid=123, poll=lambda: None, kill=lambda: signals.append("kill"))
+    owner._process, owner._thread = child, threading.Thread(target=release.wait, daemon=True)
+    owner._thread.start()
+    try:
+        live = [child.pid if row == "history" else child]
+        assert server._emergency_process_cleanup()["live_children"] == live and armed == [live]
+        assert order == ["maintenance", "count", "free", "history"] and signals == ["kill"]
+    finally:
+        release.set()
+        owner._thread.join(5)
+    owner._process = None  # its owner thread returned and dropped the finished child
+    assert server._emergency_process_cleanup()["live_children"] == [] and armed[-1] == []
+
+
+def test_a_background_child_that_cannot_be_read_stops_none_and_raises(tmp_path, monkeypatch):
+    """All owners are read before the first stop: an owner whose module is gone raises before any owner is
+    stopped (the restart exit then refuses, never a switch on an empty census), and a readable list stops all."""
+    import server
+    from ouroboros import startup_historical_audit
+
+    order = []
+    _background_owners(monkeypatch, tmp_path, order, [])
+    server._emergency_process_cleanup()
+    assert order == ["maintenance", "count", "free", "history"]
+    order.clear()
+    rows = (*startup_historical_audit.BACKGROUND_CHILDREN, ("ouroboros.no_such_background_owner", "child"))
+    monkeypatch.setattr(startup_historical_audit, "BACKGROUND_CHILDREN", rows)  # the unreadable one comes last
+    with pytest.raises(ModuleNotFoundError):
+        server._emergency_process_cleanup()
+    assert order == []
+
+
+def test_restart_waits_for_an_inline_history_read_before_arming_adoption(tmp_path, monkeypatch):
+    import server
+    from ouroboros.gateway import history_reader
+
+    order, armed = [], []
+    owner = _background_owners(monkeypatch, tmp_path, order, armed)["history"]
+    monkeypatch.setattr(history_reader, "_HANDOFF_SECONDS", 3)
+    owner.bind(tmp_path)
+    started, observing, release = threading.Event(), threading.Event(), threading.Event()
+    finished, outcomes = [], []
+
+    def read():
+        started.set()
+        assert release.wait(5)
+        finished.append("history")
+
+    inline = threading.Thread(target=owner._server_read, args=(tmp_path.resolve(), read))
+    wait_stopped = owner.wait_stopped
+    monkeypatch.setattr(owner, "wait_stopped", lambda: (observing.set(), wait_stopped())[1])
+    restart = threading.Thread(target=lambda: outcomes.append(server._emergency_process_cleanup()))
+    inline.start()
+    try:
+        assert started.wait(2)
+        restart.start()
+        assert observing.wait(2)
+        assert armed == [] and owner.live_children() == [history_reader.PURPOSE + ":server_reads"]
+    finally:
+        release.set()
+        inline.join(5)
+        if restart.ident is not None:
+            restart.join(5)
+    assert not inline.is_alive() and not restart.is_alive()
+    assert finished == ["history"] and armed == [[]] and outcomes[0]["live_children"] == []
 
 
 def test_maintenance_census_covers_a_spawn_before_the_child_handle_is_published():
@@ -587,6 +726,69 @@ def test_rollback_door_resets_at_once_for_a_target_with_the_store(tmp_path, monk
     assert resets == [(new, "ui_rollback")] and store_switch.read_switch_intent(root) is None
 
 
+@pytest.mark.parametrize("failure", ["prepare", "unknown_reset", "restart_refused"])
+def test_restore_keeps_inline_history_only_for_a_known_continuing_store(tmp_path, monkeypatch, target_repo, failure):
+    import asyncio
+    from types import SimpleNamespace
+
+    from ouroboros.gateway import control, history_reader
+    from ouroboros.gateway.history import make_chat_history_endpoint
+    from supervisor import git_ops
+
+    repo, _old, new = target_repo
+    root = fixture_root(tmp_path)
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(root))
+    ensure_current_store(root)
+    capture = git_ops.git_capture
+    _wire_git_ops(monkeypatch, repo, root)
+    monkeypatch.setattr(control, "_acquire_repo_mutation_lock", lambda: (None, None))
+    monkeypatch.setattr(control, "_release_repo_mutation_lock", lambda _fh: None)
+    monkeypatch.setattr(control, "_quiesce_repo_writers", lambda _reason: [])
+    reader = history_reader.HistoryReader()
+    reader.bind(root)
+    monkeypatch.setattr(history_reader, "reader", reader)
+    commands = []
+
+    def observe(cmd, **kwargs):
+        if cmd[1] == "reset":
+            commands.append(tuple(cmd))
+            if failure == "unknown_reset":
+                raise OSError("reset reply unavailable")
+        return capture(cmd, **kwargs)
+
+    def preparation_failure():
+        raise OSError("cannot read working tree status")
+
+    monkeypatch.setattr(git_ops, "git_capture", observe)
+    if failure == "prepare":
+        monkeypatch.setattr(git_ops, "_collect_repo_sync_state", preparation_failure)
+    read = make_chat_history_endpoint(root)
+
+    def get():
+        return asyncio.run(read(SimpleNamespace(query_params={})))
+
+    def rollback():
+        return control.rollback_through_door(new, door="ui_rollback", request_restart=lambda: False)
+
+    try:
+        baseline = get()
+        assert baseline.status_code == 200
+        if failure == "unknown_reset":
+            with pytest.raises(OSError, match="reset reply unavailable"):
+                rollback()
+            assert get().status_code == 503 and len(commands) == 1
+        else:
+            status, payload = rollback()
+            assert status == (500 if failure == "prepare" else 200), payload
+            assert len(commands) == (0 if failure == "prepare" else 1)
+            result = get()
+            assert (result.status_code, result.body) == (200, baseline.body)
+        assert git(repo, "rev-parse", "HEAD") == new and not reader.live_children()
+    finally:
+        store.forget_handoffs()
+        store.close_connections()
+
+
 def test_rollback_door_fence_refusal_moves_nothing(tmp_path, monkeypatch, target_repo):
     import supervisor.git_ops as git_ops
     from ouroboros.gateway import control
@@ -624,8 +826,8 @@ def test_rollback_request_handler_runs_the_door_and_tells_the_owner(monkeypatch)
 
     def door(target, *, door, request_restart):
         doors.append((target, door))
-        assert request_restart() is True
-        return 200, {"status": "ok", "message": "authority switch recorded", "switch_deferred": True}
+        restarting = request_restart()  # the real door's payload says whether its restart was requested
+        return 200, {"status": "ok", "message": "authority switch recorded", "restarting": restarting, "switch_deferred": True}
 
     monkeypatch.setattr(control, "rollback_through_door", door)
     ctx = SimpleNamespace(request_restart=lambda: restarts.append(1), load_state=lambda: {"owner_chat_id": 7},
@@ -633,7 +835,10 @@ def test_rollback_request_handler_runs_the_door_and_tells_the_owner(monkeypatch)
     _handle_rollback_request({"type": "rollback_request", "target": "v7.6.0", "target_sha": "abc"}, ctx)
     assert done.wait(10)
     assert doors == [("v7.6.0", "vcs_rollback")] and restarts == [1]
-    assert sent[0][0] == 7 and "authority switch" in sent[0][1] and sent[0][2]["system_type"] == "rollback_notice"
+    # The phrase says what happened; the door's own message is the notice's detail (host notice, RV4 20).
+    assert sent[0][0] == 7 and sent[0][2]["system_type"] == "rollback_notice"
+    assert sent[0][1] == "Ouroboros recorded a rollback at its own request; the code switches as it restarts."
+    assert "authority switch recorded" in sent[0][2]["progress_meta"]["notice"]["details"]
 
 
 def test_rollback_request_handler_reports_a_fence_refusal_with_its_blockers(monkeypatch):
@@ -645,10 +850,11 @@ def test_rollback_request_handler_reports_a_fence_refusal_with_its_blockers(monk
                         lambda target, *, door, request_restart: (409, {"error": "writers active", "blockers": ["active:x"]}))
     ctx = SimpleNamespace(request_restart=lambda: pytest.fail("no restart on a refusal"),
                           load_state=lambda: {"owner_chat_id": 7},
-                          send_with_budget=lambda chat_id, text, **kw: sent.append(text) or done.set())
+                          send_with_budget=lambda chat_id, text, **kw: sent.append((text, kw)) or done.set())
     _handle_rollback_request({"type": "rollback_request", "target": "v7.6.0"}, ctx)
     assert done.wait(10)
-    assert "refused" in sent[0] and "active:x" in sent[0]
+    [(text, kw)] = sent
+    assert "refused" in text and "active:x" in kw["progress_meta"]["notice"]["details"]
 
 
 def test_rollback_request_is_registered_as_a_supervisor_event():
@@ -671,16 +877,17 @@ def test_boot_smoke_rollback_records_the_switch_for_a_store_less_pre_update_tree
     monkeypatch.setattr(update_merge, "rollback_managed_update",
                         lambda reason, *, reopen_writer_admission: resets.append((reason, reopen_writer_admission)) or (True, "reset"))
     tx = {"phase": "pending_boot_smoke", "pre_update_sha": old, "pre_update_branch": "ouroboros"}
-    assert update_merge._boot_smoke_rollback(tx, "post_boot_smoke_failed")[0] is True
+    # Only the intent is recorded: the door says so, and the checkout moves at the restart exit.
+    assert update_merge._boot_smoke_rollback(tx, "post_boot_smoke_failed")[::2] == (True, {"rollback_deferred": True})
     intent = store_switch.read_switch_intent(root)
     assert intent["door"] == "boot_smoke_rollback" and intent["target_sha"] == old and intent["target_ref"] == "ouroboros"
     assert intent["reason"] == "post_boot_smoke_failed" and resets == []
     # The second failure before the restart is a refusal, not a second intent.
-    ok, message = update_merge._boot_smoke_rollback(tx, "post_boot_smoke_failed")
-    assert ok is False and "intent" in message
+    ok, message, facts = update_merge._boot_smoke_rollback(tx, "post_boot_smoke_failed")
+    assert ok is False and "intent" in message and facts == {}
     # A store-bearing pre-update tree resets now, as before the store; a missing SHA is the owner's own refusal.
-    assert update_merge._boot_smoke_rollback({"pre_update_sha": new}, "x") == (True, "reset")
-    assert update_merge._boot_smoke_rollback({}, "y") == (True, "reset")
+    assert update_merge._boot_smoke_rollback({"pre_update_sha": new}, "x") == (True, "reset", {})
+    assert update_merge._boot_smoke_rollback({}, "y") == (True, "reset", {})
     assert resets == [("x", False), ("y", False)]
 
 
@@ -711,4 +918,5 @@ def test_update_replace_to_a_store_less_tree_defers_the_checkout_and_skips_the_p
     assert [tx["phase"] for tx in writes][-1] == "pending_boot_smoke" and "passed" not in {tx.get("pre_restart_smoke") for tx in writes}
     intent = store_switch.read_switch_intent(root)
     assert intent["door"] == "update_replace" and intent["target_sha"] == old and intent["reason"] == "ui_update_apply"
+    assert intent["attempt_id"] == writes[-1]["attempt_id"]  # the seam's refusal of it binds this attempt
     assert git(repo, "rev-parse", "HEAD") == new

@@ -75,11 +75,13 @@ CHECK_BYPRODUCTS = ("build or dependency output that only serves your checks (en
 # What the host declares about the scratch it made for one run, before the run uses it.
 # Purpose and ownership, never a promise that the contents come back byte for byte.
 DISPOSABLE_SCRATCH = (
-    "disposable by the host's declaration: never captured; it follows this task, or a reviewer's checking "
-    "copy through continuation, until release, unless the producer or owner retains it (the OS "
-    "may clear it sooner), so anything left only there may be lost: keep edits in your working tree and "
-    "return the results you need; nothing installed there is reinstalled for a later session, which "
-    "builds its own from the project's files")
+    "disposable by the host's declaration: never captured. It follows this task or its reviewer's checking "
+    "copy through continuation. A child's scratch also waits for the parent's exact decision or the end "
+    "of its continued line. Keep it deferred while another step needs a path you handed on. The producer "
+    "or owner can retain it; the OS may clear it sooner. Create a snapshot used only for measurement here. "
+    "Return the report, method, script, results, source and snapshot hash. If exact bytes matter, return "
+    "them explicitly as evidence: the hash alone cannot restore a released snapshot. Keep edits in your working "
+    "tree; a later session rebuilds its environment")
 
 
 def scratch_fact(*, launcher: bool = False, granted: str = "") -> str:
@@ -108,6 +110,47 @@ def scratch_fact(*, launcher: bool = False, granted: str = "") -> str:
     return (f"this host's default temp parent {parent} is inside the Git working tree {ancestor}"
             + (", which safe_test refuses: pass --temp-parent" if launcher else ": choose a place")
             + " outside every Git working tree")
+
+
+PRIVATE_SCRATCH_ANCESTRY = (" (POSIX owner/mode check: every directory down to it is owned by root or you and none has a "
+                            "group or other write bit; ACLs and mounts are not examined)")
+SHARED_SCRATCH_ANCESTRY = (" (shared temp placement; private ancestry is not established, so a program that requires "
+                           "private ancestors may refuse a socket here)")
+
+
+def scratch_ancestry(granted: str) -> str:
+    """What the host can truthfully add about an in-place run's own scratch GRANTED, "" when nothing. The home's
+    ``<home>/.obs-<id>/w`` is called private only if the chain that exists now, ``/`` through ``w`` with its container
+    (``issued_scratch_problem``), was read and passes the POSIX owner/mode check; a failed read claims nothing. The shared
+    temp parent is named as such from the name alone, its ancestry not established. Either only while the path is
+    still exactly what was issued (no component is a link now); any other place, a managed run or a non-macOS/Linux host,
+    nothing."""
+    from pathlib import Path
+
+    from ouroboros import work_domain
+    from ouroboros.session_scratch import private_home_child
+    from ouroboros.test_environment import (
+        _short_temp_platform,
+        default_temp_parent,
+        issued_scratch_problem,
+        private_scratch_home,
+        session_scratch_parent,
+    )
+
+    try:
+        if not _short_temp_platform() or work_domain.managed():  # a local macOS/Linux fact only; a managed path is not read here
+            return ""
+        path = Path(granted)
+        if os.path.realpath(granted) != granted:
+            return ""
+        parent, home = path.parent.parent, private_scratch_home()
+        if home is not None and parent == home and private_home_child(path.parent):
+            return "" if issued_scratch_problem(granted) else PRIVATE_SCRATCH_ANCESTRY
+        if parent in (session_scratch_parent().resolve(), default_temp_parent().resolve()):
+            return SHARED_SCRATCH_ANCESTRY
+    except (OSError, RuntimeError, ValueError):  # unknown is no claim
+        pass
+    return ""
 
 
 def disposable_state_instruction(evidence_root: str, *, investigation: bool = False, granted: str = "") -> str:
@@ -143,9 +186,9 @@ def disposable_state_instruction(evidence_root: str, *, investigation: bool = Fa
             "downloads go only to the shared download cache your host names. Keep verification evidence worth "
             f"returning under {evidence_root}: the host retains new files there before it releases the copy and "
             "never applies them; files the project already tracks there stay ordinary work product. That folder "
-            "is for reports, logs, sources, repro scripts and intended binaries of any size; its retention applies "
-            "no cache, binary, size or ignore filter, so by-products left there are kept too, and a link or special "
-            "entry is only recorded as a gap.")
+            "keeps reports, logs, sources, binaries and accidental byproducts indefinitely. The receipt gives your parent the "
+            "bytes retained. For a large reproducible file give its address, byte size and hash. A link or "
+            "special entry is recorded as a gap.")
 
 
 # Persisted with every run's instructions, which a resumed vendor session may keep from its
@@ -194,8 +237,8 @@ INVESTIGATION_INSTRUCTION = (
     " PURPOSE: this is an evidence-only investigation. Your private copy exists so you can run the "
     "checks you judge useful (tests, scripts, fixtures, temporary files); nothing in it is applied to "
     "the reviewed or researched tree or creates an obligation to apply it. Put any file worth returning "
-    "under .review-evidence/: the host retains that folder and the copy's other changes as evidence, with "
-    "no cache or binary filter."
+    "under .review-evidence/. Evidence is retained indefinitely and the receipt names its byte size. "
+    "Describe large reproducible files by address, byte size and hash."
 )
 
 
@@ -289,7 +332,7 @@ def in_place_binding_instruction(root: str, service: Any = None) -> str:
     what ``subagent_work_order.session_service_directories`` made for it: its disposable scratch,
     or the typed reason there is none."""
     scratch, why = getattr(service, "scratch", ""), getattr(service, "limitation", "")
-    place = (f"{scratch_fact(granted=scratch)}, {DISPOSABLE_SCRATCH}" if scratch else scratch_fact()
+    place = (f"{scratch_fact(granted=scratch)}{scratch_ancestry(scratch)}, {DISPOSABLE_SCRATCH}" if scratch else scratch_fact()
              + (f" (no disposable scratch could be made for this run: {why}; nothing owns or removes that place, "
                 "so report the gap)" if why else ""))
     return (

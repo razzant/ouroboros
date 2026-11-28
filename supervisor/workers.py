@@ -148,7 +148,7 @@ def event_bus_exitcode() -> Optional[int]:
     return getattr(proc, "exitcode", None) if proc is not None else None
 
 
-def get_event_q(*, create: bool = True):
+def get_event_q(*, create: bool = True, drive_root=None, stop_requested=None):
     """Return the process-lifetime supervisor event bus, creating it lazily.
 
     Worker-pool generations are replaceable; the producers that publish onto
@@ -159,7 +159,11 @@ def get_event_q(*, create: bool = True):
     with ``create=False``; they never create an undrained child-local bus.
     Every call, the cached return included, reads the manager process's exit
     code first and raises ``EventBusLost`` once it is set: the bus is whole or
-    it is over, and nothing is respawned onto a dead one.
+    it is over, and nothing is respawned onto a dead one. Boot may supply an explicit
+    custody/log root before workers.init, plus a stop predicate rechecked under this lock.
+    A failed attempt never published its queue, so no producer holds it: the next creating
+    call ends that manager first (``_end_manager``) and only then starts another; one whose
+    process does not exit stays owned for shutdown, and creation refuses until Restart.
     """
     global _EVENT_Q, _EVENT_Q_MANAGER, _EVENT_Q_GENERATION
     with _EVENT_Q_LOCK:
@@ -172,6 +176,10 @@ def get_event_q(*, create: bool = True):
             return _EVENT_Q
         if not create:
             raise RuntimeError("supervisor event bus is not attached")
+        if stop_requested is not None and stop_requested():
+            raise RuntimeError("supervisor event bus preparation stopped")
+        if _EVENT_Q_MANAGER is not None and not _end_manager(_EVENT_Q_MANAGER, ""):
+            raise RuntimeError("supervisor event bus: an earlier attempt's manager did not exit; Restart ends it")
         # A raw multiprocessing.Queue has an asynchronous feeder and its
         # pipe can be corrupted when a worker is force-killed mid-frame.
         # A manager-backed queue serializes synchronously in the producer
@@ -182,9 +190,14 @@ def get_event_q(*, create: bool = True):
         from supervisor.event_observation import EventQueueManager
 
         _EVENT_Q_MANAGER = EventQueueManager(ctx=mp.get_context("spawn"))
+        root = pathlib.Path(drive_root) if drive_root is not None else DRIVE_ROOT
+        _EVENT_Q_MANAGER._ouroboros_drive_root = root
+        started, cpu = time.monotonic(), time.thread_time()
         _EVENT_Q_MANAGER.start(initializer=_ignore_stop_signals)
-        _EVENT_Q = _EVENT_Q_MANAGER.Queue()
-        _EVENT_Q_GENERATION = f"{os.getpid()}:{uuid.uuid4().hex[:12]}"
+        if stop_requested is not None and stop_requested():
+            _EVENT_Q_MANAGER._process.kill()  # no extra wait on Panic; the normal owner joins it
+            raise RuntimeError("supervisor event bus preparation stopped")
+        manager_wall, manager_cpu = time.monotonic() - started, time.thread_time() - cpu
         try:
             from ouroboros.process_custody import record_process
 
@@ -192,7 +205,7 @@ def get_event_q(*, create: bool = True):
             manager_pid = int(getattr(manager_proc, "pid", 0) or 0)
             if manager_pid:
                 record_process(
-                    DRIVE_ROOT,
+                    root,
                     pid=manager_pid,
                     cmd="multiprocessing SyncManager",
                     purpose="supervisor_event_queue_manager",
@@ -201,15 +214,21 @@ def get_event_q(*, create: bool = True):
                 )
         except Exception:
             log.warning("Failed to custody-track event queue manager", exc_info=True)
+        started, cpu = time.monotonic(), time.thread_time()
+        _EVENT_Q = _EVENT_Q_MANAGER.Queue()
+        queue_wall, queue_cpu = time.monotonic() - started, time.thread_time() - cpu
+        _EVENT_Q_GENERATION = f"{os.getpid()}:{uuid.uuid4().hex[:12]}"
         try:
             append_jsonl(
-                DRIVE_ROOT / "logs" / "supervisor.jsonl",
+                root / "logs" / "supervisor.jsonl",
                 {
                     "ts": utc_now_iso(),
                     "type": "event_queue_generation_started",
                     "generation": _EVENT_Q_GENERATION,
                     "server_pid": os.getpid(),
                     "start_method": "spawn",
+                    "manager_start_wall_seconds": manager_wall, "manager_start_cpu_seconds": manager_cpu,
+                    "queue_create_wall_seconds": queue_wall, "queue_create_cpu_seconds": queue_cpu,
                 },
             )
         except Exception:
@@ -231,12 +250,19 @@ def shutdown_event_q() -> None:
         _EVENT_Q = None
         _EVENT_Q_MANAGER = None
         _EVENT_Q_GENERATION = ""
-    if manager is None:
-        return
+    if manager is not None:
+        _end_manager(manager, generation)
+
+
+def _end_manager(manager: Any, generation: str) -> bool:
+    """End one manager and journal it; True once its process is confirmed gone (or never started).
+
+    The teardown's stop and the retirement of a failed, never-published attempt (``generation``
+    empty) share it. A process alive after kill and join stays the caller's, never forgotten."""
     proc = getattr(manager, "_process", None)
     exitcode_before = getattr(proc, "exitcode", None) if proc is not None else None
     try:
-        manager.shutdown()
+        manager.shutdown()  # absent on an attempt whose start failed first: nothing to ask
     except Exception:
         log.debug("Event queue manager shutdown failed", exc_info=True)
     killed = False
@@ -245,11 +271,12 @@ def shutdown_event_q() -> None:
         proc.join(5)
         killed = True
     try:
-        append_jsonl(DRIVE_ROOT / "logs" / "supervisor.jsonl", {
+        append_jsonl(getattr(manager, "_ouroboros_drive_root", DRIVE_ROOT) / "logs" / "supervisor.jsonl", {
             "ts": utc_now_iso(), "type": "event_queue_generation_stopped", "generation": generation,
             "exitcode_before_shutdown": exitcode_before, "killed": killed})
     except Exception:
         log.debug("Failed to record the event queue generation's end", exc_info=True)
+    return proc is None or not proc.is_alive()
 
 
 def event_queue_generation() -> str:
@@ -521,10 +548,18 @@ def stamp_direct_chat_turn(task_id: str, **fields: Any) -> bool:
 def _stage_promoted_initial_attachments(
     evt: dict, task: dict, tid: str, *, inherited_manifest: Any = None,
 ) -> tuple[list[dict], Optional[dict]]:
-    """Stage before any durable project/workspace/task admission side effect."""
+    """Stage before any durable project/workspace/task admission side effect.
+
+    Files a start inherits from the row it answers or selects (specs marked ``inherited``,
+    ``owner_relay.source_upload_specs``) never refuse it: one that cannot be staged is named with its
+    reason, and a ``path_only`` row's image rides as a path, outside ``attachment_images``. A turn's
+    own fresh files stay atomic (В25c)."""
 
     uploads = evt.get("attachment_uploads")
     uploads = uploads if isinstance(uploads, list) else []
+    historical = _historical_uploads(evt, inherited_manifest)
+    if historical:
+        task["_historical_attachments"] = True  # read once by the promotion that called this, then dropped
     inherited_authority = inherited_manifest if isinstance(inherited_manifest, dict) else {}
     inherited = inherited_authority.get("attachment_manifest") if inherited_authority else inherited_manifest
     inherited = inherited if isinstance(inherited, list) else []
@@ -583,7 +618,7 @@ def _stage_promoted_initial_attachments(
         rendered = _render_attachment_lines(manifest)
         # В25c partial-default; a FULLY-rejected set stays atomic (the task
         # would start with none of its declared material).
-        if attachment_manifest_all_rejected(manifest):
+        if attachment_manifest_all_rejected(manifest) and not historical:
             remove_staged_attachments(manifest)
             from ouroboros.headless import remove_subagent_task_drive
             from supervisor.queue import task_settlement_interlock, task_settlement_liveness
@@ -600,7 +635,7 @@ def _stage_promoted_initial_attachments(
             task["attachments"] = manifest
             task["attachment_images"] = [
                 item for item in manifest
-                if str(item.get("status") or "staged") == "staged" and item.get("is_image")
+                if str(item.get("status") or "staged") == "staged" and item.get("is_image") and not item.get("path_only")
             ]
         return manifest, None
     except Exception:
@@ -623,6 +658,9 @@ def _stage_promoted_initial_attachments(
             }
             for index, item in enumerate(declared)
         ]
+        if historical:  # the start proceeds; every file is named as not staged
+            task["attachments"] = manifest
+            return manifest, None
         return manifest, {
             "status": "needs_manual_target",
             "reason": "attachment_admission_rejected",
@@ -633,6 +671,13 @@ def _stage_promoted_initial_attachments(
             "attachment_manifest": manifest,
             "task_id": tid,
         }
+
+
+def _historical_uploads(evt: dict, inherited_manifest: Any = None) -> bool:
+    """Every file of this start is one it inherits from a held owner row; none is a turn's own or a place's."""
+    uploads = evt.get("attachment_uploads")
+    return bool(isinstance(uploads, list) and uploads and not inherited_manifest
+                and all(isinstance(spec, dict) and spec.get("inherited") is True for spec in uploads))
 
 
 def _reject_promoted_after_attachment_stage(
@@ -659,7 +704,6 @@ def _apply_presence_promotion_authority(
     binding's related work under the same ceiling and never a speaker.
     """
     from ouroboros.dialogue_provenance import presence_root_carrier, presence_root_relation
-    from ouroboros.presence_context import PRESENCE_FINAL_ROUTE_KEY
 
     contract = evt.get("task_contract") if isinstance(evt.get("task_contract"), dict) else {}
     carrier = presence_root_carrier(evt, task_contract=contract)
@@ -670,9 +714,6 @@ def _apply_presence_promotion_authority(
         task["_presence_origin"] = True
     task["source"] = "presence_promote"
     task.setdefault("metadata", {}).update(carrier)
-    route_fact = evt.get(PRESENCE_FINAL_ROUTE_KEY)
-    if "presence" in carrier and isinstance(route_fact, dict):
-        task["metadata"][PRESENCE_FINAL_ROUTE_KEY] = dict(route_fact)
     inherited_manifest = [
         dict(row) for row in (contract.get("attachment_manifest") or [])
         if isinstance(row, dict)
@@ -718,9 +759,21 @@ def _relocate_promoted_attachments(task: dict, tid: str, manifest: list[dict]) -
         return False
 
 
-def _promoted_scheduled_outcome(task: dict, admitted: Any, tid: str) -> dict:
-    """Carry the exact admitted contract to the canonical result writer."""
+# What admission itself set on the row about where the work runs and what it is called: ``queue.ensure_control_task_result``
+# seeds the same keys from a queue row, and Continue reads them back from a root no worker started (``continuation_room``,
+# ``work_shown_name``). The writer keeps ``suggested_name`` beside ``title``, never in its place.
+_ADMITTED_RECORD_KEYS = ("chat_id", "title", "workspace_root", "workspace_mode", "memory_mode", "drive_root",
+                         "budget_drive_root")
 
+
+def _promoted_scheduled_outcome(task: dict, admitted: Any, tid: str) -> dict:
+    """Carry the exact admitted contract and record to the canonical result writer.
+
+    The record is the admitted row's own, value by value: never the source event's, the source message's room or
+    the room's current default, and nothing admission did not set (a start with no folder keeps none, an unauthored
+    title stays absent). No deadline joins it: this producer sets none, and the admitted contract already rides."""
+
+    row = admitted if isinstance(admitted, dict) else task
     admitted_contract = (
         admitted.get("task_contract")
         if isinstance(admitted, dict)
@@ -731,7 +784,8 @@ def _promoted_scheduled_outcome(task: dict, admitted: Any, tid: str) -> dict:
         "status": "scheduled",
         "task_id": tid,
         "_admitted_task_contract": dict(admitted_contract or {}),
-        **{k: v for k, v in (admitted if isinstance(admitted, dict) else task).items() if k == "_project_admission"},
+        "_admitted_record": {key: row[key] for key in _ADMITTED_RECORD_KEYS if row.get(key) not in (None, "")},
+        **{k: v for k, v in row.items() if k == "_project_admission"},
     }
 
 
@@ -1215,7 +1269,7 @@ def _reconcile_confirmed_dead_review_owner(owner_pid: int) -> None:
     _reconcile_review_owners(DRIVE_ROOT, {owner_pid})
 
 
-from supervisor.worker_pool_lifecycle import _serialized_worker_lifecycle  # noqa: E402 -- moved span, decorator read at import time below
+from supervisor.worker_pool_lifecycle import _serialized_worker_lifecycle, provides_pool  # noqa: E402 -- moved span, decorator read at import time below
 
 
 @_serialized_worker_lifecycle
@@ -1223,7 +1277,7 @@ def spawn_workers(n: int = 0) -> None:
     global _CTX, _WORKER_POOL_DISABLED_REASON
     global _LAST_SPAWN_TIME
     with _queue_lock:
-        if WORKERS:
+        if any(map(provides_pool, WORKERS)):  # a Host thread's negative pseudo-slot is no pool (#3149)
             raise RuntimeError(
                 "spawn_workers requires an empty pool; stop the current workers "
                 "or use respawn_worker for one slot"
@@ -1276,7 +1330,7 @@ def spawn_workers(n: int = 0) -> None:
         conversation_lane._SPAWN_REFUSED[0] = f"carrier_spawn_refused:{type(exc).__name__}"
         raise
     with _queue_lock:
-        if WORKERS:
+        if any(map(provides_pool, WORKERS)):
             for worker in new_workers.values():
                 try:
                     worker.proc.terminate()
@@ -1297,12 +1351,15 @@ def spawn_workers(n: int = 0) -> None:
     threading.Thread(target=_verify_worker_sha_after_spawn, args=(dict(new_workers), events_cursor, 1, spawned_at), daemon=True).start()
 
 
-def _partition_slots_for_stop(lanes: Optional[frozenset]) -> List[Worker]:
+def _partition_slots_for_stop(lanes: Optional[frozenset], *, startup: bool) -> List[Worker]:
     """Under the lifecycle serializer, then Q (``kill_workers``' order): the slots a stop owns, marked ``reaping``.
 
-    ``lanes`` None owns every slot and ends the generation (no carrier grows behind the stop).
+    ``lanes`` None owns every slot and ends the generation (no carrier grows behind the stop),
+    except at ``startup`` (the boot's old-workers stop, #3149): a live Host thread's negative
+    pseudo-slot stays, so its Presence author finishes its own turn and keeps its row.
     """
-    doomed = [w for w in WORKERS.values() if lanes is None or getattr(w, "lane", LANE_PROJECT) in lanes]
+    doomed = [w for w in WORKERS.values() if (lanes is None or getattr(w, "lane", LANE_PROJECT) in lanes)
+              and not (startup and w.wid < 0 and w.proc.is_alive())]
     if lanes is None:
         from supervisor import conversation_lane
 
@@ -1314,18 +1371,23 @@ def _partition_slots_for_stop(lanes: Optional[frozenset]) -> List[Worker]:
     return doomed
 
 
-def _spare_rows_for_stop(lanes: Optional[frozenset], doomed: List[Worker]) -> Dict[str, Dict[str, Any]]:
+def _spare_rows_for_stop(lanes: Optional[frozenset], doomed: List[Worker],
+                         *, startup: bool = False) -> Dict[str, Dict[str, Any]]:
     """Under the SAME Q hold as the stop's terminalization: the RUNNING rows the stop spares, popped.
 
     A project fence spares the rows of the slots it does not own and every conversation-lane row,
     the ones awaiting a carrier and the ones admitted while the doomed slots were torn down outside
-    Q included: a lane turn is never failed by a project stop. ``kill_workers`` restores them at its end.
+    Q included: a lane turn is never failed by a project stop. At ``startup`` (#3149), a Presence
+    row this Host admitted that still awaits its carrier stays beside any spared Host slot's row.
     """
+    from supervisor.conversation_lane import awaiting_presence_row
+
     spared_ids = {w.busy_task_id for w in WORKERS.values() if w not in doomed and w.busy_task_id}
     lane_spared = lanes is not None and LANE_CONVERSATION not in lanes
     spared_rows = {tid: meta for tid, meta in RUNNING.items()
-                   if tid in spared_ids or (lane_spared and isinstance(meta, dict)
-                                            and meta.get("lane") == LANE_CONVERSATION)}
+                   if tid in spared_ids
+                   or (lane_spared and isinstance(meta, dict) and meta.get("lane") == LANE_CONVERSATION)
+                   or (startup and awaiting_presence_row(meta))}
     for tid in spared_rows:
         RUNNING.pop(tid, None)
     return spared_rows
@@ -1373,6 +1435,7 @@ def kill_workers(
     archive_service_logs: bool = True,
     disable_reason: str = "",
     preserve_pending: bool = False,
+    startup: bool = False,  # the boot's old-workers sweep: a live inline Presence author keeps its slot and row (#3149)
     preserve_running_task_ids: Optional[set[str]] = None,
     reconcile_delegate_custody: bool = True,
     reconcile_review_custody: bool = True,
@@ -1388,9 +1451,10 @@ def kill_workers(
     under Q and return at its end, a returned owner turn still queued stays queued, so a
     project-pool fence never terminalises an owner's turn (owner decision 1A).
     A stop without ``lanes`` owns every slot: Panic, Restart and a managed update.
+    The boot's old-workers sweep (``startup=True``, #3149) leaves a live Host Presence author its slot and row.
     """
     global _WORKER_POOL_DISABLED_REASON
-    from supervisor import conversation_lane, queue, restart_retention as retention  # every door retains saved pauses
+    from supervisor import conversation_lane, events_budget, queue, restart_retention as retention
     lane_spared = lanes is not None and LANE_CONVERSATION not in lanes  # a project fence: the lane's rows stay
     with _queue_lock:
         if disable_reason:
@@ -1409,14 +1473,14 @@ def kill_workers(
                 _WORKER_POOL_DISABLED_REASON = previous_disable_reason
                 log.error("Worker shutdown blocked: disable fence was not durable")
                 return False
-        doomed = _partition_slots_for_stop(lanes)
+        doomed = _partition_slots_for_stop(lanes, startup=startup)
     # Kill and join OUTSIDE the queue lock: the lifecycle serializer still
     # excludes pool starts and kills, and ingress/stop doors are not held.
     _tear_down_slots(doomed)
-    with _queue_lock:
+    with events_budget._parking_lock() as revoked:
         # The spared rows are chosen under THIS hold, the one the terminalization below runs under:
         # a lane turn admitted during the teardown is spared with the rest.
-        spared_rows = _spare_rows_for_stop(lanes, doomed)
+        spared_rows = _spare_rows_for_stop(lanes, doomed, startup=startup)
         cleared_running = len(RUNNING)
         dead_pids, unconfirmed_pids = _confirm_dead_slots(doomed)
         for w in doomed:
@@ -1433,7 +1497,7 @@ def kill_workers(
             sleep_hold_reason = retention.saved_sleep_hold_reason(
                 DRIVE_ROOT, owner_restart=hold_never_started or stop_source == "owner_restart")
             retention.park_saved_running_rows(RUNNING, PENDING, preserve_running, DRIVE_ROOT,
-                                             sleep_hold_reason=sleep_hold_reason)
+                                             sleep_hold_reason=sleep_hold_reason, revoked=revoked)
             # An application stop keeps rows whose attempt saved work in RUNNING for the next boot.
             retained_running_ids = retention.retain_saved_running(RUNNING, preserve_running, DRIVE_ROOT) \
                 if retain_saved_work else []
@@ -1493,8 +1557,7 @@ def kill_workers(
                 if task_id in retained_running_ids:
                     continue
                 if task_id in preserve_running:
-                    from supervisor.events_budget import fold_consumed_resume
-                    fold_consumed_resume(meta, DRIVE_ROOT)
+                    events_budget.fold_consumed_resume(meta, DRIVE_ROOT)
                     successor = dict(task)
                     continuing_wait = isinstance(successor.get("_owner_wait_resume"), dict)
                     successor["_attempt"] = int(meta.get("attempt") or task.get("_attempt") or 1) + (0 if continuing_wait else 1)
@@ -1573,7 +1636,7 @@ def kill_workers(
                 if preserve_pending and tid in preserve_running:
                     PENDING.append(task)
                     continue
-                paused = retention.retained_pending(task, sleep_hold_reason=sleep_hold_reason)
+                paused = retention.retained_pending(task, sleep_hold_reason=sleep_hold_reason, revoked=revoked)
                 # Accepted work never ends with the application (boot decides), nor a returned owner turn with a project
                 # fence (1A), except a child whose parent this stop interrupted: invariant 19 settles it as before.
                 if paused or ((retain_saved_work or lane_spared and conversation_lane.resumes_on_lane(task))
@@ -1628,7 +1691,7 @@ def kill_workers(
     if reconcile_review_custody:
         _reconcile_review_owners(DRIVE_ROOT, dead_pids)
     try:
-        snapshot_ok = queue.publish_queue_snapshot(reason=stop_source or "kill_workers") is not False  # barrier (LB): the door names the export
+        snapshot_ok = retention.publish_pending_parks(queue, stop_source or "kill_workers", final=True) is not False
     except Exception:
         snapshot_ok = False
         log.warning("Failed to persist queue snapshot after worker shutdown", exc_info=True)

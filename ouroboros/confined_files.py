@@ -56,6 +56,10 @@ DIR_FLAGS = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLL
              | getattr(os, "O_CLOEXEC", 0))
 FILE_FLAGS = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
               | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0))
+# A root held only to stat and open its entries needs search permission alone, as a path walk does (``--x``):
+# ``O_SEARCH`` (macOS, BSD) or Linux's ``O_PATH``; 0 where neither exists, and the root opens as ``DIR_FLAGS``.
+_SEARCH = getattr(os, "O_SEARCH", 0) or getattr(os, "O_PATH", 0)
+SEARCH_DIR_FLAGS = _SEARCH and _SEARCH | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
 # A confined open exists on this platform: the POSIX descent or the Windows handle proof.
 CONFINED_OPEN_AVAILABLE = POSIX_CONFINED or IS_WINDOWS
 
@@ -83,6 +87,11 @@ def native_name(name: Any) -> bool:
     if not isinstance(name, str) or name in {"", ".", ".."} or "/" in name or "\x00" in name:
         return False
     return not IS_WINDOWS or relative_parts(name) == [name]
+
+
+def short_name(path: pathlib.Path) -> str:
+    """The native DOS alias when the selected volume supplies one, otherwise the real leaf name."""
+    return _Win32Files.load().short_name(path) if IS_WINDOWS else path.name
 
 
 def root_spellings(root: Any) -> Tuple[pathlib.Path, ...]:
@@ -114,24 +123,55 @@ def lexical_relative(root: Any, path: Any, spellings: Any = ()) -> str:
     return text if all(native_name(part) for part in text.split("/")) else ""
 
 
+def same_store_object(target: Any, source: Any, *, strict: bool = False) -> bool:
+    """One filesystem-identity rule for guarded store comparisons.
+
+    ``target`` and ``source`` name the same stored object when the spellings are
+    equal, when both exist and are one physical object (``samefile``: a
+    differently spelled ancestor, an alias link, a case-insensitive volume), or,
+    before anything is materialized, when their parent folders are physically
+    identical and the leaf names are exactly equal. A genuinely separate object
+    (a distinct physical file, or a differently named entry in the same
+    case-sensitive folder) stays separate. Strict callers distinguish absent
+    components from an I/O failure that makes identity unobservable.
+    """
+    target, source = pathlib.Path(target), pathlib.Path(source)
+    if target == source:
+        return True
+    try:
+        if target.samefile(source):
+            return True
+    except OSError as exc:
+        if strict and not isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+            raise
+    try:
+        return target.name == source.name and target.parent.samefile(source.parent)
+    except OSError as exc:
+        if strict and not isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+            raise
+        return False
+
+
 class ConfinedDirectory:
     """Held directory, descended only by plain names. The root is host-owned and may
     be a configured junction; descendants never follow links. No path is reopened.
     A child must be closed before its parent (use ExitStack for a multi-part walk).
+    ``search_only`` holds the root for ``open``/``open_for_read``/``child`` alone, never a listing: POSIX by a
+    search descriptor, Windows by a handle without ``FILE_LIST_DIRECTORY`` (``_Win32Files.open_root``).
     """
 
-    def __init__(self, root: Any = None, *, _parent: Any = None, _name: str = "") -> None:
+    def __init__(self, root: Any = None, *, search_only: bool = False, _parent: Any = None, _name: str = "") -> None:
         self.api = _parent.api if _parent is not None else (_Win32Files.load() if IS_WINDOWS else None)
         self.handle = None
         if _parent is not None and not native_name(_name):
             raise OSError(errno.EINVAL, "not a plain directory component")
         if self.api:
             handle = (self.api.open_relative(_parent.handle, _name, directory=True) if _parent is not None
-                      else self.api.open_root(str(root)))
+                      else self.api.open_root(str(root), search_only=search_only))
         elif POSIX_CONFINED:
             # Only the configured root may follow a link, never a descendant.
             handle = (os.open(_name, DIR_FLAGS, dir_fd=_parent.handle) if _parent is not None else
-                      os.open(root, DIR_FLAGS & ~os.O_NOFOLLOW))
+                      os.open(root, (search_only and SEARCH_DIR_FLAGS) or DIR_FLAGS & ~os.O_NOFOLLOW))
         else:
             raise OSError(errno.ENOTSUP, "confined directory reads unavailable")
         self.handle = handle
@@ -153,6 +193,25 @@ class ConfinedDirectory:
             return self.api.directory_revision(self.handle)
         observed = os.fstat(self.handle)
         return observed.st_dev, observed.st_ino, observed.st_mtime_ns
+
+    def identity(self, name: str = "", *, held: Any = None) -> tuple:
+        """One identity for telling an open file from this folder's entries: of the regular file HELD open (the
+        object its descriptor holds, whatever its name reaches now), else of the plain entry NAME here, no link
+        followed and no byte read. Both come from one primitive (POSIX ``fstat``/``fstatat``; Windows
+        ``GetFileInformationByHandle``, on the descriptor's own handle or the attribute-only handle ``_wal_index``
+        asks, a regular file's alone), so they are equal exactly for one object. Compare neither with ``open``'s
+        ``fstat`` result: on Windows it reports another volume-serial width (CPython 3.12+)."""
+        if held is not None:
+            if self.api:
+                return self.api.held_identity(held.fileno())
+            observed = os.fstat(held.fileno())
+        elif not native_name(name):
+            raise OSError(errno.EINVAL, "not a plain file component")
+        elif self.api:
+            return self.api.identity(self.handle, name)
+        else:
+            observed = os.stat(name, dir_fd=self.handle, follow_symlinks=False)
+        return observed.st_dev, observed.st_ino
 
     def open(self, name: str) -> Tuple[BinaryIO, os.stat_result]:
         if not native_name(name):
@@ -215,6 +274,43 @@ class ConfinedDirectory:
         except OSError:
             return False
 
+    def move_selected(self, name, target, slot, stamp):
+        """Move the owner's exact one-link file between held directories. The relative source and
+        destination never traverse a substituted parent. On NT the rename addresses the file handle."""
+        from ouroboros.store import is_wal_index
+
+        if not all(native_name(part) for part in (name, slot)):
+            raise OSError(errno.EINVAL, "invalid release position")
+        def verify(info):
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or
+                    [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns] != stamp):
+                raise OSError(errno.EAGAIN, "selected file changed")
+        if self.api:
+            if self._wal_index(name):
+                raise OSError(errno.EACCES, "WAL index held")
+            raw = self.api.open_relative(self.handle, name, directory=False, for_rename=True)
+            try:
+                fd = self.api.to_fd(raw)
+            except BaseException:
+                self.api.close(raw)
+                raise
+            try:
+                verify(os.fstat(fd))
+                self.api.rename_handle(raw, target.handle, slot)
+            finally:
+                os.close(fd)
+        else:
+            if is_wal_index(name, dir_fd=self.handle):
+                raise OSError(errno.EACCES, "WAL index held")
+            try:
+                os.stat(slot, dir_fd=target.handle, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise FileExistsError(errno.EEXIST, "release slot occupied")
+            verify(os.stat(name, dir_fd=self.handle, follow_symlinks=False))
+            os.rename(name, slot, src_dir_fd=self.handle, dst_dir_fd=target.handle)
+
     def entries(self, *, include_links: bool = False) -> list[tuple[str, bool]]:
         """Directories and regular files with directory hints; opens recheck kind. Links,
         FIFOs, sockets and devices are no walk's material. Metadata can observe them all."""
@@ -223,6 +319,17 @@ class ConfinedDirectory:
         with os.scandir(self.handle) as entries:
             return [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries
                     if include_links or entry.is_dir(follow_symlinks=False) or entry.is_file(follow_symlinks=False)]
+
+
+def real_directory(path: Any) -> bool:
+    """Whether PATH names a directory itself, no link followed at its end: the question after a confined
+    open refused it. Only a missing path answers no. A lookup that fails for any other reason raises, so
+    the refusal stays unknown and is never read as absence (``Path.is_dir`` answers "no" to every lookup
+    error from Python 3.14)."""
+    try:
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
 
 
 @contextlib.contextmanager
@@ -410,6 +517,12 @@ class _Win32Files:
                                    wintypes.LPVOID, wintypes.ULONG, wintypes.ULONG, wintypes.ULONG,
                                    wintypes.ULONG, wintypes.LPVOID, wintypes.ULONG]
         self._nt_create.restype = wintypes.LONG
+        self._nt_set = ntdll.NtSetInformationFile
+        self._nt_set.argtypes = [wintypes.HANDLE, ctypes.POINTER(IoStatus), wintypes.LPVOID, wintypes.ULONG, wintypes.ULONG]
+        self._nt_set.restype = wintypes.LONG
+        self._short_path = kernel32.GetShortPathNameW
+        self._short_path.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+        self._short_path.restype = wintypes.DWORD
         self._nt_query = ntdll.NtQueryDirectoryFile
         self._nt_query.argtypes = [wintypes.HANDLE, wintypes.HANDLE, wintypes.LPVOID, wintypes.LPVOID,
                                   ctypes.POINTER(IoStatus), wintypes.LPVOID, wintypes.ULONG,
@@ -431,10 +544,13 @@ class _Win32Files:
             number = self._ERRNO.get(self._nt_error(status), errno.EIO)
         return OSError(number, f"confined NT read failed (NTSTATUS 0x{code:08X})")
 
-    def open_root(self, path: str) -> int:
-        """Only the host-configured anchor follows junctions, once, on acquisition."""
+    def open_root(self, path: str, *, search_only: bool = False) -> int:
+        """Only the host-configured anchor follows junctions, once, on acquisition. ``search_only``: a root that
+        only names entries asks no listing right, as a path walk needs none; ``require_plain`` still needs
+        ``FILE_READ_ATTRIBUTES``, and relative opens (``NtCreateFile`` RootDirectory) document no right on it."""
         # Walk handles share delete like a POSIX dirfd; only the upload proof (``open``) denies it.
-        handle = self._create(path, self.FILE_LIST_DIRECTORY | self.FILE_READ_ATTRIBUTES,
+        listing = 0 if search_only else self.FILE_LIST_DIRECTORY
+        handle = self._create(path, listing | self.FILE_READ_ATTRIBUTES,
                               self.SHARE_READ | self.SHARE_WRITE | self.SHARE_DELETE, None, self.OPEN_EXISTING,
                               self.FLAG_BACKUP_SEMANTICS, None)
         if handle in (None, self._invalid):
@@ -446,7 +562,7 @@ class _Win32Files:
             self.close(handle)
             raise
 
-    def open_relative(self, parent: int, name: str, *, directory: bool, metadata: bool = False) -> int:
+    def open_relative(self, parent: int, name: str, *, directory: bool, metadata: bool = False, for_rename=False) -> int:
         """``metadata``: no data access, so the handle reads no byte and NT checks no share mode."""
         if not native_name(name):
             raise OSError(errno.EINVAL, "not a plain Windows component")
@@ -459,6 +575,8 @@ class _Win32Files:
                                       0x40 | 0x1000, None, None)  # CASE_INSENSITIVE | DONT_REPARSE
         handle, io = ctypes.c_void_p(), self._io_status()
         access = 0x100000 | 0x80 | (0 if metadata else 0x1)  # SYNCHRONIZE | READ_ATTRIBUTES [| READ_DATA]
+        if for_rename:
+            access |= 0x10000  # DELETE permits renaming this exact open file.
         status = self._nt_create(ctypes.byref(handle), access, ctypes.byref(attributes),
                                  ctypes.byref(io), None, 0, self.SHARE_READ | self.SHARE_WRITE | self.SHARE_DELETE,
                                  1, 0x20 | 0x200000 | (0x1 if directory else 0x40), None, 0)
@@ -472,17 +590,43 @@ class _Win32Files:
             self.close(handle.value)
             raise
 
+    def rename_handle(self, source, parent, name):
+        ctypes = self._ctypes
+        encoded = name.encode("utf-16-le")
+        class Rename(ctypes.Structure):
+            _fields_ = [("replace", ctypes.c_ubyte), ("root", ctypes.c_void_p), ("length", ctypes.c_uint32),
+                        ("name", ctypes.c_char * len(encoded))]
+        info = Rename(0, parent, len(encoded))
+        ctypes.memmove(ctypes.addressof(info) + Rename.name.offset, encoded, len(encoded))
+        status = self._nt_set(source, ctypes.byref(self._io_status()), ctypes.byref(info), ctypes.sizeof(info), 10)
+        if status < 0:  # FileRenameInformation, replace disabled
+            raise self._status_error(status)
+
+    def short_name(self, path):
+        size = self._short_path(str(path), None, 0)
+        buffer = self._ctypes.create_unicode_buffer(size)
+        if not size or not 0 < self._short_path(str(path), buffer, size) < size:
+            raise self._error("GetShortPathNameW")
+        return pathlib.Path(buffer.value).name
+
     def identity(self, parent: int, name: str) -> Tuple[int, int, int]:
         """A plain regular entry's (volume, file index) by an attribute-only relative handle: the
         access ``os.stat`` takes here, which reads nothing and meets no share mode."""
         handle = self.open_relative(parent, name, directory=False, metadata=True)
         try:
-            info = self._info_type()
-            if not self._info(handle, self._ctypes.byref(info)):
-                raise self._error("GetFileInformationByHandle")
-            return info.volume, info.index_high, info.index_low
+            return self._identity(handle)
         finally:
             self.close(handle)
+
+    def held_identity(self, fd: int) -> Tuple[int, int, int]:
+        """``identity`` of the file an open descriptor holds, asked of that descriptor's own handle."""
+        return self._identity(self._msvcrt.get_osfhandle(fd))
+
+    def _identity(self, handle: int) -> Tuple[int, int, int]:
+        info = self._info_type()
+        if not self._info(handle, self._ctypes.byref(info)):
+            raise self._error("GetFileInformationByHandle")
+        return info.volume, info.index_high, info.index_low
 
     def directory_revision(self, handle: int) -> tuple:
         info = self._info_type()

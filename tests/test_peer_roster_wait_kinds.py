@@ -15,6 +15,8 @@ from tests._shared import write_queue_document
 
 import types
 
+import pytest
+
 from ouroboros.task_results import STATUS_RUNNING, write_task_result
 from ouroboros.utils import utc_now_iso
 
@@ -150,12 +152,12 @@ def test_the_pause_carrier_tells_sleep_owner_pause_and_money_apart(tmp_path):
         assert waits[task][0]["reason"] == "spending_limit"
         assert waits[task][0]["kind"] == "budget" and waits[task][0]["since"] == _PAUSED_ISO
         assert waits[task][0]["rail"] == pauses[task]["rail"]
-    assert waits["future"][0]["reason"] == "restore_failed" and waits["future"][0]["release"] == "resume"
+    assert waits["future"][0]["reason"] == "held" and waits["future"][0]["release"] == "resume"
     note = _note(tmp_path)
     assert "sleep (mode=cold, state=paused, wake_at=" in note
     assert "Waiting for Ouroboros or you to resume it" in note
     assert "Spending limit reached" in note
-    assert "Its saved state could not be restored" in note
+    assert "text=Held" in note and "Its saved state could not be restored" not in note
 
 
 def test_a_parked_pause_keeps_the_author_its_tree_fence_declared(tmp_path):
@@ -208,3 +210,119 @@ def test_a_restart_retained_warm_sleep_keeps_its_warm_mode_and_says_it_was_retai
     assert kept["kind"] == "sleep" and kept["mode"] == "warm" and kept["retained"] is True
     assert kept["state"] == "paused" and kept["tasks"] == ["child-1", "child-2"] and kept["since"] == _PAUSED_ISO
     assert "sleep (mode=warm, retained=true, state=paused, wake_at=" in _note(tmp_path)
+
+
+def test_a_queued_root_names_the_work_that_keeps_its_projects_or_its_folders_lane(tmp_path):
+    """Owner 15.11.2026, one queue per recorded folder, and 21.11.2026 («5A»), the same for a Project's own lane: the
+    ``lane_wait`` the queue publishes beside a row reaches the roster the mind reads, naming the holder, its lane and
+    its room; a running root, a queued one without it and an older build's wait saved inside a task say nothing."""
+    from ouroboros.peer_roster import independent_roots, roster_fingerprint
+
+    wait = {"lane": "folder", "task_id": "holder", "project_id": "room-a", "folder": "/work/shared"}
+    behind = {"lane": "project", "task_id": "holder", "project_id": "room-a"}
+    write_queue_document(tmp_path / "state" / "queue_snapshot.json", {
+        "ts": utc_now_iso(),
+        "running": [{"id": "holder", "attempt": 1, "task": {"id": "holder", "title": "Weekly review", "_attempt": 1,
+                                                            "project_id": "room-a"}}],
+        "pending": [{"id": "waiting", "attempt": 1, "task": {"id": "waiting", "title": "Reading notes", "_attempt": 1,
+                                                             "project_id": "room-b"}, "lane_wait": wait},
+                    {"id": "sibling", "attempt": 1, "task": {"id": "sibling", "title": "Check CI", "_attempt": 1,
+                                                             "project_id": "room-a"}, "lane_wait": behind},
+                    {"id": "free", "attempt": 1, "task": {"id": "free", "title": "Other", "_attempt": 1}},
+                    {"id": "old", "attempt": 1, "task": {"id": "old", "title": "Saved before", "_attempt": 1,
+                                                         "project_id": "room-a", "_folder_wait": wait,
+                                                         "_lane_wait": behind}}],
+    })
+    rows = {row["task_id"]: row for row in independent_roots(tmp_path)["roots"]}
+    assert rows["waiting"]["lane_wait"] == wait and rows["sibling"]["lane_wait"] == behind
+    assert "lane_wait" not in rows["free"] | rows["holder"] | rows["old"]
+    note = _note(tmp_path)
+    assert ('  lane_wait={"folder": "/work/shared", "lane": "folder", "project_id": "room-a", "task_id": "holder"}'
+            in note)
+    assert '  lane_wait={"lane": "project", "project_id": "room-a", "task_id": "holder"}' in note
+    roster = independent_roots(tmp_path)
+    freed = {**roster, "roots": [{**row, "lane_wait": {}} for row in roster["roots"]]}
+    assert roster_fingerprint(roster) != roster_fingerprint(freed), "a wait that ends is a roster change"
+    moved = {**roster, "roots": [{**row, "lane_wait": {**row["lane_wait"], "task_id": "other"}} if row.get("lane_wait")
+                                 else row for row in roster["roots"]]}
+    assert roster_fingerprint(roster) != roster_fingerprint(moved), "a change of holder is a roster change"
+
+
+@pytest.mark.parametrize("wait", [{"lane": "folder", "task_id": "holder", "project_id": "room-a",
+                                   "folder": "/work/shared"},
+                                  {"lane": "project", "task_id": "holder-b", "project_id": "room-b"}])
+def test_the_list_says_the_lane_wait_the_queue_published_and_a_settled_row_none(tmp_path, wait):
+    """Review round 3 (Opus S1, Astra B3) and round 4: whether the lane is what keeps a row queued is decided once,
+    where the wait is defined (``dispatch_choice.lane_waits`` publishes it only for a row the chooser's own memory
+    gates would admit), so the list shows the published wait beside the row's other facts, as its card does, and
+    adds no rule of its own; a row whose result has settled waits on nothing."""
+    from ouroboros.peer_roster import independent_roots
+
+    _park(tmp_path, "asker", quiz="q7")
+    write_task_result(tmp_path, "done", "completed")
+
+    def publish(*task_ids):
+        write_queue_document(tmp_path / "state" / "queue_snapshot.json", {
+            "ts": utc_now_iso(),
+            "running": [{"id": "holder", "attempt": 1, "task": {"id": "holder", "title": "Weekly review", "_attempt": 1,
+                                                                "project_id": "room-a"}}],
+            "budget_root_fences": [{"root_task_id": "fenced", "fence_id": "f-root", "status": "active"}],
+            "pending": [{"id": task_id, "attempt": 1, "task": {"id": task_id, "title": task_id, "_attempt": 1,
+                                                               "project_id": "room-b"}, "lane_wait": wait}
+                        for task_id in task_ids] + [{"id": "free", "attempt": 1, "task": {
+                            "id": "free", "title": "free", "_attempt": 1, "project_id": "room-b"}}],
+        })
+        return {row["task_id"]: row for row in independent_roots(tmp_path)["roots"]}
+
+    rows = publish("eligible", "asker", "fenced", "done")
+    for task_id in ("eligible", "asker", "fenced"):
+        assert rows[task_id]["lane_wait"] == wait, task_id
+    assert rows["asker"]["waiting"][0]["kind"] == "owner", "its other facts stay beside it"
+    assert "lane_wait" not in rows.get("done", {}) and "lane_wait" not in rows["free"]
+    assert _note(tmp_path).count("lane_wait=") == 3
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_visible_roster_names_the_saved_read(tmp_path, legacy):
+    from ouroboros import budget_pause as bp, peer_roster
+    from ouroboros.task_results import write_task_result
+    from ouroboros.utils import utc_now_iso
+    from tests._shared import write_queue_document
+
+    tid = "visible"
+    row = {
+        "pause_id": "p",
+        "reason": "authority",
+        "rail": bp.RAIL_CONTROL_AUTHORITY,
+        "state": "paused",
+        "paused_at": 1790409600,
+        "task_attempt": 1,
+        "source_ref": "fixture",
+        "reason_text": "root budget fence authority unavailable: fixture/path",
+    }
+    if not legacy:
+        row["cause"] = "dispatch_fence_unreadable"
+    write_task_result(tmp_path, tid, "scheduled", reason_code="budget_paused", budget_pause=row)
+    marker = bp.exact_pause_marker(row)
+    if legacy:
+        marker.pop("cause", None)
+    write_queue_document(
+        tmp_path / "state/queue_snapshot.json",
+        {
+            "ts": utc_now_iso(),
+            "running": [],
+            "pending": [
+                {
+                    "id": tid,
+                    "attempt": 1,
+                    "task": {"id": tid, "title": tid, "_attempt": 1, "_budget_pause": marker},
+                }
+            ],
+        },
+    )
+    roster = peer_roster.independent_roots(tmp_path)
+    wait = next(r["waiting"] for r in roster["roots"] if r["task_id"] == tid)[0]
+    assert bp.saved_budget_pause({"budget_pause": row})["cause"] == "dispatch_fence_unreadable"
+    note = peer_roster.render_roster_note(roster)
+    assert wait["kind"] == "authority" and wait["cause"] == "dispatch_fence_unreadable"
+    assert "stopped for" in note

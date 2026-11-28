@@ -23,6 +23,8 @@ SUBAGENT_MESSAGE_FIELDS: tuple[str, ...] = (
     "effective_model_lane",
     "model",
     "executor_route",
+    # The executor the delegation selected, frozen at scheduling (``requested_executor_route``).
+    "requested_executor_route",
     "parent_cognitive_route",
     "coordinator_route",
     "coordinator_billing",
@@ -65,6 +67,76 @@ def is_task_card_message(meta: Mapping[str, Any] | None) -> bool:
     source = meta if isinstance(meta, Mapping) else {}
     return (source.get("card_row") in CARD_ROW_PLACEMENTS
             or str(source.get("delegation_role") or "").strip().lower() == "subagent")
+
+
+def _display_api_model_target(target: str) -> str:
+    """Drop any local API connection name (``kind@name::model`` -> ``kind::model``) for display.
+
+    The head's grammar is ``provider_models.parse_model_route``'s, read on the head alone, while the
+    text after ``::`` is shown as written. So bare/opaque ids and ``@`` inside model names stay
+    intact, one trailing `` (local)`` suffix survives (a repeated mark no longer hides the head
+    behind it), and malformed or model-less named heads return ``""`` without leaking the
+    connection name or fabricating a model. A named remote engine is the requested place, not an API key.
+    """
+    from ouroboros.provider_models import parse_model_route
+
+    text = target.strip()
+    if not text:
+        return ""
+    suffix = ""
+    if text.endswith(" (local)"):
+        suffix = " (local)"
+        text = text[:-len(" (local)")].strip()
+    head, sep, model = text.partition("::")
+    if not sep:
+        return f"{text}{suffix}"
+    parts = parse_model_route(f"{head}::")
+    if not parts.valid:
+        return ""
+    if "@" in head and head.partition("@")[0] == parts.kind:
+        model = model.strip()
+        place = f"@{parts.connection}" if parts.kind == "claudexor" and parts.connection and not suffix else ""
+        return f"{parts.kind}{place}::{model}{suffix}" if model else ""
+    return f"{text}{suffix}"
+
+
+def requested_executor_route(record: Mapping[str, Any] | None) -> Dict[str, str]:
+    """The executor a delegation selected: ``{kind, target_id}`` of the row snapshot frozen when the
+    child was scheduled (``configured_subagent.route``, top-level then legacy ``metadata``), else
+    its saved display copy. A snapshot with no route identity yields to it; one that supplies an
+    identity takes priority even if the identity cannot be displayed.
+
+    A request, not a receipt: what ran stays the run's evidence. Only the kind and display target travel —
+    never the row's account pin, local API connection name, or other settings; ``{}`` when neither names
+    a known kind and a target.
+    """
+    source = record if isinstance(record, Mapping) else {}
+    nested = source.get("metadata")
+    metadata = nested if isinstance(nested, Mapping) else {}
+    for container in (source, metadata):
+        snapshot = container.get("configured_subagent")
+        route = snapshot.get("route") if isinstance(snapshot, Mapping) else None
+        if route and (not isinstance(route, Mapping) or "kind" in route or "target_id" in route):
+            break
+    else:
+        route = source.get("requested_executor_route") or metadata.get("requested_executor_route")
+    if not isinstance(route, Mapping):
+        return {}
+    kind, target = route.get("kind"), route.get("target_id")
+    if kind not in ("api_model", "agent_session") or not isinstance(target, str):
+        return {}
+    cleaned = _display_api_model_target(target) if kind == "api_model" else target.strip()
+    if not cleaned:
+        return {}
+    return {"kind": kind, "target_id": cleaned}
+
+
+def show_requested_executor_route(row: Dict[str, Any]) -> None:
+    """Leave a row's saved ``requested_executor_route`` as ``requested_executor_route`` shows it, in place: a copy that
+    names nothing displayable is dropped, and a row without the field is never read."""
+    if "requested_executor_route" in row:
+        if shown := requested_executor_route({"requested_executor_route": row.pop("requested_executor_route")}):
+            row["requested_executor_route"] = shown
 
 
 def executor_observation_meta(
@@ -122,7 +194,8 @@ def delegated_activity_meta(value: Any, *, task_id: str) -> Dict[str, Any]:
 
 
 def initiator_meta(record: Mapping[str, Any] | None) -> Dict[str, Any]:
-    """The turn's origin label — ``initiator`` from a task record or its ``metadata``.
+    """The turn's origin label — ``initiator`` from a task record or its ``metadata``, with ``place_origin`` for work a
+    place started.
 
     A consciousness wake-up (and, later, the roots it starts) carries
     ``metadata.initiator = "consciousness"``; an owner's turn carries nothing.
@@ -137,7 +210,38 @@ def initiator_meta(record: Mapping[str, Any] | None) -> Dict[str, Any]:
     admission = continuation.get("admission") if isinstance(continuation, Mapping) else None
     # Who asked for a Continue, apart from the origin it inherits: read here, kept only on the admission that recorded it.
     requester = {} if not isinstance(admission, Mapping) else {"continue_requester": _requester_of(admission)}
-    return {**({"initiator": value} if value else {}), **requester}
+    origin = place_origin(metadata if isinstance(nested, Mapping) else source)
+    return {**({"initiator": value} if value else {}), **requester, **({"place_origin": origin} if origin else {})}
+
+
+def place_origin(metadata: Mapping[str, Any]) -> Dict[str, Any]:
+    """Where a place's work came from and why, for its card's one line: the place (``place_id``, its label as admitted),
+    the provider, the author the admission saw (``focus.actor``: ``owner``/``bot`` only when true) and the wake items
+    its event matched (``focus.matched_wakes``) with the words its connector declared for them (``labels``, from
+    ``focus.matched_labels``), or ``routed`` when it came because several works read its conversation
+    (``focus.routed``; a focus minted before that key keeps it in its own allowance). A root or child that inherits
+    the focus carries it too; {} for work no place started. Copied from host-minted metadata by value; an author the
+    connector named no id or name for has no ``actor``, never "a person"."""
+    focus = metadata.get("focus")
+    if not isinstance(focus, Mapping) or not focus.get("place_id"):
+        return {}
+    presence = metadata.get("presence") if isinstance(metadata.get("presence"), Mapping) else {}
+    place, event = ((presence.get(key) if isinstance(presence.get(key), Mapping) else {}) for key in ("place", "event"))
+    actor = focus.get("actor") if isinstance(focus.get("actor"), Mapping) else {}
+    who = {**({"id": str(actor["platform_actor_id"])} if actor.get("platform_actor_id") else {}),
+           **({"label": str(actor["display_name"])} if actor.get("display_name") else {}),
+           **({"owner": True} if actor.get("owner_confirmed") is True else {}),
+           **({"bot": True} if actor.get("is_bot") is True else {})}
+    wakes, allowance = focus.get("matched_wakes"), metadata.get("focus_allowance")
+    wakes = [fact for fact in wakes if isinstance(fact, str)] if isinstance(wakes, list) else []
+    words = focus.get("matched_labels") if isinstance(focus.get("matched_labels"), Mapping) else {}
+    labels = {fact: words[fact] for fact in wakes if isinstance(words.get(fact), str) and words[fact].strip()}
+    routed = focus.get("routed") is True or (isinstance(allowance, Mapping) and allowance.get("route") is True)
+    return {"place_id": str(focus["place_id"]),
+            **({"place_label": str(place["label"])} if place.get("label") else {}),
+            **({"provider": str(event["provider"])} if event.get("provider") else {}),
+            **({"actor": who} if who else {}), "wakes": wakes, **({"labels": labels} if labels else {}),
+            **({"routed": True} if routed else {})}
 
 
 def _requester_of(admission: Mapping[str, Any]) -> str:
@@ -192,6 +296,8 @@ def subagent_message_meta(
         "effort_requested": first("effort_requested"),
         "effort_source": first("effort_source"),
     }
+    if selected := requested_executor_route(source):
+        meta["requested_executor_route"] = selected
     cognitive = source.get("parent_cognitive_route") or metadata.get("parent_cognitive_route")
     if isinstance(cognitive, Mapping):
         meta["parent_cognitive_route"] = dict(cognitive)
@@ -205,8 +311,11 @@ def subagent_message_meta(
                                                  use_local=local, cost=cost)
     meta.update(use_local_model=bool(local), coordinator_route=route,
                 coordinator_billing=first("coordinator_billing", "nanny_billing") or billing)
-    if first("coordinator_provenance"):
-        meta["coordinator_provenance"] = first("coordinator_provenance")
+    from ouroboros.supervisor_route import cognitive_route_provenance
+
+    # A recorded word, else the snapshot's choice in the words dispatch tells the nanny, as the queued card names it.
+    if provenance := first("coordinator_provenance") or cognitive_route_provenance(dict(cognitive)):
+        meta["coordinator_provenance"] = provenance
     if event:
         meta["subagent_event"] = str(event)
     return meta

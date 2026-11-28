@@ -1,6 +1,7 @@
-import { fmtInto } from './i18n.js';
+import { fmtInto, tr } from './i18n.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { bindDialogFocus } from './ui_interactions.js';
+import { bindScrollFade } from './scroll_fade.js';
 
 let activeDialog = null;
 let activeClose = null;
@@ -8,7 +9,8 @@ let activeClose = null;
 /**
  * Render one caller-supplied typed detail disclosure. Values are always text;
  * callers cannot inject markup into the shared dialog.
- * @param {{summary?: string, rows?: Array<{label?: string, value?: string}>}|null} details
+ * @param {{summary?: string, open?: boolean, rows?: Array<{label?: string, value?: string, authored?: boolean}>}|null} details
+ *   `authored`: the value is someone's own words (a place's name), which the page's translator leaves as written.
  */
 export function renderConfirmDialogDetails(details) {
     if (!details || typeof details !== 'object') return '';
@@ -19,9 +21,9 @@ export function renderConfirmDialogDetails(details) {
     const renderedRows = rows.map((row) => `
         <div class="confirm-dialog-detail-row">
             <dt>${escapeHtml(String(row.label ?? 'Detail'))}</dt>
-            <dd>${escapeHtml(String(row.value ?? ''))}</dd>
+            <dd${row.authored ? ' data-i18n-authored' : ''}>${escapeHtml(String(row.value ?? ''))}</dd>
         </div>`).join('');
-    return `<details class="confirm-dialog-details ui-disclosure">
+    return `<details class="confirm-dialog-details ui-disclosure"${details.open === true ? ' open' : ''}>
         <summary>${escapeHtml(String(details.summary ?? 'Show details'))}</summary>
         <dl class="confirm-dialog-detail-list">${renderedRows}
         </dl>
@@ -55,21 +57,21 @@ export function openConfirmDialog({
     if (activeClose) activeClose(false);
     return new Promise((resolve) => {
         const backdrop = document.createElement('div');
-        backdrop.className = 'marketplace-modal-backdrop confirm-dialog-backdrop';
+        backdrop.className = 'ui-modal-backdrop confirm-dialog-backdrop';
         backdrop.innerHTML = `
-            <div class="marketplace-modal confirm-dialog${content?.mount ? ' has-content' : ''}" role="dialog" aria-modal="true" aria-labelledby="confirm-dialog-title">
-                <div class="marketplace-modal-head">
+            <div class="ui-modal confirm-dialog${content?.mount ? ' has-content' : ''}" role="dialog" aria-modal="true" aria-labelledby="confirm-dialog-title">
+                <div class="ui-modal-head">
                     <h3 id="confirm-dialog-title">${escapeHtml(title || 'Confirm action')}</h3>
                 </div>
-                <div class="marketplace-modal-body">
-                    ${content?.mount ? `<section class="confirm-dialog-content" data-confirm-content tabindex="0" aria-label="${escapeHtml(String(content.label || 'Details'))}"></section>` : ''}
+                <div class="ui-modal-body">
+                    ${content?.mount ? `<div class="confirm-dialog-content-frame"><section class="confirm-dialog-content" data-confirm-content tabindex="0" aria-label="${escapeHtml(String(content.label || 'Details'))}"></section></div>` : ''}
                     <p>${escapeHtml(body || 'Continue?')}</p>
                     ${renderConfirmDialogDetails(details)}
                     ${!input ? '' : Array.isArray(choices)
                         ? `<select class="ui-control files-modal-input confirm-dialog-input" data-confirm-input aria-labelledby="confirm-dialog-title">${choices.map((choice) => `<option value="${escapeHtml(String(choice?.value ?? ''))}">${escapeHtml(String(choice?.label ?? choice?.value ?? ''))}</option>`).join('')}</select>`
                         : `<input class="ui-control files-modal-input confirm-dialog-input" data-confirm-input type="text" aria-labelledby="confirm-dialog-title" value="${escapeHtml(initialValue)}">`}
                 </div>
-                <div class="marketplace-modal-actions">
+                <div class="ui-modal-actions">
                     ${alert ? '' : `<button type="button" class="btn btn-default" data-confirm-cancel>${escapeHtml(cancelLabel)}</button>`}
                     <button type="button" class="btn${danger ? ' btn-danger' : ''}"${danger ? '' : ' data-primary'} data-confirm-ok>${escapeHtml(confirmLabel)}</button>
                 </div>
@@ -78,6 +80,7 @@ export function openConfirmDialog({
         let settled = false;
         let disposeFocus = null;
         let disposeContent = null;
+        let disposeContentFade = null;
         const finish = (value) => {
             if (settled) return;
             settled = true;
@@ -85,6 +88,7 @@ export function openConfirmDialog({
             if (activeDialog === backdrop) activeDialog = null;
             if (activeClose === cancel) activeClose = null;
             disposeFocus?.();
+            disposeContentFade?.();
             try { disposeContent?.(); } catch { /* the dialog closes either way */ }
             backdrop.remove();
             resolve(value);
@@ -125,11 +129,19 @@ export function openConfirmDialog({
                 },
             });
             if (typeof disposer === 'function') disposeContent = disposer;
+            // The rendered prose scrolls inside its own bounded region (style.css .confirm-dialog-content); the cue
+            // follows its hidden words. The section keeps its own tabindex and label.
+            const contentEl = backdrop.querySelector('[data-confirm-content]');
+            if (contentEl) {
+                contentEl.classList.add('scroll-fade-y');
+                disposeContentFade = bindScrollFade(contentEl);
+            }
         }
         activeDialog = backdrop;
         activeClose = cancel;
         disposeFocus = bindDialogFocus(backdrop.querySelector('[role="dialog"]'), {
             initialFocus: backdrop.querySelector(input ? '[data-confirm-input]' : '[data-confirm-ok]'),
+            bodyRegion: !input && !details && !content?.mount ? tr('confirm.body_region', 'Confirmation text') : '',
             onEscape: cancel,
         });
         backdrop.querySelector('[data-confirm-input]')?.select?.();

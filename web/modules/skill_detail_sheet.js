@@ -4,13 +4,16 @@
 // comes from the card at once; the body reads the source's full entry and says
 // so while it does. Close, Escape and the backdrop return focus to the opener.
 import { bindDialogFocus } from './ui_interactions.js';
+import { bindScrollFade } from './scroll_fade.js';
+import { disposeNotices } from './toast.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
-import { mountChatMarkdown, destroyChatMarkdown } from './chat_markdown.js';
+import { bindRenderedMarkdown, mountChatMarkdown, destroyChatMarkdown } from './chat_markdown.js';
 import { mountConnectorPlaces } from './connector_places.js';
+import { mountSkillSignIn } from './skill_sign_in.js';
 import { reviewSentence } from './skill_card_renderer.js';
 import {
-    catalogWhoHtml, connectsServices, displayAddress, externalLinkHtml, officialMarkHtml, permissionWords, popularityText,
-    relativeAge, repoLabel, routeExternalLink, skillTitle, versionText,
+    catalogWhoHtml, connectsServices, declaredPermissionWords, displayAddress, externalLinkHtml, officialMarkHtml, permissionWords, popularityText,
+    relativeAge, repoLabel, routeExternalLink, skillOfferChanged, skillTitle, trustSentence, versionText,
 } from './skill_presentation.js';
 
 function section(title, html) {
@@ -18,14 +21,6 @@ function section(title, html) {
 }
 
 const note = (html) => (html ? `<p class="skills-sheet-note">${html}</p>` : '');
-
-/** The one review sentence for a skill seen from the sheet (installed facts win). */
-function sheetReviewSentence(item, installed, source) {
-    if (installed) return reviewSentence(installed);
-    if (source?.kind === 'builtin') return 'Comes with the app and updates with Ouroboros.';
-    if (source?.trust === 'trusted') return `Installs without review: you trust ${source.name}.`;
-    return 'Ouroboros will review it on this computer before it runs. You can skip the review.';
-}
 
 function versionsHtml(detail, item, installed) {
     const rows = Array.isArray(detail?.versions) && detail.versions.length
@@ -38,14 +33,16 @@ function versionsHtml(detail, item, installed) {
     return lines.length ? `<p>${lines.join('<br>')}</p>` : '';
 }
 
-function usesHtml(detail, item) {
+function usesHtml(detail, item, declared = false) {
+    if (!Array.isArray(detail?.uses) && !Array.isArray(item.permissions) && !Array.isArray(item.needs_keys)) return '';
     // The entry's own words come from its permission ids (the cards say the same);
-    // an id this page has no word for keeps the source's label.
+    // an id this page has no word for keeps the source's label. An installed skill's own declaration (`declared`) is
+    // never dropped: an id with no word stands as declared, like the card's Can use.
     const uses = Array.isArray(detail?.uses) ? detail.uses.filter((use) => use && typeof use === 'object') : null;
     const permissions = uses ? uses.filter((use) => use.kind !== 'key') : (item.permissions || []).map((id) => ({ id }));
     const words = [];
     for (const use of permissions) {
-        const word = permissionWords([use.id])[0] || String(use.label || '');
+        const word = declared ? declaredPermissionWords([use.id])[0] : permissionWords([use.id])[0] || String(use.label || '');
         if (word && !words.includes(word)) words.push(word);
     }
     const keys = uses ? uses.filter((use) => use.kind === 'key').map((use) => String(use.id || '')).filter(Boolean) : (item.needs_keys || []);
@@ -71,13 +68,13 @@ function linksHtml(detail, item) {
     return rows.length ? `<p>${rows.map(([url, label]) => externalLinkHtml(url, label)).join(' · ')}</p>` : '';
 }
 
-// The sheet is named as its card is: the catalog's title, else the installed skill's (its manifest title or the place
-// it adds), never its id, which Details keeps.
-const sheetTitle = (item, installed) => (skillTitle(item) !== item.name || !installed ? skillTitle(item) : skillTitle(installed));
+// The sheet is named as the card that opened it (`item` carries that card's title: a Browse card's catalog title, a
+// Skills card's own); the id stays in Details. The name is authored, so no view translates it differently.
+const sheetTitle = (item) => skillTitle(item);
 
 function detailsHtml(item, installed) {
     const rows = [
-        ['ID', sheetTitle(item, installed) !== item.name ? item.name : ''],
+        ['ID', sheetTitle(item) !== item.name ? item.name : ''],
         ['Source', [item.source_name, displayAddress(item.repo_url)].filter(Boolean).join(' · ')],
         ['Exact version', [versionText(item.version), item.digest || ''].filter(Boolean).join(' · ')],
         ['Installed folder', installed?.payload_root || ''],
@@ -92,9 +89,16 @@ function detailsHtml(item, installed) {
  * Open the sheet. `item` is the catalog entry (or the installed skill seen as
  * one); `actionsHtml` mirrors the card's action row; `onAction(action, node)`
  * receives presses on `[data-sheet-action]`. `readDetail()` fetches the full
- * entry; without it the sheet shows what the card had.
+ * entry; without it the sheet shows what the card had. `acceptDetail` can require that it describe installed bytes.
+ * Review says one thing, as the sheet opened: an installed
+ * copy's own recorded review, else how a new install goes while its source's setting holds (`policy`).
  */
-export function openSkillDetailSheet({ item, installed = null, source = null, actionsHtml = '', onAction = () => {}, readDetail = null, returnFocus = document.activeElement }) {
+export function openSkillDetailSheet({ item, installed = null, policy = null, actionsHtml = '', onAction = () => {}, readDetail = null,
+    acceptDetail = (detail) => !skillOfferChanged(item, detail?.item), returnFocus = document.activeElement, access, signIn = null }) {
+    // `access`: undefined in Browse, where the catalog's entry says what a skill can use. The Installed sheet passes the
+    // loaded row's own `{permissions, needs_keys}` (its parsed manifest and grants), or null when none was read: the
+    // catalog entry, cached or fetched, is then never its access.
+    const before = document.activeElement;
     const dialog = document.createElement('dialog');
     dialog.className = 'document-reader skills-detail-sheet';
     dialog.setAttribute('aria-labelledby', 'skills-sheet-title');
@@ -103,60 +107,89 @@ export function openSkillDetailSheet({ item, installed = null, source = null, ac
     dialog.innerHTML = `<div class="document-reader-panel">
         <div class="document-reader-head">
             <div class="document-reader-identity">
-                <h2 class="document-reader-title" id="skills-sheet-title">${escapeHtml(sheetTitle(item, installed))}${item.official ? ` ${officialMarkHtml({ control: false })}` : ''}</h2>
+                <h2 class="document-reader-title" id="skills-sheet-title"><span data-i18n-authored>${escapeHtml(sheetTitle(item))}</span>${item.official ? ` ${officialMarkHtml({ control: false })}` : ''}</h2>
                 <div class="document-reader-meta">${catalogWhoHtml(item, { version: true })}${popularity ? ` · ${escapeHtml(popularity)}` : ''}</div>
             </div>
             <div class="document-reader-actions" data-sheet-actions>${actionsHtml}</div>
             <button type="button" class="btn btn-default document-reader-close" data-sheet-close>Close</button>
         </div>
-        <div class="document-reader-body skills-sheet-body is-quiet-focus" tabindex="-1" data-sheet-body><section class="skills-sheet-section" data-sheet-places hidden></section><div class="skills-sheet-content" data-sheet-content></div></div>
+        <div class="document-reader-body skills-sheet-body scroll-fade-y is-quiet-focus" tabindex="-1" data-sheet-body><section class="skills-sheet-section" data-sheet-places hidden></section><section class="skills-sheet-section" data-sheet-sign-ins hidden></section><div class="skills-sheet-content" data-sheet-content></div></div>
     </div>`;
     const body = dialog.querySelector('[data-sheet-body]');
     const content = dialog.querySelector('[data-sheet-content]');
-    let disposePlaces = null;
+    const actions = dialog.querySelector('[data-sheet-actions]');
+    let disposePlaces = null, disposeSignIn = null;
     let closed = false;
     let disposeFocus = null;
+    const disposeFade = bindScrollFade(body);
     let controller = null;
+    let readGeneration = 0;
+    let offerChanged = false;
     const close = () => {
         if (closed) return;
         closed = true;
         controller?.abort();
         disposePlaces?.();
+        disposeSignIn?.();
+        disposeNotices(dialog);  // what a press in the sheet answered (toast.js `modalNotice`) leaves with it
         destroyChatMarkdown(content.querySelector('.skills-sheet-about'));
         // Close the modal first: WebKit's own close moves focus to what was focused before it opened
         // (a pressed button is not focused there), and the restore below then returns it to the opener.
         if (dialog.open && typeof dialog.close === 'function') dialog.close();
+        // That is the page region around the pressed card where one takes focus (Extensions' views): the browser
+        // put focus there, not the owner, so it is released for the restore.
+        const opener = typeof returnFocus === 'function' ? returnFocus() : returnFocus;
+        if (before !== opener && before !== document.body && document.activeElement === before && before?.contains?.(opener)) before.blur();
+        disposeFade();
         disposeFocus?.();
         dialog.remove();
     };
     const paint = (detail, { reading = false, error = '' } = {}) => {
         const about = String(detail?.about || item.description || '');
+        // A queue-only job has no installed review; a new install says how it goes while its source's setting holds.
+        const review = installed ? (installed.lifecycle_virtual ? '' : reviewSentence(installed)) : trustSentence(policy, { detail: true });
         const aboutError = detail && !detail.about && detail.about_error
             ? note(`Its SKILL.md couldn’t be read (${escapeHtml(detail.about_error)}); this is the catalog’s description.`) : '';
         destroyChatMarkdown(content.querySelector('.skills-sheet-about'));
         content.innerHTML = [
-            reading ? `<p class="skills-sheet-status" role="status">Reading ${escapeHtml(sheetTitle(item, installed))} from ${escapeHtml(item.source_name || 'its source')}…</p>` : '',
+            reading ? `<p class="skills-sheet-status" role="status">Reading ${escapeHtml(sheetTitle(item))} from ${escapeHtml(item.source_name || 'its source')}…</p>` : '',
             error ? `<div class="skills-sheet-status is-error" role="alert"><p>Couldn’t read the full description from ${escapeHtml(item.source_name || 'its source')}: ${escapeHtml(error)}.</p><button type="button" class="btn btn-default btn-sm" data-sheet-retry>Try again</button></div>` : '',
+            offerChanged ? `<p class="skills-sheet-status" role="status">${access === undefined
+                ? 'This offer changed. Close this sheet, refresh Browse, and open the card again.'
+                : 'The catalog could not confirm details for these installed files. Showing the installed description.'}</p>` : '',
             `<section class="skills-sheet-section"><h3>About</h3><div class="skills-sheet-about" data-i18n-authored></div>${aboutError}</section>`,
-            section('What it can use', usesHtml(detail, item)),
-            section('Review', `<p>${escapeHtml(sheetReviewSentence(item, installed, source))}</p>`),
+            section('What it can use', access === undefined ? usesHtml(detail, item) : usesHtml(null, access || {}, true)),
+            section('Review', review && `<p>${escapeHtml(review)}</p>`),
             section('Author’s repository', authorRepoHtml(item)),
             section('Versions', versionsHtml(detail, item, installed)),
             section('Links', linksHtml(detail, item)),
             detailsHtml(item, installed),
         ].join('');
-        mountChatMarkdown(body.querySelector('.skills-sheet-about'), about, { softBreaks: true });
+        const aboutEl = body.querySelector('.skills-sheet-about');
+        mountChatMarkdown(aboutEl, about, { softBreaks: true });
+        bindRenderedMarkdown(aboutEl);
+    };
+    const rejectOffer = () => {
+        if (closed || offerChanged) return;
+        offerChanged = true;
+        controller?.abort();
+        if (actions.contains(document.activeElement)) body.focus({ preventScroll: true });
+        actions.innerHTML = '';
+        paint(null);
     };
     const read = async () => {
         if (!readDetail) { paint(null); return; }
         controller?.abort();
         controller = typeof AbortController === 'function' ? new AbortController() : null;
+        const generation = ++readGeneration;
         paint(null, { reading: true });
         try {
             const detail = await readDetail({ signal: controller?.signal });
-            if (!closed) paint(detail);
+            if (closed || offerChanged || generation !== readGeneration) return;
+            if (acceptDetail(detail)) paint(detail);
+            else rejectOffer();
         } catch (err) {
-            if (!closed && err?.name !== 'AbortError') paint(null, { error: err?.message || String(err) });
+            if (!closed && !offerChanged && generation === readGeneration && err?.name !== 'AbortError') paint(null, { error: err?.message || String(err) });
         }
     };
     dialog.addEventListener('click', (event) => {
@@ -164,7 +197,7 @@ export function openSkillDetailSheet({ item, installed = null, source = null, ac
         if (event.target === dialog || event.target.closest('[data-sheet-close]')) { close(); return; }
         if (event.target.closest('[data-sheet-retry]')) { read(); return; }
         const action = event.target.closest('[data-sheet-action]');
-        if (action) onAction(action.dataset.sheetAction, action);
+        if (action && !offerChanged) onAction(action.dataset.sheetAction, action);
     });
     dialog.addEventListener('close', close);
     dialog.addEventListener('cancel', (event) => { event.preventDefault(); close(); });
@@ -177,11 +210,18 @@ export function openSkillDetailSheet({ item, installed = null, source = null, ac
         const places = dialog.querySelector('[data-sheet-places]'); places.hidden = false;
         disposePlaces = mountConnectorPlaces(places, installed.name, { leave: close });
     }
+    if (installed && signIn) disposeSignIn = mountSkillSignIn(dialog.querySelector('[data-sheet-sign-ins]'), installed.name, signIn);
     read();
     return {
         close,
         get closed() { return closed; },
+        get offerChanged() { return offerChanged; },
+        rejectOffer,
         /** Repaint the head's action row from the card's current state. */
-        setActions(html) { const host = dialog.querySelector('[data-sheet-actions]'); if (host) host.innerHTML = html; },
+        setActions(html) {
+            if (closed || offerChanged || html === actionsHtml) return;  // the same action keeps its button, and the keyboard its place
+            actionsHtml = html;
+            actions.innerHTML = html;
+        },
     };
 }

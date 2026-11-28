@@ -216,13 +216,18 @@ def test_the_re_probe_after_preparation_is_bounded_by_the_remainder_not_its_own_
         _manager(monkeypatch, tmp_path, server, "tok", silent_wait=0.5, startup_pids=_peer_appears_during_preparation())
         _preparation(monkeypatch, takes_sec=0.0)
         probes = _recorded_probes(monkeypatch)
-        deadline = monotonic_now() + 0.2
+        granted = monotonic_now()
+        deadline = granted + 0.2
         with execution_deadline_scope(deadline):
             with pytest.raises(ClaudexorUnavailable) as caught:
                 owned.ensure_owned_gateway()
         ended = time.monotonic()
         assert caught.value.code == "daemon_not_answering", "the typed custody of a live, late daemon"
-        assert len(probes) == 2 and probes[1][1] <= 0.2, f"the re-probe reads the remainder, not 5 s: {probes}"
+        # No remainder exceeds the allowance as granted on this clock. A coarse clock (Windows ticks every ~15.6 ms) may
+        # show no time spent, and then the remainder is the whole allowance in floating point: (t + 0.2) - t is
+        # 0.20000000000004547 at t = 1471.328. A nanosecond of slack is far below the claim, the remainder against 5 s.
+        assert len(probes) == 2 and probes[1][1] <= deadline - granted + 1e-9, \
+            f"the re-probe reads the remainder, not 5 s: {probes}"
         assert ended - deadline < 0.5, "the start ended at the allowance, not when the daemon chose to answer"
     finally:
         state["hold"].set()
@@ -268,6 +273,7 @@ def test_a_recovering_daemon_ends_at_the_original_deadline_with_the_typed_refusa
     server, state = _daemon("tok", silent_for=0, serving_mode="recovery_only")
     try:
         _manager(monkeypatch, tmp_path, server, "tok", silent_wait=2.0)
+        probes = _recorded_probes(monkeypatch)
         deadline = monotonic_now() + 1.0  # shorter than the default admission window the start would open
         with execution_deadline_scope(deadline):
             with pytest.raises(ClaudexorUnavailable) as caught:
@@ -275,7 +281,10 @@ def test_a_recovering_daemon_ends_at_the_original_deadline_with_the_typed_refusa
         ended = time.monotonic()
         assert caught.value.code == "daemon_recovery_only"
         assert state["handshakes"] > 1, "admission was re-asked on the proving gateway"
-        assert all(at < deadline for at in state["arrivals"]), "no admission poll starts after the allowance ends"
+        # Each poll's start, where this process sends it: one begun in the window's last instant reaches the
+        # daemon a loopback hop later, after the deadline, and its read is floored so that it may complete.
+        assert len(probes) >= state["handshakes"] and all(at < deadline for at, _bound in probes), (
+            "no admission poll starts after the allowance ends", deadline, probes)
         assert ended - deadline < 0.5, "admission ends at the caller's deadline, not at its own window's end"
     finally:
         server.shutdown()

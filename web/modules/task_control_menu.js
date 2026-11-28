@@ -12,11 +12,14 @@
 // work_status.js lays them on this menu); endpoints, stop policy, request-id
 // retry and verbatim refusals are shared.
 
-import { cancelTask, hurryTask, pauseTask, resumeTask } from './api_client.js';
+import { cancelTask, closeExpiredTask, hurryTask, pauseTask, resumeTask } from './api_client.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { haptic } from './haptics.js';
+import { formatUsd } from './storage_format.js';
 import { showToast } from './toast.js';
-import { fmt, tr } from './i18n.js';
+import { fmt, tr, tx } from './i18n.js';
+import { bindScrollFade, restoreFocusWithoutReveal } from './scroll_fade.js';
+import { popupScrollBody } from './ui_interactions.js';
 
 export const ACTION_FINALIZE = 'finalize';
 export const ACTION_HURRY = 'hurry';
@@ -54,8 +57,21 @@ export function cancelRunEligibility({
         && !REUSABLE_TASK_IDS.has(String(groupId || ''));
 }
 
+// The reconciling reads of answered Resumes (`resumeTaskAction`'s `settle`): not requests out — a menu stays enabled
+// through one and its Stop stays available — but the task stays pending to every Resume door until its own read settles.
+const resumeReads = new Set();
+
+// Whether a Resume door may act now: its caller's current authority and no pending control of its task. A press, a
+// repaint of the button, a settled button and a focus landing read this, never the button's own enabled mark: a census
+// older than the press still says the task can be resumed, and no door may take that for leave to send it again.
+// `resumePending` is the task's one pending fact to a Resume door: a request of its own awaiting its answer
+// (`taskControlBusy`, which a menu reads) or the reconciling read its answered Resume still awaits.
+export const resumePending = (taskId) => taskControlBusy(taskId) || resumeReads.has(String(taskId || '').trim());
+export const resumeEligible = (taskId, canResume) => Boolean(canResume?.()) && !resumePending(taskId);
+
 // The direct button and the menu use the same request owner. Only a work's Resume control enables this door
 // (the server offers it where the Resume door accepts now); the caller re-checks that control on click.
+// `onSettled` is the read that reconciles the press: the task stays pending until it has settled.
 export function createTaskResumeButton(taskId, { canResume, onSettled = () => {} } = {}) {
     const button = document.createElement('button');
     button.type = 'button';
@@ -65,10 +81,54 @@ export function createTaskResumeButton(taskId, { canResume, onSettled = () => {}
     button.textContent = tr('task.control.resume', 'Resume');
     button.addEventListener('click', async (event) => {
         event.stopPropagation();
-        if (!canResume?.() || taskControlBusy(taskId)) return;
+        if (!resumeEligible(taskId, canResume)) return;
         button.disabled = true;
-        try { await resumeTaskAction(taskId); await onSettled(); }
-        finally { button.disabled = false; }
+        // Settling gives back the authority held now: a connection that dropped meanwhile has withdrawn it.
+        try { await resumeTaskAction(taskId, { settle: onSettled }); }
+        finally { button.disabled = !resumeEligible(taskId, canResume); }
+    });
+    return button;
+}
+
+export const deadlineExpiredWord = () => tr('task.status.deadline_expired', 'Deadline expired');
+
+export function closeExpiredOffer(offer, target) {
+    return offer?.action === 'close' && offer.target === target && /^[a-f0-9]{64}$/.test(offer.close_expired || '')
+        ? offer.close_expired : '';
+}
+
+export async function closeExpiredAction(taskId, token, { close = closeExpiredTask, toast = showToast, settle } = {}) {
+    if (!token || taskControlBusy(taskId)) return;
+    const release = holdControl(taskId);
+    try {
+        const ack = await close(taskId, token);
+        if (ack?.ok !== true) throw new Error(tx('Close was not confirmed.'));
+        toast(ack.cancel_state === 'pending' ? tx('Close requested. The saved work is still being checked.')
+            : ack.reason_code === 'result_kept' ? tx('The saved result was kept.')
+                : tx('Closed.'), 'info');
+    } catch (error) {
+        toast(error?.message || tx('Close was not confirmed.'), 'warn');
+    } finally {
+        try { await settle?.(); } finally { release(); }
+    }
+}
+
+// Optional and never urgent: the neutral capsule, like the Stop… beside it. `nameId` is the element that names the
+// exact task (its row's or message's own name), which the button is described by.
+export function createTaskCloseButton(taskId, { tokenNow, onSettled, nameId = '' } = {}) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn btn-sm btn-default ui-hit-area';
+    button.dataset.closeExpiredRun = '1';
+    if (nameId) button.setAttribute('aria-describedby', nameId);
+    button.textContent = tr('task.control.close_expired', 'Close');
+    button.addEventListener('click', async (event) => {
+        event.stopPropagation();
+        const token = tokenNow?.();
+        if (!token || taskControlBusy(taskId) || !button.isConnected) return;
+        button.disabled = true;
+        try { await closeExpiredAction(taskId, token, { settle: onSettled }); }
+        finally { button.disabled = !tokenNow?.() || taskControlBusy(taskId); }
     });
     return button;
 }
@@ -88,10 +148,21 @@ export const TASK_CONTROL_LABELS = Object.freeze({
 const STOPS = new Set([ACTION_STOP_NOW, ACTION_STOP_EARLIER]);
 const STOP_CONFIRMS = Object.freeze({
     [ACTION_STOP_NOW]: { title: 'Stop this work now?', confirmLabel: TASK_CONTROL_LABELS[ACTION_STOP_NOW], danger: true,
-        body: 'It stops at once, with the helpers it started.' },
+        body: 'It stops at once, with the subagents it started.' },
     [ACTION_STOP_EARLIER]: { title: 'Stop the earlier attempt?', confirmLabel: TASK_CONTROL_LABELS[ACTION_STOP_EARLIER],
         danger: true, body: 'What still runs of the earlier attempt stops at once; the Continue itself keeps going.' },
 });
+
+// A Stop over an accepted start whose outcome is unknown (#3428; the work projection's `unbound_start` on the
+// Activity trigger): the press records the request at once, but no engine run answers the start yet — the
+// confirmation says that truth instead of the bound run's immediate end.
+const UNBOUND_STOP_BODY = 'Stop is requested at once. A subagent whose start was never confirmed may keep '
+    + 'working until it is identified and its stop is confirmed.';
+
+function stopConfirm(action, anchor) {
+    return action === ACTION_STOP_NOW && anchor?.dataset?.unboundStart === '1'
+        ? { ...STOP_CONFIRMS[action], body: UNBOUND_STOP_BODY } : STOP_CONFIRMS[action];
+}
 
 /**
  * Whether a queue row's task is the ROOT of its tree — the server's own rule
@@ -161,8 +232,8 @@ const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
  */
 export async function pauseTaskAction(taskId, { pause = pauseTask, toast = showToast, wait = sleep } = {}) {
     const id = String(taskId || '').trim();
-    if (!id || inFlight.has(id)) return false;
-    inFlight.add(id);
+    if (!id || taskControlBusy(id)) return false;
+    const release = holdControl(id);
     try {
         const requestId = pauseRequestId(id);
         let ack = await pause(id, requestId);
@@ -197,7 +268,7 @@ export async function pauseTaskAction(taskId, { pause = pauseTask, toast = showT
         toast(`Pause refused: ${exc?.message || exc}`, 'error');
         return false;
     } finally {
-        inFlight.delete(id);
+        release();
     }
 }
 
@@ -236,6 +307,8 @@ const HELD_FACTS = {
     })[b.reason] || `a merge of task ${b.task_id} is not settled`,
     workspace_executor: (b) => `a workspace process of task ${b.task_id} is not settled`,
     delegated_run: (b) => (b.state === 'running' ? `delegated run ${b.run_id} is running`
+        : b.state === 'terminal' ? `delegated run ${b.run_id} ended and awaits collection`
+        : b.choice_id ? `start ${b.invocation_id} of task ${b.task_id} has an unknown outcome`
         : b.stop_outcome === 'pending_invocation_unbound'
             ? 'a delegated start has an unknown outcome (no run was recorded)'
             : b.state === 'stop_requested' ? `delegated run ${b.run_id}: its stop is requested, not confirmed`
@@ -289,46 +362,119 @@ const KEPT_PAUSED = Symbol('kept_paused');
 async function resumeWithoutUnknown(id, refusal, { resume, askOwner }) {
     const named = refusal?.body?.acceptable_unknown;
     if (!Array.isArray(named) || !named.length) throw refusal;
-    const facts = heldWorkFacts(refusal.body.blockers, 5);
-    const one = named.length === 1;
+    const blockers = refusal.body.blockers || [];
+    const starts = blockers.some((b) => b.kind === 'delegated_run' && b.choice_id);
+    // `read_only`: custody proved each earlier request read-only; whether it started is still unknown.
+    const readOnly = starts && blockers.every((b) => !(b.kind === 'delegated_run' && b.choice_id) || b.read_only === true);
+    const facts = heldWorkFacts(blockers, Infinity);
+    const one = named.length === 1;  // one decision in all: said in the singular, whatever it names
     const confirmed = await askOwner({
-        title: 'Resume without these results?',
-        body: `${facts.charAt(0).toUpperCase()}${facts.slice(1)}. If you resume, ${one ? 'this call is' : 'these calls are'} `
+        title: one ? 'Resume without this result?' : 'Resume without these results?',
+        body: starts ? `Resume the saved task ${id} without waiting for the listed ${one ? 'result' : 'results'}? `
+            + (readOnly ? `${one ? 'The earlier request was' : 'The earlier requests were'} read-only, without permission `
+                + `to change files; ${one ? 'its' : 'their'} work may still be running or spending money. `
+                : 'The delegated work may still be running, changing files or spending money. ')
+            + `Resuming will not send ${one ? 'this request' : 'these requests'} again. `
+            + 'Your decision is recorded in the task history.'
+            : `${facts.charAt(0).toUpperCase()}${facts.slice(1)}. If you resume, ${one ? 'this call is' : 'these calls are'} `
             + `never run again, whatever ${one ? 'it' : 'they'} changed outside stays as it is, `
             + 'and your decision is recorded on the task.',
+        details: { open: true, summary: one ? 'Inspect the request' : `Inspect all ${named.length} requests`,
+            rows: blockers.map((b) => ({ label: `Task ${b.task_id}`,
+                value: b.kind === 'delegated_run' && b.choice_id ? `Start request ${b.invocation_id}`
+                    : `${heldWorkFacts([b])} (${b.operation_id || b.attempt_id || b.receipt_id})` })) },
         confirmLabel: 'Resume anyway',
     });
-    return confirmed ? resume(id, { accept_unknown: named, reason: 'The owner resumed without these results.' })
+    return confirmed ? resume(id, { accept_unknown: named, reason: starts
+        ? `The owner accepted that the listed ${one ? 'start' : 'starts'} may still be working or spending money.`
+        : `The owner resumed without ${one ? 'this result' : 'these results'}.` })
         : KEPT_PAUSED;
 }
 
-export async function resumeTaskAction(taskId, { resume = resumeTask, toast = showToast, askOwner = openConfirmDialog } = {}) {
+/** An accepted Resume in the words every Resume door says it with: a press's toast, a Panic selection's row. */
+export function resumeAcceptedWords(ack) {
+    // An answered root's late work (D10) continues in place; its answer stays delivered. A Continue whose earlier
+    // attempt's work still runs waits for it, as its Continue did: it starts by itself once that work settles.
+    const words = ack?.held ? `Resume accepted; it starts by itself when the earlier attempt's work finishes: ${
+        heldWorkFacts(ack.blockers) || 'earlier work is not proven settled'}.`
+        : ack?.tree_only ? 'Resumed. Ouroboros or you choose which subagents continue.'
+        : ack?.late_phase ? 'Resuming: the work left after the delivered answer continues.'
+        : 'Resuming: the task returns to the queue.';
+    // A consciousness wake held at its daily share goes on with the room this Resume gave it (`consciousness_resume`),
+    // and the total budget, its own limit beside the allowance, may leave less of it now (`available_now_usd`).
+    const more = ack?.consciousness_resume?.additional_usd;
+    if (typeof more !== 'number' || !Number.isFinite(more) || more < 0) return words;
+    const now = ack.consciousness_resume.available_now_usd;
+    const narrower = typeof now === 'number' && Number.isFinite(now) && now >= 0 && now < more
+        ? `; ${now > 0 ? formatUsd(now) : 'none'} of it is available now under the total budget` : '';
+    return `${words} ${more > 0 ? `It may spend up to ${formatUsd(more)} more of the consciousness allowance${narrower}.`
+        : 'The consciousness allowance gives it nothing more, so it may pause again.'}`;
+}
+
+/** A refused Resume: the server names it (replay_unsafe, fence missing, not budget-paused, a wake's money refusals:
+ *  `work_stop.resume_outcome`, the one owner of those words), said verbatim instead of a generic failure, and a held
+ *  Continue's observed blockers as facts (#1721). */
+export function resumeRefusalWords(exc) {
+    const facts = heldWorkFacts(exc?.body?.blockers);
+    const message = exc?.body?.cause && exc.body.message ? tx(exc.body.message) : exc?.body?.message;
+    return facts ? `Resume refused: ${facts}.${exc.body.action === 'wait_or_stop_the_previous_work'
+        ? ' Wait for that work or stop it.' : ''}` : message || `Resume refused: ${exc?.message || exc}`;
+}
+
+/**
+ * A Resume whose requests another door sends itself (the Panic selection, panic_recovery.js): from `run`'s start
+ * until `settle` (the read that reconciles its answers) has settled, its tasks are pending to every Resume door, as
+ * a press of `resumeTaskAction` keeps its own (`resumePending`). Each task's request lease (`taskControlBusy`, which a
+ * menu's Stop reads) ends with its own answer: `run` is handed `answered(taskId)` to say so, so another task's slow
+ * answer never holds that Stop. Never sends anything itself.
+ */
+export async function holdResumes(taskIds, run, settle = null) {
+    const ids = [...new Set((taskIds || []).map((id) => String(id || '').trim()).filter(Boolean))];
+    const leases = new Map(ids.map((id) => [id, holdControl(id)]));
+    const answered = (taskId) => {
+        const id = String(taskId || '').trim();
+        const release = leases.get(id);
+        if (!release) return;
+        leases.delete(id);
+        resumeReads.add(id);  // pending to every Resume door before its lease ends: no moment between the two
+        release();
+    };
+    try { return await run(answered); }
+    finally {
+        ids.forEach(answered);
+        try { await settle?.(); } finally { ids.forEach((id) => resumeReads.delete(id)); }
+    }
+}
+
+/**
+ * The Resume press, the one owner of its request. The task is PENDING from the press until the answer is known and
+ * the read that reconciles it (`settle`, the door's own re-read of `/api/state`) has settled, applied or failed.
+ * `resumePending` says so to every Resume door, so a census read before the answer (still naming the task resumable)
+ * lends no second press, repaint or focus the leave to send again. The request lease covers only the answer
+ * (`taskControlBusy`, which a menu reads): through the reconciling read a menu stays enabled and its Stop stays
+ * available. Whatever the answer (a refusal, an unknown acknowledgement, a network failure, a declined "Resume
+ * anyway") the pending ends when that read does, never before it and never without it: its own lifetime bounds it
+ * (`readState`), and a closed socket retires it. A second press of the same task while pending sends nothing.
+ */
+export async function resumeTaskAction(taskId, { resume = resumeTask, toast = showToast, askOwner = openConfirmDialog,
+    settle = null } = {}) {
     const id = String(taskId || '').trim();
-    if (!id || inFlight.has(id)) return;
-    inFlight.add(id);
+    if (!id || resumePending(id)) return;
+    const release = holdControl(id);
     try {
         const ack = await resume(id).catch((refusal) => resumeWithoutUnknown(id, refusal, { resume, askOwner }));
         if (ack === KEPT_PAUSED) return;
         if (ack?.ok !== true) throw new Error('Resume acknowledgement is unknown; retry this action.');
         pauseRequestIds.delete(id);
-        // An answered root's late work (D10) continues in place; its answer stays delivered. A Continue whose earlier
-        // attempt's work still runs waits for it, as its Continue did: it starts by itself once that work settles.
-        toast(ack.held ? `Resume accepted; it starts by itself when the earlier attempt's work finishes: ${
-            heldWorkFacts(ack.blockers) || 'earlier work is not proven settled'}.`
-            : ack.tree_only ? 'Resumed. Ouroboros or you choose which helpers continue.'
-            : ack.late_phase ? 'Resuming: the work left after the delivered answer continues.'
-            : 'Resuming: the task returns to the queue.', 'info');
+        toast(resumeAcceptedWords(ack), 'info');
         announceMembershipGap(ack.membership_gaps, 'resume', toast);  // read from the Pause's current record
     } catch (exc) {
-        // The server names the refusal (replay_unsafe / fence missing /
-        // not budget-paused): show it verbatim instead of a generic failure,
-        // and a held Continue's observed blockers as facts (#1721).
         // Handled here, never rethrown: the menu callback is fire-and-forget.
-        const facts = heldWorkFacts(exc?.body?.blockers);
-        toast(facts ? `Resume refused: ${facts}.${exc.body.action === 'wait_or_stop_the_previous_work'
-            ? ' Wait for that work or stop it.' : ''}` : exc?.body?.message || `Resume refused: ${exc?.message || exc}`, 'error');
+        toast(resumeRefusalWords(exc), 'error');
     } finally {
-        inFlight.delete(id);
+        release();
+        resumeReads.add(id);
+        try { await settle?.(); } finally { resumeReads.delete(id); }
     }
 }
 
@@ -359,12 +505,24 @@ export function hurryRequestId(taskId) {
     return hurryRequestIds.get(id);
 }
 
-// One action in flight per task: the menu disables items while a request is
-// awaiting, so a double click cannot race two controls.
-const inFlight = new Set();
+// One action in flight per task: the menu disables items while a request is awaiting its answer, so a double click
+// cannot race two controls. Each pending control is a lease its own operation gives back, and only that one — two
+// Stops of the same task end separately, and none frees a Resume's reconciling read (`resumeReads`). This map is
+// the ONE pending fact a menu reads: every door (a button's press and repaint, a focus landing, a menu opened later)
+// reads `taskControlBusy`, a Resume door `resumePending`; none keeps its own mark.
+const inFlight = new Map();
+
+function holdControl(taskId) {
+    const id = String(taskId || '').trim();
+    inFlight.set(id, (inFlight.get(id) || 0) + 1);
+    return () => {
+        const left = (inFlight.get(id) || 1) - 1;
+        if (left > 0) inFlight.set(id, left); else inFlight.delete(id);
+    };
+}
 
 export function taskControlBusy(taskId) {
-    return inFlight.has(String(taskId || '').trim());
+    return Boolean(inFlight.get(String(taskId || '').trim()));
 }
 
 /**
@@ -373,15 +531,15 @@ export function taskControlBusy(taskId) {
  * anywhere on this path. Resolves with the acknowledgement (duplicate=true is
  * the idempotent success shape); a typed refusal rejects.
  * @param {string} taskId
- * @returns {Promise<import('./api_types.js').TaskHurryResponse>}
+ * @returns {Promise<Object>} — Python contract: `ouroboros/gateway/contracts.py::TaskHurryResponse`.
  */
 export async function requestHurry(taskId) {
     const id = String(taskId || '').trim();
-    inFlight.add(id);
+    const release = holdControl(id);
     try {
         return await hurryTask(id, hurryRequestId(id));
     } finally {
-        inFlight.delete(id);
+        release();
     }
 }
 
@@ -410,7 +568,7 @@ export async function hurryTaskAction(taskId) {
  * Both surfaces cancel the task AND its live subtree (v6.82 semantics kept).
  * @param {string} taskId
  * @param {string} action
- * @returns {Promise<import('./api_types.js').TaskCancelResponse>}
+ * @returns {Promise<Object>} — Python contract: `ouroboros/gateway/contracts.py::TaskCancelResponse`.
  */
 const pendingStopActions = new Map();
 
@@ -425,7 +583,7 @@ export async function requestStop(taskId, action) {
             || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
         pendingStopActions.set(key, `stop-${uuid}`);
     }
-    inFlight.add(id);
+    const release = holdControl(id);
     try {
         const result = await cancelTask(id, { cascade: true, stopPolicy: stopPolicyFor(action),
             stopActionId: pendingStopActions.get(key) });
@@ -433,7 +591,7 @@ export async function requestStop(taskId, action) {
         pendingStopActions.delete(key);
         return result;
     } finally {
-        inFlight.delete(id);
+        release();
     }
 }
 
@@ -466,6 +624,7 @@ let openMenu = null;
 let openTrigger = null;
 let stopMenuWatcher = null;
 let focusReturnTimer = null;
+let disposeMenuFade = null;
 
 const MENU_MARGIN = 8;
 const MENU_GAP = 4;
@@ -474,7 +633,7 @@ function clamp(value, minimum, maximum) {
     return Math.min(Math.max(value, minimum), Math.max(minimum, maximum));
 }
 
-function positionTaskControlMenu(anchor, menu) {
+function positionTaskControlMenu(anchor, menu, body) {
     if (!anchor?.isConnected || !menu?.isConnected) {
         closeTaskControlMenu();
         return false;
@@ -487,10 +646,8 @@ function positionTaskControlMenu(anchor, menu) {
     }
 
     const menuRect = menu.getBoundingClientRect();
-    // scrollHeight preserves the intrinsic item height if the viewport-level
-    // fallback max-height has already constrained the rendered border box.
-    const borderHeight = Math.max(0, menuRect.height - menu.clientHeight);
-    const naturalHeight = Math.max(menuRect.height, menu.scrollHeight + borderHeight);
+    const chrome = Math.max(0, menuRect.height - body.clientHeight);
+    const naturalHeight = body.scrollHeight + chrome;
     const spaceAbove = Math.max(0, anchorRect.top - MENU_GAP - MENU_MARGIN);
     const spaceBelow = Math.max(
         0,
@@ -516,13 +673,21 @@ function positionTaskControlMenu(anchor, menu) {
 
 function watchTaskControlMenu(anchor, menu) {
     const isCurrentMenu = () => openMenu === menu && openTrigger === anchor;
+    const openedAt = anchor.getBoundingClientRect();
     const closeForViewportChange = (event) => {
         // A height-clamped portal is its own scrollport. Scrolling it does not
-        // move the trigger, so keep it open; ancestor/page scroll still closes.
-        if (event.type === 'scroll' && event.target === menu) return;
+        // move the trigger, so keep it open; ancestor/page scroll may move it.
+        if (event.type === 'scroll' && (event.target === menu || (event.target?.nodeType === 1 && menu.contains(event.target)))) return;
         // Nor does a scroller that does not hold the trigger: the chat feed re-anchoring behind a floating list
-        // (a late history page, a refit) cannot have moved it. The page itself (the document) still closes.
+        // (a late history page, a refit) cannot have moved it.
         if (event.type === 'scroll' && event.target?.nodeType === 1 && !event.target.contains(anchor)) return;
+        // A late card fact can grow the feed while its reading-place keeper compensates the scroll. The menu
+        // is still anchored at the same point; a deferred feed scroll from before opening is harmless too.
+        // The document itself keeps its page-level dismissal contract.
+        if (event.type === 'scroll' && event.target?.nodeType === 1 && anchor.isConnected) {
+            const now = anchor.getBoundingClientRect();
+            if (['top', 'right', 'bottom', 'left'].every(edge => Math.abs(now[edge] - openedAt[edge]) < 0.5)) return;
+        }
         if (isCurrentMenu()) closeTaskControlMenu();
     };
     document.addEventListener('scroll', closeForViewportChange, true);
@@ -554,25 +719,27 @@ function finishOutsidePointerFocusReturn(trigger) {
     clearPendingFocusReturn();
     focusReturnTimer = window.setTimeout(() => {
         focusReturnTimer = null;
-        if (!openMenu && trigger?.isConnected) trigger.focus();
+        if (!openMenu && trigger?.isConnected) restoreFocusWithoutReveal(trigger);
     }, 0);
 }
 
-export function closeTaskControlMenu() {
+export function closeTaskControlMenu({ returnFocus = false } = {}) {
     clearPendingFocusReturn();
     const menu = openMenu;
     const trigger = openTrigger;
-    const restoreFocus = Boolean(menu?.contains(document.activeElement));
+    const restoreFocus = menu && (returnFocus || menu.contains(document.activeElement));
     const stopWatching = stopMenuWatcher;
     stopMenuWatcher = null;
     stopWatching?.();
+    disposeMenuFade?.();
+    disposeMenuFade = null;
     menu?.remove();
     openMenu = null;
     trigger?.setAttribute?.('aria-expanded', 'false');
     openTrigger = null;
     document.removeEventListener('pointerdown', onOutsidePointer, true);
     document.removeEventListener('keydown', onMenuKeydown, true);
-    if (restoreFocus && trigger?.isConnected) trigger.focus();
+    if (restoreFocus && trigger?.isConnected) restoreFocusWithoutReveal(trigger);
 }
 
 function onOutsidePointer(event) {
@@ -634,7 +801,7 @@ export function openTaskControlMenu(anchor, {
     // choice. A trigger that always says `Stop…` keeps its menu: its label and its press change together.
     if (offered.length === 1 && anchor.dataset?.taskControlDirect === '1') {
         const [action] = offered;
-        if (!busy) Promise.resolve(STOPS.has(action) ? askConfirm(STOP_CONFIRMS[action]) : true).then((ok) => { if (ok) run(action); });
+        if (!busy) Promise.resolve(STOPS.has(action) ? askConfirm(stopConfirm(action, anchor)) : true).then((ok) => { if (ok) run(action); });
         return null;
     }
     // A11y: the trigger owns a popup menu; expanded tracks the open state.
@@ -643,6 +810,7 @@ export function openTaskControlMenu(anchor, {
     const menu = document.createElement('div');
     menu.className = 'task-control-menu';
     menu.setAttribute('role', 'menu');
+    const body = popupScrollBody(menu);
     for (const action of offered) {
         const item = document.createElement('button');
         item.type = 'button';
@@ -653,16 +821,19 @@ export function openTaskControlMenu(anchor, {
         if (busy) item.disabled = true;
         item.addEventListener('click', (event) => {
             event.stopPropagation();
-            closeTaskControlMenu();
+            // WebKit needn't give a pressed button focus. The action still hands this menu's focus back.
+            closeTaskControlMenu({ returnFocus: true });
             run(action);
         });
-        menu.appendChild(item);
+        body.appendChild(item);
     }
     document.body.appendChild(menu);
     openMenu = menu;
     openTrigger = anchor;
     stopMenuWatcher = watchTaskControlMenu(anchor, menu);
-    if (!positionTaskControlMenu(anchor, menu)) return null;
+    if (!positionTaskControlMenu(anchor, menu, body)) return null;
+    // A height-clamped menu scrolls its own items; the cue follows them (the portal is its own scrollport).
+    disposeMenuFade = bindScrollFade(body);
     // A11y: keyboard users land on the first actionable item on open.
     menu.querySelector('button:not(:disabled)')?.focus?.();
     document.addEventListener('pointerdown', onOutsidePointer, true);
@@ -675,13 +846,15 @@ export function openTaskControlMenu(anchor, {
  * the same request owners, never Resume (only a work's Resume control offers it). `stop` is the caller's own stop
  * path (a card keeps its optimistic chip); the Pause item reads its target from the anchor.
  */
-export function openTaskControls(anchor, taskId, { activity = null, cancelPending = false, canAct, stop }) {
+export function openTaskControls(anchor, taskId, { activity = null, cancelPending = false, actions = null, canAct, afterAction, stop }) {
     const id = String(taskId || '').trim();
     return openTaskControlMenu(anchor, {
+        actions,
         cancelPending,
         budgetPaused: activity?.phase === 'budget_paused',
         busy: taskControlBusy(id),
         canAct,
+        afterAction,
         onAction: (action) => (action === ACTION_HURRY ? hurryTaskAction(id) : stop(action)),
     });
 }

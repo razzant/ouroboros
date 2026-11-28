@@ -19,6 +19,7 @@ import json
 import pytest
 
 from ouroboros.owner_quiz import (
+    LATE_ANSWER_ROUTE_FACT,
     STATE_ANSWERED,
     quiz_states,
     reconcile_terminal,
@@ -124,6 +125,40 @@ def test_ingress_late_answer_is_accepted_and_delivered_as_an_owner_message(tmp_p
     assert again.json()["forwarded"] is True
     assert _inbox(bridge) == [] and len(_accepted_rows(tmp_path, source_id)) == 1
     assert len([f for f in frames if f.get("type") == "chat"]) == 1
+
+
+def test_a_late_file_alone_is_the_owners_message_with_its_file_and_no_invented_words(tmp_path, monkeypatch):
+    """A Telegram Reply's file answering a finished task's card: the named ingress records the owner's row with that
+    file and the host placeholder (no words of theirs), and the late consumer reads it as their input with its file,
+    never as an answer that is unavailable."""
+    import asyncio
+
+    from ouroboros import chat_uploads
+    from ouroboros.answer_facts import card_input
+    from ouroboros.gateway import task_decision as td
+
+    record_asked(tmp_path, "task-1", quiz_id="q1", question="Which screen?", options=["A", "B"],
+                 assumption="A meanwhile", chat_id=1)
+    reconcile_terminal(tmp_path, "task-1")
+    bridge, frames = _late_bridge(tmp_path, monkeypatch)
+    monkeypatch.setattr(td, "_live_root_task", lambda task_id, **_: (None, "task_not_live"))
+    _path, ref = chat_uploads.store_upload(b"\x89PNG\r\n\x1a\nshot", "shot.png", data_dir=tmp_path)
+
+    status, body = asyncio.run(td.answer_decision(tmp_path, {"request_id": "tg:9:m:1:5", "decision_id": "quiz:task-1:q1"},
+                                                  source="skill:telegram", attachments=[ref]))
+
+    assert status == 200 and body["forwarded"] is True and body["attachments"][0]["name"] == "shot.png"
+    [queued] = _inbox(bridge)
+    # The queue carries the host's placeholder for a wordless message; the turn's model text is the rebuilt card.
+    assert queued["text"] == "(image attached)" and queued["task_metadata"]["chat_attachments"] == [ref]
+    _assert_host_snapshot(queued["task_metadata"]["late_answer"], "task-1", "q1")
+    [row] = _accepted_rows(tmp_path, "quiz_late_answer:task-1:q1")
+    assert row["text"] == "(image attached)" and row["text_placeholder"] is True
+    assert [item["upload"] for item in row["attachments"]] == [ref["upload"]]
+    [echo] = [f for f in frames if f.get("type") == "chat" and f.get("role") == "user"]
+    assert echo["text_placeholder"] is True and [item["name"] for item in echo["attachments"]] == ["shot.png"]
+    fact = card_input(queued["task_metadata"], tmp_path)
+    assert (fact["source"], fact["content"], fact["attachments"]) == ("owner_mailbox", "", [ref])
 
 
 def test_an_answer_the_live_task_received_is_not_forwarded_when_retried_after_it_ended(tmp_path, monkeypatch):
@@ -398,6 +433,7 @@ def test_the_drained_late_answer_gives_the_model_the_rebuilt_frame_while_the_row
     assert "Question was: Which db for the pilot?" in delivered
     assert ("The owner answered in their own words without choosing an offered option. "
             "Verbatim: neither -- use duckdb") in delivered
+    assert delivered.count(LATE_ANSWER_ROUTE_FACT) == 1  # at delivery the host states its own route
     [directive] = [row for row in ctx._owner_directives if row["source"] == "owner_mailbox"]
     assert directive["content"] == "neither -- use duckdb"
     # The steer relay's delivery fact stays the owner's own message.
@@ -443,7 +479,7 @@ def test_an_unreadable_card_is_disclosed_with_the_owners_words(tmp_path):
     delivered = str(messages[-1]["content"])
     assert "[Late answer to a question asked by task task-gone, which is not reading]\n2. postgres\n" in delivered
     assert "answers quiz q9; that card could not be read" in delivered
-    assert "[Owner quiz answer]" not in delivered
+    assert "[Owner quiz answer]" not in delivered and delivered.count(LATE_ANSWER_ROUTE_FACT) == 1
 
 
 def test_a_late_answer_direct_turn_starts_with_the_rebuilt_frame(tmp_path, monkeypatch):
@@ -473,8 +509,7 @@ def test_a_late_answer_direct_turn_starts_with_the_rebuilt_frame(tmp_path, monke
     assert agent.task["text"].startswith(LATE_HEAD.format("task-1") + "\n[Owner quiz answer] quiz q1")
     assert LATE_HEAD.format("task-1") in content
     assert f"answered {block['answered_at']}" in content
-    assert "The owner chose option 2: postgres" in content
-    assert "Owner comment (verbatim): prod parity" in content
+    assert "The owner pressed option 2 («postgres», the text of task task-1) and wrote: prod parity" in content
 
     plain = _Agent()
     carried_turn(monkeypatch, tmp_path, plain, 1, "prod parity", None, task_metadata={"client_message_id": "m-2"})
@@ -507,7 +542,7 @@ def test_a_late_answer_bypasses_an_unrelated_project_reader(tmp_path, monkeypatc
 
     heads = []
     pending = [{"id": "pending-root", "chat_id": chat_id, "root_task_id": "pending-root",
-                "delegation_role": "root", "drive_root": str(tmp_path)}]
+                "delegation_role": "root", "drive_root": str(tmp_path), "project_id": project["id"]}]
     ctx = SimpleNamespace(
         DRIVE_ROOT=tmp_path, PENDING=[], RUNNING={"pending-root": {"task": pending[0]}},
         load_state=lambda: {"owner_id": 1, "owner_chat_id": 1, "session_id": "s-1"},
@@ -523,9 +558,12 @@ def test_a_late_answer_bypasses_an_unrelated_project_reader(tmp_path, monkeypatc
     [context] = drain_owner_entries(tmp_path, "pending-root", set())
     assert context["msg_id"].startswith("relay:carry-context:") and "late_answer" not in context
     assert context["host_carried"] == {"went_to": ROUTED_BY_HEAD}
+    assert LATE_ANSWER_ROUTE_FACT not in str(context)  # the room's other root hears my human's words only
     assert len(heads) == 1
     metadata = heads[0][1]["task_metadata"]
     _assert_host_snapshot(metadata["late_answer"], "task-1", "q1")
+    from ouroboros.owner_quiz import late_answer_model_text
+    assert LATE_ANSWER_ROUTE_FACT in late_answer_model_text(tmp_path, metadata["late_answer"], "prod parity")
 
 
 def _late_answer_head(head_id, asker, chat_id, *, project_id="", started=1000.0, accepting=True):
@@ -599,6 +637,8 @@ def test_a_late_answer_reaches_the_head_its_askers_earlier_answer_started(tmp_pa
     _late_answer_head("head-1", head_asker, chat_id, project_id=str(project.get("id") or ""))
     unrelated = {"id": "busy-root", "chat_id": chat_id, "root_task_id": "busy-root",
                  "delegation_role": "root", "drive_root": str(tmp_path)}
+    if project:
+        unrelated["project_id"] = project["id"]
     started = _intake(tmp_path, monkeypatch, bridge, running={"busy-root": {"task": unrelated}})
 
     # The unrelated reader is never addressed; in a Project it hears the room's words as context, naming the head.

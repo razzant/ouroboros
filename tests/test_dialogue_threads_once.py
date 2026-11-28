@@ -336,7 +336,11 @@ _CONVERSATION_READERS = {
     "ouroboros/dialogue_store.py::_thread": "the store's own reference walk",
     "ouroboros/place_intake.py::_captured_arrival": "expands: the rebuilt event reaches the model",
     "ouroboros/place_arrivals.py::_room_details": "stored row, scalar title/name only",
-    "ouroboros/presence_events.py::parse_presence_event": "the connector's request payload, every live door",
+    "ouroboros/return_facts.py::_sort": "stored row, scalar full name/name/title only, for a place's label",
+    "ouroboros/place_guard.py::_reply_touches": "validated reply_targets: literal conversation ids, never stored rows",
+    "ouroboros/place_guard.py::_owner_dm_target": "the task document's presence event: private-chat and address scalars only",
+    "ouroboros/presence_events.py::parse_event_wire": "the connector's request payload, every live door",
+    "ouroboros/presence_events.py::reply_targets": "the connector's message.reply_targets: literal address ids",
     "ouroboros/presence_history.py::_event": "the history import's request payload",
     "ouroboros/presence_call.py::_event_from_task": "the task document's presence event",
     "ouroboros/presence_carrier.py::_saved_event": "the task document's presence event",
@@ -345,21 +349,29 @@ _CONVERSATION_READERS = {
     "ouroboros/presence_context.py::_author_directory": "the task document's presence event: author names",
     "ouroboros/presence_context.py::_thread_snapshot": "the task document's presence event: the connector's capture, whole",
     "ouroboros/tool_effects.py::_routed": "a tool effect's declared conversation (a string)",
+    "ouroboros/tool_effects.py::_touch_groups": "a published tool effect's conversation argument selector (a string)",
+    "ouroboros/safety.py::_exit_subject": "call_place_facts touches: resolved conversation address ids",
     "ouroboros/safety_evidence.py::lean_event": "the task document's presence event for the Supervisor: its capture as lines",
     "ouroboros/dialogue_provenance.py::RoomLabelResolver.label": "whether a row's facts carry their conversation's scalars",
     "ouroboros/dialogue_provenance.py::RoomLabelResolver._place_label": "tail facts or a row: the scalar name/audience only",
     "ouroboros/memory_view_conversations.py::_scalars": "tail facts or a row: the conversation's scalars only, for a label",
+    "ouroboros/memory_view_events.py::receipt_situation": "the task document's route conversation: a string title/name/full name/username only, for a label",
     "ouroboros/tools/chronicle.py::publish_covered_page": "a page's own covers.conversation flag, never a row's conversation",
+    "ouroboros/memory_reading.py::_arrivals": "the task document's presence event: its thread snapshot's message ids only",
 }
 # Every function that decodes a stored dialogue body itself (``Row`` readers go through ``project_source``).
 _BODY_DECODERS = {
     "ouroboros/dialogue_store.py::whole_body": "expands",
     "ouroboros/dialogue_store.py::revise_text": "expands: refreshes the identity, returns the row as written",
+    "ouroboros/dialogue_store.py::annotation_sources": "stored row, its address only",
     "ouroboros/place_arrivals.py::project_source": "every Row reader: identity and words; whole_rows hands rows on",
     "ouroboros/place_arrivals.py::heard_replay": "stored row, identity and import marker only",
     "ouroboros/place_arrivals.py::record_heard": "stored row, identity only",
     "ouroboros/place_arrivals.py::_room_details": "stored row, scalar title/name only",
     "ouroboros/place_arrivals.py::retain_focus_source": "stored row, its address only",
+    "ouroboros/dialogue_word_index.py::_post_segment": "stored row, its typed word fields only (never the thread)",
+    "ouroboros/room_archive.py::_bodies": "stored row, plain words/notices/attachment names only (never the thread)",
+    "ouroboros/room_archive.py::_notice_rows": "selected notice metadata fields only (never transport)",
 }
 # Readers that hand a stored row on whole (a receipt, a comparison, a rebuilt source, the exports) expand it.
 _WHOLE_ROW_READERS = ("ouroboros/dialogue_store.py::append", "ouroboros/dialogue_store.py::_receipt",
@@ -502,8 +514,10 @@ def test_a_rows_recorded_context_is_read_by_its_address_exactly_as_its_copy_held
     assert document == copy and stored["row_sha256"] == address["row_sha256"]  # its thread whole, byte for byte
     assert chat_chain.recorded_context(tmp_path, chat_chain.format_address(address))[1] == copy
     from ouroboros.tools.chronicle import _source_texts
+    from ouroboros.tools.tool_context import ToolContext
 
-    assert any(text.startswith("message 7: ") for text in _source_texts(tmp_path, address))  # a mark's quote finds it
+    reader = ToolContext(repo_dir=tmp_path, drive_root=tmp_path)  # a quote check reads as its actor
+    assert any(text.startswith("message 7: ") for text in _source_texts(reader, tmp_path, address))  # a mark's quote finds it
     with pytest.raises(chat_chain.RowAddressError):
         chat_chain.recorded_context(tmp_path, {**address, "row_sha256": "0" * 64})
 

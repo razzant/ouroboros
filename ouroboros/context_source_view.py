@@ -44,13 +44,14 @@ def _obsolete_host_rows(messages: Sequence[Mapping[str, Any]]) -> set[int]:
 
     A facts, clock or roster row counts only while it is still exactly what its
     producer wrote (``context_budget.host_row_intact``): a row written before that
-    binding, or changed since, stays whole for the mind to fold. Review copies and
-    skill snapshots follow their producers' own supersession (typed from birth,
-    never merged into). Legacy/unlabelled prose stays raw, and neither an old
+    binding, or changed since, stays whole for the mind to fold. Review copies,
+    skill snapshots and mark changes follow their producers' own supersession (typed
+    from birth, never merged into). Legacy/unlabelled prose stays raw, and neither an old
     warning nor a peer message is obsolete merely because the mind has already
     seen it. Provenance is typed; no text is matched.
     """
     from ouroboros.loop_messages import CONTEXT_FACTS_NAME
+    from ouroboros.mark_anchors import superseded_change_rows
     from ouroboros.peer_roster import ROSTER_SNAPSHOT_NAME, ROSTER_UPDATE_NAME
     from ouroboros.review_history_view import obsolete_review_index_positions
     from ouroboros.send_clock import CLOCK_ROW_NAME
@@ -66,21 +67,27 @@ def _obsolete_host_rows(messages: Sequence[Mapping[str, Any]]) -> set[int]:
         obsolete.update(i for i, row in enumerate(messages[:max(0, latest)])
                         if row.get("role") == "user" and row.get(HOST_CONTEXT_KIND_KEY) in names
                         and host_row_intact(row))
-    return obsolete | set(obsolete_review_index_positions(messages)) | obsolete_snapshot_positions(messages)
+    return (obsolete | set(obsolete_review_index_positions(messages)) | obsolete_snapshot_positions(messages)
+            | superseded_change_rows(messages))
 
 
 
 def superseded_host_fact(messages: Sequence[Mapping[str, Any]]) -> str:
     """The count, for the facts row being written now, of superseded host rows in view: the latest facts
-    row is one of them once this one follows it. They leave where the conversation is next rebuilt."""
+    row is one of them once this one follows it. They leave at a rebuild that starts before them (a departure, or a
+    fold whose note precedes them); rows that stand through a fold (``compact_context.standing_rows``) are not
+    counted."""
     from ouroboros.loop_messages import CONTEXT_FACTS_NAME
+    from ouroboros.tools.compact_context import standing_rows
     from ouroboros.utils import estimate_tokens
 
     latest = max((i for i, row in enumerate(messages) if row.get("role") == "user"
                   and row.get(HOST_CONTEXT_KIND_KEY) == CONTEXT_FACTS_NAME and host_row_intact(row)), default=None)
     positions = _obsolete_host_rows(messages) | ({latest} if latest is not None else set())
+    positions -= set(standing_rows(messages)) if positions else set()
     tokens = sum(estimate_tokens(str(messages[i].get("content") or "")) for i in positions)
-    return f"superseded host rows {len(positions)} ~{tokens:,} (leave at the next rebuild)" if positions else ""
+    return (f"superseded host rows {len(positions)} ~{tokens:,} (leave at a rebuild that starts before them)"
+            if positions else "")
 
 
 def retire_superseded_at_departure(slot: Any, messages: list, tools: Any, *, drive_root: Any,
@@ -88,10 +95,10 @@ def retire_superseded_at_departure(slot: Any, messages: list, tools: Any, *, dri
     """Superseded host state leaves where this request already departs from the last send.
 
     From the departure on (``transcript_prefix.departure``: a tool load re-reads from the start, a
-    rewrite at least from its first change; on Codex, whose cache keeps only whole leading system
-    items, from the end of those items) every row is read again anyway, so retiring
+    rewrite at least from its first change; on Codex from the nearest earlier end of the leading system
+    group or of a whole earlier answered request) every row is read again anyway, so retiring
     the superseded host rows there costs no extra re-read and retires no reasoning the departure
-    itself does not. Rows between the leading items and the departure stay even where a route
+    itself does not. Rows between that end and the departure stay even where a route
     reads them again (a disclosed residual, C2 S6). Their exact rows are retained first; one host record names what left and
     where it is. Nothing before the departure moves, and a round that only appends keeps its
     cached prefix: this never starts a rewrite, it only rides one. Without a recorded send nothing
@@ -138,10 +145,21 @@ def retire_superseded_at_departure(slot: Any, messages: list, tools: Any, *, dri
                      "kinds": dict(kinds), "checkpoint_ref": address}
 
 
+def fold_note_position(messages: list, receipt: dict) -> Optional[int]:
+    """Where an applied authored fold's note stands in ``messages`` (None without one): no host writer changes a
+    row before it (``retire_host_rows_after_fold``, ``review_history_view.refresh_compacted_review_context``)."""
+    if receipt.get("status") != "applied" or not receipt.get("selection_fingerprint"):
+        return None
+    note = "view:" + receipt["selection_fingerprint"]
+    return next((i for i, row in enumerate(messages) if (compaction._capsule_metadata(row)[1] or {}).get("unit_id") == note), None)
+
+
 def retire_host_rows_after_fold(messages: list, receipt: dict, *, observed_messages=(), keep_unit_ids=()) -> list:
-    """Retire unselected superseded host rows inside an applied, checkpointed authored fold."""
+    """Retire unselected superseded host rows inside an applied, checkpointed authored fold, none located before the
+    note it wrote (``fold_note_position``): a fold changes nothing before its first replaced unit."""
     if receipt.get("status") != "applied" or not receipt.get("selection_fingerprint") or not receipt.get("checkpoint_ref"):
         return messages
+    first = fold_note_position(messages, receipt) or 0
     def identity(row):
         return compaction.context_reclaim_transcript_sha256(compaction._view_source_messages([row]))
     units = compaction.context_units(observed_messages, scope="dialogue")
@@ -161,7 +179,7 @@ def retire_host_rows_after_fold(messages: list, receipt: dict, *, observed_messa
         if not positions:
             continue  # arrivals have no occurrence in the observed checkpoint
         original = positions.popleft()
-        if i in superseded and original not in protected_positions:
+        if i in superseded and original not in protected_positions and i >= first:
             obsolete.add(i)
             retired_positions.add(original)
     if not obsolete:
@@ -216,7 +234,9 @@ def _unit_facts(messages: Sequence[Mapping[str, Any]], unit: _AtomicUnit, *, err
     lines, texts = [f"Unit {unit.unit_id}: tool, {unit.context_size_tokens} tokens estimated"], []
     results = {str(row.get("tool_call_id") or ""): row for row in rows if str(row.get("role") or "") == "tool"}
     for call in rows[0].get("tool_calls") or []:
-        function = call.get("function") if isinstance(call.get("function"), Mapping) else {}
+        if not (isinstance(call, Mapping) and isinstance(call.get("function"), Mapping)):
+            continue  # no call the unit scanner would accept (a departing physical exchange may hold one)
+        function = call["function"]
         call_id, arguments = str(call.get("id") or ""), str(function.get("arguments") or "")
         shown = (arguments if len(arguments) <= _FACT_ARGUMENTS_CHARS
                  else f"<arguments {len(arguments)} chars, sha256 {compaction._sha256(arguments)[:16]}>")
@@ -228,6 +248,8 @@ def _unit_facts(messages: Sequence[Mapping[str, Any]], unit: _AtomicUnit, *, err
         detail = f"; outcome {compaction._canonical_json(record['facts'])}"
         if record["state"] == "unknown":
             detail += f"; outcome binding unknown ({record['reason']})"
+        elif record["state"] == "not_started":
+            detail += "; not started (no tool invocation)"
         else:
             detail += f"; invocation {record['invocation']['invocation_id']}"
         if record.get("source_ref"):
@@ -242,27 +264,44 @@ def _unit_facts(messages: Sequence[Mapping[str, Any]], unit: _AtomicUnit, *, err
     return "\n".join(lines)
 
 
-def chosen_read_units(messages, units, *, usable_input=None, density=1.0):
-    """Explicitly chosen bodies that fit known usable input alone (every chosen body when it is unknown)."""
+def _holds_chosen_read(messages, start, end, *, usable_input=None, density=1.0) -> bool:
+    """Whether the exchange from its call row ``start`` to ``end`` holds an explicitly chosen body that fits known
+    usable input alone (any size when it is unknown). Only its tool rows are results, read in place: a row the batch
+    attached between the call and them (an image a viewing call appended) changes nothing."""
     from ouroboros.tool_capabilities import requested_call_view
 
-    protected = set()
-    for unit in units:
-        rows = messages[unit.start:unit.end + 1]
-        results = {str(row.get("tool_call_id") or ""): row for row in rows if row.get("role") == "tool"}
-        for call in rows[0].get("tool_calls") or ():
-            try:
-                arguments = json.loads(call.get("function", {}).get("arguments") or "{}")
-            except (ValueError, TypeError):
-                continue
-            row = results.get(str(call.get("id") or ""))
-            if row is None or requested_call_view(str(call.get("function", {}).get("name") or ""), arguments) is None:
-                continue
-            cost = compaction._context_tokens_for_messages([row], density) - compaction._context_tokens_for_messages(
-                [{**row, "content": ""}], density)
-            if usable_input is None or cost <= usable_input:
-                protected.add(unit.unit_id)
-    return protected
+    rows = messages[start:end + 1]
+    results = {str(row.get("tool_call_id") or ""): row for row in rows if row.get("role") == "tool"}
+    for call in rows[0].get("tool_calls") or ():
+        if not (isinstance(call, Mapping) and isinstance(call.get("function"), Mapping)):
+            continue  # no call the unit scanner would accept (``context_compaction._atomic_units``): no chosen read
+        try:
+            arguments = json.loads(call.get("function", {}).get("arguments") or "{}")
+        except (ValueError, TypeError, RecursionError):  # nesting past the decoder's depth chose no read
+            continue
+        row = results.get(str(call.get("id") or ""))
+        if (row is None or requested_call_view(str(call.get("function", {}).get("name") or ""), arguments) is None
+                or read_tool_result_record(row)["state"] == "not_started"):  # only a chosen read's result is hashed
+            continue
+        cost = compaction._context_tokens_for_messages([row], density) - compaction._context_tokens_for_messages(
+            [{**row, "content": ""}], density)
+        if usable_input is None or cost <= usable_input:
+            return True
+    return False
+
+
+def chosen_read_units(messages, units, *, usable_input=None, density=1.0):
+    """Explicitly chosen bodies that fit known usable input alone (every chosen body when it is unknown)."""
+    return {unit.unit_id for unit in units
+            if _holds_chosen_read(messages, unit.start, unit.end, usable_input=usable_input, density=density)}
+
+
+def chosen_read_rows(messages, spans, *, usable_input=None, density=1.0) -> set[int]:
+    """Every row of each physical exchange in ``spans`` (``{call row: last result row}``, whether or not the mind may
+    fold it) that holds an explicitly chosen body, by ``chosen_read_units``' rules, at its original positions."""
+    return {i for start, end in spans.items()
+            if _holds_chosen_read(messages, start, end, usable_input=usable_input, density=density)
+            for i in range(start, end + 1)}
 
 
 def emergency_address_view(

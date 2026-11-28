@@ -64,7 +64,7 @@ def test_live_work_without_a_listed_root_is_visible_but_never_addressable(tmp_pa
     rows = unlisted_live_work(tmp_path, set())
     assert rows == [{"work_id": "p", "title": "Release 7.7", "room": {"chat_id": 42, "project_id": ""},
                      "root_status": "failed", "helpers_running": 3, "helpers_waiting": 0, "tails": [
-                         {"code": "helpers_running", "text": "3 helpers still working", "count": 3,
+                         {"code": "helpers_running", "text": "3 subagents still working", "count": 3,
                           "ids": ["h0", "h1", "h2"], "kind": "helper", "state": "live"}]}]
     assert unlisted_live_work(tmp_path, {"p"}) == []
     present = live_works_present(tmp_path)
@@ -118,6 +118,46 @@ def test_runs_still_working_under_a_settled_root_are_its_typed_tails(tmp_path):
     assert live_works_present(tmp_path)["other_live_work"] == [row]
 
 
+def test_an_ended_root_under_a_pause_states_its_stops_own_press_once_and_only_where_that_is_proven(tmp_path, monkeypatch):
+    """Beside the listed works, the same stop: the press that made it once where its fence names its author, every
+    other fact as ``unlisted_live_work`` reads it. The fences are what ``owner_pause.next_fence`` writes. The head's
+    rows are copies: where Presence marks one, the dicts the producer returned stay as it returned them."""
+    from ouroboros import peer_roster
+    from ouroboros.live_works import OWN_PRESS
+    from ouroboros.owner_pause import next_fence
+
+    by = {"actor": "ouroboros", "task_id": "m1", "text": "pausing for the update", "at": "2026-11-20T10:00:00Z"}
+    fences = {"t": next_fence("t", {}, "r2", {"by": by}),  # names its author: its entry under requests only repeats the stop
+              "u": next_fence("u", {}, "r2", {})}  # a press that names nobody claims none: nothing proves a repeat
+    for task_id, fence in fences.items():
+        write_task_result(tmp_path, task_id, "failed", title=f"Ended {task_id}", chat_id=1, owner_pause=fence)
+    write_task_result(tmp_path, "v", "failed", title="Ended v", chat_id=1)  # no Pause at all: a row without a stop
+    _snapshot(tmp_path, running=[{"id": f"{task_id}-h", "task": {"id": f"{task_id}-h", "parent_task_id": task_id,
+                                                                  "root_task_id": task_id}} for task_id in ("t", "u", "v")])
+    full = unlisted_live_work(tmp_path, set())
+    t_stop = full[0]["stop"]
+    assert [row["work_id"] for row in full] == ["t", "u", "v"] and "stop" not in full[2]
+    assert t_stop["requests"] == {"r2": {"by": by, "fence_id": t_stop["fence_id"], "generation": 1}}  # recorded twice
+    # t and v are also live place turns: Presence marks their rows in the head, the mark beside the press where there is one.
+    roster, unlisted, produced = peer_roster.independent_roots, peer_roster.unlisted_live_work, []
+
+    def produce(root, listed):  # what the producer returned, as it returned it
+        produced.append(unlisted(root, listed))
+        return produced[-1]
+
+    monkeypatch.setattr(peer_roster, "independent_roots", lambda root: {
+        **roster(root), "presence_turns": [{"task_id": task_id, "row": {}, "state": "running"} for task_id in ("t", "v")]})
+    monkeypatch.setattr(peer_roster, "unlisted_live_work", produce)
+    present = live_works_present(tmp_path)
+    t, u, v = present["other_live_work"]
+    assert present["works"] == [] and (t["work_id"], u["work_id"], v["work_id"]) == ("t", "u", "v")
+    assert t == {**full[0], "kind": "inline_presence", "stop": {**t_stop, "requests": {"r2": OWN_PRESS}}}
+    assert u == full[1] and "by" not in u["stop"]  # whole: its one entry stays as recorded
+    assert v == {**full[2], "kind": "inline_presence"}
+    assert produced == [full]  # the producer's own dicts: unmarked, the press still recorded twice
+    assert unlisted_live_work(tmp_path, set()) == full  # the recorded rows are never rewritten
+
+
 def _paused_root(root, *, fence=None, helpers=()):
     """A listed root parked as the exact pause of the owner's Pause, with its tree's helpers in the queue."""
     write_task_result(root, "t", "scheduled", title="Paused work", chat_id=1, reason_code="budget_paused",
@@ -135,7 +175,6 @@ def test_a_paused_root_says_what_of_its_tree_still_runs_as_the_owners_card_does(
     """Parked under the owner's press: Ouroboros reads the review its Pause lets finish and a run nobody can
     confirm beside the wait, never as "resume now"; the owner's card types them by the same rule."""
     from ouroboros import delegate_custody as custody
-    from ouroboros.gateway import work_status
     from ouroboros.peer_roster import roster_fingerprint
 
     _paused_root(tmp_path)
@@ -161,11 +200,15 @@ def test_a_paused_root_says_what_of_its_tree_still_runs_as_the_owners_card_does(
     assert custody.emit(tmp_path, custody.SETTLED, {"run_id": "rv", "task_id": "t", "state": "succeeded"})
     quiet = independent_roots(tmp_path)
     assert "tails" not in quiet["roots"][0] and "tails:" not in render_roster_note(quiet)
-    # One typing for both readers: the roster follows the card's rule, never a copy of its own.
+    # The root's own queue row has no root_task_id. Custody puts the run in its tree;
+    # only a measurement for that exact run says whether it is working.
     assert custody.emit(tmp_path, custody.STARTED, {"run_id": "r9", "task_id": "t", "root_task_id": "t"})
-    assert [tail["state"] for tail in independent_roots(tmp_path)["roots"][0]["tails"]] == ["live"]
-    monkeypatch.setattr(work_status, "run_tail", lambda source, owner, **facts: ("run", "unknown"))
-    assert [tail["state"] for tail in independent_roots(tmp_path)["roots"][0]["tails"]] == ["unknown"]
+    for measured, expected in ((None, "unknown"), (False, "open"), (True, "live")):
+        def observation(root, keys):
+            assert {key[:2] for key in keys} == {("t", "r9")}
+            return {key: measured for key in keys}
+        monkeypatch.setattr("ouroboros.delegate_feed.current_activities", observation)
+        assert [tail["state"] for tail in independent_roots(tmp_path)["roots"][0]["tails"]] == [expected]
 
 
 def test_a_settled_pause_lists_its_finishing_reviews_without_a_custody_row(tmp_path):

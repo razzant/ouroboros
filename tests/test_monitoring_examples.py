@@ -12,6 +12,7 @@ import re
 import shutil
 import socket
 import sys
+import threading
 import types
 from pathlib import Path
 
@@ -281,10 +282,16 @@ def test_the_real_sdk_reports_accepted_refused_and_unreachable_without_stopping_
     manage(install, monkeypatch, {"version": 1, "extensions": {"when_unmet": "hold", "required": [{
         "name": "error_tracker", "path": str(loaded.skill_dir), "content_hash": loaded.content_hash,
         "settings": {"SENTRY_DSN": dsn}}]}})
-    assert extension_loader.reconcile_extension("error_tracker", install.data, load_settings)["reason"] == "missing_grants"
+    # Loading without the key is allowed; that is separate from being ready for the organization's requirement.
+    # No value is passed before the grant.
+    assert extension_loader.reconcile_extension("error_tracker", install.data, load_settings)["reason"] == "ready"
+    assert [(row["state"], row["reason"]) for row in state_rows(install.data)] == [("unmet", "grants")]
+    ungranted = extension_loader.list_routes()["/api/extensions/error_tracker/status"]["handler"](None)
+    assert ungranted["idle"].startswith("Not configured") and dsn not in json.dumps(ungranted)
     save_skill_grants(install.data, loaded.name, ["SENTRY_DSN"], content_hash=loaded.content_hash,
                       requested_keys=["SENTRY_DSN"], granted_permissions=[], requested_permissions=[])
     assert extension_loader.reconcile_extension("error_tracker", install.data, load_settings)["live_loaded"]
+    assert [row["state"] for row in state_rows(install.data)] == ["met"]
     status = extension_loader.list_routes()["/api/extensions/error_tracker/status"]["handler"]
     local = []
     handler = logging.Handler()
@@ -305,10 +312,17 @@ def test_the_real_sdk_reports_accepted_refused_and_unreachable_without_stopping_
         receiver.server.shutdown()
         receiver.server.server_close()
         logger.error("synthetic failure with the receiver gone")
-        sentry_sdk.flush(timeout=5)
+        # Until the transport gives up (flush returns as soon as it has): urllib3 tries four connects, and Windows
+        # refuses each one to a closed loopback port only after its SYN retries, about two seconds.
+        sentry_sdk.flush(timeout=30)
         gone = status(None)
     finally:
         logger.removeHandler(handler)
+        # Closing still sends the SDK's report of the lost event to the receiver that is gone, so on Windows its worker
+        # outlives the extension's one-second close at unload; close it here and wait for that thread to end.
+        sentry_sdk.get_client().close(timeout=30)
+        for worker in [thread for thread in threading.enumerate() if thread.name == "sentry-sdk.BackgroundWorker"]:
+            worker.join(timeout=30)
     [row] = gone["processes"]
     assert (row["queued"], row["accepted"], row["refused"], row["unreachable"]) == (3, 1, 1, 1), row
     assert row["last"].startswith("unreachable (no HTTP answer)") and "Last outcome not accepted" in gone["problem"]

@@ -21,9 +21,11 @@ import uuid
 import zlib
 from collections import deque
 from contextlib import contextmanager
+from functools import partial
 from typing import Any
 
-from ouroboros import evidence_packs as packs
+from ouroboros import evidence_packs as packs, store
+from ouroboros.utils import file_identity
 
 _WALK = contextvars.ContextVar("immutable_source_retention", default=None)
 # The maintenance job whose row keeps the promotion retry's durable observations (``RetentionMemo``).
@@ -47,68 +49,119 @@ def active_walk():
     return _WALK.get()
 
 
-def retained_child_root(canonical: pathlib.Path, child: pathlib.Path, task_id: str = "") -> bool:
-    """Only the installation's physical child layouts confer fallback custody."""
-    from ouroboros.confined_files import physical_path, root_spellings
+def retained_child_root(canonical: pathlib.Path, child: pathlib.Path, task_id: str = "", *,
+                        strict: bool = False, _canonical_row: Any = None) -> bool:
+    """Only the installation's physical child layouts confer fallback custody. With ``strict=True``, unreadable store
+    or directory checks raise instead of posing as absence; missing paths, links and non-matching rows stay ``False``."""
+    import errno
+    from ouroboros.confined_files import confined_directory, physical_path, real_directory, root_spellings
+    from ouroboros.task_custody import recorded_execution_drive
+    from ouroboros.task_store import read_document
 
-    spellings = root_spellings(canonical)  # a configured child keeps its layout checks
-    canonical, child = spellings[0], physical_path(spellings, child)
     try:
-        relative = child.relative_to(canonical)
-        parts = relative.parts
-        layout = ((len(parts) == 4 and parts[:2] == ("state", "headless_tasks") and parts[3] == "data")
-                  or (len(parts) == 2 and parts[0] == "task_drives"))
-        if not layout:
+        spellings = root_spellings(canonical)  # a configured child keeps its layout checks
+        canonical, child = spellings[0], physical_path(spellings, child)
+        try:
+            parts = child.relative_to(canonical).parts
+        except ValueError:
+            return False
+        if not ((len(parts) == 4 and parts[:2] == ("state", "headless_tasks") and parts[3] == "data")
+                or (len(parts) == 2 and parts[0] == "task_drives")):
             return False
         owner = parts[2] if len(parts) == 4 else parts[1]
         if task_id and task_id != owner:
-            # Prove a retry's execution placement from canonical facts BEFORE
-            # touching scratch or reading the alleged occupant's store.
-            from ouroboros.task_store import read_document
-            from ouroboros.task_custody import recorded_execution_drive
-            if not recorded_execution_drive(read_document(canonical, task_id) or {}, child, spellings):
+            # Prove a retry's execution placement from canonical facts BEFORE touching scratch or its store.
+            proven = _canonical_row if isinstance(_canonical_row, dict) else (read_document(canonical, task_id) or {})
+            if not recorded_execution_drive(proven, child, spellings):
                 return False
-        from ouroboros.confined_files import confined_directory
-        with confined_directory(canonical, parts):
-            pass
+        try:
+            with confined_directory(canonical, parts):
+                pass
+        except OSError as exc:
+            if (not strict or isinstance(exc, (FileNotFoundError, NotADirectoryError))
+                    or exc.errno == errno.ELOOP or not real_directory(child)):
+                return False
+            raise
         if not task_id or task_id == owner:
             return True
-        # A timeout successor may occupy the original drive. Its own durable
-        # result binds that occupant; a directory name alone does not.
-        from ouroboros.task_store import read_document
+        # A timeout successor may occupy the original drive; its own durable result binds that occupant.
         row = read_document(child, task_id)
         return isinstance(row, dict) and row.get("task_id") == task_id
     except Exception:
+        if strict:
+            raise
         return False
 
 
-def retained_task_roots(canonical: pathlib.Path, task_id: str) -> list[pathlib.Path]:
-    """Read-only source candidates for the task's own retained execution bytes."""
+def retained_task_roots(canonical: pathlib.Path, task_id: str, *, strict: bool = False,
+                        on_error: Any = None) -> list[pathlib.Path]:
+    """Read-only source candidates for the task's own retained execution bytes. With ``strict=True``, unreadable
+    placements or retry lookups raise (or report via ``on_error(path, exc)`` and stop before staler fallbacks)."""
     from ouroboros.confined_files import physical_path, root_spellings
+    from ouroboros.task_custody import child_drive_candidates
+    from ouroboros.task_store import read_document
 
-    spellings = root_spellings(canonical)
-    root = spellings[0]
-    candidates = [root / "state" / "headless_tasks" / task_id / "data", root / "task_drives" / task_id]
+    strict = bool(strict or on_error is not None)
+
+    def _fail(path: pathlib.Path, exc: Exception) -> bool:
+        if on_error is not None:
+            on_error(path, exc)
+            return True
+        if strict:
+            raise exc
+        return False
+
     try:
-        from ouroboros.task_custody import child_drive_candidates
-        from ouroboros.task_store import read_document
+        spellings = root_spellings(canonical)
+    except Exception as exc:
+        _fail(pathlib.Path(canonical), exc)
+        return []
+    root, found, seen = spellings[0], [], set()
+    for path in (root / "state" / "headless_tasks" / task_id / "data", root / "task_drives" / task_id):
+        seen.add(path)
+        try:
+            if retained_child_root(canonical, path, task_id, strict=strict):
+                found.append(path)
+        except Exception as exc:
+            if _fail(path, exc):
+                return found
+    try:
         row = read_document(root, task_id) or {}
-        # Rows name drives in the configured spelling, in the vocabulary the retry proof reads.
-        candidates.extend(physical_path(spellings, path) for path in child_drive_candidates(row))
-    except Exception:
-        pass
-    return list(dict.fromkeys(path for path in candidates if retained_child_root(canonical, path, task_id)))
+    except Exception as exc:
+        _fail(root, exc)
+        return found
+    for candidate in child_drive_candidates(row):  # configured spelling, matching the retry proof
+        path = physical_path(spellings, candidate)
+        if path in seen:
+            continue
+        seen.add(path)
+        try:
+            if retained_child_root(canonical, path, task_id, strict=strict, _canonical_row=row):
+                found.append(path)
+        except Exception as exc:
+            if _fail(path, exc):
+                return found
+    return found
 
 
-def read_retained_task_source(root, task_id, ref, *, anchor=None):
+def read_retained_task_source(root, task_id, ref, *, anchor=None, admit_target=None):
     """Resolve retained execution or retry-predecessor bytes with the same verifier."""
     from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.saved_state_retirement import retired_message
 
+    tried = []
     for source_root, owner in _source_locations(root, task_id, anchor=anchor):
+        tried.append((source_root, owner))
         try:  # loose or packed at this placement; damage is explicit, absence tries the next one
-            return read_actor_source_bytes(source_root, owner, ref, retained=False, anchor=anchor)
+            return read_actor_source_bytes(source_root, owner, ref, retained=False, anchor=anchor,
+                                           admit_target=admit_target)
         except FileNotFoundError:
             continue
+    name = pathlib.PurePosixPath(str(ref["path"])).name
+    for source_root, owner in tried:  # a retired saved state's record says when and why it went (its work ended or moved on) and where its content is
+        note = retired_message(source_root, owner, name)
+        if note:
+            raise FileNotFoundError(f"actor source unavailable: {note}")
     raise FileNotFoundError(f"actor source unavailable: {ref['path']}")
 
 
@@ -153,22 +206,46 @@ def source_handle_digest(relative) -> str:
     return match[1] if len(rel.parts) == 3 and rel.parts[0] == "source_handles" and match else ""
 
 
-def retained_actor_source_read_target(root, task_id, relative):
-    """Placement alias for an advertised immutable source read, not write authority."""
-    from ouroboros.artifacts import read_actor_source_bytes, task_artifact_dir_path
+def retained_actor_source_read_target(root, task_id, relative, *, target_refused=None, defer_reads=None):
+    """Placement alias, not write authority. With a deferred-read map, resolve using only placement metadata
+    and register verification at the exact target instead of opening it. A retired name still explains a miss."""
+    from ouroboros.artifacts import task_artifact_dir_path
+    from ouroboros.saved_state_retirement import retired_message
 
     digest = source_handle_digest(relative)
     if not digest:
         return None
+    retired = None
     for source_root, owner in _source_locations(root, task_id):
         path = task_artifact_dir_path(source_root, owner, create=False) / relative
-        if not (path.exists() or path.is_symlink()) and packs.materialize_handle(source_root, owner, relative) is None:
-            continue  # a packed handle is written back beside its name first
-        ref = {"kind": "task_source", "root": "artifact_store", "path": relative,
-               "size": path.stat().st_size, "sha256": digest}
-        read_actor_source_bytes(source_root, owner, ref)
-        return path.resolve(strict=True)
-    return None
+        target = path.resolve(strict=False)
+        if target_refused is not None and target_refused(target):
+            return target  # let the file-admission owner publish the refusal; no materialization
+        loose = path.exists() or path.is_symlink()
+        if defer_reads is not None:
+            if loose or packs.has_packed_handle(source_root, owner, relative):
+                defer_reads.setdefault(target, {}).setdefault(
+                    digest, partial(_verify_retained_handle, source_root, owner, relative, digest, path,
+                                    restore=not loose, exact=target))
+                return target
+        elif loose or packs.materialize_handle(source_root, owner, relative) is not None:
+            _verify_retained_handle(source_root, owner, relative, digest, path)
+            return path.resolve(strict=True)
+        retired = retired or (path if retired_message(source_root, owner, pathlib.PurePosixPath(relative).name) else None)
+    return retired
+
+
+def _verify_retained_handle(root, owner, relative, digest, path, *, restore=False, exact=None):
+    from ouroboros.artifacts import read_actor_source_bytes
+
+    if exact is not None and path.resolve(strict=False) != exact:
+        raise ValueError("retained source placement changed after admission")
+    if restore:
+        packs.materialize_handle(root, owner, relative)
+    ref = {"kind": "task_source", "root": "artifact_store", "path": relative,
+           "size": path.stat().st_size, "sha256": digest}
+    read_actor_source_bytes(root, owner, ref, retained=exact is None)
+    return {"sha256": digest, "size": ref["size"]}
 
 
 def manifest_version_ref(root: pathlib.Path, digest: str) -> dict:
@@ -248,7 +325,7 @@ def _path_fact(path):
     """Cheap repair evidence includes in-place writes, not only directory changes."""
     try:
         stat = path.lstat()
-        return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_mode)
+        return (*file_identity(stat), stat.st_mode)  # the stamp a descriptor's failed_stamp shares
     except OSError as exc:
         return (type(exc).__name__, exc.errno)
 
@@ -438,18 +515,36 @@ class RetentionWalk:
         self.after_packed: deque = deque()  # loose blobs in queue order: a view's skeleton follows its packed parts
 
     def _position(self, node):
-        """The ``(pack, offset)`` this node's read decodes first, ``()`` when a loose copy answers. Only an ordering
-        hint: ``_read_source`` still resolves and verifies; an unanswerable lookup keeps the node in queue order."""
+        """The ``(pack, offset)`` this node decodes first, ``()`` when a loose copy answers. The parent is asked first:
+        a member it packed is decoded by the destination's proof even when the read takes a loose copy beside the
+        producer. Only an ordering hint: ``_read_source`` still resolves and verifies. A root that cannot answer now
+        (``read_position`` never waits for a catalog) leaves the question to the next one; when none answers, the node
+        keeps its queue order."""
         ref, kind = node["ref"], node["kind"]
-        try:
-            for root in dict.fromkeys((self.parent, self.child)):
+        for root in dict.fromkeys((self.parent, self.child)):
+            try:
                 position = (packs.read_position(root, task_id=node["task_id"], rel_path=ref["path"]) if kind == "source"
-                            else packs.read_position(root, sha256=ref["sha256"], kind=ref["kind"]))
-                if position is not None:
-                    return position
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
+                            else packs.read_position(root, sha256=ref["sha256"], kind=ref["kind"],
+                                                     task_id=node["task_id"]))
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            if position is not None:
+                return position
         return ()
+
+    @staticmethod
+    def _blob_place(root, ref):
+        """Where ``root`` answers for a blob: ``(path, True)`` for its loose copy (else the exact locator inside a
+        retained root) or a view's skeleton placement, ``(path, False)`` for the address only its packs can answer."""
+        from ouroboros import observability as obs
+
+        try:  # this root's loose copy, else the exact locator inside a retained root
+            return obs._blob_ref_path(root, ref), True
+        except FileNotFoundError:  # nothing loose: a view's skeleton placement, else a pack member
+            placement = packs.shared_placement_path(root, ref["sha256"])
+            if ref["kind"] == "json" and placement.is_file():
+                return placement, True  # promoted as the placement; its parts travel through the manifest
+            return root / "observability" / "blobs" / f"{ref['sha256']}.{ref['kind']}.gz", False
 
     def _next_node(self):
         """``(node, position)``: manifests and loose sources in queue order, packed members ascending, loose blobs
@@ -505,8 +600,11 @@ class RetentionWalk:
 
         ref, task = node["ref"], node["task_id"]
         kind = node["kind"]
-        failures = []
-        # A valid canonical version wins, then the producer's retained version.
+        failures, places = [], []
+        # A valid canonical version wins, then the producer's retained version. A blob is read in two phases, each
+        # canonical first: every root's loose copy or view skeleton, then the roots only their packs answer for, so
+        # bytes beside their producer never wait behind another root's catalog (any copy verifies by its sha256;
+        # only the parent's own bytes prove the destination, ``_blob``).
         for root in dict.fromkeys((self.parent, self.child)):
             try:
                 if kind == "source":
@@ -515,16 +613,15 @@ class RetentionWalk:
                     return artifacts.read_actor_source_bytes(root, task, ref), root
                 if kind == "manifest":
                     return obs.read_call_manifest_ref(root, ref, task_id=task, with_raw=True), root
-                try:  # this root's loose copy, else the exact locator inside a retained root
-                    path = obs._blob_ref_path(root, ref)
-                except FileNotFoundError:  # nothing loose: a view's skeleton placement, else a pack member
-                    path = root / "observability" / "blobs" / f"{ref['sha256']}.{ref['kind']}.gz"
-                    placement = packs.shared_placement_path(root, ref["sha256"])
-                    if ref["kind"] == "json" and placement.is_file():
-                        path = placement  # promoted as the placement; its parts travel through the manifest
+                places.append((root, *self._blob_place(root, ref)))
+            except (OSError, ValueError, KeyError, TypeError, EOFError, zlib.error) as exc:
+                failures.append(exc)
+        for root, path, _loose in sorted(places, key=lambda place: not place[2]):
+            try:
                 # Bytes and placement come from the SAME root, so a corrupt canonical copy is
                 # repaired from the child placement instead of being read through it.
-                return (packs.blob_bytes(pathlib.Path(*path.parts[:-3]), {**ref, "path": ""}), path), root
+                return (packs.blob_bytes(pathlib.Path(*path.parts[:-3]), {**ref, "path": ""}, task_id=task),
+                        path), root
             except (OSError, ValueError, KeyError, TypeError, EOFError, zlib.error) as exc:
                 failures.append(exc)
 
@@ -610,8 +707,10 @@ class RetentionWalk:
         placement = target.name.endswith(packs.SHARED_PLACEMENT_SUFFIX)
         _check_open()
         def parent_whole():  # one reconstruction reads a part its skeleton names twice once
-            with packs.part_cache_scope():
-                whole = packs.blob_bytes(self.parent, {**ref, "path": ""})
+            # A probe never waits: a catalog that cannot answer now proves nothing, so the bytes are carried and
+            # read back from the parent.
+            with packs.part_cache_scope(), store.acquisition_budget(0):
+                whole = packs.blob_bytes(self.parent, {**ref, "path": ""}, task_id=task)
                 if carrier == "response_ref" and ref["kind"] == "json":  # the parent's own part, for the views after it
                     packs.remember_part(self.parent, ref["sha256"], whole)
                 return whole == raw
@@ -653,7 +752,7 @@ class RetentionWalk:
         if source_path.resolve() != target.resolve():
             target.parent.mkdir(parents=True, exist_ok=True)
             verified = held()
-            if placement and not verified and self._carry_parts(source_path):
+            if placement and not verified and self._carry_parts(source_path, task):
                 verified = held(fresh=True)
             if not verified:
                 temporary = target.with_name(f".{target.name}.tmp.{uuid.uuid4().hex}")
@@ -678,7 +777,7 @@ class RetentionWalk:
         canonical = target.with_name(f"{ref['sha256']}.{ref['kind']}.gz") if placement else target
         return {**ref, "path": str(canonical), "compressed_size": target.stat().st_size if target.is_file() else 0}
 
-    def _carry_parts(self, placement_path) -> int:
+    def _carry_parts(self, placement_path, task) -> int:
         """A view's parts into the parent before its skeleton placement, counting the parts written. A call
         manifest queues them first; a view referenced from anywhere else (a trace, a usage fact) brings them here."""
         from ouroboros import observability as obs
@@ -690,13 +789,14 @@ class RetentionWalk:
                 continue
             part = {"sha256": digest, "kind": "json", "encoding": "gzip"}
             try:
-                packs.blob_bytes(self.parent, part, expected_kind="json")
+                with store.acquisition_budget(0):  # a probe never waits: what it cannot prove now is carried
+                    packs.blob_bytes(self.parent, part, expected_kind="json", task_id=task)
                 self.parent_proven.add((digest, "json"))
                 continue  # the parent already holds it
             except (OSError, ValueError, EOFError, zlib.error):
                 pass
             _check_open()
-            obs.write_blob_bytes(self.parent, packs.blob_bytes(self.child, part, expected_kind="json"))
+            obs.write_blob_bytes(self.parent, packs.blob_bytes(self.child, part, expected_kind="json", task_id=task))
             self.state["promoted_ref_count"] += 1
             carried += 1  # written, not proven: the skeleton's check reads it back
         return carried
@@ -758,16 +858,32 @@ class RetentionWalk:
         with packs.part_cache_scope(packed_only=True):  # bounded: later views reuse the parts the sweep decoded
             self._drain()
 
+    def _owe(self, node, exc):
+        """Keep ``node`` owed at its address: a ``pending_refs`` fact (a source's at its child path), an incomplete walk,
+        its own ref as the result. A later walk reads it again; only a deterministic refusal is remembered."""
+        from ouroboros import observability as obs
+
+        pending_ref = node["ref"]
+        if node["kind"] == "source":
+            pending_ref = {**pending_ref, "path": str(self.child / "task_results" / "artifacts" /
+                                                       node["task_id"] / pending_ref["path"])}
+        fact = obs._promotion_fact(pending_ref, f"{type(exc).__name__}: {exc}")
+        if isinstance(exc, InvalidRetainedSource):
+            # Deterministic: remembered by basis until a watched file changes.
+            fact.update(failure_kind="invalid_source", watched_paths=sorted(set(exc.paths)))
+        obs._append_promotion_fact(self.state["pending_refs"], fact)
+        self.state["status"] = "incomplete"
+        node["result"] = dict(node["ref"])
+        node["failure"] = "pending"
+
     def _drain(self):
         from ouroboros import observability as obs
         from ouroboros.task_custody import PublicationClosed
 
         held = None  # (member, node, data): one member, for the carriers that name it: they sort adjacently
-        while True:
-            _check_open()
-            node, position = self._next_node()
-            if node is None:
-                return
+        while self.queue or self.sweep or self.next_sweep or self.after_packed:
+            _check_open()  # before each node, as when this loop ran over the queue alone; an empty drain asks nothing
+            node, position = self._next_node()  # never None while the loop's condition holds
             member = (node["kind"], position) if position else None
             try:
                 if held and held[0] == member and _vouches(held[1], held[2], node):
@@ -778,6 +894,9 @@ class RetentionWalk:
                     if node["kind"] == "blob" and node["carrier"] == "response_ref" and node["ref"]["kind"] == "json":
                         # Under the root that physically held these bytes (``_read_source`` names the root it tried).
                         packs.remember_part(pathlib.Path(*data[1].parts[:-3]), node["ref"]["sha256"], data[0])
+            except packs.EvidenceUnavailable as exc:
+                self._owe(node, exc)  # where the bytes lie cannot be learned now: never an unavailable source
+                continue
             except (OSError, ValueError, TypeError, KeyError, EOFError, zlib.error) as exc:
                 reason = obs._task_source_failure_reason(exc) if node["kind"] == "source" else obs._promotion_source_error(exc).reason
                 obs._append_promotion_fact(self.state["unavailable_refs"],
@@ -792,18 +911,7 @@ class RetentionWalk:
             except PublicationClosed:
                 raise
             except Exception as exc:
-                pending_ref = node["ref"]
-                if node["kind"] == "source":
-                    pending_ref = {**pending_ref, "path": str(self.child / "task_results" / "artifacts" /
-                                                               node["task_id"] / pending_ref["path"])}
-                fact = obs._promotion_fact(pending_ref, f"{type(exc).__name__}: {exc}")
-                if isinstance(exc, InvalidRetainedSource):
-                    # Deterministic: remembered by basis until a watched file changes.
-                    fact.update(failure_kind="invalid_source", watched_paths=sorted(set(exc.paths)))
-                obs._append_promotion_fact(self.state["pending_refs"], fact)
-                self.state["status"] = "incomplete"
-                node["result"] = dict(node["ref"])
-                node["failure"] = "pending"
+                self._owe(node, exc)
             finally:
                 self.current_node = None
                 del data  # beyond the scope's bounded parts and one adjacent member, no raw/decoded payload cache

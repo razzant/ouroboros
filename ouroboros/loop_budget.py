@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import pathlib
 import queue
 
@@ -15,11 +16,16 @@ from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 from ouroboros import budget_pause
 from ouroboros import task_pacing
+from ouroboros.context_timing import measured_sections, section_spans, timed
 from ouroboros.loop_transport import TransportWaitEpisode, end_episode_budget as _end_episode_budget
 from ouroboros.tools.registry import ToolRegistry
 from ouroboros.context_fit import messages_carry_native_images
 from ouroboros.usage_accounting import BillingAuthorityUnavailable, BudgetExceeded, ControlAuthorityUnavailable
-from ouroboros.utils import truncate_within_limit
+from ouroboros.tools.service_stop import (
+    finalization_evidence,
+    service_identity_projection as _service_identity_projection,
+)
+from ouroboros.utils import json_dumps_utf8
 
 
 from typing import TYPE_CHECKING
@@ -65,6 +71,27 @@ def _next_round_pays(ctx: Any) -> bool:
     return paid_admission("local" if ctx.active_use_local else provider_for_model(str(ctx.active_model or "")), None)
 
 
+def _strict_tree_settled_usd(tree_info: Any, ctx: Any, tool_ctx: Any) -> float:
+    """Fresh, non-degraded tree known spend for a resumed wake (and its members); never falls back to own cost."""
+    from ouroboros.usage_accounting import current_usage_scope
+
+    scope = current_usage_scope()
+    root_id = str((scope.root_task_id if scope is not None else "")
+                  or getattr(tool_ctx, "root_task_id", "") or getattr(ctx, "task_id", "") or "")
+    settled = tree_info.get("settled_usd") if isinstance(tree_info, dict) else None
+    detail = ("unreadable" if not isinstance(tree_info, dict)
+              else "integrity_degraded" if tree_info.get("integrity_degraded")
+              else "settled_unknown" if (type(settled) not in (int, float)
+                                         or not math.isfinite(float(settled)) or float(settled) < 0)
+              else "")
+    if detail:
+        raise BillingAuthorityUnavailable(
+            f"tree accounting unavailable ({detail}) for resumed wake {root_id}",
+            kind="unreadable", cause="tree_accounting_unavailable", root_task_id=root_id,
+        )
+    return float(settled)
+
+
 def _check_budget_limits(
     ctx: "_RoundLimitContext",
     budget_remaining_usd: Optional[float],
@@ -82,10 +109,16 @@ def _check_budget_limits(
     task_cost = float(raw_task_cost) if raw_task_cost is not None else None
 
     if budget_remaining_usd is not None and budget_remaining_usd <= 0 and _next_round_pays(ctx):
-        finish_reason = "🚫 Task rejected. Total budget exhausted. Please increase TOTAL_BUDGET in settings."
+        from ouroboros.host_notice import STEPS, fields
+
+        phrase = "The total budget is spent, so this task stopped before its next paid call."
+        finish_reason = f"{phrase} {STEPS['raise_total_budget']}"
         accumulated_usage["execution_status"] = "failed"
         accumulated_usage["reason_code"] = "budget_exhausted"
         if ctx.round_idx <= 1 and not accumulated_usage.get("rounds"):
+            # Its row says the phrase with the step beside it whenever these words are what it publishes.
+            accumulated_usage["host_notice_row"] = {"text": phrase, "record": finish_reason, **fields(
+                "budget_exhausted", step="raise_total_budget", details="setting: TOTAL_BUDGET")}  # the key: a detail
             trace = ctx.llm_trace if isinstance(ctx.llm_trace, dict) else {}
             tool_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
             suffix = (
@@ -115,11 +148,34 @@ def _check_budget_limits(
         )
     if cost_ceiling is None or cost_ceiling.state != task_pacing.COST_CEILING_ACTIVE:
         return None
-    # A tree-capped ceiling is the ROOT's money (its fence covers the tree); a
-    # global-share ceiling is global money.
-    pause_scope = "root" if cost_ceiling.root_cap_usd is not None else "global"
-    tree_info = _loop()._loop_tree_accounting(refresh=True, max_age_sec=_loop()._TREE_ACCOUNTING_MAX_STALE_SEC)
-    tree_cost = tree_info.get("settled_usd") if isinstance(tree_info, dict) else None
+    tool_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
+    # The prospective wrap-up probes are an explicit profile's authored margin. A
+    # producer allowance stops when known spend reaches it, never one call early.
+    authority = task_pacing.COST_STOP_EXPLICIT if tool_ctx is None else task_pacing.cost_stop_authority(tool_ctx)
+    policy = None if tool_ctx is None else task_pacing.cost_stop_policy(tool_ctx)
+    own_wake = bool(policy and policy.get("own_wake_allowance"))
+    resumed_wake = bool(policy and policy.get("resumed_wake_allowance"))
+    if resumed_wake:
+        tree_info = _loop()._loop_tree_accounting(refresh=True, max_age_sec=0.0, strict=True)
+        tree_cost: Optional[float] = _strict_tree_settled_usd(tree_info, ctx, tool_ctx)
+    else:
+        tree_info = _loop()._loop_tree_accounting(refresh=True, max_age_sec=_loop()._TREE_ACCOUNTING_MAX_STALE_SEC)
+        tree_cost = tree_info.get("settled_usd") if isinstance(tree_info, dict) else None
+    live_cap = tree_info.get("root_limit_usd") if isinstance(tree_info, dict) else None
+    if live_cap is not None and (cost_ceiling.root_cap_usd is None
+                                 or float(live_cap) != float(cost_ceiling.root_cap_usd)):
+        # A mid-run amendment raised, or a late billing correction lowered, the effective
+        # hard cap this loop started under (a correction shrinks it: sibling roots' spend
+        # is part of the group figure); the authored early-stop point (ceiling_usd) keeps
+        # its start-fixed value.
+        cost_ceiling = task_pacing.CostCeiling(
+            state=cost_ceiling.state, ceiling_usd=cost_ceiling.ceiling_usd, root_cap_usd=float(live_cap),
+            planning_margin_usd=cost_ceiling.planning_margin_usd, basis=cost_ceiling.basis)
+        if tool_ctx is not None:
+            setattr(tool_ctx, "_cost_ceiling", cost_ceiling)  # later rounds read the refreshed cap
+    # A tree-capped or own-clock wake ceiling is the ROOT's money (its fence covers the tree);
+    # a global-share ceiling is global money.
+    pause_scope = "root" if (cost_ceiling.root_cap_usd is not None or own_wake) else "global"
     deciding, spend_basis = task_pacing.resolve_deciding_spend(
         tree_cost_usd=tree_cost,
         task_cost_usd=task_cost,
@@ -136,23 +192,21 @@ def _check_budget_limits(
     # very number that paused the task; the ledger fence at the full cap still
     # arbitrates every send. A stop that needs no wrap-up room at all
     # (``wrapup_fits is False``) is unchanged.
-    tool_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
     last_fit_relaxed = bool(getattr(tool_ctx, "_budget_resume_last_fit_relaxed", False))
-    # The prospective wrap-up probes are an explicit profile's authored margin. A
-    # producer allowance stops when known spend reaches it, never one call early.
-    authority = task_pacing.COST_STOP_EXPLICIT if tool_ctx is None else task_pacing.cost_stop_authority(tool_ctx)
     explicit = authority == task_pacing.COST_STOP_EXPLICIT
+    continuation_view = None  # populated only when pricing temporarily replaces the pending ordinary fit
     if explicit and prompt_estimate > 0 and (
             global_remaining is not None or (cost_ceiling.root_cap_usd is not None and deciding is not None)):
         finish_reason = task_pacing.wrapup_last_fit_text(deciding, cost_ceiling, global_remaining)
         forced_prompt = f"[BUDGET LIMIT] {finish_reason} {_loop()._FORCED_BEST_EFFORT_TAIL}"
-        request_args = dict(model=ctx.active_model, prompt_tokens=prompt_estimate,
-                            use_local=ctx.active_use_local)
+        request_args = dict(model=ctx.active_model, llm=ctx.llm, prompt_tokens=prompt_estimate,
+                            use_local=ctx.active_use_local, screen=True,
+                            processing_preference=task_pacing.wrapup_model_options(ctx)["processing_preference"])
         balances = dict(root_cap_usd=cost_ceiling.root_cap_usd, deciding_usd=deciding,
                         global_remaining_usd=global_remaining)
         wrapup_args = dict(**request_args, **balances)
         wrapup_fits = task_pacing.wrapup_reservation_fits(**wrapup_args)
-        two_fit = _second_reservation_fits(ctx, wrapup_args, wrapup_fits, relaxed=last_fit_relaxed)
+        two_fit = _second_reservation_fits(ctx, wrapup_args, wrapup_fits, relaxed=False)
         server_web = _loop()._server_web_allowed_by_task(getattr(getattr(ctx, "tools", None), "_ctx", None))
         if wrapup_fits is False or two_fit is False or (
             wrapup_fits is True and messages_carry_native_images(ctx.messages)
@@ -160,10 +214,21 @@ def _check_budget_limits(
             # Pre-screen only: every proxy stop, and every image prompt the proxy
             # understates, is priced exactly on a COPY of the transcript (no
             # service finalization) before anything destructive happens.
+            from ouroboros.loop_forced_finalization import _bind_forced_route
+
             probe_messages = [dict(message) for message in ctx.messages]
             _loop()._append_or_merge_user_message(probe_messages, forced_prompt)
             wrapup_fits, two_fit = _exact_reservations(ctx, probe_messages, balances, prompt_estimate,
                                                        last_fit_relaxed, server_web)
+            pending_view = (getattr(tool_ctx, "context_fit_plan", None), getattr(tool_ctx, "active_context_mode", None))
+            if (wrapup_fits is False or two_fit is False) and _bind_forced_route(ctx):
+                continuation_view = pending_view
+                # A cold tail's plan for the next ordinary round's route left that price unmeasured (a rendered
+                # Nano's whole reply): the stop is priced again on the acting route's own fit; the switch stays.
+                probe_messages = [dict(message) for message in ctx.messages]
+                _loop()._append_or_merge_user_message(probe_messages, forced_prompt)
+                wrapup_fits, two_fit = _exact_reservations(ctx, probe_messages, balances, prompt_estimate,
+                                                           last_fit_relaxed, server_web)
         if wrapup_fits is False or two_fit is False:
             # The exact probe confirmed a stop: finalize services and prepare the
             # candidate that will be dispatched (forced augmentations included).
@@ -187,7 +252,8 @@ def _check_budget_limits(
                 accumulated_usage["cost_stop_rail"] = "wrapup_reservation_last_fit"
                 budget_pause.request_pause(
                     ctx, rail=budget_pause.RAIL_WRAPUP_LAST_FIT, scope=pause_scope,
-                    reason_text=task_pacing.wrapup_unaffordable_text(deciding, cost_ceiling, global_remaining))
+                    reason_text=task_pacing.wrapup_unaffordable_text(deciding, cost_ceiling, global_remaining),
+                    context_view=continuation_view)
                 return _loop()._forced_fallback_result(
                     ctx, trace, task_pacing.wrapup_unaffordable_text(deciding, cost_ceiling, global_remaining),
                     "budget_exhausted", source="budget_wrapup_unaffordable",
@@ -198,7 +264,7 @@ def _check_budget_limits(
                 accumulated_usage["cost_stop_spend_basis"] = spend_basis
                 accumulated_usage["cost_stop_rail"] = "wrapup_reservation_last_fit"
                 budget_pause.request_pause(ctx, rail=budget_pause.RAIL_WRAPUP_LAST_FIT,
-                                           scope=pause_scope, reason_text=finish_reason)
+                                           scope=pause_scope, reason_text=finish_reason, context_view=continuation_view)
                 return _loop()._forced_final_answer(
                     ctx, prompt=priced_prompt, _prompt_prepared=True,
                     fallback_text=finish_reason, reason_code="budget_exhausted",
@@ -235,7 +301,7 @@ def _check_budget_limits(
         )
         accumulated_usage["cost_stop_spend_basis"] = spend_basis
         budget_pause.request_pause(ctx, rail=budget_pause.RAIL_GRACEFUL_CEILING,
-                                   scope=pause_scope, reason_text=finish_reason)
+                                   scope=pause_scope, reason_text=finish_reason, context_view=continuation_view)
         if not explicit:
             # Only an explicit profile authored room for a final answer. The fence checks the
             # wider tree cap and wallet, never a producer allowance (or an inherited number
@@ -266,11 +332,12 @@ def _exact_reservations(ctx: "_RoundLimitContext", probe_messages: list, balance
     # the window leaves, not the whole ceiling (which over-reserved a wrap-up that fits).
     with bind_physical_attempt_context(_forced_physical_context(ctx, probe_messages)):
         probe = task_pacing.prospective_wrapup_attempt_request(
-            llm=ctx.llm, messages=probe_messages, model=ctx.active_model,
+            llm=ctx.llm, messages=probe_messages, model=ctx.active_model, task_id=ctx.task_id,
             reasoning_effort=ctx.active_effort, tools=ctx.tool_schemas,
             allow_server_web_search=server_web, prompt_tokens=prompt_estimate,
+            use_local=ctx.active_use_local, **task_pacing.wrapup_model_options(ctx),
         )
-    wrapup_args = dict(request=probe, **balances)
+    wrapup_args = dict(request=probe, **balances, allow_ordinary_lookup=True)
     fits = task_pacing.wrapup_reservation_fits(**wrapup_args)
     return fits, _second_reservation_fits(ctx, wrapup_args, fits, relaxed=relaxed)
 
@@ -408,7 +475,7 @@ def _soft_land_exhausted_ceiling(
     admission = dict(root_cap_usd=cost_ceiling.root_cap_usd, deciding_usd=deciding or 0.0,
                      global_remaining_usd=_wrapup_global_remaining() if not limit_ctx.active_use_local else None,
                      use_local=limit_ctx.active_use_local)
-    if task_pacing.wrapup_reservation_fits(request=request, **admission) is False:
+    if task_pacing.wrapup_reservation_fits(request=request, **admission, allow_ordinary_lookup=True) is False:
         limit_ctx.accumulated_usage["cost_stop_rail"] = "wrapup_reservation_last_fit"
         return _loop()._forced_fallback_result(
             limit_ctx, trace, soft_land_reason, "budget_exhausted",
@@ -422,24 +489,11 @@ def _soft_land_exhausted_ceiling(
 
 
 def _service_finalization_evidence(llm_trace: Dict[str, Any]) -> list[Dict[str, Any]]:
-    """Return the stable, answer-relevant part of service finalization events."""
+    """Facade for the loop's ``_loop()`` handle: the stop-evidence reader in
+    ``tools/service_stop.py`` owns the mapping from verification events to the
+    answer's service rows (one current outcome per launch)."""
 
-    rows: list[Dict[str, Any]] = []
-    for event in llm_trace.get("verification_events") or []:
-        if not isinstance(event, dict) or str(event.get("kind") or "") not in {
-            "services_stopped",
-            "services_kept",
-            "service_finalization_error",
-        }:
-            continue
-        services = [_service_identity_projection(service)
-                    for service in event.get("services") or [] if isinstance(service, dict)]
-        rows.append({
-            "kind": str(event.get("kind") or ""),
-            "services": services,
-            "error": truncate_within_limit(str(event.get("error") or ""), 2000),
-        })
-    return rows
+    return finalization_evidence(llm_trace)
 
 
 @dataclass
@@ -660,19 +714,22 @@ def _handle_authority_unavailable(
         # The failed authority may name a billing group; the saved member keeps its own root lineage.
         budget_pause.request_pause(
             limit_ctx, rail=budget_pause.RAIL_BILLING_AUTHORITY if billing else budget_pause.RAIL_CONTROL_AUTHORITY,
-            scope="task", reason_text=str(exc))
+            scope="task", reason_text=str(exc), cause=exc.cause)
     fact = {"kind": exc.kind, "cause": exc.cause, "root_task_id": getattr(exc, "root_task_id", ""), "detail": str(exc),
             "exact_pause_unavailable": str(usage.get("exact_pause_unavailable") or "")}
     usage.update(execution_status="infra_failed", reason_code=code, billing_authority=fact)
     ctx.llm_trace["billing_authority"] = fact
-    message = (
-        f"⚠️ No new paid call was admitted at this boundary: this task's billing lineage is missing or not its own "
-        f"({exc}). This is not a budget limit, and neither waiting nor a budget change repairs it. "
-        "Work already saved stays retained."
-        if exc.kind == "refused" else
-        f"⚠️ No new paid call was admitted at this boundary: this task's {subject} could not be read ({exc}), "
-        f"and its exact pause could not be saved ({fact['exact_pause_unavailable'] or 'no actor context'}). "
-        "This is not a budget limit. Work already saved stays retained; nothing unsaved is promised back.")
+    phrase = ("No new paid call was admitted because this task's billing lineage is missing or not its own; this "
+              "is not a budget limit, neither waiting nor a budget change repairs it, and saved work stays retained."
+              if exc.kind == "refused" else
+              f"No new paid call was admitted because this task's {subject} could not be read and its exact pause "
+              "could not be saved; this is not a budget limit, saved work stays retained, and nothing unsaved is "
+              "promised back.")
+    raw = str(exc) if exc.kind == "refused" else f"{exc}; pause: {fact['exact_pause_unavailable'] or 'no actor context'}"
+    message = f"{phrase} ({raw})"  # the record keeps the raw cause; the row says the phrase with it behind Details
+    from ouroboros.host_notice import fields
+
+    usage["host_notice_row"] = {"text": phrase, "record": message, **fields(code, details=raw)}
     if limit_ctx is None:
         _loop()._finalize_task_services(ctx)
         return message, usage, ctx.llm_trace
@@ -743,40 +800,6 @@ def _cleanup_loop_resources(
         log.debug("Failed to release delegated runs for task %s", ctx.task_id, exc_info=True)
 
 
-def _service_identity_projection(service: Dict[str, Any]) -> Dict[str, Any]:
-    """Bounded identity used to deduplicate idempotent teardown observations."""
-
-    fields = (
-        "service_id",
-        "name",
-        "task_id",
-        "lifecycle",
-        "backend",
-        "pid",
-        "port",
-        "artifact_outputs",
-        "artifact_output_failed",
-        "artifact_audit_gap",
-        "log_finalization",
-        "state",
-        "stop_failed",
-        "cleanup_dispatched",
-        "stop_error",
-    )
-    projected = {}
-    for key in fields:
-        value = service.get(key)
-        if key == "stop_error" and value not in (None, ""):
-            value = truncate_within_limit(str(value), 2000)
-        if value not in (None, "", [], {}):
-            projected[key] = value
-    cleanup = service.get("process_cleanup")
-    if isinstance(cleanup, dict):  # what stayed unconfirmed (pid, birth, reason) and why a rest is unknown, whole
-        projected["process_cleanup"] = {key: cleanup[key] for key in (
-            "exit_confirmed", "census_failed", "residual", "survivors", "unverified", "custody") if key in cleanup}
-    return projected
-
-
 def _finalize_task_services(ctx: _LoopExitContext) -> bool:
     """Finalize newly observed task services and record answer-bound evidence.
 
@@ -798,7 +821,7 @@ def _finalize_task_services(ctx: _LoopExitContext) -> bool:
         for service in finalized:
             if not isinstance(service, dict):
                 continue
-            signature = hashlib.sha256(json.dumps(
+            signature = hashlib.sha256(json_dumps_utf8(
                 _service_identity_projection(service),
                 ensure_ascii=False,
                 sort_keys=True,
@@ -809,13 +832,16 @@ def _finalize_task_services(ctx: _LoopExitContext) -> bool:
                 continue
             seen.add(signature)
             fresh.append(service)
+        # The producer tags every payload with its ``lifecycle`` (and corrects legacy
+        # labels itself, ``services.stop_task_services``): teardown classifies by that
+        # tag, not by the service payload's internal stop fields.
         stopped, kept, pending = [], [], []
         for service in fresh:
-            if (service.get("lifecycle") == "cleanup_pending" or service.get("stop_failed")
-                    or service.get("cleanup_dispatched") is False or service.get("state") == "cleanup_pending"):
-                pending.append(_service_identity_projection(service))
-            elif service.get("lifecycle") == "kept":
+            lifecycle = str(service.get("lifecycle") or "")
+            if lifecycle == "kept":
                 kept.append(service)
+            elif lifecycle == "cleanup_pending":
+                pending.append(_service_identity_projection(service))
             else:
                 stopped.append(service)
         for kind, services in (("services_stopped", stopped),
@@ -825,9 +851,11 @@ def _finalize_task_services(ctx: _LoopExitContext) -> bool:
             details = {"services": services}
             if kind == "service_finalization_error":
                 details["error"] = "service cleanup was not confirmed"
-            _loop()._emit_checkpoint_event(ctx.event_queue, ctx.task_id, ctx.drive_logs, {
-                "checkpoint_kind": kind, **details,
-            })
+            # Real launch receipts already reached the two checkpoints readers at the producer.
+            if legacy := [service for service in services if not service.get("launch_id") or kind == "services_kept"]:
+                _loop()._emit_checkpoint_event(ctx.event_queue, ctx.task_id, ctx.drive_logs, {
+                    "checkpoint_kind": kind, "services": legacy,
+                })
             ctx.llm_trace.setdefault("verification_events", []).append({"kind": kind, **details})
         return bool(fresh)
     except Exception as exc:
@@ -854,16 +882,21 @@ def _finalize_task_services(ctx: _LoopExitContext) -> bool:
 def _finish_tool_round_budget(
     ctx: _RoundLimitContext, budget_remaining_usd: Optional[float],
     cost_ceiling: "task_pacing.CostCeiling", active_model: str,
-    active_use_local: bool, active_effort: str,
+    active_use_local: bool, active_effort: str, *, context_prepared: bool = False, ready_finish: bool = False,
 ) -> Optional[Tuple[str, Dict[str, Any], Dict[str, Any]]]:
     """Complete the existing budget decision after warm or cold owner input.
 
     The batch's delegate requests were observed with its response, before any
     save or park, so a cold continuation owes only this decision: no old tool
-    is executed and no nanny anchor is rebuilt here.
+    is executed and no nanny anchor is rebuilt here. ``context_prepared``: the loop already read the candidate's
+    evidence for this tail. ``ready_finish``: a selected finish waits behind this call, so only money that is
+    actually gone decides here; a prospective wrap-up margin buys nothing over ready work.
     """
-    _loop()._prepare_post_tool_budget_context(
-        ctx.tools, ctx, ctx.llm_trace, active_model, active_use_local, active_effort)
+    if not context_prepared:
+        _loop()._prepare_post_tool_budget_context(
+            ctx.tools, ctx, ctx.llm_trace, active_model, active_use_local, active_effort)
+    if ready_finish and not authored_completion_budget_exhausted(ctx, budget_remaining_usd, cost_ceiling):
+        return None
     result = _loop()._check_budget_limits(ctx, budget_remaining_usd, cost_ceiling=cost_ceiling)
     if result is None:
         return None
@@ -910,6 +943,8 @@ def _prepare_post_tool_budget_context(
     unreadable fingerprint is UNKNOWN, so a retained answer is never lost here.
     """
 
+    from ouroboros.delivery_facts import evidence_notice_control
+
     candidate = getattr(tools._ctx, "_delivery_candidate", None)
     if isinstance(candidate, _loop().DeliveryCandidate):
         hold_control = (
@@ -917,13 +952,16 @@ def _prepare_post_tool_budget_context(
             if candidate.finalization_control in _loop()._DELIVERY_HOLD_CONTROLS
             else ""
         )
-        evidence_revision, evidence_fingerprint = _loop()._delivery_evidence_state(
-            tools, limit_ctx, llm_trace,
-        )
-        if (
-            candidate.evidence_revision != evidence_revision
-            or candidate.evidence_fingerprint != evidence_fingerprint
-        ):
+        with measured_sections():  # the post-batch read rides the next round's receipt, beside a waiting start's
+            evidence_revision, evidence_fingerprint = timed("delivery_evidence", _loop()._delivery_evidence_state,
+                                                            tools, limit_ctx, llm_trace)
+            read, start = section_spans(), getattr(tools._ctx, "_round_prologue", None) or {}
+        tools._ctx._round_prologue = {kind: {**start.get(kind, {}), **{  # one receipt: each section's ms summed by name
+            name: ms + start.get(kind, {}).get(name, 0) for name, ms in read[kind].items()}}
+            for kind in ("sections_ms", "sections_cpu_ms")}
+        if candidate.stale(evidence_revision, evidence_fingerprint) and not candidate.owes_no_selection and (
+            candidate.finalization_control != evidence_notice_control(evidence_revision, evidence_fingerprint)
+        ):  # fresh prose binds new evidence; an unchanged shown notice permits explicit reselection
             _loop()._arm_delivery_control(
                 tools,
                 limit_ctx,
@@ -959,10 +997,14 @@ def authored_completion_budget_exhausted(ctx: Any, budget_remaining: float | Non
         if ((budget_remaining is not None and budget_remaining <= 0)
                 or (global_remaining is not None and global_remaining <= 0)):
             return True
-    cap = getattr(ceiling, "root_cap_usd", None)
+    tree = _loop()._loop_tree_accounting(refresh=True, max_age_sec=0.0)
+    # The same snapshot's limit is the cap the next call is admitted against — a mid-run
+    # work-cap amendment raises it past the start-cached number. The authored early-stop
+    # ceiling is not consulted here: only the hard cap owns a no-spend stop's verdict.
+    live_cap = tree.get("root_limit_usd") if isinstance(tree, dict) else None
+    cap = float(live_cap) if live_cap is not None else getattr(ceiling, "root_cap_usd", None)
     if cap is None:
         return False
-    tree = _loop()._loop_tree_accounting(refresh=True, max_age_sec=0.0)
     deciding, basis = task_pacing.resolve_deciding_spend(tree_cost_usd=(tree or {}).get("settled_usd"),
         task_cost_usd=ctx.accumulated_usage.get("cost"), root_cap_usd=cap)
     if deciding is not None and deciding >= cap:

@@ -1,6 +1,5 @@
 """Product-management envelopes beside ``contracts.py`` (skills, marketplaces, agent accounts, local model,
-MCP, model catalog, updates, core control): descriptive TypedDicts, the twin of ``web/modules/management_contract_types.js``
-(twins older tests read stay in ``api_types.js``; the Restart Claudexor shapes' in ``claudexor_restart_types.js``). Account routes relay the bundled Claudexor engine's own API v2 objects
+MCP, model catalog, updates, core control): descriptive TypedDicts. Account routes relay the bundled Claudexor engine's own API v2 objects
 (protocol major 3, release pinned in ``ouroboros/claudexor_runtime_pin.json``, source https://github.com/razzant/claudexor), named by their engine schema type."""
 
 from __future__ import annotations
@@ -8,6 +7,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Union
 
 from ouroboros.gateway.claudexor_contracts import ClaudexorStatusResponse
+from ouroboros.gateway.reference_contracts import ReplyExcerpt
 from ouroboros.gateway.widgets import ExtensionLiveSnapshot
 from ouroboros.gateway.contributions import UiContributionsResponse
 
@@ -18,6 +18,26 @@ except ImportError:  # pragma: no cover - CI supports Python 3.10.
 
 
 # --- Skills and extensions ---------------------------------------------------------------------
+
+class ExtensionHealthChangedOutbound(TypedDict):
+    """Invalidates the Skills listing; the frame carries no health data."""
+
+    type: Literal["extension_health_changed"]
+
+
+class SkillMcpServerFact(TypedDict):
+    """One declared server's passive state in an installed skill's ``mcp_servers`` list."""
+
+    id: str
+    title: str
+    conflict: bool
+    bound: bool  # the saved row belongs to this skill, even when off
+    configured: bool  # bound and both the row and MCP are on
+    tool_count: int
+    listed: bool
+    error: str  # skill refusal or failed listing
+    notes: str  # diagnostics from a successful listing
+
 
 class InstalledSkill(TypedDict, total=False):
     """One ``GET /api/extensions`` ``skills`` row, sorted by name; a name two skills claim gives one
@@ -35,21 +55,23 @@ class InstalledSkill(TypedDict, total=False):
     source: Required[str]  # native | clawhub | ouroboroshub | external | self_authored | user_repo
     content_hash: Required[str]  # the revision every expected_content_hash names
     payload_root: Required[str]  # skills/<bucket>/<dir>, or ""
+    manifest_file: str  # the manifest the loader parsed; "" when none was readable (permissions/grants are then a placeholder); legacy hosts may omit it
     installed_at: Required[str]
     removal: str  # uninstall | delete | "": the server's available removal action
     review_status: str  # clean | warnings | blockers | pending
     review_stale: bool
-    review_gate: Dict[str, Any]
+    review_gate: Dict[str, Any]  # {status, stale, executable_review, blocking_reason, review_enforcement, summary, author_accepted?, author_disposition?, preflight_failed?, preflight_failed_stale?}
     author_disposition: Dict[str, Any]
     reviewed_content_hash: str
     executable_review: bool
     review_profile: str
     owner_attestable: Optional[bool]
-    submit_hub: Dict[str, Any]
+    submit_hub: Dict[str, Any]  # {visible, publication_ready, task_start_allowed, disabled, state, reason}: three separate checks; state, disabled and reason explain them
     conflict: Optional[Dict[str, Any]]  # {code: "skill_conflict", skills, omitted}
     desired_live: bool
     live_loaded: bool
     live_reason: str
+    retained_companions: Dict[str, str]  # registered names awaiting confirmed exit, with supervisor reasons
     process: str  # "", server or worker
     server_reconcile: str
     health_regressed: bool
@@ -57,24 +79,30 @@ class InstalledSkill(TypedDict, total=False):
     health_observations: Dict[str, Any]
     dispatch_live: bool
     review_findings: List[Dict[str, Any]]
-    skill_review: Dict[str, Any]  # {} or {current, history, history_omitted}
+    skill_review: Dict[str, Any]  # {} or {current, history, history_omitted}; history_omitted counts unprojected records
     # Declared secret fields (manifest ``secret_fields``) and whether each holds a value now, never the value:
     # {fields: [{id, key, state: configured | missing | unknown}]}; null for a skill that declares none.
     secret_config: Optional[Dict[str, List[Dict[str, str]]]]
     grants: Dict[str, Any]  # requested/granted/missing keys and permissions, all_granted, usable
-    published: Optional[Dict[str, Any]]
+    mcp_servers: List[SkillMcpServerFact]  # absent on identity-collision rows
+    published: Optional[Dict[str, Any]]  # {slug, version, content_hash, repository, pr_number, pr_url, published_at} of the Hub publication receipt; null without a valid one
     published_malformed: bool
     presence_runtime: Dict[str, Any]  # a reviewed presence profile's runtime choice
     provenance: Dict[str, Any]  # a ClawHub install record
     identity_collision: bool
-    # The install record joined with the cached catalog of its source (skill_source_catalog.install_listing): source {id (the connected source it
-    # matches now, whatever id it was installed under; absent when none does), name, kind, part (as recorded)}, official (exact endorsed bytes),
-    # release, basis, base_known, modified (null: base unknown), update_available {version, digest} | null, withdrawn ({reason, version} for a withdrawn release), left_source,
-    # turn_on_when_ready, installed_by, installed_at, and reason and task_id when the record has them (an install Ouroboros made says why and in which task); check {by, notes,
-    # at}, pending_update {version, digest}, and update_rejected {version, digest, reason: review_blockers|review_unfinished|preflight_failed, at}. null: not installed from a
-    # source (made here, a local folder, a built-in seed).
+    collision_row_id: str  # display identity for one colliding directory, never an operation target
+    # Install record and cached update facts; see CLIENT_CONTRACT §11.
     install: Optional[Dict[str, Any]]
-    category: List[str]  # the source's category ids for this skill, [] when it has none
+    source_key: Optional[str]  # opaque key of the original install origin; null when unknown
+    registry_slug: str  # a registry-origin install's full slug, namespace kept; absent otherwise
+    title: str  # its manifest's title, else its first place label; "" none
+    widget_title: str  # the title its manifest's widget declares (ui_tab.title); "" none
+    search_names: List[str]  # other full names for search (place labels, this folder's live widget headers, a ClawHub row's registry name); absent: none
+    connects: List[str]  # the services it connects ("Slack"), [] none
+    icon: Dict[str, str]  # its icon_spec; {} the fallback
+    category: List[str]  # the category ids of the entry presenting it (catalog_id), [] none
+    catalog_id: Optional[str]  # <source_id>/<name> of the item listing its own source's entry, read at the address its record names (never another source's, nor a reused id's other repository); null: none, no catalog sheet
+    catalog_title: str  # that entry's title; absent: none
     # A deployment policy requires this name: the server's requirement row with its when_unmet (client
     # SettingsDeploymentRequirement); the switch is the organization's and no removal, update or repair is offered.
     deployment: Dict[str, Any]
@@ -184,6 +212,8 @@ class SkillToggleResponse(TypedDict, total=False):
     grants: Dict[str, Any]
     extension_action: Optional[str]  # extension_loaded | extension_unloaded | ... ; null for non-extensions
     extension_reason: Optional[str]
+    load_error: Optional[str]  # as SkillReconcileResponse: an unfinished repair's words, the switch staying On
+    retained_companions: Dict[str, str]
     process: str
     server_reconcile: str
 
@@ -212,6 +242,7 @@ class SkillActionRefusal(TypedDict, total=False):
     enabled: bool
     extension_action: Optional[str]
     extension_reason: Optional[str]
+    retained_companions: Dict[str, str]  # a failed Enable's pending exits, as SkillToggleResponse
     process: str
     server_reconcile: str
     load_error: Optional[str]
@@ -340,6 +371,7 @@ class SkillReconcileResponse(TypedDict):
     extension_reason: Optional[str]
     live_loaded: bool
     load_error: Optional[str]
+    retained_companions: NotRequired[Dict[str, str]]  # may coexist with a separate load error
     process: str
     server_reconcile: str
 
@@ -502,7 +534,7 @@ class ClaudexorMaintenanceProblem(TypedDict):
     error: Dict[str, Any]
 
 
-class ClaudexorLoginJobProblem(TypedDict, total=False):
+class ClaudexorLoginJobProblem(TypedDict, total=False):  # A retryable terminal probe is a marked 503.
     """Typed job errors preserve engine prose/status/code and bounded actions
     (16 strings, 512 chars each). Covers absent jobs, input/reconcile conflicts,
     setup 400/409, terminal-probe 503 and Connect maintenance problems/context.
@@ -772,14 +804,25 @@ class ClaudexorQuotaRefreshRequest(TypedDict, total=False):
     target: ClaudexorAccountTarget
 
 
+class ClaudexorRefreshAttempt(TypedDict):
+    """Host transport attempt dates, not provider observation dates. ``reused``
+    marks an identical attempt joined in flight; its dates stay original."""
+
+    started_at: str
+    completed_at: str
+    reused: bool
+
+
 class ClaudexorAccountResources(TypedDict, total=False):
-    """Engine ControlAccountResourcesResponse (or the older ControlQuotaResponse), passed through."""
+    """Engine ControlAccountResourcesResponse (or the older ControlQuotaResponse),
+    passed through with optional host refresh provenance. Provider dates are unchanged."""
 
     snapshots: Required[List[Dict[str, Any]]]
     absences: List[Dict[str, Any]]
     refreshed_at: str
     refresh_skipped: Any
     resources: List[Dict[str, Any]]
+    refresh_attempt: ClaudexorRefreshAttempt
 
 
 class ClaudexorAccountResetRequest(TypedDict):
@@ -851,7 +894,7 @@ class ReviewPoolResponse(TypedDict):
 # --- Local model, MCP and the model catalog ----------------------------------------------------
 
 class ModelPriceTier(TypedDict):
-    """From ``min_prompt_tokens`` input tokens on, a request is charged these USD per 1M tokens."""
+    """Effective USD per 1M tokens above ``min_prompt_tokens`` until the next threshold is exceeded."""
 
     min_prompt_tokens: int
     input: float
@@ -859,14 +902,18 @@ class ModelPriceTier(TypedDict):
 
 
 class ModelPrice(TypedDict, total=False):
-    """A catalog's published token price, USD per 1M tokens; ``tiers`` only when input length changes it."""
+    """A catalog's published token price, USD per 1M tokens; ``tiers`` only when input length changes it;
+    ``cache_write`` only where the record states the prompt-cache write figure of the tier this install sends, with
+    ``cache_write_ttl`` naming that tier (the resolved ``OUROBOROS_PROMPT_CACHE_TTL`` the catalog was read under)."""
 
     input: Required[float]
     output: Required[float]
     tiers: List[ModelPriceTier]
+    cache_write: float
+    cache_write_ttl: str
 
 
-class ModelCatalogItem(TypedDict, total=False):
+class ModelCatalogItem(TypedDict, total=False):  # the local row: `id` names it; its `value` is never a route
     """One selectable model. ``value`` is what a model setting stores: the raw id for OpenRouter,
     ``<provider_id>::<id>`` for another API provider, ``<kind>@<name>::<id>`` for a named API
     connection (its ``provider``/``provider_id`` = ``<kind>@<name>``, ``provider_label`` its
@@ -896,34 +943,84 @@ class ModelCatalogItem(TypedDict, total=False):
     observed_at: Optional[str]
     availability: Any
     problem: Any
-    processing: Any
+    processing: Any  # an agent row's engine-stated tiers, raw with their provenance: no proof of the account's or the rest
+    # API rows: the host tiers their connection's transport can carry (``llm_attempt.processing_transport_modes``);
+    # absent where unknown. A transport fact, never the model's or the key's support.
+    processing_transport: List[Literal["standard", "fast", "economy", "ultrafast"]]
     use_local: bool
     price: ModelPrice  # OpenRouter rows only, when the catalog states a whole token price (llm_pricing.openrouter_catalog_price)
+    price_condition: str  # DeepSeek rows whose published entry prices them only off-peak in USD: ``off_peak_usd``
 
 
+class ModelCatalogApiSource(TypedDict):
+    """A configured API connection, including when it returned no models. Its transport is not model or key eligibility."""
+
+    id: str
+    label: str
+    processing_transport: NotRequired[List[Literal["standard", "fast", "economy", "ultrafast"]]]
+
+
+# `view=sources` answers its descriptors with empty `items`; `source_id` takes an optional
+# `credential_profile_id`.
 class ModelCatalogResponse(TypedDict, total=False):
-    """``GET /api/model-catalog``: with ``source_id`` (and optionally ``credential_profile_id``) one
-    agent account's models only; otherwise every configured provider's, each fetched with its own
-    20-second bound. A provider that failed is an ``errors`` row and the read is still 200: absent
-    models are unknown, not proof of none. ``model_sources`` and ``account_catalogs`` are the
-    engine's model-source and per-account catalog objects, passed through; ``partial`` marks an
-    incomplete account view."""
+    """Subscription declarations (``view=sources``), raw models (``source_id``), a native agent inventory
+    (``harness_id``) or one API/local connection (``provider_id``). A whole read keeps completed results and
+    named errors at its 20-second deadline. ``account_catalogs`` retain per-account evidence;
+    ``partial`` marks an incomplete view; ``store_id`` names the store from the engine handshake."""
 
     items: Required[List[ModelCatalogItem]]
     errors: Required[List[Dict[str, Any]]]  # {provider_id, error, stage?, duration_ms?, source_id?, code?, ...}
     model_sources: Required[List[Dict[str, Any]]]
+    api_sources: List[ModelCatalogApiSource]
     account_catalogs: List[Dict[str, Any]]
+    session_catalog: Dict[str, Any]  # Native harness row; distinct from subscription model transports.
     partial: bool
+    store_id: str
+
+
+class ModelProcessingEndpoint(TypedDict):
+    """One endpoint of an OpenRouter model: ``service_tier`` as its record states it (null = Standard; ``flex``,
+    ``priority``, ``ultrafast``; another string kept with no ``mode``; absent when the record has no such field or a
+    non-string), ``mode`` the host tier that reads as, ``price`` only where its figure is honest (USD per 1M,
+    input-length tiers, no cache tier, no fee or time condition)."""
+
+    tag: str
+    service_tier: NotRequired[Optional[str]]
+    mode: NotRequired[Literal["standard", "fast", "economy", "ultrafast"]]
+    price: NotRequired[ModelPrice]
+
+
+class ModelProcessing(TypedDict):
+    """The tiers one model's endpoints list. ``complete``: every endpoint's tier was read for this route (a catalogue
+    fact, never a price or the key's entitlement); nothing read is ``[]`` and false, never Standard-only."""
+
+    modes: List[Literal["standard", "fast", "economy", "ultrafast"]]
+    complete: bool
+    endpoints: List[ModelProcessingEndpoint]
+
+
+class ModelProcessingResponse(TypedDict):
+    """``GET /api/model-catalog?processing_model=<route>``: one OpenRouter route's tiers, ``value`` as asked."""
+
+    value: str
+    processing: ModelProcessing
 
 
 class OpenAICompatibleModelsRequest(TypedDict):
-    """``POST /api/openai-compatible/models``: list ``{baseUrl}/models`` once; nothing is saved."""
+    """``POST /api/openai-compatible/models``: read the connection's model catalog once; nothing is saved."""
 
     baseUrl: str
     apiKey: NotRequired[str]
     connection: NotRequired[str]  # named compatible row; omitted = the built-in pair
     # which built-in pair a kept apiKey belongs to; omitted = the saved effective pair
     apiKeySetting: NotRequired[Literal["OPENAI_COMPATIBLE_API_KEY", "OPENAI_API_KEY"]]
+
+
+class OpenAICompatibleModelsResponse(TypedDict):
+    """``POST /api/openai-compatible/models``: upstream ``data[].id`` in upstream order."""
+
+    models: List[str]
+    error: NotRequired[str]
 
 
 class LocalModelStartRequest(TypedDict):
@@ -997,15 +1094,16 @@ class McpSignIn(TypedDict, total=False):
     issuer: str
     pending: bool  # a sign-in was begun and not completed
     required_scope: str  # with insufficient_scope: what a new sign-in asks for
+    required_scope_since: Optional[str]  # with insufficient_scope: when that gap opened (None when an old record kept none); ISO timestamp, absent outside an open scope requirement.
 
 
 class McpServerStatus(TypedDict, total=False):
-    """One configured MCP server. A configuration error row has only ``id``, ``enabled``,
-    ``tool_count``, ``last_error`` and ``code`` (MCP_CONFIG_ERROR or MCP_ID_AMBIGUOUS)."""
+    """One server identity. A rejected row reports its config error and zero tools."""
 
     id: Required[str]
     name: str
     enabled: Required[bool]
+    configured_count: int  # MCP_ID_AMBIGUOUS groups all configured entries claiming this identity
     transport: str
     url: str  # credentials redacted
     auth_header: Any
@@ -1018,6 +1116,8 @@ class McpServerStatus(TypedDict, total=False):
     schemas_at_start: bool  # the owner's pin: call schemas in every request from task start
     task_session: bool  # stdio: one task loop's calls share one session (listings stay per call)
     browser_policy: bool  # that session's process may ask the host's browser policy per request
+    skill: str  # owning skill name, or "" for a server configured directly
+    skill_error: str  # why the skill-owned server is unavailable, or ""
     instructions: str  # the server's own usage text from initialize, untrusted
     map_tokens: int  # this server's part of the connections map (Main, Low/Max)
     schema_tokens: int  # all its call schemas, loaded or not
@@ -1089,7 +1189,8 @@ class McpSignInRequest(TypedDict, total=False):
 
 
 class McpSignInResponse(TypedDict, total=False):
-    """``ok: false`` carries ``code`` (``MCP_AUTH_REQUIRED`` with its ``reason``) and ``error``."""
+    """``ok: false`` carries ``code`` (``MCP_AUTH_REQUIRED`` with its ``reason``, or ``MCP_UNAVAILABLE`` with reason
+    ``not_sent``: stopped here before anything changed at the provider, its technical ``detail`` apart) and ``error``."""
 
     ok: Required[bool]
     server: str
@@ -1101,6 +1202,7 @@ class McpSignInResponse(TypedDict, total=False):
     code: str
     reason: str
     error: str
+    detail: str
 
 
 class McpTestRequest(TypedDict, total=False):
@@ -1158,38 +1260,43 @@ class UpdateProgress(TypedDict, total=False):
     stash_note: str
 
     retention_unconfirmed: bool  # live only: saving this observation failed, not the update itself
-    generation_facts: Optional[Dict[str, Any]]
+    generation_facts: Optional[Dict[str, Any]]  # Before/after observations, never an update verdict.
 
 
-class UpdateLetter(TypedDict):
+class UpdateLetter(TypedDict):  # outlives the update it describes; relation lets the panel relabel it without deleting
     """The update description, written by Ouroboros as ordinary work and never by a check.
     ``relation``: pending, applied, superseded, other, or '' without text. ``state`` none: nothing
-    saved yet (the projection still carries the offered range and the owner's request)."""
+    saved yet (still projected for a checked range, retained material or the owner's request)."""
 
     state: str  # ready | failed (old records only) | none
-    relation: str
-    text: str
-    author_version: str
-    target_version: str
-    written_at: str
-    error_kind: str
-    error_text: str
-    key: Dict[str, Any]  # {base_sha, target_sha, update_channel, target_ref}
-    has_last_good: bool
-    description_current: bool
-    failed_at: str
-    latest_failed_key: Optional[Dict[str, Any]]
-    qualification: NotRequired[Optional[Dict[str, Any]]]
-    revision: int
+    relation: str  # pending: offered now; applied: in the running source; superseded: a newer target appeared; other: the source moved elsewhere
+    text: str  # markdown; empty when nothing is saved.
+    author_version: str  # the Ouroboros version that wrote it.
+    target_version: str  # the version it describes.
+    written_at: str  # ISO 8601.
+    error_kind: str  # a retained old failure, or the last check's `material_unavailable`/`runtime_source_unavailable`.
+    error_text: str  # short, secret-free.
+    key: Dict[str, Any]  # {base_sha, target_sha, update_channel, target_ref}; the exact range the text describes ({} without text).
+    has_last_good: bool  # `text` is an old previous good letter kept through a failed rewrite; `relation`, `key` and the provenance describe THAT letter.
+    description_current: bool  # the shown text covers exactly the running-source to checked-target range; a newer post-merge run never clears it.
+    failed_at: str  # ISO 8601 of the retained failure or the check's material error.
+    latest_failed_key: Optional[Dict[str, Any]]  # that failure's range, never the provenance of retained text.
+    # Exact-range receipts and observed CI, with gaps. ``landed_over_review`` lists this install's recorded
+    # FAIL/no-verdict landings in the range ({sha, subject, reason, outcome}); [] means none, absent is unknown.
+    qualification: NotRequired[Optional[Dict[str, Any]]]  # Only ``qualification_summary`` reduces that list to a count.
+    revision: int  # compared by every writer; 0 before the first save.
     author: Dict[str, Any]  # {task_id, model, requested} — host-derived
-    checked_key: Optional[Dict[str, Any]]
+    checked_key: Optional[Dict[str, Any]]  # the range the last fetching check offered.
+    # text_bytes is the max_bytes for reading the whole update_material text.
     material: Optional[Dict[str, Any]]  # {key, collected_at, text_bytes (query_data's count), commits, bodies_read, bodies_omitted}
-    request: Optional[Dict[str, Any]]  # {task_id, current_task_id, mode, key, requested_at, status (retry/Continue), saved}
+    request: Optional[Dict[str, Any]]  # {task_id, current_task_id, mode, key, requested_at, status (retry/Continue), saved,
+    #                                    cancel_state "pending" while a Stop is carried out (status stays as read)}
 
 
 class UpdateTransactionState(TypedDict, total=False):
     """An update in progress: ``{active: false}``, or active with its phase, assisted task and the
-    ``attempt_id`` a retained attempt's ``tx_attempt_id`` binds to."""
+    ``attempt_id`` a retained attempt's ``tx_attempt_id`` binds to. ``pre_restart_smoke`` is its own
+    check before the restart, omitted when the transaction does not say or this version cannot read it."""
 
     active: Required[bool]
     phase: str
@@ -1197,6 +1304,7 @@ class UpdateTransactionState(TypedDict, total=False):
     attempt_id: str
     restart_required: bool
     local_work_recovery: bool
+    pre_restart_smoke: Literal["pending", "passed"]
 
 
 class UpdateStatusResponse(TypedDict, total=False):
@@ -1214,7 +1322,8 @@ class UpdateStatusResponse(TypedDict, total=False):
     update_tx: Required[UpdateTransactionState]
     update_progress: Required[UpdateProgress]
     letter: Optional[UpdateLetter]
-    after_update: Optional[Dict[str, Any]]
+    letter_unavailable: bool  # projection failed; a null letter alone is an observed absence; the other update facts stay usable
+    after_update: Optional[Dict[str, Any]]  # Retained before/after process samples; missing observations stay null.
     managed: bool
     remote: str
     remote_branch: str
@@ -1247,18 +1356,50 @@ class UpdateStatusResponse(TypedDict, total=False):
 
 class CommandRequest(TypedDict):
     """``POST /api/command``: a slash command (``/restart``, ``/panic``, ``/review``, ``/evolve``,
-    ``/bg``, ``/status``) or any other text, which becomes an owner message in Main. ``visible_text``
+    ``/bg``, ``/status``) or any other text, which becomes an owner message in Main (a program that is not the
+    owner sends ``AgentNoteRequest`` instead; a body with neither is a 400). ``visible_text``
     adds a system row; the same ``visible_task_id`` within 5 seconds is answered as deduped.
     ``ui_control`` (``{name, owner_text?}``) says a host-drawn control composed ``cmd``: no owner
     message is written for it, only ``owner_text`` (words typed into the control) is theirs; malformed: 400."""
 
     cmd: str
+    reply_to: NotRequired[str]
+    reply_excerpt: NotRequired[ReplyExcerpt]
     if_boot: NotRequired[str]  # optional boot.since precondition, before queueing; Panic ignores it
     client_surface: NotRequired[Dict[str, Any]]
     visible_text: NotRequired[str]
     visible_task_id: NotRequired[str]
     task_constraint: NotRequired[Dict[str, Any]]
     ui_control: NotRequired[Dict[str, Any]]
+
+
+class AgentNoteAuthor(TypedDict):
+    """The author an agent's note declares: exactly these two keys (a basis or identity field is refused)."""
+
+    kind: Literal["agent"]
+    label: str  # 1-120 characters after control and line-break characters become spaces; shown as declared
+
+
+class AgentNoteRequest(TypedDict):
+    """An agent's literal note for Main (#3873), not owner input. Other keys are a 400 before any note effect.
+    The real Panic command takes its emergency path before note handling; it is not part of this request shape."""
+
+    text: str
+    author: AgentNoteAuthor
+    reply_to: NotRequired[str]  # a citation, as a command's: never steering
+    reply_excerpt: NotRequired[ReplyExcerpt]
+    if_boot: NotRequired[str]
+
+
+class AgentNoteResponse(TypedDict):
+    """A note's receipt: the author the host recorded (``basis`` is the host's), the saved row and ``delivery``:
+    ``queued`` once the row is saved and handed to the queue. An answer without these fields is an older host's."""
+
+    status: Literal["ok"]
+    accepted: Literal[True]
+    author: Dict[str, Any]  # history's ``DeclaredAuthor``
+    row_address: str
+    delivery: Literal["queued"]
 
 
 class CommandResponse(TypedDict, total=False):
@@ -1301,20 +1442,82 @@ class GitPromoteResponse(TypedDict):
     message: str
 
 
+class ResetRequest(TypedDict):
+    """The owner's explicitly versioned ``POST /api/reset/v1`` confirmation. Any other body or the legacy path is
+    refused (400 ``reset_confirmation_required``) and records nothing. R8/R9 have no such route and refuse this
+    token; a legacy bodyless POST performs no Reset here either."""
+
+    confirm: str  # "reset_all_data:v1"
+
+
 class ResetResponse(TypedDict):
-    """``POST /api/reset``: irreversible. The listed data folders and the settings were deleted and
-    a restart was requested; a dropped connection is an unknown outcome, never a reason to resend."""
+    """POST acknowledges the request for a restart, never a deletion, and names the Reset it accepted
+    (``reset_id``). GET reports ``none``, ``requested``, ``complete``, ``interrupted`` or ``unknown``: ``requested``,
+    ``complete`` and ``interrupted`` carry that Reset's ``reset_id``, while ``none`` and ``unknown`` name none. A
+    complete read names what was removed, any kept open logs and where the previous profile's Project notes were set
+    aside, relative to the data root and as a path on this computer: both ``None`` when no Project had notes to keep.
+    An interrupted read carries its ``error``, ``deleted`` once something was removed, and the pair only while that
+    folder holds notes: a move that fails is undone and names none."""
 
     status: str
-    deleted: List[str]
-    restarting: bool
+    reset_id: NotRequired[str]
+    deleted: NotRequired[List[str]]
+    retained_logs: NotRequired[List[str]]
+    projects_set_aside: NotRequired[Optional[str]]
+    projects_set_aside_path: NotRequired[Optional[str]]
+    restarting: NotRequired[bool]
+    error: NotRequired[str]
+
+
+class _ProjectCostTotals(TypedDict):
+    """Day or span spend, aggregated before rounding; null means no settled price was recorded."""
+
+    settled_usd: Optional[float]  # the known parts (estimated and partial included); null when none has a price.
+    confirmed_usd: Optional[float]  # the confirmed part of settled_usd.
+    estimated_usd: Optional[float]  # the estimated part of settled_usd.
+    price_basis: Literal["confirmed", "estimated", "mixed", "unknown"]  # presence, not the amount's magnitude
+    unknown_unmetered: int  # records without a full price.
+    non_final_rows: int
+    accounting_open_rows: int  # the ledger's open accounting: the two counts below and settled estimates
+    open_rows: int  # calls with no recorded outcome (reserved, dispatched)
+    unresolved_rows: int  # calls ended unreconciled (an answer may have arrived) or with an unknown outcome
+    physical_calls: int
+    subscription_sessions: int
+
+
+class ProjectDayCost(_ProjectCostTotals):
+    day: str  # YYYY-MM-DD, UTC.
+
+
+# One room's spend by UTC calendar day over [`since`, `until`) (ISO UTC: the oldest day's midnight to
+# the request), records with a known date only: `selector` is `project:<id>` (closed projects too),
+# `main` or `unassigned` (records outside Main and the projects: other rooms such as places, or none
+# known; a deleted project's records stay its own, never Main's or these); `rows` are the days with
+# records, newest first, `[]` when there are none. A null amount is unknown, never zero; 0 is a measured
+# zero.
+class ProjectDaysView(TypedDict):
+    available: Literal[True]
+    selector: str
+    days: Literal[7, 30]
+    timezone: Literal["UTC"]
+    since: str
+    until: str
+    rows: List[ProjectDayCost]
+    total: _ProjectCostTotals  # the whole span, aggregated before rounding.
+    integrity_degraded: bool  # ledger-wide: earlier journal rows were quarantined, so sums or this slice may be incomplete.
+
+
+class ProjectDaysUnavailable(TypedDict):  # A view refused: selector or span unknown, or the ledger or room assignments cannot be read.
+    available: Literal[False]
+    selector: str
+    error_code: Literal["unknown_selector", "unknown_days", "ledger_unavailable", "project_source_unavailable"]
 
 
 class CostBreakdownResponse(TypedDict, total=False):
     """``GET /api/cost-breakdown``: spend from the physical-attempt ledger. Table rows (``by_model``,
     ``by_api_key``, ``by_model_category``, ``by_task_category``) are ``{cost, calls, unknown_unmetered,
-    non_final_rows, cost_final, ...tokens}``; ``cost_final`` false means rows are still open. A 503
-    carries ``accounting.available: false`` (ledger_unavailable): unknown spend, never zero."""
+    non_final_rows, cost_final, ...tokens}``; ``cost_final`` false means rows are still open. A 503 is
+    ``CostBreakdownUnavailableResponse``."""
 
     total_cost: float
     total_calls: int
@@ -1336,124 +1539,35 @@ class CostBreakdownResponse(TypedDict, total=False):
     # [{class, detail, calls, write_tokens, write_cost, unshared_calls, shared_write_tokens (the tokens write_cost is
     # of)}]}``, or ``{available: false, period, error_code}`` (``unknown_period`` adds ``periods``).
     period: Dict[str, Any]
+    project_days: Union[ProjectDaysView, ProjectDaysUnavailable]  # ``?project_days=<selector>&days=7|30`` only
 
 
+class CostProjectDaysResponse(TypedDict):
+    """``GET /api/cost-breakdown?view=project_days``: the room view alone, without reading the page's totals;
+    its refusal answers 200 as in the combined response."""
 
-# --- Remote engines (``gateway/engine_connections.py``, ``remote_engines``) --------------------------------------
-
-class EngineConnectionObservation(TypedDict, total=False):
-    """This installation's last observation of one saved remote engine; never the engine's token."""
-
-    state: Required[str]  # unknown | connecting | connected | offline | needs_interaction | failed | removed
-    at: str
-    code: str
-    message: str
-    reason: str
-    engine_version: str
-    store: str
-    connected_at: str
-    transport_uid: Optional[int]
-    engine_owner_uid: Optional[int]
+    project_days: Union[ProjectDaysView, ProjectDaysUnavailable]
 
 
-class EngineOwedStops(TypedDict):
-    """Stops this installation's Emergency Stop still owes on one engine, until each is read back stopped."""
-
-    runs: int
-    starts: int
-
-
-class EngineConnectionRow(TypedDict):
-    """One saved ``OUROBOROS_ENGINE_CONNECTIONS`` row with its defaults, observation and owed stops (``None`` when
-    custody could not be read). A connection no longer saved that Emergency Stop still owes a stop on is listed too,
-    ``removed`` (observation ``removed``, empty fields: no row says them now)."""
-
-    name: str
-    label: str
-    ssh_host: str
-    engine_home: str
-    remote_root: str
-    workspaces: List[str]
-    enabled: bool
-    observation: EngineConnectionObservation
-    owed_stops: Optional[EngineOwedStops]
-    removed: NotRequired[bool]
+class CostAccountingUnavailable(TypedDict):
+    available: Literal[False]
+    authority: Literal["physical_attempt_ledger"]
+    cost_final: Literal[False]
+    error_code: Literal["ledger_unavailable"]
 
 
-class EngineConnectionsResponse(TypedDict):
-    """``GET /api/engine-connections``: no host is contacted."""
+class CostBreakdownUnavailableResponse(TypedDict):
+    """``GET /api/cost-breakdown`` 503: the ledger cannot be read, so spend is unknown, never zero; a requested
+    room view is refused with its own selector (``ledger_unavailable``), never dropped."""
 
-    connections: List[EngineConnectionRow]
-
-
-class EngineConnectionCheckResponse(TypedDict, total=False):
-    """``POST /api/engine-connections/{name}/check``: the saved row proven through its tunnel, or its typed refusal."""
-
-    name: Required[str]
-    ok: Required[bool]
-    code: str
-    message: str
-    engine_version: str
-    store: str
-    user_mismatch: bool
-    harnesses: List[str]
-    model_sources: List[str]
-
-
-class EngineConnectionDisconnectResponse(TypedDict):
-    """``POST /api/engine-connections/{name}/disconnect``: this installation's forward only. ``closed`` is true when
-    it was stopped, false when none was running and null when its stop could not be confirmed."""
-
-    name: str
-    closed: Optional[bool]
-
-
-class EngineCatalogModel(TypedDict):
-    id: str
-    label: str
-    value: str  # the stored route, ``claudexor@<engine>::<source>=<model>``
-
-
-class EngineCatalogSource(TypedDict):
-    id: str
-    label: str
-    credentialHarness: str
-    models: List[EngineCatalogModel]
-
-
-class EngineCatalogAccount(TypedDict):
-    harness_id: str
-    profile_id: str
-    label: str
-    enabled: bool
-    verification: str
-    availability: str
-
-
-class EngineCatalogError(TypedDict):
-    source: str
-    code: str
-    message: str
-
-
-class EngineConnectionCatalogResponse(TypedDict, total=False):
-    """``GET /api/engine-connections/{name}/catalog``: what a connected engine serves (an engine not connected is
-    ``offline``, never empty), with that engine's own accounts or why they are unknown."""
-
-    name: Required[str]
-    state: Required[str]  # connected | offline | unavailable
-    code: str
-    message: str
-    sources: List[EngineCatalogSource]
-    harnesses: List[str]
-    errors: List[EngineCatalogError]
-    accounts_state: str  # ok | unread
-    accounts_code: str
-    accounts: List[EngineCatalogAccount]
+    error: str  # "Physical-attempt accounting unavailable"
+    accounting: CostAccountingUnavailable
+    project_days: NotRequired[ProjectDaysUnavailable]
 
 
 __all__ = [
-    "InstalledSkill", "ExtensionsIndexResponse", "ExtensionManifestResponse", "ExtensionSettingsSectionResponse",
+    "ExtensionHealthChangedOutbound",
+    "SkillMcpServerFact", "InstalledSkill", "ExtensionsIndexResponse", "ExtensionManifestResponse", "ExtensionSettingsSectionResponse",
     "SkillToggleRequest", "SkillRevisionRequest", "SkillReviewRequest", "SkillGrantRequest", "SkillDeleteRequest",
     "SkillToggleResponse", "SkillActionRefusal", "SkillDaemonsResponse", "SkillLifecycleJob",
     "SkillLifecycleQueueResponse",
@@ -1467,19 +1581,19 @@ __all__ = [
     "ClaudexorRestartRun", "ClaudexorRestartRuns", "ClaudexorRestartWarning", "ClaudexorRestartPreview",
     "ClaudexorRestartRequest", "ClaudexorRestartReceipt", "ClaudexorRestartResponse", "ClaudexorRestartProblem",
     "ClaudexorMaintenanceRequest", "ClaudexorMaintenanceOperation", "ClaudexorMaintenanceInventory",
-    "ClaudexorQuotaRefreshRequest", "ClaudexorAccountResources", "ClaudexorAccountResetRequest",
+    "ClaudexorQuotaRefreshRequest", "ClaudexorRefreshAttempt", "ClaudexorAccountResources", "ClaudexorAccountResetRequest",
     "ClaudexorAccountResetReceipt", "ClaudexorLoginRequest", "ClaudexorLoginInputRequest",
     "ClaudexorProfileEnabledResponse", "ReviewPoolResponse",
     "ModelPriceTier", "ModelPrice",
-    "ModelCatalogItem", "ModelCatalogResponse", "OpenAICompatibleModelsRequest", "LocalModelStartRequest",
+    "ModelCatalogItem", "ModelCatalogApiSource", "ModelCatalogResponse", "ModelProcessingEndpoint", "ModelProcessing",
+    "ModelProcessingResponse", "OpenAICompatibleModelsRequest", "OpenAICompatibleModelsResponse", "LocalModelStartRequest",
     "LocalModelStartResponse", "LocalModelRuntimeMissingResponse", "LocalModelStatusResponse",
     "LocalModelTestResponse", "McpListingAttempt", "McpSignIn", "McpServerStatus", "McpStatusResponse",
     "McpRefreshRequest", "McpRefreshResponse", "McpSignInRequest", "McpSignInResponse", "McpTestRequest",
     "McpTestResponse",
     "UpdateProgress", "UpdateLetter", "UpdateTransactionState", "UpdateStatusResponse",
-    "CommandRequest", "CommandResponse", "CommandRefusal", "GitRollbackRequest", "GitRollbackResponse", "GitPromoteResponse",
-    "ResetResponse", "CostBreakdownResponse",
-    "EngineConnectionObservation", "EngineOwedStops", "EngineConnectionRow", "EngineConnectionsResponse",
-    "EngineConnectionCheckResponse", "EngineConnectionDisconnectResponse", "EngineCatalogModel", "EngineCatalogSource",
-    "EngineCatalogAccount", "EngineCatalogError", "EngineConnectionCatalogResponse",
+    "CommandRequest", "AgentNoteAuthor", "AgentNoteRequest", "AgentNoteResponse", "CommandResponse", "CommandRefusal",
+    "GitRollbackRequest", "GitRollbackResponse", "GitPromoteResponse",
+    "ResetRequest", "ResetResponse", "CostBreakdownResponse", "CostAccountingUnavailable", "CostBreakdownUnavailableResponse",
+    "CostProjectDaysResponse", "ProjectDayCost", "ProjectDaysView", "ProjectDaysUnavailable",
 ]

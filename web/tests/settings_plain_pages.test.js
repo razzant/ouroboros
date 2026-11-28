@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import test from 'node:test';
 
 import { SAFETY_LEVELS } from '../modules/consciousness_words.js';
+import { getNotifier } from '../modules/notifications.js';
 import { forgetSettingRows, readSettings, settingsRow } from '../modules/settings_controls.js';
 import { settingsPageFor } from '../modules/settings_pages.js';
 import { policyValueLabel } from '../modules/settings_policy.js';
@@ -18,6 +19,7 @@ import { NodeStub, setup } from './dashboard_dom_fixture.js';
 const MY_PAGES = ['permissions', 'rules', 'appearance', 'notifications', 'voice', 'computer', 'computer/advanced', 'computer/about'];
 const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => structuredClone(data) });
 const settle = async (rounds = 10) => { for (let i = 0; i < rounds; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
+const deferred = () => { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; };
 const EFFECTS = { OUROBOROS_RUNTIME_MODE: 'restart', OUROBOROS_SERVER_HOST: 'restart', OUROBOROS_SAFETY_MODE: 'next_task',
     OUROBOROS_CONSCIOUSNESS_SAFETY_MODE: 'next_task', OUROBOROS_TASK_REVIEW_MODE: 'next_task', OUROBOROS_NETWORK_PASSWORD: 'now',
     OUROBOROS_SAFETY_OWNER_RULES: 'next_task', OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS: 'now', OUROBOROS_UI_DIR: 'restart',
@@ -74,11 +76,12 @@ function fakeServer(routes, values = {}) {
 }
 
 /** Mount `path` the way the shell does and show it; `asked` collects the questions the page asked first. */
-async function open(t, path, { values = {}, answer = true } = {}) {
+async function open(t, path, { values = {}, answer = true, routes = {} } = {}) {
     forgetSettingRows();
     forgetUnsavedRules();
     const env = setup(t);
     const server = fakeServer(env.routes, values);
+    for (const [route, body] of Object.entries(routes)) env.routes.set(route, response(body));
     const asked = [];
     const opened = [];
     const container = new NodeStub();
@@ -122,7 +125,7 @@ test('every key of the plain pages has exactly one row, on a page that is regist
     [['runtimeMode', 'raiseAccess'], ['safetyMode', 'lowerSafety'], ['safetyMode', 'lowerSafety'], ['autoGrant', 'autoGrantOn'], ['generic', 'openNetwork']]);
     assert.deepEqual(JSON.parse(JSON.stringify(ROWS)), ROWS);
     // A page's rare rows sit behind its one fold: the fold rows of each page are few and named.
-    assert.deepEqual(mine.filter((row) => row.fold).map((row) => row.id), ['OUROBOROS_REVIEW_MAX_CYCLES', 'appearance:translations', 'computer:reset']);
+    assert.deepEqual(mine.filter((row) => row.fold).map((row) => row.id), ['appearance:translations', 'computer:reset']);
 });
 
 test('the Safety scale reads Off, Outgoing, + Commands wherever it is drawn, and stores off, light, full', async (t) => {
@@ -233,18 +236,20 @@ test('lowering a Safety level asks first and raising one does not', async (t) =>
     assert.equal(declined.option('OUROBOROS_SAFETY_MODE', 'full').getAttribute('aria-pressed'), 'true');
 });
 
-test('Permissions and checks: three questions and what it is trusted with, doors that say their fact, one fold, no hover title', async (t) => {
+test('Permissions and checks: three questions and what it is trusted with, doors that say their fact, the review cap in sight, no hover title', async (t) => {
     const page = await open(t, 'permissions', { values: { OUROBOROS_MODEL_SAFETY: 'anthropic::claude-opus-5.5' } });
     assert.deepEqual(page.container.querySelectorAll('.settings-card-title').map((title) => title.textContent),
         ['What it may change', 'Who watches its actions', 'Who checks its results', 'Trust it without asking']);
     assert.deepEqual(page.container.querySelectorAll('[data-setting-row]').map((row) => row.dataset.settingRow), [
         'OUROBOROS_RUNTIME_MODE', 'OUROBOROS_SAFETY_MODE', 'OUROBOROS_CONSCIOUSNESS_SAFETY_MODE', 'permissions:rules', 'permissions:supervisor',
-        'permissions:second-check', 'OUROBOROS_TASK_REVIEW_MODE', 'permissions:reviewers',
-        'OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS', 'OUROBOROS_REVIEW_MAX_CYCLES']);
-    const folds = page.container.querySelectorAll('details[data-settings-fold]');
-    assert.equal(folds.length, 1);
-    assert.equal(folds[0].querySelector('summary').textContent, 'More: review rounds');
-    assert.deepEqual(folds[0].querySelectorAll('[data-setting-row]').map((row) => row.dataset.settingRow), ['OUROBOROS_REVIEW_MAX_CYCLES']);
+        'permissions:second-check', 'OUROBOROS_TASK_REVIEW_MODE', 'OUROBOROS_REVIEW_MAX_CYCLES', 'permissions:reviewers',
+        'OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS']);
+    // The cap on paid review rounds stands in the card of what it limits, in sight: this page folds nothing away.
+    assert.deepEqual(page.container.querySelectorAll('.settings-card')
+        .find((each) => each.querySelector('.settings-card-title')?.textContent === 'Who checks its results')
+        .querySelectorAll('[data-setting-row]').map((row) => row.dataset.settingRow),
+    ['OUROBOROS_TASK_REVIEW_MODE', 'OUROBOROS_REVIEW_MAX_CYCLES', 'permissions:reviewers']);
+    assert.equal(page.container.querySelectorAll('details[data-settings-fold]').length, 0);
     assert.equal(page.meta('permissions:supervisor'), 'claude-opus-5.5');
     assert.equal(page.meta('permissions:second-check'), 'Off');
     assert.equal(page.container.querySelector('[data-safety-skips]').textContent, 'No safety checks let through in the last 24 h.',
@@ -257,6 +262,15 @@ test('Permissions and checks: three questions and what it is trusted with, doors
         await page.press(page.row(id));
         assert.equal(page.opened.at(-1), to, id);
     }
+    // The cap is changed where it stands: one press writes its one key, and the pressed option is the chosen one.
+    const CAP = 'OUROBOROS_REVIEW_MAX_CYCLES';
+    const offered = (shown) => shown.row(CAP).querySelectorAll('[data-setting-value]').map((button) => button.dataset.settingValue);
+    assert.deepEqual([page.row(CAP).querySelector('.ui-row-title').textContent, page.meta(CAP)], ['Max review cycles', 'Paid cycles per task and kind of review; code review per repository, across Continue.']);
+    assert.deepEqual(offered(page), ['1', '2', '3', '5', 'unlimited']);
+    assert.equal(page.option(CAP, '2').getAttribute('aria-pressed'), 'true');
+    await page.press(page.option(CAP, 'unlimited'));
+    assert.deepEqual(page.server.writes('/api/settings'), [{ [CAP]: 'unlimited' }]);
+    assert.equal(page.option(CAP, 'unlimited').getAttribute('aria-pressed'), 'true');
     // Turning the grant on asks first; turning it off does not.
     await page.press(page.row('OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS'));
     const grant = page.row('OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS').querySelector('[data-setting-control]');
@@ -266,12 +280,23 @@ test('Permissions and checks: three questions and what it is trusted with, doors
     assert.equal(page.asked.at(-1).title, 'Give reviewed skills their keys?');
     assert.deepEqual(page.server.writes('/api/owner/auto-grant'), [{ enabled: true }]);
     assert.doesNotMatch(settingsPageSource(), / title="/, 'what a row needs to say is in its meta or its result line');
+    // (A page opened anew: it comes last, since opening it forgets the first one's rows.)
+    // A stored number the strip does not offer is shown as the chosen one, and stays offered after another choice.
+    const kept = await open(t, 'permissions', { values: { [CAP]: '4' } });
+    assert.deepEqual(offered(kept), ['1', '2', '3', '4', '5', 'unlimited']);
+    assert.equal(kept.option(CAP, '4').getAttribute('aria-pressed'), 'true');
+    await kept.press(kept.option(CAP, '5'));
+    assert.deepEqual(offered(kept), ['1', '2', '3', '4', '5', 'unlimited'], 'the way back stays');
+    assert.equal(kept.option(CAP, '5').getAttribute('aria-pressed'), 'true');
+    assert.match(kept.line(CAP), /^Saved.*was 4/, 'and the row still says what the press did: the page was not drawn again');
+    await kept.press(kept.option(CAP, '4'));
+    assert.deepEqual(kept.server.writes('/api/settings'), [{ [CAP]: '5' }, { [CAP]: '4' }]);
 });
 
 const settingsPageSource = () => fs.readFileSync(new URL('../modules/settings_ui.js', import.meta.url), 'utf8')
     + fs.readFileSync(new URL('../modules/settings_safety.js', import.meta.url), 'utf8');
 
-test('what a managed deployment locks is said in its row, and an unmanaged one leaves the rows as described', () => {
+test('what a managed deployment locks is said in its row, an unmanaged one leaves the rows as described, and the review cap keeps a stored number', () => {
     const rows = () => rowsOf('permissions').map((row) => structuredClone(row));
     const row = (list, id) => list.find((each) => each.id === id);
     const managed = tunePermissionRows(rows(), { OUROBOROS_MODEL_SAFETY: '', _meta: { policy_state: {
@@ -291,6 +316,28 @@ test('what a managed deployment locks is said in its row, and an unmanaged one l
     const plain = tunePermissionRows(rows(), { _meta: { policy_state: { access: { configured: 'pro', current_process: 'pro' } } } });
     assert.deepEqual(row(plain, 'OUROBOROS_TASK_REVIEW_MODE').control, rowById('OUROBOROS_TASK_REVIEW_MODE').control);
     assert.deepEqual(row(plain, 'OUROBOROS_RUNTIME_MODE').control, rowById('OUROBOROS_RUNTIME_MODE').control);
+    // The review cap: a stored positive number its strip does not offer is one more option in its numeric place; a value
+    // the strip offers, no value and text the settings endpoint never stores leave the strip as described.
+    const CAP = 'OUROBOROS_REVIEW_MAX_CYCLES';
+    const caps = (list) => row(list, CAP).control.options.map((option) => option.value);
+    assert.deepEqual(row(plain, CAP).control, rowById(CAP).control);
+    for (const stored of ['2', 'unlimited', '', '0', '04', ' 4 ', 'abc']) {
+        assert.deepEqual(row(tunePermissionRows(rows(), { [CAP]: stored }), CAP).control, rowById(CAP).control, `stored "${stored}"`);
+    }
+    assert.deepEqual(caps(tunePermissionRows(rows(), { [CAP]: '4' })), ['1', '2', '3', '4', '5', 'unlimited']);
+    assert.deepEqual(caps(tunePermissionRows(rows(), { [CAP]: 10 })), ['1', '2', '3', '5', '10', 'unlimited']);
+    // While the page is open it stays offered after another choice; a newer such number takes its place.
+    const shown = tunePermissionRows(rows(), { [CAP]: '4' });
+    assert.deepEqual(caps(tunePermissionRows(shown, { [CAP]: '5' })), ['1', '2', '3', '4', '5', 'unlimited']);
+    assert.deepEqual(caps(tunePermissionRows(shown, { [CAP]: '7' })), ['1', '2', '3', '5', '7', 'unlimited']);
+    // The page's options are its own: writing to them never reaches the described row.
+    for (const stored of ['2', '4']) {
+        const mine = row(tunePermissionRows(rows(), { [CAP]: stored }), CAP).control.options;
+        mine.forEach((option) => { option.label = 'changed'; });
+        mine.length = 0;
+    }
+    assert.deepEqual(rowById(CAP).control.options.map((option) => [option.value, option.label]),
+        [['1', '1'], ['2', '2'], ['3', '3'], ['5', '5'], ['unlimited', '∞']], 'the described row is not changed');
 });
 
 test('Permissions and checks: under an organization\'s Supervisor the spare-model line is hidden; the ordinary page shows it', async (t) => {
@@ -360,6 +407,16 @@ test('Notifications keeps the notifier\'s own switches, as switches that act at 
     assert.ok(page.row('notify:enabled').querySelector('[data-setting-meta]').hasAttribute('data-notify-status'));
     assert.match(page.meta('notify:enabled'), /Notifications are off|This device blocks storage/);
     assert.ok(page.row('notify:test').querySelector('[data-setting-meta]').hasAttribute('data-notify-attention-status'));
+    // Off, the test row has no attention line and its row says so (settings.css: one line); turned on, the notifier writes
+    // the line through the rows' one writer, and the row has words again (in WebKit a `:has()` kept the line hidden).
+    const bare = () => ['notify:enabled', 'notify:test'].map((id) => page.row(id).hasAttribute('data-no-meta'));
+    assert.deepEqual([page.meta('notify:test'), ...bare()], ['', false, true]);
+    const notifier = getNotifier();
+    t.after(() => notifier.setPref('enabled', false));
+    await notifier.setPref('enabled', true);
+    notifier.mountSettings(page.container);
+    assert.ok(page.meta('notify:test'));
+    assert.deepEqual(bare(), [false, false]);
     assert.deepEqual(page.container.querySelectorAll('.settings-card-title').map((title) => title.textContent), ['Notify me about', 'How']);
     await page.container.querySelector('[data-notify-doors]').fire('click', { target: page.row('notify:places') });
     assert.deepEqual(page.opened, ['page:circles'], 'what a place is sent is set in Circles');
@@ -497,11 +554,81 @@ test('a stored network password is a stored key\'s row: Replace, Show the stored
     assert.match(shut.meta('OUROBOROS_NETWORK_PASSWORD'), /^Not set\./);
 });
 
+test('a stored network password starts neutral until its first settings read', async (t) => {
+    forgetSettingRows();
+    forgetUnsavedRules();
+    const env = setup(t);
+    const server = fakeServer(env.routes, { OUROBOROS_NETWORK_PASSWORD: 'old horse' });
+    const originalSettings = env.routes.get('/api/settings');
+    const held = deferred();
+    env.routes.set('/api/settings', async (url, init = {}) => init.method ? originalSettings(url, init) : held.promise);
+    const container = new NodeStub();
+    const ctx = { readSettings, openSettings() {}, ask: async () => true };
+    const handle = await settingsPageFor('computer').mount(container, { path: 'computer', row: '', ctx });
+    t.after(() => {
+        const previousWindow = globalThis.window;
+        globalThis.window = env.window;
+        handle?.unmount?.();
+        globalThis.window = previousWindow;
+    });
+    env.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'computer' } }));
+    await settle();
+    const row = () => container.querySelector('[data-setting-row="OUROBOROS_NETWORK_PASSWORD"]');
+    const part = (hook) => row().querySelector(hook);
+    const hostRow = () => container.querySelector('[data-setting-row="OUROBOROS_DESKTOP_KEEP_RUNNING"]');
+    assert.deepEqual([part('[data-secret-state]').textContent, part('[data-secret-open]').hidden,
+        part('[data-secret-open]').disabled, part('[data-secret-show]').disabled, part('[data-secret-remove]').hidden],
+    ['', true, true, true, true]);
+    assert.equal(part('[data-setting-meta]').textContent, 'Reading…');
+    assert.equal(row().textContent.match(/Reading…/g)?.length, 1, 'only the row line says it is reading');
+    assert.equal(hostRow().querySelector('[data-background-toggle]').disabled, false, 'the host-owned switch stays usable');
+    assert.equal(hostRow().querySelector('[data-setting-meta]').textContent, rowById('OUROBOROS_DESKTOP_KEEP_RUNNING').meta);
+    assert.doesNotMatch(hostRow().textContent, /Reading|Could not be read/);
+    held.resolve(response({ error: 'settings unavailable' }, 500));
+    await settle();
+    assert.deepEqual([part('[data-secret-state]').textContent, part('[data-secret-open]').hidden,
+        part('[data-secret-open]').disabled, part('[data-secret-remove]').hidden],
+    ['', true, true, true]);
+    assert.equal(row().textContent.match(/Could not be read/g)?.length, 1);
+    assert.equal(hostRow().querySelector('[data-background-toggle]').disabled, false, 'a failed settings read does not lock the host switch');
+    env.routes.set('/api/settings', originalSettings);
+    env.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'computer' } }));
+    await settle();
+    assert.deepEqual([part('[data-secret-state]').textContent, part('[data-secret-open]').textContent,
+        part('[data-secret-open]').disabled, part('[data-secret-show]').disabled, part('[data-secret-remove]').hidden],
+    ['Saved', 'Replace', false, false, false]);
+    assert.equal(part('[data-secret-open]').hidden, false);
+    assert.equal(server.values.OUROBOROS_NETWORK_PASSWORD, 'old horse');
+    // Both replacing and removing own this row's busy state. Its saved-key painter must not unlock the actions.
+    await container.fire('click', { target: part('[data-secret-open]') });
+    const actions = () => ['[data-secret-show]', '[data-secret-remove]'].map((hook) => [part(hook).disabled, part(hook).getAttribute('aria-busy')]);
+    assert.deepEqual(actions(), [[false, null], [false, null]]);
+    for (const action of ['replace', 'remove']) {
+        const write = deferred();
+        env.routes.set('/api/settings', (url, init = {}) => init.method === 'POST' ? write.promise : originalSettings(url, init));
+        const input = part('[data-setting-control]');
+        input.value = action === 'replace' ? 'new horse' : '';
+        const pending = container.fire(action === 'replace' ? 'change' : 'click',
+            { target: action === 'replace' ? input : part('[data-secret-remove]') });
+        await settle();
+        assert.deepEqual(actions(), [[true, 'true'], [true, 'true']], `${action}: both actions wait for the write`);
+        await readSettings();
+        assert.deepEqual(actions(), [[true, 'true'], [true, 'true']], `${action}: a read cannot unlock them either`);
+        write.resolve(response({ saved: false, error: 'refused' }, 500));
+        await pending;
+        await settle();
+        assert.deepEqual(actions(), [[false, null], [false, null]], `${action}: both actions return after the refusal`);
+    }
+});
+
 test('Advanced holds what an installation rarely changes, and About the reset in its fold, asked first', async (t) => {
     const advanced = await open(t, 'computer/advanced');
     assert.match(advanced.container.textContent, /^Most installations never change these\./);
     assert.deepEqual(advanced.container.querySelectorAll('[data-setting-row]').map((row) => row.dataset.settingRow),
-        ['OUROBOROS_MAX_WORKERS', 'OUROBOROS_UI_DIR', 'OUROBOROS_EXTRA_CA_BUNDLE']);
+        ['OUROBOROS_MAX_WORKERS', 'OUROBOROS_TOOL_TIMEOUT_SEC', 'OUROBOROS_UI_DIR', 'OUROBOROS_EXTRA_CA_BUNDLE']);
+    for (const [key, page] of [['OUROBOROS_TOOL_TIMEOUT_SEC', 'computer/advanced'], ['MCP_TOOL_TIMEOUT_SEC', 'tools']]) {
+        assert.deepEqual(ROWS.filter((row) => row.keys.includes(key)).map((row) => row.page), [page], `${key} has one home`);
+    }
     await advanced.shown();
     assert.equal(advanced.meta('OUROBOROS_UI_DIR'), 'Empty serves the built-in interface.');
     const served = advanced.row('OUROBOROS_UI_DIR').querySelector('[data-served-ui]');
@@ -529,6 +656,10 @@ test('Advanced holds what an installation rarely changes, and About the reset in
     const cap = advanced.row('OUROBOROS_MAX_WORKERS');
     const noLimit = cap.querySelector('[data-setting-no-limit]');
     assert.deepEqual([cap.querySelector('[data-setting-control]').value, noLimit.getAttribute('aria-pressed')], ['', 'true']);
+    const sent = advanced.server.writes('/api/settings').length;
+    await type('OUROBOROS_MAX_WORKERS', '0');  // its declared lower bound refuses here: a zero is no number
+    assert.equal(advanced.server.writes('/api/settings').length, sent);
+    assert.match(advanced.line('OUROBOROS_MAX_WORKERS'), /Enter a number, 1 or more\./);
     await type('OUROBOROS_MAX_WORKERS', '4');
     assert.deepEqual(advanced.server.writes('/api/settings').at(-1), { OUROBOROS_MAX_WORKERS: 4 });
     assert.equal(advanced.line('OUROBOROS_MAX_WORKERS'), 'Saved · was no limit');
@@ -543,6 +674,39 @@ test('Advanced holds what an installation rarely changes, and About the reset in
     assert.equal(fold.querySelector('summary').textContent, 'More: reset all data');
     assert.ok(fold.querySelector('[data-reset-all]'));
     assert.deepEqual(about.server.posts, []);
+    assert.equal(about.meta('computer:reset'),
+        'Clears saved conversations, memory and settings. Earlier Project notes are set aside. Code and working folders stay.');
+});
+
+test('a Reset result is one short line with the path of the earlier Project notes to copy; what was removed, kept or went wrong waits behind Details', async (t) => {
+    // A dot folder is hidden in a file manager, so the line carries the whole path under this data folder.
+    const path = '/Users/example/Ouroboros/data/projects/.before-reset-20260101-0123abcd';
+    const folder = { projects_set_aside: 'projects/.before-reset-20260101-0123abcd', projects_set_aside_path: path };
+    const result = async (answer) => {
+        const about = await open(t, 'computer/about', { routes: { '/api/reset': answer } });
+        await settle();
+        return about.row('computer:reset').querySelector('[data-setting-result]');
+    };
+    const behind = (node) => node.querySelector('details')?.querySelector('.ui-result-details').textContent ?? null;
+    const done = await result({ status: 'complete', deleted: ['memory', 'settings.json'], retained_logs: ['server.log'], ...folder });
+    const shown = done.querySelector('[data-reset-notes-path]');
+    assert.deepEqual([shown.textContent, shown.className], [path, 'ui-result-details']);
+    assert.equal(done.children[0], shown, 'the path follows its sentence, before Details');
+    assert.ok(done.textContent.startsWith('Reset complete. Earlier Project notes are in this folder:' + path + 'Details'));
+    assert.equal(behind(done), 'Removed: memory, settings.json\nKept for diagnostics: server.log');
+    const none = await result({ status: 'complete', deleted: ['memory'], retained_logs: [], projects_set_aside: null,
+        projects_set_aside_path: null });
+    assert.deepEqual([none.textContent, none.querySelector('[data-reset-notes-path]'), behind(none)],
+        ['Reset complete.DetailsRemoved: memory', null, 'Removed: memory']);
+    // An interrupted Reset names what it already removed and where moved notes wait, all behind Details.
+    const cut = await result({ status: 'interrupted', error: '[Errno 18] Cross-device link', deleted: ['memory'], ...folder });
+    assert.equal(cut.dataset.tone, 'warn');
+    assert.ok(cut.textContent.startsWith('Reset was interrupted. To finish, confirm Reset all data again.Details'));
+    assert.equal(behind(cut), '[Errno 18] Cross-device link\nAlready removed: memory\n'
+        + 'Project notes moved before the interruption are in ' + path);
+    assert.equal(cut.querySelector('[data-reset-notes-path]'), null);
+    const asked = await result({ status: 'requested' });
+    assert.deepEqual([asked.textContent, behind(asked)], ['Reset requested. Waiting for restart.', null]);
 });
 
 test('the home opens every one of these pages by the path its row names', () => {
@@ -578,4 +742,224 @@ test('Permissions and checks: the checks a spare model answered are counted by m
         + ' models and got no answer. 412 checks with a recorded verdict in the same span.');
     assert.equal(spareWords([walk(null)], 1, 'in the last 24 h'),
         '1 check went to the spare models in the last 24 h and got no answer. 1 check with a recorded verdict in the same span.');
+});
+
+// A read held until the test lets it answer: what a page shows meanwhile it shows without its own read.
+function holdReads(routes) {
+    const answer = routes.get('/api/settings');
+    const held = { status: 200, gate: null };
+    held.next = () => { let resolve; held.gate = { promise: new Promise((done) => { resolve = done; }) }; held.gate.resolve = resolve; return held.gate; };
+    routes.set('/api/settings', async (url, init = {}) => {
+        if (init.method === 'POST') return answer(url, init);
+        await held.gate.promise;
+        return held.status === 200 ? answer(url, init) : response({ error: 'offline' }, held.status);
+    });
+    return held;
+}
+
+test('Your rules: inert and saying so until a read answers, "Could not be read" after a failed first one, and the last read at once', async (t) => {
+    forgetSettingRows();
+    forgetUnsavedRules();
+    const env = setup(t);
+    fakeServer(env.routes);
+    const held = holdReads(env.routes);
+    const mount = () => {
+        const container = new NodeStub();
+        const handle = settingsPageFor('rules').mount(container, { path: 'rules', row: '', ctx: { readSettings } });
+        t.after(() => handle.unmount());
+        const field = container.querySelector('#settings-rules');
+        return () => [field.value ?? '', field.disabled, container.querySelector('[data-editor-save]').disabled, container.querySelector('[data-editor-result]').textContent];
+    };
+    held.next();
+    const cold = mount();
+    assert.deepEqual(cold(), ['', true, true, 'Reading…']);
+    held.status = 500;
+    held.gate.resolve();
+    await settle();
+    assert.deepEqual(cold(), ['', true, true, 'Could not be read']);
+    // Shown again, it reads again: reading, then the stored text, which may be edited.
+    held.status = 200;
+    held.next();
+    env.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'rules' } }));
+    await settle();
+    assert.deepEqual(cold(), ['', true, true, 'Reading…']);
+    held.gate.resolve();
+    await settle();
+    assert.deepEqual(cold(), ['Ask before paying.', false, false, '']);
+    // Opened again: the last read at once, before its own read answers.
+    held.next();
+    const warm = mount();
+    assert.deepEqual(warm(), ['Ask before paying.', false, false, '']);
+    held.gate.resolve();
+    await settle();
+});
+
+test('a page opened after a read paints its own facts and tunes its choices from that read before its own read answers', async (t) => {
+    const page = await open(t, 'computer', { values: { OUROBOROS_NETWORK_PASSWORD: 'old horse' } });
+    page.handle.unmount();
+    // This installation is reached on its network, and an organization holds Access at Pro.
+    const document = page.server.document;
+    page.server.document = () => {
+        const read = document();
+        Object.assign(read._meta, { reachability: 'lan_reachable', recommended_url: 'http://192.0.2.1:8000' });
+        read._meta.policy_state.deployment = { access_max: 'pro', min_coverage: 'full', checker: { model: 'anthropic@safety::checker' } };
+        return read;
+    };
+    await readSettings();
+    const held = holdReads(page.routes);
+    held.next();
+    const mount = (path) => {
+        const container = new NodeStub();
+        const handle = settingsPageFor(path).mount(container, { path, row: '', ctx: { readSettings } });
+        t.after(() => handle.unmount());
+        return container;
+    };
+    const computer = mount('computer');
+    const password = computer.querySelectorAll('[data-setting-row]').find((node) => node.dataset.settingRow === 'OUROBOROS_NETWORK_PASSWORD');
+    assert.deepEqual([password.querySelector('[data-secret-state]').textContent, password.querySelector('[data-secret-open]').textContent], ['Saved', 'Replace']);
+    assert.match(computer.querySelector('[data-lan-address]').textContent, /^http:\/\/192\.0\.2\.1:8000/);
+    const permissions = mount('permissions');
+    const access = () => permissions.querySelectorAll('[data-setting-row]').find((node) => node.dataset.settingRow === 'OUROBOROS_RUNTIME_MODE')
+        .querySelectorAll('[data-setting-value]').map((button) => button.dataset.settingValue);
+    const before = access();
+    assert.equal(before.includes('cyber_pro'), false, 'what the organization closes is not offered');
+    held.gate.resolve();
+    await settle();
+    assert.deepEqual(access(), before);
+});
+
+test('Your rules follows the reads made anywhere: its own fails while a newer one runs, then says what that one and the next find', async (t) => {
+    forgetSettingRows();
+    forgetUnsavedRules();
+    const env = setup(t);
+    fakeServer(env.routes);
+    const answer = env.routes.get('/api/settings');
+    const gates = [];
+    env.routes.set('/api/settings', async (url, init = {}) => {
+        if (init.method === 'POST') return answer(url, init);
+        const gate = {};
+        gate.promise = new Promise((done) => { gate.resolve = done; });
+        gates.push(gate);
+        return (await gate.promise) === 200 ? answer(url, init) : response({ error: 'offline' }, 500);
+    });
+    const container = new NodeStub();
+    const handle = settingsPageFor('rules').mount(container, { path: 'rules', row: '', ctx: { readSettings } });
+    t.after(() => handle.unmount());
+    const field = container.querySelector('#settings-rules');
+    const facts = () => [field.value ?? '', field.disabled, container.querySelector('[data-editor-result]').textContent];
+    const newer = readSettings().catch(() => 'failed');  // the list's, made after the page's own
+    await settle();
+    gates[0].resolve(500);
+    await settle();
+    assert.deepEqual(facts(), ['', true, 'Reading…'], 'its own read failed, a newer one still runs');
+    gates[1].resolve(500);
+    await newer;
+    assert.deepEqual(facts(), ['', true, 'Could not be read']);
+    const elsewhere = readSettings();  // made for another page
+    assert.equal(facts()[2], 'Reading…');
+    await settle();
+    gates[2].resolve(200);
+    await elsewhere;
+    assert.deepEqual(facts(), ['Ask before paying.', false, ''], 'the read that lands is the page\'s too');
+});
+
+test('About takes up the Reset it accepted on the page-shown event, and holds every other answer off it', async (t) => {
+    const about = await open(t, 'computer/about', { routes: { '/api/reset': { status: 'complete', deleted: ['memory'],
+        retained_logs: [], projects_set_aside: null, projects_set_aside_path: null } } });
+    const result = () => about.row('computer:reset').querySelector('[data-setting-result]');
+    assert.equal(result().textContent, 'Reset complete.DetailsRemoved: memory', 'the receipt a read answered stands');
+    let reads = 0, posts = 0, next = null;
+    about.routes.set('/api/reset', async () => { reads += 1; return response(next || { status: 'none' }); });
+    about.routes.set('/api/reset/v1', async () => { posts += 1;
+        return response({ status: 'requested', restarting: true, reset_id: 'reset-7' }); });
+    const pressed = about.container.querySelector('[data-reset-all]').fire('click');
+    await settle();
+    const confirm = globalThis.document.body.querySelector('[role="dialog"]');
+    await confirm.parentElement.fire('click', { target: confirm.querySelector('[data-confirm-ok]') });
+    await settle();
+    // The durable write has answered: the acceptance already stands in the row, with the receipt it replaced kept
+    // apart as the previous one, while the informational dialog is still open.
+    const alert = globalThis.document.body.querySelector('[role="dialog"]');
+    assert.match(globalThis.document.body.textContent, /Ouroboros is restarting/);
+    assert.equal(result().textContent,
+        'Reset requested. Waiting for restart.DetailsPrevious receipt:\nReset complete.\nRemoved: memory');
+    assert.equal(reads, 1, 'one read after the acceptance');
+    // A matching `requested` is the acknowledgement, not an outcome: the binding and the receipt kept beside it stay.
+    next = { status: 'requested', reset_id: 'reset-7' };
+    await about.shown();
+    assert.equal(result().textContent,
+        'Reset requested. Waiting for restart.DetailsPrevious receipt:\nReset complete.\nRemoved: memory');
+    // After it, an answer naming another Reset still cannot stand as this Reset's outcome.
+    next = { status: 'interrupted', error: 'processes_unconfirmed:1', deleted: [], reset_id: 'another-reset' };
+    await about.shown();
+    assert.equal(result().textContent,
+        'Reset requested. Waiting for restart.DetailsPrevious receipt:\nReset complete.\nRemoved: memory');
+    // A real none is an answer for an unbound open, never a completion of the Reset this page accepted.
+    next = { status: 'none' };
+    await about.shown();
+    assert.equal(result().textContent,
+        'Reset requested. Waiting for restart.DetailsPrevious receipt:\nReset complete.\nRemoved: memory');
+    // An answer naming this Reset establishes its outcome, and that outcome stands: no request line and no other
+    // answer replaces what this Reset did.
+    next = { status: 'complete', deleted: ['memory', 'uploads'], retained_logs: ['server.log'], reset_id: 'reset-7' };
+    await about.shown();
+    assert.equal(result().textContent, 'Reset complete.DetailsRemoved: memory, uploads\nKept for diagnostics: server.log');
+    next = { status: 'requested', reset_id: 'reset-7' };
+    await about.shown();
+    assert.equal(result().textContent, 'Reset complete.DetailsRemoved: memory, uploads\nKept for diagnostics: server.log');
+    next = { status: 'complete', deleted: ['archive'], retained_logs: [], reset_id: 'another-reset' };
+    await about.shown();
+    assert.equal(result().textContent, 'Reset complete.DetailsRemoved: memory, uploads\nKept for diagnostics: server.log');
+    next = { status: 'unknown' };
+    await about.shown();
+    assert.equal(result().textContent, 'Reset complete.DetailsRemoved: memory, uploads\nKept for diagnostics: server.log');
+    assert.equal(posts, 1, 'reading the outcome never resends the request');
+    await alert.parentElement.fire('click', { target: alert.querySelector('[data-confirm-ok]') });
+    await pressed;
+});
+
+test('About lets no read sent before the acceptance, and no failed read, take the accepted Reset\'s row', async (t) => {
+    const about = await open(t, 'computer/about', { routes: { '/api/reset': { status: 'complete', deleted: ['memory'],
+        retained_logs: [], projects_set_aside: null, projects_set_aside_path: null } } });
+    const result = () => about.row('computer:reset').querySelector('[data-setting-result]');
+    const gates = [];
+    about.routes.set('/api/reset', async () => { const gate = deferred(); gates.push(gate); return gate.promise; });
+    about.routes.set('/api/reset/v1', async () => response({ status: 'requested', restarting: true, reset_id: 'reset-9' }));
+    const before = about.shown();  // a read the page sent before the acceptance
+    await settle();
+    assert.equal(gates.length, 1);
+    const pressed = about.container.querySelector('[data-reset-all]').fire('click');
+    await settle();
+    const confirm = globalThis.document.body.querySelector('[role="dialog"]');
+    await confirm.parentElement.fire('click', { target: confirm.querySelector('[data-confirm-ok]') });
+    await settle();
+    const alert = globalThis.document.body.querySelector('[role="dialog"]');
+    assert.equal(gates.length, 2, 'one read after the acceptance');
+    // Even naming the same Reset, an answer sent before the acceptance cannot certify it: its place is the older one.
+    gates[0].resolve(response({ status: 'complete', deleted: ['archive'], retained_logs: [], reset_id: 'reset-9' }));
+    await before;
+    await settle();
+    assert.equal(result().textContent,
+        'Reset requested. Waiting for restart.DetailsPrevious receipt:\nReset complete.\nRemoved: memory');
+    gates[1].resolve(response({ status: 'interrupted', error: 'processes_unconfirmed:1', deleted: [], reset_id: 'reset-9' }));
+    await settle();
+    assert.equal(result().textContent,
+        'Reset was interrupted. To finish, confirm Reset all data again.Detailsprocesses_unconfirmed:1');
+    // A failed read never clears the receipt the row already holds.
+    about.routes.set('/api/reset', async () => { throw new Error('offline'); });
+    await about.shown();
+    assert.equal(result().textContent,
+        'Reset was interrupted. To finish, confirm Reset all data again.Detailsprocesses_unconfirmed:1');
+    await alert.parentElement.fire('click', { target: alert.querySelector('[data-confirm-ok]') });
+    await pressed;
+});
+
+test('About takes a bare none for what an ordinary open may read, and names an unreadable witness as unknown', async (t) => {
+    const about = await open(t, 'computer/about', { routes: { '/api/reset': { status: 'none' } } });
+    const result = () => about.row('computer:reset').querySelector('[data-setting-result]');
+    assert.equal(result().textContent, '', 'none: nothing about a Reset is on record');
+    about.routes.set('/api/reset', async () => response({ status: 'unknown' }));
+    await about.shown();
+    assert.equal(result().textContent, 'The last Reset could not be confirmed.',
+        'an unreadable witness is a different answer, and it is shown as unknown rather than as that none');
 });

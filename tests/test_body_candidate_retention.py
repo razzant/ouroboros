@@ -1,6 +1,7 @@
 """Quiescent candidate scratch is classified once, with addressed deletion rechecks; one pass's verdicts read the
 kept-output debts once, and each removal reads them fresh."""
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -27,8 +28,9 @@ def count_walks(monkeypatch):
     walked, walk = [], environment.os.walk
 
     def counted(root, **kwargs):
-        walked.append(Path(root))
-        yield from walk(root, **kwargs)
+        if sys._getframe(1).f_globals.get("__name__") != "shutil":  # 3.12+ rmtree walks on Windows
+            walked.append(Path(root))
+        return walk(root, **kwargs)
 
     monkeypatch.setattr(environment.os, "walk", counted)
     return walked
@@ -225,6 +227,40 @@ def count_debt_reads(monkeypatch):
     calls, real = [], kept.owed_declarations
     monkeypatch.setattr(kept, "owed_declarations", lambda root: calls.append(root) or real(root))
     return calls
+
+
+def test_the_owner_checks_decode_only_rows_their_columns_cannot_answer(tmp_path, monkeypatch):
+    """Whether a copy's owner ended and whether a recorded process belongs to its lineage are asked for each expired
+    copy on every custody pass: a stable final row answers from its columns and an owner's stated root from one
+    statement, so only a row that states none is decoded (#3399: 7 decodes, 2.5 MB per copy on a live stand)."""
+    from types import SimpleNamespace
+    from ouroboros import launch_custody, store, task_store
+
+    write_task_result(tmp_path, "cand", "completed", root_task_id="cand")
+    write_task_result(tmp_path, "kid", "running", root_task_id="cand", parent_task_id="cand")
+    write_task_result(tmp_path, "other", "running", root_task_id="other")
+    write_task_result(tmp_path, "unrooted", "running")  # its body states no root: read whole, as before
+    # Redirected to kid by a retry: its own stated root is not its effective one, so it is read whole.
+    write_task_result(tmp_path, "moved", "failed", root_task_id="other", superseded_by="kid")
+    (tmp_path / "ws").mkdir()
+    write_task_result(tmp_path, "ws", "completed", root_task_id="ws", workspace_root=str(tmp_path / "ws"),
+                      artifact_status="pending")  # still finalizing its workspace: not a stable final
+    records = [{"owner_task": owner, "host_pid": pid, "unconfirmed_since": "2026-11-15T00:00:00Z", "record_id": owner}
+               for owner, pid in (("kid", 4242), ("other", 4343), ("unrooted", 4444), ("moved", 4545))]
+    monkeypatch.setattr(launch_custody, "read_custody", lambda *_a, **_k: SimpleNamespace(
+        records=records, rows=[], blind=False, readable=True))
+    decoded, materialize = [], store.materialize
+    monkeypatch.setattr(store, "materialize", lambda tid, *rest: decoded.append(tid) or materialize(tid, *rest))
+    asked, capture = [], task_store.capture
+    monkeypatch.setattr(task_store, "capture", lambda conn, sql, *rest: asked.append(sql) or capture(conn, sql, *rest))
+    # An owner with no record answers by its absent row: a custody pass at rest asks no body (tests/test_cost_live_set.py).
+    assert body._recorded_terminal("gone", tmp_path) is False and not [sql for sql in asked if "task_bodies" in sql]
+    assert body._recorded_terminal("cand", tmp_path) is True and decoded == [], "a stable final answers unread"
+    assert body._recorded_terminal("kid", tmp_path) is False and decoded == ["kid"], "a running row is read"
+    assert body._recorded_terminal("ws", tmp_path) is False and decoded[-1] == "ws", "so is a finalizing one"
+    decoded.clear()
+    assert body.live_lineage_processes(tmp_path, "cand") == [4242, 4545], "only the lineage's processes hold it"
+    assert sorted(decoded) == ["cand", "kid", "moved", "unrooted"], "its own row, the unrooted and redirected owners"
 
 
 def test_a_pass_of_held_candidates_reads_the_kept_debts_once(tmp_path, monkeypatch):

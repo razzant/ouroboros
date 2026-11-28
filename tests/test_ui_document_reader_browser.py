@@ -270,11 +270,27 @@ def test_delivered_documents_open_in_the_reader_live_and_after_reload(direct_ser
             assert not [entry for entry in requests if "/artifacts/" in entry[0] or "/api/files/" in entry[0]
                         or "reader-probe" in entry[0] or "example.com" in entry[0]], requests
             page.screenshot(path=str(evidence / "chromium-wide-dark-brief.png"))
-            ring = "() => getComputedStyle(document.querySelector('.document-reader-body')).outlineStyle"
-            assert page.evaluate(ring) == "none", "a pointer open shows no ring on the reading region"
+            ring = """() => {
+                const dialog = document.querySelector('dialog.document-reader[open]');
+                const frame = dialog.querySelector('.document-reader-body-frame');
+                const body = dialog.querySelector('.document-reader-body');
+                const fs = getComputedStyle(frame), bs = getComputedStyle(body);
+                const mask = (s) => (s.maskImage && s.maskImage !== 'none' ? s.maskImage : (s.webkitMaskImage || 'none'));
+                return {
+                    frameOutline: fs.outlineStyle, frameMask: mask(fs),
+                    bodyOutline: bs.outlineStyle, bodyMask: mask(bs),
+                    above: body.hasAttribute('data-scroll-above'), below: body.hasAttribute('data-scroll-below'),
+                };
+            }"""
+            page.wait_for_function("() => document.querySelector('dialog.document-reader[open] .document-reader-body')?.hasAttribute('data-scroll-below')")
+            before_key = page.evaluate(ring)
+            assert before_key["frameOutline"] == "none" and before_key["bodyOutline"] == "none", before_key
+            assert before_key["frameMask"] == "none" and "linear-gradient" in before_key["bodyMask"] and not before_key["above"] and before_key["below"], before_key
             page.keyboard.press("PageDown")
-            page.wait_for_function("() => document.querySelector('.document-reader-body').scrollTop > 0")
-            assert page.evaluate(ring) == "solid", "the first key shows the one focus ring"
+            page.wait_for_function("() => { const body = document.querySelector('dialog.document-reader[open] .document-reader-body'); return body && body.scrollTop > 0 && body.hasAttribute('data-scroll-above'); }")
+            after_key = page.evaluate(ring)
+            assert after_key["frameOutline"] == "solid" and after_key["bodyOutline"] == "none", after_key
+            assert after_key["frameMask"] == "none" and "linear-gradient" in after_key["bodyMask"] and after_key["above"] and after_key["below"], after_key
             for _ in range(8):
                 page.keyboard.press("Tab")
                 assert _reader(page)["activeInside"], "Tab stays inside the reader"
@@ -610,9 +626,11 @@ def test_project_room_reader_survives_reload_and_closes_with_its_room(direct_ser
             assert page.evaluate(LEFT_BEHIND, feed) == {
                 "readers": 0, "open_dialogs": 0, "room_kept_away": True, "focus_connected": True}
             _release(page, held)
-            # On a phone the other room covers Main's menu: close it, then reopen the room.
+            # The other room was opened by a reference from this one, a jump: closing it returns here (the jump's
+            # return, docs/DESIGN.md "Layers and dismissal"), and the room reopens its reader.
             page.locator("#project-panel-close").click()
-            feed = _enter_room(page, room)
+            page.locator(feed).wait_for(state="visible", timeout=30_000)
+            assert page.evaluate("() => window.__ouroLayers.ids()") == ["project"]
             state = _open(page, "room-notes.txt", ready=".document-reader-source", feed=feed)
             assert state["source"] == NOTES
             _close_with_escape(page)
@@ -958,11 +976,14 @@ def test_reader_in_a_translated_ui_and_copy_without_async_clipboard(direct_serve
                 big = page.evaluate(COPY_STATE)
                 assert not big["highlighted"] and len(big["code_text"]) > 32768, len(big["code_text"])
                 # Keyboard activation from a scrolled document exercises both
-                # actual focus restoration and a nonzero viewport position.
+                # actual focus restoration and a nonzero viewport position. The
+                # owner scrolls with the focus kept on Copy: focus the keyboard
+                # can see comes clear of the reader's fade when it lands
+                # (scroll_fade.js), so the scroll comes after it.
                 page.evaluate("""() => {
                     const dialog = document.querySelector('dialog.document-reader');
-                    dialog.querySelector('.document-reader-body').scrollTop = 100;
                     dialog.querySelector('.md-code-copy').focus({preventScroll: true});
+                    dialog.querySelector('.document-reader-body').scrollTop = 100;
                 }""")
                 page.keyboard.press("Enter")
                 page.wait_for_function("() => document.querySelector('dialog.document-reader .md-code-copy').textContent === 'Скопировано'")

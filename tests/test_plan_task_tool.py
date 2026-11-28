@@ -148,6 +148,80 @@ def _write(ctx, **over):
     return _call(ctx, **fields)
 
 
+@pytest.mark.parametrize("delivery", ["live", "late", "unavailable", "valid_final", "legacy", "long_utf8"])
+def test_plan_can_open_a_saved_earlier_report_without_accepting_it(harness, delivery):
+    from ouroboros.observability import persist_call
+    from ouroboros.review_verdict_extraction import transcript_provenance
+    from ouroboros.tools.plan_review_runtime import _plan_row_from_actor
+    from ouroboros.tools.query_data import _query_data
+
+    slot, = harness.state["slots"] = _slots(("s1", "m/a", "session"))
+    ctx = harness.make_ctx()
+    initial = _reply(objections=[("old", "The bar is not observable.")])
+    _write(ctx)
+    harness.install({"s1": initial})
+    _call(ctx, ask="council")
+
+    # The earlier report withdraws the real objection and lists a new one. Neither is a plan action.
+    earlier = {"text": _reply(objections=[("draft", "Draft only.")], withdrawn=[("old", "Reconsidered.")])}
+    if delivery == "long_utf8":
+        earlier["text"] += "\nСообщение 🙂" * 8000
+    final = CLEAN if delivery in {"valid_final", "long_utf8"} else "14 tests passed"
+    observed = {"unavailable": "transport"} if delivery == "unavailable" else earlier
+    ref = persist_call(harness.drive, task_id=ctx.task_id, call_id="review_a2_response", call_type="plan_review_collected",
+                       payload={"message": {"content": final, "earlier_assistant_output": observed}})
+    actor = {"slot_id": "s1", "status": "ok", "raw_text": final, "response_ref": ref, "operation_id": "op-s1-1",
+             "usage": {"verdict_provenance": transcript_provenance(final, {} if delivery == "legacy" else observed)}}
+    harness.install({"s1": {"operation_state": "in_flight"} if delivery == "late" else actor})
+    _call(ctx, ask="council", message="Reconsider the proposal.")
+    if delivery == "late":
+        plan_ask.record_reply(ctx, state_root=harness.drive, task_id=ctx.task_id,
+                              ask_id=_record(harness)["asks"][-1]["ask_id"], seat_id="s1",
+                              row=_plan_row_from_actor(actor, slot))
+
+    record = _record(harness)
+    ask = record["asks"][-1]
+    text, _ = _call(ctx)
+    assert [o["id"] for o in plan_record.fold_objections(record) if o["open"]] == ["old"]
+    saved = ask["participants"][0]["reply_ref"]["ref"]
+    assert plan_record.read_reply_source(harness.drive, ctx.task_id, ask["ask_id"], "s1", role="response", part="",
+                                         sha256=saved["sha256"]) == final.encode()
+    if delivery in {"live", "late", "valid_final", "long_utf8"}:
+        digest = ref["redacted_projection_ref"]["sha256"]
+        selector = {"op": "blob", "sha256": digest, "select": "message.earlier_assistant_output.text",
+                    "max_bytes": max(256, ref["redacted_projection_ref"]["size"])}
+        assert digest in text and selector["select"] in text
+        assert json.loads(_query_data(ctx, **selector))["data"] == earlier["text"]
+    else:
+        assert "query_data(" not in text
+        assert ("earlier report unavailable" in text.lower()) == (delivery == "unavailable")
+
+
+def test_a_reply_never_readable_whole_fails_and_keeps_its_earlier_report_as_evidence(harness):
+    """The engine never served the official reply whole: the seat did not answer, its earlier report stays one exact
+    read away in the author's record view, never a reply or an objection, and the owner's line names no selector."""
+    from ouroboros.observability import persist_call
+    from ouroboros.review_verdict_extraction import transcript_provenance
+
+    harness.state["slots"] = _slots(("s1", "m/a", "session"))
+    ctx = harness.make_ctx()
+    _write(ctx)
+    earlier = {"text": _reply(objections=[("draft", "Draft only.")]), "official_final_unavailable": "http_404: gone",
+               "official_final_retry": "changed_input"}
+    ref = persist_call(harness.drive, task_id=ctx.task_id, call_id="review_unreadable_response",
+                       call_type="plan_review_collected", payload={"message": {"content": "", "earlier_assistant_output": earlier}})
+    harness.install({"s1": {"status": "empty", "raw_text": "", "response_ref": ref,
+                            "usage": {"verdict_provenance": transcript_provenance("", earlier)}}})
+    _call(ctx, ask="council")
+    record = _record(harness)
+    participant = record["asks"][-1]["participants"][0]
+    assert participant["status"] == "failed" and "could not be read whole (http_404: gone)" in participant["error"]
+    assert not [o for o in plan_record.fold_objections(record) if o["open"]]
+    text, _ = _call(ctx)
+    assert ref["redacted_projection_ref"]["sha256"] in text and "message.earlier_assistant_output.text" in text
+    assert not [line for line in harness.progress if "query_data(" in line]
+
+
 # ---------------------------------------------------------------- refusals write nothing
 
 def test_old_form_is_refused_at_zero_cost_naming_the_new_form(harness):
@@ -190,6 +264,66 @@ def test_budget_refusal_writes_nothing(harness):
     text, result = _write(harness.make_ctx(), ask="council")
     assert "PLAN_ASK_SKIPPED_BUDGET" in text and result.code == "CAPABILITY_UNAVAILABLE"
     assert sub.calls == [] and _record(harness) == plan_record.empty_record()
+
+
+def test_budget_gate_admits_each_api_seat_with_the_envelope_its_executor_sends(harness):
+    """The ask is admitted as its API seats will send: each seat's tier (an explicit empty kept, an unbound one resolved
+    through its ``reviewer:<slot>`` role as every send is), its locality and its send's usage scope, read back off the
+    substrate's real API executor for the slots actually sent. A session seat rides its subscription: never priced."""
+    from dataclasses import replace
+
+    from ouroboros.model_slots import resolve_processing_preference
+    from ouroboros.review_execution import ApiChatReviewExecutor, ReviewAssignment, ReviewRouteKind
+    from ouroboros.tools import review_synthesis
+
+    harness.monkeypatch.setenv("OUROBOROS_PROCESSING_PREFERENCE", "fast")
+    harness.monkeypatch.delenv("OUROBOROS_MODEL_PROCESSING_PREFERENCES", raising=False)
+    harness.monkeypatch.setattr(review_synthesis, "per_slot_input_token_limits",
+                                lambda models, **kw: {slot.slot_id: 10 ** 9 for slot in kw["slots"]})
+    flex, plain, unbound, local, session = _slots(("s1", "m/a"), ("s2", "m/b"), ("s3", "m/c"), ("s4", "m/d"),
+                                                  ("s5", "cursor=grok", "session"))
+    harness.state["slots"] = [replace(flex, processing_preference="economy"), replace(plain, processing_preference=""),
+                              unbound, replace(local, use_local=True, processing_preference="standard"), session]
+    sub = harness.install({})
+    gates = []
+    harness.monkeypatch.setattr("ouroboros.tools.review_helpers.review_wave_budget_gate",
+                                lambda *_a, **kw: gates.append(kw))
+    text, result = _write(harness.make_ctx(), ask="council")
+    assert result.status == "ok", text
+    [gate] = gates
+    sent = {}
+    for call in sub.calls:
+        for slot in call["slots"]:
+            if slot.route is ReviewRouteKind.API_CHAT:
+                kwargs = ApiChatReviewExecutor(ReviewAssignment(request=call["request"], slot=slot))._kwargs()
+                sent[slot.slot_id] = (kwargs["model"], kwargs["use_local"],
+                                      resolve_processing_preference(kwargs["model_role"], override=kwargs["processing_preference"]))
+    assert gate["slot_ids"] == ["s1", "s2", "s3", "s4"] == sorted(sent)
+    assert [sent[sid] for sid in gate["slot_ids"]] == list(zip(gate["models"], gate["use_local"],
+                                                                gate["processing_preferences"]))
+    assert gate["processing_preferences"] == ["economy", "", "fast", "standard"]
+    assert gate["use_local"] == [False, False, False, True] and gate["categories"] == "plan_review_review"
+    assert gate["session_slots"] == 1
+
+
+@pytest.mark.parametrize("root_limit,group_limit,refusal", [
+    (0.0, 10.0, "per-task budget"), (10.0, 0.0, "whole-work billing-group"), (10.0, 10.0, None),
+])
+def test_plan_of_only_session_seats_obeys_the_works_limits(harness, root_limit, group_limit, refusal):
+    from ouroboros import usage_accounting as ua
+
+    ctx, sub = harness.make_ctx(), harness.install({})
+    harness.state["slots"] = _slots(("s1", "cursor=grok", "session"))
+    harness.monkeypatch.setattr(ua, "_reservation_cost", lambda *_a, **_k: pytest.fail("session priced as an API call"))
+    with ua.usage_scope(ua.UsageScope(drive_root=harness.drive, task_id=ctx.task_id, root_task_id=ctx.task_id,
+            root_limit_usd=root_limit, global_limit_usd=100.0, billing_group_id="original",
+            billing_group_limit_usd=group_limit, billing_group_limit_source="initial_task_admission")):
+        text, result = _write(ctx, ask="council")
+    if refusal:
+        assert result.code == "CAPABILITY_UNAVAILABLE" and "PLAN_ASK_SKIPPED_BUDGET" in text and refusal in text, text
+        assert "estimated API cost" not in text and sub.calls == [] and _record(harness) == plan_record.empty_record()
+    else:
+        assert result.status == "ok" and sub.calls, text
 
 
 # ---------------------------------------------------------------- write and read

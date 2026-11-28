@@ -391,10 +391,58 @@ def test_every_owner_endpoint_reaches_the_same_normalized_read(isolated_settings
         "_api_owner_runtime_mode_sync",
         "_api_owner_auto_grant_sync",
         "_api_owner_context_mode_sync",
-        "_api_settings_post_locked",
+        "_api_settings_post_locked",  # a follow-up writes just the resolved repository slug
     }, readers
+    # Generic Save reads the same effective/authored pair as GET, strictly before its conditional write.
+    assert "_api_settings_post_locked" in _callers(settings_mod, "settings_read_view")
     from ouroboros.gateway import safety_settings
     assert _callers(safety_settings, "_owner_update_settings") == {"_persist"}
+
+
+def test_a_catalog_posted_through_the_generic_save_persists_the_roster(monkeypatch):
+    """A roster posted through the generic Settings save must persist after the base composition:
+    the PR-era computer carry reads this save's own strict, digest-bound view (``old_settings``),
+    the same read the roster and pool judgements beside it already take — never a second loader read.
+    ``allow_empty_review_pool`` is the documented request flag (popped before the merge, never a
+    setting) so the pool judgement steps aside and the roster path itself is what is exercised."""
+    import asyncio
+    import json
+
+    from starlette.requests import Request
+
+    import ouroboros.gateway.settings as gws
+    from ouroboros.config import SETTINGS_DEFAULTS
+    from ouroboros.configured_subagents import normalize_configured_subagents
+
+    roster = json.dumps({"enabled": True, "items": [
+        {"subagent_id": "scout", "recommended_use": "a first look", "review_eligible": True,
+         "route": {"kind": "api_model", "target_id": "openai/gpt-5.5-mini"}}]})
+    saved: dict = {}
+
+    def _fake_write(payload, *, allow_elevation=False, allow_context_lowering=False,
+                    authored_keys=(), boundary=None, expected_digest="", if_unchanged=None, unset=()):
+        saved.clear()
+        saved.update(payload)
+        if boundary is not None:
+            boundary.commit()
+        return payload
+
+    monkeypatch.setattr(gws, "settings_read_view", lambda **_: ({**SETTINGS_DEFAULTS, **saved}, dict(saved)))
+    monkeypatch.setattr(gws, "_owner_write_settings", _fake_write)
+    monkeypatch.setattr(gws, "_unrecognised_review_models", lambda models: [])
+    monkeypatch.setattr(gws, "_apply_settings_to_env", lambda *a, **k: None)
+
+    async def _receive():
+        payload = {"OUROBOROS_SUBAGENTS": roster, "allow_empty_review_pool": True}
+        return {"type": "http.request", "body": json.dumps(payload).encode()}
+
+    request = Request({"type": "http", "method": "POST", "path": "/api/settings",
+                       "headers": [("content-type", "application/json")],
+                       "query_string": b"", "app": None}, receive=_receive)
+    response = asyncio.run(gws.api_settings_post(request))
+    assert response.status_code == 200, response.body
+    assert json.loads(response.body)["status"] == "saved"
+    assert saved["OUROBOROS_SUBAGENTS"] == normalize_configured_subagents(roster)[1]
 
 
 def test_normalize_settings_raw_is_idempotent(isolated_settings):
@@ -594,6 +642,10 @@ def test_every_settings_writer_puts_the_one_serializers_bytes_on_disk(isolated_s
         assert calls_function(node, "serialize_settings"), (
             f"{relpath}::{name} persists a settings document without calling the one "
             "serializer: its bytes agree with the others only while nobody changes either.")
+        assert calls_function(node, "settings_publication_boundary"), (
+            f"{relpath}::{name} persists a settings document without entering the physical "
+            "publication boundary: a write during an unfinished owner Reset would land on disk "
+            "instead of refusing with the typed no-save.")
         commits = re.findall(
             r"write_text_atomic\(|write_bytes_atomic\(|atomic_write_json\(|\.write_bytes\("
             r"|\.write_text\(|\.write\(|json\.dump\(|\bopen\(",
@@ -607,6 +659,165 @@ def test_every_settings_writer_puts_the_one_serializers_bytes_on_disk(isolated_s
     assert cfg.serialize_settings(document) == (
         '{\n  "TOTAL_BUDGET": 10.0,\n  "OUROBOROS_EVOLUTION_PERSISTENT_OBJECTIVE": "приоритет"\n}'
     ), "the one on-disk spelling changed: UTF-8 (ensure_ascii=False), two-space indent, no trailing newline"
+
+
+# What makes ``launch_roots.read_witness`` answer ``unreadable``: a directory where the
+# witness FILE belongs, so ``read_bytes`` raises. A fixture that left the witness absent
+# instead would be read as confirmed first use and prove nothing about the unreadable branch.
+_UNREADABLE_WITNESS = object()
+
+
+def _write_profile_witness(root: pathlib.Path, document) -> None:
+    """Seed a target profile's initialization witness, or its unreadable stand-in.
+
+    ``None`` is confirmed first use (the witness must not exist), ``bytes`` and a ``dict``
+    are the witness file's content, ``_UNREADABLE_WITNESS`` is a profile whose witness cannot
+    be read. Any other value is a broken fixture and is refused, so a stray argument can
+    never be read as a state the caller did not name."""
+    if document is None:
+        return  # first use: witness file must not exist
+    state = root / "state"
+    state.mkdir(parents=True, exist_ok=True)
+    target = state / "state.initialized.json"
+    if document is _UNREADABLE_WITNESS:
+        target.mkdir()
+    elif isinstance(document, bytes):
+        target.write_bytes(document)
+    elif isinstance(document, dict):
+        target.write_text(json.dumps(document), encoding="utf-8")
+    else:
+        raise TypeError(f"witness fixture: unsupported {type(document).__name__}")
+
+
+def test_publication_boundary_publishes_first_use_and_ordinary_profile(tmp_path):
+    """A confirmed-missing (first use) and an ordinary ``ok`` profile both proceed: the
+    boundary yields so the caller commits its bytes. This is the positive protective case —
+    the gate must not refuse a profile that is not mid-Reset."""
+    from ouroboros.settings_integrity import settings_publication_boundary
+
+    cases = (("first-use", None),
+             ("ordinary", {"initialization_id": "x", "phase": "complete", "work_root_basis": "home"}))
+    for label, witness in cases:
+        root = tmp_path / label
+        root.mkdir()
+        _write_profile_witness(root, witness)
+        landed = False
+        with settings_publication_boundary(root):
+            landed = True
+        assert landed, f"{label} must publish (no Reset is in progress)"
+
+
+def test_publication_boundary_refuses_only_a_proven_unfinished_reset(tmp_path):
+    """Only a proven unfinished owner Reset maps to ``reset_interrupted`` (the same typed
+    no-save the boot witness already returns), and the commit never runs — no bytes, no
+    post-save action. Both the explicit ``resetting`` and the legacy ``pending`` Reset are
+    proven unfinished Resets in ``launch_roots.read_witness`` (lines 128-153)."""
+    from ouroboros.settings_integrity import SettingsPublicationRefused, settings_publication_boundary
+
+    explicit = {"initialization_id": "x", "phase": "resetting", "origin": "owner_reset",
+                "work_root_basis": "home"}
+    legacy = {"initialization_id": "x", "phase": "pending", "origin": "owner_reset"}  # no reset_receipt
+    for label, witness in (("explicit", explicit), ("legacy", legacy)):
+        root = tmp_path / label
+        root.mkdir()
+        _write_profile_witness(root, witness)
+        landed = False
+        with pytest.raises(SettingsPublicationRefused) as exc:
+            with settings_publication_boundary(root):
+                landed = True
+        assert exc.value.cause == "reset_interrupted", label
+        assert not landed, "a refused publication must not run the caller's commit"
+
+
+def test_publication_boundary_reports_an_unproved_witness_its_own_cause(tmp_path):
+    """An unproved witness (invalid or unreadable) refuses with its OWN cause and never
+    pretends a Reset was observed; the commit still does not run."""
+    from ouroboros.settings_integrity import SettingsPublicationRefused, settings_publication_boundary
+
+    cases = (("no-id", {"phase": "complete"}),
+             ("bad-utf8", b"\xffnot json"),
+             ("unreadable", _UNREADABLE_WITNESS))  # a directory where the witness belongs
+    for label, witness in cases:
+        root = tmp_path / label
+        root.mkdir()
+        _write_profile_witness(root, witness)
+        landed = False
+        with pytest.raises(SettingsPublicationRefused) as exc:
+            with settings_publication_boundary(root):
+                landed = True
+        assert exc.value.cause.startswith("witness_"), (label, exc.value.cause)
+        assert exc.value.cause != "reset_interrupted", f"{label} must not pretend a Reset"
+        assert not landed
+
+
+def test_an_unacquirable_state_lock_is_its_own_typed_no_save_never_the_callers_error(tmp_path):
+    """Two different failures, kept apart. An ``OSError`` raised while ACQUIRING the profile
+    state lock — here the real acquisition meeting a ``locks`` name that is not a directory,
+    the same class as a permission refusal — is the boundary's own typed
+    ``state_lock_unavailable`` no-save: nothing was read, the caller's commit never runs, and
+    its text carries no path or errno. An ``OSError`` raised by the CALLER's own commit inside
+    the section keeps its type and message — a failed write is never reported as a refused
+    save, and a refused save never hides a failed write."""
+    from ouroboros.gateway.owner_settings import settings_write_refusal
+    from ouroboros.settings_integrity import SettingsPublicationRefused, settings_publication_boundary
+
+    broken = tmp_path / "no-lock-dir"
+    broken.mkdir()
+    (broken / "locks").write_text("a file where the lock directory belongs", encoding="utf-8")
+    landed = False
+    with pytest.raises(SettingsPublicationRefused) as refused:
+        with settings_publication_boundary(broken):
+            landed = True
+    assert refused.value.cause == "state_lock_unavailable"
+    assert str(broken) not in str(refused.value) and "locks" not in str(refused.value)
+    assert not landed, "an unacquirable lock must not run the caller's commit"
+    # The owner writer answers it as its own typed refusal: one code, the cause as reason_code.
+    answer = settings_write_refusal(refused.value)
+    assert answer is not None and answer.status_code == 503
+    body = json.loads(answer.body)
+    assert body["saved"] is False and body["code"] == "settings_publication_refused"
+    assert body["reason_code"] == "state_lock_unavailable"
+
+    ordinary = tmp_path / "ordinary"
+    ordinary.mkdir()
+    with pytest.raises(OSError) as writer_error:
+        with settings_publication_boundary(ordinary):
+            raise OSError("the settings document could not be replaced")
+    assert str(writer_error.value) == "the settings document could not be replaced"
+
+
+def test_the_real_settings_writer_publishes_an_ordinary_profile_and_refuses_a_proven_reset(
+        isolated_settings):
+    """The boundary seen through the writer that actually persists the owner's document, not
+    through a local list: ``config.save_settings`` on an ordinary profile leaves exactly the
+    serializer's bytes for what it persists, and on a profile whose witness proves an
+    unfinished owner Reset the SAME writer answers the typed no-save before its commit, the
+    file keeping the bytes the previous save left. Both profiles are synthetic corrected
+    witnesses; the two halves differ in one fact — the phase the Reset wrote."""
+    from ouroboros import config as cfg
+    from ouroboros.gateway.owner_settings import settings_write_refusal
+    from ouroboros.settings_integrity import SettingsPublicationRefused
+
+    profile = isolated_settings.parent  # the fixture's DATA_DIR: the boundary root this writer uses
+    _write_profile_witness(profile, {"initialization_id": "abc", "phase": "complete",
+                                     "work_root_basis": "home"})
+    document = {"TOTAL_BUDGET": 10.0}
+    expected = cfg.serialize_settings(cfg.prepare_settings_for_persist(dict(document))).encode("utf-8")
+
+    cfg.save_settings(dict(document))
+    landed = isolated_settings.read_bytes()
+    assert landed == expected, "the ordinary save did not land the serializer's bytes"
+    assert json.loads(landed)["TOTAL_BUDGET"] == 10.0
+
+    _write_profile_witness(profile, {"initialization_id": "abc", "phase": "resetting",
+                                     "origin": "owner_reset", "work_root_basis": "home"})
+    with pytest.raises(SettingsPublicationRefused) as refused:
+        cfg.save_settings({"TOTAL_BUDGET": 12.0})
+    assert refused.value.cause == "reset_interrupted"
+    answer = settings_write_refusal(refused.value)
+    assert answer is not None and answer.status_code == 409
+    assert json.loads(answer.body)["code"] == "reset_interrupted"
+    assert isolated_settings.read_bytes() == landed, "a refused save wrote its bytes"
 
 
 def test_the_packaged_bootstrap_writes_the_path_the_prologue_reads(isolated_settings, tmp_path,
@@ -636,7 +847,7 @@ def test_the_packaged_bootstrap_writes_the_path_the_prologue_reads(isolated_sett
     # ...and the bootstrap wires its saver to exactly that file: the context it hands
     # `bootstrap_repo` names the file, and its saver persists there in seam bytes.
     contexts: list = []
-    monkeypatch.setattr(packaged_cli, "check_git", lambda _windows: True)
+    monkeypatch.setattr(packaged_cli, "select_git", lambda *a, **kw: "system")
     monkeypatch.setattr(packaged_cli, "bootstrap_repo", contexts.append)
     scratch = packaged_cli.PackagedRuntime(
         bundle_root=tmp_path, embedded_python=tmp_path / "python", app_root=tmp_path,

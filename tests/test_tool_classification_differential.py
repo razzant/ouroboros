@@ -366,6 +366,9 @@ def _golden() -> dict[str, dict]:
 # unavailable. Keep the historical corpus intact and assert the new observed
 # outcome explicitly rather than manufacture old evidence (04-AGENCY S1/S3).
 CURRENT_PRODUCER_CONTRACTS = {"WORLD_SIZE_NOTICE": (False, "ok"),  # the map's size notice rides a successful update_world
+    # workpad_write: a blind overwrite of a version this task did not write landed; its receipt rides LEGACY_WARNING (ok,
+    # not OK), so a finishing turn reads it (memory_texts.write_text).
+    "BLIND_OVERWRITE": (False, "ok"),
     # check_safety: a flagged call returns before any effect with its own status (no failure of the tool); a call let
     # through without a new reading trails the tool's own result with a note, so the note alone reads ok.
     "SAFETY_RETURNED": (True, "safety_returned"),
@@ -494,6 +497,9 @@ CURRENT_PRODUCER_CONTRACTS = {"WORLD_SIZE_NOTICE": (False, "ok"),  # the map's s
     "STOP_ACTION_CONFLICT": (True, "blocked"),
     "LIGHT_MODE_REPO_CHANGED": (False, "ok"),
     "BROWSER_ACTION_OUTCOME_UNKNOWN": (True, "error"),
+    # #4450: a usable download could not be confirmed or retained. browse_page publishes TOOL_ERROR;
+    # the bare marker also classifies as an error through the legacy _FAILED rule.
+    "BROWSER_DOWNLOAD_FAILED": (True, "error"),
     # tools/vision.py `_no_image_route`: no configured model could take the image at all,
     # told apart from VLM_NO_VISION_MODEL (every candidate confirmed unable); same VLM family answer.
     "VLM_NO_MODEL": (True, "vlm_error"),
@@ -557,9 +563,20 @@ CURRENT_PRODUCER_CONTRACTS = {"WORLD_SIZE_NOTICE": (False, "ok"),  # the map's s
     # refreshed (or could not be), and an unreadable child result apply nothing to the target. Plain text the
     # registry adapts, so the live answer through the tool is the family's, the same as for the bare text.
     "INTEGRATE_NATIVE_CANCELLED": (True, "integration_blocked"),
+    "INTEGRATE_CAPTURE_FAILED": (True, "integration_blocked"),
     "INTEGRATE_NATIVE_CAPTURE": (True, "integration_blocked"),
     "INTEGRATE_NATIVE_CAPTURE_UNAVAILABLE": (True, "integration_blocked"),
     "INTEGRATE_RESULT_UNREADABLE": (True, "integration_blocked"),
+    # The delegated Git lane's own refusals: an unreceipted disposition
+    # (INTEGRATE_DISPOSITION_UNWRITTEN) and an incomplete, unreversed staging
+    # (INTEGRATE_APPLIED_UNSTAGED) are the INTEGRATE_ family's texts. The retired
+    # pair recorded (True, integration_blocked) for both identifiers, and their
+    # typed publications restore that exact answer instead of the generic provider
+    # failure, so the bare text and the native pair are asserted live here.
+    "INTEGRATE_DISPOSITION_UNWRITTEN": (True, "integration_blocked"),
+    "INTEGRATE_APPLIED_UNSTAGED": (True, "integration_blocked"),
+    "native:INTEGRATION_BLOCKED:INTEGRATE_DISPOSITION_UNWRITTEN": (True, "integration_blocked"),
+    "native:INTEGRATION_BLOCKED:INTEGRATE_APPLIED_UNSTAGED": (True, "integration_blocked"),
     # The harvest puts every identifier first. A standalone capture failure
     # is an error; the actual successful-write suffix is pinned separately.
     "OUTPUT_CAPTURE_FAILED": (True, "error"),
@@ -637,6 +654,38 @@ CURRENT_PRODUCER_CONTRACTS = {"WORLD_SIZE_NOTICE": (False, "ok"),  # the map's s
     # retired text chain keyed on, so it is the generic ok the retired chain gave FOCUS_STALE and CHERRY_PICK_CONFLICT.
     "RELAY_RETURN_NOT_OWED": (False, "ok"),
     "native:CAPABILITY_UNAVAILABLE:RELAY_RETURN_NOT_OWED": (True, "unavailable"),
+    # #3759 control_runtime `_relay_answered`: whether the relay already has its first answer cannot be read (the outbox
+    # forgot it, history is inconclusive), so nothing is sent and the relay stays open: publish_no_effect with native
+    # CAPABILITY_UNAVAILABLE, as RELAY_RETURN_NOT_OWED above. The bare `_UNKNOWN` warning is the retired chain's ok.
+    "RELAY_RETURN_UNKNOWN": (False, "ok"),
+    "native:CAPABILITY_UNAVAILABLE:RELAY_RETURN_UNKNOWN": (True, "unavailable"),
+    # #4261 linked installations. tools/peer_letter.py `_ask_sender` records no question and does not wait on any of its
+    # refusals: outside a letter's root, or when peer_letters `_speech_check` holds the words (PEER_WORDS_HELD leads
+    # the text: the place's own state keeps them, nothing was sent), native ACCESS_BLOCKED; a terminal letter, a reserved
+    # answer and another open question, native OWNER_OPERATION_REFUSED. Work a letter began starts no separately billed
+    # work (peer_letters.separate_work_refusal, for start_task, schedule_followup, deep review and evolution) and changes
+    # only its own schedules (followup.py `_manage_schedules`): native ACCESS_BLOCKED before any effect. The bare
+    # `_UNAVAILABLE` already reads unavailable; the other bare markers name no suffix the retired chain keyed on, so
+    # they read its generic ok and only the typed result carries each refusal.
+    "ASK_SENDER_UNAVAILABLE": (True, "unavailable"),
+    "native:ACCESS_BLOCKED:ASK_SENDER_UNAVAILABLE": (True, "blocked"),
+    "PEER_WORDS_HELD": (False, "ok"),
+    "native:ACCESS_BLOCKED:PEER_WORDS_HELD": (True, "blocked"),
+    "ASK_SENDER_SETTLED": (False, "ok"),
+    "native:OWNER_OPERATION_REFUSED:ASK_SENDER_SETTLED": (True, "blocked"),
+    "ASK_SENDER_ANSWER_RESERVED": (False, "ok"),
+    "native:OWNER_OPERATION_REFUSED:ASK_SENDER_ANSWER_RESERVED": (True, "blocked"),
+    "ASK_SENDER_QUESTION_OPEN": (False, "ok"),
+    "native:OWNER_OPERATION_REFUSED:ASK_SENDER_QUESTION_OPEN": (True, "blocked"),
+    "LETTER_WORK_STARTS_NO_SEPARATE_WORK": (False, "ok"),
+    "native:ACCESS_BLOCKED:LETTER_WORK_STARTS_NO_SEPARATE_WORK": (True, "blocked"),
+    "LETTER_WORK_CHANGES_ONLY_ITS_SCHEDULES": (False, "ok"),
+    "native:ACCESS_BLOCKED:LETTER_WORK_CHANGES_ONLY_ITS_SCHEDULES": (True, "blocked"),
+    # #4213 control_routing `_start_refusal`: start_task(mine=true) while my human's consciousness switch is off (or a
+    # Panic holds) stages and queues nothing: native RESOURCE_CONSTRAINT_BLOCKED, the bucket of the same tool family's
+    # delegated-schedule refusal. The bare `_OFF` warning names no suffix the retired chain keyed on: generic ok.
+    "OWN_TIME_OFF": (False, "ok"),
+    "native:RESOURCE_CONSTRAINT_BLOCKED:OWN_TIME_OFF": (True, "resource_constraint_blocked"),
     # #2751 send family (owner_delivery.py `publish_delivery_receipt`, cards.py `_show_card`): a local-room frame an
     # inline turn has no consumer for, and a non-text frame for an unbound peer, queue nothing and publish native
     # CAPABILITY_UNAVAILABLE. The bare `_UNAVAILABLE` warning already reads unavailable; the bare `_UNSUPPORTED` one
@@ -655,6 +704,46 @@ CURRENT_PRODUCER_CONTRACTS = {"WORLD_SIZE_NOTICE": (False, "ok"),  # the map's s
     # control_runtime `_update_scratchpad`: the canonical blocks hold the change and only the markdown
     # projection is stale, so the warning trails a SUCCESSFUL write (status ok, code OK).
     "SCRATCHPAD_PROJECTION_STALE": (False, "ok"),
+    # #3054 deployment policy: a repo mutation of the serving checkout or a write into an extension the
+    # administrator requires is refused before any effect (registry_core.py publishes status blocked, code
+    # MANAGED_BY_DEPLOYMENT; integrate_delegated_patch carries the same text in its string ABI). The code's own
+    # spec (tool_result.py) is the protected bucket CORE_PROTECTION_BLOCKED already reads as, in both forms.
+    "MANAGED_BY_DEPLOYMENT": (True, "protected_blocked"),
+    "native:MANAGED_BY_DEPLOYMENT:MANAGED_BY_DEPLOYMENT": (True, "protected_blocked"),
+    # #3054 services `_stop_kept_service`: only a root task stops a service another task kept; refused before
+    # any signal (native ACCESS_BLOCKED, completed_no_effect), the `_BLOCKED` family answer in both forms.
+    "SERVICE_STOP_BLOCKED": (True, "blocked"),
+    "native:ACCESS_BLOCKED:SERVICE_STOP_BLOCKED": (True, "blocked"),
+    # The same stop's receipt refused (TOOL_ARG_ERROR) or naming no such service (LEGACY_UNAVAILABLE), both
+    # completed_no_effect. The bare warnings name no suffix the retired chain keyed on, so they read the generic
+    # ok its other `_REFUSED`/`_NOT_FOUND` rows gave (SERVICE_NOT_FOUND); only the typed result carries the refusal.
+    "SERVICE_STOP_REFUSED": (False, "ok"),
+    "native:TOOL_ARG_ERROR:SERVICE_STOP_REFUSED": (True, "argument_error"),
+    "SERVICE_STOP_NOT_FOUND": (False, "ok"),
+    "native:LEGACY_UNAVAILABLE:SERVICE_STOP_NOT_FOUND": (True, "unavailable"),
+    # #3054 query_code over a work folder whose process the container did not confirm ended (WorkDomainUnsettled):
+    # native TOOL_ERROR, backend_settled false; the first native publication, with its recorded text row's answer.
+    "QUERY_CODE_ERROR": (True, "error"),
+    "native:TOOL_ERROR:QUERY_CODE_ERROR": (True, "error"),
+    # #3061 services `_stop_kept_service`: the kept service ended but its declared outputs are not all captured; the
+    # first native publication of this identifier, with the same answer its recorded text row has.
+    "ARTIFACT_OUTPUT_ERROR": (True, "artifact_output_error"),
+    "native:ARTIFACT_OUTPUT_ERROR:ARTIFACT_OUTPUT_ERROR": (True, "artifact_output_error"),
+    # #3032 review collection (#2779): the shared review-state lock refused a collection before it settled its wave;
+    # nothing staged, the record kept, the same reference collects later. Both producers (review_change,
+    # review_collection) publish native LEGACY_UNAVAILABLE; the bare `_BUSY` warning is the retired chain's ok.
+    "REVIEW_STATE_BUSY": (False, "ok"),
+    "native:LEGACY_UNAVAILABLE:REVIEW_STATE_BUSY": (True, "unavailable"),
+    # join_ledger leaves the disposition unrecorded while child custody is held.
+    # This plain warning uses the generic legacy bucket, not a typed success receipt.
+    "CHILD_RESULT_DISPOSITION_BUSY": (False, "ok"),
+    # #3687 loop_completion_schema.fixed_refusal: an older schedule's frozen ceiling fixes message/answer_sha256 on
+    # presence_finish, refused before Safety/staging with native ACCESS_BLOCKED; bare `_ARGUMENT` is generic ok.
+    "SCHEDULE_REPORT_FIXED_ARGUMENT": (False, "ok"),
+    "native:ACCESS_BLOCKED:SCHEDULE_REPORT_FIXED_ARGUMENT": (True, "blocked"),
+    # #3981 control_storage._read_refusal: a task outside what the caller may read is refused before anything is read
+    # or proposed. The bare line is a policy denial like every ACCESS_BLOCKED publication; the retired pair never saw it.
+    "ACCESS_BLOCKED": (True, "blocked"),
 }
 
 
@@ -782,7 +871,7 @@ def test_undelivered_send_frames_publish_the_current_producer_contract(tmp_path,
 
     LOCAL_ROOM_UNAVAILABLE: an inline Presence turn's local-room frame with no live queue, worker sink or
     supervisor bus (owner_delivery `_no_consumer`). PEER_DELIVERY_UNSUPPORTED: a non-text frame for an unbound
-    peer, where text still goes. Real Place turns and their receipt words: tests/test_presence_final_route.py
+    peer, where text still goes. Real Place turns and their receipt words: tests/test_presence_send_receipts.py
     and tests/test_owner_live_delivery.py.
     """
     from queue import Queue

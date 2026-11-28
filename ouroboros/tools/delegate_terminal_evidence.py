@@ -48,7 +48,7 @@ def retry_terminal_result(ctx: ToolContext, run_id: str, *, gateway: Any = None)
     from ouroboros import delegate_custody as custody
     from ouroboros.claudexor_daemon import read_owned_gateway
     from ouroboros.deadline_utils import window_within_deadline
-    from ouroboros.delegate_shared import _fail, _owned_run, delegate_result, retry_result_status
+    from ouroboros.delegate_shared import _fail, _owned_run, retry_result_status
     from ouroboros.gateways.claudexor import ClaudexorUnavailable, _READ_TIMEOUT_SEC
 
     drive = custody.custody_root(ctx)
@@ -56,10 +56,20 @@ def retry_terminal_result(ctx: ToolContext, run_id: str, *, gateway: Any = None)
     if status != custody.OWNED or entry is None or not predecessor:
         refusal, _ = _owned_run(ctx, "delegate_wait", run_id)
         return refusal or _fail("delegate_wait", "run_not_owned", "No retry result authority.")
+
+    expected_state = entry.terminal_state
+
+    def can_deliver():
+        return _can_deliver_retry(ctx, drive, run_id, predecessor, expected_state)
+
+    def answer(payload):
+        if not payload or not can_deliver():
+            return _fail("delegate_wait", "run_not_owned", "Retry result authority changed.", run_id=run_id)
+        return _retry_answer(ctx, entry, payload, predecessor)
+
     retained = retained_terminal_result(ctx, run_id, retry_money=True)
     if retained is not None:
-        return delegate_result({**retained, "owner_task_id": predecessor,
-            "result_reader_task_id": str(getattr(ctx, "task_id", "") or ""), "terminal_result_only": True})
+        return answer(retained)
     borrowed = gateway is not None
     try:  # the run's own engine (``execution_domain``) unless a caller lends its transport
         from ouroboros.execution_domain import run_gateway
@@ -69,29 +79,43 @@ def retry_terminal_result(ctx: ToolContext, run_id: str, *, gateway: Any = None)
             gateway.handshake(timeout_sec=bound)
         detail = gateway.get_run(run_id, timeout_sec=bound)
         state = str(custody.summary_of(detail).get("state") or "")
-        if state not in custody.TERMINAL_STATES or state != entry.terminal_state:
+        if state not in custody.TERMINAL_STATES or state != expected_state:
             return _fail("delegate_wait", "retry_result_not_terminal",
                          "The engine did not confirm the recorded terminal result.", run_id=run_id)
         # A retry admitted while this read was in flight makes this caller stale.
-        status, entry, current_owner = retry_result_status(ctx, drive, run_id)
-        if (status != custody.OWNED or entry is None or current_owner != predecessor
-                or entry.terminal_state != state):
+        if not can_deliver():
             return _fail("delegate_wait", "run_not_owned", "Retry result authority changed.", run_id=run_id)
         from ouroboros.delegate_containment import granted_shape
 
-        payload = collect_and_deliver_terminal(ctx, run_id, detail, granted_shape(entry), entry, gateway)
-        return delegate_result({**payload, "owner_task_id": predecessor,
-                                "result_reader_task_id": str(getattr(ctx, "task_id", "") or ""),
-                                "terminal_result_only": True})
+        payload = collect_and_deliver_terminal(ctx, run_id, detail, granted_shape(entry), entry, gateway,
+                                               retry_delivery=can_deliver)
+        return answer(payload)
     except ClaudexorUnavailable as exc:
         retained = retained_terminal_after_gap(ctx, run_id, str(exc.code))
         if retained is not None:
-            return delegate_result({**retained, "owner_task_id": predecessor,
-                "result_reader_task_id": str(getattr(ctx, "task_id", "") or ""), "terminal_result_only": True})
+            return answer(retained)
         return _fail("delegate_wait", exc.code, str(exc), run_id=run_id)
     finally:
         if gateway is not None and not borrowed:
             gateway.close()
+
+
+def _can_deliver_retry(ctx, root, run_id, predecessor, state):
+    from ouroboros.delegate_shared import retry_result_status
+
+    status, entry, owner = retry_result_status(ctx, root, run_id)
+    return status == _delegate().custody.OWNED and entry is not None and owner == predecessor and entry.terminal_state == state
+
+
+def _retry_answer(ctx: ToolContext, entry: Any, payload: Dict[str, Any], predecessor: str) -> ToolResult:
+    """A retry successor's read of its predecessor's finished run, with the same receipt line ``delegate_wait``
+    gives its starter (``helper_receipt.run_result_line``)."""
+    from ouroboros.delegate_shared import delegate_result
+    from ouroboros.helper_receipt import run_result_line
+
+    receipt = run_result_line(ctx, entry, payload.get("access_evidence")) if payload.get("status") == "terminal" else None
+    return delegate_result({**payload, **({"receipt": receipt} if receipt else {}), "owner_task_id": predecessor,
+                            "result_reader_task_id": str(getattr(ctx, "task_id", "") or ""), "terminal_result_only": True})
 
 
 def _containment_breach(detail: Dict[str, Any], authority: "DelegatedRunShape") -> Optional[_Breach]:
@@ -227,10 +251,12 @@ def _terminal_payload(run_id: str, detail: Dict[str, Any],
                       authority: "DelegatedRunShape",
                       entry: Optional[_RunCustody] = None) -> Dict[str, Any]:
     from ouroboros.effort_evidence import terminal_prompt_cache_ttl
+    from ouroboros.execution_domain import is_peer_ref
     from ouroboros.gateways.claudexor import final_attempt_facts
 
     summary = _delegate().custody.summary_of(detail)
     observed = final_attempt_facts(detail, run_id)
+    peer = (entry is not None and is_peer_ref(entry.engine_ref)) or isinstance(detail.get("peerCost"), dict)
     start_ttl = ((entry.request_event if entry is not None else {}).get("prompt_cache_ttl")
                  or (entry.prompt_cache_ttl if entry is not None else None))
     ttl_facts = terminal_prompt_cache_ttl(observed, start_ttl)
@@ -249,7 +275,8 @@ def _terminal_payload(run_id: str, detail: Dict[str, Any],
         "primary_output": detail.get("primaryOutput"),
         "failure": summary.get("failure"),
         "last_seq": int(detail.get("lastSeq") or 0),
-        "cost": _reported_cost(summary, attempt_execution=detail.get("attemptExecution")),
+        "cost": (_reported_peer_cost(detail) if peer
+                 else _reported_cost(summary, attempt_execution=detail.get("attemptExecution"))),
         # The ACCESS half of the same honesty, on EVERY terminal payload — see
         # `_access_evidence`. Both lanes: `readonly` staying `readonly` is the profile
         # that matters most, while `containment` is asked only of marker-carrying runs.
@@ -257,6 +284,19 @@ def _terminal_payload(run_id: str, detail: Dict[str, Any],
     }
     if isinstance(detail.get("attemptExecution"), list):
         payload["attempt_execution"] = detail["attemptExecution"]
+    if isinstance(summary.get("peerHold"), dict):  # a linked Ouroboros holds an answer it cleared: not an empty one
+        payload["held_there"] = dict(summary["peerHold"])
+    if withheld := str(summary.get("contentWithheld") or ""):
+        payload["content_withheld"] = withheld
+        payload["content_withheld_note"] = (
+            "This terminal was observed through a state-only Stop read-back across a Pause "
+            "(contentWithheld='paused'); letter prose, /result and final receiver cost were NOT read, "
+            "so primary_output=None is NOT an empty ordinary result."
+            if withheld == "paused" else
+            "This terminal was observed through a state-only Stop read-back "
+            f"(contentWithheld={withheld!r}); letter prose, /result and final receiver cost were NOT read, "
+            "so primary_output=None is NOT an empty ordinary result."
+        )
     if ttl_facts is not None or "prompt_cache_ttl" in observed:
         payload["prompt_cache_ttl"] = ttl_facts
     from ouroboros.delegate_continuation import terminal_continuity
@@ -366,6 +406,50 @@ def _record_containment(ctx: ToolContext, entry: Optional[_RunCustody],
         entry.containment_disclosed = True
 
 
+def _reported_peer_cost(detail: Dict[str, Any]) -> Dict[str, Any]:
+    """What a peer letter cost on the receiving Ouroboros, separated cleanly from sender ledger spend."""
+    from ouroboros.gateways.peer import _normalized_peer_cost
+
+    raw = detail.get("peerCost")
+    if not isinstance(raw, dict):
+        final = detail.get("finalSummary")
+        raw = final.get("cost") if isinstance(final, dict) else {}
+    peer_cost = _normalized_peer_cost(raw)
+    known, final = peer_cost["known_usd"], peer_cost["final"]
+    base = {"billed_by": "peer", "sender_cost_usd": 0.0, "receiver_cost": peer_cost}
+    if known is None:
+        return {
+            **base,
+            "cost_usd": None,
+            "cost_final": False,
+            "note": (
+                "Paid and booked by the receiving Ouroboros; the receiver disclosed no spend for this letter "
+                "(treat receiver cost as UNKNOWN, not zero). $0.00 charged to this Ouroboros's ledger or caps."
+            ),
+        }
+    if not final:
+        return {
+            **base,
+            "cost_usd": known,
+            "cost_final": False,
+            "cost_partial": True,
+            "note": (
+                "Paid and booked by the receiving Ouroboros; this is a known non-final subtotal on the receiver "
+                "(the receiver's total cost is not final and this subtotal is not an upper bound). "
+                "$0.00 charged to this Ouroboros's ledger or caps."
+            ),
+        }
+    return {
+        **base,
+        "cost_usd": known,
+        "cost_final": True,
+        "note": (
+            "Paid and booked by the receiving Ouroboros (final); "
+            "$0.00 charged to this Ouroboros's ledger or caps."
+        ),
+    }
+
+
 def _reported_cost(summary: Dict[str, Any], *, attempt_execution: Any = None) -> Dict[str, Any]:
     """What this run cost, as the AGENT will read it.
 
@@ -426,6 +510,8 @@ def _retained_terminal_payload(ctx: ToolContext, entry: _RunCustody, *, full=Non
     if reader and (changed or entry.output_source.get("task_id") != reader):
         # Preserve the existing retry-reader source custody: identical bytes,
         # independently readable by this successor, never an inherited EOF.
+        if reader != entry.task_id and not _can_deliver_retry(ctx, root, entry.run_id, entry.task_id, entry.terminal_state):
+            return None
         from ouroboros.delegate_output import retain_terminal_bytes
         retained = retain_terminal_bytes(root, reader, entry.run_id, text, text.encode("utf-8"))
         if retained is None:
@@ -453,8 +539,9 @@ def _retained_terminal_payload(ctx: ToolContext, entry: _RunCustody, *, full=Non
         full_note=full.get("primary_output_full"), consumed=output_consumed_by_reader(entry, str(getattr(ctx, "task_id", "") or "")))
 
 
-def resolved_terminal_payload(run_id, detail, authority, entry=None, gateway=None):
-    """Canonical terminal material, independent of retention and delivery."""
+def resolved_terminal_payload(run_id, detail, authority, entry=None, gateway=None, *, timeout_sec=None):
+    """Canonical terminal material, independent of retention and delivery; ``timeout_sec`` bounds the terminal's
+    optional earlier-output read (``delegate_output.resolve_terminal_primary``) like the collector's own reads."""
     full = _terminal_payload(run_id, detail, authority, entry=entry)
     if entry is not None:
         _delegate().add_terminal_source_verification(full, entry)
@@ -476,8 +563,26 @@ def resolved_terminal_payload(run_id, detail, authority, entry=None, gateway=Non
         from ouroboros.delegate_custody_usage import model_identity_delta
 
         full["capability_delta"] = [model_identity_delta(requested_model, applied_model)]
-    primary, full_ok, full_note = _delegate()._resolve_full_primary_output(
-        gateway, run_id, full.get("primary_output"))
+    withheld = str(_delegate().custody.summary_of(detail).get("contentWithheld") or "")
+    if withheld:
+        full["primary_output"] = None
+        reason_text = (
+            "State-only Stop read-back across a Pause withheld letter content and did not read /result."
+            if withheld == "paused" else
+            f"State-only Stop read-back ({withheld}) observed terminal state only and did not read /result."
+        )
+        return full, False, {
+            "status": "content_withheld",
+            "withheld_reason": withheld,
+            "retry": "transient",
+            "note": (
+                f"{reason_text} primary_output is omitted (NOT an empty ordinary result). "
+                "Re-read with delegate_wait while the link is Active to collect /result if available."
+            ),
+        }
+    from ouroboros.delegate_output import resolve_terminal_primary
+
+    primary, full_ok, full_note = resolve_terminal_primary(gateway, run_id, detail, timeout_sec=timeout_sec)
     full["primary_output"] = primary
     return full, full_ok, full_note
 
@@ -502,16 +607,22 @@ def _delivered_terminal_payload(ctx: ToolContext, run_id: str, detail: Dict[str,
         retained = _retained_terminal_payload(ctx, entry)
         if retained is not None:
             return retained
-    full, full_ok, full_note = resolved_terminal_payload(run_id, detail, authority, entry, gateway)
+    from ouroboros.gateways.claudexor import SHORT_POLL_TIMEOUT_SEC
+
+    full, full_ok, full_note = resolved_terminal_payload(run_id, detail, authority, entry, gateway,
+                                                         timeout_sec=SHORT_POLL_TIMEOUT_SEC)
     budget = _delegate().tool_result_limit("delegate_wait")
     text = json.dumps(full, ensure_ascii=False, indent=2)
     if len(text) <= budget - _delegate()._PAYLOAD_ENVELOPE_HEADROOM:
+        withheld_note = (full_note.get("note") if isinstance(full_note, dict)
+                         and full_note.get("status") == "content_withheld" else None)
         full["output_delivery"] = {
-            # An unresolved engine-side truncation makes even an inline-fitting payload
-            # NOT the whole result: complete/consumed follow the verified fact.
+            # An unresolved engine-side truncation or state-only Stop read-back makes even an
+            # inline-fitting payload NOT the whole result: complete/consumed follow the verified fact.
             "complete": full_ok, "consumed": full_ok, "inline_is_preview": False,
             "total_chars": len(text), "artifact": None, "read_next": None,
             "note": ("The whole terminal payload is inline." if full_ok else
+                     withheld_note or
                      "INLINE BUT INCOMPLETE AT THE SOURCE: the engine reported its "
                      "primary output as a bounded preview and the full artifact could "
                      "not be matched to the size or the preview the run itself reported "
@@ -548,10 +659,12 @@ def _delivered_terminal_payload(ctx: ToolContext, run_id: str, detail: Dict[str,
                             full_ok=full_ok, full_note=full_note)
 
 
-def collect_and_deliver_terminal(ctx, rid, detail, authority, entry, gateway):
+def collect_and_deliver_terminal(ctx, rid, detail, authority, entry, gateway, *, retry_delivery=None):
     """Join the body collection; deliver retained output independently of other duties."""
     from ouroboros import delegate_custody as custody
-    from ouroboros.delegate_collection import collect_terminal, observe_run, retained_payload, capture_projection, body_runtime
+    from ouroboros.delegate_capture_job import ready_result_owed
+    from ouroboros.delegate_collection import (collect_terminal, earlier_answer_owed, observe_run, retained_payload,
+                                               capture_projection, capture_readers, body_runtime)
     from ouroboros.delegate_custody_current import run
 
     root = custody.custody_root(ctx)
@@ -560,7 +673,12 @@ def collect_and_deliver_terminal(ctx, rid, detail, authority, entry, gateway):
         # Re-publish only that known handle (never a second row for its invocation); never post another engine run.
         custody.bind_started(root, entry)
         if run(root, rid) is None:
-            full, complete, note = resolved_terminal_payload(rid, detail, authority, entry, gateway)
+            if retry_delivery is not None:
+                return {"status": "observation_pending", "reason": "custody_publication_unconfirmed", "run_id": rid}
+            from ouroboros.gateways.claudexor import SHORT_POLL_TIMEOUT_SEC
+
+            full, complete, note = resolved_terminal_payload(rid, detail, authority, entry, gateway,
+                                                             timeout_sec=SHORT_POLL_TIMEOUT_SEC)
             text = json.dumps(full, ensure_ascii=False, indent=2)
             artifact = _delegate()._stage_full_output(ctx, rid, text)
             payload = _delegate()._preview_payload(full, text, artifact,
@@ -571,6 +689,8 @@ def collect_and_deliver_terminal(ctx, rid, detail, authority, entry, gateway):
     try:
         observe_run(root, entry, detail)
     except (OSError, RuntimeError) as exc:
+        if retry_delivery is not None:
+            return {"status": "observation_pending", "reason": "terminal_source_unavailable", "run_id": rid}
         # The engine answer is already here. Preserve its existing honest
         # whole/partial delivery even when its durable observation cannot land.
         from dataclasses import replace
@@ -582,17 +702,20 @@ def collect_and_deliver_terminal(ctx, rid, detail, authority, entry, gateway):
         _record_containment(ctx, entry, payload)
         return payload
     fresh = run(root, rid) or entry
-    if not fresh.settled or retained_payload(root, fresh) is None:
+    if (not fresh.settled or ready_result_owed(fresh)
+            or (saved := retained_payload(root, fresh)) is None or earlier_answer_owed(fresh, saved)):
         from ouroboros.delegate_capture_attempt import GENERATION
         runtime = body_runtime(root)
         collection = collect_terminal(root, rid, gateway=gateway,
-                                      staging_task_id=str(getattr(ctx, "task_id", "") or ""),
+                                      staging_task_id=entry.task_id if retry_delivery is not None else str(getattr(ctx, "task_id", "") or ""),
                                       output_authority=authority, background=runtime is not None,
                                       generation=runtime.runtime_id if runtime is not None else GENERATION,
                                       output_retry=True)
     else:
         collection = {"status": "pending" if not fresh.settled else "retained",
                       "reason": "available_output"}
+    if retry_delivery is not None and not retry_delivery():
+        return {}  # the caller returns the typed refusal, never the retained payload
     entry = run(root, rid) or fresh
     if retained_payload(root, entry, require_complete=False) is None:
         retained = collection.get("output_retention") or {}
@@ -624,25 +747,33 @@ def collect_and_deliver_terminal(ctx, rid, detail, authority, entry, gateway):
         return {"status": "observation_pending", "reason": "collection_in_progress", "run_id": rid,
                 "state": str(custody.summary_of(detail).get("state") or ""), "collection": collection,
                 "answered": True, "last_seq": int(detail.get("lastSeq") or 0)}
-    payload = _delivered_terminal_payload(ctx, rid, detail, authority, entry, gateway)
+    if retry_delivery is not None:
+        payload = _retained_terminal_payload(ctx, entry)
+        if payload is None:
+            return {"status": "observation_pending", "reason": "terminal_source_unavailable", "run_id": rid}
+    else:
+        payload = _delivered_terminal_payload(ctx, rid, detail, authority, entry, gateway)
     payload["settlement"] = _settlement_projection(entry, collection.get("settlement"))
-    payload["collection"] = {key: value for key, value in collection.items() if key != "output_retention"}
-    capture = collection.get("workspace_capture") or capture_projection(
-        root, entry, reader_task_id=str(getattr(ctx, "task_id", "") or ""))
-    if capture and entry.patch_captured and str(getattr(ctx, "task_id", "") or "") != entry.task_id:
-        capture = capture_projection(root, entry, reader_task_id=str(ctx.task_id))
+    reader = str(getattr(ctx, "task_id", "") or "")
+    # Both copies of the capture this delivery shows address the same files for this reader.
+    payload["collection"] = {key: capture_readers(value, entry, reader) if key == "workspace_capture" else value
+                             for key, value in collection.items() if key != "output_retention"}
+    capture = collection.get("workspace_capture") or capture_projection(root, entry, reader_task_id=reader)
     if capture is not None:
-        payload["workspace_capture"] = capture
+        payload["workspace_capture"] = capture_readers(capture, entry, reader)
     _record_terminal_delivery(ctx, entry, payload)
     return payload
 
 
 def _settlement_projection(entry, result=None):
     """Accounting and registration remain separately disclosed current facts."""
+    from ouroboros.execution_domain import is_peer_ref
+
+    peer = is_peer_ref(getattr(entry, "engine_ref", None))
     return {"retried": False, **(result or {}), "settled": entry.settled,
-            "ledger_recorded": entry.ledger_recorded,
-            "project_retired": not entry.project_owned and not entry.project_persistent,
-            "project_persistent": entry.project_persistent}
+            "ledger_recorded": False if peer else entry.ledger_recorded,
+            **({"peer_billed": True} if peer else {}),
+            **entry.registration_settlement()}
 
 
 def _record_terminal_delivery(ctx, entry, payload):
@@ -663,26 +794,55 @@ def _record_terminal_delivery(ctx, entry, payload):
 
 
 def retained_terminal_result(ctx, run_id, *, complete_only=True, retry_money=False):
-    """Read exact owned bytes before transport; pending collection is a separate fact."""
+    """Read exact owned bytes before transport; pending collection is a separate fact.
+
+    ``retry_money`` is an explicit addressed read (``delegate_wait``'s, its wake's, a confirmed retry's): what the
+    retained terminal still owes is retried first, through the one collector, and the bytes it then holds are the
+    ones shown, so an acknowledgement names them. Money and a ready result need no transport; a discard receipt
+    attaches to the run's own engine (``read_owned_gateway``, never starting one), and an earlier answer whose read
+    failed for now (the published gap beside a whole final) attaches there for that read alone (``earlier_reader``). A
+    pass that takes nothing leaves the bytes and their receipt as they were; a passive read retries nothing. A
+    successor whose retry authority no longer holds once that collection returns receives nothing."""
+    from ouroboros.delegate_capture_job import ready_result_owed
     from ouroboros.delegate_custody_current import run
-    from ouroboros.delegate_collection import capture_projection, retained_payload, collection_pending, collect_terminal, body_runtime
-    from ouroboros.delegate_shared import retry_result_status
+    from ouroboros.delegate_collection import (capture_projection, retained_payload, collection_pending,
+                                               collect_terminal, body_runtime, directory_discard_owed, earlier_answer_owed)
     root = _delegate().custody.custody_root(ctx)
     entry = run(root, run_id)
     if entry is None or entry.terminal_state not in _delegate().custody.TERMINAL_STATES:
         return None
-    if entry.task_id != str(getattr(ctx, "task_id", "") or ""):
-        if retry_result_status(ctx, root, run_id)[0] != _delegate().custody.OWNED:
+    retry_binding = (entry.task_id, entry.terminal_state) if entry.task_id != str(getattr(ctx, "task_id", "") or "") else None
+    if retry_binding is not None:
+        if not _can_deliver_retry(ctx, root, run_id, *retry_binding):
             return None
-    full = retained_payload(root, entry, require_complete=complete_only)
-    if (full is None or full.get("run_id") != run_id or full.get("state") != entry.terminal_state):
+
+    def exact(entry):
+        full = retained_payload(root, entry, require_complete=complete_only)
+        return full if full is not None and full.get("run_id") == run_id and full.get("state") == entry.terminal_state \
+            else None
+
+    full = exact(entry)
+    if full is None:
         return None
-    if retry_money and not entry.settled:
+    discard_retry = directory_discard_owed(entry) and (entry.patch_captured or ready_result_owed(entry))
+    earlier = earlier_answer_owed(entry, full)
+    if retry_money and (not entry.settled or ready_result_owed(entry) or discard_retry or earlier):
+        from ouroboros import claudexor_daemon
         from ouroboros.delegate_capture_attempt import GENERATION
         runtime = body_runtime(root)
+        attach = claudexor_daemon.read_owned_gateway
         collect_terminal(root, run_id, output_retry=True, background=runtime is not None,
-                         generation=runtime.runtime_id if runtime is not None else GENERATION)
+                         generation=runtime.runtime_id if runtime is not None else GENERATION,
+                         gateway_factory=attach if discard_retry else None, earlier_reader=attach if earlier else None)
         entry = run(root, run_id) or entry
+        full = exact(entry)
+        if full is None:
+            return None
+    if retry_binding is not None and not _can_deliver_retry(ctx, root, run_id, *retry_binding):
+        return None  # the reader's authority changed while the read ran: nothing is staged or shown
+    if entry.output_complete and entry.task_id == str(getattr(ctx, "task_id", "") or ""):
+        from ouroboros.place_projection import observe_letter_run  # a letter's complete end, before any preview bounds
+        observe_letter_run(ctx, entry, payload=full)  # it, is also its card in its own work's room (no-op otherwise)
     payload = _retained_terminal_payload(ctx, entry, full=full)
     if payload is not None:
         pending = collection_pending(entry, root)
@@ -699,6 +859,24 @@ def retained_terminal_result(ctx, run_id, *, complete_only=True, retry_money=Fal
 def retained_terminal_after_gap(ctx, run_id, reason):
     """A retained exact result survives engine loss; observation failure is disclosed."""
     payload = retained_terminal_result(ctx, run_id, complete_only=False)
+    if payload is None:
+        from ouroboros.delegate_collection import collect_terminal
+        from ouroboros.delegate_custody_current import run
+        from ouroboros.delegate_shared import retry_result_status
+        from ouroboros.execution_domain import is_peer_ref, recorded_ref
+
+        root = _delegate().custody.custody_root(ctx)
+        entry = run(root, run_id)
+        reader = str(getattr(ctx, "task_id", "") or "")
+        owned = (entry is not None and is_peer_ref(recorded_ref(entry))  # an owned engine's gap stays as it was
+                 and entry.terminal_state in _delegate().custody.TERMINAL_STATES
+                 and bool(entry.terminal_source)
+                 and (entry.task_id == reader or retry_result_status(ctx, root, run_id)[0] == _delegate().custody.OWNED))
+        if owned:
+            # Stage locally from the already-observed terminal_source with zero transport calls
+            # (e.g. a Stop read-back observed terminality while Paused before any body tick ran).
+            collect_terminal(root, run_id, staging_task_id=entry.task_id, background=False, output_retry=True)
+            payload = retained_terminal_result(ctx, run_id, complete_only=False)
     if payload is not None:
         payload["current_observation"] = {"status": "unavailable", "reason": reason,
                                           "basis": "retained_terminal_source"}

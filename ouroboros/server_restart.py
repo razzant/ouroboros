@@ -1,11 +1,9 @@
 """Restart-adjacent helpers the composition root calls at shutdown time.
 
-The live-task census the restart drain consults, the teardown arguments that
-finalize interrupted tasks with an honest reason, the managed-update guard on
-preserving queued work, the checkout/update serialization gate, the owner's manual
-Restart operation, the planned restart's engine-pin daemon stop,
-and the event bus shutdown live here. The planned restart also uses this lifecycle; its composition-root bindings
-join the deferred drain record to the performer that raises the exit signal.
+Manual and planned restarts share the live-task census, honest teardown reasons,
+managed-update queue preservation, checkout serialization and event-bus shutdown.
+The composition root binds the planned drain record to the performer that stops
+its engine-pin daemon and requests exit.
 """
 
 from __future__ import annotations
@@ -20,6 +18,7 @@ from ouroboros.server_process import (
     DATA_DIR, _owner_restart_requested, _request_restart_exit, _restart_requested, end_task_runs, log,
     restart_gate_line,
 )
+from ouroboros.store_switch import capture_history_handoff
 
 _RESTARTABLE_UPDATE_PHASES = frozenset({"pending_boot_smoke", "applying_replace"})
 _LAST_RETURNING: set = set()  # this process's Restart: the ids its transaction returns
@@ -216,19 +215,18 @@ def _started_restart_work() -> dict:
 
 def _perform_owner_restart(ctx: Any, reply=None) -> tuple[bool, str]:
     """Run the owner restart operation with an optional transport notice."""
-    ok, restart_msg = _safe_restart_serialized(
-        ctx.safe_restart,
-        reason="owner_restart",
-        unsynced_policy="rescue_and_reset",
-    )
+    with capture_history_handoff() as handoff:
+        ok, restart_msg = _safe_restart_serialized(ctx.safe_restart, reason="owner_restart",
+                                                   unsynced_policy="rescue_and_reset")
     if not ok:
+        handoff.resume_inline()
         return False, restart_msg
     from supervisor.workspace_preparation import pause_admission, resume_admission
 
     # Before this Restart's own restrictions exist: a launch or Resume already writing its marks hands over
     # to the still-running pool, which the follow-up restriction below would refuse at its put.
-    pause_admission()
     try:
+        pause_admission()
         from ouroboros.delegate_recovery import prepare_owner_restart
         from supervisor.queue_schedules import schedule_transaction
         with schedule_transaction(DATA_DIR):
@@ -242,8 +240,12 @@ def _perform_owner_restart(ctx: Any, reply=None) -> tuple[bool, str]:
                 log.exception("Restart episode awaits boot persistence")
     except Exception:
         resume_admission()
+        handoff.resume_inline()
         log.warning("Failed to write owner restart transaction", exc_info=True)
         return False, "could not write restart state."
+    except BaseException:
+        handoff.resume_inline()
+        raise
     # Everything reversible is behind us (checkout landed, restart
     # door durable): from here the restart always follows, and every
     # unconfirmed stop is a critical diagnostic, never a deferral.
@@ -261,6 +263,7 @@ def _perform_owner_restart(ctx: Any, reply=None) -> tuple[bool, str]:
 
         _OWNER_STOP_BEGAN.clear()
         reopen_queue_returns("owner_restart")  # no exit follows here: this generation keeps admitting
+        handoff.resume_inline()
         raise
     try:
         if reply is not None:
@@ -382,7 +385,8 @@ def _stop_owned_work(ctx: Any) -> list:
     end_task_runs(DATA_DIR, [*returning, *(task_id for task_id in census if task_id not in stopped)],
                   gateway_factory=read_owned_gateway)  # kept work continues; its runs end
     try:  # attach only; no replay_pending: a Restart re-POSTs nothing, the next generation's sweep does
-        reconcile_orphaned_runs(DATA_DIR, running_task_ids=set(), gateway_factory=read_owned_gateway)
+        reconcile_orphaned_runs(DATA_DIR, running_task_ids=set(), gateway_factory=read_owned_gateway,
+                                attach_remote=False)
     except Exception:
         log.warning("Owner restart: delegated-run cancellation did not complete; custody retained",
                     exc_info=True)
@@ -464,25 +468,23 @@ def _stop_owned_daemon(label: str) -> None:
 def _stop_owned_daemon_for_new_pin() -> None:
     """A restart replaces an off-pin daemon, but never downgrades a newer one.
 
-    Runs in the server lifespan teardown of every requested restart (planned
-    self-restart, managed update or rollback, and the owner's manual Restart,
-    which no longer stops the daemon itself: owner 3A). It compares the pin the
-    next generation selects — ``load_runtime_pin`` reads the checkout that
-    already landed, not this process's cached pin — with the serving engine's
-    handshake through the attach-only ``read_owned_gateway``. An unprovisioned
-    home, an unpublished or unreadable pin and an unreachable, foreign or stopped
-    daemon leave the existing handoff untouched: the next generation attaches. A
-    lower release pin keeps the authenticated newer daemon on every door: its
-    data root may already require that engine's serving floor. This preserves
-    live availability, not cold-start compatibility after that daemon later
-    exits. Other version or build changes make the attested stop
-    (``_stop_owned_daemon``), so the next generation spawns the pinned engine;
-    the delegated runs that daemon served end with it, and the next generation's
-    startup sweep and resumed parents close them as absent (no invented spend).
+    Runs in the server lifespan teardown of every requested restart (planned self-restart, managed update or
+    rollback, and the owner's manual Restart, which no longer stops the daemon itself: owner 3A). It compares the
+    pin the next generation selects — ``load_runtime_pin`` reads the checkout that already landed, not this
+    process's cached pin — with the serving engine's handshake through the attach-only ``read_owned_gateway``. An
+    unprovisioned home, an unpublished or unreadable pin and an unreachable, foreign or stopped daemon leave the
+    existing handoff untouched: the next generation attaches. A lower release pin keeps the authenticated newer
+    daemon on every door: its data root may already require that engine's serving floor. This preserves live
+    availability, not cold-start compatibility after that daemon later exits. Other version or build changes make
+    the attested stop (``_stop_owned_daemon``), so the next generation spawns the pinned engine; the delegated runs
+    that daemon served end with it, and the next generation's startup sweep and resumed parents close them as absent
+    (no invented spend).
     """
     from ouroboros.claudexor_daemon import owned_daemon_provisioned, read_owned_gateway
     from ouroboros.engine_pin_policy import engine_pin_transition
 
+    from ouroboros.remote_engines import check_next_generation
+    check_next_generation()  # connected computers first, before any engine or tunnel stops, even with no local engine
     if not owned_daemon_provisioned():
         return
     try:
@@ -644,17 +646,20 @@ def _noticed_bootstrap(safe_restart_fn):
         if not ok or fell_back:
             headline = (str(msg).splitlines() or ["no detail"])[0]
             kept = headline.partition(": ")[2]  # after "Failed checkout <branch>"
-            text = (f"Startup fell back to the recovery point ({headline.rpartition(' ')[2]}): the working branch "
-                    "did not pass its import test and keeps that code for repair" if fell_back
-                    else f"Startup kept the current files: {kept}" if kept.startswith("Reset blocked (")
-                    else f"Startup bootstrap failed: {headline}")
+            # One phrase; Git's headline (its commit, branch and blocked paths) is the notice's detail.
+            text = ("Startup fell back to the recovery point: the working branch did not pass its import test and "
+                    "keeps that code for repair." if fell_back
+                    else "Startup kept the current files to protect local changes." if kept.startswith("Reset blocked (")
+                    else "Startup could not prepare this code.")
             try:
+                from ouroboros.host_notice import fields
                 from supervisor.message_bus import notification_chat_route, send_with_budget
                 from supervisor.state import load_state
 
                 owner_chat = notification_chat_route(load_state().get("owner_chat_id"))
                 if owner_chat is not None:
-                    send_with_budget(owner_chat, text, role="system", system_type="startup_notice")
+                    send_with_budget(owner_chat, text, role="system", system_type="startup_notice",
+                                     progress_meta=fields("startup_bootstrap", details=headline))
             except Exception:
                 log.warning("Bootstrap failure notice was not delivered", exc_info=True)
         return ok, msg
@@ -671,28 +676,24 @@ def _begin_task_teardown(restart_requested: bool) -> tuple[str, str]:
     return _shutdown_task_cleanup_args(restart_requested)
 
 
-def _shutdown_task_cleanup_args(restart_requested: bool) -> tuple[str, str]:
-    """Return ``(terminal_status, result_reason)`` for tasks torn down by a
-    graceful server shutdown.
-
-    A graceful shutdown — a requested restart (exit 42) or an external
-    stop/restart signal (SIGTERM/SIGINT) — is not a worker death, so a
-    still-running task is finalized as ``cancelled`` with an honest reason
-    instead of the stopped-worker text the pool writes for a death it recovers;
-    its callers pass ``stop_source="server_shutdown"``, the typed cause that
-    makes it a technical interruption the owner may Continue.
+def _shutdown_task_cleanup_args(restart_requested: bool, stop_source: str | None = None) -> tuple[str, str]:
+    """Return ``(terminal_status, result_reason)`` for tasks torn down by a graceful server shutdown: a requested
+    restart (exit 42), the application's Quit, the launcher's end or an external SIGTERM/SIGINT is not a worker
+    death, so a still-running task is finalized as ``cancelled`` with a reason naming that stop (``stop_source``,
+    default the live ingress ``server_process.server_stop_source``), not the stopped-worker text the pool writes
+    for a death it recovers. Its callers pass ``stop_source="server_shutdown"``, the typed cause that makes it a
+    technical interruption the owner may Continue; the text never changes that source.
     """
     if restart_requested:
-        reason = (
-            "Server restarted before this task finished; the task was "
-            "interrupted by the restart, not a worker crash."
-        )
-    else:
-        reason = (
-            "Server shut down (external stop/restart signal) before this task "
-            "finished; the task was interrupted, not a worker crash."
-        )
-    return "cancelled", reason
+        return "cancelled", ("Server restarted before this task finished; the task was "
+                             "interrupted by the restart, not a worker crash.")
+    if stop_source is None:
+        from ouroboros.server_process import server_stop_source
+        stop_source = server_stop_source()
+    words = {"launcher_quit": "the application was quit", "launcher_gone": "the application that started it ended",
+             "external_signal": "external stop/restart signal"}.get(stop_source, "the server stopped")
+    return "cancelled", (f"Server shut down ({words}) before this task finished; "
+                         "the task was interrupted, not a worker crash.")
 
 
 def _shutdown_supervisor_event_bus() -> None:
@@ -924,12 +925,12 @@ def _perform_supervisor_restart(server,
                     "the exact reviewed evolution commit.",
                     role="system", system_type="restart_notice")
             return
-    ok, msg = server._safe_restart_serialized(
-        server.body_adoption.bind_restart(ctx.safe_restart, ctx.DRIVE_ROOT, restart_reason),
-        reason="agent_restart_request",
-        unsynced_policy="rescue_and_block",
-    )
+    restart = server.body_adoption.bind_restart(ctx.safe_restart, ctx.DRIVE_ROOT, restart_reason)
+    with capture_history_handoff() as handoff:
+        ok, msg = server._safe_restart_serialized(restart, reason="agent_restart_request",
+                                                  unsynced_policy="rescue_and_block")
     if not ok:
+        handoff.resume_inline()
         release_agent_restart(str(_AGENT_RESTART.get("request_id") or ""), "restart_refused")
         try:
             from supervisor.evolution_lifecycle import disable_evolution_projection, pause_evolution_campaign
@@ -941,10 +942,23 @@ def _perform_supervisor_restart(server,
         if st.get("owner_chat_id"):
             ctx.send_with_budget(int(st["owner_chat_id"]), f"⚠️ Restart skipped: {msg}", role="system", system_type="restart_notice")
         return
+    try:
+        _finish_supervisor_restart(server, ctx)
+    except BaseException:
+        from supervisor.queue import reopen_queue_returns
+
+        reopen_queue_returns("planned_restart")  # no exit follows: this generation keeps admitting
+        handoff.resume_inline()
+        raise
+    server._request_restart_exit()
+
+
+def _finish_supervisor_restart(server, ctx):
     cleanup_status, cleanup_reason = server._begin_task_teardown(restart_requested=True)
     server._planned_delegate_restart_transaction_id = ""
     planned_handoffs: set[str] = set()
     restart_transaction_id = server.uuid.uuid4().hex
+    named = ""  # the transaction this door named its returns into; a failed naming adds no late names either
     try:
         from ouroboros.delegate_recovery import prepare_planned_restart_handoffs
         from ouroboros.owner_wait import prepare_owner_wait_handoffs
@@ -953,43 +967,32 @@ def _perform_supervisor_restart(server,
         from supervisor.workers import direct_chat_turns
 
         owner_waits = prepare_owner_wait_handoffs(ctx.DRIVE_ROOT, ctx.RUNNING, restart_transaction_id)
-        planned_handoffs = prepare_planned_restart_handoffs(
-            ctx.DRIVE_ROOT, ctx.RUNNING,
-            restart_transaction_id=restart_transaction_id,
-            additional_task_ids=owner_waits,
-        )
+        planned_handoffs = prepare_planned_restart_handoffs(ctx.DRIVE_ROOT, ctx.RUNNING,
+            restart_transaction_id=restart_transaction_id, additional_task_ids=owner_waits)
         # The planned restart also returns active work and the runnable queue (#1563);
         # the off-loop schedule duty admits nothing after this copy.
         prepare_restart_returns(ctx.DRIVE_ROOT, ctx.RUNNING, name_queue_returns(ctx.PENDING, "planned_restart"),
                                 transaction_id=restart_transaction_id,
                                 direct=direct_chat_turns(), owner_wait_ids=owner_waits)
-        server._planned_delegate_restart_transaction_id = restart_transaction_id
+        server._planned_delegate_restart_transaction_id = named = restart_transaction_id
     except Exception:
         server.log.debug("Planned self-restart delegate handoff preparation failed", exc_info=True)
-    try:
-        restart_kill_kwargs = {"preserve_pending": True, **server._managed_update_pending_kwargs()}
-        if planned_handoffs:
-            server._planned_delegate_restart_transaction_id = restart_transaction_id
-            restart_kill_kwargs["preserve_pending"] = True
-        ctx.kill_workers(
-            force=True,
-            terminal_status=cleanup_status,
-            result_reason=cleanup_reason,
-            stop_source="server_shutdown",
-            preserve_running_task_ids=planned_handoffs,
-            retain_saved_work=True,
-            **restart_kill_kwargs,
-        )
-        try:  # a field update: a stale snapshot never erases a control written meanwhile (#1307)
-            ctx.update_state(lambda live: live.__setitem__("session_id", server.uuid.uuid4().hex))
-        except Exception:
-            server.log.warning("Restart session id not rotated: runtime state unavailable", exc_info=True)
-        from supervisor.queue import publish_queue_snapshot
+    restart_kill_kwargs = {"preserve_pending": True, **server._managed_update_pending_kwargs()}
+    if planned_handoffs:
+        server._planned_delegate_restart_transaction_id = restart_transaction_id
+        restart_kill_kwargs["preserve_pending"] = True
+    ctx.kill_workers(
+        force=True, terminal_status=cleanup_status, result_reason=cleanup_reason, stop_source="server_shutdown",
+        preserve_running_task_ids=planned_handoffs, retain_saved_work=True, **restart_kill_kwargs,
+    )
+    from supervisor.restart_retention import name_late_returns  # a helper started after the returns were named
 
-        publish_queue_snapshot(reason="pre_restart_exit")  # embedded rows: an older body restores it after a rollback
-    except BaseException:
-        from supervisor.queue import reopen_queue_returns
+    name_late_returns(ctx.DRIVE_ROOT, named)  # returns with them (#3192)
+    try:  # a field update: a stale snapshot never erases a control written meanwhile (#1307)
+        ctx.update_state(lambda live: live.__setitem__("session_id", server.uuid.uuid4().hex))
+    except Exception:
+        server.log.warning("Restart session id not rotated: runtime state unavailable", exc_info=True)
+    from supervisor.queue import publish_queue_snapshot
 
-        reopen_queue_returns("planned_restart")  # no exit follows: this generation keeps admitting
-        raise
-    server._request_restart_exit()
+    if publish_queue_snapshot(reason="pre_restart_exit") is False:
+        raise OSError("The final rollback-readable queue snapshot could not be saved")

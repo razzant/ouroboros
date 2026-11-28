@@ -29,6 +29,8 @@ class RouteSpec:
     credential_profile_id: str = ""
     engine: str = ""  # a session's remote engine connection; "" = the owned engine
     workspace: str = ""  # a declared remote workspace on that engine's host; "" = a staged copy
+    # Memory only: the engine a PR-era row saved its pin beside, whose account that pin is ("" = This Mac's).
+    pin_engine: str = ""
 
     @property
     def is_session(self) -> bool:
@@ -131,18 +133,22 @@ def session_location(route: Mapping[str, Any]) -> dict[str, str]:
     return {"engine": str(route.get("engine") or ""), "workspace": str(route.get("workspace") or "")}
 
 
-def route_spec_dict(route: RouteSpec, *, api_kind: str, pin_key: str) -> dict[str, str]:
-    """Serialize through the owning setting's public kind/pin spellings."""
+def route_spec_dict(route: RouteSpec, *, api_kind: str, pin_key: str, placement: bool = True) -> dict[str, str]:
+    """Serialize through the owning setting's public kind/pin spellings. ``placement=False`` (the saved roster) never
+    writes ``engine``/``workspace``/``pin_engine``: where a session runs is saved beside the roster
+    (``remote_placement``)."""
     payload = {
         "kind": "agent_session" if route.is_session else api_kind,
         "target_id": route.target_id,
     }
     if route.supports_account_pin:
         payload[pin_key] = route.credential_profile_id
-    if route.engine:
+    if route.engine and placement:
         payload["engine"] = route.engine
-    if route.workspace:
+    if route.workspace and placement:
         payload["workspace"] = route.workspace
+    if route.pin_engine and placement and payload.get(pin_key):
+        payload["pin_engine"] = route.pin_engine
     return payload
 
 

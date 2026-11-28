@@ -8,6 +8,7 @@ import threading
 import time
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from ouroboros import openrouter_cost as cost, usage_accounting as usage, usage_store
@@ -30,16 +31,17 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(queue, "INITIALIZED", True)
     monkeypatch.setattr(queue, "task_has_live_ownership", lambda *a, **k: False)
     monkeypatch.setattr(command, "_target", lambda: TARGET)
-    monkeypatch.setattr("requests.get", lambda *a, **k: pytest.fail("unexpected HTTP"))
+    monkeypatch.setattr(command, "_saved_settings", lambda: {})
+    monkeypatch.setattr("httpx.get", lambda *a, **k: pytest.fail("unexpected HTTP"))
     return tmp_path
 
 
-def attempt(root, *, state="settled", generation="generation-selected", task="child"):
+def attempt(root, *, state="settled", generation="generation-selected", task="child", binding=None):
     request = usage.AttemptRequest(
         model="vendor/unseen-model", provider="openrouter", drive_root=root,
         task_id=task, root_task_id="root", parent_task_id="root",
         reservation_usd=5.0, global_limit_usd=100,
-        provider_receipt_binding=cost.binding_for_target(TARGET))
+        provider_receipt_binding=binding or cost.binding_for_target(TARGET))
     payload = {"id": generation, "choices": [{"message": {"content": "kept answer"}, "finish_reason": "stop"}],
                "usage": {"prompt_tokens": 37, "completion_tokens": 11, "cached_tokens": 9}}
     if state == "settled":
@@ -176,18 +178,217 @@ def test_fetch_is_one_explicit_get_and_does_not_imply_apply(env, capsys, monkeyp
             pass  # No money transaction spans HTTP.
         return SimpleNamespace(status_code=200, headers={}, close=lambda: None,
                                json=lambda: {"data": {"id": "generation-selected", "total_cost": 0, "usage": 0.0}})
-    monkeypatch.setattr("requests.get", get)
+    monkeypatch.setattr("httpx.get", get)
     code, fetched = invoke(env, row, capsys, "--fetch", "--attempt-id", row["attempt_id"])
     assert code == 0 and fetched["status"] == "retained" and len(calls) == 1
     assert calls[0][0] == TARGET["base_url"] + "/generation"
     assert calls[0][1]["params"] == {"id": "generation-selected"}
-    assert calls[0][1]["allow_redirects"] is False and calls[0][1]["timeout"] == (5, 15)
+    assert calls[0][1]["follow_redirects"] is False
+    assert calls[0][1]["timeout"] == httpx.Timeout(15.0, connect=5.0)
     assert current(env, row["attempt_id"]) == row
     # Restart at receipt-before-ledger window: even --fetch --apply reads the
     # retained source first, with the original key now unavailable.
     monkeypatch.setattr(command, "_target", lambda: pytest.fail("retained price needs no key"))
     code, result = invoke(env, row, capsys, "--fetch", "--apply")
     assert code == 0 and result["status"] == "applied" and len(calls) == 1
+
+
+@pytest.mark.parametrize("base, expected", [
+    ("https://OPENROUTER.ai:443/api/v1/", "https://openrouter.ai/api/v1/"),
+    ("https://router.example/Tenant", "https://router.example/Tenant/"),
+    ("https://router.example/Tenant/", "https://router.example/Tenant/"),
+    ("https://router.example/Tenant//", "https://router.example/Tenant//"),
+    ("https://router.example/%41%2fb/", "https://router.example/%41%2fb/"),
+])
+def test_new_bindings_preserve_sdk_path_for_explicit_get(env, capsys, monkeypatch, base, expected):
+    target = {**TARGET, "base_url": base}
+    binding = cost.binding_for_target(target)
+    assert binding["endpoint"] == expected
+    row = attempt(env, binding=binding)
+    monkeypatch.setattr(command, "_target", lambda: target)
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        return httpx.Response(200, json={"data": {"id": "generation-selected", "total_cost": 1}})
+
+    def get(url, *, verify=True, **kwargs):
+        with httpx.Client(transport=httpx.MockTransport(handle), verify=verify) as client:
+            return client.get(url, **kwargs)
+
+    monkeypatch.setattr("httpx.get", get)
+    assert invoke(env, row, capsys, "--fetch")[1]["status"] == "retained"
+    [request] = calls
+    assert request.url.copy_with(query=None) == httpx.URL(expected + "generation")
+    assert request.url.raw_path.endswith((expected.split("/", 3)[3] + "generation?id=generation-selected").encode())
+    assert request.headers["Authorization"] == "Bearer test-original-key"
+
+
+def test_other_namespace_cannot_reconcile_even_with_the_same_key(env, capsys, monkeypatch):
+    target = {**TARGET, "base_url": "https://router.example/Tenant//"}
+    row = attempt(env, binding=cost.binding_for_target(target))
+    monkeypatch.setattr(command, "_target", lambda: {**target, "base_url": "https://router.example/Tenant/"})
+    assert invoke(env, row, capsys, "--fetch")[1]["status"] == "credential_mismatch"
+    assert current(env, row["attempt_id"]) == row
+
+
+def test_legacy_public_spelling_cannot_fetch_but_exact_retained_price_still_applies(env, capsys, monkeypatch):
+    target = {**TARGET, "base_url": "https://openrouter.ai/api/v1"}
+    binding = {**cost.binding_for_target(target), "endpoint": target["base_url"]}
+    row = attempt(env, binding=binding)
+    monkeypatch.setattr(command, "_target", lambda: target)
+    assert invoke(env, row, capsys, "--fetch")[1]["status"] == "legacy_endpoint_unverified"
+    assert current(env, row["attempt_id"]) == row
+    receipt(env, row, 0.125)
+    monkeypatch.setattr(command, "_target", lambda: pytest.fail("retained price needs no key"))
+    assert invoke(env, row, capsys, "--fetch", "--apply")[1]["status"] == "applied"
+    assert current(env, row["attempt_id"])["cost_usd"] == 0.125
+
+
+def legacy_attempt(root, target=TARGET, *, task="child"):
+    binding = {**cost.binding_for_target(target), "endpoint": target["base_url"].rstrip("/")}
+    return attempt(root, state="unresolved", binding=binding, task=task)
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_legacy_preview_confirm_one_get_and_apply_later(env, capsys, monkeypatch, named):
+    from ouroboros.terminal_cost_reconciliation import reconcile_abandoned_usage
+
+    target = {**TARGET, "base_url": "https://router.example/api/v1//"}
+    if named:
+        target = {**TARGET, "base_url": "https://openrouter.ai/api/v1"}
+        monkeypatch.setattr(command, "_target", lambda: {**target, "api_key": "synthetic-builtin-key"})
+        monkeypatch.setattr(command, "_saved_settings", lambda: {"OUROBOROS_CONNECTIONS": [
+            {"kind": "openrouter", "name": "credits", "api_key": target["api_key"]}]})
+    else:
+        monkeypatch.setattr(command, "_target", lambda: target)
+    row = legacy_attempt(env, target)
+    expected = cost.binding_for_target(target)["endpoint"] + "generation"
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        return httpx.Response(200, json={"data": {"id": "generation-selected", "total_cost": 0.125}})
+
+    def get(url, *, verify=True, **kwargs):
+        with httpx.Client(transport=httpx.MockTransport(handle), verify=verify) as client:
+            return client.get(url, **kwargs)
+
+    monkeypatch.setattr("httpx.get", get)
+    code, preview = invoke(env, row, capsys)
+    assert code == 0 and preview["status"] == "inspect" and preview["legacy_endpoint_candidate"] == expected
+    code, pending = invoke(env, row, capsys, "--fetch")
+    assert code == 1 and pending["status"] == "legacy_endpoint_unverified"
+    assert pending["legacy_endpoint_candidate"] == expected
+    assert not calls and current(env, row["attempt_id"]) == row
+    assert invoke(env, row, capsys, "--fetch", "--confirm-legacy-endpoint", expected)[1]["status"] == "retained"
+    [request] = calls
+    assert request.url.copy_with(query=None) == httpx.URL(expected)
+    assert request.url.params == httpx.QueryParams({"id": "generation-selected"})
+    assert request.headers["Authorization"] == "Bearer test-original-key"
+    retained = cost.read_retained_receipt(env, row)
+    evidence = cost.read_blob_ref(env, retained["evidence_ref"])
+    assert evidence["endpoint"] == retained["endpoint"] == row["provider_receipt_binding"]["endpoint"]
+    assert evidence["legacy_lookup"] == retained["legacy_lookup"] == {
+        "recipient": expected, "confirmed_recipient": expected}
+    assert not cost.validate_retained_receipt(env, row["attempt_id"], {**retained, "legacy_lookup": None})
+    assert current(env, row["attempt_id"]) == row
+    monkeypatch.setattr(command, "_target", lambda: pytest.fail("retained price needs no credential"))
+    assert invoke(env, row, capsys, "--fetch")[1]["status"] == "retained"
+    assert invoke(env, row, capsys, "--apply")[1]["status"] == "applied"
+    final = current(env, row["attempt_id"])
+    assert final["cost_usd"] == 0.125 and final["cost_final"] is True
+    for key in ("provider_receipt_binding", "physical_failure", "execution", "model", "task_id"):
+        assert final.get(key) == row.get(key)
+    reconcile_abandoned_usage(env)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("change", ["typed_path", "configured_path", "configured_key", "other_id", "new_row",
+                                    "userinfo", "query", "key_in_url", "ambiguous"])
+def test_legacy_wrong_confirmation_or_incompatible_target_is_unsent(env, capsys, monkeypatch, change):
+    target = {**TARGET, "base_url": "https://openrouter.ai/api/v1//"}
+    row = legacy_attempt(env, target)
+    expected = cost.binding_for_target(target)["endpoint"] + "generation"
+    if change == "typed_path":
+        expected = expected.replace("//generation", "/generation")
+    elif change == "configured_path":
+        target = {**target, "base_url": "https://openrouter.ai/sibling/"}
+    elif change == "configured_key":
+        target = {**target, "api_key": "synthetic-rotated-key"}
+    elif change == "other_id":
+        row = {**row, "attempt_id": "not-this-attempt"}
+    elif change == "new_row":
+        row = attempt(env, binding=cost.binding_for_target(target), task="peer")
+    elif change == "userinfo":
+        target = {**target, "base_url": "https://secret@openrouter.ai/api/v1//"}
+    elif change == "query":
+        target = {**target, "base_url": target["base_url"] + "?token=secret"}
+    elif change == "key_in_url":
+        target = {**target, "base_url": "https://router.example/test-original-key/"}
+        row = legacy_attempt(env, target, task="peer")
+        expected = target["base_url"] + "generation"
+    elif change == "ambiguous":
+        monkeypatch.setattr(command, "_saved_settings", lambda: {"OUROBOROS_CONNECTIONS": [
+            {"kind": "openrouter", "name": "credits", "api_key": TARGET["api_key"]}]})
+    monkeypatch.setattr(command, "_target", lambda: target)
+    code, result = invoke(env, row, capsys, "--fetch", "--confirm-legacy-endpoint", expected)
+    assert code == 1 and result["status"] == {
+        "other_id": "attempt_not_found", "typed_path": "legacy_endpoint_confirmation_mismatch",
+        "new_row": "legacy_endpoint_not_applicable",
+    }.get(change, "legacy_endpoint_unverified")
+    assert "secret" not in str(result) and TARGET["api_key"] not in str(result)
+    if change != "other_id":
+        assert current(env, row["attempt_id"]) == row
+
+
+def test_confirmation_without_explicit_fetch_or_single_attempt_is_refused(env, capsys):
+    row, peer = legacy_attempt(env), legacy_attempt(env, task="peer")
+    confirmation = ["--confirm-legacy-endpoint", "https://router.example/api/v1/generation"]
+    for flags in (confirmation, ["--fetch", "--attempt-id", peer["attempt_id"], *confirmation],
+                  ["--fetch", "--attempt-id", row["attempt_id"], *confirmation]):
+        with pytest.raises(SystemExit) as stopped:
+            invoke(env, row, capsys, *flags)
+        assert stopped.value.code == 2
+    assert current(env, row["attempt_id"]) == row and current(env, peer["attempt_id"]) == peer
+
+
+@pytest.mark.parametrize(("status", "expected"), [(0, "transport_error"), (302, "http_error"), (200, "id_mismatch")])
+def test_legacy_nonprice_observation_retains_exact_target_without_future_permission(env, capsys, monkeypatch,
+                                                                                   status, expected):
+    row = legacy_attempt(env)
+    recipient = TARGET["base_url"] + "/generation"
+    calls = []
+
+    def get(url, **kwargs):
+        calls.append(url)
+        assert kwargs["follow_redirects"] is False
+        if status == 0:
+            raise httpx.ConnectError("synthetic failure")
+        return httpx.Response(status, headers={"location": "https://other.example/generation"},
+                              json={"data": {"id": "wrong", "total_cost": 0.125}})
+
+    monkeypatch.setattr("httpx.get", get)
+    assert invoke(env, row, capsys, "--fetch", "--apply", "--confirm-legacy-endpoint", recipient)[1]["status"] == expected
+    assert cost.read_retained_receipt(env, row) is None
+    _, retained, _ = cost.read_call_payload(env, task_id=row["task_id"], call_id=cost._call_id(row["attempt_id"], price=False))
+    evidence = cost.read_blob_ref(env, retained["evidence_ref"])
+    assert evidence["endpoint"] == row["provider_receipt_binding"]["endpoint"]
+    assert evidence["legacy_lookup"] == {"recipient": recipient, "confirmed_recipient": recipient}
+    assert invoke(env, row, capsys, "--fetch")[1]["status"] == "legacy_endpoint_unverified"
+    assert invoke(env, row, capsys, "--apply")[1]["status"] == "receipt_unavailable"
+    assert calls == [recipient] and current(env, row["attempt_id"]) == row
+
+
+@pytest.mark.parametrize("base", [
+    "https://account:synthetic@openrouter.ai/api/v1", "https://openrouter.ai/api/v1?token=synthetic",
+    "https://openrouter.ai/api/v1#synthetic", "https://openrouter.ai:bad/api/v1", "",
+])
+def test_invalid_base_cannot_bind_a_receipt_or_alias_empty_public_capability(base):
+    from ouroboros.openrouter_attribution import INVALID_OPENROUTER_API_BASE, openrouter_capability_base_url
+
+    assert cost.binding_for_target({**TARGET, "base_url": base}) is None
+    assert openrouter_capability_base_url(base) == INVALID_OPENROUTER_API_BASE
 
 
 @pytest.mark.parametrize(("status", "payload", "expected"), [
@@ -197,7 +398,7 @@ def test_fetch_is_one_explicit_get_and_does_not_imply_apply(env, capsys, monkeyp
 ])
 def test_fetch_apply_real_consumer_outcomes(env, capsys, monkeypatch, status, payload, expected):
     row = attempt(env, state="unresolved")
-    monkeypatch.setattr("requests.get", lambda *a, **k: SimpleNamespace(
+    monkeypatch.setattr("httpx.get", lambda *a, **k: SimpleNamespace(
         status_code=status, headers={"Retry-After": "3600"}, json=lambda: payload, close=lambda: None))
     code, result = invoke(env, row, capsys, "--fetch", "--apply")
     assert result["status"] == expected
@@ -221,7 +422,7 @@ def test_a_receipt_prices_what_the_reply_consumed_and_never_zeroes_a_byok_amount
     the provider-billed share: the reply's own consumed rule applies, so a receipt neither
     refines a BYOK row to $0 nor doubles an ordinary one (whose upstream repeats the charge)."""
     row = attempt(env)  # settled at a non-final $2.00 estimate: refinable by a receipt
-    monkeypatch.setattr("requests.get", lambda *a, **k: SimpleNamespace(
+    monkeypatch.setattr("httpx.get", lambda *a, **k: SimpleNamespace(
         status_code=200, headers={}, close=lambda: None,
         json=lambda: {"data": {"id": "generation-selected", **data}}))
     code, result = invoke(env, row, capsys, "--fetch", "--apply")
@@ -285,7 +486,7 @@ def test_real_system_probe_scope_can_fetch_then_apply(env, capsys, monkeypatch, 
         return SimpleNamespace(status_code=200, headers={}, close=lambda: None,
                                json=lambda: {"data": {"id": "generation-probe", "total_cost": price}})
 
-    monkeypatch.setattr("requests.get", get)
+    monkeypatch.setattr("httpx.get", get)
     code, fetched = invoke(env, row, capsys, "--fetch")
     assert code == 0 and fetched["status"] == "retained", fetched
     assert current(env, row["attempt_id"]) == row
@@ -481,7 +682,7 @@ def test_terminal_author_with_live_review_operation_blocks_until_review_finishes
 
 def test_retention_failure_never_applies_money(env, capsys, monkeypatch):
     row = attempt(env)
-    monkeypatch.setattr("requests.get", lambda *a, **k: SimpleNamespace(
+    monkeypatch.setattr("httpx.get", lambda *a, **k: SimpleNamespace(
         status_code=200, headers={}, json=lambda: {"data": {"id": "generation-selected", "total_cost": 1}},
         close=lambda: None))
     monkeypatch.setattr(cost, "write_blob", lambda *a, **k: (_ for _ in ()).throw(OSError("synthetic full disk")))
@@ -518,3 +719,30 @@ def test_ledger_projection_restart_and_export_reimport(env, capsys):
         assert restored[key] == final[key]
     assert usage.usage_breakdown(env)["physical_calls"] == before_calls
     assert invoke(env, row, capsys, "--apply")[1]["status"] == "duplicate"
+
+
+def test_a_receipt_whose_evidence_cannot_be_located_now_is_neither_valid_nor_invalid(env, capsys, monkeypatch):
+    """A retained receipt whose evidence bytes cannot be located now (``EvidenceUnavailable``: the packs
+    catalog cannot answer) is no invalid receipt: the explicit command reports that typed failure and changes
+    nothing, and once the evidence is readable the same receipt applies."""
+    from ouroboros import evidence_packs
+
+    row = attempt(env)
+    retained = receipt(env, row, 0.25)
+    real = evidence_packs.blob_bytes
+
+    def unlocatable(root, ref, **kwargs):
+        if ref.get("sha256") == retained["evidence_ref"]["sha256"]:
+            raise evidence_packs.EvidenceUnavailable(
+                "evidence_unavailable: the packs catalog cannot answer now", reason="busy")
+        return real(root, ref, **kwargs)
+
+    with monkeypatch.context() as busy:
+        busy.setattr(evidence_packs, "blob_bytes", unlocatable)
+        with pytest.raises(evidence_packs.EvidenceUnavailable):
+            cost.validate_retained_receipt(env, row["attempt_id"], retained)
+        code, applied = invoke(env, row, capsys, "--apply")
+    assert code == 1 and applied["status"] == "error" and applied["error_type"] == "EvidenceUnavailable", applied
+    assert current(env, row["attempt_id"]) == row
+    code, applied = invoke(env, row, capsys, "--apply")
+    assert code == 0 and applied["status"] == "applied", applied

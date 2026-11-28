@@ -139,6 +139,102 @@ def test_a_follow_up_of_a_run_without_owner_words_claims_none(tmp_path):
     assert "task_owner_words" not in project_main_task_authority(schedules._task_from_schedule(record))
 
 
+_SEEDS, _BEDS = "c" * 64, "a" * 64
+
+
+def _drafted(corpus, *, text="Check the seed totals.", ref=None):
+    """A drafted start's task as its first request projects it: the origin ref and its recorded words at the top
+    level, the drafter's carried corpus under ``metadata``. ``ref``: the origin the door stamped (the selected
+    message by default, with its row key)."""
+    ref = {"chat_id": 1, "client_message_id": "owner-seeds", "ts": "2026-11-20T10:02:00+00:00",
+           "text_sha256": "e" * 64, "row_sha256": _SEEDS} if ref is None else ref
+    return {"id": "totals", "text": "Check the totals", "origin_message_ref": ref,
+            **({"origin_message_text": text} if text else {}),
+            "metadata": {"objective_author": {"kind": "task", "task_id": "root-1"}, "owner_corpus": corpus}}
+
+
+def _shown(task):
+    from ouroboros.main_context_authority import project_main_task_authority
+
+    return project_main_task_authority(task).get("task_owner_words", {}).get("rows", [])
+
+
+def test_the_first_request_folds_the_opening_by_identity_and_keeps_every_neighbour():
+    """The selected message (seed totals, with its file) opens the work; the garden-beds message, a later one that
+    says the same sentence again, and one that carried only a photo ride beside it. The projection shows the
+    opening once, as ``task_authority_origin``; the three neighbours stay whole in ``task_owner_words``, each under
+    its own source, time and identity, their files named and not given. The stored corpus is not rewritten."""
+    from ouroboros.main_context_authority import project_main_task_authority
+    from ouroboros.owner_relay import NOT_GIVEN
+
+    seeds = {"source": "origin_message", "content": "Check the seed totals.", "chat_id": "1", "ts": "2026-11-20T10:02:00+00:00",
+             "client_message_id": "owner-seeds", "row_sha256": _SEEDS, "attachments": [{"name": "seed-counts.csv", "size": 41}]}
+    beds = {"source": "origin_message", "content": "Plan the garden beds.", "chat_id": "1", "ts": "2026-11-20T10:01:00+00:00",
+            "client_message_id": "owner-beds", "row_sha256": _BEDS, "attachments": [{"name": "garden-beds.txt", "size": 12}]}
+    again = {"source": "owner_mailbox", "content": "Check the seed totals.", "chat_id": "1", "carried": True,
+             "ts": "2026-11-20T10:07:00+00:00", "client_message_id": "owner-again", "row_sha256": "b" * 64}
+    photo = {"source": "owner_mailbox", "content": "", "chat_id": "1", "ts": "2026-11-20T10:09:00+00:00", "carried": True,
+             "client_message_id": "owner-photo", "row_sha256": "d" * 64, "attachments": [{"name": "plot.jpg", "size": 7}]}
+    task = _drafted([seeds, beds, again, photo])
+    projection = project_main_task_authority(task)
+    assert projection["task_authority_origin"]["text"] == "Check the seed totals.", "the opening's words, once"
+    rows = projection["task_owner_words"]["rows"]
+    assert [(row["client_message_id"], row["source"], row["ts"], row["content"]) for row in rows] == [
+        ("owner-beds", "origin_message", "2026-11-20T10:01:00+00:00", "Plan the garden beds."),
+        ("owner-again", "owner_mailbox", "2026-11-20T10:07:00+00:00", "Check the seed totals."),
+        ("owner-photo", "owner_mailbox", "2026-11-20T10:09:00+00:00", "")], "equal words are not one message"
+    assert all(ref["staged"].startswith(NOT_GIVEN) for row in rows for ref in row.get("attachments") or [])
+    assert [ref["name"] for ref in rows[0]["attachments"]] == ["garden-beds.txt"]
+    assert [ref["name"] for ref in rows[2]["attachments"]] == ["plot.jpg"], "a row of files alone keeps them named"
+    assert all("staged" not in ref for row in task["metadata"]["owner_corpus"] for ref in row.get("attachments") or [])
+    # The same opening carried twice is one row: its repeat folds with it, and nothing else does.
+    assert [row["client_message_id"] for row in _shown(_drafted([seeds, dict(seeds), beds]))] == ["owner-beds"]
+
+
+def test_an_opening_that_carried_only_a_file_folds_and_one_whose_words_are_not_shown_stays():
+    """A file-only opening has no words to show beside its ref, and its file is the work's own: it folds. An opening
+    the task records no words for is not shown by ``task_authority_origin``, so its carried row keeps them."""
+    only_file = {"source": "origin_message", "content": "", "chat_id": "1", "client_message_id": "owner-seeds",
+                 "row_sha256": _SEEDS, "attachments": [{"name": "seed-counts.csv", "size": 41}]}
+    assert _shown(_drafted([only_file], text="[file: seed-counts.csv]")) == []
+    worded = {**only_file, "content": "Check the seed totals."}
+    assert [row["content"] for row in _shown(_drafted([worded], text=""))] == ["Check the seed totals."]
+    assert all("staged" not in ref for row in _shown(_drafted([worded], text="")) for ref in row["attachments"]), (
+        "the opening's own file is this work's: never marked as not given")
+
+
+def test_an_older_record_keeps_its_known_opening_folded_and_an_untold_relation_whole():
+    """Records written before row keys: the opening named by its room and client id folds as before, and so does
+    the first row a record kept with no identity at all. A carried row with no identity that only says the same
+    words has no relation the record can tell: it stays, under its own source."""
+    old_ref = {"chat_id": 1, "client_message_id": "owner-seeds", "ts": "2026-10-01T09:00:00+00:00", "text_sha256": "e" * 64}
+    by_client = {"source": "origin_message", "content": "Check the seed totals.", "chat_id": "1", "client_message_id": "owner-seeds"}
+    follow = {"source": "owner_mailbox", "content": "And keep the finance export.", "msg_id": "mail-1"}
+    assert [row["content"] for row in _shown(_drafted([by_client, follow], ref=old_ref))] == ["And keep the finance export."]
+    for first in ({"source": "origin_message", "content": "Check the seed totals."},
+                  {"source": "initial_user", "content": "Check the seed totals."}):
+        assert [row["content"] for row in _shown(_drafted([first, follow], ref=old_ref))] == ["And keep the finance export."]
+    untold = {"source": "initial_user", "content": "Check the seed totals.", "carried": True}
+    assert [(row["source"], row["content"]) for row in _shown(_drafted([by_client, untold], ref=old_ref))] == [
+        ("initial_user", "Check the seed totals.")]
+    # The older stamp names a time too: the same sentence sent again under the same client id is another message.
+    later = {**by_client, "ts": "2026-10-01T09:05:00+00:00"}
+    assert [row["ts"] for row in _shown(_drafted([by_client, later], ref=old_ref))] == ["2026-10-01T09:05:00+00:00"]
+
+
+def test_a_row_key_only_one_side_names_tells_no_opening():
+    """The fold needs the identity the record holds, never one it could guess: when the origin names its physical row
+    and a carried row names only the room and client id, or the row names a key the older stamp lacks, the record
+    does not tell they are one row. The row stays whole beside the origin, with its own source and words."""
+    by_client = {"source": "owner_mailbox", "content": "Check the seed totals.", "chat_id": "1", "client_message_id": "owner-seeds"}
+    assert [(row["source"], row["content"]) for row in _shown(_drafted([by_client]))] == [
+        ("owner_mailbox", "Check the seed totals.")]
+    old_ref = {"chat_id": 1, "client_message_id": "owner-seeds", "ts": "2026-10-01T09:00:00+00:00", "text_sha256": "e" * 64}
+    keyed = {**by_client, "row_sha256": _SEEDS}
+    assert [row["row_sha256"] for row in _shown(_drafted([keyed], ref=old_ref))] == [_SEEDS]
+    assert _shown(_drafted([keyed])) == [], "the same key on both sides is the opening, shown once"
+
+
 def test_one_list_names_my_humans_corpus_labels_for_every_reader(tmp_path):
     from ouroboros.owner_continue import CORPUS_INITIAL_SOURCES, CORPUS_OWNER_SOURCES
     from ouroboros.tools.control_routing import _attach_drafted_objective
@@ -213,6 +309,122 @@ def test_a_root_hands_on_the_words_it_carries_beside_its_own(tmp_path):
     assert [row["text"] for row in governing_words_for_schedule(ctx)[FIELD]] == ["The original ask.", "A newer word."]
 
 
+def test_a_direct_reply_stands_in_the_words_a_helper_is_handed_as_context_that_went_to_its_work(tmp_path):
+    """A work's held rows by their standing: an ordinary delivery and a row the host carried to it address it. My human's
+    direct Reply to it is its own to answer; the host carries it to its tree as context (``member_carriage``), as it does a
+    row held for another work or already answered by the room. The words a helper is handed by value keep the Reply whole,
+    with its source, time, reference and files, under the standing its carried copy has (``went to <work>``): only the
+    rows addressed to the tree stay orders, and a helper's own helper inherits that standing as it is."""
+    from ouroboros.owner_mailbox import passive_carriage
+    from ouroboros.owner_relay import ROUTED_BY_HEAD, owner_row_address, owner_row_identity
+    from ouroboros.owner_words import ABSENT_FIELD, ROOM_FIELD, work_words
+
+    file = {"upload": "0" * 32 + "_regions.txt", "name": "regions.txt", "mime": "text/plain", "kind": "file", "size": 16,
+            "sha256": "a" * 64}
+    standing = {"ordinary": None, "carried": {"from": "root-0", "went_to": ""},
+                "reply": {"went_to": "", "work_reply": True},
+                "elsewhere": {"went_to": "other-root", "context_only": True},
+                "answered": {"went_to": ROUTED_BY_HEAD, "handled_by_source_room": True}}
+    held, digests, addresses = {}, {}, {}
+    for index, (name, fact) in enumerate(standing.items()):
+        row = {"chat_id": 1, "direction": "in", "ts": f"2026-11-23T10:0{index}:00+00:00", "text": f"words {name}",
+               "client_message_id": f"held-{name}", **({"carried": fact} if fact is not None else {}),
+               **({"attachments": [dict(file)]} if name == "reply" else {})}
+        addresses[name], digests[name] = owner_row_address(row), owner_row_identity(row)["row_sha256"]
+        held[addresses[name]] = row
+    ctx = _owner_root(tmp_path)
+    ctx._owner_directives, ctx._held_owner_messages = [], held
+    field = governing_words_for_schedule(ctx)[FIELD]
+    assert [(row["text"], row["carrier"]) for row in field] == [
+        ("words ordinary", "held"), ("words carried", "held"), ("words reply", "went to root-1")]
+    assert passive_carriage(ctx) == {digests["reply"]: ("root-1", addresses["reply"])}, \
+        "only the Reply this work answers: not a row that went elsewhere, nor one the room already answered"
+    assert passive_carriage(SimpleNamespace(task_id="t", _held_owner_messages={"x": "no row"})) == {}
+    [own] = [row for row in work_words(ctx)[0] if row["text"] == "words reply"]
+    reply = field[2]
+    assert own["carrier"] == "held", "the work it is addressed to still holds it as its own"
+    kept = ("text", "source", "task_id", "ts", "ref", "row_sha256")
+    assert {key: reply[key] for key in kept} == {key: own[key] for key in kept}, "the same words, source, time and identity"
+    assert (reply["attachments"][0]["name"], reply["attachments"][0]["sha256"]) == ("regions.txt", "a" * 64)
+    assert reply["attachments"][0]["staged"].startswith("not given to this work: owner_source='row:1@")
+    assert "staged" not in held[addresses["reply"]]["attachments"][0], "the work's own held row is never marked"
+    session = governing_words_for_schedule(ctx, session=True)  # an external session's work order is handed the same words
+    assert session[FIELD] == field and ROOM_FIELD in session
+    child = _owner_root(tmp_path, {FIELD: field})
+    child.task_id, child.task_metadata["delegation_role"] = "child-1", "subagent"
+    assert governing_words_for_schedule(child)[FIELD] == field, "a helper's own helper: the same standing, never an order"
+    alone = _owner_root(tmp_path)
+    alone._owner_directives, alone._held_owner_messages = [], {addresses["reply"]: held[addresses["reply"]]}
+    facts = governing_words_for_schedule(alone)
+    assert [row["carrier"] for row in facts[FIELD]] == ["went to root-1"] and ABSENT_FIELD not in facts
+
+
+def test_a_helper_hands_on_only_the_replys_passive_copy_its_own_trees_root_carried_to_it(tmp_path):
+    """The passive copy of a Reply that a helper holds is handed to its own helper as it is (``went to <work>``) when the
+    host's stamp names the root of its tree: the teller (``from``), which a retry of that root keeps, or the work it went
+    to. Nothing else is: another root's observer copy, a stamped copy of another tree, a row that merely went to its root
+    without the passive fact, nor one the room already answered. A handed copy keeps the writer's kind the root's record
+    holds of my human's chat row (``owner_text``); a copy no attested chat row of my human's proves is never typed: a
+    corpus rebuild is handed without a kind, another author's note is not handed at all."""
+    from ouroboros.dialogue_provenance import recorded_author
+    from ouroboros.owner_mailbox import passive_carriage
+    from ouroboros.owner_relay import ROUTED_BY_HEAD, owner_row_address
+
+    standing = {"tree": {"from": "root-1", "went_to": "root-1", "context_only": True},
+                "retry": {"from": "root-1", "went_to": "root-1b", "context_only": True},
+                "unstamped": {"went_to": "root-1", "context_only": True},
+                "observer": {"from": "", "went_to": "other-root", "context_only": True},
+                "other-tree": {"from": "other-root", "went_to": "other-root", "context_only": True},
+                "plain": {"from": "root-1", "went_to": "root-1"},
+                "answered": {"from": "root-1", "went_to": ROUTED_BY_HEAD, "handled_by_source_room": True}}
+    held, addresses = {}, {}
+    for index, (name, fact) in enumerate(standing.items()):
+        row = {"chat_id": 1, "direction": "in", "ts": f"2026-11-23T10:0{index}:00+00:00", "text": f"words {name}",
+               "client_message_id": f"copy-{name}", "carried": {**fact, "at": "2026-11-23T11:00:00+00:00"}}
+        addresses[name], held[owner_row_address(row)] = owner_row_address(row), row
+    helper = _owner_root(tmp_path, {"delegation_role": "subagent"})
+    helper.task_id, helper._owner_directives, helper._held_owner_messages = "child-1", [], held
+    kept = {name for name, address in addresses.items() if address in {a for _went, a in passive_carriage(helper).values()}}
+    assert kept == {"tree", "retry", "unstamped"}
+    handed = governing_words_for_schedule(helper)[FIELD]
+    assert [(row["text"], row["carrier"], row["task_id"]) for row in handed] == [
+        ("words tree", "went to root-1", "root-1"), ("words retry", "went to root-1b", "root-1b"),
+        ("words unstamped", "went to root-1", "root-1")], "each stands under the work its copy went to"
+    assert [row.get("mail_kind") for row in handed] == ["owner_text"] * 3, "the kind the root's record holds of the row"
+    unproved = {name: {**held[addresses["tree"]], "text": f"words {name}", "client_message_id": f"copy-{name}", **extra}
+                for name, extra in (("rebuilt", {"_owner_corpus_rebuilt": True}),
+                                    ("agent", {"declared_author": recorded_author("Build bot")}))}
+    helper._held_owner_messages = {**held, **{owner_row_address(row): row for row in unproved.values()}}
+    kinds = {row["text"]: row.get("mail_kind") for row in governing_words_for_schedule(helper)[FIELD]}
+    assert (kinds["words tree"], kinds["words rebuilt"], "words agent" in kinds) == ("owner_text", None, False), \
+        "only a chat row of my human's is typed: a rebuild stays untyped, another author's note is never handed"
+    helper._held_owner_messages = held
+    helper.task_metadata["root_task_id"] = "other-root"  # the same copies held under another root: only its own stand
+    assert {row["text"] for row in governing_words_for_schedule(helper)[FIELD]} == {"words observer", "words other-tree"}
+    bare = SimpleNamespace(task_id="", task_metadata={}, _held_owner_messages=held)
+    assert passive_carriage(bare) == {}, "a work that names no root has no tree whose stamp could match an empty teller"
+
+
+@pytest.mark.parametrize("standing", ["held", "went to root-1"])
+def test_safety_never_reads_a_field_row_that_went_to_another_work_nor_pairs_its_reply_target_with_a_neighbour(tmp_path, standing):
+    """The Safety check reads the rows addressed to this work (``reaches``): a field row in the standing of a Reply to the
+    root is no permission of its helper's, and the message it replied to goes with it, never onto the row before or
+    after. The same rows with the Reply addressed (``held``) are listed whole with that message."""
+    from ouroboros.owner_words import safety_sources
+
+    def row(text, ref, *, carrier="held", **extra):
+        return {"text": text, "source": "owner_mailbox", "carrier": carrier, "task_id": "root-1", "ts": "", "ref": ref, **extra}
+
+    target = {"text": "Which regions?", "source": REPLY_TARGET, "carrier": "ctx", "task_id": "root-1", "ts": "",
+              "ref": "row:1@2026-11-23T09:00:00+00:00#0123456789ab", "author": "Ouroboros"}
+    rows = [row("Before", "chat 1 / before"), row("Use the smaller set.", "chat 1 / reply", carrier=standing), target,
+            row("After", "chat 1 / after")]
+    listed = safety_sources(_owner_root(tmp_path, {FIELD: rows}))
+    named = {item["content"]: item for item in listed}
+    assert set(named) == {"Before", "After", *(["Use the smaller set."] if standing == "held" else [])}
+    assert [item["content"] for item in listed if "reply_to" in item] == (["Use the smaller set."] if standing == "held" else [])
+
+
 @pytest.fixture(params=["live_call", "initial_user", "confirmed_owner_place"])
 def cited_door(tmp_path, monkeypatch, request):
     from ouroboros.owner_words import PLACE_CONFIRMED
@@ -282,3 +494,60 @@ def test_a_model_start_carries_spoken_words_only_on_the_lead_and_keeps_typed_own
     assert (LONG in owner_words_text(seeded, audience="reviewer")) is not spoken
     if not spoken:
         assert all(row["content"] == LONG for row in event["owner_corpus"])
+
+
+@pytest.mark.parametrize("cited_door", ["owner_press"], indirect=True)
+@pytest.mark.parametrize("door", ["start", "model", "schedule", "update"])
+def test_a_wake_can_cite_the_whole_pressed_choice_for_owner_work(cited_door, door):
+    from ouroboros.consciousness_wake import wake_task_metadata
+    from ouroboros.owner_words import answered_card_reply, owner_words_contain
+    from ouroboros.tools import control_routing, followup
+    from supervisor import queue as schedules
+
+    ctx, events, _ = cited_door
+    ctx.task_metadata.update(wake_task_metadata("act", "heartbeat"))
+    label = "Catalogue the blue reeds"
+    card = {"quiz_id": "marsh-card", "question": "Which work?", "options": [label], "answered_index": 0}
+    ctx._owner_directives = [{"source": "owner_press", "content": "1. " + label, "quiz_id": card["quiz_id"],
+                              "source_task_id": "marsh-keeper", "msg_id": "marsh-answer",
+                              "reply_to": answered_card_reply(card, "marsh-keeper")}]
+    when = "2040-05-01T00:00:00+00:00"
+    if door == "update":
+        assert followup._handle_schedule_followup(ctx, relation="independent", objective="Read the marsh log",
+                                                  run_at=when).startswith("FOLLOWUP_SCHEDULED")
+    before = schedules.list_scheduled_tasks(ctx.drive_root)["tasks"]
+    def choose(cite):
+        if door in ("start", "model"):
+            return control_routing._start_task(ctx, "Catalogue the reeds", title="Marsh catalogue",
+                                               model="vendor/example" if door == "model" else "", owner_words=cite)
+        if door == "schedule":
+            return followup._handle_schedule_followup(ctx, relation="independent", objective="Catalogue the reeds",
+                                                      run_at=when, owner_words=cite)
+        return followup._manage_schedules(ctx, action="update", schedule_id=before[0]["id"],
+                                          objective="Catalogue the reeds", reason="The owner chose a card", owner_words=cite)
+
+    assert "OWNER_WORDS_UNVERIFIED" in choose("blue reeds") and not events
+    assert schedules.list_scheduled_tasks(ctx.drive_root)["tasks"] == before
+    assert "OWNER_WORDS_UNVERIFIED" not in choose(label)
+    if events:
+        event = events[0]
+        kind, meta, corpus = event["work_kind"], event.get("metadata", {}), event["owner_corpus"]
+    else:
+        [saved] = schedules.list_scheduled_tasks(ctx.drive_root)["tasks"]
+        kind, meta = saved["writer_kind"], saved["task"]["metadata"]
+        corpus = meta["owner_corpus"]
+    assert any(row.get("source") == "owner_press" and row.get("cited") == label and row.get("msg_id") == "marsh-answer"
+               for row in corpus)
+    if door == "model":
+        assert meta["lead"]["source"] == "owner_press" and meta["lead"]["cited"] == label
+    assert kind == "owner"
+    assert not owner_words_contain(ctx, label)
+
+
+def test_the_model_and_work_tools_describe_both_allowed_owner_bases():
+    from ouroboros.tools import control, followup
+
+    entries = {entry.name: entry.schema for entry in [*control.get_tools(), *followup.get_tools()]}
+    for name in ("start_task", "switch_model", "schedule_followup", "manage_schedules"):
+        description = entries[name]["parameters"]["properties"]["owner_words"]["description"]
+        assert "verbatim" in description and "complete label" in description and "press" in description

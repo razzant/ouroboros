@@ -151,6 +151,14 @@ def test_task_status_stays_factual_in_main_and_project_chat(
         )
 
     def assert_card_geometry(page, scope_selector, task_ids):
+        # A finished subagent folds into its finished, collapsed root's Details (owner 09.11 A, DESIGN line
+        # "under a finished, collapsed root a finished subagent folds away"): open the root to measure it.
+        for task_id in task_ids:
+            card = page.locator(f'{scope_selector} .chat-live-card[data-task-id="{task_id}"]')
+            if card.evaluate("node => node.getClientRects().length") == 0:
+                root = card.locator("xpath=ancestor::*[contains(concat(' ', normalize-space(@class), ' '), ' chat-live-card ')][1]")
+                root.locator(":scope > [data-live-summary-button] [data-live-disclosure]").click()
+                card.wait_for(state="visible")
         geometry = page.evaluate(
             """({scopeSelector, taskIds}) => {
                 const scope = document.querySelector(scopeSelector);
@@ -243,6 +251,25 @@ def test_task_status_stays_factual_in_main_and_project_chat(
             "subagent_role": "route-checker",
             "content": "Child checks the delegated route",
             "status": "scheduled",
+            "ts": "2026-08-24T12:00:01+00:00",
+        })
+        # A nested card says its own member's state (#3929): a scheduled row alone proves no current phase, so the
+        # child is Working once the host reports it running, as the worker's own host frame does.
+        emit(page, {
+            "type": "chat",
+            "role": "system",
+            "system_type": "host_progress",
+            "narration": False,
+            "is_progress": True,
+            "chat_id": chat_id,
+            "task_id": child_id,
+            "delegation_role": "subagent",
+            "subagent_event": "running",
+            "subagent_task_id": child_id,
+            "parent_task_id": continuing_root,
+            "root_task_id": continuing_root,
+            "subagent_role": "route-checker",
+            "content": "Child checks the delegated route",
             "ts": "2026-08-24T12:00:01+00:00",
         })
 
@@ -539,9 +566,12 @@ def test_history_replay_keeps_finalizing_and_finishes_bare_final(
             try:
                 page.route(
                     "**/api/chat/history*",
+                    # The page reads only history that names its document's data profile (api_client.js
+                    # `chatHistory`): the serving host's own answer to this read says which.
                     lambda route: route.fulfill(
                         content_type="application/json",
-                        body=json.dumps({"messages": messages}),
+                        body=json.dumps({"messages": messages,
+                                         "profile_scope": route.fetch().json().get("profile_scope", "")}),
                     ),
                 )
                 page.goto(

@@ -1,9 +1,10 @@
 import { tr, fmt } from './i18n.js';
 import { shortName } from './chat_model_routes.js';
+import { parseModelSource } from './route_editor_primitives.js';
 import { taskPresentation } from './log_events.js';
 import { taskCostMeta } from './chat_activity.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
-import { formatUsd } from './storage_format.js';
+import { formatLimitUsd, formatUsd, number } from './storage_format.js';
 
 /** The same account stamp on wake and delivery rows; account names remain authored. */
 export function sendsAsHtml(sender) {
@@ -73,6 +74,13 @@ export const CHECK_CHIPS = Object.freeze({
 });
 
 export const placeStateOf = (value) => PLACE_STATES.find((state) => state.value === value) || null;
+/** No kind is checked under "What calls it here". Then no event starts a new conversation at once, yet a conversation
+ *  that already has live work can still wake its author (`place_intake.author_hears`, `offer_arrival`): the words of
+ *  such a place state the setting and promise neither a wake nor silence. A bot check alone is a checked kind; Paused
+ *  and consciousness off say their own. */
+export const noKindChecked = (place) => !place?.wakes?.length;
+/** Active's note while no kind is checked: what calls it is said once, under "What calls it here". */
+export const ACTIVE_UNCHECKED_NOTE = 'Lives here: listens, speaks and acts.';
 export const safetyLevelOf = (value) => SAFETY_LEVELS.find((level) => level.value === value) || null;
 
 /** «a», «a and b», «a, b and c». */
@@ -124,17 +132,26 @@ export const placeService = (place) => String(place.serviceLabel || place.provid
 const MODEL_ALIASES = Object.freeze({ main: ['places.model.main', 'Main'], light: ['places.model.light', 'Light'] });
 export const isModelAlias = (value) => Object.hasOwn(MODEL_ALIASES, String(value || ''));
 export const placeModelWord = (value) => (isModelAlias(value) ? tr(...MODEL_ALIASES[value]) : shortName({ model: String(value || '') }));
+/** The model consciousness thinks with, from the route its server publishes (`model_route` of GET /api/consciousness:
+ *  `{value, layer, local}`), in the words Costs and the Consciousness tab share: a local route is `Local model`
+ *  whatever name its slot holds, a route that follows Main says so; '' when the read does not say. */
+export function modelRouteWords(route) {
+    if (!route?.value) return '';
+    const name = route.local ? tr('consciousness.model.local', 'Local model') : parseModelSource(route.value).model || route.value;
+    return route.layer === 'main' ? fmt('{model} (Main model)', { model: name }) : name;
+}
 /** What an empty Model field of a place uses, from its `model_route` and its circle as last read (a circle's model
  *  edit does not revise its places' rows): `{circle, model}`, `circle` empty for the consciousness model and `model`
- *  empty when this read does not say which one that is. */
+ *  empty when this read does not say which one that is. A route on the local runtime is said as `Local model`. */
 export function inheritedModel(place, circle = null) {
     const route = place.modelRoute;
+    const routed = () => (route.local ? tr('consciousness.model.local', 'Local model') : placeModelWord(route.value));
     if (circle?.model) {
         // An alias is named by what it resolves to now, which only a place that inherits it carries.
-        const resolved = isModelAlias(circle.model) && route?.layer === 'circle' && route.value ? route.value : circle.model;
-        return { circle: circle.name, model: placeModelWord(resolved) };
+        const resolved = isModelAlias(circle.model) && route?.layer === 'circle' && route.value;
+        return { circle: circle.name, model: resolved ? routed() : placeModelWord(circle.model) };
     }
-    return { circle: '', model: route?.layer === 'consciousness' && route.value ? placeModelWord(route.value) : '' };
+    return { circle: '', model: route?.layer === 'consciousness' && route.value ? routed() : '' };
 }
 /** One title for a place's row and its sheet: its label without the service it is on and without its circle's own
  *  name; a whole-account place with nothing left takes the account's name from its connector's status; the service
@@ -175,34 +192,98 @@ export function placeScopeText(place) {
 /** A dollar amount as Costs writes it (grouped); an absent amount is the dash, never $0.00. */
 export const usdText = formatUsd;
 
-/** The money line of the chip's Shade and the Dashboard's headline card: «$1.50 of $20.00 in the last 24 hours»; a
- *  floor (≥) while some calls have no price; '' when either amount is unknown. */
+/** The money line of the chip's Shade and the Dashboard's headline card: «$2 of $15 in the last 24 hours», in the
+ *  limit's money; what it leaves out (calls without a known price, calls in progress) said after it, or "so far" while
+ *  only calls in progress may add more; '' when either amount is unknown. */
 export function allowanceText(snapshot) {
     const { spentUsd, dailyUsd } = snapshot;
     if (spentUsd === null || dailyUsd === null) return '';
-    const floor = snapshot.unknownUnmetered > 0 ? '≥ ' : '';
-    // Open accounting keeps "so far" (DESIGN): a call still open may add more, so even $0.00 is no final total.
-    const sofar = !floor && snapshot.allowanceOpenRows > 0 ? ' so far' : '';
+    // The money of the limit's card (storage_format.js `formatLimitUsd`), and what the number leaves out said after it
+    // in words, where a floor sign stood before it.
+    // Open accounting keeps "so far" (DESIGN): a call still open may add more, so even $0 is no final total. Beside calls
+    // without a known price it is named among what is not counted, in the words of the meter's note (costs.js).
+    const open = snapshot.allowanceOpenRows > 0;
+    const out = snapshot.unknownUnmetered > 0
+        ? `; ${number(snapshot.unknownUnmetered)} calls without a known price${open ? ' and calls in progress' : ''} are not counted` : '';
+    const sofar = !out && open ? ' so far' : '';
     const degraded = snapshot.integrityDegraded ? ' (ledger integrity degraded)' : '';
-    return `${floor}${formatUsd(spentUsd)}${sofar} of ${formatUsd(dailyUsd)} in the last 24 hours${degraded}`;
+    return `${formatLimitUsd(spentUsd, dailyUsd)}${sofar} of ${formatLimitUsd(dailyUsd, dailyUsd, 'limit')} in the last 24 hours${out}${degraded}`;
 }
 
-// The owner's move (DESIGN "Status marks", amber): consciousness stopped by its spending limit (new starts refused, or
-// its own wake held at the allowance it started with) or waiting for a first conversation. A failure is an outcome's
-// red dot, an unconfirmed outcome a ring, any other paused wake two bars, a due wake the still mark.
-const OWNER_MOVE = new Set(['allowance_exhausted', 'waiting_for_first_conversation']);
+// The owner's move (DESIGN "Status marks", amber): consciousness stopped by a spending limit (new starts refused by
+// its allowance, or its own wake held by a limit its records prove). A failure is an outcome's red dot, an unconfirmed
+// outcome or an unreadable owner chat a ring, a due wake the still mark. A held wake's own mark follows its cause.
+const OWNER_MOVE = new Set(['allowance_exhausted']);
 const FAILED = new Set(['wake_failed', 'wake_rejected', 'stopped']);
-const UNCONFIRMED = new Set(['wake_outcome_unknown', 'allowance_unknown']);
+const UNCONFIRMED = new Set(['wake_outcome_unknown', 'allowance_unknown', 'owner_chat_unknown']);
 const ALLOWANCE_HOLDS = new Set(['allowance', 'allowance_and_cap']);
+// Every limit the host proves held the wake: only the owner raises one, or ends the wake.
+const SPENDING_HOLDS = new Set([...ALLOWANCE_HOLDS, 'per_task_cap', 'launch_ceiling', 'total_budget', 'per_task_fence']);
+// The limits edited in Costs. A running work's own cap (per_task_cap) is raised in chat, and a fence of its own work
+// is that work's, so neither is a Costs step.
+const COSTS_HOLDS = new Set([...ALLOWANCE_HOLDS, 'launch_ceiling', 'total_budget']);
+// A held wake by its cause: a spending limit, or a stop of the app or Panic that only the owner's Resume releases, is
+// the owner's amber dot (DESIGN §4: Resume after a restart or Panic); the owner's or Ouroboros's Pause two bars; a
+// sleep that ends by itself and a wake only queued for a worker the still mark; a technical, unreadable or unproven
+// hold a ring.
+const OWNER_HOLDS = new Set([...SPENDING_HOLDS, 'restart', 'panic']);
+const HELD_MARKS = Object.freeze({ owner: 'pause', sleep: 'still', queued: 'still' });
+const PAUSED = ['task.phase.paused', 'Paused'];
+const HELD_WORDS = Object.freeze({ owner: PAUSED, sleep: ['task.phase.waiting', 'Waiting'],
+    queued: ['task.phase.queued', 'Queued'], technical: PAUSED, technical_resume: PAUSED });
 
-/** Whether its own wake is held, proven, at the allowance it started with (consciousness_view.hold_cause): the
+/** The task id of its own wake while it is held and consciousness is on, else '': the one wake the clock waits for,
+ *  whatever holds it (consciousness_hold.held_sentence says what). */
+export const heldWake = (snapshot) => (snapshot?.enabled === true && snapshot.status === 'wake_paused'
+    && snapshot.liveWakeHeld === true ? snapshot.liveWakeTaskId : '');
+
+/** Whether its own wake is held, proven, at the allowance it started with (consciousness_hold.hold_cause): the
  *  status word stays `wake_paused`; the cause is its own fact. */
-export const allowanceHold = (snapshot) => snapshot.enabled === true && snapshot.status === 'wake_paused'
-    && snapshot.liveWakeHeld === true && ALLOWANCE_HOLDS.has(snapshot.holdCause);
+export const allowanceHold = (snapshot) => Boolean(heldWake(snapshot)) && ALLOWANCE_HOLDS.has(snapshot.holdCause);
 
-/** Whether the next step is the allowance, edited in Costs: new starts refused by it, or a wake held at it. */
-export const allowanceMove = (snapshot) => snapshot.enabled === true
-    && (snapshot.status === 'allowance_exhausted' || allowanceHold(snapshot));
+/** The held wake's one mark (DESIGN "Status marks") and its status word, from the cause its records prove. */
+export function heldWakeState(snapshot) {
+    const cause = snapshot.holdCause;
+    if (OWNER_HOLDS.has(cause)) return { mark: { shape: 'dot', hue: 'owner' }, word: tr(...PAUSED) };
+    const [key, fallback] = HELD_WORDS[cause] || ['task.phase.unknown', 'State unknown'];
+    return { mark: { shape: HELD_MARKS[cause] || 'ring', hue: 'ink' }, word: tr(key, fallback) };
+}
+
+/** Whether the total budget has room now, from the accounting one `/api/state` body carries (`remaining_known_usd`;
+ *  the Resume door refuses only when nothing is left): `room` true or false with the line that says the next step, or
+ *  null with no line when the body does not say. A wake held by the total budget keeps its pause after a raise, so
+ *  this, not the pause's rail, decides whether raising it is still the step. */
+export function totalBudgetNow(accounting) {
+    const left = accounting && accounting.available !== false ? accounting.remaining_known_usd : null;
+    if (typeof left !== 'number' || !Number.isFinite(left)) return { room: null, words: '' };
+    return left > 0
+        ? { room: true, words: `The total budget has ${formatLimitUsd(left, accounting.limit_usd, 'left')} left now: Resume continues it.` }
+        : { room: false, words: 'The total budget has nothing left now: raise it in Costs, then Resume.' };
+}
+
+/** What Resume of a wake held at its daily share may add, as the host estimates it now
+ *  (`live_wake_hold.resume_additional_usd`, consciousness_api.js `holdAdditionalUsd`), in one action's money (`formatUsd`:
+ *  cents, a sub-cent amount in its own digits): an estimate until the press, never a ceiling, for the grant its answer
+ *  names may differ; none, or unknown. The total budget is its own limit beside the allowance and binds every send: what
+ *  it leaves of the room (`holdAvailableUsd`) is said beside it when that is less, and an empty total budget is not the
+ *  allowance spent. '' when the host gave no estimate; that proves nothing about a subsequent Resume. Costs and Main's
+ *  card say it in these words. */
+export function wakeResumeRoomWords(snapshot) {
+    const more = snapshot?.holdAdditionalUsd;
+    if (more === undefined) return '';
+    const now = snapshot.holdAvailableUsd;
+    let words = more === null ? 'unknown now' : more > 0 ? formatUsd(more) : 'none';
+    if (more === null && now === 0) words = 'none now, the total budget has nothing left';
+    else if (more > 0 && typeof now === 'number' && now < more) {
+        words += ` from the allowance, ${formatUsd(now)} available now because the total budget has less left`;
+    }
+    return `Estimated room on Resume: ${words}`;
+}
+
+/** Whether the next step is a limit edited in Costs: new starts refused by the allowance, or its own wake held by the
+ *  allowance, the limit it started with or the total budget. */
+export const costsMove = (snapshot) => snapshot.enabled === true
+    && (snapshot.status === 'allowance_exhausted' || (Boolean(heldWake(snapshot)) && COSTS_HOLDS.has(snapshot.holdCause)));
 
 /** The one status mark of a consciousness state, for the bar's chip and the Dashboard's headline alike; `owner` adds
  *  an owner's move the caller knows of (an Evolution campaign that waits for the owner). */
@@ -210,11 +291,14 @@ export function consciousnessMark(snapshot, { owner = false } = {}) {
     const off = snapshot.enabled === false;
     const unknown = snapshot.enabled === null;
     const status = snapshot.status;
-    if (owner || (!off && !unknown && (OWNER_MOVE.has(status) || allowanceHold(snapshot)))) return { shape: 'dot', hue: 'owner' };
+    const held = heldWake(snapshot) ? heldWakeState(snapshot).mark : null;
+    if (owner || (!off && !unknown && (OWNER_MOVE.has(status) || held?.hue === 'owner'))) return { shape: 'dot', hue: 'owner' };
+    if (held) return held;
     if (status === 'thinking') return { shape: 'moving', hue: 'ink' };
     if (off) return { shape: 'none', hue: 'ink' };
     if (FAILED.has(status)) return { shape: 'dot', hue: 'failed' };
     if (unknown || UNCONFIRMED.has(status)) return { shape: 'ring', hue: 'ink' };
+    // A wake that returned while paused or pausing (no wake held now) keeps the two bars.
     if (status === 'wake_paused') return { shape: 'pause', hue: 'ink' };
     return status === 'due' ? { shape: 'still', hue: 'ink' } : { shape: 'none', hue: 'ink' };
 }

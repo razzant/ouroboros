@@ -16,7 +16,7 @@ import os
 import pathlib
 import threading
 import uuid
-from typing import Any, Callable, Dict, List
+from typing import Any, Callable, Dict, List, Optional
 from ouroboros.consciousness_authority import apply_consciousness_authority
 from ouroboros.contracts.task_contract import build_task_contract, normalize_allowed_resources
 from ouroboros.dialogue_provenance import presence_metadata_binding, presence_metadata_relation
@@ -594,7 +594,9 @@ def _task_from_schedule(record: Dict[str, Any], *, task_id: str = "") -> Dict[st
     if is_note(record):  # a note is shown as written, never re-read as a model task's objective
         raise ValueError("a kind=notify row is a note, not a task template")
     template = normalize_template(record)
-    task_id = task_id or uuid.uuid4().hex[:8]
+    from ouroboros.task_results import new_task_id
+
+    task_id = task_id or new_task_id()
     # Membership, not truthiness: a template's explicit chat 0 is its hidden partition.
     has_chat = template.get("chat_id") not in (None, "")
     from supervisor.state import control_value
@@ -666,38 +668,63 @@ def _task_from_schedule(record: Dict[str, Any], *, task_id: str = "") -> Dict[st
     return task
 
 
-def _scan_outcomes(root, snapshot):
+def _needs_outcome_scan(row: Dict[str, Any]) -> bool:
+    task_id = str(row.get("last_task_id") or "")
+    if not task_id:
+        return False
+    previous = row.get("last_outcome") or {}
+    if previous.get("task_id") != task_id:
+        return True
+    if isinstance(previous.get("report_only"), bool):
+        return False
+    return (bool(str(previous.get("line") or "").strip()) or previous.get("chat_id") is not None
+            or (bool(row.get("enabled", True)) and not row.get("delete_requested_at"))
+            or isinstance(row.get("occurrence"), dict))
+
+
+def _scan_outcomes(root, snapshot, *, reads=None):
     """Observe canonical settled results off-lock; missing/nonterminal reads retry.
 
-    This is a cache of terminal-time facts. Once an id is observed, later result
-    enrichment does not revise it; projections never open the task store.
+    Once a run's preview is classified, later enrichment does not revise it.
+    Classify pre-upgrade cached previews once without backfilling empty idle rows.
     """
     from ouroboros.task_results import load_task_result
     from ouroboros.task_status import SETTLED_STATUSES
-    from ouroboros.task_finalization import quiet_finish, terminal_host_notice_text
+    from ouroboros.task_finalization import quiet_finish, schedule_report_run, terminal_host_notice_text
     from ouroboros.terminal_time import terminal_time_fact
     from ouroboros.store import acquisition_budget
 
     observed = {}
     for row in snapshot.get("tasks") or []:
-        task_id = str(row.get("last_task_id") or "")
-        if not task_id or (row.get("last_outcome") or {}).get("task_id") == task_id:
+        if not _needs_outcome_scan(row):
             continue
+        task_id = str(row.get("last_task_id") or "")
+        previous = row.get("last_outcome") or {}
+        same_run = previous.get("task_id") == task_id
         try:
-            with acquisition_budget(0):  # optional observation must not stall active rows
-                result = load_task_result(root, task_id, strict=True)
+            if reads is not None and (task_id in reads.rows or task_id in reads.errors):
+                if task_id in reads.errors:
+                    continue
+                result = reads.rows[task_id]
+            else:
+                with acquisition_budget(0):  # optional observation must not stall active rows
+                    result = load_task_result(root, task_id, strict=True)
             if not result or result.get("status") not in SETTLED_STATUSES:
                 continue
+            report_only = schedule_report_run(result)
             notice = terminal_host_notice_text(result)
-            words = str(result.get("wake_summary") or "").strip()
+            words = "" if report_only else str(result.get("wake_summary") or "").strip()
             # A host notice's first line (its cause) is the run's public line, else the sentence it wrote
             # for its human (whole), else the end of a spoken answer; a quiet run's internal note never is.
-            text = str(notice or ("" if words or result.get("wake_silent") is True else result.get("result")) or "").strip()
-            observed[str(row.get("id") or "")] = {
-                "task_id": task_id, "state": result["status"], "quiet": quiet_finish(result),
+            text = str(notice or ("" if words or result.get("wake_silent") is True
+                                  or report_only else result.get("result")) or "").strip()
+            outcome = previous if same_run and not report_only else {
+                "task_id": task_id, "state": result["status"],
+                "quiet": not (result.get("owner_message_sent") or notice) if report_only else quiet_finish(result),
                 "notice": bool(notice), "ended_at": terminal_time_fact(result)["occurred_at"],
                 "line": text.splitlines()[0 if notice else -1][:160] if text else words,
             }
+            observed[str(row.get("id") or "")] = {**outcome, "report_only": report_only, "chat_id": result.get("chat_id")}
         except Exception:
             log.debug("schedule result %s not observed this pass", task_id, exc_info=True)
     return observed
@@ -726,6 +753,24 @@ def _remove_withdrawn(data, root, cutoff_epoch, *, reads=None):
         data["tasks"].remove(record)
         removals.append((record, audit))
     return removals
+
+
+def own_time_waits(record: Dict[str, Any], root, reading: Optional[Dict[str, bool]] = None) -> bool:
+    """A due row declared the mind's own (``writer_origin``) waits, unconsumed, while Off or Panic holds own time.
+
+    ``reading``: one switch reading shared by a pass's first look; the decisions that consume (a note's commit,
+    an occurrence's admission) pass none and read the switch fresh."""
+    from ouroboros.consciousness_authority import is_declared_own
+    from supervisor.consciousness_carriers import autonomous_work_enabled
+
+    origin = record.get("writer_origin")
+    if not is_declared_own(origin):
+        return False
+    if reading is None:
+        return not autonomous_work_enabled({"metadata": origin}, root)
+    if "on" not in reading:
+        reading["on"] = autonomous_work_enabled({"metadata": origin}, root)
+    return not reading["on"]
 
 
 def check_scheduled_tasks(*, stop: Callable[[], bool] | None = None) -> None:
@@ -758,7 +803,6 @@ def check_scheduled_tasks(*, stop: Callable[[], bool] | None = None) -> None:
     except ScheduleStoreUnreadable:
         log.error("Scheduled task store is unreadable; skipping this scheduler pass")
         return
-    outcomes = _scan_outcomes(root, snapshot)
     observed = scan_policy(root, snapshot)
     from ouroboros.retention import age_cutoff, get_gc_retention_days
 
@@ -772,8 +816,10 @@ def check_scheduled_tasks(*, stop: Callable[[], bool] | None = None) -> None:
             receipt_rows.append(row)
     reads = occurrences.prepare_receipts(receipt_rows, drive_root=root)
     relations = occurrences.prepare_relations(receipt_rows, reads)
+    outcomes = _scan_outcomes(root, snapshot, reads=reads)
     claims: List[Dict[str, Any]] = []
     due_notes: List[Dict[str, Any]] = []
+    own_reading: Dict[str, bool] = {}  # one switch reading for this pass's first look
     with schedule_transaction(root):
         if stop is not None and stop():
             return
@@ -790,8 +836,14 @@ def check_scheduled_tasks(*, stop: Callable[[], bool] | None = None) -> None:
             if not isinstance(record, dict):
                 continue
             unchanged = copy.deepcopy(record)
-            outcome = outcomes.get(str(record.get("id") or ""))
-            if outcome and record.get("last_task_id") == outcome["task_id"] and record.get("last_outcome") != outcome:
+            rid = str(record.get("id") or "")
+            prior, view = observed.get(rid, (None, None))
+            outcome = outcomes.get(rid)
+            if (outcome and record.get("last_task_id") == outcome["task_id"]
+                    and _needs_outcome_scan(record)
+                    and (prior is None or unchanged == prior)
+                    and (outcome["task_id"] not in reads.stamps
+                         or reads.unchanged((outcome["task_id"],)))):
                 record["last_outcome"] = outcome
                 changed = True
             previous_open = record.get("previous_run_open")
@@ -804,7 +856,6 @@ def check_scheduled_tasks(*, stop: Callable[[], bool] | None = None) -> None:
                 _adopt_stored_row(root, data, record)
             except ScheduleRefused:
                 continue
-            prior, view = observed.get(str(record.get("id") or ""), (None, None))
             if (unchanged != prior or data.get("followup_restart") != snapshot.get("followup_restart")):
                 continue
             try:
@@ -828,6 +879,8 @@ def check_scheduled_tasks(*, stop: Callable[[], bool] | None = None) -> None:
                     if occurrences.contention(exc):
                         continue
                     raise
+                if verdict == "prepare" and own_time_waits(record, root, own_reading):
+                    continue  # an unadmitted declared claim is neither prepared nor rewritten while own time is off
                 changed = changed or verdict not in {"live", "retry"}
                 if verdict == "reconsider":
                     # Unstarted work follows the current authored timing/control.
@@ -893,12 +946,14 @@ def check_scheduled_tasks(*, stop: Callable[[], bool] | None = None) -> None:
                 continue  # unknown queue state never licenses a duplicate firing
             if view.get("hold") or view["wait"] or record.get("followup_hold"):
                 continue
+            if own_time_waits(record, root, own_reading):
+                continue  # the mind's own schedule stays due, unconsumed, until the switch is on again
             if notes.is_note(record):
                 # Notes publish here, unlike task claims whose admission rechecks
                 # controls later. Their final control fence must therefore be here.
                 with control_guard(root, record):
                     view = refresh_policy(root, data, record)
-                    if view.get("hold") or view["wait"] or record.get("followup_hold"):
+                    if view.get("hold") or view["wait"] or record.get("followup_hold") or own_time_waits(record, root):
                         continue
                     note, note_changed = notes.consume(record, due_at, now)
                     due_notes.extend([note] if note else [])

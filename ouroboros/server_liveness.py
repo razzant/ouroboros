@@ -22,10 +22,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, Iterator, Optional, Sequence, Tuple
 
-from ouroboros.deadline_utils import parse_deadline_ts, utc_now
-from ouroboros.runtime_limits import (
-    BUDGET_PROJECTION_RETRY_SEC, SUPERVISOR_EVENT_BATCH_MAX_EVENTS, SUPERVISOR_EVENT_BATCH_MAX_SEC,
-)
+from ouroboros.runtime_limits import SUPERVISOR_EVENT_BATCH_MAX_EVENTS, SUPERVISOR_EVENT_BATCH_MAX_SEC
 from ouroboros.server_process import DATA_DIR, log, _restart_requested
 from ouroboros.utils import append_jsonl, utc_now_iso
 
@@ -114,9 +111,9 @@ def loop_phase_facts(liveness: list, phase: str, *, new_tick: bool = False) -> d
     is the thread's cumulative CPU at this stamp, so the watchdog can charge a
     whole stall (onset stamp to recovery stamp) without seeing every stamp in
     between. Read beside the wall gap they separate a thread that BURNED it from
-    one blocked on a lock or starved of the GIL. ``max_event_lag_sec`` is the worst worker-stamped lag of
-    the most recently completed drain, absent when no drained event carried a
-    worker stamp. ``new_tick`` opens a fresh drain maximum (the events phase opens
+    one blocked on a lock or starved of the GIL. ``max_event_lag_sec`` is the worst event wait
+    (``observe_worker_event_lag``) of the most recently completed drain, absent when the
+    bus measured none. ``new_tick`` opens a fresh drain maximum (the events phase opens
     the tick), so a lag can never outlive the tick that observed it. No
     registered-project count rides here: the set the retire sweep walks exists
     only as a full custody-log replay, and a measurement may not pay disk on the
@@ -138,21 +135,14 @@ def loop_phase_facts(liveness: list, phase: str, *, new_tick: bool = False) -> d
     return facts
 
 
-def observe_worker_event_lag(liveness: list, evt: Any) -> Optional[float]:
-    """Record and return how far behind the loop is on the worker event it is draining now.
-
-    The worker stamps ``ts`` in its OWN process when it queues the event, so this
-    is a cross-process wall-clock gap — a measurement, never the watchdog's
-    monotonic trigger. An event without a parsable worker stamp is skipped: the
-    host's own clock is not evidence about when a worker spoke (None).
-    """
-    stamped = parse_deadline_ts(evt.get("ts")) if isinstance(evt, dict) else None
-    if stamped is None:
-        return None
-    lag = (utc_now() - stamped).total_seconds()
-    if liveness[_LAG] is None or lag > liveness[_LAG]:
-        liveness[_LAG] = lag
-    return lag
+def observe_worker_event_lag(liveness: list, waited_sec: Optional[float]) -> Optional[float]:
+    """Record and return how long the event served now waited since the bus took it in: the bus's own measure from
+    its put stamp to the take (``event_observation.drain``) plus the wait in this pass's batch, each on one process's
+    monotonic clock; a measurement, never the watchdog's trigger. A producer's ``ts`` (when it made the event, not
+    when it queued it) measures no wait; a bus without put stamps (a plain queue) measures none (None)."""
+    if waited_sec is not None and (liveness[_LAG] is None or waited_sec > liveness[_LAG]):
+        liveness[_LAG] = waited_sec
+    return waited_sec
 
 
 def drain_worker_events(event_q: Any, ctx: Any, liveness: list, *, on_restart: Callable[..., Any]) -> bool:
@@ -186,7 +176,7 @@ def drain_worker_events(event_q: Any, ctx: Any, liveness: list, *, on_restart: C
     deadline = time.monotonic() + SUPERVISOR_EVENT_BATCH_MAX_SEC
     take = getattr(event_q, "drain", None)
     batch = take(SUPERVISOR_EVENT_BATCH_MAX_EVENTS) if callable(take) else None
-    drained = 0
+    drained, drained_at, waited = 0, time.monotonic(), None
     try:
         while drained < SUPERVISOR_EVENT_BATCH_MAX_EVENTS and time.monotonic() < deadline:
             if batch is None:
@@ -195,7 +185,7 @@ def drain_worker_events(event_q: Any, ctx: Any, liveness: list, *, on_restart: C
                 except queue.Empty:
                     return False
             elif drained < len(batch):
-                evt = batch[drained][0]
+                evt, waited = batch[drained][0], batch[drained][2]
             else:
                 return False  # the bus held fewer than the bound when the batch was taken
             drained += 1
@@ -205,7 +195,7 @@ def drain_worker_events(event_q: Any, ctx: Any, liveness: list, *, on_restart: C
                 if evt.get("type") == "restart_request":
                     on_restart(evt, ctx)
                     continue
-                lag = observe_worker_event_lag(liveness, evt)
+                lag = observe_worker_event_lag(liveness, None if waited is None else waited + taken - drained_at)
                 dispatch_event(evt, ctx)
             finally:
                 served = time.monotonic() - taken
@@ -232,7 +222,6 @@ SUPERVISOR_LOAD_WINDOW_SEC = 60.0
 _LOAD_FAILURES_SEEN: set = set()
 
 
-STORE_SITES_LOG = "store_sites.jsonl"
 STORE_SITES_WINDOW_SEC = 600.0  # a publication's cadence (about the bytes of the row it explains), never a cut of what it holds
 _STORE_SITES_STARTED = [time.monotonic()]
 
@@ -242,12 +231,15 @@ def _load_sections() -> Dict[str, Callable[[], Dict[str, Any]]]:
     (``dialogue_retry`` answers its process-lifetime counters and current occupancy instead,
     ``conversation_lane`` the lane's carriers now, each with its last own RSS report, and ``machine``
     the machine's load averages and cores now)."""
-    from ouroboros import dialogue_retry, store_timing
+    from ouroboros import dialogue_retry, store_checkpoint, store_timing
+    from ouroboros.gateway import history_attribution
     from supervisor import conversation_lane, loop_load, queue
 
     return {
         "queue_lock": lambda: queue._queue_lock.drain(),
         "store_locks": store_timing.drain,
+        "wal_frames": store_checkpoint.drain_frames,  # how long each store's log was at the checkpoint lane's looks
+        "history_reads": history_attribution.drain,  # why and how fast the history route answered (GETs write nothing)
         "dialogue_retry": dialogue_retry.snapshot,
         "conversation_lane": conversation_lane.carrier_vitals,
         "machine": loop_load.machine_load,
@@ -258,7 +250,8 @@ def _publish_store_sites(drive_root: Any) -> Optional[dict]:
     """At most one row of the whole store-site table per window into its own journal, after a busy minute's row (an idle
     stretch folds in, ``window_sec`` says how long). In ``logs/supervisor.jsonl`` a table of 36 to 42 KB would leave the
     256 KB tail every context reads six minutes; a row a minute would write 58 MB a day of continuous work, nine times
-    the row it explains. Rotated here, the one place that grows it. Fail-soft and logged once per class, as that row is."""
+    the row it explains. Rotated here (the journal's other rows are the checkpoint child's passes, ``store_checkpoint``).
+    Fail-soft and logged once per class, as that row is."""
     from ouroboros import store_timing
     from supervisor.state import rotate_jsonl_log_if_needed
 
@@ -271,8 +264,8 @@ def _publish_store_sites(drive_root: Any) -> Optional[dict]:
         table = store_timing.drain_sites()
         row = {"ts": utc_now_iso(), "type": "store_sites", "window_sec": round(window_sec, 3), "store_locks": table}
         if table:
-            append_jsonl(drive_root / "logs" / STORE_SITES_LOG, row, lock_timeout_sec=0)
-            rotate_jsonl_log_if_needed(drive_root, STORE_SITES_LOG, "store_sites")
+            append_jsonl(drive_root / "logs" / store_timing.JOURNAL, row, lock_timeout_sec=0)
+            rotate_jsonl_log_if_needed(drive_root, store_timing.JOURNAL, "store_sites")
         return row if table else None
     except Exception as exc:
         if type(exc).__name__ not in _LOAD_FAILURES_SEEN:
@@ -290,8 +283,8 @@ def publish_supervisor_load(event_q: Any, drive_root: Any) -> Optional[dict]:
     long, so an idle install adds no rows), else the row: ``window_sec``;
     ``handlers`` (event type -> count, total_sec, max_sec of service time, take to handler
     return); ``lanes`` (control/telemetry -> ``depth`` and ``oldest_age_sec`` of the bus at
-    this moment, None when the bus cannot say, and ``max_lag_sec``, the worst producer-stamp
-    lag the drain saw); ``max_event_lag_sec`` over both lanes; then one key per
+    this moment, None when the bus cannot say, and ``max_lag_sec``, the worst event wait the
+    drain saw, from the bus's own put stamp); ``max_event_lag_sec`` over both lanes; then one key per
     ``_load_sections`` entry (Q: outermost waits, holds, longest hold's site, and per site its
     count, total and longest hold, ``hold_by_site``), a failing
     source answering ``{"error": <type>}``. The whole store-site table has its own cadence and
@@ -351,42 +344,6 @@ def _release_delivery(event_q: Any, evt: Any) -> None:
             _RELEASE_FAILURES_SEEN.add(failure_class)
             log.warning("Delivery membership release failed (%s); replay reads it as unknown",
                         failure_class, exc_info=True)
-
-
-def flush_budget_projection(ctx: Any) -> None:
-    """The usage-driven projections of one loop turn, paid once, AFTER bridge intake.
-
-    ``llm_usage`` events only mark: the root they name in ``LIVE_ROOT_COSTS``, whose
-    marked roots are read again here (the cost figure root heartbeats carry, so a
-    heartbeat itself reads no store), and ``ctx.budget_projection_dirty``. This is the
-    one place that pays the compatibility budget-projection ledger render and the
-    STATE_LOCK write. The flag clears only when the writer returns True; a False
-    (unknown or stale ledger marker) or an exception keeps it dirty and the next attempt
-    waits ``BUDGET_PROJECTION_RETRY_SEC``, logged once per attempt, so a frozen-marker
-    install does not render every turn."""
-    from ouroboros.cost_projection import LIVE_ROOT_COSTS
-
-    try:
-        LIVE_ROOT_COSTS.refresh(getattr(ctx, "RUNNING", None), getattr(ctx, "DRIVE_ROOT", None))
-    except Exception:
-        log.warning("Live root cost figures not refreshed this turn", exc_info=True)
-    if not getattr(ctx, "budget_projection_dirty", False):
-        return
-    now = time.monotonic()
-    if now < float(getattr(ctx, "budget_projection_retry_at", 0.0) or 0.0):
-        return
-    try:
-        written = ctx.update_budget_from_usage({}) is not False
-    except Exception:
-        written = False
-        log.error("Compatibility budget projection update failed; retrying in %.0fs",
-                  BUDGET_PROJECTION_RETRY_SEC, exc_info=True)
-    else:
-        if not written:
-            log.warning("Compatibility budget projection not written (ledger marker unknown or stale); "
-                        "retrying in %.0fs", BUDGET_PROJECTION_RETRY_SEC)
-    ctx.budget_projection_dirty = not written
-    ctx.budget_projection_retry_at = 0.0 if written else now + BUDGET_PROJECTION_RETRY_SEC
 
 
 def _published_loop_facts(liveness: list) -> dict:
@@ -649,14 +606,19 @@ def _start_supervisor_liveness_watchdog(
     owner's chat from that half: a stall they cannot act on is an alarm, not
     information, and the rows carry the diagnosis anyway. A direct turn whose start
     phase stops advancing before its first model request is journal only the same way,
-    with its own thread's stack, whatever its heartbeat says (``_TurnPhaseWatch``). It deliberately does NOT
+    with its own thread's stack, whatever its heartbeat says (``_TurnPhaseWatch``), and so is
+    the ASGI loop whose heartbeat falls a whole beat behind while browser sockets are open
+    (``asgi_beat.AsgiLateWatch``: one ``asgi_loop_late`` row per episode, observed first in each
+    pass so that no sink of the pass can outlast its evidence). It deliberately does NOT
     kill a hung thread; independent native actors keep the chat responsive
     meanwhile. ``loop_thread_ident`` is the thread whose stack a stall row carries;
     it defaults to the CALLER, because the loop thread starts its own watchdog
     (startup phase included). ``stop_event`` is
     a PER-GENERATION token: when the supervisor loop that owns ``liveness`` exits (the
     Fault door included, which never sets the global restart flag), it is set so
-    this watchdog stops watching a now-stale liveness list (no false post-revival alert)."""
+    this watchdog stops watching a now-stale liveness list (no false post-revival alert);
+    it, the lifespan stop and the restart flag are asked before each sleep and again on waking,
+    so no pass runs for an ended generation or behind a teardown, whose own work holds the loop."""
     from ouroboros.config import get_supervisor_liveness_deadline_sec
 
     deadline = get_supervisor_liveness_deadline_sec()
@@ -665,6 +627,9 @@ def _start_supervisor_liveness_watchdog(
     watched_ident = loop_thread_ident if loop_thread_ident is not None else threading.get_ident()
 
     def _watch() -> None:
+        from ouroboros.asgi_beat import AsgiLateWatch
+        from ouroboros.gateway.ws import has_ws_clients
+        from ouroboros.server_process import _supervisor_stop  # the lifespan stop, read as AsgiLateWatch.tick reads it
         from supervisor.state import append_jsonl
         interval = min(15, max(1, deadline // 3))
         loop_alerted = False
@@ -672,14 +637,34 @@ def _start_supervisor_liveness_watchdog(
         stall: dict = {"samples": {}, "last_stack": []}  # its stack samples while the stall is open
         wedged_tasks: set[str] = set()
         turn_phases = _TurnPhaseWatch(interval)
-        while not _restart_requested.is_set() and not (stop_event is not None and stop_event.is_set()):
+        asgi_beat = AsgiLateWatch(_loop_thread_stack, has_ws_clients)
+        pass_started: Optional[float] = None  # when this watchdog's previous pass began
+
+        def stopped() -> bool:  # this generation ended (its own token), its lifespan stops or the process restarts
+            return (_restart_requested.is_set() or _supervisor_stop.is_set()
+                    or (stop_event is not None and stop_event.is_set()))
+
+        while not stopped():
+            slept_since = time.monotonic()
+            last_pass = 0.0 if pass_started is None else slept_since - pass_started  # the previous pass's own time
             time.sleep(interval)
+            if stopped():  # asked again on waking: an ended generation or a begun teardown reports nothing
+                break
             # ONE clock: both halves measure an ELAPSED GAP against stamps taken on
             # the monotonic clock (the loop-liveness tick here, and the chat-turn
             # heartbeat in agent.py), so a wall-clock jump — NTP step, DST/timezone
             # change, manual set, VM resume — can neither fabricate a stall/wedge
             # nor mask a real one on either half.
-            now = time.monotonic()
+            now = pass_started = time.monotonic()
+            # (0) The ASGI loop's own beat, looked at FIRST: its stamp and stack are taken before any row of
+            # this pass is written, so a beat that resumes while a sink below waits on the disk cannot erase
+            # the episode; the row, with this watchdog's own timing, is journaled at the end of the pass.
+            try:
+                late = asgi_beat.tick(now, now - slept_since - interval, last_pass)
+                asgi_row = {"ts": utc_now_iso(), **late} if late is not None else None
+            except Exception:
+                asgi_row = None
+                log.debug("ASGI beat watch failed", exc_info=True)
             # (1) Supervisor loop stall — new-message intake starvation.
             if _supervisor_loop_stalled(liveness[_STAMP], now, deadline):
                 if not loop_alerted:
@@ -760,6 +745,12 @@ def _start_supervisor_liveness_watchdog(
                 turn_phases.tick(now, dict(turns))
             except Exception:
                 log.debug("direct-turn phase watch failed", exc_info=True)
+            # (4) The ASGI observation of (0): one row per episode the loop falls a whole beat behind.
+            if asgi_row is not None:
+                try:
+                    append_jsonl(DATA_DIR / "logs" / "supervisor.jsonl", asgi_row)
+                except Exception:
+                    log.debug("asgi_loop_late log failed", exc_info=True)
         turn_phases.close(time.monotonic())
 
     threading.Thread(target=_watch, name="supervisor-liveness-watchdog", daemon=True).start()
@@ -916,12 +907,20 @@ def boot_notice(app_state: Any = None) -> str:
     """Plain words for a chat frame that found no bridge: why the message was not saved."""
     document = boot_document(None, app_state, jobs=False)
     if document["phase"] == "failed":
+        if reset_boot_failed(document):
+            return f"⚠️ {document['error']} This message was not saved."
         return ("⚠️ Startup failed before the chat could accept messages, so this message was not saved. "
                 f"Restart Ouroboros and send it again. ({document['error']})")
     if document["phase"] == "ready":
         return "⚠️ The chat is not accepting messages right now; this message was not saved. Send it again in a moment."
     return ("⚠️ The data store is still being prepared (a migration is running), so this message was not saved. "
             "Send it again once the chat is ready.")
+
+
+def reset_boot_failed(document: Dict[str, Any]) -> bool:
+    """An interrupted Reset is recoverable through Settings, not a normal restart or first-run setup."""
+    return document["phase"] == "failed" and any(
+        step["name"] == "reset" and step["state"] == "failed" for step in document["steps"])
 
 
 BootStep = Tuple[str, Callable[[], Any]]

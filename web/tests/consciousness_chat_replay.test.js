@@ -3,12 +3,12 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
 import { fullText } from '../modules/text_fit.js';
-import { installDom, restoreDom, walkCard } from './chat_dom_fixture.js';
+import { installDom, PREVIEW_SCOPE, restoreDom, walkCard } from './chat_dom_fixture.js';
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/consciousness_contract.json', import.meta.url), 'utf8'));
 
 async function replay(history, check) {
     const { prior, mount } = installDom(async (url) => ({ ok: true, json: async () =>
-        String(url).startsWith('/api/chat/history') ? structuredClone(history) : {} }));
+        String(url).startsWith('/api/chat/history') ? { profile_scope: PREVIEW_SCOPE, ...structuredClone(history) } : {} }));
     const handlers = new Map();
     const ws = { on(type, fn) { handlers.set(type, fn); return () => handlers.delete(type); }, isConnected: () => true, send() {} };
     let instance, generation = 0;
@@ -129,6 +129,9 @@ test('replay keeps the sentence when history stamps completion on progress befor
         const progress = checkpoint('stamped', { ...named, task_terminal_status: 'completed',
             text: 'Checking the disk and the gateway.', outcome_phase: 'done', outcome_final: true });
         delete progress.task_phase;
+        // The fixture's running checkpoint is its task's outcome carrier (no summary on its page); beside a summary
+        // the producer gives that truth to the summary and stamps the progress row with status alone.
+        delete progress.outcome_axes; delete progress.reason_code;
         assert.ok(!Object.hasOwn(progress, 'wake_summary') && !Object.hasOwn(row, 'task_terminal_status'));
         await replay({ messages: [progress, row], window: { complete: true } }, feed => {
             assert.equal(view(feed, 'stamped').title, 'Daily check');

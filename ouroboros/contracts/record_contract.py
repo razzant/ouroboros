@@ -123,7 +123,7 @@ ANCHOR_ROWS: tuple[AnchorRow, ...] = (
         "(unknown, never 0) for a task that ended without loop evidence.",
         _fields("ts type task_id task_type duration_sec tool_calls tool_errors reason_code"),
         nullable=_fields("tool_calls tool_errors"),
-        optional=_fields("outcome_axes routing_tool_calls completion_tool_calls tool_call_counts chat_id "
+        optional=_fields("task_attempt outcome_axes routing_tool_calls completion_tool_calls tool_call_counts chat_id "
                          "parent_task_id root_task_id"),
         content=_fields("outcome_axes"), natural_key=("task_id", "type", "ts"),
     ),
@@ -182,8 +182,9 @@ ANCHOR_ROWS: tuple[AnchorRow, ...] = (
         nullable=_fields("status_code"),
         optional=_fields("root_task_id parent_task_id retry_same_request provider_code provider_message requested_profile observed_route "
                          "request_ref operation_id physical_attempt_id attempt_custody_state provider_error_type "
-                         "transport_cause_type stream_incomplete generation_id explicit_timeout model_output_received " + _CONTEXT_FIT),
-        content=_fields("error provider_message"), natural_key=("llm_call_id",),
+                         "transport_cause_type stream_incomplete generation_id explicit_timeout model_output_received "
+                         "refused_send " + _CONTEXT_FIT),
+        content=_fields("error provider_message refused_send"), natural_key=("llm_call_id",),
     ),
     AnchorRow(
         "tool_call_started", "tools", "both",
@@ -197,7 +198,7 @@ ANCHOR_ROWS: tuple[AnchorRow, ...] = (
         _fields(_TOOL + " elapsed_ms is_error status"),
         optional=_fields(_TOOL_OPTIONAL + " result_preview args_ref result_ref tool_result_meta exit_code signal "
                                           "duration_ms timed_out killed_by_host pre_exec_failure resolved_runtime "
-                                          "runtime_provenance ws_relay_failures tool_result_code control_reason"),
+                                          "runtime_provenance ws_relay_failures memory_oom tool_result_code control_reason"),
         content=_fields("args result_preview tool_result_meta"), natural_key=("invocation_id", "type"),
     ),
     AnchorRow(

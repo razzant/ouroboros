@@ -825,8 +825,10 @@ def test_a_press_on_a_head_or_grip_ends_where_it_is_released_even_over_its_own_f
                 during = lifted()
                 page.mouse.up()
                 heard = inner.evaluate("() => window.__heard")
-                # The place's outline goes with the next layout, an animation frame after the release.
-                page.wait_for_timeout(150)
+                # The place's outline goes with the next layout, an animation frame after the release (masonry.js lays out
+                # in one requestAnimationFrame): read the board after two frames, not after a wall-clock pause that a
+                # runner whose frames come slower than it would report as a card still moving.
+                page.evaluate("() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))")
                 released = board_state()
                 page.wait_for_timeout(250)
                 placed = {"stored": stored_order(page), "shown": visual_order(page)}
@@ -1103,7 +1105,10 @@ _CANVAS = """(() => {
     fit();
 })();
 """
-_TAIL = '<button id="tail" style="position:absolute;bottom:0;height:20px">Bottom control</button>'
+# Its words fit its 20 px in every engine's fonts: with the default button font, Linux WebKit's text stands 3 px below
+# the box, and that overflow is the document's real end (the frame then follows 503, not the 500 the tests mean).
+_TAIL = ('<button id="tail" type="button" style="position:absolute;bottom:0;height:20px;box-sizing:border-box;padding:0 6px;'
+         'font:12px/14px sans-serif">Bottom control</button>')
 # Grows to exactly its frame's height when the test asks (8 px default body margins).
 _GROWS = ("const root = document.getElementById('root');"
           "root.style.cssText = 'height:200px;position:relative';"
@@ -1120,7 +1125,7 @@ _ANCHORED = ("document.head.insertAdjacentHTML('beforeend', '<style>body{height:
 # Four documents laid out against their own window: the default body margins (or a body holding 900 px of its own) leave
 # their bottom control below every frame they are given, by a flex footer or an absolutely placed control.
 _BOTTOM_CONTROL = '<button id="tail" type="button" style="height:20px">Bottom control</button>'
-_PLACED_CONTROL = '<button id="tail" type="button" style="position:absolute;bottom:0;height:20px">Bottom control</button>'
+_PLACED_CONTROL = _TAIL  # These 20px controls need the same contained text as the anchored and paragraph fixtures.
 _TAIL_COUNTS = "document.getElementById('tail').addEventListener('click', () => { window.__tailClicks = (window.__tailClicks || 0) + 1; });\n"
 _FOLLOWERS = {
     "flex_bottom": ("document.head.insertAdjacentHTML('beforeend', '<style>body{min-height:100vh;display:flex;"
@@ -1455,8 +1460,7 @@ _GROWTH = {
     # A control placed in an authored 500 px body, moved later: no extent of the document changes, only what it holds.
     "placed_moves": ("document.head.insertAdjacentHTML('beforeend', '<style>body{height:500px;position:relative;margin:0}"
                      "#root{height:20px}</style>');\n"
-                     "document.getElementById('root').innerHTML = 'Start <button id=\"tail\" type=\"button\" "
-                     "style=\"position:absolute;top:80px;height:20px\">Move</button>';\n"
+                     f"document.getElementById('root').innerHTML = 'Start {_TAIL.replace('bottom:0', 'top:80px').replace('Bottom control', 'Move')}';\n"
                      "window.place = (top) => { document.getElementById('tail').style.top = `${top}px`; };\n"),
     # A menu that :hover or :focus-within shows below a 30 px root: only the pointer moves, the document stays as it was.
     "hover_menu": ("document.head.insertAdjacentHTML('beforeend', '<style>body{margin:0}#root{height:30px;position:relative}"
@@ -1508,7 +1512,7 @@ _BADGE = ("document.head.insertAdjacentHTML('beforeend', '<style>@keyframes badg
           "document.body.insertAdjacentHTML('beforeend', '<div id=\"badge\"></div>');\n")
 
 
-def _write_modules(data_dir: pathlib.Path, name: str, sources: dict) -> str:
+def _write_modules(data_dir: pathlib.Path, name: str, sources: dict, starts: dict | None = None) -> str:
     from ouroboros.skill_loader import SkillReviewState, compute_content_hash, save_review_state
 
     skill_dir = data_dir / "skills" / "external" / name
@@ -1527,7 +1531,8 @@ def _write_modules(data_dir: pathlib.Path, name: str, sources: dict) -> str:
     (skill_dir / "plugin.py").write_text(textwrap.dedent(f"""\
         def register(api):
             for tab in {tuple(sources)!r}:
-                api.register_ui_tab(tab, tab, render={{"kind": "module", "entry": f"{{tab}}.js", "start": "auto"}})
+                api.register_ui_tab(tab, tab, render={{"kind": "module", "entry": f"{{tab}}.js",
+                                                       "start": {dict(starts or {})!r}.get(tab, "auto")}})
         """), encoding="utf-8")
     for tab, source in sources.items():
         (skill_dir / f"{tab}.js").write_text(source, encoding="utf-8")
@@ -1596,6 +1601,162 @@ def test_an_animation_that_moves_nothing_does_not_keep_a_follower_growing(direct
             assert errors == [], errors
         finally:
             (shots / f"{engine}-badge-follower.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+            context.close()
+            browser.close()
+
+
+# Cards that fill every column (three at 1440 px), so the next one in order lands below the fold.
+_PILLAR = "document.getElementById('root').innerHTML = '<div style=\"height:1400px\">Pillar</div>';\n"
+# A card that loads with one 20 px line and changes only when the test calls into it. Its margins are its own, so its
+# natural height is where its last row ends plus the body's bottom margin, whatever its frame's height (the document's
+# scrollHeight is never less than its window, so it follows a frame that is too tall). It notes each size report it
+# sends (test observation only).
+_CHANGES_LATER = """(() => {
+    document.head.insertAdjacentHTML('beforeend',
+        '<style>body{margin:8px}#rows{margin:0;padding:0}#rows>div{height:20px;margin:0}</style>');
+    document.getElementById('root').innerHTML = '<div id="rows"><div>Loading</div></div>';
+    const rows = document.getElementById('rows');
+    window.__reports = [];
+    const report = window.__ouroWidgetReport;
+    if (report) window.__ouroWidgetReport = (message) => { window.__reports.push(message.height); report(message); };
+    const natural = () => Math.ceil(rows.lastElementChild.getBoundingClientRect().bottom + window.scrollY
+        + parseFloat(getComputedStyle(document.body).marginBottom));
+    const fill = (count) => rows.replaceChildren(...Array.from({ length: count }, (_, i) =>
+        Object.assign(document.createElement('div'), { textContent: 'Row ' + (i + 1) })));
+    window.__natural = natural;
+    // Each change answers what it measures right after it, before any report can have resized the frame.
+    window.__fill = (count) => {
+        fill(count);
+        return { natural: natural(), inner: window.innerHeight, scrollHeight: document.documentElement.scrollHeight };
+    };
+})();
+"""
+_FOLD = """(skill) => {
+    const scroller = document.querySelector('.widgets-scroll');
+    const cards = {};
+    for (const card of document.querySelectorAll(`[data-widget-key^="${skill}:"]`)) {
+        const box = card.getBoundingClientRect();
+        const element = card.querySelector('iframe');
+        const frame = element?.getBoundingClientRect();
+        cards[card.dataset.widgetKey.slice(skill.length + 1)] = {
+            left: Math.round(box.left), top: Math.round(box.top), bottom: Math.round(box.bottom),
+            frameTop: frame ? Math.round(frame.top) : null, frame: frame ? Math.round(frame.height) : null,
+            content: Number(element?.dataset.widgetContentHeight || 0),
+        };
+    }
+    return { cards, viewBottom: Math.round(Math.min(scroller.getBoundingClientRect().bottom, window.innerHeight)),
+             scrollTop: scroller.scrollTop, scrollY: window.scrollY, focus: document.activeElement?.tagName || null };
+}"""
+
+
+@pytest.mark.parametrize("engine", ("chromium", "webkit"))
+def test_a_card_that_changes_below_the_fold_has_its_height_before_it_is_scrolled_to(direct_server_with_data, engine):
+    """A board frame out of view gets no animation frame. A change in it is measured all the same, so the card stands
+    at the height its content now has, grown or shrunk, before the owner scrolls to it, and scrolling to it moves
+    nothing. Kept running while Widgets is hidden, it changes there and is shown again below the fold: it has the
+    height of what it holds then, still before any scroll, from one report."""
+    pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
+    from playwright.sync_api import sync_playwright
+
+    url = direct_server_with_data["url"]
+    data_dir = direct_server_with_data["data_dir"]
+    # Every card is kept running, so that leaving and showing Widgets remounts none and the board stays as it was.
+    sources = {**{f"pillar{i}": _PILLAR for i in range(3)}, "status": _CHANGES_LATER}
+    probe = _write_modules(data_dir, "board_fold_probe", sources, dict.fromkeys(sources, "retain"))
+    status = f'[data-widget-key="{probe}:status"]'
+    shots = evidence_dir(data_dir)
+    report = {}
+
+    def board_when(done, label: str) -> dict:
+        """Polls the board until `done(seen)` (5 s at most), then records and returns what it saw last."""
+        deadline = time.monotonic() + 5
+        while True:
+            seen = page.evaluate(_FOLD, probe)
+            if done(seen) or time.monotonic() > deadline:
+                report[label] = seen
+                return seen
+            page.wait_for_timeout(50)
+
+    def settled_at(natural: int, label: str) -> dict:
+        return board_when(lambda seen: abs(seen["cards"]["status"]["frame"] - natural) <= 1, label)
+
+    def under_a_pillar(seen: dict) -> bool:
+        """The card is packed under a pillar of its column that is mounted and measured whole."""
+        card = seen["cards"]["status"]
+        return any(key != "status" and other["left"] == card["left"] and other["bottom"] <= card["top"]
+                   and other["content"] >= 1400 and abs(other["frame"] - other["content"]) <= 1
+                   for key, other in seen["cards"].items())
+
+    with sync_playwright() as pw:
+        browser, context = launch(pw, engine, viewport={"width": 1440, "height": 1000})
+        page = context.new_page()
+        errors: list[str] = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+            assert page.evaluate("""async (skill) => (await fetch(`/api/skills/${encodeURIComponent(skill)}/toggle`, {
+                method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({enabled: true}),
+            })).status""", probe) == 200
+            page.click('[data-nav-page="widgets"]')
+            for tab in ("pillar0", "pillar1", "pillar2", "status"):
+                page.wait_for_function("(s) => document.querySelector(`${s} iframe`)?.dataset.widgetContentHeight",
+                                       arg=f'[data-widget-key="{probe}:{tab}"]', timeout=30_000)
+            inner = page.locator(f"{status} iframe").element_handle().content_frame()
+            # The board packs again once the pillars report their height (an animation frame of the page later).
+            start = board_when(lambda seen: seen["cards"]["status"]["frameTop"] >= seen["viewBottom"]
+                               and under_a_pillar(seen), "start")
+            loaded = report["loaded"] = inner.evaluate(
+                "() => ({ ready: document.readyState, reports: window.__reports, natural: window.__natural() })")
+            card = start["cards"]["status"]
+            # Before any change: loaded and measured at its one line, below the fold of the board's own scroller,
+            # under a pillar of its column that is mounted and measured whole.
+            assert loaded["ready"] == "complete" and loaded["reports"][-1:] == [loaded["natural"]], report
+            assert card["content"] == loaded["natural"] and abs(card["frame"] - loaded["natural"]) <= 1, report
+            assert card["frameTop"] >= start["viewBottom"], ("not below the fold", report)
+            assert under_a_pillar(start), ("no measured pillar above it", report)
+            # Rows arrive, called into the loaded frame: nothing scrolls or takes the focus.
+            grown = report["grown"] = inner.evaluate("() => window.__fill(16)")
+            below = settled_at(grown["natural"], "below")["cards"]["status"]
+            assert abs(below["frame"] - grown["natural"]) <= 1, ("no growth below the fold", report)
+            # Half of them go. Right after, its frame is still the taller one: the document's scrollHeight matches
+            # that frame and its content boundary does not, so the check above cannot pass for a frame too tall.
+            shrunk = report["shrunk"] = inner.evaluate("() => window.__fill(8)")
+            assert shrunk["scrollHeight"] == shrunk["inner"] and shrunk["natural"] < shrunk["inner"] - 1, report
+            after = settled_at(shrunk["natural"], "shrunk_below")
+            assert abs(after["cards"]["status"]["frame"] - shrunk["natural"]) <= 1, ("no shrink below the fold", report)
+            assert after["cards"]["status"]["frameTop"] >= after["viewBottom"], report
+            assert [after[key] for key in ("scrollTop", "scrollY", "focus")] == \
+                [start[key] for key in ("scrollTop", "scrollY", "focus")], ("scroll or focus moved", report)
+            # Widgets is left with the card kept running, 12 rows replace its 8 there, and Widgets is shown again with
+            # the card still below the fold.
+            inner.evaluate("() => { window.__kept = window.__reports.length; }")
+            for target, shown in (("dashboard", False), ("widgets", True)):
+                page.evaluate("""(target) => [...document.querySelectorAll(`[data-nav-page="${target}"]`)]
+                    .find((item) => getComputedStyle(item).display !== 'none')?.click()""", target)
+                page.wait_for_function("(shown) => document.getElementById('page-widgets').classList.contains('active')"
+                                       " === shown", arg=shown)
+                if not shown:
+                    inner.evaluate("() => { window.__fill(12); }")
+                    page.wait_for_timeout(500)
+            natural = report["returned_natural"] = inner.evaluate("() => window.__natural()")
+            back = board_when(lambda seen: abs(seen["cards"]["status"]["frame"] - natural) <= 1, "returned")
+            report["since_hidden"] = since = inner.evaluate("() => window.__reports.slice(window.__kept)")
+            assert abs(back["cards"]["status"]["frame"] - natural) <= 1, ("not measured when shown again", report)
+            assert back["cards"]["status"]["frameTop"] >= back["viewBottom"], report
+            # Its one report since leaving is what it holds (while hidden or once shown, as the engine lays it out):
+            # never a height measured with no box.
+            assert since == [natural], ("one report of what it holds", report)
+            assert back["scrollTop"] == start["scrollTop"] and back["scrollY"] == start["scrollY"], report
+            # Scrolled to, it is already whole: nothing moves.
+            page.locator(status).scroll_into_view_if_needed()
+            page.wait_for_timeout(600)
+            scrolled = report["scrolled"] = page.evaluate(_FOLD, probe)
+            page.screenshot(path=str(shots / f"{engine}-below-the-fold-scrolled.png"))
+            assert scrolled["cards"]["status"]["frameTop"] < scrolled["viewBottom"], report
+            assert scrolled["cards"]["status"]["frame"] == back["cards"]["status"]["frame"], ("moved", report)
+            assert errors == [], errors
+        finally:
+            (shots / f"{engine}-below-the-fold.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
             context.close()
             browser.close()
 
@@ -1892,12 +2053,34 @@ def test_a_small_drag_keeps_the_owners_exact_height_where_the_content_has_no_hei
         return page.evaluate("async (key) => ((await (await fetch('/api/ui/preferences')).json()).widget_size || {})[key] ?? null", key)
 
     def wait_stored(key: str, h: int) -> None:
-        wait_until(page, """async ([key, h]) => (((await (await fetch('/api/ui/preferences')).json()).widget_size || {})[key]
-            || { h: 0 }).h === h""", arg=[key, h], timeout=8_000)
+        try:
+            wait_until(page, """async ([key, h]) => (((await (await fetch('/api/ui/preferences')).json()).widget_size || {})[key]
+                || { h: 0 }).h === h""", arg=[key, h], timeout=8_000)
+        except AssertionError as error:  # name what the drag left: another height saved, or none (#3988)
+            raise AssertionError(f"{key} never stored h={h}: stored {stored(key)}, shown {page.evaluate(BODY, key)}") from error
 
     def shown(key: str) -> float:
         facts = page.evaluate(BODY, key)
         return facts["frame"] if facts["frame"] is not None else facts["client"]
+
+    def drag_height(key: str, dy: int, h: int) -> None:
+        selector = f'[data-widget-key="{key}"]'
+        handle = page.locator(f"{selector} [data-widget-height-handle]")
+        # A masonry box is not necessarily under the pointer yet. Hover waits for a stable,
+        # hit-testable grip; wait for the real preview before releasing the real pointer.
+        handle.hover(timeout=8_000)
+        box = handle.bounding_box()
+        assert box is not None, key
+        x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+        page.mouse.move(x, y)
+        page.mouse.down()
+        try:
+            page.locator(f"{selector}.resizing").wait_for(state="attached", timeout=8_000)
+            page.mouse.move(x, y + dy, steps=8)
+            page.wait_for_function("([s, h]) => document.querySelector(s)?.dataset.widgetSizeChip === `Height: ${h} px`",
+                                   arg=[selector, h], timeout=8_000)
+        finally:
+            page.mouse.up()
 
     def ready() -> None:
         page.locator(f"{card('note')} .widget-callout").wait_for(state="attached", timeout=30_000)
@@ -1936,8 +2119,7 @@ def test_a_small_drag_keeps_the_owners_exact_height_where_the_content_has_no_hei
                 assert abs(shown(key) - 500) <= 1.5, (name, page.evaluate(BODY, key))
             # 12 px up from 500: 488 exactly; reloaded, still 488; 12 px down from there: 504 (the 8 px grid), reloaded.
             for name, key in keys.items():
-                selector = f'[data-widget-key="{key}"] [data-widget-height-handle]'
-                drag(page, selector, 0, -12, steps=8)
+                drag_height(key, -12, 488)
                 wait_stored(key, 488)
                 report[f"{name}_up"] = {"stored": stored(key), "facts": page.evaluate(BODY, key)}
                 assert abs(shown(key) - 488) <= 1.5, report[f"{name}_up"]
@@ -1947,7 +2129,7 @@ def test_a_small_drag_keeps_the_owners_exact_height_where_the_content_has_no_hei
             for name, key in keys.items():
                 report[f"{name}_reloaded"] = page.evaluate(BODY, key)
                 assert abs(shown(key) - 488) <= 1.5, (name, report[f"{name}_reloaded"])
-                drag(page, f'[data-widget-key="{key}"] [data-widget-height-handle]', 0, 12, steps=8)
+                drag_height(key, 12, 504)
                 wait_stored(key, 504)
                 assert abs(shown(key) - 504) <= 1.5, (name, page.evaluate(BODY, key))
             page.reload(wait_until="domcontentloaded", timeout=30_000)

@@ -342,6 +342,66 @@ def test_an_added_image_key_lists_its_models_on_its_own_spelling(monkeypatch, ct
     assert _summary(ig._list_image_models(ctx, model="openai@pictures::gpt-image-2"))["models"]
 
 
+@pytest.mark.parametrize("mode", ["stock", "split", "gateway_error", "public_error"])
+def test_openrouter_image_catalog_is_shared_only_by_endpoint(monkeypatch, ctx, mode):
+    import json
+    from ouroboros import openrouter_attribution as endpoint
+
+    public = endpoint.PUBLIC_OPENROUTER_BASE_URL
+    gateway = "https://image-gateway.invalid/api/v1"
+    monkeypatch.setattr(endpoint, "OPENROUTER_BASE_URL", public if mode == "stock" else gateway)
+    monkeypatch.setenv("OUROBOROS_CONNECTIONS", json.dumps([
+        {"kind": "openrouter", "name": "named", "api_key": "fixture-public"}]))
+    sent = []
+
+    def handle(request):
+        sent.append(str(request.url))
+        assert "authorization" not in request.headers
+        at_public = request.url.host == "openrouter.ai"
+        unavailable = mode == ("public_error" if at_public else "gateway_error")
+        return httpx.Response(503 if unavailable else 200, json={"data": [
+            {"id": "vendor/public" if at_public else "vendor/gateway"}]})
+
+    def fake_client(_timeout, *, follow_redirects):
+        assert follow_redirects is False
+        return httpx.Client(transport=httpx.MockTransport(handle), follow_redirects=follow_redirects)
+
+    monkeypatch.setattr(image_api, "_client", fake_client)
+    result = _summary(ig._list_image_models(ctx))
+    rows = {row["model"]: row["evidence"]["source"] for row in result["models"]
+            if row["model"].startswith(("openrouter::", "openrouter@"))}
+    assert sent == [base + "/images/models" for base in ([public] if mode == "stock" else [gateway, public])]
+    expected = {}
+    if mode != "gateway_error":
+        base, name = (public, "public") if mode == "stock" else (gateway, "gateway")
+        expected[f"openrouter::vendor/{name}"] = base + "/images/models"
+    if mode != "public_error":
+        expected["openrouter@named::vendor/public"] = public + "/images/models"
+    assert rows == expected
+    assert [row["source"] for row in result["errors"] if row["code"] == "IMAGE_CATALOG_UNAVAILABLE"] == {
+        "gateway_error": ["openrouter"], "public_error": ["openrouter@named"], "stock": [], "split": [],
+    }[mode]
+
+
+def test_image_submission_explicitly_refuses_redirects(monkeypatch):
+    sent = []
+
+    def handle(request):
+        sent.append(request)
+        return httpx.Response(307, headers={"Location": "https://elsewhere.invalid/v1/images"})
+
+    def fake_client(_timeout, *, follow_redirects):
+        assert follow_redirects is False
+        return httpx.Client(transport=httpx.MockTransport(handle), follow_redirects=follow_redirects)
+
+    monkeypatch.setattr(image_api, "_client", fake_client)
+    with pytest.raises(image_api.ImageBackendError) as exc:
+        image_api.send_image_request("https://gateway.invalid/v1/images", {}, "fixture-key")
+    assert exc.value.code == "IMAGE_OUTCOME_UNKNOWN"
+    [request] = sent
+    assert request.url.host == "gateway.invalid" and request.headers["authorization"] == "Bearer fixture-key"
+
+
 def test_catalog_failure_does_not_deny_unknown_explicit_model(monkeypatch, ctx):
     def fail(base_url):
         raise httpx.ConnectError("offline")
@@ -352,6 +412,25 @@ def test_catalog_failure_does_not_deny_unknown_explicit_model(monkeypatch, ctx):
     _account(monkeypatch)
     monkeypatch.setattr(image_api, "send_image_request", lambda *args: BODY)
     assert ig._generate_image(ctx, "paint", "openrouter::future/image").startswith("OK:")
+
+
+def test_disappearing_named_router_does_not_hide_healthy_image_sources(monkeypatch, ctx):
+    from ouroboros.llm_attempt import ConnectionUnavailable
+
+    monkeypatch.setattr(ig, '_sources', lambda: {'openrouter@removed': 'openrouter', 'openrouter': 'openrouter'})
+    monkeypatch.setattr(ig, '_subscription_catalog', lambda: ([], []))
+
+    def resolve(model):
+        if model == 'openrouter@removed::probe':
+            raise ConnectionUnavailable('openrouter@removed', 'not_found')
+        return {'base_url': 'https://openrouter.ai/api/v1'}
+
+    monkeypatch.setattr(ig.image_api, 'resolve_image_target', resolve)
+    monkeypatch.setattr(ig.image_api, 'fetch_image_models', lambda _url: [{'id': 'fixture/image'}])
+    catalog = _summary(ig._list_image_models(ctx))
+    assert [row['model'] for row in catalog['models']] == ['openrouter::fixture/image']
+    assert [(error['source'], error['code']) for error in catalog['errors']] == [
+        ('openrouter@removed', 'IMAGE_CATALOG_UNAVAILABLE')]
 
 
 def test_catalog_fetch_uses_shared_transport_without_credentials(monkeypatch):
@@ -585,12 +664,21 @@ def test_registered_and_parallel_control_reaches_loop_owner(monkeypatch, ctx, pa
     def handler(_ctx):
         raise error
     registry.override_handler(name, handler)
-    monkeypatch.setattr(execution, "_PARALLEL_SAFE_TOOLS", frozenset({name}))
     calls = [{"id": f"control-{i}", "function": {"name": name, "arguments": "{}"}} for i in range(2 if parallel else 1)]
+    if parallel:  # the pool rail: the response runs as the legacy pool, with the real registry and wrapper
+        monkeypatch.setattr(execution, "legacy_pool_response", lambda names: True)
+    pools, real_pool = [], execution.ThreadPoolExecutor
+
+    def recorded_pool(max_workers):
+        if max_workers > 1:  # a call's own one-worker pool is not the batch's
+            pools.append(max_workers)
+        return real_pool(max_workers=max_workers)
+    monkeypatch.setattr(execution, "ThreadPoolExecutor", recorded_pool)
     with pytest.raises(type(error)) as caught:
         execution.handle_tool_calls(calls, registry, ctx.drive_root / "logs", ctx.task_id,
                                     object(), [], {"tool_calls": []}, lambda _: None)
     assert caught.value is error
+    assert pools == ([2] if parallel else []), "the parallel case entered the batch's pool; one call never does"
 
 
 @pytest.mark.parametrize("tool", ["generate_image", "list_image_models", "recover_image"])

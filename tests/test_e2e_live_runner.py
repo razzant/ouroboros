@@ -23,8 +23,11 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from devtools.benchmarks.common import launcher_audit  # noqa: E402
+from devtools.benchmarks.common import manifests as benchmark_manifests  # noqa: E402
 from devtools.benchmarks.common.manifests import repo_provenance  # noqa: E402
 from devtools.e2e_live import run_live_lanes, scenarios, stub_lane, ui_probe  # noqa: E402
+from tests._workspace_git import git_repository, world_git  # noqa: E402
+from tests._worlds import clone_repository, world  # noqa: E402
 
 FAKE_KEY = "sk-or-v1-e2e-live-test-key-value-never-printed-0123456789"
 
@@ -37,13 +40,16 @@ def _commit(repo: pathlib.Path, message: str) -> str:
                           capture_output=True, text=True).stdout.strip()
 
 
+def _lay_source(folder: pathlib.Path) -> None:
+    seed = git_repository(folder / "source", unborn=True)
+    (seed / "VERSION").write_text("7.0.0-test\n", encoding="utf-8")
+    world_git(seed, "add", "-A")
+    world_git(seed, "-c", "user.name=t", "-c", "user.email=t@e.invalid", "commit", "-q", "-m", "seed")
+
+
 def _git_seed(root: pathlib.Path, *, dirty: bool = False) -> pathlib.Path:
     """A tiny SOURCE checkout: one committed VERSION, optionally a TRACKED uncommitted edit."""
-    seed = root / "source"
-    seed.mkdir()
-    (seed / "VERSION").write_text("7.0.0-test\n", encoding="utf-8")
-    subprocess.run(["git", "init", "-q"], cwd=str(seed), check=True)
-    _commit(seed, "seed")
+    seed = clone_repository(world("e2e-live-runner-source", _lay_source) / "source", root / "source")
     if dirty:
         (seed / "VERSION").write_text("7.0.0-dirty\n", encoding="utf-8")  # describe says -dirty
     return seed
@@ -1115,7 +1121,8 @@ def test_sm1_changes_the_shared_palette_for_both_documents():
     assert len(text.splitlines()) == len(original.splitlines())
     palette = scenarios.sm1_palette_tokens(text)
     assert scenarios.SM1_REQUIRED_PALETTE <= palette.keys() and all(palette.values())
-    assert all(f"--accent-{alpha}" in palette for alpha in ("08", "10", "12", "14", "18", "22", "25", "35", "45", "55"))
+    # The ladder the shared sheet defines; --accent-35 retired with its last reader, the staged-file rim (#4366).
+    assert all(f"--accent-{alpha}" in palette for alpha in ("08", "10", "12", "14", "18", "22", "25", "45", "55"))
     for document, prefix in (("web/index.html", "/static"), ("web/onboarding_template.html", "/onboarding/static")):
         assert f'href="{prefix}/ui.css"' in (REPO_ROOT / document).read_text(encoding="utf-8")
 
@@ -1135,10 +1142,9 @@ def test_sm1_stub_bumps_the_release_carriers_through_the_sync_ssot(tmp_path):
     bumped = carriers["VERSION"].strip()
     assert scenarios.version_is_bumped(seed, bumped) and f"| {bumped} |" in carriers["README.md"]
     root = tmp_path / "carriers"
-    root.mkdir()
     # Release admission reads Git scope, so materialize carriers in a disposable
     # repository rather than a bare directory.
-    subprocess.run(["git", "init", "-q"], cwd=str(root), check=True)
+    git_repository(root, unborn=True)
     for rel in sorted(CARRIER_SPAN_PATHS):
         if (REPO_ROOT / rel).is_file():
             (root / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -1246,13 +1252,13 @@ def test_missing_key_env_is_a_typed_refusal_before_any_lane_starts(tmp_path, mon
 def test_credit_preflight_takes_the_min_of_both_planes(tmp_path, monkeypatch):
     """Key limit says $50, the account behind it holds $1: the run is bounded by $1 and refused
     below a $5 floor. Both numbers are recorded; the key value never is."""
+    source = _git_seed(tmp_path)  # Build the test world before replacing its real temp path.
     _short_tmp(monkeypatch)
     monkeypatch.setenv("E2E_TEST_KEY_ENV", FAKE_KEY)
     monkeypatch.setattr(run_live_lanes, "run_lane", lambda *a, **k: pytest.fail("a lane started under the floor"))
     calls: list = []
-    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen(
+    monkeypatch.setattr(benchmark_manifests, "open_without_redirects", _fake_urlopen(
         b'{"data":{"limit_remaining":50.0}}', b'{"data":{"total_credits":10.0,"total_usage":9.0}}', calls))
-    source = _git_seed(tmp_path)
     out = tmp_path / "out"
     rc = run_live_lanes.main(["--source-repo", str(source), "--out", str(out), "--key-env", "E2E_TEST_KEY_ENV",
                               "--min-credit-usd", "5"])
@@ -1272,12 +1278,12 @@ def test_openrouter_account_credits_is_the_second_bound_only(monkeypatch):
     from devtools.benchmarks.common.manifests import openrouter_account_credits, openrouter_key_remaining
 
     calls: list = []
-    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen(
+    monkeypatch.setattr(benchmark_manifests, "open_without_redirects", _fake_urlopen(
         b'{"data":{"limit":null}}', b'{"data":{"total_credits":12.5,"total_usage":2.5}}', calls))
     assert openrouter_key_remaining(FAKE_KEY) is None            # uncapped key: not "$0", not "plenty"
     assert openrouter_account_credits(FAKE_KEY) == 10.0
     assert run_live_lanes.credit_preflight(FAKE_KEY)["remaining_usd"] == 10.0
-    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen(b'{"data":{"limit":null}}', b'{"data":{}}', []))
+    monkeypatch.setattr(benchmark_manifests, "open_without_redirects", _fake_urlopen(b'{"data":{"limit":null}}', b'{"data":{}}', []))
     assert run_live_lanes.credit_preflight(FAKE_KEY, timeout=3) == {
         "key_limit_remaining_usd": None, "account_credits_usd": None, "remaining_usd": None}
 

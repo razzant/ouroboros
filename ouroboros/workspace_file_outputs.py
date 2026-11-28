@@ -95,7 +95,7 @@ def _validate_side(side):
             raise ValueError("file-result symlink identity mismatch")
 
 
-def _archive_files(records, cap_dir):
+def _archive_files(records, cap_dir, locations=None):
     """Resolve relocated artifact records by their capture-local names and identities."""
     from ouroboros.artifacts import stream_artifact_file
     files = {}
@@ -104,7 +104,9 @@ def _archive_files(records, cap_dir):
         name = record.get("name", "")
         if Path(name).name != name or not name:
             raise ValueError("file-result artifact has an invalid name")
-        artifact = _path(cap_dir, name)
+        artifact = _path(cap_dir, name) if locations is None else locations[name]
+        if locations is not None and artifact.resolve(strict=False) != artifact:
+            raise ValueError("verified file-result placement changed")
         if artifact.is_symlink() or not record.get("sha256") or "size" not in record:
             raise ValueError("file-result artifact has no exact capture identity")
         stream_artifact_file(artifact, expected=record)
@@ -166,9 +168,9 @@ def capture_file_output_changes(root, base_ref, paths, records, cap_dir, *, file
     return changes
 
 
-def file_output_changes(manifest, cap_dir):
+def file_output_changes(manifest, cap_dir, *, locations=None):
     """Load complete, verifiable rows; old captures without preimages need recapture."""
-    files = _archive_files(manifest.get("file_outputs") or [], cap_dir)
+    files = _archive_files(manifest.get("file_outputs") or [], cap_dir, locations)
     rows = manifest.get("file_output_changes")
     excluded = {row["path"] for row in manifest.get("tracked_excluded", [])
                 if row.get("reason") == "captured as file-reference artifact"}
@@ -198,6 +200,21 @@ def file_output_changes(manifest, cap_dir):
     if set(files) != {row["path"] for row in result if row["after"] and row["after"]["kind"] == "file"}:
         raise ValueError("file-result manifest contains unaccounted files")
     return result
+
+
+def verify_retained_outputs(rows):
+    """Each retained postimage member holds exactly the bytes its row names (an archive's own digest is its
+    manifest's claim, so the member itself is read); ValueError otherwise. ``rows``: ``file_output_changes``."""
+    for row in rows:
+        after = row["after"]
+        if after and after["kind"] == "file":
+            digest, size = sha256(), 0
+            with zipfile.ZipFile(row["archive_path"]) as archive, archive.open(row["member"]) as source:
+                for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                    digest.update(chunk)
+                    size += len(chunk)
+            if (size, digest.hexdigest()) != (after["size"], after["sha256"]):
+                raise ValueError(f"retained file result differs from its record: {row['path']}")
 
 
 def verify_file_outputs(rows, target):
@@ -375,13 +392,35 @@ def _direct_named_evidence(root: Path, task: dict, retain_dir: Path, previous: d
     return _held_named_evidence(root, "", changed, baseline, retain_dir, previous)[1]
 
 
+def _held_outputs(outputs: list[dict], artifact_dir: Path) -> list[dict]:
+    """This capture's own copies of the registered outputs it names (``registered_outputs/``, measured as copied).
+    Their store files stay mutable (a later write replaces them) and a later capture is a version beside this one, so
+    neither changes the bytes this capture published (#3248). An output that cannot be copied stays named, unheld,
+    and fails the capture (``_directory_direct_artifacts``): its bytes remain only in the mutable store."""
+    from ouroboros.artifacts import copy_artifact_file
+
+    held, names = [], set()
+    for item in outputs:
+        name = str(item.get("name") or Path(str(item["path"])).name)
+        name = name if name not in names else f"{sha256(str(item['path']).encode('utf-8')).hexdigest()[:8]}-{name}"
+        names.add(name)
+        try:
+            measured = copy_artifact_file(Path(str(item["path"])), artifact_dir / "registered_outputs" / name)
+        except OSError as exc:
+            held.append({**item, "status": "missing", "errors": [f"not retained: {type(exc).__name__}: {exc}"]})
+            continue
+        held.append({**item, "name": name, "path": str(artifact_dir / "registered_outputs" / name), **measured})
+    return held
+
+
 def _directory_direct_artifacts(
-    root: Path, artifact_dir: Path, task: dict, existing: dict, *,
+    root: Path, artifact_dir: Path, task: dict, existing: dict, *, drive_root: Path,
     retain_evidence_dir: Path | None = None, retained_evidence: dict | None = None,
 ) -> tuple[list[dict], dict] | None:
-    """Record direct folder effects without inventing a before-image or scanning the tree; given
-    ``retain_evidence_dir``, its new ``.review-evidence/`` is retained once there (``_direct_named_evidence``)."""
-    from ouroboros.headless_status import ARTIFACT_STATUS_MISSING, ARTIFACT_STATUS_READY
+    """Record direct folder effects without inventing a before-image or scanning the tree; its registered outputs
+    are held in this capture (``_held_outputs``). Given ``retain_evidence_dir``, its new ``.review-evidence/`` is
+    retained once there (``_direct_named_evidence``). ``drive_root`` owns the task's store (a version nests deeper)."""
+    from ouroboros.headless_status import ARTIFACT_STATUS_FAILED, ARTIFACT_STATUS_MISSING, ARTIFACT_STATUS_READY
     from ouroboros.workspace_patch_capture import _acting_constraint_from_task, _preflight_head_from_task
     from ouroboros.utils import atomic_write_json, utc_now_iso
     from ouroboros.workspace_admission import has_git_metadata
@@ -402,21 +441,25 @@ def _directory_direct_artifacts(
         collect_task_artifact_records, merge_artifact_records, artifact_record, registered_task_artifact,
     )
 
-    drive = artifact_dir.parents[2]
-    captured = collect_task_artifact_records(drive, str(task["id"]))
+    # A registration names a top-level store file and carries its own facts: a nested file (an earlier capture's
+    # version, held copies or evidence) is never an output, so no capture is hashed or looked up again here.
+    drive = Path(drive_root)
+    captured = [item for item in collect_task_artifact_records(drive, str(task["id"]), measure=False)
+                if "relpath" not in item]
     records = merge_artifact_records(existing.get("artifacts") or [], [
         registered_task_artifact(drive, str(task["id"]), item["name"]) or item for item in captured
     ])
     outputs = []
-    for item in records:
+    for item in records:  # a capture's own copies (held, or history now) are no outputs of the folder
         source = str(item.get("source_path") or "")
-        if source and work_domain.settle(source).is_relative_to(root):
+        if (source and item.get("kind") not in {"workspace_registered_output", "workspace_capture_history"}
+                and work_domain.settle(source).is_relative_to(root)):
             outputs.append(dict(item))
     manifest = {
         "schema_version": 1, "workspace_root": str(root), "status": ARTIFACT_STATUS_READY,
         "capture_kind": "directory_direct", "apply_state": "already_applied",
         "before": "unknown", "complete": False, "evidence_extent": "registered_outputs_only",
-        "registered_outputs": outputs, "created_at": utc_now_iso(),
+        "registered_outputs": (held := _held_outputs(outputs, artifact_dir)), "created_at": utc_now_iso(),
         "note": "Direct effects remain in the selected folder. Registered outputs retain their captured "
                 "bytes; other shell, GUI or external effects and the full changed-file set are unknown. "
                 "No full rollback is available.",
@@ -432,12 +475,17 @@ def _directory_direct_artifacts(
         evidence = _direct_named_evidence(root, task, retain_evidence_dir, retained_evidence)
         if evidence is not None:
             manifest["named_evidence"] = _evidence_summary(evidence)
+    if unheld := [item for item in held if item.get("status") == "missing"]:  # as a Git capture's file failure does
+        manifest.update(status=ARTIFACT_STATUS_FAILED, errors=[{"type": "file_capture_failed", "message": (
+            f"registered output {item.get('name')} ({item.get('source_path')}) {'; '.join(item['errors'])}")}
+            for item in unheld])
     path = artifact_dir / "workspace_patch.json"
     atomic_write_json(path, manifest, trailing_newline=True)
-    return [*outputs, artifact_record(path, kind="workspace_patch_manifest")], manifest
+    copies = [{**item, "kind": "workspace_registered_output"} for item in held if item.get("status") != "missing"]
+    return [*outputs, *copies, artifact_record(path, kind="workspace_patch_manifest")], manifest
 
 
-def capture_known_workspace_outputs(ctx, workspace_root, paths, *, source_tool, include_preamble=True):
+def capture_known_workspace_outputs(ctx, workspace_root, paths, *, source_tool, include_preamble=True, versions=None):
     """Retain known native file postimages in an ordinary folder, without inventorying it.
 
     Called only after successful writes. Capture cannot undo those effects, so a
@@ -445,7 +493,11 @@ def capture_known_workspace_outputs(ctx, workspace_root, paths, *, source_tool, 
     A Git workspace keeps its existing patch capture for what Git tracks; of the
     written paths, only those Git ignores (no status row, no patch) are retained
     here. Child artifacts use the child's own store and its existing result
-    promotion to the canonical owner.
+    promotion to the canonical owner. A dict passed as ``versions`` receives,
+    per path this call retained (ordinary folder, Git-ignored workspace file, or
+    folderless scratch alike), the witness of the exact copy it registered
+    (``sha256:<hex64>``, already measured during the copy; #4314). A failed
+    capture records no version for that path without erasing its neighbors.
     """
     from ouroboros.artifacts import copy_file_to_task_artifacts, task_id_for_artifacts
     from ouroboros.tools.tool_resolution import active_repo_dir_for, system_repo_dir_for
@@ -472,6 +524,8 @@ def capture_known_workspace_outputs(ctx, workspace_root, paths, *, source_tool, 
             if not record:
                 raise OSError("written file has no captured artifact")
             captured.append(f"{relative} (artifact_store:{record['name']}, {record['size']} bytes, sha256={record['sha256']})")
+            if versions is not None and record.get("sha256"):
+                versions[relative] = f"sha256:{record['sha256']}"
         except Exception as exc:
             unavailable.append(f"{relative}: {type(exc).__name__}: {exc}")
     notes = ([f"{source_tool}: Git ignores these written paths, so no workspace patch carries them; their bytes are "

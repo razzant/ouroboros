@@ -19,37 +19,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import custody_owed, store, tool_custody
+from ouroboros import custody_owed, platform_layer, store, tool_custody
 from ouroboros import local_custody_repair as repair
-# Bind these modules' platform names BEFORE any test patches ``platform_layer``: a module first
-# imported under a patch would keep the fake for every later test in this process.
-from ouroboros import platform_layer, process_containment, process_custody, process_identity  # noqa: F401
 from ouroboros.task_results import load_task_result, write_task_result
-
-
-INCIDENT_BIRTH = "Tue Oct 27 14:57:17 2026"
-
-
-def _claim(root, holder, op, *, pid, birth=INCIDENT_BIRTH, attempt=1, kernel="", state="claimed", extra=None,
-           tree="root"):
-    row = load_task_result(root, holder) or {}
-    claims = dict(row.get("launch_handoffs") or {})
-    claim = {"tool": "run_command", "task_id": holder, "root_task_id": tree, "state": state,
-             "claimed_at": "2026-10-27T17:23:28+00:00",
-             "local_owner": {"pid": pid, "process_birth": birth, "task_attempt": attempt}}
-    if kernel:
-        claim["owner_proof"] = {"pid": pid, "kernel_birth": kernel, "session": "an-earlier-session"}
-    claim.update(extra or {})
-    claims[op] = claim
-    write_task_result(root, holder, row.get("status") or "completed", root_task_id=tree, launch_handoffs=claims)
+from tests._tool_claim_custody_helpers import INCIDENT_BIRTH, _claim, _platform, _retired
 
 
 def _claims(root, holder):
     return dict((load_task_result(root, holder) or {}).get("launch_handoffs") or {})
-
-
-def _retired(root, holder):
-    return dict((load_task_result(root, holder) or {}).get("retired_tool_invocations") or {})
 
 
 def _busy():
@@ -157,13 +134,6 @@ def test_retirement_keeps_a_known_return_and_rewrites_nothing_twice(tmp_path):
 # --- positive evidence at startup and at addressed actions ------------------------------------------------------
 
 
-def _platform(monkeypatch, *, gone=(), kernel=None, lstart="Tue Oct 27 23:28:21 2026"):
-    monkeypatch.setattr(platform_layer, "pid_provably_gone", lambda pid: pid in set(gone))
-    monkeypatch.setattr(process_containment, "pid_is_zombie", lambda _pid: False)
-    monkeypatch.setattr(process_identity, "process_kernel_birth", lambda pid: (kernel or {}).get(pid))
-    monkeypatch.setattr(platform_layer, "process_start_time", lambda _pid: lstart)
-
-
 @pytest.mark.parametrize("live, recorded, ended", [
     ("darwin-start:1793132901.017497", "darwin-start:1793102237.000001", True),
     ("darwin-start:1793102237.000001", "darwin-start:1793102237.000001", False),
@@ -216,6 +186,28 @@ def test_a_failed_retirement_is_owed_by_the_process_not_left_as_a_witness(tmp_pa
     monkeypatch.setattr(tool_custody, "retire_process_invocations", retire)
     assert custody_owed.drain() == 0
     assert _retired(tmp_path, "t1")["op-a"]["effect_outcome"] == "unknown"
+
+
+def test_an_addressed_repair_reads_only_the_members_that_hold_a_claimed_launch(tmp_path, monkeypatch):
+    """A tree's repair decodes no body of a member without a claimed launch row (each Continue, Resume and held
+    re-check of a large tree read every member's whole body for nothing); the claim's ended owner still retires."""
+    from ouroboros import task_results
+
+    _platform(monkeypatch, gone={111, 112, 222})
+    quiet = {"root", "returned", *(f"quiet-{index}" for index in range(8))}
+    for task_id in quiet - {"returned"}:
+        write_task_result(tmp_path, task_id, "completed", root_task_id="root")
+    _claim(tmp_path, "returned", "op-returned", pid=222, state="returned")
+    _claim(tmp_path, "holder", "op-dead", pid=111)
+    _claim(tmp_path, "elsewhere", "op-elsewhere", pid=112, tree="other")  # another tree's claim of a gone owner
+    reads, load = [], task_results.load_task_result
+    monkeypatch.setattr(task_results, "load_task_result", lambda root, task_id, **kw: reads.append(task_id) or load(
+        root, task_id, **kw))
+    retired = repair.repair_ended_local_custody(tmp_path, quiet | {" holder "}, root_task_id="root")  # as read strictly
+    assert "holder" in reads and not (quiet | {"elsewhere"}) & set(reads), "only this tree's claimed holder is read"
+    assert [row["task_id"] for row in retired] == ["holder"] and "op-dead" not in _claims(tmp_path, "holder")
+    assert "op-returned" in _claims(tmp_path, "returned"), "a returned row is not custody to retire"
+    assert "op-elsewhere" in _claims(tmp_path, "elsewhere"), "another tree's claim waits for its own action"
 
 
 # --- replicas carry results, not custody ------------------------------------------------------------------------
@@ -515,7 +507,12 @@ def test_replacing_the_pools_last_dead_member_owes_its_exit(tmp_path, monkeypatc
     monkeypatch.setattr("supervisor.worker_process.close_worker_stop_channel", lambda _proc: None)
     monkeypatch.setattr(lifecycle.threading, "Thread", lambda **_kw: SimpleNamespace(start=lambda: None))
     _claim(tmp_path, "t1", "op-a", pid=42)
-    assert lifecycle.retire_or_replace_worker(0, dead) == "replaced"
+    # A replacement starts only on a reading that is not critical (``pool_admission``); None starts nothing.
+    from ouroboros.host_memory import MemorySnapshot
+    from supervisor import pool_admission
+
+    monkeypatch.setattr(pool_admission, "physical_memory", lambda: MemorySnapshot(64 * 2 ** 30, 48 * 2 ** 30))
+    assert lifecycle.retire_or_replace_worker(0, dead, reading=pool_admission.read()) == "replaced"
     assert custody_owed.labels() == ["exit:42"], "a replacement door owes the ended member's exit too"
     assert custody_owed.drain() == 0 and "op-a" not in _claims(tmp_path, "t1")
 
@@ -693,3 +690,82 @@ def test_an_undelivered_wake_is_tried_again_by_the_next_owe():
     custody_owed.owe("first", _busy, label="first")
     custody_owed.owe("second", _busy, label="second")
     assert calls == [1, 1], "a wake that failed to deliver is not counted as sent"
+
+
+def test_a_known_live_local_sender_vetoes_an_otherwise_acceptable_start(tmp_path, monkeypatch):
+    from tests._owner_pause_ended_helpers import _paused, _pending, _resume
+    from ouroboros import delegate_custody as custody
+    from tests._delegated_transport_shared import _rows
+
+    _paused(tmp_path, monkeypatch, lambda root: _pending(root, "child-dead", "lost"))
+    choice, = _resume("mind")["acceptable_unknown"]
+    _platform(monkeypatch, kernel={7: LIVE_KERNEL})
+    _claim(tmp_path, "child-dead", "sending", pid=7, kernel=LIVE_KERNEL, tree="root-1")
+    refusal = _resume("mind", [choice, "sending"])
+    assert any(b.get("reason") == "local_call_live" for b in refusal["blockers"])
+    assert not refusal.get("acceptable_unknown") and not _rows(tmp_path, custody.START_RISK_ACCEPTED)
+
+
+def test_two_kinds_of_unknown_are_named_together_on_a_budget_park(tmp_path, monkeypatch):
+    from tests._owner_pause_ended_helpers import _pending, _resume
+    from tests._budget_pause_exact_helpers import _install_queue, _parked
+
+    _, state, _ = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 5.0)
+    with monkeypatch.context() as park:
+        _parked(tmp_path, park, task_id="root-1")
+    _platform(monkeypatch, kernel={})
+    _claim(tmp_path, "root-1", "local", pid=63888, tree="root-1")
+    _pending(tmp_path, "root-1", "lost")
+    refused = _resume("owner")
+    choice, = set(refused["acceptable_unknown"]) - {"local"}
+    assert "local" in refused["acceptable_unknown"]
+    assert _resume("owner", [choice])["acceptable_unknown"] == ["local"]
+    assert _resume("owner", ["local"])["ok"]
+
+
+def test_mixed_confirmation_after_snapshot_failure_can_use_a_fresh_resume(tmp_path, monkeypatch):
+    from ouroboros import delegate_custody as custody
+    from tests._delegated_transport_shared import _rows
+    from tests._owner_pause_ended_helpers import _paused, _pending, _resume
+
+    queue, _workers, engine = _paused(tmp_path, monkeypatch, lambda root: _pending(root, "child-dead", "lost"))
+    _platform(monkeypatch, kernel={})
+    _claim(tmp_path, "child-dead", "local", pid=63888, tree="root-1")
+    ids = _resume("owner")["acceptable_unknown"]
+    assert len(ids) == 2 and "local" in ids
+    publish = queue.publish_queue_snapshot
+    with monkeypatch.context() as fault:
+        fault.setattr(queue, "publish_queue_snapshot", lambda *, reason: (
+            False if reason == "budget_exact_resume_granted" else publish(reason=reason)))
+        assert _resume("owner", ids)["error"] == "snapshot_not_persisted"
+    local = _retired(tmp_path, "child-dead")["local"]
+    assert local["effect_outcome"] == "unknown_accepted" and not local["replay_authorized"]
+    assert _resume("owner", ids)["error"] == "selection_authority_changed"
+    assert _resume("owner")["ok"]  # neither writer remains an outstanding choice on this pause
+    assert len(_rows(tmp_path, custody.START_RISK_ACCEPTED, "lost")) == 1
+    assert _retired(tmp_path, "child-dead")["local"] == local and not engine.starts
+
+
+def test_child_without_root_grant_cannot_retire_its_or_a_siblings_unknown_calls(tmp_path, monkeypatch):
+    from supervisor.events_budget import _handle_budget_resume_child
+    from tests._budget_pause_exact_helpers import _install_queue, _parked, _supervisor_ctx
+    from tests._owner_pause_ended_helpers import REASON, _pending
+
+    queue, state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 5.0)
+    with monkeypatch.context() as park:
+        _parked(tmp_path, park, task_id="child", root_task_id="root", extra={"parent_task_id": "root"})
+    _platform(monkeypatch, kernel={})
+    for holder in ("child", "sibling"):
+        _claim(tmp_path, holder, holder + "-call", pid=63888, tree="root")
+    write_task_result(tmp_path, "root", "running", root_task_id="root")
+    _pending(tmp_path, "child", "lost", tree="root")
+    events = []
+    ctx = _supervisor_ctx(tmp_path, workers, queue, [], events)
+    _handle_budget_resume_child({"task_id": "child", "requested_by": "root", "reason": REASON,
+                                 "accept_unknown": ["sibling-call", "child-call"]}, ctx)
+    assert events[-1]["error"] == "root_resume_grant_missing"
+    for holder in ("child", "sibling"):
+        assert holder + "-call" in _claims(tmp_path, holder)
+        assert not _retired(tmp_path, holder)

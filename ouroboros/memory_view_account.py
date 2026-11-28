@@ -32,19 +32,25 @@ def _date(value: Any) -> str:
     return str(value or "")[:10] or "date not recorded"
 
 
+def _change_facts(change: Mapping[str, Any]) -> tuple:
+    """``(kind, basis)`` of one nested change: its signed act and what its citing edge recorded."""
+    event, revision = change["event"], change.get("revision")
+    basis = (f"cited revision {revision}; later change not in that source account" if revision else
+             "part member; member revision was not recorded")
+    return event["kind"] if event["kind"] == "correction" else "acceptance" if event["accepted"] else "rejection", basis
+
+
 def source_change_lines(src: Mapping[str, Any]) -> List[str]:
-    """Signed changes below a cited source; shared by the story and exact account reader.
+    """Signed changes below a cited source, as the exact account reader (``tools/chronicle``) prints them: each
+    change with its full chain and both readers. The story prints the same facts once each (``story_change_lines``).
 
     These facts do not rewrite any narrative. A part has no recorded member revision, unlike an
     account's frozen source edge, so its member changes carry no invented incorporation claim.
     """
     lines = []
     for change in src.get("nested_changes") or ():
-        event, ident = change["event"], change["source_id"]
-        revision = change.get("revision")
-        basis = (f"cited revision {revision}; later change not in that source account" if revision else
-                 "part member; member revision was not recorded")
-        kind = event["kind"] if event["kind"] == "correction" else "acceptance" if event["accepted"] else "rejection"
+        event, ident, revision = change["event"], change["source_id"], change.get("revision")
+        kind, basis = _change_facts(change)
         lines.append(f"- {kind} of nested source {change['kind']} {ident} (room {change['room_id']}) "
                      f"via {' -> '.join(change['via'])}; {basis}; original account text unchanged")
         lines.append(f"  {event['kind']} {event['id']} by mind ({draft_signer(event.get('author'))}) "
@@ -52,6 +58,32 @@ def source_change_lines(src: Mapping[str, Any]) -> List[str]:
         lines.append(indented(str(event.get("text") if event["kind"] == "correction" else event.get("reason") or "")))
         args = f", revision='{revision}'" if revision else ""
         lines.append(f"  source: memory_read(node_id='{ident}'{args})")
+    return lines
+
+
+def story_change_lines(src: Mapping[str, Any]) -> List[str]:
+    """The story's form of ``source_change_lines``: the same changes in the same order, every signed text, path,
+    signer, time and revision fact kept, with each id printed once. The two readers and "original account text
+    unchanged" are stated once for the source; a chain names the hops it shares with the chain before it by their
+    count. ``memory_read`` of the account prints the full form."""
+    changes = src.get("nested_changes") or ()
+    if not changes:
+        return []
+    lines = [f"- {len(changes)} later change{'' if len(changes) == 1 else 's'} inside its nested sources, original "
+             "account text unchanged; memory_read(node_id='<change id>') reads a change, memory_read(node_id='<nested "
+             "source id>', revision='<cited revision>') its nested source as cited (a part member without revision); "
+             "a chain's \"(first N as above)\" is the first N hops of the chain above it"]
+    above: List[str] = []
+    for change in changes:
+        via, event = [str(hop) for hop in change["via"]], change["event"]
+        shared = next((n for n, (mine, theirs) in enumerate(zip(via, above)) if mine != theirs), min(len(via), len(above)))
+        chain = " -> ".join(([f"(first {shared} as above)"] if shared else []) + via[shared:])
+        above = via
+        kind, basis = _change_facts(change)
+        lines.append(f"- {kind} of nested source {change['kind']} {change['source_id']} (room {change['room_id']}) "
+                     f"via {chain}; {basis}; {event['id']} by mind ({draft_signer(event.get('author'))}) "
+                     f"at {event.get('ts') or 'time not recorded'}")
+        lines.append(indented(str(event.get("text") if event["kind"] == "correction" else event.get("reason") or "")))
     return lines
 
 
@@ -80,7 +112,7 @@ def _source_lines(entry: Mapping[str, Any]) -> List[str]:
             lines.append(f"- its source {src['id']}, a draft then, I have since accepted")
         if src.get("folded_into"):
             lines.append(f"- its source {src['id']} has since been folded into part {src['folded_into']} (not in this account)")
-        lines.extend(source_change_lines(src))
+        lines.extend(story_change_lines(src))
     return lines
 
 
@@ -140,13 +172,17 @@ def accounts_line(status: Mapping[str, Any]) -> str:
 
 def account_entries(store: ChronicleStore, label: Callable[..., str], units: Mapping[str, memory_inventory.LegacyUnit],
                     fixes: Mapping[str, List[Dict[str, Any]]],
-                    period_text: Callable[[memory_inventory.Period], str]) -> List[Dict[str, Any]]:
+                    period_text: Callable[[memory_inventory.Period], str],
+                    acceptances: Optional[Mapping[str, str]] = None) -> List[Dict[str, Any]]:
     """Every account shown by its acting selection, as a story entry placed like a part (``first``, sequence).
 
     ``fixes`` is the story's map of corrections and rejections by target (``memory_view._story_pages``);
     a source's later corrections are read from it by id, so the words shown are the correction's.
     ``period_text`` prints a ``Period`` the way the story prints every record's. An account no shown
     account tells carries ``told_fixes``: the fixes of what it tells (``told_records``) outside ``cited_records``.
+    ``acceptances``: each draft's operative accepting decision id (``fix_map`` collects it in the same pass); a
+    source that was a draft then and is accepted now carries it as ``acceptance_id``, for the composition map's
+    reader only -- rendering prints the acceptance without it.
     """
     entries = []
     for record in store.accounts():
@@ -158,12 +194,18 @@ def account_entries(store: ChronicleStore, label: Callable[..., str], units: Map
         for src in record.get("sources") or ():
             later = set(src.get("later_corrections") or ())
             own = fixes.get(str(src.get("id")), ())
+            rejection = next((f for f in own if f["kind"] == "rejection"), None)
+            acceptance = ((acceptances or {}).get(str(src.get("id")))
+                          if src.get("status") == "draft" and src.get("status_now") == "accepted" else None)
             sources.append({**src, "room_label": label(src.get("room_id")),
                             "later_fixes": [f["text"] for f in own if f["kind"] == "correction" and f.get("id") in later],
-                            "rejection": next((f["reason"] for f in own if f["kind"] == "rejection"), "")})
+                            "rejection": rejection["reason"] if rejection else "",
+                            **({"rejection_id": rejection["id"]} if rejection else {}),  # their readers; none adds no bytes
+                            **({"acceptance_id": acceptance} if acceptance else {})})
         entries.append({"kind": "account", "id": record["id"], "room_id": str(record["room_id"]), "label": "My account across rooms",
                         "period": period_text(period), "source_period": period.span, "period_basis": period.source,
-                        "first": period.first,
+                        "period_bases": list(period.bases or (period.source,)),
+                        "first": period.first, "revision": record["revision"],
                         "text": str(record.get("current_text") or ""), "status": "",
                         "signer": draft_signer(record.get("author")), "stamp": "", "fixes": [],
                         "quotes": list(record.get("quotes") or ()),
@@ -181,8 +223,13 @@ def account_entries(store: ChronicleStore, label: Callable[..., str], units: Map
     return entries
 
 
-def fix_map(store: ChronicleStore) -> Dict[str, List[Dict[str, Any]]]:
-    """My corrections and rejections of drafts by target, oldest first: the story's ``fixes``."""
+def fix_map(store: ChronicleStore, acceptances: Optional[Dict[str, str]] = None) -> Dict[str, List[Dict[str, Any]]]:
+    """My corrections and rejections of drafts by target, oldest first: the story's ``fixes``.
+
+    ``acceptances``, when a dict is passed, collects in the same decision pass each target's operative
+    accepting decision id (``{target id: decision id}``, the latest wins). It stays out of ``fixes``,
+    which renders corrections and rejections only; the composition map reads the id (``_rendered_changes``).
+    """
     fixes: Dict[str, List[Dict[str, Any]]] = {}
     for record in store.records(kinds=("correction", "decision")):
         if record["kind"] == "correction" or record.get("accepted") is False:
@@ -190,6 +237,8 @@ def fix_map(store: ChronicleStore) -> Dict[str, List[Dict[str, Any]]]:
                 {"kind": "correction" if record["kind"] == "correction" else "rejection", "id": record["id"],
                  "text": record.get("text"), "reason": record.get("reason"), "ts": record.get("ts"),
                  "sequence": record["sequence"]})
+        elif acceptances is not None and record.get("accepted") is True:
+            acceptances[str(record.get("target_id") or "")] = record["id"]
     return fixes
 
 

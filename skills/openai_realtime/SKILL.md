@@ -1,7 +1,7 @@
 ---
 name: openai_realtime
 description: OpenAI native Realtime audio, images and tools over the host's ordinary selected context.
-version: 0.1.10
+version: 0.1.14
 type: extension
 runtime: python3
 entry: plugin.py
@@ -14,15 +14,29 @@ env_from_settings: [OPENAI_API_KEY]
 
 Registers `openai_realtime:openai` for `gpt-realtime-2.1`. The host selects
 memory, roles, tools and output allowance. The provider owns wire layout,
-acknowledgements, captions, usage axes and its catalog. The route's window is the
-measured lower bound: 133,554 input tokens accepted and answered on 2026-10-20
-(documented context 128,000); spoken retention is still unmeasured. Automatic
-truncation is disabled.
+acknowledgements, captions, usage axes and its catalog. The route's window is
+290,666 input tokens, measured on one account on 2026-11-27: whole spoken calls kept
+the spoken fact and the late recall there (2 of 2 near 290k, 3 of 3 near 231k). The
+vendor documents a 128,000 context, which that account did not enforce; 493,554 was
+accepted over three turns and is recorded as accepted input, a lower bound. First
+answers on a large room wait for the uncached prefill: about 18-19 s at 290k, timed
+from the end of the probe's sent audio (which included about 1.5 s of trailing
+silence); later answers typically 1-3 s.
+Automatic truncation is disabled.
 Text fields preserve every character and role across the observed 256000-character
 item limit. Images remain native input. Unsupported content fails explicitly.
 
-Call instructions follow host system text. The first language tag supplies the
-ISO-639-1 transcription hint; additional tags stay in instructions. Pause maps
+Call instructions follow host system text. One recorded language tag becomes the
+ISO-639-1 transcription language; with several, transcription gets none and detects
+each utterance itself (2026-11-28: a pinned code that was not the one spoken
+translated the speech into it), and an instruction line says so. A call that
+records new languages changes transcription in place (`update_languages`): its own
+session.update, alone on the wire until echoed; instructions, tools and history are
+not rewritten, so the cached prefix stays cached (measured 2026-11-28). A refusal or a
+disagreeing echo leaves the session as it was and reports nothing applied; a
+request withdrawn before its write is never sent, and a written one that is never
+answered keeps holding the wire (`language_update_unanswered`) until the call
+replaces the connection. Pause maps
 to server-VAD silence duration (300/500/1000 ms); interruptions follow the owner's
 option. Responses remain host-driven, after setup and context/tool ACKs. `Respond`
 opens the greeting; silent tool outputs request no answer.

@@ -1,29 +1,33 @@
 // Pure chat-activity helpers shared by chat.js and dependency-free node tests:
 // live-card presentation projections (moved verbatim from chat.js) plus the
 // census snapshot hydration. The room's status word is the server's (work_status.js).
-import { META_PART_SEPARATOR, executorIdentityMarkup, executorModelText, formatCoordinatorProvenance, harnessPresentation } from './harness_presentation.js';
-import { effortChipMarkup } from './effort_chip.js';
+import { META_PART_SEPARATOR, compactModel, coordinatorLine, executorIdentityMarkup, executorTitle, harnessPresentation, modelWords, selectionLane } from './harness_presentation.js';
+import { cardCoordinator, executorModelFact, modelText, requestedFact } from './executor_card_facts.js';
+import { effortChipMarkup, effortFact } from './effort_chip.js';
 import { resultFilesItemHtml } from './result_files.js';
+import { modelHandoverFact } from './model_handover.js';
 import { taskSourceDownloadUrl, taskReviewSourceUrl, readState } from './api_client.js';
-import { compactModel, formatLogDuration, modelExecutionView } from './log_events.js';
+import { childLineCause, formatLogDuration, modelExecutionView, serviceOutputLinksHtml, summarizeChatLiveEvent } from './log_events.js';
 import { connectionLabel, routeConnectionId } from './connection_labels.js';
 import { fitText, fullText } from './text_fit.js';
 import { delegatedActivityBodyHtml, delegatedHeadline, delegatedLineView } from './delegated_activity.js';
 import { REUSABLE_TASK_IDS } from './task_control_menu.js';
-import { ownLiveDetail, paintLiveDetail } from './task_phase_chip.js';
+import { ownLiveDetail, paintLiveDetail, resetChildStart } from './task_phase_chip.js';
 import { fmt, tr } from './i18n.js';
-import { formatMsgTime, formatUsdKnown } from './utils.js';
+import { ownerMessageBubble } from './chat_history_replay.js';
 import { placeIngressNote } from './chat_attachments.js';
-import { hostRowDisplayText, hostSentenceText } from './host_notice_text.js';
+import { hostRowDisplayText, hostSentenceText, noticeBody } from './host_notice_text.js';
+import { rawTimestampEpoch } from './chat_timeline_order.js';
+export { rawTimestampEpoch, stampNodeTimestamp } from './chat_timeline_order.js';
 export { bootPhase, startingStatus, supervisorReady } from './host_starting_status.js';
 import {
     projectMarkdownLines, MARKDOWN_FENCED_CODE, accountedUpperBound,
-    accountedUpperBoundWithChildren,
+    accountedUpperBoundWithChildren, formatMsgTime, formatUsdKnown,
     escapeHtmlAttr,
     escapeHtmlText as escapeHtml,
-    formatUsdWhole,
     renderMarkdown,
 } from './utils.js';
+import { formatLimitUsd } from './storage_format.js';
 
 export function withTaskCostMeta(summary, payload, { replace = false, rawTs = '' } = {}) {
     const projection = taskCostProjection(payload, rawTs);
@@ -41,6 +45,26 @@ export function withTaskCostMeta(summary, payload, { replace = false, rawTs = ''
         out.meta = out.meta.filter((entry) => !String(entry || '').startsWith('cost='));
     }
     return out;
+}
+
+/** Project card frames and saved full output; lineage and the kept selection stay with the room. */
+export function createSubagentCardSummarizer(readLineage, readRequestedExecutor) {
+    return (evt, childId, overrides = {}, rawTs = '') => {
+        const { parentId = '', role = '', model = '' } = readLineage(childId) || {};
+        const summary = summarizeChatLiveEvent({
+            ...evt,
+            type: 'send_message',
+            is_progress: true,
+            delegation_role: 'subagent',
+            subagent_task_id: childId,
+            parent_task_id: parentId,
+            subagent_role: role,
+            model,
+            ...overrides,
+        }, readRequestedExecutor(childId));  // its kept selection, for a frame that repeats none
+        // The child's effort fact rides every frame that states a level (live, terminal, replay).
+        return summary ? withTaskCostMeta({ ...summary, ...(evt.effort_level ? { effort: effortFact(evt) } : {}) }, evt, { rawTs }) : null;
+    };
 }
 
 export function applyHistoricalModelExecution(record, historical) {
@@ -61,6 +85,7 @@ export function senderLabel(role, isProgress = false, systemType = '', opts = {}
         return 'System';
     }
     if (isProgress) return 'Thought';
+    if (systemType === 'peer_letter' && opts.senderLabel) return opts.senderLabel;
     // A self-initiated turn (a consciousness wake-up) signs its final bubble
     // through the same sender line the user bubble uses for its source.
     if (opts.initiator === 'consciousness') return 'Ouroboros · Consciousness';
@@ -104,7 +129,7 @@ export function cardRowSummary(msg, phase, rawTs = '') {
     return {
         phase, headline: lines[0].trim(), body: lines.slice(1).join('\n').trim(), dedupeKey: `cardrow|${rowId}`,
         cardRowRevision: msg.card_row_revision, evidenceRef: cardRowEvidenceRef(msg),
-        cardReview: msg?.late_evidence?.kind === 'merge_review' ? msg.late_evidence : null,
+        cardReview: msg?.late_evidence?.kind === 'merge_review' ? msg.late_evidence : null, ...noticeBody(msg),
     };
 }
 
@@ -118,15 +143,19 @@ export function buildTimelineItemHtml(item, record) {
     const expanded = expandable && record.expandedLineKeys.has(item.lineKey);
     const displayHeadline = delegated ? delegatedHeadline(delegated)
         : expanded && item.fullHeadline ? item.fullHeadline : item.headline;
-    // P3: when expanded, prefer the genuinely-full fetched output, then the capped
-    // fullBody, then the preview body. A server-truncated line shows the fetched full
-    // text in a bounded-scroll box so a huge research output never grows the chat.
-    const displayBody = expanded ? (item.fullReadError || item.fetchedFull || item.fullBody || item.body) : item.body;
+    // The full read fills gaps; a later accepted frame owns any fact it states, including an empty debt list.
     const showingFetched = expanded && Boolean(item.fetchedFull);
+    const facts = showingFetched && item.fetchedCause && (item.childCause === item.fetchedCauseBasis
+        ? item.fetchedCause : { ...item.fetchedCause, ...item.childCause });
+    const fetched = facts ? [item.fetchedFull, childLineCause(facts).detail].filter(Boolean).join('\n\n') : item.fetchedFull;
+    const displayBody = expanded ? (item.fullReadError || fetched || item.fullBody || item.body) : item.body;
+    const replyWords = item.replyAddress && item.outputPreview
+        && displayBody !== item.outputPreview && String(item.dedupeKey || '').startsWith('subagent-result:')
+        ? item.outputPreview.slice(0, 200) : '';
     const loadingFull = expanded && Boolean(item.truncated && item.fullRef && !item.fetchedFull && !item.fullReadError);
     // A late-review row offers its exact applied review record (`cardRowSummary`).
-    const evidenceHtml = evidenceLinkHtml(item.evidenceRef);
-    const plainBody = item.bodyFormat === 'text' || item.cardReview?.kind === 'merge_review';
+    const evidenceHtml = item.serviceStop ? serviceOutputLinksHtml(item.serviceStop.links) : evidenceLinkHtml(item.evidenceRef);
+    const plainBody = item.bodyFormat === 'text' || item.cardReview?.kind === 'merge_review' || Boolean(item.serviceStop);
     const bodyHtml = !displayBody ? '' : plainBody
         ? escapeHtml(displayBody) : renderMarkdown(displayBody, { inlineHeadingBreaks: true });
     const isProgressLine = item.phase === 'working' || item.phase === 'thinking';
@@ -152,15 +181,17 @@ export function buildTimelineItemHtml(item, record) {
         : `<div class="chat-live-line-head">${headContent}</div>`;
     return `
         <div
-            class="chat-live-line ${item.phase || 'working'}${expandable ? ' expandable' : ''}"
+            class="chat-live-line ${item.phase || 'working'}${expandable ? ' expandable' : ''}${item.serviceStop ? ' service-stop-result' : ''}"
             data-live-line-key="${escapeHtmlAttr(item.lineKey || '')}"
+            ${delegated ? `data-run-id="${escapeHtmlAttr(String(item.activity.run_id))}"` : ''}
             ${item.historyId ? `data-history-id="${escapeHtmlAttr(item.historyId)}"`
         : item.sourceHistoryId ? `data-source-history-id="${escapeHtmlAttr(item.sourceHistoryId)}"` : ''}
             data-expanded="${expanded ? '1' : '0'}"
+            ${item.replyAddress ? `data-work-reply-row="${item.replyRole || 'system'}"${expandable ? '' : ' tabindex="0"'} data-row-address="${escapeHtmlAttr(item.replyAddress)}"${replyWords ? ` data-row-words="${escapeHtmlAttr(replyWords)}"` : ''}` : ''}
         >
             ${headHtml}
             ${delegated ? `<div class="chat-live-line-body chat-delegated-activity" id="${escapeHtmlAttr(bodyId)}">${delegatedActivityBodyHtml(delegated, { expanded })}</div>`
-        : displayBody || evidenceHtml ? `<div class="chat-live-line-body${showingFetched ? ' chat-live-line-body-full' : ''}"${plainBody ? ' data-body-format="text"' : ''} id="${escapeHtmlAttr(bodyId)}">${bodyHtml}${evidenceHtml}${loadingFull ? '<div class="chat-live-line-loading">Loading full output…</div>' : ''}</div>` : ''}
+        : displayBody || evidenceHtml ? `<div class="chat-live-line-body${showingFetched ? ' chat-live-line-body-full scroll-fade-y' : ''}"${plainBody ? ' data-body-format="text"' : ''} id="${escapeHtmlAttr(bodyId)}">${bodyHtml}${evidenceHtml}${loadingFull ? '<div class="chat-live-line-loading">Loading full output…</div>' : ''}</div>` : ''}
         </div>
     `;
 }
@@ -184,7 +215,7 @@ function ensureToolFold(record) {
 /**
  * One frame's fact about one invocation: {key, status, receipt, tool}. Status
  * preserves independent start/wait/settlement facts. Reordered starts never reopen
- * a settled call; a true result replaces only a provisional host-error settlement.
+ * a settled call; a true result replaces only one the host settled (host_error, interrupted).
  */
 export function noteToolCall(record, observation) {
     const key = observation?.key;
@@ -197,7 +228,8 @@ export function noteToolCall(record, observation) {
         tool: observation.tool || prev?.tool || '',
     };
     if (fact === 'settled') {
-        if (!next.settlement || (next.settlement.hostError && !observation.hostError)) {
+        const provisional = (settled) => settled.hostError || settled.status === 'interrupted';  // tool_call_log.HOST_SETTLED_STATUSES
+        if (!next.settlement || (provisional(next.settlement) && !provisional(observation))) {
             next.settlement = { status: observation.status, hostError: Boolean(observation.hostError) };
             next.receipt = Boolean(observation.receipt);
         }
@@ -319,22 +351,6 @@ export function toolEvidenceView(fold = null) {
         calls,
         errors,
     };
-}
-
-// Sortable data-ts stamping for timeline nodes; anchor mode only ever moves a
-// node's effective timestamp earlier so replay cannot teleport it downward.
-export function stampNodeTimestamp(node, raw, { anchor = false } = {}) {
-    if (!node) return false;
-    const epoch = rawTimestampEpoch(raw);
-    if (!Number.isFinite(epoch)) return false;
-    if (anchor && node.dataset.ts) {
-        const current = Number(node.dataset.ts);
-        const next = Number.isFinite(current) ? Math.min(current, epoch) : epoch;
-        if (node.dataset.ts !== String(next)) node.dataset.ts = String(next);
-        return Number.isFinite(current) && next < current;
-    }
-    if (node.dataset.ts !== String(epoch)) node.dataset.ts = String(epoch);
-    return false;
 }
 
 export function durableChatMediaUrl(value) {
@@ -491,14 +507,6 @@ export function getOrCreateChatSessionId(storage, cryptoImpl, now = Date.now, ra
     }
 }
 
-export function projectIdFromTask(taskId = '', now = Date.now) {
-    const seed = String(taskId || '')
-        .toLowerCase()
-        .replace(/[^a-z0-9_.-]+/g, '-')
-        .replace(/^-+|-+$/g, '');
-    return (seed ? `task-${seed}` : `task-${now().toString(36)}`).slice(0, 64);
-}
-
 export function loadChatInputHistory(storage, key) {
     try {
         const raw = JSON.parse(storage.getItem(key) || '[]');
@@ -617,13 +625,6 @@ export function bindContentButton(el, onActivate, isActive = () => true) {
     });
 }
 
-/** Convert a raw source timestamp to sortable epoch milliseconds. */
-export function rawTimestampEpoch(raw) {
-    if (raw == null || raw === '') return NaN;
-    const epoch = typeof raw === 'number' ? raw : Date.parse(String(raw));
-    return Number.isFinite(epoch) ? epoch : NaN;
-}
-
 function optionalFiniteNumber(value) {
     if (value === null || value === undefined || value === '') return null;
     const number = Number(value);
@@ -653,7 +654,7 @@ export function headerBudgetPresentation(data) {
     const limit = rawLimit !== null && rawLimit > 0 ? rawLimit : 0;
     const label = typeof data.budget_text === 'string' && data.budget_text.trim()
         ? data.budget_text
-        : `${formatUsdWhole(spent)} / ${limit > 0 ? formatUsdWhole(limit) : '∞'}`;
+        : `${formatLimitUsd(spent, limit)} of ${limit > 0 ? formatLimitUsd(limit, limit, 'limit') : '∞'}`;
     return {
         state: 'available',
         label,
@@ -839,9 +840,8 @@ export function mergeStickyCostMeta(previous, next) {
 }
 
 /**
- * Reset the sticky presentation state (collapsed activity + cost projection)
- * introduced in v6.82 P1. Used by resetLiveCardRecord; pure over the record
- * shape so dependency-free node tests can exercise the recycle path.
+ * Initialize a card's attempt-local presentation, including activity and cost.
+ * When a reusable id starts over, its old card is disposed and a fresh record gets these defaults.
  */
 export function clearStickyCardState(record) {
     if (!record) return record;
@@ -849,9 +849,9 @@ export function clearStickyCardState(record) {
     record.collapsedActivityLead = '';
     record.causeHeld = false;  // an outcome's cause owns the line from then on; equal narration words never take it
     record.costMeta = null;
-    // The executor chip is cycle state like the cost projection: a recycled
-    // slot must not claim the previous cycle's delegated route as its own.
-    record.executorChip = null;
+    // The executor chip, its selection and recorded coordinator are cycle state like the cost projection:
+    // a recycled slot must not claim the previous cycle's delegated route, request or coordinator as its own.
+    record.executorChip = record.requestedExecutor = record.coordinator = null;
     // A recycled slot must not inherit the previous cycle's finalizing hold —
     // nor the outcome observed under it (#1110), which would otherwise paint the
     // new cycle's chip with the old cycle's Failed.
@@ -860,7 +860,7 @@ export function clearStickyCardState(record) {
     // otherwise open showing the previous cycle's "updated" time.
     record.latestActivityTs = '';
     record.latestActivityRaw = '';
-    record.startedAt = 0;
+    resetChildStart(record);
     if (record.activityEl) {
         fitText(record.activityEl, '', 0);  // also drops a portal line's word-cut fit
         record.activityEl.removeAttribute('title');
@@ -870,6 +870,7 @@ export function clearStickyCardState(record) {
     record.effort = null;
     record.toolCalls = null;
     record.rounds = null;
+    record.roundsRecorded = false;  // a recycled slot inherits no recorded count
     record.toolErrors = null;
     // The folded evidence is cycle state too: a recycled slot must not count
     // the previous cycle's invocations.
@@ -879,6 +880,8 @@ export function clearStickyCardState(record) {
     record.historicalUnavailable = false;
     record.historicalUnconfirmed = false;
     record.historicalTerminal = null;
+    record.replayedEnding = null;
+    record.cardAttempt = record.attemptMetrics = record.quietEffective = undefined;
     record.lastLiveObservedAt = 0;
     return record;
 }
@@ -975,19 +978,15 @@ export function isTerminalTaskPhase(phase = '', terminal = false) {
 // The page's single-flight state read lives in state_snapshots.js; its sequencer keeps this public name.
 export { createStateSnapshotSequencer } from './state_snapshots.js';
 
-/**
- * Main-thread fan-out gate for a live WS frame.
- *
- * Main adopts a frame only when the server did NOT stamp it as a Project
- * thread AND its chat_id is not a project the client already knows. The
- * server stamp (`project_thread`, set at the message_bus broadcast choke from
- * the registry) closes the race where a fresh project's frames arrive before
- * `projectChatIds` learns the project — previously Main adopted them and
- * minted an empty "Working..." card. Frames without the stamp (main, legacy
- * missing, external transports such as Telegram) route exactly as before;
- * explicit chat_id=0 remains the internal Skill Review partition. No
- * numeric-range heuristic is involved.
- */
+// A saved row's primary chat and the other rooms the host explicitly shows it in.
+function addressedToRoom(msg, chatId) {
+    return Number(msg?.chat_id ?? 1) === chatId
+        || (Array.isArray(msg?.also_rooms) && msg.also_rooms.map(Number).includes(chatId));
+}
+
+/** Main excludes known Project rooms. The bus's registry stamp covers rooms the page has yet
+ * to learn. An addressed web echo also keeps its accepted destination through a registry outage.
+ * Other positive external chats, including Telegram, retain their implicit Main mirror. */
 export function mainThreadAccepts(msg, projectChatIds) {
     if (msg && msg.project_thread) return false;
     const cid = Number(msg?.chat_id ?? 1);
@@ -997,6 +996,8 @@ export function mainThreadAccepts(msg, projectChatIds) {
     // Negative ids are reserved for synthetic A2A traffic and never enter a
     // human-facing browser stream.
     if (cid <= 0) return false;
+    if (msg?.kind === 'room_echo' && msg.type === 'chat' && msg.role === 'user' && msg.source === 'web'
+        && msg.ingress_accepted === true && !addressedToRoom(msg, 1)) return false;
     return !(projectChatIds instanceof Set && projectChatIds.has(cid));
 }
 
@@ -1015,8 +1016,7 @@ export function mainLogFrameAccepts(msg, projectChatIds) {
 /** Route one ordinary Chat frame to the current Main or Project instance. */
 export function chatThreadAccepts(msg, isMain, chatId, projectChatIds) {
     if (isMain) return mainThreadAccepts(msg, projectChatIds);
-    // One row a Project also shows (its work's notice to Main, the owner's Reply to it): `also_rooms`.
-    return Number(msg?.chat_id ?? 1) === chatId || (Array.isArray(msg?.also_rooms) && msg.also_rooms.map(Number).includes(chatId));
+    return addressedToRoom(msg, chatId);
 }
 
 /**
@@ -1038,7 +1038,7 @@ export function chatLogThreadAccepts(msg, isMain, chatId, projectChatIds) {
 export const TERMINAL_TASK_STATUSES = new Set([
     'completed', 'failed', 'cancelled', 'rejected_duplicate',
 ]);
-const TERMINAL_SUBAGENT_EVENTS = new Set([
+export const TERMINAL_SUBAGENT_EVENTS = new Set([
     'completed', 'completed_warn', 'failed', 'cancelled', 'rejected',
 ]);
 
@@ -1084,38 +1084,6 @@ export function partitionLocalEchoJournal(journal, serverClientMessageIds) {
         else unconfirmed.push(entry);
     }
     return { confirmed, unconfirmed };
-}
-
-// ---------------------------------------------------------------------------
-// Pure message-presentation helpers (moved verbatim from chat.js — that
-// module sits at its byte ceiling).
-// ---------------------------------------------------------------------------
-
-/** Dedupe key for one rendered chat row; client_message_id wins when present. */
-export function buildMessageKey(role, text, timestamp, opts = {}) {
-    if (opts.clientMessageId) return `client|${opts.clientMessageId}`;
-    if (role !== 'user' && !opts.isProgress && opts.taskId) {
-        return [
-            'task',
-            role,
-            opts.systemType || '',
-            opts.source || '',
-            opts.taskId,
-            text,
-        ].join('|');
-    }
-    if (!timestamp) return '';
-    return [
-        role,
-        opts.isProgress ? '1' : '0',
-        opts.systemType || '',
-        opts.source || '',
-        opts.senderLabel || '',
-        opts.senderSessionId || '',
-        opts.taskId || '',
-        timestamp,
-        text,
-    ].join('|');
 }
 
 // Only a reload onto changed code earns a feed notice; any other reload reason or reconnect is silent.
@@ -1226,25 +1194,20 @@ export function reconcileHydratedDirectActivities(
 }
 
 /**
- * Card-set durable-truth reconcile (stuck "Working..." card class). A card
- * minted by a replayed frame whose own terminal row never reached this client
- * (lost task_done, lineage-only subagent final re-minting a finished parent)
- * kept its chip on "Working..." forever: every existing terminal path keys on
- * the card's OWN id reaching a snapshot or frame first, and such a card never
- * sets the room's status (the server's work projection does). This selector
- * closes the gap from the card side: given the
- * compact card projection `{id, finished, isSubagent, connected}` and the set
- * of ids the GLOBAL /api/state snapshot confirms live, it returns the mounted
- * unfinished foreground card ids the snapshot does NOT vouch for. Each one is
- * handed to observeMissingManagedTask, whose durable task-detail read finishes
- * the card ONLY on a proven terminal status (`log_events.js::isTerminalTaskDetail`); a 404 or
- * nonterminal detail keeps the id and retries on the next snapshot (owner
- * Q3=A: no timers, no id-shape heuristics, no fabricated terminal).
+ * Card-set durable-truth reconcile (stuck "Working..." card class). A card minted by a replayed frame whose own
+ * terminal row never reached this client (lost task_done, lineage-only subagent final re-minting a finished parent)
+ * kept its chip on "Working..." forever: every existing terminal path keys on the card's OWN id reaching a snapshot
+ * or frame first, and such a card never sets the room's status (the server's work projection does). This selector
+ * closes the gap from the card side: given the compact card projection `{id, finished, isSubagent, connected}` and
+ * the set of ids the GLOBAL /api/state snapshot confirms live, it returns the mounted unfinished foreground card
+ * ids the snapshot does NOT vouch for. Each one is handed to observeMissingManagedTask, whose durable task-detail
+ * read finishes the card ONLY on a proven terminal status (`log_events.js::isTerminalTaskDetail`); a 404 or
+ * nonterminal detail keeps the id and retries on the next snapshot (owner Q3=A: no timers, no id-shape heuristics,
+ * no fabricated terminal).
  *
- * Skipped here: finished cards, detached roots (not part of the reducer's
- * scan), subagent cards (their parent owns the lineage; observe filters them
- * too), reusable slots ('active' — many cycles per id, no single durable
- * result) and the 'chat' fallback group id. Pure for node tests.
+ * Skipped here: finished cards, detached roots (not part of the reducer's scan), subagent cards (their parent owns
+ * the lineage; observe filters them too), reusable slots ('active' — many cycles per id, no single durable result)
+ * and the 'chat' fallback group id. Pure for node tests.
  */
 export function unconfirmedForegroundCardIds(cards, activeIds) {
     const out = [];
@@ -1261,12 +1224,13 @@ export function unconfirmedForegroundCardIds(cards, activeIds) {
 // В9: the host stamps a typed `ingress_accepted: true` on an owner echo only after the durable chat write, so that
 // client_message_id's bubble carries `Input saved` (a tick by its time) — never read or begun. `ingress_pending` keeps that note
 // provisional until dispatch is confirmed or the ended host's delivery becomes unknown.
-export function markIngressSaved(root, row) {
+export function markIngressSaved(root, row, bubble = ownerMessageBubble(root, row, 1)) {
     const cmid = String(row?.client_message_id || ''), state = row?.ingress_pending === true ? 'pending' : '';
-    if (row?.role !== 'user' || row.ingress_accepted !== true || !cmid) return false;
-    const bubble = [...root.querySelectorAll('.chat-bubble.user[data-client-message-id]')]
-        .find((node) => node.dataset.clientMessageId === cmid), prior = bubble?.querySelector('[data-ingress-saved]');
-    if (!bubble || (prior && (prior.dataset.ingressSaved !== 'pending' || prior.dataset.ingressSaved === state))) return false;  // `Input saved` and a kept send's delivery doubt are final
+    if (row?.role !== 'user' || row.declared_author || row.ingress_accepted !== true || !cmid) return false;
+    const prior = bubble?.querySelector('[data-ingress-saved]');
+    const level = prior?.dataset.ingressSaved;  // `Input saved` and a kept send's delivery doubt are final: only a running host's own fact (dispatched, pending) ends that doubt
+    const ended = level === 'unconfirmed' && (row.ingress_dispatched === true || state === 'pending');
+    if (!bubble || (prior && !ended && (level !== 'pending' || level === state))) return false;
     const note = Object.assign(document.createElement('div'), { className: 'msg-pending', textContent: 'Input saved' });
     note.dataset.ingressSaved = state;
     for (const doubt of [prior, bubble.querySelector('[data-ingress-unconfirmed]')]) doubt?.remove();  // the saved row settles a "Send again" doubt
@@ -1383,9 +1347,10 @@ export function costMetaKeys(src) {
 }
 
 const CARD_META_KEYS = [
-    ...COST_META_KEYS, 'executor_route', 'execution_evidence', 'actual_substrate',
-    'executor_observation', 'model_execution', 'tool_calls', 'model', 'ts', 'initiator', 'continue_requester', 'cancel_origin',
-    'delegated_activity', 'outcome_axes', 'task_completion', 'effort_level', 'effort_requested', 'effort_source', 'reasoning',
+    ...COST_META_KEYS, 'executor_route', 'requested_executor_route', 'execution_evidence', 'actual_substrate', 'parent_cognitive_route',
+    'coordinator_route', 'coordinator_billing', 'coordinator_provenance', 'use_local_model',
+    'executor_observation', 'model_execution', 'tool_calls', 'model', 'ts', 'task_attempt', 'initiator', 'continue_requester', 'cancel_origin',
+    'delegated_activity', 'outcome_axes', 'delegated_runs_unreconciled', 'task_completion', 'effort_level', 'effort_requested', 'effort_source', 'reasoning', 'place_origin', 'notice',
 ];
 export function cardMetaKeys(src) {
     return Object.fromEntries(CARD_META_KEYS.map((key) => [key, src?.[key]]));
@@ -1400,20 +1365,17 @@ function updatedTime(record) {
     return time?.short || record.latestActivityTs || '';
 }
 
-function updatedLabel(record) {
-    const text = updatedTime(record);
-    return text ? `updated ${text}` : '';
-}
-
-// An unfinished card always carries a time: its last narration's, else when the work started (the census
-// start, else the card's first row). A root card says it in its head beside the chip; a child and a Main
-// portal end their meta line with it.
+// An unfinished card always carries a time: its last narration's, else its current attempt's start while its chip is
+// not Queued (a portal's worker census row, a child's typed start: task_phase_chip.observeChildStart), else `since` its
+// first row. A root card says it in its head beside the chip; a child or a Main portal ends its meta line with it.
 function clockLabel(record) {
-    const updated = updatedLabel(record);
-    if (updated || record.finished) return updated;
-    const started = Number(record.startedAt) || Number(record.root?.dataset?.ts) || 0;
-    const time = started > 0 ? formatMsgTime(new Date(started).toISOString()) : null;
-    return time?.short ? `started ${time.short}` : '';
+    if (record.finished) return '';
+    const updated = updatedTime(record);
+    if (updated) return fmt('updated {time}', { time: updated });
+    const started = record.phaseEl?.dataset?.phase === 'queued' ? 0 : Number(record.startedAt) || 0;
+    const at = started || Number(record.root?.dataset?.ts) || 0;
+    const time = at > 0 ? formatMsgTime(new Date(at).toISOString())?.short : '';
+    return time ? fmt(started > 0 ? 'started {time}' : 'since {time}', { time }) : '';
 }
 
 // The meta line keeps its real ` · ` text separators (a copied line reads as it looks), but each
@@ -1443,9 +1405,9 @@ function metaLineHtml(parts) {
 function paintLiveFacts(record, rows) {
     const el = ownLiveDetail(record, 'liveFacts');
     if (!el) return false;
-    if (record.wakeSummary && (record.initiator === 'consciousness' || record.scheduleName || record.causeHeld)) rows.unshift([tr('task.fact.wake_summary', 'In its words'), `<span data-i18n-authored>${escapeHtml(record.wakeSummary)}</span>`]);
-    const html = rows.filter(([, value]) => value).map(([label, value]) =>
-        `<div class="chat-live-fact"><dt>${escapeHtml(label)}</dt><dd>${value}</dd></div>`).join('');
+    if (record.wakeSummary && (record.initiator === 'consciousness' || record.scheduleName || record.causeHeld) && !record.episodeHeadingWords?.includes(record.wakeSummary)) rows.unshift([tr('task.fact.wake_summary', 'In its words'), `<span data-i18n-authored>${escapeHtml(record.wakeSummary)}</span>`]);
+    const html = rows.filter(([, value]) => value).map(([label, value, translated]) =>
+        `<div class="chat-live-fact"${translated ? ' data-i18n-fmt=""' : ''}><dt>${escapeHtml(label)}</dt><dd>${value}</dd></div>`).join('');
     if (el.innerHTML === html && el.hidden === !html) return false;
     if (el.innerHTML !== html) el.innerHTML = html;
     el.hidden = !html;
@@ -1454,36 +1416,39 @@ function paintLiveFacts(record, rows) {
 
 export function renderLiveCardMeta(record, { agentModel = record?.agentModel || '' } = {}) {
     if (!record?.metaEl) return false;
-    const toolCalls = Number.isInteger(record.toolCalls) ? `${record.toolCalls} tool ${record.toolCalls === 1 ? "call" : "calls"}` : '';
+    const { toolCalls: count = record.toolCalls, toolErrors = record.toolErrors } = record.attemptMetrics || record;
+    const toolCalls = Number.isInteger(count) ? `${count} tool ${count === 1 ? 'call' : 'calls'}` : '';
     const rounds = Number.isInteger(record.rounds) && record.rounds >= 0 ? `${record.rounds} round${record.rounds === 1 ? '' : 's'}` : '';
     const cost = (record.costMeta && Array.isArray(record.costMeta.meta)) ? record.costMeta.meta : [];
     // A Main portal is the collapsed form of a work that lives in its Project room: tool calls ·
     // cost · updated, plus the facts that change what the owner may trust. Executor, model and
     // effort details stay on the room's card.
     const portal = record.root?.dataset?.portal === '1';
-    const clock = record.finished ? '' : clockLabel(record);
+    const clock = clockLabel(record);
     // A root card's clock moves whole to its head; a portal and a child keep it last on this line.
     const headClock = ordinaryRoot(record);
     const text = (item) => `<span class="chat-live-meta-text">${escapeHtml(item)}</span>`;
     // The compact line says who ran the work, on what, how long and for how much (DESIGN §5 "A task card's
     // summary outranks its details"). A delegated child names its executor and only the executor's own model
-    // evidence; any other card the model a usable solve response observed, else its agent model, and an
-    // unobserved execution in its own words. Effort is the selected leaf's dispatch level, not the nanny's
-    // reasoning level or a provider echo (subagent_runtime.resolve_configured_actor_dispatch).
-    // Session counters belong to the supervising agent, never the foreign executor.
+    // evidence (a finished card's never its progress report's), else the model its delegation selected (`requested …`;
+    // the request stays in Details when the line says otherwise); any other card the model a usable solve response
+    // observed, else its agent model in the lane its selection records, and an unobserved execution in its own words.
+    // Effort is the selected leaf's dispatch level, not the nanny's reasoning level or a provider echo
+    // (subagent_runtime.resolve_configured_actor_dispatch). Session counters belong to the supervising agent, never the foreign executor.
     const chip = record.executorChip;
     const supervision = chip && harnessPresentation(chip.harness).kind === 'harness';
-    const execution = modelExecutionView(record.modelExecution);
-    const coordinator = compactModel(agentModel);
-    const provenance = chip ? formatCoordinatorProvenance(
-        record?.coordinatorProvenance || chip?.coordinatorProvenance || chip?.snapshot || '',
-    ) : '';
-    const model = chip ? executorModelText(chip, compactModel)
-        : execution && !execution.observed ? execution.value : execution?.model || coordinator;
+    // Only a session child has a coordinator (DESIGN §5); a root whose own run started one keeps its own model's words.
+    const session = Boolean(supervision && record.isSubagent);
+    const execution = modelExecutionView(record.modelExecution, record.isSubagent);
+    const coordinator = compactModel(agentModel, selectionLane(record.requestedExecutor, agentModel, record.coordinator?.route));
+    const fact = chip ? executorModelFact(chip, record.requestedExecutor, record.isSubagent && record.finished) : execution && !execution.observed
+        ? { model: execution.value } : execution?.model || coordinator ? { model: execution?.model || coordinator } : executorModelFact(null, record.requestedExecutor);
     // The compact line names the model a Claudexor route ran on, not the route's spelling `codex=…` (Details keep it).
-    const lineModel = String(model || '').replace(/(^|\s)[a-z][\w.-]*=(?=\S)/i, '$1');
-    // A key added under Accounts follows its model ("claude-opus-5.5 · Claude credits"); the built-in key adds nothing.
-    const keyRoute = chip || (execution && !execution.observed) ? '' : execution ? record.modelExecution?.used_model : agentModel;
+    const model = modelText(fact);
+    const lineModel = { ...fact, model: String(fact.model || '').replace(/(^|\s)[a-z][\w.-]*=(?=\S)/i, '$1') };
+    // A key added under Accounts follows its model ("claude-opus-5.5 · Claude credits"); the built-in key adds nothing, nor
+    // does a helper's: its card names no local API connection (its dispatch and billing records keep it).
+    const keyRoute = chip || record.isSubagent || (execution && !execution.observed) ? '' : execution ? record.modelExecution?.used_model : agentModel;
     const key = connectionLabel(routeConnectionId(keyRoute));
     const updated = record.finished ? updatedTime(record) : '';
     // The executor block is ONE part of this line, joined by the same text
@@ -1498,7 +1463,7 @@ export function renderLiveCardMeta(record, { agentModel = record?.agentModel || 
         // final (with its own end time) arrives as a message.
         toolCalls, ...cost, clock,
     ].filter(Boolean).map(text)) : metaLineHtml([
-        chip ? executorIdentityMarkup(chip, { model }) : (lineModel && !record.lead ? text(key ? `${lineModel} · ${key}` : lineModel) : ''),
+        chip ? executorIdentityMarkup(chip, { model: fact }) : (lineModel.model && !record.lead ? text(key ? `${modelWords(lineModel)} · ${key}` : modelWords(lineModel)) : ''),
         effortChipMarkup(record.effort),
         ...[
             record.historicalUnavailable ? 'Outcome unavailable' : (record.historicalUnconfirmed ? 'Activity unconfirmed' : ''),
@@ -1506,10 +1471,10 @@ export function renderLiveCardMeta(record, { agentModel = record?.agentModel || 
             record.historyRetentionProblem || '',
             record.reviewGateLine || '',
             // Under a Done chip the block's own rows name the errors; this line does not repeat them (DESIGN principle 7).
-            record.toolErrors > 0 && !(record.finished && record.phaseEl?.dataset?.phase === 'done')
-                ? `${record.toolErrors} error${record.toolErrors === 1 ? '' : 's'}` : '',
+            toolErrors > 0 && !(record.finished && record.phaseEl?.dataset?.phase === 'done')
+                ? `${toolErrors} error${toolErrors === 1 ? '' : 's'}` : '',
             Number.isFinite(record.durationSec) ? formatLogDuration(record.durationSec) : '',
-            !supervision && record.toolCalls > 0 ? toolCalls : '',
+            !supervision && count > 0 ? toolCalls : '',
             ...(Array.isArray(record._lastFrameMeta) ? record._lastFrameMeta : []),
             ...cost,
             headClock ? '' : clock,
@@ -1517,18 +1482,25 @@ export function renderLiveCardMeta(record, { agentModel = record?.agentModel || 
     ]);
     const clockChanged = paintHeadClock(record, headClock ? clock : '');
     const factsChanged = paintLiveFacts(record, portal ? [] : [
-        ['Executor', chip?.title ? escapeHtml(chip.title) : ''],
-        // Provenance is a recorded fact of the schedule (chosen_by / coordinator_provenance), never inferred here.
-        [chip ? 'Coordinator' : 'Agent model', coordinator ? escapeHtml(provenance ? `${coordinator} (${provenance})` : coordinator) : ''],
-        // An unobserved execution of a card without an executor is its compact model fact already.
-        [execution?.label || 'Model execution', execution && (chip || execution.observed) ? escapeHtml(execution.value) : ''],
+        ['Executor', escapeHtml(executorTitle(chip))],
+        // Provenance and billing are recorded facts (chosen_by / coordinator_provenance / coordinator_billing), never
+        // inferred here; a session child's coordinator is named here only.
+        [session ? 'Coordinator' : 'Agent model', escapeHtml(coordinatorLine(cardCoordinator(record, chip, session, coordinator)))],
+        [tr('task.fact.requested', 'Requested'), escapeHtml(requestedFact(record.requestedExecutor, chip, model, record.modelExecution))],
+        // A session child's solve response belongs to its coordinator; never label it as the delegated result's model.
+        [session ? (execution?.observed ? tr('task.fact.coordinator_solve', 'Last coordinator solve response') : tr('task.fact.coordinator_execution',
+            'Coordinator model execution')) : execution?.label || 'Model execution', execution && (chip || execution.observed) ? escapeHtml(execution.value) : ''],
+        ...(record.handoverRows?.length ? [modelHandoverFact(record.handoverRows, record.isSubagent)] : []),
         ['Started by', record.scheduleName ? `${tr('task.fact.started_by.schedule', 'Schedule')} · <span data-i18n-authored>${escapeHtml(record.scheduleName)}</span>` : record.initiator === 'consciousness' ? 'Consciousness' : ''],
+        ...(!record.isSubagent && record.originRows || []),  // the place that called it, what called it and who (task_origin.js)
         ['Continued by', { owner: 'You', ouroboros: 'Ouroboros', unknown: 'Not recorded' }[record.continueRequester] || ''],
-        ['Tool calls', !supervision && record.toolCalls === 0 ? '0' : ''],
+        ['Tool calls', !supervision && count === 0 ? '0' : ''],
         ['Rounds', !supervision && rounds ? `${record.rounds} · usable solve response${record.rounds === 1 ? '' : 's'}` : ''],
         ['Supervision', supervision && (rounds || toolCalls)
             ? `${[rounds, toolCalls].filter(Boolean).join(META_PART_SEPARATOR)} (supervising agent; executor session counts are not reported)` : ''],
         ['Updated', escapeHtml(updated)],
+        // Its tier and what its newest call was asked, sent and served as (card_model.js; CLIENT_CONTRACT works[].processing).
+        ['Processing', record.processingDetail ? `<span data-i18n-skip>${escapeHtml(record.processingDetail)}</span>` : ''],
         ...(record.costBreakdownRows || []),  // a root's detail: where its money and work went
     ]);
     const detailChanged = paintLiveDetail(record, 'liveCostDetail', String(record.costMeta?.detail || ''));
@@ -1575,22 +1547,17 @@ export function ownLiveActionsEl(record) {
 }
 
 export function ensureLiveActionsEl(record) {
-    if (!record?.root
-        || record.root.dataset.projectCreated === '1'
-        || record.root.dataset.projectCreating === '1') return null;
+    if (!record?.root || record.root.dataset.projectCreated === '1') return null;
     let actions = ownLiveActionsEl(record);
     if (!actions) {
         actions = document.createElement('div');
         actions.className = 'chat-live-actions';
         const end = ownFootEnd(record);
-        if (end) {
-            end.appendChild(actions);
-        } else {
-            const timeline = record.timelineEl && record.timelineEl.parentElement === record.root
-                ? record.timelineEl
-                : null;
-            record.root.insertBefore(actions, timeline);
-        }
+        // The row lives in the card's own foot; without one it stands in the card's own root,
+        // before the card's OWN timeline — never before a child's.
+        const container = end || record.root;
+        const anchor = !end && record.timelineEl?.parentElement === record.root ? record.timelineEl : null;
+        container.insertBefore(actions, anchor);
     }
     return actions;
 }

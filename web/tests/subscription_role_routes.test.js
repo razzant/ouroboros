@@ -40,7 +40,23 @@ test('each delivery owner retains its own kind and account field', () => {
     assert.deepEqual(validateAvailableSubagentsSetting(roster()), []);
 });
 
-test('subscription source choices round-trip and do not hide a saved undiscovered source', () => {
+test('the setup catalog projects the local choice without changing the same-source draft pin', () => {
+    const draft = roster(), { route: edited } = draft.items[0];
+    edited.target_id = routeTargetFromModel(edited, 'gpt-test (local)');
+    const local = { kind: 'api_model', target_id: `${route().target_id} (local)` };
+    assert.deepEqual(validateAvailableSubagentsSetting(draft), []);
+    assert.match(parseAvailableSubagentsSetting(draft).error, /account pin on an API route/, 'raw saved values stay strict');
+    const prepared = buildAvailableSubagentsSetting(draft);
+    assert.deepEqual(prepared.items[0].route, local);
+    const parsed = parseAvailableSubagentsSetting(JSON.stringify(prepared));
+    assert.equal(parsed.error, '');
+    assert.deepEqual(parsed.setting.items[0].route, local);
+    assert.equal(edited.credential_profile_id, route().credential_profile_id);
+    edited.target_id = routeTargetFromModel(edited, 'gpt-test');
+    assert.deepEqual(buildAvailableSubagentsSetting(draft), roster());
+});
+
+ test('subscription source choices round-trip and do not hide a saved undiscovered source', () => {
     assert.equal(encodeRouteChoice({ route: route() }), 'subscription:opaque-source');
     assert.deepEqual(decodeRouteChoice('subscription:opaque-source'), { kind: 'api_model', source: 'opaque-source' });
     const groups = routeChoiceGroups({ modelSources: sources, harnesses: [{ id: 'cursor' }] });
@@ -99,7 +115,10 @@ test('actor subscription controls use the mapped account family and preserve unl
     assert.match(html, />Subscription model · model<\/span>/);
     const unknown = availableSubagentRowMarkup(actor(), { ...state, modelSources: [] });
     assert.match(unknown, /personal \(not checked\)/);
-    // With no catalog to map the id, the chip falls back to the source id
-    // itself and still never claims a harness it could not resolve.
-    assert.match(unknown, /data-harness-identity="opaque-source"/);
+    // With no descriptor to map the id, the chip wears the neutral mark and claims no harness it could not
+    // resolve; the source's own text is the label beside it.
+    assert.match(unknown, /data-harness-identity=""/);
+    assert.match(unknown, /class="harness-identity-mark" viewBox="0 0 24 24"/, 'the neutral mark, not a program\'s own');
+    assert.doesNotMatch(unknown, /data-harness-identity="opaque-source"/, 'an opaque source id is not a harness');
+    assert.match(unknown, />opaque-source · model<\/span>/, 'the source\'s own text is the label');
 });

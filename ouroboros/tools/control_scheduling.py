@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ouroboros.artifacts import attachment_manifest_projection, resolve_attachment_manifest
-from ouroboros.config import get_max_subagent_depth, runtime_settings
+from ouroboros.config import get_max_subagent_depth
 from ouroboros.consciousness_authority import consciousness_origin_metadata
 from ouroboros.depth_evidence import parse_task_depth
 from ouroboros.dialogue_provenance import presence_binding_authority_metadata
@@ -36,12 +36,12 @@ from ouroboros.subagent_history import snapshot_handle
 from ouroboros.subagent_runtime import (
     SubagentSelectionError,
     _require_room_subagents,
-    effective_runtime_subagent_settings,
+    runtime_subagent_settings,
     select_subagent_snapshot,
 )
-from ouroboros.subagent_work_order import declared_words_fact
+from ouroboros.subagent_work_order import ORIGINAL_INPUTS_FACT, TYPED_STAMPS_FACT, declared_words_fact
 from ouroboros.subagents import build_subagent_envelope
-from ouroboros.task_results import STATUS_REQUESTED, write_task_result
+from ouroboros.task_results import STATUS_REQUESTED, new_task_id, write_task_result
 from ouroboros.tool_capabilities import ACTING_SUBAGENT_MODE, LOCAL_READONLY_SUBAGENT_MODE
 from ouroboros.tools.control_delegation import (
     admitted_depth_cap,
@@ -55,7 +55,9 @@ from ouroboros.tools.control_delegation import (
 from ouroboros.tools.control_events import _SCHEDULE_EMIT_LOCK, _emit_control_event
 from ouroboros.tools.control_subagent_spec import (
     _INTERNAL_SCHEDULE_OPTIONS,
+    SCHEDULE_REFUSAL,
     _validated_schedule_fields,
+    one_refusal,
     schedule_subagent_param_names,
 )
 from ouroboros.tool_access import canonical_data_root, folderless_scratch_dir
@@ -222,16 +224,11 @@ def _finalize_schedule_emission(ctx: ToolContext, emission: Dict[str, Any]) -> s
     ``parent_task_id``, ``root_task_id``, ``emitted_modes``, plus optional
     ``write_surface`` and ``write_root`` (the resolved root and who chose it).
 
-    It reports the REQUEST and nothing else. Until v6.87.28 it also printed an
-    `effective_lane=` and a `CAPABILITY_DELTA` line, both produced by resolving the
-    child inside the scheduling call — an answer about live availability, given
-    before the child was queued, let alone started. The reduction now reaches the
-    parent where it can act on it: in `[SUBTASK_OUTCOME]`, when it reads the answer
-    and decides how far to trust it. The write root is the ONE exception by design:
-    a SCHEDULE-TIME fact (the caller's, the host-minted shared coop tree or the parent
-    workspace; a self_worktree or genesis root is provisioned at admission), and
-    withholding it forced every wave to rediscover its own tree by trial and error
-    (the submarine waves' 'user_files path blocked' loop)."""
+    It reports the REQUEST and nothing else, as one receipt (``_schedule_receipt_facts``). Until v6.87.28 it
+    also printed an `effective_lane=` and a `CAPABILITY_DELTA` line, both produced by resolving the child inside
+    the scheduling call — an answer about live availability, given before the child was queued, let alone
+    started. The reduction now reaches the parent where it can act on it: in `[SUBTASK_OUTCOME]`, when it reads
+    the answer and decides how far to trust it."""
     task_ids = list(emission.get("task_ids") or [])
     requested_model_lane = str(emission.get("requested_model_lane") or "")
     objective = str(emission.get("objective") or "")
@@ -240,8 +237,6 @@ def _finalize_schedule_emission(ctx: ToolContext, emission: Dict[str, Any]) -> s
     parent_task_id = str(emission.get("parent_task_id") or "")
     root_task_id = str(emission.get("root_task_id") or "")
     emitted_modes = list(emission.get("emitted_modes") or [])
-    write_surface = str(emission.get("write_surface") or "")
-    write_root, write_source = emission.get("write_root") or ("", "")
     configured = emission.get("configured_subagent") if isinstance(
         emission.get("configured_subagent"), dict
     ) else {}
@@ -280,64 +275,89 @@ def _finalize_schedule_emission(ctx: ToolContext, emission: Dict[str, Any]) -> s
         pool_note = "\n" + engine_pool_line(getattr(ctx, "budget_drive_root", None) or ctx.drive_root)
     except Exception:
         pool_note = ""
-    # v6.57.0 (1.6): preview the child's EFFECTIVE tool profile (shell/writable) so
-    # the parent knows up front whether the child can run shell / write — the wasted
-    # rounds where a prober child hit workspace_blocked came from neither side
-    # knowing. AUTHORITY only: it carries no lane, because the lane is not resolved
-    # yet and a preview that guesses one is the claim this release removed.
-    profile_note = ""
-    try:
-        from ouroboros.tool_access import predicted_subagent_profile, summarize_subagent_profile
-
-        profile_note = ("\nsupervisor: " if route_kind == "agent_session" else "\n") + summarize_subagent_profile(
-            predicted_subagent_profile(write_surface=write_surface))
-    except Exception:
-        pass
-    leaf_scope_note = ""
-    if route_kind == "agent_session" and not write_surface:
-        selected = emission.get("input_files")
-        selected_note = (" Selected input_files replace automatic folderless lineage copies; they are retained, "
-                         "and preparation is not a read." if selected else "")
-        workspace = str(emission.get("workspace_root") or "").strip()
-        if workspace:
-            leaf_scope_note = f"\nagent_session selected source: workspace_root={workspace}; one directory."
-        else:
-            intent = emission.get("resource_intent") or {}
-            source = (("folderless selected files" if selected else "folderless task/artifact lineage")
-                      if intent.get("kind") == "explicit_none"
-                      else "inherited repository/folder")
-            leaf_scope_note = f"\nagent_session selected source: {source}."
-        leaf_scope_note += (" First start confirms the scope or private checking copy; supervisor read roots "
-                            "are not a leaf-access guarantee. Native/nanny tools are not automatically leaf session "
-                            "tools. Prompt-only paths are not prepared." + selected_note)
-    if write_surface in {"self_worktree", "genesis"}:
-        write_note = f"\nwrite root: provisioned for this child at admission ({write_surface})"
-    elif not write_surface:
-        write_note = "\nwrite root: none (read-only child)"
-    else:
-        write_note = f"\nwrite root: {write_root} ({write_source})"
-        if write_source == "host-minted coop tree":
-            write_note += (" — children write there (write_surface=external_workspace); you read it via "
-                           f"root=subagent_projects, path={Path(write_root).name!r}/…")
     commitment = _schedule_commitment(ctx, route_kind, emission)
     legacy_note = (
         "\nDEPRECATED_LEGACY_SELECTOR: deterministically mapped to this exact configured row; "
         "future calls must pass subagent_id."
         if legacy_selection else ""
     )
-    access_note = (
-        f"\naccess={emission['requested_access']!r} ignored for subagent_id={selected_name!r} "
-        "(api_model); write_surface controls read/write authority."
-        if route_kind == "api_model" and emission.get("requested_access") is not None else ""
-    )
-    inputs_note = ("\ninput_files (retained before queueing; prepared is not read): "
-                   + json.dumps(emission["input_files"], ensure_ascii=False) if emission.get("input_files") is not None else "")
+    from ouroboros.helper_receipt import build, render
+
     return (
         f"Subagent request queued {task_ids[0]}: {objective} "
         f"(subagent_id={selected_name}, route={route_kind}, {commitment})"
-        f"{worker_note}{pool_note}{profile_note}{leaf_scope_note}{write_note}{legacy_note}{access_note}{inputs_note}"
+        f"{worker_note}{pool_note}{legacy_note}\n{render(build(_schedule_receipt_facts(emission, route_kind, selected_name)))}"
         f"{_effort_request_note(configured, str(emission.get('requested_effort') or ''), getattr(ctx, 'task_metadata', None))}"
+        f"{emission.get('held_note') or ''}"
+        + "".join(f"\n{note}" for note in emission.get("knowledge_notes_feedback") or ())
     )
+
+
+def _schedule_receipt_facts(emission: Dict[str, Any], route_kind: str, selected_name: str) -> Dict[str, Any]:
+    """What a scheduled child will receive, as the request and the copies retained before queueing state it
+    (``helper_receipt``). The tool profile is the child's predicted AUTHORITY (v6.57.0, 1.6: a prober child hit
+    workspace_blocked because neither side knew shell was off); it carries no lane, which is not resolved yet.
+    A session leaf's access, folder and reading are decided at its first start, so they are said as requested.
+    The write root is a SCHEDULE-TIME fact (the caller's, the host-minted shared coop tree or the parent
+    workspace; a self_worktree or genesis root is provisioned at admission): withholding it forced every wave to
+    rediscover its own tree (the submarine waves' 'user_files path blocked' loop)."""
+    from ouroboros.helper_receipt import REQUESTED
+    from ouroboros.tool_access import predicted_subagent_profile, summarize_subagent_profile
+
+    write_surface = str(emission.get("write_surface") or "")
+    write_root, write_source = emission.get("write_root") or ("", "")
+    session = route_kind == "agent_session"
+    selected = emission.get("input_files")
+    facts: Dict[str, Any] = {"inputs": selected, "owner_words": emission.get("owner_task") or {}, "session": session}
+    if selected:
+        facts["inputs_map"] = ("artifact_store:source_handles/delegated_readonly_inputs/"
+                               f"scheduled-{(emission.get('task_ids') or [''])[0]}/inputs.json")
+    try:
+        profile = summarize_subagent_profile(predicted_subagent_profile(write_surface=write_surface), receipt=True)
+    except Exception:
+        profile = "not predicted"
+    if write_surface in {"self_worktree", "genesis"}:
+        facts["write_root"] = f"provisioned for this child at admission ({write_surface})"
+    elif write_surface:
+        facts["write_root"] = f"{write_root} ({write_source})" + (
+            " — children write there (write_surface=external_workspace), you read it via "
+            f"root=subagent_projects, path={Path(write_root).name!r}/…" if write_source == "host-minted coop tree" else "")
+    requested = emission.get("requested_access")
+    if not session:
+        facts["access"] = [("access", profile, False)]  # the host's own policy for a native child, known now
+        if requested is not None:
+            facts["access_ignored"] = (requested, selected_name)
+        if str(emission.get("workspace_root") or "").strip():
+            facts["folder"] = f"workspace_root={emission['workspace_root']}"
+    else:
+        from ouroboros.subagents import delegated_run_shape
+
+        row_access = str((emission.get("configured_subagent") or {}).get("access") or "workspace_write")
+        shape = delegated_run_shape(bool(write_surface), row_access, emission.get("delegated_mode"))
+        # The requested shape only: an Observe or Presence ceiling may still lower it at the start.
+        leaf = shape.access + (f", mode {shape.mode}" if shape.mode != "agent" else "")
+        facts["access"] = [("supervisor access", profile + " (supervisor read roots are not a leaf-access guarantee, "
+                            "native/nanny tools are not automatically leaf session tools)", False),
+                           ("session access", leaf, None)]
+        if requested not in (None, "inherit", row_access):
+            facts["access_lowering"] = (requested, row_access)
+    if session and not write_surface:
+        workspace = str(emission.get("workspace_root") or "").strip()
+        folderless = (emission.get("resource_intent") or {}).get("kind") == "explicit_none"
+        facts["folder"] = (f"workspace_root={workspace}, one directory" if workspace else
+                           ("none, folderless " + ("selected files" if selected else "task/artifact lineage"))
+                           if folderless else "inherited repository/folder")
+        facts["folder"] += " (scope or checking copy: known after start)"
+        facts["inputs_outside"] = 0 if folderless else len(selected or ())
+        facts["inputs_note"] = ("Prompt-only paths are not prepared"
+                                + (". Selected input_files replace automatic folderless lineage copies" if selected and folderless else ""))
+    if emission.get("knowledge_notes") is not None:
+        facts["knowledge_notes"] = {"named": emission["knowledge_notes"], "session": session}
+    facts["memory_view"] = {"view": emission.get("memory_view"), "role": "nanny" if session else "child",
+                            "session_leaf": session}
+    asked = [str(emission.get(key) or "") for key in ("objective", "expected_output", "context", "constraints")]
+    facts["assignment"] = (f"{sum(map(len, asked))} chars given (objective, output, context, constraints)", REQUESTED)
+    return facts
 
 
 def _effort_request_note(configured: Dict[str, Any], requested: str, task_metadata: Any = None) -> str:
@@ -776,21 +796,37 @@ def _schedule_resource_intent(ctx: ToolContext, metadata: Dict[str, Any], worksp
     return dict(metadata.get("resource_intent") or {})
 
 
+def _route_refusal(fields: Dict[str, Any], route: Dict[str, Any]) -> tuple[str, str]:
+    """``(text, reason)`` naming every requested field the selected row cannot take, else ``("", "")``. These depend
+    on the route, so they are named together once it is selected, never before (``_shape_problems``); one reads as it
+    always did, under its own code."""
+    if route.get("kind") == "agent_session":
+        return "", ""
+    found = [(code, problem) for wanted, code, problem in (
+        (fields.get("delegated_mode"), "delegated_mode_unsupported",
+         "mode requires an agent_session row; API children keep their ordinary task execution."),
+        ("attachment_paths" in fields or "attachment_import" in fields, "attachment_paths_unsupported",
+         "engine document attachment needs an agent_session row; API children read inherited inputs through "
+         "read_file(root='artifact_store'). Omit attachment_paths."),
+        (fields.get("directory_strategy") == "copy" or fields.get("workspace") == "in_place", "",
+         "directory_strategy=copy is unsupported for native/API children, which use shared files directly; select an "
+         "agent_session actor for copy or workspace=in_place."),
+    ) if wanted]
+    if len(found) == 1:
+        code, problem = found[0]
+        return (f"⚠️ {code}: {problem}" if code else SCHEDULE_REFUSAL + problem), code
+    return (one_refusal([f"{code}: {problem}" if code else problem for code, problem in found]) if found else "",
+            ",".join(code for code, _problem in found if code))
+
+
 def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, **params: Any) -> str:
     allowed_params = schedule_subagent_param_names() | HIDDEN_LEGACY_SCHEDULE_PARAMS
     unsupported = sorted(str(key) for key in params if key not in allowed_params)
-    if unsupported:
-        bad = ", ".join(unsupported)
-        return _publish_scheduling_refusal(
-            ctx, "error", "TOOL_ARG_ERROR", "⚠️ TOOL_ARG_ERROR (schedule_subagent): unsupported argument(s): "
-            f"{bad}. Use the strict schema: subagent_id, objective, expected_output, "
-            "optional role/context/constraints/memory_mode/workspace_root/effort and (for mutative children) "
-            "write_surface/write_root/protected_paths_grant/external_tool_grants.")
     internal = dict(internal or {})
     if set(internal) - _INTERNAL_SCHEDULE_OPTIONS:
         raise TypeError(f"_schedule_task: unknown internal scheduling option(s): "
                         f"{sorted(set(internal) - _INTERNAL_SCHEDULE_OPTIONS)}")
-    fields, arg_error = _validated_schedule_fields(params, ctx=ctx)
+    fields, arg_error = _validated_schedule_fields(params, ctx=ctx, unsupported=unsupported)
     if arg_error:
         return _publish_scheduling_refusal(
             ctx, "error", "TOOL_ARG_ERROR", arg_error, reason=fields.get("reason", ""))
@@ -808,35 +844,31 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
         from ouroboros.supervisor_route import capture_cognitive_route
 
         _require_room_subagents()
-        settings = effective_runtime_subagent_settings(runtime_settings(settings_reader=_ctl().load_settings))
+        settings = runtime_subagent_settings(settings_reader=_ctl().load_settings)
+        from ouroboros.supervisor_route import work_tier
+
         configured_subagent, legacy_selection = select_subagent_snapshot(
-            settings,
+            settings, work_tier=work_tier(ctx, settings),
             subagent_id=str(params.get("subagent_id") or ""), access=params.get("access"),
             legacy_model_lane=params.get("model_lane"),
             legacy_executor=params.get("executor"),
             legacy_model_lane_supplied="model_lane" in params,
             legacy_executor_supplied="executor" in params,
         )
-        from ouroboros.remote_placement import place_delegated
-        configured_subagent = place_delegated(ctx, configured_subagent)  # where a new helper runs: the Remote switch
+        from ouroboros.delegate_start_claims import computer_candidate, confirm_computer
+
+        try:
+            configured_subagent, computer_label = computer_candidate(ctx, configured_subagent, params)
+        except ValueError as exc:
+            return _computer_schedule_refusal(ctx, exc)
         parent_cognitive_route = capture_cognitive_route(
             ctx, configured_subagent, settings, **({"supervisor": params["supervisor"]} if "supervisor" in params else {}))
     except SubagentSelectionError as exc:
         return _publish_scheduling_refusal(ctx, "error", "TOOL_ARG_ERROR", f"⚠️ {exc.code}: {exc.detail}", reason=exc.code)
     route = configured_subagent.get("route") if isinstance(configured_subagent.get("route"), dict) else {}
-    if fields.get("delegated_mode") and route.get("kind") != "agent_session":
-        return _publish_scheduling_refusal(ctx, "error", "TOOL_ARG_ERROR",
-            "⚠️ delegated_mode_unsupported: mode requires an agent_session row; API children keep their ordinary task execution.",
-            reason="delegated_mode_unsupported")
-    if ("attachment_paths" in fields or "attachment_import" in fields) and route.get("kind") != "agent_session":
-        return _publish_scheduling_refusal(ctx, "error", "TOOL_ARG_ERROR",
-            "⚠️ attachment_paths_unsupported: engine document attachment needs an agent_session row; API children "
-            "read inherited inputs through read_file(root='artifact_store'). Omit attachment_paths.",
-            reason="attachment_paths_unsupported")
-    if (fields.get("directory_strategy") == "copy" or fields.get("workspace") == "in_place") and route.get("kind") != "agent_session":
-        return _publish_scheduling_refusal(
-            ctx, "error", "TOOL_ARG_ERROR",
-            "⚠️ TOOL_ARG_ERROR (schedule_subagent): directory_strategy=copy is unsupported for native/API children, which use shared files directly; select an agent_session actor for copy or workspace=in_place.")
+    route_refusal, route_reason = _route_refusal(fields, route)
+    if route_refusal:
+        return _publish_scheduling_refusal(ctx, "error", "TOOL_ARG_ERROR", route_refusal, reason=route_reason)
     requested_model_lane = "auto"  # bounded historical projection only
     requested_executor = "harness" if route.get("kind") == "agent_session" else "native"
     current_depth, depth_error = _context_task_depth(ctx)
@@ -868,6 +900,13 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
     workspace_root, workspace_mode, parent_workspace, folder_error = _child_workspace(ctx, metadata, params)
     if folder_error:
         return folder_error
+    try:
+        write_root = str(params.get("write_root") or "").strip() if computer_label else ""
+        choice = confirm_computer(ctx, configured_subagent, computer_label, door="schedule_subagent", args=params,
+                                  geometry=(workspace_root, workspace_mode, str(Path(write_root).resolve()) if write_root else ""))
+    except ValueError as exc:
+        return _computer_schedule_refusal(ctx, exc)
+    tid = new_task_id()
     parent_project_id = str(getattr(ctx, "project_id", "") or "").strip()
     requested_surface = str(params.get("write_surface") or "").strip().lower()
     # The explicit read-only alias selects the same authority as omission.
@@ -887,17 +926,10 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
                 "⚠️ PRESENCE_DELEGATION_BLOCKED: mutative delegation requires an exact "
                 "selected write root for this surface in the inherited capability ceiling."
             )
-    # FR2: a flat parent requesting external_workspace with no write_root builds
-    # cooperatively in ONE host-minted shared tree (helper extracted to keep this
-    # method under the size gate).
-    effective_write_root, caller_profile, coop_err = resolve_cooperative_write_root(
-        ctx, requested_surface, params.get("write_root", ""), workspace_root, metadata)
-    if coop_err:
-        return coop_err
-    task_constraint = _select_subagent_constraint(
-        requested_surface, effective_write_root, params.get("protected_paths_grant", False),
-        params.get("external_tool_grants"), workspace_root,
-        caller_readonly=(caller_profile == "local_readonly_subagent"), ctx=ctx)
+    resource_intent = _schedule_resource_intent(ctx, metadata, workspace_root)
+    named = (fields, (tid, status_drive_root, resource_intent), requested_executor == "harness")
+    effective_write_root, caller_profile, task_constraint = _child_constraint(
+        ctx, params, requested_surface, (workspace_root, workspace_mode), metadata, named)
     if isinstance(task_constraint, str):
         return task_constraint
     from ouroboros.tool_access import subagent_profile_satisfies
@@ -917,7 +949,6 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
     )
     executor_ref = _resolve_executor_ref(ctx)
     # Dispatch resolves the exact actor later; scheduling records requested intent.
-    tid = uuid.uuid4().hex[:8]
     created_at = utc_now_iso()
     root_task_id = root_task_id_seed or tid
     child_drive, _drive_err = _prepare_child_drive(
@@ -925,7 +956,8 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
     if _drive_err:
         return _publish_scheduling_refusal(ctx, "error", "TOOL_ERROR", _drive_err)
     child_attachment_authority, attachment_error = ({"attachment_manifest": []}, "")
-    input_error = _prepare_child_input_files(ctx, fields, tid)  # first: its refusal leaves no copy for the child
+    input_error = _prepare_child_input_files(ctx, fields, tid, workspace_root, child_drive, resource_intent,
+                                            parent_project_id)
     if not input_error and (fields.get("input_sources") != "declared" or fields.get("attachment_paths")):  # selected documents are declared material
         child_attachment_authority, attachment_error = _materialize_child_attachment_manifest(
             parent_contract, child_drive or status_drive_root, tid, owner_drive=Path(ctx.drive_root),
@@ -966,7 +998,6 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
         executor=requested_executor,
         status=STATUS_REQUESTED,
     )
-    resource_intent = _schedule_resource_intent(ctx, metadata, workspace_root)
     intent_fields = {
         "model_lane": requested_model_lane,
         "requested_model_lane": requested_model_lane,
@@ -977,11 +1008,16 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
         "requested_effort": fields["requested_effort"],
         "configured_subagent": configured_subagent,
         "parent_cognitive_route": parent_cognitive_route,
-        **{key: fields[key] for key in ("directory_strategy", "scope_paths", "delegated_mode", "workspace", "attachment_paths",
-                                        "attachment_import", "document_import_intent", "prepared_input_files", "memory_view") if key in fields},
+        **{key: fields[key] for key in ("directory_strategy", "scope_paths", "delegated_mode", "workspace",
+                                        "attachment_paths", "attachment_import", "document_import_intent",
+                                        "prepared_input_files", "memory_view", "knowledge_notes") if key in fields},
+        **({ORIGINAL_INPUTS_FACT: True} if fields.get("prepared_input_files") else {}),
         "resource_intent": resource_intent,
     }
-    owner_origin = {**governing_words_for_schedule(ctx, session=requested_executor == "harness"), **declared_words_fact(child_contract)}  # the owner's words, by value
+    owner_origin = {**governing_words_for_schedule(ctx, session=requested_executor == "harness"), **declared_words_fact(child_contract), TYPED_STAMPS_FACT: True}  # the owner's words, by value
+    from ouroboros.held_notes import carried_situation  # my situation names, by value, where the install records claims
+
+    held_origin, held_note = carried_situation(ctx, canonical_data_root(ctx), declared=bool(declared_words_fact(child_contract)))
     child_facts = {
         **({"execution_timeout_sec": execution_left} if execution_left is not None else {}),
         "objective": objective,
@@ -1014,7 +1050,7 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
         "ts": utc_now_iso(),
         "write_surface": requested_surface,
         "resource_intent": resource_intent,
-        "origin_metadata": {**consciousness_origin_metadata({**metadata, "task_id": str(getattr(ctx, "task_id", "") or "")}), **owner_origin,
+        "origin_metadata": {**consciousness_origin_metadata({**metadata, "task_id": str(getattr(ctx, "task_id", "") or "")}), **owner_origin, **held_origin,
                             **({"evolution_root_task_id": metadata.get("evolution_root_task_id") or root_task_id}
                                if metadata.get("evolution_root_task_id") or metadata.get("evolution_transaction") else {})},  # tree origin: consciousness label/level + owner words
         **presence_binding_authority_metadata(metadata, task_contract=getattr(ctx, "task_contract", None)),  # never speaker
@@ -1024,6 +1060,8 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
         workspace_root=workspace_root, workspace_mode=workspace_mode,
         executor_ref=executor_ref, context=context, parent_task_id=parent_task_id,
     )
+    if choice and (refusal := _consume_child_computer(ctx, choice, tid, child_drive)):
+        return refusal
     try:
         write_task_result(
             status_drive_root,
@@ -1041,6 +1079,8 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
             drive_root=str(child_drive) if child_drive is not None else "",
             child_drive_root=str(child_drive) if child_drive is not None else "",
             **child_facts,
+            # the call's access request, kept for its result's receipt line, outside its work order and event
+            requested_access=params.get("access"),
             result="Subagent request queued. Awaiting supervisor acceptance.",
         )
     except Exception:
@@ -1069,13 +1109,105 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
         "configured_subagent": configured_subagent, "parent_cognitive_route": parent_cognitive_route,
         "legacy_selection": legacy_selection,
         "requested_access": params.get("access"),
-        "requested_effort": fields["requested_effort"], "input_files": fields.get("prepared_input_files"),
+        "requested_effort": fields["requested_effort"], "input_files": fields.get("prepared_input_files"), "held_note": held_note,
+        "memory_view": fields.get("memory_view"), "owner_task": {**owner_origin, "task_contract": child_contract},
+        **{key: fields.get(key) for key in ("knowledge_notes", "knowledge_notes_feedback")},
+        "delegated_mode": fields.get("delegated_mode"),
+        **{"expected_output": expected_output, "context": context, "constraints": constraints},
         "write_root": (task_constraint.get("write_root") or "", "caller" if str(params.get("write_root") or "").strip()
                        else "host-minted coop tree" if str(effective_write_root or "").strip() else "parent workspace"),
     })
 
 
-def _prepare_child_input_files(ctx: ToolContext, fields: Dict[str, Any], child_task_id: str) -> str:
+def _computer_schedule_refusal(ctx, exc):
+    code = getattr(exc, "code", "computer_invalid")
+    return _publish_scheduling_refusal(ctx, "error", "TOOL_ARG_ERROR", f"⚠️ {code}: {exc}", reason=code)
+
+
+def _consume_child_computer(ctx, choice, tid, child_drive):
+    from ouroboros.delegate_start_claims import ComputerRefusal
+
+    try:
+        choice.consume(tid)
+    except ComputerRefusal as exc:
+        if child_drive is not None:  # only this provisional child; no requested status or event was written
+            shutil.rmtree(child_drive, ignore_errors=True)
+        return _computer_schedule_refusal(ctx, exc)
+    return ""
+
+
+def _child_constraint(ctx, params, requested_surface, workspace, metadata, named):
+    """The child's write root, the caller's profile and the child's constraint, or a refusal in its place, once the
+    child's named notes are checked where its folder exists now (``_prepare_child_named_notes``).
+
+    FR2: a flat parent requesting external_workspace with no write_root builds cooperatively in ONE host-minted
+    shared tree. The caller's own check of the notes comes first, so a refused choice creates no tree; the child's
+    check in a fresh tree comes before the tree is registered (``ensure_cooperative_shared_root``)."""
+    fields, child, session = named
+    workspace_root, workspace_mode = workspace
+    in_tree = {}  # the constraint a shared tree's own check settled, so it is not checked twice
+
+    def constraint(root, readonly=False):
+        return _select_subagent_constraint(
+            requested_surface, root, params.get("protected_paths_grant", False), params.get("external_tool_grants"),
+            workspace_root, caller_readonly=readonly, ctx=ctx)
+
+    def checked(selected):
+        return selected if isinstance(selected, str) else _prepare_child_named_notes(
+            ctx, fields, child, (workspace_root, workspace_mode, selected), session=session) or selected
+
+    def admit(root):  # under the shared tree's lock: "" asks before any tree exists, a root asks in it
+        if not root:
+            return _prepare_child_named_notes(ctx, fields, child, None, session=session)
+        in_tree["constraint"] = selected = checked(constraint(root))
+        return selected if isinstance(selected, str) else ""
+
+    root, profile, error = resolve_cooperative_write_root(
+        ctx, requested_surface, params.get("write_root", ""), workspace_root, metadata,
+        admit=admit if "named_note_selection" in fields else None)
+    if error or "constraint" in in_tree:
+        return root, profile, error or in_tree["constraint"]
+    return root, profile, checked(constraint(root, profile == "local_readonly_subagent"))
+
+
+def _prepare_child_named_notes(ctx, fields, child, geometry, *, session):
+    """Bind only addresses at scheduling; "" or the published refusal.
+
+    Checked here: the caller's read of each whole current note (for a session, its hand-on too) and, given
+    ``geometry`` (root, mode, constraint) of a folder that exists now, the child's. An isolated copy or a new
+    repository exists only at admission, which checks the child there
+    (``events_subagent_admission._named_notes_admission_refusal``); a session's start checks its worker again."""
+    from ouroboros.delegate_readonly_inputs import receiving_reader
+    from ouroboros.subagent_work_order import NamedNoteError, resolve_named_notes
+
+    if "named_note_selection" not in fields:
+        return ""
+    selection = fields["named_note_selection"]
+    child_task_id, status_drive_root, resource_intent = child
+    root, mode, constraint = geometry or ("", "", {})
+    try:
+        if constraint.get("surface") == "external_workspace":  # the shared folder it writes, resolved
+            root, mode = str(Path(constraint["write_root"]).expanduser()), "external_workspace"
+        recipient = receiving_reader(ctx, fields["resource_policy"], workspace_root=root, workspace_mode=mode,
+                                     task_constraint=constraint, child_task_id=child_task_id, resource_intent=resource_intent,
+                                     child_drive=task_state_dir(status_drive_root, child_task_id) / "data") if (
+            selection[0] and geometry and constraint.get("surface") not in {"self_worktree", "genesis"}) else None
+    except (OSError, ValueError, RuntimeError) as exc:
+        return _publish_scheduling_refusal(ctx, "error", "TOOL_ARG_ERROR", one_refusal([
+            f"knowledge_note_unresolved: the child's reader could not be bound ({type(exc).__name__}). The child was not queued"
+        ]), reason="knowledge_note_unresolved")
+    try:  # each check gets its own copy of the argument notes: a shared tree's two checks say a repeat once
+        fields["knowledge_notes"], fields["knowledge_notes_feedback"] = resolve_named_notes(
+            ctx, (selection[0], list(selection[1])), recipient=recipient, session=session)
+    except NamedNoteError as exc:
+        text = one_refusal([f"{exc.code}: {exc.detail}. The child was not queued"])
+        return _publish_scheduling_refusal(ctx, "error", "TOOL_ARG_ERROR", text, reason=exc.code)
+    return ""
+
+
+def _prepare_child_input_files(ctx: ToolContext, fields: Dict[str, Any], child_task_id: str,
+                               workspace_root: str, child_drive: Optional[Path], resource_intent: Dict[str, Any],
+                               project_id: str) -> str:
     """Check and retain the child's ``input_files`` before it is queued; "" or the published refusal.
 
     The caller's read authority and the child's read-only limits under its own resource
@@ -1088,7 +1220,9 @@ def _prepare_child_input_files(ctx: ToolContext, fields: Dict[str, Any], child_t
 
     try:
         fields["prepared_input_files"] = schedule_selected_inputs(
-            ctx, fields["input_files"], child_task_id, fields.get("resource_policy")) if fields["input_files"] else []
+            ctx, fields["input_files"], child_task_id, fields.get("resource_policy"),
+            workspace_root=workspace_root, child_drive=child_drive,
+            resource_intent=resource_intent, project_id=project_id) if fields["input_files"] else []
         return ""
     except InputSelectionError as exc:
         text, reason = (f"⚠️ {exc.code}: {exc.detail} The child was not queued. "
@@ -1189,4 +1323,5 @@ def maybe_emit_delegated_run_fanout(ctx: ToolContext, *, run_id: str, route_id: 
         log.debug("Failed to emit delegated-run swarm_fanout telemetry", exc_info=True)
 
 
-HIDDEN_LEGACY_SCHEDULE_PARAMS: frozenset[str] = frozenset({"model_lane", "executor"})
+# ``title`` is no former field: it reaches the handler so its one refusal can name the call that works.
+HIDDEN_LEGACY_SCHEDULE_PARAMS: frozenset[str] = frozenset({"model_lane", "executor", "title"})

@@ -6,6 +6,7 @@ including the large received-event worker, and inspect byte cursors, download by
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import threading
@@ -14,6 +15,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+from PIL import Image, ImageChops
 
 pytestmark = [pytest.mark.ui_browser]
 
@@ -110,6 +112,38 @@ def _mount(browser, url, rows=()):
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_overflowing_raw_record_paints_its_focus_ring_and_keeps_its_fade(raw_server, engine):
+    from playwright.sync_api import sync_playwright
+
+    raw_server.payload = json.dumps({"rows": ["Event detail " + str(n) for n in range(200)]}, indent=2).encode()
+    with sync_playwright() as pw:
+        browser = getattr(pw, engine).launch()
+        try:
+            page, _ = _mount(browser, raw_server.url, [_entry(raw_server.payload)])
+            page.locator(".log-entry:not(.log-task-card) > summary").click()
+            record = page.get_by_role("region", name="Raw log record")
+            # Establish keyboard modality before programmatic focus (WebKit retains pointer modality
+            # from opening the fold). Re-center before the paired screenshots, without focus scroll.
+            page.keyboard.press("Tab")
+            page.evaluate("() => document.activeElement.blur()")
+            record.scroll_into_view_if_needed()
+            page.wait_for_function("el => el.hasAttribute('data-scroll-below')", arg=record.element_handle())
+            box = record.bounding_box()
+            clip = {"x": box["x"] + 12, "y": box["y"] - 5, "width": box["width"] - 24, "height": 5}
+            before = Image.open(io.BytesIO(page.screenshot(clip=clip, animations="disabled"))).convert("RGB")
+            record.evaluate("el => el.focus({preventScroll: true})")
+            assert record.evaluate("el => el.matches(':focus-visible') && el.hasAttribute('data-scroll-below')")
+            after = Image.open(io.BytesIO(page.screenshot(clip=clip, animations="disabled"))).convert("RGB")
+            path = Path(os.environ["OUROBOROS_UI_EVIDENCE_DIR"])
+            page.screenshot(path=str(path / f"raw-focus-{engine}.png"), animations="disabled")
+            assert sum(count for count, color in ImageChops.difference(before, after).getcolors() if max(color) > 15) > 32, \
+                "the focus ring does not paint outside the record"
+            assert "linear-gradient" in record.evaluate("el => getComputedStyle(el).maskImage")
+        finally:
+            browser.close()
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_raw_byte_pages_stay_bounded_and_full_download_keeps_exact_bytes(raw_server, engine):
     from playwright.sync_api import expect, sync_playwright
 
@@ -134,9 +168,25 @@ def test_raw_byte_pages_stay_bounded_and_full_download_keeps_exact_bytes(raw_ser
                     assert query["limit"] == ["65536"]
                     offset = int(query["offset"][0]); offsets.append(offset)
             page.on("request", requested)
-            page.get_by_role("button", name="Raw", exact=True).click()
+            page.locator(".log-entry:not(.log-task-card) > summary").click()
             status = page.locator(".log-raw-status")
             expect(status).to_contain_text("Source SHA-256")
+            page.wait_for_function("() => document.querySelector('.log-raw')?.hasAttribute('data-scroll-below')")
+            raw_box = page.locator(".log-raw").evaluate("""p => ({
+                fadeY: p.classList.contains('scroll-fade-y') && !p.classList.contains('scroll-fade-x'),
+                whiteSpace: getComputedStyle(p).whiteSpace,
+                overflowX: p.scrollWidth - p.clientWidth, overflowY: p.scrollHeight - p.clientHeight,
+                pageOverflowX: document.documentElement.scrollWidth - window.innerWidth,
+                role: p.getAttribute('role'), label: p.getAttribute('aria-label'), tab: p.getAttribute('tabindex'),
+                edges: [p.hasAttribute('data-scroll-above'), p.hasAttribute('data-scroll-below')],
+            })""")
+            assert raw_box["fadeY"] and raw_box["whiteSpace"] == "pre-wrap", raw_box
+            assert raw_box["overflowX"] <= 1 and raw_box["pageOverflowX"] <= 0 and raw_box["overflowY"] > 1, raw_box
+            assert (raw_box["role"], raw_box["label"], raw_box["tab"], raw_box["edges"]) == (
+                "region", "Raw log record", "0", [False, True]), raw_box
+            page.locator(".log-raw").evaluate("p => { p.scrollTop = p.scrollHeight; }")
+            page.wait_for_function("() => { const p = document.querySelector('.log-raw'); "
+                                   "return p.hasAttribute('data-scroll-above') && !p.hasAttribute('data-scroll-below'); }")
             page.screenshot(path=str(evidence / f"raw-page-{engine}.png"))
             for _ in range(48):
                 page.get_by_role("button", name="Next page", exact=True).click()
@@ -176,14 +226,15 @@ def test_raw_refusals_identity_and_cancelled_continuations_never_substitute_rows
             }''')
             raw = page.locator(".log-raw")
             status = page.locator(".log-raw-status")
+            record = page.locator('.log-entry[data-category="system"]:not(.log-task-card) > summary')
             for code, reason in [(404, "log_source_unavailable"), (409, "log_source_changed"), (416, "raw_range_invalid"), (503, "log_source_unavailable")]:
-                page.get_by_role("button", name="Raw", exact=True).click()
+                record.click()
                 page.wait_for_function("() => gates.length === 1")
                 page.evaluate("answer", {"status": code, "body": {"error": "Exact source refused", "reason_code": reason}})
                 expect(status).to_contain_text(f"HTTP {code}, {reason}")
                 assert raw.inner_text() == ""
-                page.get_by_role("button", name="Hide raw").click()
-            page.get_by_role("button", name="Raw", exact=True).click()
+                record.click()
+            record.click()
             page.wait_for_function("() => gates.length === 1")
             page.evaluate("answer", {"status": 200, "body": _chunk(payload, 0)})
             expect(status).to_contain_text("Source SHA-256")
@@ -202,31 +253,34 @@ def test_raw_refusals_identity_and_cancelled_continuations_never_substitute_rows
             assert raw.inner_text() == first
             page.get_by_role("button", name="Retry", exact=True).click()
             page.wait_for_function("() => gates.length === 1")
-            page.get_by_role("button", name="Hide raw").click()
-            assert page.evaluate("() => gates[0].signal.aborted")
+            record.click()  # the record folds on its own toggle event, which a browser fires after the press
+            page.wait_for_function("() => gates[0].signal.aborted")
             page.evaluate("answer", {"status": 200, "body": _chunk(payload, 65536)})
             assert raw.inner_text() == ""
-            page.get_by_role("button", name="Raw", exact=True).click()
+            # Logs' chips name a kind with its count ("Tools 1") and hide a kind with nothing held, so a Tools row
+            # gives the open record a chip that hides it: choosing it cancels the read, All brings it back to read.
+            page.evaluate("emit", {"type": "tool_call", "tool": "query_data", "ts": "2026-11-04T01:00:01Z"})
+            record.click()
             page.wait_for_function("() => gates.length === 1")
-            page.get_by_role("button", name="System", exact=True).click()
+            page.locator('#log-filters [data-log-kind="tools"]').click()
             assert page.evaluate("() => gates[0].signal.aborted")
             page.evaluate("answer", {"status": 200, "body": _chunk(payload, 0)})
-            page.get_by_role("button", name="System", exact=True).click()
+            page.locator('#log-filters [data-log-kind=""]').click()
             page.wait_for_function("() => gates.length === 1")
-            page.get_by_role("button", name="Clear", exact=True).click()
+            page.locator("#btn-clear-logs").click()
             assert page.evaluate("() => gates[0].signal.aborted")
             page.evaluate("answer", {"status": 200, "body": _chunk(payload, 0)})
             assert page.locator(".log-entry").count() == 0
             page.evaluate("emit", {**row, "type": "task_started", "task_id": "collapse"})
-            page.locator("summary").click()
-            page.get_by_role("button", name="Raw", exact=True).click()
+            page.locator(".log-task-card > summary").click()
+            page.locator(".log-task-event summary").click()
             page.wait_for_function("() => gates.length === 1")
-            page.locator("summary").click()
+            page.locator(".log-task-card > summary").click()
             page.wait_for_function("() => gates[0].signal.aborted")
             page.evaluate("answer", {"status": 200, "body": _chunk(payload, 0)})
             assert page.locator(".log-task-event").count() == 0
             page.evaluate("emit", {**row, "type": "trim_raw"})
-            page.get_by_role("button", name="Raw", exact=True).click()
+            record.click()
             page.wait_for_function("() => gates.length === 1")
             page.evaluate("() => {for (let i=0;i<501;i++) emit({type:'trim_'+i, ts:'2026-11-04T03:00:00Z'});}")
             assert page.evaluate("() => gates[0].signal.aborted")
@@ -252,8 +306,8 @@ def test_large_received_raw_uses_worker_and_repeat_keeps_selected_text(raw_serve
                     terminate() { if (!this.ended) {this.ended=true; workerCount--;} super.terminate();} };
                 emit({type:'worker_sha_verify', is_progress:true, task_id:'large', ts:'2026-11-04T01:00:00Z', payload:'x'.repeat(17500000), sentinel:'RECEIVED-END'});
             }''')
-            page.locator("summary").click()
-            elapsed = page.locator(".log-raw-toggle").evaluate("b => {const at=performance.now(); b.click(); return performance.now()-at;}")
+            page.locator(".log-task-card > summary").click()
+            elapsed = page.locator(".log-task-event summary").evaluate("b => {const at=performance.now(); b.click(); return performance.now()-at;}")
             expect(page.locator(".log-raw-status")).to_contain_text("Received event")
             assert page.evaluate("workerCount") == 0
             assert len(page.locator(".log-raw").inner_text()) <= 65536
@@ -263,14 +317,14 @@ def test_large_received_raw_uses_worker_and_repeat_keeps_selected_text(raw_serve
             pending.value.save_as(path)
             data = json.loads(path.read_bytes())
             assert len(data["payload"]) == 17500000 and data["sentinel"] == "RECEIVED-END"
-            selected = page.locator(".log-task-event .log-headline").evaluate('''node => {
+            selected = page.locator(".log-task-event .log-words").evaluate('''node => {
                 window.keptHeadline = node.firstChild;
                 const range=document.createRange(); range.selectNodeContents(node);
                 getSelection().removeAllRanges(); getSelection().addRange(range); return getSelection().toString();
             }''')
             page.evaluate("() => emit({type:'worker_sha_verify', is_progress:true, task_id:'large', ts:'2026-11-04T01:00:01Z'})")
             assert page.evaluate("() => getSelection().toString()") == selected
-            assert page.locator(".log-task-event .log-headline").evaluate("n => n.firstChild === keptHeadline")
+            assert page.locator(".log-task-event .log-words").evaluate("n => n.firstChild === keptHeadline")
             expect(page.locator(".log-raw-status")).to_contain_text("entry changed")
             page.screenshot(path=str(evidence / f"raw-repeat-{engine}.png"))
             (evidence / f"received-raw-{engine}.json").write_text(json.dumps({"contract_stub": True,
@@ -297,7 +351,7 @@ def test_raw_desktop_bytes_bridge_verifies_download_and_cancels_late_save(raw_se
                     download_file_to_downloads:()=>{throw Error('Raw URL must not enter the old launcher allowlist');}}};
                 (await import('/static/modules/ui_helpers.js')).installDesktopShellLinkInterceptor();
             }""")
-            page.get_by_role("button", name="Raw", exact=True).click()
+            page.locator(".log-entry:not(.log-task-card) > summary").click()
             expect(page.locator(".log-raw-status")).to_contain_text("Source SHA-256")
             page.get_by_role("link", name="Download full").click()
             expect(page.locator(".log-raw-status")).to_have_text("Full Raw saved.")
@@ -342,7 +396,7 @@ def test_backfill_keeps_an_open_timeline_in_time_order_and_discloses_skipped_rec
             page, _calls = _mount(browser, raw_server.url)
             page.evaluate("row => emit(row)", row(30, "third_tool"))
             card = page.locator('[data-task-group="ordered"]')
-            card.locator("summary").click()
+            card.locator(":scope > summary").click()
             card.locator(".log-task-event").first.evaluate("node => { window.thirdRow = node; }")
 
             def history(route):
@@ -356,11 +410,11 @@ def test_backfill_keeps_an_open_timeline_in_time_order_and_discloses_skipped_rec
             page.evaluate("() => reopen()")
             status = page.locator(".logs-history-status")
             expect(status).to_have_text("Damaged records skipped in the recent history read: events 1 (malformed line).")
-            headlines = card.locator(".log-task-event .log-headline")
-            expect(headlines).to_have_text(["first_tool finished", "second_tool finished", "third_tool finished"])
+            headlines = card.locator(".log-task-event .log-name")
+            expect(headlines).to_have_text(["First tool finished", "Second tool finished", "Third tool finished"])
             assert card.locator(".log-task-event").nth(2).evaluate("node => node === window.thirdRow"), "the shown row keeps its node"
             note = page.locator(".log-entry:not(.log-task-card) [data-log-omitted]")
-            expect(note).to_have_text("Left out of this view: error. Raw reads the whole row.")
+            expect(note).to_have_text("Left out of this view: error. The record below reads the whole row.")
             page.screenshot(path=str(evidence / f"logs-order-gaps-omitted-{engine}.png"), full_page=True)
         finally:
             browser.close()

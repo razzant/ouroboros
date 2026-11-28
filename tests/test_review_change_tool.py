@@ -370,6 +370,15 @@ def test_a_foreign_base_head_is_core_untested_and_locks_nothing(h: Harness, monk
     assert result["tests"] == {"policy": "NOT_RUN", "result": "unknown"}
     assert result["aggregate"] == rl.VERDICT_FAIL and {f["seat_id"] for f in result["findings"]["critical_findings"]} == {pool[0]}
     assert sorted(f["part"] for f in result["findings"]["critical_findings"]) == ["change", "coupling"]
+    # Who found what is the record's own per-seat verdict: a packet seat asked the change alone is PASS.
+    from ouroboros.review_projection import seat_verdicts
+
+    record = rl.load_record(h.drive, result["record_id"])
+    assert result["per_row"] == record["verdict"]["per_row"] == {
+        seat: rl.VERDICT_FAIL if seat == pool[0] else rl.VERDICT_PASS for seat in pool}
+    assert any(rl.PART_COUPLING not in seat["parts"] for seat in record["rows"]), "one seat reads the packet"
+    assert {seat["seat_id"]: (seat["verdict"], seat["critical"]) for seat in seat_verdicts(record)} == {
+        seat: (rl.VERDICT_FAIL, 2) if seat == pool[0] else (rl.VERDICT_PASS, 0) for seat in pool}
     assert (result["enforcement"], result["enforcement_blocks"]) == ("advisory", False)
     assert (result["subject"]["base"], result["subject"]["head"], result["subject"]["root"]) == (
         base, head, str(h.project.resolve()))
@@ -480,7 +489,7 @@ def test_a_composed_panel_counts_pool_seats_only_and_hears_an_unmarked_row_as_a_
     On a foreign root and on the body in Cyber Pro an enabled row the owner did not
     mark (``scout``) is seated as an added critic beside the named pool seats — its
     findings are additional, the quorum is the pool seats' — and a composition that
-    names NO pool seat has no quorum and is refused before any wave."""
+    names NO pool seat has no quorum: Cyber Pro hears it and forms no verdict, elsewhere it is refused before any wave."""
     pool = _pool()
     h.wave.failing = {"scout"}
     _stage(h.project, "a.py", "a = 1\n")
@@ -490,6 +499,11 @@ def test_a_composed_panel_counts_pool_seats_only_and_hears_an_unmarked_row_as_a_
     assert {row["seat_id"]: row["additional"] for row in foreign["rows"]} == {pool[0]: False, "scout": True}
     assert foreign["aggregate"] == rl.VERDICT_PASS and foreign["quorum"]["required"] == 1
     assert [f["seat_id"] for f in foreign["findings"]["additional_findings"]] == ["scout"]
+    from ouroboros.review_projection import seat_verdicts
+
+    assert foreign["per_row"] == {pool[0]: rl.VERDICT_PASS, "scout": rl.VERDICT_FAIL}
+    assert [(seat["seat_id"], seat["verdict"], seat.get("additional", False)) for seat in seat_verdicts(
+        rl.load_record(h.drive, foreign["record_id"]))] == [(pool[0], rl.VERDICT_PASS, False), ("scout", rl.VERDICT_FAIL, True)]
 
     monkeypatch.setattr(rc, "get_runtime_mode", lambda: "cyber_pro")
     _stage(h.system, "body.py", "x = 1\n")
@@ -499,9 +513,16 @@ def test_a_composed_panel_counts_pool_seats_only_and_hears_an_unmarked_row_as_a_
     assert body["aggregate"] == rl.VERDICT_PASS
 
     _stage(h.system, "more.py", "y = 2\n")
+    alone = h.run(root="system_repo", subject="index", reviewers=["scout"], reason="only the scout")
+    assert (h.wave.calls[-1].triad, h.wave.calls[-1].coupling) == ([], ["scout"]), "Cyber Pro hears the scout alone"
+    assert (alone["aggregate"], alone["quorum"]["assigned"], alone["panel"]["seats"]) == ("NOT_PERFORMED", 0, 0)
+    assert [f["seat_id"] for f in alone["findings"]["additional_findings"]] == ["scout"], "its FAIL is heard, never a verdict"
+
+    monkeypatch.setattr(rc, "get_runtime_mode", lambda: "pro")
+    _stage(h.project, "b.py", "b = 2\n")
     with pytest.raises(rc.ReviewChangeArgumentError, match="from the review pool"):
-        h.run(root="system_repo", subject="index", reviewers=["scout"], reason="only the scout")
-    assert len(h.wave.calls) == 2, "no wave was paid for a composition without a pool seat"
+        h.run(subject="index", reviewers=["scout"], reason="only the scout")
+    assert len(h.wave.calls) == 3, "outside Cyber Pro no wave was paid for a composition without a pool seat"
 
 
 def test_an_added_critic_is_any_enabled_catalog_row_and_a_switched_off_row_is_refused(
@@ -694,13 +715,23 @@ def test_the_ceiling_is_shared_by_every_subject_of_one_root(h: Harness, monkeypa
     assert h.run(subject="base..head", base=base, head=head)["reused"] is True
     assert len(h.wave.calls) == 1
 
-    # Another root keeps its own ceiling, and the gate's spend on that root is not this tool's.
-    update_state(h.drive, lambda state: state.record_attempt(CommitAttemptRecord(
-        ts="2026-10-07T00:00:00+00:00", commit_message="gate", task_id="task-rc", root_task_id="task-rc",
-        repo_key=make_repo_key(h.system.resolve()), tool_name="commit_reviewed", status="reviewed", paid=True, attempt=1)))
+    # Another repository of the root has its own allowance, which the commit gate's wave there spends too;
+    # another root's gate wave is not this root's.
+    def gate_wave(root_task_id: str) -> None:
+        update_state(h.drive, lambda state: state.record_attempt(CommitAttemptRecord(
+            ts="2026-10-07T00:00:00+00:00", commit_message="gate", task_id=root_task_id, root_task_id=root_task_id,
+            repo_key=make_repo_key(h.system.resolve()), tool_name="commit_reviewed", status="reviewed", paid=True, attempt=1)))
+
+    gate_wave("another-root")
     _stage(h.system, "body.py", "z = 3\n")
     assert h.run(root="system_repo", subject="index")["reused"] is False
     assert len(h.wave.calls) == 2
+    monkeypatch.setattr(commit_gate, "review_max_cycles", lambda: 2)
+    gate_wave("task-rc")
+    _stage(h.system, "more.py", "w = 4\n")
+    spent = h.run(root="system_repo", subject="index")
+    assert spent["dispatch_refusal"]["kind"] == "review_cycles_exhausted" and len(h.wave.calls) == 2
+    assert "review_change and the commit gate" in spent["message"]
 
 
 # --- The call surface ---------------------------------------------------------------------

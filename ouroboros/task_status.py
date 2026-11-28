@@ -54,7 +54,7 @@ from ouroboros.task_results import (
     validate_task_id,
 )
 from ouroboros.queue_observation import QUEUE_ALIVE_FRESH_SEC, load_queue_document, queue_stamp
-from ouroboros.utils import iter_jsonl_objects
+from ouroboros.utils import iter_jsonl_objects, path_for_prose
 
 log = logging.getLogger(__name__)
 
@@ -225,11 +225,12 @@ def _load_queue_snapshot(drive_root: pathlib.Path) -> Dict[str, Any]:
 _SNAPSHOT_OWNERSHIP_FRESH_SEC = QUEUE_ALIVE_FRESH_SEC
 
 
-def queue_snapshot_observation(snapshot: Dict[str, Any], *, boot: bool = False) -> Dict[str, Any]:
+def queue_snapshot_observation(snapshot: Dict[str, Any], *, boot: bool = False, now=None) -> Dict[str, Any]:
     """Date the existing queue observation, without asserting current capacity.
 
     Context, scheduling receipts and cancellation observations share the same
-    freshness bound as live ownership. Counts belong to the captured snapshot;
+    freshness bound as live ownership. Row counts belong to the captured snapshot,
+    the pool's counts to the certificate this stamp dates (``load_queue_document``);
     even a fresh observation is not a reservation or a continuously live view.
     """
     stamp = queue_stamp(snapshot, boot=boot)
@@ -243,7 +244,7 @@ def queue_snapshot_observation(snapshot: Dict[str, Any], *, boot: bool = False) 
         stamped = (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).timestamp()
     except (TypeError, ValueError, OverflowError, OSError):
         return observation
-    age = time.time() - stamped
+    age = (time.time() if now is None else now) - stamped
     fresh = age <= _SNAPSHOT_OWNERSHIP_FRESH_SEC
     return {**observation, "age_sec": round(age, 3), "fresh": fresh,
             "freshness": "fresh" if fresh else "stale"}
@@ -295,13 +296,13 @@ def execution_owner_record(drive_root: Any, task: Dict[str, Any], kind: str) -> 
 
 @lru_cache(maxsize=64)
 def _resolved_root(root: str) -> pathlib.Path:
-    """A data root's resolved path, once per process: a page observes each of its tasks, and
-    resolving walks every component of the path (an ``lstat`` each, a GIL hand-off each)."""
+    """Avoid a walk of every path component for each task on a page."""
     return pathlib.Path(root).resolve()
 
 
 def task_execution_observation(
     drive_root: Any, result: Dict[str, Any], *, queue_snapshot: Optional[Dict[str, Any]] = None,
+    reads: Any = None,
 ) -> Dict[str, Any]:
     """Recorded ownership and a separately dated positive live observation.
 
@@ -339,9 +340,12 @@ def task_execution_observation(
         return {**observation, "state": "terminal", "reason": "recorded_terminal"}
     if kind == "unknown":
         return observation
-    snapshot = queue_snapshot if queue_snapshot is not None else _load_queue_snapshot(root)
-    queue_seen = queue_snapshot_observation(snapshot)
-    queued, _task = _queue_task_status(snapshot, tid)
+    snapshot = queue_snapshot if queue_snapshot is not None else (
+        reads.queue_snapshot(drive_root) if reads is not None else _load_queue_snapshot(root))
+    live = getattr(reads, "history_live", None)
+    queue_seen = queue_snapshot_observation(snapshot, now=None if live is None else live["epoch"])
+    queued, _task = (reads.queue_task_status(drive_root, tid) if reads is not None and queue_snapshot is None
+                     else _queue_task_status(snapshot, tid))
     # The queue never owns a Presence turn's carried body: it runs in a conversation-lane carrier (or the
     # disclosed degraded executor), whose liveness is observed locally (below) or proven by its
     # controller, never by a snapshot row a dead carrier left published. A pooled or direct row keeps
@@ -351,19 +355,29 @@ def task_execution_observation(
     if queue_seen["fresh"] and queued in {STATUS_RUNNING, STATUS_SCHEDULED} and (kind != "presence" or not carried):
         return {**observation, **queue_seen, "kind": "pooled", "state": "active",
                 "reason": "queue_ownership", "status": queued}
+    if local := _local_execution_kind(root, tid, live):
+        return {**observation, "kind": local, "state": "active", "source": f"local_{local}", "reason": "local_execution"}
+    return {**observation, "queue_snapshot": queue_seen}
+
+
+def _local_execution_kind(root, tid, live):
+    if live is not None:
+        if [str(root), tid] in live["presence"] or (str(root), tid) in live["presence"]:
+            return "presence"
+        return "direct" if live["direct"].get(tid) == str(root) else ""
     try:
         from ouroboros.presence_runner import presence_turn_is_live
         from supervisor.active_activity import get_direct_activity_registry
 
         if presence_turn_is_live(tid, drive_root=root):
-            return {**observation, "kind": "presence", "state": "active", "source": "local_presence", "reason": "local_execution"}
+            return "presence"
         entry = get_direct_activity_registry().get(tid)
         actor_root = getattr(getattr(getattr(entry, "actor", None), "env", None), "drive_root", None)
         if actor_root is not None and _resolved_root(str(actor_root)) == root:
-            return {**observation, "kind": "direct", "state": "active", "source": "local_direct", "reason": "local_execution"}
+            return "direct"
     except Exception:
         pass  # absence of a positive witness is never a negative observation
-    return {**observation, "queue_snapshot": queue_seen}
+    return ""
 
 
 def task_has_live_queue_ownership(drive_root: pathlib.Path, task_id: str) -> bool:
@@ -422,19 +436,9 @@ def task_subtree_has_live_queue_rows(drive_root: pathlib.Path, task_id: str) -> 
 def _queue_task_status(snapshot: Dict[str, Any], task_id: str) -> tuple[str, Dict[str, Any]]:
     if snapshot.get("_snapshot_missing") or snapshot.get("_snapshot_invalid"):
         return "unknown", {}
-    for row in snapshot.get("running") or []:
-        if not isinstance(row, dict):
-            continue
-        if str(row.get("id") or row.get("task_id") or "") == task_id:
-            task = row.get("task") if isinstance(row.get("task"), dict) else {}
-            return STATUS_RUNNING, task
-    for row in snapshot.get("pending") or []:
-        if not isinstance(row, dict):
-            continue
-        if str(row.get("id") or row.get("task_id") or "") == task_id:
-            task = row.get("task") if isinstance(row.get("task"), dict) else {}
-            return STATUS_SCHEDULED, task
-    return "", {}
+    from ouroboros.task_reads import queue_task_rows
+
+    return next((fact for name, fact in queue_task_rows(snapshot) if name == task_id), ("", {}))
 
 
 def observe_cancellation_target(
@@ -557,10 +561,10 @@ def _is_stale_orphan_running_task(
     result: Dict[str, Any],
     events_index: Optional[_EventsTailIndex] = None,
     queue_snapshot: Optional[Dict[str, Any]] = None,
-    *, boot: bool = False,
+    *, boot: bool = False, reads=None,
 ) -> bool:
     observation = task_execution_observation(
-        drive_root, {**result, "task_id": task_id}, queue_snapshot=queue_snapshot,
+        drive_root, {**result, "task_id": task_id}, queue_snapshot=queue_snapshot, reads=reads,
     )
     if observation["state"] == "active" or observation["kind"] != "pooled":
         return False
@@ -592,7 +596,9 @@ def _is_stale_orphan_running_task(
         heartbeat = float((parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).timestamp())
     except Exception:
         pass
-    if heartbeat and time.time() - heartbeat < _ORPHAN_RUNNING_GRACE_SECONDS:
+    live = getattr(reads, "history_live", None)
+    now = time.time() if live is None else live["epoch"]
+    if heartbeat and now - heartbeat < _ORPHAN_RUNNING_GRACE_SECONDS:
         return False
     # A stale/missing snapshot cannot prove that a pooled owner is gone (the
     # GR7-1a polarity ``task_has_live_queue_ownership`` already uses).  The
@@ -600,11 +606,8 @@ def _is_stale_orphan_running_task(
     # separate positive recovery fact exists.  A batch caller passes the
     # snapshot it already read, like ``events_index`` above.
     try:
-        snapshot = (
-            queue_snapshot if isinstance(queue_snapshot, dict)
-            else _load_queue_snapshot(pathlib.Path(drive_root))
-        )
-        if not queue_snapshot_observation(snapshot, boot=boot)["fresh"]:
+        snapshot = _load_queue_snapshot(drive_root) if queue_snapshot is None else queue_snapshot
+        if not queue_snapshot_observation(snapshot, boot=boot, now=now)["fresh"]:
             return False
     except Exception:
         return False
@@ -633,22 +636,21 @@ def _project_lost_attempt(merged: Dict[str, Any], reason: str, prior_status: str
 
 
 def _presence_attempt_lost(drive_root: pathlib.Path, result: Dict[str, Any],
-                           queue_snapshot: Optional[Dict[str, Any]] = None) -> bool:
-    """A non-terminal row of a Presence turn whose attempt can no longer change.
-
-    The positive end facts are one rule shared with the Host work view
-    (``presence_recovery.attempt_ended``); age, absence and worker boots prove nothing.
-    """
+                           queue_snapshot: Optional[Dict[str, Any]] = None, *, reads=None) -> bool:
+    """Only positive Host end facts settle a turn.
+    Age, absence and worker boots prove nothing."""
     metadata = result.get("metadata") if isinstance(result.get("metadata"), dict) else {}
     if (str(result.get("status") or "").lower() not in {STATUS_RUNNING, STATUS_INTERRUPTED}
             or not isinstance(metadata.get("presence"), dict)):
         return False
-    observation = task_execution_observation(drive_root, result, queue_snapshot=queue_snapshot)
+    observation = task_execution_observation(drive_root, result, queue_snapshot=queue_snapshot, reads=reads)
     if observation["kind"] != "presence" or observation["state"] == "active":
         return False
-    from ouroboros.presence_recovery import attempt_ended
-
-    return attempt_ended(result, drive_root)
+    from ouroboros.presence_recovery import attempt_ended, copied_queue_row
+    live = getattr(reads, "history_live", None)
+    return attempt_ended(result, drive_root) if live is None else attempt_ended(
+        result, drive_root, locally_live=False, observer=live["controller"],
+        queue_row=lambda root, tid: copied_queue_row(root, tid, live["custody_root"], live["queue_custody"]))
 
 
 def _normalize_workspace_artifact_status(result: Dict[str, Any]) -> Dict[str, Any]:
@@ -693,6 +695,8 @@ def stored_list_order_is_final(result: Dict[str, Any]) -> bool:
     Retry and replica reads, workspace finalization and every nonterminal/unknown
     status still need the ordinary effective reader. A later body write rederives
     the fact; a pre-projection writer leaves NULL. No external state is consulted.
+    The task list and ``body_candidate._recorded_terminal`` answer from the column, so a
+    change to this predicate must leave stored rows to be derived again.
     """
     status = result.get("status")
     ts = result.get("ts")
@@ -944,19 +948,11 @@ def effective_task_result(
 ) -> Dict[str, Any]:
     """Merge parent result, child-drive result, and active queue state.
 
-    Every read is pure (TZ-1 A): no file copy, hash, registration or manifest
-    write. Child files reach the canonical store only through copy-back and
-    ``task_custody.settle_child_drive``. The default read adds the artifact VIEW
-    (``task_custody.store_artifact_view``: recorded canonical rows, the task's
-    OWN child stores' recorded rows and stat-only ``measured: False`` listings)
-    plus the task-tree disposition lookup. ``materialize_artifacts=False`` (the
-    historical name) is the "status/cost projection only" read: no view, no
-    disposition lookup and no sha-bearing/disposition claims; its ``artifacts``
-    are the raw recorded rows. Read-only display surfaces (chat history
-    annotation, ``api_tasks_list``, the SSE follow loop, ``api_logs_tail``
-    discovery) pass ``False``; child-result consumers (join_ledger,
-    wait_*/get_task_result, api_task_get/artifact, prune) keep the ``True``
-    default. The orphan reconciler decides and persists on a ``False`` read.
+    Pure read: only copy-back and settlement publish child files into the canonical store.
+    The full view adds store_artifact_view (recorded identities, stat-only listings)
+    and the task-tree disposition. A status/cost read (materialize_artifacts=False)
+    keeps raw artifact rows and omits both projections. Display and orphan reconciliation
+    use this cheap form; joins, wait/get, task detail, download and prune use the full view.
     ``_events_index`` optionally shares ONE parsed events-tail across a batch of
     rows (the task-list request), so N stale-running rows cost one tail read
     instead of N; ``None`` keeps the per-call read for single-row callers.
@@ -1039,12 +1035,14 @@ def effective_task_result(
     merged = dict(result)
     child_result: Dict[str, Any] = {}
     child_text = ""
+    producer_drive = None
     if not cancellation_blocks_child_result(result):
         from ouroboros.install_identity import StoreForeign
+        from ouroboros.workspace_capture_result import read_replica
 
         for child_drive in _child_drive_candidates(result):
             try:
-                child_result = load(child_drive, task_id) or {}
+                child_result, producer_drive = read_replica(drive_root, task_id, result, child_drive, load)
             except StoreForeign:  # another install's drive: this install keeps only its own row
                 child_result = {}
             if child_result:
@@ -1062,20 +1060,24 @@ def effective_task_result(
             and copied_child_status in FINAL_STATUSES
             and parent_status == copied_child_status
         )
-        preserve_parent_terminal = (
-            (parent_status in {STATUS_FAILED, STATUS_CANCELLED, STATUS_REJECTED_DUPLICATE} and not copied_child_terminal)
-            or (parent_status in FINAL_STATUSES and child_status not in FINAL_STATUSES)
+        parent_owns_terminal = (
+            parent_status in {STATUS_FAILED, STATUS_CANCELLED, STATUS_REJECTED_DUPLICATE}
+            and not copied_child_terminal
         )
-        preserve_parent_retry = (
+        stale_replica = (
             child_status not in FINAL_STATUSES
             and parent_status not in {STATUS_REQUESTED, STATUS_SCHEDULED, STATUS_RUNNING}
         )
-        parent_authoritative_fields = (
-            {"status", "result", "error", "ts"}
-            if preserve_parent_terminal or preserve_parent_retry
-            else set()
-        )
-        parent_authoritative_fields = parent_authoritative_fields | _parent_workspace_artifact_lifecycle_fields(result)
+        parent_authoritative_fields = set()
+        # The shared replica overlay already selects a settled ending. Capture has a separate owner.
+        if stale_replica:
+            parent_authoritative_fields.update(("status", "result", "_result_text_present", "error", "ts"))
+        if parent_owns_terminal or stale_replica:
+            producer_drive = None
+        if producer_drive is None:
+            parent_authoritative_fields |= _parent_workspace_artifact_lifecycle_fields(result)
+        else:
+            merged.pop("artifact_bundle", None)  # a legacy producer may publish only its status and file rows
         # Pool assignment can rebind a paused direct turn before its old child
         # replica receives the new start. Owner and its attempt remain one fact.
         if "execution_owner" in result:
@@ -1087,10 +1089,13 @@ def effective_task_result(
         # by a canonical pause the copyback has not yet cleared.
         if str(canonical_pause.get("state") or "") in LIVE_PAUSE_STATES and child_status not in FINAL_STATUSES:
             parent_authoritative_fields = parent_authoritative_fields | _LIVE_PAUSE_CANONICAL_FIELDS
-        child_overlay = project_replica_task_result_fields(result, child_result)
+        # A display view drops the answer's words, which the shared selector settles a contrary ending on:
+        # let the reader supply just that field, so a reloaded card decides an ending as the body does.
+        child_overlay = (reads.replica_overlay(result, child_result, drive_root, child_text)
+                         if reads is not None else project_replica_task_result_fields(result, child_result))
         for key, value in child_overlay.items():
             if key in {"task_id", "parent_task_id", "root_task_id", "session_id", "actor_id", "delegation_role"}:
-                continue
+                continue  # never from a replica: ``task_store.stated_roots`` relies on the stated root
             if key in parent_authoritative_fields:
                 continue
             if key == "artifacts":
@@ -1098,10 +1103,6 @@ def effective_task_result(
             merged[key] = value
         merged.setdefault("child_drive_root", child_text)
         merged.setdefault("headless_child_drive_root", child_text)
-        metadata = merged.get("metadata") if isinstance(merged.get("metadata"), dict) else {}
-        merged_is_workspace = bool(str(merged.get("workspace_root") or "").strip() or str(metadata.get("workspace_root") or "").strip())
-        if merged_is_workspace and child_status in FINAL_STATUSES and (parent_status not in {STATUS_FAILED, STATUS_CANCELLED, STATUS_REJECTED_DUPLICATE} or copied_child_terminal):
-            merged = _normalize_workspace_artifact_status(merged)
 
     merged = _normalize_workspace_artifact_status(merged)
 
@@ -1111,7 +1112,8 @@ def effective_task_result(
     if parent_status not in FINAL_STATUSES:
         queue_snapshot = (reads.queue_snapshot(drive_root) if reads is not None
                           else _load_queue_snapshot(pathlib.Path(drive_root)))
-        queue_status, queue_task = _queue_task_status(queue_snapshot, task_id)
+        queue_status, queue_task = (reads.queue_task_status(drive_root, task_id) if reads is not None
+                                   else _queue_task_status(queue_snapshot, task_id))
         # The queue never owns a Presence turn (its body runs in a conversation-lane carrier or the
         # disclosed degraded executor, admitted to a RUNNING snapshot row): a stale lane row a dead
         # carrier left behind must not read as live ownership and mask the turn's own end fact. Its
@@ -1143,7 +1145,7 @@ def effective_task_result(
                 if not merged.get(key) and queue_task.get(key):
                     merged[key] = queue_task.get(key)
         else:
-            if _presence_attempt_lost(pathlib.Path(drive_root), merged, queue_snapshot):
+            if _presence_attempt_lost(pathlib.Path(drive_root), merged, queue_snapshot, reads=reads):
                 # The queue never owns a Presence turn; its own end fact decides, as the work view does.
                 terminal_projection = "presence_attempt_lost"
                 _project_lost_attempt(merged, PRESENCE_ATTEMPT_LOST, parent_status, PRESENCE_ATTEMPT_LOST_NOTICE)
@@ -1163,7 +1165,7 @@ def effective_task_result(
                     )
             elif _is_stale_orphan_running_task(
                 pathlib.Path(drive_root), task_id, merged, _events_index,
-                queue_snapshot=queue_snapshot, boot=_boot,
+                queue_snapshot=queue_snapshot, boot=_boot, reads=reads,
             ):
                 terminal_projection = "pooled_worker_restart"
                 orphan_reason = (
@@ -1180,7 +1182,8 @@ def effective_task_result(
     # A legacy ``cancel_requested`` status (old files awaiting boot migration)
     # projects the same pending state.
     _apply_cancel_state_projection(pathlib.Path(drive_root), task_id, merged, reads)
-    merged["execution_observation"] = task_execution_observation(drive_root, merged, queue_snapshot=queue_snapshot)
+    merged["execution_observation"] = task_execution_observation(
+        drive_root, merged, queue_snapshot=None if reads is not None else queue_snapshot, reads=reads)
     observed = merged["execution_observation"]
     if observed.get("reason") == "queue_ownership" and observed.get("status") == STATUS_SCHEDULED:
         held = (merged.get("current_stop") or {}).get("state")
@@ -1191,6 +1194,7 @@ def effective_task_result(
         merged["execution_observation"].update(
             source="effective_task_result", reason="projected_terminal", basis=terminal_projection)
 
+    merged.pop("workspace_capture", None)  # A published capture view belongs to this read.
     if not materialize_artifacts:
         # Status/cost projection only: no artifact view (no store listing) and no
         # disposition lookup. Strip the legacy mirrored fields so a False row
@@ -1201,24 +1205,31 @@ def effective_task_result(
         if isinstance(projected.get("artifact_bundle"), dict) and projected["artifact_bundle"].get("status"):
             projected["artifact_status"] = normalize_outcome_axes(projected)["artifacts"]["status"]
         return projected
+    from ouroboros.workspace_capture_result import capture_publication
+    producer = child_result if producer_drive is not None else result
+    publication = capture_publication(drive_root, task_id, producer, producer_drive=producer_drive, replica=child_result)
+    if publication is not None:
+        merged["workspace_capture"] = publication
     try:
         from ouroboros.outcomes import artifact_bundle_from_result
+        from ouroboros.payload_release_state import overlay
         from ouroboros.task_custody import own_child_drives, store_artifact_view
 
-        # In this artifact view, canonical admission/copy-back facts authorize child store
-        # reads, never scratch existence. Keep child claims even after cancellation; the
-        # view copies, hashes and registers nothing.
+        # Canonical admission/copy-back facts authorize child store reads, never scratch existence. Keep child
+        # claims even after cancellation; the view copies, hashes and registers nothing; released files are said.
         child_rows = {}
         for drive in own_child_drives(drive_root, task_id, store_row=result):
-            rows = (load_task_result(drive, task_id) or {}).get("artifacts")
+            rows = (child_result if drive == producer_drive else (load_task_result(drive, task_id) or {})).get("artifacts")
             child_rows[drive / "task_results" / "artifacts" / task_id] = rows if isinstance(rows, list) else []
         recorded = [item for item in (merged.get("artifacts") or []) if isinstance(item, dict)]
-        listed = store_artifact_view(drive_root, task_id, recorded, child_rows)
+        listed = overlay(drive_root, merged, store_artifact_view(drive_root, task_id, recorded, child_rows), task_id)
         if listed:
             merged["artifacts"] = listed
             merged["artifact_bundle"] = artifact_bundle_from_result(merged)
             merged["artifact_status"] = merged["artifact_bundle"].get("status")
-    except Exception:
+    except Exception as exc:
+        if publication:
+            publication["read_error"] = f"artifact records unavailable: {exc}"
         log.debug("Artifact view unavailable for %s", task_id, exc_info=True)
     return _project_child_result_disposition(pathlib.Path(drive_root), merged)
 
@@ -1338,81 +1349,85 @@ def find_child_tasks(
     exclude_task_id: str = "",
     scope: str = "subtree",
     materialize_artifacts: bool = True,
+    settled: Iterable[str] = (),
+    placement_reads: Optional[TaskReads] = None,
 ) -> List[Dict[str, Any]]:
     """Project matching subagents, including retry lineage and live queue rows.
 
     Subtree includes direct children OR members of the named root; direct scope
     includes only children of parent_task_id. A leaf must not absorb siblings.
+    A sleeper's ``settled`` IDs need only stubs unless a queue or retry points to them.
+    An unread stub proves neither role nor parent; any full projection for that ID wins.
+    With placement_reads, Logs follows only canonical effective IDs (including the
+    queue envelope ID for a missing document). It never overlays unadmitted replicas.
     """
     parent = str(parent_task_id or "").strip()
     root = str(root_task_id or "").strip()
     excluded = str(exclude_task_id or "").strip()
     direct_only = str(scope or "subtree").strip().lower() == "direct"
+    unread = {str(task_id) for task_id in settled if str(task_id or "")}
+    skipped: set = set()
+
+    def belongs(row):
+        return row.get("delegation_role") == "subagent" and (
+            (parent and str(row.get("parent_task_id") or "") == parent) or
+            (not direct_only and root and str(row.get("root_task_id") or "") == root))
 
     # One queue read serves the overlay below and seeds the store's lineage closure: a queued item
     # naming the parent or root may carry its parent/role only in the queue. The store returns this
     # lineage alone (``select_lineage``) in ``task_id`` order, so the retry projection and the
     # last-row-wins fold below are deterministic. Lineage-less live rows reappear in the overlay.
-    snapshot = _load_queue_snapshot(pathlib.Path(drive_root))
+    drive_root = pathlib.Path(drive_root)
+    snapshot = placement_reads.queue_snapshot(drive_root) if placement_reads else _load_queue_snapshot(drive_root)
     queued = [(status, item, item["task"] if isinstance(item.get("task"), dict) else {})
               for group, status in (("pending", STATUS_SCHEDULED), ("running", STATUS_RUNNING))
               for item in snapshot.get(group) or [] if isinstance(item, dict)]
-    members = {identity for _status, item, task in queued
-               if (parent and str(task.get("parent_task_id") or "").strip() == parent)
-               or (not direct_only and root and str(task.get("root_task_id") or "").strip() == root)
-               for identity in (item.get("id") or item.get("task_id"), item.get("id") or task.get("id"))}
-    selected = select_lineage(pathlib.Path(drive_root), parent, root, direct_only=direct_only, queue_members=members)
-    events_index = _EventsTailIndex(pathlib.Path(drive_root))
+    unread -= {str(item.get("id") or task.get("id") or "") for _status, item, task in queued}  # read as ever
+    if placement_reads:
+        members = {item.get("id") or item.get("task_id") or task.get("id")
+                   for _, item, task in queued if belongs(task)}
+    else:
+        members = {identity for _status, item, task in queued
+                   if (parent and str(task.get("parent_task_id") or "").strip() == parent)
+                   or (not direct_only and root and str(task.get("root_task_id") or "").strip() == root)
+                   for identity in (item.get("id") or item.get("task_id"), item.get("id") or task.get("id"))}
+    selected = select_lineage(drive_root, parent, root, direct_only=direct_only, queue_members=members,
+                              **({"unread": unread, "skipped": skipped} if unread else {}))
+    events_index = None if placement_reads else _EventsTailIndex(drive_root)
     rows: Dict[str, Dict[str, Any]] = {}
-    for row in (
-        effective_task_result(
-            pathlib.Path(drive_root), item,
-            materialize_artifacts=materialize_artifacts,
-            _events_index=events_index,
-        )
-        for item in selected
-    ):
+    for item in selected:
+        row = (placement_reads.effective(str(item.get("task_id") or "")) if placement_reads else
+               effective_task_result(drive_root, item, materialize_artifacts=materialize_artifacts,
+                                     _events_index=events_index))
         tid = str(row.get("task_id") or "")
-        if not tid or tid == excluded:
-            continue
-        if str(row.get("delegation_role") or "") != "subagent":
-            continue
-        if parent and str(row.get("parent_task_id") or "") == parent:
-            rows[tid] = row
-        elif not direct_only and root and str(row.get("root_task_id") or "") == root:
+        if tid and tid != excluded and belongs(row):
             rows[tid] = row
 
     for status, item, task in queued:
+        if not belongs(task):
+            continue
+        if placement_reads:
+            tid = str(item.get("id") or item.get("task_id") or task.get("id") or "")
+            row = placement_reads.effective(tid) or dict(task, task_id=tid)
+            tid = str(row.get("task_id") or "")
+            if tid and tid != excluded:
+                rows[tid] = row
+            continue
         tid = str(item.get("id") or task.get("id") or "")
         if not tid or tid == excluded:
             continue
-        if str(task.get("delegation_role") or "") != "subagent":
-            continue
-        if parent and str(task.get("parent_task_id") or "") == parent:
-            row = dict(task)
-        elif not direct_only and root and str(task.get("root_task_id") or "") == root:
-            row = dict(task)
-        else:
-            continue
+        row = dict(task)
         row.setdefault("task_id", tid)
+        # A queue-only member may have a stored result and cost despite missing lineage.
+        existing = rows.get(tid) or load_effective_task_result(
+            drive_root, tid, materialize_artifacts=materialize_artifacts)
+        if existing:
+            status = _merge_queue_status(existing.get("status"), status, row)
+            row = {**existing, **{key: value for key, value in row.items() if value and not existing.get(key)}}
         row["status"] = status
-        existing = rows.get(tid, {})
-        if not existing:
-            # Queue lineage can recover a row skipped by the prefilter;
-            # retain its disk cost, result and artifacts as well.
-            existing = load_effective_task_result(
-                pathlib.Path(drive_root), tid, materialize_artifacts=materialize_artifacts
-            )
-        if not existing:
-            rows[tid] = row
-            continue
-        combined = dict(existing)
-        for key, value in row.items():
-            if key == "status":
-                combined["status"] = _merge_queue_status(str(existing.get("status") or ""), str(value or ""), row)
-            elif not combined.get(key) and value:
-                combined[key] = value
-        rows[tid] = combined
+        rows[tid] = row
+    for tid in skipped - {excluded}:
+        rows.setdefault(tid, {"task_id": tid})
     return sorted(rows.values(), key=lambda item: (str(item.get("ts") or ""), str(item.get("task_id") or "")))
 
 
@@ -1441,8 +1456,8 @@ def _artifact_stat_marker(path: str) -> str:
 def _child_artifact_pointers(child: Dict[str, Any]) -> List[str]:
     """Artifact name+path pointers for a child (IDENTIFIERS, not content dumps), each STAT'd
     as a GROUND-TRUTH fact (✓ present / ⚠ MISSING) so the parent absorbs whether a claimed
-    deliverable actually exists. LLM-first: this is a structural fact for the agent to react
-    to — it does NOT change the child's status or force a review (I, v6.39)."""
+    deliverable actually exists: a structural fact for the agent to react to, never a status change
+    or review (I, v6.39). The stat reads the registered path exactly; ``path_for_prose`` only spells it for UTF-8 text."""
     out: List[str] = []
     bundle = child.get("artifact_bundle") if isinstance(child.get("artifact_bundle"), dict) else {}
     arts = bundle.get("artifacts") if isinstance(bundle.get("artifacts"), list) else (
@@ -1450,13 +1465,13 @@ def _child_artifact_pointers(child: Dict[str, Any]) -> List[str]:
     )
     for art in arts or []:
         if isinstance(art, dict):
-            name = str(art.get("name") or "").strip()
-            path = str(art.get("abs_path") or art.get("path") or "").strip()
+            name = str(art.get("name") or "")
+            path = str(art.get("abs_path") or art.get("path") or "")
             if path:
-                label = f"{name} -> {path}" if name else path
-                out.append(f"{label} {_artifact_stat_marker(path)}".strip())
+                label = f"{path_for_prose(name)} -> {path_for_prose(path)}" if name else path_for_prose(path)
+                out.append(f"{label} {marker}" if (marker := _artifact_stat_marker(path)) else label)
             elif name:
-                out.append(name)
+                out.append(path_for_prose(name))
     return out[:20]
 
 
@@ -1492,7 +1507,7 @@ def format_subagent_absorption_message(
     omitted = 0
     from ouroboros.cost_projection import cost_display
 
-    from ouroboros.task_finalization import terminal_host_notice_text
+    from ouroboros.task_finalization import displaced_answer_note, terminal_host_notice_text
 
     for child in terminal:
         cid = str(child.get("task_id") or child.get("id") or "")
@@ -1533,6 +1548,8 @@ def format_subagent_absorption_message(
             )
         else:
             lines.append("[no result text returned]")
+        if note := displaced_answer_note(child):
+            lines.append(note)
         pointers = _child_artifact_pointers(child)
         if pointers:
             lines.append("artifacts: " + "; ".join(pointers))

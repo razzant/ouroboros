@@ -56,7 +56,8 @@ if str(REPO) not in sys.path:
 from ouroboros.preflight_receipts import capture_executing_source_baseline  # noqa: E402
 
 capture_executing_source_baseline()
-from ouroboros.openrouter_attribution import OPENROUTER_APP_HEADERS  # noqa: E402
+from ouroboros.openrouter_attribution import (  # noqa: E402
+    OPENROUTER_APP_HEADERS, PUBLIC_OPENROUTER_BASE_URL, is_public_openrouter_api, openrouter_base_url)
 # Stdlib-only leaves: nothing may import ``ouroboros.config`` before isolation.
 from ouroboros.review_run_isolation import (  # noqa: E402
     PINNED_PANEL_KEYS, isolate_review_data, parse_run_cap, retire_comma_lists, run_cap_from_env)
@@ -81,6 +82,7 @@ _OPENROUTER_MIN_REMAINING_USD = 10.0
 # retired advisory gate carried); retrieving actors read the files and are not bound by it.
 _PACKET_DIFF_CHARS_CAP = 500_000
 _CONTRIBUTOR_DEFAULT_BASE_REF = "upstream/ouroboros"
+_CATALOG = "OUROBOROS_SUBAGENTS"  # configured_subagents.SUBAGENTS_SETTING; no config import before isolation
 _CONTRIBUTOR_LANDING_OBLIGATION_ITEMS = frozenset({"version_bump"})
 # EVIDENCE ONLY, never a gate (D31): the lane always executes the installed
 # body's review flow and rules, never the proposal's copy, so nothing classifies
@@ -170,42 +172,48 @@ def _keys_file() -> pathlib.Path | None:
     return next((path for path in candidates if path is not None and path.is_file()), None)
 
 
-def _load_settings_into_env() -> None:
-    """Load data/settings.json scalars into env; never print secret values."""
+def _settings_document(*, warn: bool = True) -> tuple[dict | None, str]:
+    """``(document, pin)``: data/settings.json as this run reads it (``None`` when absent) and its integrity pin."""
+    from ouroboros.settings_integrity import read_settings_json_strict
+
     settings_path = pathlib.Path(
         os.environ.get("OUROBOROS_SETTINGS_PATH", "") or (DATA / "settings.json")
     ).expanduser().resolve(strict=False)
-    if settings_path.exists():
-        raw = settings_path.read_bytes()
-        pin = os.environ.get(SETTINGS_INTEGRITY_ENV, "")
-        if pin and hashlib.sha256(raw).hexdigest() != pin:
-            raise RuntimeError(f"{settings_path} changed after this review pinned it")
-        try:
-            data = json.loads(raw.decode("utf-8"))
-        except Exception as exc:  # pragma: no cover - operator script
-            print(f"WARN: could not parse settings.json: {exc}", file=sys.stderr)
-            data = None
-        if pin and not isinstance(data, dict):  # the pinned document is the review panel, never a default
-            raise RuntimeError(f"{settings_path} is pinned but is not a settings object")
-        named = retire_comma_lists(data) if pin else (data if isinstance(data, dict) else {})
-        for key, value in named.items():
-            if os.environ.get(key, "").strip() and not (pin and key in PINNED_PANEL_KEYS):
-                continue
-            if isinstance(value, bool):
-                os.environ[key] = "1" if value else "0"
-            elif isinstance(value, (str, int, float)) and str(value) != "":
-                os.environ[key] = str(value)
-            elif pin and key in PINNED_PANEL_KEYS and isinstance(value, (dict, list)) and value:
-                os.environ[key] = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-        if pin:  # a panel key the pinned document leaves unset reads the product default, as on the host
-            for key in PINNED_PANEL_KEYS:
-                if named.get(key) in (None, "", {}, []):
-                    os.environ.pop(key, None)
-    else:
+    pin = os.environ.get(SETTINGS_INTEGRITY_ENV, "")
+    data = read_settings_json_strict(settings_path, behind_writer=True)
+    if data is None and warn:
         print(f"WARN: settings.json not found at {settings_path}", file=sys.stderr)
+    return (retire_comma_lists(data) if pin else data), pin
+
+
+def _load_settings_into_env() -> None:
+    """Load scalars without logging secrets; ``_review_view`` carries the catalog."""
+    from ouroboros.settings_integrity import SettingsDocumentUnknown
+
+    try:
+        named, pin = _settings_document()
+    except SettingsDocumentUnknown:
+        # An explicit operator catalog still names a panel; an unreadable saved one never names Main.
+        if os.environ.get(SETTINGS_INTEGRITY_ENV) or not os.environ.get(_CATALOG, "").strip():
+            raise
+        named, pin = None, ""
+    for key, value in (named or {}).items():
+        if key == _CATALOG or (os.environ.get(key, "").strip() and not (pin and key in PINNED_PANEL_KEYS)):
+            continue
+        if isinstance(value, bool):
+            os.environ[key] = "1" if value else "0"
+        elif isinstance(value, (str, int, float)) and str(value) != "":
+            os.environ[key] = str(value)
+        elif pin and key in PINNED_PANEL_KEYS and isinstance(value, (dict, list)) and value:
+            os.environ[key] = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    if pin and named is not None:  # a panel key the pinned document leaves unset reads the product default
+        for key in PINNED_PANEL_KEYS:
+            if key == _CATALOG or named.get(key) in (None, "", {}, []):
+                os.environ.pop(key, None)
 
     def _fallback(env_name: str, prefix: str) -> None:
-        if os.environ.get(env_name, "").strip():
+        if os.environ.get(env_name, "").strip() or (
+                prefix == "openrouter" and not is_public_openrouter_api(openrouter_base_url())):
             return
         f1 = _keys_file()
         if f1 is None:
@@ -382,20 +390,19 @@ def _openrouter_pool() -> list[tuple[str, str]]:
 
 
 def _probe_model_for_key(token: str, model: str) -> tuple[bool, str]:
-    """One-token completion on the EXACT reviewer model.
-
-    `limit_remaining` alone is documented to lie (a ToS-blocked or nearly drained key
-    passes it and then 403s/starves the real panel), so a key is healthy only after the
-    actual model answered through it, paid in an isolated review's own run-capped ledger.
-    """
+    """Probe the exact reviewer model; balance alone does not prove access."""
     import httpx
 
     from ouroboros import llm_probe, usage_accounting
 
+    if not is_public_openrouter_api(openrouter_base_url()):
+        return False, "public_openrouter_key_probe_unavailable"
+
     def send(payload: dict) -> httpx.Response:
-        response = httpx.post("https://openrouter.ai/api/v1/chat/completions", json=payload, timeout=60,
+        response = httpx.post(PUBLIC_OPENROUTER_BASE_URL + "/chat/completions", json=payload, timeout=60,
+                              follow_redirects=False,
                               headers={"Authorization": f"Bearer {token}", **OPENROUTER_APP_HEADERS})
-        if response.status_code != 200:  # no completion: the ledger keeps its money unknown
+        if response.status_code != 200:  # charge unknown
             raise httpx.HTTPStatusError("model probe refused", request=response.request, response=response)
         return response
 
@@ -403,7 +410,7 @@ def _probe_model_for_key(token: str, model: str) -> tuple[bool, str]:
     try:
         response = send(payload) if run_cap_from_env() is None else llm_probe.accounted_one_shot(
             {"provider": "openrouter", "resolved_model": model, "processing_preference": ""}, payload, send,
-            source="review_key_probe")  # no run cap: the operator lane, whose review ledger is not created yet
+            source="review_key_probe")  # uncapped operator probes have no ledger yet
     except usage_accounting.UsageAccountingError:  # the run cap's refusal or custody, never a key's
         raise
     except httpx.HTTPStatusError as exc:
@@ -420,31 +427,20 @@ def _probe_model_for_key(token: str, model: str) -> tuple[bool, str]:
     return True, f"model_ok({model})"
 
 
-def _review_probe_models() -> list[str]:
-    try:
-        from ouroboros.reviewer_slot_config import review_pool_rows
-
-        ordered = [row.target_id for row in review_pool_rows() if not row.is_session]
-        return list(dict.fromkeys(str(model) for model in ordered if str(model).strip()))
-    except Exception:
-        return []
-
-
 def _openrouter_key_health(
     token: str,
     *,
     probe_all_models: bool = False,
-    probe_models: list[str] | None = None,
+    probe_models: list[str],
 ) -> tuple[bool, str]:
-    """Probe `limit_remaining`, then the exact reviewer model. (healthy, detail)."""
+    """Check the key limit, then probe the reviewer model."""
+    if not is_public_openrouter_api(openrouter_base_url()):
+        return False, "public_openrouter_key_probe_unavailable"
     try:
         import httpx
 
-        response = httpx.get(
-            "https://openrouter.ai/api/v1/key",
-            headers={"Authorization": f"Bearer {token}"},
-            timeout=15,
-        )
+        response = httpx.get(PUBLIC_OPENROUTER_BASE_URL + "/key", headers={"Authorization": f"Bearer {token}"},
+                             timeout=15, follow_redirects=False)
     except Exception as exc:
         return False, f"probe_error:{type(exc).__name__}"
     if response.status_code == 403:
@@ -462,13 +458,10 @@ def _openrouter_key_health(
             return False, "unreadable_limit"
         if remaining < _OPENROUTER_MIN_REMAINING_USD:
             return False, f"remaining_below_${_OPENROUTER_MIN_REMAINING_USD:g}"
-    models = list(probe_models) if probe_models is not None else _review_probe_models()
-    if not models:
+    if not probe_models:
         return True, "limit_ok_no_probe_model"
-    if not probe_all_models:
-        models = models[:1]
     details: list[str] = []
-    for model in models:
+    for model in probe_models if probe_all_models else probe_models[:1]:
         healthy, detail = _probe_model_for_key(token, model)
         details.append(detail)
         if not healthy:
@@ -480,10 +473,11 @@ def _select_healthy_openrouter_key(
     *,
     required: bool = False,
     probe_all_models: bool = False,
-    probe_models: list[str] | None = None,
+    probe_models: list[str],
 ) -> bool:
     """Pick the first healthy key from the allowed pool (values never printed)."""
-    pool = _openrouter_pool()
+    public = is_public_openrouter_api(openrouter_base_url())
+    pool = _openrouter_pool() if public else []  # a gateway never enumerates the public pool
     for name, token in pool:
         healthy, detail = _openrouter_key_health(
             token,
@@ -494,8 +488,9 @@ def _select_healthy_openrouter_key(
         if healthy:
             os.environ["OPENROUTER_API_KEY"] = token
             return True
-    message = ("no healthy OpenRouter key in the allowed pool; fix keys and rerun (exit 3 class)"
-               if pool else "no OpenRouter key candidates found")
+    message = ("no healthy OpenRouter key in the allowed pool; fix keys and rerun (exit 3 class)" if pool
+               else "no OpenRouter key candidates found" if public
+               else "public OpenRouter key probes are unavailable: the built-in endpoint is not public /api/v1")
     if required:
         raise RuntimeError(message)
     print(f"WARN: {message}.", file=sys.stderr)
@@ -709,7 +704,7 @@ def _record_actors(record: dict | None) -> list[tuple[str, dict]]:
 
 
 def _contributor_execution_receipts(
-    actors: list[tuple[str, dict]], resolved_config: dict, review_drive_root: pathlib.Path,
+    actors: list[tuple[str, dict]], resolved_config: dict, review_drive_root: pathlib.Path, task_id: str = "",
 ) -> tuple[list[dict], list[str], list[dict]]:
     """Bind configured slots to the dispatched and observed execution receipts."""
     from scripts.contributor_review_evidence import bind_execution_receipts
@@ -725,7 +720,7 @@ def _contributor_execution_receipts(
             live_plan_sha = f"unreadable:{type(exc).__name__}"
     return bind_execution_receipts(
         actors=actors, resolved_config=resolved_config,
-        drive_root=review_drive_root, live_plan_sha256=live_plan_sha,
+        drive_root=review_drive_root, live_plan_sha256=live_plan_sha, task_id=task_id,
     )
 
 
@@ -813,7 +808,7 @@ def _pinned_default_panel_view(profile: str):
     verified document over the product and provider defaults, never from an inherited
     projection (whose keys still serve the calls); a credential the document leaves empty
     is the run's own (environment or keys file), merged as a host task merges it
-    (``subagent_runtime.apply_task_start_settings``). Only this lane freezes what it resolves.
+    (``subagent_runtime.apply_task_start_settings``).
     """
     from ouroboros import config
     from ouroboros.provider_models import ALL_PROVIDER_CREDENTIAL_KEYS
@@ -831,20 +826,52 @@ def _pinned_default_panel_view(profile: str):
     return task_settings_snapshot(settings, projected)
 
 
-def _resolved_review_config(*, profile: str = "production_commit_gate") -> dict:
+def _panel_catalog() -> str | dict | None:
+    """The subagent catalog the panel is read from, chosen as ``_load_settings_into_env`` chooses every other
+    key: the pinned document's own under the integrity pin, else an explicit environment value over the
+    document's. ``None`` when neither names one (the key absent, null or a blank string): the settings read's
+    own catalog then stands, a never-configured install's factory reviewer rows. Any other value is named, so
+    a catalog saved empty (``items: []``) stays empty and a malformed one still fails the pool's parse."""
+    explicit = os.environ.get(_CATALOG, "")
+    if explicit.strip() and not os.environ.get(SETTINGS_INTEGRITY_ENV, ""):
+        return explicit
+    named, _pin = _settings_document(warn=False)
+    value = (named or {}).get(_CATALOG)
+    return None if value is None or (isinstance(value, str) and not value.strip()) else value
+
+
+def _review_view(pinned=None, catalog: str | None = None):
+    """The task view the panel is read under in preparation and execution alike (the catalog rides no
+    environment): ``pinned`` (``_pinned_default_panel_view``), else this process's own settings and
+    environment, so every other key keeps the authority ``_load_settings_into_env`` gave it; its catalog
+    is the frozen ``catalog``, else the wrapper's choice (``_panel_catalog``), else the settings read's own."""
+    from ouroboros import config
+    from ouroboros.settings_integrity import task_settings_snapshot
+
+    settings = dict(pinned.settings) if pinned is not None else config.load_settings()
+    if catalog is not None:
+        settings[_CATALOG] = catalog
+    elif pinned is None and (chosen := _panel_catalog()) is not None:
+        settings[_CATALOG] = chosen
+    return task_settings_snapshot(settings, dict(pinned.environ) if pinned is not None else dict(os.environ))
+
+
+def _resolved_review_config(*, profile: str = "production_commit_gate", catalog: str | None = None, view=None) -> dict:
     """Return the resolved review pool (catalog rows marked review-eligible) and
-    efforts after settings/env loading."""
+    efforts after settings/env loading; a frozen ``catalog`` reads as execution reads it."""
     from ouroboros.config import get_context_mode, resolved_review_model_target
     from ouroboros.model_slots import local_lane_label
     from ouroboros.reviewer_slot_config import review_pool_rows, row_effort
     from ouroboros.settings_integrity import task_settings_scope
 
-    view = _pinned_default_panel_view(profile)
+    pinned = catalog is None and profile == _CONTRIBUTOR_PROFILE and bool(os.environ.get(SETTINGS_INTEGRITY_ENV))
+    if view is None:
+        view = _review_view(_pinned_default_panel_view(profile) if pinned else None, catalog)
     with task_settings_scope(view):
         rows = review_pool_rows()
         # The view chose each row's lane; its frozen row says so, so probing and dispatch keep it.
         local = {row.target_id for row in rows
-                 if view is not None and resolved_review_model_target(row.target_id).provider_route == "local"}
+                 if pinned and resolved_review_model_target(row.target_id).provider_route == "local"}
 
     def _project(row) -> dict:
         route = {"kind": row.kind, "target_id": local_lane_label(row.target_id, row.target_id in local),
@@ -898,10 +925,10 @@ def _frozen_pool_catalog(resolved_config: dict) -> str:
 
 
 def _freeze_contributor_slots(resolved_config: dict) -> dict:
-    """Pin the resolved pool so hot settings cannot change the executing panel."""
+    """Pin the resolved pool so hot settings cannot change the executing panel: the review runs under the
+    view of the frozen catalog (``_contributor_lane``), read here as it runs."""
     source = str(resolved_config.get("slot_config_source") or "")
-    os.environ["OUROBOROS_SUBAGENTS"] = _frozen_pool_catalog(resolved_config)
-    frozen = _resolved_review_config(profile=_CONTRIBUTOR_PROFILE)
+    frozen = _resolved_review_config(profile=_CONTRIBUTOR_PROFILE, catalog=_frozen_pool_catalog(resolved_config))
     if frozen.get("pool_slots") != resolved_config.get("pool_slots"):
         raise RuntimeError("contributor review pool freeze changed the resolved plan")
     frozen["slot_config_source"] = source
@@ -1137,7 +1164,7 @@ def _build_review_request(
     return commit_message, goal, scope
 
 
-def _prepare_review_configuration(args) -> tuple[dict | None, dict]:
+def _prepare_review_configuration(args) -> tuple:
     isolation = isolate_review_data(
         host_data=DATA, drive_root=args.drive_root, run_cap=args.run_cap_usd,
         attach_host_engine=args.attach_host_engine) if args.contributor else None
@@ -1152,9 +1179,10 @@ def _prepare_review_configuration(args) -> tuple[dict | None, dict]:
         )
         _apply_contributor_review_env()
 
-    resolved_config = _resolved_review_config(
-        profile=_CONTRIBUTOR_PROFILE if args.contributor else "production_commit_gate"
-    )
+    profile = _CONTRIBUTOR_PROFILE if args.contributor else "production_commit_gate"
+    # Freeze every row before probing: unticked advisers and admission must see the same catalog as execution.
+    view = _review_view(_pinned_default_panel_view(profile))
+    resolved_config = _resolved_review_config(profile=profile, view=view)
     if args.contributor:
         _assert_contributor_review_config(resolved_config)
         resolved_config = _freeze_contributor_slots(resolved_config)
@@ -1176,8 +1204,12 @@ def _prepare_review_configuration(args) -> tuple[dict | None, dict]:
                 probe_models=openrouter_models,
             )
     else:
-        _select_healthy_openrouter_key()
-    return proposal, resolved_config
+        _select_healthy_openrouter_key(probe_models=_configured_openrouter_models(resolved_config))
+        from ouroboros.settings_integrity import task_settings_snapshot
+
+        # Keep the admitted catalog, but carry the credential the health probe just selected.
+        view = task_settings_snapshot(dict(view.settings), dict(os.environ))
+    return proposal, resolved_config, view
 
 
 def _operator_reviewable_diff_chars(fallback_chars: int) -> int:
@@ -1211,7 +1243,7 @@ def main() -> int:
     args = _parse_args()
 
     try:
-        proposal, resolved_config = _prepare_review_configuration(args)
+        proposal, resolved_config, view = _prepare_review_configuration(args)
     except Exception as exc:
         print(f"ERROR: review configuration preflight failed: {exc}", file=sys.stderr)
         return 3
@@ -1249,6 +1281,7 @@ def main() -> int:
     ).expanduser().resolve(strict=False)
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    from ouroboros.settings_integrity import task_settings_scope
     from ouroboros.tools.registry import ToolContext
 
     review_drive_root = (
@@ -1260,12 +1293,14 @@ def main() -> int:
 
     host_ctx = ToolContext(repo_dir=REPO, drive_root=review_drive_root)
     commit_message, goal, scope = _build_review_request(args=args, version=version, contributor_snapshot=proposal)
-    if proposal is not None:
-        return _contributor_lane(args, host_ctx, proposal, resolved_config=resolved_config, goal=goal,
-                                 scope=scope, output_dir=output_dir, review_drive_root=review_drive_root)
-    return _operator_lane(args, host_ctx, commit_message, goal=goal, scope=scope, staged=staged,
-                          resolved_config=resolved_config, output_dir=output_dir,
-                          review_drive_root=review_drive_root)
+    if proposal is not None:  # the review runs the panel it froze (``_freeze_contributor_slots``)
+        with task_settings_scope(_review_view(catalog=_frozen_pool_catalog(resolved_config))):
+            return _contributor_lane(args, host_ctx, proposal, resolved_config=resolved_config, goal=goal,
+                                     scope=scope, output_dir=output_dir, review_drive_root=review_drive_root)
+    with task_settings_scope(view):
+        return _operator_lane(args, host_ctx, commit_message, goal=goal, scope=scope, staged=staged,
+                              resolved_config=resolved_config, output_dir=output_dir,
+                              review_drive_root=review_drive_root)
 
 
 def _contributor_lane(args, host_ctx, proposal: dict, *, resolved_config: dict, goal: str, scope: str,
@@ -1304,7 +1339,8 @@ def _contributor_lane(args, host_ctx, proposal: dict, *, resolved_config: dict, 
     # A typed refusal before the operation dispatched anything has no receipts
     # to bind; the refusal itself is the outcome, not a receipt mismatch.
     execution_receipts, execution_mismatches, session_transcripts = ([], [], []) if refusal else (
-        _contributor_execution_receipts(actors, resolved_config, review_drive_root))
+        _contributor_execution_receipts(actors, resolved_config, review_drive_root,
+                                        str((record or {}).get("task_id") or "")))
     exit_code, outcome = finalize_contributor_outcome(
         outcome=outcome, exit_code=exit_code, mismatches=execution_mismatches,
     )

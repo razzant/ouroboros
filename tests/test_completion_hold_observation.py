@@ -22,6 +22,7 @@ import pytest
 
 import ouroboros.loop as loop
 from ouroboros.tools.registry import ToolRegistry
+from tests._delivery_candidate_shared import holds  # noqa: F401  (the shared rows reader, kept importable from here)
 from tests.test_presence_owner_contact import contact_runtime as _contact_runtime
 from tests.test_presence_owner_contact import focus  # noqa: F401  (the fixture contact_runtime requests)
 from tests.test_presence_owner_stop import owner_stop as _owner_stop  # the public Stop over a live turn
@@ -56,13 +57,6 @@ def act(name, **arguments):
 def write_round():
     """A round that changes the result (a reviewable write) and leaves it unexamined."""
     return act("write_file", path="report.md", content="Report")
-
-
-def holds(root):
-    """The completion_held rows of the events log under ``root`` (absent file: none)."""
-    path = root / "logs" / "events.jsonl"
-    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
-    return [row for row in rows if row.get("type") == "task_checkpoint" and row.get("checkpoint_kind") == "completion_held"]
 
 
 def facts(row):
@@ -105,12 +99,16 @@ def turn(tmp_path, monkeypatch):
     return runner(tmp_path, monkeypatch)
 
 
-def hold_first_delivery(monkeypatch):
-    """A result-review double that holds the first delivery once, naming no cause."""
+def hold_first_delivery(monkeypatch, *, cause="blocking_refusal"):
+    """A result-review double that holds the first delivery once. By default a blocking hold, a debt that arms
+    selection; another ``cause`` is an outcome shown once, a one-shot fact (``delivery_facts``)."""
     seen = []
 
-    def review(_ctx, content, _trace, _hold):
+    def review(ctx, content, _trace, hold):
         seen.append(content)
+        if len(seen) == 1:
+            ctx._completion_hold_cause = cause
+            hold(f"[Result review] {cause}.")
         return len(seen) == 1
 
     monkeypatch.setattr("ouroboros.tools.review_result.result_review_at_delivery", review)
@@ -289,7 +287,7 @@ def test_a_later_hold_names_the_current_candidate_never_an_earlier_held_response
 
     assert text == interim and seen == ["Report", interim] and len(turn.calls) == 4
     assert [facts(row) for row in holds(turn.root)] == [
-        (1, "prose", "result_review", None, sha("Report")),
+        (1, "prose", "result_review", "blocking_refusal", sha("Report")),
         (2, "prose", "selection_required", None, sha("Report")),
         (3, "selection", "selection_refused", "selection_unavailable", sha("Report")),
     ]
@@ -589,9 +587,9 @@ def test_a_split_child_hold_survives_its_drive_removal_in_both_canonical_readers
 @pytest.mark.parametrize("failure", ["emitter_raises", "events_log_unwritable"])
 def test_an_unrecorded_hold_plays_out_exactly_as_a_recorded_one(tmp_path, monkeypatch, caplog, failure):
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
-    # The pre-delivery notice holds the draft (a written result nothing examined); interim prose is then no
-    # selection; a stale selector is refused.
-    script = [write_round(), {"content": "Draft"}, {"content": "Interim."}, finish(answer_sha256="0" * 64),
+    # The pre-delivery notice holds the draft (a written result nothing examined); a stale selector is refused,
+    # which arms selection, so interim prose is then no selection.
+    script = [write_round(), {"content": "Draft"}, finish(answer_sha256="0" * 64), {"content": "Interim."},
               finish("Final")]
     recorded_root, failing_root = tmp_path / "recorded", tmp_path / "failing"
 
@@ -602,7 +600,7 @@ def test_an_unrecorded_hold_plays_out_exactly_as_a_recorded_one(tmp_path, monkey
     recorded.registry.override_handler("write_file", written)
     expected = recorded.run(list(script))
     assert [row["reason"] for row in holds(recorded_root)] == [
-        "finalization_nudge", "selection_required", "selection_refused"]
+        "finalization_nudge", "selection_refused", "selection_required"]
 
     if failure == "emitter_raises":
         real = loop._emit_checkpoint_event
@@ -662,39 +660,108 @@ def test_each_finalization_nudge_names_its_own_hold_cause(tmp_path, monkeypatch,
     assert _hold_cause(tools._ctx) == case and _hold_cause(tools._ctx) == "", "read once"
 
 
-@pytest.mark.parametrize("after_write", ["nothing", "declared", "red_check", "result_review"])
-def test_an_unexamined_result_is_noticed_once_and_an_examined_one_is_not(turn, monkeypatch, after_write):
-    """Audit 11.11, item 18: a written result nothing examined since its last change is noticed once at the first
-    finish (cause ``pre_delivery_notice``) and the second finish is accepted. An executed check, a red one too, or a
-    result review asked for after the last change examined it: the door is silent. A declaration that nothing is
-    machine-checkable examines nothing: the notice still comes, and the record keeps ``receipt_absent``."""
+def _check(code, tag="a", *, kind="explicit_command"):
+    """A recorded command check exiting ``code``; another ``tag`` is another check."""
     import sys
 
+    return act("verify_and_record", contract_kind=kind,
+               check=[sys.executable, "-c", f"raise SystemExit({code})  # {tag}"])
+
+
+def _declared():
+    return act("verify_and_record", contract_kind="no_visible_machine_contract", check="read it through")
+
+
+def _missing():
+    return act("verify_and_record", contract_kind="artifact_observation", artifact_paths=["nowhere.md"])
+
+
+# After the write: the rounds up to the delivered answer (built per run); the door's holds in order; whether the
+# record keeps ``receipt_absent``; how many checks passed after the red one the record keeps (None: it keeps none).
+_DOOR_CASES = {
+    "nothing": (lambda: [finish("Answer"), finish("Answer")], ["pre_delivery_notice"], True, None),
+    "declared": (lambda: [_declared(), finish("Answer"), finish("Answer")], ["pre_delivery_notice"], True, None),
+    "result_review": (lambda: [act("review_change", subject="result"), finish("Answer")], [], False, None),
+    "green_check": (lambda: [_check(0), finish("Answer")], [], False, None),
+    "green_check_padded": (lambda: [_check(0, kind=" explicit_command "), finish("Answer")], [], False, None),
+    "red_check": (lambda: [_check(1), finish("Answer"), finish("Answer")], ["red_check_notice"], False, 0),
+    "red_then_declared": (lambda: [_check(1), _declared(), finish("Answer"), finish("Answer")],
+                          ["red_check_notice"], False, 0),
+    "red_then_other_green": (lambda: [_check(1), _check(0, "b"), finish("Answer")], [], False, 1),
+    "red_then_stop": (lambda: [_check(1), finish("Answer", action="stop", rationale="Unfinished")], [], False, 0),
+    # One door, one return: the red check is said once, in the unexamined result's "Recorded about it".
+    "red_then_write": (lambda: [_check(1), act("write_file", path="report.md", content="Report 2"), finish("Answer"),
+                                finish("Answer")], ["pre_delivery_notice"], True, 0),
+    "missing_after_write": (lambda: [_missing(), finish("Answer"), finish("Answer")], ["pre_delivery_notice"], True, 0),
+    # Each part returns once, in either order: the edit after the red notice leaves the result unexamined.
+    "red_notice_then_write": (lambda: [_check(1), finish("Answer"), act("write_file", path="report.md", content="Report 2"),
+                                       finish("Answer"), finish("Answer")], ["red_check_notice", "pre_delivery_notice"], True, 0),
+    # A check that fails after the first notice is news: the second return, and the last (owner 15.11).
+    "notice_then_red": (lambda: [finish("Answer"), _missing(), finish("Answer"), _missing(), finish("Answer")],
+                        ["pre_delivery_notice", "red_check_notice"], True, 0),
+}
+
+
+@pytest.mark.parametrize("case", list(_DOOR_CASES))
+def test_the_finish_door_returns_an_unexamined_result_and_a_red_last_check_once_each(turn, monkeypatch, case):
+    """The finish door states two facts, each once per execution, and the next finish is accepted. A written result
+    nothing examined since its last change (audit 11.11, item 18): an executed check, a red one too, or a result
+    review asked for after the last change examined it, while a declaration that nothing is machine-checkable examines
+    nothing. A last recorded check that did not pass with none passed since (owner 15.11: on a failure, a chance to
+    correct it): a command or a path observation; a later pass of any check, an author stop and no check at all
+    leave the door silent, and a declaration after the failure does not. The record keeps the red check either way,
+    with how many checks passed after it."""
     from ouroboros.outcomes import apply_receipt_absent_flag, derive_loop_outcome
 
     monkeypatch.setattr("ouroboros.safety.check_safety", lambda *_a, **_k: (True, ""))  # the check runs, unjudged
-    examine = {
-        "nothing": [],
-        "declared": [act("verify_and_record", contract_kind="no_visible_machine_contract", check="read it through")],
-        "red_check": [act("verify_and_record", contract_kind="explicit_command",
-                          check=[sys.executable, "-c", "raise SystemExit(1)"])],
-        "result_review": [act("review_change", subject="result")],
-    }[after_write]
-    if after_write == "result_review":  # the request is what the record reads; its panel does not run here
+    rounds, held, unexamined, passed_after = _DOOR_CASES[case]
+    rounds = rounds()
+    if case == "result_review":  # the request is what the record reads; its panel does not run here
         turn.registry.override_handler("review_change", lambda _ctx, **_kw: json.dumps({"status": "requested"}))
-    noticed = after_write in {"nothing", "declared"}
-    script = [write_round(), *examine, finish("Answer"), finish("Answer")]
+    script = [write_round(), *rounds]
 
     text, usage, trace = turn.run(script)
 
-    assert text == "Answer" and len(turn.calls) == len(script) - (0 if noticed else 1)
-    assert [facts(row) for row in holds(turn.root)] == (
-        [(len(script) - 1, "selection", "finalization_nudge", "pre_delivery_notice", sha("Answer"))] if noticed else [])
+    assert text == "Answer" and len(turn.calls) == len(script), "every scripted round ran, and the last one delivered"
+    assert [(row["reason"], row["subreason"]) for row in holds(turn.root)] == [("finalization_nudge", cause) for cause in held]
+    reminders = [row["content"] for row in turn.calls[-1] if str(row.get("content") or "").startswith("[SYSTEM REMINDER]")]
+    said = sum(text.count("the last recorded check did not pass") for text in reminders)  # the door's own statement
+    in_record_line = case in {"red_then_write", "missing_after_write", "red_notice_then_write"}
+    assert said == ("red_check_notice" in held) + in_record_line, reminders
+    if case == "red_check":  # the cause, and the sentence the owner's details will carry
+        assert "exit code 1), and none" not in reminders[0] and "The last recorded check did not pass (exit code 1)" in reminders[0]
+    if case == "missing_after_write":  # the host's own words for a check that ran no command, never dressed as one
+        assert "did not pass (path observation — missing: nowhere.md (resolved as " in reminders[0]
+        assert str(turn.root / "nowhere.md") + ")), and none has passed since" in reminders[0], "where the host looked"
     outcome = derive_loop_outcome(text, usage, trace)
     apply_receipt_absent_flag(outcome, trace, turn.root, "author-task")
-    warnings = outcome["outcome_axes"]["objective"].get("warnings") or []
-    assert ("receipt_absent" in warnings) is noticed, warnings
-    assert ("verification_red_unreconciled" in warnings) is (after_write == "red_check"), warnings
+    if case == "green_check_padded":
+        [check] = [row for row in trace["tool_calls"] if row["tool"] == "verify_and_record"]
+        assert check["args"]["contract_kind"] == " explicit_command " and check["is_error"] is False
+        [receipt] = trace["verification_receipts"]
+        assert (receipt["contract_kind"], receipt["status"]) == ("explicit_command", "pass")
+    objective = outcome["outcome_axes"]["objective"]
+    warnings = objective.get("warnings") or []
+    assert ("receipt_absent" in warnings) is unexamined, warnings
+    assert ("verification_red_unreconciled" in warnings) is (passed_after is not None), warnings
+    assert (objective.get("verification_red") or {}).get("passed_after") == passed_after and "check" not in (
+        objective.get("verification_red") or {}), "the task row keeps the fact, the receipt keeps the command"
+
+
+def test_a_root_under_required_is_told_its_red_last_check_before_the_review(tmp_path, monkeypatch):
+    """Required reviews a root's result at delivery, so the door leaves the unexamined result to that review; the
+    red last check is told there too, before the paid wave: the review cannot pass a check for its author."""
+    from ouroboros.loop_nudges import _pre_delivery_notice
+
+    tools, trace, _content = _nudge_case("pre_delivery_notice", tmp_path, monkeypatch)
+    monkeypatch.setattr("ouroboros.config.get_task_review_mode", lambda: "required")
+    monkeypatch.setattr("ouroboros.tools.review_result.required_root_wave", lambda _ctx: True)
+    red = [{"status": "fail", "contract_kind": "explicit_command", "check": "pytest -q", "returncode": 1}]
+
+    assert _pre_delivery_notice(tools, tmp_path, "t", trace, []) == "", "the unexamined result is the review's"
+    notice = _pre_delivery_notice(tools, tmp_path, "t", trace, red)
+    assert "the last recorded check did not pass" in notice and "`pytest -q` — exit code 1" in notice
+    assert "has examined this result" not in notice and "review_change" not in notice
 
 
 def test_only_a_current_bound_result_review_examines_the_result():
@@ -722,10 +789,81 @@ def test_only_a_current_bound_result_review_examines_the_result():
     assert result_unexamined(trace) is True, "a refusal dispatched no reviewer"
 
 
+def test_a_result_review_call_proved_refused_or_superseded_does_not_count():
+    """#3304: at the call level the door reads the call's typed linkage. Its own dispatched current run still
+    counts; its own $0 refusal — the typed refusal fact, or its bound run refused or superseded — does not;
+    a call without typed linkage stays counted as asked for (legacy), and so does an unbound pending review."""
+    from ouroboros.outcomes import result_unexamined
+
+    write = {"tool": "write_file", "status": "ok", "args": {"path": "report.md"}}
+    call = {"tool": "review_change", "args": {"subject": "result"},
+            "tool_result_meta": {"review_delivery": {"record_id": "r1"}}}
+    run = {"surface": "result", "record_id": "r1", "aggregate": "PASS"}
+
+    def trace_with(meta, run_over=None):
+        row = dict(call)
+        row["tool_result_meta"] = meta
+        return {"tool_calls": [dict(write), row], "review_runs": [dict(run, **(run_over or {}))]}
+
+    linked = {"review_delivery": {"record_id": "r1"}}
+    assert result_unexamined(trace_with(linked)) is False, "the call's own dispatched current run counts"
+    assert result_unexamined(trace_with(linked, {"aggregate": "NOT_DISPATCHED"})) is True, "its own bound refusal"
+    assert result_unexamined(trace_with(linked, {"superseded_by_revision": "candidate-2"})) is True, "its superseded run"
+    assert result_unexamined(trace_with({"result_review_refusal": {"reason": "review_cycles_exhausted"}},
+                                        {"aggregate": "NOT_DISPATCHED"})) is True, "the typed $0 refusal fact"
+    assert result_unexamined({"tool_calls": [dict(write), dict(write)],
+                               "review_runs": [dict(run)]}) is False, "another record's current run still counts"
+    assert result_unexamined({"tool_calls": [dict(write), {"tool": "review_change", "args": {"subject": "result"}}],
+                               "review_runs": []}) is False, "a call without typed linkage stays counted (legacy)"
+    assert result_unexamined(trace_with(linked)) is False, "a linked call whose run is not bound yet stays asked for"
+
+
+@pytest.mark.parametrize("refusal", ["review_cycles_exhausted", "continuation_refused"])
+def test_a_zero_refused_result_review_does_not_count_as_an_examination(turn, monkeypatch, refusal):
+    """#3304: a review_change(subject="result") the ceiling or a live continuation refused at $0 returns plain JSON,
+    but the typed refusal fact the refusal itself publishes reaches the trace row, so the real finish door warns
+    again and the record keeps ``receipt_absent``: the refused call examined nothing, exactly like the bound
+    NOT_DISPATCHED run the door already excludes."""
+    from ouroboros.outcomes import apply_receipt_absent_flag, derive_loop_outcome
+    from ouroboros.review_continuation import ContinuationRefused
+
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *_a, **_k: (True, ""))
+    if refusal == "review_cycles_exhausted":  # the ceiling's own answer: a record nothing was dispatched to
+        monkeypatch.setattr(
+            "ouroboros.tools.review_change.run_review_change",
+            lambda *_a, **_k: {"record_id": "r3304", "state": "settled", "aggregate": "NOT_DISPATCHED",
+                                "review_reference": {"record_id": "r3304", "task_id": "author-task", "surface": "result"},
+                                "dispatch_refusal": {"kind": "review_cycles_exhausted", "message": "ceiling", "cap": 5},
+                                "message": "The review-cycle ceiling is reached."})
+    else:
+
+        def refused(*_args, **_kwargs):
+            raise ContinuationRefused("seats_not_idle", "the chosen seats are still answering", offers=[])
+
+        monkeypatch.setattr("ouroboros.tools.review_change.run_review_change", refused)
+    script = [write_round(), act("review_change", subject="result"), finish("Answer"), finish("Answer")]
+
+    text, usage, trace = turn.run(script)
+
+    assert text == "Answer" and len(turn.calls) == len(script), "the refused call answered, and the last round delivered"
+    calls = [call for call in trace["tool_calls"] if call.get("tool") == "review_change"]
+    fact = calls[-1].get("tool_result_meta", {}).get("result_review_refusal")
+    assert isinstance(fact, dict) and fact["reason"] == (
+        "review_cycles_exhausted" if refusal == "review_cycles_exhausted" else "seats_not_idle"), "the typed fact"
+    assert [(row["reason"], row["subreason"]) for row in holds(turn.root)] == [
+        ("finalization_nudge", "pre_delivery_notice")], "the finish door warned again"
+    reminders = [row["content"] for row in turn.calls[-1] if str(row.get("content") or "").startswith("[SYSTEM REMINDER]")]
+    assert "has examined this result" in reminders[0], "the pre-delivery notice itself"
+    outcome = derive_loop_outcome(text, usage, trace)
+    apply_receipt_absent_flag(outcome, trace, turn.root, "author-task")
+    assert "receipt_absent" in (outcome["outcome_axes"]["objective"].get("warnings") or []), "the record keeps the fact"
+
+
 def test_the_notice_shown_before_a_continuation_is_not_shown_again_after_it(tmp_path, monkeypatch):
     """The notice comes once for the task, not once per process: a continuation (an owner wait, a restart, a budget
-    pause) saves the shown notice and the handed-off child results with the other delivery facts, so the resumed
-    execution shows neither again. A new turn on a reused context starts its own notice."""
+    pause) saves both shown parts of the notice (the facts and the red last check) and the handed-off child results
+    with the other delivery facts, so the resumed execution shows none again. A new turn on a reused context starts
+    its own notice, and a first notice saved before any check failed leaves the red check its one return."""
     from ouroboros import owner_wait
     from ouroboros.loop import _reset_turn_state
     from ouroboros.loop_nudges import _claim_pre_delivery_notice
@@ -733,18 +871,28 @@ def test_the_notice_shown_before_a_continuation_is_not_shown_again_after_it(tmp_
 
     monkeypatch.setattr("ouroboros.config.get_task_review_mode", lambda: "auto")
     trace = {"reasoning_notes": [], "tool_calls": [{"tool": "write_file", "status": "ok", "args": {"path": "r.md"}}]}
+    red = [{"status": "fail", "contract_kind": "explicit_command", "check": "pytest -q", "returncode": 1}]
     ctx, limit = _loop_ctx(tmp_path, "t")
-    assert _claim_pre_delivery_notice(SimpleNamespace(_ctx=ctx), tmp_path, "t", trace, []), "the first door shows it"
+    assert _claim_pre_delivery_notice(SimpleNamespace(_ctx=ctx), tmp_path, "t", trace, red), "the first door shows it"
     ctx._subagent_handoff_shown = ["child-1:abc"]
     saved = json.loads(json.dumps(owner_wait.continuation_state(ctx, limit.messages, {}, {}, 3, [], set()), default=str))
     unsaved, _ = _loop_ctx(tmp_path, "t")
-    assert _claim_pre_delivery_notice(SimpleNamespace(_ctx=unsaved), tmp_path, "t", trace, []), "nothing carried it"
+    assert _claim_pre_delivery_notice(SimpleNamespace(_ctx=unsaved), tmp_path, "t", trace, red), "nothing carried it"
     resumed, _ = _loop_ctx(tmp_path, "t")
     owner_wait.restore_continuation_state(SimpleNamespace(_ctx=resumed), saved, [], {}, {}, set())
-    assert _claim_pre_delivery_notice(SimpleNamespace(_ctx=resumed), tmp_path, "t", trace, []) == ""
+    assert resumed._pre_delivery_noticed and resumed._red_check_noticed, "both parts were told before the pause"
+    assert _claim_pre_delivery_notice(SimpleNamespace(_ctx=resumed), tmp_path, "t", trace, red) == ""
     assert resumed._subagent_handoff_shown == ["child-1:abc"], "the handed-off results stay handed off"
     _reset_turn_state(resumed)
-    assert _claim_pre_delivery_notice(SimpleNamespace(_ctx=resumed), tmp_path, "t", trace, []), "a new turn's answer"
+    assert _claim_pre_delivery_notice(SimpleNamespace(_ctx=resumed), tmp_path, "t", trace, red), "a new turn's answer"
+    early, limit = _loop_ctx(tmp_path, "t")  # the first notice came before any check failed
+    assert _claim_pre_delivery_notice(SimpleNamespace(_ctx=early), tmp_path, "t", trace, []) and not early._red_check_noticed
+    saved = json.loads(json.dumps(owner_wait.continuation_state(early, limit.messages, {}, {}, 3, [], set()), default=str))
+    later, _ = _loop_ctx(tmp_path, "t")
+    owner_wait.restore_continuation_state(SimpleNamespace(_ctx=later), saved, [], {}, {}, set())
+    assert "the last recorded check did not pass" in _claim_pre_delivery_notice(SimpleNamespace(_ctx=later), tmp_path, "t", trace, red)
+    assert later._completion_hold_cause == "red_check_notice" and later._red_check_noticed
+    assert _claim_pre_delivery_notice(SimpleNamespace(_ctx=later), tmp_path, "t", trace, red) == "", "and once"
 
 
 @pytest.mark.parametrize("mode", ["auto", "off", "auto_without_review_tool"])
@@ -757,12 +905,33 @@ def test_the_notice_offers_a_result_review_only_where_this_actor_can_ask_for_one
     tools, trace, _content = _nudge_case("pre_delivery_notice", tmp_path, monkeypatch)
     monkeypatch.setattr("ouroboros.config.get_task_review_mode", lambda: mode.split("_")[0])
     if mode == "auto_without_review_tool":
-        tools.available_tools = lambda: ["write_file", "verify_and_record", "finish_task"]
+        tools.callable_rows = lambda namespace="": [{"name": n} for n in ("write_file", "verify_and_record", "finish_task")]
     notice = _pre_delivery_notice(tools, tmp_path, "t", trace, [])
     assert notice.startswith("Before delivery: no recorded check (verify_and_record) or result review has examined")
     assert ('review_change with subject="result"' in notice) is (mode == "auto")
     assert ("off on this install" in notice) is (mode == "off")
     assert "verify_and_record runs the check" in notice and "or deliver it as it is" in notice
+
+
+@pytest.mark.parametrize("level", ["observe", "full"])
+def test_the_notice_offers_the_check_only_where_this_actor_can_call_it(tmp_path, monkeypatch, level):
+    """An Observe wake is shown verify_and_record (an owner turn's schemas, В31=B) and refused the call: the notice
+    reads what this actor can call, so it offers the check under Full and not under Observe."""
+    from ouroboros import consciousness_authority as ca
+    from ouroboros.loop_nudges import _pre_delivery_notice
+    from ouroboros.tools.registry import ToolContext, ToolRegistry
+
+    _tools, trace, _content = _nudge_case("pre_delivery_notice", tmp_path, monkeypatch)
+    monkeypatch.setattr("ouroboros.config.get_task_review_mode", lambda: "auto")
+    metadata = ca.apply_consciousness_authority({"id": "w", "metadata": {
+        "initiator": "consciousness", "consciousness_autonomy": level}})["metadata"]
+    repo, drive = tmp_path / "repo", tmp_path / "data"
+    registry = ToolRegistry(repo_dir=repo, drive_root=drive)
+    registry.set_context(ToolContext(repo_dir=repo, drive_root=drive, task_id="w", task_metadata=metadata))
+    assert "verify_and_record" in registry.available_tools(), "shown at every level"
+    notice = _pre_delivery_notice(registry, tmp_path, "w", trace, [])
+    assert notice.startswith("Before delivery:")
+    assert ("verify_and_record runs the check" in notice) is (level == "full")
 
 
 @pytest.mark.parametrize("cause", ["findings", "pass"])
@@ -817,3 +986,261 @@ def test_a_real_result_review_hold_reaches_the_row_through_the_real_loop(tmp_pat
     [row] = holds(ctx.drive_root)
     assert facts(row) == (1, "prose", "result_review", "findings", sha(answer))
     assert getattr(ctx, "_completion_hold_cause", "") == "", "the delivery owner read the cause once"
+
+
+# Prose completion after one-shot delivery facts (Nano regression).
+def _repeating(text, times=6):
+    return [{"role": "assistant", "content": text} for _ in range(times)]
+
+
+def test_prose_without_finish_task_ends_a_turn_that_did_no_reviewable_work(turn):
+    text, _usage, _trace = turn.run([act("list_files", path="."), *_repeating("Two files are there.")])
+    assert text == "Two files are there." and len(turn.calls) == 2
+    assert holds(turn.root) == []
+
+
+def test_a_report_repeated_after_the_pre_delivery_notice_is_delivered(turn):
+    report = "Wrote report.md: the result is 200."
+    text, _usage, _trace = turn.run([write_round(), *_repeating(report)])
+    assert text == report
+    assert len(turn.calls) == 3  # the work, the answer the notice returned, the same answer delivered
+    assert [facts(row) for row in holds(turn.root)] == [
+        (2, "prose", "finalization_nudge", "pre_delivery_notice", sha(report))]
+    assert "Your next answer is not returned for these facts." in str(turn.calls[2])
+    assert "Your next answer is delivered as written, so make it the whole answer." in str(turn.calls[2])
+    assert "You chose silence" not in str(turn.calls[2])  # a spoken answer hears nothing about silence
+    assert "No completion selection was made" not in str(turn.calls[2])  # no selection is demanded of prose
+
+
+def test_a_parent_answering_after_its_childs_result_ends_its_turn(tmp_path, monkeypatch):
+    from ouroboros.task_results import STATUS_COMPLETED, write_task_result
+
+    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
+    write_task_result(tmp_path, "child1", STATUS_COMPLETED, parent_task_id="parent1", root_task_id="parent1",
+                      delegation_role="subagent", role="helper", result="29 * 31 = 899")
+    parent = runner(tmp_path, monkeypatch, task_id="parent1")
+    text, _usage, _trace = parent.run([finish("The helper returned 898."), *_repeating("The helper returned 899.")])
+    assert text.startswith("The helper returned 899.")
+    assert len(parent.calls) == 2  # the held selection with the child's result shown, then the corrected answer
+    assert [row["reason"] for row in holds(tmp_path)] == ["subagent_handoff"]
+    assert "[SUBAGENT_RESULTS" in str(parent.calls[1]) and "899" in str(parent.calls[1])
+    assert "Your next answer is delivered as written" in str(parent.calls[1])
+
+
+def _plan_gate_once(monkeypatch):
+    """A real debt's double: the plan gate holds the first answer once (an open plan item), then lets it pass."""
+    import ouroboros.loop as loop
+
+    seen = []
+
+    def gate(_content, messages, _tools, _trace, _emit):
+        seen.append(1)
+        if len(seen) == 1:
+            messages.append({"role": "user", "content": "[PLAN_GATE] An accepted plan item is still open."})
+            return True
+        return False
+
+    monkeypatch.setattr(loop, "_enforce_plan_gate", gate)
+
+
+def test_an_armed_control_episode_still_requires_a_selection(turn, monkeypatch):
+    """Owed selection stays owed: once a real debt (here the plan gate) armed control, prose is held as before."""
+    _plan_gate_once(monkeypatch)
+    text, _usage, _trace = turn.run([{"content": "Report"}, {"content": "Report again"},
+                                     finish(answer_sha256=sha("Report again"))])
+    assert text == "Report again" and len(turn.calls) == 3
+    assert [row["reason"] for row in holds(turn.root)] == ["plan_gate", "selection_required"]
+    assert "Your next answer is delivered as written" not in str(turn.calls)
+
+
+def _shown(monkeypatch):
+    """Every text the loop shows the person as an interim message (``_emit_round_progress``), in order."""
+    import ouroboros.loop as loop
+
+    shown, real = [], loop._emit_round_progress
+
+    def capture(content, msg, emit, trace):
+        if isinstance(content, str) and content.strip():  # a tool round without words shows no text
+            shown.append(content)
+        return real(content, msg, emit, trace)
+
+    monkeypatch.setattr(loop, "_emit_round_progress", capture)
+    return shown
+
+
+def test_a_short_answer_after_the_facts_does_not_hide_the_full_one(turn, monkeypatch):
+    """The model wrote a full report, the notice returned it once, the model answered "see above": the person sees
+    the report first, then the short line. The host never judges which answer is longer."""
+    shown = _shown(monkeypatch)
+    full, short = "Full report: wrote report.md, the check returned 200, all details.", "Done, see above."
+    text, _usage, _trace = turn.run([write_round(), {"content": full}, {"content": short}])
+    assert text == short and len(turn.calls) == 3
+    assert shown == [full]  # shown once, before the final
+
+
+def test_a_parent_reads_the_report_its_childs_short_final_replaced(turn, monkeypatch):
+    """Panel 7 (Opus): the room saw the report, the parent reads only the child's result. The child's result keeps the
+    displaced report apart from its final's bytes; the parent's handoff names it in one line, and the named call reads
+    it whole."""
+    import re
+
+    from ouroboros.task_finalization import build_completion_observations
+    from ouroboros.task_results import load_task_result, write_task_result
+    from ouroboros.task_status import format_subagent_absorption_message
+
+    monkeypatch.setattr("ouroboros.skill_readiness.acceptance_skill_lifecycle", lambda *_a, **_k: [])
+    full, short = "Full report: wrote report.md, the check returned 200, every detail of it.", "Done, see above."
+    text, _usage, trace = turn.run([write_round(), {"content": full}, {"content": short}])
+    assert text == short
+    child = {"id": "author-task", "budget_drive_root": str(turn.root)}
+    write_task_result(turn.root, "author-task", "completed", result=short, parent_task_id="parent-task",
+                      root_task_id="parent-task", delegation_role="subagent",
+                      completion_observations=build_completion_observations(turn.root, child, trace))
+    row = load_task_result(turn.root, "author-task")
+    assert row["result"] == short  # the final's bytes are the final's alone
+
+    handoff = format_subagent_absorption_message([row], parent_task_id="parent-task")
+    [line] = [line for line in handoff.splitlines() if "that later answers replaced" in line]
+    assert "1 answer(s)" in line and f"{len(full)} chars: get_task_result(" in line
+    call = re.search(r"get_task_result\((\{.*\})\)", line)
+    source = json.loads(turn.registry.execute("get_task_result", json.loads(call.group(1))))["completion_source"]
+    # the named call reads the displaced answer alone, as the source spells it, never the whole source
+    assert source["text"] == json.dumps(full, ensure_ascii=False)
+
+
+def test_two_one_shot_facts_in_a_row_keep_both_displaced_answers_for_the_parent(turn, monkeypatch):
+    """Review 8 (Astra, critical): a full report A, the pre-delivery notice, a red check, "the report is above" B, the
+    red-check notice, "Done" C. Each displaced answer is kept whole and in order; the parent's line names a range for
+    each, and each range reads its answer character for character."""
+    import re
+
+    from ouroboros.task_finalization import build_completion_observations
+    from ouroboros.task_results import load_task_result, write_task_result
+    from ouroboros.task_status import format_subagent_absorption_message
+
+    monkeypatch.setattr("ouroboros.skill_readiness.acceptance_skill_lifecycle", lambda *_a, **_k: [])
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *_a, **_k: (True, ""))
+    full = "Подробный отчёт 🐍: результаты 12345, \"кавычки\" и все данные."
+    short, final = "Отчёт приведён выше.", "Готово."
+    text, _usage, trace = turn.run([write_round(), {"content": full}, _missing(), {"content": short},
+                                    {"content": final}])
+    assert text == final and trace["displaced_answer"] == [full, short]
+    observations = build_completion_observations(turn.root, {"id": "author-task"}, trace, final_text=text)
+    write_task_result(turn.root, "author-task", "completed", result=final, parent_task_id="parent-task",
+                      root_task_id="parent-task", delegation_role="subagent", completion_observations=observations)
+    [line] = [line for line in format_subagent_absorption_message(
+        [load_task_result(turn.root, "author-task")], parent_task_id="parent-task").splitlines() if "replaced" in line]
+    calls = [json.loads(found) for found in re.findall(r"get_task_result\((\{.*?\})\)", line)]
+    read = [json.loads(json.loads(turn.registry.execute("get_task_result", call))["completion_source"]["text"])
+            for call in calls]
+    assert "2 answer(s)" in line and read == [full, short]
+
+
+def test_the_parents_line_names_three_ranges_and_an_unwritten_copy_as_unavailable():
+    from ouroboros.task_finalization import displaced_answer_note
+
+    answers = [{"chars": n, "source_range": [10 * n, 10 * n + 5]} for n in range(1, 6)]
+    stored = {"completion_observations": {"displaced_answer": {"count": 5, "answers": answers},
+              "source_status": "available", "source_ref": {"reader": {"tool": "get_task_result",
+              "arguments": {"task_id": "c", "include_completion_source": True}}}}}
+    line = displaced_answer_note(stored)
+    assert line.count("get_task_result(") == 3 and "2 more" in line and "displaced_answer.answers" in line
+    unwritten = {"completion_observations": {"displaced_answer": {"count": 5, "answers": answers},
+                 "source_status": "unavailable"}}
+    assert "5 answer(s)" in displaced_answer_note(unwritten) and "unavailable" in displaced_answer_note(unwritten)
+    assert displaced_answer_note({"completion_observations": {"source_status": "available"}}) == ""
+
+
+@pytest.mark.parametrize("second", ["same", "longer"])
+def test_a_repeated_or_extended_answer_is_shown_once(turn, monkeypatch, second):
+    shown = _shown(monkeypatch)
+    full = "Full report: wrote report.md, the check returned 200."
+    final = full if second == "same" else full + "\n\nAlso: nothing else changed."
+    text, _usage, _trace = turn.run([write_round(), {"content": full}, {"content": final}])
+    assert text == final and shown == []  # the final contains the held text: it is shown once, as the final
+
+
+def test_a_non_blocking_result_review_shown_once_does_not_hold_prose_again(turn, monkeypatch):
+    """Auto/Advisory: a result review's outcome is shown once; a model that only ever answers in prose ends its turn."""
+
+    hold_first_delivery(monkeypatch, cause="findings")
+    text, _usage, _trace = turn.run([{"content": "Report"}, *_repeating("Report")])
+    assert text == "Report" and len(turn.calls) == 2
+    assert [row["reason"] for row in holds(turn.root)] == ["result_review"]
+
+
+def test_work_after_the_facts_leaves_the_next_prose_a_fresh_answer(turn):
+    """Evidence changed after the facts (more work after the held answer): the next prose binds the new evidence
+    as a fresh answer instead of a selection only finish_task could make."""
+    report = "Wrote report.md: the result is 200."
+    text, _usage, _trace = turn.run([write_round(), {"content": report},
+                                     act("write_file", path="report.md", content="Report, checked"),
+                                     *_repeating(report)])
+    assert text == report and len(turn.calls) == 4  # work, answer (facts shown), more work, the answer delivered
+    assert [(row["reason"], row["subreason"]) for row in holds(turn.root)] == [
+        ("finalization_nudge", "pre_delivery_notice")]
+
+
+@pytest.mark.parametrize("replacement", ["short", "same", "extended"])
+def test_explicit_finish_preserves_the_report_returned_by_facts(turn, monkeypatch, replacement):
+    shown = _shown(monkeypatch)
+    full = "Full report: wrote report.md, checked 200, all details."
+    final = {"short": "Done, see above.", "same": full, "extended": full + " More detail."}[replacement]
+    text, _usage, _trace = turn.run([write_round(), {"content": full}, finish(final)])
+    assert text == final and len(turn.calls) == 3
+    assert shown == ([full] if replacement == "short" else [])
+
+
+@pytest.mark.parametrize("work_again", [False, True])
+def test_old_hash_after_work_requires_one_informed_reselection(turn, work_again):
+    report = "Wrote report.md: the result is 200."
+    script = [write_round(), {"content": report},
+              act("write_file", path="report.md", content="Result is 201"),
+              finish(answer_sha256=sha(report))]
+    if work_again:
+        script += [act("write_file", path="report.md", content="Result is 202"),
+                   finish(answer_sha256=sha(report))]
+    script += [finish(answer_sha256=sha(report))]
+    text, _usage, _trace = turn.run(script)
+    assert text == report and len(turn.calls) == len(script)
+    assert [row["reason"] for row in holds(turn.root)] == [
+        "finalization_nudge", *(["evidence_changed"] * (2 if work_again else 1))]
+    assert _trace["delivery_candidate"]["evidence_current"] is True
+    # Review 8 (GLM): the explicit final publishes "candidate", as upstream's replacement did; a restore reads it as an
+    # answer to deliver (owner_wait), while "selected" would arm control and ask the author to select again.
+    assert _trace["delivery_candidate"]["finalization_control"] == "candidate"
+
+
+def test_child_completion_is_refreshed_while_selection_is_owed(tmp_path, monkeypatch):
+    """A parent must see a finished child even when its prose cannot finish the turn."""
+    from ouroboros.task_results import write_task_result
+
+    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
+    write_task_result(tmp_path, "child1", "running", parent_task_id="parent1", root_task_id="parent1",
+                      delegation_role="subagent", role="helper")
+    parent = runner(tmp_path, monkeypatch, task_id="parent1")
+    # The first answer shows the running child; a later real debt arms selection.
+    hold_first_delivery(monkeypatch)
+
+    def child_finishes():
+        assert "STILL RUNNING" in str(parent.calls[-1])
+        assert parent.registry._ctx._delivery_candidate.control_episode_seen
+        write_task_result(tmp_path, "child1", "completed", result="child result: 899")
+        return {"role": "assistant", "content": "The child is still running."}
+
+    def observe_refresh():
+        assert "child result: 899" in str(parent.calls[-1])
+        assert parent.registry._ctx._delivery_control_required
+        assert parent.registry._ctx._delivery_candidate.control_episode_seen
+        # Unchanged child facts do not return a second time or discharge selection.
+        return {"role": "assistant", "content": "I have read the child's result."}
+
+    text, _usage, _trace = parent.run([
+        finish("Waiting for my helper."), {"role": "assistant", "content": "Still waiting."},
+        child_finishes, observe_refresh, finish("The helper returned 899."),
+    ])
+    assert text.startswith("The helper returned 899.") and len(parent.calls) == 5
+    assert [row["reason"] for row in holds(tmp_path)] == [
+        "subagent_handoff", "result_review", "subagent_handoff", "selection_required"]
+    assert sum("child result: 899" in str(row.get("content", ""))
+               for row in parent.calls[-1]) == 1

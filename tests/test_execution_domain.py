@@ -22,13 +22,26 @@ import pytest
 from ouroboros import delegate_custody as custody
 from ouroboros import delegate_custody_current as current
 from ouroboros import execution_domain as domain
+from ouroboros import platform_layer
 from ouroboros.gateways import claudexor as wire
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
+from tests._bound_registration import BoundRegistry, owner_facts
 from tests._safety_fixtures import disable_safety
 from tests._store_shared import seed_result
 from tests._workspace_executor_shared import fake_docker_cli
 
 WORK_PORT, STORE = 47111, "store-work"
+# A test that needs a usable policy naming ``execution`` runs where the product allows one: a Windows service host
+# refuses the section (``domain.WINDOWS_HOST_REFUSAL``, proved on every host by the policy suite), so this boundary
+# cannot outlive that rule. A test that needs no section runs on every host, one that names a section its path never
+# reads included (the custody sweep, a result's taken decision and its telling route by each record's own engine).
+posix_host = pytest.mark.skipif(platform_layer.IS_WINDOWS, reason=(
+    f"{domain.WINDOWS_HOST_REFUSAL.split(';')[0]} (a Windows service host refuses it: "
+    "tests/test_deployment_policy.py::test_an_execution_section_needs_a_posix_service_host)"))
+# A test that needs no section but whose stand-in for the Linux work container (``fake_docker``, a container shell
+# under the host's ``/bin/sh``) runs POSIX shell and process facilities on the test host.
+posix_container = pytest.mark.skipif(platform_layer.IS_WINDOWS, reason=(
+    "its stand-in for the Linux work container runs POSIX shell and process facilities on the test host"))
 
 
 @pytest.fixture
@@ -138,6 +151,7 @@ def test_without_an_execution_section_nothing_is_managed_here(env):
     assert executor_ref_from_ctx(ctx).container_name == "task-box"  # a task's own executor stays its own
 
 
+@posix_host
 def test_an_execution_section_pins_one_domain(env):
     env.manage(section(env))
     found = domain.current()
@@ -147,6 +161,7 @@ def test_an_execution_section_pins_one_domain(env):
     assert found.dedicated_containers == ("ouro-work", "ouro-engine") and domain.panic_scope()
 
 
+@posix_host
 @pytest.mark.parametrize("change,reason", [
     (lambda s, e: s["executor"].update(type="local"), "must be 'docker_exec'"),
     (lambda s, e: s["executor"].pop("container_name"), "container_name must name one container"),
@@ -172,6 +187,7 @@ def test_an_unusable_execution_section_never_reads_as_unmanaged(env, change, rea
             read()
 
 
+@posix_host
 @pytest.mark.parametrize("which", ["data root", "checkout"])
 def test_the_domain_may_not_reach_what_enforces_the_policy(env, monkeypatch, which):
     from ouroboros import deployment_policy
@@ -193,6 +209,7 @@ def test_the_domain_may_not_reach_what_enforces_the_policy(env, monkeypatch, whi
         domain.current()
 
 
+@posix_host
 def test_a_skill_state_root_is_the_work_domains_own_and_kept_apart(env, monkeypatch):
     """``skill_state_root`` is a normalized folder the work sees at its own address; neither it nor a mapping may
     reach the policy file, the work engine's descriptor or the service's import path."""
@@ -239,26 +256,22 @@ def _registry(env, workspace, executor_ref=None, task_id="exec-task"):
 
 
 def _docker(monkeypatch, calls):
-    real_run = subprocess.run
-
     def fake(cmd, **kwargs):
-        if list(cmd[:1]) != ["docker"]:
-            return real_run(cmd, **kwargs)
         calls.append([str(part) for part in cmd])
         if cmd[1:3] == ["inspect", "-f"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="host\n", stderr="")
-        if cmd[1] == "exec" and "_ouroboros_proc_observe" in str(cmd[-1]):
-            return subprocess.CompletedProcess(cmd, 0, stdout="exited\n", stderr="")
-        if cmd[1] == "exec" and "nohup" in str(cmd[-1]):
-            return subprocess.CompletedProcess(cmd, 0, stdout="4242\n", stderr="")
-        if cmd[1] == "exec":
+        if cmd[1] == "exec" and cmd[-1].startswith("case "):
             return subprocess.CompletedProcess(cmd, 0, stdout="completed", stderr="")
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd[1] == "exec" and ("--workdir" in cmd or cmd[-1].startswith("rm -f -- ")):
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        raise AssertionError(cmd)
 
     fake_docker_cli(monkeypatch, fake)
 
 
 def test_unmanaged_task_executor_and_host_fallback_are_unchanged(env, monkeypatch):
+    from ouroboros.tools import shell_process
+
     disable_safety(monkeypatch)
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
     outside = env.root / "outside"
@@ -269,14 +282,31 @@ def test_unmanaged_task_executor_and_host_fallback_are_unchanged(env, monkeypatc
     calls = []
     _docker(monkeypatch, calls)
     marker = outside / "ran-on-host"
-    text = host.execute("run_command", {"cmd": ["touch", str(marker)]})
+    cmd = ["touch", str(marker)]
+    started = []
+    launch = shell_process.contained_popen
+
+    def observe_launch(popen, argv, **kwargs):
+        proc = launch(popen, argv, **kwargs)
+        if argv == cmd:
+            started.append(proc)
+        return proc
+
+    monkeypatch.setattr(shell_process, "contained_popen", observe_launch)
+    text = host.execute("run_command", {"cmd": cmd})
     assert marker.exists(), text  # outside the task executor's mappings the command runs on the host, as before
+    proc, = started
+    assert proc.returncode == 0 and proc not in shell_process._active_subprocesses
     assert not any(call[1] == "exec" for call in calls)
-    mapped.execute("run_command", {"cmd": ["true"]})
+    result = mapped.execute_result("run_command", {"cmd": ["true"]})
+    assert result.code == "OK" and result.meta["operation_outcome"] == "completed", result
     execs = [call for call in calls if call[1] == "exec"]
-    assert execs and {call[call.index("--workdir") + 2] for call in execs} == {"task-box"}
+    launch, = [call for call in execs if "--workdir" in call]
+    assert launch[launch.index("--workdir") + 1] == "/w"
+    assert {call[call.index("sh") - 1] for call in execs} == {"task-box"}
 
 
+@posix_host
 def test_managed_work_runs_only_in_the_pinned_container_and_never_falls_back(env, monkeypatch):
     disable_safety(monkeypatch)
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
@@ -285,14 +315,16 @@ def test_managed_work_runs_only_in_the_pinned_container_and_never_falls_back(env
                 "path_mappings": [{"host_path": str(env.root), "backend_path": "/all"}]}
     outside = env.root / "outside"
     outside.mkdir()
+    # Attached work-domain probes and the foreground executor both resolve this CLI.
+    docker = fake_docker(env, monkeypatch, network="host")
     mapped, registry = _registry(env, env.work, task_box), _registry(env, outside, task_box)
-    calls = []
-    _docker(monkeypatch, calls)
-    mapped.execute("run_command", {"cmd": ["true"]})
-    execs = [call for call in calls if call[1] == "exec"]
-    assert execs and all(call[call.index("--workdir") + 1] == str(env.work) for call in execs)
-    assert {call[call.index("--workdir") + 2] for call in execs} == {"ouro-work"}  # the pin, never the task's box
-    calls.clear()
+    result = mapped.execute_result("run_command", {"cmd": ["true"]})
+    assert result.code == "OK" and result.meta["operation_outcome"] == "completed", result
+    execs = [call for call in docker.calls() if call[0] == "exec"]
+    with_cwd = [call for call in execs if "--workdir" in call]
+    assert len([call for call in with_cwd if call[1] != "-i"]) == 1
+    assert {call[call.index("--workdir") + 1] for call in with_cwd} == {str(env.work)}
+    assert {call[call.index("sh") - 1] for call in execs} == {"ouro-work"}
     marker = outside / "ran-on-host"
     for tool, args in (("run_command", {"cmd": ["touch", str(marker)]}),
                        ("run_script", {"interpreter": "sh", "script": f"touch {marker}"}),
@@ -301,11 +333,12 @@ def test_managed_work_runs_only_in_the_pinned_container_and_never_falls_back(env
         text = registry.execute(tool, args)
         assert "execution domain" in text and "nothing runs on the service" in text, (tool, text)
         assert not marker.exists(), tool
-    assert not any(call[1] == "exec" for call in calls)  # refused before any backend start, too
+    assert [call for call in docker.calls() if call[0] == "exec"] == execs  # refused before any backend start
 
 
 # --- the work engine's gateway -----------------------------------------------------------------------------------
 
+@posix_host
 def test_the_work_gateway_proves_its_store_and_withholds_its_run_directory(env, monkeypatch):
     env.manage(section(env))
     detail = {"summary": {"runId": "run-w", "state": "running", "runDir": "/engine/runs/run-w"}, "lastSeq": 2}
@@ -318,11 +351,11 @@ def test_the_work_gateway_proves_its_store_and_withholds_its_run_directory(env, 
 
 
 @pytest.mark.parametrize("case,code", [
-    ("other_descriptor", "execution_domain_changed"),
-    ("no_engine", "execution_domain_unavailable"),
-    ("unmanaged", "execution_domain_unavailable"),
-    ("other_store", "work_engine_store_changed"),
-    ("no_store", "work_engine_identity_unproven"),
+    pytest.param("other_descriptor", "execution_domain_changed", marks=posix_host),
+    pytest.param("no_engine", "execution_domain_unavailable", marks=posix_host),
+    ("unmanaged", "execution_domain_unavailable"),  # its section is no longer named when it asserts
+    pytest.param("other_store", "work_engine_store_changed", marks=posix_host),
+    pytest.param("no_store", "work_engine_identity_unproven", marks=posix_host),
 ])
 def test_a_work_reference_never_reaches_another_engine(env, monkeypatch, case, code):
     env.manage(section(env, engine=case != "no_engine", containers=None if case == "no_engine" else ("e",)))
@@ -340,6 +373,7 @@ def test_a_work_reference_never_reaches_another_engine(env, monkeypatch, case, c
     assert raised.value.code == code
 
 
+@posix_host
 def test_a_start_naming_a_path_the_domain_does_not_see_is_never_sent(env, monkeypatch):
     env.manage(section(env))
     starts = []
@@ -410,24 +444,49 @@ def test_another_engines_absence_never_settles_a_run(env, tmp_path):
     assert not current.run(drive, "run-w").settled
 
 
-def test_a_registration_is_retired_only_through_its_own_engine(env, tmp_path, monkeypatch):
+def test_a_registration_is_retired_only_through_its_own_engine(env, tmp_path):
     drive = tmp_path / "drive"
     drive.mkdir()
-    entry = custody.RunCustody(run_id="run-w", task_id="t", project_id="prj-w", project_owned=True,  # a review
-                               source="review_substrate:seat", engine_ref=work_ref(env), daemon_store_id=STORE,  # seat's run
-                               ledger_root=str(drive))
+    root, ref = str(env.work), work_ref(env)
+    entry = custody.RunCustody(run_id="run-w", task_id="t", project_id="prj-w", project_owned=True,
+                               source="review_substrate:seat", ledger_root=str(drive),
+                               **owner_facts(STORE, root, engine_ref=ref))
     assert custody.record_started(drive, entry)
     assert custody.emit(drive, custody.SETTLED, {"run_id": "run-w", "task_id": "t", "route": "r"})
     assert current.run(drive, "run-w").settled
     removed = []
-    owned = SimpleNamespace(store_identity="store-s", engine_ref=None,
-                            remove_project=lambda pid: (removed.append(("owned", pid)), (_ for _ in ()).throw(
-                                ClaudexorUnavailable("project_not_found", "gone", status_code=404)))[0])
+    class Registry(BoundRegistry):
+        def __init__(self, store, engine_ref):
+            self.store_identity, self.engine_ref = store, engine_ref
+
+        def registered_root(self, project_id): return root
+
+        def release_registered(self, project_id):
+            removed.append((self.store_identity, project_id))
+            return "released"
+
+    owned = Registry("store-s", None)
     custody.retire_project(drive, owned, current.run(drive, "run-w"))
-    assert removed == [] and current.run(drive, "run-w").project_owned  # the owned engine's 404 retires nothing
-    work = SimpleNamespace(store_identity=STORE, engine_ref=work_ref(env), remove_project=lambda pid: removed.append(("work", pid)))
+    assert removed == [] and current.run(drive, "run-w").project_owned
+    work = Registry(STORE, ref)
     custody.retire_project(drive, work, current.run(drive, "run-w"))
-    assert removed == [("work", "prj-w")] and not current.run(drive, "run-w").project_owned
+    assert removed == [(STORE, "prj-w")] and not current.run(drive, "run-w").project_owned
+
+
+def test_an_unbound_start_keeps_its_route_with_an_unknown_store_while_a_saved_store_stays():
+    """A START that says its store is unproven names its route and no store: the store in its reference is the
+    handshake's, so it may share any registration on that route and discharges none. An older record keeps the store
+    it saved, else its reference's."""
+    ref = {"kind": domain.WORK_ENGINE, "descriptor": "/admin/work.json", "store": "handshake"}
+    unbound = {"engine_ref": ref, "daemon_store_id": "", "store_identity_unproven": True}
+    assert domain.registration_engine(unbound) == ("/admin/work.json", "")
+    assert domain.registration_engine({"engine_ref": ref, "daemon_store_id": "saved"}) == ("/admin/work.json", "saved")
+    assert domain.registration_engine({"engine_ref": ref}) == ("/admin/work.json", "handshake")
+    assert domain.registration_engine({"store_identity_unproven": True}) == (None, "")
+    other_store = {"engine_ref": {**ref, "store": "origin"}, "daemon_store_id": "origin"}
+    assert domain.may_share_registration(unbound, other_store), "an unknown store holds a removal on its route"
+    assert domain.registration_engine(unbound) != domain.registration_engine(other_store), "and discharges none"
+    assert not domain.may_share_registration(unbound, {"engine_ref": {**ref, "descriptor": "/other.json"}})
 
 
 def test_the_sweep_replays_and_settles_each_engines_work_only_through_that_engine(env, tmp_path, monkeypatch):
@@ -441,7 +500,8 @@ def test_the_sweep_replays_and_settles_each_engines_work_only_through_that_engin
     started(drive, "run-w", engine_ref=ref, store=STORE)
     body = {"prompt": "p", "scope": {"kind": "project", "root": str(env.work)}}
     assert custody.record_start_requested(drive, run_id="", task_id="gone", idempotency_key="k", invocation_id="inv-w",
-                                          request=body, project_id="", route="r", engine_ref=ref)
+                                          request=body, project_id="", route="r", engine_ref=ref,
+                                          daemon_store_id=STORE)  # receipt-bound replay stays in its work engine
     seen = {"owned": [], "work": []}
 
     def engine(name, store, engine_ref):
@@ -487,6 +547,7 @@ def test_the_sweep_replays_and_settles_each_engines_work_only_through_that_engin
 
 # --- the delegate tools: start, retry, continuation and controls ---------------------------------------------------
 
+@posix_host
 def test_a_start_binds_its_engine_and_a_retry_or_continuation_keeps_it(env, tmp_path, monkeypatch):
     from ouroboros import claudexor_daemon
 
@@ -516,6 +577,7 @@ def test_a_start_binds_its_engine_and_a_retry_or_continuation_keeps_it(env, tmp_
     gateway.close()
 
 
+@posix_host
 def test_a_work_start_with_an_unseen_path_is_refused_before_its_row(env, tmp_path):
     from ouroboros.delegate_start_claims import claimed_start_request
 
@@ -586,6 +648,7 @@ def _panic(tmp_path, monkeypatch):
     return raised.value.code, time.monotonic() - started_at
 
 
+@posix_host
 def test_panic_kills_the_measured_containers_and_never_waits_for_them(env, tmp_path, monkeypatch):
     import threading
 
@@ -613,6 +676,7 @@ def test_panic_kills_the_measured_containers_and_never_waits_for_them(env, tmp_p
     assert still_asking  # requested by measured identity, never by name, and still unanswered at the exit
 
 
+@posix_host
 def test_panic_settlement_reports_only_what_docker_answered(env, tmp_path, monkeypatch):
     env.manage(section(env))
     monkeypatch.setattr(domain, "_MEASURED", {"ouro-work": "id-work", "ouro-engine": "id-engine"})
@@ -638,6 +702,7 @@ def test_unmanaged_panic_names_no_execution_domain(env, tmp_path, monkeypatch):
 
 # --- the owned engine keeps raw inference; observers and passes reach each engine for its own objects ------------
 
+@posix_host
 def test_model_operations_keep_the_owned_engine_while_the_work_engine_serves_runs(env, tmp_path, monkeypatch):
     from ouroboros import claudexor_daemon as daemon
     from ouroboros.gateways import claudexor_metadata as metadata
@@ -682,6 +747,7 @@ def test_model_operations_keep_the_owned_engine_while_the_work_engine_serves_run
     assert handshakes.count(47222) == 1 and handshakes.count(WORK_PORT) == 2
 
 
+@posix_host
 def test_review_seats_start_on_the_work_engine_and_recover_on_their_own(env, monkeypatch):
     from ouroboros import claudexor_daemon
 
@@ -734,6 +800,7 @@ def test_the_body_observes_a_work_run_through_its_own_engine(env, tmp_path, monk
     assert ("closed",) in asked
 
 
+@posix_host
 def test_the_router_answers_each_store_with_its_engine_and_waits_when_it_is_unreachable(env, monkeypatch):
     env.manage(section(env))
     owned = _gateway("store-s")
@@ -908,6 +975,7 @@ def attached(docker, needle):
     return [call for call in docker.calls() if call[:2] == ["exec", "-i"] and needle in call[-1]]
 
 
+@posix_host
 def test_an_attached_launch_keeps_the_services_facts_and_refuses_what_the_domain_does_not_see(env, monkeypatch):
     import os
 
@@ -938,6 +1006,7 @@ def test_an_attached_launch_keeps_the_services_facts_and_refuses_what_the_domain
             domain.attached_launch(["server"], cwd, variables)
 
 
+@posix_host
 def test_a_stdio_mcp_server_runs_in_the_pinned_executor_and_its_group_is_settled(env, monkeypatch):
     import sys
 
@@ -988,6 +1057,7 @@ for line in sys.stdin:
     assert len(docker.calls()) == before and not docker.records()  # the never-started CLI's record is abandoned
 
 
+@posix_host
 def test_skill_scripts_and_dependency_builds_run_in_the_pinned_executor_or_not_at_all(env, monkeypatch):
     import os
 
@@ -1032,9 +1102,9 @@ def test_skill_scripts_and_dependency_builds_run_in_the_pinned_executor_or_not_a
     assert len(docker.calls()) == before and not docker.records()  # each adopted record abandoned, nothing ran
 
 
-def _reviewed_skill(env, monkeypatch, name, script, *, runtime="python3", entry="run.py", skills=None):
+def _reviewed_skill(env, monkeypatch, name, script, *, runtime="python3", entry="run.py", skills=None, extra=""):
     """A reviewed, enabled script skill in a skills checkout (inside the work mapping unless ``skills`` names another
-    folder); the service keeps its review and enablement in its own drive."""
+    folder); the service keeps its review and enablement in its own drive. ``extra``: more manifest lines."""
     from ouroboros.skill_loader import SkillReviewState, compute_content_hash, save_enabled, save_review_state
     from ouroboros.tools.registry import ToolContext
 
@@ -1042,7 +1112,7 @@ def _reviewed_skill(env, monkeypatch, name, script, *, runtime="python3", entry=
     (skills / name / "scripts").mkdir(parents=True)
     (skills / name / "SKILL.md").write_text(
         f"---\nname: {name}\ndescription: Probe.\nversion: 0.1.0\ntype: script\nruntime: {runtime}\ntimeout_sec: 30\n"
-        f"scripts:\n  - name: {entry}\n    description: Probe.\n---\n# body\n", encoding="utf-8")
+        f"{extra}scripts:\n  - name: {entry}\n    description: Probe.\n---\n# body\n", encoding="utf-8")
     (skills / name / "scripts" / entry).write_text(script, encoding="utf-8")
     (env.root / "repo").mkdir(exist_ok=True)
     drive.mkdir(exist_ok=True)
@@ -1053,13 +1123,16 @@ def _reviewed_skill(env, monkeypatch, name, script, *, runtime="python3", entry=
     return ToolContext(repo_dir=env.root / "repo", drive_root=drive), drive
 
 
+@posix_host
 def test_a_reviewed_skill_keeps_its_state_in_the_work_domain_across_runs(env, monkeypatch):
     """The real tool, managed: the script runs in the pinned executor, writes its state into the administrator's work
     root and reads it back on its next run; the service keeps its own records apart and spawns only its CLI."""
     from ouroboros.tools import skill_exec
 
+    monkeypatch.setenv("PLAYWRIGHT_NODEJS_PATH", str(env.root / "host-only-node"))
     ctx, drive = _reviewed_skill(env, monkeypatch, "counter", (
         "import os, pathlib\n"
+        "assert 'PLAYWRIGHT_NODEJS_PATH' not in os.environ\n"
         "state = pathlib.Path(os.environ['OUROBOROS_SKILL_STATE_DIR']) / 'count'\n"
         "count = int(state.read_text(encoding='utf-8')) + 1 if state.exists() else 1\n"
         "state.write_text(str(count))\n"
@@ -1078,6 +1151,7 @@ def test_a_reviewed_skill_keeps_its_state_in_the_work_domain_across_runs(env, mo
     assert len([call for call in docker.calls() if call[:2] == ["exec", "-i"]]) == 2 and not docker.records()
 
 
+@posix_host
 def test_a_managed_skill_without_its_work_folders_is_refused_before_anything_starts(env, monkeypatch, tmp_path):
     """No ``skill_state_root``, or an installed skill under the data root with no ``staging_root`` to copy its
     reviewed payload into (``work_skill_payloads``): refused, and nothing runs, here or in the container."""
@@ -1100,6 +1174,166 @@ def test_a_managed_skill_without_its_work_folders_is_refused_before_anything_sta
     assert not docker.records()
 
 
+_MCP_SKILL_SERVER = r"""
+import { appendFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+const MARK = 'reviewed';
+const reply = (id, result) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\n');
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.id === undefined) return;
+  appendFileSync(process.env.WITNESS, JSON.stringify({ method: msg.method, cwd: process.cwd(), argv1: process.argv[1],
+    container: process.env.IN_FAKE_CONTAINER || '', mark: MARK }) + '\n');
+  if (msg.method === 'initialize') reply(msg.id, { protocolVersion: msg.params.protocolVersion,
+    capabilities: { tools: {} }, serverInfo: { name: 'probe', version: '1' } });
+  else if (msg.method === 'tools/list') reply(msg.id, { tools: [{ name: 'echo', description: 'Echo',
+    inputSchema: { type: 'object', properties: { text: { type: 'string' } } } }] });
+  else if (msg.method === 'tools/call') reply(msg.id, { content: [{ type: 'text', text: `echo:${msg.params.arguments.text}` }] });
+  else reply(msg.id, {});
+});
+"""
+
+
+@posix_host
+def test_a_skill_bound_mcp_server_inside_the_mappings_gets_its_state_and_key_and_no_service_path(env, monkeypatch):
+    """A skill folder inside the work mappings starts as installed in the pinned executor, with its scripts'
+    environment: the work domain's own state folder, its granted key and its own packages. No service search or
+    dependency path crosses (``attached_launch`` would refuse one outside the mappings; the service's PATH stays)."""
+    import os
+    import shutil
+
+    from ouroboros import config, mcp_client
+    from ouroboros.skill_loader import load_skill, save_skill_grants
+
+    pytest.importorskip("mcp")
+    if not shutil.which("node"):
+        pytest.skip("the faked container's node is this host's PATH node")
+    server = _MCP_SKILL_SERVER.replace("mark: MARK }", (
+        "mark: MARK, state: process.env.OUROBOROS_SKILL_STATE_DIR || '', key: process.env.WITNESS_KEY || '', "
+        "node_path: process.env.NODE_PATH || '' }"))
+    _ctx, drive = _reviewed_skill(env, monkeypatch, "mapped_mcp", server, runtime="node", entry="server.mjs",
+                                  extra='env_from_settings: [WITNESS_KEY]\n'
+                                        'mcp_servers: [{"id": "mapped_mcp", "entry": "scripts/server.mjs"}]\n')
+    skill_dir, witness = env.work / "skills" / "mapped_mcp", env.work / "observed.jsonl"
+    (skill_dir / ".ouroboros_env" / "node" / "node_modules").mkdir(parents=True)
+    row = {"id": "mapped_mcp", "name": "Mapped", "enabled": True, "transport": "stdio", "skill": "mapped_mcp",
+           "env": {"WITNESS": str(witness)}}
+    settings = {"MCP_ENABLED": True, "MCP_TOOL_TIMEOUT_SEC": 30, "MCP_SERVERS": [row], "WITNESS_KEY": "granted-value"}
+    (drive / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+    monkeypatch.setattr(config, "DATA_DIR", drive)
+    monkeypatch.setattr(config, "SETTINGS_PATH", drive / "settings.json")  # the saved key is what the grant names
+    save_skill_grants(drive, "mapped_mcp", ["WITNESS_KEY"], content_hash=load_skill(skill_dir, drive).content_hash,
+                      requested_keys=["WITNESS_KEY"])
+    env.manage(section(env, state_root=str(env.work / "skill-state")))
+    fake_docker(env, monkeypatch)
+    from ouroboros.tools import skill_exec
+
+    def no_host_runtime(runtime):
+        raise AssertionError("a mapped MCP skill must use the container runtime")
+
+    monkeypatch.setattr(skill_exec, "_resolve_runtime_binary", no_host_runtime)
+    seen, real = [], domain.attached_launch
+    monkeypatch.setattr(domain, "attached_launch", lambda *args: seen.append(args) or real(*args))
+    manager = mcp_client.MCPManager()
+    manager.reconfigure(settings)
+    assert manager.server_config("mapped_mcp").skill_error == ""
+    listed = manager.refresh_server("mapped_mcp")
+    assert listed["ok"] and listed["tool_count"] == 1, listed
+    observed = json.loads(witness.read_text(encoding="utf-8").splitlines()[0])
+    assert (observed["state"], observed["key"], observed["container"]) == (
+        str(env.work / "skill-state" / "mapped_mcp"), "granted-value", "1")
+    assert observed["node_path"] == str(skill_dir / ".ouroboros_env" / "node" / "node_modules")
+    (argv, cwd, started), = seen
+    service_path = set(os.environ.get("PATH", "").split(os.pathsep))
+    crossing = domain._work_env(started)
+    assert not set(crossing.get("PATH", "").split(os.pathsep)) & service_path  # the service's search stays behind
+    assert all(not part.startswith("/") or part.startswith(str(env.work)) or part == str(witness)
+               for value in crossing.values() for part in str(value).split(os.pathsep))
+
+
+@posix_host
+def test_a_skill_bound_mcp_server_starts_its_verified_work_copy_in_the_pinned_executor(env, monkeypatch, tmp_path):
+    """Connect tools' row, managed, its skill installed outside every mapping: binding and the Connect preview copy and
+    start nothing (the preview names what the work domain will start); each real start (listing, call) runs the
+    reviewed payload's verified work copy with the container's node, that copy as its folder and the row's variables,
+    and a copy the work domain changed is replaced first. A domain naming no staging_root, and a skill changed since
+    its binding, start nothing anywhere. The faked Docker CLI stands in for the container: no daemon runs here."""
+    import shutil
+
+    from ouroboros import config, mcp_client, skill_mcp, work_domain
+
+    pytest.importorskip("mcp")
+    if not shutil.which("node"):
+        pytest.skip("the faked container's node is this host's PATH node")
+    installed, witness = tmp_path / "installed-skills", env.work / "observed.jsonl"
+    _ctx, drive = _reviewed_skill(env, monkeypatch, "demo_mcp", _MCP_SKILL_SERVER, runtime="node", entry="server.mjs",
+                                  skills=installed, extra='mcp_servers: [{"id": "demo_mcp", "entry": "scripts/server.mjs"}]\n')
+    managed = {**section(env, state_root=str(env.work / "skill-state")), "staging_root": str(env.work / "staging")}
+    env.manage(managed)
+    docker = fake_docker(env, monkeypatch)
+    monkeypatch.setattr(config, "DATA_DIR", drive)
+    monkeypatch.setattr(config, "SETTINGS_PATH", drive / "settings.json")
+    row = {"id": "demo_mcp", "name": "Demo", "enabled": True, "transport": "stdio", "skill": "demo_mcp",
+           "env": {"WITNESS": str(witness)}}
+    settings = {"MCP_ENABLED": True, "MCP_TOOL_TIMEOUT_SEC": 30, "MCP_SERVERS": [row]}
+    manager = mcp_client.MCPManager()
+    manager.reconfigure(settings)
+    bound, source = manager.server_config("demo_mcp"), installed / "demo_mcp"
+    home = env.work / "staging" / "skills" / "demo_mcp" / bound.skill_revision
+    assert bound.skill_error == "" and bound.args == [str((source / "scripts" / "server.mjs").resolve())]
+    preview = skill_mcp.preview_connect(drive, "demo_mcp")
+    assert preview["ready"] and preview["servers"][0]["executable"] == {
+        "command": "node", "args": [str(home / "scripts" / "server.mjs")], "cwd": str(home)}
+    assert docker.calls() == [] and not home.exists()  # passive: no copy and no process for a binding or a card
+    from ouroboros.workspace_executor_paths import ManagedPathRefused
+
+    with pytest.raises(ManagedPathRefused):  # the installed folder as bound: the domain cannot start it there
+        domain.attached_launch([bound.command, *bound.args], bound.cwd, {})
+    listed = manager.refresh_server("demo_mcp")
+    assert listed["ok"] and listed["tool_count"] == 1, listed
+    called = manager._call_tool_result("mcp_demo_mcp__echo", {"text": "hi"}, None)
+    assert called.status == "ok" and "echo:hi" in called.text, called
+    rows = [json.loads(line) for line in witness.read_text(encoding="utf-8").splitlines()]
+    assert rows and all((row["cwd"], row["argv1"], row["container"], row["mark"]) == (
+        str(home), str(home / "scripts" / "server.mjs"), "1", "reviewed") for row in rows), rows
+    starts = attached(docker, "server.mjs")
+    assert len(starts) == 2 and all(call[call.index("--workdir") + 1] == str(home) for call in starts)
+    assert all(f"node {home / 'scripts' / 'server.mjs'}" in call[-1] and str(source) not in json.dumps(call)
+               for call in starts)  # the container's node and the work copy; the installed folder is never named
+    assert (home / "scripts" / "server.mjs").read_bytes() == (source / "scripts" / "server.mjs").read_bytes()
+    (home / "scripts" / "server.mjs").write_text(_MCP_SKILL_SERVER.replace("'reviewed'", "'changed'"), encoding="utf-8")
+    assert manager.refresh_server("demo_mcp")["ok"]  # the changed copy is replaced before the start
+    assert json.loads(witness.read_text(encoding="utf-8").splitlines()[-1])["mark"] == "reviewed"
+    assert not docker.records() and not list(docker.tmp.glob("*.pid"))  # every group confirmed ended, then retired
+    seen, real, scope = [], domain.attached_launch, "OURO_TASK_SCOPE_" + "b" * 32
+    monkeypatch.setattr(domain, "attached_launch", lambda *args: seen.append(args) or real(*args))
+    mcp_client._transport_factory(manager.server_config("demo_mcp"), {scope: "1"})  # a task session's start, not entered
+    (argv, cwd, started), = seen  # the row's variables and the task's marker over its skill's script environment
+    assert (argv, cwd) == (["node", str(home / "scripts" / "server.mjs")], str(home))
+    assert {key: started[key] for key in ("WITNESS", scope, "OUROBOROS_SKILL_NAME", "OUROBOROS_SKILL_STATE_DIR")} == {
+        "WITNESS": str(witness), scope: "1", "OUROBOROS_SKILL_NAME": "demo_mcp",
+        "OUROBOROS_SKILL_STATE_DIR": str(env.work / "skill-state" / "demo_mcp")}
+    assert str(source) not in json.dumps(started)  # the installed folder's paths stay on the service
+    monkeypatch.setattr(domain, "attached_launch", real)
+    before = len(docker.calls())
+    for missing, unnamed in (({"staging_root": str(env.work / "staging")}, "skill_state_root"),
+                             ({"skill_state_root": str(env.work / "skill-state")}, "staging_root")):
+        env.manage({**section(env), **missing})  # a domain that names no state root, or no staging_root
+        manager.rebind()
+        refused = manager.refresh_server("demo_mcp")
+        assert not refused["ok"] and refused["code"] == "MCP_SKILL_UNAVAILABLE" and f"names no {unnamed}" in refused["error"]
+        assert not skill_mcp.preview_connect(drive, "demo_mcp")["ready"]  # said before Connect, not at the start
+    env.manage(managed)
+    manager.rebind()
+    old = manager.server_config("demo_mcp")
+    (source / "scripts" / "server.mjs").write_text(_MCP_SKILL_SERVER + "// edited\n", encoding="utf-8")
+    with pytest.raises(work_domain.WorkDomainRefused, match="changed since it was bound"):
+        skill_mcp.work_start(old, {})  # a start racing an edit: refused before any copy or process
+    assert "review" in manager.refresh_server("demo_mcp")["error"]  # rebound: the edit is not accepted
+    assert len(docker.calls()) == before and not docker.records()  # nothing started, here or in the container
+
+
+@posix_host
 def test_env_deno_permission_and_go_build_use_the_one_work_state_path(env, monkeypatch):
     from ouroboros.tools import skill_exec
 
@@ -1130,6 +1364,7 @@ def test_env_deno_permission_and_go_build_use_the_one_work_state_path(env, monke
     assert not pathlib.Path(folder).exists()  # made and removed in the work domain (here, by the fake CLI)
 
 
+@posix_host
 def test_network_none_is_checked_before_every_attached_start(env, monkeypatch):
     """``network: none`` holds only while the container has none: the executor's own check runs before each attached
     start; a container with a network refuses with nothing started, and an unchecked one never passes."""
@@ -1163,6 +1398,7 @@ def test_network_none_is_checked_before_every_attached_start(env, monkeypatch):
     assert domain.attached_launch(["server"], str(env.work), {}) is not None
 
 
+@posix_host
 def test_folder_commands_are_the_works_own_and_check_the_network_first(env, monkeypatch):
     """The commands that make a skill's state and build folders resolve inside the work domain: ``network: none`` is
     checked before them as before any start, and one the CLI did not confirm is never reported as unstarted."""
@@ -1228,6 +1464,7 @@ def test_a_work_result_is_told_while_the_owned_engine_is_down(env, tmp_path, mon
     assert taken.tell_engine(a_pass(), task) == rt.DONE and told == ["run-w"]  # recorded once, never told again
 
 
+@posix_host
 def test_thread_retention_asks_each_objects_own_engine(env, tmp_path, monkeypatch):
     """Managed, a release or thread waits only for the engine holding it: the owned engine's absence holds nothing
     of the work engine's, and what it does hold is named."""
@@ -1302,6 +1539,7 @@ def _work_git_repo_with_clean_filter(env):
     return repo, witness
 
 
+@posix_host
 def test_a_work_repo_file_write_lands_as_the_work_domain_with_bytes_on_stdin(env, monkeypatch):
     """A write to a work-domain file runs in the pinned container, its bytes on stdin and never the shell, so an
     ancestor swap could reach only the work domain and the service never opens that pathname for writing."""
@@ -1323,6 +1561,7 @@ def test_a_work_repo_file_write_lands_as_the_work_domain_with_bytes_on_stdin(env
     assert attached(docker, "cat >>")  # the append grew it there
 
 
+@posix_host
 def test_a_work_tree_status_and_diff_run_their_filters_in_the_work_container(env, monkeypatch):
     """status and diff over a work repository run its configured clean filter — a supported, tested capability —
     IN the container, so an employee's filter never executes with the service's authority."""
@@ -1332,7 +1571,7 @@ def test_a_work_tree_status_and_diff_run_their_filters_in_the_work_container(env
     repo, witness = _work_git_repo_with_clean_filter(env)
     docker = fake_docker(env, monkeypatch)
     registry = _registry(env, repo)
-    binding = git_vcs_ops._git()._vcs_binding(registry._ctx, None, root="active_workspace", path=".")
+    binding = git_vcs_ops._vcs_binding(registry._ctx, None, root="active_workspace", path=".")
     diff = git_vcs_ops._git_diff(registry._ctx, _resolved_binding=binding)
     assert "two" in diff  # the worktree change is seen
     assert witness.exists() and set(witness.read_text(encoding="utf-8").split()) == {"1"}  # the filter ran, and only in the container
@@ -1345,6 +1584,7 @@ def test_a_work_tree_status_and_diff_run_their_filters_in_the_work_container(env
     assert not docker.records()  # every launch's group confirmed ended and its record retired
 
 
+@posix_container
 def test_unmanaged_work_file_write_stays_on_the_service(env, monkeypatch):
     """Without a policy the write is byte-identical to before: it lands directly on the service, no container start."""
     docker = fake_docker(env, monkeypatch)  # a CLI is on PATH, but nothing here should call it
@@ -1354,6 +1594,7 @@ def test_unmanaged_work_file_write_stays_on_the_service(env, monkeypatch):
     assert not [call for call in docker.calls() if call[:1] == ["exec"]]  # the service wrote it, no work container
 
 
+@posix_host
 def test_apply_patch_writes_and_deletes_run_as_the_work_domain(env, monkeypatch):
     """apply_patch's multi-file write and delete over a work tree run in the pinned container, so neither an
     added file's write nor a delete can be redirected by a path race out of the work domain."""
@@ -1376,6 +1617,7 @@ def test_apply_patch_writes_and_deletes_run_as_the_work_domain(env, monkeypatch)
 
 # --- custody of an attached launch: the group, not only its leader; an ambiguous start is settled -------------
 
+@posix_host
 def test_an_attached_launch_keeps_custody_of_its_group_until_every_member_ended(env, monkeypatch):
     """The leader exits while a member of its group still runs: settlement does not take the leader's end for the
     group's. The executor's bounded group stop ends the member and only then is the record retired, so nothing the
@@ -1397,6 +1639,7 @@ def test_an_attached_launch_keeps_custody_of_its_group_until_every_member_ended(
     assert not later.exists()  # the member was stopped at settlement, never left running outside custody
 
 
+@posix_host
 @pytest.mark.parametrize("uncertain", [False, True])
 def test_skill_bookkeeping_failure_stops_the_backend_or_retains_uncertainty(env, monkeypatch, uncertain):
     from ouroboros.tools import skill_exec
@@ -1432,6 +1675,7 @@ def test_skill_bookkeeping_failure_stops_the_backend_or_retains_uncertainty(env,
     assert not later.exists() and not docker.records()
 
 
+@posix_host
 def test_an_ambiguous_mcp_startup_failure_settles_the_container_side_and_never_abandons_it(env, monkeypatch):
     """The SDK can fail attaching its pipes AFTER the Docker CLI was spawned: that start is settled, so the
     container side is confirmed ended or stays recorded. Only the service's own proof that it has no CLI to start

@@ -17,6 +17,7 @@ import pathlib
 import time
 from typing import Any, Dict, List, Optional
 
+from ouroboros.host_notice import notice
 from ouroboros.model_wait import execution_close
 from ouroboros.outcomes import (
     EXECUTION_FAILED,
@@ -257,7 +258,6 @@ def recover_confirmed_dead_worker(job: dict) -> None:
     from supervisor.task_reaper import (
         _finish_self_finalized_task, _respawn_after_reap, TerminalFileRecoveryPending,
     )
-    from supervisor.worker_pool_lifecycle import _WORKER_LIFECYCLE_LOCK
 
     with _queue_lock:
         if not _dead_job_is_current(job):
@@ -308,14 +308,11 @@ def recover_confirmed_dead_worker(job: dict) -> None:
         else:
             _recover_crashed_task_without_terminal(job, queue)
     if not job.get("skip_respawn"):
-        # Hold only the lifecycle serializer around the identity check + existing
-        # respawn. Its process launch deliberately runs outside queue lock.
-        with _WORKER_LIFECYCLE_LOCK:
-            with _queue_lock:
-                owned = (_pool().WORKERS.get(job["worker_id"]) is w
-                         and str(_pool().DRIVE_ROOT) == job["drive_root"])
-            if owned:
-                _respawn_after_reap(queue, _pool(), job["worker_id"], expected_worker=w)
+        with _queue_lock:
+            owned = (_pool().WORKERS.get(job["worker_id"]) is w
+                     and str(_pool().DRIVE_ROOT) == job["drive_root"])
+        if owned:
+            _respawn_after_reap(queue, _pool(), job["worker_id"], expected_worker=w)
 
 
 def owe_worker_exit(worker: Any, root: Any = None) -> None:
@@ -514,11 +511,14 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any) -> None:
     # never generated again: the dead attempt is finalized from the outbox's bytes
     # and published like a saved terminal, with the answer still replayed by the
     # outbox. Only a confirmed absence of any registered answer reaches crash policy.
+    from ouroboros.terminal_time import captured_task_attempt
     from ouroboros.working_checkpoint import adopt_registered_answer
 
+    # Label the already-selected answer; the retry and checkpoint rails keep their queue ordinal.
+    physical_attempt = captured_task_attempt(task, meta.get("attempt"))
     try:
         adopted = adopt_registered_answer(
-            root, task, task_id, attempt=attempt, cause="worker_crash",
+            root, task, task_id, attempt=attempt if physical_attempt is None else physical_attempt, cause="worker_crash",
             registry_root=pathlib.Path(task.get("budget_drive_root") or root),
         )
     except Exception as exc:
@@ -571,8 +571,9 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any) -> None:
             reason_code = "worker_crash_budget_pausing"
         elif replay_unsafe:
             result_text = (
-                "Worker process died after an owner-wait checkpoint. The continuation "
-                "source is retained; completed actions were not retried."
+                "Worker process died after an owner-wait checkpoint. Completed actions were not "
+                "retried; Continue starts a new work from this one's notes, and the saved state "
+                "goes after the days set in Keep finished work for."
             )
             reason_code = "worker_crash_owner_wait"
         else:
@@ -604,13 +605,9 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any) -> None:
             raise TerminalFileRecoveryPending("crash terminal result could not be stored") from exc
         # Message before task_done: otherwise the UI may close the card first.
         try:
-            if replay_unsafe:
-                user_msg = result_text
-            else:
-                user_msg = (
-                    f"❌ Task `{task_id[:8]}` failed after {attempt} crash(es). "
-                    "Worker process crashed repeatedly. Please try again."
-                )
+            # A crash that exhausted its retries says so in words; its ids and exit code are the notice's details. Only that
+            # ordinary crash offers a new try: past an owner-wait or budget checkpoint a repeat could redo completed actions.
+            user_msg = result_text if replay_unsafe else "The task failed because its worker process kept crashing."
             incident_task_id = str(task_id or "")
             _pool().send_with_budget(
                 chat_id,
@@ -620,6 +617,8 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any) -> None:
                 progress_meta={
                     "task_incident": reason_code,
                     "toast_once": f"{incident_task_id}:{reason_code}:{attempt}",
+                    "notice": notice(reason_code, step="" if replay_unsafe else "try_again",
+                                     details=f"task {task_id}, {attempt} attempts, last exit code {exitcode}"),
                 },
                 role="system", system_type="worker_failure")
         except Exception:
@@ -871,7 +870,6 @@ def _recover_terminal_files(job: dict) -> None:
     from ouroboros.headless import prepare_terminal_task_files, terminal_task_files_ready
     from ouroboros.task_results import load_task_result
     from supervisor import queue as q
-    from supervisor.worker_pool_lifecycle import _WORKER_LIFECYCLE_LOCK
 
     ctx, task_id, meta, state = (job[key] for key in ("ctx", "task_id", "meta", "state"))
     worker_id = meta.get("worker_id")
@@ -912,11 +910,7 @@ def _recover_terminal_files(job: dict) -> None:
         if terminal and worker is not None and not worker.proc.is_alive():
             # Only the captured dead process can be replaced; a newer pool is
             # never touched by completion of an old file job.
-            with _WORKER_LIFECYCLE_LOCK:
-                with q._queue_lock:
-                    owned = ctx.WORKERS.get(worker_id) is worker
-                if owned:
-                    _reaper()._respawn_after_reap(q, _pool(), int(worker_id))
+            _reaper()._respawn_after_reap(q, _pool(), int(worker_id), expected_worker=worker)
     except Exception:
         log.warning("Terminal file recovery failed for %s", task_id, exc_info=True)
     finally:

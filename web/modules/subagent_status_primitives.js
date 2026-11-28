@@ -6,19 +6,28 @@
 // claim.
 
 import { accountRows, familyLabel, nextUpAccount } from './claudexor_status_store.js';
+import { sourcePresentation } from './harness_presentation.js';
+import { translateString } from './i18n.js';
+import { agentEngineKey, agentShowsEngine, sameAgentEngineAs } from './agent_computer_field.js';
 import {
     ROUTE_KIND_AGENT_SESSION,
+    catalogEntryIdentity,
     describeExecutionEvidence,
     harnessModelsKnown,
     modelsGapNote,
     routeModelFields,
-    sameEngineAs,
     sourceIdentityLabel,
+    sourceIdentityParts,
     splitSessionTarget,
     accountScopedModelCatalog,
     sessionModelMatches,
     CLAUDE_BASE_QUALIFIER,
+    PRICE_UNKNOWN,
+    modelPriceWords,
+    parseModelSource,
+    priceWords,
     routeSupportsAccount,
+    tierPriced,
 } from './route_editor_primitives.js';
 
 /**
@@ -29,24 +38,34 @@ import {
  */
 export function rowIdentity(row, state = {}) {
     const session = row?.route?.kind === ROUTE_KIND_AGENT_SESSION;
-    // `harness` is the session's own harness OR the subscription source's
-    // credential harness; a direct API route has neither and shows the channel
-    // mark. Never split the stored target here: only the model-sources catalog
-    // maps an opaque source id to a harness.
+    // A session's mark is its own harness, a subscription source's the program
+    // that presents it (sourcePresentation: its record, else its own exact
+    // mark entry); a direct API route has neither and shows the channel mark.
+    // Never split the stored target here: the id's spelling names no harness.
     const fields = routeModelFields(row?.route, state.modelSources, {
         providerProfiles: state.providerProfiles, connections: state.connections,
     });
-    const label = sourceIdentityLabel(row?.route, {
-        modelSources: state.modelSources, remoteEngines: state.remoteEngines,
+    const options = {
+        modelSources: state.sourceDescriptors ?? state.modelSources,
         providerProfiles: state.providerProfiles, connections: state.connections,
         harnesses: [{
             id: fields.harness,
             display_name: familyLabel(fields.harness, state.snapshot, { catalogKnown: state.catalogKnown }),
         }],
-    });
-    return session || fields.subscription
-        ? { harnessId: fields.harness || fields.source, label, channel: '' }
-        : { harnessId: 'api', label, channel: 'api' };
+    };
+    const parts = sourceIdentityParts(row?.route, options);
+    const label = sourceIdentityLabel(row?.route, options);
+    // A local row runs the local runtime: it has no seat and no brand, so its mark is the neutral channel one even
+    // when its model text was written with a subscription's head.
+    if (fields.local) return { harnessId: 'api', label, parts, channel: 'api' };
+    if (session) return { harnessId: fields.harness, label, parts, channel: '' };
+    if (fields.subscription) {
+        // The one visual answer of the source's mark; a generic presentation names no program, so the identity
+        // stays '' (an unbound record, an id no mark entry reads) and the mark beside it is the neutral one.
+        const presented = sourcePresentation(fields.source, options.modelSources);
+        return { harnessId: presented.generic ? '' : presented.harnessId, label, parts, channel: '' };
+    }
+    return { harnessId: 'api', label, parts, channel: 'api' };
 }
 
 export function harnessMap(snapshot) {
@@ -158,8 +177,15 @@ function sessionRouteAvailability(row, state, nowMs) {
         return verdict(NOT_CHECKED, 'Agent session · live availability not checked');
     }
     const pin = routePin(row?.route);
-    const harnessEntry = accountScopedModelCatalog(harnessMap(state.snapshot)[harness], pin);
+    const harnessEntry = accountScopedModelCatalog(state.sessionCatalog ? state.sessionCatalog(row) : harnessMap(state.snapshot)[harness], pin);
     if (!harnessEntry) return verdict(UNAVAILABLE, `${harness} · currently unavailable`);
+    const rows = accountRows(state.snapshot).filter((account) => account.harness === harness);
+    if (pin) {
+        const account = rows.find((candidate) => String(candidate.profile_id || '') === pin);
+        if (!account || account.enabled === false || String(account?.status?.verification || '') !== 'passed') {
+            return verdict(UNAVAILABLE, `${harness} · pinned account ${pin} currently unavailable`, { specific: true });
+        }
+    }
     if (!harnessModelsKnown(harnessEntry, state.catalogKnown)) {
         return verdict(NOT_CHECKED, `${harness} · model availability not checked`);
     }
@@ -168,13 +194,7 @@ function sessionRouteAvailability(row, state, nowMs) {
         return verdict(UNAVAILABLE, `${harness} · selected model ${model} currently unavailable`, { specific: true });
     }
 
-    const rows = accountRows(state.snapshot).filter((account) => account.harness === harness);
     if (pin) {
-        const account = rows.find((candidate) => String(candidate.profile_id || '') === pin);
-        if (!account || account.enabled === false
-            || String(account?.status?.verification || '') !== 'passed') {
-            return verdict(UNAVAILABLE, `${harness} · pinned account ${pin} currently unavailable`, { specific: true });
-        }
         if (!state.quotaKnown) return verdict(NOT_CHECKED, `${harness} · pinned account ready; quota not checked`);
         const quota = routeQuotaFact(state.snapshot, harness, model, pin, nowMs);
         if (quota.exhausted) return verdict(LIMIT, `${harness} · pinned account ${pin} limit reached`, { specific: true });
@@ -222,7 +242,7 @@ function sessionCatalogQualifier(row, state) {
     if (!state?.catalogKnown || !state?.accountsKnown) return '';
     const { harness, model } = splitSessionTarget(row?.route?.target_id);
     const pin = routePin(row?.route);
-    const catalog = accountScopedModelCatalog(harnessMap(state.snapshot)[harness], pin);
+    const catalog = accountScopedModelCatalog(state.sessionCatalog ? state.sessionCatalog(row) : harnessMap(state.snapshot)[harness], pin);
     if (!catalog || !harnessModelsKnown(catalog, state.catalogKnown)) return '';
     const matches = sessionModelMatches(catalog, model, { snapshot: state.snapshot, pin });
     return matches.length && matches.every((match) => match.basis === 'claude_1m_base') ? CLAUDE_BASE_QUALIFIER : '';
@@ -240,29 +260,24 @@ export function sessionRouteVerdict(row, state, nowMs = Date.now()) {
 // (`subagents_settings.js` toolbar). An API model's availability is only ever
 // known when a child starts, so its word says exactly that.
 export function rowStatus(row, state) {
+    // Its own Computer, else Settings' default, names another computer (a request in chat may still move it): this
+    // computer's accounts and quotas say nothing about that engine's, which its session uses there.
+    const own = state.computers ? String(state.computers.agents?.[row.subagent_id] || row.route?.engine || '') : '';  // a PR-era row's own engine places it too
+    const placed = own || String(state.computers?.new_sessions || '');
     const session = row.route.kind === ROUTE_KIND_AGENT_SESSION;
-    const remote = session ? row.route.engine : routeModelFields(row.route).engine;
-    if (remote) {  // this computer's accounts and quotas say nothing about another host's engine
-        const where = (state.remoteEngines || []).find((entry) => entry?.name === remote)?.label || remote;
-        // A session works on that host; a model there only answers, and the tools its child calls run here.
-        return { label: 'Checked at start', tone: 'neutral', reason: '', text: session
-            ? `On ${where} · its tools and files are on that host and availability is checked there when a child `
-                + 'starts; plan turns are not offered there. An Emergency Stop here may leave it working until this computer '
-                + 'reconnects, and it is never moved to another engine, this computer\'s included'
-            : `On ${where} · its requests go to that host under that engine's accounts while the tools it calls run on `
-                + 'this computer; availability is checked there when a child starts. An Emergency Stop here may leave a '
-                + 'request running there until it ends, and it is never moved to another engine, this computer\'s included' };
+    // The sentence names the lane or source the owner picked, not a bare API channel (owner decision 4A).
+    const fields = routeModelFields(row.route, state.modelSources, {
+        providerProfiles: state.providerProfiles, connections: state.connections,
+    });
+    if (placed && placed !== 'local' && agentShowsEngine(row.route, fields)) {
+        const where = (state.computers?.engines || []).find((entry) => entry.name === placed)?.label || placed;
+        return { label: 'Checked at start', tone: 'neutral', reason: '', text: `Starts on ${where} · `
+            + 'its accounts there are checked when a session starts; a request in chat may place it elsewhere' };
     }
-    if (row.route.kind !== ROUTE_KIND_AGENT_SESSION) {
-        // The sentence names the SOURCE the owner picked, not a bare channel:
-        // "API model" alone left two rows on different providers reading
-        // identically (owner decision 4A).
-        const fields = routeModelFields(row.route, state.modelSources, {
-            providerProfiles: state.providerProfiles, connections: state.connections,
-        });
+    if (!session) {
         return {
             label: 'Checked at start', tone: 'neutral', reason: '',
-            text: `${fields.subscription ? 'Subscription model' : `${fields.providerLabel} API model`} · availability is checked when a child starts`,
+            text: `${fields.local ? 'Local model' : fields.subscription ? 'Subscription model' : `${fields.providerLabel} API model`} · availability is checked when a child starts`,
         };
     }
     const live = sessionRouteVerdict(row, state);
@@ -282,11 +297,43 @@ export function rowStatusReason(status) {
 
 const ROUTE_HINT = 'Choose how this subagent runs: an API model or an agent session.';
 
-// Two rows on one engine are a repeated review when both are marked, or a review
-// row minted beside the owner's own delegation row; any other twin is a copy slip.
+/** The rows that review: marked Reviewer and switched on, in catalog order. */
+export function reviewPoolRows(setting) {
+    return (setting?.items || []).filter((row) => row?.review_eligible === true && row?.enabled !== false);
+}
+
+/** Repeated review assignments; only copies equivalent also as ordinary assistants may be removed in bulk. */
+export function reviewPoolCopies(setting, inherited = '', computers, { removable = false } = {}) {
+    const items = setting?.items || [];
+    const firstByKey = new Map(), groups = new Map();
+    for (const row of reviewPoolRows(setting)) {
+        const reviewKey = agentEngineKey(row, inherited, computers, { review: true });
+        const key = removable ? JSON.stringify([reviewKey, agentEngineKey(row, inherited, computers)]) : reviewKey;
+        const first = firstByKey.get(key);
+        if (first) groups.set(first, [...(groups.get(first) || []), row]);
+        else firstByKey.set(key, row);
+    }
+    return [...groups].map(([kept, copies]) => ({ keep: items.indexOf(kept), copies: copies.map((row) => items.indexOf(row)) }));
+}
+
+const subagentList = (indices) => `Subagents ${indices.slice(0, -1).map((index) => index + 1).join(', ')} and ${indices.at(-1) + 1}`;
+
+/** The offer under a pool of copies: what they cost when a review asks every copy, and how many independent seats the pool has. How many seats a review asks follows the strictness, never this line. */
+export function reviewCopiesText(groups, poolSize) {
+    if (!groups.length) return '';
+    const independent = poolSize - groups.reduce((sum, group) => sum + group.copies.length, 0);
+    const named = groups.map((group) => subagentList([group.keep, ...group.copies])).join('; ');
+    const cost = groups.length === 1
+        ? `are copies of one model: a review that asks all of them pays for ${groups[0].copies.length + 1} runs of it`
+        : 'are copies of one model per group: a review that asks every copy pays for each one';
+    return `${named} ${cost} and gets no second opinion. The pool has ${independent} independent seat${independent === 1 ? '' : 's'}, with or without the copies.`;
+}
+
+// Match configured_subagents.validate_unique_engines: both Reviewer marks or
+// either runtime birth marker allow twins, including two migrated rows.
 export function reviewTwinAllowed(first, second) {
     return (first?.review_eligible === true && second?.review_eligible === true)
-        || Boolean(first?.minted_from) !== Boolean(second?.minted_from);
+        || Boolean(first?.minted_from || second?.minted_from);
 }
 
 function executionFor(snapshot, subagentId) {
@@ -314,7 +361,7 @@ export function rowMeta(row, state, errors) {
     // A twin is SAID even while it blocks nothing: the editor judges twins only
     // once the roster is edited, so one saved earlier never blocks an unrelated Save.
     const items = state.setting?.items || [];
-    const twin = sameEngineAs(items, items.indexOf(row), state.processingPreference);
+    const twin = sameAgentEngineAs(items, items.indexOf(row), state.processingPreference, state.computers);
     if (twin >= 0 && !reviewTwinAllowed(items[twin], row)) return { text: `Runs the same engine as Subagent ${twin + 1} — change one of them to tell them apart.`, tone: '' };
     // The independent catalog qualifier stays readable where no hover exists.
     const qualifier = session ? sessionCatalogQualifier(row, state) : '';
@@ -346,11 +393,53 @@ export function rowTaskRun(row, state) {
     return [qualifier, evidence].filter(Boolean).join(' · ');
 }
 
+// An entry is the row's own route only when its source AND its model agree: `openrouter::openai::foo` is an
+// OpenRouter model whose id contains `::`, never the OpenAI key's `openai::foo` — one shared spelling would join
+// them and lend one the other's price. The built-in key's bare/`openrouter::`/`@default` forms parse to one source.
+// A modern catalog entry carries explicit `provider_id` and opaque `id` (which may itself contain `::`); those
+// fields are authoritative over reparsing `value`, which for a built-in OpenRouter row is bare — and a head that
+// names no known kind is one opaque OpenRouter id, never a connection of its own.
+function sameSourceModel(entry, right) {
+    const own = parseModelSource(right);
+    if (!own.model) return false;
+    const identity = catalogEntryIdentity(entry);
+    return Boolean(identity.model && identity.source === own.source && identity.model === own.model);
+}
+
+/** The published tariff of an API row's model, in a role line's words (USD per 1M tokens: a rate, never an estimate
+ * of one review; or the condition its entry prices it under, `modelPriceWords`): `Price unknown` where its source
+ * listed the model, or the whole catalog was read, and no price is stated; '' for a session or subscription row, a
+ * local model, a Fast or Economy row (its calls pay another rate) and for a model no read listed while the catalog
+ * is not read whole (the section says that once). The words are
+ * composed through the translation seam. `catalog` is the editor's merged catalog; an entry is the row's by its own
+ * source and model (`sameSourceModel`). `rate` asks for the published figures alone (a list head): a condition or an
+ * unknown price says nothing there. */
+export function modelTariffText(row, catalog = {}, processingPreference = '', { rate = false } = {}) {
+    const target = String(row?.route?.target_id || '').trim();
+    const item = target ? (Array.isArray(catalog.items) ? catalog.items : []).find((entry) => sameSourceModel(entry, target)) : undefined;
+    if (!target || routeSupportsAccount(row.route) || item?.use_local || / \(local\)$/.test(target)
+        || tierPriced(row.processing_preference || processingPreference)) return '';
+    if (rate) return priceWords(item?.price, { unit: true });
+    // A row its own source listed is known even when another source of the read failed (a partial catalog, or a failed
+    // read that kept the earlier rows); a model no read listed is unknown only once the catalog is read whole.
+    return modelPriceWords(item, { unit: true }) || (item || catalog.read_state === 'ok' ? translateString(PRICE_UNKNOWN) : '');
+}
+
+/** The one money line beside a marked API row's delivery: what one review cost once reviews were measured (or its
+ * non-money equivalent); until then the model's published tariff; with neither, that its cost is unknown, and
+ * for a row not saved yet that its price is. */
+export function reviewMoneyLine(row, cost, tariff) {
+    const measured = reviewCostText(row, cost);
+    if (cost && cost.basis !== 'unknown') return measured;
+    return tariff && tariff !== translateString(PRICE_UNKNOWN) ? tariff : measured || tariff;
+}
+
 /** What one review by this row actually cost — the median of its measured reviews with their count
- * and range (the words `## Review` prints) — or its non-money equivalent; unknown is never zero. */
+ * and range (the words `## Review` prints) — or its non-money equivalent; unknown is never zero, and a row
+ * whose cost was not read (a draft not saved yet) says nothing. */
 export function reviewCostText(row, cost = null) {
-    if (routeSupportsAccount(row?.route || {})) return 'uses a session seat and time';
-    if (!cost) return 'price appears after saving';
+    if (agentShowsEngine(row?.route)) return 'uses a session seat and time';
+    if (!cost) return '';
     if (cost.basis === 'local_route') return 'no API cost per review';
     const usd = cost.usd_per_review;
     if (cost.basis !== 'observed_reviews' || typeof usd !== 'number' || !Number.isFinite(usd)) return 'cost unknown';

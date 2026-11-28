@@ -32,6 +32,17 @@ role_ui = roles.role_ui
 CONTROL = "#page-chat .chat-effort-range"
 HEAD = f"{CONTROL} .chat-effort-head"
 HOVER_MEDIA = "(hover: hover) and (pointer: fine)"
+# A strip's morph (capsule_morph.js) has ended: its glass is gone and no control on its line is still leaving.
+MORPH_ENDED = ("!el.dataset.morph && !('ownerLeaving' in el.parentElement.dataset)"
+               " && !el.parentElement.querySelector('[data-capsule-leaving]')")
+# What the morph still holds, for a wait that never saw it end: a product morph that never ends differs from one a
+# slow runner ended late only here.
+MORPH_STATE = """sel => { const el = document.querySelector(sel), row = el.parentElement;
+    return { morph: el.dataset.morph || '', leaving: 'ownerLeaving' in row.dataset, solo: row.dataset.ownerSolo || '',
+        marked: [...row.querySelectorAll('[data-capsule-leaving]')].map((n) => n.className),
+        animations: row.getAnimations({ subtree: true }).map((a) => ({ on: a.effect?.target?.className || '',
+            state: a.playState, time: a.currentTime, progress: a.effect?.getComputedTiming?.().progress ?? null })),
+        now: document.timeline.currentTime }; }"""
 FACTS = """sel => {
     const el = document.querySelector(sel);
     const rect = (node) => node.getBoundingClientRect();
@@ -161,7 +172,7 @@ def test_desktop_hover_opens_press_pins_escape_and_outside_close(direct_server_w
             assert (closed["name"], closed["value"], closed["headText"]) == ("Effort", "Medium", "EffortMedium"), closed
             assert abs(closed["top"] - closed["subTop"]) <= 2, closed
             assert closed["recTabIndex"] == -1, "closed handles are out of the tab order"
-            assert closed["ariaLabel"] == "Primary effort: Medium; helpers Low–High." and not closed["title"], \
+            assert closed["ariaLabel"] == "Primary effort: Medium; subagents Low–High." and not closed["title"], \
                 ("the button's name says the range; no hover-only title (the hint says it, DESIGN Hints)", closed)
             assert closed["extras"] == 0, "no title word of the strip's own, no separator element, no reset"
             _shot(page, tmp_path, f"composer-closed-{engine}-dark")
@@ -248,8 +259,11 @@ def test_a_tight_row_keeps_one_line_while_the_strip_closes(direct_server_with_da
         browser, page = _launch(pw, engine, viewport={"width": 1440, "height": 900})
         try:
             _open_chat(page, url, width=1440)
-            # Narrow the composer row until the strip only fits beside the other capsules below full padding.
-            for width in range(1120, 820, -8):
+            # Narrow the composer row until the strip only fits beside the other capsules below full padding. Where that
+            # happens depends on what the row holds (since the room's Model capsule leads it, 7d65f99394, a docked
+            # window of about 1180-1220 px), so the sweep covers every docked desktop width rather than one band: 1440 down to
+            # 720, the narrowest docked window (docs/DESIGN.md "One layout switch"; narrower is the stack layout).
+            for width in range(1440, 719, -8):
                 page.set_viewport_size({"width": width, "height": 900})
                 page.click(HEAD)
                 _wait(page, "el.dataset.open === 'true'")
@@ -260,7 +274,7 @@ def test_a_tight_row_keeps_one_line_while_the_strip_closes(direct_server_with_da
                 page.keyboard.press("Escape")
                 _wait(page, "el.dataset.open === 'false'")
             else:
-                pytest.fail("no viewport between 1120 and 828 px gave an inline strip below full padding")
+                pytest.fail("no docked viewport between 1440 and 720 px gave an inline strip below full padding")
             closed_height = page.evaluate(f"() => document.querySelector('{CONTROL}').parentElement.getBoundingClientRect().height")
             heights = page.evaluate(f"""() => new Promise((resolve) => {{
                 const row = document.querySelector('{CONTROL}').parentElement;
@@ -279,6 +293,8 @@ def test_phone_press_opens_alone_on_the_line_while_the_others_step_aside(direct_
     pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
     from playwright.sync_api import sync_playwright
 
+    from playwright.sync_api import TimeoutError as PlaywrightTimeout
+
     url = direct_server_with_data["url"]
     with sync_playwright() as pw:
         browser, page = _launch(pw, engine, viewport={"width": width, "height": 800}, is_mobile=True, has_touch=True)
@@ -294,12 +310,19 @@ def test_phone_press_opens_alone_on_the_line_while_the_others_step_aside(direct_
             _wait(page, "el.dataset.open === 'true'")
             # The opening frame already has every mark on its word: nothing slides into place.
             _assert_strip_geometry(_facts(page))
-            page.wait_for_timeout(300)
+            # While the strip grows (capsule_morph.js) the controls that step aside still stand where they were,
+            # fading out of the line's flow (`data-capsule-leaving`), and they leave only when their fade has
+            # finished; on a slow runner that comes later than any fixed wait. Measure once the morph has ended.
+            try:
+                _wait(page, MORPH_ENDED)
+            except PlaywrightTimeout:
+                pytest.fail(f"the strip's morph never ended: {page.evaluate(MORPH_STATE, CONTROL)}")
             opened = _facts(page)
             # Alone on one line; wider platform fonts may require internal scrolling even at
             # 360 px. DESIGN's fit is measured, never a viewport breakpoint.
             assert opened["fit"] in ("solo", "overflow") and opened["solo"] == "effort", opened
-            assert not opened["subShown"] and not opened["contextShown"], opened
+            assert not opened["subShown"] and not opened["contextShown"], (
+                {k: opened[k] for k in ("fit", "solo", "subShown", "contextShown")}, opened)
             assert abs(opened["rowHeight"] - closed["rowHeight"]) <= 1, (opened, closed)
             assert abs(opened["areaHeight"] - closed["areaHeight"]) <= 1, (opened, closed)
             assert opened["right"] <= opened["rowRight"] + 1, opened
@@ -486,10 +509,27 @@ def test_a_320_px_phone_scrolls_the_strip_inside_the_control(direct_server_with_
             assert abs(opened["rowHeight"] - closed["rowHeight"]) <= 1, (opened, closed)
             assert opened["headWidth"] > 20, "the ring stays"
             _assert_strip_geometry(opened)
+            read_fade = f"""() => {{
+                const s = document.querySelector('{CONTROL} .chat-effort-strip');
+                const cs = getComputedStyle(s);
+                return {{
+                    shared: s.classList.contains('scroll-fade-x'),
+                    edge: cs.getPropertyValue('--scroll-fade-inline-edge').trim(),
+                    space3: cs.getPropertyValue('--space-3').trim(),
+                    mask: cs.maskImage !== 'none' ? cs.maskImage : cs.webkitMaskImage,
+                }};
+            }}"""
+            fade = page.evaluate(read_fade)
+            assert fade["shared"] and fade["space3"] == "12px" and fade["edge"] in ("12px", "var(--space-3)"), fade
+            assert "linear-gradient" in fade["mask"], fade
             _shot(page, tmp_path, f"composer-phone-320-open-{engine}")
             # The hidden end is reached by scrolling; a tap sets primary without moving bounds.
             page.evaluate(f"() => {{ const s = document.querySelector('{CONTROL} .chat-effort-strip'); s.scrollLeft = s.scrollWidth; }}")
             _wait(page, "el.querySelector('.chat-effort-strip').dataset.scroll === 'end'")
+            end_fade = page.evaluate(read_fade)
+            assert "linear-gradient" in end_fade["mask"], end_fade
+            if opened["stripScroll"] == "start":
+                assert end_fade["mask"] != fade["mask"], (fade, end_fade)
             x, y = _segment_center(page, "ultra")
             with page.expect_response(lambda r: r.url.endswith("/api/owner/effort-range"), timeout=30_000) as waited:
                 page.touchscreen.tap(x, y)

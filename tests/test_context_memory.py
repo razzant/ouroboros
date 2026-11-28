@@ -22,7 +22,7 @@ def test_the_open_conversation_starts_after_the_legacy_frontier(tmp_path):
     shared.append(memory.drive_root / "logs" / "chat.jsonl",
                   shared.msg("2026-09-03T00:10:00+00:00", "agent traffic after", chat_id=-5))
     _a, identity, changing, _cap = blocks(env, memory, {"id": "tmain", "chat_id": 1})
-    room = section(changing, "## This room (Main)")
+    room = section(changing, "## This room (Main [chat_id=1])")
     assert "] next please" in room and "] and more" in room  # after the frontier: verbatim
     # All retold records are whole in the common story; the room keeps its open conversation.
     story = section(identity, "## My story")
@@ -43,7 +43,7 @@ def test_main_holds_every_other_conversation_and_a_project_task_its_own_room(tmp
     block = section(main, "## Other conversations")
     assert f"### {alpha}" in block and f"### Project Beta [chat_id={rooms['beta']}]" in block
     assert "] alpha again" in block and "] beta again" in block
-    assert "] next please" in section(main, "## This room (Main)") and "] next please" not in block
+    assert "] next please" in section(main, "## This room (Main [chat_id=1])") and "] next please" not in block
 
     _a, identity, bound, _cap = blocks(env, memory, {"id": "bound", "chat_id": 1})  # bound to alpha, written in Main
     room = section(bound, f"## This room ({alpha})")
@@ -67,7 +67,7 @@ def test_low_mode_keeps_the_open_conversation_verbatim(tmp_path, monkeypatch):
     shared.append(memory.drive_root / "logs" / "chat.jsonl", *fresh)
     monkeypatch.setenv("OUROBOROS_CONTEXT_MODE", "low")
     _a, _b, changing, cap = blocks(env, memory, {"id": "tmain", "chat_id": 1})
-    room = section(changing, "## This room (Main)")
+    room = section(changing, "## This room (Main [chat_id=1])")
     assert all(f"] fresh-{i}\n" in room + "\n" for i in range(305))
     assert cap["memory_view"]["floor"]["mode"] == "low"
     assert not {"F2", "F6w", "F7"} & set(cap["memory_view"]["floor"]["steps"])  # nor my other conversations' words
@@ -192,7 +192,9 @@ def test_installed_skills_section_includes_warnings_verdict(tmp_path, monkeypatc
     assert "warnings" in section
 
 
-def test_installed_skills_section_qualifies_extension_liveness_process(tmp_path, monkeypatch):
+def test_installed_skills_section_leaves_extension_process_liveness_out(tmp_path, monkeypatch):
+    """Whether a process holds the extension now moves between restores, so block C never says it (C07); the
+    start-of-work notice does. A desired extension this worker has not loaded reads as its configuration: ready."""
     from ouroboros.context import _build_installed_skills_section
 
     class FakeEnv:
@@ -208,6 +210,7 @@ def test_installed_skills_section_qualifies_extension_liveness_process(tmp_path,
                 "review_status": "pass",
                 "executable_review": True,
                 "review_stale": False,
+                "desired_live": True,
                 "live_loaded": False,
                 "live_reason": "load_error",
                 "process": "worker",
@@ -217,4 +220,5 @@ def test_installed_skills_section_qualifies_extension_liveness_process(tmp_path,
 
     section = _build_installed_skills_section(FakeEnv())
 
-    assert "Live (worker): no (load_error)" in section
+    assert "- weather_widget (extension, pass)" in section
+    assert "Live (" not in section and "worker" not in section and "Status:" not in section

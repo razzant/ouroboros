@@ -51,6 +51,9 @@ _START_MODE_DEFAULTS = {"module": "manual", "iframe": "manual", "declarative": "
 # Appearance is an author declaration for framed module surfaces.  Delivery is
 # still opt-in through OuroborosWidget.onTheme so legacy payloads remain live.
 WIDGET_APPEARANCE_MODES = ("host", "independent", "fixed")
+# A host page besides Widgets that also shows the card (``render.page``): Dashboard › Costs
+# (web/modules/costs_widgets.js). Absent means the Widgets board alone.
+WIDGET_PAGES = ("costs",)
 
 
 def _text(value: Any) -> str:
@@ -155,6 +158,17 @@ def _validate_appearance(render: Dict[str, Any], *, kind: str) -> None:
             f"expected one of {list(WIDGET_APPEARANCE_MODES)}"
         )
     render["appearance"] = appearance
+
+
+def _validate_page(render: Dict[str, Any]) -> None:
+    """Validate the optional page placement: one closed value, as ``start`` and ``appearance`` are."""
+    if "page" not in render:
+        return
+    raw = render.get("page")
+    page = raw.strip() if isinstance(raw, str) else raw
+    if page not in WIDGET_PAGES:
+        raise ExtensionRegistrationError(f"ui render page {page!r} is unsupported; expected one of {list(WIDGET_PAGES)}")
+    render["page"] = page
 
 
 def _validate_frame_geometry(render: Dict[str, Any], *, kind: str) -> None:
@@ -451,11 +465,14 @@ def _validate_card_component(
     if not isinstance(submit.get("once", False), bool):
         raise ExtensionRegistrationError(f"{path}.submit.once must be boolean")
     fields = component.get("fields") if isinstance(component.get("fields"), list) else []
+    heading = str(component.get("title") or component.get("label") or "") if component_type == "form" else ""
     actions[action_id] = {
         "path": path, "kind": component_type, "once": submit.get("once", False),
         # The label the renderer draws (widgets.js defaults), so a press is named as the owner saw it.
         "label": str(component.get("label") or "Run") if component_type == "action"
-        else str(component.get("submit_label") or component.get("title") or component.get("label") or "Submit"),
+        else str(component.get("submit_label") or "Submit"),
+        **({"form_title": heading} if heading else {}),
+        **({"bubble_label": heading} if heading and not component.get("submit_label") else {}),
         **({"fields": [_text(f.get("name")) for f in fields if isinstance(f, dict)]} if component_type == "form" else {}),
     }
 
@@ -491,6 +508,7 @@ def validate_ui_render(render: Dict[str, Any]) -> Dict[str, Any]:
         raise ExtensionRegistrationError(f"ui render kind {kind!r} is unsupported; expected one of {sorted(_UI_RENDER_KINDS - {''})}")
     _validate_start_mode(clean, kind=kind)
     _validate_appearance(clean, kind=kind)
+    _validate_page(clean)
     if kind in {"iframe", "module"}:
         _validate_frame_geometry(clean, kind=kind)
     if kind == "iframe" and not _text(clean.get("route")):
@@ -586,6 +604,7 @@ __all__ = [
     "WIDGET_FRAME_MAX_HEIGHT",
     "WIDGET_FRAME_MIN_HEIGHT",
     "WIDGET_APPEARANCE_MODES",
+    "WIDGET_PAGES",
     "WIDGET_START_MODES",
     "validate_card_components",
     "validate_runtime_ui_render",

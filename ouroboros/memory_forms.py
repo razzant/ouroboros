@@ -16,6 +16,11 @@ STAGES = ("remote_events", "remote_told", "remote_unread", "remote_gists", "task
           "remote_mine", "remote_people", "remote_all", "work_final", "remote_last", "story_ordinary",
           "story_openings", "room_emergency", "task_only", "protected_replies", "remote_count", "story_count",
           "unread_count", "physical_rows", "room_ranges", "owner")
+# My shortest telling of the whole horizon: before ``story_openings`` every source keeps my telling or its
+# conversation's line; from there on a form is an opening, an address, a range or a count (owner 15.11.2026, 3A, 4A).
+TELLING_STAGES = frozenset(STAGES[:STAGES.index("story_openings")])
+# This room's own forms, which an owner's mode target never takes (SPEC 2.13: "this room does not yield to a target").
+ROOM_STEPS = frozenset({"F1", "F2", "F4", "F7p", "F7a", "F8", "F8a"})
 
 
 def _catalogue(snapshot):
@@ -79,17 +84,21 @@ def stage_of(snapshot, step, ident):
     return "owner" if step == "F7" else "room_emergency"
 
 
-def ordinary_pairs(snapshot, elements=None):
-    cached = snapshot.__dict__.get("_ordinary_forms")
+ORDINARY_STAGES = frozenset({"remote_events", "remote_told", "remote_unread", "remote_gists", "task_facts",
+                             "work_progress", "work_final", "story_ordinary"})
+
+
+def ordinary_pairs(snapshot, elements=None, stages_of=ORDINARY_STAGES):
+    """The forms of ``stages_of`` (by default the ordinary ones): their sources keep my telling in view."""
+    key = "_ordinary_forms" if stages_of is ORDINARY_STAGES else "_telling_forms"
+    cached = snapshot.__dict__.get(key)
     if elements is not None and cached and cached[0] is elements:
         return cached[1]
-    ordinary = {"remote_events", "remote_told", "remote_unread", "remote_gists", "task_facts", "work_progress",
-                "work_final", "story_ordinary"}
     listed = list_elements(snapshot) if elements is None else elements
     stages = snapshot.__dict__.get("_form_stages", {})
-    pairs = {(step, ident) for step, ident, *_ in listed if stages[step, ident] in ordinary}
+    pairs = {(step, ident) for step, ident, *_ in listed if stages[step, ident] in stages_of}
     if elements is not None:
-        object.__setattr__(snapshot, "_ordinary_forms", (elements, pairs))
+        object.__setattr__(snapshot, key, (elements, pairs))
     return pairs
 
 
@@ -119,6 +128,73 @@ def normalized(selected, replacements=None):
     return chosen
 
 
+class NormalizedLevels:
+    """``table.level(normalized(pairs of level | extra), level.by_budget)`` for one level after another, from the
+    previous level's normalised table: only the steps whose ids changed are compared, and only the pairs they add or
+    drop move. ``cover[q]`` counts the selected pairs whose ``supersedes`` names ``q``, so the normalised set is
+    exactly the selected pairs no selected pair covers (``normalized``), and a step's ordered ids are rebuilt only when
+    its normalised members changed (in the table's order, as ``table.level`` keeps them)."""
+
+    def __init__(self, table, extra=()):
+        self.table, self.extra, self.levels = table, defaultdict(set), {}
+        for step, ident in extra:
+            self.extra[step].add(ident)
+        self.inputs, self.cover, self.chosen, self.ordered = defaultdict(set), defaultdict(int), defaultdict(set), {}
+        changed = set()
+        for step, ids in self.extra.items():
+            for ident in ids:
+                self._add((step, ident), changed)
+        for step in changed:
+            self._order(step)
+
+    def _add(self, pair, changed):
+        step, ident = pair
+        self.inputs[step].add(ident)
+        for lower in supersedes(step, ident):
+            self.cover[lower] += 1
+            if self.cover[lower] == 1 and lower[1] in self.chosen[lower[0]]:
+                self.chosen[lower[0]].discard(lower[1])
+                changed.add(lower[0])
+        if not self.cover[pair]:
+            self.chosen[step].add(ident)
+            changed.add(step)
+
+    def _drop(self, pair, changed):
+        step, ident = pair
+        self.inputs[step].discard(ident)
+        if ident in self.chosen[step]:
+            self.chosen[step].discard(ident)
+            changed.add(step)
+        for lower in supersedes(step, ident):
+            self.cover[lower] -= 1
+            if not self.cover[lower] and lower[1] in self.inputs[lower[0]]:
+                self.chosen[lower[0]].add(lower[1])
+                changed.add(lower[0])
+
+    def _order(self, step):
+        self.ordered[step] = tuple(i for i in self.table.ids.get(step, ()) if i in self.chosen[step])
+
+    def __call__(self, level):
+        changed, steps = set(), {}
+        for step, ids in level.addressed:  # a saved level may name a step twice (``kept_level``): every occurrence counts
+            steps[step] = steps[step] + tuple(ids) if step in steps else ids
+        for step in set(steps) | set(self.levels):
+            ids = steps.get(step, ())
+            held = self.levels.get(step, ())
+            if held is ids or held == ids:
+                continue
+            self.levels[step] = ids
+            old, new = set(self.inputs[step]), set(ids) | self.extra.get(step, set())
+            for ident in new - old:
+                self._add((step, ident), changed)
+            for ident in old - new:
+                self._drop((step, ident), changed)
+        for step in changed:
+            self._order(step)
+        return mv.FloorLevel(tuple((step, self.ordered[step]) for step in LADDER if self.ordered.get(step)),
+                             by_budget=level.by_budget)
+
+
 class WorkPrices:
     """Marginal savings from a work's own pieces, including the telling it replaces.
 
@@ -131,7 +207,7 @@ class WorkPrices:
         self.tellings = defaultdict(list)
         for task in room.get("lane2", ()):
             if task.get("gist"):
-                self.tellings[task["task"]].append((task["first"], price(task_gist_line(task)),
+                self.tellings[task["task"]].append((task["first"], price(task_gist_line(task, room["room_id"])),
                                                   price(task_line(task)) - price(task_line(task, folded=True))))
 
     def saving(self, ident, selected):
@@ -202,7 +278,8 @@ class Selection:
             if lower in self.pairs and not any(p in self.pairs for p in self.lower.get(lower, ())):
                 self._visible(lower, True)
 
-    def level(self, ladder, by_budget=0, budget=False):
+    def level(self, ladder, by_budget=0, budget=False, forced=()):
+        """``forced``: pairs the window took past a target's floor, which the target's count never names."""
         addressed, new = [], self.new_count
         for step in ladder:
             ids = self.by_step.get(step)
@@ -215,6 +292,8 @@ class Selection:
                 whole = self.table.ids[step]
                 self.ordered[step] = whole if len(ids) == len(whole) else tuple(sorted(ids, key=self.table.positions[step].__getitem__))
             addressed.append((step, self.ordered[step]))
+        shown = {step: set(ids) for step, ids in addressed} if forced else {}
+        new -= sum(i in shown.get(s, ()) and (s, i) not in self.old for s, i in forced)
         return mv.FloorLevel(tuple(addressed), by_budget=by_budget + (new if budget else 0))
 
 
@@ -344,19 +423,23 @@ def list_elements(snapshot):
         return []
     room = snapshot.room or {}
     lane1, lane2 = room.get("lane1") or [], room.get("lane2") or []
-    mine = sorted((r for r in lane1 if r["kind"] == "ouroboros" and not r.get("gist")), key=lambda r: r["pos"])
     block = conversations.floor_steps(snapshot.conversations, index=conversations.source_index(snapshot))
-    work = []
+    work, covered = [], set()
     for key, rows in works(room):
         partial = [r for r in rows[:-1] if not r.get("protected_reply")]
-        if partial:
-            work.append(("work:" + key + ":progress", "\n".join(r["line"] for r in partial), work_line(partial)))
-        work.append(("work:" + key + ":final", "\n".join(r["line"] for r in rows), work_line(rows)))
+        for suffix, taken in ((":progress", partial), (":final", rows)):
+            if taken:
+                whole, short = "\n".join(r["line"] for r in taken), work_line(taken)
+                work.append(("work:" + key + suffix, whole, short))
+                # A reply of a finished work keeps its work line only where that line is listed (shorter than the
+                # replies it replaces, as below); every other reply of mine takes the plain reply forms.
+                covered |= {r["address"] for r in taken} if len(short) < len(whole) else set()
+    mine = sorted((r for r in lane1 if r["kind"] == "ouroboros" and r["address"] not in covered), key=lambda r: r["pos"])
     story = sorted(snapshot.story, key=lambda r: tuple(r.get("floor_order", (0, 0))))
     work_keys = {key for key, _rows in works(room)}
     steps = {
         "F1": [(r["first"], r["line"], ("" if n else mv._facts_line(room, [r]))
-                + (task_gist_line(r) if r.get("gist") and r.get("task") in work_keys else "")) for n, r in enumerate(lane2)],
+                + (task_gist_line(r, room["room_id"]) if r.get("gist") and r.get("task") in work_keys else "")) for n, r in enumerate(lane2)],
         **{step: block[step] for step in ("F6w", "F6g", "F6a")},
         "F2": work + [(r["address"], r["line"], mv._row_opening(r, "my reply")) for r in mine]
               + [("bare:" + r["address"], mv._row_opening(r, "my reply"), mv._row_pointer(r, "my reply")) for r in mine],

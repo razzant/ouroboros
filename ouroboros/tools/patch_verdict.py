@@ -1,4 +1,4 @@
-"""The one writer of patch apply/reject verdicts (artifact + custody row).
+"""The one writer of patch apply/reject verdicts (artifact + custody row), and the rule for the reason a decision must give.
 
 Extracted from ``tools/subagent_integration.py`` at its module-size ceiling:
 one coherent WRITE concern shared by both patch pipelines
@@ -62,6 +62,44 @@ def retained_verdicts(canonical_root: Any, task_id: str, child_task_id: str) -> 
                 yield verdict
 
 
+def git_apply_completion(drive: Any, entry) -> Dict[str, Any]:
+    """The recorded successful staging observation of the run's exact pending apply attempt, read only from
+    the marks of the task its durable apply intent names as author; ``{}`` when absent, unreadable or older.
+    The caller still proves its own admission, the target and the observed state."""
+    from ouroboros.delegate_custody_current import marks
+    from ouroboros.store import StoreError
+
+    author = str(getattr(entry, "patch_apply_by", "") or "")
+    if not entry.patch_apply_key or not author:
+        return {}
+    try:
+        rows = marks(drive, author).get("patch_verdicts", [])
+    except (OSError, StoreError):
+        return {}
+    for row in reversed(rows):
+        proof = row.get("git_apply_completion") or {}
+        if (row.get("task_id") == author and row.get("child_task_id") == f"run_{entry.run_id}"
+                and row.get("pipeline") == "delegated" and row.get("disposition") == "applied"
+                and row.get("applied") is True and isinstance(proof, dict)
+                and proof.get("apply_key") == entry.patch_apply_key
+                and proof.get("invocation_id") == entry.invocation_id and isinstance(proof.get("reason"), str)
+                and isinstance(proof.get("unindexed"), list)
+                and all(len(str(proof.get(key) or "")) == 64 for key in ("manifest_sha256", "postimage_sha256"))):
+            return row
+    return {}
+
+
+def decision_reason_refusal(reason: Any, needs: str) -> str:
+    """``""`` when REASON may carry a decision that requires one, else its argument refusal after NEEDS.
+
+    The 500-character limit counts each run of whitespace as one character; the verdict artifact
+    keeps the text as given (its custody row, the first 600 characters)."""
+    if 0 < len(" ".join(str(reason or "").split())) <= 500:
+        return ""
+    return (f"⚠️ TOOL_ARG_ERROR (integrate_subagent_patch): {needs}: non-blank, at most 500 characters once each "
+            "run of whitespace counts as one; the verdict keeps it as given.")
+
+
 def _retain_replaced(path: pathlib.Path) -> None:
     """Keep the verdict bytes a new write replaces, beside it, as publication keeps changed bytes.
 
@@ -106,18 +144,21 @@ def write_patch_verdict(
     child_result_sha256: str = "",
     observation: Dict[str, Any] | None = None,
     failures: List[str] | None = None,
+    cancelled: Dict[str, Any] | None = None,
 ) -> str:
     """``parent_task_id`` names the deciding task. An owner-Continue successor deciding
     its predecessor's child adds ``lineage``: the authority and the child's recorded parent.
     ``child_result_sha256`` identifies the consumed native result for every parent,
-    independently of Continue authority. Legacy/run-only callers may omit it.
+    independently of Continue authority. Legacy/run-only callers may omit it. A consumed
+    result that was cancelled adds ``cancelled`` as ``child_cancelled`` (artifact only): the
+    cancellation and the retained capture this decision judged, as that result recorded them.
     ``observation`` keeps what the check or apply saw beside the decision (``observed_outcome``,
-    ``path_findings``, ``path_findings_note``, ``unindexed``); only ``observed_outcome`` also rides the
+    ``path_findings``, ``path_findings_note``, ``unindexed``, ``git_apply_completion``); only ``observed_outcome``
+    and the staging proof ``git_apply_completion`` (read back by the function of that name) also ride the
     custody row. An earlier verdict on the same child stays readable beside this one.
     ``failures`` receives this write's own failure facts, the names its records use
     (``verdict_artifact_write_failed``, ``custody_row_write_failed``), for the caller to report."""
     parent_task_id = task_id_for_artifacts(ctx)
-    art_dir = task_artifact_dir_path(getattr(ctx, "drive_root", "."), parent_task_id, create=True)
     verdict = {
         "schema_version": 1,
         "created_at": utc_now_iso(),
@@ -134,13 +175,16 @@ def write_patch_verdict(
         "patch_sha256": str((manifest or {}).get("sha256") or ""),
         "diffstat": str((manifest or {}).get("diffstat") or ""),
         **({"child_result_sha256": child_result_sha256} if child_result_sha256 else {}),
+        **({"child_cancelled": dict(cancelled)} if cancelled else {}),
         **(observation or {}),
         **(lineage or {}),
     }
     observed = str(verdict.get("observed_outcome") or "")
-    path = art_dir / f"subagent_patch_verdict_{child_task_id}.json"
+    path = None
     artifact_write_failed = False
-    try:
+    try:  # preparing the folder is part of the optional file copy: its failure never skips the custody row
+        art_dir = task_artifact_dir_path(getattr(ctx, "drive_root", "."), parent_task_id, create=True)
+        path = art_dir / f"subagent_patch_verdict_{child_task_id}.json"
         _retain_replaced(path)
         atomic_write_json(path, verdict, trailing_newline=True)
     except Exception:
@@ -178,6 +222,7 @@ def write_patch_verdict(
             **({"target_root": verdict["target_root"]} if verdict["target_root"] else {}),
             # An acceptance names what the check saw; the decision stays the disposition.
             **({"observed_outcome": observed} if observed else {}),
+            **({"git_apply_completion": verdict["git_apply_completion"]} if verdict.get("git_apply_completion") else {}),
             **(lineage or {}),
         })
     except Exception:

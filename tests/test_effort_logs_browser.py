@@ -28,7 +28,8 @@ from ouroboros.llm_attempt import effort_request_facts
 from ouroboros.llm_claudexor import _usage as managed_usage
 from supervisor.events_budget import _handle_llm_usage
 from tests.test_delegated_activity_browser import engine_ui as engine_ui
-from tests.test_subscription_setup_browser import capture
+from tests.test_design_system_gate_browser import open_nav
+from tests.test_subscription_setup_browser import PROFILE_FRAME, capture
 from tests.test_subscription_setup_browser import subscription_ui as subscription_ui
 from tests._usage_store_testing import root as root
 
@@ -100,18 +101,20 @@ def _disclosed(page, selector: str) -> list[str]:
 
 
 def _navigate(page, target: str):
-    if page.viewport_size["width"] < 700:  # The rail is an off-canvas drawer on phones.
-        page.locator('[data-mobile-nav-toggle]:visible').first.click()
-    page.click(f'[data-nav-page="{target}"]')
+    open_nav(page, target)
 
 
 def _open_logs(page):
     _navigate(page, "dashboard")
+    # DESIGN "Navigation": Dashboard is a section; Logs is one of its pages.
+    logs_row = page.locator('[data-dashboard-tab="logs"]')
+    if logs_row.is_visible():
+        logs_row.click()
     page.wait_for_selector('#page-logs', state="visible")
     # Shown, Logs reads its recent history (logs.js): a reloaded page has no task card until that read has landed.
     page.wait_for_function("""() => !document.querySelector('.logs-history-status')?.textContent.includes('Loading')
         && Boolean(document.querySelector('#log-entries .log-task-card'))""")
-    for details in page.locator('#log-entries .log-task-details').all():
+    for details in page.locator('#log-entries .log-task-card').all():
         if details.get_attribute('open') is None:
             details.locator(':scope > summary').click()
 
@@ -133,7 +136,8 @@ def test_effort_facts_render_only_in_logs_live_and_after_reload(engine_ui, root,
     page.set_viewport_size({"width": width, "height": 900})
     running = {task: {"task": {"id": task, "chat_id": 1, "type": "task"}} for task in EXPECTED}
     ctx = SimpleNamespace(RUNNING=running, DRIVE_ROOT=root, bridge=SimpleNamespace(push_log=published.append))
-    page.route_web_socket("**/ws", lambda socket: sockets.append(socket))
+    # The serving socket proves the document's data profile first (gateway/ws.py), or the page drops every frame.
+    page.route_web_socket("**/ws", lambda socket: (sockets.append(socket), socket.send(PROFILE_FRAME)))
     app = Starlette(routes=[Route("/api/logs/{name}", api_logs_tail)])
     app.state.drive_root = root
     with TestClient(app) as client:

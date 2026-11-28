@@ -25,6 +25,7 @@ from ouroboros.configured_subagents import (
     SOURCE_INVALID,
     SOURCE_LEGACY_MIGRATED,
     SOURCE_UNDECIDED,
+    SUBAGENTS_SETTING,
     configured_subagents_fingerprint,
     resolve_configured_subagents,
     resolve_roster_selector,
@@ -86,13 +87,25 @@ def effective_runtime_subagent_settings(settings: Mapping[str, Any]) -> dict[str
     return effective
 
 
+def runtime_subagent_settings(*, settings_reader=None) -> dict[str, Any]:
+    """One catalog view for facts, inspection and selection, with a typed unknown refusal."""
+    from ouroboros.settings_integrity import SettingsDocumentUnknown, runtime_catalog_settings
+
+    try:
+        return effective_runtime_subagent_settings(runtime_catalog_settings(settings_reader=settings_reader))
+    except SettingsDocumentUnknown as exc:
+        raise SubagentSelectionError("subagent_catalog_unknown", f"{SUBAGENTS_SETTING} is unknown: {exc}") from exc
+
+
 def offered_subagents(settings: Mapping[str, Any]) -> ConfiguredSubagentsResolution:
     """The catalog NEW work chooses from (:func:`resolve_configured_subagents`): a valid,
     switched-on catalog with no rows at all offers the Main model as its one base agent —
     with no agent configured, the default model is the base agent. The row is stored id
-    ``main``, Main's model as a catalog row runs it under ``settings`` (route, account pin,
-    processing: ``subscription_install_presets.role_route_binding``) and is never saved. A
-    Main without access offers nothing, as before; a switched-off catalog stays off."""
+    ``main``, Main's model as a catalog row runs it under ``settings`` (route and account pin:
+    ``subscription_install_presets.role_route_binding``) and is never saved. It has no tier of its
+    own: like every row without one, a helper started from it takes its work's (owner 13.11), which
+    is Main's for work that follows Main. A Main without access offers nothing, as before; a
+    switched-off catalog stays off."""
     resolution = resolve_configured_subagents(settings)
     config = resolution.config
     if (config is None or config.items or not config.enabled
@@ -108,8 +121,7 @@ def offered_subagents(settings: Mapping[str, Any]) -> ConfiguredSubagentsResolut
     try:
         offered = make_configured_subagents([ConfiguredSubagent(
             subagent_id="main", recommended_use=PRIMARY_RECOMMENDATION,
-            route=RouteSpec(ROUTE_KIND_API_MODEL, target, pin),
-            processing_preference=binding.get("processing_preference", ""))])
+            route=RouteSpec(ROUTE_KIND_API_MODEL, target, pin))])
     except ValueError:  # a Main the catalog cannot carry offers nothing: the typed empty-list refusal stands
         return resolution
     return dataclass_replace(resolution, config=offered)
@@ -135,11 +147,10 @@ def model_visible_subagent_catalog(settings: Mapping[str, Any]) -> dict[str, Any
     ):
         return {}
 
-    from ouroboros.remote_placement import catalog_facts, placed_on
+    from ouroboros.remote_placement import catalog_facts, row_runs_on
 
     handles = roster_handles(config, settings)
     rows: list[dict[str, Any]] = []
-    placed = ""  # the Remote switch's engine, once a row's new start runs there (``runs_on``)
     for row in config.items:
         # An owner-disabled row keeps its saved configuration and stays
         # editable in Settings; it is simply not offered for a NEW selection.
@@ -158,24 +169,23 @@ def model_visible_subagent_catalog(settings: Mapping[str, Any]) -> dict[str, Any
         }
         if row.route.target_id != handle:  # a bare handle already IS the target
             projected["requested_target" if session else "requested_model"] = row.route.target_id
+        start = row_runs_on(row.subagent_id, row.route, settings, review=row.review_eligible)  # with no request
         if session:
             projected["mutating_access"] = row.access
-            if row.route.credential_profile_id:
+            if row.route.credential_profile_id and "row_account" not in start:  # the pin where it is an account
                 projected["credential_profile_id"] = row.route.credential_profile_id
-        # The review pool is a mark on catalog rows: whether THIS row also
-        # reviews my changes, and — for an api row — how it receives the subject
-        # (``native``: reads with its own tools; ``packet``: the assembled brief).
+        # The review pool is a mark on catalog rows: whether THIS row also reviews my changes, and, for an api row,
+        # how it receives the subject (``native``: reads with its own tools; ``packet``: the assembled brief).
         projected["review_eligible"] = row.review_eligible
         if row.review_eligible and not session:
             projected["delivery"] = row.delivery or "native"
-        if runs_on := placed_on(row.route, settings):
-            projected["runs_on"] = placed = runs_on
+        projected.update(start)  # another computer, the account it asks there, where a review seat sits
         # The row's guidance, verbatim and last; authorship is not recorded here.
         projected["recommended_use"] = row.recommended_use
         rows.append(projected)
     if not rows:
         return {}
-    return {"rows": rows, **(catalog_facts(placed) if placed else {})}
+    return {"rows": rows, **catalog_facts(rows)}
 
 
 def subagents_availability(settings: Mapping[str, Any]) -> str:
@@ -188,14 +198,15 @@ def subagents_availability(settings: Mapping[str, Any]) -> str:
 def current_model_visible_subagent_catalog() -> dict[str, Any]:
     """Read the current normalized settings and return the stable catalog."""
 
-    from ouroboros.config import runtime_settings
     from ouroboros.settings_integrity import effective_subagents_mode
 
+    try:
+        settings = runtime_subagent_settings()
+    except SubagentSelectionError as exc:
+        return {"source": "unknown", "error": exc.detail}
     if effective_subagents_mode() == "off":
         return {}
-    return model_visible_subagent_catalog(
-        effective_runtime_subagent_settings(runtime_settings())
-    )
+    return model_visible_subagent_catalog(settings)
 
 
 _REVIEW_RULES = {
@@ -321,7 +332,8 @@ def review_facts_block(snapshot: Optional[TaskSettingsSnapshot] = None, *,
     ``seat_id`` is the stored row id the records carry. Every row retains its model, effort and delivery.
     ``source`` is ``structured`` (a non-empty pool), ``empty`` (a readable catalog
     with no marked row — a loud, configured fact whose one seat is the Main model reviewing alone,
-    ``main_self_review: true``) or ``error`` (a malformed catalog or a refused migration). A seat without a
+    ``main_self_review: true``), ``error`` (a malformed catalog or a refused migration), or ``unknown``
+    (an unreadable document with no frozen catalog). A seat without a
     catalog row (the Main seat) is named by its ``seat_id``. Stable for the task (cache-marked prefix B).
 
     What every settled review on the install changes — each seat's measured price (``cost_hint``), its
@@ -330,7 +342,7 @@ def review_facts_block(snapshot: Optional[TaskSettingsSnapshot] = None, *,
     the task's recent ledger records (:func:`review_records_block`). These facts never rank seats or
     change routing; a pool without seats appends nothing."""
     from ouroboros import reviewer_slot_config as rs
-    from ouroboros.config import get_runtime_mode, resolve_data_dir, runtime_settings, task_settings_scope
+    from ouroboros.config import get_runtime_mode, resolve_data_dir, task_settings_scope
     from ouroboros.configured_subagents import SUBAGENTS_SETTING, parse_configured_subagents
     from ouroboros.provider_models import model_has_credentials_in_settings
     from ouroboros.review_execution import ReviewRouteKind
@@ -339,15 +351,18 @@ def review_facts_block(snapshot: Optional[TaskSettingsSnapshot] = None, *,
     from ouroboros.runtime_mode_policy import runtime_mode_at_least
 
     with task_settings_scope(snapshot) if snapshot is not None else contextlib.nullcontext():
-        settings = effective_runtime_subagent_settings(runtime_settings())
-        state = rs.review_pool_state(settings.get(SUBAGENTS_SETTING))
+        try:
+            settings = runtime_subagent_settings()
+            state = rs.review_pool_state(settings.get(SUBAGENTS_SETTING))
+        except SubagentSelectionError as exc:
+            settings, state = {}, {"state": "unknown", "error": exc.detail}
         source, error = state["state"], state["error"]
         pool: list[dict[str, Any]] = []
         activity: list[dict[str, Any]] = []
         slots: list[Any] = []
         without_credentials: list[str] = []
         recent = rs.reviewer_slot_last_executions()
-        if source != "error":
+        if source not in {"error", "unknown"}:
             try:
                 raw = settings.get(SUBAGENTS_SETTING)
                 roster = parse_configured_subagents(raw) if str(raw or "").strip() else None
@@ -382,7 +397,7 @@ def review_facts_block(snapshot: Optional[TaskSettingsSnapshot] = None, *,
                 seat["measured"] = measured
         # No marked row: the seats built are the one Main seat (``review_pool_slots``).
         main_alone = state["state"] == "empty" and bool(slots)
-        migration = _review_migration_facts(settings)
+        migration = _review_migration_facts(settings) if source != "unknown" else {}
         if migration.get("error") and source != "error":
             source, error = "error", migration["error"]
         unanswerable = source == "structured" and coupling_unanswerable(slots)
@@ -434,6 +449,9 @@ def subagent_catalog_section(catalog: Mapping[str, Any]) -> str:
     from ouroboros.section_floor import HostSection
 
     heading = "## Available subagents\n\n"
+    if catalog.get("error"):
+        return HostSection("subagents", heading + json.dumps(catalog, ensure_ascii=False),
+                           heading + f"source={catalog.get('source')}; {catalog['error']}")
     rows = [f"- {row.get('subagent_id', '?')}: {row.get('route_class', '?')}, effort {row.get('effort', '?')}"
             + (", reviews" if row.get("review_eligible") else "")
             + ("\n  recommended_use: " + row["recommended_use"] if row.get("recommended_use") else "")
@@ -455,22 +473,35 @@ def cognitive_route_billing_basis(
 ) -> tuple[str, str]:
     """Return ``(route_label, billing_basis)`` with ``billing_basis`` in
     ``subscription | measured | unknown`` (``reviewer_slot_config.review_cost_facts`` style,
-    never a price table)."""
+    never a price table).
+
+    An explicit ``cost`` is the caller's own receipt and is taken as given (a reported
+    zero included). Without one, only the last accepted call in ``ctx._accumulated_usage``
+    says ``measured``, for the route it answered on: ``_last_round_cache_usage`` is that
+    call's own cost, read through the ``reported_review_cost`` predicate reviewer seats use
+    (the cumulative's amount and flags describe other calls and routes). Its route is what
+    its own ``_last_llm_call_meta`` requested (configured id and locality; providers and
+    spellings share the served name), matched exactly while ``accepted_call`` gives that
+    record the call's id: a later unusable reply moves it and accepts nothing, a raised
+    send changes neither.
+    """
+    from ouroboros.primary_route_observation import accepted_call
+    from ouroboros.review_records import reported_review_cost
     from ouroboros.reviewer_slot_config import review_cost_facts
 
-    raw = str(route_model or "").strip()
-    local = bool(use_local or raw.endswith(" (local)"))
-    base = raw[: -len(" (local)")].strip() if raw.endswith(" (local)") else raw
+    def route(model: Any, local: Any) -> tuple[str, bool]:  # a display " (local)" suffix is locality, not id
+        raw = str(model or "").strip()
+        suffixed = raw.endswith(" (local)")
+        return (raw[: -len(" (local)")].strip() if suffixed else raw), bool(local or suffixed)
+
+    base, local = route(route_model, use_local)
     route_label = (f"{base} (local)" if local and base else base) or "unknown"
-    observed = cost
-    if observed is None and ctx is not None:
-        usage = getattr(ctx, "_accumulated_usage", None)
-        if isinstance(usage, Mapping):
-            last_meta = usage.get("_last_llm_call_meta")
-            last_model = str(last_meta.get("model") or "").strip() if isinstance(last_meta, Mapping) else ""
-            raw_cost = usage.get("cost")
-            if last_model and last_model in {raw, base, route_label} and isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool):
-                observed = raw_cost
+    observed, usage = cost, getattr(ctx, "_accumulated_usage", None)
+    if observed is None and isinstance(usage, Mapping):
+        meta = usage.get("_last_llm_call_meta")
+        call = accepted_call(usage, (usage.get("_last_round_cache_usage") or {}).get("round"))
+        if call.get("llm_call_id") and base and route(meta.get("model"), meta.get("use_local")) == (base, local):
+            observed = reported_review_cost(call)
     return route_label, str(review_cost_facts(observed, model=route_label)["cost_kind"])
 
 
@@ -559,7 +590,7 @@ def apply_task_start_settings() -> TaskSettingsSnapshot:
     try:
         with SETTINGS_ENV_LOCK:
             effective, _changed, _keys = apply_runtime_provider_defaults(
-                config.load_settings_lock_held(_settings_lock_held=fd is not None))
+                config.load_settings_lock_held(_settings_lock_held=fd is not None, strict=True))
             projected = dict(os.environ)
             config.apply_settings_to_env(effective, environ=projected)
             snapshot = task_settings_snapshot(effective, projected)
@@ -577,10 +608,15 @@ def apply_task_start_settings_or_disclose(task_id: str, emit_live_log: Any) -> T
     configuration with nobody told. The task itself stays runnable
     (fail-open), but the breakage becomes a visible live-log fact.
 
-    The common corruption case is probed explicitly: ``load_settings`` falls
-    back to defaults+env on an unreadable or malformed settings.json instead
-    of raising, which would keep exactly the silence this wrapper exists to
-    break. A MISSING file is legitimate (defaults-only install), not a fault.
+    Admission reads strictly under the settings lock: an unreadable or malformed
+    document never freezes defaults. A MISSING file is a legitimate defaults-only
+    install, not a fault.
+
+    The catalog rides no environment: the previous view keeps a variable the
+    environment still carries (an operator's, or an earlier projection's), else it
+    holds no catalog and its readers read the document strictly
+    (``settings_integrity.runtime_catalog_settings``) — never the shipped blank,
+    which reads as no catalog configured.
     """
     from ouroboros.settings_integrity import task_settings_snapshot
 
@@ -590,16 +626,11 @@ def apply_task_start_settings_or_disclose(task_id: str, emit_live_log: Any) -> T
         previous_env = dict(os.environ)
     previous_settings = dict(SETTINGS_DEFAULTS)
     previous_settings.update({key: previous_env.get(key, "") for key in settings_env_keys()})
+    previous_settings.pop(SUBAGENTS_SETTING)
+    if SUBAGENTS_SETTING in previous_env:
+        previous_settings[SUBAGENTS_SETTING] = previous_env[SUBAGENTS_SETTING]
     previous = task_settings_snapshot(previous_settings, previous_env)
     try:
-        from ouroboros import config as _config
-
-        try:
-            raw_settings_text = _config.SETTINGS_PATH.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            raw_settings_text = None
-        if raw_settings_text is not None:
-            json.loads(raw_settings_text)
         return apply_task_start_settings()
     except Exception as exc:
         import logging
@@ -715,9 +746,16 @@ def select_subagent_snapshot(
     legacy_model_lane_supplied: bool = False,
     legacy_executor_supplied: bool = False,
     access: Optional[str] = None,
+    work_tier: Optional[str] = None,
 ) -> tuple[dict[str, Any], bool]:
     """Resolve one row and return ``(immutable_snapshot, used_legacy_seam)``.
 
+    ``work_tier`` is the starting work's tier (``supervisor_route.work_tier``: its carrier, else Main's or the
+    default by its role): a row without a tier of its own runs on it from this start (owner 13.11), a resolved
+    ``""`` included, a row with one keeps its own, and a started helper never changes afterwards. ``None``
+    (unknown or unreadable) keeps the row's own resolution. It rides beside the row's identity as
+    ``work_processing`` (only where it differs), so the row's history and statistics
+    (``subagent_history.execution_identity``) stay the row's own.
     The snapshot is JSON-only so the queue/result stores can copy it losslessly.
     Availability is deliberately not embedded here: saved intent is immutable;
     dispatch/start records its dated live observation in a separate task field.
@@ -766,6 +804,7 @@ def select_subagent_snapshot(
         row = matches[0]
         used_legacy = True
 
+    own_tier = resolve_processing_preference(override=row.processing_preference or None, settings=dict(settings))
     return validate_subagent_snapshot({
         "schema": 1,
         "selected_subagent_id": row.subagent_id,
@@ -776,11 +815,21 @@ def select_subagent_snapshot(
             row.route, api_kind="api_model", pin_key="credential_profile_id"
         ),
         "effort": row.effort,
-        "processing_preference": resolve_processing_preference(
-            override=row.processing_preference or None, settings=dict(settings)),
+        "processing_preference": own_tier,
+        **({"work_processing": work_tier}
+           if work_tier is not None and not row.processing_preference and work_tier != own_tier else {}),
         **({"access": row.access} if row.route.is_session else {}),
         "selected_at": utc_now_iso(),
     }, access=access), used_legacy
+
+
+def run_processing(snapshot: Any) -> str:
+    """What a helper's run asks for: the work's tier a row without one took (``work_processing``), else the row's
+    own. The row's own stays its identity (history, statistics); this is the run's request only. A present
+    ``work_processing`` answers even empty: a continued run that asked for no tier keeps asking for none."""
+    snapshot = snapshot if isinstance(snapshot, dict) else {}
+    key = "work_processing" if "work_processing" in snapshot else "processing_preference"
+    return str(snapshot.get(key) or "")
 
 
 def validate_subagent_snapshot(raw: Any, *, access: Optional[str] = None) -> dict[str, Any]:
@@ -814,12 +863,14 @@ def validate_subagent_snapshot(raw: Any, *, access: Optional[str] = None) -> dic
     if kind == "agent_session" and access in SESSION_ACCESS_LOWERING:
         if access == "readonly" or captured_access == "full":
             snapshot["access"] = access
-    from ouroboros.model_slots import normalize_processing_preference
+    from ouroboros.model_slots import normalize_call_tier
 
     try:
-        # An old durable snapshot captures legacy behavior, never today's global setting.
-        snapshot["processing_preference"] = normalize_processing_preference(
-            snapshot.get("processing_preference"))
+        # An old durable snapshot captures legacy behavior, never today's global setting; a captured work tier
+        # (Ultrafast included) stays as captured, beside the row's own.
+        snapshot["processing_preference"] = normalize_call_tier(snapshot.get("processing_preference"))
+        if "work_processing" in snapshot:
+            snapshot["work_processing"] = normalize_call_tier(snapshot.get("work_processing"))
     except ValueError as exc:
         raise SubagentSelectionError("subagent_snapshot_invalid", str(exc)) from exc
     return snapshot
@@ -1012,9 +1063,7 @@ def current_subagent_alternatives(exclude_id: str = "") -> list[dict[str, Any]]:
     """Project the current saved choices without ranking or probing them."""
 
     try:
-        from ouroboros.config import runtime_settings
-
-        settings = effective_runtime_subagent_settings(runtime_settings())
+        settings = runtime_subagent_settings()
         resolution = resolve_configured_subagents(settings)
         config = resolution.config
         if config is None or not config.enabled:
@@ -1078,6 +1127,7 @@ def prepare_delegate_start_actor(
 
     from ouroboros import delegate_custody as custody
     from ouroboros.delegate_shared import _fail
+    from ouroboros.delegate_start_claims import computer_start_facts as _computer_start_facts
     selection = dict(_EXACT_START_SELECTION.get() or {})
     selected_snapshot = selection.get("snapshot")
     if recovering:
@@ -1120,14 +1170,17 @@ def prepare_delegate_start_actor(
         "route": route,
         "access": snapshot.get("access", "workspace_write"),
         "selected_subagent_id": selected_id,
-        "processing_preference": str(snapshot.get("processing_preference") or ""),
+        "processing_preference": run_processing(snapshot),  # what this run asks for, not the row's identity
         "config_fingerprint": config_fingerprint,
         "work_order_fingerprint": work_order_fingerprint,
         "authority_fingerprint": authority_fingerprint,
         "compiled_work_order": bool(selection.get("compiled_work_order")),
-        # The row's pin ("" = Auto) stays the receipt identity; the decided level is the fact.
+        # The row's pin ("" = Auto) and its own tier stay the receipt identity; the decided level and the run's
+        # tier (a work's, inherited) are the facts.
         "row_effort": str(snapshot.get("effort") or ""),
+        "row_processing": str(snapshot.get("processing_preference") or ""),
         "effort_fact": dict(fact),
+        **_computer_start_facts(snapshot, selection),
     }, None
 
 
@@ -1202,9 +1255,7 @@ def exact_start(ctx: Any, prompt: str, spec: Optional[dict[str, Any]] = None) ->
     effort_request = options.pop("effort", None)
     effort_choice = options.pop("effort_fact", None)
     compiled_work_order = bool(options.pop("compiled_work_order", False))
-    canonical_work_order_fingerprint = str(
-        options.pop("work_order_fingerprint", "") or ""
-    ).strip()
+    canonical_work_order_fingerprint = str(options.pop("work_order_fingerprint", "") or "").strip()
     coordination_context = str(options.pop("_coordination_context", "") or "")
     work_order_source_request = options.pop("work_order_source_request", None)
     access = options.pop("access", None)
@@ -1216,17 +1267,17 @@ def exact_start(ctx: Any, prompt: str, spec: Optional[dict[str, Any]] = None) ->
         if str(options.get("retry_of") or "").strip() and (
             selected_id or selected_snapshot is not None or access is not None
             or options.get("mode") is not None or options.get("override_plan_readiness") is not None
-            or options.get("workspace") is not None or options.get("attachment_paths") is not None
-            or options.get("attachment_import") is not None or options.get("input_files") is not None
+            or any(options.get(key) is not None for key in (
+                "workspace", "attachment_paths", "attachment_import", "input_files", "knowledge_notes", "computer", "computer_confirmation"))
         ):
             raise SubagentSelectionError(
                 "retry_selector_conflict",
                 "retry_of replays its already-bound immutable route and cannot accept a new "
                 "subagent selector or access choice.",
             )
-        if selected_id and selected_snapshot is not None:
+        if selected_snapshot is not None and (selected_id or any(options.get(key) is not None for key in ("computer", "computer_confirmation"))):
             raise SubagentSelectionError(
-                "subagent_selector_conflict", "subagent_id cannot be combined with a snapshot."
+                "subagent_selector_conflict", "A captured snapshot does not take a new subagent_id or computer."
             )
         if not str(options.get("retry_of") or "").strip() and not selected_id and selected_snapshot is None:
             raise SubagentSelectionError(
@@ -1234,14 +1285,24 @@ def exact_start(ctx: Any, prompt: str, spec: Optional[dict[str, Any]] = None) ->
                 "A fresh delegated start requires subagent_id; only retry_of replays without it.",
             )
         if selected_id:
-            from ouroboros.config import runtime_settings
+            from ouroboros.supervisor_route import work_tier
 
+            # A fresh helper without a tier of its own takes the work's, Main's included (owner 13.11); a
+            # continuation keeps the tier its session was captured with.
+            live_settings = runtime_subagent_settings()
             selected_snapshot, _legacy = select_subagent_snapshot(
-                effective_runtime_subagent_settings(runtime_settings()),
-                subagent_id=selected_id,
+                live_settings, subagent_id=selected_id, work_tier=work_tier(ctx, live_settings),
             )
-            from ouroboros.remote_placement import place_delegated  # the Remote switch; a continuation, its predecessor
-            selected_snapshot = place_delegated(ctx, selected_snapshot, options.get("continue_from"))
+            if str(options.get("continue_from") or "").strip():
+                from ouroboros.delegate_continuation import inherited_processing
+
+                captured = inherited_processing(ctx, options["continue_from"])
+                if captured is not None:
+                    selected_snapshot = {**selected_snapshot, "work_processing": captured}
+            from ouroboros.delegate_start_claims import place_start  # where it runs; a continuation, its predecessor
+            selected_snapshot, refused = place_start(ctx, selected_snapshot, options, request={**(spec or {}), "prompt": prompt})
+            if refused is not None:
+                return refused
         if selected_snapshot is not None:
             from ouroboros.delegate_plan import inherited_mode
 
@@ -1271,11 +1332,35 @@ def exact_start(ctx: Any, prompt: str, spec: Optional[dict[str, Any]] = None) ->
             raise SubagentSelectionError(exc.code, exc.detail) from exc
         from ouroboros.delegate_readonly_inputs import InputSelectionError, resolve_selection, selection_entries
 
-        try:  # every selected file is checked as read_file checks it, before the daemon is touched
+        try:  # ordinary sources are checked before the daemon; compare range trees once during retention
             if entries := selection_entries(options.get("input_files")):
                 resolve_selection(ctx, entries)
         except InputSelectionError as exc:
             raise SubagentSelectionError(exc.code, exc.detail, {"input_files": exc.results}) from exc
+        from ouroboros.subagent_work_order import NAMED_NOTES, NamedNoteError, prepare_named_notes
+
+        initial = bool(options.pop("_initial_bootstrap", False))
+        selected = options.pop(NAMED_NOTES, None)
+        named_feedback, named_selection = [], ("", None)
+        try:  # invalid/denied selection must not reach startup; a retry has only the original envelope
+            if not retry_token:
+                admitted = (selected is None and compiled_work_order and not selected_id
+                            and isinstance(bootstrap, dict) and not options.get("continue_from"))
+                if admitted:
+                    selected = (getattr(ctx, "task_metadata", None) or {}).get(NAMED_NOTES)
+                    if selected is not None and not initial:
+                        first = _before_first_work_order_start(ctx, bootstrap)
+                        if first is None and selected != []:
+                            raise SubagentSelectionError(
+                                "initial_invocation_unknown",
+                                "The initial invocation could not be read, so the saved knowledge notes cannot "
+                                "be applied or omitted reliably. Reconcile that custody; no new start was sent.")
+                        if first is not True:
+                            selected = None
+                named_selection, named_feedback = prepare_named_notes(ctx, selected, admitted=admitted)
+        except NamedNoteError as exc:
+            status = "invalid" if exc.code == "knowledge_notes_invalid" else "unresolved"
+            raise SubagentSelectionError(exc.code, exc.detail, {"knowledge_notes": status}) from exc
     except SubagentSelectionError as exc:
         from ouroboros.delegate_shared import _fail
 
@@ -1283,12 +1368,13 @@ def exact_start(ctx: Any, prompt: str, spec: Optional[dict[str, Any]] = None) ->
         from ouroboros.delegate_evidence import record_start_blocked
 
         record_start_blocked(ctx, str(getattr(ctx, "task_id", "") or ""), exc.code)
-        facts = {**exc.facts, **({"definitely_unrun": True} if "input_files" in exc.facts else {})}
+        facts = {**exc.facts, **({"definitely_unrun": True} if {"input_files", "knowledge_notes"} & set(exc.facts)
+                                 else {})}
         return _replace_tool_result(_fail("delegate_start", exc.code, exc.detail, **facts),
                                     meta_updates={"operation_outcome": "completed_no_effect"})
 
     token = _EXACT_START_SELECTION.set({
-        "snapshot": selected_snapshot,
+        "snapshot": selected_snapshot, "computer_choice": options.pop("_computer_choice", None),
         "compiled_work_order": compiled_work_order,
         "effort_fact": effort_choice,
     })
@@ -1303,7 +1389,7 @@ def exact_start(ctx: Any, prompt: str, spec: Optional[dict[str, Any]] = None) ->
             _canonical_work_order_fingerprint=canonical_work_order_fingerprint,
             _work_order_source_request=work_order_source_request,
             _coordination_context=coordination_context,
-            _initial_bootstrap=bool(options.pop("_initial_bootstrap", False)),
+            _initial_bootstrap=initial, **({"_named_notes": named_selection} if named_selection[1] else {}),
             **{key: options.pop(key) for key in (
                 "directory_strategy", "scope_paths", "continue_from", "continue_carrier", "mode",
                 "override_plan_readiness", "_plan_answers", "workspace", "attachment_paths", "_document_intent",
@@ -1328,6 +1414,8 @@ def exact_start(ctx: Any, prompt: str, spec: Optional[dict[str, Any]] = None) ->
             payload["work_order_source_request"] = dict(work_order_source_request)
         if retry_token and coordination_context:
             payload["coordination_text"] = "not sent: retry_of replays the recorded request unchanged"
+        if named_feedback:  # spellings of knowledge_notes that meant the same, said the house way (arg_feedback)
+            payload["note"] = "\n".join([*filter(None, [payload.get("note")]), *named_feedback])
         return _replace_tool_result(
             result, text=json.dumps(payload, ensure_ascii=False, indent=2))
     except SubagentSelectionError as exc:
@@ -1374,6 +1462,20 @@ def _leaf_effort_choice(ctx: Any, snapshot: Any, request: Any, choice: Any, retr
         model_named=model_named_effort(RouteSpec(str(route.get("kind") or ""), str(route.get("target_id") or ""))),
         binds=effort_range_binds(getattr(ctx, "task_metadata", None)), rng=live_effort_range())
     return effort_fact(requested, level, source)
+
+
+def _before_first_work_order_start(ctx: Any, bootstrap: dict) -> bool | None:
+    """Check this assignment's custody, including pending claims; unreadable custody is unknown."""
+    from ouroboros.delegate_bootstrap_identity import initial_receipt
+    from ouroboros.store import StoreError
+
+    if bootstrap.get("initial_invocation_id"):
+        return False
+    try:
+        # Observe custody, without changing the startup projection or claiming the automatic slot.
+        return not initial_receipt(ctx, dict(bootstrap))
+    except (OSError, ValueError, StoreError):
+        return None
 
 
 def _mark_actor_physical_start(ctx: Any, result: "ToolResult") -> None:

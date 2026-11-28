@@ -34,7 +34,8 @@ import scripts.run_external_review as wrapper
 drive, outcomes, attach = sys.argv[1], json.loads(sys.argv[2]), sys.argv[3] == "attach"
 sends = []
 
-def post(url, *, headers, json, timeout):
+def post(url, *, headers, json, timeout, follow_redirects):
+    assert follow_redirects is False
     sends.append({"url": url, "headers": headers, "payload": json, "timeout": timeout})
     outcome, request = outcomes[len(sends) - 1], httpx.Request("POST", url)
     if "raise" in outcome:

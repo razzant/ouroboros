@@ -134,7 +134,7 @@ test('fields are labelled Source and wide Model, then Account, Effort and Access
     const labels = [...grid.matchAll(/class="ui-field available-subagent-field[^"]*">(\w[\w ]*?) </g)].map((m) => m[1]);
     assert.deepEqual(labels, ['Source', 'Model', 'Account', 'Reasoning effort', 'Access']);
     assert.match(grid, /available-subagent-field-model">Model /);
-    assert.match(grid, /<option value="full" selected>Full system access<\/option><option value="workspace_write">Working files<\/option>/);
+    assert.match(grid, /<option value="full" selected>Full system access<\/option><option value="workspace_write">Workspace write<\/option>/);
     assert.match(grid, />koshak \(not checked\)</, 'the labelled field names the account alone and keeps the saved pin');
     const order = ['available-subagent-route', 'available-subagent-purpose', 'data-subagent-meta', 'data-processing-details', 'data-subagent-details']
         .map((marker) => html.indexOf(marker));
@@ -149,7 +149,11 @@ test('Details & history keeps review cost, both histories, the stored spelling, 
     const html = availableSubagentRowMarkup(api({ review_eligible: true, minted_from: 'factory_default' }), state, 0);
     const details = html.slice(html.indexOf('data-subagent-details'));
     assert.match(details, /<summary>Details &amp; history<\/summary>/);
-    assert.match(details, /<dt>Review cost<\/dt><dd data-subagent-review-facts>price appears after saving<\/dd>/);
+    assert.match(details, /<div hidden><dt>Review cost<\/dt><dd data-subagent-review-facts><\/dd><\/div>/, 'unsaved: no cost is promised');
+    const measured = new Map([[JSON.stringify([ROUTE_KIND_API_MODEL, 'openai::gpt-x', '']),
+        { usd_per_review: 0.5, basis: 'observed_reviews', reviews: 1, low: 0.5, high: 0.5 }]]);
+    assert.match(availableSubagentRowMarkup(api({ review_eligible: true }), { ...state, reviewCosts: measured }, 0),
+        /<div><dt>Review cost<\/dt><dd data-subagent-review-facts>≈\$0\.50 per review \(1 measured\)<\/dd><\/div>/);
     assert.match(details, /<div data-subagent-last-review><dt>Last review<\/dt><dd>API model · gpt-x · record rev_9<\/dd>/);
     assert.match(details, /<div hidden data-subagent-last-task><dt>Last task run<\/dt>/, 'no receipt, nothing claimed');
     assert.match(details, /<dt>Stored as<\/dt><dd>openai::gpt-x<\/dd>/);

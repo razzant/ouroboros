@@ -7,11 +7,12 @@ automatic retry or an application stop costs at most the work since the last
 boundary instead of the whole line of thought:
 
 - ``ready`` — incorporated owner/peer mail and context changes, before the
-  model call (skipped when nothing changed since the last save);
+  model call (skipped only when its signature, the round number included,
+  equals the last save's: a repeat within one round);
 - ``pre_effect`` — the accepted assistant message and its tool batch, before
   the first tool: a write failure HOLDS the batch visibly (typed, interruptible
   by the task's own Stop/Panic/deadline); no unrecorded effect starts;
-- ``post_batch`` — the completed batch and its results;
+- ``post_batch`` — a completed batch's results, or a spent continuing no-tool round (``budget_tail="no_tool"``);
 - ``candidate`` — a no-tool answer published as the delivery candidate, before
   its review or delivery;
 - ``resumed`` — an exact Resume's restored continuation and its budget tail,
@@ -109,31 +110,27 @@ def _root(ctx: Any) -> pathlib.Path:
 
 
 def _signature(limit_ctx: Any) -> tuple:
-    messages = limit_ctx.messages or []
-    last = messages[-1] if messages else None
-    tail = hashlib.sha256(repr(last).encode("utf-8", "replace")).hexdigest() if last is not None else ""
-    ctx = getattr(getattr(limit_ctx, "tools", None), "_ctx", None)
-    candidate = getattr(ctx, "_delivery_candidate", None)
-    return (int(getattr(ctx, "task_attempt", 1) or 1), int(limit_ctx.round_idx), id(messages), len(messages),
-            tail, len(limit_ctx.owner_msg_seen or ()), getattr(candidate, "revision", None))
+    from ouroboros.loop_output_exhaustion import RECORD_KEYS
+    messages, ctx = limit_ctx.messages or [], getattr(getattr(limit_ctx, "tools", None), "_ctx", None)
+    tail = hashlib.sha256(repr(messages[-1]).encode("utf-8", "replace")).hexdigest() if messages and messages[-1] is not None else ""
+    usage = getattr(limit_ctx, "accumulated_usage", None)
+    recovery = json.dumps([usage.get(key) for key in RECORD_KEYS], sort_keys=True, default=repr) if isinstance(usage, dict) else ""
+    return (int(getattr(ctx, "task_attempt", 1) or 1), int(limit_ctx.round_idx), id(messages), len(messages), tail,
+            len(limit_ctx.owner_msg_seen or ()), getattr(getattr(ctx, "_delivery_candidate", None), "revision", None), recovery)
 
 
 def save_round(limit_ctx: Any, boundary: str) -> bool:
-    """Replace this attempt's working checkpoint with the loop's state NOW.
-
-    Returns False when an unchanged ``ready`` state was skipped. Raises on a
-    write failure; the caller decides whether that holds (``pre_effect``) or is
-    retried at the next boundary.
-    """
+    """Replace this attempt's checkpoint; return False for an unchanged ``ready``
+    state or no durable root. Write failures propagate to the caller."""
     if boundary not in BOUNDARIES:
         raise ValueError(f"unknown working checkpoint boundary: {boundary!r}")
     ctx = getattr(getattr(limit_ctx, "tools", None), "_ctx", None)
-    if boundary == "pre_effect" and ctx is not None:  # what the batch may say is recorded before any of it runs
-        from ouroboros.place_reply import note_possible_sends
-        note_possible_sends(ctx, getattr(limit_ctx, "llm_trace", None), limit_ctx.messages)
-    if ctx is None or not str(getattr(ctx, "task_id", "") or "") or not (
-            getattr(ctx, "budget_drive_root", None) or getattr(ctx, "drive_root", None)) or not _root(ctx).is_dir():
-        return False  # no durable task root: nothing here could be recovered from it
+    if not getattr(ctx, "task_id", None) or not (getattr(ctx, "budget_drive_root", None) or getattr(ctx, "drive_root", None)):
+        return False
+    if not (root := _root(ctx)).is_dir():
+        if getattr(ctx, "_working_checkpoint_seq", 0):
+            raise FileNotFoundError(f"Working checkpoint root unavailable: {root}")
+        return False  # no durable root was available and this attempt has never saved
     if boundary == "ready" and getattr(ctx, "_working_checkpoint_signature", None) == _signature(limit_ctx):
         return False
     _write(ctx, limit_ctx, boundary)
@@ -149,12 +146,12 @@ def save_resumed(tools: Any, state: Dict[str, Any], messages: list, trace: dict,
     """
     from types import SimpleNamespace
 
+    resume_point = state.get("resume_point") or {}
     _write(tools._ctx, SimpleNamespace(
         tools=tools, messages=messages, llm_trace=trace, accumulated_usage=usage, owner_msg_seen=seen,
         round_idx=int(state["round_idx"]), tool_schemas=state["tool_schemas"],
-        budget_tail=str((state.get("resume_point") or {}).get("budget_tail") or "tool"),
-        context_model_role=str(state.get("context_model_role") or ""),
-        context_start=state.get("context_start")), RESUMED)
+        budget_tail=str(resume_point.get("budget_tail") or "tool")),
+        "candidate" if resume_point.get("phase") == "candidate" else RESUMED, resumed_from=state)
 
 
 def _shared_element(ctx: Any, element: Any) -> Optional[bytes]:
@@ -217,9 +214,9 @@ def _list_working_parts(ctx: Any, parts: Dict[str, bytes]) -> int:
 
 
 def _encode_working(ctx: Any, state: Dict[str, Any], encode: Any) -> tuple:
-    """``(file bytes, whole bytes, parts written)``: the wrapper over a skeleton whose shareable
-    elements are CAS parts (written and listed before the file replaces the previous state), or
-    the whole state as before when nothing is shareable."""
+    """``(file bytes, whole bytes, parts written)``: the wrapper over a skeleton whose shareable elements are CAS parts
+    (written and listed before the file replaces the previous state), or the whole state as before when nothing is
+    shareable. The whole's length is its segments' (a repeated part at each place), never a hash of the whole state."""
     from ouroboros.shared_values import tokenize
 
     tokenized = tokenize(state, encode, part_bytes=lambda element: _shared_element(ctx, element))
@@ -228,10 +225,11 @@ def _encode_working(ctx: Any, state: Dict[str, Any], encode: Any) -> tuple:
         return data, len(data), 0
     written = _list_working_parts(ctx, tokenized.parts)
     data = encode({"format": WORKING_SHARED_FORMAT, "state": None}).replace(b"null", tokenized.skeleton, 1)
-    return data, tokenized.whole_digest()[1], written
+    return data, sum(map(len, tokenized.segments())), written
 
 
-def _write(ctx: Any, limit_ctx: Any, boundary: str, *, model_call: Any = None) -> None:
+def _write(ctx: Any, limit_ctx: Any, boundary: str, *, model_call: Any = None,
+           resumed_from: Optional[Dict[str, Any]] = None) -> None:
     from ouroboros.budget_pause import pending_tool_call_ids
     from ouroboros.owner_wait import continuation_state
     from ouroboros.utils import utc_now_iso, write_bytes_atomic
@@ -245,22 +243,30 @@ def _write(ctx: Any, limit_ctx: Any, boundary: str, *, model_call: Any = None) -
         {key: value for key, value in usage.items() if key not in _TRANSIENT_USAGE},
         int(limit_ctx.round_idx), list(limit_ctx.tool_schemas or []), set(limit_ctx.owner_msg_seen or ()))
     if model_call is not None:  # a provisional alternative can checkpoint before route adoption
-        from ouroboros.route_choice import after_fallback
+        from ouroboros.lead_fact import fallback_trial_choice
 
         state["messages"] = model_call.messages
+        state["tool_schemas"] = list(model_call.tool_schemas or [])
+        role = model_call.model_role or state["context_model_role"]
         state["route"].update(active_model=model_call.active_model, active_model_override=model_call.active_model,
                               active_use_local=model_call.active_use_local, active_use_local_override=model_call.active_use_local,
-                              active_context_mode=model_call.active_context_mode, active_role_override=model_call.model_role,
-                              route_choice=after_fallback(ctx, not str(model_call.model_role or "").startswith("fallback:")))
-        state["context_model_role"] = model_call.model_role or state["context_model_role"]
-    if boundary == RESUMED:  # written before the rebind: the plan is still the new worker's
-        state["context_model_role"] = limit_ctx.context_model_role
+                              active_context_mode=model_call.active_context_mode, active_role_override=role)
+        state["context_model_role"] = role
+        if (primary := getattr(model_call, "fallback_is_primary", None)) is not None:
+            failure = model_call.fallback_entry_failure or {}
+            state["route"].update(route_choice=fallback_trial_choice(ctx, model_call), _route_facts_pending="",
+                                  _lead_role=role, _lead_cause=failure.get("failure_code") or "configured fallback",
+                                  _lead_return_from=None, _lead_episode=None)
+            if not primary:
+                state["route"]["route_wait_on_primary"] = False
+    if resumed_from is not None:  # before rebind on either Resume boundary; the plan is still the new worker's
         from ouroboros.context_fit import carried_start
 
-        state["context_start"] = list(carried_start(limit_ctx.context_start))  # the source's start, or unknown
+        state["context_model_role"] = str(resumed_from.get("context_model_role") or "")
+        state["context_start"] = list(carried_start(resumed_from.get("context_start")))  # source's start, or unknown
     state["working"] = {"boundary": boundary, "seq": seq, "saved_at": utc_now_iso(),
                         "budget_tail": getattr(limit_ctx, "budget_tail", "tool"),
-                        "pending_tool_call_ids": pending_tool_call_ids(limit_ctx.messages)}
+                        "pending_tool_call_ids": pending_tool_call_ids(state["messages"])}
     degraded: List[str] = []
 
     def opaque(value: Any) -> Dict[str, str]:
@@ -282,6 +288,7 @@ def _write(ctx: Any, limit_ctx: Any, boundary: str, *, model_call: Any = None) -
                                        create=True), data)
     written = time.perf_counter()
     ctx._working_checkpoint_seq, ctx._working_checkpoint_signature = seq, signature
+    ctx._working_checkpoint_trial = getattr(model_call, "fallback_is_primary", None) is not None  # a trial's claim
     stats = usage.setdefault("working_checkpoint", {"saves": 0, "max_bytes": 0, "encode_ms": 0.0, "write_ms": 0.0,
                                                     "parts_written": 0})
     stats.update(saves=stats["saves"] + 1, last_bytes=len(data), max_bytes=max(stats["max_bytes"], len(data)),
@@ -300,36 +307,46 @@ def save_or_log(limit_ctx: Any, boundary: str) -> bool:
         return False
 
 
-def save_before_effects(limit_ctx: Any) -> None:
-    """The pre-effect boundary: no tool of this batch starts until its state is saved."""
+def save_before_effects(limit_ctx: Any, boundary: str = "pre_effect") -> None:
+    """A gating boundary: what follows it (a tool of this batch; a cut batch's update and next request after its
+    ``post_batch``) waits on the typed hold until its state is saved. A task with no durable root saves nothing."""
     from ouroboros.budget_pause import _hold_until
 
     ctx = limit_ctx.tools._ctx
     _hold_until(ctx, limit_ctx.accumulated_usage, HOLD_UNWRITABLE,
-                lambda: save_round(limit_ctx, "pre_effect"), rail="working_checkpoint")
+                lambda: save_round(limit_ctx, boundary), rail="working_checkpoint")
 
 
 @contextlib.contextmanager
 def model_call_scope(limit_ctx: Any):
-    """Bind the loop's existing checkpoint writer for write-ahead call allowances."""
+    """Bind the loop's existing checkpoint writer for write-ahead call allowances, and the work's own note for a
+    send of this call that waits in the install's model queue (``model_concurrency.slot_wait_notes``)."""
+    from ouroboros.loop_transport import SLOT_WAITED_KEY, slot_wait_note
+    from ouroboros.model_concurrency import slot_wait_notes
+
+    emit = getattr(getattr(getattr(limit_ctx, "tools", None), "_ctx", None), "emit_progress_fn", None)
+    usage = getattr(limit_ctx, "accumulated_usage", None)
+    if isinstance(usage, dict):
+        usage.setdefault(SLOT_WAITED_KEY, 0.0)  # the key exists before a send thread adds to it: no thread but this adds a key
     token = _MODEL_CALL.set(limit_ctx)
     try:
-        yield
+        with slot_wait_notes(slot_wait_note(emit, usage)):
+            yield
     finally:
         _MODEL_CALL.reset(token)
 
 
-def save_model_call(*, model_call: Any = None) -> None:
+def save_model_call(*, model_call: Any = None, trial_only: bool = False) -> None:
     """Usage-only transition: bypass ready's cognition signature, hold on write failure.
 
-    The accepted-response checkpoint later replaces this ready state. Until then
-    recovery sees an unconfirmed dispatch, even if the live receiver got an answer.
-    Direct calls without a recoverable loop have no working checkpoint.
+    The accepted-response checkpoint later replaces this ready state. Until then recovery sees an unconfirmed
+    dispatch, even if the live receiver got an answer. ``trial_only`` writes only over a configured route's trial
+    claim, as the fallback walk leaves it. Direct calls without a recoverable loop have no working checkpoint.
     """
     from ouroboros.budget_pause import _hold_until
 
     limit = _MODEL_CALL.get()
-    if limit is not None:
+    if limit is not None and (not trial_only or getattr(limit.tools._ctx, "_working_checkpoint_trial", False)):
         _hold_until(limit.tools._ctx, limit.accumulated_usage, HOLD_UNWRITABLE,
                     lambda: _write(limit.tools._ctx, limit, "ready", model_call=model_call), rail="working_checkpoint")
 
@@ -379,7 +396,10 @@ def save_terminal(limit_ctx: Any) -> None:
     if not getattr(ctx, "_pending_content_acks", None) or sys.exc_info()[0] is not None:
         return
     try:
-        save_ready(limit_ctx)
+        if not getattr(ctx, "_selected_answer_context", None):
+            save_ready(limit_ctx)
+        elif save_or_log(limit_ctx, "candidate"):  # a held answer keeps its own boundary; only this save ACKs
+            flush_content_acks(ctx)
     except Exception:
         log.warning("Final working state of %s unsaved; its drained mail stays unread",
                     getattr(ctx, "task_id", ""), exc_info=True)
@@ -396,11 +416,13 @@ def discard(root: Any, task_id: str) -> None:
 
 # --- recovery: supervisor freezes, the next start restores ---------------------------
 
-def expand_working(root: Any, wrapper: Dict[str, Any]) -> Dict[str, Any]:
-    """The whole state of a ``working_shared_v1`` file: its parts read from the CAS below ``root``.
+def expand_working(root: Any, wrapper: Dict[str, Any], task_id: Optional[str] = None) -> Dict[str, Any]:
+    """The whole state of a ``working_shared_v1`` file: its parts read from the CAS below ``root``
+    (``task_id``, the checkpoint's task, is the packs reader's cost hint).
 
     A part nothing holds is ``SharedValueMissing`` (a ``ValueError``, like an identity mismatch):
-    the caller keeps its original-prompt or terminal path, never a narrower continuation.
+    the caller keeps its original-prompt or terminal path, never a narrower continuation. A part
+    whose bytes cannot be located now raises ``EvidenceUnavailable`` (an ``OSError``), never missing.
     """
     from ouroboros.evidence_packs import blob_bytes
     from ouroboros.shared_values import SharedValueMissing, expand
@@ -408,7 +430,7 @@ def expand_working(root: Any, wrapper: Dict[str, Any]) -> Dict[str, Any]:
     def part(digest: str) -> Any:
         try:
             return json.loads(blob_bytes(root, {"sha256": digest, "kind": "json", "encoding": "gzip"},
-                                         expected_kind="json"))
+                                         expected_kind="json", task_id=task_id))
         except FileNotFoundError:
             raise SharedValueMissing(digest, "working checkpoint") from None
 
@@ -427,7 +449,7 @@ def read_working(root: Any, task_id: str, attempt: int) -> tuple:
         return b"", {}
     state = json.loads(data.decode("utf-8"))
     if isinstance(state, dict) and state.get("format") == WORKING_SHARED_FORMAT:
-        state = expand_working(root, state)
+        state = expand_working(root, state, str(task_id))
         data = json.dumps(state, ensure_ascii=False).encode("utf-8")
     if (not isinstance(state, dict) or state.get("task_id") != str(task_id)
             or int(state.get("task_attempt") or 0) != int(attempt) or not isinstance(state.get("working"), dict)):
@@ -485,6 +507,17 @@ def final_answer_registered(root: Any, task_id: str) -> bool:
 REASON_FINALIZATION_INCOMPLETE = "finalization_incomplete"
 
 
+def delivered_answer_cause(record: Dict[str, Any], reason: str = REASON_FINALIZATION_INCOMPLETE) -> str:
+    """The display cause of an adopted answer (owner, 15.11): the model's own final that reached the chat before
+    its task's finalization was cut reads Done with this cause, the stored row keeps ``failed``/``infra_failed``.
+    ``""`` for every other record: a salvage receipt, an owed, given-up or unproven answer keep their word."""
+    recovery = record.get("finalization_recovery")
+    delivered = (reason == REASON_FINALIZATION_INCOMPLETE == str(record.get("reason_code") or "")
+                 and str(record.get("terminal_origin") or "") == "model_final"
+                 and isinstance(recovery, dict) and recovery.get("answer") == "delivered")
+    return f"{REASON_FINALIZATION_INCOMPLETE}_delivered" if delivered else ""
+
+
 def registered_answer(root: Any, task_id: str) -> Dict[str, Any]:
     """The answer the host already holds for this task, read from the outbox owner; ``{}`` when none.
 
@@ -509,7 +542,7 @@ def registered_answer(root: Any, task_id: str) -> Dict[str, Any]:
         rows = [row for row in (receipts.get(basis) or []) if isinstance(row, dict)]
         if rows:
             row = max(rows, key=lambda item: str(item.get("registered_at") or ""))
-            return {"basis": basis, "text": str(row.get("text") or ""), "delivery_id": str(row.get("delivery_id") or ""),
+            return {"basis": basis, "text": str(row.get("terminal_record") or row.get("text") or ""), "delivery_id": str(row.get("delivery_id") or ""),
                     "terminal_origin": str(row.get("terminal_origin") or ""), **carried(row),
                     **({"preserved_path": str(row["preserved_path"])} if row.get("preserved_path") else {})}
     delivered = [row for row in (receipts.get("delivered") or []) if isinstance(row, dict)]
@@ -521,7 +554,7 @@ def registered_answer(root: Any, task_id: str) -> Dict[str, Any]:
 
             record = json.loads(read_actor_source_bytes(root, task_id, receipt.get("source_ref")).decode("utf-8"))
             if isinstance(record, dict):
-                text, origin = str(record.get("text") or ""), str(record.get("terminal_origin") or "")
+                text, origin = str(record.get("terminal_record") or record.get("text") or ""), str(record.get("terminal_origin") or "")
         except Exception:
             log.debug("Retained terminal answer of %s could not be re-read", task_id, exc_info=True)
         return {"basis": "delivered", "text": text, "delivery_id": str(receipt.get("delivery_id") or ""),
@@ -710,17 +743,12 @@ def complete_pause_from_working(root: Any, task_id: str, row: Dict[str, Any], at
         episode_fields, observe_task_runs, set_budget_pause, task_owned_runs_open,
     )
     from ouroboros.model_wait import budget_paused_seconds
+    from ouroboros.owner_wait import working_resume_point
 
     _data, state = read_working(root, task_id, attempt)
     if not state or row.get("state") != STATE_PAUSING or row.get("source_ref"):
         return {}
-    working = state["working"]
-    pending = list(working.get("pending_tool_call_ids") or [])
-    point = {"round_idx": int(state.get("round_idx") or 0),
-             "phase": "partial_tool_batch_unknown" if pending else "boundary",
-             "unanswered_tool_call_ids": pending, "unanswered_policy": "not_re_executed_execution_unknown",
-             "abandoned_model_attempts": [], "budget_tail": str(working.get("budget_tail") or "tool"),
-             "recovered_from_working": {"boundary": working.get("boundary"), "seq": working.get("seq")}}
+    point = working_resume_point(state)
     reason = str(row.get("reason") or "budget")
     policy = (STOP_POLICY_TASK_OWNED if reason == "owner" else STOP_POLICY_ALL if reason == "budget"
               else STOP_POLICY_OBSERVE)
@@ -732,7 +760,7 @@ def complete_pause_from_working(root: Any, task_id: str, row: Dict[str, Any], at
         # Legacy sources with no original clock cannot deduct old exclusions
         # from a fresh start. Keep the source and Resume's row on the same clock.
         model_state = {**model_state, "quota_clock": {}, "budget_paused_sec": 0.0}
-    source = {**state, "started_at": started, "model_wait": model_state,
+    source = {**state, "round_idx": point["round_idx"], "started_at": started, "model_wait": model_state,
               "pause_id": row.get("pause_id"), "reason": reason, "rail": row.get("rail"),
               "scope": row.get("scope"), "resume_point": point, "external_runs": external, "local_producers": local}
     ref = store_actor_source_bytes(pathlib.Path(root), str(task_id), category="context_checkpoints",
@@ -741,7 +769,7 @@ def complete_pause_from_working(root: Any, task_id: str, row: Dict[str, Any], at
     completed = {**row, "source_ref": ref, "resume_point": point, "external_runs": external,
                  "local_producers": local, "paused_at": _time.time(), "execution_drive_root": str(root),
                  "cost_ceiling": state.get("cost_ceiling"), "physical_calls": None, "exact_continuation": True,
-                 "replay_safe": False, "auto_resume": False, "resume_policy": RESUME_POLICY,
+                 "replay_safe": False, "auto_resume": row.get("auto_resume", False), "resume_policy": row.get("resume_policy") or RESUME_POLICY,
                  "started_at": started, "paused_duration_sec": budget_paused_seconds(model_state),
                  "model_wait_quota_clock": model_state.get("quota_clock", {}),
                  # The seed keeps no list: stops its dead worker issued may have settled unseen (partial).
@@ -918,7 +946,8 @@ def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace
             if isinstance(run, dict) and run.get("authority") == "host_root":
                 run.update(superseded_by_revision=True, superseded_reason="working_recovery_new_execution")
         # ``acceptance_decision`` is written no more; a pre-fold checkpoint's own does not carry over.
-        for key in ("acceptance_decision", "review_decision", "root_phase_checkpoint", "task_completion"):
+        for key in ("acceptance_decision", "review_decision", "root_phase_checkpoint", "task_completion",
+                    "authoring_handover_incomplete"):
             trace.pop(key, None)
     from ouroboros.task_pacing import restore_cost_ceiling
 
@@ -928,8 +957,6 @@ def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace
     usage["_task_attempt"] = getattr(ctx, "task_attempt", None)
     ctx.working_recovery = None
     plan, mode = rebind_restored_route(tools, state, messages)
-    from ouroboros.place_reply import note_possible_sends
-    note_possible_sends(ctx, trace, messages, interrupted=True)  # before synthetic rows close unanswered calls
     pending = close_unanswered_calls(messages, "interruption")
     try:
         from ouroboros import delegate_custody as custody
@@ -960,13 +987,13 @@ def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace
         + (f" Live-only objects ({', '.join(opaque)}) could not be saved with it." if opaque else "") + question
         + f"\nDelegated runs of this task:{run_lines}\nAn unknown or merely requested stop is not proof of "
         "termination: never start a second writer over such a run; the host never continues one by itself.")})
-    # A batch rejoins its tool tail; ready state repeats its logical round.
-    # A saved candidate rejoins finalization before another author call.
-    # A Resume handover rejoins its pause's tail, under the last-fit permission
-    # that Resume already spent (its receipt rides a same-ID usage).
+    # A batch rejoins its tool tail; a no-tool post_batch advances to the next
+    # round's no-tool tail; ready state repeats its logical round. A candidate
+    # rejoins finalization; a Resume handover rejoins its pause's tail under the
+    # last-fit permission Resume already spent (riding a same-ID usage).
     resumed = boundary == RESUMED
     if resumed:
         ctx._budget_resume_last_fit_relaxed = bool((usage.get("budget_pause_resume") or {}).get("last_fit_relaxed"))
+    tail = (state.get("working") or {}).get("budget_tail")
     return (ctx.active_model, ctx.active_effort, ctx.active_use_local, mode, int(state["round_idx"]), plan,
-            boundary in {"pre_effect", "post_batch"}
-            or resumed and (state.get("working") or {}).get("budget_tail") == "tool")
+            boundary == "pre_effect" or (boundary == "post_batch" and tail != "no_tool") or (resumed and tail == "tool"))

@@ -18,11 +18,28 @@ export const WARNING_GLYPH = strokeIcon(WARNING_PATH, 14);
 
 export const plural = (count, one, many = `${one}s`) => `${count} ${count === 1 ? one : many}`;
 
+/**
+ * The title opens a sheet for an installed row or an install still queued or running; a failed or name-level attempt
+ * names no installation to describe, so its title stays plain text.
+ */
+export const opensDetail = (skill) => !skill.lifecycle_name_level
+    && (!skill.lifecycle_virtual || (skill.lifecycle_kind === 'install' && ['queued', 'running'].includes(skill.lifecycle_status)));
+
+/** A real folder whose manifest the host could not read (`manifest_file: ''`): it declares nothing we may state; an absent field is an older host's row. */
+export const manifestUnread = (skill) => !skill.lifecycle_virtual && skill.manifest_file === '';
+
 /** A version label as published; labels are opaque, never ordered as numbers. */
 export function versionText(version) {
     const text = String(version ?? '').trim();
     if (!text) return '';
     return /^v\d/i.test(text) ? text : `v${text}`;
+}
+
+/** The current catalog reports a different offer. Omitted fields from older hosts are not contradictions. */
+export function skillOfferChanged(shown, current) {
+    const known = (value) => typeof value === 'string' && value !== '';
+    return current != null && ((known(shown.source_key) && Object.hasOwn(current, 'source_key') && shown.source_key !== current.source_key)
+        || ['id', 'version', 'digest'].some((key) => known(shown[key]) && known(current[key]) && shown[key] !== current[key]));
 }
 
 /** The host's update outcome, shared by the card and exact-release confirmation. */
@@ -126,15 +143,32 @@ export function officialMarkHtml({ control = true, sourceId = '' } = {}) {
         : `<span class="skills-mark" data-mark="official">${inner}</span>`;
 }
 
-/** The promise behind the mark, bound to the source that set it. */
+/**
+ * The condition every sentence about a new install carries. What a card, a sheet or a popup shows is a source's
+ * setting as it was read; the host reads the source again when Install is pressed and installs by what it finds
+ * then. «You trust» is the owner's confirmed choice only; an unconfirmed setting is said as the suggested one.
+ */
+function whileSet(policy, name) {
+    if (policy.trust === 'trusted' && policy.confirmed === true) return `while you trust ${name}`;
+    return `while that is the${policy.confirmed === false ? ' suggested' : ''} setting for ${name}`;
+}
+
+/** A source as a sentence names it: bare on a card, whose who line says what it is; else «the X source». */
+const sourceNamed = (policy, bare = false) => (!policy.name ? 'its source' : bare ? policy.name : `the ${policy.name} source`);
+
+/**
+ * The promise behind the mark. Official vouches for exact bytes; how a new install goes is the setting of the source
+ * it comes from, said only for the source this mark is bound to (`{name, url, trust, confirmed}`) and only while that
+ * setting holds. A copy already installed keeps the review it was installed with: its own Details say which.
+ */
 export function officialPromise(source = null) {
-    const name = source?.name || 'Ouroboros';
-    const address = displayAddress(source?.url || '');
-    const where = address ? `the ${name} source (${address})` : `the ${name} source`;
-    const trust = source?.trust === 'review'
-        ? 'Ouroboros still reviews it, because you chose to review each skill from that source.'
-        : 'so it installs without review while you trust that source.';
-    return `Official — the maintainer of Ouroboros vouches for this exact version. It comes from ${where}${source?.trust === 'review' ? '. ' : ', '}${trust}`;
+    const lead = 'Official — the maintainer of Ouroboros vouches for this exact version.';
+    if (source?.trust !== 'trusted' && source?.trust !== 'review') {
+        return `${lead} The mark doesn’t decide the review: a new install follows its source’s setting in Sources.`;
+    }
+    const named = sourceNamed(source);
+    const address = displayAddress(source.url || '');
+    return `${lead} It comes from ${named}${address ? ` (${address})` : ''}. A new install ${source.trust === 'trusted' ? 'skips the review' : 'is still reviewed'} ${whileSet(source, named)}.`;
 }
 
 /** An address as people read it: no scheme, no trailing slash. */
@@ -162,12 +196,13 @@ export function externalLinkHtml(url, label) {
     return `<a class="skills-link" href="${escapeHtml(target)}" target="_blank" rel="noopener noreferrer" data-skill-external>${escapeHtml(label)} ↗</a>`;
 }
 
-/** Route a press on a `[data-skill-external]` link through the host while the gesture is live. */
+/** Route a press on a `[data-skill-external]` link through the host while the gesture is live; its answer stands where
+ * it was pressed. */
 export function routeExternalLink(event, openExternal = openExternalViaHostBridge) {
     const link = event?.target?.closest?.('a[data-skill-external]');
     if (!link) return false;
     event.preventDefault();
-    Promise.resolve(openExternal(link.getAttribute('href'))).catch(() => {});
+    Promise.resolve(openExternal(link.getAttribute('href'), { from: link })).catch(() => {});
     return true;
 }
 
@@ -194,6 +229,21 @@ export function permissionWords(permissions = []) {
     for (const permission of Array.isArray(permissions) ? permissions : []) {
         const base = String(permission || '').split(':')[0];
         const word = PERMISSION_WORDS[base];
+        if (word && !words.includes(word)) words.push(word);
+    }
+    return words;
+}
+
+/**
+ * What an installed skill's own manifest declares it can use: a known permission's plain word, else the id as declared
+ * (callers escape it). Only a non-empty string is an id; a malformed entry says nothing.
+ */
+export function declaredPermissionWords(permissions = []) {
+    const words = [];
+    for (const permission of Array.isArray(permissions) ? permissions : []) {
+        const id = typeof permission === 'string' ? permission.trim() : '';
+        const known = permissionWords([id])[0];
+        const word = typeof known === 'string' ? known : id;  // a prototype key (`constructor`) is no word
         if (word && !words.includes(word)) words.push(word);
     }
     return words;
@@ -234,13 +284,20 @@ export function popularityText(item = {}) {
     return signals.votes > 0 ? `▲ ${plural(signals.votes, 'vote')}` : 'No votes yet';
 }
 
-/** The facts line: only exceptions and the one popularity number (UX §2.1 ⑤). */
+/** The catalog's own words for what a skill needs; "" when it says none (`needs: ""`) or says nothing (absent, null). */
+export const catalogNeedsText = (item = {}) => (typeof item.needs === 'string' ? item.needs.trim() : '');
+
+/**
+ * The facts line: only exceptions and the one popularity number (UX §2.1 ⑤). `needs_keys` names what a skill reads,
+ * required or not (CLIENT_CONTRACT), so it is counted as fields, and only where the catalog says nothing of what the
+ * skill needs; where it speaks, its own words (`catalogNeedsText`) follow this line's.
+ */
 export function factsText(item = {}) {
     const parts = [];
     const popularity = popularityText(item);
     if (popularity) parts.push(popularity);
-    const keys = Array.isArray(item.needs_keys) ? item.needs_keys.length : 0;
-    if (keys) parts.push(keys === 1 ? 'needs a key' : `needs ${keys} keys`);
+    const keys = typeof item.needs !== 'string' && Array.isArray(item.needs_keys) ? item.needs_keys.length : 0;
+    if (keys) parts.push(plural(keys, 'key field'));
     return parts.join(' · ');
 }
 
@@ -257,11 +314,18 @@ export function catalogWhoHtml(item = {}, { version = false, now = Date.now() } 
     return parts.filter(Boolean).join(' · ');
 }
 
-/** The consequence of Install, said before it is pressed (UX §0.3 rule 2). */
-export function trustSentence(source) {
-    if (source?.kind === 'builtin') return 'Comes with the app';
-    if (source?.trust === 'trusted') return `Installs without review — you trust ${source.name || 'this source'}`;
-    return 'Ouroboros reviews it before it runs';
+/**
+ * The consequence of Install, said before it is pressed (UX §0.3 rule 2), from how the entry's source was set when
+ * its catalog was read (`{trust, name, confirmed}`): never a bare promise, since the host installs by the setting it
+ * finds at the press. Where a skill comes from (built in, a hub) is not its review setting. No trust fact: no promise.
+ */
+export function trustSentence(policy, { detail = false } = {}) {
+    if (policy?.trust !== 'trusted' && policy?.trust !== 'review') {
+        return detail ? 'Whether Ouroboros reviews it before it runs is its source’s setting in Sources.' : 'Its source’s setting decides the review';
+    }
+    const set = whileSet(policy, sourceNamed(policy, !detail));
+    if (policy.trust === 'trusted') return `Installs without review ${set}${detail ? '.' : ''}`;
+    return detail ? `Ouroboros reviews it on this computer before it runs ${set}. You can skip the review.` : `Reviewed before it runs ${set}`;
 }
 
 /** The one-line «about» of a source row: the source's kind in words. */
@@ -310,5 +374,23 @@ export function countsAsYoursText(item) {
     return injects && !connectsServices(item).length ? 'Messages from here count as yours' : '';
 }
 
-/** A connector's contribution supplies its public label; ids remain canonical. */
-export const skillTitle = (skill) => skill.title || skill.contributes?.find((row) => row.provides === 'place' && row.label)?.label || skill.name;
+const placeLabel = (skill) => skill.contributes?.find((row) => row.provides === 'place' && row.label)?.label;
+/** The card's name: its own title, a connector's place label, the title of its entry in the source it came from
+ *  (`catalog_title`, an installed row's), else its id, which stays canonical. */
+export const skillTitle = (skill) => skill.title || placeLabel(skill) || skill.catalog_title || skill.name;
+/** Every name a skill is shown by, for search: those, the additional full names its listing already knows it
+ *  by (`search_names`), and the title its widget declares. */
+export const skillNames = (skill) => [skill?.title, placeLabel(skill), skill?.catalog_title, skill?.widget_title,
+    ...(Array.isArray(skill?.search_names) ? skill.search_names.map((name) => String(name || '').trim()) : []),
+    skill?.name, skill?.id, skill?.catalog_id,
+    skill?.registry_slug ?? (skill && !Object.hasOwn(skill, 'source_key') ? skill.provenance?.slug : undefined)].filter(Boolean);
+
+const nameForm = (text) => String(text || '').toLowerCase().replace(/[\s_-]+/g, ' ').trim();
+
+/** How `query` meets a skill's names, typed in order with space, `_` and `-` alike («Claudexor Quotas» is
+ *  `claudexor_quotas`): 0 one of them is it, 1 one starts with it, 2 one holds it, 3 none does. */
+export function nameMatch(query, names) {
+    const wanted = nameForm(query);
+    const forms = wanted ? names.map(nameForm) : [];
+    return forms.includes(wanted) ? 0 : forms.some((form) => form.startsWith(wanted)) ? 1 : forms.some((form) => form.includes(wanted)) ? 2 : 3;
+}

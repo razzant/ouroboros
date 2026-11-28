@@ -395,6 +395,7 @@ def test_the_token_scan_keeps_its_own_cadence_and_its_members_stay_counted(monke
     (1, 0.9, 2.0, 16, False, False),     # the one admitted worker on a busy 16 GB laptop runs
     (1, 2.5, 2.0, 16, False, False),     # past its admitted size, but the machine keeps its reserve
     (1, 2.5, 8.0, 16, True, True),       # macOS: critical kernel pressure while inactive pages look free
+    (1, 2.5, 8.0, 16, None, False),      # an unreadable kernel level is unknown: it stops nothing
     (1, 1.5, 8.0, 16, True, False),      # an admitted-size tree survives the kernel's pressure too
     (1, 0.05, 12.0, 128, False, False),  # a small tree is not killed for another program's pressure
     (1, 1.5, 10.0, 128, False, False),   # an admitted-size tree survives pressure that arrives later
@@ -412,6 +413,11 @@ def test_overload_stops_growth_only_under_machine_pressure(monkeypatch, slots, t
     reason = process_overload.stop_reason(int(tree * gib), memory, floor=watch.floor_bytes)
     assert bool(reason) is stops, reason
     assert not process_overload.stop_reason(int(tree * gib), None, floor=watch.floor_bytes)
+    # macOS's measurement-only figures stop nothing, however alarming (issue #3397: an upper estimate of 0, warn).
+    alarming = host_memory.DarwinVM(16384, dict.fromkeys(("Pages free", "Pages speculative", "Pages inactive",
+                                                          "File-backed pages"), 0), 2, 0.0)
+    measured = host_memory.MemorySnapshot(memory.total_bytes, memory.available_bytes, pressure, alarming)
+    assert process_overload.stop_reason(int(tree * gib), measured, floor=watch.floor_bytes) == reason
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows attribution is the held Job, not a POSIX token")

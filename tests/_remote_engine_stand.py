@@ -1,7 +1,8 @@
 """A remote engine stand for tests (``ouroboros.remote_engines``): loaded as a pytest plugin, it provides ``host``.
 
-The process boundary is real: a stand-in for OpenSSH (a script that records its argv, runs the "remote" command with
-``/bin/sh`` on this machine and holds ``-L`` forwards with a socket relay) and a loopback HTTP engine that answers
+The process boundary is real: a stand-in for OpenSSH (a script that records its argv, holds one session master its
+riders reach through its control file, runs their "remote" command with ``/bin/sh`` on this machine and relays the
+forwards asked of it with sockets) and a loopback HTTP engine that answers
 only its bearer token. That stand-in is a POSIX script run through ``/bin/sh``, so on Windows every test that takes
 ``host`` is skipped (the code under test is the same there; only this stand-in is not). The "host" is a temporary folder: its engine home holds the descriptor and token a running
 engine writes, its ``remote_root`` receives the staged copies. No real SSH, host, engine or account is used.
@@ -10,6 +11,7 @@ engine writes, its ``remote_root`` receives the staged copies. No real SSH, host
 from __future__ import annotations
 
 import json
+import os
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,59 +20,170 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 
-from ouroboros import remote_engines
+from ouroboros import remote_engines, remote_ssh
 from ouroboros.gateways import claudexor as wire
 
 STORE = "store-remote-1"
+HOST_KEY = "SHA256:fakestandhostkey0123456789ABCDEFGHIJKLMNOPQ"  # the key the stand's session logs it verified
+PRINCIPAL = f"{HOST_KEY}/{os.getuid() if hasattr(os, 'getuid') else 0}"  # and the uid its login reads (``id -u``)
+
+
+def _passed(state, at):
+    import time
+    from datetime import datetime
+
+    return datetime.fromisoformat(at.replace("Z", "+00:00")).timestamp() <= time.time() + float(
+        state.get("clock_skew", 0.0))
+
+
+def _snapshot(state, run_id, deadline):
+    """The engine's deadline snapshot (``{at, revision, serverNow, state, stopGraceSec, inheritedFrom, successorOf,
+    enforcement}``)."""
+    return {"at": deadline["at"], "revision": deadline["revision"], "serverNow": _server_now(state),
+            "state": _deadline_state(state, run_id, deadline), "stopGraceSec": state.get("stop_grace", 5),
+            "inheritedFrom": deadline.get("inheritedFrom"), "successorOf": deadline.get("successorOf"),
+            "enforcement": state.get("enforcement", {}).get(run_id)}
+
+
+def _deadline_state(state, run_id, deadline):
+    """The run's deadline as the contract says it: ``armed`` while it waits or works before its deadline,
+    ``enforcing`` while the engine stops a working run past it, ``expired`` once its deadline ended it (a run still
+    queued or preparing past its deadline expires without its executor ever starting), ``closed`` when it ended
+    before. A test may say any word itself (``deadline_states``)."""
+    import time
+    from datetime import datetime
+
+    if said := state.get("deadline_states", {}).get(run_id):
+        return said
+    current = state.get("run_states", {}).get(run_id, state.get("run_state", "running"))
+    at = datetime.fromisoformat(deadline["at"].replace("Z", "+00:00")).timestamp()
+    passed = time.time() + float(state.get("clock_skew", 0.0)) > at
+    if current in ("queued", "preparing", "running"):
+        return ("enforcing" if current == "running" else "expired") if passed else "armed"
+    return "expired" if passed else "closed"
+
+
+def _server_now(state):
+    import time
+    from datetime import datetime, timezone
+
+    moment = time.time() + float(state.get("clock_skew", 0.0))
+    return datetime.fromtimestamp(moment, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 TOKEN = "remote-engine-secret-token"
+INSTALLATION = "inst-test"
 
 _FAKE_SSH = r'''
-import json, os, socket, sys, threading
+import json, os, signal, socket, sys, threading
 args = sys.argv[1:]
-options, forward, no_command, destination, rest = [], "", False, "", []
+if "-G" in args:  # an earlier body's configuration-only lookup; never reaches the command/forward path
+    if args != ["-G", "ouroboros@vds"]:
+        sys.exit(255)
+    sys.stdout.write("user ouroboros\nhostname vds\n")
+    sys.exit(0)
+options, flags, no_command, destination, rest = [], {}, False, "", []
 i = 0
 while i < len(args):
     a = args[i]
     if a == "-o":
         options.append(args[i + 1]); i += 2; continue
-    if a == "-L":
-        forward = args[i + 1]; i += 2; continue
+    if a in ("-L", "-O", "-E", "-F"):
+        flags[a] = args[i + 1]; i += 2; continue
     if a in ("-T", "-N"):
         no_command = no_command or a == "-N"; i += 1; continue
     destination, rest = a, args[i + 1:]
     break
+def setting(key):  # the first value wins, as OpenSSH reads its command line; a ControlPath may be quoted
+    values = [o.split("=", 1)[1].strip('"') for o in options if o.split("=", 1)[0] == key]
+    return values[0] if values else ""
+master, control = setting("ControlMaster") == "yes", setting("ControlPath")
+control = "" if control == "none" else control
 with open(os.environ["FAKE_SSH_LOG"], "a") as log:
-    log.write(json.dumps({"destination": destination, "forward": forward, "no_command": no_command,
-                          "command": rest, "options": options}) + "\n")
-if destination.startswith("deny@"):
-    sys.stderr.write("Permission denied (publickey).\n"); sys.exit(255)
-if destination.startswith("unknown@"):
-    sys.stderr.write("Host key verification failed.\n"); sys.exit(255)
-if forward:
-    bind, lport, rhost, rport = forward.rsplit(":", 3)
+    log.write(json.dumps({"destination": destination, "forward": flags.get("-L", ""), "no_command": no_command,
+                          "master": master, "control": flags.get("-O", ""), "command": rest,
+                          "options": options}) + "\n")
+def pump(src, dst):
+    try:
+        while True:
+            data = src.recv(65536)
+            if not data:
+                break
+            dst.sendall(data)
+    except OSError:
+        pass
+    finally:
+        for s in (src, dst):
+            try: s.shutdown(socket.SHUT_RDWR)
+            except OSError: pass
+def bound(spec):  # one -L forward, bound now; the loop it returns relays it while this process runs
+    bind, lport, rhost, rport = spec.rsplit(":", 3)
     server = socket.socket(); server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server.bind((bind, int(lport))); server.listen(32)
-    def pump(src, dst):
+    def serve():
+        while True:
+            conn, _ = server.accept()
+            try:
+                upstream = socket.create_connection((rhost.strip("[]"), int(rport)))
+            except OSError:
+                conn.close(); continue
+            threading.Thread(target=pump, args=(conn, upstream), daemon=True).start()
+            threading.Thread(target=pump, args=(upstream, conn), daemon=True).start()
+    return serve
+def ask(line):  # a rider's request to the master its control file names (a port here, a socket in OpenSSH)
+    try:
+        with open(control) as held:
+            port = int(held.read())
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
+            conn.sendall(line.encode() + b"\n")
+            return conn.makefile().readline().strip()
+    except (OSError, ValueError):
+        return ""
+refused = {"deny@": "Permission denied (publickey).", "unknown@": "Host key verification failed."}
+problem = next((text for prefix, text in refused.items() if destination.startswith(prefix)), "")
+if master:  # the session: it authenticates once, logs the host key it verified (-E) and serves its riders
+    with open(flags.get("-E") or os.devnull, "a") as err:
+        err.write(problem + "\r\n" if problem else "Host key fingerprint is: "
+                  + os.environ.get("FAKE_SSH_HOST_KEY", "") + "\n+---[ED25519 256]---+\r\n")
+    if problem:
+        sys.exit(255)
+    listener = socket.socket(); listener.bind(("127.0.0.1", 0)); listener.listen(32)
+    def stop(*_):
         try:
-            while True:
-                data = src.recv(65536)
-                if not data:
-                    break
-                dst.sendall(data)
+            os.unlink(control)
         except OSError:
             pass
-        finally:
-            for s in (src, dst):
-                try: s.shutdown(socket.SHUT_RDWR)
-                except OSError: pass
+        os._exit(0)
+    signal.signal(signal.SIGTERM, stop)
+    with open(control + ".tmp", "w") as out:
+        out.write(str(listener.getsockname()[1]))
+    os.replace(control + ".tmp", control)
     while True:
-        conn, _ = server.accept()
-        try:
-            upstream = socket.create_connection((rhost.strip("[]"), int(rport)))
-        except OSError:
-            conn.close(); continue
-        threading.Thread(target=pump, args=(conn, upstream), daemon=True).start()
-        threading.Thread(target=pump, args=(upstream, conn), daemon=True).start()
+        conn, _ = listener.accept()
+        with conn:
+            request = conn.makefile().readline().split()
+            answer = str(os.getpid()) if request[:1] == ["check"] else "ok"
+            if request[:1] == ["forward"]:
+                try:
+                    threading.Thread(target=bound(request[1]), daemon=True).start()
+                except OSError:
+                    answer = "failed"
+            conn.sendall(answer.encode() + b"\n")
+if control:  # a rider: it reaches only that master, and nothing once it is gone (ProxyCommand=false)
+    if flags.get("-O") == "check":
+        pid = ask("check")
+        sys.stderr.write(f"Master running (pid={pid})\r\n" if pid else
+                         f"Control socket connect({control}): No such file or directory\r\n")
+        sys.exit(0 if pid else 255)
+    if flags.get("-O") == "forward":
+        if ask("forward " + flags["-L"]) != "ok":
+            sys.stderr.write("muxclient: master forward request failed\r\n"); sys.exit(255)
+        sys.exit(0)
+    if ask("ping") != "ok":
+        sys.stderr.write("kex_exchange_identification: Connection closed by remote host\r\n"); sys.exit(255)
+    os.execv("/bin/sh", ["/bin/sh", "-c", rest[-1]])
+if problem:  # an earlier body's own connection
+    sys.stderr.write(problem + "\n"); sys.exit(255)
+if flags.get("-L"):  # an earlier body's own forward (ssh -N -L)
+    bound(flags["-L"])()
 os.execv("/bin/sh", ["/bin/sh", "-c", rest[-1]])
 '''
 
@@ -118,9 +231,66 @@ class _Engine(BaseHTTPRequestHandler):
             return self._reply(401, {"code": "unauthorized", "message": "bad token"})
         runs = state.setdefault("runs", [])
         if url.path == "/v2/handshake":
+            # The deadline contract (``ouroboros.remote_deadline``): capability and server clock, unless a test
+            # models an engine without it (``no_deadline``) or a skewed clock (``clock_skew`` seconds). ``platforms``
+            # names the platform of each next handshake (an engine whose startup check is not done yet says none).
+            if state.get("platforms"):
+                state["platform"] = state["platforms"].pop(0)
             return self._reply(200, {"compatible": True, "protocolMajor": wire.CLAUDEXOR_PROTOCOL_MAJOR,
-                                     "engine": {"version": "5.1.0", "sha": "7c611ec5"}, "servingMode": "normal",
-                                     "storeId": state["store"]})
+                                     "engine": {"version": state.get("engine_version", "6.4.0"), "sha": "7c611ec5"},
+                                     "servingMode": "normal", "storeId": state["store"],
+                                     **({} if state.get("no_deadline") or self.headers.get(
+                                         "X-Claudexor-Capabilities") != "1" else {"capabilities": [] if state.get(
+                                             "platform", "linux") != "linux" else [{
+                                                 "name": "run-deadline/1",
+                                                 "stopGraceSec": state.get("stop_grace", 5),
+                                                 # the working contract stops every process (cgroup); a test
+                                                 # names "marker", or None for an engine that says nothing
+                                                 **({"boundary": state.get("boundary", "cgroup")}
+                                                    if state.get("boundary", "cgroup") else {})}]})})
+        if url.path.startswith("/v2/runs/") and url.path.endswith("/deadline"):
+            run_id = url.path.split("/")[3]
+            if state.get("deadline_absent") in (True, method):  # a finished run without one (later wire)
+                return self._reply(404, {"code": "run_deadline_absent", "message": run_id})
+            deadlines = state.setdefault("deadlines", {})
+            if run_id not in deadlines:
+                return self._reply(404, {"code": "run_not_found", "message": run_id})
+            current = deadlines[run_id]
+            run_state = _deadline_state(state, run_id, current)
+            context = {"context": {"deadline": _snapshot(state, run_id, current)}}
+            if method == "PATCH" and state.get("record_unavailable") in (True, "PATCH"):
+                return self._reply(503, {"code": "run_deadline_record_unavailable", "message": "not saved", **context})
+            if method == "PATCH" and run_state != "armed":  # only an armed deadline changes
+                return self._reply(409, {"code": "run_deadline_closed" if run_state == "closed" else "run_deadline_expired",
+                                         "message": f"the deadline is {run_state}", **context})
+            if method == "PATCH" and state.get("patch_refusal"):  # a refusal this client has no rule for
+                status, code = state["patch_refusal"]
+                return self._reply(status, {"code": code, "message": f"the engine refused this change ({code})", **context})
+            # Round 4's races (``patch_race``): the run's terminal came before the decision (``terminal_first``: 409
+            # closed, revision unchanged), or just after the set was published (``published_first``: 200 with the new
+            # revision and that terminal's state); or the replaced deadline was reached while the set was published
+            # and the restoring write failed (``restore_failed``: 409 expired, a newer revision whose ``at`` is the
+            # replaced deadline, the one enforced).
+            race = state.get("patch_race", {}).get(run_id)
+            if method == "PATCH" and race == "terminal_first":
+                state.setdefault("run_states", {})[run_id] = "completed"
+                state.setdefault("deadline_states", {})[run_id] = "closed"
+                return self._reply(409, {"code": "run_deadline_closed", "message": "the run ended first",
+                                         "context": {"deadline": _snapshot(state, run_id, current)}})
+            if method == "PATCH":
+                if body.get("expectedRevision") != current["revision"]:
+                    return self._reply(409, {"code": "run_deadline_revision_conflict", "message": "stale revision"})
+                if race == "restore_failed":
+                    current["revision"] += 1
+                    state.setdefault("deadline_states", {})[run_id] = "enforcing"
+                    return self._reply(409, {"code": "run_deadline_expired", "message": "reached while it was published",
+                                             "context": {"deadline": _snapshot(state, run_id, current)}})
+                current.update(at=body["at"], revision=current["revision"] + 1)
+                state.setdefault("deadline_sets", []).append(dict(current, run=run_id))
+                if race == "published_first":
+                    state.setdefault("run_states", {})[run_id] = "completed"
+                    state.setdefault("deadline_states", {})[run_id] = "closed"
+            return self._reply(200, _snapshot(state, run_id, current))
         if url.path == "/v2/harnesses":
             return self._reply(200, {"harnesses": [{"id": "codex"}]})
         if url.path == "/v2/operations":
@@ -157,11 +327,25 @@ class _Engine(BaseHTTPRequestHandler):
             return self._reply(200, {"repoRoot": body["repoRoot"], "path": body["repoRoot"], "allowFullAccess": True,
                                      "accessDefault": "workspace_write"})
         if url.path == "/v2/runs" and method == "POST":
+            explicit = isinstance((body or {}).get("deadline"), dict)
+            key = self.headers.get("Idempotency-Key")
+            prior = next((run for run in runs if run["key"] == key), None)
+            held = state.get("deadlines", {}).get(prior["runId"]) if prior else None
+            if explicit and held and _deadline_state(state, prior["runId"], held) == "expired":
+                # The same key again after its deadline ended it before it began: typed, with the durable deadline.
+                return self._reply(409, {"code": "run_deadline_expired", "message": "expired before it started",
+                                         "retryable": False,
+                                         "context": {"deadline": _snapshot(state, prior["runId"], held)}})
+            if explicit and state.get("post_unsupported"):  # an engine that does not keep it there: nothing accepted
+                return self._reply(409, {"code": "run_deadline_unsupported", "message": "run-deadline/1 not declared"})
+            if explicit and state.get("record_unavailable") in (True, "POST"):
+                return self._reply(503, {"code": "run_deadline_record_unavailable", "message": "not saved",
+                                         "retryable": True})
+            if explicit and _passed(state, body["deadline"]["at"]):
+                return self._reply(409, {"code": "run_deadline_passed", "message": "the deadline has passed"})
             if state.get("refuse_start"):  # the engine's own answer to the POST, ``(status, code)``: nothing starts
                 status, code = state["refuse_start"]
                 return self._reply(status, {"code": code, "message": f"the engine refused this start ({code})"})
-            key = self.headers.get("Idempotency-Key")
-            prior = next((run for run in runs if run["key"] == key), None)
             if prior is None:
                 scope, execution = body.get("scope") or {}, body.get("execution") or {}
                 prior = {"runId": f"run-remote-{len(runs) + 1}", "key": key, "taskGroupId": body.get("taskGroupId"),
@@ -171,8 +355,19 @@ class _Engine(BaseHTTPRequestHandler):
                 if state.get("lose_start_answer"):  # accepted, then the answer is lost on the way back
                     self.close_connection = True
                     return
-            return self._reply(200, {"runId": prior["runId"], "runDir": f"/host/runs/{prior['runId']}",
-                                     "storeId": state["store"]})
+            reply = {"runId": prior["runId"], "runDir": f"/host/runs/{prior['runId']}", "storeId": state["store"]}
+            if isinstance(body.get("deadline"), dict):  # kept with the run from acceptance, in queue or not
+                # A continuation's deadline names its predecessor; one bounded by a parent's (``inherit``: {from, at},
+                # earlier than asked) carries that parent's ``at``, the one enforced.
+                inherited = state.get("inherit") if isinstance(state.get("inherit"), dict) else None
+                held = state.setdefault("deadlines", {}).setdefault(prior["runId"], {
+                    "at": inherited["at"] if inherited else body["deadline"]["at"], "revision": 0,
+                    "inheritedFrom": inherited["from"] if inherited else None, "successorOf": body.get("continueFrom")})
+                if not state.get("start_without_deadline"):  # a receipt may come without it (later wire)
+                    reply["deadline"] = _snapshot(state, prior["runId"], held)
+            if state.get("start_state"):
+                reply["state"] = state["start_state"]
+            return self._reply(200 if not state.get("start_state") == "queued" else 202, reply)
         if url.path == "/v2/runs" and method == "GET":
             return self._reply(200, {"runs": [self._summary(run) for run in reversed(runs)], "nextCursor": None})
         if url.path.startswith("/v2/task-groups/") and url.path.endswith("/runs"):
@@ -184,7 +379,16 @@ class _Engine(BaseHTTPRequestHandler):
                        for run in runs if run.get("taskGroupId") == group]
             return self._reply(200, {"taskGroupId": group, "storeId": state["store"], "members": members,
                                      "hasMore": False, "nextCursor": None})
+        if url.path.startswith("/v2/runs/") and method == "POST" and (url.path.endswith("/retry") or (
+                url.path.endswith("/decision") and (body or {}).get("action") == "rerun")):
+            # Exact Retry and decision rerun of a run that held a deadline (round 4): typed, nothing replayed.
+            if url.path.split("/")[3] in state.get("deadlines", {}):
+                return self._reply(409, {"code": "run_deadline_replay_refused", "retryable": False,
+                                         "message": "a run that held a deadline is not replayed",
+                                         "requiredActions": ["start a new run with deadline.at"]})
+            return self._reply(404, {"code": "not_modeled", "message": url.path})
         if url.path.startswith("/v2/runs/") and url.path.endswith("/control"):
+            state.setdefault("cancels", []).append(url.path.split("/")[3])
             if state.get("hang_control") is not None:  # accepted; no answer until the test releases it
                 state["hang_control"].wait(30)
             return self._reply(200, {"accepted": True, "status": "cancelling"})
@@ -209,6 +413,13 @@ class _Engine(BaseHTTPRequestHandler):
                                          "sizeBytes": len(upload["bytes"] or b"")})
             return self._reply(200, {"uploadId": upload["uploadId"],
                                      "state": "uploaded" if upload["bytes"] is not None else "open"})
+        if url.path == "/v2/model-operations" and method == "POST":  # a model request reached this engine: kept
+            state.setdefault("model_operations", []).append(body)
+            return self._reply(200, {"id": "op-stand-1", "state": "failed", "problem": {
+                "code": "stand_records_only", "message": "this stand records a model request and answers none"}})
+        if url.path.startswith("/v2/model-operations/") and method == "GET" and not url.path.endswith("/result"):
+            return self._reply(200, {"id": url.path.split("/")[3], "state": "failed", "problem": {
+                "code": "stand_records_only", "message": "this stand records a model request and answers none"}})
         if url.path.startswith("/v2/model-operations/") and url.path.endswith("/control"):
             return self._reply(200, {"id": url.path.split("/")[3], "state": "cancelling"})
         if url.path.startswith("/v2/runs/") and url.path.endswith("/artifacts"):
@@ -231,7 +442,8 @@ class _Engine(BaseHTTPRequestHandler):
             summary = {"state": state.get("run_states", {}).get(run_id, state.get("run_state", "completed")),
                        "runDir": f"/host/runs/{run_id}", "workProduct": {"kind": "git", "path": "final/patch.diff"},
                        **state.get("run_details", {}).get(run_id, {})}
-            return self._reply(200, {"summary": summary})
+            return self._reply(200, {"summary": summary,
+                                     "primaryOutput": state.get("primary_output", {"text": "READY", "truncated": False})})
         return self._reply(404, {"code": "not_modeled", "message": url.path})
 
     def do_GET(self):
@@ -242,6 +454,14 @@ class _Engine(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         self._handle("PUT")
+
+    def do_PATCH(self):
+        self._handle("PATCH")
+
+    def date_time_string(self, timestamp=None):  # the server's own clock, skewed as a test sets it
+        import time
+
+        return super().date_time_string(time.time() + float(self.server.state.get("clock_skew", 0.0)))
 
 
 @pytest.fixture
@@ -256,7 +476,10 @@ def host(tmp_path, monkeypatch):
     ssh.chmod(0o755)
     log = tmp_path / "ssh.log"
     monkeypatch.setenv("FAKE_SSH_LOG", str(log))
+    monkeypatch.setenv("FAKE_SSH_HOST_KEY", HOST_KEY)
     monkeypatch.setattr(remote_engines, "_ssh_executable", lambda: str(ssh))
+    # The stand's control file is a plain file, never an AF_UNIX socket: it stays beside the data, out of the real home.
+    monkeypatch.setattr(remote_ssh, "control_home", lambda home: home)
     state = {"calls": [], "store": STORE}
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Engine)
     server.state = state
@@ -269,12 +492,21 @@ def host(tmp_path, monkeypatch):
     descriptor = engine_home / "daemon" / "control-api.json"
     descriptor.write_text(json.dumps({"host": "127.0.0.1", "port": server.server_address[1],
                                       "tokenPath": str(token)}), encoding="utf-8")
-    remote_root = tmp_path / "host" / "runs"
+    from ouroboros import remote_deadline, remote_identity
+
+    # This installation's folder under the connection's remote_root (``remote_workspace.run_folder``).
+    monkeypatch.setattr(remote_identity, "installation_id", lambda: INSTALLATION)
+    # Each test's own permission records: a key is never sent twice (``RemoteEngineGateway.start_run``).
+    monkeypatch.setattr(remote_deadline, "_dir", lambda root=None: tmp_path / "remote_permissions")
+    runs_root = tmp_path / "host" / "runs"
+    remote_root = runs_root / INSTALLATION
     workspace = tmp_path / "host" / "project"
     workspace.mkdir(parents=True)
     rows = [{"name": "vps", "label": "Build box", "ssh_host": "ouroboros@vds", "engine_home": str(engine_home),
-             "remote_root": str(remote_root), "workspaces": [str(workspace)]}]
+             "remote_root": str(runs_root), "workspaces": [str(workspace)], "trusted": True}]
     monkeypatch.setenv(remote_engines.ENGINE_CONNECTIONS_KEY, json.dumps(rows))
+    # trusted, bound to the stand's store and the SSH principal its session reaches
+    monkeypatch.setenv(remote_engines.TRUST_KEY, json.dumps({"vps": {"store": STORE, "principal": PRINCIPAL}}))
 
     def ssh_calls():
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
@@ -282,7 +514,25 @@ def host(tmp_path, monkeypatch):
     def set_rows(new_rows):
         monkeypatch.setenv(remote_engines.ENGINE_CONNECTIONS_KEY, json.dumps(new_rows))
 
-    yield SimpleNamespace(state=state, rows=rows, set_rows=set_rows, ssh_calls=ssh_calls, engine_home=engine_home,
+    def set_trust(mapping):  # the owner's consent: the store and SSH principal a check proved (remote_engines.TRUST_KEY)
+        monkeypatch.setenv(remote_engines.TRUST_KEY, json.dumps({name: {"store": store, "principal": PRINCIPAL}
+                                                                 for name, store in mapping.items()}))
+
+    granted = []
+
+    def confirm(scope, source, *, store=STORE, row=None):
+        """The owner's own consent that ``scope`` goes to this stand's engine with the model ``source`` there
+        (``remote_recipients``): a complete recipient, the row's address and home and ``store``. Trust alone grants
+        none: a test that sends Main's or a role's request there says so here, for the recipient it means."""
+        from ouroboros import remote_recipients
+
+        row = row or rows[0]
+        granted.append({"engine": row["name"], "ssh_host": row["ssh_host"], "engine_home": row["engine_home"],
+                        "store": store, "principal": PRINCIPAL, "source": source, "scope": scope})
+        monkeypatch.setenv(remote_recipients.SCOPES_KEY, json.dumps(granted))
+
+    yield SimpleNamespace(state=state, rows=rows, set_rows=set_rows, set_trust=set_trust, confirm=confirm,
+                          ssh_calls=ssh_calls, engine_home=engine_home,
                           remote_root=remote_root, workspace=workspace, descriptor=descriptor, server=server)
     for name in ("vps", "other"):
         remote_engines.retire(name)

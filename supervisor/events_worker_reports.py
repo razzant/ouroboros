@@ -242,6 +242,9 @@ def _handle_task_metrics(evt: Dict[str, Any], ctx: Any) -> None:
     for key in ("routing_tool_calls", "completion_tool_calls", "rounds"):
         if key in evt:
             payload[key] = None if evt[key] is None else int(evt[key])
+    attempt = evt.get("task_attempt")
+    if type(attempt) is int and attempt >= 0:
+        payload["task_attempt"] = attempt
     if "tool_call_counts" in evt:
         counts = evt["tool_call_counts"]
         payload["tool_call_counts"] = dict(counts) if isinstance(counts, dict) else None
@@ -303,6 +306,13 @@ def _handle_skill_lifecycle(evt: Dict[str, Any], ctx: Any) -> None:
         publish_event(SKILL_LIFECYCLE, payload)
     except Exception:
         log.debug("Failed to publish skill lifecycle event", exc_info=True)
+
+
+def _handle_mcp_configuration_changed(evt: Dict[str, Any], ctx: Any) -> None:
+    """A worker changed MCP settings or the skill behind a bound MCP server: the server's lister answers."""
+    from ouroboros.skill_mcp import lifecycle_settled
+
+    lifecycle_settled(str(evt.get("skill") or "")[:128], reason=str(evt.get("reason") or "worker")[:64])
 
 
 def _handle_acceptance_fence(evt: Dict[str, Any], ctx: Any) -> None:

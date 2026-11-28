@@ -7,8 +7,35 @@ import test from 'node:test';
 import { APP_SETTINGS_ORIGIN, apiClient } from '../modules/api_client.js';
 import { initCosts } from '../modules/costs.js';
 import { sendModelWaitDecision } from '../modules/model_wait.js';
-import { forgetSettingRows } from '../modules/settings_controls.js';
+import { forgetSettingRows, writeConsent } from '../modules/settings_controls.js';
 import { setup } from './dashboard_dom_fixture.js';
+
+test('context, model and tier writes declare the owner app while effort, subagents and generic saves carry only JSON headers', async () => {
+    const seen = [];
+    const previous = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+        seen.push([url, init.headers]);
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    };
+    try {
+        await apiClient.ownerContextMode('low');
+        await apiClient.ownerChatModel({ kind: 'main', project_id: 'fixture' });
+        await apiClient.ownerChatProcessing({ processing: 'fast' });
+        await apiClient.ownerEffortRange({ min: 'low', recommended: 'high', max: 'high' });
+        await apiClient.ownerSubagentsMode({ mode: 'auto' });
+        await apiClient.saveSettings({ TOTAL_BUDGET: 25 });
+    } finally { globalThis.fetch = previous; }
+    const jsonHeaders = { 'Content-Type': 'application/json' };
+    const appHeaders = { ...jsonHeaders, ...APP_SETTINGS_ORIGIN };
+    assert.deepEqual(seen, [
+        ['/api/owner/context-mode', appHeaders],
+        ['/api/owner/chat-model', appHeaders],
+        ['/api/owner/chat-processing', appHeaders],
+        ['/api/owner/effort-range', jsonHeaders],
+        ['/api/owner/subagents-mode', jsonHeaders],
+        ['/api/settings', jsonHeaders],
+    ]);
+});
 
 test('the generic save carries the declaration only when its caller passes one', async () => {
     const seen = [];
@@ -64,4 +91,32 @@ test('the one Settings writer passes the declaration to its generic save', () =>
     assert.match(writer, /apiClient\.saveSettings\(body, \{ headers: APP_SETTINGS_ORIGIN \}\)/);
     const shell = readFileSync(new URL('../modules/settings.js', import.meta.url), 'utf8');
     assert.doesNotMatch(shell, /saveSettings|\/api\/settings/);
+});
+
+test('engine consent posts only the answer, in order and with the app origin', async () => {
+    const calls = [];
+    let started, release;
+    const firstStarted = new Promise((resolve) => { started = resolve; });
+    const previous = globalThis.fetch;
+    globalThis.fetch = async (url, init = {}) => {
+        calls.push(['start', url, init.headers, JSON.parse(init.body)]);
+        if (calls.length === 1) { started(); await new Promise((resolve) => { release = resolve; }); }
+        calls.push(['end']);
+        return { ok: true, status: 200, json: async () => ({ status: 'saved' }) };
+    };
+    try {
+        const first = writeConsent({ recipient_confirmation: { preview: true, engine: 'build' }, TOTAL_BUDGET: 1 });
+        const second = writeConsent({ recipient_confirmation: { fingerprint: 'f', engine: 'build' } });
+        await firstStarted;
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.deepEqual(calls.map(([kind]) => kind), ['start']);
+        release();
+        await Promise.all([first, second]);
+    } finally { globalThis.fetch = previous; }
+    assert.deepEqual(calls.map(([kind]) => kind), ['start', 'end', 'start', 'end']);
+    const appHeaders = { 'Content-Type': 'application/json', ...APP_SETTINGS_ORIGIN };
+    assert.deepEqual(calls.filter(([kind]) => kind === 'start').map(([, url, headers, body]) => [url, headers, body]), [
+        ['/api/settings', appHeaders, { recipient_confirmation: { preview: true, engine: 'build' } }],
+        ['/api/settings', appHeaders, { recipient_confirmation: { fingerprint: 'f', engine: 'build' } }],
+    ]);
 });

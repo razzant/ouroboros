@@ -28,21 +28,24 @@ ALLOWANCE = "OUROBOROS_CONSCIOUSNESS_DAILY_USD"
 
 @pytest.fixture
 def client(install, monkeypatch):
-    """Both HTTP writers over a real settings file; Main rows are captured, never delivered."""
+    """Exercise the HTTP writers over a real settings file and capture their room rows."""
     import supervisor.message_bus as bus
     import supervisor.state as state
     from ouroboros import config
-    from ouroboros.gateway import safety_settings, settings
+    from ouroboros.gateway import safety_settings, settings, owner_effort
 
     rows = []
     monkeypatch.setattr(bus, "send_with_budget", lambda *args, **kwargs: rows.append((args, kwargs)))
     monkeypatch.setattr(state, "load_state", lambda: {"owner_chat_id": 77})
-    monkeypatch.setattr(config, "get_runtime_mode", lambda: "light")
+    config.initialize_runtime_mode_baseline("light")
     monkeypatch.setattr(settings, "_apply_settings_save_side_effects", lambda *a, **kw: None)
     monkeypatch.setattr(settings, "_start_supervisor_if_needed_for_request", lambda *a, **kw: False)
     install.write_text(json.dumps({"OPENROUTER_API_KEY": "fixture-router", ALLOWANCE: 20,
                                    "OUROBOROS_MODEL": "openrouter/old-main"}), encoding="utf-8")
-    app = Starlette(routes=[Route("/api/settings", settings.api_settings_post, methods=["POST"]),
+    app = Starlette(routes=[Route("/api/owner/chat-model", owner_effort.api_owner_chat_model, methods=["POST"]),
+                            Route("/api/owner/chat-processing", owner_effort.api_owner_chat_processing, methods=["POST"]),
+                            Route("/api/owner/context-mode", settings.api_owner_context_mode, methods=["POST"]),
+                            Route("/api/settings", settings.api_settings_post, methods=["POST"]),
                             Route("/api/owner/safety-model", safety_settings.api_owner_safety_model, methods=["POST"])])
     app.state.drive_root = app.state.repo_dir = install.parent
     with TestClient(app) as test_client:
@@ -235,3 +238,86 @@ def test_the_mind_is_told_how_its_own_settings_write_declares_itself(tmp_path, m
     assert "DATA_WRITE_BLOCKED" in result and "/api/settings" in result, result
     assert "X-Ouroboros-Actor: ouroboros" in result and "X-Ouroboros-Task-Id: <your task id>" in result, result
     assert (drive / "settings.json").read_text(encoding="utf-8") == '{"TOTAL_BUDGET": 10}\n'
+
+
+def test_the_main_chats_own_choice_is_said_in_the_capsules_words_never_by_its_setting_name():
+    """A word to Ouroboros can change the model or tier new work in Main starts on; the row Main reads then says what
+    changed as the capsule says it, an empty value by what it means and Ultrafast without the word it is saved with."""
+    from ouroboros.gateway.owner_settings import settings_change_text
+
+    by_ouroboros = {"surface": "api", "actor": "ouroboros"}
+    model = settings_change_text({"OUROBOROS_MAIN_CHAT_MODEL": {"old": "", "new": "vendor/chosen"}}, by_ouroboros)
+    assert model == "Model for new work in Main: Main's model → vendor/chosen. Changed by Ouroboros."
+    back = settings_change_text({"OUROBOROS_MAIN_CHAT_MODEL": {"old": "vendor/chosen", "new": ""}}, by_ouroboros)
+    assert back == "Model for new work in Main: vendor/chosen → Main's model. Changed by Ouroboros."
+    tier = settings_change_text({"OUROBOROS_MAIN_CHAT_PROCESSING": {"new": "ultrafast@0123456789abcdef01234567"}},
+                                {"surface": "api", "actor": "owner"})
+    assert tier == "Processing tier for new work in Main: Default → Ultrafast. Changed by you."
+    flex = settings_change_text({"OUROBOROS_MAIN_CHAT_PROCESSING": {"old": "fast", "new": "economy"}}, by_ouroboros)
+    assert flex == "Processing tier for new work in Main: Fast → Flex (economy). Changed by Ouroboros."
+    for text in (model, back, tier):
+        assert "OUROBOROS_" not in text and "@" not in text and "empty" not in text and "not set" not in text
+    # A route that names a connection keeps its own "@": only the tier is said without its saved word.
+    named = settings_change_text({"OUROBOROS_MAIN_CHAT_MODEL": {"old": "", "new": "openai-compatible@lab::fictional"}},
+                                 by_ouroboros)
+    assert "Main's model → openai-compatible@lab::fictional." in named
+    # Every other key is said as before.
+    assert settings_change_text({"OUROBOROS_MODEL": {"old": "a/one", "new": "b/two"}}, by_ouroboros) == \
+        "Main model: a/one → b/two. Changed by Ouroboros."
+
+
+@pytest.mark.parametrize("endpoint,body,key", [
+    ("chat-model", {"kind": "model", "model": "openrouter/new-main", "use_local": False, "scope": "main_chat"},
+     "OUROBOROS_MAIN_CHAT_MODEL"),
+    ("chat-processing", {"processing": "fast", "scope": "main_chat"}, "OUROBOROS_MAIN_CHAT_PROCESSING"),
+])
+@pytest.mark.parametrize("declared", [False, True])
+def test_composer_owner_endpoints_record_app_origin_without_echo(client, endpoint, body, key, declared):
+    test_client, install, rows = client
+    response = test_client.post("/api/owner/" + endpoint, json=body, headers=APP if declared else {})
+    assert response.status_code == 200, response.text
+    [record] = records(install)
+    assert set(record["changes"]) == {key}  # the Main chat's own setting: no role's key moves with it
+    assert record["surface"] == ("app" if declared else "api")
+    assert record["actor"] == ("owner" if declared else "not declared")
+    assert len(rows) == (0 if declared else 1)
+
+
+def test_context_mode_receipt_names_the_change_and_declared_actor_in_its_room(client, monkeypatch):
+    from unittest.mock import patch
+
+    from ouroboros import utils
+    from ouroboros.gateway.owner_settings import _settings_document_lock
+    from ouroboros.projects_registry import create_project
+    from supervisor import message_bus, state
+
+    test_client, install, rows = client
+    room = create_project(install.parent, "room-a", name="Room A")
+    commit_time = "2084-05-06T07:08:09+00:00"
+    clock = utils.utc_now_iso
+    monkeypatch.setattr(utils, "utc_now_iso", lambda: commit_time if _settings_document_lock.locked() else clock())
+    endpoint = "/api/owner/context-mode"
+    project_save = {"mode": "nano", "project_id": "room-a"}
+    assert test_client.post(endpoint, json={"mode": "low"}).status_code == 200  # unbound Main
+    monkeypatch.setattr(state, "control_in_copy", lambda _path, _key: (True, 77))  # bound primary chat
+    assert test_client.post(endpoint, json={"mode": "low"}).status_code == 200  # repeat
+    assert test_client.post(endpoint, json={"mode": "max"}, headers=_SCRIPT).status_code == 200
+    assert test_client.post(endpoint, json=project_save, headers=APP).status_code == 200
+    assert test_client.post(endpoint, json=project_save, headers=APP).status_code == 200
+    assert test_client.post(endpoint, json={"mode": "huge"}).status_code == 400
+    assert test_client.post(endpoint, json={"mode": "low", "project_id": "missing-room"}).status_code == 404
+    typed = {"role": "system", "system_type": "context_mode_changed", "ts": commit_time}
+    reach = "New work in this room uses the updated context mode"
+    assert rows == [
+        ((1, f"{reach} (Max → Low)."), typed),
+        ((77, f"{reach} (Low → Max, changed by Ouroboros)."), typed),
+        ((room["chat_id"], f"{reach} (Max → Nano, changed by the owner)."), typed),
+    ]
+    audits = [json.loads(line) for line in (install.parent / "logs" / "events.jsonl").read_text().splitlines()]
+    assert [row["previous_context_mode"] for row in audits if row.get("action") == "context_mode"] == [
+        "max", "low", "low", "max", "nano"]
+
+    with patch.object(message_bus, "send_with_budget", side_effect=OSError("room write failed")) as failed_send:
+        assert test_client.post(endpoint, json={"mode": "low"}).status_code == 200
+    failed_send.assert_called_once()
+    assert json.loads(install.read_text(encoding="utf-8"))["OUROBOROS_CONTEXT_MODE"] == "low"

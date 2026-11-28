@@ -1,16 +1,20 @@
-import { accountedUpperBound, accountedUpperBoundWithChildren, formatUsd4, isoMicros, plainCauseText, projectMarkdownLines, savedTerminalRowNote } from './utils.js';
+import { accountedUpperBound, accountedUpperBoundWithChildren, isoMicros, machineWords, plainCauseText, projectMarkdownLines, savedTerminalRowNote } from './utils.js';
+import { formatUsd } from './storage_format.js';
+import { compactTokens } from './cost_period.js';
 import { cancelCauseClauses, ownerStopEnding } from './cancel_presentation.js';
 import { DETAIL_ONLY_WARNINGS, TASK_CAUSE_PHRASES, UNSTARTED_REASONS, taskReasonPhrase, describedCause, reasonCodesNote, residualToolErrorsPhrase,
-    failedStepHeadline, heldCallPhrase, heldCallsLine } from './task_reason_words.js';
+    handledRefusalHeadline, heldCallPhrase, heldCallsLine, deliveredAnswerCause, refusedByStop, refusedStepPhrase, configuredActorCauseKey, firstAttemptClauseKey, refusedSendWords } from './task_reason_words.js';
 export { taskReasonPhrase, reasonCodesNote } from './task_reason_words.js';
-import { taskCheckpointLabel, taskCheckpointIdentity, checkpointHasProgressRow, waitEpisode } from './task_checkpoints.js';
-export { taskCheckpointLabel } from './task_checkpoints.js';
-import { coordinatorRouteClause, formatCoordinatorProvenance, harnessPresentation } from './harness_presentation.js';
+import { checkpointHasProgressRow, serviceCheckpointFacts, serviceStopCardRow, taskCheckpointIdentity, taskCheckpointLabel, waitEpisode } from './task_checkpoints.js';
+export { taskCheckpointLabel, serviceOutputLinksHtml } from './task_checkpoints.js';
+import { compactModel, displayApiModelTarget, recordedCoordinator, routeEngine, routeIdentity } from './harness_presentation.js';
+import { OBSERVED_OUTCOME_STATUSES, TERMINAL_TASK_DETAIL_STATUSES, executorChip, normalizeTaskTerminalRecord, requestedExecutor } from './executor_card_facts.js';
 import { acceptanceIncidentClauses } from './acceptance_incident_presentation.js';
-import { fmt, tr } from './i18n.js';
+import { fmt, tr, tx } from './i18n.js';
 import { historyRetentionView } from './history_retention.js';
-import { checkFailureView } from './verification_presentation.js';
-import { hostRowDisplayText, hostTaskMessage } from './host_notice_text.js';
+import { checkFailureView, redCheckPhrase, toolStepDiagnostic } from './verification_presentation.js';
+import { hostRowDisplayText, noticeBody, noticeLine, taskMessagePresentation, toolErrorDisplayText } from './host_notice_text.js';
+export { agentNoteSignature } from './host_notice_text.js';
 import { effortEvidenceText } from './effort_evidence.js';
 import { delegatedActivityView } from './delegated_activity.js';
 import { workerShaLogView, workerShaRelation } from './worker_sha_presentation.js';
@@ -26,17 +30,11 @@ const REVIEW_LIFECYCLE_ERROR_STATUSES = new Set([
 
 export { formatReviewProjection } from './review_presentation.js';
 
-export const LOG_CATEGORIES = {
-    tools: { label: 'Tools', color: 'var(--blue)' },
-    llm: { label: 'LLM', color: 'var(--accent)' },
-    errors: { label: 'Errors', color: 'var(--red)' },
-    tasks: { label: 'Tasks', color: 'var(--amber)' },
-    system: { label: 'System', color: 'var(--text-muted)' },
-    consciousness: { label: 'Consciousness', color: 'var(--accent)' },
-};
+// The Logs kinds and their filter labels. A kind is a filter, never a hue: only a failure is coloured (logs.js).
+export const LOG_CATEGORIES = { tools: 'Tools', llm: 'LLM', errors: 'Errors', tasks: 'Tasks', system: 'System', consciousness: 'Consciousness' };
 
-// The Errors filter follows the same typed failure phases on live and replay rows.
-const ERROR_LOG_PHASES = new Set(['error', 'timeout', 'lifecycle_error']);
+// The Errors filter follows the same typed failure phases on live and replay rows; they are the only coloured ones.
+export const ERROR_LOG_PHASES = new Set(['error', 'timeout', 'lifecycle_error']);
 
 export function categorizeLogEvent(evt, view = summarizeLogEvent(evt)) {
     const t = evt.type || evt.event || '';
@@ -101,195 +99,6 @@ function isSubagentEvent(evt) {
     return String(evt.delegation_role || '').toLowerCase() === 'subagent' || Boolean(evt.subagent_task_id);
 }
 
-// E2 (v6.39 UI): compact model name for the subagent label — drop the provider prefix
-// ("anthropic/claude-sonnet-4.6" -> "claude-sonnet-4.6") and mark a local route. Shared SSOT
-// reused by the chat live-card headline (web/modules/chat.js).
-export function compactModel(model = '') {
-    const m = String(model || '').trim();
-    if (!m) return '';
-    // Provider-prefixed IDs use either "provider/model" (OpenRouter) or "provider::model"
-    // (direct providers, e.g. openai::gpt-5.5, cloudru::…); show just the model part. Take
-    // whatever follows the LAST '/' or '::' separator.
-    const slash = m.lastIndexOf('/');
-    const dcolon = m.lastIndexOf('::');
-    const cut = Math.max(slash >= 0 ? slash + 1 : 0, dcolon >= 0 ? dcolon + 2 : 0);
-    const short = m.slice(cut);
-    return /local/i.test(m) ? `${short} (local)` : short;
-}
-
-// Phase 6, owner directive #1: «бейдж точно нужен, но не рекламный … что ТУТ
-// бабл \ субагент на codex». A small chip naming the harness this bubble or
-// subagent was DISPATCHED to — icon plus the short harness name, in the style of
-// the agent account rows on the Agents tab, never a promotional badge.
-// Dispatch, not receipt: `executor_route` is resolved once when the work is sent,
-// so the chip says where it was sent; a landing below that ask is disclosed on
-// `capability_delta`. Only a DELEGATED route is worth a chip: the native API path
-// is the ordinary case and prints nothing (absent fact -> null -> no element).
-// The completion seam's typed substrate claim (subagents.actual_substrate) rides
-// the terminal frame beside the counts and joins the detail sentence; the enum
-// never travels bare.
-const SUBSTRATE_NOTE = {
-    harness_used: 'custody evidence confirms a harness run',
-    harness_attempted: 'harness attempted, no delegated run succeeded',
-    native_only: 'no harness run recorded',
-};
-
-// Quiet label (owner choice #360 A). `label` is the helper's name, with one short
-// ` · phrase` only where the bare name would read as a receipt nothing issued: a
-// progress actor (`last update`), a refused pin (`blocked`, frozen), unreadable
-// evidence, no run, runs not settled, failed or unverified runs, an undisclosed
-// outcome split. The ordinary case — an assigned route while the card's own phase
-// chip says Working, or every settled run ok — is the bare name: it names the
-// selected helper and never proves its session computes now. `title` is the
-// detail sentence (counts, model and its source, spend, substrate, access);
-// the expanded card prints it in its Executor details row, because a hover
-// title alone is invisible on touch, to AT and in copies. `hasEvidence`,
-// `observation`, `sourceTs` and the revision feed keepStickyExecutorChip.
-export function executorChip(evt) {
-    const coordinatorProvenance = formatCoordinatorProvenance(evt);
-    const raw = evt?.executor_observation;
-    const observation = raw && raw.task_id === String(evt?.subagent_task_id || evt?.task_id || '')
-        && raw.run_id && raw.attempt_id && raw.harness_id && Number.isInteger(raw.revision)
-        ? raw : null;
-    if (observation && !evt?.execution_evidence) {
-        // A well-formed observation without execution evidence is the run's own
-        // progress report: it keeps `last update` (an observation, not a receipt)
-        // and its requested/observed model source, or `model unconfirmed`, in the detail.
-        const name = harnessPresentation(observation.harness_id).label;
-        const model = observation.model_source === 'observed' || observation.model_source === 'requested'
-            ? compactModel(observation.model) : '';
-        return {
-            harness: observation.harness_id,
-            hasEvidence: false,
-            observation,
-            sourceTs: Date.parse(evt?.ts || evt?.timestamp || '') || 0,
-            label: `${name} · last update`,
-            title: `Latest observed activity: ${name}, ${model ? `model ${model} (${observation.model_source})` : 'model unconfirmed'}, run ${observation.run_id}, attempt ${observation.attempt_id}, revision ${observation.revision}. This is progress, not a terminal execution receipt.`,
-            ...(coordinatorProvenance ? { coordinatorProvenance } : {}),
-        };
-    }
-    const route = String(evt?.executor_route || '').trim();
-    if (!route) return null;
-    // The route id is OPAQUE (`harness` or `harness=model`): print the harness
-    // part only, never interpreted beyond splitting the spelling Claudexor uses.
-    const harness = route.split('=')[0].trim().toLowerCase();
-    if (!harness) return null;
-    const name = harnessPresentation(harness).label;
-    const base = {
-        harness, label: name, sourceTs: Date.parse(evt?.ts || evt?.timestamp || '') || 0,
-        ...(coordinatorProvenance ? { coordinatorProvenance } : {}),
-    };
-    const chip = (hasEvidence, phrase, title) => ({ ...base, hasEvidence, label: phrase ? `${name} · ${phrase}` : name, title });
-    // LAYERED TRUTH: identity (mark + product name) comes from the
-    // harness_presentation SSOT; the route is a DISPATCH decision; whether a
-    // delegated run happened is EVIDENCE, reconciled once at the completion seam
-    // (subagents.envelope_from_task -> execution_evidence) on the terminal frame.
-    const evidence = (evt && typeof evt.execution_evidence === 'object' && evt.execution_evidence)
-        ? evt.execution_evidence : null;
-    // The substrate clause is a completion-seam claim coupled to evidence: never
-    // attach it to an evidence-less frame, where it could contradict the dispatch.
-    const substrateNote = evidence ? (SUBSTRATE_NOTE[String(evt?.actual_substrate || '')] || '') : '';
-    const withSubstrate = (title) => (substrateNote ? `${title} — ${substrateNote}` : title);
-    if (UNSTARTED_REASONS.has(String(evt?.reason_code || ''))) {
-        // The typed $0 terminal of a helper the host could not start (#363): its route was refused,
-        // or its delegate tools were hidden or uncheckable; the route names the pin, the code says it never ran.
-        // Checked before the evidence branches — an empty custody read would
-        // otherwise print "no run yet" over a child never dispatched at all.
-        // Evidence-grade so a later dispatch-shaped frame cannot downgrade it.
-        return chip(true, 'blocked', `Pinned to ${name}, but this helper could not start — the task was NOT run (no metered API spend, no delegated run)`);
-    }
-    if (!evidence) {
-        const record = normalizeTaskTerminalRecord(evt);
-        const status = String(record.outcome_axes?.lifecycle?.status || record.status || evt?.subagent_event || '').toLowerCase();
-        if (OBSERVED_OUTCOME_STATUSES.has(status)) {
-            return chip(false, 'run outcome unknown', `The ${name} route was assigned, but this terminal record has no delegated-run evidence; the run outcome is unknown`);
-        }
-        // Evidence rides TERMINAL frames only, so a live frame proves nothing
-        // either way, and under the pre-start charter the leaf usually IS running
-        // by now: an evidence-grade negative ("no run yet") would be false for most
-        // of the live phase. The bare name states the assignment the frame carries.
-        return chip(false, '', `Dispatched to ${name} — run evidence arrives with the terminal receipt; ${coordinatorRouteClause(evt)}`);
-    }
-    const started = Number(evidence.delegated_runs_started || 0);
-    const settled = Number(evidence.delegated_runs_settled || 0);
-    // Historical frames (v6.94–v6.99) carry delegated_runs_succeeded without
-    // delegated_runs_failed: reconstruct the exact complement rather than
-    // rendering a clean receipt over an all-failed delegation. A frame with
-    // neither counter disclosed no outcome split, so it never reads clean.
-    let failed = Number(evidence.delegated_runs_failed ?? NaN);
-    if (!Number.isFinite(failed)) {
-        const succeeded = Number(evidence.delegated_runs_succeeded ?? NaN);
-        failed = Number.isFinite(succeeded) ? Math.max(0, settled - succeeded) : 0;
-    }
-    failed = Math.max(0, failed);
-    if (evidence.evidence_read_failed) {
-        // The custody log EXISTS but could not be (fully) read: the counts are
-        // UNKNOWN, not an established fact (sol finding, b49f8192 wave) — past
-        // recorded starts too, where the partial work-order replay sets the flag.
-        // No substrate clause: the seam never claims one over unreadable evidence.
-        return chip(true, 'evidence unavailable', started
-            ? `The ${name} route was assigned and at least ${started} delegated run(s) started, but the evidence could not be fully read — final counts are unknown`
-            : `The ${name} route was assigned, but the delegated-run evidence could not be read — whether a run happened is unknown, not "none"`);
-    }
-    if (!started) {
-        return chip(true, 'no run yet', withSubstrate(`The ${name} route was assigned, but there is no durable record of a delegated run for this subagent`));
-    }
-    if (!settled) {
-        // Terminal-frame material: started-but-unsettled means the run(s) never
-        // settled (orphaned or lost), not "still executing" — a present-tense
-        // "running" on a finished card would be a lie.
-        return chip(true, 'not settled', withSubstrate(`Delegated to your ${name} account — ${started} run(s) started, none settled`));
-    }
-    const cost = evidence.subscription_cost_usd;
-    const approx = evidence.subscription_cost_estimated ? '~' : '';
-    const costPart = (cost === null || cost === undefined)
-        ? 'subscription spend undisclosed'
-        : evidence.subscription_cost_partial
-            ? `Tracked: ${approx ? 'up to ' : ''}$${Number(cost).toFixed(2)} (total unknown)`
-            : `${approx}$${Number(cost).toFixed(2)} subscription`;
-    const runsPart = `${settled} run${settled === 1 ? '' : 's'}`;
-    // Unverified work-order coverage is an honesty fact: those runs sit inside the
-    // aggregate failed count, discounted from ok, so label and detail name them
-    // instead of claiming a physical failure, and a mix says "failed or unverified".
-    // Nothing orders failures and recoveries in time: the counts carry no chronology.
-    // The detail keeps the owner dictionary "N ok, M failed" (plan D9) when either
-    // counter is disclosed. Access rides the detail — requested surface from the
-    // frame, applied access from the settlement receipts when the engine disclosed
-    // it (empty = predates the receipt).
-    const counted = Number.isFinite(Number(evidence.delegated_runs_failed ?? NaN))
-        || Number.isFinite(Number(evidence.delegated_runs_succeeded ?? NaN));
-    const unresolved = Number(evidence.delegated_runs_source_unresolved || 0);
-    const notOk = Math.max(failed, unresolved);
-    const ok = Math.max(0, settled - notOk);
-    // Coverage can be incomplete on a non-successful run; equal aggregate counts
-    // cannot erase that terminal fact. Legacy frames without states stay count-based.
-    const terminalFailure = Array.isArray(evidence.delegated_run_failure_states)
-        && evidence.delegated_run_failure_states.some(state => typeof state === 'string' && state && state !== 'source_incomplete');
-    const notOkWord = unresolved && (terminalFailure || unresolved < notOk) ? 'failed or unverified'
-        : unresolved ? 'unverified' : 'failed';
-    const okPart = `${ok} ok${notOk ? `, ${notOk} ${notOkWord}` : ''}`;
-    const unsettled = Math.max(0, started - settled);
-    const phrase = notOk ? (settled === 1 ? `run ${notOkWord}` : `${notOk} of ${settled} runs ${notOkWord}`)
-        : unsettled ? `${unsettled} of ${started} runs not settled` : (counted ? '' : 'run outcome unknown');
-    const accessClauses = [];
-    const surface = String(evt?.write_surface || '').trim();
-    if (surface) accessClauses.push(`write surface ${surface}`);
-    const applied = Array.isArray(evidence.applied_access_profiles)
-        ? evidence.applied_access_profiles.filter(Boolean) : [];
-    if (applied.length) accessClauses.push(`access applied: ${applied.join(', ')}`);
-    const accessPart = accessClauses.length ? ` — ${accessClauses.join('; ')}` : '';
-    const unresolvedTitle = unresolved
-        ? ` — ${unresolved} run(s) settled with unverified work-order coverage (not counted ok)`
-        : '';
-    const unsettledTitle = unsettled ? ` — ${unsettled} more run(s) started, not settled` : '';
-    return {
-        ...chip(true, phrase, withSubstrate(`Delegated to your ${name} account — ${runsPart} settled${counted ? ` (${okPart})` : ''}, ${costPart}`)
-            + unresolvedTitle + unsettledTitle + accessPart),
-        observedModels: Array.isArray(evidence.harness_models)
-            ? [...new Set(evidence.harness_models.filter((model) => typeof model === 'string' && model))] : [],
-    };
-}
-
 // The child card's headline is its identity, not its status: `role · model`
 // (or `Subagent · model` when the role is unknown). The status lives in the
 // card's chip, so no ` — Done` suffix, and the short task id is never part of
@@ -313,8 +122,43 @@ export function childReportLabel(childStatus) {
         ? tr('subagent.report_to_parent', 'Report to parent') : '';
 }
 
+// Keep Show full's cause facts separate from its saved report and trace.
+export function childCauseFacts(evt) {
+    const fields = ['status', 'task_terminal_status', 'subagent_event', 'task_id', 'subagent_task_id', 'parent_task_id', 'root_task_id',
+        'reason_code', 'reason_detail', 'outcome_axes', 'terminal_plan_review_open', 'delegated_runs_unreconciled', 'task_completion',
+        'cancel_origin', 'review_status', 'artifact_status', 'terminal_origin', 'terminal_delivery', 'finalization_recovery',
+        'completion_notice', '_result_text_present'];
+    const facts = Object.fromEntries(fields.filter(key => evt[key] !== undefined).map(key => [key, evt[key]]));
+    if (evt.artifact_bundle?.status !== undefined) facts.artifact_bundle = { status: evt.artifact_bundle.status };
+    if (Object.hasOwn(evt, 'result')) facts._result_text_present = typeof evt.result === 'string' && Boolean(evt.result);
+    return facts;
+}
+
+export function childLineCause(evt) {
+    const event = String(evt.subagent_event || '').toLowerCase(), debt = evt.delegated_runs_unreconciled;
+    const cancelled = evt.cancel_origin && (event === 'cancelled' || (event === 'completed' && taskOutcomeSeverity(evt) === 'cancelled'));
+    // An origin-less cancel still names its cause when the frame records the earlier stop (#1061): the child's own
+    // lineage rides along in `evt`, so this clause proves the parent relation instead of the swept root.
+    const earlier = evt.outcome_axes?.execution?.earlier_stop;
+    const originless = !evt.cancel_origin && typeof earlier === 'string' && Boolean(earlier)
+        && (event === 'cancelled' || (event === 'completed' && taskOutcomeSeverity(evt) === 'cancelled'));
+    const stopped = (evt.task_completion ?? evt.outcome_axes?.execution?.task_completion)?.action === 'stop';
+    const composed = cancelled || originless || stopped || taskStoppedWithSummary(evt) || evt.terminal_plan_review_open === true
+        || evt.outcome_axes?.execution?.plan_review || (['completed', 'completed_warn', 'failed'].includes(event) && (evt.outcome_axes || debt !== undefined))
+        || (event === 'cancelled' && Array.isArray(debt));  // an origin-less stop folds its custody debt; a stated list, [] too, answers the stamp — no actor
+    const record = cancelled && event === 'cancelled' && taskOutcomeSeverity(evt) !== 'cancelled'
+        ? { ...evt, task_terminal_status: 'cancelled', outcome_axes: { ...evt.outcome_axes, lifecycle: { status: 'cancelled' } } } : evt;
+    const codes = [];
+    const cause = composed ? taskReasonDetail(record, codes)
+        : evt.reason_code ? taskReasonPhrase(configuredActorCauseKey(evt.reason_code, evt.outcome_axes?.execution)) : '';
+    return { detail: [cause, reasonCodesNote(codes)].filter(Boolean).join('\n\n'),
+        lead: cancelled || originless || stopped || UNSTARTED_REASONS.has(String(evt.reason_code || '')) ? cause : '' };
+}
+
+// A cost in Logs reads as every call's cost on the Dashboard (storage_format.formatUsd); a zero says nothing and is
+// not shown (an absent amount neither), so only a real cost takes a place on the event's line.
 export function formatLogMoney(value) {
-    return formatUsd4(value);
+    return value !== null && value !== undefined && value !== '' && Number(value) ? formatUsd(value) : '';
 }
 
 export function formatLogDuration(sec) {
@@ -324,23 +168,26 @@ export function formatLogDuration(sec) {
     return `${num < 10 ? num.toFixed(1) : Math.round(num)}s`;
 }
 
+// A token flow, input → output, in the Costs page's counts (cost_period.js compactTokens): "545k → 391 tokens".
+const tokenFlow = (prompt, completion) => `${prompt} \u2192 ${completion} tokens`;
+
 // task_done ledger totals: a sum no row reported (null) is '?', never 0.
 function formatLogTokens(evt) {
     const count = (n) => (n === null ? '?' : Number(n || 0));
     const prompt = count(evt.prompt_tokens), completion = count(evt.completion_tokens);
     if (![prompt, completion].some((n) => n !== '?' && n)) return '';
-    return `${prompt}\u2192${completion} tok`;
+    return tokenFlow(...[prompt, completion].map((n) => (n === '?' ? n : compactTokens(n))));
 }
 
 // Usage rows only (#1578): v2 null = not reported, 0 = a reported zero; an unstamped/v1 zero stays ambiguous (LEGACY_RULE).
 // A session's input_token_usage total is its whole input, as a direct call's prompt_tokens; its harness's own
 // prompt_tokens may count only the uncached rest, so a split without a total shows the input as unknown.
 function formatUsageTokens(evt) {
-    const count = (n) => (!Number.isSafeInteger(n) || n < 0 ? '?' : n === 0 && evt.record_contract_version !== 2 ? '0?' : String(n));
+    const count = (n) => (!Number.isSafeInteger(n) || n < 0 ? '?' : n === 0 && evt.record_contract_version !== 2 ? '0?' : compactTokens(n));
     const split = evt.input_token_usage && typeof evt.input_token_usage === 'object' ? evt.input_token_usage : null;
     const prompt = count(split ? split.total_tokens : evt.prompt_tokens), completion = count(evt.completion_tokens);
     if (prompt === '?' && completion === '?') return 'tokens not reported';
-    return `${prompt}\u2192${completion} tok${[prompt, completion].includes('0?') ? ' (legacy 0 may be unreported)' : ''}`;
+    return `${tokenFlow(prompt, completion)}${[prompt, completion].includes('0?') ? ' (legacy 0 may be unreported)' : ''}`;
 }
 
 function compactJson(value, maxLen = 220) {
@@ -350,16 +197,6 @@ function compactJson(value, maxLen = 220) {
     } catch {
         return shortText(String(value), maxLen);
     }
-}
-
-function extractCommandText(args) {
-    if (!args || typeof args !== 'object') return '';
-    const cmd = args.cmd;
-    if (Array.isArray(cmd)) {
-        return cmd.map((part) => String(part || '').trim()).filter(Boolean).join(' ');
-    }
-    if (typeof cmd === 'string') return cmd;
-    return '';
 }
 
 // Legacy observations lack host identity: retain them separately rather than
@@ -438,9 +275,13 @@ function advisoryProceduralRefusal(record) {
 // the saved copy when one exists and says so when it does not. Twin: project_dialogue.terminal_delivery_clause.
 export function terminalDeliveryClause(delivery) {
     const state = String(delivery?.state || '');
+    if (state === 'exhausted' && delivery.scope === 'task') {
+        return tr('task.delivery.unidentified', 'Delivery attempts ran out for a terminal message from this task. The affected answer is unknown.');
+    }
     if (!TASK_CAUSE_PHRASES[`terminal_delivery_${state}`]) return '';
     const path = String(delivery?.preserved_path || '');
     return taskReasonPhrase(`terminal_delivery_${state}`) + (state !== 'exhausted' ? ''
+        : delivery.preserved_path === null ? '; the saved copy for this answer could not be verified.'
         : path ? `; a copy of the answer is saved at ${path}.` : '; no copy of the answer could be saved.');
 }
 
@@ -454,8 +295,9 @@ const causePhraseLookup = (key) => (TASK_CAUSE_PHRASES[String(key || '')] ? task
 const CUSTODY_DEBT_REASON = 'delegated_custody_unreconciled';
 
 function custodyDebtReason(record) {
-    const raw = String(record?.reason_code || '');
-    const typed = String(record?.outcome_axes?.execution?.reason_code || '');  // a stamp read back names no cause
+    const word = (value) => (typeof value === 'string' ? value : '');  // an array never coerces to a matching code
+    const raw = word(record?.reason_code);
+    const typed = word(record?.outcome_axes?.execution?.reason_code);  // a stamp read back names no cause
     const debt = record?.delegated_runs_unreconciled;
     return [
         raw === CUSTODY_DEBT_REASON ? (typed === CUSTODY_DEBT_REASON ? '' : typed) : raw,
@@ -527,16 +369,17 @@ export function taskReasonCodes(evt) {
 export function taskReasonDetail(evt, codes = []) {
     const phrase = (code) => describedCause(code, codes);
     const record = normalizeTaskTerminalRecord(evt);
-    const decision = record.outcome_axes?.review?.acceptance_decision
-        ?? record.review_status?.acceptance_decision;
+    const canonicalReview = record.outcome_axes?.review, decision = canonicalReview != null
+        ? canonicalReview.acceptance_decision : record.review_status?.acceptance_decision;  // the legacy carrier is read only when the canonical axis is absent
     const severity = taskOutcomeSeverity(evt);
     const decisionCause = String(decision?.reason || '');
     const { objective, execution } = record.outcome_axes || {};
     const completion = record.task_completion ?? record.outcome_axes?.execution?.task_completion;
     const [storedReason, custody] = custodyDebtReason(record);
-    const typedReason = String(record.outcome_axes?.execution?.reason_code || '');
-    const reason = ['', 'final_message'].includes(storedReason) && typedReason !== CUSTODY_DEBT_REASON
-        ? (typedReason || storedReason) : storedReason;
+    const typedReason = typeof execution?.reason_code === 'string' ? execution.reason_code : '';
+    const earlier = severity === 'cancelled' ? execution?.earlier_stop : null;
+    const reason = ((['', 'final_message'].includes(storedReason) && typedReason !== CUSTODY_DEBT_REASON)
+        || (typedReason === 'cancelled' && storedReason === earlier)) ? (typedReason || storedReason) : storedReason;
     const origin = record.cancel_origin;
     const held = severity === 'error' && String(objective?.source || '').startsWith('plan_review_');
     const authorStop = completion?.action === 'stop' && record.outcome_axes?.execution?.status !== 'cancelled' && !Object.keys(origin || {}).length;
@@ -549,7 +392,7 @@ export function taskReasonDetail(evt, codes = []) {
         finalization_grace: 'acceptance_bypassed_deadline', deadline_local: 'acceptance_bypassed_deadline',
         provider_unavailable: 'acceptance_bypassed_provider_unavailable', context_overflow: 'acceptance_bypassed_context_overflow',
         children_unabsorbed: 'acceptance_bypassed_children_unabsorbed', owner_requested_finalization: 'acceptance_bypassed_owner_requested_finalization' };
-    let clause = '';
+    let clause = '', firstAttempt = '';  // firstAttempt: the first coding attempt's proven fact beside a different primary reason
     if (reason === 'foreign_install_root' && record.reason_detail) clause = String(record.reason_detail);
     else if (taskStoppedWithSummary(evt)) clause = '';
     else if ((severity === "cancelled" || ownerStopEnding(record)[1] === 'stop') && origin && typeof origin === "object"
@@ -557,22 +400,28 @@ export function taskReasonDetail(evt, codes = []) {
         clause = joinCauseClauses(cancelCauseClauses(origin, record));
     } else if (held) {
         clause = phrase(String(objective.reason || ''));
-    } else if (!reason || reason === 'final_message' || (authorStop && reason === 'plan_review_advisory')) {
+    } else if (!reason || reason === 'final_message' || (severity === 'cancelled' && reason === 'cancelled')
+        || (authorStop && reason === 'plan_review_advisory')) {
         // A stop is the primary cause; the plan clause its exit stamped stands among the limitations below.
         clause = authorStop ? taskReasonPhrase('author_stop')
             : severity === 'done' && record.outcome_axes?.execution?.plan_review === 'awaiting' ? taskReasonPhrase('plan_review_awaiting') : '';
+        const firstTerminal = execution?.actor_first_terminal;
+        if (firstTerminal?.reason === 'initial_execution_display_only') firstAttempt = phrase(firstAttemptClauseKey(reason, execution));
     } else {
         const receiptVeto = objective?.receipt_veto;
+        const incident = severity === 'error' && reason === 'provider_unavailable' && record.completion_notice?.provider_incident;
         clause = receiptVeto?.reason === reason && receiptVeto.detail
             ? String(receiptVeto.detail).split(/\s+/).filter(Boolean).join(' ')
-            : phrase(reason === 'plan_review_advisory' ? planReviewKey(record, reason) : reason);
+            : incident ? tx(incident)
+                : phrase(configuredActorCauseKey(reason === 'plan_review_advisory' ? planReviewKey(record, reason) : deliveredAnswerCause(record, reason) || reason, execution));
+        firstAttempt = phrase(firstAttemptClauseKey(reason, execution));
     }
     if (reviewCause && (reason === reviewCause || bypass[reason] === reviewCause)) clause = '';
     const excluded = ['', 'delegated_custody_unreconciled', 'terminal_delivery_unknown', 'terminal_delivery_exhausted'];
     const warnings = [...(Array.isArray(objective?.warnings) ? objective.warnings : []), objective?.warning || ''];
-    const named = residualToolErrorsPhrase(execution);  // the failure the record holds, in owner words
-    const warningClauses = warnings.filter(w => !excluded.includes(w))
-        .map(w => (w === 'residual_tool_errors_without_review' && named) || taskReasonPhrase(w));
+    // The failure the record holds, in owner words; a record without the fact keeps its code's sentence.
+    const named = { residual_tool_errors_without_review: residualToolErrorsPhrase(execution), verification_red_unreconciled: redCheckPhrase(objective) };
+    const warningClauses = warnings.filter(w => !excluded.includes(w)).map(w => (Object.hasOwn(named, w) && named[w]) || taskReasonPhrase(w));
     const artifacts = record.artifact_bundle?.status || record.artifact_status || record.outcome_axes?.artifacts?.status;
     if (['failed', 'missing'].includes(artifacts)) warningClauses.push(taskReasonPhrase('artifacts_unavailable'));
     if (decision?.open_obligations?.length) warningClauses.push(taskReasonPhrase('open_obligations'));
@@ -585,7 +434,12 @@ export function taskReasonDetail(evt, codes = []) {
         : remainder?.state === 'known' && Number.isInteger(count) && count > 0
             ? `${count} uncommitted file${count === 1 ? '' : 's'} remain${count === 1 ? 's' : ''} in the saved candidate` : '';
     const cleanupClause = String(record.outcome_axes?.execution?.evolution_cleanup?.line || '');  // the host's stored words
-    const line = joinCauseClauses([clause, ...warningClauses, phrase(reviewCause), rationale, remainderClause, cleanupClause,
+    const context = typeof earlier === 'string' && earlier
+        ? [fmt('Earlier recorded stop: {cause}', { cause: phrase(earlier) })] : [];
+    if (severity === 'cancelled' && execution?.cancel_policy_reason === 'evolution_disabled_in_light_mode') {
+        context.unshift(phrase('evolution_disabled_in_light_mode'));
+    }
+    const line = joinCauseClauses([clause, firstAttempt, ...context, ...warningClauses, phrase(reviewCause), rationale, remainderClause, cleanupClause,
         ...acceptanceIncidentClauses(decision, reason, causePhraseLookup),
         ...terminalLimitations(record, reason, held, authorStop), custody ? taskReasonPhrase(custody) : '',
         terminalDeliveryClause(record.terminal_delivery)]);  // the host twin appends the delivery clause last too
@@ -606,12 +460,6 @@ export function ownerHurryProjection(evt) {
             : phase === 'requested' ? 'Owner hurry requested'
                 : `Owner hurry ${phase || 'event'}`,
     };
-}
-
-function normalizeTaskTerminalRecord(evt) {
-    if (!evt || typeof evt !== 'object') return evt || {};
-    const terminalStatus = String(evt.task_terminal_status || '').trim();
-    return terminalStatus ? { ...evt, status: terminalStatus } : evt;
 }
 
 export function taskOutcomeSeverity(evt) {
@@ -638,8 +486,8 @@ export function taskOutcomeSeverity(evt) {
     const artifacts = String(record.outcome_axes?.artifacts?.status || record.artifact_bundle?.status || record.artifact_status || '').toLowerCase();
     const artifactStatus = String(record.artifact_bundle?.status || record.artifact_status || '').toLowerCase();
     if (
-        ((lifecycle === 'failed' || execution === 'failed') && !unanswered)
-        || execution === 'infra_failed'
+        ((lifecycle === 'failed' && !deliveredAnswerCause(record) || execution === 'failed') && !unanswered)
+        || (execution === 'infra_failed' && !deliveredAnswerCause(record))
         || (objective === 'fail' && !authorStopped)
         || (review === 'fail' && !authorFinished)
         || ['failed', 'missing'].includes(artifacts)
@@ -675,15 +523,6 @@ export function taskTerminalPhase(evt) {
     return 'done';
 }
 
-// Durable task detail is allowed to finish a card only at one of the task
-// result store's genuinely-settled statuses. In particular, interrupted and
-// the legacy cancel_requested latch remain retryable rather than becoming a
-// fabricated Done/Stopped projection.
-const TERMINAL_TASK_DETAIL_STATUSES = new Set([
-    'completed', 'failed', 'cancelled', 'rejected_duplicate',
-]);
-// Statuses that make the OUTCOME known, whether or not the card may close yet.
-const OBSERVED_OUTCOME_STATUSES = new Set([...TERMINAL_TASK_DETAIL_STATUSES, 'done', 'cancel_requested']);
 const OPEN_POST_TASK_SYNTHESIS_STATUSES = new Set(['pending_once', 'running', 'paused']);
 
 export function isTerminalTaskDetail(record) {
@@ -732,40 +571,42 @@ function taskOutcomeMeta(evt) {
 
 export function summarizeLogEvent(evt) {
     const t = evt.type || evt.event || 'unknown';
-    const view = (phase, headline, { body = '', meta = [], typeLabel = t } = {}) => ({
-        typeLabel,
-        phase,
-        headline,
-        body,
-        meta: meta.filter(Boolean),
+    // An event's name (`headline`: what it is, in words, `about` the model or tool it concerns; empty where its words
+    // say it), its words (`body`; `full` their whole text where the list shows a cut, `markdown` for authored prose) and
+    // its facts (`meta`). A machine reference (an id, a hash, a path, a run's source) is neither: its record has it.
+    const view = (phase, headline, { body = '', full = '', meta = [], markdown = false } = {}) => ({
+        phase, headline, body, full, meta: meta.filter(Boolean), markdown,
     });
-    const taskMeta = (...items) => [evt.task_id ? `task=${evt.task_id}` : '', ...items];
+    const about = (name, subject) => [name, subject].filter(Boolean).join(' · ');
 
     if (evt.is_progress || t === 'send_message') {
-        const narration = describeText(String(evt.content || evt.text || '').replace(/^💬\s*/, ''), 240, { markdown: true });
+        // A delegated run's observation reads from its typed fields (delegated_activity.js), never from its text: what
+        // its executor said (or its count of technical events) is the words; who said it (an attempt's id), the run,
+        // its range, its journal's sequence numbers and its source stay in its record.
+        const delegated = delegatedActivityView(evt, { seq: false });
+        if (delegated) {
+            return view('progress', '', { body: delegated.body || 'Progress update', markdown: true,
+                full: delegated.fullBody === delegated.body ? '' : delegated.fullBody });
+        }
+        // A host note loses only the opening its producer marks it with (host_notice_text.js), as in a chat's timeline.
+        const narration = describeText(hostRowDisplayText({ ...evt, text: String(evt.content || evt.text || '').replace(/^💬\s*/, '') }),
+            240, { markdown: true });
+        const words = { body: narration.preview || 'Progress update', full: narration.full === narration.preview ? '' : narration.full, markdown: true };
         if (isSubagentEvent(evt)) {
             const sid = subagentId(evt);
             const event = String(evt.subagent_event || 'update').toLowerCase();
             const role = String(evt.subagent_role || '').trim();
-            return view(event === 'completed' ? 'done' : event === 'failed' || event === 'rejected' ? 'warn' : 'progress', subagentHeadline(sid, role, event, evt.model, { full: true }), {
-                body: narration.preview,
-                meta: [
-                    sid ? `task=${sid}` : '',
-                    role ? `role=${role}` : '',
-                    evt.model ? `model=${evt.model}` : '',
-                    evt.write_surface ? `write=${evt.write_surface}` : '',
-                    evt.parent_task_id ? `parent=${evt.parent_task_id}` : '',
-                    evt.root_task_id ? `root=${evt.root_task_id}` : '',
-                ],
-            });
+            return view(event === 'completed' ? 'done' : event === 'failed' || event === 'rejected' ? 'warn' : 'progress',
+                subagentHeadline(sid, role, event, evt.model, { full: true }), { ...words, body: narration.preview,
+                    meta: [evt.write_surface ? `write surface ${evt.write_surface}` : ''] });  // its role and model: its name
         }
-        return view('progress', narration.preview || 'Progress update', { meta: taskMeta() });
+        return view('progress', '', words);
     }
 
     if (t === 'task_started') {
         return view('start', `Started ${evt.task_type || 'task'}`, {
             body: shortText(evt.task_text, 220),
-            meta: taskMeta(evt.direct_chat ? 'chat' : 'queued'),
+            meta: [evt.direct_chat ? 'chat' : 'queued'],
         });
     }
 
@@ -773,107 +614,108 @@ export function summarizeLogEvent(evt) {
         const task = evt.task || {};
         return view('queued', `Received ${task.type || 'task'}`, {
             body: shortText(task.text, 220),
-            meta: [task.id ? `task=${task.id}` : '', task.text_len ? `${task.text_len} chars` : ''],
+            meta: [task.text_len ? `${task.text_len} chars` : ''],
         });
     }
 
     if (t === 'context_building_started') {
-        return view('context', 'Building context', { meta: taskMeta(evt.task_type || '') });
+        return view('context', 'Building context');
     }
 
     if (t === 'context_building_finished') {
         return view('ready', 'Context ready', {
-            meta: taskMeta(
+            meta: [
                 evt.message_count != null ? `${evt.message_count} msgs` : '',
                 Number.isFinite(Number(evt.budget_remaining_usd)) ? `$${Number(evt.budget_remaining_usd).toFixed(2)} left` : '',
-            ),
+            ],
         });
     }
 
     if (t === 'task_heartbeat') {
-        return view(evt.phase || 'alive', 'Still working', {
-            meta: taskMeta(evt.task_type || '', formatLogDuration(evt.runtime_sec)),
-        });
+        return view(evt.phase || 'alive', 'Still working', { meta: [formatLogDuration(evt.runtime_sec)] });
     }
 
     if (t === 'llm_round_started') {
-        return view('calling', `Calling ${evt.model || 'model'}`, {
-            meta: taskMeta(
+        return view('calling', `Calling ${compactModel(evt.model) || 'model'}`, {
+            meta: [
                 evt.round ? `r${evt.round}` : '',
                 evt.attempt ? `try ${evt.attempt}` : '',
                 evt.reasoning_effort || '',
                 evt.use_local ? 'local' : '',
-            ),
+            ],
         });
     }
 
     if (t === 'llm_round_finished' || t === 'llm_round') {
-        return view('done', `LLM round ${evt.round || ''} finished`.trim(), {
+        return view('done', about(`LLM round ${evt.round || ''} finished`.trim(), compactModel(evt.model)), {
             body: effortEvidenceText(evt),
-            meta: taskMeta(
-                evt.model || '',
+            meta: [
                 formatUsageTokens(evt),
                 // Backfill uses accounted upper bounds; live frames may carry cost.
                 formatLogMoney(accountedUpperBound(evt) ?? evt.cost),
                 evt.response_kind === 'tool_calls' ? `${evt.tool_call_count || 0} tool calls` : evt.response_kind || '',
-            ),
+            ],
         });
     }
 
     if (t === 'llm_round_empty' || t === 'llm_empty_response' || t === 'provider_content_refusal') {
         const refused = t === 'provider_content_refusal';  // no content, the filter's finish; its words are the provider's
-        return view('empty', refused ? "The provider's content filter stopped this request" : 'Model returned empty response', {
+        const name = refused ? "The provider's content filter stopped this request" : 'Model returned empty response';
+        return view('empty', about(name, compactModel(evt.model)), {
             body: refused && evt.provider_message ? `The provider said: "${shortText(evt.provider_message, 260)}"` : '',
-            meta: taskMeta(evt.model || '', evt.round ? `r${evt.round}` : '', refused ? evt.response_provider || '' : ''),
+            meta: [evt.round ? `r${evt.round}` : '', refused ? evt.response_provider || '' : ''],
         });
     }
 
     if (t === 'llm_round_error' || t === 'llm_api_error') {
-        return view('error', 'LLM call failed', {
-            body: shortText(evt.error, 260),
-            meta: taskMeta(evt.model || '', evt.round ? `r${evt.round}` : ''),
+        return view('error', about('LLM call failed', compactModel(evt.model)), {
+            body: [refusedSendWords(evt), shortText(evt.error, 260)].filter(Boolean).join(' · '),  // a refused send's counts first
+            meta: [evt.round ? `r${evt.round}` : ''],
         });
     }
 
     if (t === 'llm_usage') {
-        return view('usage', 'LLM usage recorded', {
+        return view('usage', about('LLM usage recorded', compactModel(evt.model)), {
             body: effortEvidenceText(evt),
-            meta: taskMeta(
-                evt.model || '',
+            meta: [
                 formatUsageTokens(evt),
                 formatLogMoney(accountedUpperBound(evt) ?? evt.cost),
-                evt.category || '',
-            ),
+            ],
         });
     }
 
+    const tool = machineWords(evt.tool || 'tool');  // a tool's name in words, as an event's: "Run command started"
     if (t === 'tool_call_started') {  // processing began; a replayed start alone is no liveness claim
-        return view('start', `Started ${evt.tool || 'tool'}`, {
+        return view('start', `${tool} started`, {
             body: compactJson(evt.args, 260),
-            meta: taskMeta(evt.timeout_sec ? `timeout ${evt.timeout_sec}s` : ''),
+            meta: [evt.timeout_sec ? `timeout ${evt.timeout_sec}s` : ''],
         });
     }
 
     if (t === 'tool_call_timeout' || t === 'tool_timeout') {
-        return view('timeout', `${evt.tool || 'tool'} timed out`, {
+        return view('timeout', `${tool} timed out`, {
             body: compactJson(evt.args, 220),
-            meta: taskMeta(evt.timeout_sec ? `limit ${evt.timeout_sec}s` : '', formatLogDuration(evt.duration_sec)),
+            meta: [evt.timeout_sec ? `limit ${evt.timeout_sec}s` : '', formatLogDuration(evt.duration_sec)],
         });
     }
 
-    if (t === 'tool_call' || t === 'tool_call_finished' || evt.tool) {
+    if (t === 'tool_call' || t === 'tool_call_finished' || (evt.tool && t === 'unknown')) {
         // The durable tools.jsonl row (replay/backfill) carries the same typed
         // failure facts as the live tool_call_finished frame — is_error plus the
         // signal/exit facts — so a failed call reads the same after a reload.
         const signalDeath = Boolean(evt.signal) || (typeof evt.exit_code === 'number' && evt.exit_code < 0);
-        const held = heldCallPhrase(evt.tool, evt.status);  // returned by Safety, or unread by it: no failure
+        // A refusal of further work cannot hide the current call's failure.
+        const refusal = refusedStepPhrase(evt);
+        const held = heldCallPhrase(evt.tool, evt.status) || (evt.status === 'blocked' && refusal);
+        const handled = handledRefusalHeadline(evt);
         const failed = !held && (Boolean(evt.is_error) || signalDeath);
         const finished = t === 'tool_call_finished';
-        const label = signalDeath ? `killed (${evt.signal || evt.exit_code})`
-            : failed ? 'failed' : finished ? 'finished' : 'result';
-        return view(held ? 'warn' : failed ? 'error' : finished ? 'done' : 'result', held || `${evt.tool || 'tool'} ${label}`, {
-            body: shortText(evt.result_preview || (finished ? '' : compactJson(evt.args, 220)), 260),
-            meta: taskMeta(formatLogDuration(evt.duration_sec)),
+        const label = signalDeath ? `killed (${evt.signal || evt.exit_code})` : evt.status === 'interrupted'
+            ? `interrupted (${evt.control_reason || 'control'})` : failed ? 'failed' : finished ? 'finished' : 'result';
+        return view(refusedByStop(evt) ? 'info' : held || handled ? 'warn' : evt.status === 'interrupted' ? 'info' : failed ? 'error' : finished ? 'done' : 'result', held || handled || `${tool} ${label}`, {
+            body: shortText([!held && refusal,
+                toolErrorDisplayText(evt, evt.result_preview) || (finished ? '' : compactJson(evt.args, 220))].filter(Boolean).join(' '), 260),
+            meta: [formatLogDuration(evt.duration_sec)],
         });
     }
 
@@ -882,13 +724,13 @@ export function summarizeLogEvent(evt) {
         // previously applied configuration — a warning, not an unresolved error.
         return view('warn', 'Settings reload failed at task start', {
             body: shortText(evt.error, 260),
-            meta: taskMeta('runs on the previously applied configuration'),
+            meta: ['runs on the previously applied configuration'],
         });
     }
 
     if (t === 'history_retention') {
         const retention = historyRetentionView(evt);
-        if (retention) return view(retention.phase, retention.headline, { body: retention.body, meta: taskMeta(...retention.meta) });
+        if (retention) return view(retention.phase, retention.headline, { body: retention.body, meta: retention.meta });
     }
 
     if (t === 'owner_hurry') {
@@ -898,27 +740,15 @@ export function summarizeLogEvent(evt) {
         const proj = ownerHurryProjection(evt);
         return view('info', proj.label, {
             body: shortText(evt.detail, 220),
-            meta: taskMeta(
-                evt.request_id ? `request=${evt.request_id}` : '',
-                evt.attempt_key != null ? `attempt=${evt.attempt_key}` : '',
-                evt.effect ? `effect=${evt.effect}` : '',
-                evt.status ? `status=${evt.status}` : '',
-            ),
+            meta: [evt.effect ? `effect ${evt.effect}` : '', evt.status || ''],
         });
     }
 
     if (t === 'task_message_injected') {
-        // A message from another task landed in THIS task's transcript (its
-        // timeline groups on task_id). The sender is named by value; the
-        // provenance says how it was framed (ancestor / relayed peer /
-        // independent task / system / escalation).
-        const source = evt.source_task_id ? String(evt.source_task_id) : 'another task';
-        return view('info', hostTaskMessage(evt) ? 'System message' : `Message from task ${source}`, {
+        // Group by the receiving task; the meta field keeps the delivery's exact framing.
+        return view('info', taskMessagePresentation(evt).headline, {
             body: shortText(evt.text_preview, 200),
-            meta: taskMeta(
-                evt.provenance ? `provenance=${evt.provenance}` : '',
-                evt.relayed_from_task_id ? `relayed=${evt.relayed_from_task_id}` : '',
-            ),
+            meta: [evt.provenance ? `provenance ${evt.provenance}` : ''],
         });
     }
 
@@ -929,14 +759,13 @@ export function summarizeLogEvent(evt) {
         const written = String(evt.status || '') === 'written';
         return view(written ? 'info' : 'warn', written ? `Message sent to task ${target}` : `Message to task ${target} refused`, {
             body: written ? '' : shortText(evt.reason, 160),
-            meta: taskMeta(`target=${target}`, evt.status ? String(evt.status) : ''),
+            meta: [evt.status ? String(evt.status) : ''],
         });
     }
 
     if (t === 'task_metrics_event' || t === 'task_eval') {
         return view('metrics', 'Task metrics', {
-            meta: taskMeta(
-                evt.task_type || '',
+            meta: [
                 ...taskOutcomeMeta(evt),
                 modelExecutionLabel(evt.model_execution),
                 evt.reason_code || '',
@@ -944,7 +773,7 @@ export function summarizeLogEvent(evt) {
                 evt.tool_calls != null ? `${evt.tool_calls} tools` : '',
                 evt.tool_errors ? `${evt.tool_errors} errors` : '',
                 evt.response_len ? `${evt.response_len} chars` : '',
-            ),
+            ],
         });
     }
 
@@ -959,12 +788,11 @@ export function summarizeLogEvent(evt) {
         // C13: the SHARED accessor and its null policy — same alias precedence as
         // chat.js and the Python seams, and a REAL $0 prints instead of vanishing.
         const ownValue = accountedUpperBound(evt) ?? (evt.cost ?? null);
-        const ownCost = unavailable
-            ? 'cost unavailable'
-            : (ownValue != null ? `${formatLogMoney(ownValue)}${evt.cost_final === false ? ' (pending)' : ''}` : '');
+        const money = formatLogMoney(ownValue);
+        const ownCost = unavailable ? 'cost unavailable' : money && `${money}${evt.cost_final === false ? ' (pending)' : ''}`;
         return view(presentation.phase, presentation.headline, {
             body: reviewDetails,
-            meta: taskMeta(
+            meta: [
                 ...taskOutcomeMeta(evt),
                 modelExecutionLabel(evt.model_execution),
                 // №8/Q3: the owner-requested soft stop shows the honest marker
@@ -975,11 +803,11 @@ export function summarizeLogEvent(evt) {
                 // v6.57.0 (P6b): show the recursive cost incl. children when it adds up to
                 // more than this task's own spend, so a parent isn't under-reported.
                 (accountedUpperBoundWithChildren(evt) ?? -1) > (ownValue ?? 0)
-                    ? `+children=${formatLogMoney(accountedUpperBoundWithChildren(evt))}${evt.cost_with_children_partial ? ' (partial)' : ''}`
+                    ? `with children ${formatLogMoney(accountedUpperBoundWithChildren(evt))}${evt.cost_with_children_partial ? ' (partial)' : ''}`
                     : '',
                 evt.total_rounds ? `${evt.total_rounds} rounds` : '',
                 formatLogTokens(evt),
-            ),
+            ],
         });
     }
 
@@ -988,14 +816,18 @@ export function summarizeLogEvent(evt) {
         const ownCost = unavailable ? 'cost unavailable' : formatLogMoney(accountedUpperBound(evt));
         const subtreeCost = unavailable ? '' : formatLogMoney(accountedUpperBoundWithChildren(evt));
         return view(unavailable ? 'warn' : 'metrics', 'Task cost finalized', {
-            meta: taskMeta(ownCost, subtreeCost ? `subtree=${subtreeCost}` : '', evt.post_task_status || ''),
+            meta: [ownCost, subtreeCost ? `with children ${subtreeCost}` : '', evt.post_task_status || ''],
         });
     }
 
+    return summarizeHostLogEvent(evt, t, view, about, tool);
+}
+
+function summarizeHostLogEvent(evt, t, view, about, tool) {
     if (t === 'startup_verification') {
         return view(Number(evt.issues_count || 0) > 0 ? 'warn' : 'ok', 'Startup verification', {
             body: describeStartupChecks(evt.checks),
-            meta: [evt.git_sha ? String(evt.git_sha).slice(0, 8) : '', `${evt.issues_count || 0} issues`],
+            meta: [`${evt.issues_count || 0} issues`],
         });
     }
 
@@ -1015,8 +847,7 @@ export function summarizeLogEvent(evt) {
         return view(result.phase, result.headline, result);
     }
 
-    if (t === 'worker_boot') return view('boot', 'Worker booted', {
-        meta: [evt.pid ? `pid ${evt.pid}` : '', evt.git_sha ? String(evt.git_sha).slice(0, 8) : ''] });
+    if (t === 'worker_boot') return view('boot', 'Worker booted', { meta: [evt.pid ? `pid ${evt.pid}` : ''] });
 
     if (t === 'deps_sync_ok') {
         return view('ok', 'Dependencies in sync', { meta: [evt.reason || '', shortText(evt.source, 60)] });
@@ -1033,17 +864,17 @@ export function summarizeLogEvent(evt) {
     }
 
     if (t === 'task_checkpoint' || t === 'context_reclaim') {
+        const stop = serviceCheckpointFacts(evt);  // a service stop's Logs row is its launch's typed receipt, links and all
+        if (stop) return { ...view('info', stop.headline, stop), serviceStop: stop };
         return view(['context_fit_low_retry', 'service_finalization_error'].includes(evt.checkpoint_kind) ? 'warn' : 'thinking', taskCheckpointLabel(evt), {
-            meta: taskMeta(evt.model ? compactModel(evt.model) : '', evt.round ? `r${evt.round}` : '',
+            meta: [evt.model ? compactModel(evt.model) : '', evt.round ? `r${evt.round}` : '',
                 evt.context_tokens ? `~${evt.context_tokens} tok` : '',
-                formatLogMoney(evt.task_cost)),
+                formatLogMoney(evt.task_cost)],
         });
     }
 
     if (t === 'swarm_fanout') {
-        const n = (evt.requested_count != null)
-            ? evt.requested_count
-            : (Array.isArray(evt.task_ids) ? evt.task_ids.length : 0);
+        const n = evt.requested_count ?? (Array.isArray(evt.task_ids) ? evt.task_ids.length : 0);
         // #318: a delegated harness run rides the same telemetry with the host
         // constant role="delegated_run"; it is not a subagent.
         const headline = evt.role === 'delegated_run'
@@ -1051,10 +882,9 @@ export function summarizeLogEvent(evt) {
             : `swarm fan-out: ${n} subagent(s) requested`;
         return view('info', headline, {
             meta: [
-                evt.task_group_id ? `group=${evt.task_group_id}` : '',
-                evt.role ? `role=${evt.role}` : '',
-                evt.requested_model_lane ? `lane=${evt.requested_model_lane}` : '',
-                evt.depth != null ? `depth=${evt.depth}` : '',
+                evt.role ? `role ${evt.role}` : '',
+                evt.requested_model_lane ? `lane ${evt.requested_model_lane}` : '',
+                evt.depth != null ? `depth ${evt.depth}` : '',
                 ('fanout_interval_sec' in evt ? evt.fanout_interval_sec : evt.inter_wave_latency_sec) != null
                     ? `since previous fan-out ${'fanout_interval_sec' in evt ? evt.fanout_interval_sec : evt.inter_wave_latency_sec}s` : '',
             ],
@@ -1066,27 +896,17 @@ export function summarizeLogEvent(evt) {
     // unknown name that carries no typed fact: it keeps a genuine producer-side failure with
     // only a name visible under Errors, and it is pinned as a remainder, not a taxonomy.
     const level = String(evt.level || '').toLowerCase();
-    const body = shortText(
-        evt.error || evt.message || evt.text || evt.result_preview || effortEvidenceText(evt)
-            || compactJson(evt.args || evt.task || evt.checks, 260), 260,
+    const name = about(machineWords(t), evt.tool ? tool : compactModel(evt.model));  // its subject: the tool, else the model
+    const refusal = refusedSendWords(evt);
+    const body = refusal || shortText(  // a refused send's own row says its two counts whole
+        evt.error || evt.message || evt.text || evt.result_preview || effortEvidenceText(evt) || compactJson(evt.args || evt.task || evt.checks, 260), 260,
     );
-    if (evt.ok === true) {
-        return view('ok', shortText(t, 120), { body, meta: taskMeta() });
-    }
-    if (evt.ok === false || level === 'error' || level === 'critical' || level === 'fatal') {
-        return view('error', shortText(t, 120), { body, meta: taskMeta(evt.tool ? `tool=${evt.tool}` : '') });
-    }
-    if (level === 'warning' || level === 'warn') {
-        return view('warn', shortText(t, 120), { body, meta: taskMeta() });
-    }
-    if (t.includes('error') || t.includes('crash') || t.includes('fail')) {
-        return view('error', t, { body, meta: taskMeta(evt.tool ? `tool=${evt.tool}` : '') });
-    }
-
-    return view('info', shortText(t, 120), {
-        body,
-        meta: taskMeta(evt.model || '', formatLogMoney(accountedUpperBound(evt) ?? evt.cost)),
-    });
+    if (evt.ok === true) return view('ok', name, { body });
+    if (refusal || evt.ok === false || level === 'error' || level === 'critical' || level === 'fatal') return view('error', name, { body });
+    if (level === 'warning' || level === 'warn') return view('warn', name, { body });
+    if (['extension_companion_exhausted', 'extension_companion_restart_failed', 'extension_companion_refresh_failed'].includes(t)) return view('error', name, { body });
+    if (t.includes('error') || t.includes('crash') || t.includes('fail')) return view('error', name, { body });
+    return view('info', name, { body, meta: [evt.tool ? compactModel(evt.model) : '', formatLogMoney(accountedUpperBound(evt) ?? evt.cost)] });
 }
 
 function chatView({
@@ -1108,12 +928,14 @@ function chatView({
     chip = null,
     model = '',
     receipt = false,
+    hostRefusedStep = false,
     toolCall = null,
     waitEpisode = null,
 } = {}) {
     const out = { phase, headline, body, visible, promote, terminal, human, dedupeKey };
     // Receipt rows render inside existing blocks but cannot create one.
     if (receipt) out.receipt = true;
+    if (hostRefusedStep) out.hostRefusedStep = true;
     if (toolCall) out.toolCall = toolCall;  // folded into the block's one evidence row
     if (waitEpisode) out.waitEpisode = waitEpisode;  // folded into the block's one row per wait kind
     if (fullBody) out.fullBody = fullBody;
@@ -1141,9 +963,8 @@ export function taskTerminalSummary(evt = {}) {
         && (evt.outcome_final === true || evt.system_type === 'task_summary'
             || taskDoneIsTerminal(evt));
     const outcome = taskTerminalPhase(evt);
-    // Terminality and outcome knowledge are two facts (#1110): the lifecycle status
-    // can settle while post-task finalization still runs. Painting the whole frame
-    // 'error' put Failed where only a terminal frame may, so the title carried it.
+    // Outcome and terminality differ (#1110): a known failure belongs in the title
+    // while post-task finalization still runs, not in the frame's phase.
     // The stamp (`task_terminal_status`/`status`) is the producer's word; a row
     // that carries only the canonical axes still knows its lifecycle, so a
     // settled `outcome_axes.lifecycle.status` counts too (as taskOutcomeSeverity
@@ -1167,34 +988,46 @@ export function taskTerminalSummary(evt = {}) {
             ...(cause ? { activityPreview: cause } : {}),
         }),
         ...(observedOutcome ? { observedOutcome } : {}),
+        ...(cause && outcome === 'error' && record.completion_notice?.provider_incident ? { providerIncident: true } : {}),
+        ...(terminal && evt.schedule_report_only === true && evt.task_id && { fullRef: String(evt.task_id), truncated: true, fullField: 'schedule_report' }),
         ...(typeof evt.quiet_effective === 'boolean' ? { quietEffective: evt.quiet_effective } : {}),
         ...(evt.model_execution && typeof evt.model_execution === 'object'
             ? { modelExecution: evt.model_execution } : {}),
         ...(Number.isInteger(evt.tool_calls) ? { toolCalls: evt.tool_calls } : {}),
-        ...(evt.initiator && { initiator: String(evt.initiator) }), ...(evt.continue_requester && { continueRequester: String(evt.continue_requester) }),
+        ...originLabels(evt),
     };
 }
 
-// Requested route, usable solve route and provider-reported name are distinct.
-// `model` is set only when a usable solve response observed it; an unobserved
-// execution keeps its sentence and names no model as the one that ran.
-export function modelExecutionView(fact) {
+// Requested route, usable solve route and provider-reported name are distinct. `model` is set only when a usable solve response
+// observed it; an unobserved execution keeps its sentence and names no model as the one that ran. Each `(local)` mark is its
+// recorded lane (`requested_use_local`, `used_local`), never a word in it. A request differs by its route (routeIdentity: two
+// spellings of one are one) or lane. A helper's card (`child`) names no local API connection (displayApiModelTarget); its records keep it.
+export function modelExecutionView(fact, child = false) {
     if (!fact || typeof fact !== 'object') return null;
-    const requested = compactModel(fact.requested_model || '');
+    const requested = compactModel(fact.requested_model || '', fact.requested_use_local);
+    const engineOf = (id, local) => (local ? '' : routeEngine(id));
+    const unplaced = (text, local) => (local ? text.replace(/^claudexor@[^:]*::/, 'claudexor::') : text);
     if (fact.source !== 'usable_solve_response') {
         return { observed: false, model: '', label: '',
-            value: requested ? `Requested ${requested} · execution not observed` : 'Execution not observed' };
+            value: requested ? `Requested ${engineOf(fact.requested_model, fact.requested_use_local) ? displayApiModelTarget(fact.requested_model) : requested} · execution not observed` : 'Execution not observed' };
     }
     const used = String(fact.used_model || '');
     const reported = String(fact.reported_model || '');
-    const requestDiffers = String(fact.requested_model || '') !== used
-        || fact.requested_use_local !== fact.used_local;
-    const initial = requested && requestDiffers
-        ? ` (initial request: ${requested}${fact.requested_use_local ? ' · local' : ''})` : '';
-    const model = compactModel(reported || used);
-    return { observed: true, model, label: 'Last solve response',
-        value: [`${model}${initial}`, fact.used_local === true ? 'local' : '', fact.provider || '',
-            reported && reported !== used ? `route: ${used}` : ''].filter(Boolean).join(' · ') };
+    const short = compactModel(reported || used, fact.used_local), shown = (id) => (child ? displayApiModelTarget(id) : id);
+    const requestDiffers = unplaced(routeIdentity(fact.requested_model), fact.requested_use_local) !== unplaced(routeIdentity(used), fact.used_local)
+        || (fact.requested_use_local ?? fact.used_local) !== (fact.used_local ?? fact.requested_use_local);  // an unstated lane is no switch
+    // Where the short names agree with the request's, or a report under the used route's short name names another model of
+    // the provider that served it, Details say the answer by the qualified id that answered (the reported one, else the
+    // used route), the used route beside a different report, so no two such answers read alike; the line keeps the short name.
+    const served = routeIdentity(used).split('::')[0], reportedId = routeIdentity(reported.includes('::') ? reported : `${served}::${reported}`);
+    const reportCollides = reported && compactModel(reported, false) === compactModel(used, false) && reportedId !== routeIdentity(used);
+    const qualified = (requested && requestDiffers && requested === short || reportCollides) && unplaced(shown((reported || used).replace(/ \(local\)$/i, '')), fact.used_local);
+    const answered = qualified ? `${qualified}${fact.used_local ? ' (local)' : ''}` : short;
+    const initial = requested && requestDiffers ? ` (initial request: ${engineOf(fact.requested_model, fact.requested_use_local) ? displayApiModelTarget(fact.requested_model)
+        : unplaced(requested === short ? routeIdentity(fact.requested_model) : requested, fact.requested_use_local)})` : '';
+    const route = (reported && reported !== used) || (engineOf(used, fact.used_local) && !qualified) ? unplaced(shown(used), fact.used_local) : '';
+    return { observed: true, model: short, label: 'Last solve response',
+        value: [`${answered}${initial}`, fact.provider || '', route && `route: ${route}`].filter(Boolean).join(' · ') };
 }
 
 export function modelExecutionLabel(fact) {
@@ -1202,19 +1035,21 @@ export function modelExecutionLabel(fact) {
     return !view ? '' : view.label ? `${view.label}: ${view.value}` : view.value;
 }
 
-// The turn's origin label and its Continue's requester ride every frame of the turn, so whichever
-// frame minted the card names them; the projection branches below stay label-blind.
-export function summarizeChatLiveEvent(evt) {
-    const view = summarizeChatLiveEventView(evt);
-    if (view && evt?.initiator) view.initiator = String(evt.initiator);
-    if (view && evt?.continue_requester) view.continueRequester = String(evt.continue_requester);
-    return view;
+// The turn's origin label, the place that called it and its Continue's requester ride every frame of the turn, so
+// whichever frame minted the card names them; the projection branches below stay label-blind.
+const originLabels = (evt) => ({ ...(evt?.initiator && { initiator: String(evt.initiator) }), ...(evt?.place_origin && { placeOrigin: evt.place_origin }),
+    ...(evt?.continue_requester && { continueRequester: String(evt.continue_requester) }) });
+export function summarizeChatLiveEvent(evt, known = null) {
+    // A child's selection and its recorded coordinator facts ride each frame stating them; the card keeps both (chat.js)
+    // and hands its kept selection back (`known`) for the executor chip of a frame that repeats none.
+    const view = summarizeChatLiveEventView(evt, known), requested = requestedExecutor(evt), coordinator = recordedCoordinator(evt);
+    return view && Object.assign(view, originLabels(evt), requested ? { requestedExecutor: requested } : {}, coordinator ? { coordinator } : {});
 }
 
-function summarizeChatLiveEventView(evt) {
+function summarizeChatLiveEventView(evt, known) {
     const t = evt.type || evt.event || 'unknown';
     const groupId = getLogTaskGroupId(evt);
-    const progressText = describeText(String(evt.content || evt.text || '').replace(/^💬\s*/, ''), 240, { markdown: true });
+    const progressText = describeText(String(noticeLine(evt) || evt.content || evt.text || '').replace(/^💬\s*/, ''), 240, { markdown: true });
     const key = (...parts) => [t, groupId, ...parts].join(':');
 
     if (t === 'history_retention') return chatView({ visible: false, dedupeKey: key(evt.status || '') });
@@ -1239,15 +1074,15 @@ function summarizeChatLiveEventView(evt) {
         const label = lifecycle.phase || status || 'working';
         const target = lifecycle.target ? `\`${lifecycle.target}\`` : 'skill';
         const headline = progressText.preview || `Skill ${lifecycle.kind || 'operation'}: ${target} — ${label}`;
-        const body = stale
+        const details = noticeBody(evt).fullBody || '', body = stale  // a notice's raw facts open from the row, not its line
             ? (lifecycle.recovery_hint || 'Lifecycle work is still running; restart may be required.')
-            : (lifecycle.error || lifecycle.message || '');
+            : details ? '' : (lifecycle.error || lifecycle.message || '');
         return chatView({
             phase,
             headline,
             body: shortText(body, 220),
             fullHeadline: progressText.full || headline,
-            fullBody: body,
+            fullBody: [body, details].filter(Boolean).join('\n\n'),
             activityPreview: progressText.preview || shortText(headline, 240),
             visible: true,
             promote: true,
@@ -1258,17 +1093,18 @@ function summarizeChatLiveEventView(evt) {
     }
 
     const delegated = delegatedActivityView(evt); // a delegated run's typed observation, root or child
-    if (delegated) return Object.assign(chatView({ ...delegated, chip: executorChip(evt), model: evt.model }), { activity: delegated.activity });
+    if (delegated) return Object.assign(chatView({ ...delegated, chip: executorChip(evt, known), model: evt.model }), { activity: delegated.activity });
     // The model's display reasoning (typed `reasoning` on its own narration), root or child: a `Thinking` row inside
     // Details, its preview telling one thought from the next and Expand holding the whole text. Never a title or
     // collapsed line (`activityPreview` stays explicitly empty). Absent = ordinary speech, legacy rows included.
     if (evt.is_progress && evt.narration === true && evt.reasoning === true) {
         return Object.assign(chatView({ headline: progressText.full ? tr('task.progress.thinking', 'Thinking') : '',
-            body: progressText.preview, fullBody: progressText.full, visible: Boolean(progressText.full), activityPreview: '', chip: executorChip(evt),
+            body: progressText.preview, fullBody: progressText.full, visible: Boolean(progressText.full), activityPreview: '', chip: executorChip(evt, known),
             model: evt.model, dedupeKey: `reasoning:${progressText.full}` }), { reasoning: true });
     }
     if ((evt.is_progress || t === 'send_message') && isSubagentEvent(evt)) {
-        const note = describeText(hostRowDisplayText({ ...evt, text: progressText.full }), 240, { markdown: true });
+        const note = evt.system_type === 'subagent_terminal_notice' ? { full: '', preview: '' }  // the supervisor's typed notice is recorded fact, never current speech
+            : describeText(hostRowDisplayText({ ...evt, text: progressText.full }), 240, { markdown: true });
         const sid = subagentId(evt);
         const rawEvent = String(evt.subagent_event || '').toLowerCase();
         const role = String(evt.subagent_role || '').trim();
@@ -1276,16 +1112,7 @@ function summarizeChatLiveEventView(evt) {
         const resultText = describeText(evt.result || '', 320, { markdown: true });
         const traceText = describeText(evt.trace_summary || '', 320);
         const errorText = describeText(evt.error || '', 220);
-        const cancelDetail = evt.cancel_origin && (rawEvent === 'cancelled'
-            || (rawEvent === 'completed' && taskOutcomeSeverity(evt) === 'cancelled'))
-            // The child's OWN lineage rides along, so the cancel clause can prove the
-            // parent relation instead of naming the swept root as an initiator (#1061).
-            ? taskReasonDetail({ status: 'cancelled', cancel_origin: evt.cancel_origin,
-                task_id: evt.subagent_task_id || evt.task_id,
-                parent_task_id: evt.parent_task_id, root_task_id: evt.root_task_id }) : '';
-        const stopDetail = (evt.task_completion ?? evt.outcome_axes?.execution?.task_completion)?.action === 'stop' ? taskReasonDetail(evt) : '';
-        const reasonDetail = cancelDetail || stopDetail || (evt.outcome_axes?.execution?.plan_review
-            ? taskReasonDetail(evt) : evt.reason_code ? taskReasonPhrase(evt.reason_code) : '');
+        const { detail, lead } = childLineCause(evt);
         // Completed frames take label and phase from their authoritative outcome axes.
         const completionSeverity = rawEvent === 'completed' ? taskOutcomeSeverity(evt) : 'done';
         const event = rawEvent === 'completed'
@@ -1295,14 +1122,12 @@ function summarizeChatLiveEventView(evt) {
                         : 'completed')
             : rawEvent;
         const report = resultText.full ? childReportLabel(event) : '';
-        const detailParts = [
+        const fullOutput = [
             note.full,
             resultText.full ? `${report ? `## ${report}` : '[RESULT]'}\n${resultText.full}` : '',  // a timeline label line
             traceText.full ? `[TRACE]\n${traceText.full}` : '',
             errorText.full ? `[ERROR]\n${errorText.full}` : '',
-            reasonDetail,
-            !cancelDetail && stopDetail ? reasonCodesNote(taskReasonCodes(evt)) : '',
-        ].filter(Boolean);
+        ].filter(Boolean).join('\n\n');
         // Cancelled is distinct; rejected/interrupted remain notices rather than
         // red failures. Interrupted is retryable and therefore non-terminal.
         const phase = event === 'completed' ? 'done'
@@ -1310,10 +1135,10 @@ function summarizeChatLiveEventView(evt) {
                 : event === 'cancelled' ? 'cancelled'
                     : event === 'failed' ? 'error'
                         : ['rejected', 'interrupted'].includes(event) ? 'warn'
-                            : event === 'scheduled' ? 'start'
+                            : event === 'scheduled' ? (evt.accepted === true ? 'queued' : 'start')
                                 : 'working';
         const terminal = ['completed', 'completed_warn', 'failed', 'cancelled', 'rejected'].includes(event);
-        const terminalCause = terminal ? (cancelDetail || stopDetail || (UNSTARTED_REASONS.has(String(evt.reason_code || '')) ? reasonDetail : '')) : '';
+        const terminalCause = terminal ? lead : '';
         // A child's own note carries the same voice fact (the progress branch below): a host
         // note inside the child's turn is a visible row that never claims the card's collapsed
         // line. The lifecycle, result and error frames state no voice, so they keep leading.
@@ -1323,21 +1148,14 @@ function summarizeChatLiveEventView(evt) {
             : (SUBAGENT_CARD_LABEL[event] || 'Working');
         // The compact activity line describes the child's work/result; review
         // evidence is rendered separately by the owning card's Reviews section.
-        const activity = terminal
-            ? (phase === 'error' && errorText.full ? errorText
-                : resultText.full ? resultText
-                    : errorText.full ? errorText
-                        : traceText.full ? traceText
-                            : note)
-            : (note.full ? note
-                : resultText.full ? resultText
-                    : errorText.full ? errorText
-                        : traceText);
-        return chatView({
+        const activity = terminal && phase === 'error' && errorText.full ? errorText
+            : !terminal && note.full ? note
+                : [resultText, errorText, traceText].find(text => text.full) || (terminal ? note : traceText);
+        return Object.assign(chatView({
             phase,
             headline: subagentHeadline(sid, role, label, evt.model),
             body: terminalCause || activity.preview || '',
-            fullBody: detailParts.join('\n\n'),
+            fullBody: [fullOutput, detail, noticeBody(evt).fullBody].filter(Boolean).join('\n\n'),  // a notice's details too
             activityPreview: terminalCause || activity.preview || '',
             activityLead: !terminalCause && activity === resultText ? report : '',
             visible: true,
@@ -1349,22 +1167,23 @@ function summarizeChatLiveEventView(evt) {
             fullRef: sid,
             truncated: Boolean(evt.result_truncated || evt.trace_summary_truncated),
             // «ТУТ … субагент на codex» — the child's own executor chip.
-            chip: executorChip(evt),
+            chip: executorChip(evt, known),
             model: evt.model,
             dedupeKey: `subagent:${sid}:${label}:${status}:${progressText.full || resultText.full || errorText.full || ''}`,
-        });
+        }), { fullOutput, outputPreview: activity.preview || '', childCause: terminal ? childCauseFacts(evt) : undefined });
     }
 
     if (evt.is_progress || t === 'send_message') {
-        const lifecycleTerminal = String(evt.task_id || '').startsWith('skill_lifecycle_')
-            && /\s—\s(completed|failed)\b/i.test(progressText.full);
+        // A row with its typed `lifecycle` fact was read above; an older skill lifecycle row ends at the word after its dash.
+        const ended = String(evt.task_id || '').startsWith('skill_lifecycle_')
+            ? (/\s—\s(completed|failed)\b/i.exec(progressText.full)?.[1] || '').toLowerCase() : '';
         // Voice, not wording (P5): the worker stamps `narration` on every note; a
         // host note is a typed fact, never a text match. Both stay visible rows; only
         // narration is promoted (title, collapsed line). ABSENT = predates the fact.
         const narration = evt.narration === true || evt.narration === undefined;
         const note = describeText(hostRowDisplayText({ ...evt, text: progressText.full }), 240, { markdown: true });
-        return chatView({
-            phase: lifecycleTerminal ? (/failed\b/i.test(progressText.full) ? 'lifecycle_error' : 'done') : 'working',
+        return Object.assign(chatView({  // a notice's raw details open from its line as plain text, never its toast; new details, new row
+            phase: ended === 'failed' ? 'lifecycle_error' : ended ? 'done' : 'working',
             // An empty note is no narration: a placeholder would become the card title as if said (#1369).
             headline: note.preview || '',
             fullHeadline: note.full || '',
@@ -1374,10 +1193,10 @@ function summarizeChatLiveEventView(evt) {
             human: narration,
             // «ТУТ бабл … на codex» — an ordinary progress bubble carries the chip
             // too whenever the frame disclosed a delegated executor.
-            chip: executorChip(evt),
+            chip: executorChip(evt, known),
             model: evt.model,
-            dedupeKey: progressText.full ? `progress:${progressText.full}` : `progress:${evt.task_id || ''}`,
-        });
+            dedupeKey: progressText.full ? [`progress:${progressText.full}`, noticeBody(evt).fullBody].filter(Boolean).join('\n') : `progress:${evt.task_id || ''}`,
+        }), noticeBody(evt));
     }
 
     if (t === 'llm_usage') {
@@ -1408,17 +1227,16 @@ function summarizeChatLiveEventView(evt) {
     }
 
     if (t === 'task_message_injected') {
-        // A message from another task landed in this task's transcript: a
-        // visible row in the receiver's block (owner 5=A), named by value.
-        const source = evt.source_task_id ? String(evt.source_task_id) : tr('task.progress.another_task', 'another task');
+        // A visible row in the receiver's block (owner 5=A).
+        const { headline, senderKey } = taskMessagePresentation(evt, { localized: true });
         const preview = String(evt.text_preview || '');
         return chatView({
             phase: 'info',
-            headline: hostTaskMessage(evt) ? tr('task.progress.system_message', 'System message') : fmt('Message from task {source}', { source }),
+            headline,
             body: shortText(preview, 200),
             fullBody: preview,
             visible: true,
-            dedupeKey: key(source, evt.ts || ''),
+            dedupeKey: key(senderKey, evt.ts || ''),
         });
     }
 
@@ -1428,11 +1246,14 @@ function summarizeChatLiveEventView(evt) {
         // call is a host-stamped routing or completion act. Failures keep their own row; so does a
         // completed check whose criterion failed, while its call still counts once as `ok`. `done`
         // is the TASK's phase; a finished CALL is `ok`.
-        const status = t === 'tool_call_started' ? (evt._live_tool_frame ? 'calling' : 'unknown') : 'ok';
+        const started = t === 'tool_call_started';
+        const refusal = !started && handledRefusalHeadline(evt);
+        const status = started ? (evt._live_tool_frame ? 'calling' : 'unknown') : refusal ? evt.status : 'ok';
+        const callKey = toolCallKey(evt, groupId);
         return chatView({
             phase: status, headline: '', visible: true, dedupeKey: `tools|${groupId}`,
             receipt: Boolean(evt.routing_action) || evt.completion_control === true,
-            ...checkFailureView(evt, toolCallKey(evt, groupId)),
+            ...(!started && (refusal ? toolStepDiagnostic(evt, callKey) : checkFailureView(evt, callKey))),
             toolCall: toolObservation(evt, groupId, status),
         });
     }
@@ -1442,7 +1263,8 @@ function summarizeChatLiveEventView(evt) {
         // episodes fold into one receipt row per kind (task_checkpoints.foldWaitRow).
         const lowRetry = evt.checkpoint_kind === 'context_fit_low_retry';
         const wait = waitEpisode(evt);
-        return chatView({
+        const stopRow = serviceStopCardRow(evt);  // the checkpoint family's own card-row projection
+        return stopRow || chatView({
             phase: lowRetry || evt.checkpoint_kind === 'service_finalization_error' ? 'warn' : 'thinking',
             headline: taskCheckpointLabel(evt),
             visible: !checkpointHasProgressRow(evt) && !(evt.checkpoint_kind === 'prompt_prefix_break' && evt.reasoning_retired),
@@ -1487,23 +1309,10 @@ function summarizeChatLiveEventView(evt) {
         });
     }
     if (['tool_call_finished', 'tool_call'].includes(t) && evt.is_error) {
-        const held = heldCallPhrase(evt.tool, evt.status);  // returned by Safety, or unread by it: no failure
-        const commandText = describeText(extractCommandText(evt.args), 120);
-        const errorResult = describeText(evt.result_preview || evt.error, 220);
-        const bodyParts = [];
-        const fullBodyParts = [];
-        if (commandText.preview) bodyParts.push(`Command: ${commandText.preview}`);
-        if (errorResult.preview) bodyParts.push(errorResult.preview);
-        if (commandText.full) fullBodyParts.push(`Command: ${commandText.full}`);
-        if (errorResult.full) fullBodyParts.push(errorResult.full);
+        const held = heldCallPhrase(evt.tool, evt.status) || (evt.status === 'blocked' && refusedStepPhrase(evt));
         return chatView({
-            phase: held || evt.status === 'non_zero_exit' ? 'warn' : 'error',
-            headline: failedStepHeadline(evt),
-            body: shortText(bodyParts.join(' '), 220),
-            fullBody: fullBodyParts.join('\n\n'),
-            visible: true,
-            dedupeKey: toolCallKey(evt, groupId),
-            toolCall: toolObservation(evt, groupId, held ? 'held' : 'error'),
+            ...toolStepDiagnostic(evt, toolCallKey(evt, groupId)),
+            toolCall: toolObservation(evt, groupId, held ? 'held' : evt.status === 'interrupted' ? 'interrupted' : 'error'),
         });
     }
 
@@ -1579,21 +1388,4 @@ export function isGroupedTaskEvent(evt) {
         || t === 'context_building_started' || t === 'context_building_finished' || t === 'send_message'
         || (t === 'review_late_result' && Boolean(evt.current_outcome))  // only one that carries its task's outcome
     );
-}
-
-// Sticky-card precedence (adversarial wave B-ADV-2): an evidence-bearing
-// (receipt) chip is never downgraded by a later evidence-less (dispatch)
-// frame — the history sync after justFinished anchors on a mid-run row.
-export function keepStickyExecutorChip(prior, next) {
-    if (!prior || !next) return false;
-    if (prior.sourceTs && next.sourceTs && next.sourceTs < prior.sourceTs) return true;
-    const before = prior.observation, after = next.observation;
-    if (before && after) {
-        return before.task_id === after.task_id && before.task_attempt === after.task_attempt
-            && before.run_id === after.run_id && after.revision < before.revision;
-    }
-    // A typed live observation outranks any later evidence-less dispatch label,
-    // even when the route name changes while the same card is reconciled.
-    if (before && !after && !next.hasEvidence) return true;
-    return Boolean(prior.hasEvidence && !next.hasEvidence);
 }

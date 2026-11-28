@@ -39,7 +39,6 @@ except ImportError:  # pragma: no cover - the 3.10 venv ships tomli
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 MANIFEST_PATH = REPO_ROOT / "ouroboros" / "domains.toml"
-DOMAIN_MAP_PATH = REPO_ROOT / "docs" / "DOMAIN_MAP.md"
 
 STRICT, TYPE_ONLY, LAZY, DYNAMIC = "strict", "type_checking", "lazy", "dynamic"
 # Executed at import time but failure-tolerant / entrypoint-only:
@@ -212,6 +211,7 @@ class Manifest:
     domains: dict[str, str]
     modules: dict[str, str]                 # path -> domain id
     proposed: set[str]
+    references: dict[str, list[str]] = field(default_factory=dict)  # domain or path prefix -> manuals
     graph_allowed: list[str] = field(default_factory=list)      # "D01->D02"
     cycle_groups: list[list[str]] = field(default_factory=list)
     lazy_only: list[str] = field(default_factory=list)
@@ -234,6 +234,7 @@ def load_manifest(path: pathlib.Path = MANIFEST_PATH) -> Manifest:
         domains=data["domains"],
         modules=data["modules"],
         proposed=set(data.get("classification", {}).get("proposed", [])),
+        references={str(k): [str(v) for v in vals] for k, vals in data.get("references", {}).items()},
         graph_allowed=list(graph.get("allowed", [])),
         cycle_groups=[list(g) for g in graph.get("cycle_groups", [])],
         lazy_only=list(graph.get("lazy_only", [])),

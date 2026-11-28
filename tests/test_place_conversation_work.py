@@ -22,7 +22,8 @@ from starlette.testclient import TestClient
 
 from ouroboros import dialogue_store, places
 from ouroboros.conversation_lease import (
-    _intake_path, author_intake_accepting, close_author_intake, open_author_intake, open_root_intake,
+    _intake_path, author_intake_accepting, author_intake_closed, close_author_intake, open_author_intake,
+    open_root_intake,
 )
 from ouroboros.gateway.host_service import create_host_service_app
 from ouroboros.owner_mailbox import _mailbox_path, drain_owner_entries
@@ -77,7 +78,8 @@ def attention(world, source):
 
 @pytest.fixture
 def host(tmp_path, monkeypatch):
-    from tests.conversation_carrier_support import booted_host_lane
+    from ouroboros.presence_carrier import set_presence_runner
+    from tests.conversation_carrier_support import booted_host_lane, join_host_lane_carriers
     from tests.test_host_service_api import _seed_token
     from tests.test_presence_continuation_bootstrap import install_bootstrap_harness
     from tests.test_promote_chat_flow import _confirm_promote
@@ -129,7 +131,9 @@ def host(tmp_path, monkeypatch):
     yield start
     for client in clients:
         until(lambda: not client.app.state.host_service_context.presence_turns.live(), "every focus to end")
+        join_host_lane_carriers()  # this world's own WORKERS (``_install_queue``): its carriers' tails end here
         client.__exit__(None, None, None)
+    set_presence_runner(tmp_path / "data", None)  # the runner its Host registered for that root leaves with it
 
 
 def event_of(world, source, *, conversation="C1", thread="1.0", text="Please look into it", facts=("mention",)):
@@ -268,7 +272,9 @@ def test_a_connectors_untagged_message_wakes_the_promoted_root_and_its_model_rea
     until(lambda: (load_task_result(world.data, task["id"]) or {}).get("status") == "completed", "the root's terminal")
     box["thread"].join(30)
     assert "error" not in box
-    assert not _intake_path(world.data, task["id"]).exists(), "the loop's end removes its own fact"
+    # The loop's end leaves its own fact closed until the task's mailbox settlement removes it (tests/test_work_reply_
+    # recipient.py holds that removal); a later arrival reads it as no reader.
+    assert author_intake_closed(world.data, task["id"], key, attempt=1), "the loop's end leaves its own fact closed"
 
 
 def test_a_wake_landing_before_the_roots_final_close_reopens_it_and_one_after_is_refused_unread(host, monkeypatch):
@@ -633,7 +639,7 @@ def test_a_controlled_or_absent_reader_receives_nothing_and_stays_as_it_was(host
     elif control == "budget_fence":
         world.queue.BUDGET_ROOT_FENCES[task["id"]] = {"status": "active", "root_task_id": task["id"], "fence_id": "f"}
     elif control in {"owner_hold", "project_hold"}:
-        task["_owner_hold" if control == "owner_hold" else "_project_admission_hold"] = {"reason": "test"}
+        task["_owner_hold" if control == "owner_hold" else "_project_admission_restore_hold"] = {"reason": "test"}
     elif control == "cancel_requested":
         write_task_result(world.data, task["id"], "cancel_requested")
     elif control == "terminal":
@@ -762,6 +768,112 @@ def test_a_cold_sleep_under_owner_pause_gets_nothing_and_is_never_resumed(host, 
     assert place_rows(world.data, task["id"]) == [] and wake_ready_sleepers(world.queue) == []
 
 
+# --- A change whose initiator is unknown (maybe my own echo): its sole reader's context, never a wake ------------------
+
+UNNAMED = {"platform": "chat", "attribution": "unknown"}  # who made the change: a connector that cannot name them
+UNKNOWN_LABEL = "A change, not new words; who made it is unknown"
+
+
+def post_change(world, *, actor=UNNAMED, thread="1.0", number=None):
+    """A state-only change as a connector reports it: no words, a ``state_change`` fact, no wake item."""
+    number = 5001 + world.sequence[0] if number is None else number
+    return post(world, number, text="", thread=thread, facts=(), actor=dict(actor), message={
+        "message_id": str(number), "source_order": number,
+        "non_text": [{"kind": "state_change", "description": "Assigned to ouroboros-agent"}]})
+
+
+def test_an_unattributed_change_reaches_the_sole_reading_root_as_context_and_ends_no_wait(host):
+    world = host(wakes=("mention", "any_message"))  # the wildcard selected too: still nobody's wake
+    task = dispatched(world, promote(world))
+    key = task["metadata"]["presence"]["event"]["conversation_key"]
+    seen, waited, woke = {}, threading.Event(), threading.Event()
+
+    def wait(_messages):
+        waited.set()
+        return call(("await_messages", {"timeout_sec": 50}))
+
+    def after(messages):
+        seen.update(text=json.dumps(messages, ensure_ascii=False), woke_at=time.monotonic())
+        woke.set()
+        return finish("Noted.")
+
+    box = run_root(world, task, wait, after)
+    assert waited.wait(60)
+    until(lambda: author_intake_accepting(world.data, task["id"], key), "the root's loop to read its conversation")
+    agents = len(world.h.agents)
+    change, reply = post_change(world)
+    assert reply.status_code == 200 and reply.json()["outcome"] == "silent", reply.text
+    rows = place_rows(world.data, task["id"])
+    assert [row["place_arrival"]["wake"] for row in rows] == [False], "its own mailbox, as context"
+    assert attention(world, change)["reason"] == "conversation_work" and attention(world, change)["recipient"] == task["id"]
+    assert json.loads(rows[0]["text"])["non_speech"] == UNKNOWN_LABEL
+    assert not woke.wait(1.5), "its wait goes on: context ends none"
+    assert len(world.h.agents) == agents and world.allowance.calls == 0, "no second focus, no allowance"
+    posted_at = time.monotonic()
+    follow, reply = post(world, text="One more thing.")
+    assert reply.status_code == 200 and attention(world, follow)["recipient"] == task["id"], reply.text
+    until(lambda: seen.get("text"), "the woken root's next model round")
+    assert seen["woke_at"] - posted_at < 30
+    assert UNKNOWN_LABEL in seen["text"] and "One more thing." in seen["text"], "the wake's round reads both"
+    until(lambda: (load_task_result(world.data, task["id"]) or {}).get("status") == "completed", "the root's terminal")
+    box["thread"].join(30)
+    assert "error" not in box
+
+
+def test_an_unattributed_change_before_the_roots_final_close_reopens_nothing(host):
+    world = host()
+    task = dispatched(world, promote(world))
+    seen = {}
+
+    def first(_messages):
+        seen["change"] = post_change(world)  # while its loop reads, before its final closes
+        return finish("All three are healthy.")
+
+    def second(_messages):
+        seen["reopened"] = True
+        return finish("Reopened.")
+
+    box = run_root(world, task, first, second)
+    until(lambda: (load_task_result(world.data, task["id"]) or {}).get("status") == "completed", "the root's terminal")
+    box["thread"].join(30)
+    assert "error" not in box
+    change, reply = seen["change"]
+    assert reply.status_code == 200 and attention(world, change)["recipient"] == task["id"], reply.text
+    assert [row["place_arrival"]["wake"] for row in place_rows(world.data, task["id"])] == [False]
+    assert "reopened" not in seen and world.focus_inputs == [], "its final stands: context reopens nothing"
+
+
+def test_an_unattributed_change_reaches_an_unheld_cold_sleep_without_waking_it(host, monkeypatch):
+    from supervisor.sleep_wake import wake_ready_sleepers
+
+    world = host()
+    task = _cold_sleeper(world, monkeypatch)
+    change, reply = post_change(world)
+    assert reply.status_code == 200 and reply.json()["outcome"] == "silent", reply.text
+    assert attention(world, change)["recipient"] == task["id"]
+    assert [row["place_arrival"]["wake"] for row in place_rows(world.data, task["id"])] == [False]
+    assert wake_ready_sleepers(world.queue) == [], "context never ends a sleep"
+    follow, reply = post(world, text="Are you still on it?")
+    assert reply.status_code == 200 and attention(world, follow)["recipient"] == task["id"], reply.text
+    granted = wake_ready_sleepers(world.queue)
+    assert granted[0]["ok"] is True and granted[0]["ready"]["reason"].startswith("mail:"), granted
+
+
+def test_a_named_actors_state_change_skips_a_root_and_several_readers_get_no_unattributed_one(host):
+    world = host()
+    first = reading(world, objective="First")
+    named, reply = post_change(world, actor={"platform_actor_id": "U2", "username": "person"})
+    assert reply.status_code == 200 and attention(world, named)["reason"] == "no_wake_match", reply.text
+    assert place_rows(world.data, first["id"]) == [], "a named state change: a current author's background, no root's"
+    second = reading(world, objective="Second")
+    change, reply = post_change(world)
+    assert reply.status_code == 200 and reply.json()["outcome"] == "silent", reply.text
+    assert attention(world, change)["reason"] == "change_actor_unknown"
+    assert place_rows(world.data, first["id"]) == place_rows(world.data, second["id"]) == []
+    assert _recipient(world, change) == {}, "no holder pinned and no mind asked"
+    assert world.allowance.calls == 0 and world.h.agents == [], "never a focus"
+
+
 # --- A root on its own drive; a superseded attempt's end ----------------------------------------------------------
 
 
@@ -828,6 +940,20 @@ def test_a_retry_after_a_lost_settlement_stays_with_its_holder_whatever_the_set_
     assert retried.status_code == 200 and retried.json()["outcome"] == "silent", retried.text
     assert len(place_rows(world.data, first["id"])) == 1 and place_rows(world.data, second["id"]) == []
     assert attention(world, source)["recipient"] == first["id"] and not world.h.agents
+
+
+def test_a_retried_unattributed_change_stays_with_its_holder_whatever_the_set_became(host, monkeypatch):
+    world = host()
+    first = reading(world, objective="First")
+    _settle_lost_once(monkeypatch)
+    change, failed = post_change(world, number=3100)
+    assert failed.status_code >= 400 and failed.json()["disposition"] == "retry", failed.text
+    second = reading(world, objective="Second")  # now two read: the retry keeps its one holder, still context
+    _same, retried = post_change(world, number=3100)
+    assert retried.status_code == 200 and retried.json()["outcome"] == "silent", retried.text
+    assert [row["place_arrival"]["wake"] for row in place_rows(world.data, first["id"])] == [False]
+    assert place_rows(world.data, second["id"]) == [] and attention(world, change)["recipient"] == first["id"]
+    assert not world.h.agents and world.allowance.calls == 0
 
 
 def test_a_published_queue_that_cannot_be_read_retries_rather_than_calling_it_heard(host):
@@ -1379,7 +1505,7 @@ def test_a_promoted_root_in_a_spawned_worker_process_wakes_on_an_untagged_messag
     proc.start()
     events = world.data / "logs" / "events.jsonl"
     try:
-        until(lambda: events.exists() and any('"worker_ready"' in line and f'"pid": {proc.pid}' in line
+        until(lambda: events.exists() and any('"worker_ready"' in line and json.loads(line).get("pid") == proc.pid
                                               for line in events.read_text(encoding="utf-8").splitlines()),
               "the spawned worker's worker_ready row", 120)
         in_q.put(task)
@@ -1396,7 +1522,7 @@ def test_a_promoted_root_in_a_spawned_worker_process_wakes_on_an_untagged_messag
         assert PLACE_EVENT in second["messages"] and "Also check the backup job." in second["messages"]
         assert world.focus_inputs == [], "no second focus: the work itself read it"
         until(lambda: (load_task_result(world.data, task["id"]) or {}).get("status") == "completed", "its terminal", 120)
-        until(lambda: not _intake_path(world.data, task["id"]).exists(), "its loop's end to remove its own fact")
+        until(lambda: author_intake_closed(world.data, task["id"], key, attempt=1), "its loop's end to close its own fact")
         msg_id = place_rows(world.data, task["id"])[0]["msg_id"]
         assert msg_id in acknowledged_task_message_ids(world.data, task["id"], attempt_key=1), "its drain acknowledged it"
         _completed(world, task)
@@ -1581,3 +1707,54 @@ def test_a_torn_append_at_a_closed_holder_stays_unknown_and_no_call_claims_nothi
     assert "arrival_effect_unknown:" + holder["id"] in at_holder and "arrival_held_by:" + holder["id"] in elsewhere
     assert "Nothing was delivered" not in at_holder + elsewhere and f"stays with {holder['id']}" in at_holder
     assert place_rows(world.data, other["id"]) == [] and _recipient(world, "unknown-effect") == pin
+
+
+# --- One speech rule (owner 21.11, 1A): a handed-off root's final is served by its connector's declaration ----------
+
+
+HANDED_FINAL = "Nightly check: two of the three services are degraded."
+
+
+def publish_door(monkeypatch, skill):
+    """``skill`` declares an in-conversation ``effect: message`` door (Slack's shape), as the dispatcher's published
+    registry holds it."""
+    from ouroboros import extension_registry_state as registry
+    from ouroboros.extension_surface_names import extension_surface_name
+
+    manifest = SimpleNamespace(raw_extra={"tools": [{"name": "send", "effect": "message", "target": ["channel"],
+                                                     "conversation": "channel", "thread": "thread_ts"}]})
+    bundle = registry._ExtensionRegistrations(generation_digest="g1", loaded_skill=SimpleNamespace(manifest=manifest))
+    monkeypatch.setitem(registry._tools, extension_surface_name(skill, "send"), {"skill": skill, "extension_generation": "g1"})
+    monkeypatch.setitem(registry._extensions, skill, bundle)
+
+
+@pytest.mark.parametrize("door", [True, False], ids=["door", "no_door"])
+def test_a_handed_off_roots_final_is_its_record_where_its_connector_declares_a_door(host, monkeypatch, door):
+    """With a door the root's wordy finish that sent nothing returns once with the record note and then stays its
+    record: the work view a connector polls answers ``silent`` with no text. Without one (a peer URL's shape) the
+    view serves the final as the answer. A row stored as speech before the change is served as stored."""
+    world = host()
+    if door:
+        publish_door(monkeypatch, world.skill)
+    task = promote(world, event=event_of(world, "the-handed-off-final"))
+    seen = []
+
+    def again(messages):
+        seen.append(json.dumps(messages, ensure_ascii=False))
+        return finish(HANDED_FINAL)
+
+    box = run_root(world, dispatched(world, task), *((finish(HANDED_FINAL), again) if door else (finish(HANDED_FINAL),)))
+    box["thread"].join(120)
+    assert not box["thread"].is_alive() and "error" not in box, box.get("error")
+    params = {"binding_id": world.place.place_id}
+    view = world.client.get(f"/presence/work/{task['id']}", headers=HEADERS, params=params).json()
+    assert (view["status"], view["outcome"], view["text"]) == (
+        ("completed", "silent", "") if door else ("completed", "message", HANDED_FINAL))
+    assert bool(seen) is door and all("[FOCUS_FINISH_IS_A_RECORD]" in words for words in seen)
+    stored = load_task_result(world.data, task["id"])
+    assert stored["result"] == HANDED_FINAL  # the record stays on the task's card either way
+    legacy = "stored-before-" + task["id"]
+    write_task_result(world.data, legacy, "completed", result=HANDED_FINAL, terminal_origin="model_final",
+                      metadata={**stored["metadata"], "presence_outcome": "message", "presence_result_text": HANDED_FINAL})
+    old = world.client.get(f"/presence/work/{legacy}", headers=HEADERS, params=params).json()
+    assert (old["status"], old["outcome"], old["text"]) == ("completed", "message", HANDED_FINAL)

@@ -154,8 +154,9 @@ html[data-layout="docked"] .chat-page-header .app-page-title-row {
     color: var(--text-primary);
 }
 .rw-surface[hidden] { display: none; }
-/* A pointer open lands on the list itself: a landing point, not a control, so no ring is drawn there. */
-.rw-surface:focus { outline: none; }
+/* A pointer open lands on the list's inner scrollport: a landing point, not a control, so no ring is drawn there. */
+.rw-surface:focus,
+.rw-shade-body:focus { outline: none; }
 @keyframes rw-unfold { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
 /* The list is a floating sheet with its own material (DESIGN principle 2): the opaque neutral sheet, the float
    shadow and the sheet radius, never the room's ink or a bar's backing, so it stands the same under any header. A
@@ -170,24 +171,24 @@ html[data-layout="docked"] .chat-page-header .app-page-title-row {
     right: var(--rw-right, 0px);
     box-sizing: border-box;
     max-height: min(60svh, 28rem);
-    overflow-y: auto;
-    overscroll-behavior: contain;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
     border: 1px solid transparent;
     border-radius: var(--radius-sheet);
     background: var(--sheet-float);
     box-shadow: var(--elev-float);
     animation: rw-unfold var(--motion-fade) var(--ease-sheet);
 }
+/* Reserve the scrollbar on the inner scrollport so growing rows keep their width. */
+.rw-shade-body { min-height: 0; overflow-y: scroll; overscroll-behavior: contain; }
 /* Main and Project: the header floats over the transcript, so its anchor hangs from the header's bottom edge. */
 :is(.chat-page-header, .project-panel-bar) > .rw-shade-anchor { position: absolute; left: 0; right: 0; top: 100%; height: 0; z-index: 30; }
-/* Main's history note hangs on the place an open list covers, so it waits behind the list (Project's note is in
-   flow): the room's work list, or the consciousness chip's (consciousness_status.js). */
-.chat-page-header:is([data-rw-open], [data-cx-shade]) ~ .chat-page-note { visibility: hidden; }
 /* A narrow bar's commands are the list's last rows (Main's Restart and budget, page_header.js): the same two nodes
    lie flat here, the budget saying its name and its amount, and an empty slot takes no room. */
 .rw-extras { display: flex; flex-direction: column; gap: 2px; padding: 0 var(--space-2) var(--space-3); }
 .rw-extras:empty { display: none; }
-.rw-extras > :is(.chat-header-btn, .chat-budget-pill).ui-chrome-control {
+.rw-extras > :is(.chat-header-btn, .chat-budget-pill, .cx-chip).ui-chrome-control {
     display: flex; flex-direction: row; align-items: center; justify-content: space-between; gap: var(--space-3);
     width: 100%; height: auto; min-height: var(--touch-target-min); padding: 0 var(--space-3);
     border-radius: var(--radius-inner); background: transparent; box-shadow: none;
@@ -195,12 +196,20 @@ html[data-layout="docked"] .chat-page-header .app-page-title-row {
     color: var(--text-primary); font-size: var(--type-body); font-weight: 400; text-align: start;
 }
 @media (hover: hover) {
-    .rw-extras > :is(.chat-header-btn, .chat-budget-pill).ui-chrome-control:hover { background: var(--rw-hover); }
+    .rw-extras > :is(.chat-header-btn, .chat-budget-pill, .cx-chip).ui-chrome-control:hover { background: var(--rw-hover); }
 }
+/* In Telegram's shared row the consciousness chip is one of these rows too (room_work.js placeChip), before Restart and
+   the budget: its name, then its next wake and its mark at the row's end; the brain stays the bar's. */
+.cx-chip-label { display: none; }
+.rw-extras > .cx-chip .cx-chip-label { display: inline; margin-inline-end: auto; }
+.rw-extras > .cx-chip .cx-chip-glyph { display: none; }
+.rw-extras > .cx-chip .cx-chip-word:not([hidden]) { display: inline; color: var(--text-meta); }
+/* A word's whole width, read for one moment in the same task (room_work.js cuts): nothing paints between. */
+.rw-measure-whole { min-width: max-content !important; }
 .rw-extras .chat-budget-word { display: inline; }
 .rw-extras .chat-budget-text { font-size: var(--type-body); color: var(--text-meta); }
 .rw-extras .chat-budget-bar { display: none; }
-/* The Project status bar keeps the room's history note; without one it takes no room (`:empty`, see style.css). */
+/* The Project status bar holds the room's status until this list adopts it; empty, it takes no room (`:empty`). */
 .chat-panel-statusbar:empty { display: none; }
 
 /* ---- the list and its rows ------------------------------------------------------------------------- */
@@ -287,7 +296,7 @@ html[data-layout="docked"] .chat-page-header .app-page-title-row {
 .rw-word { font-weight: 400; }
 /* The word's quieter line (its reason and what still runs, Finalizing… beside an outcome), one accessible status with
    it. The separator ends the word, so a line that wraps under it on a narrow row never starts with a stray dot. */
-.rw-secondary { color: var(--text-meta); }
+.rw-secondary { min-width: 0; overflow-wrap: anywhere; color: var(--text-meta); }
 .rw-secondary::before { content: '· '; }
 @supports selector(:has(*)) {
     .rw-secondary::before { content: none; }
@@ -386,7 +395,7 @@ html[data-layout="docked"] .chat-page-header .app-page-title-row {
     color: var(--text-meta);
 }
 .rw-detail[hidden] { display: none; }
-.rw-detail-line { margin: 0; }
+.rw-detail-line { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .rw-detail-line + .rw-detail-line { margin-top: var(--space-1); }
 .rw-detail-label { margin-right: 6px; color: var(--text-primary); font-weight: 600; }
 .rw-note { margin: 0; padding: var(--space-1) var(--space-4) 10px; font-size: var(--type-meta); line-height: var(--line-meta); color: var(--text-meta); }

@@ -2,17 +2,22 @@
 
 What the lifespan ran before it served now runs here, in the same order, on the boot
 coordinator's thread while the socket already answers (``server_liveness.start_boot_coordinator``;
-the step list and the pinned seams stay in ``server.py::lifespan``). Each function is one named
-step: it does its work or raises, and the coordinator records the outcome in the boot document.
-Nothing here decides readiness; the two waits at the end only observe the store's publication
-and the supervisor's outcome for the document's phase.
+the step list and the pinned seams stay in ``server.py::lifespan``). A step does its work or
+raises, and the coordinator records the outcome in the boot document; ``on_loop`` and
+``stop_extension_loop`` are helpers, not steps. One step, ``prepare_event_queue``, gives the event
+bus a head start on its own thread while the extensions load; the supervisor waits for it to end
+(``wait_event_queue``) before it initializes its workers. Nothing here decides readiness; the two
+waits at the end only observe the store's publication and the supervisor's outcome for the
+document's phase.
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
 import pathlib
 import threading
+from concurrent.futures import Future, wait
 from typing import Any, Callable, Optional
 
 import uvicorn
@@ -21,6 +26,24 @@ from ouroboros import store_switch
 from ouroboros.server_entrypoint import bound_service_socket
 from ouroboros.server_liveness import BOOT, BootDocument
 from ouroboros.server_process import _embedded_uvicorn_server, log
+
+
+def prepare_process_scope(root: pathlib.Path) -> None:
+    """Finish the local Panic fallback before any new connection can be opened by this server."""
+    from ouroboros import process_scope
+    from ouroboros.installation_stop import installation_panic
+
+    process_scope.initialize_installation_scope(root)
+    try:
+        if installation_panic(root, strict=True):
+            from ouroboros.remote_stops import close_forwards
+
+            result = close_forwards(root)
+            if result.get("error") or any(row["unconfirmed"] or row.get("publication_cleanup")
+                                          for row in result.get("tunnels", {}).values()):
+                log.warning("Local remote-engine cleanup after Panic is not confirmed: %s", result)
+    except Exception:
+        log.warning("Local remote-engine cleanup after Panic is not confirmed", exc_info=True)
 
 
 def seed_skills(root: pathlib.Path, settings: dict, *, provider_ready: bool) -> None:
@@ -32,12 +55,34 @@ def seed_skills(root: pathlib.Path, settings: dict, *, provider_ready: bool) -> 
 
 
 def reconcile_projects(root: pathlib.Path) -> None:
-    """Register any pre-existing data/projects/<id>/ store whose row is missing, so an inherited
-    project's raw chat is partitioned (reserved_project_chat_ids, the multi-project isolation SSOT)
-    before the supervisor routes a turn. Idempotent and never prunes."""
+    """Initialize a first Project registry, restore a certified copy, or reconcile the existing rooms."""
     from ouroboros.projects_registry import reconcile_projects as reconcile
 
     reconcile(root)
+
+
+def recover_dialogue(root: pathlib.Path, repo_dir: pathlib.Path) -> None:
+    """Without a supervisor, start the boot-only look in the same maintenance slot."""
+    from ouroboros.maintenance import child
+
+    child.tick(root, repo_dir, after_dialogue=lambda: reconcile_projects(root))
+
+
+def resume_peer_replies(root: pathlib.Path) -> None:
+    """Once boot recovery reconciled their producers (``server_maintenance._run_startup_task_recovery``, on either
+    boot path): the replies a restart left owed to linked Ouroboroses, from their addressed records only
+    (``peer_replies.resume_owed``), never a scan of history, plus startup channel announcements (R6)."""
+    from ouroboros.peer_channel import announce_existing_channels_at_start
+    from ouroboros.peer_replies import resume_owed
+
+    try:
+        resume_owed(root)
+    except Exception:  # noqa: BLE001 - a boot step never fails over an owed reply; its record stays for a later start
+        log.warning("owed peer replies were not resumed", exc_info=True)
+    try:
+        announce_existing_channels_at_start(root)
+    except Exception:  # noqa: BLE001
+        log.warning("peer channels were not announced at startup", exc_info=True)
 
 
 def remember_log_listings(root: pathlib.Path) -> threading.Thread:
@@ -50,6 +95,77 @@ def remember_log_listings(root: pathlib.Path) -> threading.Thread:
     thread = threading.Thread(target=Memory(root).remember_log_listings, daemon=True, name="log-listings")
     thread.start()
     return thread
+
+
+def prepare_pinned_node(root: pathlib.Path) -> Optional[threading.Thread]:
+    """Boot step, on disk only: before skills, extensions, MCP servers and companions, this process names Playwright's
+    driver Node (``node_runtime.select_local_playwright_node``), so in-process extensions and every child it builds an
+    environment for never run the SDK's own Node. Preparing the pin's Node, when it still has to be copied or
+    downloaded (an operator's explicit driver does not change that: skills and the gate's Node lane use the pin's
+    too), is ``request_pinned_node``'s, off the steps readiness waits for, as the owned daemon's warm-up is."""
+    from ouroboros.node_runtime import select_local_playwright_node
+
+    return request_pinned_node(root) if select_local_playwright_node() else None
+
+
+_PREPARING = threading.Lock()  # one preparation thread per process; the install lock orders processes
+
+
+def request_pinned_node(root: "pathlib.Path | None" = None) -> Optional[threading.Thread]:
+    """Prepare the pin's Node off the caller's path (``finish_pinned_node`` on a daemon thread), single-flight: a
+    request while one runs in this process is that one. Asked by the boot step and by an acting consumer that found the
+    pin unprepared after a failed attempt (a skill or companion start, the attach role, the gate's Node lane), never by
+    a lookup, an environment built for a child, a status read or read-only work. No timer: the next acting consumer
+    asks again. ``OUROBOROS_PYTEST_ACTIVE=1`` starts none, as it blocks dependency installs. ``root``: the data root
+    whose extensions are asked again, by default this process's."""
+    if os.environ.get("OUROBOROS_PYTEST_ACTIVE") == "1" or not _PREPARING.acquire(blocking=False):
+        return None
+    if root is None:
+        from ouroboros.config import DATA_DIR as root
+
+    def _prepare() -> None:
+        try:
+            finish_pinned_node(root)
+        finally:
+            _PREPARING.release()
+
+    thread = threading.Thread(target=_prepare, daemon=True, name="pinned-node")
+    thread.start()
+    return thread
+
+
+def finish_pinned_node(root: pathlib.Path) -> str:
+    """Prepare the pin's Node, Node only (never the engine or an account), under the install lock a browser call joins;
+    then this process's automatic selection names it, and ``requeue_waiting_extensions`` asks again. A failure is
+    logged: the next acting consumer (``request_pinned_node``), the browser tool and the next boot try again."""
+    from ouroboros.claudexor_runtime import get_runtime_manager
+    from ouroboros.node_runtime import select_playwright_node
+
+    try:
+        get_runtime_manager().reviewed_node(allow_install=True)
+        node = select_playwright_node()
+    except Exception as exc:
+        log.warning("The pinned Node for Playwright's driver was not prepared: %s", exc)
+        return ""
+    requeue_waiting_extensions(root)
+    return node
+
+
+def requeue_waiting_extensions(root: pathlib.Path) -> None:
+    """After the pin's Node was prepared: each enabled extension not live in this process is asked again through the
+    server's reconcile queue (``request_extension_reconcile``, file-backed, so a worker's request reaches it too): one
+    whose load failed on the planned path, as one starting Playwright while loading does, or one still loading, whose
+    reconcile waits for that load (its lifecycle lock). A disabled one is never asked; a live one is not reloaded."""
+    from ouroboros.config import get_skills_repo_path
+    from ouroboros.extension_reconcile_queue import request_extension_reconcile
+    from ouroboros.extension_registry_state import _extensions, _lock
+    from ouroboros.skill_loader import discover_skills
+
+    skills = discover_skills(root, repo_path=get_skills_repo_path() or None)
+    with _lock:
+        live = set(_extensions)
+    for name in sorted(s.name for s in skills if s.manifest.is_extension() and s.enabled and s.name not in live):
+        request_extension_reconcile(root, name, reason="pinned Node prepared", source="server")
 
 
 def start_background_services(settings: dict, *, local_model: bool, boot_managed_update: Callable[[], Any],
@@ -115,6 +231,37 @@ async def serve_host_service(root: pathlib.Path, boot: Any) -> None:
     log.info("Host Service API listening on %s:%d", DEFAULT_HOST_SERVICE_HOST, host_port)
 
 
+async def serve_peer_door(root: pathlib.Path, boot: Any, *, supervisor_ready_event: Any = None,
+                          repo_dir: Any = None) -> None:
+    """Start the dedicated peer letters door on the ASGI loop (POSIX only; failure logs and leaves main server up)."""
+    from ouroboros.peer_door import serve_peer_door as _serve_peer_door
+
+    await _serve_peer_door(root, boot, supervisor_ready_event=supervisor_ready_event, repo_dir=repo_dir)
+
+
+async def stop_embedded_services(boot: Any) -> None:
+    """Shut down embedded ASGI listeners (Host Service and peer letters door) and close their bound sockets."""
+    from contextlib import suppress
+
+    for prefix in ("peer_door", "host_service"):
+        server = getattr(boot, f"{prefix}_server", None)
+        task = getattr(boot, f"{prefix}_task", None)
+        listener = getattr(boot, f"{prefix}_listener", None)
+        if server is not None:
+            with suppress(Exception):
+                server.should_exit = True
+        if task is not None:
+            with suppress(asyncio.CancelledError, asyncio.TimeoutError):
+                await asyncio.wait_for(task, timeout=5)
+            if not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError, asyncio.TimeoutError):
+                    await asyncio.wait_for(task, timeout=2)
+        if listener is not None:
+            with suppress(Exception):
+                listener.close()
+
+
 def stop_extension_loop(timeout: float = 5.0) -> None:
     """Cancel the extension loop so a skill ``finally`` still runs on shutdown."""
     try:
@@ -146,6 +293,36 @@ def mcp_startup() -> None:
     configuration_changed(load_settings(), reason="startup")
 
 
+def hold_interrupted_reset(root: pathlib.Path, document: BootDocument) -> bool:
+    """Report the recoverable boot failure before admitting a single writer of the old profile. The boot's own
+    custody retries still run (``_retry_previous_stops``): the repeated Reset proves the previous work stopped
+    from those records, and nothing else of that profile starts."""
+    from supervisor.state_initialization import reset_status
+
+    if reset_status(root)["status"] != "interrupted":
+        return False
+    reason = "Reset was interrupted. Open Settings → This computer → About and confirm Reset all data again."
+    document.step_ended("reset", error=reason)
+    document.fail(reason)
+    threading.Thread(target=_retry_previous_stops, args=(root,), name="reset-hold-custody", daemon=True).start()
+    return True
+
+
+def _retry_previous_stops(root: pathlib.Path) -> None:
+    """What every start does first for the generation before it, kept while the profile is held: retry its
+    stamped stops, then end the task and session processes its ledger still names, by measured identity
+    (``reap_orphaned_processes``). Installation daemons stay, and no task is running to own anything."""
+    try:
+        from ouroboros.claudexor_daemon import CUSTODY_PURPOSE
+        from ouroboros.owned_shutdown import finish_unconfirmed_stops
+        from ouroboros.process_custody import reap_orphaned_processes
+
+        finish_unconfirmed_stops(root)
+        reap_orphaned_processes(root, running_task_ids=set(), retained_purposes={CUSTODY_PURPOSE})
+    except Exception:
+        log.warning("The boot held for Reset could not retry the previous generation's stops", exc_info=True)
+
+
 def wait_store_published(root: pathlib.Path, stop: threading.Event, document: BootDocument = BOOT) -> None:
     """The import's outcome: a boot whose store did not publish cannot become ready."""
     outcome = store_switch.wait_ready(root, timeout=0.5)
@@ -159,8 +336,59 @@ def wait_store_published(root: pathlib.Path, stop: threading.Event, document: Bo
 def wait_supervisor_outcome(ready: threading.Event, error: Callable[[], Optional[str]], stop: threading.Event,
                             document: BootDocument = BOOT) -> None:
     """The generation is ready once the supervisor (or the providerless recovery) is; its failure
-    is this step's failure."""
+    is this step's failure. The lifespan names the step ``supervisor_outcome``: ``supervisor`` is the
+    generation's own step with its startup sub-steps, which this observation never overwrites."""
     while not (ready.wait(0.5) or error() or stop.is_set() or document.phase() == "failed"):
         pass
     if error():
         raise RuntimeError(error())
+
+
+_head_start: Optional[Future] = None  # the latest provider-ready lifespan's (prepare_event_queue); a done one is inert
+
+
+def prepare_event_queue(root: pathlib.Path, stop_requested: Callable[[], bool],
+                        document: BootDocument = BOOT) -> Future:
+    """Start the process-lifetime event bus on its own thread while the extensions load: a head
+    start, never workers or recovery, which still wait for the registered subscribers.
+
+    The supervisor waits for it to end (``wait_event_queue``), then makes its ordinary
+    ``get_event_q`` call: that returns this queue, or after a failure (this step's, in the boot
+    document) ends the attempt's never-published manager and creates anew, as without the head
+    start. Stop/Panic is rechecked under the queue's lock, and fences the manager's start."""
+    global _head_start
+    future = _head_start = Future()
+
+    def prepare():
+        try:
+            outcome = store_switch.wait_ready(root, timeout=0.1)
+            while outcome.get("status") == "importing" and not stop_requested():
+                outcome = store_switch.wait_ready(root, timeout=0.1)
+            if stop_requested():
+                future.cancel()
+                return
+            if outcome.get("status") not in ("published", "not_started"):
+                raise RuntimeError(f"store not published: {outcome.get('status')}")
+            from supervisor.workers import get_event_q
+
+            with document.step("startup:event_queue"):
+                queue = get_event_q(drive_root=root, stop_requested=stop_requested)
+            future.set_result(queue)
+        except BaseException as exc:
+            log.warning("The event bus head start failed; unless the boot stops, the supervisor creates the bus itself",
+                        exc_info=True)
+            future.set_exception(exc)
+
+    try:
+        threading.Thread(target=prepare, daemon=True, name="boot-event-queue").start()
+    except BaseException as exc:
+        future.set_exception(exc)
+    return future
+
+
+def wait_event_queue(stop_requested: Callable[[], bool]) -> bool:
+    """Wait until the head start ended, never past a Stop; False once stopping. Its outcome is not
+    re-raised: the caller's own ``get_event_q`` call owns creation, as without a head start."""
+    while _head_start is not None and not _head_start.done() and not stop_requested():
+        wait([_head_start], timeout=0.1)
+    return not stop_requested()

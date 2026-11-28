@@ -1,11 +1,12 @@
-"""``/api/state`` work projection contracts (v1): one row per work, one rollup per room.
+"""``/api/state`` work projection contracts (v1): one row per work, one rollup per room, and the owner's model and
+tier writes those rows and rooms carry (re-exported by ``client_contracts``).
 
-Descriptive, not runtime validation. The browser twin is ``web/modules/work_types.js``; the frozen census
+Descriptive, not runtime validation. The frozen census
 (``active_chat_activities``) stays beside these fields unchanged (docs/architecture/11-frozen-contracts-v1.md).
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Literal
+from typing import Any, Dict, List, Literal, Optional
 
 try:  # Python 3.11+
     from typing import NotRequired, TypedDict  # type: ignore[attr-defined]
@@ -20,31 +21,94 @@ class ChatModelRoute(TypedDict):
     use_local: bool
 
 
-class RemoteExecutionEngine(TypedDict):
-    """One saved remote engine as the Remote switch offers it (no host contacted)."""
+class ComputerEntry(TypedDict):
+    """One saved computer (a remote Claudexor engine reached over SSH) as settings name it; no host contacted."""
 
     name: str
     label: str
-    enabled: bool  # false: switched off in Settings, it takes no new work
+    enabled: bool  # false: "Accepts new sessions" is off; running sessions finish
+    trusted: bool  # the owner's consent, bound to the store its check proved (``remote_engines.trust_store``)
+    unconfirmed: NotRequired[List[str]]  # scopes Main and its following roles reach there now with no consent
 
 
-class RemoteExecutionMain(ChatModelRoute):
-    """Main as configured, where work that follows it runs now (``effective``, the state's ``main_route``) and why
-    the switch does or does not move it (``remote_placement.main_scope``)."""
+class RecipientConfirmation(TypedDict, total=False):
+    """The owner's answer about a server engine, beside a change (``remote_recipients``): ask for the preview
+    (``preview: true``, nothing saved) or answer one with its ``fingerprint``; ``checker`` when Safety would move;
+    ``engine`` names what already routes to that engine with no consent."""
 
-    scope: Literal["follows", "local", "api", "engine", "unreadable"]
-    effective: ChatModelRoute
-
-
-class RemoteExecutionState(TypedDict):
-    """``/api/state``'s ``remote_execution``: the saved Remote preference beside what it does now."""
-
-    on: bool
-    engine: str  # the remembered target, "" for none; On names it even if since removed or switched off
-    engines: List[RemoteExecutionEngine]
-    main: RemoteExecutionMain
+    preview: bool
+    fingerprint: str
+    checker: Literal["keep", "send"]
+    engine: str
 
 
+class RecipientRoute(TypedDict):
+    """What starts going to one recipient: the scope (``main``, ``safety``, ``light``, ``vision``,
+    ``consciousness``, ``main_chat`` or ``room`` for a chat's own model, ``work`` or ``work_safety`` for one work's calls or checks), the
+    role and model it is, and in which words."""
+
+    scope: str
+    role: str
+    model: str
+    carries: str
+    follows: NotRequired[str]  # an empty slot follows ``main`` (Safety: ``light``, then Main)
+    room: NotRequired[str]
+    room_name: NotRequired[str]
+    rooms_following: NotRequired[List[str]]  # Main's scope: the rooms that follow Main now
+
+
+class RecipientEngine(TypedDict):
+    """One recipient: a server engine as this Mac reaches it (address, home, the store and SSH principal its trust is
+    bound to) and the model source used there; another source is another recipient."""
+
+    engine: str
+    label: str
+    ssh_host: str
+    engine_home: str
+    store: str
+    principal: str
+    source: str
+    sends: List[RecipientRoute]
+
+
+class RecipientChecker(TypedDict):
+    """Where Safety's checks go when the change would move them: the checker it has now (``previous``: its model,
+    place, what it follows and ``readiness`` configured, missing or unknown) and whether each answer is open here."""
+
+    previous: Dict[str, Any]
+    keep: bool
+    send: bool
+    keep_reason: NotRequired[str]
+    send_reason: NotRequired[str]
+
+
+class RecipientsPreview(TypedDict):
+    """What newly goes to server engines with no consent (``remote_recipients``); ``needed`` when the owner must
+    answer it; ``checker`` when Safety's checks would move."""
+
+    needed: bool
+    recipients: List[RecipientEngine]
+    fingerprint: str  # "" when nothing needs an answer
+    checker: NotRequired[RecipientChecker]
+
+
+class ComputersState(TypedDict):
+    """``/api/state``'s ``computers``: where new agent sessions start (``remote_placement.state_view``)."""
+
+    this_computer: str  # this computer's own name (``remote_identity.this_computer_name``)
+    new_sessions: str  # the Settings default: "" or "local" for this computer, else a computer's name
+    agents: Dict[str, str]  # each agent's own Computer, ``{subagent_id: name}``
+    engines: List[ComputerEntry]
+    order: str  # the one sentence naming the order of the three levels
+
+
+class ComputersFields(TypedDict):
+    """``/api/state``'s placement field, inherited by ``contracts.StateResponse`` (``remote_placement``)."""
+
+    computers: Optional[ComputersState]  # where new agent sessions start; null: unread, never "this computer"
+
+
+# The owner's cited words or pressed label, kept as authored (CLIENT_CONTRACT §5).
 class CitedModelWords(TypedDict):
     """Up to 1024 Unicode characters of the verified span; clipped says whether more was retained."""
 
@@ -52,37 +116,185 @@ class CitedModelWords(TypedDict):
     clipped: bool
 
 
+# A work's primary route and whose choice it is.
 class WorkPrimaryRoute(ChatModelRoute):
-    basis: str
+    basis: str  # main | a role it follows | room | owner | owner_words | owner_press | mind | fallback | place | circle.
     cited: NotRequired[CitedModelWords]
+    copied: NotRequired[Literal[True]]  # ``room`` only: the Main chat's model as the room copied it, never chosen there
 
 
+class WorkPendingRoute(ChatModelRoute):
+    """The next route's scope, when known separately from the acting route's."""
+
+    basis: NotRequired[str]
+
+
+# Departures by fallback, mind switch or owner wait-card switch carry `since` and `cause`, with
+# `basis` respectively `fallback`, `mind` or `owner`. A wait-card switch has `cause=wait_card`.
 class WorkLead(WorkPrimaryRoute):
     """Acting route and chooser; a departure names the primary it left."""
 
-    role: NotRequired[str]
+    role: NotRequired[str]  # a fallback's chain row (`fallback:<n>`, n from 0): tells apart two rows of one model.
     primary: NotRequired[WorkPrimaryRoute]
-    since: NotRequired[str]
-    cause: NotRequired[str]
-    pending: NotRequired[ChatModelRoute]
+    since: NotRequired[str]  # an ISO instant in UTC.
+    cause: NotRequired[str]  # a short code or phrase: `switch_model`, a failure's code, `configured fallback`.
+    pending: NotRequired[WorkPendingRoute]
+
+
+ProcessingTier = Literal["", "standard", "fast", "economy", "ultrafast"]  # '' = no tier of its own: the default resolution
+
+
+class ProcessingTiers(TypedDict):
+    """Main's own tier ('' = none: Main takes the default) and the default every lead pays (Settings values)."""
+
+    main: ProcessingTier
+    default: Literal["", "standard", "fast", "economy"]
+
+
+class ProcessingReceipt(TypedDict):
+    """One call's processing as its receipt states it: what was asked, sent and seen (``_usage_response``), the
+    provider's own words beside the folded ones (an older Codex reports ``ultrafast`` it folds into ``fast``)."""
+
+    requested: Optional[str]
+    submitted: Optional[str]
+    submittedNative: NotRequired[Optional[str]]
+    observed: str  # standard | fast | economy | ultrafast | mixed | unknown
+    observedNative: NotRequired[List[str]]
+    reason: Optional[str]  # processing_not_submitted, submitted_mode_differs, provider_mode_changed
+
+
+class WorkProcessing(TypedDict):
+    """A root's own tier (its room's at admission, or the owner's card act; '' = the default resolution) and the
+    newest call's receipt this host saw, so a choice is never shown as what ran."""
+
+    choice: ProcessingTier
+    resolved: NotRequired[ProcessingTier]  # server resolver, including the acting fallback row
+    source: NotRequired[Literal["room", "owner"]]
+    last: NotRequired[ProcessingReceipt]
+    # A tier the work carries for one confirmed destination (the Main chat's Ultrafast). ``bound``: its calls go
+    # there, so ``choice`` is that tier for them alone (its helpers and calls elsewhere take the default resolution).
+    # ``withheld``: its calls go to another model or profile, or (Auto, an API connection) that confirmation no
+    # longer stands in the chat: ``choice`` is '' and they take the default resolution.
+    bound: NotRequired[Literal[True]]
+    withheld: NotRequired[ProcessingTier]
 
 
 class WorkLeadFields(TypedDict):
     lead: NotRequired[WorkLead]
+    processing: NotRequired[WorkProcessing]
 
 
+# One act on a work's model (POST /api/tasks/{task_id}/model): `set` gives it a model, `follow` returns
+# it to Main; `return`, `wait` and `keep` leave a fallback; `processing` sets its own tier from its next
+# call ('' = Default).
 class TaskModelRequest(TypedDict):
-    request_id: str
-    action: Literal["set", "follow", "return", "wait", "keep"]
-    model: NotRequired[str]
-    use_local: NotRequired[bool]
+    request_id: str  # a retry of the same act carries the same id.
+    action: Literal["set", "follow", "return", "wait", "keep", "processing"]
+    model: NotRequired[str]  # `set` only.
+    use_local: NotRequired[bool]  # `set` only.
+    processing: NotRequired[ProcessingTier]  # action ``processing`` only: the work's own tier from its next call
+    recipient_confirmation: NotRequired[RecipientConfirmation]  # ``set`` on a server engine: the owner's answer
 
 
 class TaskModelResponse(TypedDict):
     ok: Literal[True]
     task_id: str
-    applied: Literal["next_step", "at_start"]
-    lead: WorkLead
+    applied: Literal["next_step", "at_start"]  # a running work switches at its next step, a queued one starts on it.
+    lead: NotRequired[WorkLead]  # every model act
+    processing: NotRequired[WorkProcessing]  # a tier act
+
+
+class TaskModelRecipientRefusal(TypedDict):
+    """409 before a model act is accepted: preview or consent needed for a server engine."""
+
+    error: str
+    task_id: str
+    reason_code: Literal["remote_recipient_unconfirmed", "remote_recipient_preview"]
+    recipients: RecipientsPreview
+
+
+class ChatModelChoice(TypedDict):
+    """A room follows Main or chooses a route; a reference is never the same model pinned."""
+
+    kind: Literal["main", "model"]
+    model: NotRequired[str]  # kind ``model`` only: the raw route, its source included
+    use_local: NotRequired[bool]  # kind ``model`` only
+
+
+class MainChatChoice(TypedDict):
+    """The Main chat's own model and tier for new work there (``/api/state`` ``main_chat``); a new room copies them
+    once. ``main_route`` and ``processing_tiers.main`` stay Main the role's."""
+
+    model_choice: ChatModelChoice
+    processing_choice: ProcessingTier
+    # A saved Ultrafast that is not in force: new work here now runs on another model or profile than the one it was
+    # confirmed for (a change no settings write made). New work takes Default until Ultrafast is chosen again.
+    processing_withheld: NotRequired[Literal["ultrafast"]]
+
+
+class MainBindingConditions(TypedDict):
+    """``GET /api/settings`` read tokens of Main's binding as the owner was shown it, compared under the writer's lock
+    (``409:settings_changed_elsewhere`` when one moved); ``connection`` is the shown ``_meta.connections[].revision``
+    of the API connection the written route sends to."""
+
+    OUROBOROS_MODEL: str
+    USE_LOCAL_MAIN: str
+    OUROBOROS_MODEL_ACCOUNTS: str
+    OUROBOROS_MODEL_PROCESSING_PREFERENCES: str
+    # JSON [model, local, pin, store, fingerprint]; a named server pin also carries its observed tier as the sixth
+    # field ("listed" or "unknown"). Auto binds no membership.
+    ultrafast: NotRequired[str]
+    connection: NotRequired[str]  # required where Ultrafast is written or carried on an API connection
+
+
+class OwnerChatModelRequest(ChatModelChoice):
+    """``POST /api/owner/chat-model``: the model new work starts on in the named Project, or with ``scope`` in the
+    Main chat (which a new room copies). It never writes Main the role: a body naming neither is an older page's
+    write of that role and is refused (400, reload). A server model can return 409 with the exact recipient to show;
+    repeat the same choice with ``recipient_confirmation`` to confirm only the named chat or room."""
+
+    project_id: NotRequired[str]
+    scope: NotRequired[Literal["main_chat"]]  # the Main chat's own choice; never beside project_id
+    recipient_confirmation: NotRequired[RecipientConfirmation]
+
+
+class OwnerChatModelResponse(TypedDict):
+    ok: bool
+    project_id: str  # '' for the Main chat.
+    model_choice: ChatModelChoice
+    previous_model_choice: ChatModelChoice
+    choice_token: str  # the saved choice as one word: ``ChatInbound.new_work`` names it
+
+
+class ConfirmedChatUltrafast(TypedDict):
+    """What the owner was asked about before the Main chat took Ultrafast: the destination by name, and on an API
+    route its connection as shown. A profile is its name: nothing identifies the account signed in to it. Auto
+    names no account: it is its source's pool."""
+
+    model: str
+    use_local: bool
+    account: str  # the subscription profile new work there is pinned to; '' on Auto, an API route or the local model
+    connection: NotRequired[str]  # an API route's connection revision, ``<id>#<24 hex>``
+
+
+class OwnerChatProcessingRequest(TypedDict):
+    """The processing tier of new owner work in a room, or with ``scope`` in the Main chat (a body naming neither
+    is an older page's write of Main the role: 400, reload). An empty tier is Default; Main the role's own tier is a
+    Settings value. The Main chat's Ultrafast is ``confirmed`` for the route its new work runs on now: any other
+    model, locality, profile or connection is refused (409 ``settings_changed_elsewhere``), and the saved tier
+    answers on that route alone."""
+
+    processing: ProcessingTier
+    project_id: NotRequired[str]
+    scope: NotRequired[Literal["main_chat"]]  # the Main chat's own tier; never beside project_id
+    confirmed: NotRequired[ConfirmedChatUltrafast]
+
+
+class OwnerChatProcessingResponse(TypedDict):
+    ok: bool
+    project_id: str  # '' for the Main chat.
+    processing_choice: ProcessingTier
+    previous_processing_choice: ProcessingTier
 
 
 class WorkReason(TypedDict):
@@ -95,6 +307,17 @@ class WorkReason(TypedDict):
     since: NotRequired[Any]
     by: NotRequired["PauseAuthor"]
     wake: NotRequired[List["SleepWake"]]
+    behind: NotRequired["QueuedBehind"]
+
+
+class QueuedBehind(TypedDict):
+    """The work a ``queued`` reason stands behind (``work_status.queued_reason``): its tree's id, the ``lane``
+    (``project`` or ``folder``, the latter with its ``folder`` path) and that work's ``name`` as the list shows it."""
+
+    task_id: str
+    lane: str
+    name: str
+    folder: NotRequired[str]
 
 
 class PauseAuthor(TypedDict):
@@ -103,7 +326,7 @@ class PauseAuthor(TypedDict):
 
     actor: str
     text: str
-    at: Any
+    at: Any  # the press time.
 
 
 class SleepWake(TypedDict):
@@ -112,7 +335,7 @@ class SleepWake(TypedDict):
     clauses are joined by "or", its time last."""
 
     kind: str  # task | task_or_writes | tasks | all_tasks | runs | service | reviewer | sender | mail | time
-    name: NotRequired[str]
+    name: NotRequired[str]  # a chosen task's or sender's work name, as the census holds it.
     count: NotRequired[int]
     at: NotRequired[str]
 
@@ -139,7 +362,7 @@ class WorkTail(TypedDict):
     """What still runs beside or after the current episode, said as a second fact, never as the work's word."""
 
     kind: str  # helper | run | review | model
-    state: str  # live | unknown | held (a helper a sleeping episode chose, paused until its Resume)
+    state: str  # live | unknown | open (an observed inactive run) | held (a paused helper)
     code: str
     text: str
     count: NotRequired[int]
@@ -160,12 +383,23 @@ class WorkTurn(TypedDict):
     code: NotRequired[str]
 
 
+# `stop_action_id` is at most 200 characters; a later Stop needs a new one.
+class TaskCancelRequest(TypedDict, total=False):
+    """Optional body; stop_action_id retries one action, distinct from custody ID.
+    Omission preserves legacy ingress without exact-replay assurance."""
+    cascade: bool
+    stop_policy: str  # "immediate" | "finalize_then_cancel" | "close_expired".
+    stop_action_id: str
+    close_expired: str  # only with stop_policy="close_expired", no cascade or Stop action id
+
+
 class WorkControl(TypedDict):
     """An action the named door accepts now, on its exact target."""
 
-    action: str
-    target: str
-    scope: NotRequired[str]
+    action: str  # stop | stop_earlier | pause | resume | hurry | wrap_up | model | close.
+    target: str  # the exact task id the door acts on.
+    scope: NotRequired[str]  # single | cascade | work.
+    close_expired: NotRequired[str]  # exact park offer, only for close.
 
 
 class WorkEpisode(TypedDict):
@@ -173,9 +407,27 @@ class WorkEpisode(TypedDict):
     live: bool
 
 
+class WorkMemberState(TypedDict):
+    """One task's own activity. Concurrent execution is reported separately in its addressed tails."""
+
+    activity: Literal["working", "queued", "waiting", "paused", "unknown"]
+    transition: Literal["none", "finalizing", "pausing"]
+    call: Literal["", "preparing", "sending", "thinking", "working"]
+    live: bool  # this task executes, independent of its external runs
+    release: Literal["self", "owner", "mind", "none"]
+    confirmed: bool
+    turn: List[WorkTurn]
+    because: List[WorkReason]
+    tails: List[WorkTail]  # run/review IDs are external run IDs; model IDs are attempt IDs
+    mark: str  # the member's own mark, independent of its tails
+    queue_attempt: NotRequired[int]  # observed queue ordinal of this member's state, not an executor ordinal
+    last_resume: NotRequired[LastResume]
+    close_expired: NotRequired[WorkControl]
+
+
 class WorkMembers(TypedDict):
-    ids: List[str]
-    states: NotRequired[Dict[str, Dict[str, Any]]]
+    ids: List[str]  # every member task id (episode roots and helpers): a card of another id re-reads the state.
+    states: NotRequired[Dict[str, WorkMemberState]]  # keyed by the exact member task id.
 
 
 class WorkFocus(TypedDict):
@@ -189,29 +441,33 @@ class Work(WorkLeadFields):
     work_id: str
     room: Any
     name: str
-    kind: str
+    kind: str  # direct | task.
     project_id: str
     episode: WorkEpisode
-    activity: str
-    transition: str
-    call: str
-    because: List[WorkReason]
+    activity: str  # working | queued | waiting | paused | unknown.
+    transition: str  # none | finalizing | pausing.
+    call: str  # preparing | sending | thinking | working, when every working member agrees.
+    because: List[WorkReason]  # the current episode's own reason (or, once it ended, nothing).
     tails: List[WorkTail]
-    live: bool
+    live: bool  # something of the work actually executes now.
     turn: List[WorkTurn]
-    release: str
+    release: str  # self | owner | mind | none.
     members: WorkMembers
     controls: List[WorkControl]
     since: Any
     confirmed: bool
-    mark: str
-    stop: NotRequired[Dict[str, Any]]
-    refusal: NotRequired[Dict[str, Any]]
+    mark: str  # moving | still | pause | ring | none (docs/DESIGN.md "Status marks").
+    stop: NotRequired[Dict[str, Any]]  # current stop and any independent member stop.
+    refusal: NotRequired[Dict[str, Any]]  # the continuation's last refusal, rechecked by Resume.
     last_resume: NotRequired[LastResume]  # also on each held member's state
     outcome: NotRequired[str]
     focus: NotRequired[WorkFocus]
     gaps: NotRequired[List[Dict[str, Any]]]
     client_message_id: NotRequired[str]
+    place_turn: NotRequired[bool]  # a correspondent's Presence turn: Telegram's owner list leaves it out
+    unbound_start: NotRequired[bool]  # an accepted delegate start no engine run answers yet: its Stop is a request
+    # taken against the recorded request and the tree, never against a remote run handle; the remote start's true
+    # fate stays unknown until a stop is confirmed (#3428; ``task_control_menu.js``). Said only when true.
 
 
 class RoomStatus(TypedDict):
@@ -219,14 +475,15 @@ class RoomStatus(TypedDict):
     ``turn`` holds its works' items (with ``work_id``) and the room's own current questions no work holds (without):
     a room at rest can be the owner's turn."""
 
-    activity: str
+    activity: str  # working | queued | waiting | paused | idle | unknown.
     transition: str
     call: str
     turn: List[Dict[str, Any]]
     amber: bool
-    mark: str
+    mark: str  # moving | still | pause | ring | none.
     confirmed: bool
     works: List[str]
+    deadline_expired: NotRequired[bool]
 
 
 class WorkSummary(TypedDict):
@@ -235,11 +492,25 @@ class WorkSummary(TypedDict):
     confirmed: bool
 
 
+class PanicRecoveryMember(TypedDict):
+    """One saved queue member with an opaque hold identity for explicit owner selection."""
+
+    task_id: str
+    task_name: str
+    panic_hold_id: str
+    close_expired: NotRequired[WorkControl]
+    project_id: NotRequired[str]
+    chat_id: NotRequired[int]
+    root_task_id: NotRequired[str]
+
+
 class WorkStateFields(TypedDict):
-    """The work projection's ``/api/state`` fields, inherited by ``contracts.StateResponse``."""
+    """Work and recovery fields of ``/api/state``, inherited by ``contracts.StateResponse``."""
 
     works: List[Work]
-    rooms: Dict[str, RoomStatus]
-    work_summary: WorkSummary
-    works_complete: bool
-    works_gaps: List[Dict[str, Any]]
+    rooms: Dict[str, RoomStatus]  # keyed by chat_id
+    work_summary: WorkSummary  # the tray's one line.
+    works_complete: bool  # false: a source was unreadable; keep what was seen, never read it as empty.
+    works_gaps: List[Dict[str, Any]]  # typed gaps of the work projection.
+    panic_recovery: NotRequired[List[PanicRecoveryMember]]  # global pending members, not Main's attention filter
+    panic_recovery_complete: NotRequired[bool]  # complete post-readiness census with custody of the saved queue; false or absent: do not offer to return all work

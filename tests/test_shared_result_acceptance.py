@@ -33,6 +33,7 @@ from ouroboros.tools.subagent_integration_delegated import _locked_apply
 from ouroboros.workspace_patch_capture import write_workspace_patch_artifacts
 from supervisor.events_subagent_admission import _resolve_subagent_constraint
 from tests._store_shared import read_result, result_signature, seed_result
+from tests._workspace_git import git_repository
 from tests.test_continue_successor_integration import continue_from, interrupted_root
 
 # Every Git tree, state root and process is case-local; these fixtures may run in parallel.
@@ -79,10 +80,7 @@ def git(root, *args):
 
 
 def init(root, *, unborn=False, files=None):
-    root.mkdir()
-    git(root, "init", "-q")
-    git(root, "config", "user.name", "Fixture")
-    git(root, "config", "user.email", "fixture@example.invalid")
+    git_repository(root, unborn=True, identity=True)
     if unborn:
         return
     for name, data in {"README.md": b"# shared design tree\n", **(files or {})}.items():
@@ -438,14 +436,12 @@ def test_unborn_bases_and_parent_commits_keep_their_meaning(tmp_path, monkeypatc
     assert set(s.states("A").values()) == {"unchanged"} and s.disposition("A") == "integrated"
 
 
-def test_a_capture_without_a_recorded_base_reports_unknown_states_never_inferred(shared):
+def test_a_capture_without_a_recorded_base_reports_unknown_states_never_inferred(shared, monkeypatch):
+    from tests._workspace_git import capture_manifest_fields
+
     s = shared
+    capture_manifest_fields(monkeypatch, omit=("base_ref", "base_head"))
     s.incident()
-    path = task_artifact_dir_path(s.drive, "A") / "workspace_patch.json"
-    legacy = json.loads(path.read_text())
-    for key in ("base_ref", "base_head"):  # an older capture recorded neither
-        legacy.pop(key)
-    path.write_text(json.dumps(legacy))
     out = s.integrate("A")
     assert "INTEGRATE_EXTERNAL_WORKSPACE_MISMATCH" in out and "unknown 6:" in out, out
     assert "patch paths unknown: the capture records no Git base object" in out, out
@@ -535,6 +531,60 @@ def test_direct_folder_outputs_take_the_same_acceptance(tmp_path, monkeypatch, o
     assert s.states("A") == {"notes.txt": "unchanged", "report.txt": "changed"}
     assert s.disposition("A") == "integrated"
     assert _collision(s.verdict_path("A"), hashlib.sha256(observed).hexdigest()).read_bytes() == observed
+
+
+def test_a_resumed_direct_folder_childs_captures_hold_their_outputs_and_the_parent_verifies_the_current(
+        tmp_path, monkeypatch):
+    """#3248 on an ordinary folder: the capture an unfinished child holds (a withdrawn closure's) keeps its registered
+    outputs in its own folder. The resumed execution rewrites one (its store copy is mutable) and registers another;
+    its finish is a version (``captures/<id>``, two levels below the base) that still finds the store's newest
+    registration. Neither capture's published bytes change, and the parent verifies the current capture's outputs."""
+    from ouroboros.artifacts import stream_artifact_file
+    from ouroboros.headless import current_workspace_manifest, prepare_terminal_task_files, reopen_capture_at_entry
+    from ouroboros.task_results import load_task_result
+
+    s = Shared(tmp_path, monkeypatch)
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    s.admit("A", plain)
+    task = s.tasks["A"]
+    lineage = {"parent_task_id": s.parent_id, "root_task_id": s.parent_id, "delegation_role": "subagent",
+               "workspace_root": task["workspace_root"], "task_constraint": task["task_constraint"]}
+    child = ToolContext(repo_dir=s.system, drive_root=s.drive, task_id="A", workspace_root=task["workspace_root"],
+                        workspace_mode="external")
+
+    def published(manifest):
+        return {pathlib.Path(item["source_path"]).name: item for item in manifest["registered_outputs"]}
+
+    write_task_result(s.drive, "A", "scheduled", **lineage)
+    s.write({"report.txt": b"A's report before the pause\n"}, plain)
+    copy_file_to_task_artifacts(child, plain / "report.txt")
+    finalize_task_artifacts(s.drive, task)  # the closure's capture of the unfinished child, at the base
+    first_path = current_workspace_manifest(s.drive, "A", load_task_result(s.drive, "A"))
+    first_bytes = first_path.read_bytes()
+    first = json.loads(first_bytes)
+    assert first_path.parent == task_artifacts_dir(s.drive, "A") and set(published(first)) == {"report.txt"}
+    write_task_result(s.drive, "A", "running")
+    reopen_capture_at_entry(s.drive, "A")  # the resumed execution entered
+    s.write({"report.txt": b"A's report after the Resume\n", "notes.txt": b"A's notes after the Resume\n"}, plain)
+    for name in ("report.txt", "notes.txt"):
+        copy_file_to_task_artifacts(child, plain / name)
+    write_task_result(s.drive, "A", "completed", result="A wrote its outputs", **lineage)
+    assert prepare_terminal_task_files(s.drive, task)["error"] == ""
+    current = current_workspace_manifest(s.drive, "A", load_task_result(s.drive, "A"))
+    assert current.parent.parent.name == "captures"
+    outputs = published(json.loads(current.read_bytes()))
+    assert set(outputs) == {"report.txt", "notes.txt"}, outputs  # notes.txt is registered in the store alone
+    assert outputs["report.txt"]["sha256"] == hashlib.sha256(b"A's report after the Resume\n").hexdigest()
+    for manifest, folder in ((outputs, current.parent), (published(first), first_path.parent)):
+        for item in manifest.values():  # each capture's outputs: inside it, and still the bytes it published
+            assert pathlib.Path(item["path"]).parent == folder / "registered_outputs"
+            stream_artifact_file(pathlib.Path(item["path"]), expected=item)
+    assert first_path.read_bytes() == first_bytes
+    assert published(first)["report.txt"]["sha256"] == hashlib.sha256(b"A's report before the pause\n").hexdigest()
+    out = s.integrate("A")
+    assert "Verified 2 registered file postimage(s)" in out and s.states("A") == {
+        "notes.txt": "unchanged", "report.txt": "unchanged"}, out
 
 
 @pytest.mark.parametrize("change", ["self_loop", "inward_twin", "outward_twin", "folder_loop", "member_link",
@@ -719,8 +769,8 @@ def test_paths_no_git_entry_can_stand_for_are_type_changes_beside_known_paths(tm
     s.write({"edited.txt": b"edited later\n", "gone/inner.txt": b"a directory now\n"})
     for name in ("dir_now", "repo_now"):
         (s.tree / name).unlink()
-        (s.tree / name).mkdir()
-    git(s.tree / "repo_now", "init", "-q")  # a repository where the capture recorded a file, not a gitlink
+    (s.tree / "dir_now").mkdir()
+    git_repository(s.tree / "repo_now", unborn=True)  # a repository where the capture recorded a file, not a gitlink
     (s.tree / "fifo_now").unlink()
     os.mkfifo(s.tree / "fifo_now")
     (s.tree / "linked").rename(s.tree / "elsewhere")

@@ -2,7 +2,9 @@
 // section is the place's context: its circle (a choice: the place moves when another is chosen), the circle's words
 // with who wrote them and who placed the place there, the place's own notes in brief and its optional description;
 // its conversations follow. Connect is separate in place_connect.js; the body stays here for the place-room integration.
+import { disposeNotices } from './toast.js';
 import { bindDialogFocus } from './ui_interactions.js';
+import { bindScrollFade } from './scroll_fade.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { renderSegmentedField } from './page_header.js';
 import { chipHtml, skillIconHtml } from './skill_presentation.js';
@@ -10,16 +12,16 @@ import { tr, fmt } from './i18n.js';
 import { fetchJson } from './api_client.js';
 import { catalogPrograms } from './model_program.js';
 import { bindModelChoosers, modelChooserHtml, updateModelChooser } from './model_chooser.js';
-import { priceWords } from './route_editor_primitives.js';
+import { modelPriceWords } from './route_editor_primitives.js';
 import { modelCatalog } from './model_catalog_store.js';
-import { disconnectPlace, failureText, normalizePlace, normalizePlaceStatus, PLACES_CHANGED_EVENT, readPlaceConnector, readPlaceRooms, readPlaces, updatePlace } from './consciousness_api.js';
+import { disconnectPlace, failureText, normalizePlace, normalizePlaceStatus, PLACES_CHANGED_EVENT, isOwnerBotPair, readPlaceConnector, readPlaceRooms, readPlaces, updatePlace } from './consciousness_api.js';
 import { mountPlaceHistory, placeRoomsHtml } from './place_history.js';
 import {
-    PLACE_STATES, SILENT_CARD, WAKE_FACT_WORDS, accountIdText, authorWord, capitalized, inheritedModel, listWords, placeService, placeStateOf,
-    placeStateWord, placeTitle, placedByWord, sameWords, signalLabels, wakeFactWord, writtenByWord,
+    ACTIVE_UNCHECKED_NOTE, PLACE_STATES, SILENT_CARD, WAKE_FACT_WORDS, accountIdText, authorWord, capitalized, inheritedModel, listWords, noKindChecked,
+    placeService, placeStateOf, placeStateWord, placeTitle, placedByWord, sameWords, signalLabels, wakeFactWord, writtenByWord,
 } from './consciousness_words.js';
 
-/** Ask the Skills page for one installed skill's card, or Browse filtered to connectors. */
+/** Ask Extensions for one installed skill's card on Skills, or Browse filtered to connectors. */
 export function openSkillsFor(detail) {
     globalThis.window?.dispatchEvent?.(new CustomEvent('ouro:open-skills', { detail }));
 }
@@ -116,38 +118,77 @@ function stateHtml(place, ui) {
     const options = PLACE_STATES.map(({ value, label }) => ({ value, label }));
     const group = renderSegmentedField({ target: `place-state-${place.id}`, options, modifier: 'data-place-state' });
     // What the chosen state does: a quiet note in the tray; what Silent guarantees is a host fact in the
-    // System voice, under the tray (fills never stack). While consciousness is off it only hears (the host's
-    // `only_hears`), whatever the stored choice says it would do.
-    const note = place.onlyHears ? tr('places.only_hears.note', 'Consciousness is off: it only hears here.')
-        : state?.note || 'Its state could not be read.';
+    // System voice, under the tray (fills never stack).
+    // Why it is quiet now, by its one cause, in the host's words (owner 15.11, 5A), with the door where that cause
+    // is changed; the stored choice stays chosen in the strip above it. Active with no kind checked claims no wake
+    // (the list says that setting).
+    const quiet = place.quiet;
+    const door = quiet?.door === 'costs' ? ['open-costs', tr('places.costs.door', 'Costs ›')]
+        : quiet ? ['open-consciousness', tr('places.consciousness.door', 'Consciousness ›')] : null;
+    const note = quiet ? tr(quiet.note, quiet.note)
+        : place.state === 'active' && noKindChecked(place) ? tr('places.state.active.unchecked', ACTIVE_UNCHECKED_NOTE)
+            : state?.note || 'Its state could not be read.';
+    const doorHtml = door ? ` <button type="button" class="consciousness-inline-link ui-hit-area" data-place-act="${door[0]}">${escapeHtml(door[1])}</button>` : '';
     return `<div class="settings-effort-card place-state">
             <label id="place-state-label">What it does here</label>
             ${group}
-            ${silent ? '' : `<p class="place-state-note">${escapeHtml(note)}</p>`}
+            ${silent && !quiet ? '' : `<p class="place-state-note">${escapeHtml(note)}${doorHtml}</p>`}
         </div>
         ${silent ? `<p class="place-silent-card" role="note">${escapeHtml(`${state.note} ${SILENT_CARD}`)}</p>` : ''}`;
 }
 
+/** The suggested kinds the saved choice lacks, and whether one press adds them all now: not while one of them is a
+ *  signal a save refuses until the connector is on (the projection's `unpublished_signals`). It never adds some. */
+function missingSuggestions(place) {
+    const saved = new Set(place.wakes.map((item) => item.fact));
+    const missing = (place.wakeSuggestions || []).filter((fact) => !saved.has(fact));
+    const waiting = new Set(place.unpublishedSignals || []);
+    return { missing, addable: missing.length > 0 && !missing.some((fact) => waiting.has(fact)) };
+}
+
 function wakesHtml(place, ui) {
     const labels = { ...signalLabels(place.facts), ...place.labels, ...ui.labels };
-    const vocabulary = place.facts ?? Object.keys(WAKE_FACT_WORDS).filter((fact) => fact !== 'legacy_addressed'
+    const declared = place.facts ?? Object.keys(WAKE_FACT_WORDS).filter((fact) => fact !== 'legacy_addressed'
         || place.wakes.some((item) => item.fact === fact));
-    const items = vocabulary.map((item) => {
-        const fact = typeof item === 'string' ? item : item?.id;
+    const selected = place.wakes.map((item) => item.fact);
+    const suggestions = place.wakeSuggestions || [];
+    const supported = declared.map((item) => typeof item === 'string' ? item : item?.id);
+    // The saved choice is listed whole, whatever the connector declares now: a kind collected from another
+    // contribution of the same transport, or saved before the connector stopped declaring it, stays visible and
+    // removable. Adding stays bound to the declared vocabulary (and the review's suggestions). A signal an installed
+    // connector declares before it is on stays listed and says so, unchecked and held: a save refuses it until then.
+    const vocabulary = [...new Set([...supported, ...selected, ...(place.wakeReview ? suggestions : [])])];
+    const { missing, addable } = missingSuggestions(place);
+    const waiting = new Set(place.unpublishedSignals || []);
+    const items = vocabulary.map((fact) => {
         if (!fact) return '';
         const chosen = place.wakes.find((wake) => wake.fact === fact);
+        const held = !chosen && waiting.has(fact);
         const authored = Boolean(labels[fact]);
         const label = authored ? labels[fact] : capitalized(wakeFactWord(fact));
-        return `<li class="place-wake-item"><label class="place-wake-toggle ui-hit-area"><input class="ui-checkbox" type="checkbox" data-place-act="${chosen ? 'remove-wake' : 'add-wake'}" data-fact="${escapeHtml(fact)}"${chosen ? ' checked' : ''}>
-            <span${authored ? ' data-i18n-authored' : ''}>${escapeHtml(label)}</span></label>${chosen ? chipHtml(tr(`places.author.${chosen.author}`, authorWord(chosen.author)), 'neutral') : ''}</li>`;
+        const name = `<span${authored ? ' data-i18n-authored' : ''}>${escapeHtml(label)}</span>`;
+        const credit = chosen ? tr(`places.author.${chosen.author}`, authorWord(chosen.author))
+            : place.wakeReview && missing.includes(fact) ? tr('places.wake.suggested', 'Suggested') : '';
+        return `<li class="place-wake-item"><label class="place-wake-toggle ui-hit-area"><input class="ui-checkbox" type="checkbox" data-place-act="${chosen ? 'remove-wake' : 'add-wake'}" data-fact="${escapeHtml(fact)}"${chosen ? ' checked' : ''}${held ? ' disabled data-disabled' : ''}>
+            ${held ? `<span>${name} <span class="muted" data-place-waiting>· ${escapeHtml(tr('places.wake.waiting', 'once the connector is on'))}</span></span>` : name}</label>${credit ? chipHtml(credit, 'neutral') : ''}</li>`;
     }).join('');
     const service = `<span data-i18n-authored>${escapeHtml(ui.serviceLabel || place.serviceLabel || place.provider)}</span>`;
+    const unchecked = noKindChecked(place);
     return `<p class="place-sheet-note">${fmt('A checked kind calls it here at once, when {service} reports it.', { service })}</p>
         <ul class="place-wake-list">${items}</ul>
+        ${place.wakeReview ? `<p class="place-sheet-note">${escapeHtml(place.wakeReview === 'pending'
+            ? tr('places.wake.import_pending', 'Once the connector supplies its suggested kinds, its next event will add them here.')
+            : tr('places.wake.import_ambiguous', 'This older connection has unchecked suggestions. Choose which kinds should wake it.'))}</p>
+            <div class="place-sheet-actions">
+                <button type="button" class="btn btn-default btn-sm" data-place-act="add-suggestions"${addable ? '' : ' disabled data-disabled'}>${escapeHtml(tr('places.wake.add_suggestions', 'Add the suggested kinds'))}</button>
+                <button type="button" class="btn btn-default btn-sm" data-place-act="keep-wakes">${escapeHtml(tr('places.wake.keep', 'Keep my current choice'))}</button>
+            </div>` : ''}
         ${vocabulary.includes('from_bot') ? `<p class="place-sheet-note">${tr('places.wake.bots', 'Bot messages need this check; once checked, they can wake it without another checked kind.')}</p>` : ''}
-        ${place.onlyHears ? `<p class="place-sheet-note">${tr('places.wake.consciousness_off', 'While consciousness is off, nothing here wakes it.')}
-            <button type="button" class="consciousness-inline-link ui-hit-area" data-place-act="open-consciousness">${tr('places.consciousness.door', 'Consciousness ›')}</button></p>`
-        : place.state === 'silent' ? `<p class="place-sheet-note">${tr('places.wake.silent', 'Silent: these still wake it to read and think; what it would say or change here is held.')}</p>` : ''}
+        ${['off', 'panic'].includes(place.quiet?.cause) ? `<p class="place-sheet-note">${tr('places.wake.consciousness_off', 'While consciousness is off, nothing here wakes it.')}</p>`
+        : place.quiet?.cause === 'allowance' ? `<p class="place-sheet-note">${tr('places.wake.allowance', 'While its allowance is spent, nothing here starts a new wake.')}</p>`
+        : place.state === 'paused' ? ''
+            : unchecked ? `<p class="place-sheet-note">${tr('places.wake.none', 'No kind is checked: no event starts a new conversation here at once. An ongoing conversation can still wake it.')}</p>`
+                : place.state === 'silent' ? `<p class="place-sheet-note">${tr('places.wake.silent', 'Silent: these still wake it to read and think; what it would say or change here is held.')}</p>` : ''}
         ${place.state === 'paused' ? `<p class="place-sheet-note">${tr('places.wake.paused', 'While this place is Paused, nothing here wakes it.')}</p>` : ''}
         <p class="place-sheet-note">${tr('places.wake.honesty', 'Everything else here it sees at its next own wake and decides what to read.')}</p>`;
 }
@@ -314,7 +355,7 @@ export function placeSheetBodyHtml(place, ui = {}) {
 // The sheet's title is the place as its row names it (placeTitle); its meta line says what the title does not: the
 // service it is on (unless the title is the service) and the state.
 export const placeSheetMetaText = (place, title = '') => [sameWords(title, placeService(place)) ? '' : placeService(place),
-    placeStateWord(place.state)].filter(Boolean).join(' · ');
+    place.quiet?.word || placeStateWord(place.state)].filter(Boolean).join(' · ');
 
 export function sheetShell(titleHtml, metaText, modifier = '') {
     const dialog = document.createElement('dialog');
@@ -330,7 +371,7 @@ export function sheetShell(titleHtml, metaText, modifier = '') {
             <div class="document-reader-actions"></div>
             <button type="button" class="btn btn-default document-reader-close" data-place-close>${tr('places.close', 'Close')}</button>
         </div>
-        <div class="document-reader-body place-sheet-body is-quiet-focus" tabindex="-1" data-place-body></div>
+        <div class="document-reader-body place-sheet-body scroll-fade-y is-quiet-focus" tabindex="-1" data-place-body></div>
     </div>`;
     return dialog;
 }
@@ -339,10 +380,13 @@ export function showSheet(dialog, { returnFocus, onClose, onBack }) {
     const body = dialog.querySelector('[data-place-body]');
     let closed = false;
     let disposeFocus = null;
+    const disposeFade = bindScrollFade(body);
     const close = () => {
         if (closed) return;
         closed = true;
+        disposeNotices(dialog);  // what a link pressed in the sheet answered (toast.js `modalNotice`) leaves with it
         if (dialog.open && typeof dialog.close === 'function') dialog.close();
+        disposeFade();
         disposeFocus?.();
         dialog.remove();
         onClose?.();
@@ -367,7 +411,7 @@ export function showSheet(dialog, { returnFocus, onClose, onBack }) {
 export function modelSuggestions(data, { tierPriced = true } = {}) {
     if (!Array.isArray(data?.items) || data.read_state === 'failed') throw new Error('The model catalog could not be read.');
     return data.items.filter((item) => !item?.use_local)
-        .map((item) => (item?.price && !tierPriced ? { ...item, meta: priceWords(item.price) } : item));
+        .map((item) => { const meta = tierPriced ? '' : modelPriceWords(item); return meta ? { ...item, meta } : item; });
 }
 
 /** The one write a press on the sheet asks for, as the contract's change; null when it needs no write. */
@@ -375,8 +419,14 @@ export function placeChangeFor(action, place, { value = '', fact = '', note = ''
     const facts = place.wakes.map((item) => item.fact);
     switch (action) {
     case 'state': return value && value !== place.state ? { state: value } : null;
-    case 'add-wake': return facts.includes(fact) ? null : { wakes: [...facts, fact] };
+    // A signal a save refuses until the connector is on is never sent (its box is held too).
+    case 'add-wake': return facts.includes(fact) || (place.unpublishedSignals || []).includes(fact) ? null : { wakes: [...facts, fact] };
     case 'remove-wake': return { wakes: facts.filter((entry) => entry !== fact) };
+    case 'add-suggestions': {
+        const { missing, addable } = missingSuggestions(place);
+        return addable ? { wakes: [...facts, ...missing] } : null;
+    }
+    case 'keep-wakes': return { wakes: facts };
     case 'add-note': return String(drafts.note || '').trim() ? { add_note: String(drafts.note).trim() } : null;
     case 'remove-note': return note ? { remove_note: note } : null;
     case 'confirm': return actor ? { confirm_owner_account: { platform_actor_id: actor, label: actorLabel } } : null;
@@ -399,6 +449,7 @@ export function placeChangeFor(action, place, { value = '', fact = '', note = ''
 
 const SECTION_OF = {
     state: 'state', 'add-wake': 'wakes', 'remove-wake': 'wakes', 'add-note': 'notes', 'remove-note': 'notes',
+    'add-suggestions': 'wakes', 'keep-wakes': 'wakes',
     confirm: 'accounts', 'confirm-typed': 'accounts', revoke: 'accounts', 'save-folder': 'folder', 'save-model': 'more',
     circle: 'circle', 'keep-circle': 'circle', 'save-description': 'circle',
 };
@@ -407,6 +458,8 @@ const SECTION_OF = {
 const REPLACING = { 'save-description': 'description', 'save-folder': 'folder', 'save-model': 'model' };
 const DONE_WORDS = {
     state: (place) => `Now ${placeStateOf(place.state)?.label || place.state}.`, 'add-wake': () => 'Added.', 'remove-wake': () => 'Removed.',
+    'add-suggestions': () => tr('places.wake.added_suggestions', 'Suggested kinds added.'),
+    'keep-wakes': () => tr('places.wake.kept', 'Current choice kept.'),
     'add-note': () => 'Note added.', 'remove-note': () => 'Note removed.', confirm: () => 'Confirmed as you.',
     'confirm-typed': () => 'Confirmed as you.', revoke: () => 'Removed from your accounts.',
     'save-folder': () => 'Folder saved.',
@@ -418,14 +471,25 @@ const DONE_WORDS = {
     'save-description': (place) => (place.description ? tr('places.description.saved', 'Description saved.') : tr('places.description.cleared', 'Description cleared.')),
 };
 
+/** The typed Off state describes the group transport, independently of a saved Active place or another bot. */
+export function ownerBotGroupsOff(place, raw) {
+    return isOwnerBotPair(place) && raw?.reason === 'feed_off' && raw.enabled === false
+        && (!raw.account_id || raw.account_id === place.accountId)
+        ? { text: tr('places.tg.sheet.feed_off', 'Group feed off in Telegram'), tone: 'warn', authored: false } : null;
+}
+
 /** Open one projected place; requests keep its revision and drafts survive a refused or concurrent write. `circles`
  *  are the opener's (Circles); another opener's sheet reads them, and later circle writes, from the places list. */
 export function openPlaceSheet(place, { returnFocus = document.activeElement, onClose = null, update = updatePlace,
     disconnect = disconnectPlace, readStatus = readPlaceConnector, readModels = (init) => fetchJson('/api/model-catalog', init),
-    readRooms = readPlaceRooms, readList = readPlaces, openRoomChatId = null, circles = null, connectorStatus = null } = {}) {
+    readRooms = readPlaceRooms, readList = readPlaces, openRoomChatId = null, openRoom: namedRoom = null, circles = null,
+    connectorStatus = null } = {}) {
     let current = place;
+    const scopedStatus = (raw) => (raw && typeof raw === 'object'
+        && !(isOwnerBotPair(place) && place.accountId && raw.account_id !== place.accountId) ? raw : null);
     const ui = { drafts: {}, status: {}, busy: false, adding: false, confirmDisconnect: false, moreOpen: false,
-        serviceLabel: place.serviceLabel || place.provider, roomIndex: { rooms: null }, circles, allRooms: false, connectorStatus };
+        serviceLabel: place.serviceLabel || place.provider, roomIndex: { rooms: null }, circles, allRooms: false,
+        connectorStatus: scopedStatus(connectorStatus), readiness: ownerBotGroupsOff(place, connectorStatus) };
     // The revision each replacing draft was first typed against. A newer read meanwhile (another client's write) then
     // meets the server's conflict, never a silent overwrite; the conflict re-bases that draft, so its next Save is the
     // owner's choice. A write from this sheet carries the drafts written on its revision to the one it made.
@@ -461,7 +525,9 @@ export function openPlaceSheet(place, { returnFocus = document.activeElement, on
         history?.close(); history = null; selected = null;
         reader.hidden = true; editor.hidden = false;
         paint(); body.scrollTop = editorScroll;
-        editor.querySelector(`[data-place-room="${id}"]`)?.focus({ preventScroll: true });
+        (editor.querySelector(`[data-place-room="${id}"]`)
+            || editor.querySelector('button:not([hidden]), [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'))
+            ?.focus({ preventScroll: true });
     }
 
     function openRoom(room) {
@@ -480,10 +546,14 @@ export function openPlaceSheet(place, { returnFocus = document.activeElement, on
             const value = await readRooms(place.id, { signal: roomController.signal });
             if (sheet.closed || version !== roomGeneration) return;
             ui.roomIndex = value;
-            // A Dashboard door names the conversation; it opens once the index knows that room.
-            const wanted = openRoomChatId; openRoomChatId = null;
+            // A Dashboard door names the conversation; it opens once the index knows that room. A work's door names
+            // its room by the work's own record (`openRoom`): the index finds rooms by arrivals, which a letter is not,
+            // so that room opens as named, and the index below still says only what it found.
+            const wanted = openRoomChatId, named = namedRoom; openRoomChatId = null; namedRoom = null;
             const room = wanted ? (value.rooms || []).find((item) => item.room_chat_id === wanted) : null;
-            if (room) { openRoom(room); if (history) return; }
+            const listed = named ? (value.rooms || []).find((item) => item.room_chat_id === named.room_chat_id) : null;
+            const chosen = room || (named && Number.isSafeInteger(named.room_chat_id) ? { ...(listed || {}), ...named } : null);
+            if (chosen) { openRoom(chosen); if (history) return; }
         } catch (error) {
             if (sheet.closed || version !== roomGeneration) return;
             ui.roomIndex = { error: failureText(error) };
@@ -521,7 +591,8 @@ export function openPlaceSheet(place, { returnFocus = document.activeElement, on
         const quiet = sameWords(title, service) ? '' : service;
         const meta = dialog.querySelector('[data-place-meta]');
         if (meta) meta.innerHTML = `${quiet ? `<span data-i18n-authored>${escapeHtml(quiet)}</span> · ` : ''}${escapeHtml(ui.removed
-            ? tr('places.disconnected.word', 'disconnected') : tr(`places.state.${subject.state}`, placeStateWord(subject.state)))}`;
+            ? tr('places.disconnected.word', 'disconnected') : subject.quiet ? tr(subject.quiet.word, subject.quiet.word)
+                : tr(`places.state.${subject.state}`, placeStateWord(subject.state)))}`;
         // A conversation open in the reader: its name is the title, the place (as its row names it) the meta line.
         if (selected && meta) meta.innerHTML = `<span data-i18n-authored>${escapeHtml([title, quiet].filter(Boolean).join(' · '))}</span>`;
         dialog.querySelector('[data-place-label]').textContent = selected?.label || selected?.address || title;
@@ -646,6 +717,7 @@ export function openPlaceSheet(place, { returnFocus = document.activeElement, on
         if (act === 'open-connector') { sheet.close(); openSkillsFor({ skill: current.connector }); return; }
         // Its Start stands with the daily limit it spends under: the door goes there, it starts nothing itself.
         if (act === 'open-consciousness') { sheet.close(); openDashboard({ tab: 'consciousness' }); return; }
+        if (act === 'open-costs') { sheet.close(); openDashboard({ tab: 'costs', row: 'OUROBOROS_CONSCIOUSNESS_DAILY_USD' }); return; }
         if (act === 'edit-circle') { const id = current.circle?.id || ''; sheet.close(); openCircles({ circle: id, edit: Boolean(id) }); return; }
         if (act === 'open-latest') { const latest = recentRooms(ui.roomIndex?.rooms)[0]; if (latest) openRoom(latest); return; }
         if (act === 'all-rooms') { ui.allRooms = true; paint(); return; }
@@ -683,9 +755,17 @@ export function openPlaceSheet(place, { returnFocus = document.activeElement, on
     if (place.source) void readStatus(place, { signal: abort.signal }).then((data) => {
         if (sheet.closed || current?.source?.url !== place.source.url) return;
         const status = normalizePlaceStatus(data);
-        ui.connectorStatus = data;
+        if (isOwnerBotPair(place) && place.accountId
+            && status.identity?.sends_as?.id && status.identity.sends_as.id !== place.accountId) {
+            status.identity = null;
+        }
+        const ownerReason = isOwnerBotPair(place) && !status.readiness && typeof data?.reason === 'string' ? data.reason : '';
+        const fallbackReadiness = ownerReason === 'account_mismatch' ? { text: tr('places.tg.sheet.account_mismatch', 'Paired Telegram bot changed'), tone: 'warn', authored: false }
+            : ownerReason ? { text: tr('places.tg.sheet.unavailable', 'Telegram bot status unavailable'), tone: 'warn', authored: false } : null;
+        ui.connectorStatus = scopedStatus(data);
         ui.identity = status.identity; ui.labels = status.labels;
-        if (status.readiness) ui.readiness = { ...status.readiness, authored: true };
+        ui.readiness = ownerBotGroupsOff(place, data)
+            || (status.readiness ? { ...status.readiness, authored: true } : fallbackReadiness);
         paint();
     }).catch(() => { ui.status.state = { text: tr('places.status.unavailable', 'The connector status could not be read.'), tone: 'warn' }; paint(); });
     void loadRooms();

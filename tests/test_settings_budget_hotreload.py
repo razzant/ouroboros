@@ -20,7 +20,7 @@ def _settings_client(monkeypatch, tmp_path, current: dict):
     monkeypatch.setattr(srv, "save_settings", fake_save_settings)
     monkeypatch.setattr(gateway_settings, "_owner_write_settings", fake_save_settings)
     # The saved document is this store, so an unedited model role is no proposal that moves under a save.
-    monkeypatch.setattr(gateway_settings, "_owner_settings_document", lambda: dict(current))
+    monkeypatch.setattr(gateway_settings, "settings_read_view", lambda **_: (dict(current), dict(current)))
     monkeypatch.setattr(srv, "_apply_settings_to_env", lambda *_a, **_k: None)
     monkeypatch.setattr(srv, "_start_supervisor_if_needed", lambda *_a, **_k: False)
     monkeypatch.setattr(srv, "apply_runtime_provider_defaults", lambda s: (dict(s), False, []))
@@ -424,7 +424,6 @@ def test_auto_low_source_inventory_has_no_true_writer_or_ghost_reader():
         "ouroboros/settings_integrity.py",  # captured legacy provenance, not a derived UI mode
         "ouroboros/gateway/contracts.py",
         "ouroboros/gateway/state_publication.py",  # the frozen compatibility field, written False
-        "web/modules/api_types.js",
     }, "no UI, CLI, or health reader may infer a derived mode"
 
     writer_patterns = (

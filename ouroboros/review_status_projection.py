@@ -1,8 +1,8 @@
 """Commit-review status projection over the durable review-state records.
 
-Boundary: this leaf reads ``review_state`` records (commit attempts, obligations,
-commit-readiness debts; the retired advisory lane's archive only by its address) and renders the semantic read-model plus the
-human-facing ``review_status`` payload and one-line message. It knows nothing
+Boundary: this leaf reads ``review_state`` records (commit attempts and the stale marker; the
+retired advisory lane's and obligation layer's archives only by their address) and renders the semantic
+read-model plus the human-facing ``review_status`` payload and one-line message. It knows nothing
 about other evidence and must never import ``ouroboros.review_evidence`` — the
 dependency runs the other way, which keeps the module a leaf. It also owns the read-only join of a split-drive task's
 canonically held ``review_change`` attempts that ``review_evidence`` shares.
@@ -26,6 +26,10 @@ def build_review_projection(
     attempt: int | None = None,
     reader_task_id: str = "",
     canonical_root: Any = None,
+    predecessor_rows: Any = (),
+    predecessor_ids: Any = (),
+    predecessor_gap: str = "",
+    predecessor_unread: Any = (),
 ) -> Dict[str, Any]:
     """Build the semantic read-model shared by review_status-style renderers.
 
@@ -43,6 +47,8 @@ def build_review_projection(
     state = load_state(drive_root_path)
     state.attempts, canonical_unreadable = with_canonical_change_attempts(
         state.attempts, canonical_root, drive_root_path, reader_task_id)
+    if predecessor_rows or predecessor_ids:
+        state.attempts = _with_predecessor_attempts(state.attempts, predecessor_rows, predecessor_ids)
     repo_filter = repo_key or (make_repo_key(repo_dir_path) if repo_dir_path is not None else None)
     tool_filter = tool_name or None
     task_filter = task_id or None
@@ -55,6 +61,13 @@ def build_review_projection(
     selected_attempt = attempts[-1] if attempts else (
         None if (repo_filter or tool_filter or task_filter or attempt is not None) else state.latest_attempt()
     )
+    # Predecessor history that could not be read, or that this filter does not read (``predecessor_unread``): another
+    # task's row on this drive is then a historical local row, never authorized evidence, so it offers no continuation
+    # reference.
+    held = {id(row) for row in predecessor_rows}
+    unproven = bool(selected_attempt is not None and id(selected_attempt) not in held
+                    and selected_attempt.task_id != reader_task_id
+                    and (predecessor_gap or selected_attempt.task_id in predecessor_unread))
     # Without a preflight look nothing is fresh or stale: a stale marker no look precedes
     # was written by the retired advisory lane and stays history in the file (owner decision).
     stale_from_edit, effective_status, stale_ts, stale_reason, marker = False, "none", None, None, {}
@@ -69,8 +82,6 @@ def build_review_projection(
         marker = state.stale_marker(repo_filter or "", str(look.get("ts") or "")) if look["marked"] else {}
         stale_ts = marker["ts"] if marker else ("now (worktree moved)" if look["tree_moved"] else None)
         stale_reason = marker["reason"] if marker else (_TREE_MOVED_REASON if look["tree_moved"] else None)
-    open_obligations = state.get_open_obligations(repo_key=repo_filter)
-    open_debts = state.get_open_commit_readiness_debts(repo_key=repo_filter)
     try:
         from ouroboros.utils import read_json_dict
 
@@ -94,12 +105,12 @@ def build_review_projection(
         # Attribution of the marker only; stale_from_edit/freshness above never read it.
         **state.stale_marker_provenance(reader_task_id, marker=marker),
         "preflight": look,
-        "open_obligations": open_obligations,
-        "open_debts": open_debts,
-        "retry_anchor": "commit_readiness_debt" if open_debts else None,
         "advisory_overrides": advisory_overrides,
         "canonical_attempts_unreadable": canonical_unreadable,
+        "predecessor_attempts_gap": str(predecessor_gap or ""),
+        "predecessor_row_unproven": unproven,
         "advisory_run_archive": _advisory_run_archive(state, drive_root_path),
+        "obligation_archive": _obligation_archive(state, drive_root_path),
     }
 
 
@@ -112,16 +123,61 @@ _ARCHIVE_NOTE = (
 )
 
 
+def _retired_debts(state: Any) -> Tuple[List[Any], List[Any]]:
+    """The stored debt rows as ``(the retired advisory lane's, the obligation layer's)``."""
+    from ouroboros.review_state_records import _is_archived_advisory_debt
+
+    debts = (getattr(state, "retired_review_rows", None) or {}).get("commit_readiness_debts")
+    debts = debts if isinstance(debts, list) else []
+    advisory = [row for row in debts if _is_archived_advisory_debt(row)]
+    return advisory, [row for row in debts if not _is_archived_advisory_debt(row)]
+
+
 def _advisory_run_archive(state: Any, drive_root: pathlib.Path) -> Dict[str, Any]:
     """Where this store keeps the retired advisory lane's rows and the debts they minted
     (owner decision: archive only); ``{}`` when it keeps none. ``path`` is the file this
     projection read, so a split child's own drive is never mistaken for another root."""
     from ouroboros.review_state import _STATE_RELPATH
 
-    if not state.advisory_runs and not state.archived_advisory_debts:
+    advisory_debts = _retired_debts(state)[0]
+    if not state.advisory_runs and not advisory_debts:
         return {}
     return {"path": str(drive_root.resolve(strict=False) / _STATE_RELPATH), "advisory_runs": len(state.advisory_runs),
-            "advisory_debts": len(state.archived_advisory_debts), "note": _ARCHIVE_NOTE}
+            "advisory_debts": len(advisory_debts), "note": _ARCHIVE_NOTE}
+
+
+_OBLIGATION_ARCHIVE_NOTE = (
+    "Rows the retired obligation layer stored, kept as recorded: history only, never current work. This "
+    "checkout's open ones show in the Review Continuity section until a commit lands in it; the findings they "
+    "came from stay in their review records. Read them with read_file(path=<path>, start_char/max_chars) or, on "
+    "your own drive, query_data(op='json', kind='advisory_review', select='open_obligations')."
+)
+
+
+def _obligation_archive(state: Any, drive_root: pathlib.Path) -> Dict[str, Any]:
+    """Where this store keeps what the retired obligation layer stored, counted as stored (the retired advisory
+    lane's debts stay in ``advisory_run_archive``); ``{}`` when it keeps none."""
+    from ouroboros.review_state import _STATE_RELPATH
+
+    obligations = (getattr(state, "retired_review_rows", None) or {}).get("open_obligations")
+    obligations = obligations if isinstance(obligations, list) else []
+    debts = _retired_debts(state)[1]
+    if not obligations and not debts:
+        return {}
+    return {"path": str(drive_root.resolve(strict=False) / _STATE_RELPATH), "open_obligations": len(obligations),
+            "commit_readiness_debts": len(debts), "note": _OBLIGATION_ARCHIVE_NOTE}
+
+
+def _with_predecessor_attempts(attempts: List[Any], rows: Any, dropped_ids: Any) -> List[Any]:
+    """``attempts`` with the Continue predecessors' commit rows read from their own drives. The fork's copy of a known
+    predecessor (read, or named in the gap) is no source and is dropped; every other local row stays. The whole is in
+    the same order contract as every merged projection (``_attempt_order_key``)."""
+    from ouroboros.review_state_records import _attempt_identity_tuple, _attempt_order_key
+
+    held = {_attempt_identity_tuple(row) for row in rows}
+    kept = [row for row in attempts if _attempt_identity_tuple(row) not in held and not (
+        row.task_id in dropped_ids and row.tool_name in {"commit_reviewed", "vcs_commit_reviewed"})]
+    return sorted([*kept, *rows], key=_attempt_order_key)
 
 
 def with_canonical_change_attempts(attempts: List[Any], canonical_root: Any, drive_root: Any,
@@ -195,8 +251,6 @@ def _preflight_look(state: Any, drive_root: pathlib.Path, repo_dir: pathlib.Path
 
 def build_review_status_payload(projection: Dict[str, Any], *, next_step: str, include_raw: bool = False) -> Dict[str, Any]:
     selected_attempt = projection.get("selected_attempt")
-    open_obligations = list(projection.get("open_obligations") or [])
-    open_debts = list(projection.get("open_debts") or [])
     payload: Dict[str, Any] = {
         "latest_advisory_status": projection["effective_status"],
         "stale_from_edit": projection["stale_from_edit"],
@@ -207,18 +261,14 @@ def build_review_status_payload(projection: Dict[str, Any], *, next_step: str, i
         "filters": projection["filters"],
         "attempts": [_review_status_attempt_to_dict(item) for item in reversed(projection.get("attempts") or [])],
         "selected_commit_attempt": _review_status_attempt_payload(selected_attempt),
-        "open_obligations": [_review_status_obligation_to_dict(item) for item in open_obligations],
-        "open_obligations_count": len(open_obligations),
-        "commit_readiness_debts": [_review_status_debt_to_dict(item) for item in open_debts],
-        "commit_readiness_debts_count": len(open_debts),
-        "retry_anchor": projection["retry_anchor"],
         "status_summary": _review_status_message(projection),
         "next_step": next_step,
     }
     # A bound settled record (``selected_settled``, read by the caller) offers the same reference before a consumer
     # repairs the row's own projection; this read-only diagnostic writes nothing.
     settled = bool(projection.get("selected_settled"))
-    if selected_attempt is not None and (settled or selected_attempt.phase in {"review_only", "late_wait"}):
+    if selected_attempt is not None and not projection.get("predecessor_row_unproven") and (
+            settled or selected_attempt.phase in {"review_only", "late_wait"}):
         from ouroboros.review_records import review_outcome_received
 
         received = settled or review_outcome_received(
@@ -233,8 +283,11 @@ def build_review_status_payload(projection: Dict[str, Any], *, next_step: str, i
                 "commit_reviewed, this review_reference and no author_disposition; the review_reference that call returns, with an explicit author_disposition/rationale, commits the current bytes of the paths it reviewed (or the paths you name) without a new panel. Independent checks still apply.")
     if projection.get("canonical_attempts_unreadable"):
         payload["canonical_attempts_unreadable"] = projection["canonical_attempts_unreadable"]
-    if projection.get("advisory_run_archive"):
-        payload["advisory_run_archive"] = projection["advisory_run_archive"]
+    if projection.get("predecessor_attempts_gap"):
+        payload["predecessor_attempts_gap"] = projection["predecessor_attempts_gap"]
+    for archive in ("advisory_run_archive", "obligation_archive"):
+        if projection.get(archive):
+            payload[archive] = projection[archive]
     payload["message"] = payload["status_summary"]
     # Persistent advisory-enforcement visibility (BIBLE P3 loud-advisory bound):
     # how many blocking-grade signals advisory enforcement waved through.
@@ -271,7 +324,6 @@ def _review_status_attempt_payload(ca: Any) -> Dict[str, Any] | None:
         "late_result_pending": bool(ca.late_result_pending),
         "critical_findings": len(ca.critical_findings or []),
         "advisory_findings": len(ca.advisory_findings or []),
-        "obligation_ids": list(ca.obligation_ids or []),
         "readiness_warnings": list(ca.readiness_warnings or []),
         "pre_review_fingerprint": ca.pre_review_fingerprint[:12] or None,
         "post_review_fingerprint": ca.post_review_fingerprint[:12] or None,
@@ -317,29 +369,29 @@ def _review_status_actor_summary(attempt: Any) -> Dict[str, Any]:
     }
 
 
-def _review_status_obligation_to_dict(item: Any) -> Dict[str, Any]:
-    return {
-        **{key: getattr(item, key, "") for key in ("obligation_id", "fingerprint", "item", "severity", "status")},
-        "reason": truncate_review_artifact(item.reason, limit=200),
-        "source_ts": item.source_attempt_ts,
-        "source_commit": item.source_attempt_msg,
-    }
+def _attempt_kind(attempt: Any) -> str:
+    """What kind of attempt this row is, in the words the status line uses."""
+    return {"review_result": "result review", "review_skill": "skill review",
+            "review_change": "change review"}.get(str(getattr(attempt, "tool_name", "") or ""), "commit attempt")
 
 
-def _review_status_debt_to_dict(item: Any) -> Dict[str, Any]:
-    return {
-        "debt_id": item.debt_id,
-        "category": item.category,
-        "title": item.title,
-        "summary": truncate_review_artifact(item.summary, limit=220),
-        "status": item.status,
-        "severity": item.severity,
-        "source": item.source,
-        "repo_key": item.repo_key or None,
-        "source_obligation_ids": list(item.source_obligation_ids or []),
-        "evidence": list(item.evidence or []),
-        "updated_at": item.updated_at,
-    }
+def _attempt_records_reviewer_evidence(attempt: Any) -> bool:
+    """Whether this attempt's own row records a reviewer operation, a wave record or retry evidence.
+
+    Only what the row holds counts: the actor rows a reviewer operation wrote, the ledger record
+    of its wave (``review_record_id``) and the key a retry wrote (``review_retry_key``). What the row
+    does NOT hold is no fact about the attempt's fate — it only means this record cannot confirm one.
+    """
+    if getattr(attempt, "triad_raw_results", None):
+        return True
+    scope = getattr(attempt, "scope_raw_result", None)
+    if isinstance(scope, dict) and scope:
+        return True
+    if str(getattr(attempt, "review_record_id", "") or ""):
+        return True
+    if str(getattr(attempt, "review_retry_key", "") or ""):
+        return True
+    return False
 
 
 def _review_status_message(projection: Dict[str, Any]) -> str:
@@ -359,6 +411,8 @@ def _review_status_message(projection: Dict[str, Any]) -> str:
             "change_unanswered": (
                 f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['change_unanswered']}. {counts_only}; "
                 "retry the commit — each seat's error is recorded in the attempt."),
+            "no_counted_reviewers": (
+                f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['no_counted_reviewers']}."),
             "review_late_result_pending": (
                 f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['review_late_result_pending']}; no verdict is counted yet. "
                 "The pending result settles into the ledger when it lands; retry the commit afterwards."),
@@ -400,9 +454,17 @@ def _review_status_message(projection: Dict[str, Any]) -> str:
             from ouroboros.review_records import review_failure_summary
             current += "\n" + "\n".join(review_failure_summary(row) for row in (ca.triad_raw_results or [])
                                          if row.get("status") != "responded")
-    if projection.get("open_debts"):
-        current = f"{current}  |  Commit-readiness debt: {len(projection['open_debts'])}"
+    elif ca and ca.status == "reviewing" and not _attempt_records_reviewer_evidence(ca):
+        # An open row is not a running panel. The row says the attempt reached the review phase and stopped
+        # there: without a recorded reviewer operation, wave record or retry evidence it cannot confirm that a
+        # panel was dispatched or sent, and what its preparation and its outcome became stays unknown.
+        current = (f"Last {_attempt_kind(ca)}: its row is marked reviewing, but the record holds no reviewer "
+                   "operation, no wave record and no retry evidence — it does not confirm that a review panel was "
+                   "dispatched or sent, and the attempt's preparation and its outcome may still be unknown."
+                   f"  |  {current}")
     if projection.get("canonical_attempts_unreadable"):
         current = (f"{current}  |  This task's canonically held review_change attempts are not listed: "
                    f"{projection['canonical_attempts_unreadable']}")
+    if projection.get("predecessor_attempts_gap"):
+        current = f"{current}  |  {projection['predecessor_attempts_gap']}"
     return current

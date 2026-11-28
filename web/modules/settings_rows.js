@@ -12,7 +12,7 @@ export const ROWS = [
         aliases: ['Total Budget (USD)', 'Total budget ($)', 'spending limit'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OUROBOROS_PER_TASK_COST_USD', keys: ['OUROBOROS_PER_TASK_COST_USD'], page: 'dashboard:costs', fold: false,
-        name: 'One task', meta: 'A task and its helpers stop when their known spend reaches it.', more: '',
+        name: 'One task', meta: 'A task and its subagents stop when their known spend reaches it.', more: '',
         control: { kind: 'number', unit: '$', from: 'setup:perTaskCostUsd' },
         aliases: ['Per-task cost cap', 'Per-Task Cost Cap (USD)', 'Per-task cost cap ($)', 'Budget for one task'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
@@ -41,7 +41,7 @@ export const ROWS = [
         control: { kind: 'choices', options: [
             { value: 'light', label: 'Light', note: 'Works on your projects. Never changes its own code.' },
             { value: 'advanced', label: 'Advanced', note: 'May grow its own skills and outer layer.' },
-            { value: 'pro', label: 'Pro', note: 'May change its protected core. Reads a review before each change.' },
+            { value: 'pro', label: 'Pro', note: 'May change its protected core. Asks for a review before committing new code.' },
             { value: 'cyber_pro', label: 'Cyber Pro', note: 'Full say over itself and this computer. Asks for reviews when it judges.' }] },
         aliases: ['Runtime mode', 'self-modification', 'own code', 'Light', 'Advanced', 'Pro', 'Cyber Pro'],
         writer: 'runtimeMode', codec: '', confirm: 'raiseAccess', hiddenWhen: '' },
@@ -66,8 +66,8 @@ export const ROWS = [
         name: 'Your rules', meta: 'Ouroboros reads them every time; the Supervisor reads them before actions.', more: '',
         control: { kind: 'door', to: 'rules' }, aliases: ['rules'], writer: '', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'permissions:supervisor', keys: [], page: 'permissions', fold: false,
-        name: 'The Supervisor thinks with', meta: '', more: '',
-        control: { kind: 'door', to: 'models/role/safety' }, aliases: ['Checked by', 'Safety Supervisor model'],
+        name: 'Supervisor model', meta: '', more: '',
+        control: { kind: 'door', to: 'models/role/safety' }, aliases: ['Checked by', 'Safety Supervisor model', 'The Supervisor thinks with'],
         writer: '', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'permissions:second-check', keys: [], page: 'permissions', fold: false,
         name: 'Second check', meta: '', more: '',
@@ -83,17 +83,19 @@ export const ROWS = [
             { value: 'required', label: 'Required', note: 'Every result a task produced is reviewed.' }] },
         aliases: ['Task Result Review', 'Review of task results', 'acceptance'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
-    { id: 'permissions:reviewers', keys: [], page: 'permissions', fold: false,
-        name: 'Reviewers', meta: 'The agents that read finished work.', more: '',
-        control: { kind: 'door', to: 'agents' }, aliases: ['review pool'], writer: '', codec: '', confirm: '', hiddenWhen: '' },
-    { id: 'OUROBOROS_REVIEW_MAX_CYCLES', keys: ['OUROBOROS_REVIEW_MAX_CYCLES'], page: 'permissions', fold: true,
-        name: 'Paid review rounds for one change', meta: 'After the last one it may still correct its work.',
-        more: 'Counts paid review waves, a failed one included: result review and commit review per task, skill review per task or snapshot. '
+    { id: 'OUROBOROS_REVIEW_MAX_CYCLES', keys: ['OUROBOROS_REVIEW_MAX_CYCLES'], page: 'permissions', fold: false,
+        name: 'Max review cycles', meta: 'Paid cycles per task and kind of review; code review per repository, across Continue.',
+        more: 'After the last one it may still correct its work. Counts paid review waves, a failed one included: result review '
+            + 'per task; code review per task and repository (a change review and a commit review spend the same count, and '
+            + 'Continue carries it on); skill review per task or snapshot. '
             + 'Collecting and replaying a review is free. ∞ removes the count; deadlines and budgets still apply.',
         control: { kind: 'strip', options: [{ value: '1', label: '1' }, { value: '2', label: '2' }, { value: '3', label: '3' },
             { value: '5', label: '5' }, { value: 'unlimited', label: '∞' }] },
-        aliases: ['Max Review Cycles', 'Paid review rounds', 'review cycles', 'no limit', 'unlimited'],
+        aliases: ['Paid review rounds for one change', 'no limit', 'unlimited'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
+    { id: 'permissions:reviewers', keys: [], page: 'permissions', fold: false,
+        name: 'Reviewers', meta: 'The agents that read finished work.', more: '',
+        control: { kind: 'door', to: 'agents', view: 'reviewers' }, aliases: ['review pool'], writer: '', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS', keys: ['OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS'], page: 'permissions', fold: false,
         name: 'Give a reviewed skill its keys', meta: 'After a review of exactly that version. Off asks you for every key and permission.', more: '',
         control: { kind: 'switch' }, aliases: ['Auto-grant reviewed skills', 'auto-grant', 'grant', 'Skills'],
@@ -173,7 +175,7 @@ export const ROWS = [
         meta: 'Type it in a browser on the same network.', more: '',
         control: { kind: 'custom' }, aliases: ['LAN URL', 'Copy link'], writer: '', codec: '', confirm: '', hiddenWhen: 'noLanAddress' },
     { id: 'computer:advanced', keys: [], page: 'computer', fold: false, name: 'Advanced',
-        meta: 'Tasks at once, the interface folder, certificates.', more: '',
+        meta: 'Tasks at once, a tool\u2019s time, the interface folder, certificates.', more: '',
         control: { kind: 'door', to: 'computer/advanced' }, aliases: [], writer: '', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'computer:about', keys: [], page: 'computer', fold: false, name: 'About', meta: '', more: '',
         control: { kind: 'door', to: 'computer/about' }, aliases: ['version', 'licences'], writer: '', codec: '', confirm: '', hiddenWhen: '' },
@@ -183,6 +185,11 @@ export const ROWS = [
             + 'and sleeps: a sleeping task yields its place, and one that returns warm can exceed the cap. Conversation runs separately.',
         control: { kind: 'number', min: 1, noLimit: true, empty: 'no limit' }, aliases: ['Max Workers', 'workers', 'acting tasks', 'memory'],
         writer: 'generic', codec: 'ownerCap', confirm: '', hiddenWhen: '' },
+    { id: 'OUROBOROS_TOOL_TIMEOUT_SEC', keys: ['OUROBOROS_TOOL_TIMEOUT_SEC'], page: 'computer/advanced', fold: false,
+        name: 'A built-in tool may take', meta: 'Seconds one call of a tool may run, unless the tool sets its own.', more: '',
+        control: { kind: 'number', unit: 's', min: 1 },
+        aliases: ['Tool Timeout (s)', 'Tool timeout'],
+        writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OUROBOROS_UI_DIR', keys: ['OUROBOROS_UI_DIR'], page: 'computer/advanced', fold: false,
         name: 'Interface folder', meta: 'Empty serves the built-in interface.',
         more: 'none: no main page, for an interface hosted separately behind the same address. Otherwise an absolute or ~ path, on the '
@@ -196,11 +203,13 @@ export const ROWS = [
     { id: 'OUROBOROS_EXTRA_CA_BUNDLE', keys: ['OUROBOROS_EXTRA_CA_BUNDLE'], page: 'computer/advanced', fold: false,
         name: 'Extra certificate bundle', meta: 'A PEM file on this computer, for a network with its own authority.',
         more: 'Only for a network whose certificates the default bundle does not trust: a proxy that inspects TLS, or an endpoint '
-            + 'behind a national authority. Leave empty unless a provider fails with a certificate error.',
+            + 'behind a national authority. Model providers and HTTPS MCP servers, including their sign-in, use it. Leave empty unless '
+            + 'one of them fails with a certificate error. In Settings, Test and sign-in use a saved path immediately. Running tasks '
+            + 'keep the path they started with.',
         control: { kind: 'text', empty: 'none' }, aliases: ['Extra CA bundle', 'Extra CA Certificates', 'PEM', 'certificate'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'computer:reset', keys: [], page: 'computer/about', fold: true, name: 'Reset all data',
-        meta: 'Deletes state, memory, logs and settings, then restarts. The code stays.', more: '',
+        meta: 'Clears saved conversations, memory and settings. Earlier Project notes are set aside. Code and working folders stay.', more: '',
         control: { kind: 'custom' }, aliases: ['Danger Zone', 'Erase all data', 'Reset All Data'], writer: '', codec: '', confirm: '', hiddenWhen: '' },
 
     // Dashboard › Consciousness: the card "On its own" (the first four, then its fold), then the four doors of "Around it".
@@ -233,7 +242,7 @@ export const ROWS = [
         aliases: ['conversations at once'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'consciousness-model', keys: [], page: 'dashboard:consciousness', fold: false,
-        name: 'Thinks with', meta: '', more: '',
+        name: 'Model', meta: '', more: '',
         control: { kind: 'door' },
         aliases: [],
         writer: '', codec: '', confirm: '', hiddenWhen: '' },
@@ -286,12 +295,12 @@ export const ROWS = [
 
     // Dashboard › Storage: how long finished work is kept, the first row of its Cleanup card.
     { id: 'OUROBOROS_GC_RETENTION_DAYS', keys: ['OUROBOROS_GC_RETENTION_DAYS'], page: 'dashboard:storage', fold: false,
-        name: 'Keep finished work for', meta: 'Older working copies and task files are removed. Project folders stay.', more: '',
+        name: 'Keep finished work for', meta: 'Older worktrees and task files are removed. Project folders stay.', more: '',
         control: { kind: 'number', unit: 'days', min: 1, max: 365 },
         aliases: ['GC Retention (days)', 'retention'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
 
-    // Skill sources (settings_extension_forms.js), opened from the Skills page's sources view and from search.
+    // Extensions › Sources › Skill sources (settings_extension_forms.js), opened from the Sources page and from search.
     { id: 'OUROBOROS_SKILLS_REPO_PATH', keys: ['OUROBOROS_SKILLS_REPO_PATH'], page: 'skill-sources', fold: false,
         name: 'Skills folder', meta: 'One more folder of skills on this computer. Ouroboros reads it and never clones or pulls it.', more: '',
         control: { kind: 'text' },
@@ -303,37 +312,27 @@ export const ROWS = [
         aliases: ['ClawHub Marketplace', 'Registry URL', 'ClawHub Registry URL'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
 
-    // Settings › Tools (mcp_settings.js): the tool client's switch, where else outside abilities live, then the fold
-    // (two waits and two actions). The servers are a list the page draws (HAND_WRITTEN).
+    // Extensions › MCP servers (mcp_settings.js, page `tools`): the tool client's switch, where else outside abilities
+    // live, then the fold (the servers' wait and two actions). The servers are a list the page draws (HAND_WRITTEN).
     { id: 'MCP_ENABLED', keys: ['MCP_ENABLED'], page: 'tools', fold: false,
-        name: 'Use tool servers', meta: 'Off takes every server out of new requests at once.', more: '',
+        name: 'Use MCP servers', meta: 'Off takes every server out of new requests at once.', more: '',
         control: { kind: 'switch' },
-        aliases: ['Enable MCP client', 'MCP client'],
+        aliases: ['Enable MCP client', 'MCP client', 'Use tool servers'],
         writer: 'generic', codec: 'bool', confirm: '', hiddenWhen: '' },
-    { id: 'tools:door:skills', keys: [], page: 'tools', fold: false,
-        name: 'Skills', meta: 'Abilities you install, with their own settings, sources and keys.', more: '',
-        control: { kind: 'door', to: 'page:skills' },
-        aliases: [],
-        writer: '', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'tools:door:circles', keys: [], page: 'tools', fold: false,
         name: 'Circles', meta: 'Chats and channels Ouroboros lives in.', more: '',
         control: { kind: 'door', to: 'page:circles' },
         aliases: [],
         writer: '', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'MCP_TOOL_TIMEOUT_SEC', keys: ['MCP_TOOL_TIMEOUT_SEC'], page: 'tools', fold: true,
-        name: 'A tool server may take', meta: 'Seconds one listing or one call of a server may wait for its answer.', more: '',
+        name: 'An MCP server may take', meta: 'Seconds one listing or one call of a server may wait for its answer.', more: '',
         control: { kind: 'number', unit: 's', min: 1 },
-        aliases: ['Per-tool timeout (s)', 'Per-tool timeout', 'MCP timeout'],
-        writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
-    { id: 'OUROBOROS_TOOL_TIMEOUT_SEC', keys: ['OUROBOROS_TOOL_TIMEOUT_SEC'], page: 'tools', fold: true,
-        name: 'A built-in tool may take', meta: 'Seconds one call of a tool may run, unless the tool sets its own.', more: '',
-        control: { kind: 'number', unit: 's', min: 1 },
-        aliases: ['Tool Timeout (s)', 'Tool timeout'],
+        aliases: ['Per-tool timeout (s)', 'Per-tool timeout', 'MCP timeout', 'A tool server may take'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'tools:import', keys: [], page: 'tools', fold: true,
-        name: 'Bring servers from a file', meta: 'The format other agent programs use.', more: '',
+        name: 'Import MCP servers', meta: 'An mcp.json, as in Claude Code, Cursor or Codex.', more: '',
         control: { kind: 'custom', label: 'Import' },
-        aliases: ['Import mcp.json'],
+        aliases: ['Import mcp.json', 'Bring servers from a file'],
         writer: '', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'tools:refresh', keys: [], page: 'tools', fold: true,
         name: 'List every server again', meta: 'Asks each saved server for its tools. No tool is called.', more: '',
@@ -344,11 +343,11 @@ export const ROWS = [
     // Settings › Models (model_roles.js): the rows around the roles, then the fold. The roles themselves are lines
     // the page draws (HAND_WRITTEN). Context is the room's: the door shows the install's value and opens Main.
     { id: 'OUROBOROS_IMAGE_INPUT_MODE', keys: ['OUROBOROS_IMAGE_INPUT_MODE'], page: 'models', fold: false,
-        name: 'Pictures for models that cannot see', meta: 'Auto asks a model that can see to describe them.',
-        more: 'Auto sends pictures unless the model says it cannot see them; then a model that can see writes a caption, or a short note takes the picture’s place. Always send sends them even then; a picture the provider refuses becomes a note. Always describe replaces every picture with a caption. Leave out replaces it with a note and starts no caption work. The local model and GigaChat cannot carry pictures in any mode.',
+        name: 'Images for models without vision', meta: 'Auto asks a vision model to describe them.',
+        more: 'Auto sends images unless the model says it has no vision; then a vision model writes a caption, or a short note takes the image’s place. Always send sends them even then; an image the provider refuses becomes a note. Always describe replaces every image with a caption. Leave out replaces it with a note and starts no caption work. The local model and GigaChat cannot carry images in any mode.',
         control: { kind: 'select', options: [{ value: 'auto', label: 'Auto' }, { value: 'caption', label: 'Always describe' },
             { value: 'inline', label: 'Always send' }, { value: 'off', label: 'Leave out' }] },
-        aliases: ['Image Input', 'Caption', 'Inline'],
+        aliases: ['Image Input', 'Caption', 'Inline', 'Pictures for models that cannot see'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'models:context', keys: [], page: 'models', fold: false,
         name: 'Context', meta: 'Set under the message field in Main. Project rooms and running work keep their own.', more: '',
@@ -367,10 +366,10 @@ export const ROWS = [
         writer: '', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OUROBOROS_PROCESSING_PREFERENCE', keys: ['OUROBOROS_PROCESSING_PREFERENCE'], page: 'models', fold: true,
         name: 'Processing', meta: 'Fast costs more where a provider offers it. The model and its effort stay.',
-        more: 'Fast permits accelerated paid service within existing limits. Economy may fall back to the ordinary rate. Route defaults keeps what each route already chose; a role’s own choice comes first, and the mode asked for is not proof of the mode served.',
+        more: 'Fast permits accelerated paid service within existing limits. Flex may fall back to the ordinary rate. Route defaults keeps what each route already chose; a role’s own choice comes first, and the mode asked for is not proof of the mode served.',
         control: { kind: 'select', options: [{ value: '', label: 'Route defaults' }, { value: 'standard', label: 'Standard' },
-            { value: 'fast', label: 'Fast' }, { value: 'economy', label: 'Economy' }] },
-        aliases: ['Global processing', 'Fast', 'Economy', 'Priority'],
+            { value: 'fast', label: 'Fast' }, { value: 'economy', label: 'Flex' }] },
+        aliases: ['Global processing', 'Fast', 'Flex', 'Economy', 'Priority'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OUROBOROS_PROMPT_CACHE_TTL', keys: ['OUROBOROS_PROMPT_CACHE_TTL'], page: 'models', fold: true,
         name: 'Prompt cache kept for', meta: 'On Anthropic routes, between calls.',
@@ -379,9 +378,9 @@ export const ROWS = [
         aliases: ['Prompt Cache TTL', 'cache'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OUROBOROS_MODEL_MAX_CONCURRENCY', keys: ['OUROBOROS_MODEL_MAX_CONCURRENCY'], page: 'models', fold: true,
-        name: 'Requests at once per model', meta: 'Direct API and local-model requests, counted per model, key and server. 0 or less sets no limit.',
-        more: 'A request over the limit waits up to {wait} s, then is refused and not sent. Routes your subscriptions serve are not limited here.',
-        control: { kind: 'number', integer: true },
+        name: 'Requests at once per model', meta: 'Direct API and local-model requests, counted per model, key and server. Not set: no limit for API models, 1 for the built-in local model. 0 or less: no limit for either.',
+        more: 'A request over the limit waits in line until a slot frees, the work is stopped, or its own deadline passes; it is never sent elsewhere for waiting. Routes your subscriptions serve are not limited here.',
+        control: { kind: 'number', integer: true, empty: 'not set' },
         aliases: ['Concurrent Requests per Model', 'concurrency'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
 
@@ -419,30 +418,32 @@ export const ROWS = [
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     // Settings › Agents: the roster (its page draws the switch and the list of agents and writes them), then the fold.
     { id: 'OUROBOROS_SUBAGENTS', keys: ['OUROBOROS_SUBAGENTS'], page: 'agents', fold: false,
-        name: 'Hand work to helpers', meta: 'Ouroboros decides when. Off stops it in every room.', more: '',
+        name: 'Subagents', meta: 'Ouroboros decides when to delegate. Off stops it in every room.', more: '',
         control: { kind: 'custom' },
-        aliases: ['Delegation', 'Available subagents', 'Subagents', 'Reviewers', 'Agents list'],
+        aliases: ['Delegation', 'Available subagents', 'Subagents', 'Hand work to helpers', 'Reviewers', 'Agents list'],
         writer: 'checker', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS', keys: ['OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS'], page: 'agents', fold: true,
-        name: 'Helpers may change files', meta: 'Auto follows Access.',
-        more: 'Whether a helper may write in its own copy of the work, an outside folder or a new project. Helpers that only read stay available.',
+        name: 'Subagents may change files', meta: 'Auto follows Access.',
+        more: 'Whether a subagent may write in its own worktree, an outside folder or a new project. Read-only subagents stay available.',
         control: { kind: 'strip', options: [{ value: 'false', label: 'Off' }, { value: '', label: 'Auto' }, { value: 'true', label: 'On' }] },
-        aliases: ['Allow mutative subagents', 'write access'],
+        aliases: ['Allow mutative subagents', 'write access', 'Helpers may change files'],
         writer: 'generic', codec: 'helperMutation', confirm: '', hiddenWhen: '' },
     { id: 'OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT', keys: ['OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT'], page: 'agents', fold: true,
-        name: 'At once, for one task', meta: 'Helpers one task may run at the same time.', more: '',
-        control: { kind: 'number', min: 1, max: 500 },
+        name: 'At once, for one task',
+        meta: 'A number caps the subagents one task runs at once. No limit: Ouroboros decides; this computer\u2019s memory still limits.',
+        more: 'The number counts acting subagents: one that waits or sleeps yields its place. One task never has more than 500 waiting and running at once.',
+        control: { kind: 'number', min: 1, max: 500, noLimit: true, empty: 'no limit' },
         aliases: ['Active subagents per root', 'Active at once per task'],
-        writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
+        writer: 'generic', codec: 'ownerCap', confirm: '', hiddenWhen: '' },
     { id: 'OUROBOROS_MAX_SUBAGENT_DEPTH', keys: ['OUROBOROS_MAX_SUBAGENT_DEPTH'], page: 'agents', fold: true,
-        name: 'Helpers of helpers', meta: 'How many levels deep. 0 turns helpers off.', more: '',
+        name: 'Nested subagents', meta: 'How many levels deep. 0 turns subagents off.', more: '',
         control: { kind: 'number', min: 0, max: 10 },
-        aliases: ['Subagent depth', 'Depth'],
+        aliases: ['Subagent depth', 'Depth', 'Helpers of helpers'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OUROBOROS_SUBAGENT_WORKTREE_ROOT', keys: ['OUROBOROS_SUBAGENT_WORKTREE_ROOT'], page: 'agents', fold: true,
-        name: 'Folder for working copies', meta: 'Blank: ~/Ouroboros/subagent_worktrees. Old copies are cleaned up.', more: '',
+        name: 'Worktrees folder', meta: 'Blank: ~/Ouroboros/subagent_worktrees. Old worktrees are cleaned up.', more: '',
         control: { kind: 'text' },
-        aliases: ['Subagent worktree root', 'worktrees'],
+        aliases: ['Subagent worktree root', 'worktrees', 'Folder for working copies'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OUROBOROS_SUBAGENT_PROJECTS_ROOT', keys: ['OUROBOROS_SUBAGENT_PROJECTS_ROOT'], page: 'agents', fold: true,
         name: 'Folder for new projects', meta: 'Blank: ~/Ouroboros/projects. Projects are kept.', more: '',
@@ -479,10 +480,11 @@ export const HAND_WRITTEN = [
     { id: 'OUROBOROS_CONNECTIONS', keys: ['OUROBOROS_CONNECTIONS'], page: 'accounts', name: 'API keys',
         meta: 'Paid by use. A role or an agent names the key it uses.', aliases: ['Add key', 'Providers', 'API key'] },
     { id: 'accounts:key:openrouter', keys: ['OPENROUTER_API_KEY'], page: 'accounts/key/openrouter', name: 'OpenRouter key', aliases: ['OpenRouter'] },
-    { id: 'accounts:key:openai', keys: ['OPENAI_API_KEY'], page: 'accounts/key/openai', name: 'OpenAI key', aliases: ['OpenAI'] },
+    { id: 'accounts:key:openai', keys: ['OPENAI_API_KEY', 'OPENAI_API_SURFACE'], page: 'accounts/key/openai', name: 'OpenAI key',
+        aliases: ['OpenAI', 'Responses API', 'Chat Completions API'] },
     { id: 'accounts:key:anthropic', keys: ['ANTHROPIC_API_KEY'], page: 'accounts/key/anthropic', name: 'Anthropic key', aliases: ['Anthropic'] },
-    { id: 'accounts:key:openai-compatible', keys: ['OPENAI_COMPATIBLE_BASE_URL', 'OPENAI_COMPATIBLE_API_KEY'], page: 'accounts/key/openai-compatible',
-        name: 'OpenAI Compatible key', aliases: ['OpenAI Compatible', 'Custom OpenAI-style endpoint', 'Base URL'] },
+    { id: 'accounts:key:openai-compatible', keys: ['OPENAI_COMPATIBLE_BASE_URL', 'OPENAI_COMPATIBLE_API_KEY', 'OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED'],
+        page: 'accounts/key/openai-compatible', name: 'OpenAI Compatible key', aliases: ['OpenAI Compatible', 'Custom OpenAI-style endpoint', 'Base URL'] },
     { id: 'accounts:key:cloudru', keys: ['CLOUDRU_FOUNDATION_MODELS_API_KEY', 'CLOUDRU_FOUNDATION_MODELS_BASE_URL'], page: 'accounts/key/cloudru',
         name: 'Cloud.ru key', aliases: ['Cloud.ru Foundation Models', 'More providers'] },
     { id: 'accounts:key:minimax', keys: ['MINIMAX_API_KEY', 'MINIMAX_REGION'], page: 'accounts/key/minimax', name: 'MiniMax key', aliases: ['MiniMax', 'More providers'] },
@@ -490,18 +492,22 @@ export const HAND_WRITTEN = [
     { id: 'accounts:key:zai', keys: ['ZAI_API_KEY', 'ZAI_PLAN'], page: 'accounts/key/zai', name: 'Z.ai key', aliases: ['Z.ai (GLM)', 'GLM', 'More providers'] },
     { id: 'accounts:key:gigachat', keys: ['GIGACHAT_CREDENTIALS', 'GIGACHAT_SCOPE', 'GIGACHAT_USER', 'GIGACHAT_PASSWORD', 'GIGACHAT_BASE_URL', 'GIGACHAT_VERIFY_SSL_CERTS'],
         page: 'accounts/key/gigachat', name: 'GigaChat key', aliases: ['GigaChat', 'More providers'] },
-    // Accounts and keys: the remote engines are a list of heads too, each opening its engine's page
-    // (settings_engine_connections.js); a head's switch and an engine's Save, Turn off and Remove write one entry of
-    // OUROBOROS_ENGINE_CONNECTIONS.
-    { id: 'OUROBOROS_ENGINE_CONNECTIONS', keys: ['OUROBOROS_ENGINE_CONNECTIONS'], page: 'accounts', name: 'Remote engines',
-        meta: 'A Claudexor engine already running on a host your SSH reaches.',
-        aliases: ['Add remote engine', 'Remote engine', 'SSH', 'VPS', 'Claudexor'], writer: 'generic' },
-    // The Remote switch: where Main and new agents run, written by the rooms' bars (remote_switch.js), never a page row.
-    { id: 'OUROBOROS_REMOTE_EXECUTION', keys: ['OUROBOROS_REMOTE_EXECUTION'], page: 'accounts', name: 'Remote',
-        meta: 'Runs Main and new agents on a remote engine; switched in the bar of Main and of a Project.',
-        aliases: ['Remote switch', 'Run on VPS'], writer: 'generic' },
-    // Settings › Tools: the list of tool servers, a head each; a head's switch and a server's Save write one entry.
-    { id: 'MCP_SERVERS', keys: ['MCP_SERVERS'], page: 'tools', name: 'Tool servers', aliases: ['MCP Servers', 'Add server'], writer: 'generic' },
+    // Claudexor engines (settings_computers.js): each saved server engine is a head opening its page
+    // (settings_engine_connections.js); a page's Accepts new sessions, Save and Remove write one entry of
+    // OUROBOROS_ENGINE_CONNECTIONS, and Connect binds the owner's trust to the checked store (OUROBOROS_ENGINE_TRUST).
+    { id: 'OUROBOROS_ENGINE_CONNECTIONS', keys: ['OUROBOROS_ENGINE_CONNECTIONS'], page: 'engines', name: 'Claudexor engines',
+        meta: 'Where Claude Code, Codex, Cursor and subscription models run. Models paid by key use no engine.',
+        aliases: ['Add engine', 'Computers', 'Remote engine', 'SSH', 'VPS', 'Server', 'Claudexor'], writer: 'generic' },
+    { id: 'OUROBOROS_ENGINE_TRUST', keys: ['OUROBOROS_ENGINE_TRUST'], page: 'engines', name: 'Trusted engines',
+        meta: 'The engine each trust was given to, as its check proved it', aliases: [], writer: 'generic' },
+    // Where new sessions start (remote_placement): the engines' default and each agent's own Engine field.
+    { id: 'OUROBOROS_NEW_SESSIONS_COMPUTER', keys: ['OUROBOROS_NEW_SESSIONS_COMPUTER'], page: 'engines', name: 'Default engine for agents',
+        meta: 'Who decides where it runs: a request in chat first, then the agent, then Settings.',
+        aliases: ['Engine', 'Computer', 'Run on server'], writer: 'generic' },
+    { id: 'OUROBOROS_SUBAGENT_COMPUTERS', keys: ['OUROBOROS_SUBAGENT_COMPUTERS'], page: 'agents', name: 'Engine',
+        meta: 'Who decides where it runs: a request in chat first, then the agent, then Settings.', aliases: ['Computer'], writer: 'generic' },
+    // Extensions › MCP servers: the list of tool servers, a head each; a head's switch and a server's Save write one entry.
+    { id: 'MCP_SERVERS', keys: ['MCP_SERVERS'], page: 'tools', name: 'MCP servers', aliases: ['MCP Servers', 'Add server', 'Tool servers'], writer: 'generic' },
     // Settings › Models: a line per role, each opening its own page. The routes of Main, Light and the Safety
     // Supervisor, their Local flags and the three maps of per-role choices are the checker's keys.
     { id: 'models:main', keys: ['OUROBOROS_MODEL', 'USE_LOCAL_MAIN'], page: 'models', name: 'Main model',
@@ -514,42 +520,47 @@ export const HAND_WRITTEN = [
     { id: 'models:safety', keys: ['OUROBOROS_MODEL_SAFETY'], page: 'models', name: 'Safety Supervisor',
         meta: 'Reads a step before it runs. Empty uses the Light model.', aliases: ['Safety model', 'Supervisor model'], writer: 'checker' },
     { id: 'models:vision', keys: ['OUROBOROS_MODEL_VISION'], page: 'models', name: 'Vision',
-        meta: 'Describes pictures for models that cannot see.', aliases: ['Vision model'], writer: 'generic' },
+        meta: 'Describes images for models without vision.', aliases: ['Vision model'], writer: 'generic' },
     { id: 'models:consciousness', keys: ['OUROBOROS_MODEL_CONSCIOUSNESS', 'USE_LOCAL_CONSCIOUSNESS'], page: 'models', name: 'Consciousness',
         meta: 'Thinks between your tasks.', aliases: ['Consciousness model'], writer: 'generic' },
     { id: 'models:websearch', keys: ['OUROBOROS_WEBSEARCH_BACKEND', 'OUROBOROS_WEBSEARCH_MODEL'], page: 'models', name: 'Web search',
-        meta: 'Where the built-in web search runs. Auto picks a source you have a key for.', aliases: ['Search source', 'Search model'], writer: 'generic' },
+        meta: 'Where the built-in web search runs. Auto picks a source you have a key for; DeepSeek runs only when you choose it.', aliases: ['Search source', 'Search model'], writer: 'generic' },
     { id: 'models:role-choices', keys: ['OUROBOROS_MODEL_ACCOUNTS', 'OUROBOROS_MODEL_CONTEXT_WINDOWS', 'OUROBOROS_MODEL_PROCESSING_PREFERENCES'],
-        page: 'models', name: 'A role’s account, window and processing', aliases: ['Context window', 'Maximum response', 'Pinned account'], writer: 'checker' },
+        page: 'models', name: 'A role’s account, context window and processing', aliases: ['Context window', 'Maximum response', 'Max output tokens', 'Pinned account', 'A role’s account, window and processing'], writer: 'checker' },
 ];
 
 // The home of Settings (settings_home.js): its six groups in this order, each row a door to a Settings page or out of
 // Settings (`to`: a path or a door id). `glyph` names its picture; the tabs Settings had are aliases, so search still
-// finds them.
+// finds them. `reads` names the sources its answer comes from, read again when its page is left or saved (the home's
+// READS; a row of this device's choices reads none, the device is asked at every repaint).
 export const HOME_ROWS = [
-    { id: 'home:models', group: 'Mind', name: 'Models', to: 'models', glyph: 'sparkle', aliases: ['Model', 'Main model'] },
-    { id: 'home:agents', group: 'Mind', name: 'Agents', to: 'agents', glyph: 'bot', aliases: ['Subagents', 'Helpers'] },
+    { id: 'home:models', group: 'Mind', name: 'Models', to: 'models', glyph: 'cube', aliases: ['Model', 'Main model'], reads: ['settings'] },
+    { id: 'home:agents', group: 'Mind', name: 'Agents', to: 'agents', glyph: 'agents', aliases: ['Subagents', 'Helpers'], reads: ['settings'] },
     { id: 'home:consciousness', group: 'Life', name: 'Consciousness', to: 'dashboard:consciousness', glyph: 'brain', aliases: ['Background consciousness'] },
     { id: 'home:evolution', group: 'Life', name: 'Evolution', to: 'dashboard:evolution', glyph: 'growth', aliases: ['Self-evolution', 'Post-Task Self-Evolution'] },
     { id: 'home:circles', group: 'Life', name: 'Circles', to: 'page:circles', glyph: 'circles', aliases: ['Places'] },
-    { id: 'home:rules', group: 'Limits', name: 'Your rules', to: 'rules', glyph: 'rules', aliases: ['Rules', 'Safety rules'] },
-    { id: 'home:permissions', group: 'Limits', name: 'Permissions and checks', to: 'permissions', glyph: 'check', aliases: ['Behavior', 'Access', 'Safety', 'Review'] },
-    { id: 'home:costs', group: 'Limits', name: 'Costs', to: 'dashboard:costs', glyph: 'gauge', aliases: ['Budget', 'Spending'] },
-    { id: 'home:accounts', group: 'Connections', name: 'Accounts and keys', to: 'accounts', glyph: 'key', aliases: ['Providers', 'Accounts', 'Secrets', 'API keys'] },
-    { id: 'home:tools', group: 'Connections', name: 'Tools', to: 'tools', glyph: 'plug', aliases: ['MCP servers', 'Tool servers'] },
-    { id: 'home:skills', group: 'Connections', name: 'Skills', to: 'page:skills', glyph: 'skills', aliases: ['Extensions'] },
-    { id: 'home:appearance', group: 'Interface', name: 'Appearance', to: 'appearance', glyph: 'moon', aliases: ['Theme', 'Language', 'Interface size'] },
-    { id: 'home:notifications', group: 'Interface', name: 'Notifications', to: 'notifications', glyph: 'bell', aliases: ['Sound'] },
-    { id: 'home:voice', group: 'Interface', name: 'Voice and calls', to: 'voice', glyph: 'mic', aliases: ['Calls', 'Dictation'] },
+    { id: 'home:rules', group: 'Limits', name: 'Your rules', to: 'rules', glyph: 'rules', aliases: ['Rules', 'Safety rules'], reads: ['settings'] },
+    { id: 'home:permissions', group: 'Limits', name: 'Permissions and checks', to: 'permissions', glyph: 'shield', aliases: ['Behavior', 'Access', 'Safety', 'Review'], reads: ['settings'] },
+    { id: 'home:costs', group: 'Limits', name: 'Costs', to: 'dashboard:costs', glyph: 'wallet', aliases: ['Budget', 'Spending'] },
+    { id: 'home:accounts', group: 'Connections', name: 'Accounts and keys', to: 'accounts', glyph: 'key', aliases: ['Providers', 'Accounts', 'Secrets', 'API keys'], reads: ['settings'] },
+    // Claudexor engines (settings_computers.js): where Claude Code, Codex, Cursor and subscription models run.
+    { id: 'home:engines', group: 'Connections', name: 'Claudexor engines', to: 'engines', glyph: 'server', aliases: ['Engines', 'Remote engines'], reads: ['settings'] },
+    // Extensions holds skills and MCP servers (extensions.js): Settings keeps one door to it, found by the names its
+    // pages and the Skills and Tools rows had.
+    { id: 'home:skills', group: 'Connections', name: 'Extensions', to: 'page:skills', glyph: 'skills',
+        aliases: ['Skills', 'Tools', 'MCP servers', 'Tool servers', 'Plugins'] },
+    { id: 'home:appearance', group: 'Interface', name: 'Appearance', to: 'appearance', glyph: 'moon', aliases: ['Theme', 'Language', 'Interface size'], reads: [] },
+    { id: 'home:notifications', group: 'Interface', name: 'Notifications', to: 'notifications', glyph: 'bell', aliases: ['Sound'], reads: [] },
+    { id: 'home:voice', group: 'Interface', name: 'Voice and calls', to: 'voice', glyph: 'mic', aliases: ['Calls', 'Dictation'], reads: [] },
     { id: 'home:updates', group: 'System', name: 'Updates', to: 'dashboard:updates', glyph: 'refresh', aliases: ['Update channel'] },
     { id: 'home:storage', group: 'System', name: 'Storage', to: 'dashboard:storage', glyph: 'drive', aliases: ['Cleanup', 'GC Retention'] },
-    { id: 'home:computer', group: 'System', name: 'This computer', to: 'computer', glyph: 'monitor', aliases: ['Advanced', 'About', 'Network', 'Startup'] },
+    { id: 'home:computer', group: 'System', name: 'This computer', to: 'computer', glyph: 'monitor', aliases: ['Advanced', 'About', 'Network', 'Startup'], reads: ['settings', 'autostart'] },
 ];
 
-// Doors search offers to pages of Settings that no home row opens (settings_home.js searchEntries): the list of the
-// forms skills registered, which stood under Advanced as "Extension Settings".
+// Doors search offers to pages no home row opens (settings_home.js searchEntries): the list of the forms skills
+// registered, which stood under Advanced as "Extension Settings" (a page of Extensions over Skills now).
 export const SEARCH_DOORS = [
-    { id: 'door:skill', name: 'Skill settings', to: 'skill', glyph: 'skills', aliases: ['Extension Settings', 'Advanced', 'Settings of skills'] },
+    { id: 'door:skill', name: 'Skill settings', to: 'skills:skill', glyph: 'skills', aliases: ['Extension Settings', 'Advanced', 'Settings of skills'] },
 ];
 
 /** A page's rows in order; `fold` true or false keeps only the rows behind (or before) the page's fold. */

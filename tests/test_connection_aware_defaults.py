@@ -15,7 +15,11 @@ import pytest
 
 from ouroboros import review_pool_migration as m
 from ouroboros.llm_routing import resolve_target
-from ouroboros.provider_models import CONNECTIONS_KEY, compute_direct_review_seats
+from ouroboros.provider_models import (
+    ANTHROPIC_DIRECT_DEFAULTS,
+    CONNECTIONS_KEY,
+    compute_direct_review_seats,
+)
 from ouroboros.server_runtime import apply_runtime_provider_defaults, provider_slot_proposals
 from ouroboros.subscription_install_presets import factory_actor_rows, factory_review_rows
 
@@ -112,6 +116,98 @@ def test_a_named_only_openrouter_key_proposes_and_reviews_on_that_connection():
     assert len(rows) == 3 and all(target.startswith("openrouter@byok::") for target in _targets(rows))
 
 
+def test_the_openrouter_helpers_join_any_main_on_the_connection_the_router_resolves():
+    """Owner 16.11: GLM, DeepSeek and Kimi join the factory actors beside any reachable OpenRouter as plain Auto rows,
+    never marked. A named OpenRouter Main pays for them with its own key even beside the built-in one, another Main
+    takes the router's proposal connection, and two named router keys with no Main on either add none."""
+    from ouroboros.settings_defaults import OPENROUTER_HELPER_DEFAULTS
+
+    ids = [row_id for row_id, _model, _use in OPENROUTER_HELPER_DEFAULTS]
+    models = [model for _row_id, model, _use in OPENROUTER_HELPER_DEFAULTS]
+
+    def helpers(doc):
+        return [row for row in factory_actor_rows(doc) if row["subagent_id"] in ids]
+
+    built_in = helpers({"OPENROUTER_API_KEY": "k"})
+    assert _targets(built_in) == models
+    assert all(not row.get("review_eligible") and not row.get("effort") for row in built_in)
+    named_main = _doc(BYOK, OPENROUTER_API_KEY="k", OUROBOROS_MODEL="openrouter@byok::google/gemini-4-hydrogen")
+    assert _targets(helpers(named_main)) == [f"openrouter@byok::{model}" for model in models]
+    direct_main = _doc(BYOK, OPENAI_API_KEY="k", OUROBOROS_MODEL="openai::gpt-5.6-terra")
+    assert _targets(helpers(direct_main)) == [f"openrouter@byok::{model}" for model in models]
+    home = {**BYOK, "name": "home", "api_key": "row-home"}
+    ambiguous = _doc(BYOK, home, OPENAI_API_KEY="k", OUROBOROS_MODEL="openai::gpt-5.6-terra")
+    assert helpers(ambiguous) == [] and factory_actor_rows(ambiguous), "the direct Main keeps its own helper"
+    chosen = _doc(BYOK, home, OUROBOROS_MODEL="openrouter@home::google/gemini-4-hydrogen")
+    assert _targets(helpers(chosen)) == [f"openrouter@home::{model}" for model in models]
+
+
+def _actor_targets(doc):
+    return {row["subagent_id"]: row["route"]["target_id"] for row in factory_actor_rows(doc)}
+
+
+def test_a_local_main_lends_the_helpers_no_router_key_its_id_still_names():
+    """A local Main keeps the router id it was chosen under but runs on the local lane (``role_route_binding``), so it
+    chose no OpenRouter key: the helpers take the router's proposal connection, the built-in key first, and two named
+    router keys with no built-in one add none rather than the stale name's. Unticked, the same Main pays for them."""
+    from ouroboros.settings_defaults import OPENROUTER_HELPER_DEFAULTS
+
+    ids = [row_id for row_id, _model, _use in OPENROUTER_HELPER_DEFAULTS]
+    models = [model for _row_id, model, _use in OPENROUTER_HELPER_DEFAULTS]
+    main = "openrouter@byok::google/gemini-4-hydrogen"
+    local = {"OUROBOROS_MODEL": main, "USE_LOCAL_MAIN": True, "LOCAL_MODEL_SOURCE": "/models/m.gguf"}
+
+    beside_built_in = _actor_targets(_doc(BYOK, OPENROUTER_API_KEY="k", **local))
+    assert beside_built_in["primary-builder"] == f"{main} (local)"
+    assert [beside_built_in[row_id] for row_id in ids] == models
+    home = {**BYOK, "name": "home", "api_key": "row-home"}
+    ambiguous = _actor_targets(_doc(BYOK, home, **local))
+    assert ambiguous["primary-builder"] == f"{main} (local)"
+    assert not set(ids) & set(ambiguous), "several named router keys and Main on none: nothing is guessed"
+    remote = _actor_targets(_doc(BYOK, OPENROUTER_API_KEY="k", **{**local, "USE_LOCAL_MAIN": False}))
+    assert [remote[row_id] for row_id in ids] == [f"openrouter@byok::{model}" for model in models]
+
+
+def test_a_helper_on_mains_route_is_one_row_however_the_route_is_spelled():
+    """Bare, ``openrouter::`` and ``openrouter@default::`` spell one route on the built-in key: Main keeps its saved
+    spelling and the GLM helper adds no twin. A local lane, a processing preference or a named connection is another
+    route, so the helper stays beside it."""
+    glm = "z-ai/glm-5.3"
+    for spelling in (glm, f"openrouter::{glm}", f"openrouter@default::{glm}"):
+        same = _actor_targets({"OPENROUTER_API_KEY": "k", "OUROBOROS_MODEL": spelling})
+        assert same["primary-builder"] == spelling and "analysis-critic" not in same, spelling
+    local = _actor_targets({"OPENROUTER_API_KEY": "k", "OUROBOROS_MODEL": glm,
+                            "USE_LOCAL_MAIN": True, "LOCAL_MODEL_SOURCE": "/models/m.gguf"})
+    assert (local["primary-builder"], local["analysis-critic"]) == (f"{glm} (local)", glm)
+    processed = {"OPENROUTER_API_KEY": "k", "OUROBOROS_MODEL": glm,
+                 "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"main": "fast"}}
+    rows = {row["subagent_id"]: row for row in factory_actor_rows(processed)}
+    assert rows["primary-builder"]["processing_preference"] == "fast"
+    critic = rows["analysis-critic"]
+    assert critic["route"]["target_id"] == glm and not critic.get("processing_preference")
+    named = _actor_targets(_doc(BYOK, OPENROUTER_API_KEY="k", OUROBOROS_MODEL="google/gemini-4-hydrogen",
+                                OUROBOROS_MODEL_LIGHT=f"openrouter@byok::{glm}"))
+    assert (named["fast-scout"], named["analysis-critic"]) == (f"openrouter@byok::{glm}", glm)
+
+
+def test_a_rows_identity_reads_the_route_grammar_and_keeps_every_other_axis():
+    """The dedup identity (``_row_identity``): one route in three spellings is one; connection, local lane, model,
+    account pin, processing and route kind each still separate rows."""
+    from ouroboros.route_spec import ROUTE_KIND_AGENT_SESSION, ROUTE_KIND_API_MODEL, RouteSpec
+    from ouroboros.subscription_install_presets import _row_identity
+
+    def api(target, pin="", processing=""):
+        return _row_identity(RouteSpec(ROUTE_KIND_API_MODEL, target, pin), processing)
+
+    assert api("z-ai/glm-5.3") == api("openrouter::z-ai/glm-5.3") == api("openrouter@default::z-ai/glm-5.3")
+    assert api("openai::gpt-6-luna") == api("openai@default::gpt-6-luna") != api("openai/gpt-6-luna")
+    distinct = [api("z-ai/glm-5.3"), api("openrouter@byok::z-ai/glm-5.3"), api("z-ai/glm-5.3 (local)"),
+                api("z-ai/glm-5.3-flash"), api("z-ai/glm-5.3", processing="fast"),
+                api("claudexor::codex=gpt-6-astra"), api("claudexor::codex=gpt-6-astra", pin="koshak"),
+                _row_identity(RouteSpec(ROUTE_KIND_AGENT_SESSION, "z-ai/glm-5.3"))]
+    assert len(set(distinct)) == len(distinct)
+
+
 # --- F3: MiniMax's mixed panel on a named connection --------------------------
 
 def test_a_named_minimax_main_keeps_its_mixed_panel_on_its_connection():
@@ -181,24 +277,46 @@ def test_a_warm_migration_cache_never_replays_another_connections_catalog(base, 
 
 # --- P3: Safety's lane is the one its resolved model names --------------------
 
-def test_a_leftover_local_light_flag_does_not_send_an_inherited_remote_main_to_the_local_lane(monkeypatch):
+def test_an_empty_light_sends_the_supervisor_where_its_own_local_box_says(monkeypatch):
+    """Owner, 15.11 (#3292): the box of an empty Light is the owner's choice for every Light call, the Supervisor
+    that inherits it included. Ticked under a cloud Main it is an explicit local route (a failing local runtime
+    holds); unticked, the Supervisor follows Main's lane, and a local Main it merely inherits tolerates an outage."""
     from ouroboros.model_slots import get_safety_model
     from ouroboros.safety import _resolve_safety_routing
+    from ouroboros.safety_config import safety_configuration
 
     monkeypatch.setenv("OPENROUTER_API_KEY", "fixture")
     monkeypatch.setenv("OUROBOROS_MODEL", "google/gemini-3.8-flash")
     for key in ("OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_SAFETY"):
         monkeypatch.setenv(key, "")
+    document = {"OUROBOROS_MODEL": "google/gemini-3.8-flash", "OUROBOROS_MODEL_LIGHT": "", "OUROBOROS_MODEL_SAFETY": "",
+                "USE_LOCAL_MAIN": False, "USE_LOCAL_LIGHT": True}
     monkeypatch.setenv("USE_LOCAL_MAIN", "false")
     monkeypatch.setenv("USE_LOCAL_LIGHT", "true")
-    assert get_safety_model() == "google/gemini-3.8-flash"  # blank Light follows Main and Main's lane
+    assert get_safety_model() == "google/gemini-3.8-flash (local)"
+    assert _resolve_safety_routing() == (True, False, None)
+    assert safety_configuration(document)[:2] == ("google/gemini-3.8-flash", True)  # the owner guard's snapshot agrees
+    # The still-working direction: unticked, the Supervisor stays on the cloud Main.
+    monkeypatch.setenv("USE_LOCAL_LIGHT", "false")
+    assert get_safety_model() == "google/gemini-3.8-flash"
     assert _resolve_safety_routing() == (False, False, None)
-    # A Light of its own on the local lane still checks locally; so does a local Main it inherits.
+    # A box is read as its reader's values come: a settings document by the loader's spellings (a hand-written
+    # "yes" is what the loader types as ticked), the live settings as the Safety routing reads them, so the rule and
+    # safety.py never name two lanes for one value.
+    for spelling in ("yes", "on"):
+        assert safety_configuration({**document, "USE_LOCAL_LIGHT": spelling})[:2] == ("google/gemini-3.8-flash", True)
+        monkeypatch.setenv("USE_LOCAL_LIGHT", spelling)  # untyped in the environment: not a tick for either reader
+        assert get_safety_model() == "google/gemini-3.8-flash"
+        assert _resolve_safety_routing() == (False, False, None)
+    assert safety_configuration({**document, "USE_LOCAL_LIGHT": False})[:2] == ("google/gemini-3.8-flash", False)
+    # A Light of its own on the local lane checks locally; so does a local Main an unticked Light inherits.
     monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", "owner/light")
-    assert _resolve_safety_routing()[0] is True
+    monkeypatch.setenv("USE_LOCAL_LIGHT", "true")
+    assert _resolve_safety_routing() == (True, False, None)
     monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", "")
+    monkeypatch.setenv("USE_LOCAL_LIGHT", "false")
     monkeypatch.setenv("USE_LOCAL_MAIN", "true")
-    assert _resolve_safety_routing()[0] is True
+    assert _resolve_safety_routing() == (True, True, None)
 
 
 # --- the loader every reader shares (startup, Settings GET, headless) ---------
@@ -276,7 +394,7 @@ def test_no_choice_is_asked_when_main_is_chosen_or_unambiguous(tmp_path, monkeyp
 
 
 def test_settings_names_what_the_limits_cannot_count(tmp_path, monkeypatch):
-    """`_meta.known_spend_gaps`, said under the limits on Dashboard › Costs (pricing.known_spend_gaps)."""
+    """`_meta.known_spend_gaps`, said under the limits on Dashboard › Costs (pricing.spend_coverage)."""
     direct = settings_read(tmp_path, monkeypatch, {"OPENAI_API_KEY": "k", "OUROBOROS_MODEL": "openai::gpt-5.6-sol"})
     assert direct["_meta"]["known_spend_gaps"][0] == "all model roles", "a direct key has no catalog price"
     routed = settings_read(tmp_path, monkeypatch, {"OPENROUTER_API_KEY": "k"})
@@ -358,3 +476,164 @@ def test_the_wizard_reads_every_way_a_built_in_key_is_ready():
         needed = {spec.flat_key(field) for group in spec.ready for field in group}
         assert needed <= fields, (kind, needed - fields)
     assert set(DIRECT_PROVIDER_DEFAULTS) <= set(contract["providerProfiles"])
+
+
+# --- the key's own API decides which defaults it proposes (OpenAI Responses) ----
+
+RESPONSES_LAB = {"kind": "openai", "name": "lab", "api_key": "row-lab", "api_surface": "responses"}
+
+
+def test_a_proposal_takes_the_defaults_of_the_api_its_own_key_chose():
+    """One table per key, never one for the kind: the only named key on Responses proposes its profile, a key that
+    never chose keeps the earlier one, and among several named keys the one Main runs on decides. A saved Main stays."""
+    assert provider_slot_proposals(_doc(RESPONSES_LAB))["OUROBOROS_MODEL"] == "openai@lab::gpt-6.1-terra"
+    assert provider_slot_proposals(_doc(WORK))["OUROBOROS_MODEL"] == "openai@work::gpt-5.6-terra"
+    mixed = _doc(RESPONSES_LAB, WORK)
+    assert "@" not in provider_slot_proposals(mixed)["OUROBOROS_MODEL"]  # no key, no API is guessed
+    assert provider_slot_proposals({**mixed, "OUROBOROS_MODEL": "openai@lab::gpt-6.1-sol"})["OUROBOROS_MODEL_LIGHT"] == \
+        "openai@lab::gpt-6-luna"
+    assert provider_slot_proposals({**mixed, "OUROBOROS_MODEL": "openai@work::gpt-5.6-sol"})["OUROBOROS_MODEL_LIGHT"] == \
+        "openai@work::gpt-5.6-luna"
+
+
+@pytest.mark.parametrize(("rows", "main"), [((RESPONSES_LAB,), "openai@lab::gpt-6.1-terra"), ((WORK,), "openai@work::gpt-5.6-terra")])
+def test_the_wizard_bootstrap_proposes_on_the_api_of_the_only_named_key(tmp_path, monkeypatch, rows, main):
+    """The real ``GET /api/onboarding/bootstrap`` of a document holding one named OpenAI key: the wizard starts from
+    the proposal of that key's own API, and its masked row keeps the stored word the browser resolves it by."""
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    from ouroboros import config as cfg
+    from ouroboros.gateway import onboarding_host
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    monkeypatch.setattr(cfg, "DATA_DIR", data_dir, raising=True)
+    monkeypatch.setattr(cfg, "SETTINGS_PATH", data_dir / "settings.json", raising=True)
+    for key in (*cfg.SETTINGS_DEFAULTS, CONNECTIONS_KEY, "OPENAI_API_KEY", "OPENROUTER_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    (data_dir / "settings.json").write_text(json.dumps(_doc(*rows)), encoding="utf-8")
+    app = Starlette(routes=[Route("/api/onboarding/bootstrap", onboarding_host.api_onboarding_bootstrap)])
+    app.state.drive_root = data_dir
+    cfg.reset_runtime_mode_baseline_for_tests()
+    try:
+        with TestClient(app) as client:
+            state = client.get("/api/onboarding/bootstrap").json()["bootstrap"]["initialState"]
+    finally:
+        cfg.reset_runtime_mode_baseline_for_tests()
+    assert state["mainModel"] == main
+    assert [row.get("api_surface") for row in state["connections"]] == [row.get("api_surface") for row in rows]
+
+
+# --- several direct kinds and no router: unauthored Light follows Main, Fallbacks stay off (owner 2026-11-22) ---
+
+ANTHROPIC_WORK = {"kind": "anthropic", "name": "work", "api_key": "row-anthropic"}
+DEEPSEEK_WORK = {"kind": "deepseek", "name": "work", "api_key": "row-deepseek"}
+OPUS, OPUS_WORK = "anthropic::claude-opus-5-5", "anthropic@work::claude-opus-5-5"
+TWO_DIRECT = {"ANTHROPIC_API_KEY": "k-a", "DEEPSEEK_API_KEY": "k-d", "OUROBOROS_MODEL": OPUS}
+STRAY_URL = "http://127.0.0.1:9/v1"
+COMPATIBLE_OFF = {"kind": "openai-compatible", "name": "default", "enabled": False}
+
+
+def _clear_provider_and_slot_env(monkeypatch):
+    """Absent provider and slot variables, each recorded so the projection a task start writes is undone."""
+    from ouroboros import config as cfg
+    from ouroboros import settings_integrity as integrity
+
+    for key in (*cfg.SETTINGS_DEFAULTS, CONNECTIONS_KEY,
+                integrity.PROJECTED_PROPOSALS_ENV, integrity.PROJECTED_SETTINGS_ENV):
+        monkeypatch.setenv(key, "")
+        monkeypatch.delenv(key)
+
+
+@pytest.mark.parametrize(("document", "environ", "main"), [
+    (TWO_DIRECT, {}, OPUS),
+    (_doc(ANTHROPIC_WORK, DEEPSEEK_WORK, OUROBOROS_MODEL=OPUS_WORK), {}, OPUS_WORK),
+    (_doc(DEEPSEEK_WORK, ANTHROPIC_API_KEY="k-a", OUROBOROS_MODEL=OPUS), {}, OPUS),
+    (_doc({"kind": "openrouter", "name": "default", "enabled": False}, OPENROUTER_API_KEY="k-or", **TWO_DIRECT),
+     {}, OPUS),
+    (_doc({**BYOK, "enabled": False}, ANTHROPIC_WORK, DEEPSEEK_WORK, OUROBOROS_MODEL=OPUS_WORK), {}, OPUS_WORK),
+    # The legacy OPENAI_BASE_URL is compatible access only with OPENAI_API_KEY and that connection on.
+    ({**TWO_DIRECT, "OPENAI_BASE_URL": STRAY_URL}, {}, OPUS),
+    (TWO_DIRECT, {"OPENAI_BASE_URL": STRAY_URL}, OPUS),
+    (_doc(WORK, **TWO_DIRECT, OPENAI_BASE_URL=STRAY_URL), {}, OPUS),
+    (_doc(COMPATIBLE_OFF, **TWO_DIRECT, OPENAI_API_KEY="k-o", OPENAI_BASE_URL=STRAY_URL), {}, OPUS),
+    (_doc(COMPATIBLE_OFF, ANTHROPIC_API_KEY="k-a", OPENAI_API_KEY="k-o", OPENAI_BASE_URL=STRAY_URL,
+          OUROBOROS_MODEL=OPUS), {}, OPUS),
+], ids=["built-in", "named", "built-in-and-named", "built-in-router-off", "named-router-off", "saved-url-no-key",
+        "operator-url-no-key", "named-openai-beside-url", "legacy-pair-connection-off",
+        "legacy-key-beside-one-kind-connection-off"])
+def test_several_direct_kinds_without_a_router_leave_unauthored_light_and_fallbacks_blank(
+        tmp_path, monkeypatch, document, environ, main):
+    """Several serving direct kinds and no OpenRouter or compatible endpoint (``direct_only_kinds``, read from the
+    serving connections): Settings shows unauthored Light and Fallbacks blank and leaves them off the disk, no
+    OpenRouter scout is minted, and a task runs Light on Main with no fallback chain."""
+    from ouroboros.model_slots import get_light_model, parse_fallback_chain
+    from ouroboros.route_choice import following_route
+    from ouroboros.settings_integrity import task_settings_scope
+    from ouroboros.subagent_runtime import apply_task_start_settings
+
+    _clear_provider_and_slot_env(monkeypatch)
+    body = settings_read(tmp_path, monkeypatch, document, **environ)
+    assert (body["OUROBOROS_MODEL"], body["OUROBOROS_MODEL_LIGHT"], body["OUROBOROS_MODEL_FALLBACKS"]) == (main, "", "")
+    assert body["_meta"]["main_connection_choice"] == []
+    on_disk = json.loads((tmp_path / "data" / "settings.json").read_text(encoding="utf-8"))
+    assert not {"OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_FALLBACKS"} & set(on_disk)
+    assert _actor_targets({**document, **environ}) == {"primary-builder": main}
+    with task_settings_scope(apply_task_start_settings()):
+        assert get_light_model() == main and following_route("light") == (main, False)
+        assert parse_fallback_chain() == []
+
+
+def test_several_direct_kinds_keep_saved_values_blank_main_operator_variables_and_local_lanes(tmp_path, monkeypatch):
+    """Only unauthored slots follow the rule: an absent Main keeps the shipped id (the wizard asks), saved values and
+    an operator's variables win, and a lane routed local while Main is not keeps the shipped id it runs."""
+    from ouroboros import config as cfg
+
+    _clear_provider_and_slot_env(monkeypatch)
+    base = {"ANTHROPIC_API_KEY": "k-a", "DEEPSEEK_API_KEY": "k-d"}
+    shipped = cfg.SETTINGS_DEFAULTS
+    absent_main = settings_read(tmp_path, monkeypatch, base)
+    assert [absent_main[key] for key in MODEL_SLOTS] == [shipped["OUROBOROS_MODEL"], "", ""]
+    blank_main = settings_read(tmp_path, monkeypatch, {**base, "OUROBOROS_MODEL": ""})
+    assert [blank_main[key] for key in MODEL_SLOTS] == ["", "", ""]
+    saved = {"OUROBOROS_MODEL_LIGHT": "deepseek::deepseek-chat", "OUROBOROS_MODEL_FALLBACKS": "deepseek::deepseek-reasoner"}
+    kept = settings_read(tmp_path, monkeypatch, {**base, "OUROBOROS_MODEL": OPUS, **saved})
+    assert {key: kept[key] for key in saved} == saved
+    operator = settings_read(tmp_path, monkeypatch, {**base, "OUROBOROS_MODEL": OPUS}, **saved)
+    assert {key: operator[key] for key in saved} == saved
+    local = {**base, "LOCAL_MODEL_SOURCE": "/m.gguf"}
+    assert provider_slot_proposals({**local, "USE_LOCAL_MAIN": True}) == {
+        "OUROBOROS_MODEL": shipped["OUROBOROS_MODEL"], "OUROBOROS_MODEL_LIGHT": "", "OUROBOROS_MODEL_FALLBACKS": ""}
+    local_fallback = provider_slot_proposals({**local, "USE_LOCAL_FALLBACK": True})
+    assert (local_fallback["OUROBOROS_MODEL_LIGHT"], local_fallback["OUROBOROS_MODEL_FALLBACKS"]) == (
+        "", shipped["OUROBOROS_MODEL_FALLBACKS"])
+    local_light = provider_slot_proposals({**local, "USE_LOCAL_LIGHT": True})
+    assert (local_light["OUROBOROS_MODEL_LIGHT"], local_light["OUROBOROS_MODEL_FALLBACKS"]) == (
+        shipped["OUROBOROS_MODEL_LIGHT"], "")
+
+
+def _router(name=""):
+    """The shipped Light and Fallbacks, on the OpenRouter connection ``name`` ('' = the built-in key)."""
+    from ouroboros.provider_models import route_on_connection
+    from ouroboros.settings_defaults import SETTINGS_DEFAULTS
+
+    return tuple(route_on_connection(str(SETTINGS_DEFAULTS[key]), "openrouter", name)
+                 for key in ("OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_FALLBACKS"))
+
+
+@pytest.mark.parametrize(("document", "expected"), [
+    ({"OPENROUTER_API_KEY": "k-or", **TWO_DIRECT}, _router()),
+    (_doc(BYOK, ANTHROPIC_WORK, DEEPSEEK_WORK, OUROBOROS_MODEL=OPUS_WORK), _router("byok")),
+    ({"OPENAI_COMPATIBLE_BASE_URL": STRAY_URL, **TWO_DIRECT}, _router()),  # its key is optional
+    ({**TWO_DIRECT, "OPENAI_API_KEY": "k-o", "OPENAI_BASE_URL": STRAY_URL}, _router()),  # the legacy pair, on
+    (_doc({"kind": "deepseek", "name": "default", "enabled": False}, **TWO_DIRECT),
+     (ANTHROPIC_DIRECT_DEFAULTS["light"], ANTHROPIC_DIRECT_DEFAULTS["fallback"])),
+    # One direct kind beside the legacy URL keeps the shipped ids it always had (``exclusive_direct_kind``).
+    ({"ANTHROPIC_API_KEY": "k-a", "OPENAI_BASE_URL": STRAY_URL}, _router()),
+], ids=["router", "named-router", "compatible", "legacy-pair", "second-kind-off", "one-kind-beside-url"])
+def test_a_router_a_compatible_endpoint_or_one_direct_kind_keeps_its_proposals(tmp_path, monkeypatch, document, expected):
+    _clear_provider_and_slot_env(monkeypatch)
+    body = settings_read(tmp_path, monkeypatch, document)
+    assert (body["OUROBOROS_MODEL_LIGHT"], body["OUROBOROS_MODEL_FALLBACKS"]) == expected

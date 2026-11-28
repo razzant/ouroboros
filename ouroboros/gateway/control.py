@@ -13,9 +13,11 @@ from starlette.responses import JSONResponse
 from starlette.background import BackgroundTask
 
 from ouroboros import deployment_policy as _deployment_policy, get_version
-from ouroboros.gateway._helpers import json_error, json_exception, request_drive_root, request_json_or, request_repo_dir
+from ouroboros.gateway._helpers import (boot_precondition, json_error, json_exception, request_drive_root,
+                                        request_json_or, request_repo_dir, run_sync_to_completion)
 from ouroboros.gateway.ws import broadcast_ws_sync
 from ouroboros.gateway import update_progress
+from ouroboros.server_control import request_owner_restart, restart_consumer_is_live
 from ouroboros.utils import utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -24,17 +26,8 @@ _RECENT_VISIBLE_COMMANDS: Dict[str, float] = {}
 _VISIBLE_COMMAND_DEDUPE_SEC = 5.0
 
 
-def _request_restart(request: Request) -> bool:
-    # Every caller here is an OWNER action through the control surface (Reset All
-    # Data, Rollback, Apply Update) — never the agent's own restart tool, which
-    # goes through the supervisor. Saying so lets the re-exec re-read the runtime
-    # mode from settings instead of re-pinning the inherited boot baseline. The
-    # bool tells the caller whether a restart callback existed to accept it.
-    callback = getattr(getattr(request.app, "state", None), "request_restart", None)
-    if callable(callback):
-        callback(owner=True)
-        return True
-    return False
+def _request_restart(request: Request, *, require_consumer: bool = False) -> bool:
+    return request_owner_restart(getattr(request.app, "state", None), require_consumer=require_consumer)
 
 
 def _runtime_branch_defaults(request: Request) -> tuple[str, str]:
@@ -45,13 +38,12 @@ def _runtime_branch_defaults(request: Request) -> tuple[str, str]:
 
 
 def _managed_update_payload(*, fetch: bool, include_tags: bool) -> dict[str, Any]:
+    from ouroboros.contracts.schema_versions import read_schema_version
     from supervisor.git_ops import compute_managed_update_status, git_capture
-    from supervisor.update_merge import active_update_tx
+    from supervisor.update_merge import UPDATE_TX_SCHEMA_VERSION, active_update_tx
 
-    status = compute_managed_update_status(fetch=fetch)
-    # The update description rides the same payload: a FETCHING check records only
-    # facts (never prose, never on the passive read), with the running source separate
-    # from the mutable checkout HEAD that binds apply/preflight.
+    status = {"running_sha": "", **compute_managed_update_status(fetch=fetch)}
+    # Only a fetching check records facts. Apply uses checkout HEAD even if the letter is unreadable.
     letter = None
     try:
         from ouroboros import update_letter as _letter
@@ -61,6 +53,7 @@ def _managed_update_payload(*, fetch: bool, include_tags: bool) -> dict[str, Any
             _letter.refresh_after_check(status)
         letter = _letter.project_letter_for_panel(status)
     except Exception:
+        status["letter_unavailable"] = True
         log.debug("update letter projection failed", exc_info=True)
     # Additive minimal public projection of an active managed-update
     # transaction, so a re-opened panel can say "resolution in progress"
@@ -78,6 +71,9 @@ def _managed_update_payload(*, fetch: bool, include_tags: bool) -> dict[str, Any
             **({"attempt_id": str(tx["attempt_id"])} if tx.get("attempt_id") else {}),
             **({"local_work_recovery": True} if tx.get("stash_restore")
                or tx.get("gate_blocked_reason") == "rollback_restart_pending" else {}),
+            # Its own check before the restart as the lanes write it; a newer release's marker proves nothing here.
+            **({"pre_restart_smoke": tx["pre_restart_smoke"]} if tx.get("pre_restart_smoke") in ("pending", "passed")
+               and read_schema_version(tx) <= UPDATE_TX_SCHEMA_VERSION else {}),
         }
         if tx
         else {"active": False}
@@ -137,50 +133,61 @@ def _release_repo_mutation_lock(lock_fh: Any) -> None:
 
 
 async def api_reset(request: Request) -> JSONResponse:
-    """Reset all runtime data (state, memory, logs, settings) but keep repo."""
-    import shutil
-
+    """Read the durable outcome or admit a versioned Reset to its restart owner."""
+    from supervisor.state_initialization import (RESET_CONFIRMATION, ResetProtectionUnavailable, confirmation_refusal,
+                                                hand_off_runtime_reset, request_runtime_reset, reset_status)
     data_dir = request_drive_root(request)
-    lock_fh, lock_error = _acquire_repo_mutation_lock()
-    if lock_error is not None:
-        return lock_error
-    try:
-        from supervisor.message_bus import try_get_bridge
+    if request.method in {"GET", "HEAD"}:
+        return JSONResponse(reset_status(data_dir))
+    body = await request_json_or(request, {})
+    # Version both the door and confirmation so old clients cannot mistake acceptance for refusal.
+    if (request.url.path.rstrip("/") != "/api/reset/v1"
+            or not isinstance(body, dict) or body.get("confirm") != f"{RESET_CONFIRMATION}:v1"):
+        return json_error(confirmation_refusal({}), 400, reason="reset_confirmation_required")
+    state = request.app.state
+    if not callable(getattr(state, "request_restart", None)) or not restart_consumer_is_live(state):
+        return json_error("This server cannot hand Reset to a new process.", 409)
 
-        bridge = try_get_bridge()
-        if bridge is not None:
-            bridge.panic.invalidate_owner()
-        from ouroboros.launch_roots import durable_basis
-        from supervisor.state_initialization import mark_pending, supervisor_evidence
-
-        basis, _why = durable_basis(data_dir, evidence=supervisor_evidence)  # read before state/ goes: Reset keeps it
-        deleted = []
-        # Keep synchronization files until restart. Removing the directory that
-        # contains the held managed-update lock would let a second updater enter.
-        for subdir in ("state", "memory", "logs", "archive", "task_results", "uploads"):
-            target = data_dir / subdir
-            if target.exists():
-                shutil.rmtree(target, ignore_errors=True)
-                deleted.append(subdir)
-        settings_file = data_dir / "settings.json"
-        if settings_file.exists():
-            settings_file.unlink()
-            deleted.append("settings.json")
-        # The owner's explicit fresh start (#1307): boot initializes a new state from
-        # this pending witness instead of reading the wiped root as a lost one; the work
-        # folders it never deletes keep their basis (#1239).
-        mark_pending(data_dir, origin="owner_reset", work_root_basis=basis)
-        _request_restart(request)
-        return JSONResponse({"status": "ok", "deleted": deleted, "restarting": True})
-    except Exception as exc:
-        return json_exception(exc)
-    finally:
-        _release_repo_mutation_lock(lock_fh)
+    def request_and_restart() -> JSONResponse:
+        from ouroboros.store_switch import read_switch_intent
+        proof = getattr(state, "reset_launch_protection", None)
+        if not restart_consumer_is_live(state):
+            return json_error("This server cannot hand Reset to a new process.", 409)
+        if not callable(proof) or not proof(data_dir):
+            return json_error(str(ResetProtectionUnavailable()), 409, reason="reset_protection_unproved")
+        lock_fh, lock_error = _acquire_repo_mutation_lock()
+        if lock_error is not None:
+            return lock_error
+        try:
+            if read_switch_intent(data_dir) is not None:
+                return json_error("A version switch is pending.", 409)
+            reset_id = request_runtime_reset(data_dir, launch_protection=lambda: proof(data_dir))
+            try:  # old credentials and the old generation's Panic door remain valid until exit
+                if not _request_restart(request, require_consumer=True):
+                    raise RuntimeError("No restart callback accepted Reset")
+            except Exception as exc:
+                hand_off_runtime_reset(data_dir, [str(exc)])
+                raise
+            state.reset_update_lock, lock_fh = lock_fh, None  # held until exit
+            return JSONResponse({"status": "requested", "restarting": True, "reset_id": reset_id})
+        except ResetProtectionUnavailable as exc:
+            return json_error(str(exc), 409, reason="reset_protection_unproved")
+        except Exception as exc:
+            return json_exception(exc)
+        finally:
+            _release_repo_mutation_lock(lock_fh)
+    return await run_sync_to_completion(request_and_restart)
 
 
 async def api_command(request: Request) -> JSONResponse:
     try:
         body = await request.json()
+        # A real emergency stop outranks the note door: a body carrying an actual `/panic` command is handled as
+        # the command whatever else it names, while a note's own words (a `/panic` inside `text`) stay literal data.
+        if (isinstance(body, dict) and "author" in body
+                and not str(body.get("cmd", "")).strip().lower().startswith("/panic")):  # an agent's note: literal text, never a command (§15)
+            from ouroboros.gateway.agent_note import api_agent_note
+            return await api_agent_note(request, body)
         cmd = body.get("cmd", "")
         if str(cmd).strip().lower().startswith("/panic"):
             from ouroboros.panic_source import source_evidence
@@ -190,6 +197,8 @@ async def api_command(request: Request) -> JSONResponse:
 
         if not isinstance(body.get("reply_to", ""), str):
             return json_error("reply_to must be an address string", 400, accepted=False)
+        if "cmd" not in body:  # neither a command nor a note (the author branch above took a note); an explicitly present empty cmd stays the old 200 no-op
+            return json_error("cmd is required (an agent's note sends text and author)", 400, accepted=False)
         if cmd:
             from supervisor.message_bus import get_bridge, log_chat
 
@@ -204,15 +213,8 @@ async def api_command(request: Request) -> JSONResponse:
                                  startup_owner_command=getattr(request.app.state, "startup_owner_command", None)):
                     return JSONResponse({"status": "ok"})
                 return json_error("Panic emergency owner is unavailable.", 503)
-            if "if_boot" in body:
-                from ouroboros.server_liveness import BOOT
-
-                expected = body["if_boot"]
-                if not isinstance(expected, str) or not expected:
-                    return json_error("if_boot must be a non-empty boot.since string", 400, accepted=False)
-                if expected != BOOT.snapshot(jobs=False)["since"]:
-                    return json_error("Ouroboros restarted before this command arrived.", 409,
-                                      accepted=False, reason_code="boot_changed")
+            if (refused := boot_precondition(body)) is not None:
+                return refused
             from supervisor.message_ingress import ui_control_fact
 
             try:  # the producer that composed this command from a control names it; typed text never does
@@ -222,7 +224,8 @@ async def api_command(request: Request) -> JSONResponse:
             visible_text = str(body.get("visible_text") or "").strip()
             task_constraint = body.get("task_constraint") if isinstance(body.get("task_constraint"), dict) else None
             visible_task_id = str(body.get("visible_task_id") or "").strip()
-            if visible_task_id:
+            deduped = {"ok": True, "deduped": True, "task_id": visible_task_id}
+            if visible_task_id:  # a repeat of a queued command is answered before any source is read
                 now = time.monotonic()
                 expired = [
                     key for key, ts in _RECENT_VISIBLE_COMMANDS.items()
@@ -231,7 +234,16 @@ async def api_command(request: Request) -> JSONResponse:
                 for key in expired:
                     _RECENT_VISIBLE_COMMANDS.pop(key, None)
                 if visible_task_id in _RECENT_VISIBLE_COMMANDS:
-                    return JSONResponse({"ok": True, "deduped": True, "task_id": visible_task_id})
+                    return JSONResponse(deduped)
+            reply: dict[str, Any] = {}
+            if "reply_excerpt" in body:
+                from ouroboros.chat_references import ingress_reply
+                try:  # a refused command reserves no id, and no lock is held while its source is read
+                    reply = await asyncio.to_thread(ingress_reply, request_drive_root(request), body)
+                except ValueError as exc:
+                    return json_error(str(exc), 400, accepted=False)
+                if visible_task_id in _RECENT_VISIBLE_COMMANDS:  # a twin was queued while this one waited; no await follows
+                    return JSONResponse(deduped)
             send_kwargs: dict[str, Any] = {"broadcast": False, "suppress_chat_log": bool(visible_text)}
             if task_constraint:
                 send_kwargs["task_constraint"] = task_constraint
@@ -241,6 +253,9 @@ async def api_command(request: Request) -> JSONResponse:
             # the true caller here (disclosed non-goal).
             send_kwargs["task_metadata"] = {"client_surface": {"channel": "api_command"}, "reply_to": body.get("reply_to", ""),
                                             **({"ui_control": control} if control else {})}
+            if reply:
+                send_kwargs["accepted_reply"] = reply
+                send_kwargs["task_metadata"].update(reply_excerpt=reply["excerpt"], reply_reference=reply)
             # Publication precedes readiness. Bind the independent owner, keeping
             # this transport's metadata if the supervisor becomes ready meanwhile.
             if bridge is None or str(cmd).strip().lower() == "/restart":
@@ -254,35 +269,20 @@ async def api_command(request: Request) -> JSONResponse:
             if visible_task_id:
                 _RECENT_VISIBLE_COMMANDS[visible_task_id] = time.monotonic()
             if visible_text:
-                # X3: no invented ids. `visible_task_id` is a caller-supplied
-                # UI correlation key; when the caller has none there is no task
-                # id yet (`ui_send` returns nothing — the router mints the id at
-                # promotion), and the old bare "skill_repair" literal was a
-                # fabricated id persisted into the durable chat log. The typed
-                # truth is an empty id plus the pending marker.
-                task_id = visible_task_id
-                ts = utc_now_iso()
+                # The live and saved receipts share the caller's correlation id.
+                # Without one, the id stays empty until the router promotes the task.
+                receipt = {"ts": utc_now_iso(), "source": "skill_repair", "task_id": visible_task_id}
                 payload = {
                     "type": "chat",
                     "role": "system",
                     "content": visible_text,
-                    "ts": ts,
-                    "source": "skill_repair",
                     "system_type": "skill_repair",
-                    "task_id": task_id,
+                    **receipt,
                 }
-                if not task_id:
+                if not visible_task_id:
                     payload["task_id_pending"] = True
                 broadcast_ws_sync(payload)
-                log_chat(
-                    "system",
-                    0,
-                    0,
-                    visible_text,
-                    ts=ts,
-                    source="skill_repair",
-                    task_id=task_id,
-                )
+                log_chat("system", 0, 0, visible_text, **receipt)
         return JSONResponse({"status": "ok"})
     except Exception as exc:
         return json_exception(exc, 400)
@@ -321,15 +321,12 @@ def _body_refusal() -> dict:
 
 
 def rollback_through_door(target: str, *, door: str, request_restart: Callable[[], bool]) -> tuple[int, dict]:
-    """The one Rollback procedure (the UI button; the agent's ``vcs_rollback``, P4-S): lock,
-    resolve, stop every writer (other tasks are interrupted at once), then either record the
-    authority switch for the restart exit (a target without the store) or restore the
-    checkout now; the restart follows either way, unless Git refused the restore's reset at its
-    index lock (409 ``restore_not_applied``: no restart; the aborted-update path decides readmission).
-    Returns the HTTP status and payload."""
+    """UI and ``vcs_rollback`` (P4-S): lock, resolve, interrupt writers; restore now or defer
+    the store switch until restart exit. Index lock refusal (409 ``restore_not_applied``)
+    does not restart; the aborted-update path decides task readmission."""
     from supervisor.git_ops import DRIVE_ROOT, REPO_DIR, git_capture, rollback_to_version
     from supervisor.git_ops_reset import IndexLockRefusal, refusal_parts
-    from ouroboros.store_switch import switch_or_reset
+    from ouroboros.store_switch import HistoryHandoff, reset_profile_refusal, switch_or_reset
 
     reason = _ROLLBACK_REASONS[door]
     if managed := _body_refusal():
@@ -344,14 +341,17 @@ def rollback_through_door(target: str, *, door: str, request_restart: Callable[[
         rc, target_sha, error = git_capture(["git", "rev-parse", "--verify", f"{target}^{{commit}}"])
         if rc != 0:
             return 400, {"error": error or f"cannot resolve {target}"}
+        if incompatible := reset_profile_refusal(DRIVE_ROOT, REPO_DIR, target_sha.strip()):
+            return 409, {"error": incompatible, "reason": "reset_profile_unavailable_in_target"}
         blockers = _quiesce_repo_writers("manual_rollback")
         if blockers:
             fence = _fence_failure(blockers)
             return fence.status_code, json.loads(fence.body)
+        handoff = HistoryHandoff()
         try:
             ok, msg, deferred = switch_or_reset(
                 DRIVE_ROOT, REPO_DIR, target_sha=target_sha.strip(), target_ref=target, reason=reason, door=door,
-                reset=lambda: rollback_to_version(target_sha, reason=reason))
+                reset=lambda: rollback_to_version(target_sha, reason=reason), handoff=handoff)
         except IndexLockRefusal as exc:
             if not exc.before_tree_effects:
                 raise
@@ -368,6 +368,8 @@ def rollback_through_door(target: str, *, door: str, request_restart: Callable[[
         except Exception:
             log.warning("rollback restart request failed", exc_info=True)
             restarting = False
+        if not restarting:
+            handoff.resume_inline()
         return 200, {"status": "ok" if restarting else "restart_required", "message": msg,
                      "restarting": restarting, "switch_deferred": deferred}
     finally:
@@ -433,28 +435,28 @@ async def api_update_status(_request: Request) -> JSONResponse:
         return json_exception(exc)
 
 
+def _checked_payload() -> dict[str, Any]:
+    """One fetching check; a completed one changes availability for every client, never the retained attempt (#1818)."""
+    payload = _managed_update_payload(fetch=True, include_tags=True)
+    if payload.get("check_ok") is True:
+        update_progress.notify_changed()
+    return payload
+
+
 async def api_update_check(_request: Request) -> JSONResponse:
     """Fetch the managed remote and return fresh update status."""
     try:
-        payload = await asyncio.to_thread(
-            _managed_update_payload,
-            fetch=True,
-            include_tags=True,
-        )
-        if payload.get("check_ok") is True:
-            # Availability may have changed for every client; the retained attempt has not (#1818).
-            update_progress.notify_changed()
-        return JSONResponse(payload)
+        return JSONResponse(await asyncio.to_thread(_checked_payload))
     except Exception as exc:
         return json_exception(exc)
 
 
-def _respawn_workers_after_failed_update() -> None:
+def _respawn_workers_after_failed_update(expected_reason: str = "") -> None:
     """Revive workers when an update aborts after they were stopped (no restart follows)."""
     try:
         from supervisor.workers import ensure_worker_pool_started, open_repo_writer_admission_after_update_abort
 
-        if open_repo_writer_admission_after_update_abort():
+        if open_repo_writer_admission_after_update_abort(expected_reason):
             ensure_worker_pool_started(allow_disabled_restart=True)
     except Exception:
         log.warning("update_apply: failed to respawn workers after aborted update", exc_info=True)
@@ -487,39 +489,66 @@ async def _preflight_description(plan: dict) -> dict:
 
 
 async def api_update_description(request: Request) -> JSONResponse:
-    """The owner's Write/Rewrite: ONE ordinary Main task describes the named range.
-
-    The range must be the one the last check offered or the saved description's own; a
-    request whose task has not ended answers 409 with that task. The task is admitted with
-    its scheduled receipt like any host-started root, and runs on the ordinary Main route.
-    """
+    """Admit one Main writer. Write/Rewrite names its range and returns 409 for an unfinished writer.
+    Latest checks first and returns the outcome for the range it found."""
     body = await request_json_or(request, {})
     body = body if isinstance(body, dict) else {}
     mode = str(body.get("mode") or "")
     base_sha, target_sha = (str(body.get(name) or "").strip().lower() for name in ("base_sha", "target_sha"))
-    if mode not in ("write", "rewrite") or not base_sha or not target_sha:
-        return json_error("mode (write or rewrite), base_sha and target_sha are required.", 400)
+    named = mode in ("write", "rewrite") and base_sha and target_sha
+    if not named and (mode != "latest" or base_sha or target_sha):
+        return json_error("mode write or rewrite with base_sha and target_sha, or mode latest alone, is required.", 400)
     try:
-        from ouroboros.update_letter import RecordBusy, request_description
+        from ouroboros.update_letter import RecordBusy, RecordUnreadable, request_description
 
         try:
-            outcome = await asyncio.to_thread(request_description, mode, base_sha, target_sha,
-                                              admit=_admit_description_task)
+            if named:
+                payload, outcome = None, await asyncio.to_thread(request_description, mode, base_sha, target_sha,
+                                                                 admit=_admit_description_task)
+            else:
+                payload, outcome = await asyncio.to_thread(_describe_latest)
         except RecordBusy:
-            return json_error("The update description record is busy; nothing was requested.", 503)
+            return json_error("The update description record is busy; nothing was requested.", 503,
+                              reason="record_busy")
+        except RecordUnreadable as exc:
+            return json_error(f"{exc}; nothing was requested.", 503, reason="request_not_recorded")
         if outcome["outcome"] == "in_flight":
             return json_error("A description is already being written.", 409,
                               task_id=outcome["task_id"], task_status=outcome["status"])
         if outcome["outcome"] == "range_not_offered":
-            return json_error("This range is not the offered update or the saved description's range; "
+            return json_error("This range has no checked update, retained material or saved description; "
                               "check for updates first.", 409, legal_ranges=outcome["legal_ranges"])
+        if outcome["outcome"] == "range_unavailable":
+            return json_error("The check found an update, but could not identify two distinct revisions to describe.",
+                              409, reason="range_unavailable")
         if outcome["outcome"] == "refused":
+            if outcome["reason"] == "task_status_unknown":
+                return json_error(f"The existing writing task ({outcome['task_id']}) has unknown status; no new task was requested. "
+                                  "Check its status before asking again.", 503, reason="task_status_unknown",
+                                  task_id=outcome["task_id"], task_status="unknown")
+            if outcome["reason"] == "request_not_recorded":
+                return json_error("The description record is missing or changed; nothing was requested. "
+                                  "Check and describe again.", 503, reason="request_not_recorded")
             return json_error(f"The writing task was not accepted ({outcome['reason']}).", 503,
                               reason=outcome["reason"])
-        update_progress.notify_changed()
-        return JSONResponse({"status": "queued", "task_id": outcome["task_id"], "key": outcome["key"]})
+        if named and outcome["outcome"] == "queued":
+            update_progress.notify_changed()
+        answer = {"status": outcome["outcome"], **{name: outcome[name] for name in ("task_id", "key") if name in outcome}}
+        return JSONResponse(answer if named else {**answer, "update": payload, "checked_key": outcome["checked_key"]})
     except Exception as exc:
         return json_exception(exc)
+
+
+def _describe_latest() -> tuple[dict[str, Any], dict[str, Any]]:
+    """Check and describe: the check's payload and what ``update_letter.request_latest`` did with the range it found.
+    One worker thread runs both halves and tells every client, so a page closed meanwhile cancels only its wait."""
+    from ouroboros.update_letter import request_latest
+
+    payload = _checked_payload()
+    outcome = request_latest(payload, admit=_admit_description_task)
+    if outcome["outcome"] == "queued":
+        update_progress.notify_changed()
+    return payload, outcome
 
 
 def _admit_description_task(task_id: str, text: str, metadata: Dict[str, Any]) -> str:
@@ -692,6 +721,10 @@ def _stop_repo_writers(reason: str) -> list[str]:
         custody_blockers = [f"custody_ledger:{type(exc).__name__}: {exc}"]
     blockers = [f"service:{label}" for label in failed] + custody_blockers
     update_returns["quiesced"] = not blockers
+    if not blockers and reason != "manual_rollback":  # a helper started after the returns were named (#3192);
+        from supervisor.restart_retention import name_late_returns  # a stop that did not quiesce adds no names
+
+        name_late_returns(DRIVE_ROOT, restart_transaction_id)
     return blockers
 
 
@@ -722,7 +755,7 @@ def _fence_failure(blockers: list[str], stash_note: str = "") -> JSONResponse:
     )
 
 
-def _rollback_fenced_update(reason: str, error: str, **extra: Any) -> JSONResponse:
+def _rollback_fenced_update(reason: str, error: str, *, handoff=None, **extra: Any) -> JSONResponse:
     from supervisor.update_merge import (
         active_update_tx, mark_update_tx_gate_blocked, rollback_managed_update, write_update_tx, _rollback_target_unmet,
     )
@@ -737,6 +770,8 @@ def _rollback_fenced_update(reason: str, error: str, **extra: Any) -> JSONRespon
     update_progress.advance("rolling_back")
     ok, message = rollback_managed_update(reason)
     if ok:
+        if handoff is not None:
+            handoff.resume_inline(restored=True)
         _respawn_workers_after_failed_update()
         return JSONResponse(
             {"error": error, "rolled_back": not unapplied, "outcome": "not_applied" if unapplied else "rolled_back",
@@ -758,68 +793,66 @@ def _rollback_fenced_update(reason: str, error: str, **extra: Any) -> JSONRespon
     )
 
 
-def _abandon_replace_refused_before_tree(tx: Dict[str, Any], exc: BaseException) -> Dict[str, Any] | None:
-    """Abandon this replace as unapplied, as boot does, when Git refused its FIRST tree step for
-    the held index lock; ``None`` leaves the fenced rollback in charge of anything else.
-
-    Both facts are ``IndexLockRefusal.before_tree_effects`` (Git's own refusal on every attempt,
-    no earlier tree step); the live tx must still be this attempt and HEAD its base. The rescue
-    snapshot and keep branch made before the checkout stay and are reported by the caller.
-    """
+def _replace_refusal_response(tx: dict, failure: tuple[bool, str, bool] | Exception, payload: dict) -> JSONResponse | None:
+    """Only a producer's no-tree-effect proof can disarm this Replace without rollback."""
     import subprocess
-    from supervisor.git_ops import git_capture
+    from ouroboros.store_switch import SwitchIntentPending, UnappliedSwitch
     from supervisor.git_ops_reset import IndexLockRefusal, refusal_parts
-    from supervisor.update_merge import abandon_unapplied_replace, read_update_tx_strict, write_update_tx
+    from supervisor.update_merge import settle_replace_refusal
 
-    if not isinstance(exc, subprocess.CalledProcessError):
+    git_failure = None
+    if isinstance(failure, UnappliedSwitch):
+        before, cause, detail = True, "pre_checkout_refused", failure.message
+    elif isinstance(failure, SwitchIntentPending):  # refused before its write; the earlier intent stays its door's
+        before, cause, detail = True, "pre_checkout_refused", f"switch refused: {failure}"
+    elif isinstance(failure, subprocess.CalledProcessError):
+        cmd, detail = refusal_parts(failure)
+        before = isinstance(failure, IndexLockRefusal) and failure.before_tree_effects
+        cause = "index_lock_refused"
+        git_failure = {"cmd": cmd, "stderr": detail, "returncode": failure.returncode, "before_tree_effects": before}
+    else:
         return None
-    status, live = read_update_tx_strict()
-    if status != "valid" or live.get("phase") != "applying_replace" or live.get("attempt_id") != tx.get("attempt_id"):
-        return None
-    cmd, detail = refusal_parts(exc)
-    before = isinstance(exc, IndexLockRefusal) and exc.before_tree_effects
-    live["git_failure"] = {"cmd": cmd, "stderr": detail, "returncode": exc.returncode, "before_tree_effects": before}
-    write_update_tx(live)
-    if not before:
-        return None
-    rc_h, head, _error = git_capture(["git", "rev-parse", "--verify", "HEAD"])
-    if rc_h != 0 or not head or head != str(live.get("pre_update_sha") or ""):
-        return None
-    return abandon_unapplied_replace(head, cause="index_lock_refused", attempt_id=str(live["attempt_id"]),
-                                     cmd=cmd, stderr=detail)
+    try:
+        result = settle_replace_refusal(tx, before_tree_effects=before, cause=cause, detail=detail, git_failure=git_failure)
+        if result is None:
+            return None
+        if not result.get("abandoned"):
+            raise RuntimeError(result.get("reason") or "could not disarm the replacement")
+    except Exception as exc:
+        if not before:
+            raise
+        # Even failed custody cleanup cannot justify a destructive rollback of untouched local files.
+        return JSONResponse({**payload, "error": str(exc), "rolled_back": False, "restart_required": True}, status_code=500)
+    _respawn_workers_after_failed_update("managed_update:replace_recovery")
+    if git_failure:
+        detail = f"Git refused its first checkout step: {detail}"
+    return JSONResponse({**payload, "error": f"the update was not applied: {detail}", "outcome": "not_applied",
+                         "reason": "replace_not_applied" if git_failure else "replace_checkout_refused",
+                         "abandoned": True, "rolled_back": False}, status_code=409)
 
 
-def _restart_response(request: Request, *, strategy: str, plan: dict, keep_branch: str = "") -> JSONResponse:
+def _restart_response(request: Request, *, strategy: str, plan: dict, keep_branch: str = "", handoff=None) -> JSONResponse:
+    details = {"strategy": strategy, "merge_plan": plan, **({"keep_branch": keep_branch} if keep_branch else {})}
+    restart_error = "restart callback is unavailable"
     try:
         restarting = _request_restart(request)
     except Exception as exc:
         log.warning("managed update restart request failed", exc_info=True)
         restarting = False
         restart_error = f"{type(exc).__name__}: {exc}"
-    else:
-        restart_error = "restart callback is unavailable" if not restarting else ""
-    if not restarting:
-        try:
-            from ouroboros.delegate_recovery import PLANNED_RESTART_TRANSACTION_ENV
-            import os
+    if restarting:
+        update_progress.advance("restart_requested")
+        return JSONResponse({"status": "ok", "restarting": True, **details})
+    if handoff is not None:
+        handoff.resume_inline()
+    try:
+        import os
+        from ouroboros.delegate_recovery import PLANNED_RESTART_TRANSACTION_ENV
 
-            os.environ.pop(PLANNED_RESTART_TRANSACTION_ENV, None)
-        except Exception:
-            log.warning("failed to disarm managed update restart transaction", exc_info=True)
-        return JSONResponse(
-            {
-                "status": "restart_required",
-                "error": restart_error,
-                "strategy": strategy,
-                "merge_plan": plan,
-                **({"keep_branch": keep_branch} if keep_branch else {}),
-            }
-        )
-    update_progress.advance("restart_requested")
-    return JSONResponse(
-        {"status": "ok", "restarting": True, "strategy": strategy, "merge_plan": plan,
-         **({"keep_branch": keep_branch} if keep_branch else {})}
-    )
+        os.environ.pop(PLANNED_RESTART_TRANSACTION_ENV, None)
+    except Exception:
+        log.warning("failed to disarm managed update restart transaction", exc_info=True)
+    return JSONResponse({"status": "restart_required", "error": restart_error, **details})
 
 
 def _stash_local_work_fenced(
@@ -934,21 +967,16 @@ def _assisted_update_pays() -> bool:
     (a root task, opening on Main) or a seat of the commit-review wave it asks for. The API rows of the
     review pool are answered at the global axis by ``review_wave_admission`` (the reservation's own rule);
     session rows ride subscriptions. An unknown answer pays; every send still meets its reservation."""
-    from ouroboros.review_execution import ReviewRouteKind
-    from ouroboros.reviewer_slot_config import review_pool_slots
-    from ouroboros.tools.review_helpers import REVIEW_PROMPT_TOKEN_BUDGET
-    from ouroboros.tools.review_multi_model import _review_output_budget
+    from ouroboros.tools.review_admission import managed_update_wave_inputs
     from ouroboros.usage_admission import review_wave_admission
     from supervisor import state
     from supervisor.worker_assignment import needs_paid_admission
 
     if needs_paid_admission({"metadata": {}}):
         return True
-    models = [row.model for row in review_pool_slots() if row.model
-              and str(getattr(row.route, "value", row.route) or "") != ReviewRouteKind.AGENT_SESSION.value]
-    return bool(models) and review_wave_admission(
-        drive_root=state.DRIVE_ROOT, root_task_id="managed-update-admission", models=models,
-        prompt_chars=int(REVIEW_PROMPT_TOKEN_BUDGET) * 4, max_completion_tokens=int(_review_output_budget()),
+    wave = managed_update_wave_inputs()
+    return bool(wave["models"]) and review_wave_admission(
+        **wave, drive_root=state.DRIVE_ROOT,
         global_limit_usd=float(state.TOTAL_BUDGET_LIMIT or 0.0)).get("fits") is not True
 
 
@@ -1237,15 +1265,16 @@ def _apply_smart_update_fenced(
         blockers = _quiesce_repo_writers("smart")
         if blockers:
             return _fence_failure(blockers)
-        # Stash-first (Q9): the owner's dirty + untracked work moves to a stash
-        # BEFORE the authoritative replan, so the final plan — conflict inventory
-        # and lane choice included — describes the exact clean tree the merge
-        # will actually run on.
-        from supervisor.git_ops import BRANCH_DEV as _branch_dev
+        from ouroboros.gateway.history_reader import reader
+        from supervisor.git_ops import BRANCH_DEV, DRIVE_ROOT
 
+        if blocked := reader.retire_for_checkout(DRIVE_ROOT):
+            _respawn_workers_after_failed_update()  # the pool stopped; no checkout ran
+            return _fence_failure([blocked])
+        # Q9: stash first so the replan's lane and conflicts describe the exact clean tree.
         update_progress.advance("preparing")
         tx, stash_failure = _stash_local_work_fenced(
-            branch=_branch_dev,
+            branch=BRANCH_DEV,
             base_sha=expected_base_sha,
             target_sha=expected_target_sha,
             plan=plan,
@@ -1339,7 +1368,7 @@ def _apply_replace_recovery_fenced(
 ) -> JSONResponse:
     import uuid
 
-    from ouroboros.store_switch import switch_or_reset
+    from ouroboros.store_switch import HistoryHandoff, switch_or_reset
     from supervisor.git_ops import (
         BRANCH_DEV,
         DRIVE_ROOT,
@@ -1373,6 +1402,7 @@ def _apply_replace_recovery_fenced(
         lock_fh = acquire_update_lock()
     except RuntimeError as exc:
         return JSONResponse({"error": str(exc)}, status_code=409)
+    handoff = HistoryHandoff()
     try:
         if active_update_tx():
             return JSONResponse({"error": "a managed update is already in progress"}, status_code=409)
@@ -1421,30 +1451,23 @@ def _apply_replace_recovery_fenced(
         try:
             update_progress.advance("applying")
             # A target without the store: the switch intent, the checkout moves at the restart exit
-            # (store_switch); its smoke is the post-boot one the pending transaction already runs.
-            checkout_ok, checkout_msg, deferred = switch_or_reset(
+            # (store_switch); its smoke is the post-boot one the pending transaction already runs. The intent names
+            # this attempt, so only the seam's refusal of THIS intent abandons it at the next boot (update_merge).
+            checkout = switch_or_reset(
                 DRIVE_ROOT, REPO_DIR, target_sha=expected_target_sha, target_ref=str(tx["target_ref"]),
                 reason="ui_update_apply", door="update_replace",
-                reset=lambda: checkout_and_reset(BRANCH_DEV, reason="ui_update_apply", unsynced_policy="rescue_and_reset"))
+                reset=lambda: checkout_and_reset(BRANCH_DEV, reason="ui_update_apply", unsynced_policy="rescue_and_reset"),
+                handoff=handoff, attempt_id=tx["attempt_id"])
         except Exception as exc:
-            from supervisor.git_ops_reset import refusal_parts, refusal_text
+            from supervisor.git_ops_reset import refusal_text
 
-            abandoned = _abandon_replace_refused_before_tree(tx, exc)
-            if abandoned is None:
-                return _rollback_fenced_update(
-                    "replace_checkout_exception", f"recovery checkout failed: {refusal_text(exc)}", **payload
-                )
-            if not abandoned.get("abandoned"):  # its cleanup failed: the tx holds, as at boot
-                return JSONResponse({"error": abandoned.get("reason"), "rolled_back": False,
-                                     "restart_required": True, **payload}, status_code=500)
-            _respawn_workers_after_failed_update()
-            return JSONResponse({
-                "error": f"the update was not applied: Git refused its first checkout step: {refusal_parts(exc)[1]}",
-                "reason": "replace_not_applied", "abandoned": True, "rolled_back": False, **payload,
-            }, status_code=409)
+            return _replace_refusal_response(tx, exc, payload) or _rollback_fenced_update(
+                "replace_checkout_exception", f"recovery checkout failed: {refusal_text(exc)}", handoff=handoff, **payload
+            )
+        checkout_ok, checkout_msg, deferred = checkout
         if not checkout_ok:
-            return _rollback_fenced_update(
-                "replace_checkout_failed", f"recovery checkout failed: {checkout_msg}", **payload
+            return _replace_refusal_response(tx, checkout, payload) or _rollback_fenced_update(
+                "replace_checkout_failed", f"recovery checkout failed: {checkout_msg}", handoff=handoff, **payload
             )
         tx["phase"] = "pending_boot_smoke"
         write_update_tx(tx)
@@ -1453,17 +1476,17 @@ def _apply_replace_recovery_fenced(
             smoke = update_restart_smoke()
             if not smoke.get("ok"):
                 return _rollback_fenced_update(
-                    "replace_pre_restart_smoke_failed", "pre-restart smoke failed", smoke=smoke
+                    "replace_pre_restart_smoke_failed", "pre-restart smoke failed", handoff=handoff, smoke=smoke
                 )
             tx["pre_restart_smoke"] = "passed"
             write_update_tx(tx)
-        return _restart_response(request, strategy="replace", plan=plan2, keep_branch=str(payload.get("keep_branch") or ""))
+        return _restart_response(request, strategy="replace", plan=plan2,
+                                 keep_branch=str(payload.get("keep_branch") or ""), handoff=handoff)
     except Exception as exc:
         log.error("managed replace recovery failed after writer fence", exc_info=True)
         if active_update_tx():
             return _rollback_fenced_update(
-                "replace_update_exception",
-                f"managed recovery failed: {type(exc).__name__}: {exc}",
+                "replace_update_exception", f"managed recovery failed: {type(exc).__name__}: {exc}", handoff=handoff,
             )
         _respawn_workers_after_failed_update()
         return json_exception(exc, 500)  # recorded once above, with its stack

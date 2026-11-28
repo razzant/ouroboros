@@ -11,7 +11,7 @@ import { bindModelChooser, matchingModelOptions, modelChooserHtml, modelOptions,
 import { createModelList } from '../modules/model_list.js';
 import { createModelRolesEditor } from '../modules/model_roles.js';
 import { applyPayload, CODE_PREFIX, setMissTransport } from '../modules/i18n.js';
-import { catalogModelOptions, priceWords, routeModelInputHtml } from '../modules/route_editor_primitives.js';
+import { cacheWriteWords, catalogModelOptions, modelPriceWords, priceWords, routeModelInputHtml, withoutPrice } from '../modules/route_editor_primitives.js';
 import { ElementStub } from './chat_dom_fixture.js';
 import { appendHtml, domDouble } from './dom_double.js';
 
@@ -88,22 +88,29 @@ test('the Settings chooser shows the price beside the name, never in it: not in 
     assert.deepEqual(matchingModelOptions(items, '4').map((item) => item.value), ['vendor/y']);
 
     // The bound chooser reads its options back from its own markup, as a page does.
-    const { doc } = domDouble();
+    const { doc } = domDouble({ parseHtml: true });
     appendHtml(doc.body, html);
     const input = doc.body.querySelector('[data-model-chooser]');
     const list = doc.getElementById('models');
     const dispose = bindModelChooser(input);
-    const typed = (text) => { input.value = text; input.emit('input'); return list.innerHTML; };
-    assert.doesNotMatch(typed('4'), /vendor\/x/, 'a figure of the price finds no model');
-    assert.match(typed('4'), /data-model-value="vendor\/y"/);
-    assert.match(typed('model'), priced('$4 in / $20 out'));
+    const typed = (text) => { input.value = text; input.emit('input'); };
+    const option = (id) => list.querySelector(`[data-model-value="${id}"]`);
+    typed('4');
+    assert.equal(option('vendor/x'), null, 'a figure of the price finds no model');
+    assert.equal(option('vendor/y').textContent, 'Model 4o');
+    typed('model');
+    assert.equal(option('vendor/x').querySelector('.ui-model-option-name').textContent, 'Model X');
+    assert.equal(option('vendor/x').querySelector('.ui-model-option-meta').textContent, '$4 in / $20 out');
     // A catalog refresh repaints from new markup: its price, the same name.
     const desired = appendHtml(doc.createElement('div'), modelChooserHtml('aria-label="Main"', '', 'models',
         [{ ...items[0], meta: '$5 in / $25 out' }, items[1]]));
     updateModelChooserOptions(doc.body, desired);
-    assert.match(list.innerHTML, priced('$5 in / $25 out'));
-    assert.match(list.innerHTML, /aria-selected="false">Model 4o<\/div>/);
-    assert.doesNotMatch(typed('25'), /vendor\/x/);
+    assert.equal(option('vendor/x').querySelector('.ui-model-option-name').textContent, 'Model X');
+    assert.equal(option('vendor/x').querySelector('.ui-model-option-meta').textContent, '$5 in / $25 out');
+    assert.equal(option('vendor/y').textContent, 'Model 4o');
+    assert.equal(option('vendor/y').querySelector('.ui-model-option-meta'), null);
+    typed('25');
+    assert.equal(option('vendor/x'), null);
     dispose();
 });
 
@@ -117,12 +124,12 @@ test('under a role: an OpenRouter model says its price per 1M tokens; every othe
     const sources = [{ id: 'codex', label: 'Codex', credentialHarness: 'codex' }];
     const codex = { provider_id: 'claudexor', source_id: 'codex', id: 'gpt-6-astra', name: 'gpt-6-astra', value: 'claudexor::codex=gpt-6-astra' };
     const editor = createModelRolesEditor({ hostId: 'roles', doc, showContext: false, store: { snapshot: {}, accountsKnown: false },
-        catalogFetch: async () => ({ items: [codex], model_sources: sources }) });
+        catalogFetch: async () => ({ items: [{ ...codex, max_context_window: 400000 }], model_sources: sources }) });
     editor.load({ OPENROUTER_API_KEY: 'k', OPENAI_API_KEY: 'k', OUROBOROS_MODEL: OPUS.value,
         OUROBOROS_MODEL_LIGHT: codex.value, OUROBOROS_MODEL_CONSCIOUSNESS: 'x-ai/grok-4.7',
         OUROBOROS_MODEL_FALLBACKS: `openai::gpt-6, openrouter@gone::${OPUS.value}` }, contract);
     editor.adoptCatalog({ model_sources: sources, items: [OPUS, codex,
-        { provider_id: 'openrouter', id: 'x-ai/grok-4.7', value: 'x-ai/grok-4.7', name: 'xAI: Grok 4.7' },
+        { provider_id: 'openrouter', id: 'x-ai/grok-4.7', value: 'x-ai/grok-4.7', name: 'xAI: Grok 4.7', context_window: 2000000 },
         // OpenRouter lists the very id the direct key below names, with a price; the key's own row states none.
         { provider_id: 'openrouter', id: 'gpt-6', value: 'gpt-6', name: 'gpt-6', price: { input: 1.25, output: 10 } },
         { provider_id: 'openai', id: 'gpt-6', value: 'openai::gpt-6', name: 'gpt-6' },
@@ -131,15 +138,81 @@ test('under a role: an OpenRouter model says its price per 1M tokens; every othe
     const said = (group) => host.querySelectorAll(`[data-model-role-group="${group}"] [data-model-role-status]`)
         .map((node) => node.textContent);
     assert.deepEqual(said('main'), ['$4 in / $20 out per 1M tokens']);
-    assert.deepEqual(said('light'), ['Uses your subscription. No API key required.']);
+    assert.deepEqual(said('light'), ['Uses your subscription. No API key required. 400K window.'], 'the window its account\'s catalog states');
     assert.deepEqual(said('vision'), ['Uses Main.']);
     assert.deepEqual(said('safety'), ['Uses Light.']);
-    assert.deepEqual(said('consciousness'), ['Price unknown'], 'an OpenRouter model whose catalog states no price');
+    assert.deepEqual(said('consciousness'), ['Price unknown · 2M window'],
+        'an OpenRouter model whose catalog states no price; the window its catalog publishes stands beside it');
+    // A window is said beside how the model is paid, never invented: the catalog's, in the model list's words.
+    editor.adoptCatalog({ model_sources: sources, items: [{ ...OPUS, context_window: 1000000 }, codex] });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(said('main'), ['$4 in / $20 out per 1M tokens · 1M window']);
+    assert.deepEqual(said('safety'), ['Uses Light.'], 'an empty slot names what it follows, no window of its own');
     const [direct, gone] = said('fallback');
     assert.equal(direct, 'Price unknown', 'a direct key names no price of its own, though OpenRouter prices the same id');
     assert.match(gone, /Accounts/, 'a key that cannot send says so first');
     assert.doesNotMatch(gone, /\$/);
+    editor.adoptSources({ read_state: 'transport', errors: [{ error: 'Engine offline' }], model_sources: sources });
+    assert.deepEqual(said('main'), ['Subscription sources could not be read. $4 in / $20 out per 1M tokens · 1M window']);
+    editor.adoptSources({ read_state: 'ok', errors: [], model_sources: sources });
+    assert.deepEqual(said('main'), ['$4 in / $20 out per 1M tokens · 1M window']);
     editor.destroy();
+});
+
+test('a DeepSeek row its published entry prices only for text off-peak in USD says that condition, never a figure; Vision says Price unknown', async () => {
+    assert.equal(modelPriceWords({ price_condition: 'off_peak_usd' }), 'Estimated for text, off-peak · USD only');
+    assert.equal(modelPriceWords(withoutPrice({ price_condition: 'off_peak_usd' }, { media: true })), '', 'a role sending images: none');
+    assert.equal(modelPriceWords({ price: { input: 4, output: 20 }, price_condition: 'off_peak_usd' }, { unit: true }),
+        '$4 in / $20 out per 1M tokens', 'a published figure is said as before');
+    assert.equal(modelPriceWords({ price_condition: 'surge' }), '', 'a condition this client does not know is no price');
+    assert.equal(modelPriceWords(null), '');
+    const { contract } = JSON.parse(readFileSync(new URL('./fixtures/onboarding_bootstrap.json', import.meta.url), 'utf8'));
+    const { doc } = domDouble();
+    const host = doc.createElement('div');
+    host.id = 'roles';
+    doc.body.append(host);
+    Object.defineProperty(host, 'innerHTML', { set(html) { host.replaceChildren(); appendHtml(host, html); }, get: () => '' });
+    const editor = createModelRolesEditor({ hostId: 'roles', doc, showContext: false, store: { snapshot: {}, accountsKnown: false },
+        catalogFetch: async () => ({ items: [], model_sources: [] }) });
+    editor.load({ DEEPSEEK_API_KEY: 'k', OUROBOROS_MODEL: 'deepseek::deepseek-v4-pro', OUROBOROS_MODEL_LIGHT: 'deepseek::deepseek-chat',
+        OUROBOROS_MODEL_VISION: 'deepseek::deepseek-v4-pro' }, contract);
+    editor.adoptCatalog({ model_sources: [], items: [
+        { provider_id: 'deepseek', id: 'deepseek-v4-pro', value: 'deepseek::deepseek-v4-pro', name: 'deepseek-v4-pro',
+            price_condition: 'off_peak_usd', context_window: 1000000 },
+        { provider_id: 'deepseek', id: 'deepseek-chat', value: 'deepseek::deepseek-chat', name: 'deepseek-chat' }] });
+    await new Promise((resolve) => setImmediate(resolve));
+    const said = (group) => host.querySelectorAll(`[data-model-role-group="${group}"] [data-model-role-status]`)
+        .map((node) => node.textContent);
+    assert.deepEqual(said('main'), ['Estimated for text, off-peak · USD only · 1M window']);
+    assert.deepEqual(said('vision'), ['Price unknown · 1M window'], 'its calls carry images the text tariff never prices');
+    assert.deepEqual(said('light'), ['Price unknown'], 'a retired entry stays unknown');
+    editor.destroy();
+});
+
+test('every list of models says a conditional price the role line says, and drops it where the price is not the one paid', async () => {
+    const pro = { provider_id: 'deepseek', id: 'deepseek-v4-pro', value: 'deepseek::deepseek-v4-pro', name: 'deepseek-v4-pro',
+        price_condition: 'off_peak_usd' };
+    const said = 'Estimated for text, off-peak · USD only';
+    // Settings' suggestions (Models, Agents, the wizard); a Fast/Flex row and Vision drop the condition with the price.
+    assert.equal(catalogModelOptions([pro])[0].meta, said);
+    assert.equal(catalogModelOptions([withoutPrice(pro, { tiered: true })])[0].meta, undefined);
+    assert.equal(catalogModelOptions([withoutPrice(pro, { media: true })])[0].meta, undefined);
+    assert.deepEqual(withoutPrice({ ...OPUS }, { media: true }), OPUS, 'figures stay for Vision; only a text condition goes');
+    assert.deepEqual(withoutPrice(OPUS, { tiered: true }), { ...OPUS, price: null, price_condition: '' });
+    assert.equal(catalogModelOptions([pro, { ...pro, price_condition: '' }])[0].meta, undefined, 'records that disagree: none');
+    // The composer's capsule and the work card's list (buildModelIndex → describeRoute).
+    const index = (options = {}) => buildModelIndex({ catalog: { items: [pro] }, ...options });
+    assert.equal(describeRoute(index(), { model: pro.value }).price, said);
+    for (const tier of ['fast', 'economy', 'ultrafast']) {
+        assert.equal(describeRoute(index(), { model: pro.value }, { tier }).price, '', `a context on ${tier}`);
+    }
+    assert.equal(describeRoute(index(), { model: pro.value }, { tier: 'standard' }).price, said, 'Standard pays it');
+    const split = buildModelIndex({ catalog: { items: [pro, { ...pro, price_condition: 'surge' }] } });
+    assert.equal(describeRoute(split, { model: pro.value }).price, '', 'a row whose records disagree states no condition');
+    // A place's or a circle's Model field.
+    const { modelSuggestions } = await import('../modules/place_sheet.js');
+    assert.equal(modelSuggestions({ items: [pro] }, { tierPriced: false })[0].meta, said);
+    assert.equal(modelSuggestions({ items: [pro] }, { tierPriced: true })[0].meta, undefined);
 });
 
 test('in the composer list a priced model says its price where "paid by key" stood; other rows read as before', () => {
@@ -150,11 +223,13 @@ test('in the composer list a priced model says its price where "paid by key" sto
     assert.equal(describeRoute(index, { model: OPUS.value }).price, '$4 in / $20 out');
     assert.equal(describeRoute(index, { model: 'openai::gpt-6' }).price, '', 'a direct key states no price');
     assert.equal(describeRoute(index, { model: 'z-ai/glm-5.3' }).facts, 'OpenRouter · paid by key');
-    const markup = (query) => {
+    const markup = (query, { mainRow = 'follow', open = false, recents = [] } = {}) => {
         const [el, input] = [new ElementStub('div'), new ElementStub('input')];
-        const list = createModelList({ el, input, id: 'models', store: { index: () => index, status: () => ({ read: true }) },
-            main: () => ({ model: OPUS.value, use_local: false }), current: () => null, recents: () => [], onRoute() {} });
+        const list = createModelList({ el, input, id: 'models', store: { index: () => index, status: () => ({ read: true }), pins: () => [], isPinned: () => false },
+            main: () => ({ model: OPUS.value, use_local: false }), current: () => null, recents: () => recents, mainRow, onRoute() {} });
         list.paint();
+        // A press on `All sources` opens the fold: each source is a row of its own.
+        if (open) for (const listener of el.listeners.get('click') || []) listener({ target: { closest: (selector) => (selector === '.chat-model-row' ? { dataset: { row: 'sources' } } : null) } });
         input.value = query;
         for (const listener of input.listeners.get('input') || []) listener();
         list.destroy();
@@ -168,9 +243,13 @@ test('in the composer list a priced model says its price where "paid by key" sto
         'route|z-ai/glm-5.3': 'OpenRouter · paid by key',
         'route|openai::gpt-6': 'OpenAI · paid by key',
     });
-    // Main's own row and the source rows: the price stands with a model, a source still says how it is paid.
-    assert.deepEqual(markup(''), {
-        [`route|${OPUS.value}`]: 'OpenRouter · $4 in / $20 out',
+    // The price stands with a model (a composer's list has no Main row: the model in force leads its recents); a work's
+    // Main row says what it follows; the sources fold under one row and, opened, each still says how it is paid.
+    assert.deepEqual(markup('', { mainRow: false, recents: [{ model: OPUS.value, use_local: false }] }),
+        { [`route|${OPUS.value}`]: 'OpenRouter · $4 in / $20 out', sources: 'OpenRouter, OpenAI' });
+    assert.deepEqual(markup('', { open: true }), {
+        main: 'Follows Main · claude-opus-5.5',
+        sources: 'OpenRouter, OpenAI',
         'source:openrouter': '3 models · paid by key',
         'source:openai': '1 model · paid by key',
     });
@@ -179,7 +258,7 @@ test('in the composer list a priced model says its price where "paid by key" sto
 
 test('one rule decides where a processing tier prices the call instead of the catalog', async () => {
     const { tierPriced } = await import('../modules/route_editor_primitives.js');
-    assert.deepEqual(['', 'standard', 'fast', 'economy', undefined].map(tierPriced), [false, false, true, true, false]);
+    assert.deepEqual(['', 'standard', 'fast', 'economy', 'ultrafast', undefined].map(tierPriced), [false, false, true, true, true, false]);
 });
 
 test('the Agents chooser of an OpenRouter row shows the price too; a direct key reads as before', () => {
@@ -202,7 +281,7 @@ test('in the composer list two catalog rows of one model that disagree on its pr
 // The Settings role editor over one OpenRouter Main, as a page builds it; `settings` adds processing preferences.
 async function mainRole(settings = {}) {
     const { contract } = JSON.parse(readFileSync(new URL('./fixtures/onboarding_bootstrap.json', import.meta.url), 'utf8'));
-    const { doc } = domDouble();
+    const { doc } = domDouble({ parseHtml: true });
     const host = doc.createElement('div');
     host.id = 'roles';
     doc.body.append(host);
@@ -216,7 +295,7 @@ async function mainRole(settings = {}) {
     const status = host.querySelector('[data-model-role-group="main"] [data-model-role-status]');
     const input = host.querySelector('[data-model-role-group="main"] [data-model-role-model]');
     input.emit('click');  // opens the chooser without changing the role: it paints its suggestions
-    const suggestions = doc.getElementById(input.getAttribute('aria-controls')).innerHTML;
+    const suggestions = doc.getElementById(input.getAttribute('aria-controls'));
     return { editor, status, suggestions, input, host };
 }
 
@@ -225,7 +304,7 @@ test('a role on Fast or Economy names no catalog price: its tier is priced by it
         const { editor, status, suggestions, input } = await mainRole(settings);
         assert.equal(status.textContent, '$4 in / $20 out per 1M tokens', JSON.stringify(settings));
         assert.equal(status.dataset.i18nFmt, 'model price', 'composed words: the overlay leaves them alone');
-        assert.match(suggestions, /ui-model-option-meta/);
+        assert.equal(suggestions.querySelector('.ui-model-option-meta').textContent, '$4 in / $20 out');
         input.value = '';
         input.emit('input');  // the role loses its model: the line is a sentence again, which the overlay reads
         assert.equal(status.textContent, 'Choose a model to continue.');
@@ -237,8 +316,8 @@ test('a role on Fast or Economy names no catalog price: its tier is priced by it
         const { editor, status, suggestions } = await mainRole(settings);
         assert.equal(status.textContent, 'Price unknown', JSON.stringify(settings));
         assert.equal(status.dataset.i18nFmt, undefined, 'no composed price: the overlay reads the line again');
-        assert.match(suggestions, /data-model-value="anthropic\/claude-opus-5\.5"/, 'the model is still offered');
-        assert.doesNotMatch(suggestions, /ui-model-option-meta/);
+        assert.ok([...suggestions.querySelectorAll('[data-model-value]')].some(row => row.dataset.modelValue === OPUS.value), 'the model is still offered');
+        assert.equal(suggestions.querySelector('.ui-model-option-meta'), null);
         editor.destroy();
     }
 });
@@ -300,6 +379,22 @@ test('the capsule strip and the Change Main sheet say the price where "paid by k
     assert.equal(routeFacts(said), 'OpenRouter · $4 in / $20 out');
     assert.equal(said.facts, 'OpenRouter · $4 in / $20 out');
     assert.equal(routeFacts(describeRoute(index, { model: 'z-ai/glm-5.3' })), 'OpenRouter · paid by key');
+    // The sheet's cache-write price (composer_model.test.js) is the catalog's own figure for the install's cache tier
+    // (`price.cache_write`, chosen and stamped with its tier by the server): said as stated, never derived from the
+    // input price, and not said where the catalog states none, where the figure would print as zero, where the settings
+    // name another tier than the figure's (or none), or where another processing tier prices the call.
+    assert.equal(said.cacheWrite, '');
+    const cached = { ...OPUS, price: { ...OPUS.price, cache_write: 6.4, cache_write_ttl: '1h' } };
+    const sheet = (options, tier = '') => describeRoute(buildModelIndex({ catalog: { items: [cached] }, ...options }), { model: OPUS.value },
+        { tier }).cacheWrite;
+    assert.equal(sheet({ cacheTier: '1h' }), '', 'without a requested tier, the workspace may apply another rate');
+    assert.equal(sheet({ cacheTier: '1h' }, 'standard'), 'Cache write: $6.40 per 1M tokens.');
+    assert.deepEqual([sheet({ cacheTier: '5m' }, 'standard'), sheet({ cacheTier: 'default' }, 'standard'), sheet({}, 'standard'), sheet({ cacheTier: '1h' }, 'fast'),
+        sheet({ cacheTier: '1h' }, 'economy'), sheet({ cacheTier: '1h' }, 'ultrafast')], ['', '', '', '', '', '']);
+    for (const none of [undefined, {}, { cache_write: 0, cache_write_ttl: '1h' }, { cache_write: 0.00001, cache_write_ttl: '1h' },
+        { cache_write: -1, cache_write_ttl: '1h' }, { cache_write: '6.4', cache_write_ttl: '1h' }, { cache_write: 6.4 }]) {
+        assert.equal(cacheWriteWords(none, '1h'), '', JSON.stringify(none));
+    }
 });
 
 test('a stale account pin left from a subscription never hides an OpenRouter role price', async () => {
@@ -331,35 +426,262 @@ test('a language change says the price under a role again, in the new language',
     }
 });
 
-test('the Agents editor paints again for another language: its prices are composed words', async () => {
+test('the Agents editor paints again for another language, and for its dictionary arriving: its prices are composed words', async () => {
     const { availableSubagentsRenderSignature } = await import('../modules/subagents_settings.js');
     const state = { loaded: true, setting: { items: [] } };
-    const english = availableSubagentsRenderSignature(state, 0);
-    applyPayload({ language: 'ru', english: false, revision: 61, entries: {} });
+    const paint = () => availableSubagentsRenderSignature(state, 0);
+    applyPayload({ language: '', english: true, revision: 60, entries: {} });
+    const english = paint();
     try {
-        assert.notEqual(availableSubagentsRenderSignature(state, 0), english);
+        applyPayload({ language: 'ru', english: false, revision: 60, entries: {} });
+        const bare = paint();
+        assert.notEqual(bare, english, 'another language');
+        // The same language, its dictionary read again (a later revision): the composed words may read differently.
+        applyPayload({ language: 'ru', english: false, revision: 61, entries: {
+            '{input} in / {output} out per 1M tokens': { text: '{input} вход / {output} выход за 1 млн токенов' } } });
+        assert.notEqual(paint(), bare, 'the dictionary arrived');
     } finally {
-        applyPayload({ language: '', english: true, revision: 62, entries: {} });
+        applyPayload({ language: '', english: true, revision: 60, entries: {} });
     }
-    assert.equal(availableSubagentsRenderSignature(state, 0), english);
+    assert.equal(paint(), english, 'the same language and dictionary: nothing to paint again');
 });
 
-test('while Main or the default tier is on Fast or Economy the composer list names no catalog price; on Standard it does', async () => {
-    assert.equal(describeRoute(buildModelIndex({ catalog: { items: [OPUS] }, tierPriced: true }), { model: OPUS.value }).price, '');
+test('where a row\'s context runs on Fast, Ultrafast or Economy the composer list names no catalog price; on Standard it does', async () => {
+    // The catalog's price is Standard's: the context's tier decides (model_list.js asks it per row, `tierOf`).
+    const index = buildModelIndex({ catalog: { items: [OPUS] } });
+    const price = (tier) => describeRoute(index, { model: OPUS.value }, { tier }).price;
+    assert.deepEqual(['', 'standard', 'fast', 'ultrafast', 'economy'].map(price), ['Catalog rate · $4 in / $20 out', '$4 in / $20 out', '', '', '']);
     const { createModelCatalogStore } = await import('../modules/model_catalog_store.js');
-    const shown = async (settings) => {
+    const read = async (settings) => {
         const store = createModelCatalogStore({ readCatalog: async () => ({ items: [OPUS] }), readPreferences: async () => ({}),
             readSettings: async () => settings });
         await store.read();
         await store.readConnections();
-        return describeRoute(store.index(), { model: OPUS.value }).price;
+        return { kept: describeRoute(store.index(), { model: OPUS.value }).price, main: store.tierPriced('main'), lead: store.tierPriced('lead') };
     };
-    assert.equal(await shown({}), '$4 in / $20 out');
-    assert.equal(await shown({ OUROBOROS_PROCESSING_PREFERENCE: 'standard' }), '$4 in / $20 out');
-    assert.equal(await shown({ OUROBOROS_PROCESSING_PREFERENCE: 'fast' }), '');
-    assert.equal(await shown({ OUROBOROS_MODEL_PROCESSING_PREFERENCES: '{"main":"economy"}' }), '');
-    // The list serves Main and its rooms alike: a room's new work, a lead, would pay the default tier's price.
-    assert.equal(await shown({ OUROBOROS_PROCESSING_PREFERENCE: 'fast', OUROBOROS_MODEL_PROCESSING_PREFERENCES: { main: 'standard' } }), '');
+    // The window's index keeps the price whatever the tiers; the tiers say where a role pays another tier's.
+    assert.deepEqual(await read({}), { kept: '$4 in / $20 out', main: false, lead: false });
+    assert.deepEqual(await read({ OUROBOROS_PROCESSING_PREFERENCE: 'standard' }), { kept: '$4 in / $20 out', main: false, lead: false });
+    assert.deepEqual(await read({ OUROBOROS_PROCESSING_PREFERENCE: 'fast' }), { kept: '$4 in / $20 out', main: true, lead: true });
+    assert.deepEqual(await read({ OUROBOROS_MODEL_PROCESSING_PREFERENCES: '{"main":"economy"}' }), { kept: '$4 in / $20 out', main: true, lead: false });
+    // A room's new work, a lead, pays the default tier's price whatever Main's own one is.
+    assert.deepEqual(await read({ OUROBOROS_PROCESSING_PREFERENCE: 'fast', OUROBOROS_MODEL_PROCESSING_PREFERENCES: { main: 'standard' } }),
+        { kept: '$4 in / $20 out', main: false, lead: true });
+});
+
+test('a local role says the local model\'s window, never the window of a cloud id its slot still holds', async () => {
+    const wide = { ...OPUS, context_window: 1000000 };
+    const local = { provider_id: 'local', id: 'qwen.gguf', value: 'qwen.gguf (local)', name: 'qwen.gguf', use_local: true, context_window: 64000 };
+    const said = async (settings, items) => {
+        const { editor, host } = await mainRole(settings);
+        editor.adoptCatalog({ model_sources: [], items });
+        await new Promise((resolve) => setImmediate(resolve));
+        const text = host.querySelector('[data-model-role-group="main"] [data-model-role-status]').textContent;
+        editor.destroy();
+        return text;
+    };
+    assert.equal(await said({ USE_LOCAL_MAIN: true }, [wide, local]), 'Uses the local runtime. 64K window.');
+    assert.equal(await said({ USE_LOCAL_MAIN: true }, [wide]), 'Uses the local runtime.', 'no local row: no window is claimed');
+    assert.equal(await said({}, [wide, local]), '$4 in / $20 out per 1M tokens · 1M window', 'the same slot on its cloud route');
+});
+
+test('the window a route is sized with is said before the one its catalog publishes', async () => {
+    const { apiClient } = await import('../modules/api_client.js');
+    const { contract } = JSON.parse(readFileSync(new URL('./fixtures/onboarding_bootstrap.json', import.meta.url), 'utf8'));
+    const { doc } = domDouble();
+    const host = doc.createElement('div');
+    host.id = 'roles';
+    doc.body.append(host);
+    Object.defineProperty(host, 'innerHTML', { set(html) { host.replaceChildren(); appendHtml(host, html); }, get: () => '' });
+    const preview = apiClient.responseLimitPreview;
+    const acknowledge = apiClient.ownerCapabilityAck;
+    const acked = [];
+    let limit = { route_fp: 'fp', max_output_tokens: 3000, source: 'legacy_owner_ceiling' };
+    let releasePreview;
+    let pending = new Promise(resolve => { releasePreview = resolve; });
+    const settle = () => new Promise(resolve => setImmediate(resolve));
+    apiClient.responseLimitPreview = async () => {
+        await pending;
+        return { route: { model: OPUS.value, base_url: 'https://openrouter.ai/api/v1' },
+            window_ack: false, response_limit: limit, window: { tokens: 400000, source: 'provider_metadata' } };
+    };
+    apiClient.ownerCapabilityAck = async ({ route_fp, max_output_tokens }) => {
+        acked.push([route_fp, max_output_tokens]);
+        const ack = { route_fp, max_output_tokens, source: 'owner_ack' };
+        limit = max_output_tokens ? ack : { route_fp, max_output_tokens: 32000, source: 'provider_metadata' };
+        return { ok: true, ack };
+    };
+    try {
+        const editor = createModelRolesEditor({ hostId: 'roles', doc, showContext: true,
+            store: { snapshot: {}, accountsKnown: false, subscribe: () => () => {}, refresh: async () => {}, read: async () => {} },
+            catalogFetch: async () => ({ items: [], model_sources: [] }) });
+        editor.load({ OPENROUTER_API_KEY: 'k', OUROBOROS_MODEL: OPUS.value }, contract);
+        editor.adoptCatalog({ model_sources: [], items: [{ ...OPUS, context_window: 1000000 }] });
+        const main = host.querySelector('[data-model-role-group="main"]');
+        const maximum = main.querySelector('[data-response-limit]');
+        maximum.validity = { badInput: false };
+        const apply = () => main.querySelector('[data-response-apply]').dispatchEvent(new Event('click'));
+        const note = () => main.querySelector('[data-response-note]').textContent;
+        apply(); // The first preview has not displayed the inherited number yet.
+        releasePreview();
+        await settle();
+        assert.equal(main.querySelector('[data-model-role-status]').textContent,
+            '$4 in / $20 out per 1M tokens · 400K window');
+        assert.equal(maximum.value, '3000');
+        assert.match(note(), /3,000 tokens · previous cap kept; confirm for this server/);
+        assert.deepEqual(acked, []);
+        apply();
+        await settle();
+        assert.deepEqual(acked, [['fp', 3000]]);
+        assert.match(note(), /3,000 tokens · your maximum/);
+
+        pending = new Promise(resolve => { releasePreview = resolve; });
+        const details = main.querySelector('.model-role-details');
+        details.open = true;
+        details.dispatchEvent(new Event('toggle'));
+        maximum.value = '';
+        maximum.dispatchEvent(new Event('input'));
+        releasePreview();
+        await settle();
+        assert.equal(maximum.value, '', 'a preview does not refill a deliberate clear');
+        assert.deepEqual(acked, [['fp', 3000]], 'editing does not acknowledge');
+        apply();
+        await settle();
+        assert.deepEqual(acked, [['fp', 3000], ['fp', 0]]);
+        assert.match(note(), /32,000 tokens · model metadata/);
+        assert.equal(maximum.value, '', 'metadata does not become an owner draft');
+        editor.destroy();
+    } finally {
+        apiClient.responseLimitPreview = preview;
+        apiClient.ownerCapabilityAck = acknowledge;
+    }
+});
+
+// The owner's saved maximum (field) and the effective one (note) are read apart; Apply writes only a shown number or a deliberate clear of one.
+async function maximumScene(limit, ceiling) {
+    const { apiClient } = await import('../modules/api_client.js');
+    const { contract } = JSON.parse(readFileSync(new URL('./fixtures/onboarding_bootstrap.json', import.meta.url), 'utf8'));
+    const { doc } = domDouble();
+    const host = doc.createElement('div');
+    host.id = 'roles';
+    doc.body.append(host);
+    Object.defineProperty(host, 'innerHTML', { set(html) { host.replaceChildren(); appendHtml(host, html); }, get: () => '' });
+    const original = [apiClient.responseLimitPreview, apiClient.ownerCapabilityAck];
+    const scene = { acked: [], payloads: [], limit, ceiling, release: null,
+        endpoint: 'https://openrouter.ai/api/v1' };
+    scene.hold = () => { scene.pending = new Promise(resolve => { scene.release = resolve; }); };
+    scene.hold();
+    apiClient.responseLimitPreview = async () => {
+        await scene.pending;
+        return { route: { provider: 'openrouter', model: OPUS.value, base_url: scene.endpoint }, window_ack: false,
+            response_limit: scene.limit, response_ceiling: scene.ceiling, window: { tokens: 400000, source: 'provider_metadata' } };
+    };
+    apiClient.ownerCapabilityAck = async (payload) => {
+        const { route_fp, max_output_tokens } = payload;
+        scene.payloads.push(payload);
+        scene.acked.push(max_output_tokens);
+        const ack = { route_fp, max_output_tokens, source: 'owner_ack' };
+        scene.ceiling = ack;
+        scene.limit = max_output_tokens ? ack : limit;
+        return { ok: true, ack };
+    };
+    const editor = createModelRolesEditor({ hostId: 'roles', doc, showContext: true,
+        store: { snapshot: {}, accountsKnown: false, subscribe: () => () => {}, refresh: async () => {}, read: async () => {} },
+        catalogFetch: async () => ({ items: [], model_sources: [] }) });
+    editor.load({ OPENROUTER_API_KEY: 'k', OUROBOROS_MODEL: OPUS.value }, contract);
+    editor.adoptCatalog({ model_sources: [], items: [OPUS] });
+    const main = host.querySelector('[data-model-role-group="main"]');
+    scene.field = main.querySelector('[data-response-limit]');
+    scene.field.validity = { badInput: false };
+    scene.apply = () => main.querySelector('[data-response-apply]').dispatchEvent(new Event('click'));
+    scene.note = () => main.querySelector('[data-response-note]').textContent;
+    scene.type = (text) => { scene.field.value = text; scene.field.dispatchEvent(new Event('input')); };
+    scene.settle = () => new Promise(resolve => setImmediate(resolve));
+    scene.close = () => { editor.destroy(); [apiClient.responseLimitPreview, apiClient.ownerCapabilityAck] = original; };
+    return scene;
+}
+
+for (const draft of ['', '8123', '0']) {
+    test(`an Apply after a second window changes the endpoint does not send stale ${draft || 'clear'}`, async () => {
+        const saved = { route_fp: 'endpoint-A', max_output_tokens: 3000, source: 'owner_ack' };
+        const scene = await maximumScene(saved, saved);
+        try {
+            scene.endpoint = 'https://router.invalid/TeamA/v1';
+            scene.release();
+            await scene.settle();
+            assert.equal(scene.field.value, '3000');
+            scene.type(draft);
+            scene.endpoint = 'https://router.invalid/teama/v1';
+            scene.limit = scene.ceiling = { ...saved, route_fp: 'endpoint-B', max_output_tokens: 7000 };
+            scene.apply();
+            await scene.settle();
+            assert.deepEqual(scene.payloads, []);
+            assert.equal(scene.field.value, '7000');
+            assert.match(scene.note(), /Route changed.*7,000 tokens.*router\.invalid\/teama\/v1/);
+            scene.type('');
+            scene.apply();
+            await scene.settle();
+            assert.deepEqual(scene.acked, [0]);
+            assert.equal(scene.payloads[0].route_fp, 'endpoint-B');
+            assert.equal(Object.hasOwn(scene.payloads[0], 'base_url'), false, 'POST re-resolves the connection');
+        } finally { scene.close(); }
+    });
+}
+
+test('an early Apply on an untouched blank keeps a saved maximum and shows it', async () => {
+    const saved = { route_fp: 'fp', max_output_tokens: 3000, source: 'owner_ack' };
+    const scene = await maximumScene(saved, saved);
+    try {
+        assert.equal(scene.note(), 'Reading…', 'the unread value says so while its control waits');
+        scene.apply();
+        scene.release();
+        await scene.settle();
+        assert.deepEqual(scene.acked, [], 'nothing visible was confirmed or cleared');
+        assert.equal(scene.field.value, '3000');
+        assert.match(scene.note(), /^3,000 tokens · your maximum\./);
+        scene.apply();
+        await scene.settle();
+        assert.deepEqual(scene.acked, [3000], 'the shown number is confirmed as it is');
+        scene.type('');
+        scene.apply();
+        await scene.settle();
+        assert.deepEqual(scene.acked, [3000, 0], 'a deliberate clear of a shown number is Auto');
+    } finally { scene.close(); }
+});
+
+test('a kept older cap stays in the field while smaller metadata governs, and Apply confirms that number', async () => {
+    const metadata = { route_fp: 'fp', max_output_tokens: 2000, source: 'provider_metadata' };
+    const scene = await maximumScene(metadata, { route_fp: 'fp', max_output_tokens: 3000, source: 'legacy_owner_ceiling' });
+    try {
+        scene.apply();
+        scene.release();
+        await scene.settle();
+        assert.deepEqual(scene.acked, []);
+        assert.equal(scene.field.value, '3000', 'the saved number, not the effective one');
+        assert.match(scene.note(), /^2,000 tokens · model metadata\. Previous cap 3,000 tokens kept; confirm for this server\./);
+        scene.apply();
+        await scene.settle();
+        assert.deepEqual(scene.acked, [3000]);
+        assert.match(scene.note(), /^3,000 tokens · your maximum\./);
+    } finally { scene.close(); }
+});
+
+test('emptying a field before its value is read clears nothing', async () => {
+    const saved = { route_fp: 'fp', max_output_tokens: 3000, source: 'owner_ack' };
+    const scene = await maximumScene(saved, saved);
+    try {
+        scene.type('5');
+        scene.type('');
+        scene.apply();
+        scene.release();
+        await scene.settle();
+        assert.deepEqual(scene.acked, [], 'the owner never saw the number an Auto would remove');
+        assert.equal(scene.field.value, '', 'the draft stays as typed');
+        assert.match(scene.note(), /^3,000 tokens · your maximum\./);
+        scene.apply();
+        await scene.settle();
+        assert.deepEqual(scene.acked, [0], 'once shown, the same empty field is a deliberate Auto');
+    } finally { scene.close(); }
 });
 
 test('a role on a model stored with its local label says it runs locally, never Price unknown', async () => {

@@ -20,7 +20,9 @@ from ouroboros.outcomes import (
     normalize_outcome_axes,
 )
 from ouroboros.post_task_checkpoint import post_task_synthesis_is_open
-from ouroboros.task_finalization import quiet_finish, send_provider_death_notice, work_label
+from ouroboros.host_notice import phrase
+from ouroboros.subagent_messages import requested_executor_route, subagent_message_meta
+from ouroboros.task_finalization import quiet_finish, schedule_report_fields, send_provider_death_notice, work_label
 from ouroboros.task_results import (
     STATUS_CANCELLED,
     STATUS_COMPLETED,
@@ -28,6 +30,7 @@ from ouroboros.task_results import (
     STATUS_INTERRUPTED,
     STATUS_REJECTED_DUPLICATE,
     load_task_result,
+    resolve_task_lineage,
     write_task_result,
 )
 from ouroboros.utils import append_jsonl, truncate_for_log, utc_now_iso
@@ -94,8 +97,8 @@ def _finished_with_warnings(
 
 def _completed_lifecycle_display(
     task_done_event: Dict[str, Any], result: Dict[str, Any] | None = None,
-) -> tuple[str, str] | None:
-    """Icon and verb for a `completed` lifecycle whose OUTCOME is not clean.
+) -> str | None:
+    """The verb for a `completed` lifecycle whose OUTCOME is not clean.
 
     #1087: the card and Telegram fold the axes into one phase; the chat line
     must speak the same word. A completed lifecycle can still end `error` (a
@@ -110,11 +113,11 @@ def _completed_lifecycle_display(
     record = result if isinstance(result, dict) else {}
     phase = outcome_phase(record, task_done_event)
     if phase == "error":
-        return "❌", "finished with a failed outcome"
+        return "finished with a failed outcome"
     if phase == "cancelled":
-        return "⏹", "stopped"
+        return "stopped"
     if _finished_with_warnings(task_done_event, record):
-        return "⚠️", "finished with warnings"
+        return "finished with warnings"
     return None
 
 
@@ -378,6 +381,38 @@ def _maybe_notify_provider_death(
     _events()._PROVIDER_DEATH_NOTIFIED.add(str(task_id))
 
 
+def _terminal_notice_identity(task: dict, task_done_event: Dict[str, Any], task_id: str) -> Dict[str, Any]:
+    """A child's terminal notice's identity beside its record's: the executor the delegation selected, so a card first
+    met at its end names it too (absent, never ``{}``), and the physical attempt this end closes (its
+    ``execution_owner``), so a card that missed a retry never keeps an earlier attempt's run report as its history."""
+    facts: Dict[str, Any] = {}
+    if selected := requested_executor_route(task):
+        facts["requested_executor_route"] = selected
+    owner = task_done_event.get("execution_owner")
+    attempt = owner.get("task_attempt") if isinstance(owner, dict) and owner.get("task_id") == task_id else None
+    if type(attempt) is int and attempt >= 0:
+        facts["task_attempt"] = attempt
+    return facts
+
+
+def _stored_child(task_id: Any, result: Dict[str, Any]) -> bool:
+    """Whether a stored result names a child, its legacy ``metadata`` lineage too, read as the task detail reads it."""
+    lineage = resolve_task_lineage(task_id, metadata=result.get("metadata"), **{key: result.get(key) for key in (
+        "root_task_id", "parent_task_id", "delegation_role", "original_task_id", "timeout_retry_from")})
+    return lineage["delegation_role"] == "subagent" and not lineage["is_root_task"]
+
+
+def _push_terminal_log(ctx: Any, event: dict, result: dict) -> None:
+    from ouroboros.terminal_projection import provider_completion_fields
+
+    try:
+        for key, value in provider_completion_fields(result or {}).items():
+            event.setdefault(key, value)
+        ctx.bridge.push_log(event)
+    except Exception:
+        log.warning("Failed to forward task_done to live logs (card may not finalize)", exc_info=True)
+
+
 def _finish_task_done_dispatch(
     evt: Dict[str, Any],
     ctx: Any,
@@ -424,6 +459,9 @@ def _finish_task_done_dispatch(
         reconcile_terminal_task_projections(ctx.DRIVE_ROOT, str(task_id))
     except Exception:
         log.debug("terminal projection reconcile failed for %s", task_id, exc_info=True)
+    from ouroboros.peer_replies import deliver_owed  # work a peer turn handed off answers at its end
+
+    deliver_owed(ctx.DRIVE_ROOT, str(task_id), record=final_task_result)
 
     append_terminal_task_projection(
         ctx.DRIVE_ROOT, str(task_id or ""), task, final_task_result, task_done_event,
@@ -440,12 +478,11 @@ def _finish_task_done_dispatch(
         event={**(evt if isinstance(evt, dict) else {}), **task_done_event},
     )
 
-    if task_id and str(task.get("delegation_role") or "") == "subagent":
-        effective_result = (
-            final_task_result
-            or load_task_result(ctx.DRIVE_ROOT, str(task_id or ""))
-            or {}
-        )
+    # A child that left RUNNING first (cancelled while queued, or popped by its cancel) has ``task`` {}: its stored
+    # result names it, so its pushed frame still carries selection and evidence; only a RUNNING child's notice is sent.
+    running_child = str(task.get("delegation_role") or "") == "subagent"
+    if task_id and (running_child or _stored_child(task_id, final_task_result)):
+        effective_result = final_task_result or load_task_result(ctx.DRIVE_ROOT, str(task_id or "")) or {}
         from supervisor.subagent_task_truth import enrich_task_done_event, terminal_executor_route
 
         _envelope = enrich_task_done_event(task_done_event, effective_result)
@@ -455,7 +492,7 @@ def _finish_task_done_dispatch(
                 ctx, task_id, task.get("parent_task_id"), task.get("root_task_id")
             ) or None,
             task.get("chat_id"),
-        )
+        ) if running_child else None
         if chat_id is not None:
             status = str(
                 effective_result.get("status")
@@ -463,19 +500,17 @@ def _finish_task_done_dispatch(
                 or STATUS_COMPLETED
             )
             status_display = {
-                STATUS_COMPLETED: ("✅", "completed", "completed"),
-                STATUS_FAILED: ("❌", "failed", "failed"),
-                STATUS_REJECTED_DUPLICATE: ("⚠️", "rejected", "rejected"),
-                STATUS_CANCELLED: ("⏹️", STATUS_CANCELLED, STATUS_CANCELLED),
-                STATUS_INTERRUPTED: ("⏹️", STATUS_INTERRUPTED, STATUS_INTERRUPTED),
-            }.get(status, ("ℹ️", status or "done", status or "finished"))
-            icon, subagent_event, verb = status_display
+                STATUS_COMPLETED: ("completed", "completed"),
+                STATUS_FAILED: ("failed", "failed"),
+                STATUS_REJECTED_DUPLICATE: ("rejected", "rejected"),
+                STATUS_CANCELLED: (STATUS_CANCELLED, STATUS_CANCELLED),
+                STATUS_INTERRUPTED: (STATUS_INTERRUPTED, STATUS_INTERRUPTED),
+            }.get(status, (status or "done", status or "finished"))
+            subagent_event, verb = status_display
             if status == STATUS_COMPLETED:
-                # Icon and verb only: `subagent_event` and progress_meta `status`
-                # stay the lifecycle values every card and Telegram consumer keys on.
-                display = _completed_lifecycle_display(task_done_event, effective_result)
-                if display:
-                    icon, verb = display
+                # The verb only: `subagent_event` and progress_meta `status` stay the
+                # lifecycle values every card and Telegram consumer keys on.
+                verb = _completed_lifecycle_display(task_done_event, effective_result) or verb
             result_text = str(effective_result.get("result") or "")
             trace_text = str(effective_result.get("trace_summary") or "")
             constraint = effective_result.get("task_constraint")
@@ -487,7 +522,8 @@ def _finish_task_done_dispatch(
                 {"accounted_upper_bound_usd": None, **task_done_event})
             role = str(task.get("role") or "").strip()
             role_suffix = f" ({role})" if role else ""
-            progress_meta = {
+            progress_meta = subagent_message_meta(effective_result, task_id=str(task_id or ""))
+            progress_meta.update({
                 "subagent_event": subagent_event,
                 "subagent_task_id": str(task_id or ""),
                 "root_task_id": str(task.get("root_task_id") or ""),
@@ -532,7 +568,10 @@ def _finish_task_done_dispatch(
                 "effort_level": str(effective_result.get("effort_level") or ""),
                 "effort_requested": str(effective_result.get("effort_requested") or ""),
                 "effort_source": str(effective_result.get("effort_source") or ""),
-            }
+            })
+            # The executor the delegation selected and the physical attempt this end closes (_terminal_notice_identity).
+            for key, value in _terminal_notice_identity(task, task_done_event, str(task_id or "")).items():
+                progress_meta.setdefault(key, value)
             if isinstance(_envelope.get("execution_evidence"), dict):
                 progress_meta["execution_evidence"] = _envelope["execution_evidence"]
             if _envelope.get("actual_substrate"):
@@ -541,13 +580,22 @@ def _finish_task_done_dispatch(
                 progress_meta["outcome_axes"] = task_done_event["outcome_axes"]
             if task_done_event.get("reason_code"):
                 progress_meta["reason_code"] = str(task_done_event["reason_code"])
+            # The row's CURRENT custody debt, an explicit empty list included: a stored stamp must not read as live debt.
+            for source in (effective_result, task_done_event):
+                if isinstance(source.get("delegated_runs_unreconciled"), list):
+                    progress_meta["delegated_runs_unreconciled"] = list(source["delegated_runs_unreconciled"])
+                    break
             if "review_projection" in task_done_event:
                 progress_meta["review_projection"] = task_done_event["review_projection"]
             if "model_execution" in task_done_event:
                 progress_meta["model_execution"] = task_done_event["model_execution"]
+            # Its id is a detail, never its words; its role is put back as written, never translated.
+            text, said = phrase("subagent_finished", f"Subagent {verb} ({{role}})." if role_suffix else f"Subagent {verb}.",
+                                details=f"task {task_id}", **({"role": role} if role_suffix else {}))
+            progress_meta.update(said)
             ctx.send_with_budget(
                 chat_id,
-                f"{icon} Subagent {task_id} {verb}{role_suffix}.",
+                text,
                 is_progress=True,
                 task_id=str(task_id or ""),
                 progress_meta=progress_meta,
@@ -598,12 +646,8 @@ def _finish_task_done_dispatch(
             # Pending-cancel and reaper task_done arrive AFTER the row left
             # PENDING/RUNNING, so `task` is {} here: the tree identity falls
             # back to the event stamp, then the durable result.
-            tree_root = str(
-                (task if isinstance(task, dict) else {}).get("root_task_id")
-                or (task_done_event or {}).get("root_task_id")
-                or (final_task_result or {}).get("root_task_id")
-                or ""
-            )
+            tree_root = str(task.get("root_task_id") or task_done_event.get("root_task_id")
+                            or final_task_result.get("root_task_id") or "")
             clear_budget_root_fence_for_settled_tree({"id": str(task_id or ""), "root_task_id": tree_root})
         except Exception:
             log.warning("Failed to release budget root fence for %s", task_id, exc_info=True)
@@ -624,13 +668,7 @@ def _finish_task_done_dispatch(
             except Exception:
                 log.warning("Owner pause/continue settlement check failed for %s", tree_root, exc_info=True)
     ctx.persist_queue_snapshot(reason="task_done")
-    try:
-        ctx.bridge.push_log(task_done_event)
-    except Exception:
-        log.warning(
-            "Failed to forward task_done to live logs (card may not finalize)",
-            exc_info=True,
-        )
+    _push_terminal_log(ctx, task_done_event, final_task_result)
 
     _events()._maybe_notify_provider_death(ctx, task_id, task, final_task_result, task_done_event)
     try:
@@ -795,6 +833,7 @@ def _resolve_lifecycle_fault(
     # RUNNING/slot bookkeeping, snapshot — instead of the old private partial
     # copy (RUNNING pop + slot clear only), which resolved nothing owner-visible.
     status = str(stored.get("status") or "failed")
+    report = schedule_report_fields(stored)
     task_type = str(evt.get("task_type") or task_row.get("type") or "")
     task_done_event: Dict[str, Any] = {
         "ts": utc_now_iso(),
@@ -812,13 +851,16 @@ def _resolve_lifecycle_fault(
             default=HIDDEN_CHAT_ID,
         ),
         "status": status,
-        "wake_silent": stored.get("wake_silent") is True, **{key: stored[key] for key in ("wake_summary", "fold_read", "schedule_name") if stored.get(key)}, **work_label(stored, task_row),
+        "wake_silent": stored.get("wake_silent") is True, **report, **work_label(stored, task_row),
+        **{key: stored[key] for key in ("wake_summary", "fold_read", "read_spans", "schedule_name")
+           if stored.get(key) and not (report and key == "wake_summary")},
         "quiet_effective": quiet_finish(stored),
         "reason_code": str(stored.get("reason_code") or ""),
         "outcome_axes": normalize_outcome_axes(stored),
     }
     for key in ("review_projection", "review_status", "artifact_status", "artifact_bundle", "root_phase_checkpoint",
-                "execution_owner", "_is_direct_chat"):
+                "execution_owner", "_is_direct_chat", "finalization_recovery", "terminal_origin",
+                "delegated_runs_unreconciled"):
         if key in stored:
             task_done_event[key] = stored[key]
     try:
@@ -1062,6 +1104,7 @@ def _handle_task_done(evt: Dict[str, Any], ctx: Any) -> None:
     eff_cost = terminal_cost.get("accounted_upper_bound_usd")
     eff_rounds = terminal_cost.get("total_rounds")
     known_result = final_task_result if isinstance(final_task_result, dict) else {}
+    report = schedule_report_fields(known_result)
     task_done_event = {
         "ts": evt.get("ts", utc_now_iso()),
         "type": "task_done",
@@ -1081,7 +1124,9 @@ def _handle_task_done(evt: Dict[str, Any], ctx: Any) -> None:
             default=HIDDEN_CHAT_ID,
         ),
         "status": str(final_task_result.get("status") or evt.get("status") or ""),
-        "wake_silent": known_result.get("wake_silent") is True, **{key: known_result[key] for key in ("wake_summary", "fold_read", "schedule_name") if known_result.get(key)}, **work_label(known_result, task),
+        "wake_silent": known_result.get("wake_silent") is True, **report, **work_label(known_result, task),
+        **{key: known_result[key] for key in ("wake_summary", "fold_read", "read_spans", "schedule_name")
+           if known_result.get(key) and not (report and key == "wake_summary")},
         "quiet_effective": quiet_finish(known_result),
         # The direct-turn fact rides the rebuilt terminal so the chat block keys
         # its chrome on host truth: the worker frame carries it, the durable
@@ -1099,8 +1144,13 @@ def _handle_task_done(evt: Dict[str, Any], ctx: Any) -> None:
         task_done_event["typed_routing_action"] = str(evt.get("typed_routing_action") or "").strip()
     if isinstance(artifact_bundle, dict):
         task_done_event["artifact_bundle"] = artifact_bundle
-    if isinstance(final_task_result.get("cancel_origin"), dict):
-        task_done_event["cancel_origin"] = dict(final_task_result["cancel_origin"])
+    for name in ("cancel_origin", "finalization_recovery"):  # what the status fold reads beside the axes
+        if isinstance(final_task_result.get(name), dict):
+            task_done_event[name] = dict(final_task_result[name])
+    if final_task_result.get("terminal_origin"):
+        task_done_event["terminal_origin"] = str(final_task_result["terminal_origin"])
+    if isinstance(final_task_result.get("delegated_runs_unreconciled"), list):  # the current debt, an explicit [] included
+        task_done_event["delegated_runs_unreconciled"] = list(final_task_result["delegated_runs_unreconciled"])
     review_status = final_task_result.get("review_status") if isinstance(final_task_result, dict) else None
     if not isinstance(review_status, dict):
         review_status = evt.get("review_status")

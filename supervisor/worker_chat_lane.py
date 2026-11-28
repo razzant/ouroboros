@@ -39,10 +39,10 @@ from __future__ import annotations
 import logging
 import pathlib
 import time
-import uuid
 from typing import Any, Callable, Dict, Optional, Tuple, Union
 
 from supervisor.state import append_jsonl
+from ouroboros.host_notice import STEPS, fields, with_notice
 from ouroboros.consciousness_authority import wake_cause
 from ouroboros.task_carrier import EXECUTOR_INLINE_CALL
 from ouroboros.utils import utc_now_iso
@@ -229,6 +229,7 @@ def handle_chat_direct(
     task_constraint: Optional[dict] = None,
     task_metadata: Optional[dict] = None,
     realtime_turn: Any = None,
+    admission_author: Optional[dict] = None,
 ) -> Optional[Dict[str, Any]]:
     """Admit one owner turn: to the conversation lane, or inline for a live call.
 
@@ -236,6 +237,7 @@ def handle_chat_direct(
     receipt sent) or refused; the body runs in the carrier. A live call keeps
     this thread (``executor=inline_call``): its host port is process-local.
     The lane's admitted RUNNING meta (its ``task.id``), None when refused, deferred or inline.
+    ``admission_author``: the routing's host-only record of an agent's note this turn answers (``_seed_task``).
     """
     # The admission is a short execution of its own: a door that stalls before
     # deciding still says where it stands (server_liveness reads the registry's
@@ -246,7 +248,7 @@ def handle_chat_direct(
     registry = get_direct_activity_registry()
     execution = registry.begin_execution(chat_id, client_message_id=client_msg_id)
     try:
-        if not owner_conversation_admitted(chat_id, client_msg_id):
+        if not (admission_author or {}).get("late_report_ref") and not owner_conversation_admitted(chat_id, client_msg_id):
             return
         if realtime_turn is not None:
             from supervisor.inline_carrier import run_inline_turn
@@ -254,7 +256,8 @@ def handle_chat_direct(
             run_inline_turn(chat_id, text, image_data, task_constraint, task_metadata,
                             realtime_turn=realtime_turn, executor=EXECUTOR_INLINE_CALL, execution=execution)
             return
-        return admit_owner_turn(chat_id, text, image_data, task_constraint=task_constraint, task_metadata=task_metadata)
+        return admit_owner_turn(chat_id, text, image_data, task_constraint=task_constraint, task_metadata=task_metadata,
+                                admission_author=admission_author)
     finally:
         registry.end_execution(execution)
 
@@ -270,21 +273,31 @@ def _client_message_id(task_metadata: Optional[dict]) -> str:
 
 def _seed_task(
     chat_id: int, text: str, image_data: Any, task_constraint: Optional[dict], task_metadata: Optional[dict],
+    admission_author: Optional[dict] = None,
 ) -> Dict[str, Any]:
     """The admitted seed: identity, address, the owner's words and origin facts, the inline image as a durable source,
-    the name of a late input's head. Everything else is the carrier's first step (``prepare_conversation_task``)."""
+    the name of a late input's head. Everything else is the carrier's first step (``prepare_conversation_task``).
+    ``admission_author``: an agent's note this turn answers, its row's recorded author and address, kept at the
+    task's top level, where no request body or caller metadata can write (``dialogue_provenance.recorded_author``)."""
+    from ouroboros.task_results import new_task_id
+
     task: Dict[str, Any] = {
-        "id": uuid.uuid4().hex[:8],
+        "id": new_task_id(),
         "type": "task",
         "chat_id": chat_id,
         "text": str(text or ""),
         "_is_direct_chat": True,
         "_fresh_identity": True,  # host-only, set at this mint; no task row or client metadata carries it
+        **({"admission_author": dict(admission_author)} if admission_author else {}),
     }
     if task_constraint:
         task["task_constraint"] = dict(task_constraint)
     if task_metadata:
         task["metadata"] = dict(task_metadata)
+        # Words accepted as new work start on what that acceptance assigned (``route_choice.new_work_carriers``).
+        from ouroboros.route_choice import new_work_carriers
+
+        task["metadata"].update(new_work_carriers(task["metadata"].pop("new_work", None)))
         # The ingress-captured origin identity rides on the TASK RECORD so a
         # later post-hoc "Turn into project" reads it from the persisted
         # result instead of re-deriving identity from content.
@@ -294,6 +307,12 @@ def _seed_task(
             origin_text = task_metadata.get("origin_message_text")
             if isinstance(origin_text, str) and origin_text:
                 task["origin_message_text"] = origin_text
+        if (admission_author or {}).get("late_report_ref"):
+            task.update({key: task_metadata[key] for key in ("deadline_at", "execution_timeout_sec") if key in task_metadata})
+            task["constraints"] = str(task_metadata.get("_late_result_constraints") or "")
+            task["allowed_resources"] = {"network": False}
+            task["metadata"].update(constraints=task["constraints"], allowed_resources=task["allowed_resources"])
+            task["_skip_post_task_synthesis"] = True
         # Project-thread conversations scope the direct lane to the
         # project's memory (knowledge/journal/workpad sections).
         pid = str(task_metadata.get("project_id") or "").strip()
@@ -315,6 +334,8 @@ def _seed_task(
     naming = _late_input_naming(_pool().DRIVE_ROOT, task)  # a late input's head is admitted named by what it answers
     if naming and naming[0]:
         task["suggested_name"] = naming[0]
+        if not naming[1]:  # Late-input admission accepted an authored title, so its namer never runs.
+            task["title"] = naming[0]
     return task
 
 
@@ -334,19 +355,15 @@ def _late_input_naming(root: Any, task: Dict[str, Any]) -> Optional[Tuple[str, s
     """``project_naming.late_input_names`` of a late answer's or a press's head: what it answers (the accepted
     question, the card's title as the stored press recorded it) and the owner's words (its text before the
     first step); None without that provenance. Read at admission and by the carrier's namer, never the frame."""
-    from ouroboros.gateway.card_decision import card_press_name
-    from ouroboros.owner_quiz import late_answer_name
     from ouroboros.project_naming import late_input_names
 
     metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
-    answered = (late_answer_name(metadata["late_answer"]) if metadata.get("late_answer") is not None
-                else card_press_name(root, metadata.get("card_press")))
-    return None if answered is None else late_input_names(metadata, answered, str(task.get("text") or ""))
+    return late_input_names(root, metadata, str(task.get("text") or ""))
 
 
 def admit_owner_turn(
     chat_id: int, text: str, image_data: Any = None, *, task_constraint: Optional[dict] = None,
-    task_metadata: Optional[dict] = None,
+    task_metadata: Optional[dict] = None, admission_author: Optional[dict] = None,
 ) -> Optional[Dict[str, Any]]:
     """Admit one owner turn to the lane; the RUNNING meta, or None when refused or deferred.
 
@@ -356,25 +373,40 @@ def admit_owner_turn(
     started work; only the physical drain saves it on the ordinary durable queue. The row's
     barrier and its carrier follow outside that transaction (``dispatch_admitted_turn``).
     """
+    from ouroboros.extension_late_result import LateResultWaiting
     from ouroboros.server_restart import agent_restart_draining, agent_restart_pending, note_started_restart_work
+    from ouroboros.store import StoreBusy, StoreMigrating, acquisition_budget
     from supervisor import queue
     from supervisor.active_activity import reply_expected
     from supervisor.conversation_lane import admit_turn, dispatch_admitted_turn, replenish_after_claim
 
     client_msg_id = _client_message_id(task_metadata)
-    task = _seed_task(chat_id, text, image_data, task_constraint, task_metadata)
+    task = _seed_task(chat_id, text, image_data, task_constraint, task_metadata, admission_author)
     root = pathlib.Path(str(task.get("drive_root") or "") or _pool().DRIVE_ROOT)
+    _stamp_admitted_choice(task, root)
+    report_ref = (admission_author or {}).get("late_report_ref")
     intake = open_owner_intake(task, root)  # before its row exists: a carrier only ever replaces the fact
     meta = None
     try:
         with queue._queue_lock, _pool()._repo_writer_gate_lock:
-            if not owner_conversation_admitted(chat_id, client_msg_id):
-                return None
-            if agent_restart_pending() and queue.RETURNS_NAMED:
-                _pool().send_with_budget(chat_id, "Restart intake is closed. This turn was not accepted; send it after Restart.",
-                    **_host_operation_failure(task_metadata), role="system", system_type="task_not_started")
-                return None
-            deferred = agent_restart_draining()
+            if report_ref:
+                # Unlike owner input, a program's note cannot use the owner's Restart deferral door.
+                if not owner_conversation_gate_open() or agent_restart_pending() or agent_restart_draining():
+                    raise LateResultWaiting("conversation admission is temporarily closed")
+                try:
+                    with acquisition_budget(0):
+                        _verify_late_turn(root, task, report_ref, admit=True, settling=queue.RUNNING)
+                except (StoreBusy, StoreMigrating) as exc:
+                    raise LateResultWaiting("source admission proof is temporarily unavailable") from exc
+                deferred = False
+            else:
+                if not owner_conversation_admitted(chat_id, client_msg_id):
+                    return None
+                if agent_restart_pending() and queue.RETURNS_NAMED:
+                    _pool().send_with_budget(chat_id, "Restart intake is closed. This turn was not accepted; send it after Restart.",
+                        **_host_operation_failure(task_metadata), role="system", system_type="task_not_started")
+                    return None
+                deferred = agent_restart_draining()
             meta = None if deferred else admit_turn(
                 task, chat_id=chat_id, client_message_id=client_msg_id, quiet=False,
                 reply_expected=reply_expected({"metadata": task_metadata or {}}),
@@ -390,12 +422,31 @@ def admit_owner_turn(
         _announce_turn_start({"task": task, "chat_id": chat_id, "client_msg_id": client_msg_id, "kind": "direct_chat"})
         return meta
     except Exception as e:
+        if report_ref:
+            raise  # only failures proved before admission may be retried as an owed handoff
         _report_direct_chat_error({"task": task, "chat_id": chat_id, "client_msg_id": client_msg_id,
                                    "task_metadata": task_metadata}, e)
         return None
     finally:
         if intake and meta is None:  # no admitted row names the fact
             close_owner_intake(task, root)
+
+
+def _stamp_admitted_choice(task: Dict[str, Any], root: Any) -> None:
+    """Before Q: the model and tier this turn starts on, chosen once as its words are accepted as work of their own
+    and kept on the seed, so its queue row holds them from its first moment (``route_choice.capture_lead``: its
+    room's saved choice, the Main chat's own without a room, the decided Default included). What the chip chooses
+    while the turn waits for a carrier, is stopped, paused or resumed reaches only work accepted after it. Words
+    accepted as new work already carry what their acceptance assigned (``_seed_task``), and a Reply or a command
+    given to a running work starts no turn here. An unreadable room or a failure stamps nothing: the carrier's
+    first step captures then, as it always did (``prepare_conversation_task``). Never raises."""
+    try:
+        from ouroboros.route_choice import capture_lead
+
+        capture_lead(task, root)
+    except Exception:
+        log.warning("turn %s: its model and tier were not captured at admission; its carrier captures them",
+                    task.get("id"), exc_info=True)
 
 
 def open_owner_intake(task: Dict[str, Any], root: Any) -> str:
@@ -408,13 +459,14 @@ def open_owner_intake(task: Dict[str, Any], root: Any) -> str:
         owner_conversation_key,
         retire_author_intake,
         task_attempt,
+        task_handoff,
     )
 
     key, attempt = owner_conversation_key(task), task_attempt(task)
     if not key:
         return ""
-    try:
-        if open_author_intake(root, str(task["id"]), key, attempt=attempt):
+    try:  # a carrier's copy names its handoff; the host's row before any put names none
+        if open_author_intake(root, str(task["id"]), key, attempt=attempt, handoff=task_handoff(task)):
             return key
     except Exception:
         log.warning("Owner turn %s reads no follow-up: its intake fact was not written", task.get("id"), exc_info=True)
@@ -535,13 +587,41 @@ class ConversationRefusal(Exception):
         self.code, self.owner_text = str(code), str(owner_text)
 
 
+def _verify_late_turn(root: pathlib.Path, task: dict, report_ref: str, *, admit: bool = False, settling=()) -> None:
+    """Verify the actual local note and the source allowance before publishing/taking this turn."""
+    from ouroboros.dialogue_provenance import agent_note_text, declared_author
+    from ouroboros.extension_late_result import (
+        LateResultUnavailable, _return_source_scopes, preview_return_execution, return_time_owned,
+    )
+    from supervisor.message_ingress import accepted_chat_message
+
+    binding, source, scopes = _return_source_scopes(root, task, report_ref, settling=settling)
+    row = accepted_chat_message(root, binding["chat_id"], report_ref) or {}
+    if (not row.get("late_report_sha256") or agent_note_text(row) != task.get("text")
+            or declared_author(row) != (task.get("admission_author") or {}).get("author")):
+        raise LateResultUnavailable("the retained letter did not match")
+    metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
+    if admit:
+        if (left := preview_return_execution(root, source, scopes, settling=settling)) is not None:
+            task["execution_timeout_sec"] = metadata["execution_timeout_sec"] = left
+        elif task.get("execution_timeout_sec") is not None or metadata.get("execution_timeout_sec") is not None:
+            raise LateResultUnavailable("source execution window changed")
+        return
+    bound, meta_bound = task.get("execution_timeout_sec"), metadata.get("execution_timeout_sec")
+    if isinstance(bound, bool) or isinstance(meta_bound, bool) or bound != meta_bound:
+        raise LateResultUnavailable("the original execution window changed")
+    if not return_time_owned(source, scopes, task["id"], report_ref, bound):
+        if not scopes or preview_return_execution(root, source, scopes) != bound:
+            raise LateResultUnavailable("the original execution window was not reserved for this turn")
+
+
 def prepare_conversation_task(agent: Any, task: Dict[str, Any], drive_root: Any, *,
                               broadcast: Optional[Callable[[dict], None]] = None) -> Dict[str, Any]:
     """Layer the owner's input onto the admitted seed, in the process that runs the turn.
 
     Everything that once happened in the server between the registration and the
     model: the late-answer / card-press text, the inline image, the staged
-    attachments (a fully rejected set refuses the turn: ``ConversationRefusal``),
+    attachments (a fully rejected set refuses the turn: ``ConversationRefusal``; a late answer's starts, naming why),
     the Project binding under the room basis the turn then carries like queued
     work (#2547), consciousness authority, the task contract, the frozen tool
     profile and a wake's cause (a late input's head: its admission name) as its title.
@@ -552,6 +632,13 @@ def prepare_conversation_task(agent: Any, task: Dict[str, Any], drive_root: Any,
     from supervisor.conversation_lane import PREPARE_KEY
 
     root = pathlib.Path(drive_root)
+    report_ref = (task.get("admission_author") or {}).get("late_report_ref")
+    if report_ref:
+        task["_skip_post_task_synthesis"] = True  # recover the restriction even from an older saved seed
+        try:
+            _verify_late_turn(root, task, report_ref)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise ConversationRefusal("late_result_source_unavailable", "The letter was kept without starting a turn.") from exc
     if task.get("_wake_prepare") is not None:
         from ouroboros.consciousness_wake import prepare_wake
 
@@ -590,12 +677,17 @@ def prepare_conversation_task(agent: Any, task: Dict[str, Any], drive_root: Any,
             attachment_manifest_has_rejections,
             stage_task_attachments,
         )
+        from ouroboros.chat_uploads import delivery_manifest_rows
         from ouroboros.gateway.tasks import _render_attachment_lines
 
         manifest = stage_task_attachments(root, str(task["id"]), uploads)
         # Partial staging is the default (В25c, capinv-447); a FULLY-rejected
-        # set stays atomic — the task would start with none of its material.
-        if attachment_manifest_all_rejected(manifest):
+        # set stays atomic — the task would start with none of its material. A recorded
+        # late quiz answer is the one exception: its words or choice are already the
+        # owner's accepted answer, so it starts and reads why a file is missing beside it.
+        from ouroboros.owner_quiz import late_answer_ref
+
+        if attachment_manifest_all_rejected(manifest) and late_answer_ref(task_metadata.get("late_answer")) is None:
             from ouroboros.artifacts import remove_staged_attachments
             from ouroboros.project_dialogue import routing_refusal_cause
 
@@ -610,7 +702,11 @@ def prepare_conversation_task(agent: Any, task: Dict[str, Any], drive_root: Any,
                                       f"{cause} ({count} file{'' if count == 1 else 's'})" if count else cause)
         from ouroboros.artifacts import attachment_manifest_projection
         authority = attachment_manifest_projection(root, str(task["id"]), manifest)
-        rendered = _render_attachment_lines(authority)
+        rows = authority["attachment_manifest"]
+        if failures := delivery_manifest_rows(rows):
+            rendered = _render_attachment_lines({**authority, "attachment_manifest": [row for row in rows if row not in failures]})
+        else:
+            rendered = _render_attachment_lines(authority)
         if attachment_manifest_has_rejections(manifest):
             # The turn starts with the rejected rows in its own block and
             # tells the owner itself; the host keeps only the diagnostic.
@@ -640,14 +736,14 @@ def prepare_conversation_task(agent: Any, task: Dict[str, Any], drive_root: Any,
     # row (#2547: a sibling's later folder must not move folderless work). Placement replaces the basis.
     if pid and admitted_folder(task.get("_project_admission"), pid) is None:
         try:
-            from ouroboros.project_admission import direct_turn_basis
+            from ouroboros.project_admission import direct_turn_basis, project_admission_view
             from ouroboros.projects_registry import bind_task_to_project
 
-            basis = direct_turn_basis(root, pid)
+            basis = project_admission_view(root, pid, frozen=True) if report_ref else direct_turn_basis(root, pid)
             bind_task_to_project(
                 root, task["id"], pid, int(task.get("chat_id") or 0),
                 origin=_pool()._origin_from_mapping(task_metadata, absent="mid_task_no_origin"),
-                admission_basis=basis,
+                admission_basis=basis, reopen_closed=not report_ref,
             )
             task["_project_admission"] = basis
             task.pop("_project_scope_none", None)
@@ -655,8 +751,10 @@ def prepare_conversation_task(agent: Any, task: Dict[str, Any], drive_root: Any,
                 broadcast({"type": "direct_turn_bound", "task_id": str(task["id"]), "task_attempt": int(task.get("_attempt") or 1),
                            "facts": {"_project_admission": basis, "project_id": pid}})
         except Exception as exc:
+            if report_ref:
+                raise ConversationRefusal("late_result_room_unavailable", "The letter was kept without starting a turn.") from exc
             _pool()._report_binding_failure(task["id"], pid, exc, path="direct_project_turn")
-    if not task.get("text"):
+    if not task.get("text") and not (uploads and failures):
         from ouroboros.chat_uploads import attachment_placeholder
         task["text"] = attachment_placeholder(task.get("image_source_ref") or task.get("image_base64"), task_metadata)
     # A Main turn is named lazily: the turn queue fires the namer on the first
@@ -668,8 +766,20 @@ def prepare_conversation_task(agent: Any, task: Dict[str, Any], drive_root: Any,
     apply_consciousness_authority(task)
     from ouroboros.settings_integrity import record_subagents_admission
     record_subagents_admission(task, root)
-    from ouroboros.route_choice import capture_lead  # the admitted primary (route_choice)
+    from ouroboros.remote_recipients import STARTED_KEY
+    from ouroboros.route_choice import LEAD_KEY, PROCESSING_KEY, capture_lead
+    carried = set(task.get("metadata") if isinstance(task.get("metadata"), dict) else ())
     capture_lead(task, root)
+    stamped = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
+    admitted = {key: stamped[key] for key in (LEAD_KEY, PROCESSING_KEY, STARTED_KEY)
+                if key not in carried and isinstance(stamped.get(key), dict)}
+    if broadcast is not None and admitted:
+        # An owner turn carries both from its admission (``_stamp_admitted_choice``). Where that stamped nothing,
+        # or for a turn admitted another way, what is captured now reaches the row by frame as a room's basis
+        # does: the card says it, and a turn rebuilt from its row (a Pause and its Resume, a park, a restore) keeps
+        # it, the decided Default and the Main chat's own choice included. A step that carries them admits nothing.
+        broadcast({"type": "direct_turn_bound", "task_id": str(task["id"]), "task_attempt": int(task.get("_attempt") or 1),
+                   "facts": admitted})
     attach_task_contract(task)
     from ouroboros.tool_access_roots import freeze_tool_profile
     freeze_tool_profile(task)
@@ -710,6 +820,7 @@ def conversation_exception_terminal(agent: Any, task: Dict[str, Any], exc: BaseE
     metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
     correlation = _host_operation_failure(metadata).get("progress_meta", {})
     origin = {"origin_message_ref": correlation["origin_message_ref"]} if "origin_message_ref" in correlation else {}
+    notice: Dict[str, Any] = {}
     try:
         if held:
             text = hold_text()
@@ -719,20 +830,23 @@ def conversation_exception_terminal(agent: Any, task: Dict[str, Any], exc: BaseE
             from ouroboros.subagents import effort_result_fields
             from ouroboros.task_results import STATUS_CANCELLED, STATUS_FAILED, _TRULY_TERMINAL_STATUSES, write_task_result
 
-            text = ("⏹ The owner stopped this chat turn before it started; no work was done." if stopped else
-                    "🚫 Budget exhausted. Task rejected. Please increase TOTAL_BUDGET in settings.")
+            notice = {} if stopped else _budget_spent_notice()
+            text = "⏹ The owner stopped this chat turn before it started; no work was done." if stopped else notice["text"]
             write_task_result(
                 agent.env.drive_root, task_id, STATUS_CANCELLED if stopped else STATUS_FAILED,
                 _field_projector=lambda current, incoming: (None if current.get("status") in _TRULY_TERMINAL_STATUSES
                                                             else incoming),
-                _terminal_observed=True, result=text, reason_code=control,
+                _terminal_observed=True, result=notice.get("record") or text, reason_code=control, metadata=metadata,
                 outcome_axes=infra_failed_axes(control, lifecycle="cancelled" if stopped else "failed",
                                                review_trigger="before_task_start"),
+                **({"admission_author": task["admission_author"]} if task.get("admission_author") else {}),
                 **origin, **effort_result_fields(task))
         else:
             from ouroboros.agent import _task_exception_terminal
+            from ouroboros.task_finalization import exception_notice
 
-            text = f"⚠️ Error during processing: {type(exc).__name__}: {exc}"
+            notice = exception_notice(exc, "turn")
+            text = notice["text"]
             _task_exception_terminal(agent.env, task, exc, agent.env.drive_path("logs"), keep_terminal=True)
     except Exception:
         log.warning("Terminal of turn %s was not recorded", task_id, exc_info=True)
@@ -742,8 +856,12 @@ def conversation_exception_terminal(agent: Any, task: Dict[str, Any], exc: BaseE
     progress_meta = {"task_terminal_status": "cancelled" if stopped else "failed"}
     if "origin_message_ref" in correlation:  # an explicit key: the outbound contract scan vouches for the set
         progress_meta["origin_message_ref"] = correlation["origin_message_ref"]
+    if "transport" in correlation:
+        progress_meta["transport"] = correlation["transport"]
     if metadata.get("initiator"):
         progress_meta["initiator"] = str(metadata["initiator"])
+    if notice.get("notice"):  # its step and raw error beside the phrase (DESIGN principle 7)
+        progress_meta["notice"] = notice["notice"]
     try:  # the owner reads the failure once, keyed to the turn: the carrier's frame, the supervisor's send
         event_queue.put({"type": "send_message", "task_id": task_id, "chat_id": int(task.get("chat_id") or 0),
                          "text": text, "progress_meta": progress_meta, "role": "system",
@@ -830,6 +948,7 @@ class CarrierTurn:
     an owner turn's intake fact, held from the take to the end."""
 
     def __init__(self, task: Dict[str, Any], drive_root: Any, out_q: Any, worker_id: Any = None) -> None:
+        from ouroboros.owner_wait import governing_continuation
         from supervisor.active_activity import TurnExecution, get_direct_activity_registry
         from supervisor.conversation_lane import PREPARE_KEY
 
@@ -843,9 +962,10 @@ class CarrierTurn:
         if entry is not None and entry.execution is not None:
             self.execution = entry.execution  # one execution per turn; the liveness read sees the body's phases
         self.execution.accepted_at = str((task.get("origin_message_ref") or {}).get("ts") or "")
+        self.execution.resumed = governing_continuation(task)  # its wait starts where this carrier takes it
         self.execution.census = dict(facts.get("census") or {})
         self.execution.worker_id = worker_id
-        admitted_at = float(facts.get("admitted_at") or 0.0)
+        admitted_at = 0.0 if self.execution.resumed else float(facts.get("admitted_at") or 0.0)
         if admitted_at:
             # The owner's wait is measured from the admission's wall clock: the dispatch wait
             # the carrier never saw is part of it, so the first marks are placed back there.
@@ -863,7 +983,8 @@ class CarrierTurn:
         self.initiator = str(metadata.get("initiator") or "")
         self.intake = open_owner_intake(task, drive_root)  # the host's fact becomes this carrier's, whatever follows
         self._namer = None
-        if not task.get("project_id") and not wake_cause(metadata) and not task.get("_presence_turn"):
+        if (not task.get("project_id") and not wake_cause(metadata) and not task.get("_presence_turn")
+                and not (task.get("admission_author") or {}).get("late_report_ref")):
             from ouroboros.project_naming import spawn_turn_namer
 
             naming = _late_input_naming(drive_root, task)  # a late input's head: what it answers, never its frame
@@ -895,6 +1016,14 @@ class CarrierTurn:
                 log.debug("direct_turn receipt failed for %s", self.task_id, exc_info=True)
 
 
+def _budget_spent_notice() -> Dict[str, Any]:
+    """A turn the spent total budget refused before it started: its phrase and the owner's step to raise it; the
+    task's record says both, and the setting's key is the notice's detail."""
+    phrase = "The total budget is spent, so this turn did not start."
+    return {"text": phrase, "record": f"{phrase} {STEPS['raise_total_budget']}",
+            **fields("budget_exhausted", step="raise_total_budget", details="setting: TOTAL_BUDGET")}
+
+
 def _host_operation_failure(metadata: Optional[dict]) -> dict:
     """A refusal's correlation: the owner submission it answers (only that
     ``Sending...`` settles) and, for the host's preaccepted skill messages,
@@ -903,7 +1032,8 @@ def _host_operation_failure(metadata: Optional[dict]) -> dict:
 
     meta = metadata or {}
     source = meta.get("origin_message_ref") if meta.get("_host_operation") else None
-    return host_operation_reply_kwargs(source, "failed", str(meta.get("client_message_id") or ""))
+    return host_operation_reply_kwargs(source, "failed", str(meta.get("client_message_id") or ""),
+                                       meta.get("exact_reply_transport"))  # chat_references.TURN_ADDRESS
 
 
 def _rejected_rows(manifest: Any) -> list:
@@ -963,14 +1093,16 @@ def _defer_chat_for_restart(task: dict, chat_id: int, metadata: Optional[dict]) 
     admitted = queue.enqueue_with_admission_receipt(task, durable=True)
     blocked = (admitted or {}).get("_admission_blocked") or ""
     if blocked:
-        _pool().send_with_budget(chat_id, f"This turn was not accepted ({blocked}). Send it after Restart.",
-            **_host_operation_failure(metadata), role="system", system_type="task_not_started")
+        _pool().send_with_budget(chat_id, "This turn was not accepted.", role="system", system_type="task_not_started",
+                                 **with_notice(_host_operation_failure(metadata), "turn_not_accepted",
+                                               step="send_after_restart", details=blocked))
         return
     from ouroboros.task_finalization import host_operation_reply_kwargs
 
     meta = metadata or {}
     ack = host_operation_reply_kwargs(meta.get("origin_message_ref") if meta.get("_host_operation") else None,
-                                     client_message_id=str(meta.get("client_message_id") or ""))
+                                     client_message_id=str(meta.get("client_message_id") or ""),
+                                     transport=meta.get("exact_reply_transport"))  # chat_references.TURN_ADDRESS
     _pool().send_with_budget(chat_id, "Saved for execution after Restart.",
                             **ack, role="system", system_type="restart_notice")
 
@@ -990,9 +1122,10 @@ def _report_direct_chat_error(admitted: Dict[str, Any], e: BaseException) -> Non
     stopped = (getattr(e, "before_task_start", False)
                and getattr(e, "control_reason", "") in {"cancelled", "finalize_requested"})
     exhausted = getattr(e, "before_task_start", False) and getattr(e, "control_reason", "") == "budget_exhausted"
-    err_msg = ("⏹ The owner stopped this chat turn before it started; no work was done." if stopped else
-               "🚫 Budget exhausted. Task rejected. Please increase TOTAL_BUDGET in settings." if exhausted else
-               f"⚠️ Error: {type(e).__name__}: {e}")
+    from ouroboros.task_finalization import exception_notice
+
+    notice = {} if stopped else _budget_spent_notice() if exhausted else exception_notice(e, "turn")
+    err_msg = "⏹ The owner stopped this chat turn before it started; no work was done." if stopped else notice["text"]
     append_jsonl(
         _pool().DRIVE_ROOT / "logs" / "supervisor.jsonl",
         {
@@ -1021,9 +1154,13 @@ def _report_direct_chat_error(admitted: Dict[str, Any], e: BaseException) -> Non
         progress_meta = {"task_terminal_status": "cancelled" if stopped else "failed"}
         if "origin_message_ref" in correlation:
             progress_meta["origin_message_ref"] = correlation["origin_message_ref"]
+        if "transport" in correlation:
+            progress_meta["transport"] = correlation["transport"]
         initiator = str((task_metadata or {}).get("initiator") or "")
         if initiator:
             progress_meta["initiator"] = initiator
+        if notice.get("notice"):  # its step and raw error beside the phrase (DESIGN principle 7)
+            progress_meta["notice"] = notice["notice"]
         _pool().send_with_budget(
             chat_id,
             err_msg,
@@ -1048,19 +1185,16 @@ def conversation_turn_live() -> bool:
 
 
 def _remote_after_panic(root) -> None:
-    """After a Panic's receipt, off the boot path: stop a forward the Panic exit outran and send each open remote
-    model operation one best-effort cancel (``remote_stops``); owed runs and starts are the sweep's."""
+    """Send best-effort model-operation cancels after the receipt, off the boot path. No local forward cleanup."""
     import threading
 
     def run() -> None:
         try:
-            from ouroboros.remote_engines import panic_close
             from ouroboros.remote_stops import cancel_open_model_operations
 
-            panic_close()
             cancel_open_model_operations(root)
         except Exception:
-            log.warning("Remote engine steps after Panic did not complete", exc_info=True)
+            log.warning("Remote model cancels after Panic did not complete", exc_info=True)
 
     threading.Thread(target=run, name="remote-after-panic", daemon=True).start()
 
@@ -1107,7 +1241,7 @@ def auto_resume_after_restart() -> None:
                 except Exception:
                     log.error("Panic's owed remote stops are not durable; its input is kept.", exc_info=True)
                     return
-            update_state(lambda state: state.update({PANIC_RECEIPT: identity}))
+            update_state(lambda state: state.update({PANIC_RECEIPT: identity}), confirm=(PANIC_RECEIPT,))
             if remote:
                 _remote_after_panic(root)
             remove_received_panic(root, identity)

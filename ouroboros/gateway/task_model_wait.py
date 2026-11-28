@@ -29,7 +29,7 @@ def history_wait_row(entry: dict) -> dict | None:
             "model_waits": {str(entry["wait_id"]): row}}
 
 
-def history_wait_overlay(messages: list[dict], owner_limit: int) -> tuple[list[dict], list[dict], bool]:
+def history_wait_overlay(messages: list[dict], owner_limit: int, *, roles=None) -> tuple[list[dict], list[dict], bool]:
     """Fold latest revision per wait, bounded by the existing hydration window."""
     other, by_owner = [], {}
     for message in messages:
@@ -42,7 +42,7 @@ def history_wait_overlay(messages: list[dict], owner_limit: int) -> tuple[list[d
         for wait_id, row in message["model_waits"].items():
             previous = current["model_waits"].get(wait_id) or {}
             if int(row.get("revision") or 0) > int(previous.get("revision") or 0):
-                current["model_waits"][wait_id] = served_wait(copy.deepcopy(row))
+                current["model_waits"][wait_id] = served_wait(copy.deepcopy(row), roles)
     ordered = sorted(by_owner.values(), key=lambda row: row["ts"])
     return other, ordered[-owner_limit:] if owner_limit > 0 else [], len(ordered) > owner_limit
 
@@ -113,15 +113,19 @@ def _live_task(task_id: str) -> dict:
 
 
 def _decide(root: Any, body: dict, request: Any = None) -> JSONResponse:
-    from ouroboros.gateway.owner_settings import CommitBoundary, record_settings_change
+    from ouroboros.gateway.owner_settings import BindingRefused, CommitBoundary, record_settings_change, settings_document_mutation
     from ouroboros.owner_mailbox import KIND_MODEL_WAIT, write_owner_message
+    from ouroboros.remote_recipients import CONFIRMATION_FIELD, RecipientPreview, RecipientsUnconfirmed
     from supervisor.queue import _task_drive_for_task
 
+    # The owner's answer about a server engine rides beside the decision (answer_model_wait_decision), never in it.
+    body = {key: value for key, value in body.items() if key != CONFIRMATION_FIELD} if isinstance(body, dict) else body
     boundary = CommitBoundary()
     row: dict = {}
     action: dict = {}
     duplicate = False
     claimed = False
+    main_role = ""
     transformation_completed = False
     mailbox_attempted = False
     owner = None
@@ -212,7 +216,7 @@ def _decide(root: Any, body: dict, request: Any = None) -> JSONResponse:
         attempt = int(task.get("_attempt") or 1)
 
         def claim(previous):
-            nonlocal duplicate
+            nonlocal duplicate, main_role
             if not previous:
                 raise WaitDecisionRefused("model_wait_not_found", status=404)
             if previous.get("task_attempt") != attempt:
@@ -239,20 +243,61 @@ def _decide(root: Any, body: dict, request: Any = None) -> JSONResponse:
                 from ouroboros.gateway.owner_settings import _owner_read_settings_raw
                 from ouroboros.model_slots import apply_model_role_override
 
-                try:
-                    apply_model_role_override(
-                        _owner_read_settings_raw(), role=previous["role"], model=action["model"],
-                        credential_profile_id=action["credential_profile_id"], use_local=action["use_local"])
-                except ValueError as error:
-                    raise WaitDecisionRefused("invalid_role_update", previous, 400) from error
+                if previous["role"] in ("main", "reviewer:main"):
+                    main_role = previous["role"]
+                else:
+                    try:
+                        apply_model_role_override(_owner_read_settings_raw(), role=previous["role"], model=action["model"],
+                            credential_profile_id=action["credential_profile_id"], use_local=action["use_local"])
+                    except ValueError as error:  # its words on the card: why this role cannot keep the choice
+                        raise WaitDecisionRefused("invalid_role_update", previous, 400, str(error)) from error
             return {**previous, "pending_action": action}
 
-        row = mutate(wait_id, claim)
+        def first_claim(previous):
+            next_row = claim(previous)
+            return None if main_role else next_row  # direct reviewers consume a published action immediately
+
+        waiting = mutate(wait_id, lambda previous: None) if action["action"] == "switch" else None
+        if waiting and not action["persist_role"]:  # this work only: judged before anything is claimed
+            action = _with_recipient(action, task, waiting, root, task_id)
+        row = mutate(wait_id, first_claim)
+        if main_role:
+            from ouroboros.gateway.owner_settings import _owner_update_settings
+            from ouroboros.model_slots import apply_model_role_override, model_role_setting_keys
+
+            def change(settings):
+                try:
+                    return apply_model_role_override(settings, role=main_role, model=action["model"],
+                        credential_profile_id=action["credential_profile_id"], use_local=action["use_local"])
+                except ValueError as error:
+                    raise WaitDecisionRefused("invalid_role_update", row, 400, str(error)) from error
+
+            def commit_wait(commit):
+                nonlocal row
+                live_task()
+                if not stop_clear():
+                    raise WaitDecisionRefused("task_not_live", row)
+                # Settings is already locked and validated. Only the actual file replacement happens
+                # in the wait's row transaction, before the reviewer can see the switch.
+                def publish(previous):
+                    if not previous or previous.get("role") != main_role:
+                        raise WaitDecisionRefused("stale_model_wait", previous)
+                    next_row = claim(previous)
+                    if next_row is None:
+                        return None
+                    commit()
+                    return {**next_row, "saved_request_id": action["request_id"]}
+                row = mutate(wait_id, publish)
+                return boundary.committed
+
+            with settings_document_mutation():
+                record_settings_change(request, _owner_update_settings(change, boundary=boundary, commit_if_current=commit_wait,
+                    authored_keys=model_role_setting_keys(main_role), allow_safety_lowering=True))
         claimed = True
         applied = row.get("applied_request_id") == action["request_id"]
         if not applied:
             if action.get("persist_role"):
-                from ouroboros.gateway.owner_settings import _owner_update_settings, settings_document_mutation
+                from ouroboros.gateway.owner_settings import _owner_update_settings
                 from ouroboros.model_slots import apply_model_role_override, model_role_setting_keys
 
                 if row.get("saved_request_id") != action["request_id"]:
@@ -318,6 +363,14 @@ def _decide(root: Any, body: dict, request: Any = None) -> JSONResponse:
                              "state": row["state"], "wait": served_wait(row), "duplicate": duplicate, "applied": applied,
                              "saved": saved()},
                             status_code=200 if duplicate else 202)
+    except BindingRefused as error:
+        return json_error(f"{error} To switch only this task, uncheck ‘Also save this role in Settings’.",
+                          400, ok=False, reason_code="main_binding_invalid", wait=served_wait(row),
+                          applied=False, saved=saved())
+    except (RecipientsUnconfirmed, RecipientPreview) as error:  # nothing saved or claimed: the card shows what goes there
+        applied = claim_as_it_is()
+        return json_error(str(error), 409, ok=False, reason_code=error.code, recipients=error.view,
+                          wait=served_wait(row), applied=applied, saved=saved())
     except WaitDecisionRefused as error:
         # Applied, saved and the refusal are separate facts; after a claim its row is read as it now is.
         applied = claim_as_it_is()
@@ -330,14 +383,36 @@ def _decide(root: Any, body: dict, request: Any = None) -> JSONResponse:
                           applied=applied, saved=saved())
 
 
+def _with_recipient(action: dict, task: dict, current: dict, root: Any, task_id: str) -> dict:
+    """A switch of this work only to a model on a server engine: the recipient the owner consented to for this work
+    and role rides the claim to its wait (``remote_recipients.judge_work_switch``); unanswered, it refuses first."""
+    from ouroboros.remote_recipients import judge_work_switch
+
+    metadata = task.get("metadata") or {}
+    found = judge_work_switch(str(current.get("role") or ""), action["model"], action["use_local"],
+                              root=task.get("budget_drive_root") or root, task_id=task_id,
+                              category=str(task.get("usage_category") or metadata.get("usage_category") or ""), task=task)
+    return {**action, "recipient": found} if found else action
+
+
 async def answer_model_wait_decision(root: Any, body: dict, *, request: Any = None) -> tuple[int, dict]:
     """Share the existing wait effect and settings-writer receipts across transports; ``request`` declares a
-    saved choice's origin (``owner_settings.record_settings_change``)."""
+    saved choice's origin (``owner_settings.record_settings_change``). The owner's ``recipient_confirmation`` rides
+    either path (``remote_recipients.owner_answer``)."""
+    from ouroboros import remote_recipients
+
     decide = functools.partial(_decide, request=request)
     if body.get("persist_role") is True:
         from ouroboros.gateway.settings import _run_settings_writer
 
         response = await _run_settings_writer(decide, root, body)
     else:
-        response = await asyncio.to_thread(decide, root, body)
+        try:
+            answer = remote_recipients.normalize_answer(body.get(remote_recipients.CONFIRMATION_FIELD))
+        except ValueError as error:
+            response = json_error(str(error), 400, ok=False, reason_code="recipient_confirmation_invalid")
+        else:
+            with remote_recipients.owner_answer(answer):  # the task copies it into the decision's thread
+                episode = asyncio.ensure_future(asyncio.to_thread(decide, root, body))
+            response = await episode
     return response.status_code, json.loads(response.body)

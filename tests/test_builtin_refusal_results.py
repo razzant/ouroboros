@@ -66,7 +66,7 @@ def test_forwarding_refuses_unaddressable_tasks_before_mailbox_write(tmp_path, m
 
 @pytest.mark.parametrize("function,arguments", [
     ("_update_scratchpad", {"content": ""}),
-    ("_update_identity", {"content": "short"}),
+    ("_update_identity", {"content": "  \n"}),  # parsed before any root: an argument error needs none
     ("_send_user_message", {"text": ""}),
 ])
 def test_invalid_cognitive_or_message_arguments_are_not_success(function, arguments):
@@ -74,6 +74,20 @@ def test_invalid_cognitive_or_message_arguments_are_not_success(function, argume
 
     result = _call(SimpleNamespace(current_chat_id=1), getattr(control_runtime, function), **arguments)
     assert (result.status, result.code) == ("error", "TOOL_ARG_ERROR")
+
+
+def test_an_empty_identity_is_refused_and_a_short_one_is_written(tmp_path):
+    """The 50-character floor left (owner 12.11, 2A): only an empty or whitespace-only identity is an argument error."""
+    from ouroboros.tools import control_runtime
+
+    ctx = SimpleNamespace(current_chat_id=1, drive_root=tmp_path, task_id="t")
+    for content in ("", " \n\t"):
+        refused = _call(ctx, control_runtime._update_identity, content=content)
+        assert (refused.status, refused.code) == ("error", "TOOL_ARG_ERROR"), refused.text
+    assert not (tmp_path / "memory" / "identity.md").exists()
+    written = _call(ctx, control_runtime._update_identity, content="I am.")
+    assert (written.status, written.code) == ("ok", "OK"), written.text
+    assert (tmp_path / "memory" / "identity.md").read_bytes() == b"I am."
 
 
 @pytest.mark.parametrize("arguments,code", [
@@ -371,21 +385,19 @@ def test_an_unsupported_engine_build_refuses_the_answer_typed(tmp_path, monkeypa
     assert json.loads(result.text)["reason"] == "interaction_answers_unsupported"
 
 
-def test_the_supervising_wake_and_its_cache_horizon_note_stay_valid_json(tmp_path, monkeypatch):
-    """The note is a FIELD of the wake payload, stamped once at the wake's publication
+def test_the_supervising_wake_and_its_response_facts_stay_valid_json(tmp_path, monkeypatch):
+    """The response facts are part of the wake payload, stamped once at publication
     (never appended after the rendered JSON, which once left the whole result unparseable
     for every reader of this family). Drives the REAL addressed read of a publication: a
-    control present after the read wakes with the note, and without the read's window
+    control present after the read wakes with the facts, and without the read's window
     waited_sec or cancel advice."""
     import json
     import time
 
     import ouroboros.delegate_supervision as supervision
-    import ouroboros.tools.control as control
     from ouroboros.gateways import claudexor as gw
 
     _own_run(tmp_path)
-    monkeypatch.setattr(control, "cache_horizon_note", lambda *_a, **_k: "the prompt cache expires soon")
 
     class _Alive:
         engine_version = "3.10.2"
@@ -400,10 +412,13 @@ def test_the_supervising_wake_and_its_cache_horizon_note_stay_valid_json(tmp_pat
     # The first check lets the publication read; a later one (after it) delivers a control.
     monkeypatch.setattr(supervision, "_control_wakes",
                         lambda _ctx: checks.append(1) or ([{"type": "deadline"}] if len(checks) > 1 else []))
-    ctx = SimpleNamespace(repo_dir=tmp_path, drive_root=tmp_path, task_id="t-family", task_attempt=1)
+    ctx = SimpleNamespace(repo_dir=tmp_path, drive_root=tmp_path, task_id="t-family", task_attempt=1,
+                          _accumulated_usage={"_last_prompt_cache_ttl": "5m",
+                                              "_last_round_cache_usage": {"finished_at": 1000.0}})
     raw = supervision._publish(ctx, {"runs": ["run-1"], "armed_at": "now", "armed_epoch": time.time()}, "").text
     payload = json.loads(raw)          # the contract: still ONE JSON object
-    assert payload["cache_horizon_note"] == "the prompt cache expires soon"
+    assert payload["previous_model_response"] == {
+        "finished_at": "1970-01-01T00:16:40+00:00", "request_cache_ttl": "5m"}
     assert payload["status"] in {"progress", "no_progress"}
     assert payload["wake_events"] == [{"type": "deadline"}]
     assert "waited_sec" not in payload and "delegate_cancel" not in str(payload.get("note") or "")

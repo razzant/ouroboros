@@ -1,10 +1,14 @@
-"""Wire assembly for completed Chat Completions and native Messages SSE replies.
+"""Wire assembly for completed Chat Completions, Responses and native Messages SSE replies.
 
 Doctrine: strict about completeness, tolerant about form. Terminal framing, a
 finish reason on every choice and structurally complete tool calls are the only
 hard requirements; identity, index and shape irregularities are forgiven
 first-wins/skip, and every forgiven fact is disclosed in the stream receipt as
-``anomalies``. ``tools/search.py`` (the Responses SSE consumer behind
+``anomalies``; a choice's output-limit finish stated after its kept first one also
+stays there as a typed fact (``later_output_limits``), for call admission alone.
+A Chat call-name fragment equal to the name so far is not appended (``a,a`` reads
+``a``), a different one is, each disclosed; other deltas stay intact.
+``tools/search.py`` (the Responses SSE consumer behind
 ``web_search``) is the house precedent: it ignores unknown events, settles only
 on ``response.completed`` and never retries on form. Form forgiveness is the Chat
 assembler's doctrine; the native Messages assembler forgives only post-terminal
@@ -25,6 +29,11 @@ import copy
 import json
 import re
 from typing import Any, Callable
+
+from ouroboros._usage_response import (
+    OUTPUT_LIMIT_FINISH_REASONS, ChatUsageReceipt, merge_usage_reports, provider_cost_value, reported_price,
+    update_snapshot as _snapshot,
+)
 
 
 class IncompleteProviderStream(RuntimeError):
@@ -64,7 +73,7 @@ class ProviderStreamError(IncompleteProviderStream):
 
     code = ""
 
-    def __init__(self, body: dict, *, usage: Any = None):
+    def __init__(self, body: dict, *, usage: Any = None, prior_usage: list[dict] | None = None):
         self.body = copy.deepcopy(body)
         error = body.get("error")
         error = error if isinstance(error, dict) else {}
@@ -86,18 +95,26 @@ class ProviderStreamError(IncompleteProviderStream):
         receipt = body.get("openrouter_metadata")
         self.openrouter_metadata = copy.deepcopy(receipt) if isinstance(receipt, dict) else None
         self.stream_usage = copy.deepcopy(usage) if isinstance(usage, dict) and usage else None
+        # The terminal body, earlier reports, and the legacy cumulative usage
+        # view are different sources. Only an explicit Chat error carries these reports.
+        self.stream_prior_usage = prior_usage
         # Keep producer facts in body/private evidence. Text-only pre-routing
         # classifiers must not turn an HTTP-200 SSE failure into a free rejection.
         super().__init__("Provider reported an SSE error after stream dispatch")
 
 
+# The usage key under which the Chat adapter states its selected choice's label from the receipt's
+# ``later_output_limits``: a plain string, host-owned like ``response_finish_reason``, which it never replaces.
+LATER_OUTPUT_LIMIT_USAGE_KEY = "_chat_later_output_limit"
+
+
 class AssembledResponse:
-    """The two existing response readers share this detached, non-iterator value."""
+    """The existing response readers share this detached, non-iterator value."""
 
     def __init__(self, body: dict):
         self.body = body
 
-    def model_dump(self):
+    def model_dump(self, **_options):  # the assembled body is already exactly the wire's fields
         return copy.deepcopy(self.body)
 
     def json(self):
@@ -144,15 +161,6 @@ def _closed_by_signature(last: dict, item: dict) -> bool:
     """
     return (isinstance(last.get("signature"), str) and bool(last["signature"])
             and any(item.get(field) for field in ("text", "summary", "data", "signature")))
-
-
-def _snapshot(target: dict, update: dict) -> None:
-    """Usage counters and metadata are cumulative snapshots, never token deltas."""
-    for key, value in update.items():
-        if isinstance(value, dict) and isinstance(target.get(key), dict):
-            _snapshot(target[key], value)
-        elif value is not None:
-            target[key] = copy.deepcopy(value)
 
 
 def _delta(target: dict, update: dict, note: Callable[[str], None], *,
@@ -288,12 +296,16 @@ class _Accumulator:
 
 
 class ChatAccumulator(_Accumulator):
-    def __init__(self, expected_choices: int = 1, on_generation_id: Callable | None = None):
+    def __init__(self, expected_choices: int = 1, on_generation_id: Callable | None = None, *, attempt_id: str = ""):
         super().__init__()
         self.body: dict = {"object": "chat.completion"}
         self.choices: dict[int, dict] = {}
         self.expected_choices = expected_choices
         self.on_generation_id = on_generation_id
+        self.usage_reports: list[dict] = []
+        self.terminal_usage_start: int | None = None
+        self.later_output_limits: dict[int, str] = {}  # choice index -> an output limit stated after its kept finish
+        self.token_receipt = ChatUsageReceipt(attempt_id)
 
     def accept(self, event: str, data: str) -> None:
         if self.done:
@@ -312,27 +324,46 @@ class ChatAccumulator(_Accumulator):
             return
         if self.on_generation_id is not None:
             self.on_generation_id(chunk.get("id"))
+        self.token_receipt.observe_frame(chunk)
         if isinstance(chunk.get("error"), dict):
+            # The exception carries this frame's total verbatim. Keep the preceding envelope as a fallback.
             _snapshot(self.body, {key: value for key, value in chunk.items()
-                                  if key not in {"choices", "usage", "object"}})
-            raise ProviderStreamError(chunk, usage=chunk.get("usage") or self.body.get("usage"))
+                                  if key not in {"choices", "usage", "object", "total_cost_usd"}})
+            raise ProviderStreamError(chunk, usage=merge_usage_reports(self.body.get("usage"), chunk.get("usage")),
+                                      prior_usage=self.usage_reports)
+        report = {key: chunk[key] for key in ("usage", "total_cost_usd", "openrouter_metadata")
+                  if chunk.get(key) is not None}
         for key, value in chunk.items():
+            if key == "service_tier":
+                self.body[key] = value  # A later explicit null withdraws an earlier tier.
+                continue
             if key in {"choices", "object", "obfuscation"} or value is None:
                 continue
             if key in {"id", "model"} and self.body.get(key) not in (None, value):
                 self._note(f"{key}: {self.body[key]!r} then {value!r}; kept first")
                 continue
-            _snapshot(self.body, {key: value})
+            if key == "total_cost_usd" and provider_cost_value(value) is None and provider_cost_value(self.body.get(key)) is not None:
+                self._note("invalid total_cost_usd after a reported price; kept the earlier amount")
+                continue
+            if key == "usage":
+                if not isinstance(value, dict):  # reports nothing; the frame itself stays in the private wire
+                    self._note(f"usage is {type(value).__name__}, not an object; skipped")
+                    continue
+                self.body[key] = merge_usage_reports(self.body.get(key), value)
+            else:
+                _snapshot(self.body, {key: value})
         choices = chunk.get("choices")
-        if choices is None:
-            return  # A usage/metadata frame: its envelope keys were snapshotted above.
-        if not isinstance(choices, list):
+        if isinstance(choices, list):
+            for position, update in enumerate(choices):
+                self._accept_choice(position, update, chunk)
+            if self.terminal_usage_start is None and self._choices_finished():
+                self.terminal_usage_start = len(self.usage_reports)
+        elif choices is not None:
             self._note(f"choices is {type(choices).__name__}, not a list; skipped")
-            return
-        for position, update in enumerate(choices):
-            self._accept_choice(position, update)
+        if report:  # A failing choice passes this chunk as terminal, never also as a prior report.
+            self.usage_reports.append(report)
 
-    def _accept_choice(self, position: int, update: Any) -> None:
+    def _accept_choice(self, position: int, update: Any, chunk: dict) -> None:
         if not isinstance(update, dict):
             self._note(f"choice at position {position} is not an object; skipped")
             return
@@ -364,13 +395,21 @@ class ChatAccumulator(_Accumulator):
             if not isinstance(finish, str) or not finish:
                 self._note(f"choice {index}: finish_reason {finish!r} is not a non-empty string; ignored")
             elif finish == "error":
-                raise ProviderStreamError({"error": {"type": "stream_finish_error"}}, usage=self.body.get("usage"))
+                raise ProviderStreamError({**chunk, "error": {"type": "stream_finish_error"}},
+                                          usage=self.body.get("usage"), prior_usage=self.usage_reports)
             elif choice.get("finish_reason") not in (None, finish):
                 self._note(f"choice {index}: finish_reason {choice['finish_reason']!r} then {finish!r}; kept first")
+                if (finish.strip().lower() in OUTPUT_LIMIT_FINISH_REASONS
+                        and choice["finish_reason"].strip().lower() not in OUTPUT_LIMIT_FINISH_REASONS):
+                    self.later_output_limits.setdefault(index, finish)  # beside the kept finish, never instead of it
             else:
                 choice["finish_reason"] = finish
         _snapshot(choice, {key: value for key, value in update.items()
                            if key not in {"delta", "logprobs", "index", "finish_reason"}})
+
+    def _choices_finished(self) -> bool:
+        return (set(self.choices) == set(range(self.expected_choices))
+                and all(choice.get("finish_reason") for choice in self.choices.values()))
 
     def result(self) -> dict:
         """Judge once, after terminal framing: unknown outcome vs. unusable body."""
@@ -378,8 +417,7 @@ class ChatAccumulator(_Accumulator):
             # A body the provider closed cleanly after every choice finished is
             # terminal framing too ([DONE] is the other witness); a close before
             # that is the one unknown outcome this assembler still reports.
-            if (set(self.choices) != set(range(self.expected_choices))
-                    or any(not choice.get("finish_reason") for choice in self.choices.values())):
+            if not self._choices_finished():
                 raise IncompleteProviderStream("Stream ended without complete terminal framing")
             self._note("stream closed without [DONE] after every choice finished")
             self.done = True
@@ -443,13 +481,14 @@ class ChatAccumulator(_Accumulator):
 
 
 class AnthropicAccumulator(_Accumulator):
-    def __init__(self):
+    def __init__(self, *, attempt_id: str = ""):
         super().__init__()
         self.body: dict = {}
         self.blocks: dict[int, dict] = {}
         self.open_blocks: set[int] = set()
-        self.usage_final = False  # message_delta folded its final counters into body["usage"]
+        self.usage_final = False  # message_delta closes the usage phase, even if no usage was reported
         self.inputs: dict[int, str] = {}
+        self.token_receipt = ChatUsageReceipt(attempt_id)
 
     def accept(self, event: str, data: str) -> None:
         if self.done:
@@ -464,6 +503,11 @@ class AnthropicAccumulator(_Accumulator):
         kind = chunk.get("type")
         if event and event != kind:
             raise IncompleteProviderStream("Native SSE event differs from payload type")
+        if kind in {"error", "message_start", "message_delta"}:
+            # The receipt keeps each usage object the wire actually sent, in wire order, before its frame can raise:
+            # a lower-bound start and an error frame's own included. Money is settled apart from it: an envelope
+            # price is no usage object, and unfinished counters price nothing.
+            self.token_receipt.observe_frame(chunk.get("message") if kind == "message_start" else chunk)
         if kind == "error":
             # message_start's usage is a lower-bound snapshot (final output tokens
             # arrive in message_delta): an aborted native stream keeps its
@@ -517,7 +561,8 @@ class AnthropicAccumulator(_Accumulator):
             if not self.body or self.open_blocks:
                 raise IncompleteProviderStream("Native message delta before blocks finished")
             _snapshot(self.body, chunk.get("delta") or {})
-            _snapshot(self.body.setdefault("usage", {}), chunk.get("usage") or {})
+            if isinstance(delta_usage := chunk.get("usage"), dict):
+                self.body["usage"] = merge_usage_reports(self.body.get("usage"), delta_usage)
             self.usage_final = True
         elif kind == "message_stop":
             self.done = True
@@ -564,6 +609,62 @@ class AnthropicAccumulator(_Accumulator):
         return {**copy.deepcopy(self.body), "content": [copy.deepcopy(self.blocks[key]) for key in sorted(self.blocks)]}
 
 
+class ResponsesAccumulator(_Accumulator):
+    """Typed Responses events: the terminal ``response.completed``/``incomplete``/``failed`` event carries the
+    whole Response; ``output_item.done`` items fill an absent terminal ``output``. Deltas only show that output
+    arrived. An ``error`` event is the provider's own stream verdict; an end without a terminal event is an
+    unknown outcome, never a reply."""
+
+    _TERMINAL = frozenset({"response.completed", "response.incomplete", "response.failed"})
+
+    def __init__(self):
+        super().__init__()
+        self.body: dict = {}
+        self.items: dict[int, dict] = {}
+        self.received = False
+
+    def accept(self, event: str, data: str) -> None:
+        if self.done:
+            self._note("data after the terminal response event; ignored")
+            return
+        try:
+            chunk = json.loads(data)
+        except ValueError:
+            raise IncompleteProviderStream("Responses stream event is not JSON") from None
+        if not isinstance(chunk, dict):
+            raise IncompleteProviderStream("Responses stream event is not an object")
+        kind = str(chunk.get("type") or event or "")
+        if kind == "error":
+            raise ProviderStreamError({"error": {key: chunk.get(key) for key in ("code", "message", "param", "type")
+                                                 if chunk.get(key) is not None}})
+        if kind in self._TERMINAL or kind in {"response.created", "response.in_progress", "response.queued"}:
+            if isinstance(chunk.get("response"), dict):
+                self.body = copy.deepcopy(chunk["response"])
+            self.done = kind in self._TERMINAL
+        elif kind in {"response.output_item.added", "response.output_item.done"} and isinstance(chunk.get("item"), dict):
+            self.items[_index(chunk.get("output_index"))] = copy.deepcopy(chunk["item"])
+        elif kind.endswith(".delta") and _has_text(chunk.get("delta")):
+            self.received = True
+        # Other events (content parts, text done, summaries) are retained in the exact wire evidence.
+
+    def result(self) -> dict:
+        if not self.done:
+            raise IncompleteProviderStream("Responses stream ended without a terminal response event")
+        if not self.body.get("status"):
+            raise RejectedProviderStream("Responses terminal event carried no response status",
+                                         usage=self.body.get("usage"), anomalies=self.anomalies)
+        return self.partial()
+
+    def output_received(self) -> bool:
+        return self.received or bool(self.items) or bool(self.body.get("output"))
+
+    def partial(self) -> dict:
+        body = copy.deepcopy(self.body)
+        if not body.get("output") and self.items:
+            body["output"] = [copy.deepcopy(self.items[key]) for key in sorted(self.items)]
+        return body
+
+
 class _SSEFrames:
     """Incremental UTF-8 SSE framing; only CR/LF are line delimiters."""
 
@@ -598,7 +699,8 @@ class _SSEFrames:
 
 
 class _StreamAssembly:
-    def __init__(self, response: Any, native: bool, expected_choices: int, *, defer_binding: bool = False):
+    def __init__(self, response: Any, native: bool, expected_choices: int, *, defer_binding: bool = False,
+                 responses: bool = False, opencode_go: bool = False):
         from ouroboros.usage_accounting import (
             AttemptReservation, current_physical_attempt_drive_root, last_physical_attempt_capture,
         )
@@ -606,6 +708,7 @@ class _StreamAssembly:
         capture, root = last_physical_attempt_capture(), current_physical_attempt_drive_root()
         self.reservation = (AttemptReservation(capture.attempt_id, root, capture.model, capture.provider, None)
                             if capture is not None and root is not None else None)
+        self.cost_keys = ("cost",) if opencode_go else ("cost", "total_cost")
         self.defer_binding = defer_binding
         self.pending_generations = []
         self.generation_id = ""
@@ -613,8 +716,10 @@ class _StreamAssembly:
         self.conflicting_generation_id = ""
         self.generation_binding_error = ""
         self.generation_bound = False
-        self.accumulator = (AnthropicAccumulator() if native else
-                            ChatAccumulator(expected_choices, self.observe_generation))
+        attempt_id = self.reservation.attempt_id if self.reservation else ""
+        self.accumulator = (AnthropicAccumulator(attempt_id=attempt_id) if native else
+                            ResponsesAccumulator() if responses else
+                            ChatAccumulator(expected_choices, self.observe_generation, attempt_id=attempt_id))
         self.frames = _SSEFrames()
         self.raw: list[bytes] = []
         headers = getattr(response, "headers", {})
@@ -651,26 +756,62 @@ class _StreamAssembly:
             # Evidence retention must not turn a usable answer into a retry.
             self.generation_binding_error = type(exc).__name__
 
+    def attach_token_receipt(self, carrier: Any) -> None:
+        """The attempt's observed counters ride its error or its reply, apart from any price (Chat, native Messages)."""
+        if (receipt := getattr(self.accumulator, "token_receipt", None)) is not None:
+            carrier._chat_usage_receipt = receipt
+
     def preserve_failure_usage(self, error: BaseException) -> None:
         """Money survives read/close/cancel errors independently of reply completeness."""
-        from ouroboros._usage_response import provider_cost_value
-
+        self.attach_token_receipt(error)
         usage = self.accumulator.body.get("usage")
-        usage = copy.deepcopy(usage) if isinstance(usage, dict) else {}
+        usage = usage if isinstance(usage, dict) else {}
         complete_usage = (self.accumulator.usage_final if isinstance(self.accumulator, AnthropicAccumulator)
                           else self.accumulator.done)
-        if not complete_usage:
-            # message_start and unfinished Chat streams can carry partial counters.
-            # An explicit price remains authoritative even on a partial message.
-            if not any(provider_cost_value(usage.get(key)) is not None for key in ("cost", "total_cost")):
-                usage = {}
-        received = getattr(error, "stream_usage", None)
-        if isinstance(received, dict):
-            cost = next((value for source in (received, usage) for key in ("cost", "total_cost")
-                         if (value := provider_cost_value(source.get(key))) is not None), None)
-            _snapshot(usage, received)
-            if cost is not None:
-                usage["cost"] = cost
+        if (isinstance(self.accumulator, ChatAccumulator) and not complete_usage and self.accumulator.usage_reports
+                and getattr(error, "stream_prior_usage", None) is None):
+            reports = self.accumulator.usage_reports
+            start = self.accumulator.terminal_usage_start
+            error.stream_prior_usage = reports[:start]
+            if start is not None:
+                # A provider may finish the choices before the transport delivers [DONE]. This prices
+                # only the finish and later reports; it does not make the interrupted reply usable.
+                error.stream_terminal_usage = reports[start:]
+        if self.cost_keys == ("cost",):
+            usage = copy.deepcopy(usage)
+            # The exact Go route (#3913): only its own ``usage.cost`` is a price. Its list price, plan
+            # allowance and the envelope are different units, never this route's settlement fallbacks.
+            if not complete_usage:
+                # message_start and unfinished Chat streams can carry partial counters.
+                # An explicit price remains authoritative even on a partial message.
+                if not any(provider_cost_value(usage.get(key)) is not None for key in self.cost_keys):
+                    usage = {}
+            received = getattr(error, "stream_usage", None)
+            if isinstance(received, dict):
+                cost = next((value for source in (received, usage) for key in self.cost_keys
+                             if (value := provider_cost_value(source.get(key))) is not None), None)
+                _snapshot(usage, received)
+                if cost is not None:
+                    usage["cost"] = cost
+            if usage:
+                error.stream_usage = usage
+            return
+        total = self.accumulator.body.get("total_cost_usd")
+        if not complete_usage and reported_price(usage, total)[0] is None:
+            # message_start and unfinished Chat streams can carry partial counters. Only the whole sourced amount
+            # (a BYOK gateway fee needs its provider-billed share) settles a partial message; else it stays unresolved.
+            usage = {}
+        usage = merge_usage_reports(usage, getattr(error, "stream_usage", None))
+        # Some providers report the bill on the envelope, before a read, close or terminal frame fails.
+        # It follows a price in usage and the error body's own total, never overriding either one.
+        body = getattr(error, "body", None)
+        if (total is not None and not (isinstance(body, dict) and provider_cost_value(body.get("total_cost_usd")) is not None)
+                and (usage or provider_cost_value(total) is not None)):
+            usage = merge_usage_reports({"total_cost_usd": total}, usage)
+        # The tier the envelope reported joins them too: it names those counters' tariff. An error body's own tier wins.
+        tier = self.accumulator.body.get("service_tier")
+        if usage and isinstance(tier, str) and tier and usage.get("service_tier") is None:
+            usage = {**usage, "service_tier": tier}
         if usage:
             error.stream_usage = usage
 
@@ -686,18 +827,22 @@ class _StreamAssembly:
     def retain(self, *, complete: bool, error: BaseException | None = None) -> dict:
         if error is not None:
             self.preserve_failure_usage(error)
-        from ouroboros import config
-        from ouroboros.observability import persist_call, write_blob
-        from ouroboros.usage_accounting import current_usage_scope, last_physical_attempt_capture, current_physical_attempt_drive_root
+        from ouroboros.usage_accounting import last_physical_attempt_capture
 
         capture = last_physical_attempt_capture()
-        scope = current_usage_scope()
         attempt_id = str(getattr(capture, "attempt_id", "") or "")
         facts = {"attempt_id": attempt_id, "complete": complete,
                  "generation_id": self.generation_id or self.accumulator.body.get("id", ""),
                  "anomalies": self.accumulator.anomaly_facts()}
+        if limits := getattr(self.accumulator, "later_output_limits", None):  # Chat: per choice of this attempt
+            facts["later_output_limits"] = {str(index): label for index, label in limits.items()}
         if error is not None:  # a failed reply's typed shape, never its text
             facts["model_output_received"] = self.accumulator.output_received()
+            if isinstance(self.accumulator, ChatAccumulator) and getattr(error, "stream_prior_usage", None) is not None:
+                from ouroboros._usage_response import refusal_body_conflicts
+
+                # Keep non-usage work proof distinct from the text fact used by transport timeouts.
+                facts["refusal_prior_work"] = refusal_body_conflicts({"choices": list(self.accumulator.choices.values())})
         if self.generation_conflict:
             facts["generation_conflict"] = True
             facts["conflicting_generation_id"] = self.conflicting_generation_id
@@ -705,37 +850,56 @@ class _StreamAssembly:
             facts["generation_bound"] = True
         if self.generation_binding_error:
             facts["generation_binding_error"] = self.generation_binding_error
-        evidence = {"wire_base64": base64.b64encode(b"".join(self.raw)).decode("ascii"),
-                    "partial_assembly": self.accumulator.partial(), **facts}
-        try:
-            if not attempt_id:
-                raise RuntimeError("stream has no physical attempt identity")
-            root = current_physical_attempt_drive_root() or (scope.drive_root if scope is not None else config.DATA_DIR)
-            # Raw frames can contain private native signatures. Only the blob
-            # reference and structural facts enter the ordinary public projection.
-            raw_ref = write_blob(root, evidence, kind="json")
-            retained = persist_call(root, task_id=str(getattr(scope, "task_id", "") or "llm"),
-                                    call_id=f"physical_{attempt_id}_stream", call_type="physical_stream",
-                                    payload={**facts, "private_wire_ref": raw_ref}, manifest=facts)
-            facts["manifest_ref"] = retained["manifest_ref"]
-        except Exception as retention_error:
-            facts["retention_error"] = type(retention_error).__name__
-            if error is not None:
-                error.stream_evidence = evidence
-        if error is not None:
-            error.stream_receipt = facts
-            error.stream_incomplete = True
-        return facts
+        return retain_stream(self.raw, self.accumulator.partial(), facts, error)
 
     def result(self) -> dict:
         for event, data in self.frames.feed(b"", final=True):
             self.accumulator.accept(event, data)
         return self.accumulator.result()
 
+    def completed_response(self, body: dict) -> AssembledResponse:
+        body["_stream_receipt"] = self.retain(complete=True)  # this assembly's own, over any wire field of that name
+        response = AssembledResponse(body)
+        self.attach_token_receipt(response)
+        return response
 
-def consume_stream(stream: Any, *, native: bool = False, expected_choices: int = 1) -> AssembledResponse:
+
+def retain_stream(raw, partial, facts, error=None):
+    """Keep exact wire and partial assembly private under this attempt."""
+    from ouroboros import config
+    from ouroboros.observability import persist_call, write_blob
+    from ouroboros.usage_accounting import current_usage_scope, current_physical_attempt_drive_root
+
+    scope = current_usage_scope()
+    attempt_id = facts["attempt_id"]
+    wire = raw if isinstance(raw, (bytes, bytearray)) else b"".join(raw)
+    evidence = {"wire_base64": base64.b64encode(wire).decode("ascii"),
+                "partial_assembly": partial, **facts}
+    try:
+        if not attempt_id:
+            raise RuntimeError("stream has no physical attempt identity")
+        root = current_physical_attempt_drive_root() or (scope.drive_root if scope is not None else config.DATA_DIR)
+        # Raw frames can contain private native signatures. Only the blob
+        # reference and structural facts enter the ordinary public projection.
+        raw_ref = write_blob(root, evidence, kind="json")
+        retained = persist_call(root, task_id=str(getattr(scope, "task_id", "") or "llm"),
+                                call_id=f"physical_{attempt_id}_stream", call_type="physical_stream",
+                                payload={**facts, "private_wire_ref": raw_ref}, manifest=facts)
+        facts["manifest_ref"] = retained["manifest_ref"]
+    except Exception as retention_error:
+        facts["retention_error"] = type(retention_error).__name__
+        if error is not None:
+            error.stream_evidence = evidence
+    if error is not None:
+        error.stream_receipt = facts
+        error.stream_incomplete = True
+    return facts
+
+
+def consume_stream(stream: Any, *, native: bool = False, expected_choices: int = 1,
+                   responses: bool = False, opencode_go: bool = False) -> AssembledResponse:
     response = stream if native else getattr(stream, "response", stream)
-    assembly = _StreamAssembly(response, native, expected_choices)
+    assembly = _StreamAssembly(response, native, expected_choices, responses=responses, opencode_go=opencode_go)
     try:
         chunks = response.iter_content(chunk_size=8192) if native else response.iter_bytes()
         for chunk in chunks:
@@ -751,15 +915,16 @@ def consume_stream(stream: Any, *, native: bool = False, expected_choices: int =
         except BaseException:
             pass  # Cleanup cannot replace the original stream/cancellation cause.
         raise
-    body["_stream_receipt"] = assembly.retain(complete=True)
-    return AssembledResponse(body)
+    return assembly.completed_response(body)
 
 
-async def consume_stream_async(stream: Any, *, expected_choices: int = 1) -> AssembledResponse:
+async def consume_stream_async(stream: Any, *, expected_choices: int = 1, responses: bool = False,
+                               opencode_go: bool = False) -> AssembledResponse:
     from ouroboros._usage_wait import presend_off_loop
 
     response = getattr(stream, "response", stream)
-    assembly = _StreamAssembly(response, False, expected_choices, defer_binding=True)
+    assembly = _StreamAssembly(response, False, expected_choices, defer_binding=True, responses=responses,
+                               opencode_go=opencode_go)
     try:
         if assembly.pending_generations:
             await presend_off_loop(assembly.bind_pending_generations)
@@ -780,5 +945,4 @@ async def consume_stream_async(stream: Any, *, expected_choices: int = 1) -> Ass
         except BaseException:
             pass
         raise
-    body["_stream_receipt"] = assembly.retain(complete=True)
-    return AssembledResponse(body)
+    return assembly.completed_response(body)

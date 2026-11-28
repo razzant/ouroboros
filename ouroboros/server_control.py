@@ -7,6 +7,7 @@ import os
 import json
 import pathlib
 import sys
+import time
 from typing import Any
 
 from ouroboros.platform_layer import IS_WINDOWS
@@ -29,6 +30,33 @@ def external_owner_binding(state: dict) -> tuple[bool, Any, tuple[int, int]]:
     return user_known and chat_known, owner, pair
 
 
+def restart_consumer_is_live(state: Any) -> bool:
+    """Only the started restart coordinator may accept a Reset, never a bare callback."""
+    is_alive = getattr(getattr(state, "restart_consumer", None), "is_alive", None)
+    if not callable(is_alive):
+        return False
+    try:
+        return bool(is_alive())
+    except Exception:
+        return False
+
+
+def request_owner_restart(state: Any, *, require_consumer: bool = False) -> bool:
+    """Schedule an owner-initiated restart (Reset, Rollback, or Apply Update).
+
+    Unlike an agent restart through the supervisor, this re-reads the runtime mode
+    from settings instead of re-pinning the inherited boot baseline. True means the
+    callback was called, not that restart completed; Reset also needs a live coordinator.
+    """
+    if require_consumer and not restart_consumer_is_live(state):
+        return False
+    callback = getattr(state, "request_restart", None)
+    if callable(callback):
+        callback(owner=True)
+        return True
+    return False
+
+
 def dispatch_accepted_restart(bridge, text: str, *, callback=None, **message) -> None:
     """Schedule accepted Restart after its transport captured the canonical receipt."""
     import logging
@@ -41,11 +69,13 @@ def dispatch_accepted_restart(bridge, text: str, *, callback=None, **message) ->
     from ouroboros.task_finalization import host_operation_reply_kwargs
     from supervisor.message_bus import send_with_budget
 
-    def reply(body, status=""):
+    def reply(body, status="", said=None):  # said: a host notice's fields (a cancelled restart's diagnostic)
+        from ouroboros.host_notice import carried
+
         bridge.activate_update_transport(message)
         send_with_budget(message["chat_id"], body, role="system", system_type="command_reply",
-                         **host_operation_reply_kwargs(message.get("accepted_source_ref"), status,
-                                                       str(message.get("client_message_id") or "")))
+                         **carried(host_operation_reply_kwargs(message.get("accepted_source_ref"), status,
+                                                               str(message.get("client_message_id") or "")), said))
 
     identity = {key: message[key] for key in ("source", "user_id", "chat_id")}
     action = callback(text, **identity, reply=reply,
@@ -64,11 +94,17 @@ def dispatch_accepted_restart(bridge, text: str, *, callback=None, **message) ->
     threading.Thread(target=execute, name="startup-owner-restart", daemon=True).start()
 
 
+_EXTERNAL_OWNER_FREE = object()
+
+
 class PanicIngress:
     """One bridge generation's emergency door, independent of ordinary intake.
 
     A positively observed external binding is immutable until owner Reset. Keep
     that pair through state outages; never derive one from an unknown/empty slot.
+    A slot positively observed free has nobody to compare a sender with: a
+    positive private sender's Panic stops, and nothing is bound or written on
+    this path (the ordinary writer still binds the pair; this cell follows it).
     Reset closes this generation before disk work. Readers already holding its
     old cell cannot republish into the new, closed cell.
     """
@@ -81,12 +117,14 @@ class PanicIngress:
         from supervisor.state import control_value
 
         cell = self._owner
-        if not cell[0] or cell[1] is not None or not isinstance(state, dict) or not state.get("initialization_id"):
+        if not cell[0] or type(cell[1]) is tuple or not isinstance(state, dict) or not state.get("initialization_id"):
             return
         user_known, user = control_value(state, "owner_external_id")
         chat_known, chat = control_value(state, "owner_external_chat_id")
         if user_known and chat_known and type(user) is int and type(chat) is int and user > 0 and chat > 0:
             cell[1] = (user, chat)
+        elif user_known and chat_known and user is None and chat is None:
+            cell[1] = _EXTERNAL_OWNER_FREE  # positively observed free: nobody to compare a sender with yet
 
     def invalidate_owner(self) -> None:
         self._owner = [False, None]
@@ -95,8 +133,10 @@ class PanicIngress:
         if self._stop is None or not str(text).strip().lower().startswith("/panic"):
             return False
         pair = self._owner[1]
-        if source != "web" and (pair is None or pair != (user_id, chat_id)):
-            return False
+        if source != "web":
+            positive = type(user_id) is int and type(chat_id) is int and user_id > 0 and chat_id > 0
+            if pair is None or not positive or (pair is not _EXTERNAL_OWNER_FREE and pair != (user_id, chat_id)):
+                return False
         global _restart_stop_requested
         # Claim termination before the callback is scheduled: the restart
         # watcher must leave Panic time to persist its stop even if it runs first.
@@ -127,7 +167,8 @@ def request_panic(bridge, text: str, *, startup_owner_command=None, evidence=Non
     """Accept an emergency through its owner, never ordinary command admission.
 
     Only authenticated web ingress may use the startup callback. External
-    senders need the bridge's positively bound owner pair even during startup.
+    senders need the bridge's positively bound owner pair even during startup,
+    or a slot the door observed positively free (``PanicIngress``).
     """
     panic = getattr(bridge, "panic", None)
     identity = {"source": source, "user_id": user_id, "chat_id": chat_id}
@@ -137,6 +178,17 @@ def request_panic(bridge, text: str, *, startup_owner_command=None, evidence=Non
         return False
     action = startup_owner_command(text, send_kwargs={"broadcast": False})
     return action is not None and PanicIngress(action).request(text, evidence=evidence)
+
+
+def restart_arguments(environ) -> tuple[str, ...]:
+    """The restart transport's actual argument selection, also used by Reset."""
+    try:
+        saved = json.loads(environ.get("OUROBOROS_SERVER_REEXEC_ARGV_JSON", "") or "[]")
+        if isinstance(saved, list) and saved and all(isinstance(item, str) and item for item in saved):
+            return tuple(saved)
+    except Exception:
+        pass
+    return tuple(sys.argv)
 
 
 def restart_current_process(
@@ -155,7 +207,9 @@ def restart_current_process(
     re-pins from ``load_settings()``; an agent- or supervisor-initiated restart
     keeps inheriting it exactly as before.
     """
-    env = os.environ.copy()
+    from ouroboros.node_runtime import without_selected_driver_node
+
+    env = without_selected_driver_node(os.environ.copy())  # the successor selects Playwright's driver Node itself
     desired_host = str(host)
     try:
         from ouroboros.config import load_settings
@@ -182,14 +236,7 @@ def restart_current_process(
         from ouroboros.config import BOOT_RUNTIME_MODE_ENV_KEY
 
         env.pop(BOOT_RUNTIME_MODE_ENV_KEY, None)
-    raw_argv = sys.argv
-    try:
-        saved = json.loads(os.environ.get("OUROBOROS_SERVER_REEXEC_ARGV_JSON", "") or "[]")
-        if isinstance(saved, list) and saved and all(isinstance(item, str) and item for item in saved):
-            raw_argv = saved
-    except Exception:
-        raw_argv = sys.argv
-    argv = [sys.executable, *raw_argv]
+    argv = [sys.executable, *restart_arguments(env)]
     handoff_context = contextlib.nullcontext((None, {}))
     if IS_WINDOWS:
         # Windows has no process-image replacement. Its C runtime emulates exec by
@@ -209,6 +256,9 @@ def restart_current_process(
         log.info("Re-executing direct server mode on %s:%d", desired_host, port)
         if _restart_stop_requested:
             return  # the watcher parks in exit_after_shutdown; Panic keeps its thread and writes
+        finish_display_and_socket_lines()  # the exec ends this image as an exit would, each wait bounded
+        if _restart_stop_requested:
+            return  # a Panic accepted during those waits owns the exit as well
         try:
             os.execvpe(sys.executable, argv, env)
             return  # exec does not return; only a test double of it reaches this line
@@ -305,8 +355,21 @@ def exit_after_shutdown(exit_code: int) -> None:
     interrupted capture stays owed to the next generation. An accepted Panic
     parks the caller until its own flag/control writes and exit finish; Panic
     never waits for this caller. Ordinary imported main()/ASGI shutdown returns.
+    Before the exit the display projections' last pass, the socket lifecycle lines still queued and then
+    the output relay's handover to a reading launcher finish, each bounded inside the ordinary stop's own
+    deadline (``finish_display_and_socket_lines``, ``finish_output_relay``); Panic and the backstops never
+    wait for any of them.
     """
-    if _restart_stop_requested:
+    if not _restart_stop_requested:
+        finish_display_and_socket_lines()
+        try:
+            from ouroboros.owned_shutdown import stop_deadline
+            from ouroboros.process_logging import finish_output_relay
+
+            finish_output_relay(stop_deadline())
+        except Exception:
+            pass  # the handover never stands between this exit and the process's end
+    if _restart_stop_requested:  # Panic, also one accepted during the handover, owns the exit
         import threading
 
         threading.Event().wait()
@@ -316,6 +379,58 @@ def exit_after_shutdown(exit_code: int) -> None:
 
 # Compatibility for existing restart callers.
 exit_after_restart = exit_after_shutdown
+
+
+def finish_display_and_socket_lines() -> None:
+    """An ordinary end of this image's serving, at each door that has one (the lifespan teardown right after its
+    terminal custody, the exit, the direct re-exec): the display projections' last pass (``drain_display_projections``),
+    then the lines the record handoffs still hold (the socket lifecycle lines, the drain's own warnings:
+    ``_finish_record_handoffs``), both inside ONE share of the stop grace taken here once, half of what is left, so
+    what follows the door keeps the larger part (the owned stop after the teardown's call, the output relay's handover
+    after the exit's). An accepted Panic owns the exit and waits for neither; it never raises."""
+    if not _restart_stop_requested:
+        try:
+            share = _half_of_the_grace_left()
+        except Exception:
+            share = None  # no grace known: neither waits
+        drain_display_projections(share)
+        _finish_record_handoffs(share)
+
+
+def drain_display_projections(share: float | None = None) -> bool:
+    """The display-projection duty's last pass of this lifespan (``display_projections.drain``) until ``share``, the one
+    its door took for the pass and the socket lines (``finish_display_and_socket_lines``), or else half of the stop
+    grace left at this call (the restart census before the store switch): the teardown takes the pass; a later call
+    waits for it and reads, and takes it only where no teardown did. True when no pass is left running; it never
+    raises, and an error reads as a pass still running, so the store switch refuses rather than run beside one."""
+    try:
+        from ouroboros.display_projections import drain
+
+        return drain(_half_of_the_grace_left() if share is None else share)
+    except Exception:
+        return False
+
+
+def _half_of_the_grace_left() -> float | None:
+    """The monotonic end of half of the ordinary stop's grace still left (``owned_shutdown.stop_deadline``; the bound
+    ``server_process.end_task_runs`` keeps, so the owned stop keeps the rest), or None before a door started that
+    grace: nothing waits then."""
+    from ouroboros.owned_shutdown import stop_deadline
+
+    deadline, now = stop_deadline(), time.monotonic()
+    return None if deadline is None else now + max(0.0, (deadline - now) / 2)
+
+
+def _finish_record_handoffs(deadline: float | None) -> None:
+    """What the record handoffs still hold (the socket lifecycle lines and the display projections' drain warnings:
+    ``process_logging.finish_record_handoffs``), until ``deadline`` at most; it never stands between this image and
+    its end."""
+    try:
+        from ouroboros.process_logging import finish_record_handoffs
+
+        finish_record_handoffs(deadline)
+    except Exception:
+        pass
 
 
 def execute_panic_stop(
@@ -335,18 +450,19 @@ def execute_panic_stop(
     Owner-local request-only APIs signal captured children before settlement.
     Normal admission pins attested daemon identities; ``stop_outcome`` later
     settles custody and attempts same-home CLI shutdown for unresolved targets.
-    The shared daemon survives ordinary close outside the Windows launcher Job,
+    The shared daemon runs outside the Windows launcher Job (closing that Job never ends it),
     so that Job is not a Panic backstop.
     Unconfirmed shutdown remains disclosed with custody retained; names or
     recycled descriptor ports never authorize signalling an unrelated process.
     A managed execution domain's dedicated containers are killed by the identity
     this generation measured (``execution_domain``); their settlement only reports.
-    A remote engine's open runs and model operations get one best-effort stop each on
-    their own thread, never awaited and never ahead of a local kill: the census ends our
-    SSH forwards with every other local process, so such a stop is often cut. The
-    remote engine itself is never stopped; the run's owed stop stays in its custody row
-    and the next start delivers it (``remote_stops``). Without a remote engine connection
-    the step imports and reads nothing remote.
+    A remote engine's open runs, starts without a run id (looked up by their task group on
+    the recorded store) and model operations get one best-effort stop each on their own
+    thread, never joined and never ahead of a local kill. Beside the census, the SSH
+    forwards the process ledger names are stopped by measured identity whatever Settings
+    name now, so such a stop is often cut. The remote engine itself is never stopped; the
+    owed stop stays in custody and the next start delivers it (``remote_stops``). Without a
+    remote engine connection the remote request imports and reads nothing remote.
     """
     global _restart_stop_requested
     _restart_stop_requested = True  # claim termination before any import, stop callback or I/O
@@ -357,7 +473,7 @@ def execute_panic_stop(
 
         request_threads = []
 
-        def attempt(name, fn, *, settle=False, native=False):
+        def attempt(name, fn, *, settle=False, native=False, join_request=True):
             def run():
                 try:
                     value = fn()
@@ -380,11 +496,13 @@ def execute_panic_stop(
             except Exception as exc:
                 (settlements if settle else requests)[name] = {"requested": False, "error": str(exc)}
                 return  # failure of one owner cannot skip the remaining native children
-            if not settle:
+            if not settle and join_request:
                 request_threads.append(thread)
 
+        from ouroboros.gateway.history_reader import reader as history_reader
         from ouroboros.startup_historical_audit import audit
 
+        attempt("room-history-reader", history_reader.stop, native=True)
         attempt("startup-audit", audit.stop, native=True)
         from ouroboros.maintenance import child as maintenance_child
 
@@ -433,9 +551,14 @@ def execute_panic_stop(
         attempt("services", lambda: kill_all_services(data_dir, request_only=True))
         attempt("companions", lambda: panic_kill_all(request_only=True))
         attempt("restart-successor", stop_restart_successor)
+        from ouroboros.launch_custody import panic_stop_kept
+
+        # A kept launch whose worker retired: no worker tree or Popen here reaches it, and on
+        # macOS a platform binary hides its markers from the census below.
+        attempt("kept-services", lambda: panic_stop_kept(data_dir))
         # Remote engines: one best-effort stop each, on its own thread, imported there (a broken remote module ends
-        # that attempt only). The census below ends our SSH forwards with every other local process.
-        attempt("remote-engines", lambda: _remote_panic_step(data_dir))
+        # that attempt only) and never joined: its custody reads and intent writes hold up no local settlement.
+        attempt("remote-engines", lambda: _remote_panic_step(data_dir), join_request=False)
         # One more bounded request attempt: every live member of the installation scope
         # (marker, recorded task groups, the engine's recorded runs) by re-measured identity,
         # excluding this server, its launcher and pid 1; a restart successor carries the
@@ -445,6 +568,9 @@ def execute_panic_stop(
         from ouroboros.process_scope import panic_scope_census
 
         attempt("scope-census", lambda: panic_scope_census(data_dir))
+        # Beside it, the SSH forwards the process ledger names, by measured identity: a platform ssh can hide its
+        # marker from the census, and a removed connection's forward is still this installation's to stop.
+        attempt("remote-engines", lambda: _remote_panic_step(data_dir, settle=True), settle=True)
         children = multiprocessing.active_children()
         for child in children:
             attempt(f"child-{child.pid}", lambda child=child: kill_worker_tree(
@@ -476,7 +602,6 @@ def execute_panic_stop(
         attempt("executors", lambda: kill_all_foreground(data_dir, wait=False), settle=True)
         attempt("services", lambda: kill_all_services(data_dir, wait=False), settle=True)
         attempt("companions", panic_kill_all, settle=True)
-        attempt("remote-engines", lambda: _remote_panic_step(data_dir, settle=True), settle=True)
         # Workers received private lifeline requests above. Root-first tree cleanup
         # here would destroy their local child ownership before those requests run.
         # Queue/custody reconciliation belongs to the following supervisor boot.
@@ -495,17 +620,18 @@ def execute_panic_stop(
 
 
 def _remote_panic_step(data_dir: pathlib.Path, *, settle: bool = False) -> Any:
-    """Panic's remote-engine step, inside its own ``attempt`` thread: nothing on an installation with no remote
-    engine connection and no recorded remote work, otherwise best-effort stops (request phase) or the ledgered
-    forwards' stop (settlement)."""
+    """Panic's remote-engine steps, each inside its own ``attempt`` thread. ``settle``: the local SSH forwards the
+    process ledger names, whatever Settings name now (``remote_stops.close_forwards``; no engine is asked). Else
+    nothing on an installation with no remote engine connection and no recorded remote work, otherwise one
+    best-effort stop per known remote run, start and model operation (``remote_stops.panic_stop_work``)."""
+    if settle:
+        from ouroboros.remote_stops import close_forwards
+
+        return close_forwards(data_dir)
     from ouroboros.delegate_recovery import remote_engines_named
 
     if not remote_engines_named(data_dir):  # the raw setting, else current custody: nothing remote is opened
         return {"requested": True, "remote_engines": 0}
-    if settle:
-        from ouroboros.remote_engines import panic_close
-
-        return panic_close()
     from ouroboros.remote_stops import panic_stop_work
 
     return panic_stop_work(data_dir)

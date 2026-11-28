@@ -41,7 +41,7 @@ def test_api_all_fields_form_queues_without_changing_write_surface(registry, acc
         "subagent_id": "api-scout", "access": access,
         "objective": "Inspect the assigned source.", "expected_output": "Findings.",
         "role": "", "context": "", "constraints": "", "memory_mode": "forked",
-        "input_sources": "shared",
+        "input_sources": "shared", "computer": "",
         "write_surface": surface, "write_root": "", "workspace_root": "", "directory_strategy": "direct",
         "scope_paths": [], "protected_paths_grant": False, "external_tool_grants": [],
         "allowed_origins": [], "delegation_intent": "", "may_mutate": False,
@@ -49,12 +49,16 @@ def test_api_all_fields_form_queues_without_changing_write_surface(registry, acc
         "required_capabilities": [], "deadline_at": "", "acceptance_claims": [], "effort": "auto",
         "input_files": [],  # an explicit none gates no surface
         "memory_view": {},  # an explicit none widens no view; the child's start, not the schedule, judges it
+        "knowledge_notes": [],  # an explicit none names no note, and says so
     }
     schema = registry.get_schema_by_name("schedule_subagent")["function"]["parameters"]
     # Session-only choices have no API-child default; omission preserves native execution.
-    # API children refuse document selection (attachment_paths_unsupported), so it is session-only too.
+    # API children refuse document selection (attachment_paths_unsupported), so it is session-only too;
+    # computer_confirmation applies only when repeating an explicit computer offer after Run once.
     assert set(args) == set(schema["properties"]) - {
-        "mode", "supervisor", "workspace", "attachment_paths", "attachment_import"}
+        "mode", "supervisor", "workspace", "attachment_paths", "attachment_import", "computer_confirmation"}
+    assert schema["properties"]["computer_confirmation"]["type"] == "string"
+    assert "computer_confirmation" not in schema.get("required", ())
     access_schema = schema["properties"]["access"]
     assert access_schema["enum"] == ["inherit", "readonly", "workspace_write"]
     assert access_schema["default"] == "inherit"
@@ -66,6 +70,7 @@ def test_api_all_fields_form_queues_without_changing_write_surface(registry, acc
     assert f"access={access!r} ignored for subagent_id='openai/test-model' (api_model)" in result.text
     assert "api-scout" not in result.text
     assert "write_surface controls read/write authority" in result.text
+    assert "knowledge notes: none selected ([])" in result.text
     events = [row for row in registry._ctx.pending_events if row["type"] == "schedule_subagent"]
     assert len(events) == 1
     event = events[0]
@@ -75,6 +80,11 @@ def test_api_all_fields_form_queues_without_changing_write_surface(registry, acc
     assert "access" not in event["configured_subagent"]
     saved = read_result(registry._ctx.drive_root, event["task_id"])
     assert saved["configured_subagent"] == event["configured_subagent"]
+    # The result's receipt line repeats the ignored request from the saved record, never from the event.
+    from ouroboros.helper_receipt import task_result_line
+
+    assert f"access={access!r} ignored (api_model)" in task_result_line(saved) and "requested_access" not in event
+    assert task_result_line({k: v for k, v in saved.items() if k != "requested_access"}) == "", "an older record: no line"
     assert saved["task_constraint"] == event["task_constraint"]
 
 
@@ -84,6 +94,10 @@ def test_api_omitted_access_keeps_result_free_of_an_ignored_field_notice(registr
     })
     assert (result.status, result.code) == ("ok", "OK"), result.text
     assert "ignored" not in result.text
+    from ouroboros.helper_receipt import task_result_line
+
+    event, = [row for row in registry._ctx.pending_events if row["type"] == "schedule_subagent"]
+    assert task_result_line(read_result(registry._ctx.drive_root, event["task_id"])) == "", "nothing observed: no line"
 
 
 @pytest.mark.parametrize("access", ["full", "", {}])
@@ -101,6 +115,7 @@ def test_invalid_access_names_field_value_and_selected_route(access):
     ({"access": "full"}, "subagent_access_invalid"),
     ({"subagent_id": "missing"}, "unknown_subagent_id"),
     ({"executor": "native"}, "subagent_selector_conflict"),
+    ({"computer": "", "computer_confirmation": ""}, "computer_selection_changed"),
 ])
 def test_selection_refusal_reaches_registered_pipeline_trace_and_outcome(registry, monkeypatch, args, reason):
     from ouroboros._outcome_tool_errors import _classify_tool_errors

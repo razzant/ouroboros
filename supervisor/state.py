@@ -6,6 +6,7 @@ import contextlib
 import dataclasses
 import json
 import logging
+import math
 import os
 import pathlib
 import threading
@@ -180,8 +181,11 @@ CONTROL_KEYS = (
     "evolution_mode_enabled", "evolution_owner_stopped", "evolution_stop_source",
     "post_task_autostop", "bg_consciousness_enabled", "bg_consciousness_stop_source",
     "owner_id", "owner_chat_id", "owner_external_id", "owner_external_chat_id",
+    # The last received Panic (``supervisor.panic_choice``): a backup's copy proves nothing until written again.
+    "panic_ingress_receipt",
 )
-OPTIONAL_CONTROL_KEYS = frozenset({"evolution_stop_source", "post_task_autostop", "bg_consciousness_stop_source"})
+OPTIONAL_CONTROL_KEYS = frozenset({"evolution_stop_source", "post_task_autostop", "bg_consciousness_stop_source",
+                                   "panic_ingress_receipt"})
 CURRENT_QUALITIES = frozenset({"current", "recovered"})
 
 
@@ -496,16 +500,20 @@ def update_state(mutator, *, confirm: Tuple[str, ...] = (), lock_timeout_sec: fl
 
 
 def _set_aside_copies_older_than_a_reset(witness: Any) -> None:
-    """An owner Reset's ``pending`` witness is the owner's explicit fresh start: a state
-    copy of another identity (a writer that raced the Reset's delete) is moved aside
-    under a new name — never adopted as current, never deleted. Caller holds STATE_LOCK."""
-    w_status, record = witness.read_witness(DRIVE_ROOT)
-    if not (w_status == "ok" and record.get("phase") == "pending" and record.get("origin") == "owner_reset"):
+    """Require proven Reset cleanup before boot can set aside another identity's state copies.
+
+    An owner Reset's ``pending`` witness is the owner's explicit fresh start: a state copy of another
+    identity (a writer that raced a completed cleanup) is moved aside under a new name, never adopted
+    as current and never deleted. Unconfirmed cleanup leaves both copies untouched. Caller holds STATE_LOCK.
+    Which copies is the witness module's decision, so setup's ``first_state_pending`` reads the same one."""
+    if witness.read_witness(DRIVE_ROOT)[0] == witness.RESETTING:
+        raise StateUnavailable("reset_cleanup_unconfirmed", "Only an explicit Reset can finish interrupted cleanup")
+    identity, stamp = witness.pending_reset_identity(DRIVE_ROOT), time.strftime("%Y%m%dT%H%M%S", time.gmtime())
+    if identity is None:
         return
-    identity, stamp = str(record.get("initialization_id") or ""), time.strftime("%Y%m%dT%H%M%S", time.gmtime())
     for path in (STATE_PATH, STATE_LAST_GOOD_PATH):
         status, obj, _raw, detail = _read_json_file(path)
-        if status == "missing" or (status == "ok" and obj.get("initialization_id") == identity):
+        if not witness.reset_sets_aside(status, obj, identity):
             continue
         if status == "unreadable":
             raise StateUnavailable("primary_unreadable", detail)
@@ -558,7 +566,7 @@ def init_state(*, origin: str = "first_boot") -> StateRead:
                     raise StateUnavailable(str(decision.get("reason") or "refused"),
                                            str(decision.get("detail") or ""))
                 created = str(decision["initialization_id"])
-                st = ensure_state_defaults({"initialization_id": created})
+                st = ensure_state_defaults(witness.first_state(DRIVE_ROOT, created))
             if not created:
                 try:
                     st["initialization_id"] = witness.prepare_adoption(DRIVE_ROOT, st)
@@ -781,23 +789,24 @@ def _openrouter_ledger_settled(breakdown: Optional[Dict[str, Any]] = None) -> Op
 
 
 def check_openrouter_ground_truth(api_key: Optional[str] = None) -> Optional[Dict[str, float]]:
-    """Return OpenRouter usage for the captured key, or None on error.
-
-    A standalone caller may omit the key; asynchronous diagnostics always pass
-    the exact captured request key rather than rereading hot-reloaded settings."""
+    """Public OpenRouter key usage; a gateway has no public total. Standalone calls may omit the key;
+    diagnostics pass the captured key to avoid rereading settings after a reload."""
     try:
-        import urllib.request
-        if api_key is None:
-            api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+        import httpx
+        from ouroboros.net_transport import verify_kwargs
+        from ouroboros.openrouter_attribution import (
+            PUBLIC_OPENROUTER_BASE_URL, is_public_openrouter_api, openrouter_base_url,
+        )
+
+        if not is_public_openrouter_api(openrouter_base_url()):  # as configured, before any key is read
+            return None
+        api_key = os.environ.get("OPENROUTER_API_KEY", "").strip() if api_key is None else api_key
         if not api_key:
             return None
-        from ouroboros.net_transport import trust_ssl_context
-
-        req = urllib.request.Request("https://openrouter.ai/api/v1/auth/key",
-                                     headers={"Authorization": f"Bearer {api_key}"})
-        # A provider call: it verifies against the owner's trust bundle like every other one.
-        with urllib.request.urlopen(req, timeout=10, context=trust_ssl_context()) as resp:
-            key = json.loads(resp.read().decode("utf-8")).get("data", {})
+        resp = httpx.get(PUBLIC_OPENROUTER_BASE_URL + "/auth/key", headers={"Authorization": f"Bearer {api_key}"},
+                         timeout=10, follow_redirects=False, **verify_kwargs())
+        resp.raise_for_status()
+        key = resp.json().get("data", {})
         # Dollars, not cents. Like the ledger, the key's consumption includes its BYOK share.
         return {"total_usd": float(key.get("usage", 0)) + float(key.get("byok_usage") or 0),
                 "daily_usd": float(key.get("usage_daily", 0)) + float(key.get("byok_usage_daily") or 0)}
@@ -846,7 +855,10 @@ class _OpenRouterDiagnostic:
                 and not (self.stop_requested and self.stop_requested()))
 
     def start(self, st: Dict[str, Any]) -> None:
-        api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+        from ouroboros.openrouter_attribution import is_public_openrouter_api, openrouter_base_url
+
+        eligible = is_public_openrouter_api(openrouter_base_url())  # a gateway: no key read, no thread
+        api_key = os.environ.get("OPENROUTER_API_KEY", "").strip() if eligible else ""
         if not api_key or not self.current() or not self.latch.acquire(blocking=False):
             return
         try:
@@ -886,6 +898,24 @@ class _OpenRouterDiagnostic:
 
 
 _OPENROUTER_DIAGNOSTIC = _OpenRouterDiagnostic()
+
+
+def openrouter_spend_deltas(st: Dict[str, Any], *, legacy_ledger: bool = False) -> Optional[Tuple[float, float]]:
+    """Local and key deltas from one comparable diagnostic. Only /status reads a legacy unpaired ledger."""
+    if st.get("budget_drift_pct") is None:
+        return None  # the writer withheld comparison or established a new baseline
+    local = st.get("openrouter_checked_ledger_settled_usd", st.get("openrouter_ledger_settled_usd") if legacy_ledger else None)
+    local_base = st.get("session_openrouter_settled_snapshot")
+    key, key_base = st.get("openrouter_total_usd"), st.get("session_total_snapshot")
+    try:
+        if legacy_ledger:  # status_text also accepted numeric strings for the ledger side
+            local, local_base = float(local), float(local_base)
+        if any(type(n) not in (int, float) for n in (local, local_base, key, key_base)):
+            return None
+        pair = (float(local) - float(local_base), float(key) - float(key_base))
+        return pair if all(map(math.isfinite, pair)) else None
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _apply_openrouter_ground_truth(st: Dict[str, Any], snapshot: Dict[str, Any],
@@ -966,8 +996,8 @@ def update_budget_from_usage(usage: Dict[str, Any]) -> bool:
     persisted by the transport wrapper.  This prevents logical usage events,
     retries, and review aggregation from charging the same attempt twice.
     The persisted projection carries totals only; the per-root map is never written.
-    The ledger read is the writer's slim snapshot (``usage_writer_snapshot``): only what this
-    function persists is rendered; the loop's llm_usage path writes once per turn, direct callers on call.
+    The ledger read is the writer's slim snapshot (``usage_writer_snapshot``): only what this function
+    persists is rendered; the display-projection duty writes once per marked pass, direct callers on call.
 
     Writes are ordered by the ledger's ``(compaction_epoch, seq)`` marker, compared under STATE_LOCK:
     a lower epoch, or a same-epoch lower seq, is stale and skipped; an equal or higher marker writes.
@@ -1016,8 +1046,8 @@ def update_budget_from_usage(usage: Dict[str, Any]) -> bool:
     # Ledger I/O is deliberately OUTSIDE STATE_LOCK: the lock stays
     # short-lived, and the validated-snapshot marker below preserves the old
     # serialization invariant without holding STATE_LOCK across a long read.
-    # A DISPLAY read (``allow_stale``: this runs on the supervisor loop once per turn with
-    # ``llm_usage`` events): a lagging snapshot carries its own lower marker, so it never regresses money.
+    # A DISPLAY read (``allow_stale``: the display-projection duty runs this off the loop, once per pass
+    # with a budget mark): a lagging snapshot carries its own lower marker, so it never regresses money.
     try:
         breakdown = usage_writer_snapshot(DRIVE_ROOT, allow_stale=True)
         total_limit = float(TOTAL_BUDGET_LIMIT or 0.0)
@@ -1280,6 +1310,10 @@ def status_text(workers_dict: Dict[int, Any], pending_list: list,
     busy_count = sum(1 for w in workers_dict.values() if getattr(w, 'busy_task_id', None) is not None)
     lines.append(f"workers: {len(workers_dict)} (busy: {busy_count})")
     lines.append(f"pending: {len(pending_list)}")
+    from supervisor.pool_admission import status_words  # why queued work may wait for a new process
+    lines.extend(filter(None, [status_words()]))
+    from ouroboros.command_memory import status_note  # one line while commands run without their own memory group (Linux)
+    lines.extend(filter(None, [status_note()]))
     lines.append(f"running: {len(running_dict)}")
     if pending_list:
         preview = []
@@ -1367,29 +1401,12 @@ def status_text(workers_dict: Dict[int, Any], pending_list: list,
         if breakdown_parts:
             lines.append(f"budget_breakdown: {', '.join(breakdown_parts)}")
 
-    drift_pct = st.get("budget_drift_pct")
-    if accounting_available and drift_pct is not None:
-        # The ledger side captured with this diagnostic, not newer spend that
-        # arrived while HTTP was pending. Older snapshots predate this field.
-        session_total_snap = st.get("session_total_snapshot")
-        session_or_settled_snap = st.get("session_openrouter_settled_snapshot")
-        or_ledger_settled = st.get("openrouter_checked_ledger_settled_usd", st.get("openrouter_ledger_settled_usd"))
-        or_total = st.get("openrouter_total_usd")
-
-        if (
-            session_total_snap is not None
-            and session_or_settled_snap is not None
-            and or_ledger_settled is not None
-            and or_total is not None
-        ):
-            or_delta = or_total - session_total_snap
-            our_delta = float(or_ledger_settled) - float(session_or_settled_snap)
-
-            drift_icon = " ⚠️" if st.get("budget_drift_alert") else ""
-            lines.append(
-                f"budget_drift: {drift_pct:.1f}%{drift_icon} "
-                f"(openrouter tracked: ${our_delta:.2f} vs OpenRouter key: ${or_delta:.2f})"
-            )
+    deltas = openrouter_spend_deltas(st, legacy_ledger=True) if accounting_available else None
+    if deltas is not None:
+        our_delta, or_delta = deltas
+        drift_icon = " ⚠️" if st.get("budget_drift_alert") else ""
+        lines.append(f"budget_drift: {st['budget_drift_pct']:.1f}%{drift_icon} "
+                     f"(openrouter tracked: ${our_delta:.2f} vs OpenRouter key: ${or_delta:.2f})")
 
     models = model_breakdown(st)
     if models:

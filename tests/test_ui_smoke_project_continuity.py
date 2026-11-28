@@ -49,6 +49,12 @@ def _wait_status(page, expected, timeout=10_000):
     )
 
 
+def _served_scope(route):
+    """The data profile the serving host proves, from its own answer to this read (api_client.js `chatHistory` reads
+    only a page that names the document's profile)."""
+    return route.fetch().json().get("profile_scope", "")
+
+
 def _goto_main_ready(page, url, expected="Online"):
     page.goto(url, wait_until="domcontentloaded", timeout=30_000)
     _wait_status(page, expected, timeout=30_000)
@@ -205,7 +211,7 @@ def test_ui_smoke_stale_history_rebuild_keeps_owner_bubble(direct_server_with_da
                     "**/api/chat/history*",
                     lambda route: route.fulfill(
                         content_type="application/json",
-                        body=json.dumps({"messages": []}),
+                        body=json.dumps({"messages": [], "profile_scope": _served_scope(route)}),
                     ),
                 )
                 _goto_main_ready(page, url)
@@ -437,9 +443,12 @@ def test_ui_smoke_reversed_state_responses_do_not_resurrect_main_root(
 
                 # The follow-up N+1, started when the open retired N, proves queue
                 # loss and carries the fresh binding.
+                # A changed map comes whole with its own revision; the server answers a reader's
+                # `bindings_since` "unchanged" only while the map is the same (CLIENT_CONTRACT "Task bindings").
                 assert page.evaluate(
                     """() => window.__settleStateResponse(1, [], {
                         task_bindings: {'fresh-binding': {project_id: 'fresh', chat_id: 77}},
+                        task_bindings_revision: 'fresh-binding-revision', task_bindings_unchanged: false,
                     })"""
                 )
                 page.wait_for_function("() => window.__taskDetailCalls.length === 1")
@@ -567,7 +576,8 @@ def test_ui_smoke_queue_loss_converges_terminal_card_once(direct_server_with_dat
 
                 history = {"messages": []}
                 page.route("**/api/state*", _inject)
-                page.route("**/api/chat/history*", lambda route: route.fulfill(content_type="application/json", body=json.dumps(history)))
+                page.route("**/api/chat/history*", lambda route: route.fulfill(content_type="application/json", body=json.dumps(
+                    {**history, "profile_scope": _served_scope(route)})))
                 _goto_main_ready(page, url, "Working")
 
                 page.evaluate(

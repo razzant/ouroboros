@@ -35,6 +35,7 @@ UI_JOBS = ["scope", "ui-shard", "ui-manifest", "ui-smoke"]
 FULL_LANE = "${{ needs.scope.outputs.run_browser == 'true' }}"
 # The single-scenario PARTIAL DIAGNOSTIC is a job of the push wrapper, its only selector.
 PARTIAL = ("ui-browser-push.yml", "ui-diagnostic")
+BROWSER_CHECK_JOBS = ("check", "route", "route-trial")  # post-merge-browser.yml, the post-merge pilot
 
 
 def _workflow(name):
@@ -278,7 +279,7 @@ def test_manual_ui_selection_is_fixed_partial_and_never_a_paid_or_full_check():
     assert list(shared["jobs"]) == UI_JOBS
     assert [shared["jobs"][name].get("if") for name in UI_JOBS] == [None, FULL_LANE, FULL_LANE, "${{ !cancelled() }}"]
     assert [shared["jobs"][name]["name"] for name in UI_JOBS] == [
-        "ui-scope", "ui-shard (${{ matrix.shard }}/9)", "ui-manifest", "ui-smoke"]
+        "ui-scope", "ui-shard (${{ matrix.shard }}/${{ strategy.job-total }})", "ui-manifest", "ui-smoke"]
     assert "with" not in _workflow("ci.yml")["jobs"]["ui-smoke"]
     shard, diagnostic = _steps("ui-browser.yml", "ui-shard"), _steps(*PARTIAL)
     full, partial = shard["ui_tests"], diagnostic["ui_diagnostic"]
@@ -351,7 +352,7 @@ def test_ui_producers_have_distinct_reports_and_only_the_public_parent_is_upload
     assert "ci-evidence/ui/host" in shard["ui_summary"]["run"]
     assert "ci-evidence/ui/host" in diagnostic["ui_summary"]["run"]
     assert "ci-evidence/ui/tools" in shard["tools_summary"]["run"]
-    assert '--label "shard ${{ matrix.shard }}/9"' in shard["ui_summary"]["run"]
+    assert '--label "shard ${{ matrix.shard }}/${{ strategy.job-total }}"' in shard["ui_summary"]["run"]
     annotate = shard["ui_annotations"]["run"]
     assert "python -I -S tests/ci_evidence.py annotate" in annotate
     assert "ci-evidence/ui/host" in annotate and "ci-evidence/ui/tools" in annotate
@@ -402,7 +403,8 @@ def test_each_ui_invocation_keeps_its_raw_run_apart_and_publishes_only_its_diagn
                 if step.get("uses") == DOWNLOAD_ACTION]
     assert len(patterns) == 2 and fnmatchcase(concrete(proof["with"]["name"], "3", "2"), patterns[1]) is (
         workflow == "ui-browser.yml")
-    for shard in map(str, range(1, 10)):
+    shards = _workflow("ui-browser.yml")["jobs"]["ui-shard"]["strategy"]["matrix"]["shard"]
+    for shard in map(str, shards):
         for attempt in ("1", "2"):
             name = concrete(upload["with"]["name"], shard, attempt)
             assert "${{" not in name and not any(fnmatchcase(name, pattern) for pattern in patterns), name
@@ -562,7 +564,7 @@ def _run_shell(step, tmp_path, *, diagnostic="viewport", result=0, scope="all"):
         pytest.skip("workflow shell unavailable on this host")
     args = tmp_path / "args"
     command = step["run"].replace("${{ runner.temp }}", str(tmp_path)).replace("${{ matrix.shard }}", "2")
-    command = command.replace("${{ matrix.shards }}", "4")
+    command = command.replace("${{ matrix.shards }}", "4").replace("${{ strategy.job-total }}", "14")
     command = command.replace("${{ runner.os == 'Windows' && format('--default-suite-shard={0}/8', matrix.shard) || '' }}",
                               "--default-suite-shard=2/8")
     stub = ('xvfb-run() { test "$1" = -a || return 97; shift; DISPLAY=:ci-test "$@"; }\n'
@@ -700,7 +702,7 @@ def test_unknown_or_shell_like_selection_cannot_execute_or_silently_run_full(tmp
 def test_every_added_outcome_reference_names_an_already_declared_step():
     pattern = re.compile(r"steps\.([A-Za-z_][A-Za-z0-9_]*)\.")
     for workflow, job in ((CANARY, "integration-test"), *(("ui-browser.yml", job) for job in UI_JOBS),
-                          PARTIAL):
+                          PARTIAL, *(("post-merge-browser.yml", job) for job in BROWSER_CHECK_JOBS)):
         known = set()
         for step in _workflow(workflow)["jobs"][job]["steps"]:
             references = pattern.findall(str(step))
@@ -716,10 +718,11 @@ def _ui_shard_counts(text):
     steps = {step["id"]: step for step in shard["steps"] if "id" in step}
     reconcile = next(step for step in jobs["ui-smoke"]["steps"] if step.get("id") == "reconcile")
     matrix = shard["strategy"]["matrix"]["shard"]
-    slash = r"\$\{\{ matrix\.shard \}\}/(\d+)"
+    # The shard's own statements may read the matrix's length from GitHub (`strategy.job-total`).
+    slash = r"\$\{\{ matrix\.shard \}\}/(\d+|\$\{\{ strategy\.job-total \}\})"
 
     def stated(pattern, source):
-        return [int(number) for number in re.findall(pattern, source)]
+        return [len(matrix) if number.startswith("$") else int(number) for number in re.findall(pattern, source)]
 
     return {"matrix": [len(matrix)] if matrix == list(range(1, len(matrix) + 1)) else [],
             "job name": stated(slash, shard["name"]),
@@ -729,35 +732,49 @@ def _ui_shard_counts(text):
 
 
 def test_the_ui_shard_count_is_one_number_wherever_the_workflow_states_it():
-    """Nine, by decision on run 42833510999: a partial bump would leave nodes unrun or reconcile the wrong lane."""
-    counts = _ui_shard_counts((ROOT / ".github/workflows/ui-browser.yml").read_text(encoding="utf-8"))
-    assert all(count == [9] for count in counts.values()), counts
+    """Fourteen since run 44786693905 cut four of nine shards at the session limit on slower runners (nine by decision
+    on run 42833510999): a partial bump would leave nodes unrun or reconcile the wrong lane."""
+    text = (ROOT / ".github/workflows/ui-browser.yml").read_text(encoding="utf-8")
+    counts = _ui_shard_counts(text)
+    assert all(count == [14] for count in counts.values()), counts
+    # The guard still catches a partial bump: a matrix grown alone, or a reconciliation left behind.
+    grown = text.replace("shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]", "shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]")
+    assert _ui_shard_counts(grown)["reconcile count"] == [14] and _ui_shard_counts(grown)["matrix"] == [15]
+    assert _ui_shard_counts(text.replace("--count 14 ", "--count 9 "))["reconcile count"] == [9]
 
 
-def test_full_lane_runs_as_nine_guarded_shards_under_step_ceilings(tmp_path):
+def test_full_lane_runs_as_fourteen_guarded_shards_under_step_ceilings(tmp_path):
     job = _workflow("ui-browser.yml")["jobs"]["ui-shard"]
     steps = _steps("ui-browser.yml", "ui-shard")
     assert job["needs"] == "scope" and job["if"] == FULL_LANE
-    assert job["strategy"] == {"fail-fast": False, "matrix": {"shard": list(range(1, 10))}}
+    assert job["strategy"] == {"fail-fast": False, "matrix": {"shard": list(range(1, 15))}}
     install, lane, tools = steps["install_browsers"], steps["ui_tests"], steps["browser_tools"]
+    # The lane itself drives the built-in browser in Chromium (tests/test_observer_view_browser.py): every shard lets
+    # Chromium's sandbox start before the lane, under the lane's own condition, not only shard 1 before the tools smoke.
+    sandbox, order = steps["chromium_sandbox"], [step.get("id") for step in job["steps"]]
+    assert order.index("install_browsers") < order.index("chromium_sandbox") < order.index("ui_tests")
+    assert sandbox["if"] == lane["if"] and "sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0" in sandbox["run"]
+    # Nothing opts the lane or the smoke out of the sandbox, in an env block, a run line or a $GITHUB_ENV write: they
+    # prove Chromium with it on (chromium_runtime.SANDBOX_ENV).
+    assert "OUROBOROS_CHROMIUM_SANDBOX" not in (ROOT / ".github/workflows/ui-browser.yml").read_text(encoding="utf-8")
     # Every producer step has its own ceiling, and their sum stays under the job's: a step
     # ceiling fails the step and leaves the evidence steps running, the job ceiling cancels them.
     ceilings = (install["timeout-minutes"], lane["timeout-minutes"], tools["timeout-minutes"])
-    assert ceilings == (45, 90, 20) and sum(ceilings) < job["timeout-minutes"] == 170
+    assert ceilings == (70, 90, 20) and sum(ceilings) < job["timeout-minutes"] == 195
     assert "chromium webkit" in install["run"]
     for producer in (lane, tools):
         assert producer["env"]["OUROBOROS_EXPECT_BROWSER_ENGINES"] == "chromium,webkit"
     completed, args = _run_shell(lane, tmp_path)
     assert completed.returncode == 0, completed.stderr
     assert args[args.index("pytest") + 1:][:4] == ["tests/", "-m", "ui_browser", "--require-ui-browser"]
-    assert "--ui-browser-shard=2/9" in args and "--session-timeout=4500" in args
+    assert "--ui-browser-shard=2/14" in args and "--session-timeout=4500" in args
     # A hung test fails alone at its per-test timeout (SIGALRM on this Linux runner); nothing narrows the lane.
     assert [arg for arg in args if arg.startswith("--timeout")] == ["--timeout=900"]
     assert not any(arg.startswith(("-k", "--deselect", "--ignore", "--lf", "-x", "-n")) for arg in args)
     # The retry wrapper owns the evidence directory the lane exports into.
     assert args[:6] == ["-I", "-S", "scripts/ci_retry.py", "--evidence-dir", f"{tmp_path}/ci-evidence/ui/host",
                         "--accepted"]
-    assert "--ui-browser-shard=${{ matrix.shard }}/9" in lane["run"]
+    assert "--ui-browser-shard=${{ matrix.shard }}/${{ strategy.job-total }}" in lane["run"]
     # Browser tools keep their manual/tag condition, independent of the host lane's outcome, on one shard.
     assert "matrix.shard == 1" in tools["if"] and "steps.ui_tests" not in tools["if"]
     assert "github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')" in tools["if"]
@@ -956,7 +973,8 @@ def test_real_reconciler_fails_the_aggregator_step_when_no_shard_reported(tmp_pa
         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
     assert completed.returncode == 1, completed.stdout + completed.stderr
     assert "manifest: no valid projection of the unsharded lane" in completed.stdout
-    assert all(f"shard {index}/9: no proof" in completed.stdout for index in range(1, 10))
+    count = len(_workflow("ui-browser.yml")["jobs"]["ui-shard"]["strategy"]["matrix"]["shard"])
+    assert all(f"shard {index}/{count}: no proof" in completed.stdout for index in range(1, count + 1))
     assert "INCOMPLETE" in summary.read_text(encoding="utf-8")
 
 
@@ -999,8 +1017,9 @@ def test_every_landed_test_producer_runs_under_the_owned_runner(job):
     assert len(producers) == 2
     for step_id, run in producers.items():
         label = step_id.removeprefix("tests_")
+        lane = "parallel" if label == "parallel" else "exclusive"
         assert run.startswith(f'python scripts/ci_retry.py --evidence-dir "${{{{ runner.temp }}}}/ci-evidence/{label}" '
-                              "--accepted tests/accepted_failures.json -- python scripts/run_tests.py tests/ -m "), run
+                              f"--accepted tests/accepted_failures.json -- python scripts/run_tests.py --lane-pass {lane} tests/ "), run
         assert f'--ci-evidence-dir="${{{{ runner.temp }}}}/ci-evidence/{label}"' in run
     assert node == ["python scripts/run_tests.py --node"]
 
@@ -1101,6 +1120,7 @@ case "$role $*" in
   "python -m playwright install-deps --dry-run "*) kind=resolve ;;
   "python -m playwright install "*) kind=browsers ;;
   "python -m ouroboros.chromium_runtime install") kind=cft ;;
+  "python "*/scripts/download_node_standalone.py) kind=node ;;
   *) echo "unexpected call: $role $*" >&2; exit 97 ;;
 esac
 n=0
@@ -1193,21 +1213,45 @@ def _until_hung(stand_ins):
 
 
 @pytest.mark.parametrize("workflow, job, arguments", [
-    ("ui-browser.yml", "ui-shard", "--pinned-chromium chromium webkit"), (*PARTIAL, "chromium webkit")],
+    ("ui-browser.yml", "ui-shard", "--pinned-node --pinned-chromium chromium webkit"),
+    (*PARTIAL, "--pinned-node chromium webkit")],
     ids=["full-lane", "partial"])
 def test_ui_browser_installs_bound_each_download_below_their_step_ceiling(browser_install, workflow, job, arguments):
     """#2895: an Ubuntu mirror serving 30 KB/s held `playwright install --with-deps` to the 45-minute step ceiling."""
     install = _steps(workflow, job)["install_browsers"]
     assert install["run"] == f"python -I -S scripts/ci_browser_install.py {arguments}"
-    assert install["timeout-minutes"] == 45 and "continue-on-error" not in install
+    assert install["timeout-minutes"] == 70 and "continue-on-error" not in install
     assert install["env"] == {"PLAYWRIGHT_BROWSERS_PATH": "${{ runner.temp }}/ui-browsers"}
     text = (ROOT / ".github/workflows" / workflow).read_text(encoding="utf-8")
     assert "playwright install" not in text and "--with-deps" not in text and "apt-get" not in text
-    # Two bounded stages of two attempts, each stop's three graces included, take at most 41 minutes and
-    # leave the rest of the step's unchanged ceiling to dpkg's single run.
+    # Packages and browsers, and with --pinned-node the reviewed Node first: each bounded stage has two attempts,
+    # each stop's three graces included. They take at most 62 minutes and leave the step's ceiling at least eight
+    # more for dpkg's single run, which the 45-minute ceiling of two stages left four.
     assert browser_install.ATTEMPTS == 2 and browser_install.ATTEMPT_SEC == 600
-    bounded = 2 * browser_install.ATTEMPTS * (browser_install.ATTEMPT_SEC + 3 * browser_install.STOP_GRACE_SEC)
-    assert bounded <= 41 * 60 < install["timeout-minutes"] * 60
+    stages = 2 + ("--pinned-node" in arguments.split())
+    bounded = stages * browser_install.ATTEMPTS * (browser_install.ATTEMPT_SEC + 3 * browser_install.STOP_GRACE_SEC)
+    assert bounded <= 62 * 60 and install["timeout-minutes"] * 60 - bounded >= 8 * 60
+    job = _workflow(workflow)["jobs"][job]
+    ceilings = [step.get("timeout-minutes", 0) for step in job["steps"]]
+    assert sum(ceilings) < job["timeout-minutes"]  # the job ceiling never cancels the evidence steps first
+
+
+def test_the_post_merge_browser_check_bounds_its_install_and_every_step_below_its_job(browser_install):
+    """The pilot's install (post-merge-browser.yml) waits on the same mirrors with three-minute attempts: its three
+    bounded stages take at most 19.5 minutes and leave its ceiling eight more for dpkg; every step has a ceiling, and
+    each job's is above their sum plus ten minutes, so a step's own ceiling ends first and the evidence is uploaded."""
+    install = _steps("post-merge-browser.yml", "check")["install_browsers"]
+    assert install["run"] == ("python -I -S scripts/ci_browser_install.py --attempt-seconds 180 --pinned-node "
+                              "--pinned-chromium chromium webkit")
+    assert install["env"] == {"PLAYWRIGHT_BROWSERS_PATH": "${{ runner.temp }}/ui-browsers"}
+    attempt = float(install["run"].split("--attempt-seconds ")[1].split()[0])
+    bounded = 3 * browser_install.ATTEMPTS * (attempt + 3 * browser_install.STOP_GRACE_SEC)
+    assert bounded <= 20 * 60 and install["timeout-minutes"] * 60 - bounded >= 8 * 60
+    for name in BROWSER_CHECK_JOBS:
+        job = _workflow("post-merge-browser.yml")["jobs"][name]
+        ceilings = [step.get("timeout-minutes") for step in job["steps"]]
+        assert all(type(ceiling) is int and ceiling > 0 for ceiling in ceilings), name
+        assert job["timeout-minutes"] >= sum(ceilings) + 10, (name, job["timeout-minutes"], sum(ceilings))
 
 
 def test_every_ubuntu_browser_install_is_the_bounded_one():
@@ -1243,6 +1287,31 @@ def test_a_clean_install_fetches_every_package_before_one_dpkg_run_and_retries_n
     assert stand_ins.sudo() == ([] if euid == 0 else [
         "sudo apt-get update", "sudo apt-get install " + packages.format("--download-only"),
         "sudo apt-get install " + packages.format("--no-download")])
+
+
+def test_the_ui_lanes_stage_the_reviewed_node_once_and_their_test_steps_name_it():
+    """Carbon R2: the lane's Playwright ran the SDK's own Node while the browser tools fetched Node 24.22.3 inside the
+    test. The install step stages the pinned Node once; the test steps name that executable, which safe_test keeps
+    (``test_run_tests_script``, through the real launcher). Carbon R5: the partial diagnostic lane installs as the
+    full lane does."""
+    steps = _steps("ui-browser.yml", "ui-shard")
+    node = "${{ github.workspace }}/node-standalone/bin/node"
+    assert "--pinned-node" in steps["install_browsers"]["run"]
+    assert steps["ui_tests"]["env"]["PLAYWRIGHT_NODEJS_PATH"] == node
+    assert steps["browser_tools"]["env"]["PLAYWRIGHT_NODEJS_PATH"] == node
+    partial = _steps(*PARTIAL)
+    assert "--pinned-node" in partial["install_browsers"]["run"]
+    assert partial["ui_diagnostic"]["env"]["PLAYWRIGHT_NODEJS_PATH"] == node
+
+
+@_POSIX_RUNNER
+def test_pinned_node_is_a_bounded_first_stage_and_the_driver_runs_on_it(browser_install, stand_ins, capsys, monkeypatch):
+    monkeypatch.delenv("PLAYWRIGHT_NODEJS_PATH", raising=False)
+    stand_ins.plan(node=["fail"])  # one retry, like every download
+    code, out, called = _install(browser_install, stand_ins, capsys, "--pinned-node", "--pinned-chromium")
+    assert code == 0, out
+    assert called == ["node", "node", *CLEAN]
+    assert os.environ["PLAYWRIGHT_NODEJS_PATH"] == str(browser_install.REPO / "node-standalone" / "bin" / "node")
 
 
 @_POSIX_RUNNER

@@ -24,13 +24,13 @@ STATE_FIELDS = {
     "evolution_cycle", "evolution_state", "bg_consciousness_state", "spent_calls", "supervisor_ready",
     "supervisor_error", "boot", "runtime_mode", "context_mode", "subagents_mode", "subagents_availability",
     "context_mode_auto_low", "effort_range", "safety_mode", "skills_repo_configured", "github_token_configured",
-    "remote_execution",
+    "computers",
     "accounting", "projects", "project_messages_revision", "project_listable_count", "project_chat_ids",
     "main_visible_revision", "task_bindings", "task_bindings_revision", "task_bindings_unchanged", "active_direct_turns", "active_chat_activities",
     "active_chat_activities_complete", "current_questions", "current_questions_complete", "current_questions_gaps",
     "main_attention", "main_attention_complete", "main_attention_gaps", "works", "rooms", "work_summary",
     "works_complete", "works_gaps", "served_ui",
-} | {"main_route"}  # Main chat writes Main itself
+} | {"main_route", "processing_tiers", "main_chat", "panic_recovery", "panic_recovery_complete"}
 
 
 @pytest.fixture
@@ -107,6 +107,60 @@ def test_the_answer_keeps_the_client_shape_and_names_its_generation(serving):
     assert payload["boot"]["phase"] in {"starting", "serving", "ready", "failed"}
 
 
+@pytest.mark.parametrize("starts_ready", [False, True], ids=["becomes-ready", "readiness-clears"])
+def test_panic_recovery_completeness_matches_census_and_response_readiness(serving, monkeypatch, starts_ready):
+    ready = threading.Event()
+    if starts_ready:
+        ready.set()
+    serving.app.state.supervisor_ready_event = ready
+    snapshot = gateway_state._state_snapshot
+
+    def changes_readiness(request, direct=None):
+        payload = snapshot(request, direct=direct)
+        if starts_ready:
+            ready.clear()
+        else:
+            ready.set()
+        return payload
+
+    monkeypatch.setattr(gateway_state, "_state_snapshot", changes_readiness)
+    first = _get(serving.app)
+    payload = _payload(first)
+    assert payload["boot"]["tasks_ready"] is not starts_ready
+    assert payload["active_chat_activities_complete"] is True
+    assert payload["panic_recovery"] == [] and payload["panic_recovery_complete"] is False
+    if starts_ready:
+        return
+    after = _get(serving.app)
+    assert after.headers[publication.GENERATION_HEADER] != first.headers[publication.GENERATION_HEADER]
+    assert _payload(after)["panic_recovery_complete"] is True
+    assert _get(serving.app).headers[publication.GENERATION_HEADER] == after.headers[publication.GENERATION_HEADER]
+
+
+@pytest.mark.parametrize("unowned", ["not-initialized", "saved-queue"],
+                         ids=["providerless-boot", "saved-queue-not-restored"])
+def test_ready_boot_does_not_claim_an_unowned_queue_is_empty(serving, monkeypatch, unowned):
+    from ouroboros import server_liveness
+
+    boot = server_liveness.BootDocument()
+    monkeypatch.setattr(server_liveness, "BOOT", boot)
+    boot.serving()
+    boot.steps_done()
+    ready = threading.Event()
+    ready.set()
+    serving.app.state.supervisor_ready_event = serving.app.state.supervisor_init_done_event = ready
+    if unowned == "not-initialized":
+        monkeypatch.setattr(serving.queue, "INITIALIZED", False)
+    else:
+        serving.queue.QUEUE_SNAPSHOT_PATH.write_text(json.dumps({
+            "pending": [{"id": "saved", "task": {"id": "saved", "chat_id": 1}}], "running": []}), encoding="utf-8")
+
+    payload = _payload(_get(serving.app))
+    assert payload["boot"]["phase"] == "ready" and payload["boot"]["tasks_ready"] is True
+    assert payload["active_chat_activities_complete"] is True
+    assert payload["panic_recovery"] == [] and payload["panic_recovery_complete"] is False
+
+
 def test_state_keeps_the_sidebar_feed_capped_and_reports_the_full_listable_count(serving, monkeypatch):
     """The feed and its count come from one registry read: a later read here would see one more room, as when another
     writer adds one between two reads, and the count would then claim a room the feed's own read never saw."""
@@ -116,8 +170,8 @@ def test_state_keeps_the_sidebar_feed_capped_and_reports_the_full_listable_count
         registry.create_project(serving.root, f"project-{index:03d}", name=f"Project {index:03d}", origin="owner_ui")
     reads, real = [], registry.list_sidebar_projects
 
-    def spliced(drive_root):
-        rows = real(drive_root)
+    def spliced(drive_root, *, require_readable=False):
+        rows = real(drive_root, require_readable=require_readable)
         reads.append(len(rows))
         return rows if len(reads) == 1 else [*rows, {**rows[0], "id": "created-between-reads", "chat_id": 99_999}]
 
@@ -217,7 +271,7 @@ def test_a_settings_save_cannot_be_confirmed_by_an_older_shared_production(servi
     monkeypatch.setattr(config, "SETTINGS_PATH", path)
     path.write_text(json.dumps({"OUROBOROS_MODEL": "claudexor::codex=gpt-6",
         "OUROBOROS_ENGINE_CONNECTIONS": [{"name": "vps", "ssh_host": "example.invalid"}],
-        "OUROBOROS_REMOTE_EXECUTION": json.dumps({"on": initial_on, "engine": "vps"})}), encoding="utf-8")
+        "OUROBOROS_NEW_SESSIONS_COMPUTER": "vps" if initial_on else ""}), encoding="utf-8")
     for name in ("_start_supervisor_if_needed_for_request", "_apply_settings_to_env", "_apply_settings_save_side_effects"):
         monkeypatch.setattr(settings, name, lambda *_a, **_k: None)
     monkeypatch.setattr(settings, "apply_runtime_provider_defaults", lambda document: (document, False, []))
@@ -226,7 +280,7 @@ def test_a_settings_save_cannot_be_confirmed_by_an_older_shared_production(servi
 
     def gated(request, direct=None):
         snapshot = real(request, direct=direct)
-        calls.append(snapshot["remote_execution"]["on"])
+        calls.append(snapshot["computers"]["new_sessions"] == "vps")
         if len(calls) == 1:
             captured.set()
             assert release.wait(20), "test did not release the older production"
@@ -235,7 +289,7 @@ def test_a_settings_save_cannot_be_confirmed_by_an_older_shared_production(servi
     monkeypatch.setattr(gateway_state, "_state_snapshot", gated)
 
     async def save(on):
-        body = json.dumps({"OUROBOROS_REMOTE_EXECUTION": {"engine": "vps", "on": on}}).encode()
+        body = json.dumps({"OUROBOROS_NEW_SESSIONS_COMPUTER": "vps" if on else ""}).encode()
         async def receive():
             return {"type": "http.request", "body": body, "more_body": False}
         request = Request({"type": "http", "method": "POST", "path": "/api/settings",
@@ -259,8 +313,8 @@ def test_a_settings_save_cannot_be_confirmed_by_an_older_shared_production(servi
 
     before, after = asyncio.run(scenario())
     expected = initial_on if reverse else not initial_on
-    assert _payload(before)["remote_execution"]["on"] == initial_on
-    assert [_payload(response)["remote_execution"]["on"] for response in after] == [expected] * 5
+    assert (_payload(before)["computers"]["new_sessions"] == "vps") == initial_on
+    assert [_payload(response)["computers"]["new_sessions"] == "vps" for response in after] == [expected] * 5
     assert calls == [initial_on, expected], "the intervening saves need one shared new production, not one per reader"
     assert {response.headers[publication.GENERATION_HEADER] for response in after} == {"2"}
     assert _get(serving.app).headers[publication.GENERATION_HEADER] == "2", "unchanged reads reuse that publication"
@@ -288,6 +342,95 @@ def test_an_unchanged_revision_serves_the_held_publication_without_reading_a_tas
         _task(txn, "working-task", chat_id=1, status="running", focus="moved")
     third = _get(serving.app)
     assert len(productions) == 1 and third.headers[publication.GENERATION_HEADER] == "2"
+
+
+@pytest.mark.parametrize("subject", ["root", "helper"])
+def test_a_confirmed_park_crosses_the_hard_deadline_in_the_published_state(serving, monkeypatch, subject):
+    """No Resume attempt, queue write, or supervisor tick is needed to retire the now-dead offer."""
+    import time
+    from datetime import datetime, timezone
+
+    from ouroboros.task_results import load_task_result, write_task_result
+    from tests._budget_pause_exact_helpers import _parked
+
+    now = [time.time()]
+    edge = round(now[0]) + 60
+    end = datetime.fromtimestamp(edge, timezone.utc).isoformat()
+    tree = "park-tree"
+    target = tree if subject == "root" else "expired-helper"
+    for task_id, deadline in ((target, {"deadline_at": end}), ("unexpired-park", {"execution_timeout_sec": 1})):
+        is_helper = task_id == "expired-helper"
+        lineage = {"parent_task_id": tree, "delegation_role": "subagent"} if is_helper else {"delegation_role": "root"}
+        root_id = tree if is_helper else task_id
+        _parked(serving.root, monkeypatch, task_id=task_id, root_task_id=root_id,
+                extra={"chat_id": 1, **lineage, **deadline})
+        write_task_result(serving.root, task_id, "scheduled", chat_id=1, root_task_id=root_id, **lineage, **deadline)
+    if subject == "helper":
+        write_task_result(serving.root, tree, "running", chat_id=1, root_task_id=tree, delegation_role="root")
+        serving.workers.RUNNING[tree] = {"task": {"id": tree, "chat_id": 1, "root_task_id": tree},
+                                         "attempt": 1, "started_at": now[0]}
+    monkeypatch.setattr(time, "time", lambda: now[0])
+
+    def read():
+        response = _get(serving.app)
+        body = _payload(response)
+        work = next(row for row in body["works"] if row["work_id"] == tree)
+        neighbor = next(row for row in body["works"] if row["work_id"] == "unexpired-park")
+        assert {row["action"] for row in neighbor["controls"]} >= {"resume"}
+        return (response.headers[publication.GENERATION_HEADER], work["members"]["states"][target],
+                [row for row in work["controls"] if row["target"] == target])
+
+    now[0] = edge - 0.001
+    before, member, controls = read()
+    assert member["activity"] == "paused" and member["release"] == "mind"
+    assert "close" not in {row["action"] for row in controls}
+    assert read()[0] == before, "quiet state should reuse its publication before the deadline"
+
+    now[0] = edge
+    after, member, controls = read()
+    assert after != before, "crossing the deadline alone must invalidate the old publication"
+    assert member["because"][0]["code"] == "deadline_expired"
+    assert "close" in {row["action"] for row in controls}
+    assert "resume" not in {row["action"] for row in controls}
+    assert load_task_result(serving.root, target)["status"] == "scheduled", "reading is not a Close press"
+    now[0] += 5
+    assert read()[0] == after, "an elapsed deadline is not a recurring publication trigger"
+
+
+def test_a_cached_member_tail_expires_without_a_queue_or_custody_write(serving, monkeypatch):
+    from ouroboros import delegate_collection, delegate_custody, delegate_feed
+    from tests.test_owner_pause import _live_tree
+
+    _live_tree(serving.root, serving.workers)
+    for worker in serving.workers.RUNNING.values():
+        worker["owner_wait"] = {"state": "waiting", "reason": "sleep", "task_attempt": 1, "sleep": {"mode": "warm"}}
+    run = {"task_id": "child-run", "root_task_id": "root-1", "run_id": "r", "invocation_id": "inv"}
+    assert delegate_custody.emit(serving.root, delegate_custody.STARTED, run)
+    clock = [100.0]
+    fact = {**run, "answered": True, "run_state": "running", "at": clock[0]}
+    monkeypatch.setattr(delegate_feed, "time", types.SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(delegate_collection, "body_runtime", lambda _root: types.SimpleNamespace(observation=lambda _: fact))
+
+    def read():
+        response = _get(serving.app)
+        body = _payload(response)
+        [work] = body["works"]
+        [tail] = work["members"]["states"]["child-run"]["tails"]
+        assert work["tails"] == [tail]
+        assert work["live"] is (tail["state"] == "live")
+        room = body["rooms"]["0"]  # the synthetic tree's chat_id
+        assert room["mark"] == {"live": "moving", "unknown": "ring", "open": "still"}[tail["state"]]
+        return response.headers[publication.GENERATION_HEADER], tail["state"]
+
+    first, state = read()
+    assert state == "live"
+    fact["at"] = clock[0] = 101.0
+    assert read() == (first, "live")  # an identical heartbeat requires no census rebuild
+    clock[0] += delegate_feed._OBSERVATION_CURRENT_SEC + 1
+    expired, state = read()
+    assert expired != first and state == "unknown"
+    fact.update(at=clock[0], run_state="queued")
+    assert read()[1] == "open"
 
 
 def test_publication_reprobes_an_effective_child_root_after_it_changes(serving, monkeypatch):

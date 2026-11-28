@@ -19,17 +19,17 @@ import re
 import time
 from typing import Any, Dict, List, Optional
 
-from ouroboros.observability import without_finalization_timing
 from ouroboros.store import bounded_wait
 from ouroboros.utils import update_json_locked, utc_now_iso
 from ouroboros.task_store import patch_document
 from ouroboros.terminal_outbox import (  # noqa: F401 — shared storage owner; historical patch surface
     _REGISTRY_CAP, _SCHEMA_VERSION, _registry_path, _mapping_rows, _registry_document, _read_registry,
-    _delivered_rows, _dispatch_attempts, _exhausted_row,
+    _delivered_rows, _dispatch_attempts, _exhausted_row, PENDING_CAP, evict_over_cap, owed_row,
 )
 from ouroboros.task_finalization import (
     HOST_AUTHORED_TERMINAL_ORIGINS, TERMINAL_ORIGIN_HOST_NOTICE, TERMINAL_ORIGIN_HOST_SALVAGE,
     TERMINAL_ORIGIN_MODEL_FINAL, artifact_store_roots, rescued_files_fact, rescued_files_sentence,
+    schedule_report_run, server_incident_view,
 )
 
 log = logging.getLogger(__name__)
@@ -37,11 +37,6 @@ log = logging.getLogger(__name__)
 # Bounded chat preview of the salvaged answer; the full copy is referenced by a
 # durable receipt, and the omitted tail is DISCLOSED (BIBLE P1), never silent.
 SALVAGE_PREVIEW_CHARS = 3500
-# Durable pending OUTBOX bound. A terminal answer is registered here BEFORE it is
-# enqueued and removed once the send succeeded, so a crash in that window replays
-# instead of losing the owner's answer forever (the incident class). Bounded the
-# same way the delivered registry is: newest kept.
-_PENDING_CAP = 64
 # A row younger than this is presumed still in flight through the event queue,
 # not lost; each row gets this many recorded replay dispatch entries before the
 # outbox gives up loudly. Queue admission never consumes this transport bound.
@@ -101,6 +96,7 @@ def _capture_emitted_answer(drive_root: Any, delivery_id: str, emitted: Dict[str
         # A Presence root's final keeps its conversation's own delivery (``working_checkpoint.registered_answer``).
         record.update({key: dict(emitted[key]) for key in ("routing", "presence_delivery")
                        if isinstance(emitted.get(key), dict)})
+        record.update({"terminal_record": emitted["terminal_record"]} if isinstance(emitted.get("terminal_record"), str) else {})
         ref = store_actor_source_bytes(
             pathlib.Path(drive_root), task_id, category="context_checkpoints", source_id="terminal-delivery",
             data=json.dumps(record, ensure_ascii=False, sort_keys=True).encode("utf-8"), extension="json")
@@ -229,7 +225,7 @@ def register_delivery(drive_root: Any, delivery_id: str, *, emitted: Optional[Di
             pending.pop(did)
             replaced.extend(supersede_host_notices(drive_root, did, target, emitted, rows, pending, exhausted,
                                                    superseded))
-            evicted.extend(_evict_over_cap(pending, exhausted))
+            evicted.extend(evict_over_cap(pending, exhausted))
         # A real receipt retires only ITS exhausted or superseded mark: the message reached the chat after all.
         was_retired = any([marks.pop(did, None) is not None for marks in (exhausted, superseded)])
         new_receipt = receipt is not None and did not in receipts
@@ -278,12 +274,14 @@ def _log_registry_corrupt(drive_root: Any, delivery_id: str, *, op: str) -> None
                                "delivery_id": str(delivery_id or "")})
 
 
-def register_pending_delivery(drive_root: Any, event: Dict[str, Any]) -> bool:
-    """Owe exact bytes before enqueue; retire only after confirmed send/receipt.
-
-    Newest _PENDING_CAP rows survive; eviction retains and discloses the payload.
-    Deferred handlers retain timestamps/sent facts. False is missing id or disclosed
-    failure (cancel stays open); True includes owed/delivered. Completion still tries live send."""
+def register_pending_delivery(drive_root: Any, event: Dict[str, Any], *, publication=None,
+                              standing: Optional[Dict[str, Any]] = None) -> bool:
+    """Owe exact bytes until confirmed delivery. Eviction retains and discloses the payload.
+    Deferred handlers retain timestamps and send facts.
+    False leaves cancellation open. True includes a previously owed or delivered answer.
+    ``standing`` owes the id once (a work Reply's one answer): one the registry holds stays as registered, nothing
+    merges in; one it forgot is owed anew only if ``standing["recorded"]`` (history) is False. ``state`` says which."""
+    from ouroboros.delegate_resume import AnswerHeld
     did = str(event.get("delivery_id") or "").strip()
     if not did:
         return False
@@ -297,10 +295,17 @@ def register_pending_delivery(drive_root: Any, event: Dict[str, Any]) -> bool:
         evicted.clear()
         rows: List[str] = _delivered_rows(current, strict=True)
         if did in rows and not token:
+            if standing is not None:
+                standing["state"] = "delivered"
             return None  # already delivered: nothing is owed
         pending = _mapping_rows(current, "pending", strict=True)
         exhausted, superseded = (_mapping_rows(current, key, strict=True) for key in ("exhausted", "superseded"))
         kept = exhausted if did in exhausted else superseded if did in superseded else None
+        held = kept is not None or isinstance(pending.get(did), dict)
+        if standing is not None and (held or standing.get("recorded", False) is not False):
+            kind = "owed" if kept is None else "exhausted" if kept is exhausted else "superseded"
+            standing["state"] = kind if held else "recorded" if standing["recorded"] else "unknown"
+            return None  # a malformed owed row whose history holds no answer falls through to its refusal below
         if kept is not None and not token:
             # A stale copy cannot reopen given-up or replaced debt (a real receipt retires it); a send that
             # returned anyway is kept beside it as it returned, for its receipt repair (``_kept_send_facts``).
@@ -323,8 +328,8 @@ def register_pending_delivery(drive_root: Any, event: Dict[str, Any]) -> bool:
             pending[did].update({key: event[key] for key in ("ts", "delivery_deferred", "emitted", "transport_failed")
                                  if key in event})
             return _registry_document(current, rows, pending, exhausted=exhausted)
-        pending[did] = _owed_row(event)
-        evicted.extend(_evict_over_cap(pending, exhausted))
+        pending[did] = owed_row(event)
+        evicted.extend(evict_over_cap(pending, exhausted))
         return _registry_document(current, rows, pending, exhausted=exhausted)
 
     try:
@@ -333,11 +338,13 @@ def register_pending_delivery(drive_root: Any, event: Dict[str, Any]) -> bool:
             if not main_delivery_current(drive_root, str(event.get("task_id") or ""), token):
                 return True  # an older send cannot replace the current publication's debt
         update_json_locked(_registry_path(drive_root), _mutate, strict_existing_dict=True,
-                           timeout_sec=bounded_wait(4.0))
+                           timeout_sec=bounded_wait(4.0), **({"publication": publication} if publication else {}))
     except ValueError:
         _log_registry_corrupt(drive_root, did, op="register_pending_delivery")
         _log_unregistered_delivery(drive_root, event, did)
         return False
+    except AnswerHeld:
+        raise
     except Exception:
         # Failed crash insurance is disclosed; the caller still tries the live send (GR3-4).
         log.error("terminal-delivery pending registration failed for %s", did, exc_info=True)
@@ -346,28 +353,6 @@ def register_pending_delivery(drive_root: Any, event: Dict[str, Any]) -> bool:
     for row in evicted:
         _disclose_exhausted_delivery(drive_root, row, reason="outbox_capacity")
     return True
-
-
-def _owed_row(event: Dict[str, Any]) -> Dict[str, Any]:
-    """A newly owed row: the event's exact bytes, when it was owed and (Main aside) a fresh dispatch allowance."""
-    row = {**without_finalization_timing(event), "registered_at": utc_now_iso()}
-    if not event.get("terminal_projection_token"):
-        row["dispatch_attempts"] = 0
-    row.pop("type", None)
-    return row
-
-
-def _evict_over_cap(pending: Dict[str, Any], exhausted: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Evict the oldest owed rows beyond the cap. An eviction is a TRANSITION of the same debt, payload
-    kept: the exhausted row is what the Done card reads; after the write, the disclosure seam
-    preserves a copy and emits the typed event (``_disclose_exhausted_delivery``)."""
-    evicted: List[Dict[str, Any]] = []
-    for stale in list(pending)[: max(0, len(pending) - _PENDING_CAP)]:
-        row = pending.pop(stale, None)
-        if isinstance(row, dict):
-            exhausted[str(stale)] = _exhausted_row(row, reason="outbox_capacity")
-            evicted.append({**exhausted[str(stale)], "delivery_id": str(stale)})
-    return evicted
 
 
 def withdraw_stop_episode(drive_root: Any, task_id: str) -> bool:
@@ -643,23 +628,22 @@ def _disclose_exhausted_delivery(
     if chat_id == 0 or reached:
         return
     try:
+        from ouroboros.host_notice import fields
         from supervisor.message_bus import send_with_budget
 
-        copy_note = (
-            f"A copy of this message is saved at {preserved}." if preserved
-            else "No copy of this message could be saved."
-        )
+        copy_note = "a copy is saved" if preserved else "no copy could be saved"
         cause = (
-            f"its pending-outbox slot was taken by newer owed messages (capacity {_PENDING_CAP})"
+            f"its pending-outbox slot was taken by newer owed messages (capacity {PENDING_CAP})"
             if capacity else
             f"no send was confirmed after {attempts} recorded replay dispatch entries" if attempts is not None else
             "no send was confirmed; prior physical send history is unknown"
         )
         send_with_budget(
             chat_id,
-            f"⚠️ Sending a message for task {tid} was not confirmed: {cause}. {copy_note}",
+            f"A message for a task was not confirmed as sent; {copy_note}.",
             role="system",
             system_type="terminal_incident",
+            progress_meta=fields("delivery_unconfirmed", details=f"task {tid}: {cause}" + (f"; copy: {preserved}" if preserved else "")),
         )
     except Exception:
         log.debug("exhausted-delivery chat notice failed for %s", did, exc_info=True)
@@ -674,8 +658,9 @@ def replay_pending_deliveries(drive_root: Any, *, event_queue: Any = None) -> Li
     Corruption is disclosed, never proof that no debt remains. Returns continued/replayed ids.
     """
     from supervisor.events_chat_delivery import replay_deferred_deliveries
-    from supervisor.terminal_supersession import supersede_recorded_stops
-    rows = supersede_recorded_stops(drive_root, pending_deliveries(drive_root, disclose_corruption=True))
+    from supervisor.terminal_supersession import filter_schedule_report_debt, supersede_recorded_stops
+    rows = filter_schedule_report_debt(drive_root, supersede_recorded_stops(
+        drive_root, pending_deliveries(drive_root, disclose_corruption=True)))
     continued = replay_deferred_deliveries(drive_root, rows + _kept_send_facts(drive_root), event_queue=event_queue)
     rows = [row for row in rows if not row.get("delivery_deferred")]
     # Cached Main debt goes through its settlement (supervisor queue): the canonical claim is its one retry clock.
@@ -879,11 +864,9 @@ def build_completed_result_event(
 ) -> Optional[Dict[str, Any]]:
     """Build (without sending) the completion-wins ``send_message`` event.
 
-    Split from the enqueue half (GR2-4) so the cancel path can register the
-    answer as OWED in the durable outbox BEFORE it settles the cancel intent —
-    a crash between the settle and the send then replays the row instead of
-    losing both the watchdog trigger and the answer. Returns None when there
-    is nothing deliverable (no text, a silent wake with no custody line, no chat).
+    Owed registration precedes settling, so a crash replays instead of losing
+    both. No text, chat or quiet custody means no event; an older schedule's
+    report is its record, never this seam's speech (#3687).
 
     ``unreconciled_runs``: a completed answer whose teardown left delegated
     runs open carries the outcome-independent disclosure line on its CUSTODY
@@ -897,8 +880,9 @@ def build_completed_result_event(
     tid = str(task_id or "").strip()
     core_text = str((stored or {}).get("result") or "")
     task_row = task if isinstance(task, dict) and task else dict(stored or {})
+    legacy = schedule_report_run(task_row) or schedule_report_run(stored or {})
     chat_id = lineage_chat_id(pathlib.Path(drive_root), task_row, tid)
-    quiet = (stored or {}).get("wake_silent") is True  # its words stay internal; only custody may speak
+    quiet = (stored or {}).get("wake_silent") is True or legacy  # its words stay internal; only custody may speak
     if not tid or not (core_text or quiet) or not chat_id:
         return None
     from ouroboros.owner_stop_receipt import terminal_event_fields
@@ -909,7 +893,7 @@ def build_completed_result_event(
     note = unreconciled_runs_note(runs).lstrip("\n")
     if note and any(run not in custody for run in runs):
         custody = "\n\n".join(part for part in (note, custody) if part)
-    if quiet and not (core_text := custody):  # a silent wake's row is the host's custody line alone
+    if quiet and not (core_text := custody):  # a silent wake's or older schedule's row is custody alone
         return None
     event = {
         "type": "send_message", "chat_id": chat_id, "task_id": tid, "text": core_text,
@@ -924,6 +908,7 @@ def build_completed_result_event(
         result_text=core_text,
         terminal_origin=TERMINAL_ORIGIN_HOST_NOTICE if quiet else (stored or {}).get("terminal_origin"),
         base_event=event, provider_notice=str((stored or {}).get("terminal_provider_notice") or ""),
+        provider_cause=str((stored or {}).get("terminal_provider_cause") or "") if not quiet else "",
     )
 
 
@@ -936,12 +921,14 @@ def project_terminal_result_event(
     terminal_origin: Any,
     base_event: Optional[Dict[str, Any]] = None,
     provider_notice: str = "",
+    provider_cause: str = "",
 ) -> Dict[str, Any]:
     """Project one terminal event from producer-stamped origin.
 
     ``host_salvage`` becomes one short keyed plain System receipt (inherited
     ``format``/``log_text`` dropped; the full bytes stay in task details); a
-    subagent's receipt also names its card placement, a root's does not.
+    subagent's receipt also names its card placement. Confirmed server refusals
+    keep diagnostics behind Details; a root's receipt stays standalone.
     ``host_notice`` is a text the host wrote alone, so it keeps its OWN words
     and inherited markdown and becomes a System row WITHOUT a system_type,
     which is what lets a replayed card conclude on it. ``model_final`` and a
@@ -959,8 +946,19 @@ def project_terminal_result_event(
     origin = str(terminal_origin or "")
     if origin in HOST_AUTHORED_TERMINAL_ORIGINS:
         salvage = origin == TERMINAL_ORIGIN_HOST_SALVAGE
-        receipt = (provider_notice + "\n\nThe full intermediate output and technical details are preserved "
-                   "in the task details.") if provider_notice else _HOST_SALVAGE_RECEIPT
+        meta = dict(event["progress_meta"]) if isinstance(event.get("progress_meta"), dict) else {}
+        server_line, server_notice = server_incident_view(provider_cause, provider_notice)
+        if not salvage and (provider_notice != core_text or "notice" in meta):
+            server_line = ""  # a different host notice never acquires the incident's words
+        if server_line:
+            meta.update(server_notice)
+            if not salvage:
+                event.update(text=server_line, log_text=server_line, terminal_record=core_text)
+        receipt = _HOST_SALVAGE_RECEIPT
+        if server_line:
+            receipt = server_line + " Intermediate output is saved in the task details."
+        elif provider_notice:
+            receipt = provider_notice + "\n\nThe full intermediate output and technical details are preserved in the task details."
         event.update({
             "text": receipt if salvage else (event.get("text") or core_text),
             "role": "system",
@@ -975,10 +973,13 @@ def project_terminal_result_event(
             # its replay all name one row.
             from ouroboros.subagent_messages import subagent_message_meta
 
-            meta = event.get("progress_meta") if isinstance(event.get("progress_meta"), dict) else {}
-            if subagent_message_meta(task) or subagent_message_meta(meta):
-                event["progress_meta"] = {**meta, "card_row": "timeline",
-                                          "card_row_id": event["delivery_id"] + ":terminal_incident"}
+            child = bool(subagent_message_meta(task) or subagent_message_meta(meta))
+        else:
+            child = False
+        if child:
+            meta.update(card_row="timeline", card_row_id=event["delivery_id"] + ":terminal_incident")
+        if meta:
+            event["progress_meta"] = meta
         return event
     if origin == TERMINAL_ORIGIN_MODEL_FINAL:
         event["terminal_origin"] = TERMINAL_ORIGIN_MODEL_FINAL
@@ -1136,13 +1137,15 @@ def deliver_miss_lane_outcome(
             chat_id = lineage_chat_id(root, row, task_id)
             if not chat_id:
                 return True
-            # GR7-4: the id digests the STABLE core (task id + settled
-            # status); the mutable note rides the text only, so a replay
-            # whose list shrank dedups instead of owing a second message.
+            # GR7-4: the id digests the STABLE core (task id + settled status); the mutable note rides the
+            # notice only, so a replay whose list shrank dedups instead of owing a second message.
+            from ouroboros.host_notice import fields
+
             core = f"Task {task_id} settled as {status}."
-            event = {
-                "type": "send_message", "chat_id": chat_id, "task_id": task_id,
-                "text": core + note, "delivery_id": delivery_id_for(task_id, core),
+            event = {  # the words say the fact; the task and its open runs are the notice's details
+                "type": "send_message", "chat_id": chat_id, "task_id": task_id, "delivery_id": delivery_id_for(task_id, core),
+                "text": f"This task settled as {status}, and some of its delegated runs may still be live.",
+                "progress_meta": fields("delegated_runs_open", details=core + note.replace("\n\n⚠️ ", " ")),
                 # Host-authored disclosure fact — typed SYSTEM (Q4 non-mimicry).
                 "role": "system", "system_type": "cancel_receipt",
                 "ts": utc_now_iso(),
@@ -1411,29 +1414,10 @@ def build_unreviewed_salvage_event(
 ) -> Optional[Dict[str, Any]]:
     """Build (without sending) the one salvage/terminal chat message.
 
-    GR2-4: the cancel path owes this event before settling the intent.
-    Returns None without a lineage chat.
-
-    ``settled_status`` is the TYPED stored status (GR2-12): the completed-vs-
-    salvage branch compares it against ``STATUS_COMPLETED`` instead of parsing
-    the presentation prose in ``outcome``. The wording itself is unchanged.
-
-    ``delivery_id`` overrides the content-derived identity (GR4-2): the cascade
-    summary dedups per INTENT, not per content, because a replay's rebuilt
-    digest can differ while still being the same owed message.
-
-    CF-04: ``_stop_episode_delivery_id`` retains the exact Stop identity across
-    replay/settle; terminal paths without a Stop keep ``final:...`` identities.
-
-    Q4/Q5 presentation: the message is a typed SYSTEM receipt (``role`` +
-    ``system_type`` ride the event end to end — Q4 non-mimicry), a raw
-    fragment is named the last persisted intermediate model message (never an
-    "answer"), and the technical facts (path/sha256/bytes/children digest)
-    live in the durable ``cancel_receipt`` block on the task result — the
-    details panel — not in chat. A partial digest census (``membership_gap``) is named there, said here.
-    ``reason_code`` (TZ-2 C1): the TYPED rail; with an empty ``outcome`` the owner
-    sentence comes from TASK_CAUSE_PHRASES here, and the code rides the receipt, not the prose.
-    TZ-2 C2: text and receipt state the files rescued (positive/zero/unknown, stat-only walk, no hashes).
+    Owed registration precedes settling; no lineage chat means no event. The
+    typed ``settled_status`` chooses completed vs salvage; ``delivery_id`` keeps
+    one Stop identity across replay. Host words form a SYSTEM receipt; technical
+    facts live in the task's ``cancel_receipt`` details, not in the report text.
     """
     from ouroboros.owner_stop_receipt import terminal_event_fields
     from ouroboros.task_results import STATUS_COMPLETED
@@ -1446,16 +1430,24 @@ def build_unreviewed_salvage_event(
         from ouroboros.project_dialogue import TASK_CAUSE_PHRASES
         outcome = f"stopped by the supervisor. {TASK_CAUSE_PHRASES.get(code, code)}"
     task_row = task if isinstance(task, dict) else {}
-    chat_id = lineage_chat_id(pathlib.Path(drive_root), task_row, tid)
+    try:
+        from ouroboros.task_results import load_task_result
+        root_row = load_task_result(pathlib.Path(drive_root), tid, strict=True)
+    except Exception:
+        root_row = None
+    chat_id = lineage_chat_id(pathlib.Path(drive_root), {**task_row, **(root_row or {})}, tid)
     if not chat_id:
         log.debug("terminal-delivery skipped for %s: no lineage chat", tid)
         return None
+    borrowed = str(task_row.get("id") or task_row.get("task_id") or tid) != tid
+    # A descendant supplies an address, not the report's classification. An ordinary direct row needs no such loan.
+    kept = schedule_report_run(root_row or {}) or (not root_row if borrowed else schedule_report_run(task_row))
     body = str(salvaged_text or "").strip()
-    preview, omitted = salvage_preview(body)
+    preview, omitted = salvage_preview("" if kept else body)
     outcome_text = str(outcome or "stopped")
     descendants = f" {len(children)} descendant task(s) were settled with it." if children else ""
-    # Only a receipt with a preview promises one below (new fallback ids; owed rows keep their bytes).
-    if str(settled_status or "").strip().lower() == STATUS_COMPLETED:
+    completed = str(settled_status or "").strip().lower() == STATUS_COMPLETED
+    if completed:
         # Completion-wins (owner 4=A): the kept result is the real answer, not a
         # salvage — but it still bypassed the normal delivery path, so say so.
         lines = [f"✅ Task {tid} {outcome_text}." + (" Its completed result is preserved below." if preview else "")
@@ -1465,7 +1457,7 @@ def build_unreviewed_salvage_event(
             " Below is the last persisted intermediate model message, preserved WITHOUT review (salvaged "
             "best-effort; NOT a final answer)." if preview else "") + descendants]
     lines += ["", preview, "", _preview_note_line(preserved_path, omitted)] if preview else [
-        "", "(no salvageable agent output was found for this task)"]
+        "", "(its output stays in the task details)" if kept and body else "(no salvageable agent output was found for this task)"]
     # TZ-2 C2: "no salvageable text" never implies "no files": the stat-only store count
     # rides the mutable disclosure (never the content-derived identity), hashes not computed.
     rescued = rescued_files_fact(tid, artifact_store_roots(drive_root, tid, task=task_row))
@@ -1500,14 +1492,13 @@ def build_unreviewed_salvage_event(
                 "runs could not be determined. Periodic reconciliation will settle "
                 "any that are still open.",
             ]
-    # GR7-4: identity digests the STABLE lines only; the mutable disclosure
-    # rides the text after the salvage body.
+    # Keep the existing fallback identity across replay; scope is a display-only disclosure.
+    did = (str(delivery_id or "").strip()
+           or _stop_episode_delivery_id(pathlib.Path(drive_root), tid)
+           or delivery_id_for(tid, "\n".join(lines)))
+    if preview and not completed:
+        lines[0] += " This saved task text may come from an earlier attempt."
     text = "\n".join(lines + disclosure_lines)
-    did = (
-        str(delivery_id or "").strip()
-        or _stop_episode_delivery_id(pathlib.Path(drive_root), tid)
-        or delivery_id_for(tid, "\n".join(lines))
-    )
     _persist_cancel_receipt(
         pathlib.Path(drive_root), tid,
         settled_status=str(settled_status or ""), outcome=outcome_text,

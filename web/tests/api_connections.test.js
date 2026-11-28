@@ -21,6 +21,7 @@ const renderSettingsPage = () => PROVIDER_CARDS.map(providerSettingsCard).join('
 import {
     cacheHintsNote, connectionNameFor, connectionRowFacts, connectionRows, connectionUsage,
 } from '../modules/settings_connections.js';
+import { serverNote } from '../modules/connection_server_check.js';
 import { renderLiveCardMeta } from '../modules/chat_activity.js';
 
 const { contract } = JSON.parse(readFileSync(new URL('./fixtures/onboarding_bootstrap.json', import.meta.url)));
@@ -127,7 +128,9 @@ test("the model chooser lists the chosen key's own catalog; the same model on tw
     assert.deepEqual(routeModelSuggestions(api(''), catalog), ['anthropic/claude-opus-5.5']);
     assert.deepEqual(routeModelSuggestions(api('openai-compatible@local-vllm::'), catalog), ['qwen3-coder']);
     const html = routeModelInputHtml('data-model', api('openrouter@claude-credits::'), catalog, 'models');
-    assert.doesNotMatch(html, /openrouter@|::|qwen3/, 'the chooser shows models only, of this key only');
+    assert.match(html, /data-model-selection-value="openrouter@claude-credits::openai\/gpt-6"/);
+    assert.doesNotMatch(html.replace(/ data-model-selection-value="[^"]*"/g, ''), /openrouter@|::|qwen3/,
+        'the chooser shows models only, of this key only');
 });
 
 test("a route names its key in the owner's words: the chip, and the task card's model line", () => {
@@ -257,6 +260,33 @@ test('a row says what is true of its key now: status, use, and who provides it',
     assert.equal(cacheHintsNote({ cache_hints: { refused: false } }), '');
 });
 
+test('a private compatible key says what was read at its address, the risk, and its admission or the consent it needs', () => {
+    const unidentifiedNote = (entry, options) => serverNote(entry, options).text;
+    assert.equal(unidentifiedNote({ id: 'openai-compatible@cloud' }), '', 'a key the check does not concern says nothing');
+    const risk = 'A server that does not show which program it runs may shorten a long conversation without saying so.';
+    const checked = { type: 'unknown', observed_at: '2026-11-19T10:00:00Z' };
+    // Never checked: the risk and what the box below is for.
+    assert.equal(unidentifiedNote({ unidentified: { admission: '' } }), `${risk} A request goes to one only with your consent.`);
+    const needs = unidentifiedNote({ unidentified: { admission: '', checked } });
+    assert.match(needs, /^Server type not confirmed at the last check on \S+ \d+\. A server that does not show/);
+    assert.ok(needs.endsWith('A request goes to one only with your consent.'));
+    assert.ok(unidentifiedNote({ unidentified: { admission: 'prior', checked } }).endsWith(`${risk} This key may send to one: its server is on record answering a request before this check existed.`));
+    assert.ok(unidentifiedNote({ unidentified: { admission: 'consent', checked } }).endsWith(risk), 'the ticked box says the rest');
+    // Identified: no risk to state and no consent to ask.
+    assert.equal(unidentifiedNote({ unidentified: { admission: '', checked: { type: 'llama.cpp' } } }), 'Identified as llama.cpp at the last check.');
+    const ollama = { type: 'ollama', version: '0.40.16', observed_at: '2026-11-18T10:00:00Z' };
+    assert.equal(unidentifiedNote({ unidentified: { admission: 'consent', ollama, checked: { type: 'ollama' } } }), 'Identified as Ollama at the last check.');
+    assert.match(unidentifiedNote({ unidentified: { admission: '', ollama, checked: { type: 'LM Studio' } } }),
+        /^Ollama 0\.40\.16 was seen at this address on \S+ \d+\. Identified as LM Studio at the last check\.$/);
+    // Held: Ollama was seen there and this key's server is not identified. A consent changes nothing, so none is asked.
+    for (const admission of ['', 'consent', 'prior']) {
+        const held = unidentifiedNote({ unidentified: { admission, ollama, checked } });
+        assert.match(held, /^Ollama 0\.40\.16 was seen at this address on \S+ \d+\. Server type not confirmed at the last check on \S+ \d+\. Nothing is sent there until this key's server identifies itself: let its metadata be read \(GET \/api\/version\) or use another key\.$/);
+        assert.doesNotMatch(held, /consent|is Ollama|Ollama server|may shorten/, 'what was seen there, never what this server is');
+    }
+    assert.match(unidentifiedNote({ unidentified: { admission: 'consent', ollama } }), /^Ollama 0\.40\.16 was seen at this address on \S+ \d+\. Nothing is sent there until/);
+});
+
 test('a new key takes a stored name from its label once; the setting reads safely', () => {
     assert.equal(connectionNameFor('Claude credits'), 'claude-credits');
     assert.equal(connectionNameFor('  Crédits — équipe 2 '), 'credits-equipe-2');
@@ -285,6 +315,28 @@ test('a wizard draft lists named endpoints without saved metadata, keeping ident
     assert.equal(apiConnections({ OPENAI_COMPATIBLE_BASE_URL: 'http://127.0.0.1:41001/v1',
         OUROBOROS_CONNECTIONS: [{ kind: 'openai-compatible', name: 'default', enabled: false }] })
         .find((entry) => entry.id === 'openai-compatible').enabled, false);
+});
+
+// The defaults are the chosen key's own: an OpenAI key on Responses proposes that profile, a key that never chose the
+// earlier one, and among several named keys the one Main runs on decides (provider_connections.direct_provider_defaults).
+test('a proposal takes the defaults of the API its own key chose', () => {
+    const modelDefaults = { openai: { main: 'openai::gpt-5.6-terra', light: 'openai::gpt-5.6-luna' },
+        'openai-responses': { main: 'openai::gpt-6.1-terra', light: 'openai::gpt-6-luna' }, openrouter: { main: 'or/main' } };
+    const rows = [{ kind: 'openai', name: 'lab', api_key: 'k1', api_surface: 'responses' }, { kind: 'openai', name: 'old', api_key: 'k2' }];
+    const profileOf = (kind, name) => ((rows.find((row) => row.kind === kind && row.name === name) || {}).api_surface === 'responses' ? 'openai-responses' : '');
+    const only = (row) => ({ OUROBOROS_CONNECTIONS: [row] });
+    assert.deepEqual(connectionDefaults(modelDefaults, 'openai', only(rows[0]), {}, '', profileOf).defaults,
+        { main: 'openai@lab::gpt-6.1-terra', light: 'openai@lab::gpt-6-luna' }, 'the only key, on Responses');
+    assert.deepEqual(connectionDefaults(modelDefaults, 'openai', only(rows[1]), {}, '', profileOf).defaults,
+        { main: 'openai@old::gpt-5.6-terra', light: 'openai@old::gpt-5.6-luna' }, 'the only key, never chosen: the earlier API');
+    const both = { OUROBOROS_CONNECTIONS: rows };
+    assert.equal(connectionDefaults(modelDefaults, 'openai', both, {}, 'openai@lab::x', profileOf).defaults.main, 'openai@lab::gpt-6.1-terra');
+    assert.equal(connectionDefaults(modelDefaults, 'openai', both, {}, 'openai@old::x', profileOf).defaults.main, 'openai@old::gpt-5.6-terra');
+    const waiting = connectionDefaults(modelDefaults, 'openai', both, {}, 'openai::gpt-5.6-terra', profileOf);
+    assert.deepEqual([waiting.defaults.main, waiting.choice], ['openai::gpt-5.6-terra', ['openai@lab', 'openai@old']],
+        'before Main names a key, no key and no API is guessed');
+    assert.equal(connectionDefaults(modelDefaults, 'openai', only(rows[0])).defaults.main, 'openai@lab::gpt-5.6-terra',
+        'a caller without a resolver keeps the kind\'s own table');
 });
 
 // #2969: the wizard proposes on the key a draft has — every direct provider's own defaults (none falls back to

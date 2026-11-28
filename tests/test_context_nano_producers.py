@@ -49,9 +49,7 @@ def test_pool_and_continuity_keep_current_facts_once_with_history_by_address(tmp
     assert 'mode=advanced' in pool.operative_view and 'enforcement=' not in pool.operative_view
     assert all(row['subagent_id'] in pool.operative_view for row in shape.pool()['pool'])
     continuity = parts['review_continuity']
-    for debt in shape.review_state(tmp_path).commit_readiness_debts:
-        assert continuity.operative_view.count(debt.summary) == 1
-    assert continuity.operative_view.count('2026-10-23T12:00:00Z') == 1
+    assert continuity.operative_view.count('2026-10-23T12:00:00Z') == 1  # the stale marker, a current fact, once
     assert 'v7.4.0' in continuity.full_text and 'v7.4.0' not in continuity.operative_view
     assert 'review_status()' in continuity.operative_view
     from ouroboros.subagent_runtime import review_pool_host_section
@@ -77,11 +75,13 @@ def test_runtime_shortens_declared_history_but_preserves_authority_unknowns_and_
     source = shape.runtime_data()
     before = copy.deepcopy(source)
     part = context_sections.runtime_host_section(source)
-    projected = json.loads(part.operative_view.split('\n\n', 1)[1])
+    projected, end = json.JSONDecoder().raw_decode(part.operative_view.split('\n\n', 1)[1])
     assert source == before and json.loads(part.full_text.split('\n\n', 1)[1]) == source
     for key in ('task_authority_origin', 'roots', 'budget', 'unknown_observation', 'vitals'):
         assert projected[key] == source[key]
-    assert projected['live_works_present']['works'] == source['live_works_present']['works']
+    # Each running work is one line after the object, every fact of its row kept (tests/test_live_works_line_form.py).
+    assert projected['live_works_present']['works'] == "one line per work, after this object"
+    assert part.operative_view.split('\n\n', 1)[1][end:].splitlines()[-1] == '- own-root state="running"'
     foreign = projected['live_works_present']['other_live_work']
     assert foreign['count'] == 12 and foreign['counted_root_statuses'] == {'failed': 10, 'running': 2}
     for n in range(2):
@@ -95,7 +95,7 @@ def test_runtime_shortens_declared_history_but_preserves_authority_unknowns_and_
     # A producer has not declared a meaning for new fields: no generic JSON clipping.
     source['live_works_present']['other_live_work'][0]['future_authority'] = ['whole']
     source['official_update']['letter']['qualification']['commits'][0]['future_evidence'] = 'whole'
-    new = json.loads(context_sections.runtime_host_section(source).operative_view.split('\n\n', 1)[1])
+    new = json.JSONDecoder().raw_decode(context_sections.runtime_host_section(source).operative_view.split('\n\n', 1)[1])[0]
     assert new['live_works_present']['other_live_work']['unabridged'][0] == source['live_works_present']['other_live_work'][0]
     assert new['official_update']['letter']['qualification']['commits']['unabridged'][0] == source['official_update']['letter']['qualification']['commits'][0]
 

@@ -147,31 +147,171 @@ def _settled(page, path):
     return level
 
 
+_FITS = """level => {
+    const wide = (el) => el.scrollWidth - el.clientWidth;
+    const out = [...level.querySelectorAll('.ui-segment-group, .settings-choices, .settings-slider, .ui-row-actions')]
+        .filter((el) => el.getClientRects().length)
+        .filter((el) => { const row = el.closest('.ui-row, .settings-card'); const a = el.getBoundingClientRect();
+            const b = row.getBoundingClientRect(); return a.left < b.left - 0.5 || a.right > b.right + 0.5; })
+        .map((el) => el.className);
+    return { page: wide(level), doc: wide(document.documentElement), out };
+}"""
+_CAP = "OUROBOROS_REVIEW_MAX_CYCLES"
+
+
+def _cap_options(page):
+    return setting_row(page, _CAP).locator("[data-setting-value]").evaluate_all("nodes => nodes.map((node) => node.dataset.settingValue)")
+
+
 @pytest.mark.parametrize("width,height", SIZES)
 @pytest.mark.parametrize("theme", ["dark", "light"])
 def test_every_plain_page_fits_its_window_without_sideways_scroll(subscription_ui, width, height, theme):
-    page, _server = _page(subscription_ui, width, height, theme, OUROBOROS_RUNTIME_MODE="cyber_pro")
+    page, server = _page(subscription_ui, width, height, theme, OUROBOROS_RUNTIME_MODE="cyber_pro")
     for path in PAGES:
         open_settings(page, path)
         level = _settled(page, path)
         if path == "permissions":  # a restart waits: the Access row says both values
             page.wait_for_function("() => /Running: Pro/.test(document.querySelector("
                                    "'[data-setting-row=\"OUROBOROS_RUNTIME_MODE\"] [data-setting-meta]')?.textContent || '')")
-        fits = level.evaluate("""level => {
-            const wide = (el) => el.scrollWidth - el.clientWidth;
-            const out = [...level.querySelectorAll('.ui-segment-group, .settings-choices, .settings-slider, .ui-row-actions')]
-                .filter((el) => el.getClientRects().length)
-                .filter((el) => { const row = el.closest('.ui-row, .settings-card'); const a = el.getBoundingClientRect();
-                    const b = row.getBoundingClientRect(); return a.left < b.left - 0.5 || a.right > b.right + 0.5; })
-                .map((el) => el.className);
-            return { page: wide(level), doc: wide(document.documentElement), out };
-        }""")
+        fits = level.evaluate(_FITS)
         assert fits == {"page": 0, "doc": 0, "out": []}, f"{path} at {width}x{height} {theme}: {fits}"
         setup_browser.capture(page, f"c2-{path.replace('/', '-')}-{width}x{height}-{theme}")
         if path == "permissions":
-            level.locator("details[data-settings-fold] > summary").click()
+            # The review cap stands in the card of what it limits, in sight: this page folds nothing away.
+            assert level.locator("details[data-settings-fold]").count() == 0
+            assert setting_row(page, _CAP).evaluate(
+                "row => [row.closest('.settings-card').querySelector('.settings-card-title').textContent,"
+                " Boolean(row.closest('details'))]") == ["Who checks its results", False]
+            assert _cap_options(page) == ["1", "2", "3", "5", "unlimited"]
             level.evaluate("level => { level.scrollTop = level.scrollHeight; }")
             setup_browser.capture(page, f"c2-permissions-end-{width}x{height}-{theme}")
+            # A stored cap its strip does not offer is one more option, chosen: six options, the strip's widest form,
+            # still fit the row when the page is opened again.
+            server.values[_CAP] = "40"
+            open_settings(page, "rules")
+            open_settings(page, "permissions")
+            level = _settled(page, "permissions")
+            setting_row(page, _CAP).locator('[data-setting-value="40"][aria-pressed="true"]').wait_for(state="visible")
+            assert _cap_options(page) == ["1", "2", "3", "5", "40", "unlimited"]
+            fits = level.evaluate(_FITS)
+            assert fits == {"page": 0, "doc": 0, "out": []}, f"permissions with a stored 40 at {width}x{height} {theme}: {fits}"
+            level.evaluate("level => { level.scrollTop = level.scrollHeight; }")
+            setup_browser.capture(page, f"c2-permissions-end-stored-40-{width}x{height}-{theme}")
+
+
+@pytest.mark.parametrize("width,height,theme", [(1280, 800, "dark"), (390, 844, "light")])
+def test_reset_request_and_successor_receipt_are_shown_separately(subscription_ui, width, height, theme):
+    from playwright.sync_api import expect
+
+    page, _ = _page(subscription_ui, width, height, theme)
+    posts = []
+    unexpected = []
+    outcome = {"status": "none"}
+    notes = "/Users/example/Ouroboros/data/projects/.before-reset-20261119-0123abcd"  # an invented data folder
+    accepted_reset = "reset-4f2a1c"  # the durable write's own identity for the Reset this page asked for
+
+    def receipt(route):  # display only; this test never resets even the disposable server
+        request = route.request
+        url = urlparse(request.url)
+        address = (request.method, url.path)
+        if address == ("GET", "/api/reset") and not url.query and request.post_data is None:
+            route.fulfill(json=outcome)
+        elif address == ("POST", "/api/reset/v1") and not url.query:
+            posts.append((*address, request.post_data))
+            # The acknowledgement names the Reset it accepted; a display fixture, not the held-boot integration.
+            route.fulfill(json={"status": "requested", "restarting": True, "reset_id": accepted_reset})
+        elif url.path.startswith("/api/reset") or request.method not in ("GET", "HEAD"):
+            unexpected.append(address)
+            route.abort()
+        else:
+            route.fallback()
+
+    def announced():
+        """The shell's own signal for the page on screen — the window seen again, a reconnect — and its read."""
+        return page.expect_response(lambda response: urlparse(response.url).path == "/api/reset"
+                                    and response.request.method == "GET")
+
+    def reset_line():
+        return setting_row(page, "computer:reset").locator("[data-setting-result]").text_content() or ""
+
+    def fits(locator):  # inside the window, nothing cut or scrolled sideways
+        box = locator.bounding_box()
+        assert box["x"] >= 0 and box["x"] + box["width"] <= width + 0.5, box
+        assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth")
+
+    # Catch all writes and every reset path, including an unexpected version or method.
+    page.route("**/*", receipt)
+    open_settings(page, "computer/about")
+    about = _settled(page, "computer/about")
+    about.locator("[data-settings-fold] > summary").click()
+    expect(setting_row(page, "computer:reset")).to_contain_text(
+        "Earlier Project notes are set aside. Code and working folders stay.")
+    reset = about.locator("[data-reset-all]")
+    reset.click()
+    dialog = page.get_by_role("dialog")
+    expect(dialog).to_contain_text("Some diagnostic logs may remain.")
+    # What happens to earlier Project notes is said before anything is deleted, in plain words.
+    expect(dialog).to_contain_text("Earlier Project notes (knowledge, workpads and journals) are set aside in a separate "
+                                   "folder inside the data folder. New Projects start empty, even with the same name.")
+    expect(dialog).to_contain_text("Your code repository and working folders are not touched.")
+    expect(dialog).to_contain_text("Ouroboros restarts first: nothing is cleared until its running work has stopped.")
+    fits(dialog)
+    setup_browser.capture(page, f"reset-confirmation-{width}x{height}-{theme}")
+    dialog.get_by_role("button", name="Cancel").click()
+    assert posts == []
+    assert unexpected == []
+    reset.click()
+    dialog.get_by_role("button", name="Delete and restart").click()
+    # The answer to the request is a restart request, never a deletion; the page names its confirmation.
+    expect(dialog).to_contain_text("Reset requested")
+    expect(dialog).to_contain_text("Nothing is cleared until its work has stopped")
+    assert [(method, path, json.loads(body)) for method, path, body in posts] == [
+        ("POST", "/api/reset/v1", {"confirm": "reset_all_data:v1"})]
+    dialog.get_by_role("button", name="OK").click()
+    expect(about).to_contain_text("Reset requested. Waiting for restart.")
+    expect(about).not_to_contain_text("Reset complete.")
+    # The page the owner asked from stays open: the shell announces it again when the window is seen again, and only
+    # an answer naming the Reset this page accepted may fill its row.
+    assert page.evaluate("() => !document.hidden"), "the announce needs the window on screen"
+    outcome = {"status": "interrupted", "error": "processes_unconfirmed:1", "deleted": [], "reset_id": "another-reset"}
+    with announced():
+        page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+    landed = reset_line()
+    assert "Reset requested. Waiting for restart." in landed, landed
+    assert "interrupted" not in landed, landed
+    # An answer naming this Reset fills its row: no second click, no navigation.
+    outcome = {"status": "complete", "deleted": ["memory"], "retained_logs": ["agent_stdout.log"],
+               "projects_set_aside": "projects/.before-reset-20261119-0123abcd", "projects_set_aside_path": notes,
+               "reset_id": accepted_reset}
+    with announced():
+        page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+    expect(about).to_contain_text("Reset complete. Earlier Project notes are in this folder:")
+    expect(setting_row(page, "computer:reset").locator("[data-setting-result] details")).to_contain_text("Removed: memory")
+    # An ordinary open of the page reads that same receipt, bound to no acceptance of its own.
+    open_settings(page, "computer")
+    open_settings(page, "computer/about")
+    about = _settled(page, "computer/about")
+    about.locator("[data-settings-fold] > summary").click()
+    # One short line; what was removed and kept waits behind Details.
+    expect(about).to_contain_text("Reset complete. Earlier Project notes are in this folder:")
+    behind = setting_row(page, "computer:reset").locator("[data-setting-result] details")
+    expect(behind).to_contain_text("Removed: memory")
+    expect(behind).to_contain_text("Kept for diagnostics: agent_stdout.log")
+    # The folder is a dot folder, hidden in a file manager: its whole path is on the page as text to select and copy.
+    shown = about.locator("[data-reset-notes-path]")
+    expect(shown).to_have_text(notes)
+    expect(shown).to_be_visible()
+    fits(shown)
+    setup_browser.capture(page, f"reset-result-{width}x{height}-{theme}")
+    assert shown.evaluate("""node => {
+        const selection = window.getSelection();
+        selection.selectAllChildren(node);
+        return [selection.toString(), getComputedStyle(node).userSelect, getComputedStyle(node).webkitUserSelect];
+    }""")[0] == notes
+    assert "none" not in shown.evaluate("node => [getComputedStyle(node).userSelect, getComputedStyle(node).webkitUserSelect]")
+    assert shown.evaluate("node => node.scrollWidth <= node.clientWidth"), "a long path wraps inside its block"
+    assert unexpected == []
+    assert len(posts) == 1  # Reading the successor receipt did not resend the request.
 
 
 def test_raising_access_asks_first_and_then_says_both_values(subscription_ui):
@@ -374,10 +514,12 @@ def test_voice_and_calls_says_the_saved_choices_and_opens_the_form_of_the_skill_
     assert door.locator(".ui-row-title").inner_text() == "Calls (beta)", "the door is named by the form's own title"
     setup_browser.capture(page, "c2-voice-with-calls-1087x740-dark")
     door.click()
+    # The skill's form is a page of Extensions (over Skills): the door leaves Settings, and its Back leads to Settings,
+    # to the page the door stood on (DESIGN "Settings").
     opened = settings_page(page, "skill/live_conversation")
     opened.wait_for(state="visible")
-    assert opened.locator("[data-settings-back]").inner_text().strip() == "Voice and calls"
-    assert opened.locator(".settings-page-title").inner_text().strip() == "Calls (beta)"
+    assert page.locator("#page-skills > .app-page-header [data-shell-back]").get_attribute("aria-label") == "Back to Settings › Voice and calls"
+    assert page.locator("#page-skills [data-extensions-lead-name]").inner_text().strip() == "Calls (beta)"
     form = opened.locator('[data-extension-settings-form][data-skill="live_conversation"]')
     form.wait_for(state="visible")
     assert form.locator('[name="enabled"]').count() == 1 and form.locator('button[type="submit"]').count() == 1

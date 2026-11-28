@@ -315,7 +315,8 @@ def test_a_remote_seat_whose_work_cannot_come_home_keeps_both_copies(host, tmp_p
         locked.chmod(0o700)
     assert unlisted["status"] == "capture_failed" and "unlisted" in unlisted["error"] and seat.area.is_dir()
     assert "ignored_not_retained" not in unlisted or unlisted["ignored_not_retained"] == []
-    assert remote_workspace.copy_hold(seat.data, current.run(seat.data, seat.run_id)) == "review_capture_owed"
+    # the names listed before the evidence failed wait as debts, so the host copy is held for them
+    assert remote_workspace.copy_hold(seat.data, current.run(seat.data, seat.run_id)) == "files_not_returned"
     locked.rmdir()
     done = rc.capture_seat_evidence(seat.data, "t-seat", "op-remote")
     assert done["status"] == "retained" and done["remote_result"]["state"] in ("applied", "already_applied")

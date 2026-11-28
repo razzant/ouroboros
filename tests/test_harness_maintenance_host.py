@@ -71,6 +71,24 @@ def test_owner_aliases_are_exact_engine_envelopes_and_passive_reads_never_ensure
     assert owned.opened.count("ensure") == 1
 
 
+def test_the_published_selection_contract_matches_the_program_the_engine_answers(http, owned):
+    """The published ``ClaudexorSelectedProgram`` stays the selection the engine answers: the
+    owner API serves the engine's answer untouched, every published property is one the engine
+    returns and all stay required. ``realPath`` is load-bearing (the maintenance card shows the
+    resolved path when it differs); dropping it from the published form must fail here."""
+    from ouroboros.gateway.management_contracts import ClaudexorSelectedProgram
+    from ouroboros.gateway.schema import json_schema_for, validate_ingress
+
+    served = http.get("/api/claudexor/maintenance/harnesses").json()["harnesses"][0]["selection"]
+    published = json_schema_for(ClaudexorSelectedProgram)
+
+    assert served == PROGRAM, "the host must pass the engine's selection through unchanged"
+    assert set(served) == set(published["properties"]), "the published selection drifted from the engine's answer"
+    assert published["required"] == sorted(served), "every selection field stays required"
+    assert validate_ingress(served, ClaudexorSelectedProgram) == []
+    assert "realPath" in served and "realPath" in published["properties"]
+
+
 def test_owner_and_tool_reads_feed_the_same_local_fact_without_changing_the_reply(http, owned, tmp_path, monkeypatch):
     from ouroboros import config, harness_program_facts
 
@@ -170,8 +188,7 @@ def test_flat_schema_keeps_action_requirements_enforced_before_engine(tmp_path, 
 
 @pytest.mark.parametrize("profile", ["local_readonly_subagent", "acting_subagent"])
 def test_limited_child_inspection_works_but_mutation_never_reaches_engine(tmp_path, monkeypatch, owned, profile):
-    from ouroboros import config
-    monkeypatch.setattr(config, "get_runtime_mode", lambda: "pro")
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "pro")
     ctx = context(tmp_path, profile=profile)
     assert json.loads(tools._inspect_harness(ctx)) == owned.inventory
     refused = json.loads(tools._maintain_harness(ctx, "update", harness="agy", request_id="child-one"))
@@ -181,8 +198,8 @@ def test_limited_child_inspection_works_but_mutation_never_reaches_engine(tmp_pa
 
 
 def test_cyber_acting_profile_uses_existing_full_matrix(tmp_path, monkeypatch, owned):
-    from ouroboros import config, owner_pause
-    monkeypatch.setattr(config, "get_runtime_mode", lambda: "cyber_pro")
+    from ouroboros import owner_pause
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
     monkeypatch.setattr(owner_pause, "run_operation", lambda ctx, fn, *a, **kw: fn(*a, **kw))
     ctx = context(tmp_path, profile="acting_subagent")
     assert json.loads(tools._maintain_harness(ctx, "update", harness="agy", request_id="cyber-one")) == OPERATION

@@ -22,6 +22,7 @@ import pytest
 
 from ouroboros import chat_chain, dialogue_store, memory_view as mv
 from ouroboros.chronicle_store import ChronicleStore
+from ouroboros.memory_fold_receipt import CLOSE
 from ouroboros.tool_capabilities import tool_result_limit
 from ouroboros.tools.chronicle import (
     _chronicle_write, _memory_mark, _memory_read, check_quotes, host_stamp, page_covers,
@@ -34,8 +35,6 @@ REPO = pathlib.Path(__file__).resolve().parents[1]
 LIMIT = tool_result_limit("memory_read")
 LEGACY = {"kind": "legacy_helper", "writer": "old_consolidator", "attribution": "retelling by Light, not lived"}
 LIGHT = {"kind": "helper", "route": "configured-light"}
-MEASURE = ("My story's drawn size is not re-measured by a write: memory_read(story=true) measures it whole, each "
-           "record's tokens and the pages no part or account holds yet.")
 
 
 def ctx_for(root: pathlib.Path, task_id: str = "root0001", **fields) -> ToolContext:
@@ -165,9 +164,9 @@ def test_task_page_takes_task_rows_and_bound_owner_words_and_leaves_an_interleav
     # The interleaved task's page passes: its rows were never sealed by the first page.
     second = write(ctx, kind="page", text="I drafted the release note.", covers={"task_ids": ["taskB001"]})
     assert second["ok"] and second["rows"] == 2  # promote annotation binds the owner's words
-    # A page's receipt names what it wrote and where my story's whole drawn size is measured; it re-reads no story.
-    assert second["effect"] == ("this page: 27 characters. " + MEASURE + " This task's view is not refreshed; the "
-                                "next start re-measures its Max room.")
+    # A page's receipt: what it covers by room and the works among its rows, its own words beside its rows' own words.
+    assert second["effect"] == "\n".join(["this page covers rows by room: 1 (2); 0 notes; 1 work among its rows",
+                                          "the page's own words: 8 tokens; its 2 rows' own words: 12 tokens", CLOSE])
     sealed = ChronicleStore(tmp_path).sealed_row_refs("1")
     assert sha(unbound) not in sealed and sha(ask_a) in sealed and sha(ask_b) in sealed
     # A range over rows the task pages hold is refused with their ids, never their text.
@@ -324,6 +323,45 @@ def test_a_page_up_to_an_address_seals_exactly_the_rooms_open_rows_to_it(tmp_pat
     assert "not both" in _chronicle_write(ctx, kind="page", text="x", covers={"to": at[20], "task_ids": ["t2"]})
 
 
+def test_a_page_without_covers_refuses_unwritten_and_names_the_reader_of_real_addresses(tmp_path):
+    """Following the refusal gives the writer real bounds to choose from; it seals no other rows."""
+    from ouroboros import memory_inventory as mi
+
+    side = project_chat(tmp_path, "nightly builds")
+    rows = chat(tmp_path, [
+        {"chat_id": side, "direction": "in", "ts": ts(1), "text": "Check the nightly build", "client_message_id": "n1"},
+        {"chat_id": side, "direction": "out", "ts": ts(2), "task_id": "taskB001", "text": "The nightly build is green."},
+        {"chat_id": side, "direction": "in", "ts": ts(3), "text": "And the docs build?", "client_message_id": "n2"},
+    ])
+    store, ctx = ChronicleStore(tmp_path), ctx_for(tmp_path)
+    for missing in ({}, {"covers": {}}):
+        refused = _chronicle_write(ctx, kind="page", room_id=str(side), text="The nightly build passed.", **missing)
+        assert "TOOL_ARG_ERROR" in refused and "No page was written" in refused
+        assert f"memory_read(room_id='{side}', rows=true)" in refused
+        assert "entire inclusive room range" in refused and "{task_ids}" in refused
+        assert not any(addr(row) in refused for row in rows)  # no suggested bounds
+    assert store.room_records(str(side)) == []
+    # The reader the refusal names prints each row's exact address; the mind chooses from those.
+    printed = re.findall(rf"row:{side}@[^\s;\]]+#[0-9a-f]{{12}}", _memory_read(ctx, room_id=str(side), rows=True))
+    assert printed == [addr(row) for row in rows]
+    page = write(ctx, kind="page", room_id=str(side), text="The nightly build passed.",
+                 covers={"from": printed[0], "to": printed[1]})
+    assert page["ok"] and page["rows"] == 2 and (page["first"], page["last"]) == (printed[0], printed[1])
+    assert store.get(page["node_id"])["covers"]["rows"] == [sha(rows[0]), sha(rows[1])]
+    assert [a["row_sha256"] for a, _m, _p in mi.open_room_rows(tmp_path, str(side))] == [sha(rows[2])]
+    assert page["node_id"] in _memory_read(ctx, room_id=str(side))
+
+
+def test_legacy_page_without_covers_names_its_note_reader_not_chat_rows(tmp_path):
+    ctx = ctx_for(tmp_path)
+    note = write(ctx, kind="note", room_id="legacy", text="The previous build was green.")
+    refused = _chronicle_write(ctx, kind="page", room_id="legacy", text="The previous build was green.")
+    assert "memory_read(room_id='legacy')" in refused and "rows=true" not in refused
+    assert note["node_id"] in _memory_read(ctx, room_id="legacy")
+    page = write(ctx, kind="page", room_id="legacy", text="The previous build was green.", covers={"note_ids": [note["node_id"]]})
+    assert page["ok"] and page["notes"] == 1
+
+
 def test_default_room_is_own_room_and_chat_id_zero_is_an_address(tmp_path):
     assert write(ctx_for(tmp_path, current_chat_id=0), kind="note", text="hidden")["room_id"] == "0"
     meta_only = ctx_for(tmp_path, current_chat_id=None, task_metadata={"chat_id": 0})
@@ -363,20 +401,25 @@ def test_part_correction_and_decision_go_through_the_store_rules(tmp_path):
     part = write(ctx, kind="part", text="I lived 30.07-25.09 like this.", member_ids=["legacy-b00-r5"],
                  expected_sequence=head)
     assert part["ok"] and part["room_id"] == "5"
-    # The receipt measures what the fold did and names what it did not: this view and the Max room stay as they were.
-    assert part["effect"] == ("folded 1 record: 11 -> 30 characters. " + MEASURE + " Originals remain readable by "
-                              "address. This task's view is not refreshed; the next start re-measures its Max room "
-                              "and rewrites the cached story from the first changed retelling.")
+    # The receipt names what the part folds, by room, and its own words beside its member's.
+    assert part["effect"] == "\n".join(["this part folds 1 record by room: 5 (1)",
+                                        "the part's own words: 8 tokens; its 1 member's own words: 4 tokens",
+                                        CLOSE])
     refused = json.loads(_chronicle_write(ctx, kind="part", text="again", member_ids=["legacy-b00-r5"],
                                           expected_sequence=part["room_head"]))
     assert refused["reason"] == "already_folded" and "effect" not in refused
     account = write(ctx, kind="account", text="Across rooms.", sources=[part["node_id"]], room_id="5")
-    assert account["effect"].startswith("wrote an account over 1 record: 30 -> 13 characters.")
-    assert "It tells nothing in their place until a selection shows it." in account["effect"]
+    assert account["effect"].startswith("wrote an account over 1 record by room: 5 (1); it tells nothing in their "
+                                        "place until a selection shows it\n")
     shown = write(ctx, kind="selection", target_id=account["node_id"], replaces=[part["node_id"]], reason="the account says it")
-    assert shown["effect"].startswith("the account now tells 1 record: 30 -> 13 characters. " + MEASURE)
+    assert shown["effect"] == "\n".join([f"account {account['node_id']}: no selection before this one; this one "
+                                         "has it shown; it tells 2 records by room: 5 (2); this selection names 1 of "
+                                         "them directly", "the account's own words: 4 tokens; its 1 source's own words: "
+                                         "8 tokens", CLOSE])
     hidden = write(ctx, kind="selection", target_id=account["node_id"], replaces=[], shown=False, reason="back")
-    assert hidden["effect"].startswith("withdrawal saved: other selections and folds still determine what appears.")
+    assert hidden["effect"] == "\n".join([f"account {account['node_id']}: the one before had it shown; "
+                                          "this one has it not shown; it tells 0 records by room: none; this selection "
+                                          "names 0 of them directly", CLOSE])
     first = write(ctx, kind="correction", target_id="legacy-b01-r5", text="It was 26.09, not 25.09.")
     assert first["ok"] and first["revision"] == first["node_id"]
     again = json.loads(_chronicle_write(ctx, kind="correction", target_id="legacy-b01-r5", text="second"))
@@ -404,7 +447,7 @@ def test_room_read_is_text_with_the_head_line_and_one_header_per_record(tmp_path
     lines = text.split("\n")
     assert lines[0] == f"room 1; head {page['sequence']}"
     assert lines[1].startswith(f"complete: no records after seq {mark['sequence']}")
-    assert lines[2].startswith(f"[page {page['node_id']}; room 1; mind (root root0001); final; covers ")
+    assert lines[2].startswith(f"[page {page['node_id']}; room 1; mind (root, task root0001); final; covers ")
     assert lines[2].endswith(f"seq {page['sequence']}]") and lines[3:5] == ["PAGE TEXT", "second line"]
     assert lines[5].startswith(f"[mark {mark['mark_id']}; room 1;") and lines[6:] == ["MARK TEXT", "quote: PAGE TEXT"]
     with pytest.raises(ValueError):
@@ -439,6 +482,67 @@ def test_rows_read_attributes_each_row_by_its_source_fields_as_text(tmp_path):
     assert len(bounded.split("\n")) == 4
     missing = _memory_read(ctx_for(tmp_path), rows=True, **{"from": "row:1@" + ts(9) + "#" + "a" * 12})
     assert "TOOL_ARG_ERROR" in missing and "row_missing" in missing
+
+
+def test_one_row_the_selected_room_does_not_hold_is_said_not_returned_and_never_lost(tmp_path, monkeypatch):
+    """A ``row:`` address names the chat it was written in; the room that shows it is its membership's, and a work
+    moved from Main into a Project keeps its ``row:1@…`` addresses there. One row asked by itself (from = to, no task
+    or period) that the selected room's selection does not hold says only that this reading did not return it -- no
+    loss, no other room named -- while its continuation line keeps the contract. A row it does return, one larger
+    than a page, a range (``from`` alone stays positional), a filtered read, a typed address refusal and a known
+    gap keep their own words: the first reading shows the source, the gap stays its own fact beside the miss."""
+    from ouroboros.project_dialogue import build_owner_message_ref
+    from ouroboros.projects_registry import bind_task_to_project, create_project
+
+    project = create_project(tmp_path, "alpha", name="Alpha")
+    alpha = str(project["chat_id"])
+    origin = {"chat_id": 1, "direction": "in", "ts": ts(1), "text": "start the moved work", "client_message_id": "o1"}
+    rows = chat(tmp_path, [
+        {"chat_id": 1, "direction": "in", "ts": ts(0), "text": "main question"},
+        origin,  # its binding's origin: Alpha shows it too
+        {"chat_id": 1, "direction": "out", "ts": ts(2), "task_id": "mover", "text": "moved reply, written in Main"},
+        {"chat_id": int(alpha), "direction": "in", "ts": ts(3), "text": "alpha words"},
+        {"chat_id": 1, "direction": "out", "ts": ts(4), "task_id": "root0001", "text": "main reply"},
+        {"chat_id": int(alpha), "direction": "out", "ts": ts(5), "task_id": "ta", "text": "G" * (LIMIT + 50)},
+    ])
+    ref = build_owner_message_ref(chat_id=1, client_message_id="o1", ts=ts(1), text=origin["text"])
+    bind_task_to_project(tmp_path, "mover", project["id"], origin={"ref": ref, "text": origin["text"]})  # moved
+    ctx = ctx_for(tmp_path)
+    miss = "did not return that row"  # the plain fact, true of every missing row, an A2A row no room shows included
+
+    def one(room, row, **extra):
+        return _memory_read(ctx, room_id=room, rows=True, **{"from": addr(row), "to": addr(row)}, **extra)
+
+    moved_in_main, moved_here = one("1", rows[2]), one(alpha, rows[2])
+    assert moved_in_main.split("\n") == [  # the room in its address does not hold it any more: said so, nothing else
+        f"room 1; rows; from {addr(rows[2])}; to {addr(rows[2])}; this reading of room 1 {miss}",
+        "complete: no further rows (stored order)"]
+    assert moved_here.split("\n")[2].endswith(f"{addr(rows[2])}] moved reply, written in Main")
+    assert miss not in moved_here and all(miss not in one(room, row) for room, row in (
+        ("1", rows[0]), ("1", rows[1]), (alpha, rows[1]), ("1", rows[4]), (alpha, rows[3])))
+    assert miss in one(alpha, rows[0]) and miss in one(alpha, rows[4]) and miss in one("1", rows[3])
+    giant = one(alpha, rows[5])  # found, larger than a page: its words by character window, never a miss
+    assert miss not in giant and re.match(rf"next: from={re.escape(addr(rows[5]))} start=\d+ ", second_line(giant))
+    ranged = _memory_read(ctx, room_id=alpha, rows=True, **{"from": addr(rows[0])})  # Main's row bounds a range here
+    assert miss not in ranged and "alpha words" in ranged and "moved reply" in ranged and "main reply" not in ranged
+    assert "main question" not in ranged  # positional: the rows of Alpha from there on, not Main's row itself
+    filtered = one("1", rows[2], task_id="mover")
+    assert miss not in filtered and second_line(filtered).startswith("complete: no further rows")
+    absent = "row:1@" + ts(9) + "#" + "a" * 12
+    refused = _memory_read(ctx, room_id="1", rows=True, **{"from": absent, "to": absent})
+    assert "TOOL_ARG_ERROR" in refused and "row_missing" in refused and miss not in refused
+    real = chat_chain.source_row_id
+    with monkeypatch.context() as collided:  # a twelve-hex prefix two rows share stays the typed refusal
+        chat(tmp_path, [{"chat_id": 1, "direction": "in", "ts": ts(7), "text": side} for side in ("left", "right")])
+        collided.setattr(chat_chain, "source_row_id", lambda row: "abcdef012345" + real(row)[12:])
+        shared = "row:1@" + ts(7) + "#abcdef012345"
+        ambiguous = _memory_read(ctx, room_id="1", rows=True, **{"from": shared, "to": shared})
+        assert "TOOL_ARG_ERROR" in ambiguous and "row_ambiguous" in ambiguous and miss not in ambiguous
+    from ouroboros import room_appearances
+    monkeypatch.setattr(room_appearances, "read_gaps", lambda *_a, **_kw: {room_appearances.APPEARANCES_DERIVING})
+    gap = room_appearances.GAP_DETAILS[room_appearances.APPEARANCES_DERIVING]
+    assert one(alpha, rows[0]).split("\n")[0].endswith(f"; incomplete: {gap}; this reading of room {alpha} {miss}")
+    assert f"; incomplete: {gap}" in one(alpha, rows[2]) and miss not in one(alpha, rows[2])
 
 
 def test_an_install_without_any_lineage_row_attributes_old_outgoing_rows_by_task_results_only(tmp_path):
@@ -476,12 +580,12 @@ def test_node_read_shows_stamp_original_and_corrections_with_the_acting_revision
     text = _memory_read(ctx, node_id=page["node_id"])
     lines = text.split("\n")
     assert lines[0].startswith(f"[page {page['node_id']}; room 1;")
-    assert f"revision {fix['node_id']} (corrected by mind (root root0001))" in lines[0]
+    assert f"revision {fix['node_id']} (corrected by mind (root, task root0001))" in lines[0]
     # The header counts the stamp and names no task; the words come first, the correction under them, then the
     # host's line for each covered task.
     assert "host stamp: 1 task — not_recorded 1;" in lines[0] and "taskA001" not in lines[0]
     assert lines[1].endswith("complete")
-    assert (text.index("text:\nORIGINAL") < text.index(f"correction {fix['node_id']} by mind (root root0001)")
+    assert (text.index("text:\nORIGINAL") < text.index(f"correction {fix['node_id']} by mind (root, task root0001)")
             < text.index("CORRECTED") < text.index("stamp taskA001: status=not_recorded"))
     assert "TOOL_ARG_ERROR" in _memory_read(ctx, node_id="no-such-node")
     assert "TOOL_ARG_ERROR" in _memory_read(ctx, node_id=page["node_id"], rows=True)
@@ -789,9 +893,12 @@ def test_tools_module_imports_no_retired_memory_machinery_and_lazy_domains_stay_
     forbidden = {"ouroboros.chronicle_view", "ouroboros.chronicle_sources", "ouroboros.room_consolidation",
                  "ouroboros.consolidator", "ouroboros.llm", "ouroboros.memory_guidance"}
     assert not (top | nested) & forbidden
+    # Retained source bytes reach D05 through its scoped reader (``recent_tasks.read_scoped_actor_source``),
+    # which admits the reading actor before the artifact loader runs.
     lazy = {"ouroboros.dialogue_evidence", "ouroboros.project_dialogue", "ouroboros.projects_registry",
-            "ouroboros.terminal_projection", "ouroboros.artifacts"}
+            "ouroboros.terminal_projection", "ouroboros.tools.recent_tasks"}
     assert lazy <= nested and not lazy & top
+    assert "ouroboros.artifacts" not in top
 
 
 def test_the_write_and_read_schemas_carry_account_selection_and_revision():
@@ -962,6 +1069,26 @@ def test_a_conversation_page_seals_every_room_of_its_conversation_each_in_its_ow
     document = _memory_read(ctx, node_id=page["node_id"])
     assert all(reader in document for reader in readers.values()), document  # every room it sealed, the middle one too
     assert "second issue" in _memory_read(ctx, room_id=i2, rows=True, **{"from": addr(rows[1]), "to": addr(rows[1])})
+    # A sealed room's map names the room that published the page, not the showing one; a capture from before
+    # that record keeps the reader and discloses the gap (its room-liveness coverage lives here: one installation,
+    # one publication).
+    from ouroboros.memory_form_facts import ordinary_composition
+
+    showing = mv.capture_memory_view(tmp_path, {"id": "map-focus", "chat_id": int(i1)},
+                                     mv.ViewSpec("integrator", room_id=i1))
+    assert [item["room_id"] for item in showing.room["sealed_by"]] == [i3]
+
+    def held(view):
+        parts = ordinary_composition(view)["blocks"]["room"]["parts"]
+        return next(p for p in parts if p["kind"] == "sealed_by")["sources"][0]
+    source = held(showing)
+    assert source["room_id"] == i3 and "publishing_room_gap" not in source
+    assert source["read"]["arguments"] == {"node_id": page["node_id"], "revision": page["node_id"]}
+    assert "Three issues read" in _memory_read(ctx, **source["read"]["arguments"])
+    old = json.loads(mv.snapshot_json(showing))
+    old["room"]["sealed_by"][0].pop("room_id")  # a capture from before the publisher was recorded
+    legacy = held(mv.snapshot_from_json(json.dumps(old)))
+    assert "room_id" not in legacy and legacy["publishing_room_gap"] and legacy["read"] == source["read"]
     account = write(ctx, kind="account", text="The repository, read.", sources=[page["node_id"]], room_id=i3)["node_id"]
     preview = _memory_read(ctx, proposed_selection={"target_id": account, "replaces": [page["node_id"]]}, room_id=i3)
     assert all(f"rows: {reader}" in preview for reader in readers.values()), preview  # one reader per covered room
@@ -1080,7 +1207,9 @@ def test_delegated_tools_cannot_withdraw_an_integrators_page(tmp_path, role):
     before = store.log_path.read_bytes()
     refused = write(delegated, kind="decision", target_id=page["node_id"], accepted=False, reason="Withdraw")
     assert refused["reason"] == "not_integrator" and store.log_path.read_bytes() == before
-    assert write(root, kind="decision", target_id=page["node_id"], accepted=False, reason="Withdraw")["ok"]
+    rejected = write(root, kind="decision", target_id=page["node_id"], accepted=False, reason="Withdraw")
+    assert rejected["ok"] and rejected["effect"].startswith(f"withdrawn: the page {page['node_id']} by ")
+    assert "(it was final) is withdrawn; the 1 row and 0 notes it sealed are released\n" in rejected["effect"]
 
 
 def test_writer_receipts_read_no_whole_story_and_survive_a_migrating_store(tmp_path, monkeypatch):
@@ -1107,4 +1236,217 @@ def test_writer_receipts_read_no_whole_story_and_survive_a_migrating_store(tmp_p
     shown = write(ctx, kind="selection", target_id=account["node_id"], replaces=[part["node_id"]], reason="tells it")
     assert shown["ok"] and shown["shown"] is True
     assert captures == []  # no writer captured the whole story around its write
-    assert all("memory_read(story=true)" in result["effect"] for result in (part, shown))
+    assert all(result["effect"].endswith(CLOSE) for result in (part, shown))
+
+
+@pytest.mark.parametrize("choice, comment", [(0, ""), (0, "  after the frost  "), (None, "  my own answer  ")])
+def test_an_answer_row_can_only_supply_the_humans_entered_words(tmp_path, choice, comment):
+    from ouroboros.dialogue_provenance import quote_words, render_row_text
+
+    label = "Open the amber gate"
+    quiz = {"quiz_id": "amber-gate", "state": "answered", "options": [label], "comment": comment,
+            "answered_index": choice}
+    [row] = chat(tmp_path, [{"chat_id": 1, "direction": "system", "type": "quiz_answer", "ts": ts(1),
+                             "source": "owner_quiz_answer", "task_id": "gate-keeper", "quiz": quiz}])
+    address = addr(row)
+    cite = {"address": address, "speaker": "human", "text": label}
+    covers = {"from": address, "to": address}
+    assert (label if choice == 0 else comment) in render_row_text(row)
+    assert quote_words(row) == comment
+    refused = write(ctx_for(tmp_path), kind="page", text="I recorded the decision.", covers=covers, quotes=[cite])
+    assert refused["reason"] == "quote_mismatch"
+    if comment:
+        assert write(ctx_for(tmp_path), kind="page", text="The answer came with words.", covers=covers,
+                     quotes=[{**cite, "text": comment}])["ok"]
+
+
+def test_a_late_answer_bubble_offers_only_the_comment_for_a_human_quote(tmp_path):
+    from ouroboros.dialogue_provenance import quote_words
+
+    for i, comment in enumerate(("", "  to the east  ")):
+        block = {"quiz_id": "late-iris", "state": "answered", "answered_after_terminal": True,
+                 "options": ["Open the iris"], "answered_index": 0, "comment": comment}
+        [row] = chat(tmp_path, [{"chat_id": 1, "direction": "in", "ts": ts(i+1), "text": comment or "1. Open the iris",
+                                 "late_answer": {"task_id": "iris-keeper", "quiz_id": "late-iris",
+                                                 "answer_snapshot": {"task_id": "iris-keeper", "quiz": block}}}])
+        assert quote_words(row) == comment
+        assert check_quotes(tmp_path, [{"address": addr(row), "speaker": "human", "text": "Open the iris"}]) == (False, 0)
+        if comment:
+            assert check_quotes(tmp_path, [{"address": addr(row), "speaker": "human", "text": comment}]) == (True, None)
+
+
+def test_form_quotes_and_marks_stay_inside_one_submitted_field(tmp_path):
+    from ouroboros.dialogue_provenance import quote_words
+
+    values = {"from": "  at\nmoonrise", "to": "sunset  "}
+    press = {"task_id": "reed-desk", "card_id": "card_2a2b2c2d2e2f3031", "request_id": "reed-form",
+             "submission": {"label": "Submit", "title": "Reed dates", "values": values}}
+    [row] = chat(tmp_path, [{"chat_id": 1, "direction": "in", "ts": ts(1),
+                             "text": "Reed dates\nfrom:   at\nmoonrise\nto: sunset  ", "card_press": press}])
+    for words, accepted in (("moonrise\nsunset", False), ("at\nmoonrise", True), ("sunset  ", True), ("Submit", False)):
+        assert check_quotes(tmp_path, [{"address": addr(row), "speaker": "human", "text": words}]) == (
+            (True, None) if accepted else (False, 0))
+        mark = json.loads(_memory_mark(ctx_for(tmp_path), text="Record the dates", address=addr(row), quote=words))
+        assert mark["ok"] is accepted
+    assert "moonrise\nsunset" not in quote_words(row)
+
+
+# --- a fold's receipt: the committed record and the store only (memory_fold_receipt) ---------------------------------
+
+def _room_rows(root: pathlib.Path) -> list:
+    return chat(root, [{"chat_id": 1, "direction": "in", "ts": ts(1), "text": "Please look at the cache misses.",
+                        "client_message_id": "c1"},
+                       {"chat_id": 1, "direction": "out", "ts": ts(2), "text": "The misses come from the facts row."}])
+
+
+def test_a_pages_receipt_counts_the_distinct_works_of_its_rows_not_their_task_ids(tmp_path):
+    rows = chat(tmp_path, [
+        {"chat_id": 1, "direction": "in", "ts": ts(1), "text": "Please check the build", "client_message_id": "m1"},
+        {"chat_id": 1, "direction": "system", "ts": ts(3), "type": "task_summary", "task_id": "kidA0001",
+         "root_task_id": "taskA001", "summary_kind": "host_task_facts", "status": "done", "text": "Child done."},
+        {"chat_id": 1, "direction": "system", "ts": ts(4), "type": "task_summary", "task_id": "kidA0002",
+         "root_task_id": "taskA001", "summary_kind": "host_task_facts", "status": "done", "text": "Child done too."},
+        {"chat_id": 1, "direction": "system", "ts": ts(5), "type": "task_summary", "task_id": "taskA001",
+         "summary_kind": "host_task_facts", "status": "failed", "text": "Host facts for taskA001."}])
+    reply = write(ctx_for(tmp_path), kind="page", text="I found the build red.",
+                  covers={"from": addr(rows[0]), "to": addr(rows[-1])})
+    assert reply["effect"].split("\n")[:2] == ["this page covers rows by room: 1 (4); 0 notes; 1 work among its rows",
+                                                "the page's own words: 6 tokens; its 4 rows' own words: 22 tokens"]
+    assert not re.search(r"view|drew|itemized|capture", reply["effect"].replace(CLOSE, ""))  # no claim about the view
+
+
+def test_a_notes_only_page_prints_no_rows_figure_and_no_receipt_promises_a_figure_a_roomy_start_lacks(tmp_path):
+    note = write(ctx_for(tmp_path), kind="note", text="Keep the cache marker after the facts row.")["node_id"]
+    effect = write(ctx_for(tmp_path), kind="page", text="Noted.", covers={"note_ids": [note]})["effect"]
+    assert effect.split("\n")[:2] == ["this page covers rows by room: none; 1 note; 0 works among its rows",
+                                       "the page's own words: 2 tokens"]
+    # A roomy Max, Low, Nano or an unknown window prices no telling: the closing clause names its condition.
+    assert "an integrating start whose gate prices a shortest telling shows it in its facts" in CLOSE
+    assert "the next integrating start's facts show" not in CLOSE and "this task's view is unchanged by it" in CLOSE
+
+
+def test_decisions_name_the_signer_the_status_the_store_checked_and_what_their_record_released(tmp_path):
+    rows = _room_rows(tmp_path)
+    store = ChronicleStore(tmp_path)
+    store.ensure_activated(wait=True)
+    ctx = ctx_for(tmp_path)
+    draft = store.publish_page(room_id="1", text="Light's telling.", author=LIGHT,
+                               covers={"rows": [sha(rows[0])], "stream_span": [0, 0]}).record["id"]
+    accepted = write(ctx, kind="decision", target_id=draft, accepted=True, reason="mine now")["effect"]
+    assert accepted.split("\n")[0] == f"accepted: the page {draft} by Light (it was draft) is accepted"
+    withdrawn = write(ctx, kind="decision", target_id=draft, accepted=False, reason="back")["effect"]
+    assert withdrawn.split("\n")[0] == (f"withdrawn: the page {draft} by Light (it was accepted) is withdrawn; the 1 "
+                                         "row and 0 notes it sealed are released")
+    candidate = store.publish_page(room_id="1", text="A candidate.", author=LIGHT, metadata={"candidate": True},
+                                   covers={"rows": [sha(rows[1])], "stream_span": [1, 1]}).record["id"]
+    assert write(ctx, kind="decision", target_id=candidate, accepted=False, reason="no")["effect"].split("\n")[0] == (
+        f"rejected: the page {candidate} by Light (it was candidate) is rejected; as a candidate it sealed none of its 1 row")
+
+
+def test_a_parts_withdrawal_and_a_helpers_rejected_draft_part_name_the_members_they_release(tmp_path):
+    rows = chat(tmp_path, [{"chat_id": 1, "direction": "in", "ts": ts(n), "text": f"Matter {n}.", "client_message_id": f"c{n}"}
+                           for n in range(1, 5)])
+    ctx = ctx_for(tmp_path)
+    pages = [write(ctx, kind="page", text=f"Matter {n} done.", covers={"from": addr(r), "to": addr(r)})["node_id"]
+             for n, r in enumerate(rows)]
+    store = ChronicleStore(tmp_path)
+    mine = write(ctx, kind="part", text="Two matters.", member_ids=pages[:2], expected_sequence=store.room_head("1"))
+    assert mine["effect"].split("\n")[:2] == ["this part folds 2 records by room: 1 (2)",
+                                               "the part's own words: 4 tokens; its 2 members' own words: 8 tokens"]
+    out = write(ctx, kind="decision", target_id=mine["node_id"], accepted=False, reason="unfold")["effect"]
+    assert out.split("\n")[0] == (f"withdrawn: the part {mine['node_id']} by root, task root0001 (it was final) is "
+                                   "withdrawn; its 2 members are released")
+    light = store.publish_part(room_id="1", text="Light folds two.", member_ids=pages[2:], author=LIGHT,
+                               expected_sequence=store.room_head("1")).record["id"]
+    out = write(ctx, kind="decision", target_id=light, accepted=False, reason="mine differ")["effect"]
+    assert out.split("\n")[0] == (f"rejected: the part {light} by Light (it was draft) is rejected; its 2 members are "
+                                   "released")
+
+
+def test_a_member_whose_lookup_fails_prints_size_not_read_never_zero(tmp_path, monkeypatch):
+    rows = _room_rows(tmp_path)
+    ctx = ctx_for(tmp_path)
+    pages = [write(ctx, kind="page", text="Source words here.", covers={"from": addr(r), "to": addr(r)})["node_id"]
+             for r in rows]
+    real = ChronicleStore.get
+    monkeypatch.setattr(ChronicleStore, "get", lambda self, ident: None if ident == pages[0] else real(self, ident))
+    effect = write(ctx, kind="account", text="About both.", sources=pages)["effect"]
+    assert effect.split("\n")[1] == "the account's own words: 4 tokens; its 2 sources' own words: 5 tokens, 1 size not read"
+    monkeypatch.setattr(ChronicleStore, "get", lambda self, ident: None if ident in pages else real(self, ident))
+    effect = write(ctx, kind="account", text="Again.", sources=pages)["effect"]
+    assert effect.split("\n")[1].endswith("its 2 sources' own words: size not read")
+
+
+def test_a_row_read_whole_that_has_no_words_is_zero_tokens_and_only_a_bodiless_row_is_unread():
+    from ouroboros.memory_fold_receipt import _row_words
+
+    assert _row_words({"text": ""}) == 0
+    assert _row_words({"text_chars": 40}) > 0
+    assert _row_words({}) is None
+
+
+def test_a_pages_rows_are_measured_as_their_reader_shows_them_a_programs_note_by_its_body(tmp_path):
+    from ouroboros.dialogue_provenance import recorded_author, render_row_text
+    from ouroboros.memory_floor import view_tokens
+
+    body = "The comparison of the two builds is ready: " + "the second one is faster on every bench. " * 12
+    row = {"chat_id": 1, "ts": ts(3), "direction": "in", "role": "system", "system_type": "agent_note_received",
+           "text": "Program message received.", "agent_note_text": body, "declared_author": recorded_author("Bench")}
+    chat(tmp_path, [row])
+    effect = write(ctx_for(tmp_path), kind="page", text="Read.", covers={"from": addr(row), "to": addr(row)})["effect"]
+    size = view_tokens(render_row_text(row))
+    assert size > 3 * view_tokens(row["text"]) and f"its 1 row's own words: {size:,} tokens\n" in effect
+
+
+def test_a_source_that_is_a_decision_or_a_selection_is_measured_by_its_reason(tmp_path):
+    from ouroboros.memory_floor import view_tokens
+
+    ctx = ctx_for(tmp_path)
+    page, other = (write(ctx, kind="page", text="Told.", covers={"from": addr(r), "to": addr(r)})["node_id"]
+                   for r in _room_rows(tmp_path))
+    reason = "I tell this matter again in a later page with the owner's correction beside it."
+    decision = write(ctx, kind="decision", target_id=page, accepted=False, reason=reason)["node_id"]
+    account = write(ctx, kind="account", text="About it.", sources=[other])["node_id"]
+    selection = write(ctx, kind="selection", target_id=account, replaces=[other], reason=reason)["node_id"]
+    for source in (decision, selection):
+        effect = write(ctx, kind="account", text="Why.", sources=[source])["effect"]
+        assert f"its 1 source's own words: {view_tokens(reason):,} tokens\n" in effect, effect
+
+
+def test_member_reads_look_records_up_by_id_and_never_capture_the_whole_index(tmp_path, monkeypatch):
+    from ouroboros import chronicle_store
+
+    ctx = ctx_for(tmp_path)
+    pages = [write(ctx, kind="page", text="Source words here.", covers={"from": addr(r), "to": addr(r)})["node_id"]
+             for r in _room_rows(tmp_path)]
+    captures, real = [], chronicle_store.capture
+    monkeypatch.setattr(chronicle_store, "capture", lambda *a, **k: (captures.append(1), real(*a, **k))[1])
+    part = write(ctx, kind="part", text="Both.", member_ids=pages, expected_sequence=ChronicleStore(tmp_path).room_head("1"))
+    account = write(ctx, kind="account", text="Both again.", sources=pages)
+    assert "its 2 members' own words: " in part["effect"] and "its 2 sources' own words: " in account["effect"]
+    assert captures == []
+
+
+@pytest.mark.parametrize("kind", ["page", "part", "account", "decision"])
+def test_a_receipt_read_that_fails_after_the_commit_answers_saved_with_the_record(tmp_path, monkeypatch, kind):
+    from ouroboros import memory_fold_receipt as fr
+
+    rows = _room_rows(tmp_path)
+    ctx = ctx_for(tmp_path)
+    page = write(ctx, kind="page", text="A page.", covers={"from": addr(rows[0]), "to": addr(rows[0])})["node_id"]
+    head = ChronicleStore(tmp_path).room_head("1")
+    if kind == "page":
+        monkeypatch.setattr(fr, "_own_size", lambda *_a, **_k: (_ for _ in ()).throw(OSError("unreadable")))
+    elif kind == "part":  # the members' reads by id, after the part is saved
+        monkeypatch.setattr(fr, "_read", lambda *_a: (_ for _ in ()).throw(OSError("index unreadable")))
+    else:
+        monkeypatch.setattr(ChronicleStore, "get", lambda *_a: (_ for _ in ()).throw(OSError("index unreadable")))
+    args = {"page": dict(text="Next.", covers={"from": addr(rows[1]), "to": addr(rows[1])}),
+            "part": dict(text="One.", member_ids=[page], room_id="1", expected_sequence=head),
+            "account": dict(text="About it.", sources=[page]),
+            "decision": dict(target_id=page, accepted=False, reason="back")}[kind]
+    reply = write(ctx, kind=kind, **args)
+    assert reply["ok"] and reply["effect"] == "\n".join([f"saved: {kind} {reply['node_id']}; the rest of this receipt "
+                                                          "could not be read back (OSError)", CLOSE])
+    monkeypatch.undo()
+    assert ChronicleStore(tmp_path).get(reply["node_id"])["kind"] == kind

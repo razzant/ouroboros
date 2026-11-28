@@ -12,6 +12,7 @@ from ouroboros import (
     llm,
     llm_anthropic,
     llm_attempt,
+    llm_helper_window,
     llm_capability_policy,
     llm_claudexor,
     llm_fallback,
@@ -20,6 +21,10 @@ from ouroboros import (
     llm_messages,
     llm_openai_compatible,
     llm_pricing,
+    llm_ollama,
+    llm_ollama_guard,
+    llm_ollama_policy,
+    llm_ollama_wire,
     llm_probe,
     llm_routing,
     llm_stream,
@@ -32,6 +37,7 @@ PKG = REPO / "ouroboros"
 
 _LEAVES = (
     llm_attempt,
+    llm_helper_window,
     llm_capability_policy,
     llm_claudexor,
     llm_substitution,
@@ -43,6 +49,10 @@ _LEAVES = (
     llm_local,
     llm_openai_compatible,
     llm_pricing,
+    llm_ollama,
+    llm_ollama_guard,
+    llm_ollama_policy,
+    llm_ollama_wire,
     # Not a mixin and not an extraction: the probe transport arrived whole from
     # upstream. It is an llm_* leaf all the same, so the leaf rules bind it —
     # never import the parent and never form cycles.
@@ -56,9 +66,8 @@ _MODULE_OWNERS = {
     llm_attempt: (
         "_CACHE_TTL_SECONDS _VALID_CACHE_TTLS _applied_payload_cache_ttl _attempt_request "
         "_candidate_before_dispatch _canonical_candidate_bytes _execute_candidate "
-        "_execute_candidate_async _is_structured_context_overflow_body "
-        "_is_structured_context_overflow_exception _physical_candidate "
-        "_route_normalizes_cache_breakpoints _structured_error_values cache_ttl_seconds "
+        "_execute_candidate_async _physical_candidate "
+        "_route_normalizes_cache_breakpoints cache_ttl_seconds "
         "supports_message_cache_control"
     ),
     llm_capability_policy: "_OPTIONAL_DROPPABLE_PARAMS _OPTIONAL_SAMPLING_PARAMS normalize_reasoning_effort",
@@ -278,3 +287,20 @@ def test_llm_leaf_import_graph_is_acyclic_and_shallow():
     for name in sorted(edges):
         walk(name, ())
     assert seen == set(edges)
+
+
+def test_native_ollama_imports_do_not_cycle_back_to_the_router():
+    edges = {}
+    for module in _LEAVES:
+        name = module.__name__.split(".")[-1]
+        tree = ast.parse(pathlib.Path(module.__file__).read_text(encoding="utf-8"))
+        edges[name] = {n.module.split(".")[-1] for n in ast.walk(tree)
+                       if isinstance(n, ast.ImportFrom) and (n.module or "").startswith("ouroboros.llm_")}
+    def walk(node, stack):
+        if node in stack:
+            cycle = stack[stack.index(node):]
+            assert not any(n.startswith("llm_ollama") for n in cycle), cycle
+            return  # pre-existing non-Ollama cycles remain covered by the full graph test
+        for child in edges.get(node, ()):
+            walk(child, stack + (node,))
+    walk("llm_routing", ())

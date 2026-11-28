@@ -123,7 +123,7 @@ def retained_run_facts(root: Any, row: Any) -> dict:
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.delegate_collection import capture_projection
     from ouroboros.delegate_continuation import terminal_continuity
-    from ouroboros.delegate_output import engine_locator, staged_source_path
+    from ouroboros.delegate_output import engine_locator, recorded_engine_locator, staged_source_path
 
     facts: dict = {"owner_task_id": row.task_id, "invocation_id": row.invocation_id,
         "route_id": row.route_id, "reason": row.terminal_reason, "superseded_by": row.superseded_by,
@@ -150,7 +150,7 @@ def retained_run_facts(root: Any, row: Any) -> dict:
             actor_tid = str(row.terminal_source.get("task_id") or row.task_id)
             detail = json.loads(read_actor_source_bytes(root, actor_tid, row.terminal_source))
             summary = custody.summary_of(detail)
-            if not row.engine_locator:  # SETTLED records its own; an unsettled run has only this read-back
+            if not recorded_engine_locator(row):  # no locator in settlement or its later collection receipt
                 facts["engine_locator"] = engine_locator(detail)
             continuity = terminal_continuity(row.run_id, summary)
             if continuity:
@@ -672,7 +672,7 @@ _RUN_TEXT_SOURCES = {("output", "current"): "its saved output",
                      ("output", "other"): "another retained saved output",
                      ("report", "current"): "the engine's last report",
                      ("report", "other"): "another retained engine report"}
-_KEPT_COPY = "The full copy Ouroboros kept of its last unreviewed message (not a final answer):"
+_KEPT_COPY = "Full saved intermediate text for this subtask (not a final answer; may be from an earlier attempt):"
 # The host salvage note's own words (``observability.salvaged_output_note``) name its private copy.
 _SALVAGE_COPY_AT = re.compile(r"; full copy preserved at [^\n]+?\):\n")
 
@@ -1027,7 +1027,7 @@ def _child_texts(root: Any, child: Mapping[str, Any], cache: dict) -> Iterator[t
         path = preserved_salvage_path(pathlib.Path(root), tid)
         kept, unread = (pathlib.Path(path).read_text(encoding="utf-8") if path else ""), ""
     except (OSError, ValueError):
-        kept, unread = "", "The full copy Ouroboros kept of its last unreviewed message could not be read."
+        kept, unread = "", "The full saved intermediate text for this subtask could not be read."
     if text:
         changed = child.get("result_sha256") not in (None, hashlib.sha256(text.encode("utf-8")).hexdigest())
         yield (_CHILD_TEXT_LABELS[origin], text if origin == "answer" else _SALVAGE_COPY_AT.sub(

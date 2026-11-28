@@ -22,6 +22,8 @@ _LEAVES = (settings_defaults, settings_scales, model_slots, review_model_routes,
 # New subscription capabilities belong to the same leaves, but did not exist on
 # the historical extraction's facade and need not add compatibility re-exports.
 _ADDED_OWNERS = {
+    # Factory helper composition was added in this leaf, never moved out of the config facade.
+    "OPENROUTER_HELPER_DEFAULTS": settings_defaults,
     "VALID_SUBAGENTS_MODES": settings_scales,
     "normalize_subagents_mode": settings_scales,
     "_safety_values": safety_config,
@@ -33,11 +35,19 @@ _ADDED_OWNERS = {
     "owner_rules_section": safety_config,
     # A managed deployment's organization rules ride the same section under their own provenance.
     "organization_rules_section": safety_config,
+    # Which coverage setting a call meets: work a linked Ouroboros's letter began meets my
+    # own life's (safety.py, peer_replies.py, peer_letters.py), everything else follows work_kind.
+    "coverage_kind": safety_config,
     "_owner_rules": safety_config,
     "WORKER_READY_CEILING_SEC": runtime_limits,
     # A spawned direct-Restart successor's bounded wait for its exiting parent's data-root admission.
     "SERVER_ADMISSION_WAIT_SEC": runtime_limits,
+    # The server's interpreter switch interval (``server_entrypoint.shorten_switch_interval``).
+    "SERVER_SWITCH_INTERVAL_SEC": runtime_limits,
+    # The server's young-generation collection threshold (``server_entrypoint.raise_gc_threshold``).
+    "SERVER_GC_THRESHOLD0": runtime_limits,
     "STOP_ADMISSION_DRAIN_SEC": runtime_limits,
+    "MACOS_HANDOFF_FULLSCREEN_WAIT_SEC": runtime_limits,
     # The supervisor loop's bounded events pass and the budget-projection retry interval.
     "SUPERVISOR_EVENT_BATCH_MAX_EVENTS": runtime_limits,
     "SUPERVISOR_EVENT_BATCH_MAX_SEC": runtime_limits,
@@ -54,10 +64,24 @@ _ADDED_OWNERS = {
     "setting_effect": settings_scales,
     # The owner's optional cap on acting tasks: its key, legacy value, disk format and its reads (pool-capacity D).
     "OWNER_CAP_KEY": settings_scales,
+    "MODEL_CAP_KEY": settings_scales,
+    "OPTIONAL_VALUE_KEYS": settings_scales,
     "OWNER_CAP_LEGACY": settings_scales,
     "OWNER_CAP_FORMAT_KEY": settings_scales,
-    "owner_cap_document": settings_scales,
     "document_optional_value": settings_scales,
+    # The owner's optional number of one root's acting subagents (owner, 21.11.2026), and the table of such numbers.
+    "SUBAGENT_CAP_KEY": settings_scales,
+    "SUBAGENT_CAP_LEGACY": settings_scales,
+    "SUBAGENT_CAP_FORMAT_KEY": settings_scales,
+    "OWNER_NUMBERS": settings_scales,
+    # The owner's optional limit on requests per model, and the one read seam that takes a shipped value saved
+    # before either number became optional as not chosen (owner cap 09.11, model limit 13.11).
+    "MODEL_CAP_LOCAL": settings_scales,
+    "MODEL_CAP_LEGACY": settings_scales,
+    "MODEL_CAP_FORMAT_KEY": settings_scales,
+    "model_cap_value": settings_scales,
+    "_UNCHOSEN_SAVED": settings_scales,
+    "unchosen_saved_document": settings_scales,
     # An explicit root starting effort is validated against the effort scale it names.
     "requested_effort": settings_scales,
     # The lane-era global review effort, frozen as the legacy skill-review fingerprint literal.
@@ -96,14 +120,28 @@ _ADDED_OWNERS = {
     "PROCESSING_PREFERENCE_KEY": model_slots,
     "PROCESSING_PREFERENCES": model_slots,
     "task_processing_preference": model_slots,
+    # One send's tier for the destination it is bound to, and a moved waiting send's: a tier confirmed for one
+    # destination (the Main chat's Ultrafast) is asked of that destination alone.
+    "send_processing_preference": model_slots,
+    "send_processing_options": model_slots,
+    "processing_on_target": model_slots,
+    "moved_send_processing_options": model_slots,
     "normalize_processing_preference": model_slots,
     "resolve_processing_preference": model_slots,
+    # Main and call tiers, including Ultrafast, and their /api/state projection.
+    "CALL_TIERS": model_slots,
+    "normalize_call_tier": model_slots,
+    "processing_tiers": model_slots,
     "MODEL_ROLE_SETTINGS": model_slots,
     "normalize_model_role_options": model_slots,
     "model_role_option": model_slots,
     # A role's pin and window are its configured route's engine's own (the Remote switch places routes elsewhere).
     "_authored_role_option": model_slots,
     "_configured_engine": model_slots,
+    # The reviewer's own slot role, and the catalog id Main's reviewer carries.
+    "reviewer_model_role": model_slots,
+    "_CATALOG_MAIN_REVIEW_ROLE": model_slots,
+    "acting_model_role": model_slots,
     "task_model_binding": model_slots,
     "route_binding": model_slots,
     "apply_model_role_override": model_slots,
@@ -164,6 +202,7 @@ _ADDED_OWNERS = {
     "MCP_BROWSER_GUARD_WORKERS": runtime_limits,
     "MCP_BROWSER_GUARD_PENDING": runtime_limits,
     "MCP_STDIO_STDERR_TAIL_BYTES": runtime_limits,
+    "OAUTH_MIN_VALID_MAX_SEC": runtime_limits,
     "MCP_STDIO_STDERR_NOTE_BYTES": runtime_limits,
     "MCP_OAUTH_HTTP_TIMEOUT_SEC": runtime_limits,
     "MCP_OAUTH_LOCK_WAIT_SEC": runtime_limits,

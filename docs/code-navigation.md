@@ -39,10 +39,13 @@ operation does not use are refused rather than silently ignored.
 
 All operations use the existing `root`, `bucket` and `skill_name` resource
 binding. `user_files` requires an explicit target directory or file. Architecture
-facts require an `active_workspace` or `system_repo` carrying the repository's
-inventories. Existing access checks apply before source reads, including for
-subagents; source snippets retain the existing exact-source egress policy with
-no added masking layer.
+facts require an `active_workspace` or `system_repo` carrying the relevant sources:
+the domain manifest and facade syntax, `PERSISTENCE.md`, or ARCHITECTURE §11.1.
+Frozen-contract impact checks each book source with the file-read policy and reads
+that target as data. In a managed work tree it reads regular files through the
+confined reader, without following filesystem links or falling back to the container.
+A missing, refused or unreadable member leaves coverage unavailable, not an empty
+inventory. Existing introspection and exact-source egress checks still apply.
 
 ## Reading the evidence
 
@@ -195,7 +198,11 @@ current inventory with the same file admission and exclusions as the other
 inventory operations; population modules without an indexed outline (enumeration
 or time limits, skipped or excluded files, syntax errors) are named as a coverage limit, so an
 empty or short owner list is not reported as absence. Module-path and dotted
-lookups read only the manifest. The existing import-text and
+lookups read only the manifest. `module_map` (`domains`, a domain id or a path
+prefix) lists addresses with each file's own lead (Python docstring, JS/TS/CSS
+header) from a path-only inventory of exactly that prefix, never a parse of the
+repository; walk, time, read, admission and inventory-exclusion limits make the reply incomplete, never an empty
+complete list. The existing import-text and
 relative-import helpers remain available to their architecture/review consumers.
 Restricted/scoped, path-only and name-prepared views never overwrite the shared
 inventory cache. A bounded full-source refresh keeps unvisited prior facts only in

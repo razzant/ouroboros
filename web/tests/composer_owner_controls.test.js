@@ -44,12 +44,12 @@ test('the control mounts after the context capsule, closed: ring, name and the r
     assert.deepEqual(m.control.shown(), { min: 1, rec: 2, max: 3 }, 'the default before the first /api/state');
     assert.equal(m.el.dataset.known, 'false');
     assert.equal(m.handles.rec.getAttribute('aria-valuetext'), 'Medium');
-    assert.equal(m.head.getAttribute('aria-label'), 'Primary effort: Medium; helpers Low–High.', 'the closed button says the state, not just "Effort"');
+    assert.equal(m.head.getAttribute('aria-label'), 'Primary effort: Medium; subagents Low–High.', 'the closed button says the state, not just "Effort"');
     assert.ok(!m.head.title, 'no hover-only title: the hint says it on every surface');
     const hint = m.el.querySelector('.ui-hint');
     assert.equal(m.head.getAttribute('aria-describedby'), hint.id, 'a reader hears the hint as the description');
     assert.deepEqual([hint.hidden, ...['word', 'text', 'rule'].map((part) => hint.querySelector(`.ui-hint-${part}`).textContent)],
-        [true, 'Medium', 'Primary effort; helpers between Low and High.', CHANGE_RULE], 'closed, the hint waits with its words');
+        [true, 'Medium', 'Primary effort; subagents between Low and High.', CHANGE_RULE], 'closed, the hint waits with its words');
     assert.match(m.el.querySelector('[data-ring-band]').getAttribute('d'), /^M[\d.]+ [\d.]+ A70 70 0 0 1 /);
     assert.equal(m.segs.length, 7);
     // The strip is the seven levels alone: no title word of its own, no separator element, no reset button.
@@ -560,11 +560,13 @@ test('the context capsule: ring, Context and the mode; it opens into exactly thr
     m.controls.destroy();
 });
 
+const contextHeaders = { 'Content-Type': 'application/json', 'X-Ouroboros-Surface': 'app', 'X-Ouroboros-Actor': 'owner' };
+
 test('a context choice posts the owner endpoint at once, waits for the answer, shows a refusal and always re-reads /api/state', async () => {
     const m = mountPair();
     await m.press(m.contextHead);
     await m.choose('low');
-    assert.deepEqual(m.posts, [['/api/owner/context-mode', { mode: 'low' }]]);
+    assert.deepEqual(m.posts, [['/api/owner/context-mode', { mode: 'low' }, contextHeaders]]);
     assert.equal(m.contextEl.dataset.contextMode, 'low');
     assert.equal(m.contextEl.querySelector('.chat-capsule-value').textContent, '—', 'a choice never paints the observation');
     assert.equal(m.seg('low').getAttribute('aria-checked'), 'true');
@@ -628,23 +630,24 @@ test('closed, Context says the mode this room\'s latest request was sent in; the
     assert.deepEqual([low.value, low.actual, low.lit, low.dot, low.label], ['Low', 'low', ['low'], ['157.78', '115.94'], 'Context: Low now, Max chosen'],
         'one word and one lit arc for the observation; Effort\'s dot on the Max arc keeps the choice');
     assert.equal(low.fact[0], 'Low now');
-    assert.match(low.fact[1], /^The history does not fit the Max window\. Request at .+\.$/, 'one short cause and the request\'s time');
+    assert.match(low.fact[1], /^Low for now, not Max: the whole books do not fit beside the history\. Request at .+\.$/,
+        'one short cause and the request\'s time: the work\'s state apart from the choice');
     assert.deepEqual(m.posts, [], 'painting the observation saves nothing');
     assert.equal(m.contextEl.dataset.contextMode, 'max', 'nor changes the saved mode');
     await m.press(m.contextHead);
     assert.equal(m.seg('max').getAttribute('aria-checked'), 'true', 'open, the strip marks the saved mode');
     assert.deepEqual(['word', 'text'].map((part) => m.contextHint.querySelector(`.ui-hint-${part}`).textContent), ['Max', 'The full context window.']);
     // Choosing the observed mode makes them agree: today's closed capsule, no dot, the head's own words; open, the hint
-    // still dates the observation (no cause: nothing differs).
+    // dates the observation and keeps the reason of a send made under Max (Astra 10): a temporary Low is not the choice.
     await m.choose('low');
     const agreed = closed(m);
     assert.deepEqual({ ...agreed, fact: null }, { value: 'Low', actual: 'low', lit: ['low'], dot: null, label: '', fact: null });
     assert.equal(agreed.fact[0], 'Low now');
-    assert.match(agreed.fact[1], /^Request at .+\.$/);
+    assert.match(agreed.fact[1], /^Low for now, not Max: the whole books do not fit beside the history\. Request at .+\.$/);
     // A choice changes the dot, never the word: the next request will try Nano, the last one was sent in Low.
     await m.choose('nano');
     assert.deepEqual([closed(m).value, closed(m).lit, closed(m).dot], ['Low', ['low'], ['26.22', '115.94']]);
-    assert.equal(closed(m).fact[1].split(' Request at')[0], 'The history does not fit the Max window.',
+    assert.equal(closed(m).fact[1].split(' Request at')[0], 'Low for now, not Max: the whole books do not fit beside the history.',
         'the cause is about the mode its work held at send');
     m.controls.destroy();
 });
@@ -655,7 +658,7 @@ test('each recorded reason of a lower request reads as its own sentence; a lower
         m.controls.syncState({ context_mode: 'max', active_chat_activities: [sent('low', { cause, id: `work-${cause}` })] });
         return closed(m).fact[1].split(/ ?Request at /)[0];
     };
-    const said = ['memory', 'route', 'window', 'after_start'].map(reason);
+    const said = ['memory', 'request', 'route', 'window', 'after_start'].map(reason);
     assert.ok(said.every(Boolean) && new Set(said).size === said.length, said.join(' | '));
     assert.equal(reason(''), '', 'an unknown start (no recorded reason) is not given one');
     m.controls.destroy();
@@ -869,7 +872,7 @@ test('an explicitly incomplete census never claims the room\'s current mode: its
     const fresh = mountPair();
     fresh.controls.syncState({ context_mode: 'max', active_chat_activities: [sent('low')], active_chat_activities_complete: false });
     assert.deepEqual([closed(fresh).value, closed(fresh).label, closed(fresh).fact[0]], ['Low', 'Context: Low last, Max chosen', 'Low last']);
-    assert.match(closed(fresh).fact[1], /^The history does not fit the Max window\. Request at .+\. The current read is incomplete\.$/);
+    assert.match(closed(fresh).fact[1], /^Low for now, not Max: the whole books do not fit beside the history\. Request at .+\. The current read is incomplete\.$/);
     // ... and one whose incomplete read lists nothing: unknown, saying why.
     const empty = mountPair();
     empty.controls.syncState({ context_mode: 'max', active_chat_activities: [], supervisor_ready: false });
@@ -988,8 +991,8 @@ test('closed names give way one at a time, the longest first: two equal values k
 
 // A row laid out by numbers: each closed capsule is its glyph, its name while it has one and its value as the row's
 // fit leaves it (cut to the cap, or folded away with the glyphs); the last capsule drops to a second line while the
-// four are wider than the row.
-function layRow(m, { width, values, names = { model: 30, subagents: 70, context: 52, effort: 40 } }) {
+// four, with the row's `gap` between them, are wider than the row.
+function layRow(m, { width, values, names = { model: 30, subagents: 70, context: 52, effort: 40 }, gap = 0 }) {
     const GLYPH = 34;
     const els = { model: m.modelEl, subagents: m.subagentsEl, context: m.contextEl, effort: m.effortEl };
     const kinds = Object.keys(els).filter((kind) => els[kind].parentNode === m.row && els[kind].children.length);
@@ -998,7 +1001,8 @@ function layRow(m, { width, values, names = { model: 30, subagents: 70, context:
         : m.row.dataset.ownerCompact === 'values' ? Math.min(values[kind], cap()) : values[kind]);
     const nameWidth = (kind) => (els[kind].dataset.nameFit === 'off' ? 0 : names[kind]);
     const capsuleWidth = (kind) => GLYPH + nameWidth(kind) + valueWidth(kind);
-    const total = () => kinds.reduce((sum, kind) => sum + capsuleWidth(kind), 0);
+    const total = () => kinds.reduce((sum, kind) => sum + capsuleWidth(kind), 0)
+        + (typeof gap === 'function' ? gap() : gap) * Math.max(0, kinds.length - 1);
     m.row.getBoundingClientRect = () => ({ top: 0, bottom: 32, left: 0, right: width, width, height: 32 });
     for (const kind of kinds) {
         const last = kind === kinds.at(-1);
@@ -1039,12 +1043,118 @@ test('the model keeps its value: where the cap would cut it, Subagents, Context 
     assert.deepEqual([m.row.dataset.ownerCompact, m.row.dataset.ownerGlyphs], [undefined, undefined]);
 });
 
+test('folded touch rings give their reach spacing back before Model is cut, and regain it as the row grows', () => {
+    // The row's gap is its layout's (style.css --composer-row-gap): 8 px docked, 6 px in the stacked layout, the phone's,
+    // where a coarse pointer folds the rings and the tight step happens. Folded rings stand 12 px apart (44 - 32) until
+    // the line is tight. The fit reads the computed gap: at 240 px the stacked row holds its tight line (237 px) where
+    // the docked one (243 px) would cut Model, and its cut at 230 px is the 6 px row's own.
+    const LAYOUTS = {
+        docked: [8, [
+            [900, undefined, undefined, undefined, '', 8],
+            [260, 'true', 'true', undefined, '', 12],
+            [250, 'true', 'true', 'true', '', 8],
+            [230, 'values', 'true', 'true', '69px', 8],
+            [250, 'true', 'true', 'true', '', 8],
+            [260, 'true', 'true', undefined, '', 12],
+            [900, undefined, undefined, undefined, '', 8],
+        ]],
+        stacked: [6, [
+            [900, undefined, undefined, undefined, '', 6],
+            [260, 'true', 'true', undefined, '', 12],
+            [240, 'true', 'true', 'true', '', 6],
+            [230, 'values', 'true', 'true', '75px', 6],
+            [240, 'true', 'true', 'true', '', 6],
+            [260, 'true', 'true', undefined, '', 12],
+            [900, undefined, undefined, undefined, '', 6],
+        ]],
+    };
+    for (const [layout, [rowGap, steps]] of Object.entries(LAYOUTS)) {
+        const store = createModelCatalogStore({ readCatalog: async () => ({ items: [] }), readPreferences: async () => ({}) });
+        const styles = new Map();
+        const m = mountPair({ subagents: true, model: { store }, win: { ...hoverWindow(false), getComputedStyle: node => styles.get(node) || {} } });
+        const gap = () => m.row.dataset.ownerGlyphs && !m.row.dataset.ownerTight ? 12 : rowGap;
+        styles.set(m.row, { get columnGap() { return `${gap()}px`; } });
+        const values = { model: 83, subagents: 120, context: 120, effort: 120 };
+        for (const [width, compact, glyphs, tight, cap, pitch] of steps) {
+            const line = layRow(m, { width, values, gap });
+            m.controls.syncState({});
+            assert.deepEqual([...line.said(), m.row.dataset.ownerTight, gap()], [compact, glyphs, cap, tight, pitch], `${layout} ${width}px`);
+            assert.ok(line.total() <= width, `${layout} ${width}px keeps one line`);
+        }
+        layRow(m, { width: steps[2][0], values, gap });
+        m.controls.syncState({});
+        m.controls.destroy();
+        assert.equal(m.row.dataset.ownerTight, undefined, `${layout}: destroy retires the tight spacing too`);
+    }
+});
+
 test('a row without the model keeps the fit it had: names, then the widest values cut, never glyphs alone', () => {
     const m = mountPair({ subagents: true });
     const line = layRow(m, { width: 180, values: { subagents: 40, context: 30, effort: 50 } });
     m.controls.syncState({});
     assert.deepEqual(line.said(), ['values', undefined, '25px']);
     m.controls.destroy();
+});
+
+test('latest occupies its reserved pad, not a second share of the closed capsules line', () => {
+    for (const latest of [false, true]) {
+        const store = createModelCatalogStore({ readCatalog: async () => ({ items: [] }), readPreferences: async () => ({}) });
+        const m = mountPair({ subagents: true, model: { store } });
+        if (latest) {
+            const arrow = new ElementStub('button', m.doc);
+            arrow.className = 'chat-scroll-bottom-btn';
+            arrow.getBoundingClientRect = () => ({ top: -52, bottom: -8, width: 44 });
+            m.row.appendChild(arrow);
+        }
+        const line = layRow(m, { width: 370, values: { model: 50, subagents: 100, context: 100, effort: 100 } });
+        m.controls.syncState({});
+        assert.deepEqual(line.said(), ['values', undefined, '61px'], 'the neighbours keep their values while Model fits whole');
+        m.controls.destroy();
+    }
+});
+
+test('chips take only the room the capsules leave: their slot gives the row its gap back, so the capsules keep their fit', () => {
+    // The slot's negative start margin cancels the row's gap before it (style.css .chat-composer-chips): hidden, laid
+    // out with chips, or laid out with none shown (no room even for "+N"), it moves no capsule. Counting its gap took
+    // 6 px from the capsules on a phone, and one chip folded Subagents, Context and Effort to their glyphs.
+    for (const shown of ['hidden', 'chips', 'none']) {
+        const store = createModelCatalogStore({ readCatalog: async () => ({ items: [] }), readPreferences: async () => ({}) });
+        const styles = new Map();
+        const m = mountPair({ subagents: true, model: { store }, win: { ...hoverWindow(false), getComputedStyle: (node) => styles.get(node) || {} } });
+        styles.set(m.row, { paddingLeft: '0px', paddingRight: '0px', columnGap: '6px' });
+        const slot = new ElementStub('span', m.doc);
+        slot.className = 'chat-composer-chips';
+        slot.setAttribute('data-composer-chips', '');
+        slot.getBoundingClientRect = () => ({ top: 0, bottom: 32, width: shown === 'chips' ? 40 : 0 });
+        slot.getClientRects = () => (shown === 'hidden' ? [] : [slot.getBoundingClientRect()]);
+        m.row.appendChild(slot);
+        const line = layRow(m, { width: 358, gap: 6, values: { model: 50, subagents: 100, context: 100, effort: 100 } });
+        m.controls.syncState({});
+        assert.deepEqual(line.said(), ['values', undefined, '51px'], `${shown}: the neighbours keep their values while Model fits whole`);
+        assert.ok(line.total() <= 358, shown);
+        m.controls.destroy();
+    }
+});
+
+test('a closed refit reads settled values even when their previous width was still animating', () => {
+    for (const moving of [false, true]) {
+        const store = createModelCatalogStore({ readCatalog: async () => ({ items: [] }), readPreferences: async () => ({}) });
+        const m = mountPair({ subagents: true, model: { store } });
+        const line = layRow(m, { width: 370, values: { model: 50, subagents: 100, context: 100, effort: 100 } });
+        for (const el of [m.modelEl, m.subagentsEl, m.contextEl, m.effortEl]) {
+            const value = el.querySelector('.chat-capsule-value');
+            const settled = value.getBoundingClientRect;
+            // A CSS transition can still report the old zero width after the fitting cap was removed.
+            value.getBoundingClientRect = () => moving && !m.row.dataset.ownerFitting
+                ? { ...settled(), width: 0 } : settled();
+        }
+        for (let repeat = 0; repeat < 2; repeat += 1) {
+            m.controls.syncState({});
+            assert.deepEqual(line.said(), ['values', undefined, '61px'], 'repeated fits use the full words, not an intermediate width');
+            assert.equal(m.row.dataset.ownerFitting, undefined, 'the next owner gesture keeps its transitions');
+        }
+        m.controls.destroy();
+    }
 });
 
 test('a phone\'s ☰, gone down beside the field while the row folds, is not the line the capsules are read by', () => {
@@ -1249,7 +1359,7 @@ test('Main and two projects read and save only their room, including delayed con
     assert.equal(alpha.controls.hasPendingSave(), true);
     release({ ok: true }); await saving;
     assert.equal(await alpha.controls.pendingSave(), true);
-    assert.deepEqual(alpha.posts[0], ['/api/owner/context-mode', { mode: 'nano', project_id: 'alpha' }]);
+    assert.deepEqual(alpha.posts[0], ['/api/owner/context-mode', { mode: 'nano', project_id: 'alpha' }, contextHeaders]);
     assert.equal(main.contextEl.dataset.contextMode, 'max');
     assert.equal(beta.contextEl.dataset.contextMode, 'nano');
     alpha.answer.value = { ok: true, json: async () => ({ project_id: 'beta', context_mode: 'max' }) };

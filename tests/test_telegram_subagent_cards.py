@@ -94,11 +94,11 @@ def test_a_cards_placed_row_is_a_progress_note_here(tmp_path, monkeypatch, mirro
     asyncio.run(handle(child))  # its root's outcome is unreadable: the row waits
     assert [sent[1] for sent in _Rec.sent] == ([row["text"]] if mirror == "on" else [])
     # Once the root has finished, a child's late row goes as it always did, toggle or not.
-    from ouroboros.task_results import task_result_path
+    from tests._store_shared import seed_result
 
     data = tmp_path / "data"
     api.get_runtime_info = lambda: {"data_dir": str(data)}
-    task_result_path(data, "root-done").write_text(json.dumps({"status": "completed"}), encoding="utf-8")
+    seed_result(data, "root-done", {"status": "completed"})
     _Rec.sent = []
     asyncio.run(handle(child))
     assert [sent[1] for sent in _Rec.sent] == [row["text"]]
@@ -544,7 +544,8 @@ def test_rejection_preserves_persistence_qualification(tmp_path, monkeypatch, ow
                                 "busy": StoreBusy("current store busy: database is locked", reason="contention")}[persistence])
     monkeypatch.setattr(task_admission, "persist_never_admitted_refusal", refusal)
     preparation = SimpleNamespace(token="claim-1", refusal_fields=lambda: {},
-                                  abandon=Mock(return_value=abandoned), after_refusal=Mock())
+                                  abandon=Mock(return_value=abandoned), after_refusal=Mock(),
+                                  store_gate=lambda operation, **_kwargs: operation())
     sent = []
     ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, send_with_budget=lambda *a, **kw: sent.append((a, kw)))
     kwargs = dict(tid="kid12345", chat_id=42, delegation_role=delegation_role, parent_id="root1",

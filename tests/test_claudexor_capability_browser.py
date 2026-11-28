@@ -24,8 +24,11 @@ pytestmark = [pytest.mark.ui_browser]
 
 
 def navigate(page, name):
-    if page.viewport_size["width"] <= 640:
-        page.locator(".page.active [data-mobile-nav-toggle]").click()
+    if page.viewport_size["width"] < 720:
+        toggle = page.locator(".page.active [data-mobile-nav-toggle]")
+        while not toggle.is_visible():
+            page.locator(".page.active > .app-page-header .shell-back:visible").click()
+        toggle.click()
     page.locator(f'#primary-sidebar [data-nav-page="{name}"]').click()
     page.locator(f"#page-{name}.active").wait_for()
 
@@ -61,6 +64,7 @@ def capability_ui(tmp_path, monkeypatch, replay):
         monkeypatch.setenv("OUROBOROS_UI_BROWSER_EXECUTABLE", os.environ["CAPABILITY_BROWSER_EXECUTABLE"])
     source = Path(__file__).resolve().parents[1]
     app = Starlette(routes=[Route("/api/chat/history", make_chat_history_endpoint(f.root))])
+    app.state.served_ui = SimpleNamespace(serving_profile_scope=lambda: pages.PREVIEW_SCOPE)  # the proof the page's scope meta names
     with TestClient(app) as history_client, \
             candidate_checkout(source, tmp_path / "candidate", origin_proof=True) as candidate:
         monkeypatch.setattr(pages, "WEB", candidate.path / "web")

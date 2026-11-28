@@ -1,4 +1,4 @@
-// Skills → Browse (UX §2, boards B2, B2c, B5, B5b, B14): every connected
+// Extensions › Browse (UX §2, boards B2, B2c, B5, B5b, B14): every connected
 // source's catalog as one board of cards in sort order. Search filters the
 // loaded catalogs while typing; Enter also asks the registry (ClawHub), whose
 // hits join the board. A registry chosen alone with nothing typed shows its own
@@ -13,9 +13,10 @@ import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { skillSourcesApi } from './api_client.js';
 import { installedSkillModel } from './skill_card_renderer.js';
 import { openSkillDetailSheet } from './skill_detail_sheet.js';
+import { modalNotice } from './toast.js';
 import {
-    buttonHtml, catalogWhoHtml, chipHtml, connectsServices, connectsText, countsAsYoursText, factsText, officialMarkHtml, plural, relativeAge,
-    skillIconHtml, skipReviewButtonHtml, statusHtml, trustSentence, versionText,
+    buttonHtml, catalogNeedsText, catalogWhoHtml, chipHtml, connectsServices, connectsText, countsAsYoursText, factsText, nameMatch, officialMarkHtml, plural,
+    relativeAge, skillIconHtml, skillNames, skillOfferChanged, skipReviewButtonHtml, statusHtml, trustSentence, versionText,
     skillTitle,
 } from './skill_presentation.js';
 
@@ -24,7 +25,7 @@ const HIDDEN_KEY = 'ouroboros.skills.recommendedHidden';
 // the Hub entry's), never a typed tag; a catalog category of the same id joins it.
 export const CONNECTORS = 'connectors';
 export const isConnector = (item) => connectsServices(item).length > 0 || (item?.category || []).includes(CONNECTORS);
-const CLAMP_CHARS = 600;
+const READ_MORE_CHARS = 600;
 
 function readHiddenShelf() {
     try { return String(globalThis.localStorage?.getItem(HIDDEN_KEY) || ''); } catch { return ''; }
@@ -48,19 +49,20 @@ export function sortCatalogItems(items, sort, query = '') {
     if (sort === 'name') return list.sort(byName);
     if (sort === 'updated') return list.sort((a, b) => (timeOf(b) - timeOf(a)) || byName(a, b));
     if (sort === 'best' && query) {
-        const q = query.toLowerCase();
-        const rank = (item) => (String(item.name).toLowerCase() === q ? 0 : String(item.name).toLowerCase().startsWith(q) ? 1 : 2);
+        // The card whose printed title or id is what was typed comes first, then one that starts with it.
+        const rank = (item) => Math.min(nameMatch(query, skillNames(item)), 2);
         return list.sort((a, b) => rank(a) - rank(b) || votesOf(b) - votesOf(a) || byName(a, b));
     }
     return list.sort((a, b) => votesOf(b) - votesOf(a) || byName(a, b));
 }
 
-/** Local text filter over the loaded catalogs (name, description, author, category labels). */
+/** Local text filter over the loaded catalogs: the card's names as typed (title or id, space, `_` and `-` alike),
+ *  else the words as typed in its name, description, author, source or category labels. */
 export function matchesQuery(item, query, categoryLabels = new Map()) {
     const q = String(query || '').trim().toLowerCase();
     if (!q) return true;
     const cats = (item.category || []).map((id) => categoryLabels.get(id) || id);
-    return [item.name, item.description, item.owner, item.source_name, ...cats]
+    return nameMatch(q, skillNames(item)) < 3 || [item.name, item.description, item.owner, item.source_name, ...cats]
         .some((text) => String(text || '').toLowerCase().includes(q));
 }
 
@@ -77,7 +79,9 @@ export function categoryCounts(items, categories) {
 
 /** The recommended skills the owner does not have yet (the «Recommended to start» shelf). */
 export function recommendedMissing(items, installedByName) {
-    return items.filter((item) => item.recommended && !item.withdrawn && !installedByName.has(item.name));
+    // Install all is for vacant names, not an occupied name or one whose install is still in flight.
+    return items.filter((item) => item.recommended && !item.withdrawn
+        && !installedByName.has(item.name) && !resolveInstalled(item, installedByName).installed);
 }
 
 /**
@@ -90,18 +94,89 @@ export function shelfItems(catalog, installedByName, { query = '', source = 'all
     return recommendedMissing(Array.isArray(catalog.items) ? catalog.items : [], installedByName);
 }
 
-function installedHere(item, row) {
-    // A copy without a source record counts as this one; a recorded copy needs this source's id: the host
-    // names the connected source the copy matches now (none: no id), whatever id it was installed under.
-    return row && !row.lifecycle_virtual && (!row.install || row.install.source?.id === item.source_id) ? row : null;
+const hasSourceKey = (row) => row != null && Object.hasOwn(row, 'source_key');
+const sameSource = (a, b) => typeof a?.source_key === 'string' && a.source_key !== '' && a.source_key === b?.source_key;
+
+export function installedHere(item, row) {
+    if (!row || row.lifecycle_virtual || row.identity_collision) return false;
+    if (hasSourceKey(item) || hasSourceKey(row)) {
+        const local = row.source === 'user_repo' || row.install?.source?.kind === 'local';
+        return sameSource(item, row) && (item.registry_slug ? row.registry_slug === item.registry_slug
+            : row.name === item.name || (local && Boolean(row.catalog_id && row.catalog_id === item.id)));
+    }
+    if (item.registry_slug) {
+        const source = row.install?.source;
+        return source?.kind === 'registry' && source.id === item.source_id && row.provenance?.slug === item.registry_slug;
+    }
+    // Only an old host uses the detail address to relate the installed copy to a catalog entry.
+    return row.catalog_id !== undefined ? row.catalog_id === item.id
+        : row.name === item.name && (!row.install || row.install.source?.id === item.source_id);
+}
+
+/** Registry leaf names are not local install identities. Git can still offer a named occupant for comparison. */
+function resolveInstalled(item, listing) {
+    const occupant = listing?.get(item.name);
+    if (installedHere(item, occupant)) return { installed: occupant };
+    if (item.registry_slug || item.source_key || !hasSourceKey(item)) {
+        for (const row of listing?.values() || []) if (installedHere(item, row)) return { installed: row };
+    }
+    // Equal bytes with unknown installed origin allow a jump to that card, not an installed action or a replacement.
+    if (occupant && originUnknown(occupant) && item.digest && item.digest === occupant.content_hash) return { sameFiles: occupant };
+    // So does a copy of unknown origin the listing itself ties to this entry (its detail address, a registry's full
+    // slug): Install or Compare could only fail on it or act on an origin nobody can name.
+    const tied = [...(listing?.values() || [])].find((row) => originUnknown(row)
+        && ((row.catalog_id && row.catalog_id === item.id) || (item.registry_slug && row.registry_slug === item.registry_slug && row.install?.source?.id === item.source_id)));
+    if (tied) return { tied };
+    return { other: !item.registry_slug && !occupant?.lifecycle_virtual ? occupant : null };
+}
+
+/** An installed copy on a host that names origins, whose own origin it cannot name. */
+function originUnknown(row) {
+    return hasSourceKey(row) && !row.source_key && !row.lifecycle_virtual && !row.identity_collision;
+}
+
+/** The installed payload shown by Compare, independent of recreated rows and lifecycle or catalog decoration. */
+function replacementTarget(row) {
+    if (!row?.name || !row.source || !row.payload_root || !row.content_hash
+        || row.lifecycle_virtual || row.identity_collision || row.collision_row_id) return null;
+    const { source, release, installed_at: landedAt } = row.install || {};
+    const legacy = !hasSourceKey(row);
+    // A manual external folder has no origin record; the host's removal fact distinguishes it from unavailable install facts.
+    const manualExternal = row.source_key === null && row.install === null && row.removal === 'delete';
+    if (legacy ? !source?.kind || !(source.id || (release?.digest && landedAt)) : !row.source_key && !manualExternal) return null;
+    // The modern key names the origin; a connected source id and catalog_id can move without a new landing.
+    return [row.name, row.source, row.payload_root, row.content_hash, row.source_key, release?.digest, landedAt,
+        row.registry_slug || row.provenance?.slug, legacy ? source.kind : '', legacy ? source.id : '',
+        legacy ? source.part : '', legacy ? row.provenance?.registry_url : ''];
+}
+
+export function offeredUpdate(item, installed) {
+    const update = installed?.install?.update_available;
+    return update?.digest && item.digest === update.digest ? update : null;
+}
+
+/**
+ * How a new install of an entry goes, as its catalog read it: `trust` is its source's setting then. The host reads the
+ * source again at Install and installs by what it finds, so the sentences built on this say «while» (trustSentence).
+ * Whether the owner confirmed that setting is said only by a catalog row that is the same source with the same
+ * setting: a registry hit comes from another answer than `catalog.sources`, and an id may name another source by then.
+ */
+export function installPolicy(item, catalogSources = []) {
+    const row = (catalogSources || []).find((each) => each.id === item.source_id && each.name === item.source_name && each.trust === item.trust);
+    return { trust: item.trust, name: item.source_name, confirmed: row?.confirmed };
 }
 
 /**
  * One Browse card's action row: a consequence sentence and one action, from the
- * catalog item, its source, the installed listing (`listed`: it has been read)
- * and the installs started here.
+ * catalog item, how it installs (`policy`), the installed listing (`listed`: it has
+ * been read) and the installs started here.
  */
-export function browseCardState(item, { source = null, installed = null, listed = true, pending = null, failure = '', reviewing = false, pageModules = {} } = {}) {
+export function browseCardState(item, { policy = installPolicy(item), installed = null, listed = true, pending = null, failure = '', reviewing = false, live = {}, pageModules = {} } = {}) {
+    return cardState(item, { policy, listed, pending, failure, reviewing, live, pageModules,
+        ...resolveInstalled(item, installed ? new Map([[installed.name, installed]]) : null) });
+}
+
+function cardState(item, { policy, installed, other, sameFiles, tied, listed, pending, failure, reviewing, live, pageModules }) {
     const id = escapeHtml(item.id);
     const act = (label, action, tone = 'default', extra = '') => buttonHtml(label, { tone, attrs: `data-browse-action="${action}" data-item="${id}"${extra ? ` ${extra}` : ''}` });
     if (pending && !installed?.lifecycle_virtual) {
@@ -122,20 +197,24 @@ export function browseCardState(item, { source = null, installed = null, listed 
             note: `${escapeHtml(failure)} Nothing was installed.`,
         };
     }
-    if (!listed && item.installed) {
+    if (!listed && item.installed && !(item.registry_slug && item.installed.state === 'name_taken')) {
         // The catalog's own join, until the installed listing (which carries every action) has been read.
         return item.installed.state === 'name_taken'
             ? { status: statusHtml(`You have another “${escapeHtml(item.name)}” (from ${escapeHtml(item.installed.source_name || 'another source')})`, 'warn'), action: '' }
             : { status: statusHtml(`Installed · ${escapeHtml(versionText(item.installed.version))}`, 'muted'), action: '' };
     }
-    if (installed && !installed.lifecycle_virtual) {
-        if (!installedHere(item, installed)) {
-            const other = installed.install?.source?.name || 'another source';
-            return { status: statusHtml(`You have another “${escapeHtml(item.name)}” (from ${escapeHtml(other)})`, 'warn'), action: act('Compare…', 'compare') };
-        }
-        const model = installedSkillModel(installed, { reviewing, pageModules });
+    if (other) {
+        const source = other.install?.source?.name || 'another source';
+        return { status: statusHtml(`You have another “${escapeHtml(item.name)}” (from ${escapeHtml(source)})`, 'warn'), action: act('Compare…', 'compare') };
+    }
+    if (sameFiles || tied) {
+        return { status: statusHtml(sameFiles ? 'Same files installed · source unknown' : 'Installed · source unknown', 'muted'),
+            action: act('Open in Installed', 'installed') };
+    }
+    if (installed) {
+        const model = installedSkillModel(installed, { reviewing, live, pageModules });
         const v = escapeHtml(versionText(installed.version));
-        const update = installed.install?.update_available;
+        const update = offeredUpdate(item, installed);
         const retryUpdate = update && installed.install?.update_rejected;
         if (model.modified && !retryUpdate && !model.needs) return { status: statusHtml(`Installed · modified here`, 'muted'), action: act('Details', 'open', 'ghost') };
         if (installed.lifecycle_pending) return { status: statusHtml(escapeHtml(installed.lifecycle_kind === 'update' ? 'Updating…' : 'Working…'), 'muted', { work: true }), action: '' };
@@ -151,18 +230,20 @@ export function browseCardState(item, { source = null, installed = null, listed 
         return { status: statusHtml(`Off · ${v}`, 'muted'), action: act('Turn on', 'turn_on') };
     }
     if (item.withdrawn) return { status: statusHtml(`Withdrawn by ${escapeHtml(item.source_name || 'its source')}`, 'muted'), action: '' };
-    return { status: statusHtml(escapeHtml(trustSentence(source)), 'muted'), action: act('Install', 'install', 'primary') };
+    return { status: statusHtml(escapeHtml(trustSentence(policy)), 'muted'), action: act('Install', 'install', 'primary') };
 }
 
 /** One Browse card: the shared head, the facts, and the consequence row. */
-export function renderBrowseCard(item, { source, state, categoryLabels = new Map(), showCategory = true } = {}) {
+export function renderBrowseCard(item, { state, categoryLabels = new Map(), showCategory = true } = {}) {
     const id = escapeHtml(item.id);
-    const long = String(item.description || '').length > CLAMP_CHARS;
+    const long = String(item.description || '').length > READ_MORE_CHARS;
     const marks = [
         item.source_id === 'builtin' ? chipHtml('Built in', 'neutral') : '',
-        item.official ? officialMarkHtml({ sourceId: item.source_id }) : '',
+        item.official ? officialMarkHtml() : '',  // explained from this entry (`officialSource`), never a source looked up by id
     ].join('');
-    const facts = factsText(item);
+    // The catalog's words about what it needs close the line, authored like the entry's other words (title, description).
+    const needs = catalogNeedsText(item);
+    const facts = [escapeHtml(factsText(item)), needs ? `<span data-i18n-authored>${escapeHtml(needs)}</span>` : ''].filter(Boolean).join(' · ');
     const connects = connectsText(item);
     const yours = countsAsYoursText(item);
     const cats = [connects ? chipHtml(connects, 'neutral') : '', ...(showCategory ? (item.category || [])
@@ -170,11 +251,11 @@ export function renderBrowseCard(item, { source, state, categoryLabels = new Map
     const icon = connects ? `<span class="skills-card-icon" aria-hidden="true">${skillIconHtml(item.icon, 18)}</span>` : '';
     return `<article class="ui-card marketplace-card skills-head-card" data-item="${id}" data-source="${escapeHtml(item.source_id)}">
         <div class="skills-head-title">${icon}<button type="button" class="skills-card-name ui-hit-area" data-browse-action="open" data-item="${id}"><span data-i18n-authored>${escapeHtml(skillTitle(item))}</span><span class="skills-card-name-more" aria-hidden="true">›</span></button>${marks}</div>
-        <p class="skills-card-purpose"${long ? ' data-clamped' : ''} data-i18n-authored>${escapeHtml(item.description || '')}</p>
+        <p class="skills-card-purpose"${long ? ' data-browse-purpose-preview' : ''} data-i18n-authored>${escapeHtml(item.description || '')}</p>
         ${long ? `<button type="button" class="skills-read-more ui-hit-area" data-browse-action="open" data-item="${id}">Read more ›</button>` : ''}
         <div class="skills-card-meta-lines">
             <div class="skills-card-who"><span data-i18n-authored>${escapeHtml(item.name)}</span> · ${catalogWhoHtml(item)}</div>
-            ${facts ? `<div class="skills-card-facts">${escapeHtml(facts)}</div>` : ''}
+            ${facts ? `<div class="skills-card-facts">${facts}</div>` : ''}
             ${yours ? `<div class="skills-card-facts">${escapeHtml(yours)}</div>` : ''}
             ${cats ? `<div class="skills-card-cats">${cats}</div>` : ''}
         </div>
@@ -189,15 +270,17 @@ function groupHeadHtml(title, { copy = '', actions = '', count = '' } = {}) {
 
 /**
  * Mount the Browse view. `host` = {
- *   installedByName(): Map|null, refreshInstalled(): Promise, sources(force): Promise<sources[]>,
- *   catalog({refresh}): Promise<catalog>, runInstalledAction(name, action): Promise,
+ *   installedByName(): Map|null, live(): object, refreshInstalled(): Promise, sources(options): Promise<sources[]>,
+ *   sourceSnapshot(): { rows } (the shared source read: it names the filters and the registry; what a card says of
+ *   an install comes from its catalog entry, so a list that settles later changes no card, sheet or dialog),
+ *   catalog({refresh}): Promise<catalog>, runInstalledAction(name, action, options): Promise,
  *   confirmFirstStart(sourceId): Promise, compare(item, installedRow): Promise<'replace'|'keep'|null>,
- *   toast(msg, tone), showInstalled(name) }.
+ *   toast(msg, tone), showInstalled(name, opener) }.
  */
 export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi }) {
     const state = {
         query: '', source: 'all', sort: 'popular', officialOnly: false, category: 'all',
-        catalog: null, catalogError: '', sources: [], search: null, searching: false, searchError: '',
+        catalog: null, catalogError: '', search: null, searching: false, searchError: '',
         browse: null,  // one registry's own pages: {sort, items, cursor, loading, more, error}; dropped with its source
         pending: new Map(), failures: new Map(), sheet: null,
     };
@@ -212,7 +295,7 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
             <label class="ui-field-inline skills-browse-filter"><span>Sort</span><select class="ui-control" data-browse-sort aria-label="Sort"></select></label>
             <label class="skills-official-toggle"><span class="ui-switch"><input type="checkbox" role="switch" data-browse-official aria-checked="false"><span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></span><span>Official only</span></label>
         </div>`;
-    pane.innerHTML = '<div class="skills-browse"><div class="skills-category-strip" data-browse-categories role="group" aria-label="Categories" data-scroll-x></div><div class="ui-status skills-browse-status" data-browse-status role="status" aria-live="polite"></div><div data-browse-board></div><div class="skills-browse-more" data-browse-more hidden><button type="button" class="btn btn-ghost btn-sm" data-browse-action="browse_more">Show more</button></div></div>';
+    pane.innerHTML = '<div class="skills-browse"><div class="skills-category-strip scroll-fade-x" data-browse-categories role="group" aria-label="Categories" data-scroll-x></div><div class="ui-status skills-browse-status" data-browse-status role="status" aria-live="polite"></div><div data-browse-board></div><div class="skills-browse-more" data-browse-more hidden><button type="button" class="btn btn-ghost btn-sm" data-browse-action="browse_more">Show more</button></div></div>';
     const searchInput = chrome.querySelector('[data-browse-search]');
     const sourceSelect = chrome.querySelector('[data-browse-source]');
     const sortSelect = chrome.querySelector('[data-browse-sort]');
@@ -224,7 +307,8 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
     const moreButton = moreEl.querySelector('button');
     if (categoriesEl) bindScrollFade(categoriesEl, { axis: 'x' });  // a phone's one scrolling line fades where chips hide
 
-    const sourceById = () => new Map(state.sources.map((source) => [source.id, source]));
+    const sourceRows = () => host.sourceSnapshot().rows || [];
+    const policyOf = (item) => installPolicy(item, state.catalog?.sources);
     const categoryLabels = () => new Map([...(state.catalog?.categories || []).map((cat) => [cat.id, cat.label || cat.id]), [CONNECTORS, 'Connectors']]);
     const catalogItems = () => (Array.isArray(state.catalog?.items) ? state.catalog.items : []);
     const allKnownItems = () => {
@@ -232,8 +316,24 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
         for (const item of [...(state.search?.items || []), ...(state.browse?.items || [])]) if (!seen.has(item.id)) seen.set(item.id, item);
         return seen;
     };
+    // The row each card on the board was drawn from: a card opens and reports the row it shows, so a listing row and
+    // a search row that share an id but differ in title never redirect each other's card.
+    let drawnById = new Map();
+    function sourcePresent(item) {
+        const { rows, error, problem } = host.sourceSnapshot();
+        return Array.isArray(rows) && !error && !problem ? rows.some((row) => row.id === item.source_id) : null;
+    }
+    function staleSource(item, fromSheet = false) {
+        const shown = fromSheet && state.sheet?.item === item ? state.sheet : null;
+        if (shown?.handle.offerChanged || (shown?.sourceSeen && sourcePresent(item) === false)) return true;
+        const current = drawnById.get(item.id) || allKnownItems().get(item.id);
+        if (current && current !== item && (skillOfferChanged(item, current)
+            || ((hasSourceKey(item) || hasSourceKey(current)) && !sameSource(item, current)))) return true;
+        const row = shown?.installedName ? host.installedByName()?.get(shown.installedName) : null;
+        return row && (hasSourceKey(item) || hasSourceKey(row)) && !installedHere(item, row);
+    }
     // The registry shown on its own: chosen by name, with nothing typed.
-    const browsedRegistry = () => (state.query ? null : state.sources.find((source) => source.kind === 'registry' && source.id === state.source) || null);
+    const browsedRegistry = () => (state.query ? null : sourceRows().find((source) => source.kind === 'registry' && source.id === state.source) || null);
 
     function paintSortOptions() {
         // «Recently updated» needs the entries' dates; a catalog without them offers no such sort.
@@ -249,7 +349,7 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
     function paintSourceOptions() {
         const counts = new Map();
         for (const item of catalogItems()) counts.set(item.source_id, (counts.get(item.source_id) || 0) + 1);
-        const options = [['all', 'All sources'], ...state.sources.map((source) => [source.id,
+        const options = [['all', 'All sources'], ...sourceRows().map((source) => [source.id,
             source.kind === 'registry' ? source.name : `${source.name} (${counts.get(source.id) || 0})`])];
         if (!options.some(([value]) => value === state.source)) state.source = 'all';
         sourceSelect.innerHTML = options.map(([value, label]) => `<option value="${escapeHtml(value)}"${value === state.source ? ' selected' : ''}>${escapeHtml(label)}</option>`).join('');
@@ -278,7 +378,7 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
     }
 
     // The registry a search also asks (ClawHub by default); none connected, none asked.
-    const registry = () => state.sources.find((source) => source.kind === 'registry'
+    const registry = () => sourceRows().find((source) => source.kind === 'registry'
         && (state.source === 'all' || state.source === source.id)) || null;
 
     function browseStatus(count) {
@@ -326,22 +426,22 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
         return parts.join(' · ');
     }
 
-    function stateFor(item) {
-        const listing = host.installedByName();
+    function stateFor(item, listing = host.installedByName()) {
         const pageModules = host.pageModuleFacts?.() || {};
         const pending = state.pending.get(item.id) || null;
-        return browseCardState(item, {
-            source: sourceById().get(item.source_id) || null,
-            installed: listing?.get(item.name) || null, listed: Boolean(listing),
+        return cardState(item, {
+            policy: policyOf(item),
+            ...resolveInstalled(item, listing), listed: Boolean(listing),
             pending, failure: state.failures.get(item.id) || '',
-            pageModules,
+            live: host.live?.(), pageModules,
         });
     }
 
     function gridHtml(items, key, showCategory) {
         const labels = categoryLabels();
+        const listing = host.installedByName();
         return `<div class="skills-board" data-browse-grid="${key}">${items.map((item) => renderBrowseCard(item, {
-            source: sourceById().get(item.source_id), state: stateFor(item), categoryLabels: labels, showCategory,
+            state: stateFor(item, listing), categoryLabels: labels, showCategory,
         })).join('')}</div>`;
     }
 
@@ -349,8 +449,15 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
         for (const grid of board.querySelectorAll('[data-browse-grid]')) {
             grid.setAttribute('data-masonry', '');
             const order = Array.from(grid.querySelectorAll(':scope > [data-item]')).map((node) => node.dataset.item);
+            const previews = Array.from(grid.querySelectorAll('[data-browse-purpose-preview]'));
             disposers.push(applyMasonry(grid, { itemSelector: ':scope > .marketplace-card', gap: 12, minColumnWidth: 380,
-                keyOf: (node) => node.dataset.item || '', order, onLayout }));
+                keyOf: (node) => node.dataset.item || '', order, onLayout: () => {
+                    // Measure after masonry has placed the cards at their current widths. The separate button can
+                    // still lead to more material in Details even if the catalog description fits here in full.
+                    const clipped = previews.map((node) => node.scrollHeight > node.clientHeight + 1);
+                    previews.forEach((node, idx) => node.toggleAttribute('data-fold-clipped', clipped[idx]));
+                    onLayout?.();
+                } }));
         }
     }
 
@@ -379,16 +486,26 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
         };
     }
 
-    /** A rebuilt board gives the keyboard back to the same card and action it was on, while they are still shown. */
-    function keepFocus() {
-        const focused = document.activeElement;
-        if (!focused || !board.contains(focused)) return () => {};
-        const item = focused.closest('[data-item]')?.dataset.item || '';
-        const action = focused.closest('[data-browse-action]')?.dataset.browseAction || '';
+    // The name, Read more and the consequence row can all open one item; keep the pressed door, not the first action.
+    function currentControl(node) {
+        const item = node.closest('.marketplace-card')?.dataset.item;
+        const inActionRow = Boolean(node.closest('.skills-card-action-row'));
+        const selector = node.matches('.skills-card-name') ? '.skills-card-name'
+            : node.matches('.skills-read-more') ? '.skills-read-more' : `[data-browse-action="${CSS.escape(node.dataset.browseAction)}"]`;
         return () => {
-            const card = item ? board.querySelector(`[data-item="${CSS.escape(item)}"]`) : board;
-            const target = action ? card?.querySelector(`[data-browse-action="${CSS.escape(action)}"]`) : card;
-            if (target && target !== board && document.activeElement !== target) target.focus({ preventScroll: true });
+            if (board.contains(node)) return node;
+            const card = item ? board.querySelector(`article[data-item="${CSS.escape(item)}"]`) : board;
+            return (inActionRow ? card?.querySelector('.skills-card-action-row') : card)?.querySelector(selector);
+        };
+    }
+
+    function keepFocus() {
+        const focused = document.activeElement?.closest('[data-browse-action]');
+        if (!focused || !board.contains(focused)) return () => {};
+        const current = currentControl(focused);
+        return () => {
+            const target = current();
+            if (target && document.activeElement !== target) target.focus({ preventScroll: true });
         };
     }
 
@@ -397,6 +514,12 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
         const reading = Boolean(state.browse?.loading && state.browse?.more);
         moreButton.textContent = reading ? 'Reading…' : 'Show more';
         moreButton.setAttribute('aria-busy', reading ? 'true' : 'false');  // stays enabled: a press mid-read is ignored and the keyboard keeps its place
+    }
+
+    function shelfCopy(items) {
+        if (new Set(items.map((item) => item.source_id)).size !== 1) return 'Picked by Ouroboros · Each card says how it installs';
+        const hub = (state.catalog?.sources || []).find((row) => row.id === items[0].source_id && row.kind === 'hub');
+        return `Picked by ${hub?.name || 'Ouroboros'} · ${trustSentence(policyOf(items[0]))}`;
     }
 
     function render() {
@@ -411,15 +534,13 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
         const items = browsing ? visibleItems() : sortCatalogItems(visibleItems(), state.sort, state.query);  // a registry's page keeps its order
         statusEl.innerHTML = statusLine(items.length);
         statusEl.dataset.tone = (state.catalogError && !state.catalog) || (browsing && state.browse?.error) ? 'danger' : 'muted';
-        const official = state.sources.find((source) => source.kind === 'hub' && source.part === 'official');
         const shelf = shelfItems(state.catalog, host.installedByName(), state);
         // Shown once: Hide dismisses the shelf on this device for good (SPEC §8.2).
         const showShelf = shelf.length > 0 && !readHiddenShelf();
+        drawnById = new Map(items.map((item) => [item.id, item]));  // the shelf's cards are among them: it stands on the unfiltered board
         let html = '';
         if (showShelf) {
-            const copy = official?.trust === 'trusted'
-                ? `Picked by ${escapeHtml(official.name)}. They install without review — you trust ${escapeHtml(official.name)}.`
-                : `Picked by ${escapeHtml(official?.name || 'Ouroboros')}. Ouroboros reviews each one before it runs.`;
+            const copy = escapeHtml(shelfCopy(shelf));
             html += groupHeadHtml('Recommended to start', { copy, actions: `${buttonHtml(`Install all ${shelf.length}`, { tone: 'primary', attrs: 'data-browse-action="install_all"' })}${buttonHtml('Hide', { tone: 'ghost', attrs: 'data-browse-action="hide_shelf"' })}` });
             html += gridHtml(sortCatalogItems(shelf, 'popular'), 'recommended', state.category === 'all');
             const shown = new Set(shelf.map((item) => item.id));
@@ -430,7 +551,7 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
         } else if (browsing) {
             html += browseEmptyHtml(browsing);
         } else if (state.catalog) {
-            html += `<p class="skills-empty">${state.sources.length ? (state.query ? 'No skill matches this search.' : 'Nothing to show with these filters.') : 'No sources connected, so there is nothing to browse. Skills made here still work.'}</p>`;
+            html += `<p class="skills-empty">${sourceRows().length ? (state.query ? 'No skill matches this search.' : 'Nothing to show with these filters.') : 'No sources connected, so there is nothing to browse. Skills made here still work.'}</p>`;
         }
         const scroller = board.closest('.skills-scroll');
         let held = scroller?.scrollTop || 0;
@@ -443,6 +564,7 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
         // the first layout gives the reader back the place the browser clamped, once.
         layoutGrids(held ? () => { if (held && scroller.scrollTop < held) scroller.scrollTop = held; held = 0; } : null);
         paintMore(Boolean(browsing && items.length && state.browse?.cursor));
+        repaintSheet();
     }
 
     function browseEmptyHtml(source) {
@@ -455,18 +577,17 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
     /** Repaint only the action rows (installed listing changed); scroll position and grids stay. */
     function repaintStates() {
         if (destroyed) return;
-        const known = allKnownItems();
+        const listing = host.installedByName();
         for (const card of board.querySelectorAll('[data-item].marketplace-card')) {
-            const item = known.get(card.dataset.item);
+            const item = drawnById.get(card.dataset.item);
             if (!item) continue;
-            const installed = host.installedByName()?.get(item.name);
+            const { installed } = resolveInstalled(item, listing);
             const pending = state.pending.get(item.id);
             if (pending && installed && !installed.lifecycle_virtual && (pending.phase === 'installing'
                 || installed.enabled || installed.review_status !== 'pending' || installed.skill_review?.current?.lifecycle_status)) {
                 state.pending.delete(item.id);
             }
-            const next = stateFor(item);
-            if (state.sheet && !state.sheet.handle.closed && state.sheet.item.id === item.id) state.sheet.handle.setActions(sheetActions(item));
+            const next = stateFor(item, listing);
             const row = card.querySelector('.skills-card-action-row');
             const html = `${next.status}<div class="skills-card-actions-end">${next.action || ''}</div>`;
             if (row && row.innerHTML !== html) row.innerHTML = html;
@@ -481,15 +602,26 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
                 else note.remove();
             }
         }
+        // An open sheet's head mirrors the card's one action for the entry it shows, never another found by its id.
+        repaintSheet();
+    }
+
+    // A refresh or another source leaves the registry's earlier answer, and any still on its way, describing a list
+    // no longer shown: it is dropped while the query and filters stay, and Enter asks again.
+    function dropSearch() {
+        searchGeneration += 1;
+        state.search = null;
+        state.searching = false;
+        state.searchError = '';
     }
 
     async function load({ refresh = false } = {}) {
         const current = ++loadGeneration;
-        const [catalog, sources] = await Promise.allSettled([host.catalog({ refresh }), host.sources(refresh)]);
+        if (refresh) dropSearch();
+        const [catalog] = await Promise.allSettled([host.catalog({ refresh }), host.sources({ replace: refresh })]);
         if (destroyed || current !== loadGeneration) return;
         if (catalog.status === 'fulfilled') { state.catalog = catalog.value; state.catalogError = ''; }
         else state.catalogError = catalog.reason?.message || String(catalog.reason);
-        if (sources.status === 'fulfilled') state.sources = Array.isArray(sources.value) ? sources.value : [];
         render();
         if (refresh && browsedRegistry()) browseRegistry();
         else ensureBrowse();
@@ -497,7 +629,8 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
 
     async function searchRegistry() {
         const query = state.query;
-        if (!query || !registry()) return;
+        const source = registry();
+        if (!query || !source) return;
         const current = ++searchGeneration;
         state.searching = true;
         state.searchError = '';
@@ -571,18 +704,25 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
         board.querySelector('[data-browse-action="browse_retry"], .marketplace-card [data-browse-action="open"]')?.focus({ preventScroll: true });
     }
 
-    async function install(item, { replace = false } = {}) {
+    // `notice` is what answers this press (toast.js `modalNotice`), named when it was made: a press in the detail sheet is
+    // answered there, and a refusal of a name already taken is the one place the card says why.
+    async function install(item, { replace = false, notice = host.toast } = {}) {
         state.failures.delete(item.id);
         state.pending.set(item.id, { phase: 'installing', startedAt: Date.now() });
         repaintStates();
         try {
-            const result = await api.install(item.id, { turnOnWhenReady: true, replace });
+            const result = await api.install(item.id, {
+                turnOnWhenReady: true, replace,
+                ...(item.source_key ? { expectedSourceKey: item.source_key } : {}),
+                ...(item.digest ? { expectedDigest: item.digest } : {}),
+                ...(item.registry_slug && item.version ? { version: item.version } : {}),
+            });
             if (result?.already_installed) {
                 state.pending.delete(item.id);
-                host.toast(`${item.name} is already installed from ${item.source_name || 'this source'}.`, 'muted');
+                notice(`${item.name} is already installed from ${item.source_name || 'this source'}.`, 'muted');
             } else {
                 state.pending.set(item.id, { phase: result?.basis === 'review' ? 'reviewing' : 'installing', startedAt: Date.now() });
-                host.toast(result?.basis === 'review'
+                notice(result?.basis === 'review'
                     ? `${item.name} is installing. Ouroboros reviews it before it runs.`
                     : `${item.name} is installing. It turns on as soon as it is ready.`, 'ok');
             }
@@ -591,7 +731,10 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
             // A typed refusal about what is already installed is said once; the card then shows
             // Compare… or Update from the refreshed listing. Anything else failed this install.
             const code = err?.body?.code || '';
-            if (['name_taken', 'name_collision', 'update_instead'].includes(code)) host.toast(`${item.name}: ${err.message}`, 'warn');
+            if (code === 'candidate_changed') {
+                if (state.sheet?.item === item) state.sheet.handle.rejectOffer();
+                notice('This offer changed. Refresh Browse and try again.', 'warn');
+            } else if (['name_taken', 'name_collision', 'update_instead'].includes(code)) notice(`${item.name}: ${err.message}`, 'warn');
             else state.failures.set(item.id, err?.message || String(err));
         }
         repaintStates();
@@ -605,45 +748,86 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
         return /data-browse-action="open"/.test(html) ? '' : html.replaceAll('data-browse-action=', 'data-sheet-action=');
     };
 
-    function openSheet(item, opener) {
-        state.sheet?.handle.close();
-        const handle = openSkillDetailSheet({
-            item, installed: installedHere(item, host.installedByName()?.get(item.name)),
-            source: sourceById().get(item.source_id) || null,
-            actionsHtml: sheetActions(item),
-            // A registry hit has no entry to read until it is installed; its card is all there is.
-            readDetail: sourceById().get(item.source_id)?.kind === 'registry' || item.registry_slug ? null
-                : ({ signal } = {}) => api.item(item.source_id, item.name, { signal }),
-            onAction: (action, button) => act(action, button),
-            returnFocus: opener,
-        });
-        state.sheet = { item, handle };
+    function repaintSheet() {
+        const shown = state.sheet;
+        if (!shown || shown.handle.closed) return;
+        if (sourcePresent(shown.item) === true) shown.sourceSeen = true;
+        if (staleSource(shown.item, true)) shown.handle.rejectOffer();
+        else shown.handle.setActions(sheetActions(shown.item));
     }
 
-    async function act(action, node) {
-        const item = allKnownItems().get(node?.dataset?.item || '');
+    function openSheet(item, opener) {
+        state.sheet?.handle.close();
+        const currentOpener = currentControl(opener);
+        const { installed } = resolveInstalled(item, host.installedByName());
+        const handle = openSkillDetailSheet({
+            item, installed,
+            policy: policyOf(item),
+            actionsHtml: sheetActions(item),
+            // A registry hit has no entry to read until it is installed; its card is all there is.
+            readDetail: sourceRows().find((row) => row.id === item.source_id)?.kind === 'registry' || item.registry_slug ? null
+                : ({ signal } = {}) => api.item(item.source_id, item.name, { signal }),
+            onAction: (action, button) => act(action, button, currentOpener, item),
+            returnFocus: currentOpener,
+        });
+        state.sheet = { item, handle, installedName: installed?.name, sourceSeen: sourcePresent(item) === true };
+        repaintSheet();
+    }
+
+    // A sheet acts on the entry it shows (`shown`); a card on the entry it was drawn from.
+    async function act(action, node, sheetOpener = null, shown = null) {
+        const notice = modalNotice(node, host.toast);  // before any await: the node may be repainted away by then
+        const item = shown || drawnById.get(node?.dataset?.item || '');
         if (action === 'hide_shelf') { writeHiddenShelf('1'); render(); return; }
         if (action === 'browse_more') { await showMore(); return; }
         if (action === 'browse_retry') { await retryBrowse(); return; }
         if (action === 'install_all') {
             const missing = shelfItems(state.catalog, host.installedByName(), state);
             await host.confirmFirstStart?.();
-            for (const entry of missing) await install(entry);
+            for (const entry of missing) if (!staleSource(entry)) await install(entry);
             return;
         }
         if (!item) return;
-        const installed = host.installedByName()?.get(item.name) || null;
         if (action === 'open') { openSheet(item, node); return; }
-        if (action === 'install') { await host.confirmFirstStart?.(item.source_id); await install(item); return; }
-        if (action === 'compare') {
-            // Replace is one host operation: the other copy goes only when this one has landed.
-            if (await host.compare(item, installed) === 'replace') await install(item, { replace: true });
+        const stale = () => {
+            const changed = staleSource(item, shown !== null);
+            if (changed && shown && state.sheet?.item === item) state.sheet.handle.rejectOffer();
+            return changed;
+        };
+        if (stale()) return;
+        const resolve = () => resolveInstalled(item, host.installedByName());
+        const { installed, other, sameFiles, tied } = resolve();
+        if (action === 'install') {
+            if (installed || other || sameFiles || tied) return;
+            await host.confirmFirstStart?.(item.source_id, () => !stale());
+            const now = resolve();
+            if (!stale() && !now.installed && !now.other && !now.sameFiles && !now.tied) await install(item, { notice });
             return;
         }
-        if (action === 'installed') { host.showInstalled(item.name); return; }
-        const map = { skip: 'attest_review', update: 'update', turn_on: 'turn_on', widgets: 'open_widgets' };
+        if (action === 'compare') {
+            // Replace is one host operation: the other copy goes only when this one has landed.
+            if (!other) return;
+            const target = replacementTarget(other);
+            if (await host.compare(item, other) !== 'replace' || destroyed || stale() || !target) return;
+            const current = replacementTarget(resolve().other);
+            if (current && target.every((value, index) => value === current[index])) await install(item, { replace: true, notice });
+            return;
+        }
+        if (action === 'installed' || action === 'widgets') {
+            const opened = installed || (action === 'installed' ? sameFiles || tied : null);
+            if (!opened) return;
+            // A departed sheet has no focus target; its opening control on Browse is the return.
+            const opener = sheetOpener ? sheetOpener() : node;
+            if (sheetOpener) state.sheet?.handle.close();
+            if (action === 'installed') await host.showInstalled(opened.name, opener);
+            else await host.runInstalledAction(opened.name, 'open_widgets', sheetOpener ? { opener } : undefined);
+            return;
+        }
+        if (!installed) return;  // a stale control must not act on a different installed copy
+        const map = { skip: 'attest_review', update: 'update', turn_on: 'turn_on' };
         if (map[action]) {
-            await host.runInstalledAction(item.name, map[action]);
+            if (action === 'update' && !offeredUpdate(item, installed)) return;
+            await host.runInstalledAction(installed.name, map[action], { browseItem: item, notice });
             repaintStates();
         }
     }
@@ -680,7 +864,7 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
         searchRegistry();
         ensureBrowse();
     };
-    const onSource = () => { state.source = sourceSelect.value; state.search = null; state.browse = null; render(); if (state.query) searchRegistry(); else ensureBrowse(); };
+    const onSource = () => { state.source = sourceSelect.value; dropSearch(); state.browse = null; render(); if (state.query) searchRegistry(); else ensureBrowse(); };
     const onSort = () => { state.sort = sortSelect.value; render(); ensureBrowse(); };
     const onOfficial = () => { state.officialOnly = officialToggle.checked; render(); };
     pane.addEventListener('click', onPaneClick);
@@ -696,6 +880,12 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
         show: (options) => (loaded = load(options)),
         refresh: () => (loaded = load({ refresh: true })),
         repaintStates,
+        repaintSheet,
+        /** What the Official mark of a shown entry may say of its source: the entry's own facts, or null. */
+        officialSource(id) {
+            const item = drawnById.get(id);
+            return item ? { ...policyOf(item), url: item.repo_url } : null;
+        },
         async searchFor(name) {
             searchInput.value = name;
             state.query = name;

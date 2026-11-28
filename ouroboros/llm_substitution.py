@@ -190,8 +190,19 @@ def remember_failed_profile(target: dict, parameters: dict, error: Any) -> None:
 
 def same_route_refusal(accumulated_usage: dict) -> bool:
     """Did this round already get a refusal that a repeat of it cannot cure?"""
+    from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY
+
+    # A smaller, unsent fallback cannot qualify a new recap on the still-acting rejected route.
+    walk = accumulated_usage.get(FALLBACK_PRESEND_SIZE_KEY) or {}
+    displaced = walk.get("failure") or {}
+    reached = walk.get("reached") or {}
+    acting = accumulated_usage.get("_acting_route_failure") or {}
     return (str(accumulated_usage.get("_last_llm_error_kind") or "") == "model_substituted"
             or str(accumulated_usage.get("_last_llm_provider_code") or "") == "invalid_continuation"
+            or (displaced.get("failure_code") == "bad_request" and acting.get("llm_call_id")
+                and displaced.get("llm_call_id") == acting["llm_call_id"])
+            or (walk.get("trailing_skip") and reached.get("failure_code") == "content_filter"
+                and acting.get("llm_call_id") and reached.get("llm_call_id") == acting["llm_call_id"])
             or capability_refused(accumulated_usage))
 
 

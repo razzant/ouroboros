@@ -1,6 +1,6 @@
 /**
  * One work, one status in the browser (DESIGN "Room work status"): readers over the `/api/state` work projection
- * (ouroboros/gateway/work_status.py; shapes in work_types.js). The server groups every live member into works, rolls
+ * (ouroboros/gateway/work_status.py; shapes in ouroboros/gateway/work_contracts.py). The server groups live members into works, rolls
  * works into rooms, decides each work's controls with their exact targets and names each work's and room's mark
  * (`mark`: moving | still | pause | ring | none); this module says those facts in the product's short words (a work's
  * word, and beside it its line: the episode's own reason, then what still runs beside it), keeps what an incomplete
@@ -15,11 +15,15 @@ import { paintCardModel } from './card_model.js';
 import { fmt, tr, tx } from './i18n.js';
 import { isTerminalTaskDetail, taskPresentation, taskTerminalPhase } from './log_events.js';
 import { startingStatus } from './host_starting_status.js';
-import { chipWord } from './task_phase_chip.js';
+import { activeModelWaits } from './model_wait.js';
+import {
+    activityWaitPhase, CENSUS_MARKS, chipWord, desiredLiveCardPhase, observeChildMember, observeChildPhase, setLiveCardPhase,
+} from './task_phase_chip.js';
 import {
     ACTION_FINALIZE, ACTION_HURRY, ACTION_PAUSE, ACTION_RESUME, ACTION_STOP_EARLIER, ACTION_STOP_NOW, REUSABLE_TASK_IDS,
-    hurryTaskAction, openTaskControlMenu, openTaskControls, requestStop, requestStopAll, resumeTaskAction, taskControlActions,
-    taskControlBusy,
+    TASK_CONTROL_TRIGGER_LABEL, createTaskResumeButton, createTaskCloseButton, closeExpiredOffer, deadlineExpiredWord,
+    hurryTaskAction, isRootTaskRow, openTaskControlMenu, openTaskControls, requestStop, requestStopAll, resumePending, resumeTaskAction,
+    taskControlActions, taskControlBusy,
 } from './task_control_menu.js';
 
 // A known outcome keeps its word's tone, its dot beside it (status_mark.js): Done and Done with warnings succeed (the
@@ -30,7 +34,25 @@ export const OUTCOME_TONES = { done: 'done', warn: 'done', cancelled: 'stopped',
 const IDLE_ROOM = Object.freeze({ activity: 'idle', transition: 'none', call: '', turn: [], amber: false, mark: 'none',
     confirmed: true, works: [] });
 const CALL_WORDS = { preparing: 'preparing', sending: 'sending', thinking: 'thinking' };
+const MEMBER_MARKS = { working: 'moving', waiting: 'still', queued: 'still', paused: 'pause' }; // before members had a mark
+const UNKNOWN_MEMBER = { activity: 'unknown', transition: 'none', mark: 'ring' };
 const list = (value) => (Array.isArray(value) ? value : []);
+
+// A run can be observed even when its supervisor's phase is unknown.
+function displayedMember(member) {
+    if (!member) return null;
+    if (member.confirmed === true && Object.hasOwn(MEMBER_MARKS, member.activity)) return member;
+    return { ...UNKNOWN_MEMBER, confirmed: false, tails: list(member.tails),
+        ...(Number.isSafeInteger(member.queue_attempt) && member.queue_attempt >= 0 ? { queue_attempt: member.queue_attempt } : {}) };
+}
+
+/** Whether one member state independently evidences the member's own current activity: its own phase is
+ *  confirmed, or its own external work is observed (`tails`) while the phase itself stays unknown. A nested
+ *  card this state speaks for is a current fact, never a quiet purely historical row (DESIGN "Room work
+ *  status": a nested card shows its own member and external work). */
+export function memberActivityEvidenced(member) {
+    return Boolean(member) && (member.confirmed === true || list(member.tails).length > 0);
+}
 // `question`: a task waits for the owner's answer (the work's own word says so). `open_question`: a question that is
 // still unanswered while its work goes on or after it ended: the owner's turn, never the work's word.
 const asked = (state) => list(state?.turn).some((item) => item?.kind === 'question');
@@ -39,11 +61,11 @@ const QUESTIONS = new Set(['question', 'open_question']);
 /** The state one chat instance shows before its first body: an idle room and no works. */
 export function emptyWorkState() {
     return { room: IDLE_ROOM, works: [], episodes: new Map(), members: new Set(), attempts: new Map(), complete: false,
-        main: null, leads: new Map(), questions: new Map() };
+        memberStates: null, main: null, tiers: null, leads: new Map(), processings: new Map(), questions: new Map() };
 }
 
 // One question's key across the turn, the census rows and the work list: its task and its quiz.
-const questionKey = (item) => `${item.task_id}:${item.quiz_id || ''}`;
+export const questionKey = (item) => `${item.task_id}:${item.quiz_id || ''}`;
 
 // What an incomplete body did not list again: still shown, never as confirmed work and never with controls or a line;
 // its mark is the ring of unconfirmed state.
@@ -61,11 +83,21 @@ const unconfirmedWork = (work) => ({ ...work, activity: 'unknown', transition: '
  * while the turn still lists it: a question's row says its own words for exactly as long as its item makes the row.
  * Only a complete supervisor-ready
  * body read over an open socket proves absence; an incomplete one keeps the works it omitted, unconfirmed. A body
- * without the projection, or a failed read (null), changes nothing.
+ * without the projection, or a failed read (null), keeps the room but cannot confirm a member's last phase once a body
+ * spoke the per-member contract, an empty map included (`memberReadFailed`: no live frame outranks that).
  */
-export function reconcileWorkState(prior, data, chatId, connected = true) {
+export function reconcileWorkState(prior, data, chatId, connected = true, requestedAt = Infinity) {
     const before = prior || emptyWorkState();
-    if (!data || typeof data !== 'object' || !Array.isArray(data.works)) return before;
+    const current = connected && data?.supervisor_ready !== false;
+    const rows = list(data?.active_chat_activities).filter((row) => row?.activity_id);
+    const attempts = new Map();
+    if (current) for (const row of rows) {
+        if (Number.isInteger(row.task_attempt)) attempts.set(String(row.activity_id), row.task_attempt);
+    }
+    if (!Array.isArray(data?.works)) {
+        const seen = attempts.size || before.attempts.size ? { ...before, attempts } : before;
+        return before.memberStates ? { ...seen, memberStates: new Map(), memberReadAt: requestedAt, memberReadFailed: true } : seen;
+    }
     const complete = Boolean(connected) && data.works_complete === true && data.supervisor_ready === true;
     const chat = String(chatId);
     const all = data.works.filter((work) => work && typeof work === 'object' && work.work_id);
@@ -78,14 +110,27 @@ export function reconcileWorkState(prior, data, chatId, connected = true) {
             : { ...IDLE_ROOM, confirmed: complete };
     const episodes = new Map();
     const members = new Set();
+    // null until a body speaks the per-member contract. An empty map thereafter is a gap in that contract.
+    let memberStates = before.memberStates ? new Map() : null;
     for (const work of all) {
         if (work.episode?.task_id) episodes.set(String(work.episode.task_id), work);
         for (const id of list(work.members?.ids)) members.add(String(id));
+        if (!work.members || !Object.hasOwn(work.members, 'states')) continue;
+        memberStates ??= new Map();
+        const states = work.members.states;
+        if (!states || typeof states !== 'object' || Array.isArray(states)) continue;
+        for (const [id, member] of Object.entries(states)) {
+            members.add(id);
+            if (!current) continue;
+            memberStates.set(id, member);
+            if (!attempts.has(id) && Number.isInteger(member?.queue_attempt)) attempts.set(id, member.queue_attempt);
+        }
     }
-    const rows = list(data.active_chat_activities).filter((row) => row?.activity_id);
-    const attempts = new Map(rows.map((row) => [String(row.activity_id), row.task_attempt ?? null]));
     const leads = new Map(rows.filter((row) => row.lead && typeof row.lead === 'object')
         .map((row) => [String(row.activity_id), row.lead]));
+    const processings = new Map(rows.filter((row) => row.processing && typeof row.processing === 'object')
+        .map((row) => [String(row.activity_id), row.processing]));
+    const tiers = data.processing_tiers && typeof data.processing_tiers === 'object' ? data.processing_tiers : before.tiers || null;
     const main = data.main_route && typeof data.main_route === 'object' ? data.main_route : before.main || null;
     const carried = new Map(list(data.current_questions).filter((row) => row?.task_id).map((row) => [questionKey(row), row]));
     const questions = new Map();
@@ -94,11 +139,65 @@ export function reconcileWorkState(prior, data, chatId, connected = true) {
         const said = carried.get(questionKey(item)) || before.questions?.get(questionKey(item));
         if (said) questions.set(questionKey(item), said);
     }
-    return { room, works: [...listed, ...kept], episodes, members, attempts, complete, main, leads, questions };
+    return { room, works: [...listed, ...kept], episodes, members, memberStates, memberReadAt: requestedAt,
+        memberReadFailed: false, attempts, complete, main, tiers, leads, processings, questions };
+}
+
+/** Whether the server says a parked state's hard deadline has passed: its own boolean or reason, never a clock here.
+ *  The word is the status; Close is a separate offer (`workCloseOffer`), so a state may say this and offer no action. */
+export function deadlineExpiredState(state) {
+    return state?.deadline_expired === true || list(state?.because).some((reason) => reason?.code === 'deadline_expired');
+}
+
+/** Index every task id whose hard deadline one accepted `/api/state` body marks as passed, once per census
+ *  (never per row) and separately from Close tokens: activity/attention flags, each confirmed displayed member
+ *  state, and each confirmed live episode's work state. Never a clock here, and never inferred from Close or Stop. */
+export function indexDeadlineExpired(census) {
+    const expired = new Set();
+    if (!census || typeof census !== 'object') return expired;
+    const noteRow = (row) => {
+        const id = String(row?.activity_id || row?.task_id || '');
+        if (id && (row.deadline_expired === true || row.attention_reason === 'deadline_expired')) expired.add(id);
+    };
+    for (const row of list(census.active_chat_activities)) noteRow(row);
+    for (const row of list(census.main_attention)) noteRow(row);
+    const seenEpisodes = new Set();
+    const seenMembers = new Set();
+    for (const work of list(census.works)) {
+        if (!work || typeof work !== 'object') continue;
+        if (work.confirmed !== false && work.episode?.live) {
+            const epId = String(work.episode.task_id || '');
+            if (epId && !seenEpisodes.has(epId)) {
+                seenEpisodes.add(epId);
+                if (deadlineExpiredState(work)) expired.add(epId);
+            }
+        }
+        const states = work.members?.states;
+        if (!states || typeof states !== 'object' || Array.isArray(states)) continue;
+        for (const [id, member] of Object.entries(states)) {
+            if (!member || seenMembers.has(id)) continue;
+            seenMembers.add(id);
+            if (deadlineExpiredState(displayedMember(member))) expired.add(id);
+        }
+    }
+    return expired;
+}
+
+/** Whether one `/api/state` body names a task's hard deadline as passed, by the task's own exact identity: its census
+ *  activity, its owner-action card, its member state or its confirmed work, each saying the server's `deadline_expired`
+ *  boolean or reason. Never a clock here, and never read from the presence or absence of a Close offer or a Stop. */
+export function deadlineExpiredIn(data, taskId) {
+    const id = String(taskId || '');
+    if (!id || !data || typeof data !== 'object') return false;
+    const marked = (row) => String(row?.activity_id || row?.task_id || '') === id
+        && (row.deadline_expired === true || row.attention_reason === 'deadline_expired');
+    return list(data.active_chat_activities).some(marked) || list(data.main_attention).some(marked)
+        || deadlineExpiredState(memberState(data, id)) || deadlineExpiredState(workOfEpisode(data, id));
 }
 
 /** A work's or a room's one short word, from its activity, transition and exact call (the cards' chip words). */
 export function activityWord(state = {}) {
+    if (deadlineExpiredState(state)) return deadlineExpiredWord();
     switch (state.activity) {
     case 'working':
         if (state.transition === 'finalizing') return chipWord('finalizing');
@@ -116,25 +215,27 @@ export function activityWord(state = {}) {
 // server's sentences (gateway/work_status.py REASON_TEXT); the web fixture pins them to the server's own.
 const COUNTED_REASONS = {
     earlier_attempt_finishing: (n) => (n === 1
-        ? tr('work.because.earlier_attempt_finishing', 'Continue starts when the helper of the earlier attempt finishes')
-        : fmt('Continue starts when {count} helpers of the earlier attempt finish', { count: n, n })),
+        ? tr('work.because.earlier_attempt_finishing', 'Continue starts when the subagent of the earlier attempt finishes')
+        : fmt('Continue starts when {count} subagents of the earlier attempt finish', { count: n, n })),
     earlier_runs_finishing: (n) => (n === 1
         ? tr('work.because.earlier_runs_finishing', 'Continue starts when the external run of the earlier attempt finishes')
         : fmt('Continue starts when {count} external runs of the earlier attempt finish', { count: n, n })),
-    helpers_running: (n) => (n === 1 ? tr('work.because.helpers_running', '1 helper still working')
-        : fmt('{count} helpers still working', { count: n, n })),
+    helpers_running: (n) => (n === 1 ? tr('work.because.helpers_running', '1 subagent still working')
+        : fmt('{count} subagents still working', { count: n, n })),
     delegated_running: (n) => (n === 1 ? tr('work.because.delegated_running', '1 external run still working')
         : fmt('{count} external runs still working', { count: n, n })),
+    external_runs_open: (n) => (n === 1 ? tr('work.because.external_runs_open', '1 external run is open')
+        : fmt('{count} external runs are open', { count: n, n })),
     external_runs_unconfirmed: (n) => (n === 1 ? tr('work.because.external_runs_unconfirmed', '1 external run may still be running')
         : fmt('{count} external runs may still be running', { count: n, n })),
     awaited_helpers_mind: (n) => (n === 1
-        ? tr('work.because.awaited_helpers_mind', '1 helper it waits for is paused until Ouroboros resumes it')
-        : fmt('{count} helpers it waits for are paused until Ouroboros resumes them', { count: n, n })),
+        ? tr('work.because.awaited_helpers_mind', '1 subagent it waits for is paused until Ouroboros resumes it')
+        : fmt('{count} subagents it waits for are paused until Ouroboros resumes them', { count: n, n })),
     awaited_helpers_owner: (n) => (n === 1
-        ? tr('work.because.awaited_helpers_owner', '1 helper it waits for is paused until you resume it')
-        : fmt('{count} helpers it waits for are paused until you resume them', { count: n, n })),
-    awaited_helpers_paused: (n) => (n === 1 ? tr('work.because.awaited_helpers_paused', '1 helper it waits for is paused')
-        : fmt('{count} helpers it waits for are paused', { count: n, n })),
+        ? tr('work.because.awaited_helpers_owner', '1 subagent it waits for is paused until you resume it')
+        : fmt('{count} subagents it waits for are paused until you resume them', { count: n, n })),
+    awaited_helpers_paused: (n) => (n === 1 ? tr('work.because.awaited_helpers_paused', '1 subagent it waits for is paused')
+        : fmt('{count} subagents it waits for are paused', { count: n, n })),
 };
 
 // What a sleep waits for, one clause per kind the server named (gateway/work_status.py SLEEP_CLAUSES; the web fixture
@@ -168,9 +269,9 @@ function tailWords(tails) {
     const helpers = counted('helpers_running');
     const runs = counted('delegated_running');
     if (!helpers || !runs) return tails.map(reasonText);
-    const both = fmt('{helpers} and {runs} still working', {
-        helpers: helpers.count === 1 ? tr('work.because.one_helper', '1 helper')
-            : fmt('{count} helpers', { count: helpers.count, n: helpers.count }),
+    const both = fmt('{subagents} and {runs} still working', {
+        subagents: helpers.count === 1 ? tr('work.because.one_helper', '1 subagent')
+            : fmt('{count} subagents', { count: helpers.count, n: helpers.count }),
         runs: runs.count === 1 ? tr('work.because.one_external_run', '1 external run')
             : fmt('{count} external runs', { count: runs.count, n: runs.count }),
     });
@@ -189,10 +290,23 @@ export function reasonText(reason) {
     if (!code || !text) return text;
     if (Number.isInteger(reason.count)) return COUNTED_REASONS[code] ? COUNTED_REASONS[code](reason.count) : text;
     if (reason.by?.text) return `${tr(`work.because.${code}`, text)}: ${String(reason.by.text)}`;
+    if (code === 'technical_pause' && text !== 'After a technical problem') return tx(text);
     if (code === 'sleeping' && Array.isArray(reason.wake)) return sleepText(reason.wake) || text;
+    // The work a queued one stands behind, by its census name (gateway/work_status.py QUEUED_BEHIND; fixture pins both).
+    if (code === 'queued' && reason.behind?.name) return fmt('behind “{name}”', { name: String(reason.behind.name) });
     // A silence dated by the host reads with its time: the date is the fact (owner 09.11).
     if (code === 'no_progress' && clock(reason.since)) return fmt('No recorded progress since {time}', { time: clock(reason.since) });
     return tr(`work.because.${code}`, text);
+}
+
+/** For a queued work's details: the id of the work it stands behind and the lane the scheduler recorded, its Project
+ *  or a folder by its path; '' for any other work or one without a recorded holder. */
+export function behindWords(work = {}) {
+    const behind = work?.activity === 'queued' ? list(work.because)[0]?.behind : null;
+    if (!behind?.task_id) return '';
+    const lane = behind.lane === 'folder' && behind.folder ? fmt('the folder {path}', { path: String(behind.folder) })
+        : tr('work.behind.project', 'its Project');
+    return fmt('{id} keeps {lane}', { id: String(behind.task_id), lane });
 }
 
 /** A moment in the viewer's clock (epoch seconds or an ISO instant): its time today, its date as well on another day,
@@ -231,8 +345,14 @@ export function resumeAttemptWords(attempt) {
  * it, one sentence per tail, then its latest refused Resume with its time, joined " · ". The line never repeats
  * `word`: an answer wait's own words are compared by their code, in any language.
  */
+// What a Pause says of itself once its deadline has passed: who or what stopped it, dated. The instruction to wait
+// for a Resume (or a held word) is no longer true there, so it is not carried beside `Deadline expired`.
+const PAUSE_ATTRIBUTION = new Set(['paused_by_owner', 'paused_by_mind', 'paused_unattributed', 'saved_on_stop',
+    'after_restart', 'after_panic', 'spending_limit', 'technical_pause']);
+
 export function workLine(work = {}, word = activityWord(work)) {
-    const first = list(work.because)[0];
+    const reasons = list(work.because).filter((reason) => reason?.code !== 'deadline_expired');
+    const first = deadlineExpiredState(work) ? reasons.find((reason) => PAUSE_ATTRIBUTION.has(reason?.code)) : reasons[0];
     const said = first?.code === 'owner_answer' && word === chipWord('ownerWait') ? '' : reasonText(first);
     const sentence = said === word ? '' : said;
     const pressed = sentence && first.code === 'paused_by_owner' ? clock(first.since) : '';
@@ -258,6 +378,17 @@ export const turnAmber = (turn) => {
     const open = items.filter((item) => item?.kind === 'open_question');
     if (items.some((item) => item?.kind === 'action') || !open.length) return 'action';
     return open.every((item) => item.code === 'delivery_unknown') ? 'delivery' : 'unanswered';
+};
+
+/** The addressed question whose own words can say a `turn`, by turnAmber's rule: the first one a task waits on, else
+ *  the first still unanswered; null where what waits is an action or only an answer whose delivery is unknown (their
+ *  sentence says it) and for a bare wait without a quiz. The order is the server's; nothing here ranks questions. */
+export const turnQuestion = (turn) => {
+    const kind = turnAmber(turn);
+    const named = (item) => Boolean(item?.task_id && item.quiz_id);
+    if (kind === 'question') return list(turn).find((item) => item?.kind === 'question' && named(item)) || null;
+    if (kind !== 'unanswered') return null;
+    return list(turn).find((item) => item?.kind === 'open_question' && item.code !== 'delivery_unknown' && named(item)) || null;
 };
 
 /** What waits for the owner in a room (turnAmber), '' when nothing does or its own word says so. */
@@ -312,9 +443,9 @@ export function roomStatusView(state, {
     case 'waiting': return view('online', activityWord(room), asked(room) ? 'wait' : 'held', mark, turn);
     case 'paused': return view('online', activityWord(room), 'held', mark, turn);
     case 'unknown': return view('online', activityWord(room), 'unknown', mark, turn);  // a listed turn still waits
-    // A room at rest keeps the owner's turn: a question of an ended work still waits there.
+    // A room at rest keeps the owner's turn: a question of an ended work still waits there, while the host starts too.
     default: return ready ? view('online', 'Online', 'online', mark, turn)
-        : { ...view('starting', 'Starting…', 'starting', 'none'), ...startingStatus(boot) };
+        : { ...view('starting', 'Starting…', 'starting', 'none', turn), ...startingStatus(boot) };
     }
 }
 
@@ -366,61 +497,109 @@ export function workQuestion(work) {
  * What the card of a work's current episode says (one work, one status): the work's word alone in the chip, and its
  * line as the chip's quieter second fact (the episode's reason, then what still runs beside it: reviews a Pause lets
  * finish, helpers, external runs; then its latest refused Resume, dated, whose words are the details' `note`).
- * Plain running work with nothing to say beside it, finalizing work (its outcome
- * beside Finalizing…) and unconfirmed work keep the card's own words; so does a card whose episode is not live. The
- * word is the live one only while the work plainly runs; its mark is the work's own (applyCardWorkViews keeps it).
+ * Plain running work with nothing to say beside it defers to its census row if present. Unconfirmed work and ordinary
+ * cards in finalization keep their own words. A portal's current finalizing projection can also supply the quiet line
+ * when its room has no census row. The card's known outcome is separate (task_phase_chip.js).
  */
-export function cardWorkView(work) {
-    if (!work || !work.confirmed || !work.episode?.live || work.activity === 'unknown' || work.transition === 'finalizing') return null;
+export function cardWorkView(work, { census = true, finalizing = false } = {}) {
+    if (!work || !work.confirmed || !work.episode?.live || work.activity === 'unknown'
+            || (!finalizing && work.transition === 'finalizing')) return null;
+    return projectedCardView(work, false, census);
+}
+
+function projectedCardView(work, member, census = true) {
     const word = activityWord(work);
     const line = workLine(work, word);
-    if (work.activity === 'working' && work.transition === 'none' && !line) return null;
+    if (!member && census && work.activity === 'working' && work.transition === 'none' && !line) return null;
     const running = work.activity === 'working';
-    const classes = list(work.turn).length ? 'warn' : running ? (work.transition === 'pausing' ? 'working waiting' : 'working')
-        : work.activity;
+    const finalizing = work.transition === 'finalizing';
+    const waiting = !running || (work.transition !== 'none' && !finalizing);
+    const classes = list(work.turn).length ? 'warn' : finalizing ? 'working finalizing'
+        : running && waiting ? 'working waiting' : work.activity;
     // The latest refused Resume in the door's own words explains the word in the card's details (its line keeps the
-    // dated clause alone).
-    const note = resumeAttemptWords(work.last_resume);
+    // dated clause alone); a queued work's details give the id and lane of the work it stands behind.
+    const note = resumeAttemptWords(work.last_resume) || behindWords(work);
     return {
         phase: running ? 'working' : work.activity, text: word, secondary: line, classes,
-        tone: running && work.transition === 'none' ? 'live' : 'neutral', waiting: !running || work.transition !== 'none',
+        tone: waiting ? 'neutral' : 'live', waiting, ...(finalizing ? { finalizing } : {}),
         ...(note ? { note } : {}),
+        ...(member && Number.isSafeInteger(work.queue_attempt) && work.queue_attempt >= 0 ? { queue_attempt: work.queue_attempt } : {}),
     };
 }
 
+// What waits in the work, said as the room says it: the chip's name names that, never only "something".
+function applyCardWorkLook(record, subject, view) {
+    const note = amberNote(turnAmber(subject?.turn));
+    const mark = subject?.mark || (record.isSubagent && subject ? (subject.live ? 'moving' : MEMBER_MARKS[subject.activity]) : 'none');
+    const look = subject ? { mark, owner: list(subject.turn).length > 0, ...(note ? { note } : {}) } : null;
+    const changed = JSON.stringify([view, look]) !== JSON.stringify([record.workView || null, record.workLook || null]);
+    record.workView = view;
+    record.workLook = look;
+    return changed;
+}
+
+// A portal's caller has already matched this episode to its bound room in the latest state body.
+export function applyPortalWorkView(record, work, census) {
+    if (record.cardModel) paintCardModel(record, null);
+    return applyCardWorkLook(record, work, cardWorkView(work, { census, finalizing: true }));
+}
+
 /**
- * Every card's work view from one state; true when a card's view changed (its chip repaints with its next write).
- * Apart from the optional word, a work's live current episode keeps the work's look: its mark and whether something
- * in it waits for the owner (the server takes the turn from every member, a helper's included). A turn the body lists
- * is a fact even when another member could not be confirmed; a work an incomplete body omitted keeps no look.
- * The card's model fact is painted from the same state (card_model.js): the work's published `lead`, or its
- * activity row's for a direct turn; a Main portal, the collapsed form of a work shown in its own room, has none.
+ * Each room card's view from one state: the current episode speaks its status and turn, and its `lead` is painted
+ * from the episode or the activity row. A portal's cross-room phase is applied separately, with no model fact.
+ * A nested card speaks for its own member. A live frame accepted since a read began (`livePhaseAt`) outranks the
+ * read's silence, not an explicit member state, a recorded hold or a failed read.
  */
 export function applyCardWorkViews(records, state) {
     let changed = false;
     for (const record of records?.values?.() || []) {
-        if (record?.isSubagent) continue;
         const id = String(record.groupId || '');
-        const work = state?.episodes?.get(id);
-        const portal = record.root?.dataset?.portal === '1';
-        const lead = portal ? null : work?.lead || state?.leads?.get(id) || null;
+        const child = record.isSubagent;
+        if (record.root?.dataset?.portal === '1') {
+            if (record.cardModel) paintCardModel(record, null);
+            continue;  // its cross-room phase is read by work_portal.js
+        }
+        if (child && record.cardModel) paintCardModel(record, null);
+        const silent = state?.memberStates && !state.memberReadFailed && !state.memberStates.has(id);
+        if (child && (record.finished || (silent && record.livePhaseAt >= state.memberReadAt))) continue;
+        const work = child ? null : state?.episodes?.get(id);
+        const lead = child ? null : work?.lead || state?.leads?.get(id) || null;
         // An unconfirmed work offers nothing (cardControls): its fact stays, as plain text. So does the fact of a work
         // an incomplete body did not list again: only a complete body proves it gone.
         if (lead) {
             paintCardModel(record, { lead, target: work && work.confirmed !== false ? workControls(work).model : '',
-                main: state.main, queued: work?.activity === 'queued', since: clock(lead.since) });
-        } else if (record.cardModel && !portal && !state?.complete) paintCardModel(record, { ...record.cardModel.view, target: '' });
-        else paintCardModel(record, null);
-        const view = cardWorkView(work);
-        // What waits in the work, said as the room says it: the chip's name names that, never only "something".
-        const note = amberNote(turnAmber(work?.turn));
-        const look = work?.episode?.live ? { mark: String(work.mark || 'none'), owner: list(work.turn).length > 0,
-            ...(note ? { note } : {}) } : null;
-        if (JSON.stringify([view, look]) !== JSON.stringify([record.workView || null, record.workLook || null])) changed = true;
-        record.workView = view;
-        record.workLook = look;
+                main: state.main, queued: work?.activity === 'queued', since: clock(lead.since),
+                processing: work?.processing || state?.processings?.get(id) || null, tiers: state.tiers || null });
+        } else if (record.cardModel && !state?.complete) paintCardModel(record, { ...record.cardModel.view, target: '' });
+        else if (!child) paintCardModel(record, null);
+        let subject = work?.episode?.live ? work : null;
+        if (child && state?.memberStates) {
+            subject = displayedMember(state.memberStates.get(id)) || UNKNOWN_MEMBER;
+            if (subject.confirmed && record.censusPhase === 'unknown') record.parkedPhase = record.censusPhase = '';
+            record.livePhaseAt = 0;  // the member's state now speaks for the card
+        }
+        const view = child && subject ? projectedCardView(subject, true) : cardWorkView(work);
+        // Before the look stores this view: a requeue is read against the view it replaces (task_phase_chip.js).
+        const startChanged = child && observeChildMember(record, view);
+        changed = applyCardWorkLook(record, subject, view) || changed;
+        if (child) {
+            const desired = desiredLiveCardPhase(record);
+            if (setLiveCardPhase(record, desired.phase, desired.text, desired.className, desired.secondary) || startChanged) {
+                changed = true;
+                record.paintMeta?.();  // its line's clock reads the chip and attempt it moved (chat_activity.js clockLabel)
+            }
+        }
     }
     return changed;
+}
+
+/** A card a child's own frames made before its lineage arrived becomes that child's card: the look it had as a root
+ *  leaves it, and its live frame, when no read began after that frame, is the child's phase. Then the member's state
+ *  applies as on any child card (applyCardWorkViews): an explicit state or a failed read decides, an older silence not. */
+export function promoteChildCard(record, state) {
+    record.workView = record.workLook = null;
+    if (record.livePhaseAt && !(record.livePhaseAt < state?.memberReadAt)) observeChildPhase(record, 'working');
+    return applyCardWorkViews([record], state);
 }
 
 /**
@@ -444,6 +623,10 @@ export function workControls(work) {
     return out;
 }
 
+export function workCloseOffer(work, taskId) {
+    return list(work?.controls).map(offer => closeExpiredOffer(offer, taskId)).find(Boolean) || '';
+}
+
 /** The confirmed work whose live current episode is `taskId` in one body, else null. */
 export function workOfEpisode(data, taskId) {
     const id = String(taskId || '');
@@ -451,19 +634,76 @@ export function workOfEpisode(data, taskId) {
         && String(work.episode.task_id || '') === id) || null;
 }
 
-/** Whether the confirmed work holding `taskId` as a member, in any room, has it paused (its own server state): what
- *  such a task is sent waits for its Resume. */
+/** Whether the confirmed work holding `taskId` as a member, in any room, has it paused and not past its own hard
+ *  deadline (its own server state): what such a task is sent waits for its Resume. */
 export function memberPaused(state, taskId) {
     const id = String(taskId || '');
-    return [...(state?.episodes?.values?.() || [])].some((work) => work?.confirmed !== false
-        && work.members?.states?.[id]?.activity === 'paused');
+    if (!id || state?.memberReadFailed || (state?.memberStates instanceof Map && !state.memberStates.has(id))) return false;
+    return [...(state?.episodes?.values?.() || [])].some((work) => {
+        const member = work?.confirmed !== false ? work.members?.states?.[id] : null;
+        return member?.confirmed !== false && member?.activity === 'paused' && !deadlineExpiredState(member);
+    });
+}
+
+/** Whether the current reconciled per-member state positively confirms `taskId`'s hard deadline expired.
+ *  Reads only the authoritative current `memberStates` entry and its own `confirmed === true` flag, so an
+ *  unrelated unknown sibling making the aggregate work unconfirmed never erases a confirmed member's expiry,
+ *  and a failed, disconnected or partial read never carries a stale expiry forward. */
+export function memberDeadlineExpired(state, taskId) {
+    const id = String(taskId || '');
+    if (!id || state?.memberReadFailed || !(state?.memberStates instanceof Map)) return false;
+    const member = state.memberStates.get(id);
+    return member?.confirmed === true && deadlineExpiredState(member);
 }
 
 /** The server's state for an individual member, without interpreting queue carriers in the browser. */
 export function memberState(data, taskId) {
     const id = String(taskId || '');
-    return list(data?.works).find((work) => work?.confirmed !== false && work.members?.states?.[id])
-        ?.members.states[id] || null;
+    if (data?.memberStates instanceof Map) return displayedMember(data.memberStates.get(id));
+    const row = list(data?.works).find(work => work.members?.states?.[id]);
+    return displayedMember(row?.members.states[id]);
+}
+
+function isExplicitChildQueueRow(q, ownId) {
+    const id = String(ownId || '').trim();
+    const t = q?.task;
+    if (!id || REUSABLE_TASK_IDS.has(id) || !t || typeof t !== 'object' || t._presence_run) return false;
+    const rowId = String(q.id ?? '').trim();
+    const taskId = String(t.id ?? '').trim();
+    if ((rowId || taskId) !== id || (rowId && rowId !== id) || (taskId && taskId !== id)) return false;
+    if (isRootTaskRow(t, id)) return false;
+    const field = (key) => String(t[key] ?? t.metadata?.[key] ?? '').trim();
+    const parentId = field('parent_task_id');
+    const rootId = field('root_task_id');
+    const role = field('delegation_role').toLowerCase();
+    if (rootId && rootId === id) return false;
+    return (Boolean(parentId) && parentId !== id) || (role === 'subagent' && Boolean(rootId) && rootId !== id);
+}
+
+/** Matched safe-integer attempt when an explicit child queue row joins its own confirmed paused member in `/api/state`
+ *  (outside root-only census; real producers `queue_publication._capture`, `gateway/state._raw_work_facts`), else null. */
+export function confirmedPausedHelperAttempt(q, census, ownId) {
+    const id = String(ownId || '').trim();
+    if (!id || !census || census.supervisor_ready === false || !isExplicitChildQueueRow(q, id)) return null;
+    if (list(census.active_chat_activities).some((entry) => String(entry?.activity_id || '') === id)) return null;
+    if (workOfEpisode(census, id)) return null;
+    const member = list(census.works).find((entry) => entry?.members?.states && Object.hasOwn(entry.members.states, id))
+        ?.members.states[id];
+    if (member?.confirmed !== true || member.activity !== 'paused') return null;
+    const qAttempt = q.attempt;
+    const mAttempt = member.queue_attempt;
+    return Number.isSafeInteger(qAttempt) && qAttempt >= 0
+        && Number.isSafeInteger(mAttempt) && mAttempt >= 0
+        && qAttempt === mAttempt ? qAttempt : null;
+}
+
+/** Recheck the latest accepted queue + census for one exact confirmed paused helper row and return its attempt, or null. */
+export function confirmedHelperAttemptInQueue(queue, census, taskId) {
+    const id = String(taskId || '').trim();
+    if (!id || !Array.isArray(queue?.running) || !Array.isArray(queue?.pending)) return null;
+    const rows = [...queue.running.filter((q) => !q?.task?._presence_run), ...queue.pending]
+        .filter((q) => String(q?.id || q?.task?.id || '').trim() === id);
+    return rows.length === 1 ? confirmedPausedHelperAttempt(rows[0], census, id) : null;
 }
 
 /** Every task a confirmed work's Resume control names in one body: where Activity may offer Resume. */
@@ -472,6 +712,55 @@ export function resumeTargets(data) {
         .flatMap((work) => list(work.controls).filter((control) => control.action === 'resume')
             .map((control) => String(control.target || '').trim()))
         .filter((target) => target && !REUSABLE_TASK_IDS.has(target)));
+}
+
+/** Index every exact Close offer in one accepted census by target task id, once per census (never per row).
+ *  Precedence: confirmed live episode controls, confirmed member close_expired, census activity close_expired,
+ *  then any remaining confirmed work Close control. */
+export function indexCloseOffers(census) {
+    const offers = new Map();
+    if (!census || typeof census !== 'object') return offers;
+    const put = (offer, target) => {
+        const id = String(target || '').trim();
+        if (!id || offers.has(id)) return;
+        const token = closeExpiredOffer(offer, id);
+        if (token) offers.set(id, token);
+    };
+    const works = list(census.works);
+    const seenEpisodes = new Set();
+    const fallbackControls = [];
+    for (const work of works) {
+        if (!work || work.confirmed === false) continue;
+        const epId = work.episode?.live ? String(work.episode.task_id || '') : '';
+        const firstEp = Boolean(epId) && !seenEpisodes.has(epId);
+        if (firstEp) seenEpisodes.add(epId);
+        const controls = work.controls;
+        if (!Array.isArray(controls)) continue;
+        for (const control of controls) {
+            if (control?.action !== 'close') continue;
+            if (firstEp && control.target === epId) put(control, epId);
+            else fallbackControls.push(control);
+        }
+    }
+    const seenMembers = new Set();
+    for (const work of works) {
+        const states = work?.members?.states;
+        if (!states || typeof states !== 'object' || Array.isArray(states)) continue;
+        for (const [id, member] of Object.entries(states)) {
+            if (!member || seenMembers.has(id)) continue;
+            seenMembers.add(id);
+            if (member.confirmed === true && Object.hasOwn(MEMBER_MARKS, member.activity)) put(member.close_expired, id);
+        }
+    }
+    const seenActivities = new Set();
+    for (const row of list(census.active_chat_activities)) {
+        const id = String(row?.activity_id || '');
+        if (!id || seenActivities.has(id)) continue;
+        seenActivities.add(id);
+        put(row?.close_expired, id);
+    }
+    for (const control of fallbackControls) put(control, control.target);
+    return offers;
 }
 
 /** The shared menu's items for a work's controls. Resume is its own button wherever one stands beside the menu;
@@ -488,15 +777,17 @@ export function workMenuActions(grouped, { cancelPending = false, resume = false
  * the work offers anything else, and `work` when the card is a confirmed work's current episode that is live or
  * offers something. The server's controls decide, live episode or not: a parent that finished while its helper
  * works keeps its tree's Stop. A finished card's Stop… is that offer, never its own pending Stop, so every sync of
- * the card keeps it usable (chat.js syncCancelRunButtonMutation); its own request says a refusal itself.
+ * the card keeps it usable; its own request says a refusal itself.
  */
-export function cardControls(state, taskId) {
-    const id = String(taskId || '');
-    const work = state?.episodes?.get(id);
-    const grouped = work && work.confirmed !== false ? workControls(work) : null;
-    const resume = Boolean(grouped && grouped.resume === id);
+export function cardControls(state, taskId, work = state?.episodes?.get(String(taskId || '')), roomMatched = false) {
+    // A positively addressed portal can use the current projection's explicit offers despite a result gap, like
+    // the room's work sheet. An omitted row has no offers, and its gap grants no phase or legacy authority.
+    const grouped = work && (roomMatched || work.confirmed !== false) ? workControls(work) : null;
+    const resume = Boolean(grouped && grouped.resume === String(taskId || ''));
     const menu = Boolean(grouped && workMenuActions(grouped).length);
-    return { work: grouped && (work.episode?.live || resume || menu) ? work : null, resume, menu };
+    const close = grouped ? workCloseOffer(work, taskId) : '';
+    return { work: grouped && (work.episode?.live || resume || menu || close) ? work : null, resume, menu,
+        ...(close ? { close } : {}) };
 }
 
 /**
@@ -504,17 +795,84 @@ export function cardControls(state, taskId) {
  * Resume are re-synced: a finished card whose work has left the body drops the Stop… an earlier body gave it.
  */
 export function changedOffers(records, before, after) {
-    const offer = (state, id) => { const controls = cardControls(state, id); return `${controls.menu}|${controls.resume}`; };
     return [...(records?.values?.() || [])].filter((record) => record?.root
-        && offer(before, record.groupId) !== offer(after, record.groupId));
+        && (cardControls(before, record.groupId).work !== cardControls(after, record.groupId).work
+            || before.attempts?.get(record.groupId) !== after.attempts?.get(record.groupId)
+            || memberState(before, record.groupId)?.close_expired !== memberState(after, record.groupId)?.close_expired));
+}
+
+// An ordinal from the state body owns projection and menu continuity, never the
+// physical attempt that owns the card's outcome, words and counters.
+export function noteControlQueue(record, ordinal) {
+    const previous = record.controlQueueAttempt;
+    if (!Number.isSafeInteger(ordinal) || (previous != null && ordinal <= previous)) return;
+    if (previous != null) record.controlEpisode = {};
+    record.controlQueueAttempt = ordinal;
 }
 
 /** The items a card's Stop… menu offers now: its work's controls, else the card's own task controls. */
-export function cardMenuActions(state, record, activity = null) {
-    const { work } = cardControls(state, record?.groupId);
-    const cancelPending = Boolean(record?.cancelPendingPolicy);
-    return work ? workMenuActions(workControls(work), { cancelPending })
-        : taskControlActions({ cancelPending, budgetPaused: activity?.phase === 'budget_paused' });
+export function cardMenuActions(state, record, activity = null, work = cardControls(state, record?.groupId).work, stopOnly = false) {
+    const cancelPending = Boolean(record?.cancelPendingPolicy || stopOnly);
+    if (work) return workMenuActions(workControls(work), { cancelPending });
+    const phase = activity?.phase;
+    const actions = taskControlActions({ cancelPending, budgetPaused: phase === 'budget_paused' });
+    if (record?.root?.dataset?.portal !== '1') return actions;
+    // A legacy portal has just the addressed census row. Use its own phase and explicit Presence capability;
+    // no projected Resume, no inferred work or helper membership (gateway/work_status.py controls_for).
+    const presence = activity?.kind === 'presence';
+    const active = CENSUS_MARKS[phase] === 'moving' && phase !== 'budget_pausing';
+    const running = active && !activityWaitPhase(activity) && !activity.project_admission_hold && !presence
+        && !activeModelWaits(activity.model_waits, false, activity.task_attempt || 1).length;
+    const pausable = (active || phase === 'queued' || phase === 'budget_pausing') && (!presence || activity.presence_pause === true);
+    return actions.filter(action => action === ACTION_STOP_NOW || (action === ACTION_PAUSE ? pausable : running));
+}
+
+const actionTarget = (group, action) => ({ [ACTION_FINALIZE]: group.wrapUp, [ACTION_HURRY]: group.hurry,
+    [ACTION_PAUSE]: group.pause, [ACTION_RESUME]: group.resume,
+    [ACTION_STOP_EARLIER]: group.stopEarlier, [ACTION_STOP_NOW]: group.stop })[action];
+
+const targetKey = (target) => JSON.stringify(Array.isArray(target) ? [...target].sort() : [target]);
+
+/** The offered actions and their exact targets. Stop compares sets, but still sends in the opened order. */
+export function workMenuTargets(grouped, options) {
+    return new Map(grouped ? workMenuActions(grouped, options)
+        .map(action => [action, targetKey(actionTarget(grouped, action))]) : []);
+}
+
+/** Recheck each opened item against the latest addressed controls; a change withdraws that item only. */
+export function workMenuTargetGuard(grouped, options) {
+    const opened = workMenuTargets(grouped, options);
+    return (action, current, currentOptions = options) => {
+        const next = workMenuTargets(current, currentOptions);
+        for (const [name, target] of opened) if (next.get(name) !== target) opened.delete(name);
+        return opened.has(action);
+    };
+}
+
+// Opening a menu takes no authority from a later attempt or placement. The same target still offered by a new body
+// works without reopening. The shared menu checks this even for Pause, which dispatches outside its onAction hook.
+export function cardControlGuard(record, read, opened = read(record)) {
+    const targetOf = (offer, action) => {
+        if (action === ACTION_RESUME) return offer.resume ? record.groupId : '';
+        if ((!offer.menu && (offer.work || !offer.legacy)) || !cardMenuActions(null, record, offer.activity, offer.work, offer.stopOnly).includes(action)) return '';
+        return offer.work ? actionTarget(workControls(offer.work), action) : record.groupId;
+    };
+    const targets = new Map([ACTION_RESUME, ACTION_FINALIZE, ACTION_HURRY, ACTION_PAUSE, ACTION_STOP_EARLIER, ACTION_STOP_NOW]
+        .map(action => [action, targetOf(opened, action)]).filter(([, target]) => target));
+    // Only the still-open offer owns its targets. A disappeared item cannot
+    // regain authority on this menu, but a continuous Stop stays available.
+    const observe = next => {
+        if (opened.episode !== next.episode || opened.scope !== next.scope) targets.clear();
+        for (const [action, target] of targets) {
+            if (targetKey(target) !== targetKey(targetOf(next, action))) targets.delete(action);
+        }
+    };
+    record.observeControlMenu = observe;
+    return (action) => {
+        if (record.observeControlMenu !== observe || record.root?.isConnected === false || record.root?.dataset?.episodeOf) return '';
+        observe(read(record));
+        return targets.get(action) || '';
+    };
 }
 
 /**
@@ -522,31 +880,105 @@ export function cardMenuActions(state, record, activity = null) {
  * its card path, `stop`, while the card still runs; a finished card's tree stops through the door itself), else the
  * card's own task controls, which never offer Resume.
  */
-export function openCardControls(anchor, record, work, { activity = null, stop, afterAction = null } = {}) {
+function openCardControls(anchor, record, read, { stop, afterAction }) {
+    const opened = read(record);
+    const { work, activity, legacy, stopOnly } = opened;
     const cancelPending = Boolean(record?.cancelPendingPolicy);
-    if (!work) return openTaskControls(anchor, record?.groupId, { activity, cancelPending, stop });
-    const own = (target) => target === String(record?.groupId || '') && !record?.finished;
-    return openWorkControls(anchor, work, { cancelPending, afterAction,
-        stopOne: (target, action) => (own(target) ? stop(action) : requestStop(target, action)) });
+    const targetNow = cardControlGuard(record, read, opened);
+    const canAct = (action) => anchor.isConnected && !anchor.disabled && Boolean(targetNow(action));
+    // The same cascade Stop can outlive its author's card. Choose its dispatcher at the press, not at opening.
+    const stopOne = (target, action) => target === record.groupId && !record.finished ? stop(action) : requestStop(target, action);
+    if (!work) return legacy ? openTaskControls(anchor, record.groupId, { canAct, afterAction,
+        stop: action => stopOne(record.groupId, action), actions: cardMenuActions(null, record, activity, work, stopOnly) }) : null;
+    return openWorkControls(anchor, work, { cancelPending, canAct, afterAction, stopOne });
+}
+
+let cardNameSeq = 0;
+
+/** Reconcile a card's Resume and Stop… doors in place from the same current offer each press will read. */
+export function syncCardControls(record, { read, actionsOf, stop, afterAction }) {
+    if (!record?.root) return false;
+    const canResume = () => read(record).resume;
+    const offer = read(record);
+    record.observeControlMenu?.(offer);
+    const { resume, menu, legacy, close } = offer;
+    let changed = false;
+    if (record.closeRunBtn && record.closeRunBtn.offer !== close) {
+        record.closeRunBtn.remove(); record.closeRunBtn = null; changed = true;
+    }
+    if (close && !record.closeRunBtn) {
+        const actions = actionsOf(record);
+        if (actions) {
+            const titleEl = record.titleEl || record.root.querySelector?.('[data-live-title]') || null;
+            const nameId = titleEl ? (titleEl.id ||= `chat-card-name-${cardNameSeq += 1}`) : '';
+            record.closeRunBtn = createTaskCloseButton(record.groupId, {
+                tokenNow: () => read(record).close === close ? close : '', onSettled: afterAction, nameId,
+            });
+            record.closeRunBtn.offer = close;
+            actions.insertBefore(record.closeRunBtn, actions.querySelector('[data-cancel-run]'));
+            changed = true;
+        }
+    }
+    if (resume && !record.resumeRunBtn) {
+        record.resumeRunBtn = createTaskResumeButton(record.groupId, { canResume, onSettled: afterAction });
+        const actions = actionsOf(record);
+        actions?.insertBefore(record.resumeRunBtn, actions.querySelector('[data-cancel-run]'));
+        changed = true;
+    } else if (!resume && record.resumeRunBtn) {
+        record.resumeRunBtn.remove(); record.resumeRunBtn = null; changed = true;
+    }
+    const existing = record.root.querySelector('[data-cancel-run]');
+    if (!menu && (offer.work || !legacy)) {
+        if (!existing) return changed;
+        existing.remove(); record.cancelRunBtn = null;
+        return true;
+    }
+    if (existing) {
+        record.cancelRunBtn = existing;
+        if (record.finished) existing.disabled = false;
+        return changed;
+    }
+    const actions = actionsOf(record);
+    if (!actions) return changed;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn btn-sm btn-default ui-hit-area';  // Resume or Continue stays the one primary.
+    btn.dataset.cancelRun = '1';
+    btn.textContent = TASK_CONTROL_TRIGGER_LABEL;
+    btn.addEventListener('click', (event) => {
+        event.stopPropagation();
+        if (btn.isConnected && !btn.disabled) openCardControls(btn, record, read,
+            { stop: (action) => stop(record, action), afterAction });
+    });
+    actions.appendChild(btn);
+    record.cancelRunBtn = btn;
+    return true;
 }
 
 /**
  * Open the shared menu on a work's controls: each action reaches the existing request owner at its exact target;
  * Stop and Stop earlier attempt stop each of their targets in order and say one combined result. `stopOne` is the
  * caller's own stop path for a target (a loaded card keeps its optimistic chip); `canAct` re-checks the current
- * controls before any effect; `afterAction` re-reads the state once an effect settled.
+ * controls before any effect; `afterAction` re-reads the state once an effect settled. A Resume's re-read is part of
+ * its own request, which keeps the task pending until that read has settled (`resumeTaskAction`): it runs there, once.
+ * Through that read the menu keeps its Stop enabled and offers no second Resume (`resumePending`).
  */
 export function openWorkControls(anchor, work, { cancelPending = false, canAct = () => true, stopOne = requestStop,
     afterAction = null, withResume = false } = {}) {
     const grouped = workControls(work);
-    const actions = workMenuActions(grouped, { cancelPending, resume: withResume });
+    const actions = workMenuActions(grouped, { cancelPending,
+        resume: withResume && !resumePending(grouped.resume) });
     if (!actions.length) return null;
     const stopAll = (targets, action) => requestStopAll(targets, action, { stopOne });
+    const reconcile = afterAction ? () => afterAction(ACTION_RESUME) : null;
     return openTaskControlMenu(anchor, {
-        actions, pauseTarget: grouped.pause, busy: taskControlBusy(grouped.pause || work?.episode?.task_id), canAct, afterAction,
-        onAction: (action) => (action === ACTION_HURRY ? hurryTaskAction(grouped.hurry)
-            : action === ACTION_RESUME ? resumeTaskAction(grouped.resume)
-                : action === ACTION_FINALIZE ? stopAll([grouped.wrapUp], ACTION_FINALIZE)
-                    : stopAll(action === ACTION_STOP_EARLIER ? grouped.stopEarlier : grouped.stop, ACTION_STOP_NOW)),
+        actions, pauseTarget: grouped.pause, busy: taskControlBusy(grouped.pause || work?.episode?.task_id), canAct,
+        afterAction: afterAction && ((action) => (action === ACTION_RESUME ? undefined : afterAction(action))),
+        onAction: (action) => {
+            const target = actionTarget(grouped, action);
+            if (action === ACTION_HURRY) return hurryTaskAction(target);
+            if (action === ACTION_RESUME) return resumeTaskAction(target, { settle: reconcile });
+            return action === ACTION_FINALIZE ? stopAll([target], action) : stopAll(target, ACTION_STOP_NOW);
+        },
     });
 }

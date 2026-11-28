@@ -18,21 +18,18 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from ouroboros import budget_pause
 from ouroboros.tool_custody import submit_tool_future
-from ouroboros.config import (
-    NESTED_SETTLEMENT_MARGIN_SEC,
-    load_settings,
-)
+from ouroboros.config import NESTED_SETTLEMENT_MARGIN_SEC, load_settings
 from ouroboros.deadline_utils import deadline_clamped_timeout_sec
+from ouroboros.extension_late_result import acknowledge_inline_result, local_finish_call
 from ouroboros.late_tool_results import late_watch_fields, record_call_id
 from ouroboros.observability import new_call_id, persist_call
 from ouroboros.tool_call_log import (
-    CALL_STARTED, CALL_SETTLED, CALL_WAIT_ENDED, HOST_INTERRUPTED, append_call_row, append_failed, claim_settlement,
-    elapsed_ms, invocation_fields, new_invocation, start_log_field, persist_dispatch_source, worker_phrase,
+    CALL_STARTED, CALL_SETTLED, CALL_WAIT_ENDED, append_call_row, append_failed, claim_settlement, elapsed_ms,
+    host_settlement, invocation_fields, new_invocation, start_log_field, persist_dispatch_source, worker_phrase,
     worker_position,
 )
 from ouroboros.tool_capabilities import (
-    FOREGROUND_MUTATIVE_TOOLS, PARALLEL_SAFE_ENQUEUE_TOOLS,
-    READ_ONLY_PARALLEL_TOOLS,
+    FOREGROUND_MUTATIVE_TOOLS, call_segments, legacy_pool_response,
     REVIEWED_MUTATIVE_TOOLS,
     STATEFUL_BROWSER_TOOLS,
     requested_result_view, routing_action_for_tool, completion_control_call, substantive_tool_calls,
@@ -75,6 +72,10 @@ def _emit_live_log(tools: ToolRegistry, payload: Dict[str, Any]) -> None:
     tool_ctx = getattr(tools, "_ctx", None)
     event_queue = getattr(tool_ctx, "event_queue", None)
     enriched = dict(payload)
+    from ouroboros.task_finalization import schedule_report_ctx
+    if enriched.get("tool") == "presence_finish" and schedule_report_ctx(tool_ctx):
+        enriched.pop("args", None)  # the exact call remains in the task's own retained evidence
+        enriched.pop("result_preview", None)
     meta = _tool_task_metadata(tools)
     for key in ("parent_task_id", "root_task_id"):
         if meta.get(key) and not enriched.get(key):
@@ -116,19 +117,15 @@ def _publish_settlement(tools, drive_logs, row):
 
 
 def _settle_host_error(tools, drive_logs, live, invocation, outcome):
-    """Record a submission failure or a failed future through one settlement guard.
-
-    A control that ended the call (Pause, Cancel, a deadline: the exception carries its ``control_reason``;
-    a send fenced by a pause being written names it as ``pausing``) settles as ``interrupted``, never as a host failure."""
+    """Record a submission failure or a failed future through one settlement guard: ``interrupted`` when a control
+    ended the call, else the host's own failure (``tool_call_log.host_settlement``)."""
     try:
         exc = outcome if isinstance(outcome, BaseException) else outcome.exception()
     except BaseException as failure:
         exc = failure
     if exc is not None and claim_settlement(invocation):
-        reason = str(getattr(exc, "control_reason", "") or ("pausing" if getattr(exc, "limit_scope", "") == "pausing" else ""))
         _publish_settlement(tools, drive_logs, {
-            **live, "ts": utc_now_iso(), "type": CALL_SETTLED, "is_error": True,
-            **({"status": HOST_INTERRUPTED, "control_reason": reason} if reason else {"status": "host_error"}),
+            **live, "ts": utc_now_iso(), "type": CALL_SETTLED, "is_error": True, **host_settlement(exc),
             "elapsed_ms": elapsed_ms(invocation),
             "result_preview": f"{type(exc).__name__}: {sanitize_tool_result_for_log(str(exc))[:500]}",
             **start_log_field(invocation),
@@ -258,7 +255,7 @@ def _tc_args(tc: Dict[str, Any]) -> Dict[str, Any]:
         if isinstance(raw, str) and raw.strip():
             parsed = json.loads(raw)
             return parsed if isinstance(parsed, dict) else {}
-    except (ValueError, TypeError, AttributeError):
+    except (ValueError, TypeError, AttributeError, RecursionError):
         pass
     return {}
 
@@ -450,10 +447,8 @@ def _typed_result_metadata(
     outcome classifier and the web client already read, so the
     cutover replaces the PRODUCER of the field, not its consumers.
 
-    The rules below are deliberately NOT text classification and stay here: the
-    untruncated artifact-registration fallback, the plan-review metadata, the
-    process facts, and the
-    skill-publish projection — all keyed on the tool name and on trusted meta.
+    Use producer facts for artifact registration, plan review, process results and
+    skill publication. Only legacy artifact producers need the full result body.
     """
     text = str(result or "")
     if isinstance(tool_result, ToolResult):
@@ -472,10 +467,11 @@ def _typed_result_metadata(
             meta["verification"] = dict(tool_result.meta["verification"])
         if isinstance(tool_result.meta.get("image_attachment"), dict):
             meta["image_attachment"] = dict(tool_result.meta["image_attachment"])
-    # Legacy non-process deliverable fallback reads the FULL result before trace
-    # truncation. Process producers must supply the typed fact below.
+    # Only fall back to legacy text where no producer effect facts apply.
+    facts = meta.get("tool_result_meta", {})
     if (
         fn_name not in _PROCESS_RESULT_TOOLS
+        and not {"artifact_registered", "target_files_changed"}.intersection(facts)
         and not is_error
         and "ARTIFACT_OUTPUTS" in text
     ):
@@ -602,7 +598,7 @@ def _execute_single_tool(
 
     try:
         args = json.loads(tc["function"]["arguments"] or "{}")
-    except (json.JSONDecodeError, ValueError) as e:
+    except (json.JSONDecodeError, ValueError, RecursionError) as e:
         result = f"⚠️ TOOL_ARG_ERROR: Could not parse arguments for '{requested_fn_name}': {e}"
         tool_result = ToolResult(status="error", code="TOOL_ARG_ERROR", text=result)
         result_meta = _typed_result_metadata(fn_name, result, True, tool_result)
@@ -656,7 +652,7 @@ def _execute_single_tool(
 
     consume_last_process_facts()
 
-    tool_ok = True
+    tool_ok, ran_with = True, None
     try:
         from ouroboros.delegate_output import staged_read_delivery_scope
 
@@ -666,7 +662,11 @@ def _execute_single_tool(
             from ouroboros.tools.tool_discovery import with_gateway_schema
             tool_result = with_gateway_schema(tools, fn_name, tool_result)
         from ouroboros.place_guard import with_destination_facts  # a send into another place: its notes beside the act
-        tool_result = tool_result if host_refusal else with_destination_facts(getattr(tools, "_ctx", None), fn_name, args, tool_result)
+        from ouroboros.tools.extension_dispatch import dispatched_descriptor  # read with the publication it ran
+        tool_ctx = getattr(tools, "_ctx", None)
+        ran_with = dispatched_descriptor(tool_ctx, fn_name)
+        tool_result = tool_result if host_refusal else with_destination_facts(
+            tool_ctx, fn_name, args, tool_result, ext_tool=ran_with)
         result = tool_result.text
     except (UsageAccountingError, ModelWaitInterrupted):
         raise
@@ -685,6 +685,9 @@ def _execute_single_tool(
     # the loop holds the dispatcher's typed result and reads it directly).
     is_error = _typed_execution_failure(tool_ok, tool_result)
     result_meta = _typed_result_metadata(fn_name, result, is_error, tool_result)
+    from ouroboros.tool_effects import RETAINED_DECLARATION, retained_declaration
+    if (kept := retained_declaration(ran_with)) is not None:  # readers after the call judge what it ran with
+        result_meta[RETAINED_DECLARATION] = kept
     # R5 (node-runtime sprint): merge the handler's TYPED process facts into
     # the call's result_meta. When a typed publication exists it owns the WHOLE
     # fact family — including the ABSENCE of a member (a typed publication
@@ -748,7 +751,6 @@ def _execute_single_tool(
         # provenance facts — the ABI-9 extension_generation digest included —
         # survive even when persist_call fails.
         "tool_result_meta": result_meta.get("tool_result_meta") or {},
-        "args_ref": (trace_ref.get("manifest_ref") or {}).get("path") if trace_ref else None,
         "result_ref": trace_ref.get("manifest_ref") if trace_ref else None,
     }, correlation, tool_call_id=tool_call_id)
     _publish_settlement(tools, drive_logs, settled_row)
@@ -768,7 +770,7 @@ def _execute_single_tool(
 
 
 class StatefulToolExecutor:
-    """Thread-sticky executor for Playwright/greenlet stateful tools."""
+    """One sticky worker that serializes a task's browser calls in their caller context."""
     def __init__(self):
         self._executor: Optional[ThreadPoolExecutor] = None
 
@@ -953,6 +955,7 @@ def _emit_finished(tools: ToolRegistry, live: Dict[str, Any], result: Dict[str, 
     """The live ``tool_call_finished`` frame of one call (every branch shares it)."""
     result.update(invocation_fields(live))
     result_meta = result.get("result_meta") or {}
+    published = result_meta.get("tool_result_meta") or {}  # a call the host refused a further step reads so live too
     _emit_live_log(tools, {
         **{key: value for key, value in live.items() if key not in {"ts", "timeout_sec", "terminal_wait"}},
         "type": "tool_call_finished",
@@ -962,6 +965,8 @@ def _emit_finished(tools: ToolRegistry, live: Dict[str, Any], result: Dict[str, 
         "status": result_meta.get("status"),
         **_process_fact_fields(result_meta),
         **({"verification": result_meta["verification"]} if "verification" in result_meta else {}),
+        **({"tool_result_meta": {key: published[key] for key in ("refused_step", "control_reason") if key in published}}
+           if published.get("refused_step") is True else {}),
         "result_preview": sanitize_tool_result_for_log(truncate_for_log(result.get("result", ""), 500)),
         **extra,
     })
@@ -1001,7 +1006,7 @@ def _execute_with_timeout(
     invocation["chronicle_lead_rule"] = (view or {}).get("chronicle_lead_rule")
     try:
         arguments = json.loads(tc.get("function", {}).get("arguments") or "{}")
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         arguments = {"raw_arguments": tc.get("function", {}).get("arguments")}
     persist_dispatch_source(_tool_task_metadata(tools), drive_logs, task_id, invocation, fn_name, arguments)
     args_for_log = sanitize_tool_args_for_log(fn_name, _tc_args(tc))
@@ -1108,18 +1113,13 @@ def _retire_stateful_tool(stateful_executor, tool_ctx, future):
             cleanup_browser_handles,
         )
 
-        # CROSS-THREAD INVARIANT (#409): Playwright objects are bound
-        # to the worker thread that created them. This main-thread
-        # path may only DETACH (retire) the generation — never call
-        # close()/stop() here (a cross-thread stop() kills the driver
-        # under the hung worker and turns its dispatcher wait into a
-        # CPU busy-loop). The close is QUEUED on the retiring
-        # executor behind the hung call, so it runs on the owning
-        # worker thread whenever that call settles — including the
-        # already-settled race, where the queued task runs at once on
-        # that same thread (a done-callback would have run HERE, on
-        # the main thread, exactly the cross-thread close this path
-        # exists to prevent).
+        # SETTLEMENT ORDER (#409): this path only DETACHES (retires)
+        # the generation — it never closes here, so a timeout never
+        # preempts the call. The close is QUEUED on the retiring
+        # executor behind the hung call and runs once that call
+        # settles (at once in the already-settled race); it closes on
+        # the generation's own event loop, from whichever thread runs
+        # it. The task's end closes what a call never settled.
         retired_generation, _fresh = _detach_browser(tool_ctx)
         try:
             settlement_target = stateful_executor.submit(
@@ -1135,22 +1135,9 @@ def _retire_stateful_tool(stateful_executor, tool_ctx, future):
     return settlement_target, on_settled
 
 
-_PARALLEL_SAFE_TOOLS: frozenset[str] = READ_ONLY_PARALLEL_TOOLS | PARALLEL_SAFE_ENQUEUE_TOOLS
-
-
-def tool_calls_can_run_parallel(tool_calls: List[Dict[str, Any]]) -> bool:
-    """True when a tool-call round may execute in the shared ThreadPool.
-
-    Read-only-parallel tools plus fire-and-forget enqueue tools
-    (schedule_subagent) qualify; any other tool forces sequential execution.
-    """
-    return (
-        len(tool_calls) > 1
-        and all(
-            str(tc.get("function", {}).get("name") or "").strip() in _PARALLEL_SAFE_TOOLS
-            for tc in tool_calls
-        )
-    )
+def _call_name(tc: Any) -> str:  # tolerant: a malformed call is named "", so it is never inert and runs alone
+    fn = tc.get("function") if isinstance(tc, dict) else None
+    return str(fn.get("name") or "").strip() if isinstance(fn, dict) else ""
 
 
 def handle_tool_calls(
@@ -1179,7 +1166,10 @@ def handle_tool_calls(
     results = execute_tool_calls(tool_calls, tools, drive_logs, task_id, stateful_executor, llm_trace)
     errors = process_tool_results(results, messages, llm_trace, emit_progress, tools=tools,
                                   fit_candidate=fit_candidate, tool_schemas=tool_schemas, project_results=project_results)
-    if substantive_tool_calls(llm_trace.get("tool_calls", [])[initial_count:]):
+    from ouroboros.loop_nudges import observe_handover_work
+    batch = llm_trace.get("tool_calls", [])[initial_count:]
+    observe_handover_work(tools._ctx, llm_trace, batch)
+    if substantive_tool_calls(batch):
         tools._ctx._skill_finalization_injected = False
     return errors
 
@@ -1216,16 +1206,6 @@ def _left_by_control(tools: ToolRegistry, tc: Dict[str, Any], control: BaseExcep
         f"⚠️ TOOL_ERROR ({fn_name}): NOT STARTED: {reason} ended this batch before the handler was entered."))
 
 
-def _sibling_after_control(tools: ToolRegistry, tc: Dict[str, Any], future: Any, control: BaseException) -> Dict[str, Any]:
-    """A parallel call once its pool has settled: the shutdown cancelled only those still queued."""
-    if future.cancelled():
-        return _left_by_control(tools, tc, control, started=False)
-    error = future.exception()
-    if isinstance(error, (UsageAccountingError, ModelWaitInterrupted)):
-        return _left_by_control(tools, tc, error, started=not getattr(error, "invocation_not_started", False))
-    return future.result() if error is None else _unexpected_batch_error(tools, tc, error)
-
-
 def execute_tool_calls(tool_calls: List[Dict[str, Any]], tools: ToolRegistry, drive_logs: pathlib.Path, task_id: str,
                        stateful_executor: StatefulToolExecutor, llm_trace: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Run one batch's effects and return their results; ``process_tool_results`` records them."""
@@ -1251,7 +1231,14 @@ def execute_tool_batch(tool_calls: List[Dict[str, Any]], tools: ToolRegistry, dr
     tools._ctx._request_wire_custom_receipts = ()
     validation_by_id = custom_validation_by_call_id(validation)
 
+    legacy = len(tool_calls) > 1 and legacy_pool_response(  # the old pool's own question, lazy and strict as it was:
+        str(tc.get("function", {}).get("name") or "").strip() for tc in tool_calls)  # a malformed call raises here
+    names = [_call_name(tc) for tc in tool_calls]  # every other response runs in segments
+    from ouroboros.presence_context import keep_first_receipts
+
     def _execute(tc: Dict[str, Any]) -> Dict[str, Any]:
+        if not local_finish_call(tools._ctx, tc):
+            return _batch_error_result(tools, tc, "This letter may be considered locally; it authorizes no tool action.")
         receipt = validation_by_id.get(str(tc.get("id") or ""))
         if receipt is not None and not receipt.allows_execution:
             fn_name = str((tc.get("function") or {}).get("name") or "").strip()
@@ -1272,62 +1259,77 @@ def execute_tool_batch(tool_calls: List[Dict[str, Any]], tools: ToolRegistry, dr
         before = confirmed_delivery_receipts(tools._ctx)
         with extension_call_scope():  # the descriptor the timeout was chosen from is the one dispatched
             timeout = _get_tool_timeout(tools, str(tc["function"]["name"] or "").strip(), _tc_args(tc))
-            from ouroboros.place_reply import note_dispatch
-            note_dispatch(tools._ctx, llm_trace, tc, bound=True)
             result = _execute_with_timeout(tools, tc, drive_logs, timeout, task_id, stateful_executor)
         confirmed = confirmed_delivery_receipts(tools._ctx) - before
         if confirmed and not result.get("is_error"):
             result.setdefault("result_meta", {})["presence_delivery_confirmed"] = sorted(confirmed)
         return result
 
-    can_parallel = tool_calls_can_run_parallel(tool_calls)
-    results: List[Any] = [None] * len(tool_calls)
-    control: Optional[Exception] = None
+    ending = (UsageAccountingError, ModelWaitInterrupted) if legacy else (Exception,)  # what ends the response
+    outcomes: Dict[int, Tuple[bool, Any]] = {}  # index -> (returned, row or exception)
+    entered: set = set()  # a pool item a failed submit queued is cancelled or settled by the shutdown, never left
 
-    if not can_parallel:
-        for idx, tc in enumerate(tool_calls):
-            try:
-                results[idx] = _execute(tc)
-            except Exception as exc:
-                control = exc
-                results[idx] = _left_by_control(tools, tc, exc, started=not getattr(exc, "invocation_not_started", False))
-                break
-    else:
-        max_workers = min(len(tool_calls), 8)
-        executor = ThreadPoolExecutor(max_workers=max_workers)
+    def member(idx: int) -> None:
+        entered.add(idx)
         try:
-            future_to_index = {
-                executor.submit(
-                    contextvars.copy_context().run,
-                    _execute,
-                    tc,
-                ): idx
-                for idx, tc in enumerate(tool_calls)
-            }
-            batch_raised = True
-            for future in as_completed(future_to_index):
-                idx = future_to_index[future]
+            outcomes[idx] = (True, _execute(tool_calls[idx]))
+        except BaseException as exc:  # a sibling's own failure stays its row after a control ended collection
+            outcomes[idx] = (False, exc)
+            raise
+
+    def pool(segment: List[int]) -> Optional[BaseException]:  # at once, at most 8 threads, each in a context copy
+        executor, stopped = ThreadPoolExecutor(max_workers=min(len(segment), 8)), True  # returns the ending surfaced
+        try:
+            futures = []
+            for idx in segment:
                 try:
-                    results[idx] = future.result()
-                except (UsageAccountingError, ModelWaitInterrupted) as exc:
-                    control = exc
-                    break
-                except Exception as exc:
-                    results[idx] = _unexpected_batch_error(tools, tool_calls[idx], exc)
-            else:
-                batch_raised = False
+                    futures.append(executor.submit(contextvars.copy_context().run, member, idx))
+                except RuntimeError:  # no thread to start (a PID-limited container): the rest run alone below
+                    if legacy:
+                        raise
+                    return None
+            for future in as_completed(futures):
+                try:
+                    future.result()
+                except ending as exc:
+                    return exc
+                except Exception:
+                    pass  # a legacy response's row
+            stopped = False
         finally:
             # A batch leaving on an exception (BudgetExceeded) must not strand an
             # already-running wrapper that has not yet registered its inner future
             # with budget-pause quiescence: cancel the queued ones, WAIT for the
             # started ones (each bounded by its own tool timeout) (#1196, Astra #4).
-            executor.shutdown(wait=batch_raised, cancel_futures=True)
-        if control is not None:
-            for future, idx in future_to_index.items():
-                if results[idx] is None:
-                    results[idx] = _sibling_after_control(tools, tool_calls[idx], future, control)
-    if control is not None:  # a sequential batch's remainder was never entered
-        results = [row or _left_by_control(tools, tc, control, started=False) for row, tc in zip(results, tool_calls)]
+            executor.shutdown(wait=stopped, cancel_futures=True)
+        return None
+
+    control: Optional[BaseException] = None
+    for segment in [list(range(len(tool_calls)))] if legacy else call_segments(names):
+        surfaced = pool(segment) if len(segment) > 1 else None
+        raised = [i for i in segment if not outcomes.get(i, (True,))[0] and isinstance(outcomes[i][1], ending)]
+        for idx in [] if raised else [idx for idx in segment if idx not in entered]:  # alone, in order, here
+            try:
+                member(idx)
+            except Exception:
+                raised = [idx]
+                break
+        if len(segment) > 1 and not legacy:  # a send two overlapping windows saw rides the first of their rows
+            keep_first_receipts([outcomes[i][1] for i in segment if outcomes.get(i, (False,))[0]])
+        if raised:  # the legacy pool: what its collector surfaced; a group: the smallest request index raised
+            control = surfaced if legacy else outcomes[raised[0]][1]
+            break
+    results: List[Any] = []
+    for idx, tc in enumerate(tool_calls):
+        returned, value = outcomes.get(idx, (False, None))
+        if returned:
+            results.append(value)
+        elif value is None:  # never entered: only a control can have left it
+            results.append(_left_by_control(tools, tc, control, started=False))
+        elif isinstance(value, ending):
+            results.append(_left_by_control(tools, tc, value, started=not getattr(value, "invocation_not_started", False)))
+        else:
+            results.append(_unexpected_batch_error(tools, tc, value))
     return results, control
 
 
@@ -1490,8 +1492,7 @@ def process_tool_results(
             from ouroboros.delegate_output import acknowledge_staged_output_delivery
 
             acknowledge_staged_output_delivery(ctx, exec_result, view)
-        fn_name = exec_result["fn_name"]
-        is_error = exec_result["is_error"]
+        fn_name, is_error = exec_result["fn_name"], exec_result["is_error"]
 
         if is_error:
             error_count += 1
@@ -1501,9 +1502,9 @@ def process_tool_results(
         result_source_ref = view.get("result_source_ref") if isinstance(view.get("result_source_ref"), dict) else {}
         typed = exec_result.get("tool_result")
         producer_ref = exec_result.get("producer_source_ref") or {}
+        from ouroboros.context_assembly_trace import note_contribution
         truncated_result = with_producer_source(exec_result, truncated_result)
         shown_result = with_delivery_note(exec_result, truncated_result)
-
         messages.append({
             "role": "tool",
             "tool_call_id": exec_result["tool_call_id"],
@@ -1512,6 +1513,9 @@ def process_tool_results(
                 exec_result, shown_result, facts=typed_result_facts(exec_result),
                 source_ref=result_source_ref),
         })
+        note_contribution(ctx, messages[-1], 'result_selection', form=(
+            'partial_retained' if result_partial and result_source_ref else 'partial_unavailable' if result_partial else 'selected_result'))
+        acknowledge_inline_result(ctx, typed, view)
         published = (exec_result.get("result_meta") or {}).get("tool_result_meta") or {}
         if ctx is not None and published.get("sleep_question_notice") and not (is_error or result_partial):
             from ouroboros.model_sleep import acknowledge_question_delivery

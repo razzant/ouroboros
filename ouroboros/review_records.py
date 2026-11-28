@@ -28,6 +28,21 @@ AUTHOR_ACTION_VALUES = frozenset({"finish", "stop"})
 RECORDED_REVIEW_AUTHORITY = "advisory"
 
 
+def reported_review_cost(usage: Mapping[str, Any], headers: Mapping[str, Any] | None = None) -> float | None:
+    """Measured-only review receipts; raw usage keeps estimates and known subtotals."""
+    from ouroboros._usage_response import provider_cost_value
+
+    if usage.get("cost_final") is False or any(usage.get(key) is True for key in (
+        "cost_estimated", "cost_partial", "cost_invalid",
+    )):
+        return None
+    for key in ("cost", "total_cost"):
+        if key in usage:  # explicit unknown outranks an older carrier
+            return provider_cost_value(usage[key])
+    return next((provider_cost_value(value) for key, value in (headers or {}).items()
+                 if key.lower() == "x-openrouter-cost"), None)
+
+
 def build_author_disposition(
     *,
     disposition: str,
@@ -231,8 +246,10 @@ def apply_review_model_override(slot: Any, overrides: Dict[str, dict], *, slot_i
     remains native, and an agent-session row never becomes a raw model call.
     Settings and the original row are untouched; empty profile means Auto.
     """
+    from ouroboros.model_slots import reviewer_model_role
+
     identity = slot_id or str(getattr(slot, "slot_id", "") or "")
-    value = overrides.get(f"reviewer:{identity}")
+    value = overrides.get(reviewer_model_role(identity, getattr(slot, "subagent_id", "")))
     route = getattr(slot, "kind", getattr(slot, "route", ""))
     if not value or str(getattr(route, "value", route)) == "agent_session":
         return slot
@@ -289,6 +306,12 @@ class ReviewSlot:
     # agent_session rows only: the catalog row's remote engine connection (``route.engine``, ``remote_engines``);
     # '' = the owned engine (or the domain's). Execution starts the seat there, never locally in its place.
     engine: str = ""
+
+    @property
+    def model_role(self) -> str:
+        from ouroboros.model_slots import reviewer_model_role
+
+        return reviewer_model_role(self.slot_id, self.subagent_id)
 
     @property
     def native_retrieval(self) -> bool:

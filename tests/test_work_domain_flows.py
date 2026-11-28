@@ -27,9 +27,11 @@ import zipfile
 import pytest
 
 from ouroboros import work_domain
-from tests.test_execution_domain import _registry, attached, section
+from tests.test_execution_domain import _registry, attached, posix_host, section
 from tests.test_execution_domain import env as env  # fixture
 from tests.test_work_domain import _git, _managed, _work_repo, service_effects_on
+
+pytestmark = posix_host  # every flow runs under a policy naming ``execution``
 
 
 def _records(env):
@@ -159,6 +161,60 @@ def test_code_queries_keep_unsettled_work_distinct_from_missing_source(env, monk
     assert result.status == "error" and result.meta.get("backend_settled") is False, result
     assert result.meta.get("operation_outcome") != "completed_no_effect", result
     assert error.result is observed
+
+
+def test_a_work_domain_deadline_without_a_confirmed_end_reaches_query_code_with_what_arrived(env, monkeypatch):
+    """The real deadline path of ``run_in_work`` (fake container, real processes): when the container does not
+    confirm the group ended, the error carries the same ``CompletedProcess`` shape every other writer gives, with
+    the bytes that arrived before the kill and an unknown exit (never the host's kill code, never zero), and
+    query_code publishes it as an unsettled error instead of crashing on a ``TimeoutExpired``."""
+    from ouroboros import execution_domain
+
+    _managed(env, monkeypatch)
+    repo = _work_repo(env.work / "app", {"leaf.py": "def ping(): return 1\n"})
+    registry = _registry(env, repo)
+    real_settle, unconfirmed, pending, raised = execution_domain.AttachedLaunch.settle, [False], [], []
+
+    def settle(launch):
+        if not unconfirmed[0]:
+            return real_settle(launch)
+        pending.append(launch)
+        return False
+
+    original_run = work_domain.run
+
+    def run(cmd, **kwargs):
+        if list(cmd[:2]) != ["git", "rev-parse"]:
+            return original_run(cmd, **kwargs)
+        unconfirmed[0] = True
+        try:
+            return original_run(["sh", "-c", "printf 'PARTIAL SOURCE'; printf 'PARTIAL DIAGNOSTIC' >&2; exec sleep 30"],
+                                cwd=kwargs.get("cwd") or str(repo), capture_output=True, timeout=1)
+        except work_domain.WorkDomainUnsettled as exc:
+            raised.append(exc)
+            raise
+        finally:
+            unconfirmed[0] = False
+
+    monkeypatch.setattr(execution_domain.AttachedLaunch, "settle", settle)
+    monkeypatch.setattr(work_domain, "run", run)
+    try:
+        result = registry.execute_result("query_code", {"op": "symbols", "path": "leaf.py"})
+        assert raised, "the deadline path must actually run"
+        observed = raised[0].result
+        assert isinstance(observed, subprocess.CompletedProcess) and observed.returncode is None
+        assert observed.backend_settled is False and observed.timed_out is True
+        assert observed.stdout == b"PARTIAL SOURCE" and observed.stderr == b"PARTIAL DIAGNOSTIC"
+        assert isinstance(raised[0].__cause__, subprocess.TimeoutExpired)
+        answer = result.text
+        assert "timed out without the container confirming" in answer, answer
+        assert "exit_code=unknown" in answer and "PARTIAL SOURCE" in answer and "PARTIAL DIAGNOSTIC" in answer, answer
+        assert result.status == "error" and result.meta.get("backend_settled") is False, result
+        # The registry's invocation drive owns these records, not fake_docker's standalone data root.
+        assert pending and all(launch.record is not None and launch.record.is_file() for launch in pending)
+    finally:
+        for launch in pending:
+            assert real_settle(launch), "restore the bounded cleanup after the simulated unconfirmed read"
 
 
 def test_a_workspace_at_the_mapping_root_lists_reads_searches_and_captures(env, monkeypatch):
@@ -333,12 +389,16 @@ def test_staged_inputs_are_held_by_their_task_and_retired_with_it(env, monkeypat
             registry._ctx, invocation, [{"root": "active_workspace", "path": name}])
         folder = pathlib.Path(inputs.selected[0]["local"]).parents[3]
         record = json.loads((drive / "session_scratch_owners" / f"inputs-{invocation}" / "scratch.json").read_text())
-        assert folder.parent == staging / "scratch" and record["path"] == str(folder), (folder, record)
+        assert folder.name == "w" and folder.parent.parent == staging / "scratch" and record["path"] == str(folder.parent), (folder, record)
         folders.append(folder)
     (folders[1] / RETENTION_MARKER).write_text("the producer kept these inputs\n", encoding="utf-8")
     retained = session_scratch.release_session_scratch(drive)
     assert not folders[0].exists() and folders[1].exists()
-    assert [row["path"] for row in retained] == [str(folders[1])] and "kept these inputs" in retained[0]["example"]
+    assert [row["path"] for row in retained] == [str(folders[1].parent)] and "kept these inputs" in retained[0]["example"]
+    from tests._shared import retire_synthetic_retention
+
+    assert retire_synthetic_retention(folders[1], "the producer kept these inputs")
+    assert session_scratch.release_session_scratch(drive) == [] and not folders[1].parent.exists()
 
 
 @pytest.mark.parametrize("administered", [False, True])
@@ -347,13 +407,14 @@ def test_a_native_payload_run_drafts_in_its_work_copy_and_returns_for_the_servic
         env, monkeypatch, administered, edit_executable):
     """The actual start builds the snapshot in W, where the session drafts. Capture returns data; applying to an
     administered live package refuses without losing the draft. An unpinned payload still applies normally."""
-    from ouroboros import delegate_custody as custody, execution_domain
-    from ouroboros.tools.delegate_integration import payload_content_hash
+    from ouroboros import delegate_custody as custody
+    from ouroboros import execution_domain
     from ouroboros.subagent_worktrees import find_execution_snapshot
     from ouroboros.tools.delegate import _capture_terminal_patch
+    from ouroboros.tools.delegate_integration import payload_content_hash
     from ouroboros.tools.subagent_integration import _integrate_delegated_patch
-    from tests.test_delegated_skill_payload import _payload_ctx, _seed_skill, _exact_payload_start, _StartStub
-    from tests.test_execution_domain import section, work_ref, STORE
+    from tests.test_delegated_skill_payload import _exact_payload_start, _payload_ctx, _seed_skill, _StartStub
+    from tests.test_execution_domain import STORE, section, work_ref
 
     staging = env.work / "staging"
     _managed(env, monkeypatch, staging_root=str(staging))
@@ -743,3 +804,61 @@ def test_a_results_material_is_read_and_kept_through_the_work_domain(env, monkey
     monkeypatch.setenv("PATH", str(env.root / "no-cli"))  # nothing can ask the container now: no evidence of absence
     asked = {item["path"]: item for item in produced_material(ctx)["files"]}[str(repo / "out" / "result.txt")]
     assert asked["sha256"] == "unreadable (FileNotFoundError)" and "retained_gap" in asked, asked
+
+
+def test_a_browser_file_intake_reads_a_work_file_as_read_file_does_never_through_a_service_path(env, monkeypatch):
+    """``mcp_browser_guard`` file intake over a managed workspace, with its real consumers (``read_admission``, the
+    session's task store): a direct work file arrives through the confined descent, and a folder the employee made a
+    link to a service folder is the work domain's own read (``read_in_work``), never the service file the same
+    spelling reaches when the service opens it. Admission is lexical for a work path, so the reader is what decides.
+    The mocked ``cat`` is the namespace boundary a real container gives; the service opens nothing there by name."""
+    from ouroboros import mcp_browser_guard
+    from ouroboros.artifacts import task_artifact_dir_path
+    from tests.test_mcp_browser_guard import _ask
+
+    _managed(env, monkeypatch)
+    repo = _work_repo(env.work / "app", {"upload/direct.bin": "placeholder\n"})
+    direct = b"\x00WORK BYTES\xff\r\n"
+    work_domain.write_file(repo / "upload" / "direct.bin", direct)
+    service = env.root / "service-only"
+    service.mkdir()
+    (service / "secret.bin").write_bytes(b"SERVICE SENTINEL")
+    (repo / "linked").symlink_to(service, target_is_directory=True)
+    assert (repo / "linked" / "secret.bin").read_bytes() == b"SERVICE SENTINEL"  # what a service open would read
+    ctx = _registry(env, repo)._ctx
+    view, asked, original = b"THE WORK DOMAIN'S VIEW\n", [], work_domain.run_in_work
+
+    def run_in_work(argv, **kwargs):  # the container's own read: ``head -c N`` for a bounded one
+        if str(repo / "linked") in str(argv[-1]) and list(argv[:1]) in (["cat"], ["head"]):
+            asked.append(list(map(str, argv)))
+            return subprocess.CompletedProcess(argv, 0, view[:int(argv[2])] if argv[0] == "head" else view, b"")
+        return original(argv, **kwargs)
+
+    monkeypatch.setattr(work_domain, "run_in_work", run_in_work)
+    guard = mcp_browser_guard.BrowserGuard(ctx)
+    try:
+        with service_effects_on(env.work, service, allowed_opens=(str(env.work),)) as seen:
+            answer = _ask(guard, {"action": "file_intake",
+                                  "files": [{"path": "upload/direct.bin"}, {"path": "linked/secret.bin"}]})
+            missing = _ask(guard, {"action": "file_intake", "files": [{"path": "upload/absent.bin"}]})
+            folder = _ask(guard, {"action": "file_intake", "files": [{"path": "upload"}]})
+        assert seen == [], seen
+        assert answer.get("block") == "" and [row["name"] for row in answer["files"]] == ["direct.bin", "secret.bin"], answer
+        store = task_artifact_dir_path(env.root / "drive", ctx.task_id)
+        got = [pathlib.Path(row["path"]).read_bytes() for row in answer["files"]]
+        assert got == [direct, view] and all(pathlib.Path(row["path"]).is_relative_to(store) for row in answer["files"])
+        assert asked and all(argv[-1].endswith("linked/secret.bin") for argv in asked), asked
+        assert asked[0][:3] == ["head", "-c", str(mcp_browser_guard.FILE_INTAKE_BYTES - len(direct) + 1)], asked
+        assert missing == {"block": "BROWSER_FILE_INTAKE_BLOCKED: file 1 of 1 does not exist"}, missing
+        assert folder == {"block": "BROWSER_FILE_INTAKE_BLOCKED: file 1 of 1 is a folder; select each file in it"}, folder
+
+        def unavailable(argv, **kwargs):  # the work domain cannot read it: refused, never the service's bytes
+            return subprocess.CompletedProcess(argv, 1, b"", b"Permission denied")
+
+        monkeypatch.setattr(work_domain, "run_in_work", unavailable)
+        refused = _ask(guard, {"action": "file_intake", "files": [{"path": "linked/secret.bin"}]})
+        assert set(refused) == {"block"} and "file 1 of 1 cannot be read" in refused["block"], refused
+    finally:
+        guard.close()
+    kept = b"".join(path.read_bytes() for path in store.rglob("*") if path.is_file())
+    assert b"SERVICE SENTINEL" not in kept

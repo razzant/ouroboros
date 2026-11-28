@@ -19,6 +19,7 @@ import re
 import threading
 import uuid
 from collections import deque
+import dataclasses
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Deque, Dict, Optional
@@ -119,6 +120,8 @@ class LifecycleJobOptions:
     on_started: Callable[[LifecycleJob], None] | None = None
     on_finished: Callable[[LifecycleJob, Any, BaseException | None], None] | None = None
     presentation: Dict[str, Any] | None = None
+    # A worker's supervisor event queue: the settled job reports MCP-relevant changes to the server there.
+    event_queue: Any = None
 
 
 _lock: Optional[threading.Lock] = None
@@ -235,16 +238,17 @@ def _notify_chat_progress(job: LifecycleJob, phase: str) -> None:
     try:
         from supervisor.message_bus import send_with_budget
 
-        detail = job.error or job.message or job.status
+        from ouroboros.host_notice import phrase
+
         lifecycle = job.to_dict()
         lifecycle["phase"] = str(phase or "")
-        send_with_budget(
-            _effective_chat_id(job),
-            f"Skill {job.kind}: `{job.target}` — {phase}{f' — {detail}' if detail else ''}",
-            is_progress=True,
-            task_id=_chat_task_id(job),
-            progress_meta={"lifecycle": lifecycle},
-            role="system", system_type="skill_lifecycle")
+        said = {"message": job.message} if job.message and not job.error else {}
+        # A failed job's raw error is the notice's detail; the skill's name and its message are never translated.
+        text, notice = phrase(f"skill_{job.kind}_{phase}", f"Skill {job.kind}: `{{target}}` — {phase}"
+                              + (" — {message}" if said else ""), details=job.error, target=job.target, **said)
+        send_with_budget(_effective_chat_id(job), text, is_progress=True, task_id=_chat_task_id(job),
+                         progress_meta={"lifecycle": lifecycle, "notice": notice["notice"]}, role="system",
+                         system_type="skill_lifecycle")
     except Exception:
         return
 
@@ -263,10 +267,13 @@ def _notify_duplicate_pointer(requested: LifecycleJob, existing: LifecycleJob) -
     try:
         from supervisor.message_bus import send_with_budget
 
+        from ouroboros.host_notice import phrase
+
+        text, notice = phrase(f"skill_{existing.kind}_duplicate", f"Skill {existing.kind}: `{{target}}` — already "
+                              f"{existing.status}; progress reports in its original chat.", details=f"job {existing.id}",
+                              target=existing.target)  # the original job's id: its notice's detail and the pointer's field
         send_with_budget(
-            requested_chat,
-            f"Skill {existing.kind}: `{existing.target}` — already {existing.status} "
-            f"(job {existing.id}); progress reports in its original chat.",
+            requested_chat, text,
             is_progress=True,
             # A pointer is an acknowledgement to the duplicate caller, not a
             # scheduled task.  Giving it the synthetic lifecycle id promoted
@@ -285,7 +292,7 @@ def _notify_duplicate_pointer(requested: LifecycleJob, existing: LifecycleJob) -
                 "origin_root_task_id": existing.origin_root_task_id,
                 "presentation_owner_task_id": existing.presentation_owner_task_id,
                 "source": existing.source,
-            }},
+            }, "notice": notice["notice"]},
             role="system", system_type="skill_lifecycle_pointer")
     except Exception:
         return
@@ -501,6 +508,9 @@ async def run_lifecycle_job(
                     opts.progress_target.release()
                 _notify_chat(job)
                 terminal_notified = True
+                from ouroboros.skill_mcp import lifecycle_settled  # the server lists a bound MCP server anew
+
+                lifecycle_settled(job.target, event_queue=opts.event_queue, reason=f"skill_{job.kind}")
     except asyncio.CancelledError:
         job.status = "cancelled"
         job.error = job.error or "CancelledError"
@@ -584,6 +594,12 @@ def run_lifecycle_job_blocking(
             runner,
             log_label=f"blocking {kind} lifecycle operation",
         )
+
+    from ouroboros.model_wait import current_model_wait
+
+    owner = current_model_wait()  # the job's thread starts in a clean context: carry the task loop's queue
+    if owner is not None and owner.event_queue is not None and (options is None or options.event_queue is None):
+        options = dataclasses.replace(options or LifecycleJobOptions(), event_queue=owner.event_queue)
 
     async def _main() -> Any:
         return await run_lifecycle_job(

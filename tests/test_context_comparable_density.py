@@ -105,7 +105,7 @@ def _witness(raw, density=1.56, *, route="route-a", basis=ce.MAIN_DENSITY_BASIS,
 ])
 def test_round_one_uses_only_comparable_same_model_evidence(
         tmp_path, monkeypatch, witness_size, model, basis, observed, expected):
-    plan = _plan(preferred="max", window=1_000_000)
+    plan = _plan(preferred="max", window=900_000)  # admits 891,808: the candidate at 1.56 passes it, at 1.0 fits
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(ce, "_read", lambda root: {"token_density": {
         model: {"pairs": [_witness(witness_size, basis=basis, observed=observed,
@@ -191,6 +191,6 @@ def test_memory_coarsening_uses_the_density_that_measured_the_saving(monkeypatch
     monkeypatch.setattr(context_fit.ContextFitPlan, "reproject_for_route",
                         lambda self, **kw: seen.append(kw) or self)
     ctx = SimpleNamespace(context_fit_plan=plan, active_context_mode="low", messages=plan.messages_for("low"),
-                          tool_schemas=[])
+                          tools=SimpleNamespace(_ctx=SimpleNamespace()), tool_schemas=[])  # a round's registry
     assert not loop_round_limits._coarsen_memory_view(ctx, fit, saving=30_000)
     assert seen[0]["ratio"] == 1.5 and seen[0]["refused_tokens"] == 30_000

@@ -1,9 +1,7 @@
-"""Envelopes a replaceable client needs beside ``contracts.py``: their own module, one owner each.
+"""Replaceable-client envelopes beside ``contracts.py``.
 
-Descriptive TypedDicts, the twin of ``web/modules/client_contract_types.js``: the main
-interface a server generation serves (``StateResponse.served_ui``), the read-only setup
-bootstrap a client renders onboarding from (``GET /api/onboarding/bootstrap``, whose rows
-mirror ``settings_setup_contract``), the settings writers' durable-outcome refusal, the
+These TypedDicts describe the generation's interface (``StateResponse.served_ui``), read-only setup
+(``GET /api/onboarding/bootstrap`` mirrors ``settings_setup_contract``), the settings writers' durable-outcome refusal, the
 auth gate's JSON login, the derived ABI document ``GET /api/contract`` publishes, and the
 bodies of the everyday journey routes (projects, files, places, owner controls, schedules) whose
 handlers check their fields by hand.
@@ -15,7 +13,11 @@ from typing import Any, Dict, List, Optional
 
 from ouroboros.delegate_custody_usage import CostCustody
 from ouroboros.cost_projection import CostPresentation
-from ouroboros.gateway.work_contracts import ChatModelRoute
+from ouroboros.gateway.work_contracts import (  # the owner's model and tier choices live with the routes they name
+    ChatModelChoice, ChatModelRoute, MainBindingConditions, MainChatChoice, OwnerChatModelRequest, OwnerChatModelResponse,
+    OwnerChatProcessingRequest, OwnerChatProcessingResponse,
+    RecipientChecker, RecipientConfirmation, RecipientEngine, RecipientRoute, RecipientsPreview,  # server engines
+)
 
 try:  # Python 3.11+
     from typing import Literal, NotRequired, Required, TypedDict  # type: ignore[attr-defined]
@@ -35,13 +37,29 @@ class ServedUiState(TypedDict):
 class SetupStep(TypedDict):
     id: str
     title: str
+    railTitle: str  # the step's short name in the rail; ``title`` heads the step itself
     railCopy: str
     copy: str
     footer: str
 
 
+class OnboardingSubagentsPreviewResponse(TypedDict):
+    """Read-only canonical actor draft returned to Settings/onboarding."""
+
+    ok: bool
+    model_settings: Dict[str, Any]  # the model setting keys the draft would save
+    available_subagents: Dict[str, Any]
+    computers: NotRequired[Dict[str, Any]]  # comparison only: {new_sessions: str, agents: {subagent_id: str}}
+    processing_preference: NotRequired[str]  # the roster's inherited preference
+    assignments_if_unchanged: NotRequired[Dict[str, str]]  # only where this preview read the saved roster itself
+    known_spend_gaps: List[str]  # what the draft's limits cannot count, as GET /api/settings names it after a save
+    partly_counted_spend: List[Dict[str, str]]  # what they count only under a price condition, the same way: {name, condition}, as SettingsMeta
+    source: str
+    diagnostics: list[Dict[str, Any]]
+
+
 class SetupProviderField(TypedDict):
-    """One credential or endpoint input; ``settingKey`` is the settings key it saves into."""
+    """One credential, endpoint or consent input; ``settingKey`` is the settings key it saves into."""
 
     id: str
     stateKey: str
@@ -111,6 +129,7 @@ class SetupSubscriptionField(TypedDict):
 
 
 class SetupContract(TypedDict):
+    scopedModelCatalogs: NotRequired[bool]
     version: int
     hostMode: Literal["web", "desktop"]
     steps: List[SetupStep]
@@ -152,18 +171,19 @@ class SetupInitialState(TypedDict):
     modelAccounts: Dict[str, Any]
     modelContextWindows: Dict[str, Any]
     processingPreference: str
-    modelProcessingPreferences: Dict[str, Any]
+    modelProcessingPreferences: Dict[str, Any]  # Role tiers; only `.main` may also be `ultrafast`.
     automaticModels: List[str]  # model-slot stateKeys neither the document nor an operator's variable sets
 
 
 class SetupConsciousnessOffer(TypedDict):
-    """``settings_setup_contract.consciousness_offer``: the Summary's optional, unticked Consciousness row."""
+    """``settings_setup_contract.consciousness_offer``: the setup's Consciousness step (its words: ``first_run_words``)."""
 
-    offered: bool  # setup has never completed on this install; a completed setup shows no row
-    enabled: Optional[bool]  # the control as the state shows it; null = unknown
+    offered: bool  # the next boot mints a first state and setup never completed here; else no step (``stepOrder``)
+    enabled: Optional[bool]  # the control as a state shows it; null on an offered step (the switch starts on) or unknown
     autonomy: Literal["observe", "act", "full"]
     dailyUsd: float  # rolling-24h recorded-spend allowance; subscription quota is separate
     maxTasks: int  # how many of its own tasks may run at once; 0 = it starts none
+    words: Dict[str, str]  # gloss, off, on, lead, offAway, onAway, subscriptionCost, door, summaryLead (meaning, choice: older pages)
 
 
 class SetupBootstrap(TypedDict):
@@ -179,22 +199,24 @@ class SetupBootstrap(TypedDict):
     secretPlaceholder: str  # a prefilled credential that is configured holds this marker
     contract: SetupContract
     initialState: SetupInitialState
-    consciousnessOffer: SetupConsciousnessOffer  # display; a ticked row sends the ordinary Start after the save
+    consciousnessOffer: SetupConsciousnessOffer  # display; the switch's position rides the completion request
     deployment: Optional["SettingsDeploymentPolicy"]  # Settings' ``_meta.policy_state.deployment``; null unmanaged
 
 
 class OnboardingBootstrapResponse(TypedDict):
     """``GET /api/onboarding/bootstrap``: a read that writes nothing. ``ready`` is the readiness
-    ``GET /api/onboarding`` answers with 204; setup completes through ``POST /api/onboarding/complete``."""
+    ``GET /api/onboarding`` answers with 204; setup completes through ``POST /api/onboarding/complete``.
+    A boot held for an interrupted Reset instead answers 409 ``reset_interrupted`` and serves no setup."""
 
     ready: bool
     bootstrap: SetupBootstrap
 
 
 class SettingsSaveRequest(TypedDict, total=False):
-    """Open partial settings document; the two control fields are never stored."""
+    """Open partial settings; control fields, including the owner's consent to send to an engine, are never stored."""
     if_unchanged: Dict[str, str]
     unset: List[str]
+    recipient_confirmation: RecipientConfirmation
 
 
 class SettingsChange(TypedDict, total=False):
@@ -271,9 +293,9 @@ class SettingsDeploymentRequirement(TypedDict):
 
 
 class SettingsDeploymentExtensions(TypedDict):
-    """The policy's required extensions and what ordinary work does while one is not running ("" when none is);
-    with an execution domain, ``trusted`` lists the only packages ({name, path, content_hash}) whose code the
-    service runs."""
+    """Required extensions and how ordinary work responds when one is not ready, including when it cannot read a
+    fixed setting (``when_unmet`` is "" with no required extensions). With an execution domain, ``trusted`` lists
+    the only packages ({name, path, content_hash}) whose code the service runs."""
 
     when_unmet: Literal["hold", "warn", ""]
     required: List[SettingsDeploymentRequirement]
@@ -304,6 +326,7 @@ class SettingsWriteRefusal(TypedDict):
     saved: Optional[bool]
     code: NotRequired[str]
     post_commit_failed: NotRequired[str]
+    recipients: NotRequired[RecipientsPreview]  # 409 remote_recipient_unconfirmed / remote_recipient_preview
 
 
 class AuthLoginRequest(TypedDict):
@@ -321,8 +344,7 @@ class AuthLoginResponse(TypedDict):
 
 
 class ContractBody(TypedDict):
-    """One request or response body: its media type and the ``schemas`` names it may take
-    (empty = the shape is not published)."""
+    """One request or response body: its media type and the ``schemas`` it may take (none: unpublished)."""
 
     content_type: str
     schemas: List[str]
@@ -377,7 +399,7 @@ class OwnerRuntimeModeRequest(TypedDict):
     mode: Literal["light", "advanced", "pro", "cyber_pro"]
 
 
-class OwnerContextModeRequest(TypedDict):
+class OwnerContextModeRequest(TypedDict):  # `POST /api/owner/context-mode`.
     """Save the room's context for future actors; existing actors retain theirs."""
 
     mode: Literal["nano", "low", "max"]
@@ -396,34 +418,6 @@ class OwnerSubagentsModeRequest(TypedDict):
     project_id: NotRequired[str]
 
 
-class OwnerChatModelRequest(TypedDict):
-    """A Project follows Main or chooses a model; without project_id this writes Main itself."""
-
-    kind: Literal["main", "model"]
-    model: NotRequired[str]  # kind ``model`` only: the raw route, its source included
-    use_local: NotRequired[bool]  # kind ``model`` only
-    project_id: NotRequired[str]
-
-
-class ChatModelChoice(TypedDict):
-    """A room follows Main or chooses a route; a reference is never the same model pinned."""
-
-    kind: Literal["main", "model"]
-    model: NotRequired[str]  # kind ``model`` only: the raw route, its source included
-    use_local: NotRequired[bool]  # kind ``model`` only
-
-
-class OwnerChatModelResponse(TypedDict):
-    ok: bool
-    project_id: str
-    model_choice: NotRequired[ChatModelChoice]  # Project response
-    previous_model_choice: NotRequired[ChatModelChoice]
-    main_route: NotRequired[ChatModelRoute]  # Main response
-    previous_main_route: NotRequired[ChatModelRoute]
-    account: NotRequired[Literal["kept", "auto", "none"]]
-    window_reset: NotRequired[bool]
-
-
 class OwnerSafetyModeRequest(TypedDict):
     kind: NotRequired[Literal["your_work", "consciousness"]]
     mode: Literal["full", "light", "off"]
@@ -439,8 +433,11 @@ class OwnerSafetyRulesResponse(SettingsReceipt):
 
 
 class OwnerSafetyModelRequest(TypedDict):
+    """An Agents form may include its computer map with the roster; both keys need read tokens."""
+
     settings: Dict[str, Any]
     if_unchanged: NotRequired[Dict[str, str]]
+    recipient_confirmation: NotRequired[RecipientConfirmation]
 
 
 class OwnerSafetyModelResponse(SettingsReceipt):
@@ -519,6 +516,7 @@ class PlaceConnectRequest(TypedDict):
     note: NotRequired[str]
     description: NotRequired[str]
     circle_id: NotRequired[str]
+    contribution_id: NotRequired[str]  # one of the connector's rows (``connectors[].contribution_id``)
 
 
 class PlaceCircleChoice(TypedDict):
@@ -583,11 +581,14 @@ class PlaceReadiness(TypedDict):
     tone: str
 
 
+# A stored alias (`main`, `light`) reads as the model it resolves to now; `local` follows the slot's rule for an
+# inherited or alias route, and a model of the place's own is never local here.
 class PlaceModelRoute(TypedDict):
-    """The model a place thinks with now, and the scope that chose it."""
+    """The model a place thinks with now, the scope that chose it, and whether that route is the local runtime."""
 
     value: str
     layer: Literal["place", "circle", "consciousness"]
+    local: bool
 
 
 class PlaceSummary(TypedDict):
@@ -600,7 +601,7 @@ class PlaceSummary(TypedDict):
     conversation_id: str
     label: str
     state: Literal["active", "silent", "paused"]
-    only_hears: NotRequired[bool]  # derived per read: true while consciousness is off (or Panic) and the place not Paused
+    quiet: NotRequired[Dict[str, str]]  # derived per read: {cause, word, note, door} while a cause keeps it quiet (5A)
     wakes: List[Dict[str, str]]
     notes: List[Dict[str, str]]
     owner_accounts: List[Dict[str, str]]
@@ -618,6 +619,8 @@ class PlaceSummary(TypedDict):
     icon: PlaceIcon
     readiness: PlaceReadiness
     wake_suggestions: List[str]
+    wake_review: NotRequired[Literal["pending", "ambiguous"]]
+    unpublished_signals: NotRequired[List[str]]  # declared signals a save refuses until the connector is on
     facts: NotRequired[List[Any]]
     source: NotRequired[Dict[str, Any]]
     settings: NotRequired[str]
@@ -632,13 +635,31 @@ class PlaceSummary(TypedDict):
     shared_owner_accounts: List[Dict[str, str]]  # confirmed in another place of this bot/app; count here
     circle: Optional[PlaceCircleChoice]
     description: Optional[PlaceDescription]
+    # A linked Ouroboros (connector "ouroboros", peer_links): my human's two stored choices; what is in effect now
+    # beside them, derived on every read ({messages, assignments: true | false | null when the link registry cannot
+    # be read, reason: "" | unlinked | revoked | code_check_pending | paused | not_mine | may_not_start | silent |
+    # panic | unknown}); the host's line stating both; and its link (id, six-digit code and whether it was confirmed
+    # here, when made or revoked, since when the other side no longer knows it); never a key or a hash.
+    peer: NotRequired[Optional[Dict[str, bool]]]
+    peer_effective: NotRequired[Dict[str, Any]]
+    peer_facts: NotRequired[str]
+    link: NotRequired[Optional[Dict[str, Any]]]
+    # The owner's GET /api/places only (place_projection.peer_works): the work this link's letters started here whose
+    # record changed last, not the latest acceptance. {task_id, title, status, phase, from, room_chat_id}: phase
+    # is the stored outcome projection (or paused; empty means unknown), from is the label recorded at acceptance,
+    # and room_chat_id is null without a recorded room. Null when none was accepted, {unknown: true} on an unread store.
+    peer_work: NotRequired[Optional[Dict[str, Any]]]
+    # Likewise only there (place_projection.peer_rooms): while its arrival index lists no room, {room_chat_id,
+    # wrote_at} names the room this side wrote to and its newest message receipt there. Null if a room is listed or
+    # this side has no receipt there; {unknown: true} when history cannot be read now.
+    peer_room: NotRequired[Optional[Dict[str, Any]]]
 
 
 class PlaceDisconnectRequest(TypedDict, total=False):
     expected_revision: int
 
 
-class PlaceRoomSummary(TypedDict):
+class PlaceRoomSummary(TypedDict):  # not a complete remote-provider history
     """One captured local conversation; an unknown open-focus count stays null."""
 
     room_chat_id: int
@@ -682,6 +703,7 @@ class PlaceUpdateRequest(TypedDict, total=False):
     model: str
     confirm_owner_account: PlaceOwnerAccountRequest
     revoke_owner_account: str
+    peer: Dict[str, bool]  # a linked Ouroboros's {mine, may_start}: my human's door only
     circle_id: str  # "" takes it out of its circle
     description: str  # "" clears it
     expected_revision: int
@@ -715,21 +737,19 @@ class ChatUploadDeleteResponse(TypedDict):
 
 
 class ProjectListResponse(TypedDict):
-    """``GET /api/projects``: active and deleting projects, at most 200, newest message first (``last_message_at``);
-    ``?all=1`` lists every one of them. ``?id=<project_id>`` answers that project while active or deleting,
-    ``?chat_id=<n>`` the active project of that room; either answers none otherwise.
-    Rows are the compact projection ``GET /api/state`` also carries: id, name, pinned, chat_id, working_dir,
-    provenance, last_active_at, last_message_at, lifecycle, optional closed, routing_generation, visible_revision,
-    delete_error and has_thread_activity."""
+    """``GET /api/projects``: up to 200 active/deleting projects by newest message (``?all=1``: all).
+    ``?id=`` selects an active/deleting project, ``?chat_id=`` the room's active project; no match returns none.
+    Same compact rows as ``GET /api/state``: id, name, pinned, chat_id, working_dir, provenance, last_active_at,
+    last_message_at, lifecycle, optional closed, routing_generation, visible_revision, delete_error, has_thread_activity."""
 
     projects: List[ProjectEntry]
+    complete: NotRequired[bool]  # ``?all=1`` only: its registry read covered every row; only true proves an absence
+    profile_scope: NotRequired[str]  # the serving generation's frozen data-profile scope, as history's; absent: none
 
 
 class ProjectCreateResponse(TypedDict):
-    """``POST /api/projects``: ``project`` is the full registry row. ``project.created`` is false when
-    the id already existed and no source was named: an idempotent repeat that changes nothing and
-    announces nothing. ``init_git_warnings``/``init_git_skipped`` disclose what an ``init_git``
-    attach snapshot left out."""
+    """``POST /api/projects`` returns the full registry row. Existing id and no source: ``created=false``,
+    no change or announcement. ``init_git_warnings``/``init_git_skipped`` name attach-snapshot omissions."""
 
     project: ProjectEntry
     init_git_warnings: NotRequired[List[Any]]
@@ -749,15 +769,17 @@ class ProjectUpdateResponse(TypedDict):
 
 
 class ProjectFromTaskRequest(TypedDict):
-    """``POST /api/projects/from-task``. The default ``id`` is ``task-<task_id>``: a request naming no
-    other room joins the project the task's work already has. ``project_id`` is an alias of ``id``.
-    Without ``name`` the core names the project, which may wait for one model call."""
+    """``POST /api/projects/from-task``. Leave ``id`` out: the server owns the default destination (``task-<task_id>``,
+    or a bounded id from a long task id; the truncated id older browsers sent without ``name`` reads as it) and a
+    request naming no other room joins the project the task's work already has. Any other ``id`` is kept as sent;
+    ``project_id`` is an alias of ``id``. Without ``name`` a new project needs a proven title or one successful Light
+    call from the captured opening; a refusal leaves the work in Main and its ``error`` is the sentence to show."""
 
     task_id: str
     id: NotRequired[str]
     project_id: NotRequired[str]
     name: NotRequired[str]
-    objective_hint: NotRequired[str]  # the owner's original request, a naming hint
+    objective_hint: NotRequired[str]  # legacy input; ignored for naming
 
 
 class ProjectTaskBinding(TypedDict, total=False):
@@ -770,6 +792,11 @@ class ProjectTaskBinding(TypedDict, total=False):
     source_ref: Dict[str, Any]  # the owner message the task came from
     origin_absent: Any  # present instead of source_ref when no origin message is known
     source_text: str
+    source_projectable: bool
+    source_attachments: List[Dict[str, Any]]
+    source_channel: str
+    source_text_placeholder: bool
+    source_input: Dict[str, str | Dict[str, Any]]  # bound card kind, asker, label and exact submitted content/fields
 
 
 class ProjectFromTaskResponse(TypedDict):
@@ -913,12 +940,16 @@ class ScheduleActionRequest(TypedDict):
     relation: NotRequired[str]
 
 
+# `accept_unknown` returns the opaque IDs of the refusal's `acceptable_unknown`, never reconstructed ones;
+# accepting a delegated start (it needs `reason`) means its external work and costs may continue.
+# `expected_panic_hold_id` comes from `panic_recovery[].panic_hold_id`; a changed or used stop answers 409
+# `panic_selection_changed`.
 class TaskResumeRequest(TypedDict, total=False):
-    """The optional body of ``POST /api/tasks/{task_id}/resume``: the held calls whose outcome is
-    unknown (a refusal's ``acceptable_unknown``) the owner goes on past, and why. Recorded, never re-run."""
+    """Resume one saved task. A Panic group selection sends only the observed hold ID."""
 
     accept_unknown: List[str]
     reason: str
+    expected_panic_hold_id: str
 
 
 class TaskResumeResponse(TypedDict, total=False):
@@ -939,6 +970,7 @@ class TaskResumeResponse(TypedDict, total=False):
     grant_id: str
     grant_generation: int
     paused_duration_sec: float
+    consciousness_resume: Dict[str, float]  # additional_usd (decided at the wake's own allowance grant), available_now_usd (what the total budget leaves of it); observations, not a reservation
     eligible_descendants: List[str]
     held_siblings: List[str]
     rebound_held_siblings: List[str]
@@ -947,6 +979,7 @@ class TaskResumeResponse(TypedDict, total=False):
     # once ``blockers`` (that census) settle, unless a newer Pause, Stop or Panic replaces the wait.
     held: bool
     blockers: List[Dict[str, Any]]
+    accepted_start_risks: List[Dict[str, Any]]
     # The still-closed Pause's census settled without these unreadable rows nothing ties to the task:
     # {"rows": [{"task_id", "reason"}] (at most 20), "count"}; ``message`` words them.
     membership_gaps: Dict[str, Any]
@@ -967,7 +1000,9 @@ __all__ = [
     "SettingsDeploymentPolicy", "SettingsWriteRefusal",
     "AuthLoginRequest", "AuthLoginResponse",
     "ContractBody", "ContractHttpEntry", "ContractWsEntry", "ContractWs", "GatewayContractResponse",
-    "OwnerRuntimeModeRequest", "OwnerContextModeRequest", "OwnerEffortRangeRequest", "OwnerSubagentsModeRequest", "OwnerChatModelRequest", "ChatModelChoice", "ChatModelRoute", "OwnerChatModelResponse", "OwnerSafetyModeRequest", "OwnerSafetyRulesRequest", "OwnerSafetyRulesResponse", "OwnerSafetyModelRequest", "OwnerSafetyModelResponse", "OwnerEnabledRequest",
+    "MainBindingConditions", "MainChatChoice",
+    "OwnerRuntimeModeRequest", "OwnerContextModeRequest", "OwnerEffortRangeRequest", "OwnerSubagentsModeRequest", "OwnerChatModelRequest", "ChatModelChoice", "ChatModelRoute", "OwnerChatModelResponse",
+    "RecipientChecker", "RecipientConfirmation", "RecipientEngine", "RecipientRoute", "RecipientsPreview", "OwnerChatProcessingRequest", "OwnerChatProcessingResponse", "OwnerSafetyModeRequest", "OwnerSafetyRulesRequest", "OwnerSafetyRulesResponse", "OwnerSafetyModelRequest", "OwnerSafetyModelResponse", "OwnerEnabledRequest",
     "RecentWake", "RecentWakeCheck", "RecentWakesView",
     "PlaceConnectRequest", "PlaceIcon", "PlaceReadiness", "PlaceModelRoute", "PlaceSummary", "PlaceDisconnectRequest",
     "PlaceOwnerAccountRequest", "PlaceUpdateRequest", "PlaceCircleChoice", "PlaceDescription",

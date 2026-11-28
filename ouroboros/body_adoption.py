@@ -38,7 +38,7 @@ import pathlib
 import shutil
 import subprocess
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros import body_switch
 from ouroboros.utils import append_jsonl, utc_now_iso
@@ -604,6 +604,20 @@ def bound_candidate_file(data_dir: Any, rel_path: str) -> Optional[bytes]:
     return stdout if returncode == 0 else None
 
 
+def candidate_file_state(data_dir: Any, rel_path: str) -> Tuple[str, Optional[bytes]]:
+    """``rel_path`` in a bound adoption's candidate, told apart for a reader that must not guess: ``("none", None)``
+    without a bound adoption, ``("untouched", None)`` when the candidate does not change it (the candidate derives
+    from HEAD, so HEAD's file is the answer), ``("changed", bytes)``, and ``("unknown", None)`` when the candidate
+    removed it or reading it failed (a Git timeout included): no answer may be assumed then."""
+    handoff = read(data_dir)
+    if handoff.get("phase") != "authorized" or not handoff.get("restart_bound"):
+        return "none", None
+    if not any(row.get("path") == rel_path for row in handoff.get("switch") or []):
+        return "untouched", None
+    raw = bound_candidate_file(data_dir, rel_path)
+    return ("changed", raw) if raw is not None else ("unknown", None)
+
+
 def holds_checkout(data_dir: Any, repo_dir: Any) -> bool:
     """This boot inherits an adoption transition of THIS checkout: the generic bootstrap reset must not run.
 
@@ -869,9 +883,16 @@ def settle_on_boot(data_dir: Any, repo_dir: Any, *, supervisor_ready: bool) -> D
         from supervisor.state import load_state
 
         owner_chat = int((load_state() or {}).get("owner_chat_id") or 0)
-        if owner_chat:  # a handoff that names no task stays a runtime fact
-            send_with_budget(owner_chat, f"🧬 Body adoption: {result['note']}", role="system",
-                             system_type="restart_notice")
+        if owner_chat:  # a handoff that names no task stays a runtime fact; its commits are the notice's details
+            from ouroboros.host_notice import fields
+
+            said = {"adopted": "A change Ouroboros prepared for its own code is now running.",
+                    "superseded": "A change Ouroboros adopted for its own code was replaced by a later checkout.",
+                    "not_applied": "A change Ouroboros prepared for its own code was not applied; the running code is unchanged."}
+            send_with_budget(owner_chat, said.get(str(result.get("outcome") or ""),
+                                                  "A change Ouroboros prepared for its own code is not confirmed yet."),
+                             progress_meta=fields(f"body_adoption_{result.get('outcome') or 'unconfirmed'}",
+                                                  details=result["note"]), role="system", system_type="restart_notice")
 
     for applies, step in ((result.get("outcome") == "adopted", record_and_push), (bool(result.get("note")), notify)):
         if applies:

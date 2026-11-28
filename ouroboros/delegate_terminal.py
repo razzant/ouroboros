@@ -200,6 +200,7 @@ def _audit_task_custody(drive_root: Any, mine: str, result: Dict[str, Any], *,
                 {"run_id": str(row.run_id), "state": str(row.terminal_state),
                  "model": str(row.model), "profile_id": str(row.profile_id),
                  "selected_subagent_id": str(row.selected_subagent_id),
+                 **{key: row.request_event[key] for key in ("held_heads", "named_notes") if row.request_event.get(key)},
                  **_answer_locators(drive_root, row)}
                 for row in state.values()
                 if row.task_id == mine and not row.review_owned
@@ -245,6 +246,8 @@ def _answer_locators(drive_root: Any, row: Any) -> Dict[str, Any]:
     complete as an observation, never proof that the whole output was collected. A row
     that recorded none of them adds no key, so its stored receipt stays byte-identical.
     """
+    from ouroboros.delegate_output import recorded_engine_locator, staged_output_address
+
     facts: Dict[str, Any] = {}
     if row.terminal_source:
         facts["terminal_observation"] = {
@@ -255,11 +258,9 @@ def _answer_locators(drive_root: Any, row: Any) -> Dict[str, Any]:
                 "task_id": str(row.task_id),
                 "delegated_output_sha256": str(row.terminal_source.get("sha256") or "")}},
         }
-    if row.engine_locator:
-        facts["engine_locator"] = dict(row.engine_locator)
+    if locator := recorded_engine_locator(row):
+        facts["engine_locator"] = dict(locator)
     if row.output_source and row.output_artifact:
-        from ouroboros.delegate_output import staged_output_address
-
         address = staged_output_address(drive_root, row)
         facts["staged_output"] = {
             **dict(row.output_source), "complete": bool(row.output_complete),
@@ -942,6 +943,7 @@ __all__ = [
 def _ack_current_receipts(root, tid, snapshot):
     from ouroboros import store
     from ouroboros.delegate_custody_current import _decode
+    from ouroboros.delegate_resume import retain_start_receipt
     from ouroboros.task_results import require_writable_task_result_schema
     # One transaction over the result row and its closing receipts: a new debt cannot be
     # removed while the result still shows the old row.
@@ -954,8 +956,12 @@ def _ack_current_receipts(root, tid, snapshot):
         facts = txn.get_row("delegated_runs", tid)
         if facts is None:
             return
-        held = {rid: raw for rid, raw in facts.get("closed_runs", {}).items()
+        closed = facts.get("closed_runs", {})
+        held = {rid: raw for rid, raw in closed.items()
                 if rid not in state or vars(_decode(raw)) != vars(state[rid])}
+        for rid in closed.keys() - held.keys():
+            if retain_start_receipt(txn, state[rid], tid, row):
+                held[rid] = closed[rid]
         if not held and not row.get("delegated_runs_unreconciled") and not facts.get("cost_revision"):
             txn.delete_row("delegated_runs", tid)
         elif {**facts, "closed_runs": held} != facts:  # an unchanged retained debt writes nothing

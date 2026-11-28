@@ -19,9 +19,13 @@ import {
     hurryRequestId,
     isRootTaskRow,
     pauseTaskAction,
+    requestHurry,
+    requestStop,
+    resumeEligible,
     resumeTaskAction,
     stopPolicyFor,
     taskControlActions,
+    taskControlBusy,
     taskControlTriggerLabel,
 } from '../modules/task_control_menu.js';
 import { ownerHurryProjection, summarizeChatLiveEvent, taskSoftStopPending } from '../modules/log_events.js';
@@ -113,7 +117,7 @@ test('Resume retires an unconfirmed Pause id, but a refused Resume leaves it ret
 test('tree Resume keeps helpers for selection and source refusals use the server sentence', async () => {
     const seen = [], toast = (text) => seen.push(text);
     await resumeTaskAction('answered', { resume: async () => ({ ok: true, tree_only: true }), toast });
-    assert.equal(seen.pop(), 'Resumed. Ouroboros or you choose which helpers continue.');
+    assert.equal(seen.pop(), 'Resumed. Ouroboros or you choose which subagents continue.');
     const refusal = Object.assign(new Error('pause_source_unreadable'), {
         body: { message: 'Resume refused: Its saved state could not be restored' },
     });
@@ -216,18 +220,65 @@ test('the hurry path never creates a chat bubble in either surface', () => {
 test('Chat and Activity both wire the shared dropdown', () => {
     // Chat cards and the room's Shade open it through work_status.js on their work's controls (a card
     // no work lists keeps the record-aware adapter). Activity still calls the same lower-level dropdown.
-    assert.match(chat, /openCardControls\(/);
-    assert.match(workSrc, /openTaskControlMenu\(/);
-    assert.match(workSrc, /openTaskControls\(/);
     // Exact adapter effects are exercised in test_room_work_review_browser.py;
-    // finding its own function names inside the adapter would prove nothing.
+    // work_portal.test.js presses the real card's commands after a state change, not just their trigger.
     assert.match(activity, /openTaskControlMenu\(/);
     assert.match(activity, /hurryTaskAction\(/);
     assert.match(activity, /requestStop\(/);
     // The trigger renders the shared label on both surfaces; Activity names a single offered action itself.
-    assert.match(chat, /TASK_CONTROL_TRIGGER_LABEL/);
     assert.match(activity, /taskControlTriggerLabel\(/);
     assert.equal(typeof TASK_CONTROL_TRIGGER_LABEL, 'string');
+});
+
+test('a compensated feed scroll keeps an anchored menu; moving or losing its trigger still dismisses it', async (t) => {
+    const { closeTaskControlMenu, openTaskControlMenu } = await import('../modules/task_control_menu.js');
+    const { installDomDouble } = await import('./dom_double.js');
+    const env = installDomDouble();
+    const prior = globalThis.IntersectionObserver;
+    let observed;
+    globalThis.IntersectionObserver = class {
+        constructor(callback) { observed = callback; }
+        observe() {} disconnect() {} takeRecords() { return []; }
+    };
+    t.after(() => { closeTaskControlMenu(); globalThis.IntersectionObserver = prior; env.restore(); });
+    const feed = env.el('div'), other = env.el('div'), anchor = env.el('button');
+    feed.nodeType = other.nodeType = 1;
+    env.doc.body.append(feed, other);
+    feed.append(anchor);
+    const open = () => openTaskControlMenu(anchor, { actions: [ACTION_HURRY, ACTION_STOP_NOW] });
+    const scroll = (target) => {
+        for (const listener of [...env.doc.captures.get('scroll') || []]) listener({ type: 'scroll', target });
+    };
+    let menu = open();
+    feed.scrollTop = 26;  // a late card fact grew above the trigger; the feed restored its place
+    scroll(feed);
+    assert.equal(menu.isConnected, true, 'the same on-screen trigger still owns the open choice');
+    scroll(menu);
+    assert.equal(menu.isConnected, true, 'a constrained menu can scroll inside itself');
+    anchor.rect = { ...anchor.rect, top: 10, bottom: 40 };
+    scroll(other);
+    assert.equal(menu.isConnected, true, 'an unrelated scroller does not own dismissal');
+    scroll(feed);
+    assert.equal(menu.isConnected, false, 'a scroll that moved the trigger dismisses');
+    assert.equal(env.doc.activeElement, anchor);
+    menu = open();
+    anchor.rect = { ...anchor.rect, left: 12, right: 112 };
+    scroll(feed);
+    assert.equal(menu.isConnected, false, 'horizontal movement dismisses too');
+    menu = open();
+    scroll(env.doc);
+    assert.equal(menu.isConnected, false, 'the document keeps its page-level dismissal contract');
+    menu = open();
+    env.doc.defaultView.emit('resize');
+    assert.equal(menu.isConnected, false, 'a changed viewport still dismisses');
+    menu = open();
+    observed([{ target: anchor, isIntersecting: false }]);
+    assert.equal(menu.isConnected, false, 'an off-screen trigger cannot own a menu');
+    menu = open();
+    anchor.remove();
+    observed([{ target: anchor, isIntersecting: true }]);
+    assert.equal(menu.isConnected, false, 'a detached trigger cannot keep the old menu');
+    assert.equal(env.doc.captures.get('scroll').size, 0, 'dismissal releases its listener');
 });
 
 test('a single offered action is the trigger itself: it names the action and a stop asks first', async (t) => {
@@ -281,6 +332,41 @@ test('a single offered action is the trigger itself: it names the action and a s
     assert.ok(openTaskControlMenu(plain, { actions: [ACTION_STOP_NOW], onAction: (a) => done.push(a),
         askConfirm: async () => { throw new Error('no dialog on a menu trigger'); } }));
     assert.deepEqual(done, [ACTION_STOP_NOW], 'nothing runs before an item is chosen');
+});
+
+test('the Stop confirmation of an accepted unbound start says the request, never an immediate end (#3428)', async (t) => {
+    const { closeTaskControlMenu, openTaskControlMenu } = await import('../modules/task_control_menu.js');
+    const { installDomDouble } = await import('./dom_double.js');
+    const env = installDomDouble();
+    const prior = globalThis.IntersectionObserver;
+    globalThis.IntersectionObserver = class { observe() {} disconnect() {} takeRecords() { return []; } };
+    t.after(() => { closeTaskControlMenu(); globalThis.IntersectionObserver = prior; env.restore(); });
+    const settle = () => new Promise((resolve) => setImmediate(resolve));
+    const anchor = env.doc.createElement('button');
+    anchor.dataset.taskControlDirect = '1';
+    env.doc.body.append(anchor);
+    const asked = [];
+    const askConfirm = async (dialog) => { asked.push(dialog); return false; };
+    const open = () => openTaskControlMenu(anchor, { actions: [ACTION_STOP_NOW],
+        onAction: () => { throw new Error('a declined confirm never runs'); }, askConfirm });
+
+    open();
+    await settle();
+    assert.equal(asked.length, 1);
+    assert.equal(asked[0].body, 'It stops at once, with the subagents it started.', 'a bound run keeps its words');
+
+    // The same trigger on a work the server marks with an accepted unbound start (activity.js renders the fact):
+    // no engine run answers it yet, so the confirmation says the recorded request, not an immediate end
+    // (tests/test_settled_tree_run_stop.py: HTTP 202 pending, zero engine cancels while the start is unbound).
+    anchor.dataset.unboundStart = '1';
+    open();
+    await settle();
+    assert.equal(asked.length, 2);
+    assert.equal(asked[1].title, 'Stop this work now?');
+    assert.equal(asked[1].danger, true);
+    assert.equal(asked[1].confirmLabel, TASK_CONTROL_LABELS[ACTION_STOP_NOW]);
+    assert.equal(asked[1].body, 'Stop is requested at once. A subagent whose start was never confirmed may keep '
+        + 'working until it is identified and its stop is confirmed.');
 });
 
 test('the dropdown replaced the old cancel confirm dialogs (dismiss = continue)', () => {
@@ -354,9 +440,9 @@ test('isRootTaskRow mirrors the server lineage rule (task_results.resolve_task_l
 test('Activity marks root rows and hides Pause for a child; Chat cards stay root-only', () => {
     // A compact retry row can omit lineage; its own root-only census identity still counts.
     assert.match(activity, /phases\.has\(ownId\) \|\| isRootTaskRow\(t, ownId\)/);
-    assert.match(activity, /wholeTree: btn\.dataset\.root === '1'/);
-    // Census rows are roots (the census lists root activities only).
-    assert.match(activity, /data-id="\$\{esc\(a\.activity_id \|\| ''\)\}" data-root="1"/);
+    assert.match(activity, /wholeTree: !hasHelperAttempt && btn\.dataset\.root === '1'/,
+        'a confirmed expired helper attempt has no tree to pause, exactly as the SPA census shows');
+    // activity_work_truth.test.js checks the root and target on rendered census and tail-only buttons.
     // A chat card offers the menu only for a root (never a subagent card).
     assert.match(chat, /cancelRunEligibility\(\{\s*groupId: record\.groupId, isSubagent: record\.isSubagent/);
 });
@@ -473,7 +559,7 @@ test('a Resume held only by calls of unknown outcome asks once, then resumes nam
         return { ok: true };
     };
     await resumeTaskAction('root-u', { resume, toast, askOwner: async (dialog) => { asked.push(dialog); return true; } });
-    assert.deepEqual(calls, [null, { accept_unknown: ['op-1'], reason: 'The owner resumed without these results.' }]);
+    assert.deepEqual(calls, [null, { accept_unknown: ['op-1'], reason: 'The owner resumed without this result.' }]);
     assert.equal(asked.length, 1);
     assert.match(asked[0].body, /^It is unknown whether the run_command call of task 96ac2f7c981b4f54 finished/);
     assert.match(asked[0].body, /this call is never run again/);
@@ -492,6 +578,344 @@ test('a Resume held only by calls of unknown outcome asks once, then resumes nam
         toast, askOwner: async () => { throw new Error('a live call is never offered'); } });
     assert.equal(toasts.length, 1);
     assert.match(toasts[0][0], /^Resume refused: .*is in a live worker/);
+});
+
+test('the same confirmation exposes every addressed task and invocation before accepting running and spending risk', async () => {
+    const { renderConfirmDialogDetails } = await import('../modules/confirm_dialog.js');
+    const blockers = Array.from({ length: 7 }, (_, i) => ({
+        kind: 'delegated_run', task_id: `helper-${i}`, invocation_id: `lost-${i}`, run_id: '',
+        state: 'stop_unknown', stop_outcome: 'pending_invocation_unbound',
+        choice_id: `delegate_start:tree/helper-${i}/lost-${i}/tree/fence-id/park-id`,
+    }));
+    blockers.push({ kind: 'tool_handoff', task_id: 'tree', reason: 'local_completion_unknown', operation_id: 'op-8' });
+    const ids = blockers.map(b => b.choice_id || b.operation_id);
+    const calls = [];
+    const resume = async (task, body) => {
+        calls.push(body);
+        if (!body) throw Object.assign(new Error('held'), { status: 409, body: {
+            error: 'owner_pause_effects_unsettled', blockers, acceptable_unknown: ids,
+        } });
+        return { ok: true };
+    };
+    for (const confirmed of [false, true]) {
+        calls.length = 0;
+        await resumeTaskAction('tree', { resume, toast: () => {}, askOwner: async (dialog) => {
+            assert.match(dialog.body, /still be running, changing files or spending money/);
+            assert.match(renderConfirmDialogDetails(dialog.details), /<details[^>]* open>/);
+            assert.doesNotMatch(renderConfirmDialogDetails({ rows: dialog.details.rows }), /<details[^>]* open>/);
+            assert.equal(dialog.details.rows.length, ids.length);
+            dialog.details.rows.forEach(({ label, value }, i) => {
+                assert.ok(label.includes(blockers[i].task_id));
+                if (blockers[i].kind === 'delegated_run') {
+                    assert.equal(value, `Start request ${blockers[i].invocation_id}`);
+                } else assert.ok(value.includes(ids[i]));
+            });
+            return confirmed;
+        } });
+        assert.equal(calls.length, confirmed ? 2 : 1);
+        if (confirmed) {
+            assert.deepEqual(calls[1].accept_unknown, ids);
+            assert.match(calls[1].reason, /spending/);
+        }
+    }
+});
+
+test('a proven read-only earlier request is not said to change files, and its start stays unknown', async () => {
+    const start = { kind: 'delegated_run', task_id: 'helper-old', invocation_id: 'lost-old', run_id: '',
+        state: 'stop_unknown', stop_outcome: 'pending_invocation_unbound', read_only: true,
+        choice_id: 'delegate_start:old-root/helper-old/lost-old/successor/fence-id/' };
+    const bodies = [];
+    const cases = [[start], [start, { ...start, invocation_id: 'lost-2', read_only: undefined,
+        choice_id: 'delegate_start:old-root/helper-old/lost-2/successor/fence-id/' }]];
+    for (const [i, blockers] of cases.entries()) {
+        const resume = async (task, body) => {
+            if (!body) throw Object.assign(new Error('held'), { status: 409, body: {
+                error: 'predecessor_writers_unsettled', blockers, acceptable_unknown: blockers.map(b => b.choice_id) } });
+            return { ok: true };
+        };
+        await resumeTaskAction(`successor-${i}`, { resume, toast: () => {},
+            askOwner: async (dialog) => { bodies.push(dialog.body); return false; } });
+    }
+    assert.match(bodies[0], /earlier request was read-only, without permission to change files; its work may still be running or spending money/);
+    assert.doesNotMatch(bodies[0], /changing files|was started/);
+    assert.match(bodies[1], /still be running, changing files or spending money/, 'one unproven start keeps the warning');
+});
+
+test('the choice to resume past earlier requests is said in the singular for one and the plural for several, with the same warning', async () => {
+    const start = (i) => ({ kind: 'delegated_run', task_id: 'helper', invocation_id: `lost-${i}`, run_id: '',
+        state: 'stop_unknown', stop_outcome: 'pending_invocation_unbound', read_only: true,
+        choice_id: `delegate_start:old-root/helper/lost-${i}/successor///hold` });
+    const asked = [];
+    const sent = [];
+    for (const count of [1, 2]) {
+        const blockers = Array.from({ length: count }, (_, i) => start(i));
+        const resume = async (task, body) => {
+            if (!body) throw Object.assign(new Error('held'), { status: 409, body: {
+                error: 'predecessor_writers_unsettled', blockers, acceptable_unknown: blockers.map((b) => b.choice_id) } });
+            sent.push(body);
+            return { ok: true };
+        };
+        await resumeTaskAction(`counted-${count}`, { resume, toast: () => {},
+            askOwner: async (dialog) => { asked.push(dialog); return true; } });
+    }
+    const [one, many] = asked;
+    assert.equal(one.title, 'Resume without this result?');
+    assert.equal(many.title, 'Resume without these results?');
+    assert.equal(one.details.summary, 'Inspect the request');
+    assert.equal(many.details.summary, 'Inspect all 2 requests');
+    assert.match(one.body, /listed result\? The earlier request was read-only, without permission to change files; its work may still/);
+    assert.match(many.body, /listed results\? The earlier requests were read-only, without permission to change files; their work may still/);
+    assert.match(one.body, /will not send this request again/);
+    assert.match(many.body, /will not send these requests again/);
+    for (const dialog of asked) assert.match(dialog.body, /may still be running or spending money/);
+    assert.match(sent[0].reason, /the listed start may still be working or spending money\.$/);
+    assert.match(sent[1].reason, /the listed starts may still be working or spending money\.$/);
+});
+
+test('a Resume the owner cancels at that choice sends nothing; the next press asks again and Resume anyway sends the ids once', async () => {
+    const choice = 'delegate_start:pred/pred/lost/succ///hold';
+    const start = { kind: 'delegated_run', task_id: 'pred', invocation_id: 'lost', run_id: '', state: 'stop_unknown',
+        stop_outcome: 'pending_invocation_unbound', read_only: true, choice_id: choice };
+    const calls = [];
+    const resume = async (id, body) => {
+        calls.push(body ?? null);
+        if (!body) throw Object.assign(new Error('held'), { status: 409, body: {
+            error: 'predecessor_writers_unsettled', blockers: [start], acceptable_unknown: [choice] } });
+        return { ok: true };
+    };
+    const toasts = [];
+    const toast = (text, kind) => toasts.push([text, kind]);
+    const asked = [];
+    const answer = (confirmed) => async (dialog) => { asked.push(dialog.confirmLabel); return confirmed; };
+
+    await resumeTaskAction('succ-choice', { resume, toast, askOwner: answer(false) });
+    assert.deepEqual(calls, [null], 'Cancel sends nothing beyond the Resume that asked');
+    assert.deepEqual(toasts, [], 'and says nothing: the task stays held');
+    assert.equal(resumeEligible('succ-choice', () => true), true, 'the press ended with its answer: the next one is free');
+
+    await resumeTaskAction('succ-choice', { resume, toast, askOwner: answer(true) });
+    assert.deepEqual(calls.slice(1), [null, { accept_unknown: [choice],
+        reason: 'The owner accepted that the listed start may still be working or spending money.' }]);
+    assert.deepEqual(asked, ['Resume anyway', 'Resume anyway'], 'each press asked for itself');
+    assert.deepEqual(toasts, [['Resuming: the task returns to the queue.', 'info']]);
+});
+
+// The one registry of a task's pending controls (docs/DESIGN.md "Work status": a press is pending until its answer and its
+// reconciling read are in). A Resume door reads `resumeEligible`, so a census older than the press is no leave to send
+// again; a menu reads `taskControlBusy` (a request awaiting its answer), which a Resume only awaiting its read is not.
+test('a Resume keeps its task pending until the read that reconciles it has settled, whatever the answer was', async () => {
+    const unknownOutcome = Object.assign(new Error('x'), { status: 409, body: { error: 'owner_pause_effects_unsettled',
+        blockers: [{ kind: 'tool_handoff', task_id: 'held', tool: 'run_command', reason: 'local_completion_unknown' }],
+        acceptable_unknown: ['op-1'] } });
+    const answers = [
+        ['accepted', async () => ({ ok: true })],
+        ['refused', async () => { throw Object.assign(new Error('replay_unsafe'), { status: 409, body: { message: 'Not safe to replay.' } }); }],
+        ['a network failure', async () => { throw new TypeError('Failed to fetch'); }],
+        ['an unknown acknowledgement', async () => null],
+        ['a declined Resume anyway', async () => { throw unknownOutcome; }],
+    ];
+    for (const [name, answer] of answers) {
+        const id = `pending-${name.replaceAll(' ', '-')}`;
+        const sent = [];
+        const resume = async (task) => { sent.push(task); return answer(); };
+        let reread;
+        const settle = () => new Promise((resolve) => { reread = resolve; });
+        const toast = () => {};
+        const first = resumeTaskAction(id, { resume, toast, askOwner: async () => false, settle });
+        for (let waited = 0; !reread && waited < 50; waited += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+        assert.ok(reread, `${name}: its reconciling read is out`);
+        assert.equal(resumeEligible(id, () => true), false, `${name}: pending while that read is out`);
+        assert.equal(taskControlBusy(id), false, `${name}: but no request is out: a menu stays enabled`);
+        await resumeTaskAction(id, { resume, toast, settle: () => { throw new Error('a pending task reads nothing for a second press'); } });
+        assert.deepEqual(sent, [id], `${name}: a second press of the pending task sends nothing`);
+        reread();
+        await first;
+        assert.equal(resumeEligible(id, () => true), true, `${name}: the pending ends with its read`);
+        assert.equal(resumeEligible(id, () => false), false, `${name}: and still follows the caller's own authority`);
+        assert.equal(await resumeTaskAction(id, { resume: async () => ({ ok: true }), toast }), undefined);
+    }
+});
+
+test('a Resume whose reconciling read fails still releases its task, and the failure reaches the door', async () => {
+    const sent = [];
+    const resume = async (id) => { sent.push(id); return { ok: true }; };
+    await assert.rejects(resumeTaskAction('read-fails', { resume, toast: () => {}, settle: async () => { throw new Error('read lost'); } }),
+        /read lost/);
+    assert.equal(resumeEligible('read-fails', () => true), true, 'a read that ended badly is no lock');
+    await resumeTaskAction('read-fails', { resume, toast: () => {} });
+    assert.deepEqual(sent, ['read-fails', 'read-fails'], 'the owner\'s retry sends');
+});
+
+// Every pending control is a lease its own operation gives back, and only that one. A Stop or a Hurry that ends (a
+// refusal too) must not free the wait of a Resume for its reconciling read: a census read before the Resume's answer
+// would then unlock a second Resume. Stop stays available throughout; nothing forbids it to keep the wait.
+test("a Stop, a Hurry or a second Stop that ends — refused too — frees only its own lease, never a Resume's wait", async (t) => {
+    const prior = globalThis.fetch;
+    t.after(() => { globalThis.fetch = prior; });
+    const posts = [];
+    globalThis.fetch = (url, init) => new Promise((resolve) => { posts.push({ url, method: init.method, resolve }); });
+    const reply = (index, ok = true) => posts[index].resolve({ ok, status: ok ? 200 : 409,
+        json: async () => (ok ? { ok: true } : { error: 'refused by the server' }) });
+    const until = async (ready) => {
+        for (let waited = 0; !ready() && waited < 100; waited += 1) await new Promise((resolve) => setImmediate(resolve));
+        assert.ok(ready());
+    };
+    const id = 'lease-task';
+    let reread;
+    const waiting = resumeTaskAction(id, { resume: async () => ({ ok: true }), toast: () => {},
+        settle: () => new Promise((resolve) => { reread = resolve; }) });
+    await until(() => reread);
+    const state = () => [resumeEligible(id, () => true), taskControlBusy(id)];
+    assert.deepEqual(state(), [false, false], 'a Resume awaiting its read holds the task; no request is out');
+
+    const refused = requestStop(id, 'stop_now');
+    await until(() => posts.length === 1);
+    assert.deepEqual(state(), [false, true], 'a Stop awaiting its answer is a request out');
+    reply(0, false);
+    await assert.rejects(refused, /refused by the server/);
+    assert.deepEqual(state(), [false, false], 'a refused Stop frees nothing of the Resume');
+
+    const accepted = requestStop(id, 'stop_now');
+    await until(() => posts.length === 2);
+    reply(1);
+    assert.equal((await accepted).ok, true);
+    assert.deepEqual(state(), [false, false], 'an accepted Stop frees nothing of the Resume');
+
+    const hurried = requestHurry(id);
+    await until(() => posts.length === 3);
+    assert.match(posts[2].url, /\/hurry$/);
+    reply(2);
+    await hurried;
+    assert.deepEqual(state(), [false, false], 'a Hurry frees nothing of the Resume');
+    const hurryRefused = requestHurry(id);
+    await until(() => posts.length === 4);
+    reply(3, false);
+    await assert.rejects(hurryRefused);
+    assert.deepEqual(state(), [false, false], 'a refused Hurry neither');
+
+    // Two Stops at once (a Wrap up, then its hard escalation): the first to end leaves the second's request out.
+    const soft = requestStop(id, 'finalize');
+    const hard = requestStop(id, 'stop_now');
+    await until(() => posts.length === 6);
+    reply(4);
+    await soft;
+    assert.deepEqual(state(), [false, true], 'the first Stop ended; the second still awaits its answer');
+    reply(5);
+    await hard;
+    assert.deepEqual(state(), [false, false], 'both ended: only the Resume still holds the task');
+
+    const sentAgain = [];
+    await resumeTaskAction(id, { resume: async (task) => { sentAgain.push(task); return { ok: true }; }, toast: () => {} });
+    assert.deepEqual(sentAgain, [], 'throughout, a second Resume of the pending task sent nothing');
+    reread();
+    await waiting;
+    assert.deepEqual(state(), [true, false], 'the Resume\'s read settled: the task is free again');
+});
+
+test("a work menu keeps Stop available while its Resume awaits its read: neither that Stop nor the read's end frees the wait early", async (t) => {
+    const { closeTaskControlMenu } = await import('../modules/task_control_menu.js');
+    const { openWorkControls } = await import('../modules/work_status.js');
+    const { installDomDouble } = await import('./dom_double.js');
+    const env = installDomDouble();
+    const prior = { observer: globalThis.IntersectionObserver, fetch: globalThis.fetch };
+    globalThis.IntersectionObserver = class { observe() {} disconnect() {} takeRecords() { return []; } };
+    const posts = [];
+    globalThis.fetch = (url, init) => new Promise((resolve) => { posts.push({ url, method: init.method, resolve }); });
+    t.after(() => { closeTaskControlMenu(); Object.assign(globalThis, { IntersectionObserver: prior.observer, fetch: prior.fetch }); env.restore(); });
+    const reply = (index, ok = true) => posts[index].resolve({ ok, status: ok ? 200 : 409, json: async () => (ok ? { ok: true } : { error: 'refused' }) });
+    const until = async (ready) => {
+        for (let waited = 0; !ready() && waited < 100; waited += 1) await new Promise((resolve) => setImmediate(resolve));
+        assert.ok(ready());
+    };
+    const anchor = env.doc.createElement('button');
+    env.doc.body.append(anchor);
+    const id = 'held-task';
+    const work = { episode: { task_id: id }, controls: [{ action: 'resume', target: id },
+        { action: 'stop', target: id, scope: 'cascade' }] };
+    const rereads = [];
+    let end;
+    const afterAction = (action) => {
+        rereads.push(action);
+        return action === 'resume' ? new Promise((resolve) => { end = resolve; }) : undefined;
+    };
+    const items = (menu) => menu.querySelectorAll('[data-task-control]').map((item) => [item.dataset.taskControl, item.disabled]);
+    const free = () => resumeEligible(id, () => true);
+
+    const first = openWorkControls(anchor, work, { withResume: true, afterAction });
+    assert.deepEqual(items(first), [['resume', false], ['stop_now', false]]);
+    first.querySelector('[data-task-control="resume"]').click();
+    await until(() => posts.length === 1);
+    assert.match(posts[0].url, /\/resume$/);
+    reply(0);
+    await until(() => end);
+    assert.deepEqual(rereads, ['resume'], "its read is the Resume's own, asked once");
+    assert.deepEqual([free(), taskControlBusy(id)], [false, false], 'the answer is in: the Resume awaits its read, no request is out');
+
+    // Reopened meanwhile: Stop is there and enabled, Resume is not offered again.
+    const again = openWorkControls(anchor, work, { withResume: true, afterAction });
+    assert.deepEqual(items(again), [['stop_now', false]]);
+    again.querySelector('[data-task-control="stop_now"]').click();
+    await until(() => posts.length === 2);
+    assert.match(posts[1].url, /\/cancel$/);
+    assert.deepEqual([free(), taskControlBusy(id)], [false, true], 'the Stop awaits its answer');
+    reply(1, false);  // refused
+    await until(() => !taskControlBusy(id));
+    assert.equal(free(), false, 'a refused Stop frees nothing of the Resume');
+    assert.equal(posts.filter((post) => post.url.endsWith('/resume')).length, 1, 'one Resume POST so far');
+
+    end();  // the Resume's read settles
+    await until(free);
+    const later = openWorkControls(anchor, work, { withResume: true, afterAction });
+    assert.deepEqual(items(later), [['resume', false], ['stop_now', false]], 'the task is free: Resume is offered again');
+    assert.equal(rereads.filter((action) => action === 'resume').length, 1, 'one read for the one Resume');
+});
+
+// Activity's own dispatch (activity.js `afterTaskControl`): a Resume's settle is its bounded state read alone, and the
+// page's schedules/services reads — started beside the confirmation — never enter it. The menu awaits exactly what
+// `afterAction('resume')` returns, so this pins the seam that keeps an unrelated read from prolonging the pending.
+test("Activity's Resume confirmation is its own bounded state read: an independent schedules read never prolongs it", async (t) => {
+    const { closeTaskControlMenu } = await import('../modules/task_control_menu.js');
+    const { openWorkControls } = await import('../modules/work_status.js');
+    const { installDomDouble } = await import('./dom_double.js');
+    const env = installDomDouble();
+    const prior = { observer: globalThis.IntersectionObserver, fetch: globalThis.fetch };
+    globalThis.IntersectionObserver = class { observe() {} disconnect() {} takeRecords() { return []; } };
+    const posts = [];
+    globalThis.fetch = (url, init) => new Promise((resolve) => { posts.push({ url, method: init.method, resolve }); });
+    t.after(() => { closeTaskControlMenu(); Object.assign(globalThis, { IntersectionObserver: prior.observer, fetch: prior.fetch }); env.restore(); });
+    const until = async (ready) => {
+        for (let waited = 0; !ready() && waited < 100; waited += 1) await new Promise((resolve) => setImmediate(resolve));
+        assert.ok(ready());
+    };
+    const anchor = env.doc.createElement('button');
+    env.doc.body.append(anchor);
+    const id = 'act-task';
+    const work = { episode: { task_id: id }, controls: [{ action: 'resume', target: id },
+        { action: 'stop', target: id, scope: 'cascade' }] };
+    const items = (menu) => menu.querySelectorAll('[data-task-control]').map((item) => [item.dataset.taskControl, item.disabled]);
+    const free = () => resumeEligible(id, () => true);
+
+    // A Resume's settle is the bounded state read alone; an independent schedules read stays out the whole time.
+    // afterAction runs only when something is pressed, so the healthy menu below can carry it from the start.
+    let stateRead = null;
+    const afterAction = (action) => (action === 'resume'
+        ? new Promise((resolve) => { stateRead = resolve; })
+        : new Promise(() => {}));  // an unrelated read that never settles: it must not be awaited
+
+    // The healthy control first: free, both offered and enabled.
+    const menu = openWorkControls(anchor, work, { withResume: true, afterAction });
+    assert.deepEqual(items(menu), [['resume', false], ['stop_now', false]], 'nothing pending: Resume and Stop are offered, both enabled');
+    menu.querySelector('[data-task-control="resume"]').click();
+    await until(() => posts.length === 1);
+    assert.match(posts[0].url, /\/resume$/);
+    posts[0].resolve({ ok: true, status: 200, json: async () => ({ ok: true }) });
+    await until(() => stateRead);
+    assert.deepEqual([free(), taskControlBusy(id)], [false, false], 'the answer is in: only its own bounded read is awaited');
+    stateRead();  // the bounded read settles while the independent one is still out
+    await until(free);
+    assert.equal(posts.filter((post) => post.url.endsWith('/resume')).length, 1, 'one Resume POST, one confirmation');
+    const later = openWorkControls(anchor, work, { withResume: true, afterAction });
+    assert.ok(later.querySelector('[data-task-control="resume"]'), 'free again with the independent read still out: Resume is offered');
 });
 
 test('a held model answer receiver is worded by what is known', () => {
@@ -519,7 +943,7 @@ test('an accepted Resume keeps its own words and names the gap its Pause did not
     toasts.length = 0;
     await resumeTaskAction('tree-gap', { resume: async () => ({ ok: true, tree_only: true,
         membership_gaps: { rows: [{ task_id: 'x', reason: 'identity_mismatch' }], count: 1 } }), toast });
-    assert.equal(toasts[0][0], 'Resumed. Ouroboros or you choose which helpers continue.');
+    assert.equal(toasts[0][0], 'Resumed. Ouroboros or you choose which subagents continue.');
     assert.match(toasts[1][0], /^The Pause did not wait for 1 saved task record .* \(x\); whether it belongs here is unknown\.$/);
     toasts.length = 0;
     await resumeTaskAction('plain', { resume: async () => ({ ok: true }), toast });
@@ -532,12 +956,69 @@ test('an accepted Resume keeps its own words and names the gap its Pause did not
     assert.match(membershipGapWords({ count: 3, rows: [] }, 'continue'), /\(…\)/, 'a count without names still counts');
 });
 
+test('a Resume refusal is said in the sentence the server answered with, never its code or a client copy of the words', async () => {
+    const { resumeRefusalWords } = await import('../modules/task_control_menu.js');
+    const refused = (body) => Object.assign(new Error(body.error), { status: 409, body });
+    // The server owns the money refusals' words (`work_stop.resume_outcome`, tested there against the real 409).
+    const message = 'Resume refused: a sentence only the server owns.';
+    for (const error of ['consciousness_allowance_exhausted', 'consciousness_disabled', 'budget_still_exhausted', 'root_hard_cap_exhausted']) {
+        assert.equal(resumeRefusalWords(refused({ error, task_id: 'w', message })), message, error);
+    }
+    const toasts = [];
+    await resumeTaskAction('wake-held', { resume: async () => { throw refused({ error: 'consciousness_disabled', message }); },
+        toast: (...args) => toasts.push(args) });
+    assert.deepEqual(toasts, [[message, 'error']]);
+    // An answer with no sentence keeps the generic failure: the client holds no words of the server's.
+    assert.equal(resumeRefusalWords(refused({ error: 'consciousness_disabled' })), 'Resume refused: consciousness_disabled');
+});
+
+test('a consciousness wake resumed at its daily share says the room its Resume gave it, and only a number says one', async () => {
+    const { resumeAcceptedWords } = await import('../modules/task_control_menu.js');
+    const toasts = [];
+    await resumeTaskAction('wake-held', { resume: async () => ({ ok: true, consciousness_resume: { additional_usd: 4.5 } }),
+        toast: (...args) => toasts.push(args) });
+    assert.deepEqual(toasts, [['Resuming: the task returns to the queue. It may spend up to $4.50 more of the consciousness '
+        + 'allowance.', 'info']]);
+    assert.equal(resumeAcceptedWords({ ok: true, consciousness_resume: { additional_usd: 0 } }),
+        'Resuming: the task returns to the queue. The consciousness allowance gives it nothing more, so it may pause again.');
+    // The total budget is its own limit beside the allowance: what it leaves of the room now is said as an observation.
+    assert.equal(resumeAcceptedWords({ ok: true, consciousness_resume: { additional_usd: 4.5, available_now_usd: 1.25 } }),
+        'Resuming: the task returns to the queue. It may spend up to $4.50 more of the consciousness allowance; '
+        + '$1.25 of it is available now under the total budget.');
+    for (const now of [undefined, null, '1', -1, 4.5]) {  // an older receipt, an unreadable or no narrower value says nothing of it
+        assert.equal(resumeAcceptedWords({ ok: true, consciousness_resume: { additional_usd: 4.5, available_now_usd: now } }),
+            'Resuming: the task returns to the queue. It may spend up to $4.50 more of the consciousness allowance.', String(now));
+    }
+    for (const room of [undefined, null, '4.5', -1, Number.NaN, {}]) {
+        assert.equal(resumeAcceptedWords({ ok: true, consciousness_resume: { additional_usd: room } }),
+            'Resuming: the task returns to the queue.', `${String(room)}: no amount is guessed`);
+    }
+    assert.equal(resumeAcceptedWords({ ok: true }), 'Resuming: the task returns to the queue.');
+});
+
 test('a gap notice keeps all its words beside its close button; the page stack it cuts is a keyboard region', async (t) => {
     const { announceMembershipGap } = await import('../modules/task_control_menu.js');
     const { showToast } = await import('../modules/toast.js');
     const { installDomDouble } = await import('./dom_double.js');
     const env = installDomDouble();
-    t.after(() => env.restore());
+    const observer = globalThis.ResizeObserver;
+    const observers = [];
+    globalThis.ResizeObserver = class {
+        constructor(callback) {
+            this.callback = callback;
+            this.observed = new Set();
+            this.unobserved = [];
+            observers.push(this);
+        }
+        observe(target) { this.observed.add(target); }
+        unobserve(target) {
+            this.observed.delete(target);
+            this.unobserved.push(target);
+        }
+        disconnect() { this.observed.clear(); }
+        trigger() { this.callback(); }
+    };
+    t.after(() => { env.restore(); globalThis.ResizeObserver = observer; });
     const make = env.doc.createElement;
     let cut = true;  // the double has no layout: the stack's measured height is given (the browser lane measures it)
     env.doc.createElement = (tag) => Object.defineProperties(make(tag), {
@@ -547,30 +1028,126 @@ test('a gap notice keeps all its words beside its close button; the page stack i
     const words = announceMembershipGap({ rows, count: 23 }, 'resume');
     const stack = env.doc.getElementById('toast-stack');
     const toast = stack.querySelector('.toast-warn');
+    assert.equal(observers.length, 1, 'the page stack and its notices share one ResizeObserver');
+    assert.ok(observers[0].observed.has(stack) && observers[0].observed.has(toast));
     const [box, close] = toast.children;
-    assert.equal(box.className, 'toast-words');
+    assert.equal(box.className, 'toast-words scroll-fade-y');
     assert.equal(box.textContent, words, 'every name stays in the notice');
     assert.match(words, /\(00-f+, 01-f+, .*, 19-f+, …\); whether they belong here is unknown\.$/);
     assert.ok(!box.hasAttribute('tabindex'), 'the words never scroll on their own: the stack does');
     assert.deepEqual([stack.tabIndex, stack.getAttribute('role'), stack.getAttribute('aria-label')],
         [0, 'region', 'Scrollable notices']);
     assert.equal(close.getAttribute('aria-label'), 'Dismiss notice');
+    // The words a cut column's edge hides carry the shared edge and the column's window; padding the column scrolls
+    // into hides none. The double has no layout, so the places are given: a 40 px window over words 10-310 px down.
+    toast.offsetTop = 0;
+    toast.rect = { left: 0, right: 100, width: 100, top: 0, bottom: 330, height: 330 };
+    box.rect = { left: 0, right: 80, width: 80, top: 10, bottom: 310, height: 300 };
+    const edge = (at) => {
+        stack.scrollTop = at;
+        stack.emit('scroll');
+        return [box.hasAttribute('data-scroll-above'), box.hasAttribute('data-scroll-below'),
+            box.style.getPropertyValue('--toast-view-top'), box.style.getPropertyValue('--toast-view-height')];
+    };
+    assert.deepEqual(edge(0), [false, true, '-10px', '40px'], 'cut at the bottom: the window begins above the words');
+    assert.deepEqual(edge(100), [true, true, '90px', '40px'], 'cut at both edges');
+    assert.deepEqual(edge(290), [true, false, '280px', '40px'], 'cut at the top');
+    assert.deepEqual(edge(320), [false, false, '', ''], 'words wholly out of sight show no edge');
+    box.rect = { ...box.rect, bottom: 30, height: 20 };
+    assert.deepEqual(edge(0), [false, false, '', ''], 'words inside the window show none, though the column scrolls');
+    box.rect = { ...box.rect, bottom: 310, height: 300 };
+    assert.deepEqual(edge(0), [false, true, '-10px', '40px']);
+    // A notice above growing inside a capped column shifts this notice without resizing the stack; the shared
+    // ResizeObserver recomputes --toast-view-top for the shifted words.
+    toast.offsetTop = 20;
+    observers[0].trigger();
+    assert.deepEqual(
+        [box.hasAttribute('data-scroll-above'), box.hasAttribute('data-scroll-below'),
+            box.style.getPropertyValue('--toast-view-top'), box.style.getPropertyValue('--toast-view-height')],
+        [false, true, '-30px', '40px'], 'shifted within the window moves --toast-view-top to the real cut',
+    );
+    toast.offsetTop = 0;
+    observers[0].trigger();
+    assert.deepEqual(
+        [box.hasAttribute('data-scroll-above'), box.hasAttribute('data-scroll-below'),
+            box.style.getPropertyValue('--toast-view-top'), box.style.getPropertyValue('--toast-view-height')],
+        [false, true, '-10px', '40px'],
+    );
+    cut = false;  // released: the next measure clears the edge
+    stack.emit('scroll');
+    assert.deepEqual([box.hasAttribute('data-scroll-above'), box.hasAttribute('data-scroll-below'),
+        box.style.getPropertyValue('--toast-view-top')], [false, false, ''], 'a column that fits fades nothing');
+    cut = true;
+    assert.deepEqual(edge(0), [false, true, '-10px', '40px']);
+    toast.classList.add('is-hiding');  // a notice on its way out is left as it was
+    assert.deepEqual(edge(320), [false, true, '-10px', '40px']);
+    toast.classList.remove('is-hiding');
     cut = false;
     toast.dispose();
+    assert.ok(observers[0].observed.has(stack) && !observers[0].observed.has(toast),
+        'disposing a notice stops observing it while keeping the stack watched');
     assert.ok(!stack.hasAttribute('tabindex') && !stack.hasAttribute('role') && !stack.hasAttribute('aria-label'),
         'once everything fits again the stack is no keyboard stop');
-    const short = showToast('One short notice.', 'warn', { ttl: 0, dismissLabel: 'Dismiss notice' }).children[0];
-    assert.equal(short.className, 'toast-words');
+    const shortNotice = showToast('One short notice.', 'warn', { ttl: 0, dismissLabel: 'Dismiss notice' });
+    const short = shortNotice.children[0];
+    assert.equal(short.className, 'toast-words scroll-fade-y');
     assert.ok(!stack.hasAttribute('tabindex'), 'words that fit make no keyboard stop');
     const plain = showToast('Saved.', 'ok', { ttl: 0 });
     assert.equal(plain.querySelector('.toast-words')?.textContent, 'Saved.');
     assert.equal(plain.querySelector('.toast-dismiss')?.getAttribute('aria-label'), 'Dismiss notice',
         'a non-expiring toast always has a keyboard-reachable close');
-    cut = true;  // a room's stack keeps its own place: never the page's scrolling region
-    const host = env.doc.createElement('div');
-    env.doc.body.append(host);
-    showToast('A room notice.', 'warn', { ttl: 0, dismissLabel: 'Dismiss notice', host });
-    assert.ok(!host.querySelector('.toast-stack--room').hasAttribute('tabindex'));
+    assert.equal(observers.length, 1, 'additional global notices reuse the stack observer');
+    assert.ok(observers[0].observed.has(shortNotice) && observers[0].observed.has(plain));
+    shortNotice.dispose();
+    plain.dispose();
+    plain.dispose();
+    assert.deepEqual(observers[0].unobserved, [toast, shortNotice, plain],
+        'every observed global notice is unobserved once on dispose');
+    assert.deepEqual([...observers[0].observed], [stack], 'only the page stack remains observed');
+    // A notice with no host goes to the page's one stack at the top right.
+    assert.equal(env.doc.body.querySelectorAll('.toast-stack').length, 1);
+});
+
+// The toast's close is a small plain × in its top corner: the quiet icon control, without a plate even on hover, never
+// the shell's round capsule; its place beside one line of words is measured in the browser
+// (tests/test_toast_glide_browser.py). The material is guarded with the other floating objects
+// (tests/test_floating_material_static.py). Rules are read parsed, every rule naming the bare selector, so a later
+// override counts.
+function cssDeclarations(css, selector) {
+    const out = {};
+    for (const [, selectors, body] of css.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+        if (!selectors.split(',').map((part) => part.trim().replace(/\s+/g, ' ')).includes(selector)) continue;
+        for (const decl of body.split(';')) {
+            const at = decl.indexOf(':');
+            if (at > 0) (out[decl.slice(0, at).trim()] ||= []).push(decl.slice(at + 1).trim().replace(/\s+/g, ' '));
+        }
+    }
+    return out;
+}
+
+test('a toast\'s close is the plain corner ×, never a plate; a tone is its words\' ink', async (t) => {
+    const { showToast } = await import('../modules/toast.js');
+    const { installDomDouble } = await import('./dom_double.js');
+    const env = installDomDouble();
+    t.after(() => env.restore?.());
+    const notice = showToast('Some saved history could not be loaded.', 'danger', { ttl: 0, haptic: false,
+        action: { label: 'Retry', run() {} } });
+    const parts = [...notice.children];
+    const close = parts.at(-1);
+    assert.ok(close.classList.contains('toast-dismiss') && close.classList.contains('btn-ghost'));
+    assert.ok(!close.classList.contains('shell-icon-control'), 'the close is no shell capsule');
+    assert.deepEqual(parts.map((node) => ['toast-words', 'toast-action', 'toast-dismiss']
+        .find((name) => node.classList.contains(name))), ['toast-words', 'toast-action', 'toast-dismiss']);
+    const css = readFileSync(new URL('../style.css', import.meta.url), 'utf8');
+    assert.equal(cssDeclarations(css, '.toast > .toast-dismiss')['box-shadow'], undefined);
+    assert.deepEqual(cssDeclarations(css, '.toast > .toast-dismiss:not(:disabled):hover').background, ['transparent'],
+        'no plate on hover either: the ghost control\'s quiet hover fill is taken back');
+    for (const tone of ['.toast-ok', '.toast-danger', '.toast-warn', '.toast-muted']) {
+        const rule = cssDeclarations(css, tone);
+        assert.ok(rule.color, `${tone}: a tone is ink`);
+        assert.equal(Object.keys(rule).some((name) => name.startsWith('border') || name.startsWith('background')), false,
+            `${tone}: a tone is ink, never an edge or a fill`);
+    }
 });
 
 test('two unconfirmed effects are worded in the plural, as on the server', () => {

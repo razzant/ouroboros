@@ -10,15 +10,17 @@ import {
     GENERIC_HARNESS_MARK,
     HARNESS_MARKS,
     META_PART_SEPARATOR,
+    identityPartsHtml,
     executorIdentityMarkup,
     formatCoordinatorProvenance,
-    executorModelText,
     harnessAccountIdentityMarkup,
     harnessIdentityMarkup,
     harnessPresentation,
     joinMetaParts,
     planLabel,
+    sourcePresentation,
 } from '../modules/harness_presentation.js';
+import { executorModelText } from '../modules/executor_card_facts.js';
 import {
     ROUTE_KIND_AGENT_SESSION,
     ROUTE_KIND_API_MODEL,
@@ -31,11 +33,14 @@ const OFFICIAL_PATH_SHA256 = Object.freeze({
     claude: '0442033dcc3824e52ffb0a07849c46becbeeacd75d1287f9081c00510e3bbf84',
     cursor: '85eaa79be69a55d712a4843bf8d65a217d0e5b648177c8e5f2ad67fe9a46d9ad',
     opencode: 'f4f11e1603a4a49ca387925840ed9ebb4505786d6db512225205e076e54b4676',
+    // Google's one-colour Antigravity mark (antigravity-icon__one-color.svg), path bytes as published.
+    agy: 'cbc9e89e57b6ec9d4a155a53e84b722edc8f4ffcf9e33f6765bbd04cbca77422',
 });
 
 test('official Claudexor vector geometry stays exact', () => {
-    assert.deepEqual(Object.keys(HARNESS_MARKS), ['codex', 'claude', 'cursor', 'opencode']);
+    assert.deepEqual(Object.keys(HARNESS_MARKS), ['codex', 'claude', 'cursor', 'opencode', 'agy']);
     assert.equal(HARNESS_MARKS.codex.viewBox, '0 0 256 260');
+    assert.equal(HARNESS_MARKS.agy.viewBox, '0 0 180 180');
     for (const id of ['claude', 'cursor', 'opencode']) {
         assert.equal(HARNESS_MARKS[id].viewBox, '0 0 24 24');
     }
@@ -76,12 +81,14 @@ test('app and standalone onboarding sheets share the mark and long-label contrac
     }
 });
 
-test('unknown and Agy identities use the generic vector with readable escaped text', () => {
+test('Antigravity has its own mark; an unknown identity the generic vector with readable escaped text', () => {
     const agy = harnessPresentation('agy');
     const future = harnessPresentation('future<&"');
-    assert.equal(agy.label, 'Antigravity');
-    assert.equal(agy.generic, true);
-    assert.equal(agy.path, GENERIC_HARNESS_MARK.path);
+    assert.deepEqual([agy.label, agy.generic, agy.known, agy.path], ['Antigravity', false, true, HARNESS_MARKS.agy.path]);
+    // The same model on two programs is two marks; an API key stays the neutral channel.
+    assert.notEqual(harnessPresentation('claude').path, agy.path);
+    assert.match(harnessIdentityMarkup('agy'), /data-harness-identity="agy"[^]*viewBox="0 0 180 180"[^]*>Antigravity<\/span>/);
+    assert.equal(harnessPresentation('api').path, GENERIC_HARNESS_MARK.path);
     assert.equal(future.label, 'future<&"');
     assert.equal(future.known, false);
     assert.equal(future.path, GENERIC_HARNESS_MARK.path);
@@ -105,13 +112,44 @@ test('direct API is a neutral channel presentation, never a harness identity', (
     });
 });
 
+test('a saved subscription source has one visual answer: the record\'s, else its own exact mark entry', () => {
+    // A held descriptor is the record: its label is authoritative and its binding names the program whose mark
+    // presents the source — an explicitly empty one names none, and an unbound source keeps its id as its name.
+    const bound = sourcePresentation('codex', [{ id: 'codex', label: 'Codex Live', credentialHarness: 'codex' }]);
+    assert.deepEqual([bound.label, bound.path, bound.generic], ['Codex Live', HARNESS_MARKS.codex.path, false]);
+    const unbound = sourcePresentation('claude', [{ id: 'claude', credentialHarness: '' }]);
+    assert.deepEqual([unbound.label, unbound.path, unbound.generic], ['claude', GENERIC_HARNESS_MARK.path, true]);
+    // No descriptor held (not read, late, or a read that no longer lists this saved source): the source keeps its
+    // own exact mark entry's name and vector; any other id the neutral mark beside its own name.
+    for (const sources of [[], undefined, [{ id: 'codex', label: 'Codex', credentialHarness: 'codex' }]]) {
+        const claude = sourcePresentation('claude', sources);
+        assert.deepEqual([claude.label, claude.path, claude.known], ['Claude Code', HARNESS_MARKS.claude.path, true],
+            'the saved source stays recognizable beside whatever the read lists');
+        const future = sourcePresentation('future', sources);
+        assert.deepEqual([future.label, future.path, future.generic], ['future', GENERIC_HARNESS_MARK.path, true]);
+    }
+    // The exact key is the whole rule: a case variant or a reserved channel word is a spelling, not a record. It keeps
+    // its own name and the neutral vector, and claims no program, so a consumer drawing the mark from `harnessId`
+    // (model_source_mark.ownSourceMark) cannot re-resolve it into one; a prototype property gains no mark either.
+    assert.equal(sourcePresentation('claude', []).harnessId, 'claude');
+    for (const id of ['CLAUDE', 'Claude', 'native', 'toString', 'constructor']) {
+        const shown = sourcePresentation(id, []);
+        assert.deepEqual([shown.label, shown.path, shown.generic, shown.harnessId],
+            [id, GENERIC_HARNESS_MARK.path, true, ''], `${id} stays itself, unbranded`);
+    }
+    // A bound record with no label of its own keeps the program's own name; one binding another program wears it.
+    assert.equal(sourcePresentation('opaque', [{ id: 'opaque', credentialHarness: 'agy' }]).label, 'Antigravity');
+    assert.equal(sourcePresentation('claude', [{ id: 'claude', label: 'Claude Code', credentialHarness: 'codex' }]).path,
+        HARNESS_MARKS.codex.path);
+});
+
 test('Chat renders the executor evidence chip through the shared identity SSOT', () => {
     const chatSource = readFileSync(new URL('../modules/chat.js', import.meta.url), 'utf8');
     const activitySource = readFileSync(new URL('../modules/chat_activity.js', import.meta.url), 'utf8');
-    const logSource = readFileSync(new URL('../modules/log_events.js', import.meta.url), 'utf8');
+    const logSource = readFileSync(new URL('../modules/executor_card_facts.js', import.meta.url), 'utf8');  // executorChip
     assert.match(chatSource, /renderLiveCardMeta/);
     assert.match(activitySource, /const chip = record\.executorChip;/);
-    assert.match(activitySource, /executorIdentityMarkup\(chip, \{ model \}\)/);
+    assert.match(activitySource, /executorIdentityMarkup\(chip, \{ model: fact \}\)/);
     const identitySource = readFileSync(new URL('../modules/harness_presentation.js', import.meta.url), 'utf8');
     assert.match(identitySource, /harnessIdentityMarkup\(chip\.harness/);
     assert.match(logSource, /harnessPresentation\(harness\)\.label/);
@@ -296,20 +334,30 @@ test('Chat, Logs, onboarding, and the subagent catalog consume the same mark own
         const source = readFileSync(new URL(`../modules/${name}`, import.meta.url), 'utf8');
         assert.match(source, name === 'chat_activity.js' ? /executorIdentityMarkup/ : /harnessIdentityMarkup/, `${name} bypasses harness presentation SSOT`);
     }
-    const events = readFileSync(new URL('../modules/log_events.js', import.meta.url), 'utf8');
-    assert.match(events, /harnessPresentation/);
-    assert.doesNotMatch(events, /HARNESS_CHIP_(?:ICON|NAME)/);
-    assert.doesNotMatch(events, /['"](?:◇|✳|▸|◆)['"]/);
+    const chip = readFileSync(new URL('../modules/executor_card_facts.js', import.meta.url), 'utf8');  // executorChip
+    assert.match(chip, /harnessPresentation/);
+    for (const name of ['log_events.js', 'executor_card_facts.js']) {
+        const events = readFileSync(new URL(`../modules/${name}`, import.meta.url), 'utf8');
+        assert.doesNotMatch(events, /HARNESS_CHIP_(?:ICON|NAME)/, name);
+        assert.doesNotMatch(events, /['"](?:◇|✳|▸|◆)['"]/, name);
+    }
 });
 
 test('#516 the card meta line separates its parts with real text, not a CSS gap', (t) => {
+    // The source identity: a static word is chrome the overlay may translate, the owner's name is
+    // authored, and each separator is one skipped element — never a bare dot looked up as a key.
+    assert.equal(identityPartsHtml([{ kind: 'static', text: 'API' }, { kind: 'authored', text: 'OpenRouter' }]),
+        `<span>API</span><span class="harness-identity-sep" data-i18n-skip>${META_PART_SEPARATOR}</span><span data-i18n-authored>OpenRouter</span>`);
+    assert.equal(identityPartsHtml([{ kind: 'authored', text: 'Antigravity' }, { kind: 'static', text: 'model' }]),
+        `<span data-i18n-authored>Antigravity</span><span class="harness-identity-sep" data-i18n-skip>${META_PART_SEPARATOR}</span><span>model</span>`);
+    assert.equal(identityPartsHtml([]), '');
     // The browser's text serializer, as utils.escapeHtmlText reads it back.
     const priorDocument = globalThis.document;
     globalThis.document = { createElement: () => ({ set textContent(value) {
         this.innerHTML = String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
     } }) };
     t.after(() => { globalThis.document = priorDocument; });
-    const chip = { harness: 'claudexor', label: 'Claudexor', title: 'route', observedModels: ['opus'] };
+    const chip = { harness: 'claudexor', label: 'Claudexor', title: 'route', settledRunModel: 'opus' };
     const markup = executorIdentityMarkup(chip, { model: executorModelText(chip) });
     // The chip and the executor's own model are two parts of one line, and the
     // boundary between them carries the separator itself — a copied line and a
@@ -357,19 +405,16 @@ test('#516 the card meta line separates its parts with real text, not a CSS gap'
     assert.doesNotMatch(executorIdentityMarkup(chip, { model: 'sonnet' }), /Coordinator|inherited|fallback/);
 });
 
-// Requested, observed and unknown executor models never collapse (refined A, 21.10): settled observed models are
-// listed as such, a progress report keeps its source, an unconfirmed model is absent, and no id is renamed.
+// A single confirmed settled model can own the line; a progress report keeps its source.
 test('the executor model fact keeps observed, requested and unknown apart', () => {
     assert.equal(executorModelText(null), '');
-    assert.equal(executorModelText({ harness: 'claude', observedModels: ['claude-opus-5-5[1m]'] }), 'claude-opus-5-5[1m]');
-    assert.equal(executorModelText({ harness: 'codex', observedModels: ['gpt-6-astra', 'gpt-6.1-sol'] }), 'gpt-6-astra, gpt-6.1-sol');
+    assert.equal(executorModelText({ harness: 'claude', settledRunModel: 'claude-opus-5-5[1m]' }), 'claude-opus-5-5[1m]');
     const report = (model, source) => ({ harness: 'cursor', observation: { model, model_source: source } });
     assert.equal(executorModelText(report('cursor-grok-4.6-xhigh-fast', 'observed')), 'cursor-grok-4.6-xhigh-fast');
     assert.equal(executorModelText(report('cursor-grok-4.6-xhigh-fast', 'requested')), 'requested cursor-grok-4.6-xhigh-fast');
     assert.equal(executorModelText(report('cursor-grok', 'inferred')), '', 'an unconfirmed source names no model');
     assert.equal(executorModelText(report('', 'observed')), '');
-    assert.equal(executorModelText(report('openai/gpt-6', 'observed'), (id) => id.split('/').pop()), 'gpt-6',
-        'the caller\'s compactor only drops a provider prefix');
+    assert.equal(executorModelText(report('openai/gpt-6', 'observed')), 'gpt-6', 'the shared compactor only drops a provider prefix');
     assert.equal(executorModelText({ harness: 'codex', label: 'Codex' }), '', 'a dispatch alone proves no model');
 });
 

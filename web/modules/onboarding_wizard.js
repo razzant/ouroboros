@@ -7,27 +7,31 @@ import {
     completionAttemptId,
     completionFailureNotice,
     createAgentsStep,
-    familyLabels,
     onboardingSettingsDraft,
     postCompletion,
     readCompletionAttempt,
 } from './onboarding_agents_step.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
-import { bindLanguageSettings, languageBlockHtml, saveLanguageChoice } from './settings_language.js';
+import { bindLanguageSettings, saveLanguageChoice } from './settings_language.js';
+import { bindScrollFade } from './scroll_fade.js';
 import { installAltMenuSuppression, installDesktopShellLinkInterceptor } from './ui_helpers.js';
-import { createModelRolesEditor, inheritTargetOf, modelRolesHost, modelRoleMap, parseModelSource } from './model_roles.js';
-import { ALLOW_EMPTY_REVIEW_POOL, PACKET_ONLY_POOL_WARNING, availableSubagentsEditorHost, packetOnlyReviewPool, reviewPoolRows, reviewerTickCaption } from './subagents_settings.js';
-import { PROCESSING_PREFERENCE_KEY, MODEL_PROCESSING_PREFERENCES_KEY, processingIntentLabel,
-    configuredApiProviders, apiProviderLabel, compatibleEndpoint, connectionDefaults } from './route_editor_primitives.js';
-import { MODEL_CATALOG_TIMEOUT_MS, mergeModelCatalog, catalogReadState, summarizeReadErrors } from './settings_catalog.js';
+import { createModelRolesEditor, modelRolesHost, modelRoleMap, parseModelSource } from './model_roles.js';
+import { ALLOW_EMPTY_REVIEW_POOL, availableSubagentsEditorHost, reviewPoolRows, reviewerTickCaption } from './subagents_settings.js';
+import { PROCESSING_PREFERENCE_KEY, MODEL_PROCESSING_PREFERENCES_KEY,
+    configuredApiProviders, apiProviderLabel, connectionDefaults, isLocalFilesystemSource, spendGapsWords } from './route_editor_primitives.js';
+import { mergeModelCatalog, catalogReadState, summarizeReadErrors } from './settings_catalog.js';
+import { bindCompatibleModelLoader, createOnboardingCatalog } from './onboarding_catalog.js';
 import { accountRows } from './claudexor_status_store.js';
 import { accountRowFacts } from './harness_accounts.js';
-import { createStarterSkillsRow } from './onboarding_starter_skills.js';
-import { createConsciousnessOffer } from './onboarding_consciousness.js';
+import { sourcePresentation } from './harness_presentation.js';
+import { createStarterSkillsStep, starterDraftHasKey } from './onboarding_starter_skills.js';
+import { createConsciousnessStep } from './onboarding_consciousness.js';
+import { createSummaryStep } from './onboarding_summary.js';
 import { createConnectionsEditor } from './settings_connections.js';
-import { PROVIDER_CARDS, providerSettingsCard } from './settings_provider_cards.js';
+import { PROVIDER_CARDS, createFlatKeyChoices, providerSettingsCard } from './settings_provider_cards.js';
 import { bindSecretInputs, resetSecretReveals } from './settings_secrets.js';
-import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_policy.js';
+import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './settings_policy.js';
+import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
 
 (() => {
         // The served wizard document needs its own menu-key binding.
@@ -91,6 +95,7 @@ import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_poli
         recoveryPrepared: false,
         recoveryMain: '',
         presetFailure: null,
+        assignmentsMoved: false,  // Start was refused: saved agents or engines changed after setup read them
         // The id of the last save whose outcome is unknown (503 `settings_save_timeout`, a lost or
         // unreadable answer): "Check status" reads back exactly that attempt instead of a blind retry
         // (a second write over an unknown first). Any new explicit save replaces it; one refused before
@@ -105,32 +110,71 @@ import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_poli
     let localStatusPollStarted = false;
     let agentsStep = null;
     let modelSources = [];
+    let sourceRead = {};
     let modelCatalog = {};
-    let catalogRequest = null;
+    let rereadRoleCatalogs = false;
     let disposed = false;
     let disposeLanguage = null;
-    let catalogGeneration = 0;
     const stepScrollPositions = new Map();
     // What we proposed, per slot: seeded with the slots no document or operator variable sets (#2969); a slot the
     // owner edits leaves it, and only one still holding it takes a later proposal: saved values and blanks stay.
     const proposedModels = Object.fromEntries((INITIAL_STATE.automaticModels || []).map((key) => [key, INITIAL_STATE[key]]));
     const ours = (key) => key in proposedModels && state[key] === proposedModels[key];
+    const previewed = {};  // what a preview put into a slot: until the owner edits a role, one still holding it is asked again (an updated catalog proposes anew)
+    const asked = (slot) => ours(slot.stateKey) && previewed[slot.stateKey] === state[slot.stateKey];
     let connectionsEditor = null;
     let footerObserver = null;
+    let disposeErrorFade = null;
     let compatibleCatalogs = {};
     const compatibleCard = PROVIDER_CARDS.find((card) => card.kind === 'openai-compatible');
-    const starterSkills = createStarterSkillsRow(); // the Summary's Starter skills row keeps its ticks across renders
-    const consciousness = createConsciousnessOffer(bootstrap.consciousnessOffer, { onChange: () => render() }); // its one Start waits for the confirmed save
-    const modelRoles = createModelRolesEditor({ hostId: 'onboarding-model-roles', onChange: (settings, { slot } = {}) => {
+    // The built-in compatible key's consent is a field of the draft beside its address (the setup contract's `providerFields`).
+    const consentState = PROVIDER_FIELDS.find((entry) => entry.settingKey === compatibleCard.consent?.settingKey)?.stateKey;
+    const starterSkills = createStarterSkillsStep({ offered: STEP_ORDER.includes('skills'), open: () => navigateStep('skills', { restorePosition: true }),
+        keyLabels: Object.fromEntries(PROVIDER_FIELDS.map((field) => [field.settingKey, field.label])),
+        draftHasKey: (key) => starterDraftHasKey(key, state, PROVIDER_FIELDS, bootstrap.secretPlaceholder) });
+    const QUICK = STEP_ORDER.filter((id) => ['consciousness', 'skills', 'summary'].includes(id));  // Review & start's own steps, in order
+    const consciousness = createConsciousnessStep(bootstrap.consciousnessOffer); // its position rides the one completion request
+    const summary = createSummaryStep({ contract: SETUP_CONTRACT, state, consciousness, localSlot, accessLabel: runtimeModeLabel,
+        keyWords: (key) => keyChoices.words(key),
+        reads: () => ({ api: hasApiAccess(), subscription: hasModelSubscription(), local: hasLocalModel(), profile: activeProviderProfile(),
+            connected: modelSources, sources: sourceRead.model_sources || [], draft: draftSettings(), catalog: catalogDraft(),
+            agents: { snapshot: agentsStep?.snapshot, catalogKnown: Boolean(agentsStep?.catalogKnown), seats: agentsStep?.seats }, mainBinding: mainBinding() }) });
+    const supportsScopes = () => SETUP_CONTRACT.scopedModelCatalogs === true;
+    const discovery = createOnboardingCatalog({ draftSettings, providerFields: PROVIDER_FIELDS, supportsScopes,
+        onSources(data) {
+            sourceRead = mergeModelCatalog(sourceRead, data);
+            adoptSources(); refreshSummary();
+        },
+        onFull(data) {
+            adoptModelCatalog(data);
+            if (state.currentStep === 'models') refreshShownCatalogs();
+            else rereadRoleCatalogs = true;
+            refreshSummary();
+        },
+        onReset() {
+            modelRoles.resetCatalogs(); agentsStep?.resetCatalogs(); compatibleCatalogs = {};
+            modelCatalog = {};
+        }, changed: syncCurrentStepActionState });
+    const modelRoles = createModelRolesEditor({ hostId: 'onboarding-model-roles', localSlot,
+        supportsScopes, legacyCatalog: () => modelCatalog, readApiCatalog: discovery.readApi, apiCatalogAllowed: discovery.allowed, onChange: (settings, { slot } = {}) => {
         delete proposedModels[MODEL_SLOTS.find((entry) => entry.slot === slot)?.stateKey];  // edited: the owner's now
         adoptModelSettings(settings);
         state.modelsDirty = true;
         markStepEdited();
     } });
 
+    // A built-in key's choice (OpenAI's API) stands under its field and joins the draft (settings_provider_cards.js).
+    const keyChoices = createFlatKeyChoices({ state, initial: INITIAL_STATE, providerFields: PROVIDER_FIELDS, onChange: () => markStepEdited(),
+        held: (kind, key) => checkerUses(bootstrap.deployment, kind) || checkerReads(bootstrap.deployment, key) });
     function draftSettings() {
-        return onboardingSettingsDraft({ state, providerFields: PROVIDER_FIELDS,
-            budgetFields: BUDGET_FIELDS, modelSlots: MODEL_SLOTS, trim });
+        return { ...onboardingSettingsDraft({ state, providerFields: PROVIDER_FIELDS,
+            budgetFields: BUDGET_FIELDS, modelSlots: MODEL_SLOTS, trim }), ...keyChoices.draft() };
+    }
+    function previewDraft() {  // blank where a slot is asked again, only beside a Main asked again or blank (the server proposes only there)
+        const draft = draftSettings(), main = MODEL_SLOTS.find((slot) => slot.slot === 'main');
+        if (!state.skipSubscriptionPresets && !state.modelsDirty && main && (!draft[main.settingKey] || asked(main)))
+            MODEL_SLOTS.filter(asked).forEach((slot) => { draft[slot.settingKey] = ''; });
+        return draft;
     }
 
     function adoptModelSettings(settings = {}) {
@@ -160,75 +204,55 @@ import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_poli
         }
     }
 
-    function refreshModelSources() {
-        const connected = state.agentsConnected.join(',');
-        if (catalogRequest?.connected === connected) return catalogRequest.promise;
-        catalogRequest?.controller.abort();
-        const generation = ++catalogGeneration;
-        if (!connected) { catalogRequest = null; return Promise.resolve(); }
-        const controller = new AbortController();
-        const request = { connected, controller };
-        catalogRequest = request;
-        const timer = setTimeout(() => controller.abort(), MODEL_CATALOG_TIMEOUT_MS);
-        request.promise = fetchJson('/api/model-catalog', { cache: 'no-store', signal: controller.signal })
-            .then((catalog) => {
-                if (!catalog || typeof catalog !== 'object') throw new Error('Model catalog response is unreadable.');
-                if (generation !== catalogGeneration) return;
-                modelCatalog = mergeModelCatalog(modelCatalog, catalog);
-            }).catch((error) => {
-                if (generation !== catalogGeneration) return;
-                modelCatalog = mergeModelCatalog(modelCatalog, { read_state: 'transport',
-                    errors: [{ error: error.name === 'AbortError' ? 'Model catalog request timed out.' : error.message }] });
-            }).finally(() => {
-                clearTimeout(timer);
-                if (generation !== catalogGeneration) return;
-                catalogRequest = null;
-                adoptModelCatalog();
-                refreshSummary();
-            });
-        syncCurrentStepActionState();
-        return request.promise;
-    }
-
     // The reviewers arrive inside the previewed catalog (rows marked Reviewer),
     // which the Available subagents editor itself adopts. A proposed model lands only
     // in a slot still ours, and stays ours: a saved or edited slot, blank included, is kept (#2969).
     function applySetupPreview(response) {
         if (!state.skipSubscriptionPresets) state.presetFailure = null;
-        if (!state.modelsDirty && response.model_settings) {
+        if (!state.modelsDirty && response.model_settings) {  // an adoption reloads the roles editor: never under an owner's edit
             const previous = JSON.stringify(draftSettings());
             MODEL_SLOTS.filter((slot) => slot.settingKey in response.model_settings && ours(slot.stateKey))
                 .forEach((slot) => {
-                    state[slot.stateKey] = proposedModels[slot.stateKey] = response.model_settings[slot.settingKey];
+                    const value = response.model_settings[slot.settingKey];
+                    if (value !== state[slot.stateKey]) previewed[slot.stateKey] = value;
+                    state[slot.stateKey] = proposedModels[slot.stateKey] = value;
                 });
             if (JSON.stringify(draftSettings()) !== previous) loadModelRoles();
         }
         if (Array.isArray(response.items)) adoptModelCatalog(response);
-        if (state.agentsConnected.length) void refreshModelSources();
+        state.spendGaps = response.known_spend_gaps;  // what this draft's limits cannot count, said on the limits step
+        state.partlyCounted = response.partly_counted_spend;
         refreshSummary();
     }
 
     function loadModelRoles() {  // a Main still on a key that does not serve, among several named ones, asks which (#2969)
-        const { choice } = connectionDefaults(MODEL_DEFAULTS, activeProviderProfile(), draftSettings(), PROVIDER_PROFILES, state.mainModel);
+        const { choice } = connectionDefaults(MODEL_DEFAULTS, activeProviderProfile(), draftSettings(), PROVIDER_PROFILES, state.mainModel, keyChoices.profileOf);
         modelRoles.load({ ...draftSettings(), _meta: { main_connection_choice: ours('mainModel') ? choice : null } }, { ...SETUP_CONTRACT,
             modelSlots: MODEL_SLOTS.map((slot) => ({ ...slot, settingsToggleId: '' })) });
     }
 
+    function adoptSources() {
+        modelSources = (sourceRead.model_sources || []).filter(source => state.agentsConnected.includes(source.credentialHarness));
+        clearFreshSubscriptionDefaults();
+        const filtered = { ...sourceRead, model_sources: modelSources, sourceDescriptors: sourceRead.model_sources };
+        modelRoles.adoptSources(filtered);
+        agentsStep?.adoptSources(filtered);
+    }
+
     function adoptModelCatalog(data) {
         if (data) modelCatalog = mergeModelCatalog(modelCatalog, data);
-        modelSources = (modelCatalog.model_sources || []).filter((source) => state.agentsConnected.includes(source.credentialHarness));
-        clearFreshSubscriptionDefaults();
+        adoptSources();
         modelRoles.adoptCatalog({ ...modelCatalog, model_sources: modelSources }, { connectionCatalogs: compatibleCatalogs });
-        agentsStep?.adoptCatalog({ ...modelCatalog, model_sources: modelSources });
+        if (modelCatalog.read_state) agentsStep?.adoptCatalog(modelCatalog);
+    }
+
+    function refreshShownCatalogs(options = {}) {
+        void modelRoles.refreshCatalogs({ descriptors: false, subscriptionsOnly: Boolean(options.accounts) });
+        agentsStep?.refreshCatalogs(options);
     }
 
     function trim(value) {
         return String(value || '').trim();
-    }
-
-    function formatUsd(value) {
-        const num = Number(value);
-        return Number.isFinite(num) ? `$${num.toFixed(2)}` : '$0.00';
     }
 
     function hasLocalModel() {
@@ -239,21 +263,16 @@ import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_poli
     // the collapsed "More options" disclosure; everything else stays in the
     // always-visible access grid. Inputs are mounted in the DOM either way.
     function primaryProviderFields() {
-        return PROVIDER_FIELDS.filter((field) => field.group !== 'more');
+        return PROVIDER_FIELDS.filter((field) => field.group !== 'more' && !keyChoices.owns(field));
     }
 
     function moreProviderFields() {
-        return PROVIDER_FIELDS.filter((field) => field.group === 'more' && !field.settingKey.startsWith('OPENAI_COMPATIBLE_'));
+        return PROVIDER_FIELDS.filter((field) => field.group === 'more' && !field.settingKey.startsWith('OPENAI_COMPATIBLE_') && !keyChoices.owns(field));
     }
 
     function hasMoreProviderValue() {
         return moreProviderFields().some((field) => trim(state[field.stateKey]).length > 0);
     }
-
-        function isLocalFilesystemSource(value) {
-            const text = trim(value);
-            return text.startsWith('/') || text.startsWith('~');
-        }
 
         function optionByValue(items, value) {
             return (items || []).find((item) => item.value === value) || {};
@@ -274,16 +293,8 @@ import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_poli
         return profile;
     }
 
-        function profileLabel(profile) {
-            return PROVIDER_PROFILES[profile]?.label || PROVIDER_PROFILES.openrouter?.label || 'OpenRouter';
-        }
-
         function runtimeModeLabel(mode) {
             return optionByValue(RUNTIME_MODES, mode).label || 'Advanced';
-        }
-
-        function localRoutingLabel(mode) {
-            return optionByValue(LOCAL_ROUTING_MODES, mode).label || 'Cloud models only';
         }
 
     function nextButtonShouldBeDisabled() {
@@ -292,20 +303,34 @@ import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_poli
         return Boolean(validateCurrentStep());
     }
 
+    // The limits step's line: what the last answered preview of this draft could not count; none while a preview failed.
+    const gapsShown = () => (agentsStep?.previewError ? '' : spendGapsWords(state.spendGaps, state.partlyCounted));
+
+    // Its words are composed (data-i18n-fmt): a language change says them again, as Dashboard › Costs does.
+    function paintGaps() {
+        const gaps = document.getElementById('budget-gaps');
+        if (gaps) Object.assign(gaps, { textContent: gapsShown(), hidden: !gapsShown() });
+    }
+
     function syncCurrentStepActionState() {
         const next = document.getElementById('next-btn');
         if (next) next.disabled = nextButtonShouldBeDisabled();
+        paintGaps();
         const quick = document.getElementById('quick-start-btn');
         if (quick) quick.hidden = !hasModelSubscription();
         const error = root.querySelector('.wizard-error');
-        if (error) error.textContent = state.error || (['accounts', 'models'].includes(state.currentStep) ? validateCurrentStep() : '');
-        const access = accessRowState({ connected: state.agentsConnected, sources: modelCatalog.model_sources,
-            read: catalogReadState(modelCatalog), checking: Boolean(catalogRequest), readErrors: summarizeReadErrors(modelCatalog.errors),
+        if (error) {
+            const text = state.error || (['accounts', 'models'].includes(state.currentStep) ? validateCurrentStep() : '');
+            if (error.firstElementChild.textContent !== text) error.firstElementChild.textContent = text;
+            error.toggleAttribute('data-empty', !text);
+        }
+        const access = accessRowState({ connected: state.agentsConnected, sources: sourceRead.model_sources || [],
+            read: catalogReadState(sourceRead), checking: discovery.pending, readErrors: summarizeReadErrors(sourceRead.errors),
             previewError: agentsStep?.previewError, configured: hasApiAccess() || hasLocalModel(), continueBlocked: Boolean(next?.disabled) });
         const note = document.getElementById('onboarding-access-note');
         if (note) Object.assign(note, { textContent: access.note, hidden: !access.note });
         const retry = document.getElementById('onboarding-access-retry');
-        if (retry) Object.assign(retry, { hidden: access.retryHidden, disabled: Boolean(catalogRequest || agentsStep?.previewPending) });
+        if (retry) Object.assign(retry, { hidden: access.retryHidden, disabled: false });
         const optional = root.querySelector('[data-collapse="api-access"] > summary .selection-badge');
         if (optional) Object.assign(optional, { textContent: access.badge, hidden: !access.badge });
         const accessRow = document.getElementById('onboarding-access-row');
@@ -314,7 +339,7 @@ import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_poli
         if (recover) {
             recover.hidden = !shouldOfferPresetSkip();
             recover.disabled = state.saving || state.preparingRecovery;
-            recover.textContent = state.preparingRecovery ? 'Preparing reviewer assignments…' : 'Use Main for reviewers';
+            recover.textContent = state.preparingRecovery ? 'Preparing reviewer assignments…' : 'Skip agent defaults';
         }
         const back = document.getElementById('back-btn');
         if (back) back.disabled = state.saving || state.preparingRecovery || STEP_ORDER.indexOf(state.currentStep) === 0;
@@ -379,7 +404,7 @@ import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_poli
         if (localMain && ours('visionModel')) state.visionModel = proposedModels.visionModel = '';  // Vision follows a local Main
         if (hasModelSubscription()) return;
         const main = ours('mainModel') ? '' : state.mainModel;
-        const { defaults } = connectionDefaults(MODEL_DEFAULTS, activeProviderProfile(), draftSettings(), PROVIDER_PROFILES, main);
+        const { defaults } = connectionDefaults(MODEL_DEFAULTS, activeProviderProfile(), draftSettings(), PROVIDER_PROFILES, main, keyChoices.profileOf);
         for (const [key, name] of [['mainModel', 'main'], ['lightModel', 'light'], ['visionModel', 'vision'], ['fallbackModel', 'fallback']]) {
             if (ours(key)) state[key] = proposedModels[key] = name === 'vision' && localMain ? '' : defaults[name] || '';
         }
@@ -401,7 +426,7 @@ import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_poli
             if (shortKey) return `${shortKey[0].label.replace(' API Key', '')} API key looks too short.`;
             const hasRemote = hasApiAccess();
             if (!hasRemote && !localSource && !hasModelSubscription()) {
-                return mainSourceReason(state.agentsConnected, modelCatalog.model_sources,
+                return mainSourceReason(state.agentsConnected, sourceRead.model_sources || [],
                     { snapshot: agentsStep?.snapshot, catalogKnown: agentsStep?.catalogKnown });
             }
             if (trim(state.minimaxRegion) && !['global_en', 'cn_zh'].includes(trim(state.minimaxRegion).toLowerCase())) {
@@ -425,7 +450,12 @@ import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_poli
             ? modelSources.some((entry) => entry.id === source.slice(13) && state.agentsConnected.includes(entry.credentialHarness))
             : configuredApiProviders(draftSettings(), PROVIDER_PROFILES).some((entry) => entry.id === source));
         if (!supported && !(hasLocalModel() && state.localRoutingMode === 'all')) {
-            return `Main uses ${source.startsWith('subscription:') ? source.slice(13) : apiProviderLabel(source, PROVIDER_PROFILES)}, which has no configured access in this setup.`;
+            // The unsupported source is named by the one visual answer every summary row draws (sourcePresentation
+            // over the FULL sources read, held records included) — never its raw id's spelling.
+            const name = source.startsWith('subscription:')
+                ? sourcePresentation(source.slice(13), sourceRead.model_sources || []).label
+                : apiProviderLabel(source, PROVIDER_PROFILES);
+            return `Main uses ${name}, which has no configured access in this setup.`;
         }
         return state.currentStep === 'models' ? modelRoles.validate() : '';
     }
@@ -458,12 +488,13 @@ import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_poli
         if (agentsStep) void agentsStep.refreshSubagentsPreview({ force: true });
         const index = STEP_ORDER.indexOf(state.currentStep);
         if (index >= 0 && index < STEP_ORDER.length - 1) {
-            navigateStep(STEP_ORDER[index + 1]);
+            navigateStep(state.quickStarted && QUICK.includes(state.currentStep) ? QUICK[QUICK.indexOf(state.currentStep) + 1] : STEP_ORDER[index + 1]);
         }
     }
 
     function previousStep() {
         const index = STEP_ORDER.indexOf(state.currentStep);
+        state.quickStarted = false;  // walking back returns to the ordinary order
         if (index > 0) navigateStep(STEP_ORDER[index - 1], { restorePosition: true });
     }
 
@@ -559,56 +590,9 @@ import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_poli
         `;
     }
 
-    function summaryRows() {
-        const rows = [
-            ['Connected access', hasModelSubscription() && !hasApiAccess()
-                ? modelSources.filter((source) => state.agentsConnected.includes(source.credentialHarness))
-                    .map((source) => source.label || source.id).join(', ') + ' subscription · no API key'
-                : profileLabel(activeProviderProfile())],
-            ['Access level', runtimeModeLabel(state.runtimeMode)],
-            ...((hasApiAccess() || !hasModelSubscription()) ? [['Total API budget', formatUsd(state.totalBudget)],
-                ['Per-task API cap', formatUsd(state.perTaskCostUsd)]] : []),
-            ...(MODEL_SLOTS.some((slot) => trim(state[slot.stateKey]).split(',').some((value) => /^(subscription|remote):/.test(parseModelSource(value.trim()).source))) ? [['When quota runs out', trim(state.fallbackModel) ? 'Tries the Fallback, then waits for the reset' : 'Waits for the reset, then continues']] : []),  // a subscription (a remote engine's too) serves a slot
-            // The Consciousness offer above already uses that word alone (#1603); its model row says what it is.
-            ...MODEL_SLOTS.map((slot) => [slot.slot === 'consciousness' ? 'Consciousness model' : slot.label.replace(/ Model$/, ''), modelSummary(slot)]),
-        ];
-        const compatible = compatibleEndpoint(draftSettings());
-        const keys = [
-            ['anthropicKey', 'Anthropic'], ['zaiKey', 'Z.ai (GLM)', trim(state.zaiPlan) === 'coding' ? 'configured · coding plan' : ''],
-            ['deepseekKey', 'DeepSeek'], ['minimaxKey', 'MiniMax'], ['cloudruKey', 'Cloud.ru'],
-            ['openaiKey', 'OpenAI', compatible.legacy && compatible.baseUrl ? `configured · also used by the legacy address ${compatible.baseUrl}` : ''],
-            ['openrouterKey', 'OpenRouter'],
-        ].filter(([key]) => trim(state[key])).map(([, label, value]) => [label, value || 'configured']);
-        rows.splice(1, 0, ...(hasLocalModel() ? [
-            ['Local source', trim(state.localSource) + (trim(state.localFilename) ? ` / ${trim(state.localFilename)}` : '')],
-            ['Local routing', localRoutingLabel(state.localRoutingMode)],
-        ] : []), ...keys);
-        rows.push(['Agents', agentsSummaryValue()]);
-        rows.push(['Reviewers', reviewPoolRows(catalogDraft()).map(reviewerSummary).join(' · ')
-            || 'None — the main model reviews alone']);
-        if (trim(state.skillsRepoPath)) {
-            rows.push(['Skills repo', trim(state.skillsRepoPath)]);
-        }
-        return rows;
-    }
-
-    function modelSummary(slot) {
-        const values = trim(state[slot.stateKey]).split(',').map((value) => value.trim()).filter(Boolean);
-        const inherited = !values.length && slot.slot !== 'fallback';
-        const from = MODEL_SLOTS.find((entry) => entry.slot === inheritTargetOf(slot)) || { stateKey: 'mainModel', label: 'Main' };
-        if (inherited) values.push(trim(state[from.stateKey] || '') || trim(state.mainModel));  // Safety: Light, then Main
-        const local = hasLocalModel() && LOCAL_ROUTING_MODES.find((mode) => mode.value === state.localRoutingMode)?.flags?.[['main', 'light', 'consciousness', 'fallback'].indexOf(inherited ? from.slot || 'main' : slot.slot)] === true;  // the local runtime serves it: say so, not the cloud source its id implies
-        return values.map((value, index) => {
-            const { source, model } = parseModelSource(value);
-            const account = slot.slot === 'fallback' ? state.modelAccounts.fallback?.[index] : state.modelAccounts[slot.slot];
-            const context = slot.slot === 'fallback' ? state.modelContextWindows.fallback?.[index] : state.modelContextWindows[slot.slot];
-            const processing = slot.slot === 'fallback' ? state.modelProcessingPreferences?.fallback?.[index] : state.modelProcessingPreferences?.[slot.slot];
-            const [kind, engine, remoteSource] = source.split(':');  // `remote:<engine>:<source>` runs on that engine, under its own accounts
-            const assignment = kind === 'remote' ? `On ${engine} · ${remoteSource} · ${model} · ${account ? `Account: ${account}` : 'Auto rotation'}`
-                : source.startsWith('subscription:') ? `${modelSources.find((entry) => entry.id === source.slice(13))?.label || source.slice(13)} · ${model} · ${account ? `Account: ${account}` : 'Auto rotation'}`
-                : `${local ? 'Local' : apiProviderLabel(source, PROVIDER_PROFILES)} · ${model}`;  // a source in words, never its id
-            return `${inherited ? `Uses ${from.label.replace(/ Model$/, '')} · ` : ''}${assignment} · Processing: ${processingIntentLabel(processing, state.processingPreference)}${Number(context) > 0 ? ` · ${Number(context).toLocaleString('en-US')} tokens, set by you` : ''}`;
-        }).join(' → ') || 'None';
+    function localSlot(slot) {
+        const index = ['main', 'light', 'consciousness', 'fallback'].indexOf(slot);
+        return hasLocalModel() && LOCAL_ROUTING_MODES.find((mode) => mode.value === state.localRoutingMode)?.flags?.[index] === true;
     }
 
     function catalogDraft() { return agentsStep?.availableSubagents || state.availableSubagents; }
@@ -624,26 +608,8 @@ import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_poli
             OUROBOROS_SUBAGENTS: catalogDraft(),
             ...(agentsStep?.allowEmptyReviewPool ? { [ALLOW_EMPTY_REVIEW_POOL]: true } : {}),
             ...starterSkills.payload(),
+            ...consciousness.payload(),
         };
-    }
-
-    function reviewerSummary(row) {
-        const account = row.route?.credential_profile_id;
-        return [row.route?.target_id || row.subagent_id, account ? `Account: ${account}` : '',
-            `Effort: ${row.effort || 'Auto'}`,
-            `Processing: ${processingIntentLabel(row.processing_preference, state.processingPreference)}`].filter(Boolean).join(' · ');
-    }
-
-    function agentsSummaryValue() {
-        // Read family labels from the same snapshot the Agents step displays.
-        const labels = familyLabels(state.agentsConnected, agentsStep?.snapshot, {
-            catalogKnown: Boolean(agentsStep?.catalogKnown),
-        });
-        const actorCount = (catalogDraft()?.items || []).length;
-        const actors = `${actorCount} Available subagent${actorCount === 1 ? '' : 's'}`;
-        if (!labels.length) return `${actors} · API/local access only`;
-        if (state.skipSubscriptionPresets) return `${actors} · ${labels.join(', ')} connected · automatic subscription preset skipped`;
-        return `${actors} · ${labels.join(', ')} connected`;
     }
 
     function shouldOfferPresetSkip() {
@@ -663,6 +629,7 @@ import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_poli
                 </div>
                 <input id="${escapeHtml(id)}" class="ui-control" type="${escapeHtml(type)}"${fixed || note ? ` aria-describedby="${escapeHtml(id)}-help"` : ''} placeholder="${escapeHtml(placeholder)}" value="${escapeHtml(state[stateKey])}"${fixed ? ' readonly' : ''}>
                 ${fixed || note ? `<div id="${escapeHtml(id)}-help" class="${fixed ? 'wizard-inline-note' : 'field-note ui-field-help'}" data-checker-field="${fixed ? '1' : ''}">${escapeHtml(fixed || note)}</div>` : ''}
+                ${keyChoices.html(settingKey)}
             </div>
             `;
         }
@@ -744,15 +711,20 @@ import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_poli
                 isVisible: () => ['accounts', 'models', 'budget'].includes(state.currentStep),
                 onChange: (connected) => {
                     state.agentsConnected = connected;
-                    void refreshModelSources();
+                    adoptSources();
                     syncCurrentStepActionState();
                 },
-                previewPayload: draftSettings,
+                previewPayload: previewDraft,
                 providerProfiles: PROVIDER_PROFILES,
+                supportsScopes, readApiCatalog: discovery.readApi, apiCatalogAllowed: discovery.allowed,
                 onSubagentsChange: (setting) => { state.availableSubagents = setting; },
                 onSetupPreview: applySetupPreview,
                 onPreviewStatus: syncCurrentStepActionState,
-                onStatus: () => {
+                onStatus: ({ catalogChanged } = {}) => {
+                    if (catalogChanged) {
+                        if (state.agentsConnected.length) void discovery.sources({ force: true });
+                        if (state.currentStep === 'models' && discovery.allowed()) refreshShownCatalogs({ accounts: true });
+                    }
                     const quota = document.getElementById('wizard-subscription-quota');
                     if (quota && state.currentStep === 'budget') quota.innerHTML = subscriptionQuotaHtml();
                 },
@@ -792,7 +764,8 @@ import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_poli
             state.error = agentsStep.previewError || 'Setup suggestions could not be prepared. Try again or choose your models manually.';
             syncCurrentStepActionState(); return;
         }
-        navigateStep('summary');
+        state.quickStarted = true;
+        navigateStep(QUICK[0]);  // Consciousness, then Skills, where offered: their Continue goes on to Summary
     }
 
     function subscriptionQuotaHtml() {
@@ -850,7 +823,7 @@ import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_poli
     function reviewersNote() {
         const count = reviewPoolRows(catalogDraft()).length;
         if (count) return `Reviewers: ${count} — the rows marked Reviewer under Models → Available subagents. ${reviewerTickCaption(state.runtimeMode)}`;
-        if (agentsStep?.previewError) return 'Automatic reviewers are unavailable. Mark rows as Reviewer under Models → Available subagents, or use Main on the summary.';
+        if (agentsStep?.previewError) return 'Automatic reviewers are unavailable.' + (shouldOfferPresetSkip() ? ' Press Skip agent defaults on the summary.' : '');  // the list may be empty or still unread: no row is asked for
         return (catalogDraft()?.items || []).length ? 'No row is marked Reviewer, so the main model reviews alone. Mark rows under Models → Available subagents for a second opinion.'
             : 'Reviewers will be prepared from your connected access.';
     }
@@ -914,40 +887,15 @@ import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_poli
                         </div>
                     `).join('')}
                 </div>
+                <div id="budget-gaps" class="field-note ui-field-help" data-i18n-fmt="spend gaps"${gapsShown() ? '' : ' hidden'}>${escapeHtml(gapsShown())}</div>
                 ${budgetNote ? `<div id="budget-fields-help" class="field-note ui-field-help">${escapeHtml(budgetNote)}</div>` : ''}
                 </details>
             `;
         }
 
-    function summaryRowsHtml() {
-        return summaryRows().map(([label, value]) => `
-            <div class="summary-kv">
-                <strong>${escapeHtml(label)}</strong>
-                <span>${escapeHtml(value)}</span>
-            </div>
-        `).join('');
-    }
-
     function refreshSummary() {
-        const summary = root.querySelector('.summary-card-rows');
-        if (summary) summary.innerHTML = summaryRowsHtml();
+        summary.refresh(root);
         syncCurrentStepActionState();
-    }
-
-    function renderSummaryStep() {
-        return `
-            <div class="step-header">
-                <div>
-                    <h2 class="step-title">${escapeHtml(STEP_META.summary.title)}</h2>
-                    <p class="step-copy">${escapeHtml(STEP_META.summary.copy)}</p>
-                </div>
-            </div>
-            <div class="summary-card"><div data-starter-skills></div><div data-consciousness-offer></div><div class="summary-card-rows">${summaryRowsHtml()}</div></div>
-            ${packetOnlyReviewPool(catalogDraft())
-                ? `<div class="wizard-inline-note" data-tone="warn" data-review-pool-warning>${escapeHtml(PACKET_ONLY_POOL_WARNING)}</div>` : ''}
-            ${languageBlockHtml({ onboarding: true })}
-            ${state.recoveryPrepared ? `<div class="wizard-inline-note">Automatic subscription presets were skipped. ${state.recoveryMain === mainBinding() ? 'Reviewers were assigned to Main.' : 'Main changed; reviewers keep the assignments shown above. Use Main for reviewers again if you want to update them.'} Check the assignments, then Start Ouroboros to save this draft. Later changes in Settings are manual.</div>` : ''}
-        `;
     }
 
     function renderRestartRequiredScreen() {
@@ -969,13 +917,14 @@ import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_poli
     }
 
     function renderStepContent() {
-        if (consciousness.running()) return consciousness.screenHtml();
         if (state.currentStep === 'accounts') return renderAccountsStep();
         if (state.completedRestartMode) return renderRestartRequiredScreen();
+        if (state.currentStep === 'consciousness') return consciousness.html({ title: STEP_META.consciousness.title, subscriptionOnly: hasModelSubscription() && !hasApiAccess() });
+        if (state.currentStep === 'skills') return starterSkills.html(STEP_META.skills);
         if (state.currentStep === 'models') return renderModelsStep();
         if (state.currentStep === 'review_mode') return renderReviewModeStep();
         if (state.currentStep === 'budget') return renderBudgetStep();
-        return renderSummaryStep();
+        return summary.html();
     }
 
     function stepCards() {
@@ -985,8 +934,8 @@ import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_poli
             const meta = STEP_META[stepId];
             return `
                 <div class="wizard-step ${active ? 'active' : ''} ${done ? 'done' : ''}"${active ? ' aria-current="step"' : ''}>
-                    <div class="wizard-step-index"><span class="wizard-step-word">Step&nbsp;</span>${index + 1}</div>
-                    <p class="wizard-step-title">${escapeHtml(meta.title)}</p>
+                    <div class="wizard-step-index"><span class="wizard-step-word">Step&nbsp;</span>${index + 1}<span class="wizard-step-of">&nbsp;of ${STEP_ORDER.length}</span></div>
+                    <p class="wizard-step-title">${escapeHtml(meta.railTitle || meta.title)}</p>
                     <p class="wizard-step-copy">${escapeHtml(meta.railCopy || '')}</p>
                 </div>
             `;
@@ -994,6 +943,7 @@ import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_poli
     }
 
     function render() {
+        disposeErrorFade?.();
         connectionsEditor?.destroy();
         connectionsEditor = null;
         resetSecretReveals(root);
@@ -1012,15 +962,16 @@ import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_poli
                 <div class="wizard-steps" role="group" aria-label="Step ${index + 1} of ${STEP_ORDER.length}">${stepCards()}</div>
                 <div class="wizard-content">
                     ${renderStepContent()}
-                    ${state.completedRestartMode || consciousness.running() ? '' : `
+                    ${state.completedRestartMode ? '' : `
                     <div class="wizard-footer">
-                        <div class="wizard-error" role="status">${escapeHtml(state.error)}</div>
+                        <div class="wizard-error scroll-fade-y"${state.error ? '' : ' data-empty'}><div role="status">${escapeHtml(state.error)}</div></div>
                         <div class="footer-copy${saveUnknown ? ' footer-warning' : ''}">${escapeHtml(saveUnknown ? 'The last save did not return a confirmed result.' : meta.footer)}</div>
                         <div class="footer-actions">
                             <button class="btn btn-default" id="back-btn" type="button" ${index === 0 || state.saving || state.preparingRecovery ? 'disabled' : ''}>Back</button>
                             ${state.currentStep === 'accounts' ? `<button class="btn btn-default" id="quick-start-btn" type="button" ${hasModelSubscription() ? '' : 'hidden'}>Review &amp; start</button>` : ''}
                             ${state.currentStep === 'summary' ? `
-                                <button class="btn btn-default" id="skip-presets-btn" type="button" ${shouldOfferPresetSkip() ? '' : 'hidden'} ${state.saving || state.preparingRecovery ? 'disabled' : ''}>Use Main for reviewers</button>
+                                <button class="btn btn-default" id="skip-presets-btn" type="button" ${shouldOfferPresetSkip() ? '' : 'hidden'} ${state.saving || state.preparingRecovery ? 'disabled' : ''}>Skip agent defaults</button>
+                                ${assignmentsMoved() ? `<button class="btn btn-default" id="reload-agents-btn" type="button" ${state.saving ? 'disabled' : ''}>Reload saved agents</button>` : ''}
                             ` : ''}
                             <button class="btn ${saveUnknown ? 'btn-default' : 'btn-primary'}" id="next-btn" type="button" ${nextButtonShouldBeDisabled() ? 'disabled' : ''}>${escapeHtml(nextLabel)}</button>
                             ${saveUnknown ? `
@@ -1033,13 +984,12 @@ import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_poli
             </div>
         `;
         bindEvents();
+        disposeErrorFade = bindScrollFade(root.querySelector('.wizard-error'), { region: 'Setup status' });
         starterSkills.mount(root.querySelector('[data-starter-skills]'));
-        consciousness.mount(root.querySelector('[data-consciousness-offer]'));
         disposeLanguage?.();   // the Language block lives on the summary step only; its binder owns its listeners
-        disposeLanguage = state.currentStep === 'summary' && !state.completedRestartMode && !consciousness.running() ? bindLanguageSettings(root, { staged: state.languageChoice, stage: (value) => { state.languageChoice = value; } }) : null;
+        disposeLanguage = state.currentStep === 'summary' && !state.completedRestartMode ? bindLanguageSettings(root, { staged: state.languageChoice, stage: (value) => { state.languageChoice = value; } }) : null;
         renderLocalStatus();
         observeFooter();
-        revealCurrentStep();
     }
 
     // The page's scroll padding clears the pinned footer by its real height, which a wrapped reason changes.
@@ -1057,13 +1007,6 @@ import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_poli
     function clearFooterOnFocus(event) {
         const target = event.target;
         if (target instanceof Element && target.matches(':focus-visible') && !target.closest('.wizard-footer')) target.scrollIntoView({ block: 'nearest' });
-    }
-
-    // A rail narrower than its steps scrolls sideways: the current step, the one place this page says where you are, stays in it.
-    function revealCurrentStep() {
-        const rail = root.querySelector('.wizard-steps');
-        const current = rail?.querySelector('.wizard-step.active');
-        if (current && rail.scrollWidth > rail.clientWidth) rail.scrollLeft = current.offsetLeft - rail.offsetLeft - (rail.clientWidth - current.offsetWidth) / 2;
     }
 
         function bindClearButtons() {
@@ -1102,9 +1045,11 @@ import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_poli
     }
 
     function bindProvidersStep() {
+        keyChoices.bind(root);
         const panel = root.querySelector('[data-settings-panel="providers"]');
         if (panel) {
             const mountedConnections = JSON.stringify(state.connections || []);
+            const mountedConsent = consentState ? state[consentState] || '' : '';
             const changed = () => {
                 const rows = connectionsEditor?.collect().OUROBOROS_CONNECTIONS;
                 // collect() is a mount-relative patch; undo must restore that baseline too.
@@ -1114,6 +1059,8 @@ import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_poli
                     const stateKey = PROVIDER_FIELDS.find((entry) => entry.settingKey === field.settingKey)?.stateKey;
                     if (input && stateKey) state[stateKey] = input.value;
                 }
+                // A consent edit names the address shown; none leaves the draft as it was mounted (like the rows above).
+                if (consentState) state[consentState] = connectionsEditor?.consent(compatibleCard.kind) ?? mountedConsent;
                 compatibleCatalogs = {};
                 markStepEdited();
             };
@@ -1127,7 +1074,10 @@ import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_poli
             // The card's own fields first, as Settings does: load() binds each row it mounts.
             bindSecretInputs(panel);
             connectionsEditor.load({ ...draftSettings(), _meta: { policy_state: { deployment: bootstrap.deployment } } }, { modelSlots: MODEL_SLOTS });
-            // Back remounts the draft, not a saved document. Show and Test must still
+            // Back remounts the draft, not what is saved: a consent box SHOWS the draft, a Test adds only what differs from what is
+            // stored. The editor reads settings keys and INITIAL_STATE has state keys, so the saved state goes through the draft's projection.
+            connectionsEditor.rebaseConsent(onboardingSettingsDraft({ state: INITIAL_STATE, providerFields: PROVIDER_FIELDS, trim }));
+            // Show and Test must still
             // use edited values locally rather than look up an unsaved row's key.
             panel.querySelectorAll('[data-connection-row][data-uid]').forEach((row) => {
                 const saved = (INITIAL_STATE.connections || []).find((entry) => entry.kind === row.dataset.kind && entry.name === row.dataset.name);
@@ -1235,47 +1185,21 @@ import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_poli
         syncCurrentStepActionState();
     }
 
-    function bindCompatibleModelLoader() {
-        const button = document.getElementById('load-compatible-models');
-        const select = document.getElementById('compatible-model-source');
-        const status = document.getElementById('compatible-load-status');
-        if (!button) return;
-        select.addEventListener('change', () => { status.textContent = 'Load this server’s models, or type a model ID below.'; });
-        button.addEventListener('click', async () => {
-            const source = select.value;
-            const name = source.split('@')[1] || '';
-            const row = name ? state.connections.find((entry) => entry.kind === 'openai-compatible' && entry.name === name) : null;
-            // The built-in source sends the one pair the draft reaches, naming whose key a kept one is.
-            const { baseUrl, apiKey, apiKeySetting } = name ? { baseUrl: row?.base_url, apiKey: row?.api_key || '' }
-                : compatibleEndpoint(draftSettings());
-            const payload = { baseUrl, apiKey, ...(name ? { connection: name } : { apiKeySetting }) };
-            const sent = JSON.stringify(payload);
-            status.textContent = 'Loading…';
-            button.disabled = true;
-            try {
-                const data = await fetchJson('/api/openai-compatible/models', {
-                    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: sent, cache: 'no-store',
-                });
-                if (disposed || !button.isConnected) return;
-                const models = (data.models || []).map(trim).filter(Boolean).sort();
-                compatibleCatalogs[source] = models.map((id) => ({ value: `${source}::${id}`, label: id }));
-                adoptModelCatalog();
-                if (select.value === source) status.textContent = models.length
-                    ? `${models.length} model${models.length === 1 ? '' : 's'} listed for this server. Choose one in its role below.`
-                    : 'No models listed. You can type a model ID below.';
-            } catch (error) {
-                if (!disposed && button.isConnected && select.value === source) status.textContent = `Could not load models: ${error.message}. You can type a model ID below.`;
-            } finally {
-                if (button.isConnected) button.disabled = false;
-            }
-        });
-    }
-
     function bindModelsStep() {
-        bindCompatibleModelLoader();
+        discovery.accept();
+        if (!supportsScopes()) void discovery.full();
+        bindCompatibleModelLoader(draftSettings, (source, items) => {
+            compatibleCatalogs[source] = items;
+            adoptModelCatalog();
+        });
         loadModelRoles();
         modelRoles.mount();
         adoptModelCatalog();
+        if (rereadRoleCatalogs) {
+            rereadRoleCatalogs = false;
+            refreshShownCatalogs();
+        }
+        if (state.agentsConnected.length) void discovery.sources();
         agentsStep?.mount();
         agentsStep?.setProcessingPreference(state.processingPreference);
         syncCurrentStepActionState();
@@ -1398,7 +1322,7 @@ import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_poli
         state.saveAttempt = '';
         await agentsStep?.disposeForCompletion();
         agentsStep = null;
-        if (!disposed) await consciousness.afterSave({ isDisposed: () => disposed, announce: () => announceCompletion(outcome.receipt) });
+        if (!disposed) announceCompletion(outcome.receipt);
     }
 
     async function completeOnboardingAtomically(payload) {
@@ -1407,13 +1331,14 @@ import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_poli
         // persist, then supervisor start. ONE reader for every answer — typed
         // refusal, success envelope, a body that will not parse (unknown, never
         // `{}`), none at all — node-tested in onboarding_agents_step.js.
-        const answer = await postCompletion(ONBOARDING_COMPLETE_ENDPOINT, payload);
-        if (answer.failure) {
-            const error = new Error(answer.failure.message);
-            Object.assign(error, answer.failure);
-            throw error;
-        }
-        return answer.receipt;
+        // A Main on a server engine: what goes there is confirmed in the shared dialog (recipient_disclosure.js reads
+        // the refusal's own code and preview), and the same Start goes again with the answer; Cancel sends nothing.
+        return withRecipients(async (confirmation) => {
+            const answer = await postCompletion(ONBOARDING_COMPLETE_ENDPOINT,
+                confirmation ? { ...payload, [CONFIRMATION_FIELD]: confirmation } : payload);
+            if (answer.failure) throw Object.assign(new Error(answer.failure.message), answer.failure);
+            return answer.receipt;
+        });
     }
 
     // The summary step's Language control stages its choice (a write before completion would create settings.json ahead of the
@@ -1426,13 +1351,11 @@ import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_poli
     }
 
     async function saveWizardPayload(payload) {
-        await consciousness.beforeSave();
-        if (disposed) return 'cancelled';
         const result = await completeOnboardingAtomically(payload);
         await applyStagedLanguage();
         await agentsStep?.disposeForCompletion();
         agentsStep = null;
-        await consciousness.afterSave({ isDisposed: () => disposed, announce: () => announceCompletion(result) });
+        announceCompletion(result);
         return 'ok';
     }
 
@@ -1447,7 +1370,7 @@ import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_poli
         Object.assign(state, { preparingRecovery: false, recoveryPrepared: Boolean(ready) });
         state.error = ready ? '' : agentsStep?.previewError || 'Reviewer assignments could not be prepared. Retry before saving.';
         if (ready) state.recoveryMain = mainBinding();
-        else { // a failed recovery must not latch the wizard (no reload in the desktop setup window): keep Finish and the Use Main retry
+        else { // a failed recovery must not latch the wizard (no reload in the desktop setup window): keep Finish and the Skip agent defaults retry
             state.skipSubscriptionPresets = false;
             void agentsStep?.setSkipPresets(false);
         }
@@ -1466,7 +1389,7 @@ import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_poli
                 ? 'Available subagents are still updating from your latest setup choices. Try Finish again in a moment.'
                 : `Available subagents could not be refreshed from your latest setup choices${agentsStep.previewError ? `: ${agentsStep.previewError}` : '.'}`)
             : '';
-        state.error = (state.skipSubscriptionPresets && !state.recoveryPrepared ? 'Use Main for reviewers to prepare the assignments before saving.' : '')
+        state.error = (state.skipSubscriptionPresets && !state.recoveryPrepared ? 'Press Skip agent defaults to prepare the reviewer assignments before saving.' : '')
             || providersError || modelsError || budgetError
             || subagentsError || previewError;
         if (state.error) return syncCurrentStepActionState();
@@ -1481,13 +1404,22 @@ import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_poli
         const attempt = completionAttemptId();
         const sent = completionPayload();
         const draft = JSON.stringify(sent);
-        const payload = { ...sent, attempt_id: attempt };
+        const payload = { ...sent, ...agentsStep?.assignmentGuard, attempt_id: attempt };  // not in `sent`: a re-read is no owner edit
         try {
             await saveWizardPayload(payload);
             starterSkills.destroy();
         } catch (error) {
             await showCompletionFailure(error, { attempt, draft }, earlier);
         }
+    }
+
+    const assignmentsMoved = () => state.assignmentsMoved || agentsStep?.previewFailure?.code === 'settings_changed_elsewhere';
+    async function reloadSavedAgents() {  // the one press that drops the agent draft; Start then waits for the fresh read
+        const ready = await agentsStep?.reloadSavedAgents();
+        if (disposed) return;
+        Object.assign(state, { assignmentsMoved: !ready, recoveryPrepared: false, recoveryMain: '',
+            error: ready ? 'Saved agents reloaded. Check them under Models → Available subagents, then start.' : agentsStep?.previewError || '' });
+        render();
     }
 
     // The wizard STAYS OPEN with the real reason. A typed preset refusal wrote nothing, so the offered escape is
@@ -1498,6 +1430,7 @@ import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_poli
         if (notice.saved) await applyStagedLanguage();   // the settings landed (a later step failed): the staged language goes with them
         state.saving = false;
         state.presetFailure = notice.canSkip ? { code: notice.code } : null;
+        if (notice.code === 'settings_changed_elsewhere') state.assignmentsMoved = true;
         const kept = notice.saveUnknown ? sent : (notice.saved === false && earlier.attempt ? earlier : {});
         state.saveAttempt = kept.attempt || '';
         state.saveAttemptDraft = kept.draft || '';
@@ -1506,7 +1439,6 @@ import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_poli
     }
 
     function bindEvents() {
-        if (consciousness.running()) return consciousness.bindScreen(root);
         if (state.completedRestartMode) {
             document.getElementById('open-app-btn')?.addEventListener('click', () => {
                 window.location.replace('/');
@@ -1532,32 +1464,35 @@ import { checkerFieldsNote, checkerReads, deploymentNote } from './settings_poli
         });
         document.getElementById('skip-presets-btn')?.addEventListener('click', prepareMainReviewers);
         document.getElementById('check-save-btn')?.addEventListener('click', checkSaveStatus);
+        document.getElementById('reload-agents-btn')?.addEventListener('click', reloadSavedAgents);
         document.getElementById('quick-start-btn')?.addEventListener('click', reviewAndStart);
         document.getElementById('onboarding-access-retry')?.addEventListener('click', async () => {
-            await Promise.allSettled([agentsStep?.refreshStatus(), refreshModelSources(),
+            await Promise.allSettled([agentsStep?.refreshStatus(), discovery.sources({ force: true }), discovery.full(),
                 agentsStep?.refreshSubagentsPreview({ force: true })]);
             if (!disposed) syncCurrentStepActionState();
         });
         if (state.currentStep === 'accounts') { bindProvidersStep(); bindAgentsStep(); }
         if (state.currentStep === 'models') bindModelsStep();
         if (state.currentStep === 'review_mode') bindReviewModeStep();
+        if (state.currentStep === 'consciousness') consciousness.bind(root);
         if (state.currentStep === 'budget') bindBudgetStep();
+        if (state.currentStep === 'summary') summary.bind(root);
         syncCurrentStepActionState();
     }
 
     applyModelDefaults();
     root.addEventListener('focusin', clearFooterOnFocus);
+    window.addEventListener('ouro:language-changed', paintGaps);
     window.addEventListener('pagehide', (event) => {
-        consciousness.leave();  // every departure retires a Start not sent yet; the form itself survives the back/forward cache
         if (event.persisted) return;
         disposed = true;
-        consciousness.dispose();
         root.removeEventListener('focusin', clearFooterOnFocus);
+        window.removeEventListener('ouro:language-changed', paintGaps);
         disposeLanguage?.();
-        catalogGeneration += 1;
-        catalogRequest?.controller.abort();
+        discovery.dispose();
         modelRoles.destroy();
         connectionsEditor?.destroy();
+        disposeErrorFade?.();
         footerObserver?.disconnect();
         resetSecretReveals(root);
         starterSkills.destroy();

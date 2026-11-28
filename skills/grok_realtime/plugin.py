@@ -2,6 +2,11 @@
 
 Protocol: https://docs.x.ai/developers/model-capabilities/audio/speech-to-speech
 Read 2026-10-21; R6 observed outer response.done.usage is retained verbatim.
+Probe 2026-11-27: session.updated echoes a requested null turn_detection as an undocumented
+client_controlled block with tuning fields, and adds turn_detection under audio.input and voice under audio.output.
+A requested voice comes back with the same id in both places (adapter open() proof, 27.11.2026).
+Probe 2026-11-28: audio.input.transcription.language_hint is taken in setup and mid-session and echoed as sent; a
+requested null hint echoes as an empty transcription (cleared); a refused session.update is an error naming no client id.
 """
 from __future__ import annotations
 import base64
@@ -18,20 +23,25 @@ from ouroboros.realtime_item_echo import item_matches
 
 ENDPOINT = 'wss://api.x.ai/v1/realtime'
 ROUTE = RealtimeRoute('grok_realtime', ENDPOINT, 'xai::')
-# Measured 21.10.2026: Grok Voice 3.0 keeps earlier spoken turns while session.instructions
-# stays small, whatever the text says. In the host's own estimate (characters / 4) the passes
-# were 105,000 (neutral text) and 75,000 (the owner's Nano), the failures 117,148 and 117,212;
-# in o200k tokens 92,144 and 81,403 passed, 102,804 and 132,132 failed. Grok's usage does not
-# count the instructions, so nothing calibrates a density: the window is in estimator units,
-# 80,000, which also keeps the owner's Nano (1.13 o200k per estimator token) under 92,144 o200k.
+# Measured 27.11.2026 (28 spoken sessions): Grok Voice 3.0 keeps earlier spoken turns while the
+# whole session.update setup stays under about 98,300 o200k tokens (last pass 98,276) and loses
+# them from about 99,700 (first fail), for memory-shaped and neutral text alike: a token limit;
+# a smaller effect of the text's shape is not excluded (the 21.10 passes at 105,000 neutral and
+# 75,000 memory-shaped estimator units and failures at 117k sit on the same cliff). Grok's usage counts no text tokens,
+# so nothing calibrates its tokenizer: the window stays 80,000 in the host's own estimate
+# (characters / 4). Its 70,000 admitted after the reserve is about 87.5k o200k even at 1.25 o200k
+# per estimator token, and the full 80,000 at 1.2 is about 96k, under the last pass.
 # Written facts were recalled from instructions up to 231,828 o200k (19.10): acceptance only.
 CATALOG = ProviderCatalog(
     label='Grok \u00b7 xAI', credential_settings=('XAI_API_KEY',), privacy='Call audio goes to xAI.',
     models=(CatalogModel(
         'grok-voice-3.0', 'grok-voice-3.0 \u2014 xAI\u2019s voice model',
         RouteFacts(conversation_window_tokens=80_000, working_reserve_tokens=10_000, basis='estimator',
-                   source='measured spoken-retention bound of session.instructions (operator probes 21.10)',
-                   observed='2026-10-21'),
+                   source='spoken-turn limit of the whole setup, operator probes 21.10 and 27.11.2026 with '
+                          'memory-shaped and neutral text: last pass 98,276, first failure 99,700 o200k tokens. o200k '
+                          'stands in for Grok\'s own count, which the wire does not report; a smaller effect of text '
+                          'shape is not excluded. Counted in the host estimate',
+                   observed='2026-11-27'),
         default=True, silent_tool_results=True, voices=(CatalogVoice('eve', 'Eve'), CatalogVoice('xai_ara', 'Ara')),
         thinking_levels=('none', 'high'), honours=frozenset({'languages', 'thinking'}),
         notes=(('pause', 'Grok Voice decides itself when your turn has ended.'),
@@ -49,26 +59,89 @@ def functions(raw):
 
 
 def session_echo_value(key, value):
-    """Normalize only the two representations observed in xAI session echoes."""
+    """Normalize the observed xAI tool representation in session echoes."""
     if key == 'tools' and isinstance(value, list):
         return [({'type': 'function', **tool['function']}
                  if isinstance(tool, dict) and set(tool) == {'type', 'function'}
                  and tool['type'] == 'function' and isinstance(tool['function'], dict)
                  and 'type' not in tool['function'] else tool) for tool in value]
-    if key == 'audio' and isinstance(value, dict):
-        return {direction: ({k: v for k, v in fields.items()
-                             if not (k == 'transport' and v == 'json')}
-                            if direction in {'input', 'output'} and isinstance(fields, dict)
-                            else fields) for direction, fields in value.items()}
     return value
+
+
+ABSENT = object()
+
+
+def turn_detection_echoed(requested, echoed):
+    # 27.11 probe: null (manual turns) comes back as client_controlled, and a requested
+    # type comes back with xAI's tuning fields added. server_vad never stands for a requested null.
+    if requested is None:
+        return echoed is None or (isinstance(echoed, dict) and echoed.get('type') == 'client_controlled')
+    return isinstance(echoed, dict) and all(k in echoed and echoed[k] == v for k, v in requested.items())
+
+
+def nested_turn_detection_echoed(requested, echoed):
+    """A present audio.input.turn_detection must agree with the requested mode as well."""
+    nested = echoed.get('input') if isinstance(echoed, dict) else None
+    return not (isinstance(nested, dict) and 'turn_detection' in nested) or turn_detection_echoed(
+        requested, nested['turn_detection'])
+
+
+def hint_echoed(hint, session):
+    """A live language echo confirms only with positive evidence (28.11.2026 probes): the transcription object carrying
+    the requested hint, or for automatic detection the cleared object (xAI echoes a null hint as {}). An echo without
+    audio, or without a session, confirms nothing."""
+    transcription = session
+    for key in ('audio', 'input', 'transcription'):  # any step null or not an object: not confirmed, never a crash
+        transcription = transcription.get(key) if isinstance(transcription, dict) else None
+    if not isinstance(transcription, dict):
+        return False
+    return transcription.get('language_hint') is None if hint is None else transcription.get('language_hint') == hint
+
+
+def audio_echoed(requested, echoed, turn_detection, voice):
+    # Requested fields (format type and rate) stay exact; of the fields xAI adds, a non-JSON
+    # transport, a nested turn_detection or an output voice that contradicts the request still refuses.
+    if not isinstance(requested, dict) or not isinstance(echoed, dict):
+        return requested == echoed
+    for direction, fields in requested.items():
+        actual = echoed.get(direction)
+        if not isinstance(fields, dict) or not isinstance(actual, dict):
+            if actual != fields:
+                return False
+            continue
+        if (any(k not in actual or actual[k] != v for k, v in fields.items())
+                or actual.get('transport', 'json') != fields.get('transport', 'json')
+                or (voice is not ABSENT and direction == 'output' and actual.get('voice', voice) != voice)):
+            return False
+    return turn_detection is ABSENT or nested_turn_detection_echoed(turn_detection, echoed)
+
+
+def language_hint(languages):
+    """One recorded language is the recognition hint; with several the engine detects each utterance (28.11.2026: it
+    transcribed Russian, English and a mixed utterance whole with no hint, as with one)."""
+    return languages[0] if len(languages) == 1 else None
 
 
 def check_session_echo(requested, actual):
     # Sparse top-level echoes already occur on xAI. For fields it does echo,
-    # keep exact schema/format comparison after the observed shape normalization.
+    # compare what was requested after the observed dialect normalization.
+    if not isinstance(actual, dict):
+        raise RealtimeSetupError('session_mismatch', 'Grok changed session')
     for key, value in requested.items():
-        if key in actual and session_echo_value(key, actual[key]) != session_echo_value(key, value):
+        if key not in actual:
+            continue
+        if key == 'turn_detection':
+            same = turn_detection_echoed(value, actual[key])
+        elif key == 'audio':
+            same = audio_echoed(value, actual[key], requested.get('turn_detection', ABSENT),
+                                requested.get('voice', ABSENT))
+        else:
+            same = session_echo_value(key, actual[key]) == session_echo_value(key, value)
+        if not same:
             raise RealtimeSetupError('session_mismatch', f'Grok changed {key}')
+    if ('turn_detection' in requested and 'audio' not in requested
+            and not nested_turn_detection_echoed(requested['turn_detection'], actual.get('audio'))):
+        raise RealtimeSetupError('session_mismatch', 'Grok changed turn_detection')
 
 
 def system_parts(content):
@@ -135,12 +208,17 @@ class GrokSession(JsonSession):
             messages = []
         if options.instructions:
             system.append(options.instructions)
-        if options.languages:
-            system.append('Speech recognition should expect: ' + ', '.join(options.languages) + '.')
+        if len(options.languages) == 1:
+            system.append('Speech recognition should expect: ' + options.languages[0] + '.')
+        elif options.languages:  # no hint is sent for several: say what the wire does, as OpenAI's line does
+            system.append('Speech recognition here takes one language at a time, so with several recorded it '
+                          'detects the language of each utterance itself.')
         config = {'instructions': '\n\n'.join(system), 'tools': functions(self.tools),
                   'turn_detection': None,
                   'audio': {'input': {'format': {'type': 'audio/pcm', 'rate': 24000}},
                             'output': {'format': {'type': 'audio/pcm', 'rate': 24000}}}}
+        if language_hint(options.languages):
+            config['audio']['input']['transcription'] = {'language_hint': language_hint(options.languages)}
         if options.thinking:
             config['reasoning'] = {'effort': options.thinking}
         if options.voice:
@@ -161,6 +239,9 @@ class GrokSession(JsonSession):
         self.truncations = {}
         self.context_queue, self.outstanding = [], {}
         self.session_update = None
+        # A recognition-language change: requested (update, tags it applies, future), then in flight (tags, future).
+        self.language_request = self.language_update = None
+        self.language_refused = False  # its refusal arrived; its trailing echo has not
         self.context_lock = asyncio.Lock()
         self.response_requested = self.want_response = self.speech_active = self.vad_response_pending = False
         self.waiting_tools = set()
@@ -177,7 +258,7 @@ class GrokSession(JsonSession):
         return self.ready and not (self.speech_active or self.vad_response_pending
             or self.active_response or self.response_requested or self.want_response or self.context_queue
             or self.outstanding or self.session_update is not None or self.waiting_tools or self.truncations
-            or self.input_transcripts or self.output_transcripts)
+            or self.input_transcripts or self.output_transcripts or self.language_request is not None)
 
     @property
     def input_pending(self):
@@ -229,15 +310,13 @@ class GrokSession(JsonSession):
                     raise RealtimeSetupError('setup_response', 'Grok responded before input admission completed')
                 if kind in {'conversation.item.deleted', 'conversation.item.truncated'}:
                     raise RealtimeSetupError('provider_truncation', 'Grok removed selected input during setup')
-        await self.write({'type': 'session.update', 'session': {'turn_detection': {'type': 'server_vad'}}})
+        vad = {'turn_detection': {'type': 'server_vad'}}
+        await self.write({'type': 'session.update', 'session': vad})
         while True:
             incoming = await self.read()
             kind = incoming.get('type')
             if kind == 'session.updated':
-                actual = incoming.get('session', {})
-                vad = actual.get('turn_detection')
-                if 'turn_detection' in actual and (not isinstance(vad, dict) or vad.get('type') != 'server_vad'):
-                    raise RealtimeSetupError('session_mismatch', 'Grok changed turn_detection')
+                check_session_echo(vad, incoming.get('session', {}))
                 break
             if kind and kind.startswith('response.'):
                 raise RealtimeSetupError('setup_response', 'Grok responded before input admission completed')
@@ -261,8 +340,47 @@ class GrokSession(JsonSession):
         await self.advance_context()
         return events
 
+    @property
+    def language_update_unanswered(self):
+        """A recognition-language update was written and its answer has not arrived: only this connection's
+        retirement releases what waits behind it (#4426)."""
+        return self.language_update is not None
+
+    async def update_languages(self, languages):
+        """Change the recognition hint in place: the tags it takes from now on (() = it detects each utterance), or None
+        when xAI refused the update or echoed something else. Instructions, tools and history are untouched."""
+        if not self.ready or self.language_request is not None or self.language_update is not None:
+            return None
+        tags = tuple(languages)
+        hint = language_hint(tags)
+        request = ({'audio': {'input': {'transcription': {'language_hint': hint}}}}, tags if hint else (),
+                   asyncio.get_running_loop().create_future())
+        self.language_request = request
+        try:  # a request cancelled before it was written is withdrawn, never sent later
+            await self.advance_context()
+            return await request[2]
+        finally:
+            if self.language_request is request:
+                self.language_request = None
+            if not request[2].done():
+                request[2].cancel()
+
+    def settle_language(self, taken):
+        _, done = self.language_update
+        self.language_update = self.session_update = None
+        self.language_refused = False
+        if not done.done():
+            done.set_result(taken)
+
     def is_benign_error(self, event):
         error = event.get('error')
+        if (event.get('type') == 'error' and isinstance(error, dict) and self.language_update is not None
+                and str(error.get('message', '')).startswith('session.update')):
+            # 28.11.2026: xAI names no client id; the gate makes ours the one session.update in flight. Nothing applied.
+            # The refusal is two frames (grok-G1 events 852-853): this error, then a session.updated 1 ms later. The
+            # gate stays closed until that trailing echo, which would otherwise be read as a queued update's echo.
+            self.language_refused = True
+            return True
         if (event.get('type') != 'error' or not isinstance(error, dict) or not self.pending_cancel
                 or error.get('code') != 'response_cancel_not_active'
                 or error.get('event_id') is not None  # Our xAI cancel has no client event id.
@@ -277,6 +395,12 @@ class GrokSession(JsonSession):
             if (not self.ready or self.active_response or self.response_requested or self.vad_response_pending
                     or self.outstanding or self.session_update is not None):
                 return
+            if self.language_request is not None:
+                update, applied, done = self.language_request
+                self.language_request = None
+                if not done.done():  # its own session.update, alone until echoed, judged by check_session_echo
+                    self.session_update, self.language_update = update, (applied, done)
+                    await self.write({'type': 'session.update', 'session': update})
             while self.context_queue and not self.outstanding and self.session_update is None:
                 command = self.context_queue.pop(0)
                 update = {}
@@ -326,7 +450,13 @@ class GrokSession(JsonSession):
         kind, item = event.get('type'), event.get('item_id', '')
         if kind == 'response.function_call_arguments.done':
             return self.tool_call(event)
-        if kind == 'session.updated' and self.session_update is not None:
+        if kind == 'session.updated' and self.language_update is not None and self.language_refused:
+            self.settle_language(None)  # the refused update's trailing echo: consumed, nothing applied
+        elif kind == 'session.updated' and self.language_update is not None:
+            hint = self.session_update['audio']['input']['transcription']['language_hint']
+            confirmed = hint_echoed(hint, event.get('session'))  # no positive evidence: nothing is claimed as applied
+            self.settle_language(self.language_update[0] if confirmed else None)
+        elif kind == 'session.updated' and self.session_update is not None:
             actual = event.get('session', {})
             check_session_echo(self.session_update, actual)
             self.session_update = None
@@ -353,7 +483,7 @@ class GrokSession(JsonSession):
                 # xAI's server VAD always interrupts. Drain usage before clearing
                 # active_response, but do not cancel it again from host Interrupt.
                 self.cancelled.add(self.active_response)
-            return [LiveEvent('input_started'), LiveEvent('speech_started')]
+            return [LiveEvent('input_started', {'item_id': item} if item else {}), LiveEvent('speech_started')]
         if kind == 'input_audio_buffer.speech_stopped':
             self.speech_active, self.vad_response_pending = False, True
             return [LiveEvent('input_done')]
@@ -361,6 +491,9 @@ class GrokSession(JsonSession):
             self.input_transcripts.add(item)
         if kind == 'conversation.item.input_audio_transcription.failed':
             self.input_transcripts.discard(item)
+            # The model still received the audio; these words close with no text, wherever newer ones stand. Their
+            # provisional text, if any, stays for teardown's salvage, as before.
+            return [LiveEvent('caption', {'speaker': 'owner', 'item_id': item, 'text': '', 'final': True})]
         if kind in {'response.audio.delta', 'response.output_audio.delta'}:
             self.output_transcripts.add(item)
             self.item_responses[item] = event.get('response_id') or self.active_response
@@ -374,9 +507,9 @@ class GrokSession(JsonSession):
                     'response.audio_transcript.done', 'response.output_audio_transcript.done',
                     'conversation.item.input_audio_transcription.completed'}:
             owner = kind.startswith('conversation.')
-            # R6: owner "completed" events can still have in_progress status.
-            # Deltas append; only a full transcript replaces the earlier words.
-            final = (event.get('status') == 'completed' if owner else kind.endswith('.done'))
+            # Owner "completed" is final unless it says otherwise: R6 (Oct 2026) saw status in_progress; the
+            # 28.11.2026 wire sends one completed per utterance with no status. Deltas append; a transcript replaces.
+            final = (event.get('status') in {None, 'completed'} if owner else kind.endswith('.done'))
             transcripts = self.input_transcripts if owner else self.output_transcripts
             transcripts.discard(item) if final else transcripts.add(item)
             if not owner and final:

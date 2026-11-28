@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { readExtensionFormValues, renderExtensionSettingsSections } from '../modules/settings_extension_forms.js';
+import { settingsPageFor } from '../modules/settings_pages.js';
 
 const UNREADABLE_NOTE = 'Current values could not be read; Save is disabled so it does not overwrite them. '
     + 'Open this page again to retry.';
@@ -133,9 +134,44 @@ test('(c) an unreadable read disables Save and says why, in the shared warn tone
         assert.match(html, /type="submit" disabled>Save<\/button>/, label);
         assert.match(html, /data-extension-settings-status data-tone="warn">/, label);
         assert.ok(html.includes(UNREADABLE_NOTE), label);
-        // The form still renders; only Save is withheld, and nothing offers a way around it.
+        // The form still renders, but defaults cannot start a draft before a successful read.
         assert.match(html, /<option value="safe" selected>Safe<\/option>/, label);
+        assert.match(html, /<select class="ui-control" name="mode"[^>]* disabled>/, label);
+        assert.match(html, /name="chat_id"[^>]* value="" disabled>/, label);
+        assert.match(html, /name="token"[^>]* value="" disabled/, label);
         assert.doesNotMatch(html, /Edit anyway|data-extension-settings-read/, label);
+    }
+});
+
+test('the page retries a failed first field read when shown again', async () => {
+    const { host, root } = fakeHost();
+    host.contains = () => false;
+    const container = { ...root, replaceChildren(node) { node.parentElement = this; } };
+    host.remove = () => { host.parentElement = null; };
+    const path = 'skill/demo', win = new EventTarget();
+    const prior = { window: globalThis.window, document: globalThis.document };
+    Object.assign(globalThis, { window: win, document: { createElement: () => host, activeElement: null } });
+    let reads = 0, page;
+    const fetcher = stubFetch((url, init) => {
+        assert.notEqual(init?.method, 'POST');
+        if (url === '/api/extensions') return jsonResponse({ live: { settings_sections: sections() } });
+        assert.equal(url, '/api/extensions/demo/save');
+        return ++reads === 1 ? jsonResponse({}, 500) : jsonResponse({ mode: 'fast', chat_id: 'stored' });
+    });
+    try {
+        page = await settingsPageFor(path).mount(container, { path, ctx: { onScreen: () => true } });
+        assert.match(host.innerHTML, /type="submit" disabled>Save/);
+        assert.equal(page.unsaved(), false);
+        win.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path, place: 'skills' } }));
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(reads, 2);
+        assert.match(host.innerHTML, /name="chat_id"[^>]* value="stored"/);
+        assert.match(host.innerHTML, /type="submit">Save/);
+        assert.doesNotMatch(host.innerHTML, /data-extension-settings-blocked| value="stored" disabled/);
+    } finally {
+        page?.unmount();
+        fetcher.restore();
+        Object.assign(globalThis, prior);
     }
 });
 
@@ -178,7 +214,7 @@ function formDouble(fieldNames) {
         disabled: true, dataset: {}, textContent: '', listeners: {},
         addEventListener(type, fn) { this.listeners[type] = fn; }, ...extra,
     });
-    const inputs = Object.fromEntries(fieldNames.map((name) => [name, control({ value: `typed ${name}` })]));
+    const inputs = Object.fromEntries(fieldNames.map((name) => [name, control({ name, value: `typed ${name}` })]));
     const parts = {
         '[data-extension-settings-edit-anyway]': control({ disabled: false }),
         'button[type="submit"]': control(),
@@ -230,12 +266,12 @@ test('Edit anyway is the owner\'s explicit choice: it unlocks the form, and only
 
 test('a form of read-only fields is a status: its check refreshes those fields in place and saves nothing', async () => {
     const component = {
-        type: 'form', id: 'connection', route: 'connection', method: 'POST', submit_label: 'Refresh status', busy_label: 'Checking…',
+        type: 'form', id: 'connection', route: 'connection', method: 'POST', submit_label: 'Refresh status',
         fields: ['token_status', 'bridge_status', 'miniapp_status'].map((name) => ({ name, label: name, type: 'text', disabled: true })),
     };
     const reads = [
-        { token_status: 'Not set (Settings → Secrets)', bridge_status: 'Waiting for a bot token', miniapp_status: 'Waiting for a bot token' },
-        { token_status: 'Saved', bridge_status: 'Connected', miniapp_status: 'Ready', message: 'Status checked.' },
+        { token_status: 'Not set (Settings → Accounts and keys)', bridge_status: 'Waiting for a bot token', miniapp_status: 'Waiting for a bot token' },
+        { token_status: 'Saved', bridge_status: 'Connected', miniapp_status: 'Ready' },
         { token_status: "Can't read saved settings now; the current token stays in use", bridge_status: 'Connected', miniapp_status: 'Ready', message: 'Status checked.' },
     ];
     const { html } = await render(() => jsonResponse(reads[0]), { component });
@@ -293,6 +329,53 @@ test('an editable form still saves, keeps what the owner typed and announces the
     }
 });
 
+test('only a submitted field can dirty the form or replace its Save result', async () => {
+    const { form, inputs, parts } = formDouble(['mode', 'chat_id', 'token', 'local_only']);
+    delete form.dataset.extensionSettingsBlocked;
+    Object.values(inputs).forEach(input => { input.disabled = false; });
+    inputs.token.matches = () => true; // a text-like input reports its edit before blur
+    const host = { innerHTML: '', querySelectorAll: () => [form] };
+    const root = { querySelector: () => host };
+    const status = parts['[data-extension-settings-status]'];
+    const edits = new Map();
+    let reply, posted;
+    const fetcher = stubFetch((url, init) => {
+        if (init?.method !== 'POST') return jsonResponse({});
+        posted = JSON.parse(init.body);
+        return new Promise(resolve => { reply = resolve; });
+    });
+    const edit = (type, target) => form.listeners[type]({ type, target });
+    const submit = () => form.listeners.submit({ preventDefault() {} });
+    try {
+        await renderExtensionSettingsSections(root, sections(), { edits });
+        edit('input', inputs.token);
+        const sent = edits.get(form);
+        assert.ok(sent, 'a real password edit is retained');
+        const saving = submit();
+        const device = { name: '', dataset: { callDevice: 'mic' } };
+        edit('input', device);
+        edit('change', device);
+        edit('change', inputs.local_only);
+        assert.equal(edits.get(form), sent);
+        assert.equal(status.textContent, 'Saving…');
+        assert.equal('local_only' in posted, false);
+        reply(jsonResponse({ message: 'Saved.' }));
+        await saving;
+        assert.equal(edits.size, 0);
+        edit('change', inputs.token);
+        assert.equal(edits.size, 0, 'text blur is not a new edit');
+        assert.equal(status.textContent, 'Saved.');
+
+        const earlier = submit();
+        inputs.token.value = 'next synthetic value';
+        edit('input', inputs.token);
+        reply(jsonResponse({ message: 'Saved.' }));
+        await earlier;
+        assert.ok(edits.has(form), 'the earlier Save cannot acknowledge the newer draft');
+        assert.match(status.textContent, /Your latest edits are unsaved/);
+    } finally { fetcher.restore(); }
+});
+
 test('Telegram\'s Connection shows each long production sentence whole, posts what it shows and refreshes in place', async () => {
     const long = "Restoring the previous owner's menu button: Telegram did not confirm the restored menu button.";
     const names = ['token_status', 'bridge_status', 'miniapp_status'];
@@ -304,7 +387,7 @@ test('Telegram\'s Connection shows each long production sentence whole, posts wh
     };
     const reads = [
         { token_status: "Can't read saved settings now; the current token stays in use",
-          bridge_status: 'Stopped: Telegram refused this token; save a new one in Secrets', miniapp_status: long },
+          bridge_status: 'Stopped: Telegram refused this token; save a new one in Settings → Accounts and keys', miniapp_status: long },
         { token_status: 'Saved', bridge_status: 'Connecting with the saved token…',
           miniapp_status: 'Applying the token once the old Mini App has stopped', message: 'Status checked.' },
     ];
@@ -312,7 +395,7 @@ test('Telegram\'s Connection shows each long production sentence whole, posts wh
     for (const name of names) {
         const label = component.fields.find((field) => field.name === name).label;
         const whole = reads[0][name].replace(/'/g, '&#39;');
-        assert.ok(html.includes(`<output class="ui-control ui-control-readonly" name="${name}" aria-label="${label}" tabindex="0">${whole}</output>`), name);
+        assert.ok(html.includes(`<span class="ui-control ui-control-readonly"><output class="ui-readonly-body scroll-fade-y" name="${name}" aria-label="${label}" tabindex="0">${whole}</output></span>`), name);
     }
     assert.doesNotMatch(html, /<textarea|resize|rows=/);
 
@@ -341,5 +424,82 @@ test('Telegram\'s Connection shows each long production sentence whole, posts wh
     } finally {
         fetcher.restore();
         globalThis.window = priorWindow;
+    }
+});
+
+test('extension settings share one scroll-fade owner for json and readonly output and emit one mounted signal', async () => {
+    const { Stub, settle } = await import('./helpers/settings_dom.js');
+    const { createWidgetScrollFades } = await import('../modules/widget_render.js');
+    const prior = { window: globalThis.window, document: globalThis.document };
+    const win = new EventTarget();
+    const observers = [], frames = new Map();
+    let nextFrame = 0;
+    class Observer {
+        constructor(cb) { this.cb = cb; this.disconnected = false; observers.push(this); }
+        observe() { this.disconnected = false; }
+        disconnect() { this.disconnected = true; }
+    }
+    Object.assign(win, {
+        ResizeObserver: Observer, MutationObserver: Observer,
+        requestAnimationFrame: (fn) => (frames.set(++nextFrame, fn), nextFrame),
+        cancelAnimationFrame: (id) => frames.delete(id),
+        getComputedStyle: () => ({ overflowY: 'auto', overflowX: 'auto' }),
+    });
+    const doc = { activeElement: null, defaultView: win, createElement: (tag) => new Stub(tag) };
+    Object.assign(globalThis, { window: win, document: doc });
+    const mounted = [];
+    win.addEventListener('ouro:extension-settings-mounted', (e) => mounted.push(e.detail?.root));
+    const host = new Stub('div');
+    host.id = 'extension-settings-sections';
+    const container = new Stub('div');
+    container.appendChild(host);
+    const scrollFades = createWidgetScrollFades(host);
+    const readonly = { type: 'form', id: 'ro', route: 'ro', fields: [{ name: 'out', label: 'Out', type: 'textarea', disabled: true }] };
+    const json = { type: 'json', label: 'Data', value: { ok: true } };
+    const fetcher = stubFetch(async () => jsonResponse({}, 500));
+    try {
+        // Empty sections: one mounted signal, no bindings.
+        await renderExtensionSettingsSections(container, [], { scrollFades });
+        assert.equal(mounted.length, 1);
+        assert.equal(mounted[0], host);
+
+        // Failed hydration read: still emits one mounted signal and binds both scrollers once.
+        await renderExtensionSettingsSections(container, [
+            { skill: 'demo', section_id: 's', title: 'S', render: { components: [readonly, json] } },
+        ], { scrollFades });
+        assert.equal(mounted.length, 2);
+        const outNode = host.querySelector('.ui-readonly-body');
+        const jsonNode = host.querySelector('[data-widget-scroll-region]');
+        assert.ok(outNode && jsonNode);
+        outNode.scrollHeight = 400; outNode.clientHeight = 100;
+        jsonNode.scrollHeight = 400; jsonNode.clientHeight = 100;
+        for (const fn of [...frames.values()]) fn();
+        frames.clear();
+        assert.equal(outNode.getAttribute('tabindex'), '0');
+        assert.equal(outNode.getAttribute('role'), null, 'readonly output keeps implicit role without region overwrite');
+        assert.equal(outNode.getAttribute('aria-label'), 'Out');
+        assert.equal(outNode.hasAttribute('data-scroll-below'), true);
+        assert.equal(jsonNode.getAttribute('role'), 'region');
+        assert.equal(jsonNode.hasAttribute('data-scroll-below'), true);
+        const initialObservers = observers.length;
+
+        // Re-enter with empty sections: disposes old bindings and emits one mounted signal.
+        await renderExtensionSettingsSections(container, [], { scrollFades });
+        assert.equal(mounted.length, 3);
+        assert.equal(observers.slice(0, initialObservers).every((o) => o.disconnected), true);
+        assert.equal(outNode.hasAttribute('data-scroll-below'), false);
+        assert.equal(jsonNode.hasAttribute('data-scroll-below'), false);
+
+        // Re-enter with readonly + json again, then unmount dispose releases all.
+        await renderExtensionSettingsSections(container, [
+            { skill: 'demo', section_id: 's', title: 'S', render: { components: [readonly, json] } },
+        ], { scrollFades });
+        assert.equal(mounted.length, 4);
+        scrollFades.dispose();
+        assert.equal(observers.every((o) => o.disconnected), true);
+        await settle();
+    } finally {
+        fetcher.restore();
+        Object.assign(globalThis, prior);
     }
 });

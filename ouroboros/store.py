@@ -1,7 +1,8 @@
 """Current facts in ``state/current.sqlite`` and the SQLite protocol shared with ``usage_store``.
 SQLite 3.24 floor; lazy connections per file/thread, short ``BEGIN IMMEDIATE`` writes and name-tier locks.
 ``store_journal`` owns PERSIST/WAL: only a private build or lifecycle owner chooses; WAL requires fixed
-SQLite and a proven local filesystem. Ordinary opens keep that choice and ``synchronous=FULL``.
+SQLite and a proven local filesystem. Ordinary opens keep that choice and ``synchronous=FULL``;
+``store_checkpoint`` owns the journal's kept size and when a WAL writer checkpoints inline (its ceiling).
 ``probe``/``open_store`` import at boot within the import window; first writes import absent stores.
 Reads never import: present facts give ``StoreMigrating`` until publication, no facts give empty.
 Writes require a closed import window and PUBLISHED phase; ``service`` serves importer/exporter/seam."""
@@ -26,7 +27,7 @@ import weakref
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from ouroboros.utils import append_jsonl, machine_json, utc_now_iso  # one compact JSON text: key order kept, facts round-trip
-from ouroboros import store_empty, store_hot_facts, store_task_cards, store_timing
+from ouroboros import store_checkpoint, store_empty, store_hot_facts, store_task_cards, store_timing
 from ouroboros.swarm_rollup import retain_swarm_basis
 
 STORE_REL = pathlib.Path("state/current.sqlite")
@@ -34,9 +35,8 @@ LOCK_NAME = "current.lock"  # the name-tier lock around every access
 IMPORT_LOCK_NAME = "current_import.lock"
 GENERATION = 8  # the lifecycle generation that owns the store
 GENERATION_KEY = "current_store_generation"  # in state/migrations.json
-SCHEMA_VERSION = 11  # 6: hot facts; 7: task cards; 8: root windows, terminal_seq; 9: list selection; 10: task origin; 11: task chat
+SCHEMA_VERSION = 14  # 6–11: hot facts, cards, root windows, list selection, origin, chat; 12: payloads; 13–14: workspace lookup/start order
 STORE_WAIT_SEC = 10.0
-JOURNAL_SIZE_LIMIT = 64 << 20  # retain at most 64 MiB of an idle rollback journal (PERSISTENCE.md: what it bounds)
 TIER_ENFORCED, TIER_NAME = "enforced", "name"
 PUBLISHED, EXPORTING, RETIRED = "published", "exporting", "retired"
 # The header's application id names the lock protocol before the file is opened ('OUCE'/'OUCN').
@@ -49,7 +49,7 @@ TYPED_COLUMNS = ("status", "parent_task_id", "root_task_id", "delegation_role", 
 FLAG_COLUMNS = {"synthesis": "owes_synthesis", "terminal_projection": "owes_terminal_projection",
                 "promotions": "has_pending_promotion", "pause_notices": "has_pause_notices",
                 "delegated_runs": "delegated_runs_unreconciled", "pending_drives": "pending_drive",
-                "owner_questions": "has_owner_questions"}
+                "owner_questions": "has_owner_questions", "payload_offers": "has_payload_offer"}
 # Per-operation ``task_handoffs`` (kind = field): claim/wait/retirement writes one row, not the body.
 # Present keys stay as {} at their place; load restores exact bytes. A new key appears while it has rows.
 ROW_BACKED_FIELDS: Tuple[str, ...] = ("launch_handoffs", "model_waits", "retired_model_consumers", "swarm_fanouts")
@@ -71,7 +71,7 @@ CREATE TABLE tasks (
   owes_synthesis INTEGER NOT NULL DEFAULT 0, owes_terminal_projection INTEGER NOT NULL DEFAULT 0,
   has_pending_promotion INTEGER NOT NULL DEFAULT 0, has_pause_notices INTEGER NOT NULL DEFAULT 0,
   delegated_runs_unreconciled INTEGER NOT NULL DEFAULT 0, pending_drive INTEGER NOT NULL DEFAULT 0,
-  has_owner_questions INTEGER,
+  has_owner_questions INTEGER, has_payload_offer INTEGER,
   review_collection_pending INTEGER, plan_collection_pending INTEGER, drive_retention_at TEXT, terminal_seq INTEGER);
 CREATE INDEX tasks_parent ON tasks(parent_task_id); CREATE INDEX tasks_root ON tasks(root_task_id);
 CREATE INDEX tasks_status ON tasks(status); CREATE INDEX tasks_project ON tasks(project_id);
@@ -453,17 +453,17 @@ def read_file_bytes(path: Any, *, limit: Optional[int] = None) -> bytes:
 
 
 def copy_file_bytes(source: Any, destination: Any) -> Any:
-    """``shutil.copy2`` that reads a SQLite file through ``open_for_read`` (a ``copytree``
-    ``copy_function``) and refuses a WAL index; the copy is a byte copy, not a consistent snapshot
-    of a live store."""
+    """``shutil.copy2`` that reads a SQLite file through ``open_for_read`` (a ``copytree`` ``copy_function``),
+    refuses a WAL index and the same file (from CPython 3.12 a Windows ``copy2`` skips that refusal); the
+    copy is a byte copy, not a consistent snapshot of a live store."""
     refuse_wal_index(source)
-    if os.name == "nt" or not is_sqlite_file(source):
-        return shutil.copy2(source, destination)
     target = pathlib.Path(destination)
     if target.is_dir():
         target = target / pathlib.Path(source).name
     if target.exists() and os.path.samefile(source, target):
         raise shutil.SameFileError(f"{source!r} and {str(target)!r} are the same file")
+    if os.name == "nt" or not is_sqlite_file(source):
+        return shutil.copy2(source, destination)
     with open(target, "wb") as handle:
         for data in iter_file_bytes(source):
             handle.write(data)
@@ -659,7 +659,7 @@ def connect(path: pathlib.Path, tier: str, *, create: bool = False, wait_sec: fl
             actual = _set_journal_mode(conn, journal_mode, wait_sec if tier == TIER_ENFORCED else 0.0)
             if actual != journal_mode.lower():
                 raise sqlite3.OperationalError(f"store journal mode {actual}, expected {journal_mode}")
-        conn.execute(f"PRAGMA journal_size_limit = {JOURNAL_SIZE_LIMIT}")
+        store_checkpoint.limit(conn, path)  # the kept journal size; on a store its job passes, the inline ceiling
     except BaseException as exc:
         exc.rollback_confirmed = not conn.in_transaction
         conn.close()
@@ -697,15 +697,12 @@ _LOCAL_CONNECTIONS = threading.local()
 _CONNECTION_POOLS: weakref.WeakSet = weakref.WeakSet()
 _CONNECTION_GUARD = threading.Condition(threading.RLock())
 
-
 @contextlib.contextmanager
 def connection(path: pathlib.Path, tier: str, *, wait_sec: float = 0.0, identity: Optional[tuple] = None,
                opener: Optional[Callable[..., sqlite3.Connection]] = None) -> Iterator[sqlite3.Connection]:
-    """Lease this thread's connection; no transaction survives a returned lease.
-
-    A nested access keeps its historical independent transaction (a temporary connection),
-    never commits or rolls back the caller's transaction. A new file ``identity`` (the caller's stat, never one
-    across a wait) or tier invalidates the cached connection. Name-tier callers hold their name lock throughout."""
+    """Lease this thread's connection; no transaction survives return. A nested lease opens an
+    independent connection, never commits or rolls back its caller. A changed file identity or tier
+    invalidates idle handles. Name-tier callers keep their lock throughout."""
     path = pathlib.Path(os.path.abspath(path))
     key, opener = str(path), opener or connect
     identity = file_identity(path) if identity is None else identity  # a stat waits for the GIL: never under the guard
@@ -757,14 +754,13 @@ def connection(path: pathlib.Path, tier: str, *, wait_sec: float = 0.0, identity
                 _CONNECTION_GUARD.notify_all()
 
 
-def _close_cached(selected: Callable[[str], bool], *, idle_only: bool = False) -> None:
-    """Close every thread's idle cached handle whose file ``selected`` names: all or none.
-
-    The lifecycle owner must quiesce users first. An active lease refuses the handoff
-    with StoreBusy; it is never interrupted or silently rolled back by another thread.
-    ``idle_only`` closes the idle ones and leaves a leased handle to its thread instead."""
+def _close_cached(selected: Callable[[str], bool], *, idle_only: bool = False,
+                  local_pool: Optional[_ThreadConnections] = None) -> None:
+    """Release selected handles all-or-none after quiescence. Active leases refuse handoff;
+    ``idle_only`` leaves them with their thread, never silently rolling back its transaction."""
     with _CONNECTION_GUARD:
-        entries = [(pool, name, entry) for pool in list(_CONNECTION_POOLS)
+        pools = list(_CONNECTION_POOLS) if local_pool is None else (local_pool,)
+        entries = [(pool, name, entry) for pool in pools
                    for name, entry in pool.entries.items() if selected(name)]
         if idle_only:
             entries = [item for item in entries if not item[2].active]
@@ -781,17 +777,21 @@ def close_connections(path: Optional[pathlib.Path] = None) -> None:
     _close_cached(lambda name: key is None or name == key)
 
 
+@contextlib.contextmanager
+def thread_read_connections():
+    """At the child build's boundary, release its thread's handles, including other drives."""
+    try:
+        yield
+    finally:
+        if pool := getattr(_LOCAL_CONNECTIONS, "pool", None):
+            _close_cached(lambda _: True, local_pool=pool)
+
+
 def close_connections_under(root: pathlib.Path, *, idle_only: bool = False) -> None:
-    """Close this process's cached handles on stores inside ROOT before ROOT moves or goes.
-
-    Windows refuses to rename a folder while a file below it is open, and on any system a
-    handle kept past the move holds the moved files' space. Another process (a pool worker
-    that ran the task) releases its own, ``idle_only``: a late thread's lease stays with
-    that thread, which closes it on exit. Contract as ``_close_cached``; paths resolve
-    outside the pool guard, so a slow volume never stalls other stores' leases."""
+    """Before moving ROOT, release handles (Windows rename, retained blocks). Workers leave active
+    leases to their threads via ``idle_only``. Resolve paths off-lock so slow volumes do not stall unrelated leases."""
     def canonical(name: Any) -> str:
-        return os.path.normcase(os.path.realpath(name))  # a short or linked spelling names the same file
-
+        return os.path.normcase(os.path.realpath(name))
     prefix = os.path.join(canonical(root), "")
     with _CONNECTION_GUARD:
         names = {name for pool in list(_CONNECTION_POOLS) for name in pool.entries}
@@ -1369,8 +1369,7 @@ class Txn:
         # schema step's addition runs once, with the version, never on a passive read.
         if key == "schema_version":
             held = int(self.meta(key) or 1)
-            if any(int(value) >= version > held for version in store_hot_facts.VERSIONS):
-                store_hot_facts.upgrade(self)
+            store_hot_facts.upgrade(self, held, int(value))
             if int(value) >= store_task_cards.VERSION > held:
                 store_task_cards.upgrade(self)
         self.conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, machine_json(value)))
@@ -1426,7 +1425,7 @@ class Txn:
         self.sync_handoffs(task_id, document)
         store_task_cards.merge(self, task_id, document)  # the same monotonic rule: a stale document regresses no card
         from ouroboros.obligations import task_written
-        task_written(self, task_id, columns)
+        task_written(self, task_id, columns, current=current, document=document)
 
     def touch(self, task_id: str) -> None:
         """A row-only write still moves the task's signature (the memos re-read)."""

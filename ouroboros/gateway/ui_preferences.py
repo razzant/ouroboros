@@ -3,9 +3,12 @@
 Keys: ``voice`` (``stt``, ``tts``, ``tts_voice``), ``contributions``, ``widget_order``, ``widget_size``, ``widget_start_mode`` (values from
 ``extension_ui_validation.WIDGET_START_MODES``), ``nested_subagents_expanded``, the
 empty-Main ``welcome`` copy, the two side-section widths, the read cursors,
-``read_ahead_revisions`` and up to four recent model routes (``model_recents``).
-The latter two are server-written; a POST naming either or an unknown key answers 400.
+``read_ahead_revisions``, up to four recent model routes (``model_recents``) and the
+owner's pinned model routes (``model_pins``). ``read_ahead_revisions`` and ``model_recents`` are
+server-written: a POST naming either or an unknown key answers 400. ``model_pins`` changes only by
+``pin``/``unpin`` route lists, never as a whole list.
 ``shared_read`` (row addresses) is an input only: the host records it as read-ahead.
+Only an absent file is new: a GET of a saved one it cannot read answers the defaults with ``unreadable: true``.
 """
 from __future__ import annotations
 
@@ -18,6 +21,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from ouroboros.extension_ui_validation import WIDGET_START_MODES
+from ouroboros.installation_stop import confirm_absent
 from ouroboros.store import StoreError
 from ouroboros.gateway._helpers import json_error, request_drive_root, request_json_or
 from ouroboros.utils import atomic_write_json, read_json_dict
@@ -66,6 +70,10 @@ DEFAULT_UI_PREFERENCES: dict[str, Any] = {
     "welcome": {"mode": "default", "text": ""},
     # Server-written owner choices, newest first; suggestions never authorize a model.
     "model_recents": [],
+    # Routes the owner pinned in the Model sheet, in the order pinned: a model through its source (a named
+    # connection is part of the route), never an account, tier or effort. A pin chooses nothing and no catalog
+    # filters it; a POST pins or unpins single routes (``model_pins.pin`` / ``.unpin``) under the lock.
+    "model_pins": [],
 }
 _KNOWN_KEYS = frozenset(DEFAULT_UI_PREFERENCES)
 _MAX_WIDGET_ORDER_ITEMS = 200
@@ -81,6 +89,7 @@ _MAX_PROJECT_ID_LENGTH = 64
 _MAX_WELCOME_CHARS = 500
 _MAX_SHARED_READS = 64  # addresses one POST may name; recorded facts are never capped
 _MAX_MODEL_RECENTS = 4
+_MAX_MODEL_PINS = 24
 _MAX_CONTRIBUTION_KEYS = 64  # the bound _normalize_preferences enforces on contributions lists
 
 
@@ -103,6 +112,35 @@ def _contribution_visibility_ops(body: dict[str, Any]) -> dict[str, list[str]]:
         ops[op] = list(dict.fromkeys(v.strip() for v in values))
     if ops and not group:
         body.pop("contributions")
+    return ops
+
+
+def _route_of(value: Any) -> dict[str, Any]:
+    """One model route ``{model, use_local}`` through the one route grammar; ``ValueError`` names the fault."""
+    from ouroboros.composer_cognition import normalize_model_choice
+
+    if not isinstance(value, dict):
+        raise ValueError("a model route is an object with model and use_local")
+    choice = normalize_model_choice({**value, "kind": "model"})
+    return {key: choice[key] for key in ("model", "use_local")}
+
+
+def _model_pin_ops(body: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    """Pop the atomic ``model_pins.pin`` / ``model_pins.unpin`` route lists from a POST body.
+
+    Each pins or unpins single routes under the preferences lock, so two windows never overwrite each
+    other's pins; the whole list is never posted (it would drop what another window pinned meanwhile)."""
+    if "model_pins" not in body:
+        return {}
+    group = body.pop("model_pins")
+    if not isinstance(group, dict) or not group or set(group) - {"pin", "unpin"}:
+        raise ValueError("model_pins changes by pin and unpin lists of routes, never as a whole list")
+    ops: dict[str, list[dict[str, Any]]] = {}
+    for op in ("pin", "unpin"):
+        values = group.get(op, [])
+        if not isinstance(values, list) or len(values) > _MAX_MODEL_PINS:
+            raise ValueError(f"model_pins.{op} must be a list of at most {_MAX_MODEL_PINS} routes")
+        ops[op] = [_route_of(value) for value in values]
     return ops
 
 
@@ -241,6 +279,19 @@ def _normalize_preferences(
             if len(routes) == _MAX_MODEL_RECENTS:
                 break
         prefs["model_recents"] = routes
+    if "model_pins" in raw:  # stored state only: a POST changes it by pin/unpin (``_model_pin_ops``)
+        pins = []
+        value = raw["model_pins"]
+        for item in value if isinstance(value, list) else []:
+            try:
+                route = _route_of(item)
+            except (TypeError, ValueError):
+                continue
+            if route not in pins:
+                pins.append(route)
+            if len(pins) == _MAX_MODEL_PINS:
+                break
+        prefs["model_pins"] = pins
     if "nested_subagents_expanded" in raw:
         value = raw.get("nested_subagents_expanded")
         if not isinstance(value, bool):
@@ -369,10 +420,14 @@ def main_room_revision(drive_root: Any) -> int | None:
 
 
 def _stored_preferences(path: pathlib.Path) -> dict[str, Any]:
-    """Saved preferences. ``welcome`` has no Settings control and is edited by hand, so
+    """Saved preferences; ``None`` from the read (absent, unreadable or no object) is the defaults."""
+    return _preferences_of(read_json_dict(path))
+
+
+def _preferences_of(stored: dict[str, Any] | None) -> dict[str, Any]:
+    """``welcome`` has no Settings control and is edited by hand, so
     a value the POST contract would refuse reads as the default instead of taking every
     other key down with it; the next write stores that default."""
-    stored = read_json_dict(path)
     if stored is not None and "welcome" in stored:
         try:
             _normalize_preferences({"welcome": stored["welcome"]}, fill_defaults=False)
@@ -398,10 +453,17 @@ async def api_ui_preferences_get(request: Request) -> JSONResponse:
     drive_root = request_drive_root(request)
     path = pathlib.Path(drive_root) / "state" / "ui_preferences.json"
     try:
-        prefs = _stored_preferences(path)
-        return JSONResponse(prefs)
+        stored = read_json_dict(path)
+        if stored is None:
+            # Only a lookup that finds nothing below a real directory (no file, its folder not created yet) is new;
+            # exists() swallows OSError, and Windows reports a non-directory parent as FileNotFoundError too.
+            confirm_absent(path)
+        return JSONResponse(_preferences_of(stored))
     except Exception:
-        return JSONResponse(dict(DEFAULT_UI_PREFERENCES))
+        # The defaults stand in for a saved file that cannot be read, or that may exist where it cannot be looked up
+        # (its bytes are left as they are), so they say so: none of them is the owner's choice (the Costs page starts no
+        # widget by itself on them).
+        return JSONResponse({**DEFAULT_UI_PREFERENCES, "unreadable": True})
 
 
 async def api_ui_preferences_post(request: Request) -> JSONResponse:
@@ -421,9 +483,10 @@ async def api_ui_preferences_post(request: Request) -> JSONResponse:
         return json_error(f"shared_read must be a list of at most {_MAX_SHARED_READS} row addresses", 400)
     drive_root = request_drive_root(request)
     path = pathlib.Path(drive_root) / "state" / "ui_preferences.json"
-    contributions_changed = "contributions" in body
+    changed = [group for group in ("contributions", "model_pins") if group in body]
     try:
         visibility = _contribution_visibility_ops(body)
+        pins = _model_pin_ops(body)
         with _preferences_lock(path):
             prefs = _stored_preferences(path)
             incoming = _normalize_preferences(body, fill_defaults=False)
@@ -436,6 +499,14 @@ async def api_ui_preferences_post(request: Request) -> JSONResponse:
                 if len(hidden) > _MAX_CONTRIBUTION_KEYS:
                     raise ValueError(f"contributions.hidden holds at most {_MAX_CONTRIBUTION_KEYS} keys")
                 prefs["contributions"] = {**prefs["contributions"], "hidden": hidden}
+            if pins:
+                kept = [route for route in prefs["model_pins"] if route not in pins["unpin"]]
+                for route in pins["pin"]:  # a route named twice in one write is pinned once
+                    if route not in kept:
+                        kept.append(route)
+                if len(kept) > _MAX_MODEL_PINS:
+                    raise ValueError(f"at most {_MAX_MODEL_PINS} models can be pinned; unpin one first")
+                prefs["model_pins"] = kept
             if "project_seen_revision" in incoming:
                 from ouroboros.projects_registry import get_project
 
@@ -486,12 +557,12 @@ async def api_ui_preferences_post(request: Request) -> JSONResponse:
         return json_error(str(exc), 503)
     except StoreError as exc:
         return json_error(f"dialogue history unavailable: {exc}", 503)
-    if contributions_changed:
-        # Other windows re-read their contributions projection (one coalesced read each).
+    if changed:
+        # Other windows re-read the named groups (one coalesced read each): contributions, the pinned models.
         try:
             from ouroboros.gateway.ws import broadcast_ws_sync
 
-            broadcast_ws_sync({"type": "ui_preferences_changed", "keys": ["contributions"]})
+            broadcast_ws_sync({"type": "ui_preferences_changed", "keys": changed})
         except Exception:  # a missing socket loop must not fail a committed write
             pass
     return JSONResponse({"ok": True, **prefs})

@@ -1,4 +1,4 @@
-"""Cited model choices: local suggestions and the existing work, room and Main writers."""
+"""Cited model choices: local suggestions and the existing work, room, new-work and Main writers."""
 from __future__ import annotations
 
 import hashlib
@@ -6,7 +6,9 @@ import json
 import time
 import uuid
 
-from ouroboros.composer_cognition import normalize_model_choice, read_model_choice
+from ouroboros.composer_cognition import (
+    main_chat_choice, model_choice_binds, normalize_model_choice, project_model_choice, read_room,
+)
 from ouroboros.tool_access_paths import canonical_data_root
 from ouroboros.tools.tool_result import ToolResult, publish_no_effect, _publish_tool_result
 
@@ -29,11 +31,12 @@ def known_models() -> list[dict]:
     from ouroboros.configured_subagents import SUBAGENTS_SETTING, parse_configured_subagents
     from ouroboros.llm_capability_policy import recorded_openrouter_catalog
     from ouroboros.model_slots import MODEL_ROLE_SETTINGS
+    from ouroboros.openrouter_attribution import is_public_openrouter_api, openrouter_connection_base_url
     from ouroboros.provider_connections import configured_connections
     from ouroboros.provider_models import route_on_connection
     from ouroboros.route_choice import following_route
     from ouroboros.route_spec import ROUTE_KIND_API_MODEL
-    from ouroboros.settings_integrity import runtime_setting
+    from ouroboros.settings_integrity import SettingsDocumentUnknown, runtime_catalog_settings, runtime_setting
 
     routes = [following_route(role) for role in MODEL_ROLE_SETTINGS if role != "fallback"]
     routes.extend((model, runtime_setting("USE_LOCAL_FALLBACK", "").lower() in {"1", "true"})
@@ -43,11 +46,11 @@ def known_models() -> list[dict]:
         routes.append((local.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1], True))
     rows = {(model, local): {"model": model, "use_local": local, "source": "local configuration"}
             for model, local in routes if model}
-    raw = runtime_setting(SUBAGENTS_SETTING, "")
     try:
+        raw = runtime_catalog_settings().get(SUBAGENTS_SETTING)
         roster = parse_configured_subagents(raw) if raw else None
-    except ValueError:
-        roster = None  # A broken roster cannot hide other known routes or deny an exact id.
+    except (ValueError, SettingsDocumentUnknown):
+        roster = None  # A broken or unknown roster cannot hide other known routes or deny an exact id.
     for row in roster.items if roster else ():
         if row.route.kind == ROUTE_KIND_API_MODEL:
             try:
@@ -57,7 +60,8 @@ def known_models() -> list[dict]:
             rows.setdefault((choice["model"], choice["use_local"]), {
                 "model": choice["model"], "use_local": choice["use_local"],
                 "source": "configured review-pool row" if row.review_eligible else "configured subagent row"})
-    connections = [name for kind, name in configured_connections() if kind == "openrouter"]
+    connections = [name for kind, name in configured_connections()
+                   if kind == "openrouter" and is_public_openrouter_api(openrouter_connection_base_url(name))]
     if connections:
         models, observed = recorded_openrouter_catalog()
         source = "host's cached OpenRouter catalogue (" + (f"observed {observed}" if observed else "date unavailable") + ")"
@@ -81,8 +85,9 @@ def resolve_model(model: str, *, model_as_typed: bool = False) -> tuple[dict, st
     if model.lower() in {"main", "light"}:
         from ouroboros.route_choice import following_route
 
-        routes = [f"{role.title()}: {route}{' (local)' if local else ''}"
-                  for role in ("main", "light") for route, local in [following_route(role)]]
+        from ouroboros.model_slots import local_lane_label
+
+        routes = [f"{role.title()}: {local_lane_label(*following_route(role))}" for role in ("main", "light")]
         raise ValueError("Main and Light are roles, not model ids. " + "; ".join(routes)
                          + ". Moving this task between their current routes needs no cite: pass the route to switch_model without owner_words.")
     choice = normalize_model_choice({"kind": "model", "model": model})
@@ -112,21 +117,66 @@ def resolve_model(model: str, *, model_as_typed: bool = False) -> tuple[dict, st
     return choice, "Model id not verified: used as typed. Local configuration and available host-cached catalogues only; no live catalog check."
 
 
-def start_choice(ctx, model: str, basis: dict | None, project_id: str, *, model_as_typed: bool = False) -> tuple[dict, str]:
-    if not model:
+def _cited_choice(basis):
+    return {"source": "owner_press" if basis["source"] == "owner_press" else "owner_words", "cited": basis["cited"]}
+
+
+def start_choice(ctx, model: str, basis: dict | None, project_id: str, *, model_as_typed: bool = False,
+                 private: bool = False, mine: bool = False, owner_basis: dict | None = None,
+                 presence_carrier: bool = False) -> tuple[dict, str]:
+    # A start from a Presence carrier that is not the owner's private one speaks for that place: its conversation goes
+    # with the work, so consciousness' consent must stand where it runs too, on a model of its own or on Main's.
+    place = bool(presence_carrier) and not private
+    if not model and not place:
+        return {}, ""
+    from ouroboros.consciousness_authority import WORK_KIND_CONSCIOUSNESS, is_consciousness_origin
+    from ouroboros.remote_recipients import work_choice_refusal
+    from ouroboros.route_choice import following_route
+    eff_pid = "" if presence_carrier and "capability_ceiling" in (getattr(ctx, "task_contract", {}) or {}) else project_id
+    meta = getattr(ctx, "task_metadata", None) or {}
+    caller_cons = is_consciousness_origin(meta) or meta.get("work_kind") == WORK_KIND_CONSCIOUSNESS
+    is_cons = (bool(mine) and not private) or (not private and caller_cons and not (isinstance(owner_basis, dict) and owner_basis.get("basis") == "cited"))
+    if not model:  # it follows Main, wherever Main runs now
+        if refusal := work_choice_refusal(canonical_data_root(ctx), "", *following_route("main"), project_id=eff_pid,
+                                          consciousness=is_cons, place=True):
+            raise ValueError(refusal)
         return {}, ""
     if not basis and not cyber_pro(ctx):
-        raise ValueError("A model requires your human's verified owner_words. Nothing was started; cite their exact words.")
+        raise ValueError("A model requires your human's verified owner_words. Cite their exact words or the complete label they pressed.")
     choice, note = resolve_model(model, model_as_typed=model_as_typed)
+    if refusal := work_choice_refusal(canonical_data_root(ctx), "", choice["model"], choice["use_local"],
+                                      project_id=eff_pid, consciousness=is_cons, place=place, main_chat=not place):
+        raise ValueError(refusal)
     if basis:
-        return {"lead": {"source": "owner_words", "model": choice["model"], "use_local": choice["use_local"],
-                         "cited": basis["cited"]}}, note
-    room = read_model_choice(canonical_data_root(ctx), project_id)
-    if room["kind"] == "model":
-        if (room["model"], room["use_local"]) != (choice["model"], choice["use_local"]):
-            raise ValueError("Your human's model choice for this room binds. Cite their words to change it for this work.")
-        return {"lead": {"source": "room", "model": room["model"], "use_local": room["use_local"]}}, note
+        return {"lead": {**_cited_choice(basis), "model": choice["model"], "use_local": choice["use_local"]}}, note
+    project = read_room(canonical_data_root(ctx), eff_pid)  # use the same admitted room for binding as for consent
+    # Without a room the work starts in the Main chat. A model saved for that chat is my human's own choice there
+    # (never a copy, and never Main the role's model): it binds like a room's. A Main chat that follows Main binds
+    # nothing, as before.
+    room = project_model_choice(project) if project is not None else main_chat_choice()["model_choice"]
+    chosen = model_choice_binds(project) if project is not None else room["kind"] == "model"
+    if room["kind"] == "model" and (room["model"], room["use_local"]) == (choice["model"], choice["use_local"]):
+        return {"lead": {"source": "room", "model": room["model"], "use_local": room["use_local"],
+                         **({} if chosen else {"copied": True})}}, note
+    if chosen:  # a model the room only copied at registration is not their choice for it
+        where = "this room" if project is not None else "the Main chat"
+        raise ValueError(f"Your human's model choice for {where} binds. Cite their words to change it for this work.")
     return {"lead": {"source": "mind", "model": choice["model"], "use_local": choice["use_local"]}}, note
+
+
+def tactical_switch_refusal(ctx, model: str, use_local: bool, *, role: str = "") -> str:
+    """Refusal of this work's own switch ("" when allowed). An ordinary switch and Return judge the same actual role:
+    the one this turn's calls run in, its primary's (``owner_model.primary_target``); with no recorded primary, ``lead``."""
+    from ouroboros.remote_recipients import work_choice_refusal
+    primary = getattr(ctx, "primary_route", None)
+    role = role or (str(primary.get("role") or "") if isinstance(primary, dict) else "")
+    meta = getattr(ctx, "task_metadata", None) or {}
+    tid = str(getattr(ctx, "task_id", "") or "")
+    root = canonical_data_root(ctx) if getattr(ctx, "drive_root", None) else None
+    rtid = str(getattr(ctx, "root_task_id", "") or meta.get("root_task_id") or "")
+    return work_choice_refusal(root, tid, model, use_local, str(meta.get("usage_category") or ""), own=True,
+                               role=role, waiter=getattr(ctx, "model_wait_context", None),
+                               task={"id": tid, "root_task_id": rtid, "metadata": meta} if tid or meta else None)
 
 
 def request_work_model(ctx, choice: dict) -> tuple[str, bool]:
@@ -146,7 +196,7 @@ def request_work_model(ctx, choice: dict) -> tuple[str, bool]:
     event = {"type": "mind_task_control", "action": "switch_model", "task_id": actor,
              "actor_task_id": actor, "action_nonce": nonce, "model": choice["model"],
              "use_local": choice["use_local"], "cited": choice["cited"],
-             "reason": "My human's cited words chose this work's primary."}
+             "cited_source": choice["source"], "reason": "My human chose this work's primary."}
     mode = _emit_control_event(ctx, event)
     if mode == "serialization_failed":
         return refuse(ctx, "Model request was not emitted. The primary has not changed."), False
@@ -172,28 +222,31 @@ def request_work_model(ctx, choice: dict) -> tuple[str, bool]:
 
 def cited_switch(ctx, *, model: str, owner_words: str, scope: str, project_id: str, effort: str = "",
                  model_as_typed: bool = False) -> str:
-    """Only an integrating focus can carry the owner's room or Main choice.
+    """Only an integrating focus can carry the owner's room, new-work or Main choice.
 
-    Presence is an integrating focus too: at Full autonomy its confirmed place-owner
-    cite may choose either scope. Dispatch enforces the level before this handler.
+    ``new`` saves the model new work starts on in the Main chat, which a new room copies: the composer
+    capsule's own writer, so words about everything new and a pick there are one choice. ``main`` stays the
+    separate, explicit write of Main the role. Presence is an integrating focus too: at Full autonomy its
+    confirmed place-owner cite may choose any scope. Dispatch enforces the level before this handler.
     Delegated actors keep their own acting model and effort controls.
     """
     from ouroboros.lead_fact import is_integrating_focus
     from ouroboros.owner_words import cited_owner_basis
     from ouroboros.gateway.ui_preferences import record_model_recent
-    from ouroboros.gateway.owner_effort import _write_main_route
+    from ouroboros.gateway.owner_effort import BindingRefused, _write_main_route, write_main_chat_model
     from ouroboros.gateway.owner_settings import settings_document_mutation
     from ouroboros.composer_cognition import update_project_model_choice
     from ouroboros.tools.control_routing import _inherited_project_scope
     from ouroboros.deployment_policy import DeploymentPolicyRefusal
+    from ouroboros.remote_recipients import RecipientsUnconfirmed
 
-    if scope in {"room", "main"} and not is_integrating_focus(ctx):
-        return refuse(ctx, "Only an integrating work can set a room's model or Main. Ask the work that delegated you to carry your human's choice.")
+    if scope in {"room", "new", "main"} and not is_integrating_focus(ctx):
+        return refuse(ctx, "Only an integrating work can set a room's model, new work's or Main. Ask the work that delegated you to carry your human's choice.")
     basis, error = cited_owner_basis(ctx, owner_words, call_speech=True)
     if error or not basis:
         hint = (" In Cyber Pro you may make your own room or Main change through its existing writer; this tool carries your human's words."
-                if cyber_pro(ctx) and scope in {"room", "main"} else "")
-        return refuse(ctx, "This model choice requires verified owner_words. Cite your human's exact words." + hint)
+                if cyber_pro(ctx) and scope in {"room", "new", "main"} else "")
+        return refuse(ctx, "This model choice requires verified owner_words. Cite your human's exact words or the complete label they pressed." + hint)
     def finished(text):
         if effort:
             from ouroboros.tools.control_runtime import _effort_switch
@@ -206,27 +259,46 @@ def cited_switch(ctx, *, model: str, owner_words: str, scope: str, project_id: s
 
     root = canonical_data_root(ctx)
     try:
-        choice, note = (({"kind": "main"}, "") if scope == "room" and str(model).strip() in {"", "main"}
+        choice, note = (({"kind": "main"}, "") if scope in {"room", "new"} and str(model).strip() in {"", "main"}
                         else resolve_model(model, model_as_typed=model_as_typed))
         if scope == "room":
             project_id = project_id or _inherited_project_scope(ctx)
             if not project_id:
-                return refuse(ctx, "This work has no room. Name project_id, or use scope='main' for Main itself.")
+                return refuse(ctx, "This work has no room. Name project_id, use scope='new' for new work in Main "
+                                   "and new rooms, or scope='main' for Main itself.")
     except ValueError as exc:
         return refuse(ctx, str(exc))
     if scope == "work":
-        text, accepted = request_work_model(ctx, {**choice, "cited": basis["cited"]})
+        from ouroboros.remote_recipients import work_choice_refusal  # words never confirm a server recipient
+
+        metadata = getattr(ctx, "task_metadata", None) or {}
+        tid = str(ctx.task_id or "")
+        if refusal := work_choice_refusal(root, tid, choice["model"], choice["use_local"],
+                                          str(metadata.get("usage_category") or ""),
+                                          task={"id": tid, "metadata": metadata} if tid or metadata else None,
+                                          own=True, role="lead"):  # what its next send accepts; words add nothing
+            return refuse(ctx, refusal + " Words in chat confirm nothing new; your human confirms a new recipient on this work's card.")
+        text, accepted = request_work_model(ctx, {**choice, **_cited_choice(basis)})
         return finished(text + "\n" + note) if accepted else text
     result = None
+    origin = {"surface": "tool", "actor": "ouroboros", "actor_task_id": ctx.task_id}
     try:
         with settings_document_mutation():
             if scope == "room":
                 previous, saved = update_project_model_choice(root, project_id, choice)
                 result = {"ok": True, "project_id": project_id, "model_choice": saved, "previous_model_choice": previous}
+            elif scope == "new":
+                previous, saved = write_main_chat_model(None, choice, origin=origin)
+                result = {"ok": True, "scope": "new", "model_choice": saved, "previous_model_choice": previous}
             else:
-                result = _write_main_route(None, choice, origin={"surface": "tool", "actor": "ouroboros", "actor_task_id": ctx.task_id})
+                result = _write_main_route(None, choice, origin=origin)
             if choice["kind"] == "model":
                 record_model_recent(root, choice["model"], choice["use_local"])
+    except BindingRefused as exc:
+        return refuse(ctx, str(exc))
+    except RecipientsUnconfirmed as exc:  # cited words never confirm what goes to a server engine
+        return refuse(ctx, f"{exc} Your human confirms it where they choose that model: the room's or Main chat's model "
+                           "sheet, or Settings for Main the role; a request in chat cannot confirm it.")
     except DeploymentPolicyRefusal:
         return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_REPORTED_FAILURE",
             text="Model write refused by deployment policy; nothing was saved."))

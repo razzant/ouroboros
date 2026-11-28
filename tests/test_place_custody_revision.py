@@ -191,12 +191,15 @@ def v2(tmp_path, monkeypatch):
     from starlette.testclient import TestClient
     from ouroboros import agent as agent_module, loop, places
     from ouroboros.gateway import host_service
+    from ouroboros.presence_carrier import set_presence_runner
     from ouroboros.presence_runner import run_presence_turn
     from ouroboros.settings_integrity import task_settings_snapshot
+    from tests.conversation_carrier_support import host_lane, join_host_lane_carriers
     from tests.test_host_service_api import _seed_token
 
     root = tmp_path / "data"
     root.mkdir()
+    host_lane(monkeypatch, root)  # a Host serving alone: no supervisor queue of its own
     # The production agent runs. Installation boot, its heartbeat thread, the authority-source scan and the
     # settings hot reload (which would replace this environment) are setup, not what these tests decide.
     monkeypatch.setattr(agent_module.OuroborosAgent, "_log_worker_boot_once", lambda *_a: None)
@@ -254,6 +257,8 @@ def v2(tmp_path, monkeypatch):
             h.terminal.set()
             h.startup.set()
             wait_until(lambda: not h.host.presence_turns.live(), "every author ended")
+            join_host_lane_carriers()  # its carriers settle after the waiters: that tail stays in this world
+    set_presence_runner(root, None)
 
 
 def wait_until(predicate, what, timeout=BARRIER):
@@ -740,7 +745,7 @@ def test_a_resumed_author_covers_only_the_arrivals_its_reentry_note_carries_whol
             row(1, historical_import={"authorship": "person"}), row(4, direction="out"),
             row(5, type="presence_delivery"), row(6), row(8)]
     monkeypatch.setattr(pc, "_conversation_rows_since", lambda *_a: (rows, []))
-    monkeypatch.setattr(pc, "_retain_reentry", lambda *_a: "get_task_result(...)")  # a retained source bounds the note
+    monkeypatch.setattr(pc, "_retain_reentry", lambda *_a, **_kw: "get_task_result(...)")
     monkeypatch.setattr(pc, "_REENTRY_NOTE_CHARS", 700)
     monkeypatch.setattr(presence_observations, "transport_queue_observation",
                         lambda *_a: {"status": "unavailable", "reason": "transport_has_not_reported_queue"})
@@ -807,7 +812,7 @@ def test_a_reentry_note_carries_a_reaction_as_context_and_never_as_coverage(tmp_
                  "conversation_key": key, "actor": {"kind": "user"},
                  "message": {"message_id": "1", "source_order": 7, "reaction": reaction}}}]
     monkeypatch.setattr(pc, "_conversation_rows_since", lambda *_a: (rows, []))
-    monkeypatch.setattr(pc, "_retain_reentry", lambda *_a: "")
+    monkeypatch.setattr(pc, "_retain_reentry", lambda *_a, **_kw: "")
     monkeypatch.setattr(presence_observations, "transport_queue_observation",
                         lambda *_a: {"status": "unavailable", "reason": "transport_has_not_reported_queue"})
     event = SimpleNamespace(conversation_key=key, provider="chat", account_id="a", conversation_id="r", thread_id="")

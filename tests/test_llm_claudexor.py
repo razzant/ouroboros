@@ -20,12 +20,8 @@ from ouroboros.gateways.claudexor import ClaudexorGateway, ClaudexorUnavailable
 from ouroboros.llm import LLMClient
 from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
 from ouroboros.transport_custody import is_pre_dispatch_transport_failure, is_retryable_transport_death
+from tests._native_model_testing import MODEL, REF, ROUTE, Gateway as Gateway, result, setup as setup
 from tests._usage_store_testing import ledger_rows
-
-
-MODEL = "claudexor::codex=exact-model"
-ROUTE = {"source": "codex", "credentialProfileId": "account-a", "accountFingerprint": "fingerprint-a", "model": "exact-model"}
-REF = {"resourceId": "res-one", "sha256": "sha256:" + "a" * 64, "sizeBytes": 99}
 
 
 @pytest.mark.parametrize("unknown", [False, True])
@@ -76,7 +72,7 @@ def test_display_redacts_typed_details_without_mutating_custody():
     ("invalid_request", 400, False, "bad_request", False, "", "invalid_value"),
 ])
 def test_vendor_facts_reach_shared_readers_without_changing_wrapper_custody(code, status, unknown, kind, retry, wait, vendor):
-    from ouroboros.llm_attempt import _is_structured_context_overflow_exception
+    from ouroboros.llm_attempt import is_size_refusal
     from ouroboros.loop_llm_call import classify_llm_exception
     from ouroboros.model_wait import model_wait_reason
 
@@ -87,7 +83,17 @@ def test_vendor_facts_reach_shared_readers_without_changing_wrapper_custody(code
     assert error.display_message and classify_llm_exception(error) == classified
     assert classified.kind == kind and classified.retry_same_request is retry
     assert model_wait_reason(error) == wait
-    assert _is_structured_context_overflow_exception(error) is (kind == "context_overflow")
+    assert is_size_refusal(error) is (kind == "context_overflow")
+    # The request that continues reads the engine's typed fields as fields: no sentence is invented for it.
+    from ouroboros.loop_transport import stamp_owner_provider_message
+    from ouroboros.primary_route_observation import failed_attempt_facts
+
+    usage = {"_last_llm_failure": {"model": "claudexor::codex=exact-model", "failure_code": classified.kind,
+                                   "status_code": status, "ts": "2026-11-15T18:20:21+00:00"}}
+    stamp_owner_provider_message(usage, error, classified)
+    told = failed_attempt_facts(usage, "claudexor::codex=exact-model", False)
+    assert f': its typed error code was "{vendor.strip()}"; its parameter was "input".' in told
+    assert " said " not in told and "Controlled model refusal" not in told and failed_attempt_facts(usage, "other/model", False) == ""
     wrapper = "model_outcome_unknown" if unknown else code
     assert error.code == wrapper and error.problem == problem
     assert error.body == ({"code": wrapper} if unknown else problem)
@@ -100,118 +106,17 @@ def test_vendor_facts_reach_shared_readers_without_changing_wrapper_custody(code
     assert classify_llm_exception(typed).kind == "context_overflow"
 
 
-def result(*, outcome="completed", cash=None, knowledge="unknown", route=None, problem=None):
-    route = dict(ROUTE if route is None else route)
-    return {"outcome": outcome, "message": {"role": "assistant", "content": "Ответ 🐍", "tool_calls": [
-        {"id": "a", "type": "function", "function": {"name": "read", "arguments": '{ "path": "a" }'}},
-        {"id": "b", "type": "function", "function": {"name": "read", "arguments": '{"path":"b"}'}},
-    ], "nativeContinuation": {"route": route, "format": "codex.responses.v1", "payload": [
-        {"type": "reasoning", "encrypted_content": "opaque+==\r\n", "_context_capsule": "not host metadata"},
-    ]}}, "route": route, "usage": {"input_tokens": 20, "output_tokens": 7, "cached_input_tokens": 12,
-                                    "cache_write_tokens": None, "reasoning_tokens": 3},
-        "cost": {"knowledge": knowledge, "cashUsd": cash, "estimatedUsd": None, "valuationUsd": 12.5,
-                 "valuationKnowledge": "exact", "billing": "unknown", "source": "provider", "provenance": ["fixture"]},
-        "appliedOptions": {"reasoningEffort": "high"}, "problem": problem}
-
-
-class Gateway:
-    def __init__(self, results=None, dispatch=None):
-        self.results = results or [result()]
-        self.dispatch = dispatch or ["response_received"] * len(self.results)
-        self.uploads = []
-        self.uploaded_bytes = []
-        self.accepted_operations = {}
-        self.creates = []
-        self.reads = []
-        self.acks = []
-        self.cancels = []
-        self.closed = 0
-        self.lose_create = False
-        self.ack_error = None
-        self.pending = False
-        self.read_error = False
-        self.raw_result = None
-        self.operation_catalog = []
-        self.catalog_reads = 0
-        self.capture_requests = []
-
-    def operations(self, **_kwargs):
-        self.catalog_reads += 1
-        return deepcopy(self.operation_catalog)
-
-    def upload_model_request(self, payload, *, idempotency_key, sha256, size_bytes):
-        assert isinstance(payload, bytes)
-        assert hashlib.sha256(payload).hexdigest() == sha256 and len(payload) == size_bytes
-        self.uploaded_bytes.append(payload)
-        payload = json.loads(payload)
-        self.uploads.append((deepcopy(payload), idempotency_key))
-        return REF
-
-    def create_model_operation(self, ref, *, idempotency_key, **options):
-        assert ref == REF
-        self.capture_requests.append(deepcopy(options))
-        self.creates.append(idempotency_key)
-        if idempotency_key not in self.accepted_operations:
-            self.accepted_operations[idempotency_key] = len(self.accepted_operations)
-        index = self.accepted_operations[idempotency_key]
-        if self.lose_create:
-            self.lose_create = False
-            raise ClaudexorUnavailable("daemon_unreachable", "lost create reply")
-        return self.detail(index)
-
-    def get_model_operation(self, operation_id, *, timeout_sec=None):
-        self.reads.append(operation_id)
-        if self.read_error:
-            raise ClaudexorUnavailable("daemon_unreachable", "control failed") from httpx.ConnectError("local dial failed")
-        return self.detail(int(operation_id.removeprefix("op-")))
-
-    def detail(self, index):
-        value = self.results[index]
-        succeeded = value["outcome"] == "completed" and value["message"] is not None
-        return {"id": f"op-{index}", "state": "running" if self.pending else "succeeded" if succeeded else "failed",
-                "dispatch": {"state": "started" if self.pending else self.dispatch[index], "route": value["route"]},
-                "response": {"state": "absent"} if self.pending else {"state": "ready", "ref": REF},
-                "problem": value["problem"]}
-
-    def get_model_result(self, operation_id, *, expected_ref, timeout_sec=None, raw_bytes=False):
-        assert expected_ref == REF
-        value = deepcopy(self.results[int(operation_id.removeprefix("op-"))])
-        if raw_bytes:
-            return self.raw_result or json.dumps(value, ensure_ascii=False).encode("utf-8")
-        return value
-
-    def acknowledge_model_result(self, operation_id, sha256):
-        self.acks.append((operation_id, sha256))
-        if self.ack_error:
-            raise self.ack_error
-        return {"id": operation_id, "response": {"state": "acknowledged", "ref": REF}}
-
-    def cancel_model_operation(self, operation_id, *, reason_code):
-        self.cancels.append((operation_id, reason_code))
-        return {"id": operation_id, "state": "running"}
-
-    def close(self):
-        self.closed += 1
-
-
-@pytest.fixture
-def setup(tmp_path, monkeypatch):
-    root = tmp_path / "data"
-    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(root))
-    monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(root / "settings.json"))
-    monkeypatch.setenv("TOTAL_BUDGET", "100")
-    monkeypatch.delenv(MODEL_ACCOUNTS_KEY, raising=False)
-    monkeypatch.setattr(transport.config, "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC", 0.001)
-    from ouroboros import pricing
-    monkeypatch.setattr(pricing, "_fetch_live_rows", lambda *_: pytest.fail("Claudexor must not fetch API pricing"))
-    gateway = Gateway()
-    monkeypatch.setattr(transport, "ensure_owned_gateway", lambda **_kw: gateway)
-    with ua.usage_scope(ua.UsageScope(drive_root=root, task_id="task-one", root_task_id="task-one")):
-        yield root, gateway, LLMClient()
-
-
 def ledger(root):
     return ledger_rows(root)
+
+
+def test_the_fixture_owns_its_data_root_for_every_reader(setup):
+    """Both spellings of the data root are this test's tree: the environment's, and ``config.DATA_DIR``, which
+    conftest binds once per worker and a request's runtime section reads (razzant/ouroboros#3394)."""
+    import os
+
+    root, _gateway, _client = setup
+    assert str(transport.config.DATA_DIR) == str(root) == os.environ["OUROBOROS_DATA_DIR"]
 
 
 def retained(root, suffix="response", *, raw=False):
@@ -504,6 +409,66 @@ def test_earlier_dispatched_rotation_cannot_hide_behind_final_not_started(setup)
         client.chat([{"role": "user", "content": "hi"}], MODEL)
     assert caught.value.presence_all_operations_not_started is False
     assert len(gateway.accepted_operations) == 2
+
+
+@pytest.mark.parametrize("dispatch,problem,asks", [
+    ("not_started", {"code": "credential_pool_exhausted", "message": "quota", "context": {"poolCause": "quota"}}, True),
+    ("response_received", {"code": "subscription_window_exhausted", "message": "spent", "retryable": True,
+                           "context": {"resetsAt": "2099-01-01T00:00:00Z", "httpStatus": 429}}, True),
+    ("response_received", {"code": "rate_limited", "message": "slow down", "context": {"httpStatus": 429}}, False),
+    ("not_started", {"code": "credential_pool_exhausted", "message": "no account serves it",
+                     "context": {"poolCause": "structural"}}, False),
+    ("response_received", {"code": "provider_failed", "message": "ordinary"}, False),
+    ("response_received", None, False),  # an answer
+])
+def test_a_caller_owned_model_call_on_a_limit_asks_the_subscription_census_for_a_read(setup, monkeypatch, dispatch,
+                                                                                      problem, asks):
+    """Main's own calls are the most common limit event: an engine refusal before dispatch or a provider limit after
+    it leaves the census duty's request; a structural pool, an ordinary failure or an answer does not."""
+    from ouroboros import claudexor_daemon
+    from ouroboros import subscription_census as census
+
+    _root, gateway, client = setup
+    monkeypatch.setattr(claudexor_daemon, "owned_daemon_provisioned", lambda: True)
+    gateway.results = [result(outcome="completed" if problem is None else "failed", problem=problem)] * 4
+    gateway.dispatch = [dispatch] * 4
+    try:
+        client.chat([{"role": "user", "content": "hi"}], MODEL)
+    except transport.ClaudexorModelError:
+        assert problem is not None
+    assert (census.request_mtime() is not None) is asks
+
+
+@pytest.mark.parametrize("answer,asks", [
+    ((429, {"code": "credential_pool_exhausted", "message": "quota", "context": {"poolCause": "quota"}}), True),
+    ((409, {"code": "credential_pool_exhausted", "message": "no account serves it",
+            "context": {"poolCause": "structural"}}), False),
+    (None, False),  # a transport failure with no answer: nothing typed to read
+])
+def test_a_create_refused_on_a_limit_asks_the_subscription_census_for_a_read(setup, monkeypatch, answer, asks):
+    """The create POST itself can be refused before any operation exists: its typed answer, as the gateway's problem
+    classifier builds it, asks the census for a read; the admission and rejoin semantics stay as they are."""
+    from ouroboros import claudexor_daemon
+    from ouroboros import subscription_census as census
+
+    _root, gateway, client = setup
+    monkeypatch.setattr(claudexor_daemon, "owned_daemon_provisioned", lambda: True)
+    if answer is None:
+        gateway.lose_create = True  # the create's reply is lost once; the same create then succeeds
+        client.chat([{"role": "user", "content": "hi"}], MODEL)
+    else:
+        status, body = answer
+        response = httpx.Response(status, json=body,
+                                  request=httpx.Request("POST", "http://127.0.0.1:1/v2/model-operations"))
+        refusal = ClaudexorGateway._problem(ClaudexorGateway.__new__(ClaudexorGateway), response, "POST")
+
+        def refuse(*_args, **_kwargs):
+            raise refusal
+
+        monkeypatch.setattr(gateway, "create_model_operation", refuse)
+        with pytest.raises(transport.ClaudexorModelError):
+            client.chat([{"role": "user", "content": "hi"}], MODEL)
+    assert (census.request_mtime() is not None) is asks
 
 
 @pytest.mark.parametrize("code,label", [("provider_failed", "provider_error_type"), ("invalid_request", "provider_error_type"),
@@ -1560,6 +1525,37 @@ def test_a_not_dispatched_or_unknown_outcome_never_touches_the_slot(setup, turn_
     assert slot.envelope == EARLIER
 
 
+@pytest.mark.parametrize("method", ["chat", "chat_async"])
+@pytest.mark.parametrize(("case", "stated"), [("stateless", True), ("message_continuation", False),
+                                              ("turn_continuation", False), ("incomplete", False)])
+def test_only_a_completed_reply_no_native_continuation_carries_is_stated_stateless(setup, turn_engine, case, stated,
+                                                                                    method):
+    """``claudexor.stateless_completed`` is the engine's proved ``completed`` result whose message and turn carry no
+    native continuation; the finish stays unstated, so usability is unchanged. A native continuation (on the message or
+    the turn) or an incomplete outcome states none, and only this provider's usage reaches the round's facts (#4028)."""
+    from ouroboros.loop_llm_call import _replace_response_meta
+
+    _, gateway, client = setup
+    value = (result(outcome="incomplete", problem={"code": "provider_incomplete", "context": {
+        "reason": "max_output_tokens"}}) if case == "incomplete" else result())
+    if case != "message_continuation":
+        value["message"].pop("nativeContinuation")
+    if case == "turn_continuation":
+        value["nativeContinuation"] = deepcopy(TURN)
+    gateway.results = [value]
+    call = (client.chat_async if method == "chat_async" else client.chat)(
+        [{"role": "user", "content": "hi"}], MODEL, model_turn_state=transport.ModelTurnState())
+    answer, usage = asyncio.run(call) if method == "chat_async" else call
+    assert usage["claudexor"].get("stateless_completed", False) is stated and json.dumps(usage)
+    assert usage.get("response_finish_reason") == ("length" if case == "incomplete" else None)
+    facts = {}
+    _replace_response_meta(facts, usage, answer)
+    assert facts.get("stateless_completed", False) is stated
+    assert facts["finish_reason_present"] is (case == "incomplete")
+    _replace_response_meta(facts, {**usage, "provider": "openrouter"}, answer)
+    assert "stateless_completed" not in facts
+
+
 def test_the_active_turn_token_never_reaches_usage_the_ledger_or_ordinary_logs(setup, turn_engine):
     root, gateway, client = setup
     gateway.results = [{**result(), "nativeContinuation": deepcopy(TURN)}]
@@ -1569,3 +1565,114 @@ def test_the_active_turn_token_never_reaches_usage_the_ledger_or_ordinary_logs(s
     token = TURN["payload"]["turnState"]
     assert token not in json.dumps(usage, default=str) and token not in json.dumps(ledger(root))
     assert all(token not in path.read_text(encoding="utf-8") for path in (root / "logs").glob("*.jsonl"))
+
+
+DENIAL_PROBLEM = {"code": "provider_failed", "message": "Synthetic refusal text.", "retryable": False,
+                  "context": {"vendorCode": "cyber_policy"}}  # shape of Claudexor run 44417855654, case 697/legacy-failure
+
+
+def _chat_once(client, method="chat"):
+    value = getattr(client, method)([{"role": "user", "content": "synthetic request"}], MODEL, model_role="main", timeout=2)
+    return asyncio.run(value) if method == "chat_async" else value
+
+
+@pytest.mark.parametrize("method", ["chat", "chat_async"])
+@pytest.mark.parametrize("code", ["provider_failed", "provider_content_refused"])
+def test_a_settled_codex_content_policy_denial_ends_its_call_with_custody_intact(setup, monkeypatch, method, code):
+    from ouroboros import llm_substitution
+
+    root, gateway, client = setup
+    problem = {**deepcopy(DENIAL_PROBLEM), "code": code}
+    gateway.results = [{**result(outcome="failed", problem=problem), "message": None}, result()]
+    gateway.dispatch = ["response_received"] * 2
+    spied = []
+    monkeypatch.setattr(llm_substitution.AccountRotation, "refused_call",
+                        lambda self, *a, **k: spied.append("rotation") or True)
+    monkeypatch.setattr(llm_substitution, "remember_failed_profile", lambda *a, **k: spied.append("penalty"))
+    admitted = []
+    monkeypatch.setattr(transport.SubstitutionBudget, "admit", lambda self, *a, **k: admitted.append(True) or False)
+    with pytest.raises(transport.ClaudexorModelError) as raised:
+        _chat_once(client, method)
+    error = raised.value
+    assert error.content_policy_denial is True and transport.codex_content_policy_denial(error)
+    assert error.code == code and error.problem == problem
+    assert error.physical_attempt_capture.state == "settled" and not admitted
+    assert error.display_message == transport.CODEX_CONTENT_POLICY_DISPLAY
+    assert "cyber_policy" not in error.display_message and "Synthetic" not in error.display_message
+    assert not spied  # no rotation, no account penalty
+    assert len(gateway.uploads) == len(gateway.creates) == len(gateway.acks) == 1
+    assert error.usage["claudexor"]["result_custody"]["state"] == "acknowledged"
+    rows = ledger(root)
+    assert len(rows) == 1 and rows[0]["state"] == "settled"  # settled billing keeps its row
+
+
+@pytest.mark.parametrize("problem,route,dispatch", [
+    pytest.param({**DENIAL_PROBLEM, "context": {"vendorCode": "server_overloaded"}}, None, "response_received", id="ordinary-overload"),
+    pytest.param({**DENIAL_PROBLEM, "retryable": True}, None, "response_received", id="retryable"),
+    pytest.param({**DENIAL_PROBLEM, "context": {"vendorCode": " cyber_policy"}}, None, "response_received", id="padded-code"),
+    pytest.param({**DENIAL_PROBLEM, "context": {"vendorCode": "CYBER_POLICY"}}, None, "response_received", id="other-case"),
+    pytest.param({**DENIAL_PROBLEM, "code": "invalid_request"}, None, "response_received", id="other-wrapper-code"),
+    pytest.param({**DENIAL_PROBLEM, "code": "provider_content_refused", "context": {"vendorCode": "server_overloaded"}}, None, "response_received", id="different-vendor-typed-code"),
+    pytest.param(DENIAL_PROBLEM, {**ROUTE, "source": "other"}, "response_received", id="not-codex"),
+    pytest.param(DENIAL_PROBLEM, None, "unknown", id="outcome-unknown"),
+])
+def test_only_the_exact_received_typed_denial_is_a_denial(setup, problem, route, dispatch):
+    root, gateway, client = setup
+    gateway.results = [result(outcome="failed", problem=deepcopy(problem), route=route) for _ in range(12)]
+    gateway.dispatch = [dispatch] * 12
+    with pytest.raises(transport.ClaudexorModelError) as raised:
+        _chat_once(client)
+    assert getattr(raised.value, "content_policy_denial", False) is False
+
+
+def test_a_control_interruption_after_receipt_outranks_the_denial(setup, monkeypatch):
+    root, gateway, client = setup
+    gateway.results = [result(outcome="failed", problem=deepcopy(DENIAL_PROBLEM)), result()]
+    gateway.dispatch = ["response_received"] * 2
+    acknowledged = []
+    acknowledge, check = transport._ModelInvocation.acknowledge, transport._ModelInvocation.check_control
+    monkeypatch.setattr(transport._ModelInvocation, "acknowledge", lambda self: acknowledged.append(1) or acknowledge(self))
+
+    def interrupted(self, *args, **kwargs):  # Stop/Pause arrives between settlement and the verdict
+        if acknowledged:
+            raise transport.ClaudexorModelError(
+                {"code": "model_operation_interrupted", "message": "Stopped", "context": {"control_reason": "cancelled"}},
+                model_role=self.role, operation_id=self.operation_id)
+        return check(self, *args, **kwargs)
+
+    monkeypatch.setattr(transport._ModelInvocation, "check_control", interrupted)
+    with pytest.raises(transport.ClaudexorModelError) as raised:
+        _chat_once(client)
+    assert raised.value.code == "model_operation_interrupted" and not raised.value.content_policy_denial
+    assert raised.value.model_result["outcome"] == "failed"
+    assert len(gateway.creates) == len(gateway.acks) == 1  # one send, ACKed once, no denial raised
+
+
+def test_admission_is_still_asked_for_an_ordinary_answer(setup, monkeypatch):
+    root, gateway, client = setup
+    admitted = []
+    monkeypatch.setattr(transport.SubstitutionBudget, "admit", lambda self, *a, **k: admitted.append(1) or False)
+    _chat_once(client)
+    assert admitted == [1]
+
+
+@pytest.mark.parametrize("code,received,retryable,status,expected", [
+    ("server_error", True, True, 0, "provider_transient"),
+    ("server_is_overloaded", True, True, 503, "provider_transient"),
+    ("server_error", False, True, 0, "provider_error"),
+    ("server_is_overloaded", True, False, 0, "provider_error"),
+    ("server_error", True, True, 401, "auth_error"),
+    ("vendor_other", True, True, 0, "provider_error"),
+])
+def test_typed_server_retry_requires_a_received_claudexor_reply(code, received, retryable, status, expected):
+    from ouroboros.llm_claudexor import ClaudexorModelError
+    from ouroboros.loop_llm_call import classify_llm_exception
+
+    error = ClaudexorModelError({"code": "provider_failed", "message": "The request ended (server_error).",
+                                "retryable": retryable, "context": {"vendorCode": code, "httpStatus": status}})
+    if received:
+        error.provider_response_received = True
+    classified = classify_llm_exception(error)
+    assert classified.kind == expected
+    if expected == "provider_transient":
+        assert classified.retry_same_request and classified.provider_code == code

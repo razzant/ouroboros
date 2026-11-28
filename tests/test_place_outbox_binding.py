@@ -8,6 +8,11 @@ from starlette.testclient import TestClient
 
 from ouroboros import places, place_guard
 from ouroboros.gateway import host_service
+from tests._telegram_private_reply import (
+    confirmed_private_condition as confirmed_private_condition,
+    confirmed_private_place as confirmed_private_place,
+    unreadable_private_bridge,
+)
 from tests.test_tool_effects import published_tool as published_tool
 
 
@@ -275,3 +280,125 @@ def test_opaque_primary_lookup_keeps_declared_destination_hold(client, tmp_path,
     assert not place_guard.dispatch_refusal(ctx, name, args, ext_tool=tool)
     assert bind(client, conversation_id="").json()["allowed"]
     assert check(client, captured, conversation_id="").json()["allowed"]
+
+
+_V1_KEYS = {"version", "connector", "provider", "account_id", "conversation_id", "thread_id", "place_id", "connected_revision"}
+
+
+@pytest.mark.parametrize("account_wide", [True, False], ids=["account-wide", "narrow-only"])
+def test_an_exact_binding_has_no_account_or_unknown_fallback(client, tmp_path, account_wide):
+    """match=exact: an account-wide Paused place or an unknown address inside narrow places is no binding of an extra
+    address constraint; no naming place is a confirmed unbound v1 snapshot (allowed), or place_not_connected under
+    require_place. Without the parameter the scope lookup answers as before (negative control)."""
+    if account_wide:
+        places.connect_place(tmp_path, connector="connector", provider="service", account_id="C", state="paused")
+    places.connect_place(tmp_path, connector="connector", provider="service", account_id="C", conversation_id="other",
+                         state="silent")
+    scope = bind(client).json()
+    assert not scope["allowed"] and scope["code"] == ("place_paused" if account_wide else "place_unattributable")
+    exact = bind(client, match="exact").json()
+    assert (exact["allowed"], exact["state"], exact["binding"]["place_id"]) == (True, "unbound", "")
+    assert set(exact["binding"]) == _V1_KEYS, "the snapshot stays v1 byte for byte"
+    assert check(client, exact["binding"], match="exact").json()["allowed"]
+    required = bind(client, match="exact", require_place="true").json()
+    assert (required["allowed"], required["binding"], required["code"]) == (False, None, "place_not_connected")
+
+
+def test_an_exact_casefold_binding_meets_a_place_connected_before_delivery(client, tmp_path):
+    """A Paused place naming the address in another case, connected after the unbound bind and before delivery, holds
+    the exact_casefold check; ``exact`` keeps the stored spelling (the consumer checks with the mode it bound)."""
+    captured = bind(client, match="exact_casefold").json()
+    assert captured["allowed"] and captured["binding"]["place_id"] == ""
+    places.connect_place(tmp_path, connector="connector", provider="service", account_id="", conversation_id="THREAD",
+                         state="paused")
+    held = check(client, captured["binding"], match="exact_casefold").json()
+    assert (held["allowed"], held["code"]) == (False, "place_paused")
+    assert check(client, captured["binding"], match="exact").json()["allowed"]
+
+
+def test_an_exact_binding_rechecks_its_place_by_the_exact_predicate(client, tmp_path):
+    """A bound naming place is rechecked as naming the conversation by its own primary or destination scope: renamed
+    away it is a scope change even beside an account-wide Active place; disconnect keeps its own code."""
+    places.connect_place(tmp_path, connector="connector", provider="service", account_id="C")
+    named = places.connect_place(tmp_path, connector="connector", provider="service", account_id="C",
+                                 conversation_id="thread")
+    captured = bind(client, match="exact").json()
+    assert captured["allowed"] and captured["binding"]["place_id"] == named.place_id
+    assert check(client, captured["binding"], match="exact").json()["allowed"]
+    places._write(tmp_path, named.place_id, lambda row: replace(row, conversation_id="elsewhere"))
+    changed = check(client, captured["binding"], match="exact").json()
+    assert (changed["allowed"], changed["code"]) == (False, "place_scope_changed")
+    places.edit_place(tmp_path, named.place_id, "disconnect", author="owner")
+    assert check(client, captured["binding"], match="exact").json()["code"] == "place_disconnected"
+
+
+@pytest.mark.parametrize("values", [{"match": "fuzzy"}, {"match": "exact", "conversation_id": ""},
+                                    {"match": "exact_casefold", "conversation_id": ""}])
+def test_an_unknown_mode_or_an_exact_one_without_its_conversation_is_rejected(client, values):
+    response = bind(client, **values)
+    assert response.status_code == 400 and response.json()["code"] == "place_binding_invalid"
+
+
+@pytest.mark.parametrize(("change", "reply"), [
+    ("paused", (200, "paused", "place_paused")),
+    ("revoked-while-active", (200, "changed", "owner_dm_confirmation_changed")),
+    ("revoked-while-paused", (200, "changed", "owner_dm_confirmation_changed")),
+    ("disconnected", (200, "disconnected", "place_disconnected")),
+    ("revision-regressed", (503, "unknown", "places_unavailable")),
+    ("bridge-unknown", (503, "unknown", "places_unavailable")),
+    ("different-connector", (400, "unknown", "place_binding_invalid")),
+    ("query", (400, "unknown", "place_binding_invalid")),
+    ("oversize", (413, "unknown", "place_binding_invalid")),
+    ("malformed", (400, "unknown", "place_binding_invalid")),
+])
+def test_private_reply_post_rechecks_captured_condition(client, monkeypatch, confirmed_private_place,
+                                                        confirmed_private_condition, change, reply):
+    from ouroboros import telegram_owner_bot
+
+    fixture = confirmed_private_place
+    condition = confirmed_private_condition
+    caller = fixture.connector
+
+    async def fixture_auth(_ctx, header, permission):
+        assert header == "" and permission == "presence"
+        return caller, {}
+
+    monkeypatch.setattr(host_service, "_authenticated", fixture_auth)
+    body = {"operation": "check_owner_dm", "binding": condition}
+    baseline = client.post("/presence/place", json=body)
+    assert baseline.status_code == 200
+    assert baseline.json() == {
+        "ok": True, "allowed": True, "owner_dm_checked": True, "state": "active", "code": "place_active",
+    }
+    if change in ("paused", "revoked-while-paused"):
+        places.edit_place(fixture.root, fixture.place.place_id, "set_state", author="owner", state="paused")
+    if change in ("revoked-while-active", "revoked-while-paused"):
+        revoked = places.edit_place(fixture.root, fixture.place.place_id, "revoke_owner_account", author="owner",
+                                    platform_actor_id=fixture.target["conversation_id"],
+                                    account_id=fixture.target["account_id"])
+        expected_state = places.STATE_ACTIVE if change == "revoked-while-active" else places.STATE_PAUSED
+        assert revoked is not None and revoked.state == expected_state
+        assert revoked.connected_revision == fixture.place.connected_revision
+    elif change == "disconnected":
+        places.edit_place(fixture.root, fixture.place.place_id, "disconnect", author="owner")
+    elif change == "revision-regressed":
+        records = places.place_records(fixture.root, persist_import=False)
+        monkeypatch.setattr(places, "place_records", lambda *_a, **_k: replace(
+            records, revision=condition["observed_revision"] - 1))
+    elif change == "bridge-unknown":
+        monkeypatch.setattr(telegram_owner_bot, "owner_bridge_bot_id", unreadable_private_bridge)
+    elif change == "different-connector":
+        caller = "fixture-other-connector"
+    if change == "query":
+        response = client.post("/presence/place", params={"fixture": "1"}, json=body)
+    elif change == "oversize":
+        response = client.post("/presence/place", content=b" " * (16 * 1024 + 1))
+    elif change == "malformed":
+        response = client.post("/presence/place", content=b"{")
+    else:
+        response = client.post("/presence/place", json=body)
+    status, state, code = reply
+    assert response.status_code == status
+    assert response.json() == {
+        "ok": status == 200, "allowed": False, "owner_dm_checked": False, "state": state, "code": code,
+    }

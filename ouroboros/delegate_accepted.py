@@ -26,7 +26,8 @@ replay, other misses leave it to ``delegate_pending.replay_store_unproven``. A p
 the store that accepted the work, its own receipt (``storeId``); a handshake never does.
 
 ``bind_started`` is where the STARTED writers of one invocation converge (the start's own receipt, a
-review seat's, every read here: explicit retry, sweep, a seat's rejoin): under the actor decision lock a
+review seat's, every read here: explicit retry, sweep, a seat's rejoin, a start or replay whose POST the
+engine answered with an error, ``accepted_after_refusal``): under the actor decision lock a
 later writer adopts the run its invocation already holds, whichever engine name (job or run id) the
 first writer knew it by, so one accepted command keeps one custody and cost row. ``recover`` reads and
 binds; observation, settlement and any stop stay with their existing owners. Nothing here lifts a
@@ -88,11 +89,14 @@ def _field(container: Dict[str, Any], key: str, *, nullable: bool = False) -> Op
 
 def locate(gateway: Any, record: Dict[str, Any]) -> Lookup:
     """Read the accepted work behind ``record`` (an invocation record with its resolved ``request``)."""
+    from ouroboros.execution_domain import is_peer_ref, recorded_ref
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
     body, key = record.get("request"), str(record.get("invocation_id") or "")
     if not isinstance(body, dict) or not body or not key:
         return Lookup("unavailable", detail="the recorded request or its invocation key is unavailable")
+    if is_peer_ref(recorded_ref(record)) or is_peer_ref(getattr(gateway, "engine_ref", None)):
+        return _locate_peer(gateway, key)
     thread_id = str(body.get("_thread_id") or "")
     if getattr(gateway, "stages_workspace", False) and not thread_id:
         # A remote engine accepted the copy staged on its host, never this body: its own store is read instead.
@@ -120,6 +124,28 @@ def locate(gateway: Any, record: Dict[str, Any]) -> Lookup:
                    "refused" if 400 <= status < 500 else "unavailable")
         return Lookup(outcome, detail=f"{exc.code}: {exc}"[:500])
     return _validated(answer, record, thread_id, getattr(gateway, "engine_ref", None))
+
+
+def _locate_peer(gateway: Any, letter_id: str) -> Lookup:
+    """Non-creating read of a peer letter (``GET /api/letters/{id}``): the receiver answers it while its side is
+    paused, while a Pause of my own place for the link leaves it ``unavailable`` here (only a Stop's read crosses it)."""
+    from ouroboros.delegate_custody_usage import summary_of
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    try:
+        detail = gateway.get_run(letter_id)
+    except ClaudexorUnavailable as exc:
+        status = int(getattr(exc, "status_code", 0) or 0)
+        named_refusal = str(getattr(exc, "refusal_code", "") or "")
+        if status == 404 and (named_refusal or exc.code) == "letter_not_found":
+            return Lookup("not_found")
+        if named_refusal and 400 <= status < 500:
+            return Lookup("refused", detail=f"{exc.code}: {exc}"[:500], facts={"refusal_code": named_refusal})
+        return Lookup("unavailable", detail=f"{exc.code}: {exc}"[:500])
+    state = str(summary_of(detail).get("state") or "")
+    if not isinstance(detail, dict) or str(detail.get("runId") or "") != letter_id or state not in RUN_STATES:
+        return Lookup("unavailable", detail="malformed peer letter lookup answer")
+    return Lookup("found", run_id=letter_id, state=state, facts={"letterId": letter_id, "state": state})
 
 
 def _validated(answer: Any, record: Dict[str, Any], thread_id: str, engine: Any) -> Lookup:
@@ -157,7 +183,7 @@ def _validated(answer: Any, record: Dict[str, Any], thread_id: str, engine: Any)
 
 
 def bind_started(drive_root: Any, entry: Any, *, shape: Optional[Dict[str, Any]] = None,
-                 exclusive: bool = False) -> Bound:
+                 exclusive: bool = False, observed_state: str = "", accepted_only: bool = False) -> Bound:
     """Write ``entry``'s STARTED row unless its invocation already holds a run.
 
     Under the actor decision lock (no network inside it) the invocation's record decides: a run it
@@ -169,11 +195,21 @@ def bind_started(drive_root: Any, entry: Any, *, shape: Optional[Dict[str, Any]]
     own receipt keeps its live run in this process only, as a STARTED whose publication failed
     (``started_uncustodied`` with its retry token); the invocation stays pending for a read to bind once,
     and that run's money waits for the bound row (``deferred_money``).
+    ``accepted_only`` lets Stop republish its known physical handle only under the recorded decision.
     """
     from ouroboros import delegate_custody as custody
     from ouroboros.delegate_custody_current import run as current_run
+    from ouroboros.delegate_registration_policy import bind_registration_owner
 
     invocation_id, task_id = str(getattr(entry, "invocation_id", "") or ""), str(getattr(entry, "task_id", "") or "")
+    if invocation_id and not task_id and entry.project_id:
+        try:
+            prior = custody.invocation_record(drive_root, invocation_id) or {}
+            bind_registration_owner(drive_root, entry, prior)
+        except Exception:
+            log.warning("Cannot bind the registration of %s", invocation_id, exc_info=True)
+            custody.record_started(drive_root, entry, shape=shape, publish=False)
+            return Bound(entry, False, False)
     if not invocation_id or not task_id:
         return Bound(entry, bool(custody.record_started(drive_root, entry, shape=shape)), False)
     decided = False
@@ -183,13 +219,37 @@ def bind_started(drive_root: Any, entry: Any, *, shape: Optional[Dict[str, Any]]
             held = str(prior.get("run_id") or "") if prior.get("state") == "started" else ""
             existing = current_run(drive_root, held) if held else None
             decided = True
-            if held and existing is None and exclusive:
-                return Bound(None, False, False)  # a bound run whose row is unreadable: nothing is added
+            if accepted_only and (not prior.get("resume_decisions") or (not held and prior.get("state") != "pending")):
+                return Bound(None, False, False)
+            if prior and (prior.get("task_id") != task_id
+                          or (prior.get("root_task_id") or task_id) != (entry.root_task_id or task_id)
+                          or existing and (existing.task_id != task_id or existing.invocation_id != invocation_id)):
+                return Bound(None if exclusive else entry, False, False)
+            if held and existing is None:
+                entry = copy.copy(entry)
+                entry.run_id = held
+                return Bound(None if exclusive else entry, False, True)
+            if prior.get("resume_decisions"):
+                from ouroboros.delegate_resume import observe_bound_state
+
+                if existing is not None:
+                    if observe_bound_state(drive_root, existing, observed_state) is False:
+                        return Bound(existing, False, True)
+                else:
+                    shape = {**(shape or {}), "resume_start_state": observed_state if observed_state in RUN_STATES else "unknown",
+                             "root_task_id": prior.get("root_task_id") or task_id}
             if existing is not None and exclusive:
                 return Bound(existing, True, True)
             if existing is not None:  # the caller's object stays as it was: a copy takes the held run's name
                 entry = copy.copy(entry)
                 entry.run_id = existing.run_id
+                entry.daemon_store_id = existing.daemon_store_id or entry.daemon_store_id
+                entry.project_owned = existing.project_owned and entry.project_owned
+                entry.project_resolution = existing.project_resolution
+            if not entry.project_resolution:
+                decided = False  # an owner that cannot be bound publishes nothing; the invocation stays pending
+                bind_registration_owner(drive_root, entry, prior)
+                decided = True
             return Bound(entry, bool(custody.record_started(drive_root, entry, shape=shape)), existing is not None)
     except Exception:
         if decided:
@@ -219,7 +279,10 @@ def deferred_money(drive_root: Any, entry: Any) -> Dict[str, str]:
     if not invocation_id or not run_id:
         return {}
     try:
-        if current_run(drive_root, run_id) is not None:
+        held_entry = current_run(drive_root, run_id)
+        if held_entry is not None:
+            if held_entry.task_id != entry.task_id or held_entry.invocation_id != invocation_id:
+                return {"deferred": "custody_owner_mismatch"}
             return {}
         record = custody.invocation_record(drive_root, invocation_id) or {}
     except Exception:
@@ -227,19 +290,20 @@ def deferred_money(drive_root: Any, entry: Any) -> Dict[str, str]:
         record = {}
     held = str(record.get("run_id") or "") if record.get("state") == "started" else ""
     if held == run_id:
-        return {}
+        return {} if record.get("task_id") == entry.task_id else {"deferred": "custody_owner_mismatch"}
     return ({"deferred": "invocation_held_elsewhere", "held_by": held} if held
             else {"deferred": "custody_publication_unconfirmed"})
 
 
-def recover(drive_root: Any, gateway: Any, record: Dict[str, Any]) -> Tuple[Any, Dict[str, Any]]:
+def recover(drive_root: Any, gateway: Any, record: Dict[str, Any], *,
+            facts: Optional[Dict[str, Any]] = None) -> Tuple[Any, Dict[str, Any]]:
     """Read the accepted work behind one pending invocation and bind it once; nothing is POSTed.
 
     ``record`` carries the resolved ``request`` and the ``invocation_id``. Returns ``(custody, receipt)``:
     the custody now holding the invocation's run (bound here, or adopted from an earlier writer) or
     ``None`` with the typed reason the start stays pending and unknown. A runless retained turn is named
     with its thread, turn and recorded enqueue error and stays unknown: custody has no state that would
-    record it as a definite failure or as a run.
+    record it as a definite failure or as a run. ``facts`` ride a STARTED row this read writes.
     """
     from ouroboros.delegate_custody_reconcile import _mark_root_cost, recovered_custody
 
@@ -252,10 +316,20 @@ def recover(drive_root: Any, gateway: Any, record: Dict[str, Any]) -> Tuple[Any,
         reason = "accepted_turn_without_run" if located.outcome == "turn_only" else f"accepted_start_{located.outcome}"
         turn = ({"thread_id": located.facts["threadId"], "turn_id": located.facts["turnId"],
                  "enqueue_error": located.facts["enqueueError"]} if located.outcome == "turn_only" else {})
-        return None, {**receipt, "action": "invocation_retained", "reason": reason, **turn}
+        refusal = ({"refusal_code": located.facts["refusal_code"]}
+                   if located.outcome == "refused" and isinstance(located.facts, dict)
+                   and located.facts.get("refusal_code") else {})
+        return None, {**receipt, "action": "invocation_retained", "reason": reason, **turn, **refusal}
     entry, shape = recovered_custody(drive_root, gateway, record, located.run_id, located.store_id)
-    shape["accepted_start_lookup"] = located.outcome
-    bound = bind_started(drive_root, entry, shape=shape, exclusive=True)
+    shape.update(facts or {}, accepted_start_lookup=located.outcome)
+    bound = bind_started(drive_root, entry, shape=shape, exclusive=True, observed_state=located.state)
+    if bound.custody is not None and (bound.durable or bound.adopted) and getattr(gateway, "stages_workspace", False):
+        from ouroboros.remote_stops import grant_found  # its permission follows the found run: no second POST
+
+        grant_found(gateway, str(record.get("invocation_id") or ""), bound.custody.run_id)
+    if bound.custody is not None and bound.adopted and not bound.durable:
+        return bound.custody, {**receipt, "action": "accepted_start_adopted", "run_id": bound.custody.run_id,
+                               "reason": "start_state_not_recorded"}
     if bound.custody is None or not bound.durable:
         return None, {**receipt, "action": "invocation_retained", "reason": "accepted_start_unbound"}
     if not bound.adopted:
@@ -266,5 +340,155 @@ def recover(drive_root: Any, gateway: Any, record: Dict[str, Any]) -> Tuple[Any,
                            **({"problem": problem} if isinstance(problem, dict) else {})}
 
 
-__all__ = ["Bound", "Lookup", "NO_REPLAY", "RUN_LOOKUP", "RUN_STATES", "TURN_LOOKUP", "bind_started", "deferred_money",
-           "locate", "recover"]
+def accepted_after_refusal(drive_root: Any, gateway: Any, invocation_id: str,
+                           error: BaseException) -> Tuple[Any, Dict[str, Any]]:
+    """Read the work behind a start whose POST the engine answered with an error and no run; bind it once.
+
+    An HTTP answer to an entered POST generally proves no non-admission (the gateway types a non-JSON body
+    ``http_<status>``; an accepted command can end before execution and answer its start 400). ``START_UNSENT``
+    belongs strictly to a fresh start that never entered its POST. Here the still-pending invocation is read
+    first (``recover``): a found command is bound for its existing observation, capture and settlement. Every
+    other answer (not found, unsupported, refused, another store, a record no longer pending) binds nothing,
+    sends nothing and removes nothing; only a verified allowlisted producer's direct ``POST /v2/runs`` 409
+    ``continuation_superseded`` on a fresh ordinary continuation may then settle durably as a sent
+    pre-admission refusal (``delegate_continuation.settle_pre_admission_continuation_rejection``, ``start_sent=True``,
+    never ``START_UNSENT`` and never retiring snapshots or owned registrations) once this read returns same-store
+    ``not_found``. A transport fault, no answer at all, is left to the start's existing readers.
+    Returns ``(custody or None, receipt)``; the receipt, and a STARTED row it writes, name the refusal it read
+    behind (``start_refusal``). The run's own terminal stays its outcome: its typed failure, never a success."""
+    refusal = {"code": str(getattr(error, "code", "") or type(error).__name__),
+               "status": int(getattr(error, "status_code", 0) or 0)}
+    receipt: Dict[str, Any] = {"invocation_id": str(invocation_id or ""), "lookup": "not_read",
+                               "start_refusal": refusal}
+    if not invocation_id or not refusal["status"]:
+        return None, receipt
+    from ouroboros import delegate_custody as custody
+
+    named: Dict[str, Any] = {}
+    if getattr(gateway, "stages_workspace", False):  # a remote start: the job its own answer named is the one confirmed
+        from ouroboros.remote_deadline import accepted_job
+
+        job, _state, relation = accepted_job(error, str(getattr(gateway, "store_identity", "") or ""))
+        if relation == "foreign":  # another store's job: nothing of it is read or bound here
+            return None, {**receipt, "lookup": "store_mismatch", "reason": "accepted_start_store_mismatch"}
+        named = {"accepted_job": job} if job else {}
+    try:
+        record = custody.invocation_record(drive_root, invocation_id) or {}
+        if record.get("state") != "pending":  # a STARTED another reader bound, or no record: its own readers decide
+            return None, {**receipt, "reason": f"invocation_{record.get('state') or 'unrecorded'}"}
+        held, read = recover(drive_root, gateway, {**record, "invocation_id": invocation_id, **named},
+                             facts={"start_refusal": refusal})
+    except Exception:  # a read that failed outright binds nothing; the start stays as unknown as before it
+        log.warning("Accepted-start read behind the refused start of %s failed", invocation_id, exc_info=True)
+        return None, {**receipt, "lookup": "failed"}
+    return held, {**read, "start_refusal": refusal}
+
+
+def prove_job_run_alias(
+    drive_root: Any,
+    gateway: Any,
+    job_id: str,
+    canonical_run_id: str,
+    *,
+    store_id: str,
+    engine_ref: Optional[Dict[str, Any]] = None,
+    exclude_invocation_id: str = "",
+) -> bool:
+    """Confirm via noncreating lookup that ``job_id`` is the durable predecessor bound to
+    ``canonical_run_id`` in ``store_id``.
+
+    Pinned Claudexor canonicalizes ``continueFrom=<jobId>`` to the predecessor's ``runId`` before
+    pre-admission checks, while custody keeps the ``jobId`` when a queued start was bound before
+    its run existed. Only an exact same-store ``locate`` lookup of the predecessor's landed durable
+    invocation proves that link — never ID shape, a missing record, or ``GET /v2/runs/:id`` 200
+    (which does not promise ``storeId``)."""
+    from ouroboros import delegate_custody as custody
+    from ouroboros.delegate_custody_current import run as current_run
+    from ouroboros.execution_domain import is_work_ref, recorded_ref, same_engine
+
+    job, canonical, expected_store = str(job_id or ""), str(canonical_run_id or ""), str(store_id or "")
+    if (not job or job != job.strip() or not canonical or canonical != canonical.strip()
+            or job == canonical or not expected_store or expected_store != expected_store.strip()):
+        return False
+    expected_ref = recorded_ref(engine_ref or {})
+    if (str(getattr(gateway, "store_identity", "") or "") != expected_store
+            or not same_engine(gateway, {"engine_ref": expected_ref})):
+        return False
+    try:
+        if custody.custody_log_unreadable(drive_root):
+            return False
+        prior = current_run(drive_root, job)
+    except Exception:
+        log.debug("Predecessor custody unreadable while checking alias %s -> %s", job, canonical, exc_info=True)
+        return False
+    if (prior is None or prior.run_id != job or prior.review_owned
+            or prior.terminal_state not in custody.TERMINAL_STATES
+            or prior.daemon_store_id != expected_store or not same_engine(gateway, prior)):
+        return False
+    prior_ref = recorded_ref(prior)
+    if is_work_ref(prior_ref) != is_work_ref(expected_ref) or (is_work_ref(expected_ref) and prior_ref != expected_ref):
+        return False
+    prior_iid = str(prior.invocation_id or "").strip()
+    if not prior_iid or prior_iid == str(exclude_invocation_id or ""):
+        return False
+    try:
+        record = custody.invocation_record(drive_root, prior_iid)
+    except Exception:
+        log.debug("Predecessor invocation %s unreadable while checking alias %s -> %s", prior_iid, job, canonical, exc_info=True)
+        return False
+    if (not isinstance(record, dict) or record.get("state") != "started"
+            or str(record.get("run_id") or "") != job
+            or str(record.get("task_id") or "") != prior.task_id
+            or custody.review_owned_source(record.get("source"))):
+        return False
+    rec_store = str(record.get("daemon_store_id") or "")
+    if rec_store and rec_store != expected_store:
+        return False
+    rec_ref = recorded_ref(record)
+    if is_work_ref(rec_ref) != is_work_ref(expected_ref) or (is_work_ref(expected_ref) and rec_ref != expected_ref):
+        return False
+    body = record.get("request")
+    if not isinstance(body, dict) or not body:
+        return False
+    thread_id = str(body.get("_thread_id") or "")
+    if (body.get("_use_thread") and not thread_id) or (thread_id and thread_id != str(prior.thread_id or "")):
+        return False
+    located = locate(gateway, {**record, "invocation_id": prior_iid, "daemon_store_id": expected_store})
+    if located.outcome != "found" or located.store_id != expected_store:
+        return False
+    facts = located.facts if isinstance(located.facts, dict) else {}
+    return facts.get("jobId") == job and facts.get("runId") == canonical
+
+
+def predecessor_alias_custody_valid(
+    txn: Any,
+    job_id: str,
+    canonical_run_id: str,
+    *,
+    store_id: str,
+    engine_ref: Optional[Dict[str, Any]] = None,
+    exclude_invocation_id: str = "",
+) -> bool:
+    """Atomic write-txn check for an aliased pre-admission rejection (zero CAS I/O): ``job_id``
+    remains a durable non-review terminal run bound to ``store_id`` on the same engine with its
+    own invocation, and ``canonical_run_id`` is not bound to the rejected continuation."""
+    from ouroboros import delegate_custody as custody
+    from ouroboros.execution_domain import is_work_ref, recorded_ref
+
+    pred_row = txn.custody_row(job_id)
+    if not isinstance(pred_row, dict) or custody.review_owned_source(pred_row.get("source")):
+        return False
+    pred_iid = str(pred_row.get("invocation_id") or "")
+    pred_ref, expected_ref = recorded_ref(pred_row), recorded_ref(engine_ref or {})
+    if (not pred_iid or pred_iid == str(exclude_invocation_id or "")
+            or str(pred_row.get("daemon_store_id") or "") != str(store_id or "")
+            or str(pred_row.get("terminal_state") or "") not in custody.TERMINAL_STATES
+            or is_work_ref(pred_ref) != is_work_ref(expected_ref)
+            or (is_work_ref(expected_ref) and pred_ref != expected_ref)):
+        return False
+    canon_row = txn.custody_row(canonical_run_id)
+    return not (isinstance(canon_row, dict) and str(canon_row.get("invocation_id") or "") == str(exclude_invocation_id or ""))
+
+
+__all__ = ["Bound", "Lookup", "NO_REPLAY", "RUN_LOOKUP", "RUN_STATES", "TURN_LOOKUP", "accepted_after_refusal",
+           "bind_started", "deferred_money", "locate", "predecessor_alias_custody_valid", "prove_job_run_alias", "recover"]

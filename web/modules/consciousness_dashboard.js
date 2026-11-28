@@ -3,24 +3,27 @@
 // included), the own tasks MAX_TASKS counts, its settings card (rows of settings_rows.js that save themselves) and the
 // recent wakes with their cause, where, how fast it answered, what the Safety Supervisor did and what each cost. The
 // places themselves live on the Circles page; this tab reads `/api/places` only to open a wake's captured conversation
-// in its place sheet. Facts come from `GET /api/consciousness`, with `/api/state` as the status fallback. Wakes say
-// when they are not reported; unknown money is never zero.
+// in its place sheet. Facts come from `GET /api/consciousness`, with `/api/state` as the status fallback; a held own
+// wake's block (consciousness_held_wake.js) takes that wake's controls from the page's latest `/api/state` snapshot.
+// Wakes say when they are not reported; unknown money is never zero.
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { statusMarkHtml } from './status_mark.js';
 import { controlIcon } from './page_icons.js';
 import { chipHtml } from './skill_presentation.js';
 import { tr, fmt } from './i18n.js';
-import { failureText, readConsciousness, readConsciousnessFromState, readPlaces } from './consciousness_api.js';
+import { failureText, normalizeConsciousness, readConsciousness, readConsciousnessFromState, readPlaces } from './consciousness_api.js';
 import { autonomyOf } from './consciousness_autonomy.js';
-import { CHECK_CHIPS, allowanceText, clockText, consciousnessMark, safetyLevelOf, splitWakes, durationText, sendsAsHtml, usdText, wakePhaseText, wakeFactsText, wakeCheckChip, wakeCheckText, wakeCostText } from './consciousness_words.js';
+import { CHECK_CHIPS, allowanceText, clockText, consciousnessMark, heldWake, modelRouteWords, safetyLevelOf, splitWakes, durationText, sendsAsHtml, usdText, wakePhaseText, wakeFactsText, wakeCheckChip, wakeCheckText, wakeCostText } from './consciousness_words.js';
+import { createHeldWake, heldWakeView } from './consciousness_held_wake.js';
+import { readStateSnapshot } from './state_snapshots.js';
 import { mountChatMarkdown, enhanceChatMarkdown, destroyChatMarkdown } from './chat_markdown.js';
 import { confirmAndSendRestart, costPresentationDetail } from './chat_activity.js';
 import { openConfirmDialog } from './confirm_dialog.js';
+import { switchActionWords, switchReadingWords, turnConsciousness } from './consciousness_switch.js';
 import { openCircles, openPlaceSheet } from './place_sheet.js';
 import { openTaskReference, taskReferenceHtml } from './task_reference.js';
 import { CODECS, GUARDED_WRITERS, WRITERS } from './settings_controls.js';
 import { mountTabSettings } from './dashboard.js';
-import { parseModelSource } from './route_editor_primitives.js';
 import { whenName } from './evolution.js';
 
 const SEP = ' · ';
@@ -48,12 +51,12 @@ export function waitWords(seconds) {
 }
 
 /** What the settings cards say from the last settings read besides their rows (dashboard.js `words`): the chosen level
- *  in its own sentence, the wake range in minutes or hours, and the values behind the doors: the allowance, the model,
+ *  in its own sentence, the wake range in minutes or hours, and the values behind the doors: the allowance,
  *  the Safety level of its own life in the scale's words (consciousness_words.js SAFETY_LEVELS) and the evolution
- *  choice by its name. A key the document does not carry is not said. */
-export function cardWords(settings) {
+ *  choice by its name. A key the document does not carry is not said. The model is the route its next wake takes
+ *  (`route`: the consciousness read's `modelRoute`), in Costs' words; a slot's text alone does not say its lane. */
+export function cardWords(settings, route = null) {
     const [min, max] = [waitWords(settings.OUROBOROS_BG_WAKEUP_MIN), waitWords(settings.OUROBOROS_BG_WAKEUP_MAX)];
-    const model = String(settings.OUROBOROS_MODEL_CONSCIOUSNESS ?? '').trim();
     const stored = settings.OUROBOROS_CONSCIOUSNESS_DAILY_USD;
     const allowance = stored === undefined || stored === null || stored === '' ? NaN : Number(stored);
     return {
@@ -61,7 +64,7 @@ export function cardWords(settings) {
         OUROBOROS_BG_WAKEUP: { caption: !min || !max ? '' : min === max ? `It wakes every ${min}.` : `It picks a moment between ${min} and ${max}.` },
         // The row names the limit as Costs does (a rolling 24 hours, never a calendar day), so its value is the sum alone.
         'consciousness-allowance': { value: !Number.isFinite(allowance) ? '' : Number.isInteger(allowance) ? `$${allowance}` : usdText(allowance) },
-        'consciousness-model': { value: model ? parseModelSource(model).model || model : 'Main model' },
+        'consciousness-model': { value: modelRouteWords(route) },
         'consciousness-safety': { value: safetyLevelOf(settings.OUROBOROS_CONSCIOUSNESS_SAFETY_MODE)?.label || '' },
         'consciousness-evolution': { value: 'OUROBOROS_POST_TASK_EVOLUTION' in settings ? whenName(CODECS.evolutionWhen.read(settings)) : '' },
     };
@@ -76,6 +79,7 @@ export function liveWake(snapshot) {
  *  follows from its state (a held wake's allowance). */
 export function headlineView(snapshot) {
     return { text: snapshot.detail ? tr(snapshot.detail, snapshot.detail) : tr('task.phase.unknown', 'State unknown'),
+        position: snapshot.position ? tr(snapshot.position, snapshot.position) : '',
         ...(snapshot.detailNote ? { note: tr(snapshot.detailNote, snapshot.detailNote) } : {}), moving: snapshot.status === 'thinking' };
 }
 
@@ -107,37 +111,49 @@ export function countedRootsText(snapshot) {
 
 /** The tab's headline card on the Dashboard tab body: the state in the host's words with its one status mark, the money
  *  of the last 24 hours and the own-task count as its meta, Start/Stop (and Restart when it cannot wake) beside them,
- *  and while it is on, that Stop also ends a running wake; where the money went, the unpriced caveat and the own tasks'
- *  names are the card's Details. Its doors (Costs, Models, Circles) are rows of the settings cards under it.
- *  `toggling` is the command just sent (its button says so until the next read). */
-export function summaryHtml(snapshot, { hasSocket = true, toggling = '', detailsOpen = false } = {}) {
+ *  and while it is on, that Stop also ends a running wake. A held own wake's state is its block's, under this head
+ *  (consciousness_held_wake.js), so the head does not say it again; the card's Details follow (`summaryDetailsHtml`).
+ *  Its doors (Costs, Models, Circles) are rows of the settings cards under it. `toggling` is the command just sent (its
+ *  button says so until the next read). */
+export function summaryHtml(snapshot, { hasSocket = true, toggling = '' } = {}) {
     const headline = headlineView(snapshot);
-    const kicker = snapshot.enabled === null ? 'Consciousness · state unknown' : `Consciousness · ${snapshot.enabled ? 'on' : 'off'}`;
+    const state = !headline.position ? '' : heldWake(snapshot) ? '' : headline.text;
+    const note = headline.position && heldWake(snapshot) ? '' : headline.note;
+    // The switch's gloss over its position by meaning; the host's state line beneath (owner 15.11, 5A).
+    const kicker = snapshot.gloss ? `Consciousness · ${snapshot.gloss[0].toLowerCase()}${snapshot.gloss.slice(1)}` : 'Consciousness';
     const money = allowanceText(snapshot);
     const roots = countedRootsParts(snapshot);
     const mark = consciousnessMark(snapshot);
     const markHtml = mark.shape === 'none' ? '' : statusMarkHtml('consciousness-mark', mark);
-    const busy = toggling ? (toggling === 'stop' ? 'Stopping…' : 'Starting…') : '';
-    const toggle = snapshot.enabled === null ? '' : `<button type="button" class="btn btn-default btn-sm" data-cx-act="toggle" data-enabled="${snapshot.enabled ? '1' : '0'}"${hasSocket && !busy ? '' : ' disabled'}>${busy || (snapshot.enabled ? 'Stop' : 'Start')}</button>`;
+    const busy = { read: switchReadingWords(), stop: 'Turning off…', start: 'Turning on…' }[toggling] || '';
+    const toggle = snapshot.enabled === null ? '' : `<button type="button" class="btn btn-default btn-sm" data-cx-act="toggle" data-enabled="${snapshot.enabled ? '1' : '0'}"${hasSocket && !toggling ? '' : ' disabled'}>${busy || escapeHtml(switchActionWords(snapshot.enabled))}</button>`;
+    const panicChoice = snapshot.enabled === true && snapshot.panicChoiceAvailable
+        ? `<button type="button" class="btn btn-default btn-sm" data-cx-act="panic-choice"${hasSocket && !toggling ? '' : ' disabled'}>${toggling === 'read-panic' ? switchReadingWords() : escapeHtml(tr('consciousness.switch.allow_panic_resume', 'Allow Panic resume'))}</button>` : '';
     // It cannot wake until Ouroboros starts again: the next step is beside the words that say so.
     const restart = snapshot.enabled && snapshot.status === 'stopped'
         ? `<button type="button" class="btn btn-default btn-sm" data-cx-act="restart"${hasSocket ? '' : ' disabled'}>Restart</button>` : '';
+    return `<div class="dashboard-hero">
+            <p class="dashboard-hero-kicker">${escapeHtml(kicker)}</p>
+            <p class="dashboard-hero-figure consciousness-headline">${escapeHtml(headline.position || headline.text)}${markHtml}</p>
+            ${state ? `<p class="dashboard-hero-meta consciousness-headline-state">${escapeHtml(state)}</p>` : ''}
+            ${note ? `<p class="dashboard-hero-meta consciousness-headline-note">${escapeHtml(note)}</p>` : ''}
+            ${money ? `<p class="dashboard-hero-meta">${escapeHtml(money)}</p>` : ''}
+            ${roots ? `<p class="dashboard-hero-meta">${escapeHtml(roots.head)}</p>` : ''}
+            ${toggle || panicChoice || restart ? `<div class="dashboard-hero-actions">${restart}${panicChoice}${toggle}</div>` : ''}
+        </div>`;
+}
+
+/** The headline card's Details, after the held wake's block: where the money went, the unpriced caveat and the own
+ *  tasks' names. */
+export function summaryDetailsHtml(snapshot, { detailsOpen = false } = {}) {
     const spend = spendDetails(snapshot);
+    const roots = countedRootsParts(snapshot);
     const details = [
         spend.rows.length ? `<dl class="dashboard-facts">${spend.rows.map((row) => `<dt data-i18n-authored>${escapeHtml(row.words)}</dt><dd>${escapeHtml(row.amount)}</dd>`).join('')}</dl>` : '',
         spend.unpriced ? `<p class="consciousness-foot">${escapeHtml(tr('consciousness.unpriced', 'Some calls have no price'))}.</p>` : '',
         roots?.names.length ? `<p class="consciousness-foot" data-i18n-authored>${escapeHtml(roots.names.join(' · '))}</p>` : '',
     ].join('');
-    return `<div class="dashboard-hero">
-            <p class="dashboard-hero-kicker">${escapeHtml(kicker)}</p>
-            <p class="dashboard-hero-figure consciousness-headline">${escapeHtml(headline.text)}${markHtml}</p>
-            ${headline.note ? `<p class="dashboard-hero-meta consciousness-headline-note">${escapeHtml(headline.note)}</p>` : ''}
-            ${money ? `<p class="dashboard-hero-meta">${escapeHtml(money)}</p>` : ''}
-            ${roots ? `<p class="dashboard-hero-meta">${escapeHtml(roots.head)}</p>` : ''}
-            ${snapshot.enabled ? '<p class="dashboard-hero-meta">Stop also ends a wake that is running now.</p>' : ''}
-            ${toggle || restart ? `<div class="dashboard-hero-actions">${restart}${toggle}</div>` : ''}
-        </div>
-        ${details ? `<details class="ui-disclosure consciousness-details"${detailsOpen ? ' open' : ''}><summary>Details</summary>${details}</details>` : ''}`;
+    return details ? `<details class="ui-disclosure consciousness-details"${detailsOpen ? ' open' : ''}><summary>Details</summary>${details}</details>` : '';
 }
 
 /** One view of the card: authored line, whole note on request, factual phase and cost. */
@@ -246,17 +262,16 @@ export function paintWakeRows(region, wakes, coverage, opened, put, release = de
  *  allowance door opens its row in Costs and the evolution door its row on the Evolution tab; the model door opens its
  *  role in Models and the Safety door its row in Permissions and checks, both leading back here; its places are the
  *  Circles page. */
-function mountSettingsCards(host, { state, openSettings, openDashboardTab }) {
-    if (!host) return { dispose() {} };
-    const back = { label: 'Consciousness', go: () => openDashboardTab?.('consciousness') };
+function mountSettingsCards(host, { state, openSettings, openDashboardTab, route }) {
+    if (!host) return { paint() {}, dispose() {} };
     const doors = {
         'consciousness-allowance': () => openDashboardTab?.('costs', { row: 'OUROBOROS_CONSCIOUSNESS_DAILY_USD' }),
-        'consciousness-model': () => openSettings?.('models/role/consciousness', { back }),
-        'consciousness-safety': () => openSettings?.('permissions', { row: 'OUROBOROS_CONSCIOUSNESS_SAFETY_MODE', back }),
+        'consciousness-model': () => openSettings?.('models/role/consciousness'),
+        'consciousness-safety': () => openSettings?.('permissions', { row: 'OUROBOROS_CONSCIOUSNESS_SAFETY_MODE' }),
         'consciousness-places': () => openCircles(),
         'consciousness-evolution': () => openDashboardTab?.('evolution', { row: 'OUROBOROS_POST_TASK_EVOLUTION' }),
     };
-    const cards = mountTabSettings(host, 'consciousness', { state, words: cardWords, openDoor: (row) => doors[row.id]?.(),
+    const cards = mountTabSettings(host, 'consciousness', { state, words: (settings) => cardWords(settings, route()), openDoor: (row) => doors[row.id]?.(),
         cards: [{ title: 'On its own', fold: 'More: conversations at once' },
             { title: 'Around it', rows: ['consciousness-model', 'consciousness-safety', 'consciousness-places', 'consciousness-evolution'] }] });
     // The range reads "[shortest] to [longest] s".
@@ -272,25 +287,28 @@ function mountSettingsCards(host, { state, openSettings, openDashboardTab }) {
 }
 
 /** Mount the tab into its Dashboard panel. */
-export function initConsciousnessDashboard({ mount, ws, state, openSettings, openDashboardTab, read = readConsciousness,
-    readFallback = readConsciousnessFromState, readPlacesFn = readPlaces, openSheet = openPlaceSheet,
+export function initConsciousnessDashboard({ mount, ws, state, openSettings, openDashboardTab, stateSnapshots = null,
+    read = readConsciousness, readFallback = readConsciousnessFromState, readPlacesFn = readPlaces, openSheet = openPlaceSheet,
     markdown = { mount: mountChatMarkdown, enhance: enhanceChatMarkdown, destroy: destroyChatMarkdown } } = {}) {
     if (!mount) return { refresh: () => {}, destroy() {} };
-    // The tab's one root and scroller (style.css "The Dashboard tab body"); the settings cards are drawn once and no
-    // repaint of the tab touches them.
+    // The tab's one root and scroller (style.css "The Dashboard tab body"); the settings cards are drawn once, and a
+    // repaint of the tab only paints their rows' words again (the Model door reads the route this read published).
     mount.innerHTML = `<div class="dashboard-body scroll-fade-y consciousness-root">
             <p class="ui-status consciousness-read-status" role="status" data-cx-status></p>
-            <section class="ui-card" aria-label="Consciousness" data-cx-summary><p class="consciousness-copy">Reading…</p></section>
+            <section class="ui-card" aria-label="Consciousness"><div data-cx-summary><p class="consciousness-copy">Reading…</p></div>
+                <div class="consciousness-held" data-cx-held></div><div data-cx-summary-details></div></section>
             <div class="dashboard-settings-cards" data-cx-settings></div>
             <section class="ui-card consciousness-card" aria-label="Recent wakes" data-cx-wakes></section>
         </div>`;
     const regions = {
         status: mount.querySelector('[data-cx-status]'), summary: mount.querySelector('[data-cx-summary]'),
+        held: mount.querySelector('[data-cx-held]'), details: mount.querySelector('[data-cx-summary-details]'),
         wakes: mount.querySelector('[data-cx-wakes]'),
     };
-    const cards = mountSettingsCards(mount.querySelector('[data-cx-settings]'), { state, openSettings, openDashboardTab });
-    // The page binds every `.scroll-fade-y` scroller once, after the panels mount (app.js).
     let snapshot = null;
+    const cards = mountSettingsCards(mount.querySelector('[data-cx-settings]'), { state, openSettings, openDashboardTab,
+        route: () => snapshot?.modelRoute || null });
+    // The page binds every `.scroll-fade-y` scroller once, after the panels mount (app.js).
     let generation = 0;
     let timer = 0;
     let destroyed = false;
@@ -318,8 +336,66 @@ export function initConsciousnessDashboard({ mount, ws, state, openSettings, ope
     let toggling = '';
     let toggledAt = 0;
     let detailsOpen = false;  // the headline card's Details stays as its reader left it across repaints
+    // The held own wake's block, made at the first held wake: its words are this read's, its controls and the budget it
+    // reads the work and accounting of the page's newest `/api/state` body. A failed or retired state read keeps the last
+    // body's controls, disabled; while the two disagree on which wake is held, no block, and (shown) both are read again;
+    // a block for a new task first asks the page for one fresh state read. A press re-checks its facts and reads both
+    // again once it settles.
+    let held = null;
+    let stateBody = stateSnapshots?.latest?.() || null;  // the newest body that stood
+    let standing = Boolean(stateBody);
+    let heldTask = '';
+    let rereading = false;
+    const agrees = () => {
+        if (!stateBody || !('bg_consciousness_state' in stateBody || 'bg_consciousness_enabled' in stateBody)) return true;
+        const newest = normalizeConsciousness(stateBody.bg_consciousness_state || {}, { enabled: stateBody.bg_consciousness_enabled });
+        return heldWake(newest) === heldWake(snapshot);
+    };
+    const heldNow = () => (snapshot && standing && agrees() ? heldWakeView(snapshot, stateBody) : null);
+    async function readState() {
+        const request = await stateSnapshots?.gate?.(true);
+        if (request) await readStateSnapshot(stateSnapshots, request);
+    }
+    function paintHeld() {
+        let view = snapshot ? heldWakeView(snapshot, stateBody) : null;
+        const disagrees = Boolean(view) && !agrees();
+        // While the panel is shown, a block for a new task asks the page for one fresh state read, and a held wake the
+        // newest state does not name so asks for the state and this tab's read again, once, under one guard (a state
+        // read already asked may land disagreeing: that still reconciles).
+        if (view && shown()) {
+            if (disagrees && !rereading) {
+                rereading = true;
+                void Promise.all([readState(), refresh()]).finally(() => { rereading = false; });
+            } else if (!disagrees && view.taskId !== heldTask) void readState();
+            heldTask = view.taskId;
+        }
+        if (!view) heldTask = '';
+        if (disagrees) view = null;  // the newest state says otherwise: its words would describe a wake no longer held
+        if (!view && !held) return;
+        if (!held) {
+            held = createHeldWake(regions.held.ownerDocument || document, { current: heldNow,
+                connected: () => ws?.isConnected?.() !== false, confirmed: () => standing,
+                refresh: () => Promise.all([readState(), refresh()]),
+                openCosts: (row) => openDashboardTab?.('costs', row ? { row } : undefined) });
+            regions.held.append(held.element);
+        }
+        held.paint(view);
+    }
+    const onState = () => {
+        if (destroyed) return;
+        const latest = stateSnapshots.latest?.() || null;
+        standing = Boolean(latest);
+        if (latest) stateBody = latest;
+        paintHeld();
+    };
+    const unwatchState = stateSnapshots?.watch?.(onState) || (() => {});
     function paint() {
-        if (snapshot) put(regions.summary, summaryHtml(snapshot, { hasSocket: Boolean(ws?.send), toggling, detailsOpen }));
+        cards.paint();  // the Model door says the route this read published
+        if (snapshot) {
+            put(regions.summary, summaryHtml(snapshot, { hasSocket: Boolean(ws?.send), toggling }));
+            put(regions.details, summaryDetailsHtml(snapshot, { detailsOpen }));
+        }
+        paintHeld();
         const wakes = snapshot?.recentWakes ?? null;
         const coverage = snapshot?.coverage || '';
         if (!regions.wakes.querySelector('[data-cx-wake-group]')) { put(regions.wakes, wakesCardHtml(wakes, coverage)); return; }
@@ -408,13 +484,32 @@ export function initConsciousnessDashboard({ mount, ws, state, openSettings, ope
             await confirmAndSendRestart({ openConfirmDialog, ws });
             return;
         }
-        if (act === 'toggle') {
-            // The existing direct control command (the Activity row and the chat header send the same); the button says
-            // it is on its way until the read after the runtime's beat paints the state it reached.
-            toggling = button.dataset.enabled === '1' ? 'stop' : 'start';
+        if (act === 'panic-choice') {
+            toggling = 'read-panic';
+            toggledAt = Number.POSITIVE_INFINITY;
+            paint();
+            const sent = await turnConsciousness('on', { ws, onRead: () => { toggling = ''; paint(); } });
+            if (!sent) { toggling = ''; paint(); return; }
+            toggling = 'panic';
             toggledAt = Date.now();
             paint();
-            ws?.send?.({ type: 'command', cmd: `/bg ${toggling}`, ui_control: { name: 'consciousness_toggle' } });
+            await new Promise((resolve) => setTimeout(resolve, COMMAND_SETTLE_MS));
+            await refresh();
+            return;
+        }
+        if (act === 'toggle') {
+            // The one switch (consciousness_switch.js: it names what changes first, then sends the same /bg as the
+            // Activity row and the chip's Shade); the button says it is on its way until the read after the runtime's
+            // beat paints the state it reached.
+            const to = button.dataset.enabled === '1' ? 'off' : 'on';
+            toggling = 'read';  // «Reading…» while the preview is read; a poll meanwhile keeps it
+            toggledAt = Number.POSITIVE_INFINITY;
+            paint();
+            const sent = await turnConsciousness(to, { ws, onRead: () => { toggling = ''; paint(); } });
+            if (!sent) { toggling = ''; paint(); return; }
+            toggling = to === 'off' ? 'stop' : 'start';
+            toggledAt = Date.now();
+            paint();
             await new Promise((resolve) => setTimeout(resolve, COMMAND_SETTLE_MS));
             await refresh();
         }
@@ -435,6 +530,8 @@ export function initConsciousnessDashboard({ mount, ws, state, openSettings, ope
         refresh,
         destroy() {
             destroyed = true;
+            unwatchState();
+            held?.destroy();
             cards.dispose();
             releaseNotes(mount);
             clearTimeout(timer);

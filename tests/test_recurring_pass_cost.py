@@ -12,7 +12,7 @@ import time
 
 import pytest
 
-from tests._budget_pause_exact_helpers import _install_queue
+from tests._budget_pause_exact_helpers import _install_fresh_supervisor_memory, _install_queue
 from tests._cost_meter import CostMeter, tagged
 
 # The work a pass may not repeat: connections, transactions, statements, decoded JSON (a decoded task
@@ -470,6 +470,8 @@ def test_l1_settled_trees_cost_nothing_per_pass_at_one_root_or_twenty(tmp_path, 
     def one_pass(name, roots):
         _root, queue, _workers, ids = _paused_trees(tmp_path, monkeypatch, name, roots)
         assert all(owner_pause_control._AT_REST.get(root_id) for root_id in ids)
+        # task_done also marks trees whose last queue carrier and latch are gone.
+        owner_pause_control.mark_tree_changed(f"{name}-ended")
         outcome = counted(meter, f"L1:{name}", lambda: owner_pause_control.settle_requested_owner_pauses(queue))
         monkeypatch.undo()
         assert outcome["result"] == [], "a settled tree is not examined again"
@@ -496,7 +498,7 @@ def test_l1_a_new_process_reads_each_fenced_tree_once_then_rests(tmp_path, monke
     assert owner_pause_control.settle_requested_owner_pauses(queue) == [] and census == []
 
 
-@pytest.mark.parametrize("change", ["member_left", "attempt_changed", "new_generation"])
+@pytest.mark.parametrize("change", ["member_left", "attempt_changed", "new_generation", "marked"])
 def test_l1_a_member_transition_brings_exactly_its_own_tree_back(tmp_path, monkeypatch, meter, change):
     """The companion: a transition wakes the tree it touched. Its neighbours keep costing nothing."""
     from supervisor import owner_pause_control
@@ -526,6 +528,7 @@ def test_l1_a_member_transition_brings_exactly_its_own_tree_back(tmp_path, monke
 def test_l1_the_look_is_owed_by_the_cadence_and_a_mark_and_never_without_a_pause(tmp_path, monkeypatch):
     from supervisor import owner_pause_control as control
 
+    _install_fresh_supervisor_memory(monkeypatch)
     queue = type("Q", (), {"BUDGET_ROOT_FENCES": {}})()
     control.request_settlement_look()
     assert not control.settlement_look_owed(queue), "no owner Pause stands: nothing is owed"
@@ -573,9 +576,9 @@ def test_l1_a_pass_longer_than_the_cadence_is_never_followed_at_once_by_another(
     monkeypatch.setattr(maintenance, "child", maintenance.MaintenanceChild())
     monkeypatch.setattr(queue, "RUNNING", {})
     monkeypatch.setattr(queue, "BUDGET_ROOT_FENCES", {"root": {"cause": "owner_pause", "fence_id": "f"}})
+    _install_fresh_supervisor_memory(monkeypatch)
     with control._BOOK_LOCK:
         control._LOOK_OWED[0] = False
-        control._CHANGED.clear()
 
     def tick():
         monkeypatch.setattr(sm, "_LAST_CANCEL_INTENT_SWEEP", [0.0])  # the 20 s block is due
@@ -727,8 +730,9 @@ def test_l1_memo_an_unchanged_tree_answers_every_census_consumer_without_a_membe
         _write_seq_reads(patch)
         assert conflicting_writers(queue, target, drive_root=root) == first
         assert model_handoffs(root, target) == []
-    # An addressed action first repairs its own tree (its one body read, per press); its census is the same memo.
-    assert action_writers(queue, target, drive_root=root) == first
+        # An addressed action first repairs its own tree: no member holds a claimed launch row, so it reads no
+        # body either, and its census is the same memo.
+        assert action_writers(queue, target, drive_root=root) == first
 
 
 @pytest.mark.parametrize("change", ["task_row", "custody_run", "open_request"])
@@ -755,6 +759,66 @@ def test_l1_memo_any_write_of_the_tree_is_a_new_census(tmp_path, monkeypatch, me
         kind = "delegated_run"
     blockers = conflicting_writers(queue, target, drive_root=root)
     assert any(row["kind"] == kind and row.get("task_id") == child for row in blockers), blockers
+
+
+def test_l1_memo_a_write_decodes_only_the_rows_that_moved(tmp_path, monkeypatch):
+    """One member's write, or a new member, is a new census that decodes only the rows that moved; the others keep
+    the rows the last census read, by each row's store signature, so a row deleted and written again is read again
+    (#3399: each write of a live 57-member tree decoded all 57 bodies, 37 MB)."""
+    import collections
+    from ouroboros import task_results, task_store
+    from ouroboros.task_results import write_task_result
+    from supervisor import tree_census
+
+    monkeypatch.setattr(tree_census, "_MEMO", collections.OrderedDict())
+    root, _queue, _workers, target = _census_tree(tmp_path, monkeypatch)
+    child, joined, reborn = f"{target}-c0", f"{target}-c9", f"{target}-c8"
+    claim, other = {"op": {"tool": "opaque", "state": "claimed"}}, {"op2": {"tool": "opaque", "state": "claimed"}}
+    member = {"root_task_id": target, "parent_task_id": target, "delegation_role": "subagent"}
+    write_task_result(root, reborn, "completed", **member)
+    born = task_store.signature(root, reborn)
+    first = tree_census.writer_facts(root, target).rows
+    write_task_result(root, child, "scheduled", launch_handoffs=claim)
+    reads, load = [], task_results.load_task_result
+    monkeypatch.setattr(task_results, "load_task_result", lambda r, tid, **kw: reads.append(tid) or load(r, tid, **kw))
+    rows = tree_census.writer_facts(root, target).rows
+    assert reads == [child], "only the member that moved is decoded again"
+    assert rows[child]["launch_handoffs"] == claim, "and the census carries its new row"
+    assert {tid: rows[tid] for tid in rows if tid != child} == {tid: first[tid] for tid in first if tid != child}
+    reads.clear()
+    write_task_result(root, joined, "scheduled", launch_handoffs=other, **member)
+    after = tree_census.writer_facts(root, target).rows
+    assert reads == [joined] and after[joined]["launch_handoffs"] == other, "a new member is read with its row"
+    assert after[child]["launch_handoffs"] == claim, "a row kept across another member's write keeps its claim"
+    reads.clear()
+    task_store.delete_document(root, reborn)
+    write_task_result(root, reborn, "scheduled", launch_handoffs=claim, **member)
+    assert task_store.signature(root, reborn)[0] == born[0], "its sequence restarted where the census read it"
+    assert tree_census.writer_facts(root, target).rows[reborn]["launch_handoffs"] == claim and reads == [reborn]
+    from ouroboros import delegate_custody_current
+    tree_ids = delegate_custody_current.tree_task_ids
+
+    def gap(*args):  # a claim committed after the revision was read, before the members are
+        write_task_result(root, joined, "scheduled", launch_handoffs={**other, **claim})
+        return tree_ids(*args)
+    write_task_result(root, child, "scheduled", launch_handoffs=other)
+    monkeypatch.setattr(delegate_custody_current, "tree_task_ids", gap)
+    assert tree_census.writer_facts(root, target).rows[joined]["launch_handoffs"] == {**other, **claim}
+    monkeypatch.setattr(delegate_custody_current, "tree_task_ids", tree_ids)
+    write_task_result(root, joined, "scheduled", launch_handoffs=other)
+    tree_census.writer_facts(root, target)
+    write_task_result(root, child, "scheduled", launch_handoffs=claim)
+    handed = []
+
+    def hand_off(r, tid, **kw):  # while the moved member is read, a kept one claims and the moved one returns
+        if tid == child and not handed:
+            handed.append(tid)
+            write_task_result(root, joined, "scheduled", launch_handoffs={**other, **claim})
+            write_task_result(root, child, "scheduled", launch_handoffs={})
+        return load(r, tid, **kw)
+    monkeypatch.setattr(task_results, "load_task_result", hand_off)
+    rows = tree_census.writer_facts(root, target).rows
+    assert handed and rows[joined]["launch_handoffs"] == {**other, **claim}, "a kept row is confirmed after the reads"
 
 
 def test_l1_memo_a_fact_no_revision_names_is_derived_fresh_on_a_hit(tmp_path, monkeypatch, meter):

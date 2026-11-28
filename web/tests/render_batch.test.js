@@ -13,104 +13,121 @@ import { ElementStub } from './chat_dom_fixture.js';
 
 const chatSource = readFileSync(new URL('../modules/chat.js', import.meta.url), 'utf8');
 
-test('hidden hydration defers the document notice; a completed hidden window leaves no stale notice', () => {
+// Events speak through the page's ordinary notice, a state of a place is shown by the place: a failed read and an inexact
+// return are told once per episode, as their own kind, only while the room is the one shown, withdrawn when it is left or
+// covered or the episode ends; the fact, its explanation and Retry stay at the feed's older edge while they are true.
+function noticeRig(visible = true) {
     const doc = { byId: new Map(), createElement: tag => new ElementStub(tag, doc) };
     const messages = new ElementStub('div', doc);
     messages.isConnected = true;
-    let visible = false;
     const notices = [];
-    const controls = createHistoryControls(messages, null, {
-        isVisible: () => visible, onGapNotice: text => notices.push(text),
+    const state = { visible };
+    const controls = createHistoryControls(messages, {
+        isVisible: () => state.visible,
+        notify: (text, kind) => {
+            const notice = { text, kind, disposed: false, dispose() { this.disposed = true; } };
+            notices.push(notice);
+            return notice;
+        },
     });
+    const edge = () => messages.querySelector('.chat-load-older');
+    const note = () => edge()?.querySelector('.chat-load-older-note');
+    return { messages, notices, state, controls, edge, note };
+}
+
+test('a failed read is one ordinary notice per episode while its room shows; the edge keeps the fact and Retry', () => {
+    const r = noticeRig(false);
     const snapshot = { initialized: true, canOlder: true };
-    visible = true;
-    controls.render({ initialized: false }, { gaps: true });
-    controls.showNotice();
-    assert.equal(notices.length, 0, 'unknown initial coverage is not a read gap');
-    visible = false;
-    controls.render(snapshot, { gaps: true });
-    assert.equal(notices.length, 0);
-    assert.match(messages.querySelector('.chat-load-older-note').textContent, /gaps/);
-    controls.render(snapshot, { complete: true });
-    visible = true;
-    controls.showNotice();
-    assert.equal(notices.length, 0, 'resolved coverage cannot leave a pending gap');
-    visible = false;
-    controls.render(snapshot, { gaps: true });
-    visible = true;
-    controls.showNotice();
-    controls.showNotice();
-    assert.equal(notices.length, 1);
-    controls.destroy();
+    r.controls.render(snapshot, { gaps: true });
+    assert.deepEqual(r.notices, [], 'a gap is a state: it notifies nothing');
+    r.controls.render({ ...snapshot, error: new Error('read failed') }, { gaps: true });
+    assert.deepEqual(r.notices, [], 'a hidden room spends nothing');
+    r.state.visible = true;
+    r.controls.showNotice();
+    assert.deepEqual(r.notices.map(n => [n.text, n.kind]), [['Some saved history could not be loaded.', 'failed']],
+        'the notice names its kind (a failure), and carries no action');
+    assert.equal(r.note().textContent, 'Some saved history could not be loaded.', 'the edge says the failure in words');
+    assert.equal(r.edge().querySelector('.chat-history-gap').hidden, false, 'with the gap beside it');
+    assert.equal(r.controls.olderButton.textContent, 'Retry loading messages', 'and keeps its Retry');
+    r.notices[0].dispose();  // the person closes it (or it times out): the fact is still found at the edge
+    assert.equal(r.note().textContent, 'Some saved history could not be loaded.');
+    // A reconnect begins a read (loading replaces the error) and fails again: the same episode, no news.
+    r.controls.beginRecent();
+    r.controls.render({ ...snapshot, loading: 'latest' }, {});
+    r.controls.endRecent(new Error('read failed again'));
+    r.controls.render(snapshot, {});
+    r.controls.showNotice();
+    assert.equal(r.notices.length, 1, 'once per episode');
+    // Leaving or a cover withdraws a shown notice; the room shown again owes nothing already told.
+    r.controls.endRecent();
+    r.controls.render(snapshot, { complete: true });
+    r.controls.render({ ...snapshot, error: new Error('failed later') }, {});
+    assert.equal(r.notices.length, 2, 'a read that succeeded ended the episode: a new failure is news');
+    r.controls.hideNotice();
+    assert.equal(r.notices[1].disposed, true, 'left or covered: withdrawn');
+    r.controls.showNotice();
+    assert.equal(r.notices.length, 2, 'told once in this episode');
+    r.controls.render(snapshot, { complete: true });
+    assert.equal(r.note().textContent, 'Beginning of saved history');
+    r.controls.destroy();
 });
 
-test('gaps stay at the feed edge with a once-per-document notice while failure and approximate restoration use persistent chrome', () => {
-    const doc = { byId: new Map(), createElement: tag => new ElementStub(tag, doc) };
-    const messages = new ElementStub('div', doc), chrome = new ElementStub('div', doc);
-    messages.isConnected = chrome.isConnected = true;
-    const notices = [];
-    const controls = createHistoryControls(messages, chrome, { onGapNotice: (text) => notices.push(text) });
+test('an inexact return is plain news told once; its explanation stays at the edge while true; states never notify', () => {
+    const r = noticeRig();
     const snapshot = { initialized: true, canOlder: true };
-    controls.render(snapshot, { gaps: true }, false);
-    assert.equal(chrome.querySelector('.chat-history-status'), null);
-    const feedNote = messages.querySelector('.chat-load-older').querySelector('.chat-load-older-note');
-    assert.equal(feedNote.textContent, 'Some saved history is not loaded. Shown messages may have gaps.');
-    assert.deepEqual(notices, ['Some saved history is not loaded. Shown messages may have gaps.']);
-    const otherMessages = new ElementStub('div', doc), otherChrome = new ElementStub('div', doc);
-    otherMessages.isConnected = otherChrome.isConnected = true;
-    const otherControls = createHistoryControls(otherMessages, otherChrome, { onGapNotice: (text) => notices.push(text) });
-    otherControls.render(snapshot, { gaps: true }, false);
-    assert.equal(notices.length, 1, 'gap notice fires once per document across room switches and reopens');
-    controls.render(snapshot, { gaps: true }, true);
-    const note = chrome.querySelector('.chat-history-status');
-    assert.equal(note.textContent, 'Saved position could not be restored exactly.');
-    const gap = messages.querySelector('.chat-history-gap');
-    assert.equal(gap.hidden, false);
-    assert.equal(gap.textContent, 'Some saved history is not loaded. Shown messages may have gaps.');
-    controls.render({ ...snapshot, error: new Error('read failed') }, { gaps: true }, true);
-    assert.equal(gap.hidden, false, 'load failure must not erase the reading-edge gap explanation');
-    controls.render({ ...snapshot, error: new Error('read failed') }, {}, true);
-    assert.equal(chrome.querySelector('.chat-history-status'), note);
-    assert.match(note.textContent, /could not be loaded.*could not be restored exactly/);
-    controls.render(snapshot, { complete: true }, false);
-    assert.equal(gap.hidden, true);
-    assert.equal(chrome.children.length, 0);
-    assert.equal(messages.querySelector('.chat-load-older').querySelector('.chat-load-older-note'), note);
-    assert.equal(note.textContent, 'Beginning of saved history');
+    r.controls.render(snapshot, { complete: true }, true);
+    assert.deepEqual(r.notices.map(n => [n.text, n.kind]), [['Saved position could not be restored exactly.', 'approximate']]);
+    r.notices[0].dispose();
+    r.controls.render(snapshot, { complete: true }, true);
+    assert.equal(r.notices.length, 1);
+    assert.match(r.note().textContent, /^Saved position could not be restored exactly\./,
+        'after the notice is gone the edge still says why the place moved');
+    r.controls.render(snapshot, { complete: true }, false);
+    assert.equal(r.note().textContent, 'Beginning of saved history');
+    const migrating = Object.assign(new Error('importing'), { status: 503, body: { reason_code: 'migrating' } });
+    r.controls.render({ ...snapshot, error: migrating }, { gaps: true });
+    assert.equal(r.notices.length, 1, 'an upgrade is a state of the place');
+    assert.equal(r.note().textContent, 'Saved history is being upgraded…');
+    const gap = r.edge().querySelector('.chat-history-gap');
+    assert.deepEqual([gap.hidden, gap.textContent], [false, 'Some saved history is not loaded. Shown messages may have gaps.'],
+        'the gap stands beside it');
+});
+
+test('a failure turning into an upgrade ends its episode; the room\'s other notices leave with it', () => {
+    const r = noticeRig();
+    const snapshot = { initialized: true, canOlder: true };
+    r.controls.render({ ...snapshot, error: new Error('read failed') }, {});
+    assert.equal(r.notices.length, 1);
+    const migrating = Object.assign(new Error('importing'), { status: 503, body: { reason_code: 'migrating' } });
+    r.controls.render({ ...snapshot, error: migrating }, {});
+    assert.equal(r.notices[0].disposed, true, 'an upgrade is no failure: the failure\'s notice ends');
+    r.state.visible = false;
+    r.controls.render({ ...snapshot, error: new Error('read failed') }, {});
+    r.controls.render({ ...snapshot, error: migrating }, {});
+    r.state.visible = true;
+    r.controls.showNotice();
+    assert.equal(r.notices.length, 1, 'a hidden room keeps no stale failure for its return');
+    // Another notice of the room (the archive's restore, Main's Panic list) is withdrawn by the same call.
+    const hidden = [];
+    const other = { owed: true, announce() { this.owed = false; }, hide() { hidden.push('hide'); } };
+    const doc = { byId: new Map(), createElement: tag => new ElementStub(tag, doc) };
+    const messages = new ElementStub('div', doc);
+    messages.isConnected = true;
+    const controls = createHistoryControls(messages, { notify: () => ({ dispose() {} }), others: [other], isVisible: () => true });
+    controls.render(snapshot, { complete: true });
+    assert.equal(other.owed, false, 'announced while the room shows');
+    controls.hideNotice();
+    assert.deepEqual(hidden, ['hide']);
 });
 
 test('a room tells its history gap at the edge it concerns, never as a notice over its newest rows (U021)', () => {
-    const doc = { byId: new Map(), createElement: tag => new ElementStub(tag, doc) };
-    const messages = new ElementStub('div', doc);
-    messages.isConnected = true;
-    const announced = [];
-    const prior = globalThis.document;
-    // Any toast the default path raised would land in this document's body.
-    globalThis.document = { ...doc, getElementById: () => null, body: { appendChild: (node) => announced.push(node) } };
-    try {
-        const controls = createHistoryControls(messages, null, { isVisible: () => true });
-        controls.render({ initialized: true, canOlder: true }, { gaps: true });
-        controls.showNotice();
-        assert.deepEqual(announced, [], 'the room raises no notice of its own');
-        assert.equal(messages.children[0].classList.contains('chat-load-older'), true, 'the fact heads the loaded window');
-        assert.match(messages.querySelector('.chat-load-older-note').textContent, /may have gaps/);
-        controls.destroy();
-    } finally { globalThis.document = prior; }
-});
-
-test('a status moved into persistent chrome leaves no empty history control padding while gaps stay at the feed edge', () => {
-    const doc = { byId: new Map(), createElement: tag => new ElementStub(tag, doc) };
-    const messages = new ElementStub('div', doc), chrome = new ElementStub('div', doc);
-    messages.isConnected = chrome.isConnected = true;
-    const controls = createHistoryControls(messages, chrome, { onGapNotice() {} });
-    controls.render({ initialized: true, canOlder: false, canNewer: false }, { gaps: true });
-    assert.equal(controls.olderButton.hidden, true);
-    assert.equal(chrome.querySelector('.chat-history-status'), null);
-    assert.equal(messages.querySelector('.chat-load-older')?.hidden, false);
-    assert.equal(messages.querySelector('.chat-load-older')?.querySelector('.chat-load-older-note')?.hidden, false);
-    controls.render({ initialized: true, canOlder: false, canNewer: false }, {}, true);
-    assert.equal(chrome.querySelector('.chat-history-status')?.hidden, false);
-    assert.equal(messages.querySelector('.chat-load-older')?.hidden, true);
+    const r = noticeRig();
+    r.controls.render({ initialized: true, canOlder: true }, { gaps: true });
+    r.controls.showNotice();
+    assert.deepEqual(r.notices, [], 'the room raises no notice for a gap');
+    assert.equal(r.messages.children[0].classList.contains('chat-load-older'), true, 'the fact heads the loaded window');
+    assert.match(r.note().textContent, /may have gaps/);
+    r.controls.destroy();
 });
 
 test('history chrome shares one control and derives completeness from physical coverage', () => {
@@ -151,9 +168,7 @@ test('the empty-Main greeting and the reconnect notice are chrome: a read over t
     const doc = { byId: new Map(), createElement: (tag) => new ElementStub(tag, doc) };
     const messages = new ElementStub('div', doc);
     messages.isConnected = true;
-    const chrome = new ElementStub('div', doc);
-    chrome.isConnected = true;
-    const controls = createHistoryControls(messages, chrome);
+    const controls = createHistoryControls(messages);
     const node = (className) => { const element = doc.createElement('div'); element.className = className; return element; };
     messages.appendChild(node('chat-bubble assistant typing-bubble'));
     messages.appendChild(node('chat-empty-welcome'));
@@ -163,7 +178,6 @@ test('the empty-Main greeting and the reconnect notice are chrome: a read over t
     assert.equal(feedIsEmpty(messages), true);
     assert.equal(controls.beginRecent(), true);
     controls.render({ initialized: false }, { gaps: true });
-    assert.equal(chrome.children.length, 0, 'unanswered first read is loading, not a known gap');
     assert.equal(controls.olderButton.textContent, 'Loading saved history…');
     assert.equal(messages.querySelector('.chat-load-older').querySelector('.chat-load-older-note').hidden, true);
     controls.endRecent(new Error('offline'));
@@ -172,6 +186,34 @@ test('the empty-Main greeting and the reconnect notice are chrome: a read over t
     messages.appendChild(node('chat-bubble assistant'));
     assert.equal(feedIsEmpty(messages), false);
     assert.equal(controls.beginRecent(), false, 'a painted transcript gets no loading chrome');
+});
+
+test('a migrating store is waiting for ↓, never a failed read, also while its automatic retry is out', () => {
+    const doc = { byId: new Map(), createElement: (tag) => new ElementStub(tag, doc) };
+    const messages = new ElementStub('div', doc);
+    messages.isConnected = true;
+    const controls = createHistoryControls(messages);
+    const migrating = Object.assign(new Error('importing'), { status: 503, body: { reason_code: 'migrating' } });
+    const snapshot = { initialized: true, canOlder: true };
+    const facts = (state = snapshot) => { const { waiting, failed } = controls.render(state); return { waiting, failed }; };
+    controls.endRecent(migrating);
+    assert.equal(controls.recentFailed(), false);
+    assert.deepEqual(facts(), { waiting: true, failed: false });
+    assert.equal(controls.beginRecent(), true);
+    assert.deepEqual(facts(), { waiting: true, failed: false }, 'the read that asks again still waits');
+    controls.endRecent(new Error('offline'));
+    assert.equal(controls.recentFailed(), true);
+    assert.deepEqual(facts(), { waiting: false, failed: true }, 'an ordinary failure is one');
+    controls.endRecent();
+    assert.deepEqual(facts({ ...snapshot, error: migrating, retryDirection: 'latest' }), { waiting: true, failed: false },
+        '↓\'s own read refused by the upgrade waits too');
+    assert.deepEqual(facts({ ...snapshot, error: new Error('offline'), retryDirection: 'latest' }), { waiting: false, failed: true });
+    controls.endRecent(new Error('cut short'), true);  // a partial read's note heads the edge
+    assert.deepEqual(facts({ ...snapshot, error: migrating, retryDirection: 'latest' }), { waiting: true, failed: false },
+        '↓\'s own read refused by the upgrade waits, whichever note heads the edge');
+    controls.endRecent(new Error('offline'));
+    assert.deepEqual(facts({ ...snapshot, error: migrating, retryDirection: 'latest' }), { waiting: false, failed: true },
+        'an earlier refusal never hides the room\'s later ordinary failure');
 });
 
 // ─────────────── sticky hydration / replay contracts ──────────────────────
@@ -186,13 +228,16 @@ test('sticky single-flight never swallows the post-completion resync', () => {
         chatSource.indexOf('function scheduleHistorySync('),
         chatSource.indexOf('function applyLiveCardState('),
     );
-    assert.match(fn, /run: \(\) => historyPager\.read\(\)/);
-    assert.doesNotMatch(fn, /awaitInitialHydration/);
+    // A fresh pager read carrying the reason its first asker gave (`...tags` first; the caller may add its own
+    // currency guard after it), never the sticky hydration or the newest read directly. Behaviour:
+    // chat_history_arrivals.test.js 'a card finish takes one read of what arrived' (real 700 ms debounce, reason 'settled').
+    assert.match(fn, /run: tags => historyPager\.read\(\{ \.\.\.tags[,} ]/);
+    assert.doesNotMatch(fn, /awaitInitialHydration|syncHistory\(/);
     // The reconnect branch of the open handler reads the newest page whole (frames sent while away are lost),
-    // through the read that folds every reconnect arriving meanwhile into one more.
-    assert.match(chatSource, /\? syncHistory\(\{ fromReconnect: true \}\)/);
-    // Every failed sync resets the sticky promise.
-    assert.ok((chatSource.match(/initialHydrationPromise = null;/g) || []).length >= 3);
+    // through the pager. chat_history_integration.test.js exercises queued reconnects and the actual re-fetch.
+    assert.match(chatSource, /isReconnect \? historyPager\.read\(\{ fromReconnect: true, whole: true,/);
+    // Every failed sync resets the sticky promise, which the room's profile lifecycle holds (chat_preview.js).
+    assert.ok((chatSource.match(/roomProfile\.resetInitialHydration\(\);/g) || []).length >= 3);
 });
 
 // ──────────── replay-time resync suppression (double-fetch fix) ────────────
@@ -354,8 +399,23 @@ test('while a full rebuild is armed, later completions cannot push the resync ou
     assert.notEqual(timers.pending[0], second);
 });
 
+test('the resync is read for the first reason a pending run serves, however many coalesce into it', () => {
+    const timers = makeFakeTimers();
+    const runs = [];
+    const scheduler = createHistoryResyncScheduler({
+        isReplayActive: () => false, run: (tags) => runs.push(tags), setTimer: timers.setTimer, clearTimer: timers.clearTimer,
+    });
+    scheduler.schedule(false, { reason: 'settled' });
+    scheduler.schedule(false, { reason: 'bound_recheck' });  // debounced into the same run
+    scheduler.schedule(true, { reason: 'retry', detail: 'migrating' });  // an armed deadline keeps it too
+    timers.fire();
+    scheduler.schedule(true, { reason: 'bound_recheck' });
+    timers.fire();
+    assert.deepEqual(runs, [{ reason: 'settled' }, { reason: 'bound_recheck' }], 'one read per run, named once');
+});
+
 test('chat.js hands the armed flag to the scheduler', () => {
-    assert.match(chatSource, /historyResyncScheduler\.schedule\(liveCardBound\.isArmed\(\)\);/);
+    assert.match(chatSource, /historyResyncScheduler\.schedule\(liveCardBound\.isArmed\(\), \{ reason \}\);/);
 });
 
 test('chat.js wires the replay flag around the replay and keeps live callsites intact', () => {
@@ -374,7 +434,7 @@ test('chat.js wires the replay flag around the replay and keeps live callsites i
     // review lifecycle keeps its own trigger. The replay decision stays ONLY
     // behind the scheduler's gate, so sharing cleanup cannot mute either path.
     assert.equal((chatSource.match(/settleLiveCard\(record, wasFinished\);/g) || []).length, 2);
-    assert.match(chatSource, /if \(!wasFinished && blockVisible\(record\)\) scheduleHistorySync\(\);/);
+    assert.match(chatSource, /if \(!wasFinished && blockVisible\(record\)\) scheduleHistorySync\('settled'\);/);
     // The third occurrence is the scheduler re-arming when a run settles with the bound
     // still armed, which is how a run that only JOINED an older in-flight fetch (and
     // spent its timer on a window fetched before the arm) keeps the deadline alive.
@@ -383,10 +443,10 @@ test('chat.js wires the replay flag around the replay and keeps live callsites i
     // The fourth is a live terminal receipt landing on a card that already settled (an
     // evolution cleanup a later campaign Stop ran): the card's stored line changed after
     // its terminal, and a row replayed from history never asks.
-    assert.equal((chatSource.match(/scheduleHistorySync\(\);/g) || []).length, 4);
+    assert.equal((chatSource.match(/scheduleHistorySync\('(settled|bound_recheck)'\);/g) || []).length, 4);
     assert.match(
         chatSource,
-        /if \(!destroyed && !leaving && lastHistorySyncSucceeded && liveCardBound\.isArmed\(\)\) scheduleHistorySync\(\);/,
+        /if \(!destroyed && !leaving && lastHistorySyncSucceeded && liveCardBound\.isArmed\(\)\) scheduleHistorySync\('bound_recheck'\);/,
     );
     assert.doesNotMatch(chatSource, /_historyReplayActive[^\n]*scheduleHistorySync/);
 });
@@ -619,8 +679,8 @@ test('scaled drawer restoration uses scroll pixels and ignores subpixel rounding
 
 // A small layout model: a child's top follows its parent's top, the parent's own
 // scrollTop when the parent scrolls, and its offset in the parent's content.
-function layoutNode({ classes = [], data = {}, y = 0, height = 0, scroll = null, parent = null } = {}) {
-    const node = { classNames: new Set(classes), attrs: { ...data }, y, height, children: [], parentElement: null, isConnected: true };
+function layoutNode({ classes = [], data = {}, y = 0, height = 0, scroll = null, parent = null, tag = '' } = {}) {
+    const node = { classNames: new Set(classes), attrs: { ...data }, y, height, children: [], parentElement: null, isConnected: true, tag };
     let top = 0;
     Object.defineProperty(node, 'scrollTop', { get: () => top,
         set: value => { top = scroll === null ? 0 : Math.max(0, Math.min(scroll, value)); } });
@@ -629,7 +689,7 @@ function layoutNode({ classes = [], data = {}, y = 0, height = 0, scroll = null,
     node.dataset = new Proxy({}, { get: (_, key) => node.attrs[`data-${String(key).replace(/[A-Z]/g, c => `-${c.toLowerCase()}`)}`] });
     node.classList = { contains: value => node.classNames.has(value) };
     const one = selector => selector.startsWith('.') ? node.classNames.has(selector.slice(1))
-        : selector.startsWith('[') ? selector.slice(1, -1).split('=')[0] in node.attrs : false;
+        : selector.startsWith('[') ? selector.slice(1, -1).split('=')[0] in node.attrs : selector === node.tag;
     node.matches = selector => selector.split(',').some(part => one(part.trim()));
     node.getBoundingClientRect = () => {
         const parent = node.parentElement;
@@ -791,4 +851,237 @@ test('saved-place readiness waits for the Review detail and an expanded line ful
     assert.equal(anchorOwnersReady(line, reviewReady), true);
     assert.equal(anchorOwnersReady({ reviewKey: 'reviewAttemptDetail', cardChain: [{ taskId: 'owner' }] }, reviewReady), false);
     assert.equal(anchorOwnersReady({ reviewKey: 'reviewAttemptDetail', cardChain: [{ taskId: 'other' }] }, reviewReady), true);
+});
+
+test('a living card straddling the top edge anchors the visible row below it and never shrinks offscreen', () => {
+    const feed = layoutNode({ height: 750, scroll: 5000 });
+    const anchors = createTimelineAnchors({ messagesDiv: feed, liveCardRecords: new Map() });
+    const card = layoutNode({ classes: ['chat-bubble', 'chat-card-bubble'], data: { 'data-history-id': 'card:1' }, y: 1620, height: 520, parent: feed });
+    const following = layoutNode({ classes: ['chat-bubble'], data: { 'data-history-id': 'row:2' }, y: 2154, height: 120, parent: feed });
+    feed.scrollTop = 2000; // card is [-380..140], following is [154..274]
+    const anchor = anchors.captureVisibleTimelineAnchor();
+    assert.equal(anchor.node, following, 'straddling card bubble anchors on the visible message below');
+    card.height = 120;
+    following.y = 1754;
+    assert.equal(anchors.restoreVisibleTimelineAnchor(anchor), true);
+    assert.equal(feed.scrollTop, 1600);
+    assert.equal(following.getBoundingClientRect().top - feed.getBoundingClientRect().top, 154, 'following row stays stationary');
+    assert.equal(card.getBoundingClientRect().bottom - feed.getBoundingClientRect().top, 140, 'card bottom stays in view without oscillating');
+
+    feed.children.length = 0;
+    const loneCard = layoutNode({ classes: ['chat-bubble', 'chat-card-bubble'], data: { 'data-history-id': 'card:lone' }, y: 1620, height: 1200, parent: feed });
+    feed.scrollTop = 2000;
+    const loneAnchor = anchors.captureVisibleTimelineAnchor();
+    loneCard.height = 120;
+    assert.equal(anchors.restoreVisibleTimelineAnchor(loneAnchor), true);
+    assert.equal(loneCard.getBoundingClientRect().top - feed.getBoundingClientRect().top, 0);
+});
+
+test('disappearing temporary cards at or straddling the top keep the reference row below stationary without ts collision', () => {
+    const feed = layoutNode({ height: 750, scroll: 5000 });
+    const records = new Map();
+    const anchors = createTimelineAnchors({ messagesDiv: feed, liveCardRecords: records, band: () => ({ top: 88, bottom: 750 }) });
+    const distantSameTs = layoutNode({ classes: ['chat-bubble'], data: { 'data-history-id': 'row:early', 'data-ts': '1700000000' }, y: 200, height: 100, parent: feed });
+    const tempCard = layoutNode({ classes: ['chat-live-card'], data: { 'data-task-id': 'temp-1', 'data-ts': '1700000000' }, y: 2010, height: 98, parent: feed });
+    const summary = layoutNode({ data: { 'data-live-summary-button': '1' }, y: 8, height: 40, parent: tempCard });
+    const refRow = layoutNode({ classes: ['chat-bubble'], data: { 'data-history-id': 'row:ref', 'data-ts': '1700000030' }, y: 2122, height: 140, parent: feed });
+    records.set('temp-1', { groupId: 'temp-1', root: tempCard, items: [] });
+    feed.scrollTop = 2000;
+    assert.equal(distantSameTs.getBoundingClientRect().top, -1800);
+    assert.equal(summary.getBoundingClientRect().top, 18);
+
+    const anchor = anchors.captureVisibleTimelineAnchor();
+    tempCard.isConnected = false;
+    feed.children.splice(feed.children.indexOf(tempCard), 1);
+    records.delete('temp-1');
+    refRow.y = 2010;
+    assert.equal(anchors.restoreVisibleTimelineAnchor(anchor), true);
+    assert.equal(refRow.getBoundingClientRect().top - feed.getBoundingClientRect().top, 122, 'reference row stays at +122 px');
+});
+
+test('collapsing an expanded card whose top is above the viewport preserves the visible row below it', () => {
+    const feed = layoutNode({ height: 750, scroll: 5000 });
+    const records = new Map();
+    const anchors = createTimelineAnchors({ messagesDiv: feed, liveCardRecords: records, band: () => ({ top: 88, bottom: 750 }) });
+    const card = layoutNode({ classes: ['chat-live-card'], data: { 'data-task-id': 'portal-1', 'data-expanded': '1' }, y: 1700, height: 466, parent: feed });
+    const timeline = layoutNode({ data: { 'data-live-timeline': '1' }, y: 80, height: 370, parent: card });
+    const line = layoutNode({ classes: ['chat-live-line'], data: { 'data-live-line-key': 'line-1' }, y: 230, height: 80, parent: timeline });
+    const refRow = layoutNode({ classes: ['chat-bubble'], data: { 'data-history-id': 'row:after' }, y: 2180, height: 120, parent: feed });
+    records.set('portal-1', { groupId: 'portal-1', root: card, items: [{ lineKey: 'line-1' }] });
+    feed.scrollTop = 2000;
+
+    const anchor = anchors.captureVisibleTimelineAnchor();
+    assert.equal(anchor.node, line);
+    card.attrs['data-expanded'] = '0';
+    card.height = 162;
+    line.height = 0;
+    refRow.y = 1876;
+    assert.equal(anchors.restoreVisibleTimelineAnchor(anchor), true);
+    assert.equal(refRow.getBoundingClientRect().top - feed.getBoundingClientRect().top, 180, 'reference row moves 0 px');
+});
+
+test('an expanded live card collapsing under a floating bar keeps the row after it; with no bar its own top holds', () => {
+    // The card's top is under the bar (+20 of a band from +88): the line read inside it goes when it collapses, and
+    // the row below it holds the place. With no bar the same top is in the band, the card itself the place.
+    for (const bar of [88, 0]) {
+        const feed = layoutNode({ height: 750, scroll: 5000 });
+        const records = new Map();
+        const anchors = createTimelineAnchors({ messagesDiv: feed, liveCardRecords: records,
+            band: () => (bar ? { top: bar, bottom: 750 } : null) });
+        const card = layoutNode({ classes: ['chat-live-card'], data: { 'data-task-id': 'open-1', 'data-expanded': '1' }, y: 2020, height: 470, parent: feed });
+        const line = layoutNode({ classes: ['chat-live-line'], data: { 'data-live-line-key': 'line-1' }, y: 90, height: 80, parent: card });
+        const after = layoutNode({ classes: ['chat-bubble'], data: { 'data-history-id': 'row:after' }, y: 2500, height: 120, parent: feed });
+        records.set('open-1', { groupId: 'open-1', root: card, items: [{ lineKey: 'line-1' }] });
+        feed.scrollTop = 2000;
+        const anchor = anchors.captureVisibleTimelineAnchor();
+        assert.equal(anchor.node, bar ? line : card, bar ? 'under the bar the line inside is read' : 'the card heads the band');
+        card.attrs['data-expanded'] = '0';
+        card.height = 166;
+        line.height = 0;
+        after.y = 2196;
+        assert.equal(anchors.restoreVisibleTimelineAnchor(anchor), true);
+        if (bar) assert.equal(after.getBoundingClientRect().top, 500, 'under the bar the row after the card stays');
+        else assert.equal(card.getBoundingClientRect().top, 20, 'with no bar the card keeps its own top');
+    }
+});
+
+test('the row read is the first in the read band, not a row under the bar', () => {
+    for (const bar of [88, 0]) {
+        const feed = layoutNode({ height: 750, scroll: 5000 });
+        const anchors = createTimelineAnchors({ messagesDiv: feed, liveCardRecords: new Map(),
+            band: () => (bar ? { top: bar, bottom: 750 } : null) });
+        const under = layoutNode({ classes: ['chat-bubble'], data: { 'data-history-id': 'row:under' }, y: 2000, height: 60, parent: feed });
+        const read = layoutNode({ classes: ['chat-bubble'], data: { 'data-history-id': 'row:read' }, y: 2070, height: 100, parent: feed });
+        feed.scrollTop = 2000;
+        const anchor = anchors.captureVisibleTimelineAnchor();
+        assert.equal(anchor.node, bar ? read : under, bar ? 'the bar covers the first row' : 'no bar: the first row is read');
+        assert.equal(anchor.offset, bar ? 70 : 0, 'offsets stay feed-relative');
+    }
+});
+
+test('a row whose picture still loads above the band is passed over; one whose picture starts in the band holds', () => {
+    // A late picture grows when it lands: above the band's top it grows up out of view, so the row after it is read;
+    // starting in the band it grows down, and its own row stays the place.
+    for (const top of [40, 100]) {
+        const feed = layoutNode({ height: 750, scroll: 5000 });
+        const anchors = createTimelineAnchors({ messagesDiv: feed, liveCardRecords: new Map(), band: () => ({ top: 88, bottom: 750 }) });
+        const photo = layoutNode({ classes: ['chat-bubble'], data: { 'data-history-id': 'row:photo' }, y: 2000 + top, height: 260, parent: feed });
+        const picture = layoutNode({ tag: 'img', y: 0, height: 200, parent: photo });
+        picture.complete = false;
+        const next = layoutNode({ classes: ['chat-bubble'], data: { 'data-history-id': 'row:next' }, y: 2310 + top, height: 100, parent: feed });
+        feed.scrollTop = 2000;
+        assert.equal(anchors.captureVisibleTimelineAnchor().node, top < 88 ? next : photo,
+            top < 88 ? 'a picture above the band grows out of it' : 'a picture in the band is the place read');
+        picture.complete = true;
+        assert.equal(anchors.captureVisibleTimelineAnchor().node, photo, 'a picture landed is no reason to pass its row');
+    }
+});
+
+test('captureVisibleTimelineAnchor ignores collapsed stack rows with zero rects before and after a straddling card', () => {
+    const feed = layoutNode({ y: 0, height: 844, scroll: 5000 });
+    feed.offsetHeight = 844;
+    const records = new Map();
+    const anchors = createTimelineAnchors({ messagesDiv: feed, liveCardRecords: records });
+    const makeHiddenStackRow = (id) => {
+        const hidden = layoutNode({
+            classes: ['chat-bubble', 'chat-relay-note'],
+            data: { 'data-history-id': id, 'data-deck-tucked': '1' },
+            y: 0, height: 0, parent: feed,
+        });
+        hidden.getBoundingClientRect = () => ({ top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 });
+        hidden.getClientRects = () => [];
+        return hidden;
+    };
+
+    const earlyStackRow = makeHiddenStackRow('stack:early');
+    layoutNode({
+        classes: ['chat-bubble', 'chat-card-bubble'],
+        data: { 'data-history-id': 'card:straddle' },
+        y: 1800, height: 300, parent: feed,
+    });
+    const middleStackRow = makeHiddenStackRow('stack:middle');
+    const visibleFollowing = layoutNode({
+        classes: ['chat-bubble'],
+        data: { 'data-history-id': 'row:visible' },
+        y: 2120, height: 120, parent: feed,
+    });
+    feed.scrollTop = 2000;
+
+    const anchor = anchors.captureVisibleTimelineAnchor();
+    assert.notEqual(anchor.node, earlyStackRow);
+    assert.notEqual(anchor.node, middleStackRow);
+    assert.equal(anchor.node, visibleFollowing);
+});
+
+test('a shrink above that clamps scrollTop before reflow still restores the exact 1600 px place with or without CSS anchoring', async () => {
+    const priorCss = globalThis.CSS;
+    try {
+        for (const cssSupports of [undefined, { supports: () => true }]) {
+            globalThis.CSS = cssSupports;
+            let maxScroll = 2200, top = 1950;
+            const feed = layoutNode({ height: 400, scroll: 2200 });
+            feed.offsetHeight = 400;
+            feed.clientWidth = 600;
+            const messages = Object.create(feed);
+            Object.defineProperty(messages, 'scrollHeight', { get: () => 400 + maxScroll });
+            Object.defineProperty(messages, 'scrollTop', {
+                get: () => top,
+                set: (v) => { top = Math.max(0, Math.min(maxScroll, v)); feed.scrollTop = top; },
+            });
+            messages.scrollTop = 1950;
+            const row = layoutNode({ classes: ['chat-bubble'], data: { 'data-history-id': 'row:clamped' }, y: 1990, height: 120, parent: feed });
+            const anchors = createTimelineAnchors({ messagesDiv: messages, liveCardRecords: new Map() });
+            const anchor = anchors.captureVisibleTimelineAnchor();
+            await Promise.resolve(); // settle microtasks as before a later ResizeObserver reflow
+            // An element above shrinks by 350 px; the browser clamps scrollTop from 1950 to the new max 1850 before reflow.
+            maxScroll = 1850;
+            row.y = 1640;
+            messages.scrollTop = 1850;
+            assert.equal(anchors.restoreVisibleTimelineAnchor(anchor), true);
+            assert.equal(messages.scrollTop, 1600, `expected 1600 when CSS=${Boolean(cssSupports)}`);
+            assert.equal(row.getBoundingClientRect().top - messages.getBoundingClientRect().top, 40);
+        }
+    } finally {
+        globalThis.CSS = priorCss;
+    }
+});
+
+test('transient sending and routing notes step to the next message only when the note itself reaches the top edge', () => {
+    const feed = layoutNode({ height: 750, scroll: 5000 });
+    feed.offsetHeight = 750;
+    const anchors = createTimelineAnchors({ messagesDiv: feed, liveCardRecords: new Map() });
+
+    // Case 5a: long message straddling top; a 60 px sending note below the read line (+40 px) disappears.
+    const longBubble = layoutNode({ classes: ['chat-bubble', 'user'], data: { 'data-history-id': 'row:long' }, y: 1800, height: 500, parent: feed });
+    const body = layoutNode({ classes: ['message'], y: 0, height: 440, parent: longBubble });
+    const readLine = layoutNode({ y: 240, height: 24, parent: body });
+    const sendingNote = layoutNode({ classes: ['msg-pending'], data: { 'data-ingress-unconfirmed': '1' }, y: 440, height: 60, parent: longBubble });
+    const afterLong = layoutNode({ classes: ['chat-bubble'], data: { 'data-history-id': 'row:after-long' }, y: 2314, height: 120, parent: feed });
+    feed.scrollTop = 2000; // readLine is at +40 px; sendingNote is below it at [+240..+300]
+    assert.equal(readLine.getBoundingClientRect().top, 40);
+
+    const anchorBelow = anchors.captureVisibleTimelineAnchor();
+    assert.equal(anchorBelow.node, longBubble, 'a note below the read passage does not step to the next message');
+    longBubble.children.splice(longBubble.children.indexOf(sendingNote), 1);
+    longBubble.height = 440;
+    afterLong.y = 2254;
+    assert.equal(anchors.restoreVisibleTimelineAnchor(anchorBelow), true);
+    assert.equal(readLine.getBoundingClientRect().top - feed.getBoundingClientRect().top, 40, 'read line stays at +40 px');
+
+    // Case 5b: reverse case where only .msg-routing-annotation (32 px) is visible at the top edge, next row at +34 px.
+    feed.children.length = 0;
+    const routedBubble = layoutNode({ classes: ['chat-bubble', 'user'], data: { 'data-history-id': 'row:routed' }, y: 1800, height: 220, parent: feed });
+    layoutNode({ classes: ['message'], y: 0, height: 188, parent: routedBubble });
+    const receipt = layoutNode({ classes: ['msg-routing-annotation'], y: 188, height: 32, parent: routedBubble });
+    const nextRow = layoutNode({ classes: ['chat-bubble'], data: { 'data-history-id': 'row:next' }, y: 2034, height: 120, parent: feed });
+    feed.scrollTop = 2000; // receipt crosses top at [-12..+20]; nextRow is at +34 px
+    assert.equal(nextRow.getBoundingClientRect().top, 34);
+
+    const anchorAtTop = anchors.captureVisibleTimelineAnchor();
+    assert.equal(anchorAtTop.node, nextRow, '.msg-routing-annotation at the top edge steps to the following message');
+    routedBubble.children.splice(routedBubble.children.indexOf(receipt), 1);
+    routedBubble.height = 188;
+    nextRow.y = 2002;
+    assert.equal(anchors.restoreVisibleTimelineAnchor(anchorAtTop), true);
+    assert.equal(nextRow.getBoundingClientRect().top - feed.getBoundingClientRect().top, 34, 'following row stays at +34 px');
 });

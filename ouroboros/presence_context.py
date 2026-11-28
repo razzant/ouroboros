@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
+from ouroboros.dialogue_provenance import MACHINE_ORIGIN, program_speaker
 from ouroboros.tools.knowledge import _sanitize_topic
 
 
@@ -105,9 +106,9 @@ def _previous_turn_line(previous: Mapping[str, Any]) -> str:
         result, record = (str(previous.get(key) or "").strip() for key in ("work_result", "work_record"))
         if status == "completed" and result:
             work = f" Its deferred work (task {ref}) completed and answered: {json.dumps(result, ensure_ascii=False)}."
-        elif status == "completed":  # a host-authored terminal is never spoken; the model may still read it
-            work = f" Its deferred work (task {ref}) completed silently" + (
-                f"; the host recorded an undelivered result: {json.dumps(record, ensure_ascii=False)}." if record else ".")
+        elif status == "completed":  # a record or a host-authored terminal is never spoken; the model may still read it
+            work = f" Its deferred work (task {ref}) completed without posting its final here" + (
+                f"; its record: {json.dumps(record, ensure_ascii=False)}." if record else ".")
         elif status in {"failed", "cancelled", "rejected_duplicate"}:
             work = f" Its deferred work (task {ref}) ended {status}."
         elif status == "absent":
@@ -300,9 +301,11 @@ def presence_finish_not_accepted_note(ctx: Any, completion: Mapping[str, Any]) -
                                    metadata.get("presence") if isinstance(metadata, Mapping) else None)
     except Exception:
         sent = "unknown (receipts unreadable)"
-    if reply_carrier(metadata or {}):
+    door = "presence_finish" if getattr(ctx, "_schedule_door", None) else ""  # an older schedule's run: a record
+    if door or reply_carrier(metadata or {}):
         return ("[FINISH_NOT_ACCEPTED] The completion has not passed finalization. "
-                f"Confirmed sends so far: {sent}. Finish again with finish_task when ready; silence is valid.")
+                f"Confirmed sends so far: {sent}. Finish again with {door or 'finish_task'} when ready; "
+                + ("its report stays this run's record and nothing is sent." if door else "silence is valid."))
     return (
         f"[PRESENCE_FINISH_NOT_ACCEPTED]\npresence_finish({completion.get('outcome')}) was not accepted: "
         "finalization asked for the work above first, so it no longer decides what the conversation "
@@ -318,106 +321,6 @@ _SCHEDULED_DELIVERY = (
     "conversation by itself. People receive only what a connector tool sends; silence is a valid outcome.")
 
 
-# A promoted root's conditional handoff fact (``handoff_fact``), read only by ``final_route``. It sits
-# beside the carrier, never inside it: a followup or schedule copying ``metadata.presence`` cannot copy it.
-PRESENCE_FINAL_ROUTE_KEY = "presence_final_route"
-ROUTED, ROUTELESS, UNKNOWN = "routed", "routeless", "unknown"
-_TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
-
-
-def handoff_fact(source_task_id: Any, work_ref: str, *, held: bool) -> dict[str, Any]:
-    """What a promotion records before its submission: a candidate, never proof that anyone reads it.
-
-    ``held`` is the source's first attempt, which ``_finish_swarm_handoff`` keeps whatever its status.
-    Admission can answer after the source stopped waiting, so only the references the source then
-    publishes decide (``final_route``)."""
-    return {"held": bool(held), "work_ref": str(work_ref), "source_task_id": str(source_task_id or "")}
-
-
-def _names_child(stored: Mapping[str, Any], child: str, *, turn: bool) -> bool:
-    """Whether the views a connector reads of ``stored`` name ``child`` as its work.
-
-    The references ``presence_recovery.retained_turn_facts`` and ``work_view`` publish. The installed
-    connectors observe a turn's ``work_ref`` only when its envelope is ``deferred``, a continuing author's
-    child and a retained attempt's child whatever their outcome.
-    """
-    from ouroboros.presence_runner import _terminal_refusal
-
-    metadata = stored.get("metadata") if isinstance(stored.get("metadata"), Mapping) else {}
-    record = stored.get("presence_continuation") if isinstance(stored.get("presence_continuation"), Mapping) else {}
-    initial = record.get("initial") if isinstance(record.get("initial"), Mapping) else {}
-    if record and child in {str(record.get("child_work_ref") or ""), str(initial.get("work_ref") or ""),
-                            str(metadata.get("presence_work_ref") or "")}:
-        return True
-    if str(metadata.get("presence_work_ref") or "") != child:
-        return False
-    return not turn or metadata.get("presence_outcome") == "deferred" or bool(_terminal_refusal(stored))
-
-
-def final_route(root: Any, metadata: Any, task_id: Any) -> tuple[str, str]:
-    """``(state, why)``: whether a connector reads this run's final for its place conversation.
-
-    Route presence, never a delivery guarantee: place state and Safety still decide. Read from durable
-    published references only. ``ROUTED``: a place turn (its connector holds the request or polls the
-    turn), or a turn's first handoff the turn published as the work its connector observes.
-    ``ROUTELESS``: no speaker carrier, a schedule-born root, a promotion that was not its source's
-    first, or a source that ended without passing it on or that no connector reads. ``UNKNOWN`` is every
-    unsettled case and never reads as either: a source still running, unreadable or unrecorded, a root
-    admitted before the fact existed, a fact naming other work, and work another root's result names
-    (telegram-bot observes such work, slack-bridge does not in its ordinary paths).
-    """
-    from ouroboros.task_results import load_task_result
-
-    seen: set[str] = set()
-    downstream: tuple[str, str] | None = None
-
-    def resolved(state: str, why: str) -> tuple[str, str]:
-        # An ancestor can prove absence, but cannot upgrade a root-to-root handoff to a route.
-        if downstream is None:
-            return state, why
-        return (ROUTELESS, "no connector reads the run that handed it off") if state == ROUTELESS else downstream
-
-    while True:  # durable ancestry, with neither a hop cutoff nor the Python recursion limit
-        metadata = metadata if isinstance(metadata, Mapping) else {}
-        if not isinstance(metadata.get("presence"), Mapping) or not metadata["presence"]:
-            return resolved(ROUTELESS, "it carries no place conversation")
-        if metadata.get("presence_event_identity"):
-            return resolved(ROUTED, "it is that conversation's own turn")
-        if metadata.get("schedule_occurrence"):
-            return resolved(ROUTELESS, "it started from a schedule")
-        fact = metadata.get(PRESENCE_FINAL_ROUTE_KEY)
-        if not isinstance(fact, Mapping):
-            return resolved(UNKNOWN, "it was admitted before the host recorded handoffs")
-        task_id = str(task_id or "")
-        if not task_id or fact.get("work_ref") != task_id:
-            return resolved(UNKNOWN, "its handoff record names other work")
-        if fact.get("held") is not True:
-            return resolved(ROUTELESS, "it is not the first work the run that started it handed off")
-        seen.add(task_id)
-        source_id = str(fact.get("source_task_id") or "")
-        if not source_id:
-            return resolved(UNKNOWN, "the run that handed it off is not recorded")
-        if source_id in seen:
-            return UNKNOWN, "its handoff records form a cycle"
-        try:
-            source = load_task_result(root, source_id, strict=True) or {}
-        except Exception:
-            return resolved(UNKNOWN, "the record of the run that handed it off is unreadable now")
-        if not source:
-            return resolved(UNKNOWN, "the run that handed it off has no record yet")
-        source_metadata = source.get("metadata") if isinstance(source.get("metadata"), Mapping) else {}
-        turn = bool(source_metadata.get("presence_event_identity"))
-        if _names_child(source, task_id, turn=turn):
-            local = (ROUTED, "that conversation's turn published it as the work its connector observes") if turn else (
-                UNKNOWN, "another root's result names it, and not every connector follows such work")
-        elif str(source.get("status") or "") in _TERMINAL_STATUSES:
-            return resolved(ROUTELESS, "the run that handed it off ended without passing it to a connector")
-        else:
-            local = UNKNOWN, "the run that handed it off has not ended yet"
-        downstream = downstream or local
-        metadata, task_id = source_metadata, source_id
-
-
 def _source_conversation(value: Mapping[str, Any]) -> tuple[Any, str]:
     event = value.get("event") if isinstance(value.get("event"), Mapping) else {}
     place = value.get("place") if isinstance(value.get("place"), Mapping) else {}
@@ -427,42 +330,36 @@ def _source_conversation(value: Mapping[str, Any]) -> tuple[Any, str]:
             json.dumps(route, ensure_ascii=False, sort_keys=True))
 
 
-def _final_audience_section(value: Mapping[str, Any], unsettled: str = "") -> str:
-    """Where a root's chosen non-silent final goes: its retained source conversation, never a guess.
-
-    ``unsettled`` says why the host cannot tell yet whether a connector reads it; every speech claim is
-    then conditional on one doing so."""
+def _final_audience_section(value: Mapping[str, Any]) -> str:
+    """Where a root's chosen non-silent final goes when its connector declares no door (``place_reply.records_only``):
+    its retained source conversation, never a guess, and only when that connector follows this work
+    (``place_reply.final_followed``: the host does not trace that through the lineage)."""
     label, route = _source_conversation(value)
-    lead = (f"This root answers the place conversation it started from: {label}, source route {route}. A "
-            if not unsettled else
-            f"This root came from the place conversation {label}, source route {route}, but whether a connector "
-            f"reads its final there is not settled: {unsettled}. If one does, a ")
     return (
-        "## Where your final answer goes (host-authored facts)\n\n" + lead
-        + "non-silent finish_task answer is new speech there, even after earlier sends of this run, and it still "
-        "meets this place's current state and Safety: selecting it is not delivering it. "
-        + ("A connector tool sends there directly; after sending the result that way, finish silent rather than "
-           "repeat it. " if unsettled else "")
-        + "An internal Project this root lives in keeps its own record, not a private channel instead of the "
+        "## Where your final answer goes (host-authored facts)\n\n"
+        f"This root came from the place conversation {label}, source route {route}. If a connector follows this "
+        "work, a non-silent finish_task answer is new speech there, even after earlier sends of this run, and it still "
+        "meets this place's current state and Safety: selecting it is not delivering it; otherwise only a connector "
+        "tool reaches the people there. "
+        "An internal Project this root lives in keeps its own record, not a private channel instead of the "
         "conversation. silent=true, where the host permits it, sends nothing and keeps any answer internal; it "
         "does not discharge a reply someone is owed. A name or role in the source is context, not proof of who "
         "owns this work."
     )
 
 
-def _no_route_section(value: Mapping[str, Any], why: str) -> str:
+def _record_section(value: Mapping[str, Any], line: str) -> str:
+    """Where a records-only root's words go: its connector's doors (``place_reply.speak_line``), never its final."""
     label, route = _source_conversation(value)
-    return (
-        "## Where your final answer goes (host-authored facts)\n\n"
-        f"No connector reads this root's final for the place conversation it came from ({label}, source route "
-        f"{route}): {why}. Nothing it finishes with is sent there by itself. People receive only what a connector "
-        "tool sends; silence is a valid outcome. An internal Project this root lives in keeps its own record.")
+    return ("## Where your words go (host-authored facts)\n\n"
+            f"This root came from the place conversation {label}, source route {route}. {line} An internal Project "
+            "this root lives in keeps its own record.")
 
 
 def build_presence_context_section(drive_root: Path, value: Any, task_id: str = "", *,
                                    status_root: Path | None = None, scheduled: bool = False,
-                                   answers_conversation: bool = False, unsettled: str = "",
-                                   routeless: str = "", inline: bool = False) -> str:
+                                   answers_conversation: bool = False, record_line: str = "",
+                                   inline: bool = False) -> str:
     """Render host-authored presence context, including declared full KB topics.
 
     ``status_root`` is the canonical task root the own-work catalogue reads (a forked
@@ -470,12 +367,11 @@ def build_presence_context_section(drive_root: Path, value: Any, task_id: str = 
     ``scheduled`` (a root a schedule started, not an inbound turn) renders the
     conversation as it is now instead of the pointer its copied carrier froze, and
     says that nothing it finishes with is sent by itself (#1589).
-    ``answers_conversation`` (a non-inline, non-scheduled root whose final its reply
-    carrier speaks, unless ``final_route`` reads it routeless) names that destination; an inline turn
-    has its FOCUS frame instead. ``unsettled`` is why that route is still unknown; ``routeless`` is
-    why no connector reads this root, which then renders that fact instead. A schedule-born root and a
-    non-``inline`` root whose final the place reads also get the place's guidance as stored now
-    (``_guidance_now``); its source frame stays as recorded.
+    ``answers_conversation`` (a non-inline, non-scheduled root whose connector declares no door)
+    names its conversation as the final's destination; ``record_line`` (such a root whose connector
+    does: ``place_reply.speak_line``) says where its words go instead. An inline turn has its FOCUS
+    frame. A schedule-born root and a non-``inline`` root of either kind also get the place's
+    guidance as stored now (``_guidance_now``); its source frame stays as recorded.
     """
 
     if not isinstance(value, Mapping):
@@ -485,10 +381,10 @@ def build_presence_context_section(drive_root: Path, value: Any, task_id: str = 
         value = _conversation_now(root, value, task_id)
     if value.get("place_id"):
         topics = focus_topics(drive_root, value)
-        guidance = _guidance_now(root, value) if not inline and (scheduled or answers_conversation) else ""
+        guidance = _guidance_now(root, value) if not inline and (scheduled or answers_conversation or record_line) else ""
         if not scheduled:
-            audience = (_final_audience_section(value, unsettled) if answers_conversation
-                        else _no_route_section(value, routeless) if routeless else "")
+            audience = (_final_audience_section(value) if answers_conversation
+                        else _record_section(value, record_line) if record_line else "")
             return "\n\n".join(part for part in (audience, guidance, topics) if part)
         scheduled_parts = [_SCHEDULED_DELIVERY, _previous_turn_line(value["previous_turn"])
                            if isinstance(value.get("previous_turn"), Mapping)
@@ -682,7 +578,20 @@ def confirmed_delivery_receipts(ctx: Any) -> frozenset[tuple[str, str]]:
     return frozenset(identity for identity, state in latest.items() if state in {"delivered", "accepted"})
 
 
-PLACEHOLDERS = ("who", "place", "when", "facts_line", "event", "speak_line", "place_state", "notes",
+def keep_first_receipts(rows: list) -> None:
+    """A send confirmed while several calls of one group ran, so inside each of their windows, rides only the first
+    of their rows by request index, as one confirmation rides one row when calls run one at a time; no store read."""
+    seen: set = set()
+    for meta in (row.get("result_meta") or {} for row in rows):
+        kept = [identity for identity in meta.get("presence_delivery_confirmed", ()) if identity not in seen]
+        seen.update(kept)
+        if kept:
+            meta["presence_delivery_confirmed"] = kept
+        else:
+            meta.pop("presence_delivery_confirmed", None)
+
+
+PLACEHOLDERS = ("who", "act", "place", "when", "facts_line", "what", "event", "speak_line", "place_state", "notes",
                 "wake_item", "actor_facts", "work_here", "spent_line", "working_folder", "voice_line", "reported")
 
 # The connector's observed provider facts (CREATING_SKILLS ``event.facts``) in plain words. Each is what the
@@ -826,9 +735,14 @@ def _thread_snapshot(focus: Mapping[str, Any], event: Mapping[str, Any]) -> str:
 def focus_metadata(admission: Any, event: Any, task_id: str, chat_id: int, drive_root: Any = None) -> dict:
     """The focus's host facts at admission; ``actor.owner_confirmed`` is what the admission saw, from the accounts
     its connector account confirms (``places.place_owner_accounts``), and readers that decide later read it again
-    (``focus_owner_now``)."""
+    (``focus_owner_now``). ``actor.kind`` is ``ouroboros`` (with ``link_id``, ``install_id`` and ``link_facts``, the
+    link's facts as this admission read them) only for my human's linked Ouroboros writing through its own link: the
+    mind's frame and Safety read that writer from here (``peer_letters.letter_evidence``), never from a connector's
+    own description of an actor."""
     from copy import deepcopy
+    from ouroboros.consciousness_authority import FOCUS_ROUTE_FIELDS, FOCUS_TRANSPORT_KEY
     from ouroboros.config import get_consciousness_autonomy, runtime_setting
+    from ouroboros.knowledge import speaker_pages
     from ouroboros.presence_runner import presence_event_identity
     from ouroboros.places import (PlaceError, is_owner_account, observed_facts, owner_author, place_owner_accounts,
                                   place_model_route, wake_matches, writes_as_owner)
@@ -840,8 +754,20 @@ def focus_metadata(admission: Any, event: Any, task_id: str, chat_id: int, drive
     if place.place_id not in accounts:  # the places cannot be read now: the admitted row's own accounts
         accounts = {place.place_id: place.owner_accounts}
     facts = observed_facts(event)
+    matched, words = [w.fact for w in wake_matches(place, facts)], getattr(admission, "fact_labels", None) or {}
+    named = {fact: words[fact] for fact in matched if fact in words}  # what the connector's declaration calls a kind
     actor = str(event.actor.get("platform_actor_id") or event.actor.get("id") or "")
     owner_address = is_owner_account(place, actor, event.account_id, accounts[place.place_id])
+    # A linked Ouroboros is the writer only where the letter door stamped it for this very link: the place is that
+    # link's own (its conversation the link, its account the other installation) and the actor names both. Any other
+    # event's ``kind`` is its connector's claim and never becomes this host fact; no kind makes a writer my human.
+    linked = (place.connector == "ouroboros" and event.actor.get("kind") == "ouroboros"
+              and event.actor.get("authenticated") is True and bool(place.conversation_id and place.account_id)
+              and (event.actor.get("link_id"), event.actor.get("install_id")) == (place.conversation_id, place.account_id))
+    link_facts = ""
+    if linked:  # my human's choices for that link and what is in effect, as this admission reads them
+        from ouroboros.peer_links import letter_facts_line
+        link_facts = letter_facts_line(drive_root, {"place_id": place.place_id})
     identity = deepcopy(event.identity)
     allowance = dict(admission.allowance or {})
     metadata = {
@@ -858,8 +784,17 @@ def focus_metadata(admission: Any, event: Any, task_id: str, chat_id: int, drive
                             "owner_confirmed": owner_author(accounts, place.place_id, event.actor, event.account_id,
                                                             event.conversation_id, event.message),
                             **({"authenticated": event.actor["authenticated"]} if "authenticated" in event.actor else {}),
-                            "is_bot": "from_bot" in facts},
-                  "matched_wakes": [w.fact for w in wake_matches(place, facts)]},
+                            **({"origin": MACHINE_ORIGIN} if event.actor.get("origin") == MACHINE_ORIGIN else {}),
+                            "is_bot": "from_bot" in facts,
+                            **({"kind": "ouroboros", "link_id": place.conversation_id, "install_id": place.account_id,
+                                **({"link_facts": link_facts} if link_facts else {})} if linked else {}),
+                            **speaker_pages(drive_root, event.provider, event.account_id, actor,
+                                            unverified=event.actor.get("authenticated") is False)},
+                  "matched_wakes": matched, **({"matched_labels": named} if named else {}),
+                  # Display provenance every inheritor of this focus keeps, never the allowance or any authority: the
+                  # words of its matched kinds, and that the Host routed it (several works read its conversation).
+                  **({"routed": True} if allowance.get("route") is True else {})},
+        FOCUS_TRANSPORT_KEY: {key: getattr(event, key) for key in FOCUS_ROUTE_FIELDS},
         "focus_allowance": allowance,
     }
     remaining = allowance.get("remaining_usd")
@@ -867,15 +802,15 @@ def focus_metadata(admission: Any, event: Any, task_id: str, chat_id: int, drive
         cap = float(runtime_setting("OUROBOROS_PER_TASK_COST_USD", "0") or 0)
         metadata["root_cost_ceiling_usd"] = min(cap, float(remaining)) if cap > 0 else float(remaining)
     model, layer = place_model_route(place, admission.circle)
+    from ouroboros.presence_events import PresenceTurnError
+    from ouroboros.remote_recipients import STARTED_KEY, resolve_place_model
+    routed, local, stamped, code, _reason = resolve_place_model(model, task_id=task_id)
+    if code:
+        raise PresenceTurnError(code, "model", turn_ref=task_id)
     if model:
-        from ouroboros.config import get_light_model
-        from ouroboros.model_slots import _main_model
-        metadata["lead"] = {
-            "source": layer,
-            "model": get_light_model() if model == "light" else _main_model() if model == "main" else model,
-            "use_local": model in {"main", "light"} and runtime_setting(
-                f"USE_LOCAL_{model.upper()}", "").lower() in {"true", "1"},
-        }
+        metadata["lead"] = {"source": layer, "model": routed, "use_local": local}
+    if stamped is not None:
+        metadata[STARTED_KEY] = stamped
     return metadata
 
 
@@ -955,13 +890,18 @@ def frame_focus_content(task: Mapping[str, Any], content: Any) -> Any:
         work = _previous_turn_line(previous) + ("\n" + work if work else "")
     voice = _voice_line(focus, event)
     snapshot = _thread_snapshot(focus, event)
-    who = actor.get("display_name") or actor.get("platform_actor_id") or "A person"
+    name = actor.get("display_name") or actor.get("platform_actor_id") or ""
+    who = program_speaker(name) if actor.get("origin") == MACHINE_ORIGIN else name or "An author the connector did not name"
+    from ouroboros.place_intake import observed_change  # a change by the connector's typed facts, never the words
+    changed, worded = observed_change(event.get("message")), bool(str(presence.get("observed_text") or "").strip())
     from ouroboros.presence_message_facts import connector_facts, event_reader  # the event record: the frame re-renders
     reported = connector_facts(event.get("message"), text=str(presence.get("observed_text") or ""), sender=who,
                                source=event_reader(task.get("id"), "message.non_text"))
     fields = {
         "voice_line": voice + "\n" if voice else "",
         "who": who,
+        "act": "changed something" if changed else "wrote",
+        "what": ("The text as it now stands" if worded else "The change") if changed else "Their message",
         "place": place.get("label") or place.get("provider") or place.get("place_id"),
         "when": _when(event.get("message") or {}),
         "facts_line": _facts_line(focus, event),

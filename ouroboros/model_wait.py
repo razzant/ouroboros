@@ -79,18 +79,15 @@ def propagate_model_control(error: Exception, *, role: str = "") -> None:
                                    cause=error) from error
 
 
-def model_wait_reason(error: Exception) -> str:
-    """Only confirmed resource causes authorize this live waiting contract.
+def model_wait_reason(error: Exception, *, caller_reason: bool = True) -> str:
+    """Wait admission: ``caller_reason=False`` reads transport codes only.
 
-    The engine's typed mixed pool means auth plus quota, excluding unknown
-    readiness, disabled accounts and model incompatibility. A dated generic pool
-    refusal is ``unavailable`` for this request; its reset forecast proves neither
-    quota exhaustion nor unavailability until that instant. An undated pool failure
-    proves none of those facts and keeps its ordinary error path.
+    A typed mixed pool means auth plus quota, excluding unknown readiness, disabled accounts and incompatibility.
+    A generic pool needs a reported date to wait as unavailable; that date proves neither quota nor how long access is blocked.
     """
     authored = getattr(error, "task_resource_wait_reason", "")
-    if authored in {"auth", "quota"}:
-        return authored  # confirmed by the registered caller's refusal classifier
+    if caller_reason and authored in {"auth", "quota"}:
+        return authored  # a caller can also explicitly wait on unclassified access
     code = getattr(error, "code", "")
     if code in {"auth_required", "subscription_window_exhausted"}:
         return "auth" if code == "auth_required" else "quota"
@@ -103,6 +100,13 @@ def model_wait_reason(error: Exception) -> str:
     if code == "credential_pool_exhausted" and str(getattr(error, "reset_at", "") or "").strip():
         return "unavailable"
     return ""
+
+
+def _confirmed_resource_refusal(error: Exception) -> bool:
+    from ouroboros.llm_claudexor import ClaudexorModelError
+
+    capture = getattr(error, "physical_attempt_capture", None)
+    return isinstance(error, ClaudexorModelError) and getattr(capture, "state", None) in {"released", "settled"}
 
 
 @dataclass
@@ -242,11 +246,19 @@ EXECUTION_CLOSE_KEY = "execution_consumed"
 
 def execution_close(task: dict, meta: dict | None, now: float | None = None) -> dict:
     """``{EXECUTION_CLOSE_KEY: ...}`` for an ending attempt of a budgeted task, else ``{}``."""
-    from ouroboros.runtime_limits import explicit_execution_timeout_sec
+    from ouroboros.runtime_limits import resolve_task_execution_timeout_sec
+    from ouroboros.terminal_time import captured_task_attempt
 
-    if explicit_execution_timeout_sec(task) is None or not isinstance(meta, dict) or not meta:
+    if not isinstance(meta, dict) or not meta:
         return {}
-    attempt = int(meta.get("attempt") or task.get("_attempt") or 1)
+    effective = {**(meta.get("task") if isinstance(meta.get("task"), dict) else {}), **task}
+    if not effective.get("_execution_owner") and isinstance(effective.get("execution_owner"), dict) and effective["execution_owner"]:
+        effective["_execution_owner"] = effective["execution_owner"]
+    if resolve_task_execution_timeout_sec(effective) is None:
+        return {}
+    attempt = captured_task_attempt(effective, meta.get("attempt"))
+    if attempt is None:
+        return {}
     return {EXECUTION_CLOSE_KEY: {"sec": closed_execution_total(meta, now), "attempt": attempt}}
 
 
@@ -587,6 +599,7 @@ class TaskModelWait:
         self.answer_consumer_bound = False
         self.answer_owner_birth = process_start_time(os.getpid())  # outside the dispatch/launch locks
         self.overrides: dict[str, dict] = {}
+        self.recipients: dict[str, dict] = {}  # a switch's server recipient the owner consented to, this work only
         self.waits: dict[str, dict] = {}
         self.clocks: dict[str, _QuotaClock] = {"": _QuotaClock()}
         self.started_monotonic = time.monotonic()
@@ -609,9 +622,10 @@ class TaskModelWait:
 
     @property
     def waits_allowed(self) -> bool:
-        """An inline Presence turn holds its conversation slot with no owner at the
-        computer: rotation and fallback still run, then a typed temporary refusal."""
-        return not self.task.get("_presence_turn")
+        """A correspondent's turn or a bounded program return does not open an owner's account-selection wait."""
+        from ouroboros.extension_late_result import restricted_return
+
+        return not self.task.get("_presence_turn") and not restricted_return(self.task)
 
     def mutate_row(self, wait_id: str, transform: Callable) -> dict:
         if self.row_mutator is not None:
@@ -671,7 +685,7 @@ class TaskModelWait:
         lifetime it already spent (F5). Live waiters are never carried.
         """
         with self.lock:
-            return {"overrides": copy.deepcopy(self.overrides),
+            return {"overrides": copy.deepcopy(self.overrides), "recipients": copy.deepcopy(self.recipients),
                     "auto_continue": dict(self.auto_continue),
                     "budget_paused_sec": self.budget_paused_sec,
                     "quota_clock": {**self.quota_clock_snapshot(), "active": False}}
@@ -691,6 +705,8 @@ class TaskModelWait:
             # A deployment's checker route is its policy's: a switch saved before it was managed never returns.
             self.overrides = {role: override for role, override in copy.deepcopy(saved.get("overrides") or {}).items()
                               if role not in managed_model_roles()}
+            self.recipients = {role: value for role, value in copy.deepcopy(saved.get("recipients") or {}).items()
+                               if role in self.overrides}
             self.auto_continue = dict(saved.get("auto_continue") or {})
             clock = saved.get("quota_clock") or {}
             self.revision = int(clock.get("revision") or 0)
@@ -775,7 +791,7 @@ class TaskModelWait:
 
     def _control_reason(self, *, strict_current: bool) -> str | None:
         """Existing task controls and explicit calendar bounds, never model prose."""
-        from ouroboros.cancel_intents import cancel_pending, resolve_owner_stop_intent
+        from ouroboros.cancel_intents import immediate_stop_pending
         from ouroboros.config import resolve_task_execution_timeout_sec
         from ouroboros.deadline_utils import seconds_until
         from ouroboros.owner_mailbox import KIND_FINALIZE_NOW, drain_owner_entries
@@ -786,10 +802,8 @@ class TaskModelWait:
         control_gap = None
         if self.owner_control is None:
             try:
-                if cancel_pending(pathlib.Path(self.canonical_root), self.task_id, propagate_busy=True):
-                    _, graceful = resolve_owner_stop_intent(self.canonical_root, self.task_id, propagate_busy=True)
-                    if not graceful:
-                        return "cancelled"
+                if immediate_stop_pending(self.canonical_root, self.task_id):
+                    return "cancelled"
             except StoreBusy as exc:
                 control_gap = exc  # No wait here; known Stop wins, then clocks, then an admission gap.
         metadata = getattr(self.tool_context, "task_metadata", None)
@@ -956,7 +970,11 @@ class TaskModelWait:
         scope = current_usage_scope()
         slot_id = str(getattr(scope, "review_slot_id", "") or "")
         reason = model_wait_reason(error)
-        quota_wait = reason in {"quota", "auth_quota"}  # unavailable does not prove a quota window
+        # For an observable route, admission alone cannot prove quota; direct routes keep their legacy clock.
+        access_reason = model_wait_reason(error, caller_reason=False) if (
+            observes_access and (_confirmed_resource_refusal(error) or reason == "connection_unavailable")) else ""
+        quota_wait = reason in {"quota", "auth_quota"} and (
+            not observes_access or access_reason in {"quota", "auth_quota"})
         row = {"wait_id": wait_id, "task_attempt": self.attempt, "role": role,
                "_slot_id": slot_id,
                "model": kwargs["model"], "source": source,
@@ -965,7 +983,7 @@ class TaskModelWait:
                "credential_profile_id":"" if reason == "auth_quota" else str(route.get("credentialProfileId") or problem_context.get("credentialProfileId") or account_intent or ""),
                "credential_harness": "", "reason": reason, "reset_at": str(getattr(error, "reset_at", "") or ""),
                "auto_continue": self.auto_continue.get(role, True) if observes_access else False, "state": "waiting",
-               **({"availability_observation": "unavailable"} if not observes_access else {}),
+               **({"access_reason": access_reason} if observes_access else {"availability_observation": "unavailable"}),
                "worker_slot_held": self.worker_slot_held, "started_at": utc_now_iso()}
         if self.owner_id:
             row["model_wait_owner_id"] = self.owner_id
@@ -1009,6 +1027,7 @@ class TaskModelWait:
                     if action["action"] == "switch":
                         self.overrides[role] = {"model": action["model"], "use_local": action["use_local"],
                                                 "model_account_override": action["credential_profile_id"]}
+                        self.recipients[role] = dict(action.get("recipient") or {})  # remote_recipients.admit_send
                         resolution = "model_switched"
                         return {**kwargs, **self.overrides[role]}
                     resolution = "retry_requested"
@@ -1211,8 +1230,8 @@ def dispatch_control_reason(owner, *, handed_off=False, before_task_start=False)
             paused = fence_closed(fence) and owner.task_id not in (fence.get("selected_members") or {})
             if paused:
                 owner.prestart_pause_fence = dict(fence)
-        else:
-            paused = scope_fence()
+        elif (paused := scope_fence()).get("state") == "unknown":
+            return str(paused["reason"])  # an unreadable fence is no Pause; it names the gap, as budget_pause reads it
         if paused:
             return RAIL_OWNER_PAUSE
     except StoreBusy as exc:
@@ -1224,6 +1243,19 @@ def dispatch_control_reason(owner, *, handed_off=False, before_task_start=False)
 
 def current_model_wait() -> TaskModelWait | None:
     return _CURRENT.get()
+
+
+def answer_owner_fields(task_id: Any, *, task_receiver: bool = True) -> dict:
+    """The SENDING process's answer custody at dispatch: its task's bound receiver, else no receiver and
+    only its own death proof (``tool_custody.owner_proof``), which ``local_custody_repair`` may read.
+    ``task_receiver=False``: a send whose own reader is not the task's model wait (a tool's stream) binds
+    nothing, even inside that wait's copied context."""
+    owner = current_model_wait()
+    if task_receiver and owner is not None and owner.task_id == task_id:
+        return owner.bind_answer_consumer()
+    from ouroboros.tool_custody import owner_proof
+
+    return {"local_answer_owner_proof": owner_proof()}
 
 
 _AFTER_THE_REPLY = frozenset({"post_task", "consolidation"})  # the post-task worker's usage categories
@@ -1348,17 +1380,13 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
 
     def can_wait(context, receiver, error, values):
         """Wait here, or raise; a deferring round first retains a quota refusal for its later routes."""
-        from ouroboros.llm_claudexor import ClaudexorModelError
-
-        capture = getattr(error, "physical_attempt_capture", None)
         binding = (_REPREPARE.get() or {}).get(values.get("model_role"))
         classified = binding[1](error) if binding and binding[1] is not None else ""
         if classified:
             error.task_resource_wait_reason = classified
         reason = model_wait_reason(error)
         if not (context and not context.closed and values.get("model_role") and reason
-                and (classified or reason == "connection_unavailable" or (isinstance(error, ClaudexorModelError)
-                                    and getattr(capture, "state", None) in {"released", "settled"}))):
+                and (classified or reason == "connection_unavailable" or _confirmed_resource_refusal(error))):
             return False
         deferral = _deferral(values["model_role"])
         # Account rotation, then every configured route, then the owner: sign-in too, so a

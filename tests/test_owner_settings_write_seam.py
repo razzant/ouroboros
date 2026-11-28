@@ -27,7 +27,9 @@ from starlette.routing import Route
 from starlette.testclient import TestClient
 
 from ouroboros.reviewer_slot_config import review_pool_state
-from ouroboros.settings_defaults import OPENROUTER_REVIEW_DEFAULTS
+from ouroboros.settings_defaults import OPENROUTER_HELPER_DEFAULTS, OPENROUTER_REVIEW_DEFAULTS
+
+ROUTER_HELPERS = [model for _row_id, model, _use in OPENROUTER_HELPER_DEFAULTS]  # beside a reachable OpenRouter
 from tests._cases import chosen_rows
 
 
@@ -99,6 +101,20 @@ def cyber_settings(isolated_settings, monkeypatch):
     cfg.apply_settings_to_env(cfg.load_settings())
     cfg.initialize_runtime_mode_baseline("cyber_pro")
     return isolated_settings
+
+
+def test_unrelated_save_leaves_launch_access_inherited(isolated_settings, monkeypatch):
+    from ouroboros import config as cfg
+
+    mode = "OUROBOROS_RUNTIME_MODE"
+    isolated_settings.write_text(json.dumps({"TOTAL_BUDGET": 10}), encoding="utf-8")
+    monkeypatch.setenv(mode, "pro")
+    cfg.initialize_runtime_mode_baseline("pro")
+    response = TestClient(_settings_app(monkeypatch, isolated_settings)).post("/api/settings", json={"TOTAL_BUDGET": 25})
+    assert response.status_code == 200, response.text
+    saved = json.loads(isolated_settings.read_text(encoding="utf-8"))
+    assert saved["TOTAL_BUDGET"] == 25 and mode not in saved
+    assert cfg.load_settings()[mode] == "pro" and mode not in response.json()["restart_state"]["restart_keys"]
 
 
 def test_cyber_save_settings_can_configure_supervisor_and_keys(cyber_settings):
@@ -253,6 +269,25 @@ def test_a_contended_lock_aborts_before_the_precondition_and_the_write(isolated_
 
     assert checked == [], "the precondition ran without the lock it is supposed to hold"
     assert not isolated_settings.exists(), "a contended write still touched settings.json"
+
+
+def test_an_incidental_write_keeps_every_unnamed_saved_value_exactly_as_written(isolated_settings):
+    """Connect tools, the tool-timeout setter and other incidental writers name only their keys: a value the read
+    merely re-types (a saved ``false`` for a key whose default is the text ``"true"``) is written back as saved."""
+    from ouroboros.gateway.owner_settings import _owner_update_settings, fields_on_saved_document
+
+    saved = {"OUROBOROS_STARTER_SKILLS_TURN_ON": False, "OUROBOROS_STARTER_SKILLS": "[]", "MCP_ENABLED": False,
+             "MCP_TOOL_TIMEOUT_SEC": "75", "OWNER_UNKNOWN_KEY": {"kept": [1, "two"]}}
+    isolated_settings.write_text(json.dumps(saved), encoding="utf-8")
+    receipt = _owner_update_settings(fields_on_saved_document({"MCP_ENABLED": True}))
+    written = json.loads(isolated_settings.read_text(encoding="utf-8"))
+    assert written == {**saved, "MCP_ENABLED": True}
+    assert written["OUROBOROS_STARTER_SKILLS_TURN_ON"] is False and written["MCP_TOOL_TIMEOUT_SEC"] == "75"
+    assert set(receipt) == {"MCP_ENABLED"}  # no read-seeded default (consciousness coverage) is authored either
+    isolated_settings.write_text(json.dumps({"OUROBOROS_SAFETY_MODE": "light"}), encoding="utf-8")
+    _owner_update_settings(fields_on_saved_document({"MCP_ENABLED": True}))
+    kept = json.loads(isolated_settings.read_text(encoding="utf-8"))
+    assert kept["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"] == "light"  # a value derived from a saved key still lands
 
 
 def test_the_commit_boundary_is_only_marked_by_a_real_write(isolated_settings):
@@ -474,15 +509,15 @@ def test_re_posting_the_catalog_a_read_showed_is_not_a_catalog_change(
                                               for row in shown["candidate"]["items"]]}
     refused = client.post("/api/settings", json={SUBAGENTS_SETTING: edited})
     assert refused.status_code == 400 and refused.json()["code"] == "empty_review_pool", refused.text
-    assert judged == [5] and SUBAGENTS_SETTING not in json.loads(isolated_settings.read_text(encoding="utf-8"))
+    assert judged == [8] and SUBAGENTS_SETTING not in json.loads(isolated_settings.read_text(encoding="utf-8"))
 
     saved = client.post("/api/settings", json={SUBAGENTS_SETTING: shown["candidate"], "TOTAL_BUDGET": "25"})
     assert saved.status_code == 200, saved.text
-    assert judged == [5], "re-posting the shown catalog is no catalog change"
+    assert judged == [8], "re-posting the shown catalog is no catalog change"
     assert SUBAGENTS_SETTING not in json.loads(isolated_settings.read_text(encoding="utf-8"))
     shown = client.get("/api/settings").json()["_meta"]["available_subagents"]["candidate"]
     assert [row["route"]["target_id"] for row in shown["items"]] == [
-        "openai/gpt-5.6-sol", "openai/gpt-5.6-luna", *OPENROUTER_REVIEW_DEFAULTS["triad"]]
+        "openai/gpt-5.6-sol", "openai/gpt-5.6-luna", *ROUTER_HELPERS, *OPENROUTER_REVIEW_DEFAULTS["triad"]]
 
 
 def test_a_catalog_save_retires_the_stored_review_lanes(monkeypatch, isolated_settings):
@@ -710,8 +745,8 @@ def test_the_live_handler_judges_the_receipt_by_the_document_on_disk_not_the_pro
                                                                                                refused):
     """VD3-06, the real path: the server reads the document, the boot receipts it, then
     ``config.apply_settings_to_env`` projects the LIVE settings keys into the process environment
-    and ``GET /api/review-pool`` is served from that projection (``runtime_environ``). A lane value
-    a refused migration retained lives in the document, not in the projection — so judged against
+    and ``GET /api/review-pool`` is served from the settings the pool runs from (``runtime_catalog_settings``).
+    A lane value a refused migration retained lives in the document, not in the projection — so judged against
     the projection the current ``error`` receipt read as ``history`` and the Settings note hid it.
     The handler judges the receipt against the document on disk, the same view the direct payload
     of the loaded document gives; the retained lanes never enter the runtime configuration."""
@@ -761,6 +796,27 @@ def test_review_pool_payload_states_which_pool_rows_have_no_credentials(monkeypa
     assert broken["config_error"] and broken["pool_without_credentials"] == []
 
 
+def test_review_pool_endpoint_reads_the_saved_catalog_and_says_unknown_for_an_unreadable_one(tmp_path, monkeypatch):
+    """The server's projection carries no catalog, so ``GET /api/review-pool`` reads the saved document; one it
+    cannot read is a typed ``config_error`` with no pool, never the defaults' factory rows or the Main seat."""
+    from ouroboros import config as cfg
+
+    settings_mod = _pool_world(monkeypatch)
+    path = tmp_path / "settings.json"
+    monkeypatch.setattr(cfg, "SETTINGS_PATH", path)
+    monkeypatch.delenv("OUROBOROS_SUBAGENTS", raising=False)
+    path.write_text(json.dumps({"OUROBOROS_SUBAGENTS": json.dumps(_POOL_CATALOG)}), encoding="utf-8")
+    cfg.apply_settings_to_env(cfg.load_settings())
+    assert "OUROBOROS_SUBAGENTS" not in os.environ
+
+    body = settings_mod.review_pool_payload()
+    assert [row["subagent_id"] for row in body["pool"]] == ["api-critic", "session-critic", "bare-critic"]
+    assert body["config_error"] == "" and body["catalog"]["rows"] == 5
+    path.write_text("{broken", encoding="utf-8")
+    unknown = settings_mod.review_pool_payload()
+    assert unknown["pool"] == [] and unknown["config_error"].startswith("OUROBOROS_SUBAGENTS is unknown: ")
+
+
 def test_generic_settings_save_projects_model_role_objects_as_json(
         monkeypatch, isolated_settings,
 ):
@@ -808,13 +864,11 @@ def test_settings_get_reads_a_legacy_actor_through_the_seam_without_materializin
     monkeypatch, isolated_settings, _clean_subagent_env,
 ):
     """A legacy single-harness document reads as the catalog the migration seeds (its session row first)."""
-    from ouroboros import config as cfg
     from ouroboros.gateway import settings as settings_mod
 
     # Other endpoint tests exercise server.py's legacy compatibility wrapper,
-    # which intentionally rebinds this gateway module in-process. This direct
-    # gateway test pins the real reader it is meant to exercise.
-    monkeypatch.setattr(settings_mod, "load_settings", cfg.load_settings)
+    # which intentionally rebinds this gateway module in-process; the GET reads
+    # through the real settings_read_view, which that wrapper never rebinds.
     original = {
         "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "full",
         "OUROBOROS_SUBAGENT_HARNESS": "codex=gpt-5.6-sol:high",
@@ -840,11 +894,9 @@ def test_settings_get_reads_a_legacy_actor_through_the_seam_without_materializin
 def test_settings_get_reads_the_factory_reviewers_in_place_of_an_unsaved_api_candidate(
     monkeypatch, isolated_settings, _clean_subagent_env,
 ):
-    from ouroboros import config as cfg
     from ouroboros.gateway import settings as settings_mod
     from ouroboros.server_runtime import apply_runtime_provider_defaults
 
-    monkeypatch.setattr(settings_mod, "load_settings", cfg.load_settings)
     monkeypatch.setattr(
         settings_mod, "apply_runtime_provider_defaults", apply_runtime_provider_defaults,
     )
@@ -868,12 +920,12 @@ def test_settings_get_reads_the_factory_reviewers_in_place_of_an_unsaved_api_can
     assert response.status_code == 200, response.text
     projection = response.json()["_meta"]["available_subagents"]
     assert projection["source"] == "configured"
-    # The never-configured catalog: the wizard's Auto helpers on Main and the distinct Light,
-    # then the factory reviewers — the unsaved API candidate never stands in for it.
+    # The never-configured catalog: the wizard's Auto helpers on Main, the distinct Light and the
+    # router's helpers, then the factory reviewers — the unsaved API candidate never stands in for it.
     items = projection["candidate"]["items"]
     assert [row["route"]["target_id"] for row in items] == [
-        "openai/gpt-5.6-sol", "openai/gpt-5.6-luna", *OPENROUTER_REVIEW_DEFAULTS["triad"]]
-    assert [bool(row.get("review_eligible")) for row in items] == [False, False, True, True, True]
+        "openai/gpt-5.6-sol", "openai/gpt-5.6-luna", *ROUTER_HELPERS, *OPENROUTER_REVIEW_DEFAULTS["triad"]]
+    assert [bool(row.get("review_eligible")) for row in items] == [False] * 5 + [True] * 3
     assert json.loads(isolated_settings.read_text(encoding="utf-8")) == original
 
 
@@ -986,6 +1038,35 @@ def test_a_present_document_the_seam_cannot_read_is_refused_never_written_as_new
     created = TestClient(_settings_app(monkeypatch, isolated_settings)).post("/api/settings", json={"TOTAL_BUDGET": "25"})
     assert created.status_code == 200, created.text
     assert json.loads(isolated_settings.read_text(encoding="utf-8"))["TOTAL_BUDGET"] == 25.0
+
+
+def test_a_transient_preimage_read_failure_does_not_drop_a_saved_choice(monkeypatch, isolated_settings):
+    from ouroboros.gateway.owner_settings import (
+        SettingsDocumentUnreadable, _owner_update_settings, fields_on_saved_document,
+    )
+
+    original = b'{\n  "OUROBOROS_MAX_WORKERS": 7,\n  "OUROBOROS_TOOL_TIMEOUT_SEC": 90\n}\n'
+    isolated_settings.write_bytes(original)
+    edit = fields_on_saved_document({"OUROBOROS_TOOL_TIMEOUT_SEC": 77})
+    real_open = pathlib.Path.open
+    reads = 0
+
+    def flaky_open(path, mode="r", *args, **kwargs):
+        nonlocal reads
+        if path == isolated_settings and mode == "rb":
+            reads += 1
+            if reads == 3:  # both the locked read and the transform's spelling check worked
+                raise OSError("injected: temporary settings I/O failure")
+        return real_open(path, mode, *args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(pathlib.Path, "open", flaky_open)
+        with pytest.raises(SettingsDocumentUnreadable, match="nothing was written"):
+            _owner_update_settings(edit)
+    assert reads == 3 and isolated_settings.read_bytes() == original
+    _owner_update_settings(edit)
+    saved = json.loads(isolated_settings.read_bytes())
+    assert (saved["OUROBOROS_MAX_WORKERS"], saved["OUROBOROS_TOOL_TIMEOUT_SEC"]) == (7, 77)
 
 
 def test_the_capability_ack_is_not_a_settings_writer(monkeypatch, isolated_settings, tmp_path):
@@ -1252,12 +1333,152 @@ def test_owner_only_generic_write_names_its_endpoint_only_outside_cyber(row_clie
     key = "OUROBOROS_RUNTIME_MODE"
     refused = client.post("/api/settings", json={key: "light"})
     assert refused.status_code == 200 and refused.json()["ignored_keys"][key] == "POST /api/owner/runtime-mode"
-    assert json.loads(path.read_text(encoding="utf-8"))[key] != "light"
+    assert key not in json.loads(path.read_text(encoding="utf-8"))
     config.reset_runtime_mode_baseline_for_tests()
     config.initialize_runtime_mode_baseline("cyber_pro")
     saved = client.post("/api/settings", json={key: "light"})
     assert saved.status_code == 200 and key not in saved.json().get("ignored_keys", {})
     assert json.loads(path.read_text(encoding="utf-8"))[key] == "light"
+
+
+def test_main_ultrafast_checks_the_connection_the_generic_save_would_install(row_client):
+    from ouroboros.gateway.owner_effort import MAIN_BINDING_KEYS
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as roles
+
+    client, path, _ = row_client
+    url = "/api/settings"
+
+    def confirmation(view):
+        meta = view["_meta"]
+        revision = next(row["revision"] for row in meta["connections"] if row["id"] == "openrouter")
+        return {**{key: meta["tokens"][key] for key in MAIN_BINDING_KEYS}, "connection": revision,
+                "ultrafast": json.dumps([view["OUROBOROS_MODEL"], False, "", "", ""])}
+
+    view = client.get(url).json()
+    enable = {roles: {"main": "ultrafast"}, "if_unchanged": confirmation(view)}
+    rotation = {"OPENROUTER_API_KEY": "replacement-fixture-key"}
+    before = path.read_bytes()
+    mixed = client.post(url, json={**enable, **rotation, "TOTAL_BUDGET": 321})
+    assert mixed.status_code == 400 and mixed.json()["code"] == "main_binding_invalid", mixed.text
+    assert mixed.json()["saved"] is False and path.read_bytes() == before
+    assert "replacement-fixture-key" not in mixed.text
+
+    # Resending the displayed mask leaves the selected key intact. A different key can change in the same save.
+    enabled = client.post(url, json={**enable, "OPENROUTER_API_KEY": view["OPENROUTER_API_KEY"],
+                                     "ANTHROPIC_API_KEY": "other-fixture-key"})
+    assert enabled.status_code == 200, enabled.text
+    before = path.read_bytes()
+    for edit in (rotation, {"OUROBOROS_OR_PROVIDER": '{"only":["fixture-provider"]}'}):
+        refused = client.post(url, json=edit)
+        assert refused.status_code == 400 and refused.json()["saved"] is False, refused.text
+        assert path.read_bytes() == before
+
+    rotated = client.post(url, json={**rotation, roles: {"main": "standard"}})
+    assert rotated.status_code == 200, rotated.text
+    renewed = confirmation(client.get(url).json())
+    assert renewed["connection"] != enable["if_unchanged"]["connection"]
+    confirmed = client.post(url, json={**enable, "if_unchanged": renewed})
+    assert confirmed.status_code == 200, confirmed.text
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert json.loads(saved[roles]) == {"main": "ultrafast"}
+    assert saved["OPENROUTER_API_KEY"] == rotation["OPENROUTER_API_KEY"]
+    assert saved["ANTHROPIC_API_KEY"] == "other-fixture-key" and saved["TOTAL_BUDGET"] == 200
+
+
+def test_paired_agent_settings_use_both_versions_and_one_document_write(isolated_settings, monkeypatch):
+    """The shared settings transaction, on a temporary document; no HTTP or author is simulated."""
+    from ouroboros import config
+    from ouroboros.configured_subagents import SUBAGENTS_SETTING, normalize_configured_subagents
+    from ouroboros.gateway import owner_settings
+    from ouroboros.remote_placement import COMPUTERS_KEY
+
+    for key in config.SETTINGS_DEFAULTS:
+        monkeypatch.delenv(key, raising=False)
+    config.initialize_runtime_mode_baseline("pro")
+    item = {"subagent_id": "helper", "recommended_use": "Before.", "access": "readonly",
+            "route": {"kind": "agent_session", "target_id": "codex=gpt-6"}}
+    roster = {"enabled": True, "items": [item]}
+    before = {SUBAGENTS_SETTING: normalize_configured_subagents(roster)[1], COMPUTERS_KEY: "{}"}
+    after = {SUBAGENTS_SETTING: normalize_configured_subagents({
+        **roster, "items": [{**item, "recommended_use": "After."}]})[1], COMPUTERS_KEY: '{"helper":"local"}'}
+    isolated_settings.write_text(json.dumps(before), encoding="utf-8")
+    keys = tuple(after)
+    tokens = owner_settings.setting_tokens(before, keys)
+    write, documents = owner_settings.write_text_atomic, []
+
+    def observe_write(path, text):
+        assert path == isolated_settings
+        documents.append(json.loads(text))
+        return write(path, text)
+
+    monkeypatch.setattr(owner_settings, "write_text_atomic", observe_write)
+    with owner_settings.settings_document_mutation():
+        owner_settings._owner_update_settings(owner_settings.fields_on_saved_document(after),
+                                             authored_keys=keys, if_unchanged=tokens)
+    saved = json.loads(isolated_settings.read_text(encoding="utf-8"))
+    assert documents == [saved] and {key: saved[key] for key in keys} == after
+    fresh = owner_settings.setting_tokens(saved, keys)
+    owner_settings.check_setting_tokens(saved, fresh)
+    for key in keys:
+        with pytest.raises(owner_settings.SettingsChangedElsewhere):
+            owner_settings.check_setting_tokens(saved, {**fresh, key: tokens[key]})
+
+
+
+def test_main_remote_ultrafast_rechecks_the_selected_store_profile_and_tier(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from ouroboros import remote_engines
+    from ouroboros.gateway import models, owner_effort, owner_settings
+
+    model = "claudexor@build::codex=sample"
+    model_key = "OUROBOROS_MODEL_PROCESSING_PREFERENCES"
+    account_key = "OUROBOROS_MODEL_ACCOUNTS"
+    base = {"OUROBOROS_MODEL": model, account_key: {"main": "fixture"}, model_key: {"main": "standard"}}
+    edited = {**base, model_key: {"main": "ultrafast"}}
+    monkeypatch.setattr(owner_settings, "settings_in_place_of", lambda settings: settings)
+    monkeypatch.setattr(owner_effort, "_effective_main_route", lambda settings: {
+        "model": settings["OUROBOROS_MODEL"], "use_local": False, "provider": "claudexor"})
+
+    def wrong_client(*_args, **_kwargs):
+        pytest.fail("a remote verification used the owned engine")
+
+    monkeypatch.setattr(models, "observed_profile", wrong_client)
+    view = [{"name": "view", "location": "query", "enum": ["accounts"]}]
+    operations = [{"method": "GET", "path": path, "parameters": view} for path in
+                  ("/v2/model-sources", "/v2/model-sources/:id/models")]
+    profile = {"source": "codex", "credentialProfileId": "fixture", "accountFingerprint": "observed-1",
+               "models": [{"id": "sample", "processing": {"modes": ["ultrafast"]}}]}
+    descriptor = {"id": "codex", "accountCatalog": True, "processingPreferences": ["standard", "ultrafast"]}
+    calls = []
+
+    def model_list(source, *, credential_profile_id, view, timeout_sec):
+        assert (source, credential_profile_id, view, timeout_sec) == ("codex", "fixture", "accounts", 2)
+        calls.append("profile")
+        return {"source": source, "accounts": [{"credentialProfileId": "fixture", "catalog": profile}]}
+
+    gateway = SimpleNamespace(store_identity="remote-store", operations=lambda **_: operations,
+                              list_model_sources=lambda **_: {"sources": [descriptor]}, list_source_models=model_list)
+
+    def open_remote(name, *, settings, attach, timeout_sec):
+        assert (name, settings, attach, timeout_sec) == ("build", edited, False, 2)
+        calls.append(name)
+        return nullcontext(gateway)
+
+    monkeypatch.setattr(remote_engines, "gateway", open_remote)
+    condition = {key: "shown" for key in owner_effort.MAIN_BINDING_KEYS}
+    condition["ultrafast"] = json.dumps([model, False, "fixture", "remote-store", "observed-1", "listed"])
+    owner_effort.check_main_ultrafast(base, edited, condition)
+    assert calls == ["build", "profile"]
+    profile["models"][0]["processing"]["modes"] = []
+    with pytest.raises(owner_settings.SettingsChangedElsewhere):
+        owner_effort.check_main_ultrafast(base, edited, condition)
+    condition["ultrafast"] = json.dumps([model, False, "fixture", "remote-store", "observed-1", "unknown"])
+    owner_effort.check_main_ultrafast(base, edited, condition)
+    profile["credentialProfileId"] = "another-fixture"
+    with pytest.raises(owner_settings.SettingsChangedElsewhere):
+        owner_effort.check_main_ultrafast(base, edited, condition)
 
 
 def test_unrelated_change_does_not_block_a_key_condition_and_stale_undo_does(row_client):
@@ -1505,6 +1726,40 @@ def test_roster_row_switches_keep_checker_and_review_pool_guards(row_client, cas
             assert refused.json()["saved"] is False and path.read_bytes() == before
 
 
+@pytest.mark.parametrize("count", [26, 27, 49, 50, 51])
+def test_a_roster_up_to_the_ceiling_saves_and_reads_back_whole_and_one_row_more_writes_nothing(row_client, count):
+    """Up to 50 rows (every third switched off, the last a 64-character id with multilingual guidance) save
+    through the owner's CAS and read back as written; a 51st refuses the whole value and the stored bytes stay.
+    The last row alone changes the roster's token: a write holding the earlier token is refused (409) with the
+    tail intact, and a save of another key keeps every row."""
+    from ouroboros.configured_subagents import normalize_configured_subagents
+    client, path, _ = row_client
+    key = "OUROBOROS_SUBAGENTS"
+    rows = [{"subagent_id": f"row-{i}", "recommended_use": f"Row {i}.", "route": {"kind": "api_model", "target_id": f"openai/m-{i}"},
+             **({"review_eligible": True} if i == 0 else {}), **({"enabled": False} if i % 3 == 2 else {})} for i in range(count)]
+    rows[-1].update(subagent_id="z" * 64, recommended_use="Последняя строка — 長い説明.")
+    roster, token = {"enabled": True, "items": rows}, client.get("/api/settings").json()["_meta"]["tokens"][key]
+    before = path.read_bytes()
+    saved = client.post("/api/settings", json={key: roster, "if_unchanged": {key: token}})
+    if count > 50:
+        assert saved.status_code == 400 and saved.json()["saved"] is False, saved.text
+        assert "has 51 rows; maximum is 50" in saved.json()["error"] and path.read_bytes() == before
+        return
+    assert saved.status_code == 200, saved.text
+    stored = json.loads(path.read_text(encoding="utf-8"))[key]
+    assert stored == normalize_configured_subagents(roster)[1] and json.loads(stored)["items"] == rows
+    read = client.get("/api/settings").json()
+    assert read[key] == stored and read["_meta"]["tokens"][key] == saved.json()["changes"][key]["token"]
+    tail = {**roster, "items": [*rows[:-1], {**rows[-1], "recommended_use": "Changed at the tail."}]}
+    moved = client.post("/api/settings", json={key: tail, "if_unchanged": {key: read["_meta"]["tokens"][key]}})
+    assert moved.status_code == 200 and moved.json()["changes"][key]["token"] != read["_meta"]["tokens"][key]
+    before = path.read_bytes()
+    stale = client.post("/api/settings", json={key: roster, "if_unchanged": {key: read["_meta"]["tokens"][key]}})
+    assert stale.status_code == 409 and stale.json()["saved"] is False and path.read_bytes() == before
+    assert client.post("/api/settings", json={"TOTAL_BUDGET": 321}).status_code == 200
+    assert json.loads(json.loads(path.read_text(encoding="utf-8"))[key])["items"] == tail["items"]
+
+
 @pytest.mark.parametrize("endpoint,handler,body,key", [
     ("runtime-mode", "api_owner_runtime_mode", {"mode": "light"}, "OUROBOROS_RUNTIME_MODE"),
     ("auto-grant", "api_owner_auto_grant", {"enabled": False}, "OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS"),
@@ -1541,3 +1796,169 @@ def test_project_context_receipt_has_only_that_rooms_old_and_new(row_client):
     response = client.post("/api/owner/context-mode", json={"mode": "max", "project_id": "receipt-room"})
     assert response.status_code == 200 and response.json()["changes"] == {"OUROBOROS_CONTEXT_MODE": {"old": "low", "new": "max"}}
     assert path.read_bytes() == before
+
+
+def test_owner_safety_model_remote_computer_reaches_remote_delegate_start(row_client, tmp_path, monkeypatch):
+    from ouroboros import claudexor_daemon, config, delegate_registration_policy as policy
+    from ouroboros import remote_engines, subagent_runtime
+    from ouroboros.tools import delegate
+    from tests._delegated_transport_shared import _delegating_ctx
+
+    client, path, _ = row_client
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(path.parent))
+    snap_root = tmp_path / "snap_root"
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", str(snap_root))
+
+    roster = {"enabled": True, "items": [
+        {"subagent_id": "reviewer", "recommended_use": "Review.", "review_eligible": True,
+         "route": {"kind": "api_model", "target_id": "openai/reviewer"}},
+        {"subagent_id": "helper", "recommended_use": "Help remotely.", "access": "workspace_write",
+         "route": {"kind": "agent_session", "target_id": "codex=gpt-6"}},
+    ]}
+    tokens = client.get("/api/settings").json()["_meta"]["tokens"]
+    saved = client.post("/api/owner/safety-model", json={
+        "settings": {"OUROBOROS_SUBAGENTS": roster, "OUROBOROS_SUBAGENT_COMPUTERS": {"helper": "vps"}},
+        "if_unchanged": {
+            "OUROBOROS_SUBAGENTS": tokens["OUROBOROS_SUBAGENTS"],
+            "OUROBOROS_SUBAGENT_COMPUTERS": tokens["OUROBOROS_SUBAGENT_COMPUTERS"],
+        },
+    })
+    assert saved.status_code == 200, saved.text
+    assert json.loads(path.read_text(encoding="utf-8"))["OUROBOROS_SUBAGENT_COMPUTERS"] == '{"helper":"vps"}'
+    assert client.get("/api/settings").json()["OUROBOROS_SUBAGENT_COMPUTERS"] == '{"helper":"vps"}'
+    loaded = config.load_settings()
+    assert loaded["OUROBOROS_SUBAGENT_COMPUTERS"] == '{"helper":"vps"}'
+    assert os.environ["OUROBOROS_SUBAGENT_COMPUTERS"] == '{"helper":"vps"}'
+
+    handle = "codex=gpt-6/on:vps/workspace_write"
+    snapshot, used_legacy = subagent_runtime.select_subagent_snapshot(loaded, subagent_id=handle)
+    assert not used_legacy and snapshot["selected_subagent_id"] == "helper" and snapshot["route"]["engine"] == "vps"
+
+    def _forbid_owned(*_a, **_kw):
+        raise AssertionError("must not fall back to the local owned engine")
+
+    monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway", _forbid_owned)
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", _forbid_owned)
+
+    calls = []
+    ref = {"kind": "remote", "connection": "vps", "ssh_host": "u@h", "engine_home": "/e",
+           "store": "remote-store", "remote_root": "/r", "principal": "SHA256:test-host-key/1000"}
+
+    class _RemoteStub:
+        stages_workspace = True
+        engine_version = "6.4.0"
+        store_identity = "remote-store"
+        engine_ref = dict(ref)
+
+        def agent_capabilities(self):
+            return {"harnesses": [{"id": "codex", "enabled": True, "status": "ok",
+                                   "accessProfilesSupported": ["readonly", "workspace_write", "full"]}]}
+        def quota_snapshots(self): return []
+        def find_project_id(self, root): raise AssertionError(f"must not look up local root {root!r}")
+        def register_project(self, root): raise AssertionError(f"must not register local root {root!r}")
+        def start_run(self, request, *, idempotency_key=""):
+            calls.append(request)
+            return {"runId": "run-remote-1"}
+        def close(self): pass
+
+    monkeypatch.setattr(remote_engines, "gateway",
+                        lambda name, *a, **k: _RemoteStub() if name == "vps" else _forbid_owned(name))
+
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    ctx = _delegating_ctx(drive, acting=True)
+    delegate._CUSTODY.clear()
+    try:
+        started = json.loads(subagent_runtime.exact_start(ctx, "edit README", {"subagent_id": handle}).text)
+        refused = json.loads(subagent_runtime.exact_start(
+            ctx, "edit README", {"subagent_id": handle, "workspace": "in_place"}).text)
+    finally:
+        delegate._CUSTODY.clear()
+    assert started["status"] == "started" and started["workspace"] == "copy", started
+    assert started["selected_subagent_id"] == handle and len(calls) == 1
+    assert calls[0]["scope"]["ephemeral"] is True
+    copy_root = pathlib.Path(calls[0]["execution"]["workspaceRoot"]).resolve()
+    assert copy_root != pathlib.Path(ctx.workspace_root).resolve() and copy_root.is_relative_to(snap_root.resolve())
+    assert refused["reason"] == "remote_in_place_unsupported" and refused["definitely_unrun"] is True, refused
+
+    with contextlib.ExitStack() as prep:
+        assert policy.resolve_for_start(
+            drive, _RemoteStub(), ctx.workspace_root, str(copy_root), "workspace_write",
+            minted=False, task_id="t-1", invocation_id="inv-1", preparation=prep,
+        ) == ("", "", False, True, None)
+    bound_res = {"project_id": "prj-bound", "daemon_store_id": "remote-store"}
+    assert policy.resolve_for_start(
+        drive, _RemoteStub(), ctx.workspace_root, str(copy_root), "workspace_write",
+        minted=False, bound_project_id="prj-bound", bound_resolution=bound_res,
+        task_id="t-2", invocation_id="inv-2",
+    ) == ("prj-bound", "", True, False, bound_res)
+
+
+def test_subagent_computers_legacy_clear_malformed_and_dict_read_across_writers(row_client):
+    from ouroboros import config, remote_placement
+
+    client, path, _ = row_client
+    base_doc = json.loads(path.read_text(encoding="utf-8"))
+    legacy_roster = {"enabled": True, "items": [
+        {"subagent_id": "reviewer", "recommended_use": "Review.", "review_eligible": True,
+         "route": {"kind": "api_model", "target_id": "openai/reviewer"}},
+        {"subagent_id": "helper", "recommended_use": "Help.", "access": "workspace_write",
+         "route": {"kind": "agent_session", "target_id": "codex=gpt-6", "engine": "vps", "credential_profile_id": "old-pin"}},
+        {"subagent_id": "other", "recommended_use": "Other.", "access": "workspace_write",
+         "route": {"kind": "agent_session", "target_id": "claude=opus", "engine": "lab"}},
+    ]}
+    clean_roster = {"enabled": True, "items": [
+        legacy_roster["items"][0],
+        {"subagent_id": "helper", "recommended_use": "Help.", "access": "workspace_write",
+         "route": {"kind": "agent_session", "target_id": "codex=gpt-6", "credential_profile_id": "old-pin"}},
+        {"subagent_id": "other", "recommended_use": "Other.", "access": "workspace_write",
+         "route": {"kind": "agent_session", "target_id": "claude=opus"}},
+    ]}
+    path.write_text(json.dumps({**base_doc, "OUROBOROS_SUBAGENTS": json.dumps(legacy_roster)}), encoding="utf-8")
+    legacy_bytes = path.read_bytes()
+
+    bad_generic = client.post("/api/settings", json={
+        "OUROBOROS_SUBAGENTS": clean_roster, "OUROBOROS_SUBAGENT_COMPUTERS": {"helper": "Bad Name"},
+    })
+    assert bad_generic.status_code == 400 and bad_generic.json()["saved"] is False
+    assert bad_generic.json()["code"] == "subagent_computers_invalid" and path.read_bytes() == legacy_bytes
+
+    tokens = client.get("/api/settings").json()["_meta"]["tokens"]
+    bad_owner = client.post("/api/owner/safety-model", json={
+        "settings": {"OUROBOROS_SUBAGENTS": clean_roster, "OUROBOROS_SUBAGENT_COMPUTERS": "{not json"},
+        "if_unchanged": {
+            "OUROBOROS_SUBAGENTS": tokens["OUROBOROS_SUBAGENTS"],
+            "OUROBOROS_SUBAGENT_COMPUTERS": tokens["OUROBOROS_SUBAGENT_COMPUTERS"],
+        },
+    })
+    assert bad_owner.status_code == 400 and bad_owner.json()["saved"] is False
+    assert bad_owner.json()["code"] == "subagent_computers_invalid" and path.read_bytes() == legacy_bytes
+
+    cleared_generic = client.post("/api/settings", json={
+        "OUROBOROS_SUBAGENTS": clean_roster, "OUROBOROS_SUBAGENT_COMPUTERS": {"helper": ""},
+    })
+    assert cleared_generic.status_code == 200, cleared_generic.text
+    disk_generic = json.loads(path.read_text(encoding="utf-8"))
+    assert disk_generic["OUROBOROS_SUBAGENT_COMPUTERS"] == '{"other":"lab"}'
+    helper_row = next(r for r in json.loads(disk_generic["OUROBOROS_SUBAGENTS"])["items"] if r["subagent_id"] == "helper")
+    assert helper_row["route"]["credential_profile_id"] == ""
+
+    path.write_bytes(legacy_bytes)
+    tokens = client.get("/api/settings").json()["_meta"]["tokens"]
+    cleared_owner = client.post("/api/owner/safety-model", json={
+        "settings": {"OUROBOROS_SUBAGENTS": clean_roster, "OUROBOROS_SUBAGENT_COMPUTERS": {"helper": ""}},
+        "if_unchanged": {
+            "OUROBOROS_SUBAGENTS": tokens["OUROBOROS_SUBAGENTS"],
+            "OUROBOROS_SUBAGENT_COMPUTERS": tokens["OUROBOROS_SUBAGENT_COMPUTERS"],
+        },
+    })
+    assert cleared_owner.status_code == 200, cleared_owner.text
+    assert json.loads(path.read_text(encoding="utf-8"))["OUROBOROS_SUBAGENT_COMPUTERS"] == '{"other":"lab"}'
+    assert os.environ["OUROBOROS_SUBAGENT_COMPUTERS"] == '{"other":"lab"}'
+
+    path.write_text(json.dumps({**base_doc, "OUROBOROS_SUBAGENT_COMPUTERS": {"helper": "vps"}}), encoding="utf-8")
+    assert config.load_settings()["OUROBOROS_SUBAGENT_COMPUTERS"] == '{"helper":"vps"}'
+    assert client.get("/api/settings").json()["OUROBOROS_SUBAGENT_COMPUTERS"] == '{"helper":"vps"}'
+    path.write_text(json.dumps({**base_doc, "OUROBOROS_SUBAGENT_COMPUTERS": {"helper": "Bad Name"}}), encoding="utf-8")
+    invalid_read = config.load_settings()["OUROBOROS_SUBAGENT_COMPUTERS"]
+    assert invalid_read == '{"helper":"Bad Name"}' and remote_placement.normalize_subagent_computers(invalid_read)[2]

@@ -4,7 +4,6 @@ from pathlib import Path
 
 import pytest
 
-from ouroboros.tools.review_helpers import review_history_with_obligations
 from tests.test_review_change_end_to_end import staged_body as _staged_body
 
 staged_body = _staged_body
@@ -106,30 +105,6 @@ def test_failed_and_open_seat_notes_reach_the_next_round(tmp_path):
     ledger.revise_record(tmp_path, rid, lambda r: {**r, "rows": [
         {**row, "source_refs": [stale, *row["source_refs"]]} if row["seat_id"] == "ok" else row for row in r["rows"]]})
     assert seats()["ok"] == ("response", "Received answer\nEND")
-
-
-def test_missing_durable_obligations_are_an_explicit_gap_with_available_history(tmp_path):
-    state = tmp_path / "state"
-    state.mkdir()
-    (state / "advisory_review.json").write_text("{broken", encoding="utf-8")
-    text = review_history_with_obligations(_rounds(), drive_root=tmp_path, repo_root=tmp_path / "repo")
-    assert "REVIEW_HISTORY_SOURCE_UNAVAILABLE" in text
-    assert "The bounded file is the accepted scope." in text
-    assert "I disagree because atomic writes need a proof." in text
-
-
-def test_obligation_reason_is_complete_in_shared_history(tmp_path):
-    from ouroboros.review_state import AdvisoryReviewState, ObligationItem, make_repo_key, save_state
-
-    reason = "Exact reason and rejected alternative. " * 150 + "DECISIVE_REASON_END"
-    state = AdvisoryReviewState()
-    state.open_obligations.append(ObligationItem(
-        obligation_id="ob-1", item="contract", severity="critical", reason=reason,
-        source_attempt_ts="2026-10-09T00:00:00Z", source_attempt_msg="repair", status="still_open",
-        repo_key=make_repo_key(tmp_path)))
-    save_state(tmp_path, state)
-    text = review_history_with_obligations([], drive_root=tmp_path, repo_root=tmp_path)
-    assert reason in text and "OMISSION NOTE" not in text
 
 
 @pytest.mark.parametrize(("structured", "route", "retrieves"), [
@@ -496,3 +471,95 @@ def test_commit_reviewed_keeps_since_review_in_its_round_and_rejoins_with_the_fr
     settled = review_ledger.load_record(drive, reference["review_record_id"])
     assert settled["state"] == "settled" and settled["brief"]["since_review"] == named[0]
     assert settled["brief"]["dispute_input"]["comparison"] == dispatched
+
+
+def test_an_unreadable_review_state_is_a_named_gap_beside_the_supplied_history(tmp_path):
+    """The prior-rounds section names an unreadable source as a gap in its index and still carries the history it
+    was given; a readable state names no gap."""
+    from ouroboros.tools.review_helpers import review_history_brief
+
+    repo = tmp_path / "repo"
+    (tmp_path / "state").mkdir()
+    readable = review_history_brief(_rounds(), drive_root=tmp_path, repo_root=repo, task_id="task-1")
+    (tmp_path / "state" / "advisory_review.json").write_text("{broken", encoding="utf-8")
+    unreadable = review_history_brief(_rounds(), drive_root=tmp_path, repo_root=repo, task_id="task-1")
+    assert "REVIEW_HISTORY_SOURCE_UNAVAILABLE" in unreadable and "attempt bindings could not be read" in unreadable
+    assert "REVIEW_HISTORY_SOURCE_UNAVAILABLE" not in readable
+    for said in ("The bounded file is the accepted scope.", "I disagree because atomic writes need a proof."):
+        assert said in unreadable and said in readable
+
+
+def test_a_record_with_one_decision_keeps_the_full_row_an_older_reader_binds(tmp_path):
+    """A review record with no seat and one author decision repeats nothing (its subject appears once), so its
+    resident row is the full writer's row, exactly what the reader before the display wrote, and that reader binds
+    its reference."""
+    import json
+
+    from ouroboros import review_ledger as ledger
+    from ouroboros.review_history import review_dispute_history
+    from ouroboros.review_history_view import REVIEW_CONTEXT_INDEX_KEY, capture_review_history_messages, project_review_history
+    from tests.test_review_index_row import _old_index_bindings, _old_index_message, _old_review_index_identity
+    from tests.test_review_ledger import _facts
+
+    facts = _facts([], blocked=True, block_reason="review_not_performed", dispatch_refusal={"reason": "No reviewer reached"})
+    stored = ledger.write_record(tmp_path, ledger.build_commit_gate_record(facts, drive_root=tmp_path))
+    ledger.note_author_decision(tmp_path, stored["record_id"], {"disposition": "deferred",
+                                                                "rationale": "Keep the candidate for the next staffed review."})
+    history = review_dispute_history(drive_root=tmp_path, repo_root="/nowhere", task_id="task-1",
+                                     previous_records=[stored["record_id"]])
+    assert stored["rows"] == [] and [row["decision_kind"] for row in history["decision_rows"]] == ["author_decision"]
+    _, captured = capture_review_history_messages(
+        {"commit_review_authority": [{"repo_root": "/nowhere", "dispute_history": history}]}, task_id="task-1")
+    row = next(message for message in captured if REVIEW_CONTEXT_INDEX_KEY in message)
+    assert row == _old_index_message(project_review_history(history)["mandatory"], "commit", "/nowhere", task_id="task-1")
+    current = json.loads(row["content"].partition("\n")[2])["current"]
+    assert _old_review_index_identity(row) == ("commit", "/nowhere") and "subject" in current["decision_rows"][0]
+    assert set(_old_index_bindings(current)) == {current["decision_rows"][0]["decision_ref"]}
+
+
+def test_an_authors_group_on_a_record_unreadable_now_stays_a_stated_gap(tmp_path):
+    """The author grouped two historical decisions of this checkout's earlier record. While that record cannot be read
+    the history names it as a gap and the account no longer applies: it stays a stated gap, this family's account as
+    the reader before the display states it, never taken for another family's. Readable again, it applies again."""
+    from types import SimpleNamespace
+
+    from ouroboros import review_ledger as ledger
+    from ouroboros import review_history_view as view
+    from ouroboros.review_history import review_dispute_history
+    from tests.test_review_history_view import capsule
+    from tests.test_review_ledger import _facts, _panel
+
+    task, repo = "task-missing", "/nowhere"
+
+    def wave(parents):
+        facts = _facts(_panel(), task_id=task, dispute_input={"previous_records": parents, "gaps": []})
+        return ledger.write_record(tmp_path, ledger.build_commit_gate_record(facts, drive_root=tmp_path))["record_id"]
+
+    first = wave([])
+    second = wave([first])
+
+    def groups():
+        history = review_dispute_history(drive_root=tmp_path, task_id=task, repo_root=repo, previous_records=[second])
+        shown = view.selected_review_history(history, drive_root=tmp_path, task_id=task)
+        named = any((gap.get("source") or {}).get("record_id") == first for gap in history["gaps"])
+        return named, len(shown["review_groups"]), [gap["selection"] for gap in shown["unapplied_review_groups"]]
+
+    history = review_dispute_history(drive_root=tmp_path, task_id=task, repo_root=repo, previous_records=[second])
+    members = [entry["bound_decision"] for entry in view.decision_entries(history)
+               if entry["bound_decision"] and entry["row"].get("history_role") == "historical"][:2]
+    note = {"bound_decisions": members, "remark": "The earlier review of this checkout.",
+            "reason": "I retained these two decisions from the earlier wave."}
+    receipt = {"status": "applied", "view_revision": "b" * 64}
+    pointer = view.retain_review_history_view(tmp_path, task, capsule=capsule([]), covered=[], review_notes=[note],
+                                              applied_receipt=receipt)
+    ctx = SimpleNamespace(task_id=task, drive_root=tmp_path)
+    assert len(members) == 2 and view.publish_review_history_view(ctx, capsule([]), receipt, pointer=pointer) == pointer
+    assert groups() == (False, 1, [])
+    path = ledger.record_path(tmp_path, first)
+    offline = path.with_name(path.name + ".offline")
+    path.rename(offline)
+    try:
+        assert groups() == (True, 0, [note])
+    finally:
+        offline.rename(path)
+    assert groups() == (False, 1, [])

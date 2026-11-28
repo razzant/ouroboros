@@ -30,13 +30,11 @@ import {
     humanizeResetAt,
     nextUpBadge,
     quotaSummary,
-    removeAccount,
     removeAccountConfirmBody,
     rowActionLabel,
     rowLoginAction,
     loginStatusUnknown,
     serviceBannerLine,
-    setAccountEnabled,
     vendorCredentialRetainedNotice,
 } from '../modules/harness_accounts.js';
 import { profileOptionsFor } from '../modules/route_editor_primitives.js';
@@ -121,12 +119,14 @@ test('Cursor auth and agent catalog access do not certify either execution surfa
 
 test('a fresh install still shows every family, each with its own way in', () => {
     // Discovery needs a running daemon and a first run has none, so with the
-    // catalogue empty the three bootstrap families must still be reachable —
-    // otherwise the whole onboarding path is a dead end.
+    // catalogue empty the subscription families must still be reachable —
+    // otherwise the whole onboarding path is a dead end. Antigravity among
+    // them: discovery hides a family whose program is missing, so it was
+    // nowhere to be found before its program was installed by hand.
     const groups = accountGroups(payload({ daemon: { state: 'not_provisioned', runtime: {} } }),
         { accountsRead: 'not_read' });
-    assert.deepEqual(groups.map((g) => g.harness), ['codex', 'claude', 'cursor']);
-    assert.deepEqual(groups.map((g) => g.label), ['Codex', 'Claude Code', 'Cursor']);
+    assert.deepEqual(groups.map((g) => g.harness), ['codex', 'claude', 'cursor', 'agy']);
+    assert.deepEqual(groups.map((g) => g.label), ['Codex', 'Claude Code', 'Cursor', 'Antigravity']);
     for (const group of groups) {
         assert.deepEqual(group.rows, []);
         // BIBLE P1: an idle daemon was never asked, so "no account connected"
@@ -329,6 +329,28 @@ test('the family button keeps its ADD intent even when the runtime needs repair'
     // An EMPTY family has no add intent to protect, so it does carry the runtime.
     const empty = { rows: [] };
     assert.equal(familyActionLabel(empty, broken), 'Fix & connect');
+    // Its program read as absent: Connect installs it first and is named for both steps. Where the engine cannot
+    // install it here the card promises no sign-in, an empty family or one holding accounts alike (its program row says
+    // why and offers Check again); the account words stay the accounts'.
+    assert.equal(familyActionLabel(empty, payload(), { installable: true }), 'Install & connect');
+    assert.equal(familyActionLabel(empty, payload(), { installable: false }), '');
+    assert.equal(familyActionLabel(populated, payload(), { installable: true }), 'Add account', 'a named add keeps its intent');
+    assert.equal(familyActionLabel(populated, payload(), { installable: false }), '', 'a named add promises nothing the engine cannot run');
+    const group = { harness: 'agy', label: 'Antigravity', rows: [], status: { tone: 'muted', label: 'No account connected' } };
+    const offered = harnessFamilyMarkup(group, payload(), { accountsRead: 'ok', missing: { installable: true } });
+    assert.match(offered, /data-family-add>Install &amp; connect</);
+    const waiting = harnessFamilyMarkup(group, payload(), { accountsRead: 'ok', missing: { installable: false } });
+    assert.doesNotMatch(waiting, /data-family-add|data-program-first|Connect once/, 'no button, and no promise of one');
+    assert.match(waiting, /No account connected<\/span>/);
+    // The family's named accounts stay on the page and keep their own controls; only the add promise goes.
+    const stuck = harnessFamilyMarkup(populated, payload(), { accountsRead: 'ok', missing: { installable: false } });
+    assert.doesNotMatch(stuck, /data-family-add/);
+    assert.equal((stuck.match(/class="ui-row harness-account-row/g) || []).length, populated.rows.length, 'every named account is still there');
+    assert.match(stuck, /data-harness-toggle/);
+    assert.match(stuck, /data-harness-remove/);
+    // Accounts not read, or an engine on the retired account model, make the absence no reason to say Install & connect.
+    assert.match(harnessFamilyMarkup(group, payload(), { accountsRead: 'failed', missing: { installable: true } }), /data-family-add>Connect</);
+    assert.doesNotMatch(harnessFamilyMarkup(group, payload(), { accountsRead: 'failed', accountsUnsupported: true, missing: { installable: true } }), /data-family-add/);
 });
 
 test('a row offers what it can actually do, and runtime work outranks it', () => {
@@ -762,6 +784,25 @@ test('Remove consumes the non-input confirm boolean and performs the mutation on
     }
 });
 
+test('a removal result is said at once: a refusal reads nothing again, an unknown outcome reconciles without holding the list', async () => {
+    for (const refused of [true, false]) {
+        const calls = [];
+        const store = {
+            snapshot: { harnesses: [{ id: 'claude', display_name: 'Claude Code' }] },
+            // The slow discovery that follows a write never settles here.
+            refresh: (options) => { calls.push(['refresh', options]); return new Promise(() => {}); },
+        };
+        await confirmRemoveAccount('claude', 'work', {
+            dialogImpl: async () => true,
+            removeImpl: async () => { throw Object.assign(new Error('Authentication required.'), { refused }); },
+            store,
+            renderImpl: () => calls.push(['render']),
+        });
+        assert.deepEqual(calls, refused ? [['render']] : [['refresh', { afterCurrent: true }], ['render']],
+            refused ? 'a refused removal waited for, or asked for, a status read' : 'an unknown removal held its result behind the read');
+    }
+});
+
 test('removing a named account goes through the engine contract, and says so', () => {
     const calls = [];
     const receipt = { profile: {
@@ -774,13 +815,17 @@ test('removing a named account goes through the engine contract, and says so', (
         vendorCredentialDisposition: {
             owner: 'vendor', state: 'left_unchanged', scope: 'os_user',
         } };
-    const fetchImpl = async (url, init) => {
+    const fetchImpl = async (url, init = {}) => {
         calls.push([url, init.method]);
         return { ok: true, json: async () => receipt };
     };
-    return removeAccount('codex', 'work', { fetchImpl }).then((answer) => {
+    // The store orders the engine's DELETE like the Enabled toggle (one owner of the transport).
+    const store = createClaudexorStatusStore({ fetchImpl, doc: null });
+    return store.removeAccount('codex', 'work').then((answer) => {
+        store.dispose();
         assert.deepEqual(answer, receipt);
-        assert.deepEqual(calls, [['/api/claudexor/credential-profiles/codex/work', 'DELETE']]);
+        assert.deepEqual(calls.filter(([, method]) => method === 'DELETE'),
+            [['/api/claudexor/credential-profiles/codex/work', 'DELETE']]);
         // The confirmation states the two facts an owner needs before agreeing:
         // vendor/OS sign-in may remain, and a pinned reviewer row or Delegation
         // pin survives visibly instead of rerouting.
@@ -820,24 +865,44 @@ test('only the exact vendor left-unchanged disposition produces a retained warni
     }
 });
 
-test('a refused removal is reported as a refusal, never as a removal', () => {
-    const fetchImpl = async () => ({ ok: false, status: 409, json: async () => ({ error: 'in use' }) });
-    return assert.rejects(() => removeAccount('codex', 'work', { fetchImpl }), /in use/);
+// The host's 503 after a transport loss (api_claudexor_credential_profile): the engine may have kept the write.
+const LOST = (method) => ({ ok: false, status: 503, json: async () => ({ error: 'daemon_unreachable: Claudexor control '
+    + `${method} /v2/credential-profiles/... failed after 0.002s: RemoteProtocolError` }) });
+
+test('only a 4xx removal is a refusal; the host\'s 503 is no proof the account is unchanged', async () => {
+    let answer = { ok: false, status: 409, json: async () => ({ error: 'in use' }) };
+    const deletes = [];
+    const store = createClaudexorStatusStore({ doc: null, fetchImpl: async (url, init = {}) => {
+        if (init.method === 'DELETE') { deletes.push(url); return answer; }
+        return { ok: false, status: 503, json: async () => ({ error: 'held' }) };
+    } });
+    await assert.rejects(() => store.removeAccount('codex', 'work'), { message: 'in use', refused: true });
+    answer = LOST('DELETE');
+    await assert.rejects(() => store.removeAccount('codex', 'work'), { message: /^daemon_unreachable: /, refused: false });
+    assert.equal(deletes.length, 2, 'one DELETE per removal; a lost answer is never sent again');
+    store.dispose();
 });
 
-test('the Enabled toggle is the engine PATCH contract, and a refusal changes nothing', async () => {
+test('the Enabled toggle is the engine PATCH contract; only a 4xx is a refusal, a 503 leaves it unknown', async () => {
     const calls = [];
-    const fetchImpl = async (url, init) => {
+    const confirmed = { ok: true, harness: 'codex', profile_id: 'work', enabled: false };
+    let answer = { ok: true, status: 200, json: async () => confirmed };
+    const store = createClaudexorStatusStore({ doc: null, fetchImpl: async (url, init = {}) => {
         calls.push([url, init.method, init.body]);
-        return { ok: true, json: async () => ({ ok: true, enabled: false }) };
-    };
-    const answer = await setAccountEnabled('codex', 'work', false, { fetchImpl });
-    assert.deepEqual(answer, { ok: true, enabled: false });
-    assert.deepEqual(calls, [['/api/claudexor/credential-profiles/codex/work', 'PATCH',
-        JSON.stringify({ enabled: false })]]);
-    const refuse = async () => ({ ok: false, status: 503, json: async () => ({ error: 'daemon_unreachable' }) });
-    await assert.rejects(() => setAccountEnabled('codex', 'work', true, { fetchImpl: refuse }),
-        /daemon_unreachable/);
+        return init.method === 'PATCH' ? answer : { ok: false, status: 503, json: async () => ({ error: 'held' }) };
+    } });
+    assert.deepEqual(await store.setEnabled('codex', 'work', false), confirmed);
+    assert.deepEqual(calls.filter(([, method]) => method === 'PATCH'), [['/api/claudexor/credential-profiles/codex/work',
+        'PATCH', JSON.stringify({ enabled: false })]]);
+    answer = LOST('PATCH');
+    assert.equal(await store.setEnabled('codex', 'work', true), null);
+    assert.match(store.profileAction('codex', 'work').error, /^daemon_unreachable: /);
+    assert.equal(store.profileAction('codex', 'work').refused, false, 'a 503 also answers an engine that kept the write');
+    answer = { ok: false, status: 401, json: async () => ({ error: 'Authentication required.' }) };
+    assert.equal(await store.setEnabled('codex', 'work', true), null);
+    assert.equal(store.profileAction('codex', 'work').refused, true);
+    assert.equal(calls.filter(([, method]) => method === 'PATCH').length, 3, 'one PATCH per press, none resent');
+    store.dispose();
 });
 
 test('a reviewer row pinned to a removed account keeps its pin visible', () => {

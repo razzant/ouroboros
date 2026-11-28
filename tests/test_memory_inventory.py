@@ -203,6 +203,18 @@ def test_the_readers_publish_nothing(tmp_path):
     assert (chronicle / "records.jsonl").read_bytes() == log
     assert sorted(path.name for path in chronicle.iterdir()) == files
 
+    from ouroboros import knowledge, knowledge_versions
+
+    target = knowledge.resolve_knowledge_address(tmp_path, "fixture-note", "global")
+    assert knowledge.write_knowledge_note(target, "A retained source.").ok
+    before = {path: (path.read_bytes(), path.stat().st_mtime_ns)
+              for path in target.shelf.parent.rglob("*") if path.is_file()}
+    events, baseline = knowledge_versions.knowledge_changes(tmp_path, None, gaps)
+    assert events == [] and baseline["global"]["offset"] > 0
+    assert len(knowledge_versions.knowledge_changes(tmp_path, {}, gaps)[0]) == 1 and not gaps
+    assert {path: (path.read_bytes(), path.stat().st_mtime_ns)
+            for path in target.shelf.parent.rglob("*") if path.is_file()} == before
+
 
 # --- an account's period --------------------------------------------------------------------------
 
@@ -221,7 +233,7 @@ def test_an_accounts_period_is_the_union_of_its_sources_and_it_seals_no_row(tmp_
     assert "covers" not in account and "stream_span" not in account
     period = mi.record_period(store, account, _units(tmp_path))
     assert period == mi.Period({"start": "2026-09-02T00:00:00+00:00", "end": "2026-09-03T00:03:00+00:00",
-                                "incomplete": False}, 6, "mixed")  # Main's quiet block gives its block period
+                                "incomplete": False}, 6, "mixed", ("block", "rows"))  # Main's quiet block: its block period
     assert period.note() == " (partly block period)"
     assert {room: _positions(mi.open_room_rows(tmp_path, room)) for room in ("1", alpha)} == open_before
     assert {room: store.sealed_row_refs(room) for room in ("1", alpha)} == sealed_before
@@ -257,9 +269,9 @@ def test_a_capture_reads_the_legacy_pointers_once_for_all_its_readers(tmp_path, 
 
     shared.world(tmp_path)
     store = ChronicleStore(tmp_path)
-    expected = store.legacy_pointer_rows()
-    calls, real = [], ChronicleStore.legacy_pointer_rows
-    monkeypatch.setattr(ChronicleStore, "legacy_pointer_rows", lambda self: calls.append(1) or real(self))
+    expected = mi.legacy_pointer_rows(store)
+    calls, real = [], mi.legacy_pointer_rows
+    monkeypatch.setattr(mi, "legacy_pointer_rows", lambda each: calls.append(1) or real(each))
     monkeypatch.setattr(mi, "_UNITS", {})  # the units are counted anew
     with capture(tmp_path):
         assert mi.legacy_units(store, tmp_path) and mi.legacy_pointers(store) == expected
@@ -466,6 +478,27 @@ def test_row_metadata_keeps_attribution_and_membership_without_the_text(tmp_path
                 if key not in {"subagent_task_id", "delegation_role"}}
     assert row_class(stripped, pos=7)["author"]["kind"] == "ouroboros"
     assert row_class(mi.row_meta(child), pos=7)["author"]["kind"] == "child"
+
+
+def test_row_metadata_sizes_and_compares_a_program_note_by_its_body():
+    from ouroboros import memory_inventory as inventory
+    from ouroboros.dialogue_provenance import recorded_author
+    from ouroboros.project_dialogue import _text_sha256
+
+    body = "The example comparison is ready."
+    note = {"chat_id": 1, "ts": "2026-11-23T07:10:00Z", "direction": "in", "role": "system",
+            "system_type": "agent_note_received", "text": "Program message received.",
+            "agent_note_text": body, "declared_author": recorded_author("Build agent"),
+            "client_message_id": "agent-note-example"}
+    meta = inventory.row_meta(note)
+    assert "text" not in meta and meta["text_chars"] == len(body)
+    assert meta["text_sha256"] == _text_sha256(body) != _text_sha256(note["text"])
+    assert "source_keys" not in meta  # a program's note is never an owner source a Project binding names
+    assert meta["declared_author"] == note["declared_author"]
+    owner = {"chat_id": 1, "ts": "2026-11-23T07:11:00Z", "direction": "in", "text": "ordinary owner words",
+             "client_message_id": "owner-example"}
+    owner_meta = inventory.row_meta(owner)
+    assert owner_meta["text_chars"] == len(owner["text"]) and owner_meta["source_keys"]  # the human path is unchanged
 
 
 def test_the_inventory_imports_no_model_client_and_reads_projects_lazily():

@@ -13,12 +13,14 @@ import base64
 import hashlib
 import json
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
 from ouroboros import dialogue_store
 from tests import _dialogue as dialogue_test
 from tests._shared import producer_evidence_dir
+from tests._room_archive_world import lost_registry
 from tests._store_shared import seed_result
 from tests.test_ui_smoke_playwright import direct_server_with_data as direct_server_with_data
 from tests.ui_chat_viewport_smoke import _CAPTURE_TEST_SOCKET, _SETTLE_RESTORE_FRAMES, _emit_ws_frame
@@ -193,6 +195,134 @@ def _evidence_dir(tmp_path):
 def _screenshot(page, tmp_path, name):
     root = _evidence_dir(tmp_path)
     page.screenshot(path=str(root / f"{name}.png"), full_page=False, animations="disabled")
+
+
+@pytest.mark.parametrize(("width", "live_first"), [(1240, False), (390, True)])
+def test_delivered_attempt_survives_older_pages_and_reload(direct_server_with_data, tmp_path, width, live_first):
+    from playwright.sync_api import expect, sync_playwright
+    from ouroboros.gateway.history_paging import _RECENT_WINDOW_BYTES
+    from ouroboros.terminal_projection import _project_row
+    from tests._store_shared import delete_result
+    from tests.ui_chat_viewport_smoke import _OBSERVE_STATE_READS, _wait_state_reads_quiescent
+
+    root, url = direct_server_with_data["data_dir"], direct_server_with_data["url"]
+    task, answer = "herb-survey", "The east bed contains sage."
+    ending = {"status": "failed", "task_attempt": 2, "reason_code": "finalization_incomplete",
+              "terminal_origin": "model_final", "finalization_recovery": {"answer": "delivered"},
+              "outcome_axes": {"lifecycle": {"status": "failed"}, "execution": {"status": "infra_failed"}}}
+    summary = {"direction": "system", "type": "task_summary", "task_id": task}
+
+    def saved(second, **fields):
+        return _human(second, ts=f"2099-03-12T10:00:{second:02d}Z", **fields)
+
+    child = "herb-reader"
+    lineage = {"task_id": child, "subagent_task_id": child, "root_task_id": task,
+               "parent_task_id": task, "delegation_role": "subagent", "subagent_role": "Reader"}
+    stored = seed_result(root, child, {**lineage, **ending, "chat_id": 1, "result": "Private notes",
+                                      "outcome_axes": {"execution": {"status": "infra_failed"}}})
+    receipt = _project_row(child, stored, {}, {"chat_id": 1})
+    assert delete_result(root, child)
+    # Only the older summary retains the delivery receipt until the current result is available.
+    _append(root, "chat", [
+        saved(0, **summary, task_attempt=1, status="cancelled", text="First survey stopped."),
+        saved(1, text="Survey the east bed again."),
+        {**receipt, "ts": saved(2)["ts"]},
+        saved(2, **summary, task_attempt=2, task_outcome=ending, text="Delivery recorded."),
+        # Cross the real recent-page byte window; older evidence must first arrive through its cursor.
+        saved(3, text="Keep the plant names.", metadata={"source": "x" * _RECENT_WINDOW_BYTES}),
+        saved(5, **summary, task_attempt=2, status="failed", text="Processing ended."),
+        saved(7, direction="out", task_id=task, task_attempt=2, text=answer),
+    ])
+    _append(root, "progress", [_progress(i, task_id=task, task_attempt=2, narration=True,
+                                        ts=f"2099-03-12T10:00:0{i}Z", content=words)
+                               for i, words in [(4, "Reading the notes."), (6, "Checking the names.")]])
+    _append(root, "progress", [_progress(6, **lineage, subagent_event="progress", task_attempt=2,
+                                         ts="2099-03-12T10:00:06.5Z", content="Reading the field notes.")])
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = browser.new_page(viewport={"width": width, "height": 844})
+            # Limit newest-page reads (Main's, without a cursor or an anchor; their reasons ride the query). The gateway
+            # encodes its quotas into the real next cursor.
+            def newest(url):
+                parts = urlsplit(url)
+                return parts.path.endswith("/api/chat/history") and not {"cursor", "around", "chat_id"} & parse_qs(parts.query).keys()
+            page.route(newest, lambda route: route.continue_(
+                url=route.request.url + ("&" if "?" in route.request.url else "?") + "n_human=2"))
+            page.add_init_script(f"({_OBSERVE_STATE_READS})()")
+            _open(page, url)
+            phase = page.locator(f'{MAIN} .chat-live-card[data-task-id="{task}"] > [data-live-summary-button] [data-live-phase]')
+            child_card = page.locator(f'{MAIN} .chat-live-card[data-task-id="{child}"][data-parent-task-id="{task}"]')
+            words = page.locator(f"{MAIN} .chat-bubble.assistant .message").filter(has_text=answer)
+            expect(words).to_have_text([answer])
+            recent = next(r["body"] for r in _reads(page) if not r["cursor"] and r.get("body"))
+
+            def sparse(body):
+                rows = [r for r in body["messages"] if r.get("task_id") == task]
+                assert [r.get("status") for r in rows if r.get("system_type") == "task_summary"] == ["failed"]
+                assert '"delivered"' not in json.dumps(rows)
+
+            sparse(recent)
+            assert not any(r.get("summary_kind") == "terminal_result_projection" for r in recent["messages"])
+            expect(child_card).to_have_count(1)
+            child_phase = child_card.locator(':scope > [data-live-summary-button] [data-live-phase]')
+            expect(child_phase).not_to_have_text("Done")
+            if live_first:
+                _wait_state_reads_quiescent(page)
+                _emit_ws_frame(page, {"type": "log", "chat_id": 1, "data": {"type": "task_done", "task_id": task, **ending}})
+                expect(phase).to_have_text("Done")
+                before = len(_reads(page))
+                page.evaluate("() => window.__testSockets.at(-1).close()")
+                page.wait_for_function("""n => window.__testSockets.at(-1)?.readyState === WebSocket.OPEN
+                    && window.__testSockets.length > 1
+                    && window.__historyReads.slice(n).some(r => !r.cursor && r.done && r.status === 200)""", arg=before)
+                _idle(page, MAIN)
+                recent = next(r["body"] for r in _reads(page)[before:] if not r["cursor"] and r.get("body"))
+                sparse(recent)
+                expect(phase).to_have_text("Done")
+
+            def older(body):
+                assert body["has_more"] and body["next_cursor"]
+                _step(page, MAIN)
+                return next(r["body"] for r in _reads(page) if r["cursor"] == body["next_cursor"] and r.get("body"))
+
+            earlier = older(recent)
+            [hidden] = [r for r in earlier["messages"] if r.get("task_id") == child]
+            assert hidden["summary_kind"] == "terminal_result_projection" and not hidden["text"]
+            expect(child_phase).to_have_text("Done")
+            if not child_card.is_visible():
+                page.locator(f'{MAIN} [data-task-id="{task}"] > [data-live-summary-button] [data-live-disclosure]').click()
+            if child_card.get_attribute("data-expanded") != "1":
+                child_card.locator(':scope > [data-live-summary-button] [data-live-disclosure]').click()
+            detail = child_card.locator(':scope > [data-live-timeline] .chat-live-line.done [data-live-line-toggle][aria-expanded="false"]')
+            if detail.count():
+                detail.click()
+            expect(child_card).to_contain_text("The answer was delivered.")
+            assert any(r.get("task_outcome", {}).get("finalization_recovery") == {"answer": "delivered"}
+                       for r in earlier["messages"] if r.get("task_id") == task)
+            expect(phase).to_have_text("Done")
+            first = older(earlier)
+            assert any(r.get("task_attempt") == 1 and r.get("status") == "cancelled"
+                       for r in first["messages"] if r.get("task_id") == task)
+            expect(phase).to_have_text("Done")
+
+            _result(root, task, chat_id=1, result=answer, **ending)
+            page.reload(wait_until="domcontentloaded")
+            _idle(page, MAIN)
+            current = next(r["body"] for r in _reads(page) if not r["cursor"] and r.get("body"))
+            stamped = [r for r in current["messages"] if r.get("task_id") == task and r.get("task_terminal_status")]
+            assert [(r["is_progress"], r["task_terminal_status"]) for r in stamped] == [
+                (True, "failed"), (False, "failed"), (True, "failed")]
+            assert stamped[1]["task_attempt"] == 2 and stamped[1]["finalization_recovery"]["answer"] == "delivered"
+            expect(phase).to_have_text("Done")
+            expect(words).to_have_text([answer])
+            phase.scroll_into_view_if_needed()
+            expect(phase).to_be_in_viewport()
+            expect(words).to_be_in_viewport()
+            _screenshot(page, tmp_path, f"delivered-attempt-{width}")
+        finally:
+            browser.close()
 
 
 # A room shows its newest message (DESIGN "History edges"): the feed rests at its
@@ -547,6 +677,12 @@ def test_history_details_selection_replay_and_project_reopen(direct_server_with_
                     _to_beginning(page, feed)
                     child = page.locator(f'{feed} .chat-live-card[data-task-id="linked-child"]')
                     assert child.get_attribute("data-finished") == "1"
+                    if not child.is_visible():
+                        # A finished subagent folds into its finished, collapsed root's Details (DESIGN, live
+                        # cards: owner 09.11 A); the root's own disclosure brings it back.
+                        page.locator(f'{feed} .chat-live-card[data-task-id="far-parent"]'
+                                     ' > [data-live-summary-button] [data-live-disclosure]').click()
+                        child.wait_for(state="visible")
                     if child.get_attribute("data-expanded") != "1":
                         child.locator(':scope > [data-live-summary-button] [data-live-disclosure]').click()
                     assert "EARLY_CHILD_NARRATION" in child.inner_text()
@@ -613,13 +749,22 @@ def test_history_details_selection_replay_and_project_reopen(direct_server_with_
                     page.locator(destination_feed).wait_for(state="visible", timeout=30_000)
                     _idle(page, destination_feed)
                     _screenshot(page, tmp_path, f"routing-destination-opened-{browser_engine}-{width}")
-                    # Opened again after reading back to its first message, the room is at its
-                    # newest message and reads its newest page only (owner decision 2026-10-05).
-                    page.locator('#project-panel-close').click()
+                    # Opened again after reading back to its first message, the kept room is found as left, on
+                    # that passage (owner 2026-11-03, DESIGN "History edges"), and reads no older page again;
+                    # `Scroll to latest message` is the one return to its newest message (owner decision 2026-10-05).
+                    # The destination was a jump from this room (DESIGN "Layers and dismissal"): its × returns
+                    # here, this room's × goes to Main, and the room opens again from its row.
                     seen = len(page.evaluate("() => window.__historyReads"))
+                    page.locator('#project-panel-close').click()
+                    page.locator(f'#pchat-{project["id"]}-messages').wait_for(state="visible", timeout=30_000)
+                    page.locator('#project-panel-close').click()
+                    page.wait_for_function("() => !document.body.classList.contains('project-panel-open')")
                     reopened = _open_project(page, project)
                     assert not [read["cursor"] for read in page.evaluate("n => window.__historyReads.slice(n)", seen)
                                 if read["cursor"]], "no older page is read again"
+                    assert other.count() == 1, "the passage read before leaving is still there"
+                    page.locator(f'#pchat-{project["id"]}-scroll-bottom').click()
+                    _idle(page, reopened)
                     _assert_at_newest(page, reopened, "Following dialogue 19")
                     _screenshot(page, tmp_path, f"reopened-at-newest-{browser_engine}-{width}")
                 finally:
@@ -850,5 +995,182 @@ def test_history_page_layout_count_is_bounded_by_batches(direct_server_with_data
                 facts = (browser.version, kind, small, large)
                 assert max(small + large) <= 24, facts
                 assert all(big <= little + 4 for little, big in zip(small, large)), facts
+        finally:
+            browser.close()
+
+
+# --- The read-only archive while Main's history refuses for a lost Project registry (#3294) ----------------------
+# The server is already running when this world is staged: it is the old zero-byte commit witness with no registry
+# and no lock (tests._room_archive_world), never a modern registry, so no exact copy exists for storage to restore.
+_RECORD_FETCHES = """() => {
+    const fetch = window.fetch.bind(window);
+    window.__allFetches = [];
+    window.fetch = (input, init) => {
+        const url = new URL(typeof input === 'string' ? input : input.url, location.href);
+        window.__allFetches.push({method: (init?.method || 'GET').toUpperCase(), path: url.pathname, query: url.search});
+        return fetch(input, init);
+    };
+}"""
+_ARCHIVE_MAIN = ["Can you summarize yesterday's meeting notes?", "Let's make the website relaunch its own project.",
+                 "Moved to Website relaunch", "Website relaunch: the staging link is ready.", "Quarterly report · Done"]
+_ARCHIVE_ROOM = ["Let's make the website relaunch its own project.", "I'll start by auditing the current pages.",
+                 "Please keep the old URLs working.", "Done: redirects are mapped for all 42 old URLs.",
+                 "Website relaunch: the staging link is ready."]
+
+
+def _lost_registry_world(root):
+    from ouroboros.contracts.chat_id_policy import project_chat_id
+    from tests._room_archive_world import binding, write_bindings
+
+    assert (root / "state" / "projects.json.committed").read_bytes() == b""
+    assert not (root / "state" / "projects.json").exists()
+    beta, alpha = project_chat_id("beta"), project_chat_id("alpha")
+    origin = "Let's make the website relaunch its own project."
+    owner, out, host = {"direction": "in", "task_id": ""}, {"direction": "out"}, {"direction": "out", "role": "system"}
+    for minute, row in enumerate([
+        {**owner, "chat_id": 1, "text": "Can you summarize yesterday's meeting notes?"},
+        {**out, "chat_id": 1, "task_id": "direct-1", "text": "Here is the summary of yesterday's meeting."},
+        {**owner, "chat_id": 1, "text": origin, "client_message_id": "cm-beta"},
+        {**host, "chat_id": 1, "task_id": "beta-task", "type": "project_handoff", "system_type": "project_handoff",
+         "project_id": "beta", "project_name": "Website relaunch", "text": "Website relaunch"},
+        {**out, "chat_id": 1, "task_id": "beta-task", "text": "I'll start by auditing the current pages."},
+        {**owner, "chat_id": beta, "text": "Please keep the old URLs working."},
+        {**out, "chat_id": beta, "task_id": "beta-task", "text": "Done: redirects are mapped for all 42 old URLs."},
+        {**out, "chat_id": 1, "task_id": "beta-task", "type": "main_notice",
+         "text": "Website relaunch: the staging link is ready."},
+        {**host, "chat_id": 1, "task_id": "alpha-task", "type": "project_completion_summary",
+         "system_type": "project_completion_summary", "project_id": "alpha", "project_name": "Quarterly report",
+         "text": "**Quarterly report** · Done"},
+        {**owner, "chat_id": alpha, "text": "Add the revenue chart to page 3."},
+        {**out, "chat_id": alpha, "task_id": "alpha-task", "text": "The chart is on page 3 now."},
+    ]):
+        dialogue_store.append(root, "chat", {**row, "ts": f"2026-11-17T09:{minute:02d}:00Z"})
+    write_bindings(root, [binding("beta-task", "beta", origin=origin, origin_id="cm-beta", origin_ts="2026-11-17T09:02:00Z")])
+
+
+def _archive_texts(page):
+    return page.locator(".room-archive .room-archive-text").all_inner_texts()
+
+
+@pytest.mark.parametrize("direct_server_with_data", [lost_registry], indirect=True, ids=["legacy"])
+@pytest.mark.parametrize(
+    "engine,width,height,theme",
+    [("chromium", 1280, 850, "dark"), ("webkit", 1280, 850, "dark"), ("webkit", 390, 844, "light")],
+    ids=["chromium-1280-dark", "webkit-1280-dark", "webkit-390-light"],
+)
+def test_main_offers_a_read_only_archive_of_what_evidence_places(direct_server_with_data, tmp_path, engine, width, height,
+                                                                  theme):
+    """Main says the project list cannot be read and offers `Read saved messages` beside Retry; the reader shows
+    Main's placed rows and a recognized room's, as plain words with no row control, and asks the server for nothing
+    but archive pages (no read credit, no write)."""
+    from playwright.sync_api import sync_playwright
+
+    root, url = direct_server_with_data["data_dir"], direct_server_with_data["url"]
+    _lost_registry_world(root)
+    tag = f"{engine}-{width}-{theme}"
+    with sync_playwright() as pw:
+        browser = getattr(pw, engine).launch(headless=True)
+        try:
+            page = browser.new_page(viewport={"width": width, "height": height}, has_touch=width < 500)
+            page.add_init_script(f"localStorage.setItem('ouroboros.theme', '{theme}')")
+            page.add_init_script(f"({_RECORD_FETCHES})()")
+            _open(page, url)
+            # A state of the place: said at the feed's own edge, beside Retry and the door.
+            page.wait_for_function(f"() => document.querySelector('{MAIN} .chat-load-older-note')?.textContent.includes('project list')")
+            note = page.locator(f"{MAIN} .chat-load-older-note").first.inner_text()
+            assert "The project list can’t be read, so Main’s saved history isn’t shown." in note
+            door = page.locator(f"{MAIN} .chat-archive-door")
+            assert door.is_visible() and door.inner_text() == "Read saved messages"
+            assert page.locator(f"{MAIN} .chat-load-older-btn").first.inner_text() == "Retry loading messages"
+            _screenshot(page, tmp_path, f"archive-door-{tag}")
+
+            before = page.evaluate("() => window.__allFetches.length")
+            page.locator(MAIN).focus()
+            door.click()
+            reader = page.locator("dialog.room-archive")
+            reader.wait_for(state="visible")
+            page.wait_for_function("() => document.querySelectorAll('.room-archive .room-archive-row').length >= 5")
+            assert _archive_texts(page) == _ARCHIVE_MAIN
+            assert reader.locator(".document-reader-meta").inner_text() == "Read-only · Main"
+            assert reader.locator(".room-archive-feed button, .room-archive-feed a, .room-archive-feed textarea").count() == 0
+            rooms = reader.locator("[data-archive-room]").all_inner_texts()
+            assert rooms[0] == "Main" and set(rooms[1:]) == {"Website relaunch", "Quarterly report"}
+            _screenshot(page, tmp_path, f"archive-main-{tag}")
+
+            pressed = "() => document.querySelector('.room-archive [data-archive-room][aria-pressed=\"true\"]')?.textContent"
+            relaunch = reader.get_by_role("button", name="Website relaunch")
+            relaunch.focus()
+            relaunch.press("Enter")
+            page.wait_for_function(f"() => ({pressed})() === 'Website relaunch' && document.querySelectorAll("
+                                   "'.room-archive .room-archive-row').length >= 5")
+            assert _archive_texts(page) == _ARCHIVE_ROOM
+            assert reader.locator(".document-reader-meta").inner_text() == "Read-only · Website relaunch"
+            assert relaunch.evaluate("node => document.activeElement === node"), "the room picker keeps keyboard focus"
+            _screenshot(page, tmp_path, f"archive-room-{tag}")
+
+            reader.locator("[data-archive-room]", has_text="Quarterly report").click()
+            page.wait_for_function(f"() => ({pressed})() === 'Quarterly report' && [...document.querySelectorAll("
+                                   "'.room-archive .room-archive-text')].map(node => node.textContent).join('|') === "
+                                   "'Add the revenue chart to page 3.'")
+            asked = page.evaluate("n => window.__allFetches.slice(n)", before)
+            archive = [request for request in asked if request["path"] == "/api/chat/archive"]
+            assert len(archive) == 3 and all(request["method"] == "GET" for request in archive)
+            writes = [request for request in asked if request["method"] != "GET"]
+            assert not writes, f"the archive writes and acknowledges nothing: {writes}"
+
+            page.keyboard.press("Escape")
+            reader.wait_for(state="detached")
+            focused = "node => document.activeElement === node"
+            assert door.evaluate(focused), "Escape returns to the visible button after a pointer opening"
+            page.keyboard.press("Enter")
+            reader.wait_for(state="visible")
+            assert reader.locator(".room-archive-body").evaluate(
+                "node => document.activeElement === node && getComputedStyle(node).outlineStyle === 'solid'"
+            ), "the keyboard reader opens with a visible focus ring"
+            reader.get_by_role("button", name="Close", exact=True).click()
+            reader.wait_for(state="detached")
+            assert door.evaluate(focused), "Close returns to the same button after a keyboard opening"
+            state = root / "state"
+            assert not (state / "projects.json").exists() and (state / "projects.json.committed").read_bytes() == b"", \
+                "the loss stays the old one: no registry was started by reading"
+        finally:
+            browser.close()
+
+
+def test_main_shows_the_restored_list_after_a_cold_start(direct_server_with_data, tmp_path):
+    """The server that saved the latest copy recovers the same fileless room. Main shows the fact
+    in its ordinary history; the archive is not offered and project speech stays in its own room."""
+    from playwright.sync_api import sync_playwright
+
+    server = direct_server_with_data
+    root, url = server["data_dir"], server["url"]
+    with sync_playwright() as pw:
+        browser = pw.webkit.launch(headless=True)
+        try:
+            page = browser.new_page(viewport={"width": 1100, "height": 750})
+            _open(page, url)
+            saved = page.request.post(url + "/api/projects", data={"id": "sketches", "name": "Sketches", "no_folder": True})
+            assert saved.ok, saved.text()
+            first = saved.json()["project"]
+            assert first["no_folder"] and first["routing_incarnation"]
+            page.close()
+            server["stop_server"]()
+            _append(root, "chat", [_human(1, text="Today's notebook"), _human(2, first["chat_id"], text="Blue pencil sketch")])
+            registry = root / "state" / "projects.json"
+            held = tmp_path / "original-registry"
+            registry.rename(held)  # preserve the complete original, outside the disposable installation
+            server["start_server"]()
+            page = browser.new_page(viewport={"width": 1100, "height": 750})
+            _open(page, url)
+            page.get_by_text("Project list restored from its saved copy.", exact=False).first.wait_for()
+            assert registry.read_bytes() == held.read_bytes()
+            assert "Today's notebook" in page.locator(MAIN).inner_text()
+            assert "Blue pencil sketch" not in page.locator(MAIN).inner_text()
+            assert not page.locator(f"{MAIN} .chat-archive-door").is_visible()
+            project = page.request.get(url + "/api/projects?id=sketches").json()["projects"][0]
+            assert project["chat_id"] == first["chat_id"]
+            messages = page.request.get(f"{url}/api/chat/history?chat_id={first['chat_id']}").json()["messages"]
+            assert "Blue pencil sketch" in [row.get("text") for row in messages]
+            _screenshot(page, tmp_path, "exact-list-restored-webkit")
         finally:
             browser.close()

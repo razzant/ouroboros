@@ -11,6 +11,7 @@ import { inheritedModelWords, placeChangeFor, placeSheetBodyHtml, placeSheetMeta
 import { applyPayload, setMissTransport } from '../modules/i18n.js';
 
 import { setup, NodeStub } from './dashboard_dom_fixture.js';
+import { FLUENT } from '../modules/fluent_glyphs.js';
 import { installCardDom } from './helpers/card_dom.js';
 
 const FIXTURE = JSON.parse(fs.readFileSync(new URL('./fixtures/consciousness_contract.json', import.meta.url), 'utf8'));
@@ -422,6 +423,127 @@ test('state and attention writes carry the record revision and keep connector-se
         { wakes: ['direct_message', 'mention', 'reply_to_me', 'any_message'], expected_revision: 8 }]);
 });
 
+for (const [review, action, expected] of [
+    ['pending', 'keep-wakes', ['legacy_addressed', 'mention']],
+    ['ambiguous', 'add-suggestions', ['legacy_addressed', 'mention', 'direct_message']],
+]) {
+    test(`the ${review} import note sends the owner's ${action} choice on the shown revision`, async (t) => {
+        const { document } = sheetDom(t);
+        const raw = { ...FIXTURE.places.places[0], wake_review: review, revision: 12,
+            wakes: [{ fact: 'legacy_addressed', author: 'migration' }, { fact: 'mention', author: 'owner' }],
+            facts: ['mention', 'direct_message'], wake_suggestions: ['direct_message', 'mention'] };
+        const requests = [];
+        const sheet = openPlaceSheet(normalizePlace(raw), { circles: [], update: async (_id, change) => {
+            requests.push(change);
+            return normalizePlace({ ...raw, wake_review: undefined, revision: 13 });
+        } });
+        t.after(() => sheet.close());
+        const body = document.body.querySelector('[data-place-body]');
+        const wakes = body.querySelector('[data-place-section="wakes"]');
+        assert.match(wakes.textContent, review === 'pending' ? /next event will add them/ : /unchecked suggestions/);
+        assert.match(wakes.textContent, /Add the suggested kinds/);
+        assert.match(wakes.textContent, /Keep my current choice/);
+        assert.ok(wakes.querySelector('[data-fact="legacy_addressed"]'));
+        await click(body, `[data-place-act="${action}"]`);
+        assert.deepEqual(requests, [{ wakes: expected, expected_revision: 12 }]);
+        assert.equal(body.querySelector('[data-place-act="keep-wakes"]'), null);
+    });
+}
+
+test('a pending import without suggestions still lets the owner keep the checked kinds', (t) => {
+    const { document } = sheetDom(t);
+    const sheet = openPlaceSheet({ ...slack, wakeReview: 'pending', wakeSuggestions: [] });
+    t.after(() => sheet.close());
+    const body = document.body.querySelector('[data-place-body]');
+    assert.equal(body.querySelector('[data-place-act="add-suggestions"]').disabled, true);
+    assert.equal(body.querySelector('[data-place-act="keep-wakes"]').disabled, false);
+    assert.doesNotMatch(placeSheetBodyHtml(slack), /Keep my current choice/);
+});
+
+test('a suggested signal its installed connector has not published stays listed and held; the rest of the choice saves', async (t) => {
+    // Review 23.11: a connector installed but not on still declares its suggestions, yet a save adds a new signal only
+    // from a published declaration, so adding the whole list was a certain refusal. The projection names the held
+    // signals (`unpublished_signals`): their box is held and says why, the bulk Add waits, never adding only some.
+    const { document } = sheetDom(t);
+    const raw = { ...FIXTURE.places.places[0], wake_review: 'ambiguous', revision: 12,
+        readiness: { text: 'Connector not running', tone: 'warn' }, wakes: [{ fact: 'legacy_addressed', author: 'migration' }],
+        facts: ['direct_message', { id: 'signal.inbox', label: 'Inbox item' }],
+        wake_suggestions: ['direct_message', 'signal.inbox'], unpublished_signals: ['signal.inbox'] };
+    const place = normalizePlace(raw);
+    assert.deepEqual(place.unpublishedSignals, ['signal.inbox']);
+    assert.equal(placeChangeFor('add-suggestions', place), null, 'never a certain refusal, never only some of them');
+    assert.equal(placeChangeFor('add-wake', place, { fact: 'signal.inbox' }), null);
+    assert.deepEqual(placeChangeFor('keep-wakes', place), { wakes: ['legacy_addressed'] });
+    const requests = [];
+    const sheet = openPlaceSheet(place, { circles: [], update: async (_id, change) => {
+        requests.push(change);
+        return normalizePlace({ ...raw, wake_review: undefined, revision: 13,
+            wakes: [...raw.wakes, { fact: 'direct_message', author: 'owner' }] });
+    } });
+    t.after(() => sheet.close());
+    const body = document.body.querySelector('[data-place-body]');
+    const wakes = body.querySelector('[data-place-section="wakes"]');
+    assert.equal(wakes.querySelector('[data-fact="signal.inbox"]').disabled, true);
+    assert.equal(wakes.querySelector('[data-fact="direct_message"]').disabled, false);
+    assert.equal(wakes.querySelectorAll('[data-place-waiting]').length, 1, 'only the held signal waits');
+    assert.equal(wakes.querySelector('[data-place-waiting]').textContent, '· once the connector is on');
+    // Suggested wears the same neutral chip as a saved kind's author.
+    assert.deepEqual([...wakes.querySelectorAll('.ui-chip')].map((chip) => [chip.getAttribute('data-tone'), chip.textContent]),
+        [['neutral', 'Suggested'], ['neutral', 'Suggested'], ['neutral', 'carried over']]);
+    assert.equal(body.querySelector('[data-place-act="add-suggestions"]').disabled, true);
+    assert.equal(body.querySelector('[data-place-act="keep-wakes"]').disabled, false);
+    await click(body, '[data-fact="signal.inbox"]');
+    assert.deepEqual(requests, [], 'a held box sends nothing');
+    await click(body, '[data-fact="direct_message"]');
+    assert.deepEqual(requests, [{ wakes: ['legacy_addressed', 'direct_message'], expected_revision: 12 }]);
+    assert.equal(body.querySelector('[data-fact="signal.inbox"]').disabled, true, 'still held once the review is answered');
+    assert.equal(body.querySelector('[data-place-act="keep-wakes"]'), null);
+});
+
+test('while its connector is off a core suggestion still adds in one press and a saved signal stays removable', async (t) => {
+    // An attainable older choice: its import finished with the connector's default signal.inbox; the updated connector
+    // also suggests direct_message but is not on yet, so the choice is ambiguous and only its signal is held.
+    const { document } = sheetDom(t);
+    const raw = { ...FIXTURE.places.places[0], wake_review: 'ambiguous', revision: 12,
+        readiness: { text: 'Review required', tone: 'warn' },
+        wakes: [{ fact: 'legacy_addressed', author: 'migration' }, { fact: 'signal.inbox', author: 'connector' }],
+        facts: ['direct_message', { id: 'signal.inbox', label: 'Inbox item' }],
+        wake_suggestions: ['direct_message', 'signal.inbox'], unpublished_signals: ['signal.inbox'] };
+    const requests = [];
+    let stored = raw;
+    const sheet = openPlaceSheet(normalizePlace(raw), { circles: [], update: async (_id, change) => {
+        requests.push(change);
+        // The store's answer: the list as sent, a kept kind with its author and a new one the owner's; the review ends.
+        const authors = Object.fromEntries(stored.wakes.map((wake) => [wake.fact, wake.author]));
+        stored = { ...stored, wake_review: undefined, revision: 13 + requests.length,
+            wakes: change.wakes.map((fact) => ({ fact, author: authors[fact] || 'owner' })) };
+        return normalizePlace(stored);
+    } });
+    t.after(() => sheet.close());
+    const body = document.body.querySelector('[data-place-body]');
+    const saved = body.querySelector('[data-fact="signal.inbox"]');
+    assert.equal(saved.getAttribute('data-place-act'), 'remove-wake');
+    assert.equal(saved.disabled, false, 'unchecking a saved signal is always possible');
+    assert.equal(body.querySelector('[data-place-waiting]'), null, 'a saved signal waits for nothing');
+    assert.equal(body.querySelector('[data-place-act="add-suggestions"]').disabled, false, 'its one missing suggestion is core');
+    await click(body, '[data-place-act="add-suggestions"]');
+    assert.equal(body.querySelector('[data-fact="direct_message"]').getAttribute('data-place-act'), 'remove-wake');
+    await click(body, '[data-fact="signal.inbox"]');
+    assert.deepEqual(requests, [{ wakes: ['legacy_addressed', 'signal.inbox', 'direct_message'], expected_revision: 12 },
+        { wakes: ['legacy_addressed', 'direct_message'], expected_revision: 14 }]);
+    assert.equal(body.querySelector('[data-fact="signal.inbox"]').disabled, true, 'unchecked, it is held again until the connector is on');
+});
+
+test('outside a review a held signal says it waits for the connector, and only its box is held', () => {
+    const place = normalizePlace({ ...FIXTURE.places.places[0], readiness: { text: 'Off in Skills', tone: 'warn' },
+        facts: ['mention', { id: 'signal.words', label: 'Words you chose appear' }], unpublished_signals: ['signal.words'] });
+    const html = placeSheetBodyHtml(place);
+    assert.match(html, /data-place-act="add-wake" data-fact="signal\.words" disabled data-disabled>/);
+    assert.match(strip(html), /Words you chose appear · once the connector is on/);
+    assert.doesNotMatch(html, /data-fact="mention"[^>]* disabled/);
+    assert.doesNotMatch(strip(html), /Suggested/);
+});
+
 test('a stale disconnect is refused with drafts kept; the fresh disconnect sends the answered revision', async (t) => {
     const { document, routes } = sheetDom(t);
     const requests = [];
@@ -509,7 +631,9 @@ test('SVG specs paint their geometry and an empty icon paints the house plug', (
     svgSheet.close();
     const fallback = openPlaceSheet({ ...slack, icon: {} });
     assert.equal(document.body.querySelector('circle'), null);
-    assert.match(document.body.querySelector('path').getAttribute('d'), /M9 3v5M15 3v5/);
+    // The house plug is the one icon set's filled plug (Fluent plug-connected, page_icons.js CONTROL_BODIES.plug).
+    const plugPath = FLUENT['plug-connected-20-filled'].match(/ d="([^"]+)"/)[1];
+    assert.equal(document.body.querySelector('path').getAttribute('d'), plugPath);
     fallback.close();
 });
 
@@ -524,30 +648,63 @@ test('Active · Silent · Paused in one control; the note says what the chosen s
     assert.match(placeSheetBodyHtml(mail), /Away from this place: no wakes, no actions\. Still connected; reported events are saved\./);
 });
 
-test('while consciousness is off the sheet says the place only hears: Active\'s note and Silent\'s wake note', () => {
-    // Owner 06.11: «Lives here: listens, wakes…» stayed on every sheet for the 28 hours Off left the places hearing.
-    const off = (place) => ({ ...place, onlyHears: true });
+test('a cause that keeps the place quiet is said under the strip with its door; Silent keeps its card', () => {
+    // Owner 06.11: «Lives here: listens, wakes…» stayed on every sheet for the 28 hours Off left the places hearing;
+    // owner 15.11 (5A): one cause in the host's words, the door where it is changed, the stored choice kept chosen.
+    const note = 'Consciousness is off: it only hears here, and nothing here wakes it until you turn it on.';
+    const off = (place) => ({ ...place, quiet: { cause: 'off', word: 'Hears only · consciousness off', note, door: 'consciousness' } });
     const active = placeSheetBodyHtml(off(slack));
-    assert.match(active, /<p class="place-state-note">Consciousness is off: it only hears here\.<\/p>/);
+    assert.match(active, new RegExp(`<p class="place-state-note">${note.replace(/\./g, '\\.')} <button[^>]*data-place-act="open-consciousness"[^>]*>Consciousness ›</button></p>`));
     assert.doesNotMatch(active, /Lives here: listens/);
     // «A checked kind calls it here at once» stays the rule; the exception under it says Off suspends it, as Paused does.
     assert.match(active, /While consciousness is off, nothing here wakes it\./);
     assert.doesNotMatch(placeSheetBodyHtml(slack), /While consciousness is off/);
-    // Beside it the one way to Start: the door to Dashboard › Consciousness, never a second Start; only while Off.
-    assert.match(active, /data-place-act="open-consciousness"[^>]*>Consciousness ›</);
-    assert.doesNotMatch(active, /data-place-act="start"|>Start</);
+    // One door to the switch, never a second switch; only while a cause holds.
+    assert.equal((active.match(/open-consciousness/g) || []).length, 1);
+    assert.doesNotMatch(active, /data-place-act="start"|>Start<|>Turn on</);
     assert.doesNotMatch(placeSheetBodyHtml(slack), /open-consciousness/);
+    const spent = placeSheetBodyHtml({ ...slack, quiet: { cause: 'allowance', word: 'Waits · allowance spent', note: 'Its allowance…', door: 'costs' } });
+    assert.match(spent, /data-place-act="open-costs"[^>]*>Costs ›</);
+    assert.doesNotMatch(spent, /While consciousness is off/, 'only the switch and Panic suspend the wakes here');
     const silent = placeSheetBodyHtml(off(community));
     assert.match(silent, /While consciousness is off, nothing here wakes it\./);
     assert.doesNotMatch(silent, /these still wake it to read and think/);
     assert.match(silent, /class="place-silent-card"/, 'what Silent blocks is still said, once');
-    assert.doesNotMatch(silent, /class="place-state-note"/);
-    // With the switch on the stored choice says what it does; the host's fact is a strict boolean.
+    assert.match(silent, /class="place-state-note">Consciousness is off/);
+    // With nothing keeping it quiet the stored choice says what it does; the host's cause needs its words.
     assert.match(placeSheetBodyHtml(slack), /Lives here: listens, wakes when its list says so, speaks and acts\./);
     assert.match(placeSheetBodyHtml(community), /Silent: these still wake it to read and think/);
     assert.doesNotMatch(placeSheetBodyHtml(community), /While consciousness is off/);
-    assert.deepEqual([true, 'true', undefined].map((only_hears) => normalizePlace({ place_id: 'x', state: 'active', only_hears }).onlyHears),
-        [true, false, false]);
+    assert.equal(normalizePlace({ place_id: 'x', state: 'active', quiet: { cause: 'off' } }).quiet, null);
+    assert.equal(normalizePlace({ place_id: 'x', state: 'active', quiet: { cause: 'off', word: 'w', note: 'n', door: 'consciousness' } }).quiet.word, 'w');
+});
+
+test('with no kind checked the sheet promises neither a wake nor silence: Active\'s note and the list\'s own line', () => {
+    // «Lives here: listens, wakes…» and «these still wake it» stood over an empty list. No event then starts a new
+    // conversation at once, yet a conversation that already has live work still wakes its author (place_intake).
+    const none = (place) => ({ ...place, wakes: [] });
+    const active = placeSheetBodyHtml(none(slack));
+    assert.match(active, /<p class="place-state-note">Lives here: listens, speaks and acts\.<\/p>/);
+    assert.doesNotMatch(active, /wakes when its list says so/);
+    // The setting is said once, in the list's own line, never repeated in the note above it.
+    assert.equal(active.match(/[Nn]o (wake )?kind is checked/g)?.length, 1, active);
+    assert.match(active, /No kind is checked: no event starts a new conversation here at once\. An ongoing conversation can still wake it\./);
+    assert.match(active, /Everything else here it sees at its next own wake and decides what to read\./);
+    assert.doesNotMatch(active, /no event here calls it|nothing here wakes it|Nothing is checked/, 'no blanket promise of silence');
+    assert.match(active, /A checked kind calls it here at once/, 'the rule and its checkboxes stay where the owner changes them');
+    const silent = placeSheetBodyHtml(none(community));
+    assert.match(silent, /No kind is checked: no event starts a new conversation here at once\. An ongoing conversation can still wake it\./);
+    assert.doesNotMatch(silent, /these still wake it to read and think/, 'there is no «these» to wake it');
+    assert.match(silent, /class="place-silent-card"/, 'what Silent blocks is still said');
+    // Paused and Off name their own cause once; a checked kind returns the stored words.
+    const paused = placeSheetBodyHtml(none(mail));
+    assert.match(paused, /While this place is Paused, nothing here wakes it\./);
+    assert.doesNotMatch(paused, /No kind is checked/);
+    const off = placeSheetBodyHtml({ ...none(slack), quiet: { cause: 'off', word: 'Hears only · consciousness off', note: 'Consciousness is off: it only hears here, and nothing here wakes it until you turn it on.', door: 'consciousness' } });
+    assert.match(off, /While consciousness is off, nothing here wakes it\./);
+    assert.doesNotMatch(off, /No kind is checked|Lives here/);
+    assert.doesNotMatch(placeSheetBodyHtml(slack), /No kind is checked/);
+    assert.match(placeSheetBodyHtml({ ...slack, wakes: [{ fact: 'from_bot', author: 'owner' }] }), /wakes when its list says so/);
 });
 
 test('Silent shows the host\'s card: the note and, verbatim, what it blocks and what it cannot', () => {
@@ -577,8 +734,45 @@ test('the attention vocabulary comes from the host when absent and honors a decl
     assert.match(limited, /data-i18n-authored>Words you chose</);
     assert.match(limited, /added by Ouroboros/);
     assert.doesNotMatch(limited, /data-fact="any_message"/);
-    assert.doesNotMatch(placeSheetBodyHtml({ ...slack, facts: [] }), /type="checkbox"/);
+    // An explicit empty declaration offers no missing kind; the saved choice stays visible and removable.
+    const emptied = placeSheetBodyHtml({ ...slack, facts: [] });
+    assert.equal((emptied.match(/type="checkbox"/g) || []).length, slack.wakes.length);
+    assert.equal((emptied.match(/data-place-act="remove-wake"/g) || []).length, slack.wakes.length);
+    assert.doesNotMatch(emptied, /data-place-act="add-wake"/);
+    assert.doesNotMatch(placeSheetBodyHtml({ ...slack, facts: [], wakes: [] }), /type="checkbox"/);
     assert.match(html, /Everything else here it sees at its next own wake and decides what to read\./);
+});
+
+test('a saved kind no declaration lists stays visible and removable; only declared kinds can be added', async (t) => {
+    const { document } = sheetDom(t);
+    // Review item 6: the import collected signal.inbox from a second contribution of the same transport; after the
+    // import is finished this sheet's declaration lists only `mention`. The saved choice stays whole whatever is
+    // declared — shown with its own words, removable — while an undeclared kind is never offered for adding, and
+    // the migration's own legacy_addressed survives every keep/remove still visible and removable.
+    const raw = { ...FIXTURE.places.places[0], revision: 5,
+        wakes: [{ fact: 'legacy_addressed', author: 'migration' }, { fact: 'mention', author: 'connector' },
+            { fact: 'signal.inbox', author: 'connector' }],
+        facts: ['mention'], labels: { 'signal.inbox': 'Inbox item' } };
+    const html = placeSheetBodyHtml(normalizePlace(raw));
+    assert.match(html, /data-place-act="remove-wake" data-fact="signal.inbox" checked/);
+    assert.match(html, /data-place-act="remove-wake" data-fact="legacy_addressed" checked/);
+    assert.match(html, /data-i18n-authored>Inbox item</);
+    assert.doesNotMatch(html, /data-place-act="add-wake"/);
+    const requests = [];
+    const sheet = openPlaceSheet(normalizePlace(raw), { circles: [], update: async (_id, change) => {
+        requests.push(change);
+        return normalizePlace({ ...raw, revision: 6,
+            wakes: (change.wakes || []).map((fact) => ({ fact, author: 'connector' })) });
+    } });
+    t.after(() => sheet.close());
+    const body = document.body.querySelector('[data-place-body]');
+    await click(body, '[data-fact="signal.inbox"]');
+    assert.deepEqual(requests, [{ wakes: ['legacy_addressed', 'mention'], expected_revision: 5 }]);
+    // The repaint after the write: the removed kind is gone, the migration's own kind stays visible and removable.
+    assert.equal(body.querySelector('[data-fact="signal.inbox"]'), null);
+    assert.ok(body.querySelector('[data-fact="legacy_addressed"]'));
+    await click(body, '[data-fact="legacy_addressed"]');
+    assert.deepEqual(requests[1], { wakes: ['mention'], expected_revision: 6 });
 });
 
 test('Silent still wakes for its list and holds what it would say or change; Paused is not woken', () => {
@@ -1040,6 +1234,14 @@ test('a circle\'s alias is named by what it resolves to for a place that inherit
         "Uses Team's model: gpt-6");
     assert.equal(inheritedModelWords(placed('team', '', { value: GLM, layer: 'circle' }), null).placeholder, 'Empty uses the consciousness model',
         'circles not read yet: nothing is claimed for them');
+    // A route on the local runtime is said as that, whatever model name its slot holds: an alias resolved by its
+    // slot's rule, or the consciousness model a place inherits.
+    assert.equal(inheritedModelWords(placed('team', '', { value: ASTRA, layer: 'circle', local: true }), aliased).placeholder,
+        "Uses Team's model: Local model");
+    assert.equal(inheritedModelWords(placed('home', '', { value: ASTRA, layer: 'consciousness', local: true }), [TEAM, HOME]).placeholder,
+        'Uses the consciousness model: Local model');
+    assert.equal(inheritedModelWords(placed('home', '', { value: ASTRA, layer: 'consciousness', local: false }), [TEAM, HOME]).placeholder,
+        'Uses the consciousness model: gpt-6-astra');
 });
 
 test('clearing the field returns the place to inheriting: one write of the empty model, then what it uses now', async (t) => {
@@ -1065,4 +1267,13 @@ test('clearing the field returns the place to inheriting: one write of the empty
     await click(body, '[data-place-act="save-model"]');
     assert.deepEqual(requests[1], { model: GLM, expected_revision: start.revision + 1 });
     assert.match(body.textContent, /Model saved\./);
+});
+
+test('a spent allowance keeps the wake note from promising a wake (review r3)', () => {
+    const note = 'Its allowance for the last 24 hours is spent: nothing here starts a new wake until there is room in it again.';
+    const quiet = { cause: 'allowance', word: 'Waits · allowance spent', note, door: 'costs' };
+    const html = placeSheetBodyHtml({ ...community, quiet });
+    assert.match(html, /While its allowance is spent, nothing here starts a new wake\./);
+    assert.doesNotMatch(html, /these still wake it to read and think/, 'a Silent place no longer promises it wakes to read');
+    assert.match(placeSheetBodyHtml(community), /these still wake it to read and think/, 'with room it still does');
 });

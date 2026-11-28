@@ -1,4 +1,4 @@
-"""Pure usage and terminal-state projections for delegated-run custody."""
+"""Usage and terminal-state projections for delegated runs and review seats."""
 
 from __future__ import annotations
 
@@ -7,19 +7,22 @@ import logging
 import pathlib
 import time
 from contextlib import contextmanager
-from typing import Any, Dict, Literal, Optional, Tuple
-
-try:  # Python 3.11+
-    from typing import NotRequired, TypedDict  # type: ignore[attr-defined]
-except ImportError:  # pragma: no cover - CI supports Python 3.10.
-    from typing_extensions import NotRequired, TypedDict  # type: ignore[assignment]
+# Standard library only: scripts/safe_test.py imports this chain without site-packages.
+from typing import Any, Dict, Literal, Optional, Tuple, TypedDict
 
 from ouroboros._usage_response import provider_cost_value
 
 log = logging.getLogger(__name__)
 
 
-class CostCustody(TypedDict):
+class _CostCustodyRequired(TypedDict):
+    status: Literal["available", "unavailable"]
+    open_run_ids: list[str]
+    unrecorded_run_ids: list[str]
+    pending_invocation_ids: list[str]
+
+
+class CostCustody(_CostCustodyRequired, total=False):
     """Execution coverage for the amount's scope; never another monetary store.
 
     ``unrecorded_run_ids`` names every run without a matching receipt. Its subset
@@ -28,11 +31,7 @@ class CostCustody(TypedDict):
     Records written before that field lack it; absence keeps their earlier reading.
     """
 
-    status: Literal["available", "unavailable"]
-    open_run_ids: list[str]
-    unrecorded_run_ids: list[str]
-    closed_unrecorded_run_ids: NotRequired[list[str]]
-    pending_invocation_ids: list[str]
+    closed_unrecorded_run_ids: list[str]
 
 
 def unavailable_cost_custody() -> CostCustody:
@@ -41,24 +40,139 @@ def unavailable_cost_custody() -> CostCustody:
             "pending_invocation_ids": []}
 
 
-@contextmanager
-def project_retirement_lock(drive_root: Any, project_id: str):
-    """Cross-process lock for one project's settlement/retirement decision."""
-    from ouroboros.platform_layer import (
-        acquire_exclusive_file_lock, release_exclusive_file_lock,
-    )
+def _project_lock_path(drive_root, project_id, engine):
+    from ouroboros.execution_domain import registration_engine
 
-    digest = hashlib.sha256(str(project_id or "").encode("utf-8")).hexdigest()[:24]
-    lock_path = pathlib.Path(drive_root) / "state" / "delegate_project_retirements" / f"{digest}.lock"
-    fd = acquire_exclusive_file_lock(
-        lock_path, timeout_sec=20.0, stale_sec=120.0, owner_aware_stale=True,
-    )
-    if fd is None:
-        raise TimeoutError("project retirement lock is unavailable")
+    route, _store = registration_engine(engine)
+    key = str(project_id or "")
+    if route is not None:
+        key = f"{route}\0{key}"
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
+    return pathlib.Path(drive_root) / "state" / "delegate_project_retirements" / f"{digest}.lock"
+
+
+def _take_project_lock(path, timeout, **facts):
+    """``facts``: ``metadata`` (the holder's stamp, its ``pid=`` first) and ``outcome`` (why none was taken)."""
+    from ouroboros.platform_layer import acquire_exclusive_file_lock
+
+    return acquire_exclusive_file_lock(path, timeout_sec=timeout, stale_sec=120.0, owner_aware_stale=True, **facts)
+
+
+class LockRefused(OSError):
+    """A registration lock the system refused (no contention): nothing ran under it, and it is never busy."""
+
+
+def _operation(frame) -> str:
+    """The function that entered the lock, past ``contextlib``'s frames and the typed-entry helper
+    (``delegate_workspace_hold.acquired``): the holder's name when none is given."""
+    while frame is not None and (frame.f_code.co_filename.endswith("contextlib.py")
+                                 or frame.f_code.co_name == "acquired"):
+        frame = frame.f_back
+    return frame.f_code.co_name if frame is not None else "unnamed"
+
+
+def _holder(lock_path) -> str:
+    """Who holds ``lock_path`` as its stamp says (``op=`` and ``pid=``), "" when it says nothing readable."""
+    try:
+        fields = dict(field.split("=", 1) for field in lock_path.read_text("utf-8", "replace").split() if "=" in field)
+    except OSError:
+        return ""
+    return " ".join(f"{key} {fields[key]}" for key in ("op", "pid") if fields.get(key))
+
+
+def _require_project_lock(path, timeout, *, purpose, **facts):
+    """Normalize just acquisition, including OS errors before the platform helper can report its outcome."""
+    outcome: Dict[str, Any] = {}
+    try:
+        fd = _take_project_lock(path, timeout, outcome=outcome, **facts)
+    except OSError as exc:
+        raise LockRefused(exc.errno or 0, f"{purpose} lock could not be taken: {exc.strerror or str(exc)}") from exc
+    if fd is not None:
+        return fd
+    reason = outcome.get("reason") or "unknown"
+    if reason != "contention":
+        raise LockRefused(outcome.get("errno") or 0, f"{purpose} lock could not be taken: {reason}")
+    holder = _holder(path)
+    raise TimeoutError(f"{purpose} lock is unavailable" + (f" (held by {holder})" if holder else ""))
+
+
+@contextmanager
+def project_retirement_lock(drive_root: Any, project_id: str, *, engine=None, timeout_sec=20.0, operation=""):
+    """Cross-process lock for one project's settlement/retirement decision. Its file names the operation holding it
+    (``operation``, else the function that entered it), so a busy refusal names its holder; only contention is busy
+    (``TimeoutError``); a lock the system refuses is ``LockRefused``, never a busy registration."""
+    import os
+    import sys
+
+    from ouroboros.platform_layer import release_exclusive_file_lock
+
+    lock_path = _project_lock_path(drive_root, project_id, engine)
+    name = "".join(ch if ch.isalnum() or ch in "_-." else "_" for ch in (operation or _operation(sys._getframe(1))))
+    fd = _require_project_lock(lock_path, timeout_sec, purpose="project retirement",
+                               metadata=f"pid={os.getpid()} ts={time.time()} op={name}\n")
     try:
         yield
     finally:
         release_exclusive_file_lock(lock_path, fd)
+
+
+def _preparation_store(engine):
+    from ouroboros.execution_domain import registration_engine
+
+    store = registration_engine(engine)[1]
+    return hashlib.sha256(store.encode("utf-8")).hexdigest()[:24] if store else "unbound"
+
+
+@contextmanager
+def project_preparation(drive, project_id, engine, invocation_id):
+    """A process-held use, installed while the project lock (or, for the start creating the registration, the
+    route's workspace lock that its retirers also read it under) is held; it is not a START. Each preparation owns its
+    own mark (a nonce beside the start's digest): two of one start never release each other's."""
+    import uuid
+
+    from ouroboros.platform_layer import release_exclusive_file_lock
+
+    folder = _project_lock_path(drive, project_id, engine).with_suffix(".preparing")
+    token = hashlib.sha256(invocation_id.encode("utf-8")).hexdigest()[:24]
+    path = folder / f"{_preparation_store(engine)}-{token}-{uuid.uuid4().hex[:16]}.lock"
+    fd = _require_project_lock(path, 0, purpose="registration preparation")
+    try:
+        yield
+    finally:
+        release_exclusive_file_lock(path, fd)
+        # Remove an empty bucket under both locks that admit entries (project, then workspace; busy: left).
+        from ouroboros.delegate_workspace_hold import FOLDER
+
+        try:
+            with (project_retirement_lock(drive, project_id, engine=engine, timeout_sec=0),
+                  project_retirement_lock(drive, FOLDER, engine=engine, timeout_sec=0)):
+                folder.rmdir()
+        except OSError:
+            pass
+
+
+def project_preparing(drive, project_id, engine):
+    """Called under the project and workspace locks. A live or unreadable holder keeps only this registration."""
+    from ouroboros.platform_layer import release_exclusive_file_lock
+
+    folder = _project_lock_path(drive, project_id, engine).with_suffix(".preparing")
+    store = _preparation_store(engine)
+    try:
+        paths = tuple(folder.iterdir())
+    except FileNotFoundError:
+        return False
+    for path in paths:
+        if path.suffix != ".lock" or (store != "unbound" and path.name.split("-", 1)[0] not in (store, "unbound")):
+            continue
+        fd = _take_project_lock(path, 0)  # acquire after the preparer released or was proven dead
+        if fd is None:
+            return True
+        release_exclusive_file_lock(path, fd)
+    try:
+        folder.rmdir()
+    except OSError:
+        pass
+    return False
 
 
 def summary_of(detail: Dict[str, Any]) -> Dict[str, Any]:
@@ -184,11 +298,14 @@ def cost_coverage(snapshot, txn, root) -> dict:
     be collected and stays unrecorded only.
     """
     from ouroboros.delegate_custody import TERMINAL_STATES
+    from ouroboros.execution_domain import is_peer_ref
 
     root = pathlib.Path(root).resolve()
     ledger_roots = {"": root}
     missing = set()
     for rid, entry in sorted(snapshot["runs"].items()):
+        if is_peer_ref(entry.engine_ref):
+            continue  # paid and booked on the receiving Ouroboros, never on the sender's ledger or caps
         address = str(entry.ledger_root or "")
         if address not in ledger_roots:
             ledger_roots[address] = pathlib.Path(address).resolve()
@@ -202,11 +319,14 @@ def cost_coverage(snapshot, txn, root) -> dict:
     return {**snapshot, "unrecorded": missing,
             "closed_unrecorded": {rid for rid in missing if snapshot["runs"][rid].settled},
             "open": {rid for rid, entry in snapshot["runs"].items()
-                     if not entry.settled and entry.terminal_state not in TERMINAL_STATES}}
+                     if not is_peer_ref(entry.engine_ref)
+                     and not entry.settled and entry.terminal_state not in TERMINAL_STATES}}
 
 
 def with_cost_coverage(summary, joined, *, task_id="", root_task_id=""):
     """Project the already joined facts onto one bucket without rereading receipts."""
+    from ouroboros.execution_domain import is_peer_ref
+
     def selected(task, tree):
         return (not task_id or task == task_id) and (not root_task_id or (tree or task) == root_task_id)
 
@@ -216,7 +336,8 @@ def with_cost_coverage(summary, joined, *, task_id="", root_task_id=""):
         "unrecorded_run_ids": sorted(runs & joined["unrecorded"]),
         "closed_unrecorded_run_ids": sorted(runs & joined["closed_unrecorded"]),
         "pending_invocation_ids": sorted({str(p["invocation_id"]) for p in joined["pending"]
-                                          if selected(p.get("task_id"), p.get("root_task_id"))}),
+                                          if not is_peer_ref(p.get("engine_ref"))
+                                          and selected(p.get("task_id"), p.get("root_task_id"))}),
     }
     result = {**summary, "cost_custody": coverage}
     if cost_coverage_open(result):
@@ -282,51 +403,232 @@ def observe_session_usage(observer: Any, usage: Dict[str, Any]) -> None:
             observe_review_usage(observer, part)
 
 
-def observe_review_usage(observer: Any, usage: Optional[Dict[str, Any]]) -> None:
-    """Hand one row per ledger attempt to the reviewer usage observer."""
+def observe_review_usage(
+    observer: Any, usage: Optional[Dict[str, Any]], *, known: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Optional[Dict[str, Any]]]:
+    """Hand one row per physical send to the reviewer usage observer.
+
+    An earlier attempt a later reply names is its own ledger fact, so its event states only
+    what its own receipt holds, route and price alike, never the reply's: the seat's
+    already-recorded fact when ``known`` carries one (``ReviewAttemptCosts._observed``),
+    otherwise the ledger row read through the same indexed ``_review_attempt_rows`` the seat
+    projects. The read is returned, so that projection reuses it instead of repeating it and
+    keeps every id for custody and pricing. A receipt read as a hold that never left the
+    host (``_proven_unsent``) presents no send. A single ordinary exact receipt keeps the
+    zero-read path — an empty earlier set never opens the store — and an unread receipt
+    stays unpriced rather than stating an unknown this module did not observe; its route
+    is stated absent (``_receipt_route``), never borrowed.
+    """
     if observer is None:
-        return
+        return {}
     row = dict(usage or {})
     attempt_ids = [str(value) for value in (row.get("ledger_attempt_ids") or []) if value]
-    for attempt_id in attempt_ids[:-1]:
+    earlier_ids = attempt_ids[:-1]
+    recorded = known or {}
+    receipts = {**{key: recorded[key] for key in earlier_ids if recorded.get(key)},
+                **_review_attempt_rows([key for key in earlier_ids if not recorded.get(key)])}
+    for attempt_id in earlier_ids:
+        receipt = receipts.get(attempt_id)
+        if receipt is not None and _proven_unsent(receipt):
+            continue
         observer({
-            "resolved_model": row.get("resolved_model"), "provider": row.get("provider"),
-            "ledger_attempt_ids": [attempt_id],
+            **_receipt_route(receipt), "ledger_attempt_ids": [attempt_id],
+            **({} if receipt is None else _settled_receipt_price(receipt)),
         })
     if attempt_ids:
         row["ledger_attempt_ids"] = attempt_ids[-1:]
     observer(row)
+    return receipts
 
 
-def observe_failed_review_send(observer: Any, exc: BaseException) -> None:
-    """Rows for every physically dispatched attempt behind a failed reviewer send."""
+def _review_attempt_rows(attempt_ids: list[str]) -> Dict[str, Optional[Dict[str, Any]]]:
+    """Read only these physical ids in the current review's billing scope."""
     from ouroboros import usage_store
-    from ouroboros.usage_accounting import POSITIVE_PHYSICAL_ATTEMPT_STATES, _drive_root, current_usage_scope
+    from ouroboros.usage_accounting import _drive_root, current_usage_scope
+
+    if attempt_ids:
+        try:
+            scope = current_usage_scope()
+            with usage_store.read(_drive_root(getattr(scope, "drive_root", None)), allow_stale=True) as txn:
+                return {attempt_id: txn.attempt(attempt_id) for attempt_id in attempt_ids}
+        except Exception:
+            log.debug("failed to resolve review attempt states", exc_info=True)
+    return dict.fromkeys(attempt_ids)
+
+
+def _receipt_cash(row: Dict[str, Any]) -> Any:
+    """A settled receipt row's price, in either shape this module holds one.
+
+    A row read from the ledger carries the ledger's own private column; the fact
+    ``ReviewAttemptCosts.observe`` already accounted from an ordinary exact receipt
+    carries the same amount under the usage projection's own name, so no store-shaped
+    row is fabricated here just to borrow the ledger's spelling.
+    """
+    return row.get("cost_usd") if "cost_usd" in row else row.get("cost")
+
+
+def _receipt_route(receipt: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """The route one attempt's own receipt names, in the usage projection's vocabulary.
+
+    A ledger row names its model ``model``; the fact ``ReviewAttemptCosts.observe`` accounted
+    keeps its reply's own ``resolved_model``. Both keys are always stated, and ``None`` is
+    this attempt's route explicitly absent (an unread receipt names none): the usage emitter
+    keeps that unknown instead of the seat's configured model, the reply's route or another
+    attempt's.
+    """
+    row = receipt or {}
+    model = row.get("model") if "model" in row else row.get("resolved_model")
+    return {"resolved_model": str(model) if model else None,
+            "provider": str(row["provider"]) if row.get("provider") else None}
+
+
+def _unsent_states() -> frozenset:
+    """The ledger's own states of a hold that never left the host (reserved, released)."""
+    from ouroboros.usage_accounting import PHYSICAL_ATTEMPT_STATES, POSITIVE_PHYSICAL_ATTEMPT_STATES
+
+    return PHYSICAL_ATTEMPT_STATES - POSITIVE_PHYSICAL_ATTEMPT_STATES
+
+
+def _proven_unsent(receipt: Dict[str, Any]) -> bool:
+    """A read receipt in one of those states: its id stays in custody, no send is presented."""
+    return receipt.get("state") in _unsent_states()
+
+
+def _settled_receipt_price(receipt: Dict[str, Any]) -> Dict[str, Any]:
+    """One read receipt row's price, in the usage projection's own vocabulary.
+
+    Shared by a prior physical attempt's event and a failed send's event, so the two
+    lanes cannot fork: a settled row states its exact cash (a reported zero included),
+    any other read state states an explicit unknown, and an estimate keeps its mark.
+    """
+    cash = provider_cost_value(_receipt_cash(receipt)) if receipt.get("state") == "settled" else None
+    return {"cost": cash,
+            "cost_final": cash is not None and receipt.get("cost_final") is True
+            and receipt.get("cost_partial") is not True,
+            "cost_estimated": cash is not None and _review_receipt_estimated(receipt)}
+
+
+def _review_receipt_estimated(row: Dict[str, Any]) -> bool:
+    """For a priced row, keep an exact subtotal distinct from an estimate."""
+    return row.get("cost_final") is not True and not (
+        row.get("cost_partial") is True and row.get("cost_estimated") is False)
+
+
+def observe_failed_review_send(observer: Any, exc: BaseException) -> Dict[str, Optional[Dict[str, Any]]]:
+    """Emit the failed send's physical events; share the same read with its seat's money projection."""
+    from ouroboros._usage_response import UnusableReplyError
+    from ouroboros.usage_accounting import PHYSICAL_ATTEMPT_STATES, POSITIVE_PHYSICAL_ATTEMPT_STATES
 
     capture = getattr(exc, "physical_attempt_capture", None)
-    attempt_ids = [str(value) for value in (getattr(exc, "ledger_attempt_ids", None) or []) if value]
+    attempt_ids = dict.fromkeys(str(value) for ids in (
+        getattr(exc, "ledger_attempt_ids", None),
+        exc.usage.get("ledger_attempt_ids") if isinstance(exc, UnusableReplyError) else None,
+    ) for value in ids or () if value)
     capture_id = str(getattr(capture, "attempt_id", "") or "")
-    if capture_id and capture_id not in attempt_ids:
-        attempt_ids.append(capture_id)
-    rows: Dict[str, Dict[str, Any]] = {}
-    try:
-        scope = current_usage_scope()
-        root = _drive_root(getattr(scope, "drive_root", None))
-        with usage_store.read(root) as txn:  # one PK lookup per attempt id
-            found = {attempt_id: txn.attempt(attempt_id) for attempt_id in attempt_ids}
-        rows = {attempt_id: row for attempt_id, row in found.items() if row is not None}
-    except Exception:
-        log.debug("failed to resolve review attempt states", exc_info=True)
+    if capture_id:
+        attempt_ids[capture_id] = None
+    rows = _review_attempt_rows(list(attempt_ids))
     capture_state = str(getattr(capture, "state", "") or "")
-    for attempt_id in attempt_ids:
-        row = rows.get(attempt_id, {})
+    any_read = any(row is not None for row in rows.values())
+    for attempt_id, receipt in rows.items():
+        row = receipt or {}
         state = str(row.get("state") or (capture_state if attempt_id == capture_id else ""))
         if state not in POSITIVE_PHYSICAL_ATTEMPT_STATES and not (
-            not rows and attempt_id != capture_id
+            not any_read and attempt_id != capture_id
         ):
             continue
-        observe_review_usage(observer, {
-            "resolved_model": str(row.get("model") or getattr(capture, "model", "") or ""),
-            "provider": str(row.get("provider") or getattr(capture, "provider", "") or ""),
-            "ledger_attempt_ids": [attempt_id],
-        })
+        if attempt_id == capture_id:  # share this exact route with its event and seat, never with another id
+            row = rows[attempt_id] = {**row, "state": state, **{
+                key: row.get(key) or getattr(capture, key, None) for key in ("model", "provider")}}
+        usage = {**_receipt_route(row), "ledger_attempt_ids": [attempt_id]}
+        if receipt is not None:
+            usage.update(_settled_receipt_price(receipt))
+        observe_review_usage(observer, usage)
+    # Preserve the physical fact, but never infer money from an unread row.
+    if capture_state in PHYSICAL_ATTEMPT_STATES and capture_id and rows[capture_id] is None:
+        rows[capture_id] = {"state": capture_state}
+    return rows
+
+
+class ReviewAttemptCosts:
+    """Project an API review seat's settled spend once per physical id, not once per answer."""
+
+    def __init__(self) -> None:
+        self._observed: Dict[str, Optional[Dict[str, Any]]] = {}
+        self._unread: dict[str, None] = {}
+        self._returned_reply = False
+        self._last_failed_route: Optional[Dict[str, Any]] = None
+
+    def observe(self, usage: Optional[Dict[str, Any]], observer: Any) -> None:
+        from ouroboros.usage_accounting import last_physical_attempt_capture
+
+        self._returned_reply = True
+        self._last_failed_route = None  # a subsequent returned reply supersedes an earlier transport failure
+        reply = usage or {}
+        ids = [str(value) for value in reply.get("ledger_attempt_ids") or () if value]
+        for attempt_id in ids:
+            if attempt_id not in self._observed:
+                self._observed[attempt_id] = None
+                self._unread[attempt_id] = None
+        capture = last_physical_attempt_capture()
+        # Exact ordinary receipts already pass through settle_attempt. Read back only prices not
+        # accounted for by that receipt (internal resends, nonfinal and unreadable settlement);
+        # the accounted fact stays in this module's own row vocabulary, not the store's, and
+        # keeps the route its own reply stated for an event a later reply may ask of it.
+        if (ids and capture is not None and capture.attempt_id == ids[-1] and capture.state == "settled"
+                and reply.get("cost_final") is True and not any(reply.get(key) for key in (
+                    "cost_partial", "cost_estimated", "cost_invalid"))
+                and (cash := provider_cost_value(reply.get("cost"))) is not None):
+            self._observed[ids[-1]] = {"state": "settled", "cost": cash, "cost_final": True, **{
+                key: reply[key] for key in ("resolved_model", "provider") if reply.get(key)}}
+            self._unread.pop(ids[-1], None)
+        # The events below price the earlier attempts from what this seat already recorded
+        # or read once; the projection shares that same result instead of repeating it.
+        for attempt_id, receipt in observe_review_usage(observer, usage, known=self._observed).items():
+            self._observed[attempt_id] = receipt
+            self._unread.pop(attempt_id, None)
+
+    def failed(self, rows: Optional[Dict[str, Optional[Dict[str, Any]]]]) -> None:
+        from ouroboros.usage_accounting import POSITIVE_PHYSICAL_ATTEMPT_STATES
+
+        for attempt_id, row in (rows or {}).items():
+            self._unread.pop(attempt_id, None)
+            if row is not None or not self._observed.get(attempt_id):
+                self._observed[attempt_id] = row
+            if row and row.get("state") in POSITIVE_PHYSICAL_ATTEMPT_STATES:
+                self._last_failed_route = _receipt_route(row)
+
+    def project(self, usage: Dict[str, Any], *, failed: bool = False) -> Dict[str, Any]:
+        from ouroboros._usage_money import amount, exact_money
+        from ouroboros.usage_accounting import POSITIVE_PHYSICAL_ATTEMPT_STATES
+
+        if not self._observed:
+            return usage  # uninstrumented legacy replies keep their existing usage grammar
+        self._observed.update(_review_attempt_rows(list(self._unread)))
+        self._unread.clear()
+        amounts = []
+        states = set()
+        partial = estimated = False
+        for row in (receipt or {} for receipt in self._observed.values()):
+            state = row.get("state")
+            states.add(state)
+            if state == "released":
+                continue
+            cash = amount(_receipt_cash(row)) if state == "settled" else None
+            partial |= cash is None or row.get("cost_partial") is True
+            if cash is not None:
+                amounts.append(cash)
+                estimated |= _review_receipt_estimated(row)
+        with exact_money():
+            subtotal = float(sum(amounts)) if amounts else None
+        projected = dict(usage)
+        projected.pop("cost_invalid", None)  # the ledger, not the last reply's price, is the projection's source
+        projected.update(ledger_attempt_ids=list(self._observed), cost=subtotal, cost_partial=partial,
+                         cost_estimated=estimated, cost_final=subtotal is not None and not (partial or estimated))
+        # Billing IDs can include holds that never left the host. Disambiguate only
+        # those receipts; an ordinary returned reply keeps its existing projection.
+        if states & _unsent_states():
+            projected["physical_dispatch_observed"] = self._returned_reply or bool(states & POSITIVE_PHYSICAL_ATTEMPT_STATES)
+        if failed and self._last_failed_route is not None:
+            projected.update(self._last_failed_route, physical_dispatch_observed=True)
+        return projected

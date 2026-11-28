@@ -1,4 +1,4 @@
-"""Settings › Tools and Settings › Models in a browser (docs/DESIGN.md "Settings"; web/modules/mcp_settings.js,
+"""Extensions › MCP servers and Settings › Models in a browser (docs/DESIGN.md "Settings"; web/modules/mcp_settings.js,
 model_roles.js, settings_local_model.js).
 
 Both lists and their editors are opened by path at the owner's window (1087 x 740) and at a phone's (320 x 640), dark
@@ -12,6 +12,7 @@ The settings server is this file's own fake, shaped like the server's answer: it
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 
@@ -20,6 +21,7 @@ import pytest
 from tests import test_subscription_setup_browser as setup_browser
 from tests.settings_browser_helpers import (
     HOME, commit_row, go_back, open_entry, open_settings, press_editor_save, search_settings, setting_row, settings_page, top_path)
+from tests.settings_section_helpers import header_back, lead_name, show_card, show_page
 
 subscription_ui = setup_browser.subscription_ui
 pytestmark = [pytest.mark.ui_browser]
@@ -66,7 +68,7 @@ class FakeSettings:
             "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {}, "OUROBOROS_PROCESSING_PREFERENCE": "",
             "OUROBOROS_WEBSEARCH_BACKEND": "auto", "OUROBOROS_WEBSEARCH_MODEL": "", "OUROBOROS_CONTEXT_MODE": "max",
             "OUROBOROS_IMAGE_INPUT_MODE": "auto", "OUROBOROS_PROMPT_CACHE_TTL": "1h", "OUROBOROS_MODEL_MAX_CONCURRENCY": 3,
-            "OUROBOROS_MODEL_SLOT_MAX_WAIT_SEC": 180, "OPENAI_API_KEY": "***set***", "ANTHROPIC_API_KEY": "***set***", "OPENROUTER_API_KEY": "***set***",
+            "OPENAI_API_KEY": "***set***", "ANTHROPIC_API_KEY": "***set***", "OPENROUTER_API_KEY": "***set***",
             "LOCAL_MODEL_SOURCE": "bartowski/Llama-3.3-70B-Instruct-GGUF", "LOCAL_MODEL_FILENAME": "Llama-3.3-70B-Instruct-Q4_K_M.gguf",
             "LOCAL_MODEL_PORT": 8766, "LOCAL_MODEL_N_GPU_LAYERS": -1, "LOCAL_MODEL_CONTEXT_LENGTH": 16384, "LOCAL_MODEL_CHAT_FORMAT": "",
             **values,
@@ -152,7 +154,7 @@ def _settled(page, path):
     """The page at `path` has drawn its body and holds no write in flight."""
     level = settings_page(page, path)
     level.locator(".settings-page-body > *").first.wait_for(state="visible")
-    page.wait_for_function("() => !document.querySelector('#page-settings [aria-busy=\"true\"]')")
+    page.wait_for_function("() => !document.querySelector('.page.active [aria-busy=\"true\"]')")
     return level
 
 
@@ -183,7 +185,7 @@ def test_both_lists_and_their_editors_fit_the_window_without_sideways_scroll(sub
         level = _settled(page, path)
         level.locator(ready).first.wait_for(state="visible")
         if path == "tools":
-            page.wait_for_function("() => /tools · listed/.test(document.querySelector('#page-settings [data-entry-id=slack]')?.textContent || '')")
+            page.wait_for_function("() => /tools · listed/.test(document.querySelector('.page.active [data-entry-id=slack]')?.textContent || '')")
         if path == "models":
             page.wait_for_function("() => document.querySelector('#page-settings [data-setting-row=\"models:light\"] [data-row-value]')?.textContent")
         fits = level.evaluate(FITS)
@@ -201,11 +203,13 @@ def test_both_lists_and_their_editors_fit_the_window_without_sideways_scroll(sub
 @pytest.mark.parametrize("width,height", SIZES)
 def test_tools_from_the_home_a_switch_writes_one_entry_and_a_stale_list_is_refused(subscription_ui, width, height):
     page, server = _page(subscription_ui, width, height)
-    page.locator(f'{HOME} [data-settings-open="tools"]').click()
+    # MCP servers is a page of Extensions: Settings' one door leads there, and the list's row opens it.
+    page.locator(f'{HOME} [data-settings-open="page:skills"]').click()
+    page.locator('#page-skills [data-extensions-open="tools"]').click()
     level = _settled(page, "tools")
     slack = level.locator('[data-entry-id="slack"]')
     slack.wait_for(state="visible")
-    page.wait_for_function("() => /38 tools · listed/.test(document.querySelector('#page-settings [data-entry-id=slack]')?.textContent || '')")
+    page.wait_for_function("() => /38 tools · listed/.test(document.querySelector('.page.active [data-entry-id=slack]')?.textContent || '')")
     # The head: the name, the status's words, Sign in because the status asks, the switch. No refresh was started.
     assert "Slack" in slack.inner_text() and "HTTP" in slack.inner_text()
     assert slack.locator("[data-entry-sign-in]").inner_text() == "Sign in"
@@ -216,8 +220,8 @@ def test_tools_from_the_home_a_switch_writes_one_entry_and_a_stale_list_is_refus
 
     # The switch of a saved head: one write of the list with one entry changed and the token of its read.
     level.locator('[data-entry-id="browser"] .ui-switch').click()
-    page.wait_for_function("() => document.querySelector('#page-settings [data-entry-id=browser] [data-entry-switch]')?.checked === true"
-                           " && !document.querySelector('#page-settings [aria-busy=\"true\"]')")
+    page.wait_for_function("() => document.querySelector('.page.active [data-entry-id=browser] [data-entry-switch]')?.checked === true"
+                           " && !document.querySelector('.page.active [aria-busy=\"true\"]')")
     [written] = server.writes()
     assert list(written) == ["MCP_SERVERS"]
     assert [(entry["id"], entry["enabled"]) for entry in written["MCP_SERVERS"]] == [("slack", True), ("github", True), ("browser", True)]
@@ -227,7 +231,7 @@ def test_tools_from_the_home_a_switch_writes_one_entry_and_a_stale_list_is_refus
     # Another device changed the list meanwhile: the write is refused, said, and the list shows what the server holds.
     server.stale_next = True
     level.locator('[data-entry-id="github"] .ui-switch').click()
-    page.wait_for_function("() => /Changed on another device/.test(document.querySelector('#page-settings [data-entry-result]')?.textContent || '')")
+    page.wait_for_function("() => /Changed on another device/.test(document.querySelector('#page-skills [data-entry-result]')?.textContent || '')")
     assert len(server.writes()) == 2, "one attempt, never a silent retry"
     assert level.locator('[data-entry-id="github"] [data-entry-switch]').is_checked(), "its own switch is back at the stored value"
     assert not level.locator('[data-entry-id="slack"] [data-entry-switch]').is_checked(), "the other device's change is shown"
@@ -235,7 +239,7 @@ def test_tools_from_the_home_a_switch_writes_one_entry_and_a_stale_list_is_refus
     # The client's switch is a plain row that acts at once; the fold holds the two waits.
     assert commit_row_quiet(page, "MCP_ENABLED") == ""
     assert server.writes()[-1] == {"MCP_ENABLED": False}
-    page.wait_for_function("() => /All tool servers are off/.test(document.querySelector('#page-settings [data-mcp-global]')?.textContent || '')")
+    page.wait_for_function("() => /All MCP servers are off/.test(document.querySelector('#page-skills [data-mcp-global]')?.textContent || '')")
     level.locator("details[data-settings-fold] > summary").click()
     assert commit_row(page, "MCP_TOOL_TIMEOUT_SEC", 90).startswith("Saved · was 60")
     page.close()
@@ -252,7 +256,7 @@ def commit_row_quiet(page, row_id):
     """Press a switch row that acts now and return its result line once the write settled (nothing, when it landed)."""
     row = setting_row(page, row_id)
     row.locator(".ui-switch").click()
-    page.wait_for_function("id => { const row = document.querySelector(`#page-settings [data-setting-row=\"${id}\"]`);"
+    page.wait_for_function("id => { const row = document.querySelector(`.page.active [data-setting-row=\"${id}\"]`);"
                            " return row && !row.querySelector('[aria-busy=\"true\"]'); }", arg=row_id)
     return row.locator("[data-setting-result]").inner_text().strip()
 
@@ -263,13 +267,19 @@ def test_a_tool_servers_page_saves_its_entry_keeps_typed_text_and_remove_asks_fi
     _settled(page, "tools").locator('[data-entry-id="github"]').wait_for(state="visible")
     editor = open_entry(page, "github")
     assert top_path(page) == "tools/github"
-    assert editor.locator(".settings-page-title").inner_text() == "GitHub"
-    assert editor.locator("[data-settings-back]").inner_text().strip() == "Tools"
+    # The header names the server's page, and its Back leads to the list it was opened from.
+    assert lead_name(page) == "GitHub"
+    back = header_back(page)
+    assert back.is_visible() and back.get_attribute("aria-label") == back.get_attribute("title") == "Back to MCP servers"
+    back.click()
+    settings_page(page, "tools").wait_for(state="visible")
+    assert top_path(page) == "tools", "Back opens the list it names"
+    editor = open_entry(page, "github")
     name = editor.locator('[data-mcp-field="name"]')
     name.fill("GitHub (work)")
     # A status read lands while the form holds typed text: the text stays, and so does the caret.
     page.evaluate("() => window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'tools/github' } }))")
-    page.wait_for_function("() => document.querySelector('#page-settings [data-mcp-field=name]').value === 'GitHub (work)'")
+    page.wait_for_function("() => document.querySelector('#page-skills [data-mcp-field=name]').value === 'GitHub (work)'")
     assert editor.locator("[data-editor-discard]").is_visible()
     assert press_editor_save(page) == "Saved"
     [written] = server.writes()
@@ -281,10 +291,10 @@ def test_a_tool_servers_page_saves_its_entry_keeps_typed_text_and_remove_asks_fi
     editor = settings_page(page, "tools/github")
     editor.locator('[data-mcp-field="transport"]').select_option("stdio")
     editor.locator("[data-editor-save]").click()
-    page.wait_for_function("() => /not used by Local process/.test(document.querySelector('#page-settings [data-editor-result]')?.textContent || '')")
+    page.wait_for_function("() => /not used by Local process/.test(document.querySelector('#page-skills [data-editor-result]')?.textContent || '')")
     assert len(server.writes()) == 1
     editor.locator("[data-editor-discard]").click()
-    page.wait_for_function("() => document.querySelector('#page-settings [data-mcp-field=transport]').value === 'streamable_http'")
+    page.wait_for_function("() => document.querySelector('#page-skills [data-mcp-field=transport]').value === 'streamable_http'")
     # Remove asks first; declining keeps the server, accepting removes it and returns to the list.
     editor.locator("[data-editor-remove]").click()
     dialog = page.locator(".confirm-dialog-backdrop")
@@ -296,7 +306,7 @@ def test_a_tool_servers_page_saves_its_entry_keeps_typed_text_and_remove_asks_fi
     editor.locator("[data-editor-remove]").click()
     dialog.wait_for(state="visible")
     dialog.get_by_role("button", name="Remove").click()
-    page.wait_for_function("() => /Removed GitHub/.test(document.querySelector('#page-settings [data-settings-page=tools] [data-entry-result]')?.textContent || '')")
+    page.wait_for_function("() => /Removed GitHub/.test(document.querySelector('#page-skills [data-settings-page=tools] [data-entry-result]')?.textContent || '')")
     assert top_path(page) == "tools"
     assert [entry["id"] for entry in server.writes()[-1]["MCP_SERVERS"]] == ["slack", "browser"]
     # Add opens an unsaved server; its Save appends it, off, and the list says so.
@@ -305,29 +315,247 @@ def test_a_tool_servers_page_saves_its_entry_keeps_typed_text_and_remove_asks_fi
     new.locator('[data-mcp-field="name"]').fill("Docs")
     new.locator('[data-mcp-field="url"]').fill("https://docs.example.com/mcp")
     new.locator("[data-editor-save]").click()
-    page.wait_for_function("() => /Added Docs/.test(document.querySelector('#page-settings [data-settings-page=tools] [data-entry-result]')?.textContent || '')")
+    page.wait_for_function("() => /Added Docs/.test(document.querySelector('#page-skills [data-settings-page=tools] [data-entry-result]')?.textContent || '')")
     assert [(entry["id"], entry["enabled"]) for entry in server.writes()[-1]["MCP_SERVERS"]] == [("slack", True), ("browser", False), ("docs", False)]
     page.close()
+
+
+@pytest.mark.parametrize("new", [False, True], ids=["existing", "new"])
+@pytest.mark.parametrize("edit_header", [False, True], ids=["address", "header-name"])
+def test_mcp_address_typed_after_save_belongs_to_the_next_save(subscription_ui, new, edit_header):
+    from playwright.sync_api import expect
+
+    first, second = "https://first.example.test/mcp", "https://second.example.test/mcp"
+    existing = {"id": "notes", "name": "Notes", "url": "https://notes.example.test/mcp", "enabled": False}
+    page, server = _page(subscription_ui, MCP_SERVERS=[] if new else [existing])
+    editor = open_settings(page, "tools/new" if new else "tools/notes")
+    if new:
+        editor.locator('[data-mcp-field="name"]').fill("Notes")
+    address = '[data-mcp-field="url"]'
+    editor.locator(address).fill(first)
+    pending = []
+    page.route("**/api/settings", lambda route: pending.append(route) if route.request.method == "POST" else route.fallback())
+    with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/api/settings")):
+        editor.locator("[data-editor-save]").click()
+    editor.locator(address).fill(second)
+    field, start = address, len("https://")
+    if edit_header:
+        editor.locator("[data-mcp-more] > summary").click()
+        editor.locator("[data-mcp-header-add]").click()
+        field, start = '[data-mcp-header-field="name"]', len("X-")
+        editor.locator(field).fill("X-second")
+    editor.locator(field).evaluate("(el, start) => el.setSelectionRange(start, start + 6, 'backward')", start)
+    server.answer(pending.pop())
+
+    saved_page = settings_page(page, "tools/notes")
+    expect(saved_page.locator("[data-editor-result]")).to_contain_text("unsaved")
+    expect(saved_page.locator(address)).to_have_value(second)
+    expect(saved_page.locator("[data-editor-discard]")).to_be_visible()
+    assert len(server.writes()) == 1 and server.values["MCP_SERVERS"][0]["url"] == first
+    current = saved_page.locator(field)
+    expect(current).to_be_focused()
+    assert current.evaluate("el => [el.selectionStart, el.selectionEnd, el.selectionDirection]") == [start, start + 6, "backward"]
+    page.keyboard.insert_text("final")
+    final_url = second if edit_header else second.replace("second", "final")
+    expect(current).to_have_value("X-final" if edit_header else final_url)
+    page.unroute("**/api/settings")
+    assert press_editor_save(page) == "Saved"
+    assert [(row["id"], row["url"]) for row in server.values["MCP_SERVERS"]] == [("notes", final_url)]
+    if edit_header:
+        assert server.values["MCP_SERVERS"][0]["headers"] == {"X-final": ""}
+    assert [held for _, _, held in server.posts] == [{"MCP_SERVERS": f"MCP_SERVERS#{i}"} for i in (0, 1)]
+    page.close()
+
+
+@pytest.mark.parametrize("external", ["neighbour", "same-entry", "masked-value", "overlapping-header", "removed"])
+def test_mcp_draft_after_save_and_another_list_write(subscription_ui, external):
+    from playwright.sync_api import expect
+    from ouroboros.gateway.secret_rows import mask_mcp_servers, rehydrate_mcp_servers
+
+    rows = [dict(id=key, name=key, url=f"https://{key}.example.test") for key in ("notes", "other")]
+    page, server = _page(subscription_ui, MCP_SERVERS=rows)
+    pending = []
+
+    def settings(route):
+        if route.request.method == "POST":
+            if not server.posts:
+                pending.append(route)
+            else:
+                previous = server.values["MCP_SERVERS"]
+                server.answer(route)
+                server.values["MCP_SERVERS"] = rehydrate_mcp_servers(server.values["MCP_SERVERS"], previous)
+            return
+        if server.versions.get("MCP_SERVERS") == 1:
+            # Another writer commits after our receipt but before the first readback.
+            saved = server.values["MCP_SERVERS"] = deepcopy(server.values["MCP_SERVERS"])
+            saved[1]["name"] = "Other updated"
+            if external == "same-entry":
+                saved[0]["name"] = "Notes renamed elsewhere"
+            elif external in ("masked-value", "overlapping-header"):
+                saved[0]["headers"]["X-Mode"] = "external-fixture"
+            elif external == "removed":
+                saved.pop(0)
+            server.versions["MCP_SERVERS"] = 2
+        document = server.document()
+        document["MCP_SERVERS"] = mask_mcp_servers(document["MCP_SERVERS"])
+        route.fulfill(json=document)
+
+    page.route("**/api/settings", settings)
+    editor = open_settings(page, "tools/notes")
+    page.wait_for_load_state("networkidle")
+    editor.locator("[data-mcp-more] > summary").click()
+    editor.locator("[data-mcp-header-add]").click()
+    editor.locator('[data-mcp-header-field="name"]').fill("X-Mode")
+    editor.locator('[data-mcp-header-field="value"]').fill("submitted-fixture")
+    save = editor.locator("[data-editor-save]")
+    with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/api/settings")):
+        save.click()
+    address = editor.locator('[data-mcp-field="url"]')
+    latest = "https://next.example.test"
+    address.fill(latest)
+    if external == "overlapping-header":
+        editor.locator('[data-mcp-header-field="value"]').fill("next-fixture")
+    server.answer(pending.pop())
+    result = editor.locator("[data-editor-result]")
+    expect(result).to_contain_text("latest edits are unsaved")
+    expect(address).to_have_value(latest)
+    expect(save).to_be_enabled()
+    if external in ("same-entry", "overlapping-header", "removed"):
+        expect(result).to_contain_text("could not be confirmed")
+        if external == "overlapping-header":
+            field = editor.locator('[data-mcp-header-field="value"]')
+            show = editor.locator('[data-mcp-header-toggle]')
+            expect(field).to_have_value("next-fixture")
+            expect(field).to_have_attribute("type", "password")
+            expect(show).to_be_disabled()
+            expect(show).to_have_attribute("aria-expanded", "false")
+        save.click()
+        expect(result).to_contain_text("Discard changes")
+        editor.locator("[data-editor-discard]").click()
+        if external == "removed":
+            expect(editor).to_contain_text("no longer on the list")
+        elif external == "same-entry":
+            expect(editor.locator('[data-mcp-field="name"]')).to_have_value("Notes renamed elsewhere")
+        else:
+            expect(address).to_have_value("https://notes.example.test")
+            assert server.values["MCP_SERVERS"][0]["headers"] == {"X-Mode": "external-fixture"}
+        assert len(server.writes()) == 1
+    else:
+        expect(editor.locator('[data-mcp-header-field="value"]')).to_have_value("***set***")
+        assert press_editor_save(page) == "Saved"
+        notes, other = server.values["MCP_SERVERS"]
+        assert notes["url"] == latest and other["name"] == "Other updated"
+        assert notes["headers"] == {"X-Mode": "external-fixture" if external == "masked-value" else "submitted-fixture"}
+        assert server.posts[-1][2] == {"MCP_SERVERS": "MCP_SERVERS#2"}
+    page.close()
+
+
+def test_mcp_header_stored_by_one_save_is_kept_by_the_next(subscription_ui):
+    """One Save stores X-A while X-B is typed; another window then replaces X-A. The next Save keeps X-A's mask."""
+    from playwright.sync_api import expect
+    from ouroboros.gateway.secret_rows import mask_mcp_servers, rehydrate_mcp_servers
+
+    notes = {"id": "notes", "name": "Notes", "url": "https://notes.example.test/mcp",
+             "headers": {"X-A": "stored-a-fixture", "X-B": "stored-b-fixture"}}
+    page, server = _page(subscription_ui, MCP_SERVERS=[notes])
+    pending = []
+
+    def commit(route):
+        previous = server.values["MCP_SERVERS"]
+        server.answer(route)
+        server.values["MCP_SERVERS"] = rehydrate_mcp_servers(server.values["MCP_SERVERS"], previous)
+
+    def settings(route):
+        if route.request.method == "POST":
+            if server.posts or pending:
+                commit(route)
+            else:
+                pending.append(route)  # the first Save waits until the other row is typed
+            return
+        document = server.document()
+        document["MCP_SERVERS"] = mask_mcp_servers(document["MCP_SERVERS"])
+        route.fulfill(json=document)
+
+    page.route("**/api/settings", settings)
+    editor = open_settings(page, "tools/notes")
+    page.wait_for_load_state("networkidle")
+    editor.locator("[data-mcp-more] > summary").click()
+    values = editor.locator('[data-mcp-header-field="value"]')
+    values.nth(0).fill("submitted-a-fixture")
+    with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/api/settings")):
+        editor.locator("[data-editor-save]").click()
+    values.nth(1).fill("next-b-fixture")
+    commit(pending.pop())
+    expect(editor.locator("[data-editor-result]")).to_contain_text("latest edits are unsaved")
+    expect(values.nth(0)).to_have_value("***set***")
+    expect(values.nth(1)).to_have_value("next-b-fixture")
+    expect(values.nth(1)).to_be_focused()
+    assert server.values["MCP_SERVERS"][0]["headers"] == {"X-A": "submitted-a-fixture", "X-B": "stored-b-fixture"}
+
+    server.values["MCP_SERVERS"][0]["headers"]["X-A"] = "other-window-fixture"
+    server.versions["MCP_SERVERS"] += 1
+    save = editor.locator("[data-editor-save]")
+    dialog = page.locator(".confirm-dialog-backdrop")
+    save.click()
+    expect(dialog).to_contain_text("A masked value you edited or removed may have changed elsewhere")
+    dialog.get_by_role("button", name="Cancel").click()
+    expect(values.nth(1)).to_have_value("next-b-fixture")
+    assert len(server.writes()) == 1
+    save.click()
+    dialog.get_by_role("button", name="Save changes", exact=True).click()
+    expect(editor.locator("[data-editor-result]")).to_have_text("Saved")
+    assert len(server.writes()) == 2 and server.posts[-1][2] == {"MCP_SERVERS": "MCP_SERVERS#2"}
+    assert server.writes()[-1]["MCP_SERVERS"][0]["headers"] == {"X-A": "***set***", "X-B": "next-b-fixture"}
+    assert server.values["MCP_SERVERS"][0]["headers"] == {"X-A": "other-window-fixture", "X-B": "next-b-fixture"}
+    page.close()
+
+
+# Who asked for each catalogue read, recorded as it starts: its stack names the module that read (the home's own reads
+# start in settings_home.js), since another page may read the catalogue for itself.
+_RECORD_CATALOGUE_READERS = """() => {
+    const fetch = window.fetch;
+    window.__catalogueReaders = [];
+    window.fetch = (url, init) => {
+        if (String(url).split('?')[0].endsWith('/api/model-catalog')) window.__catalogueReaders.push(String(new Error().stack));
+        return fetch(url, init);
+    };
+}"""
 
 
 @pytest.mark.parametrize("width,height", SIZES)
 def test_models_from_search_a_role_saves_through_its_writer_and_the_context_door_posts_nothing(subscription_ui, width, height):
     page, server = _page(subscription_ui, width, height)
+    # The list with Ouroboros's card (beside a page, the card is the pane its row opens). The list reads its answers when
+    # it comes on screen (settings.js look): Settings shown again after another page reads every one of them, and none
+    # of the home's reads is the catalogue.
+    show_card(page)
+    page.evaluate(_RECORD_CATALOGUE_READERS)
+    show_page(page, "skills")
     subscription_ui["reads"].clear()
-    page.locator(f"{HOME} [data-settings-card]").wait_for(state="visible")
-    assert not [url for url in subscription_ui["reads"] if "/api/model-catalog" in url], "the home reads no catalogue"
+    show_page(page, "settings")
+    for _ in range(200):  # its storage read, one of the answers it reads each time, has reached the server
+        if any(urlparse(url).path == "/api/storage" for url in subscription_ui["reads"]):
+            break
+        page.wait_for_timeout(50)
+    else:
+        raise AssertionError(("the home did not read its answers again", subscription_ui["reads"]))
+    page.wait_for_function("() => document.querySelector('#page-settings [data-settings-open=rules] [data-settings-answer]')?.textContent")
+    readers = page.evaluate("() => window.__catalogueReaders")
+    assert not [stack for stack in readers if "settings_home.js" in stack], ("the home reads no catalogue", readers)
+    subscription_ui["reads"].clear()  # from here a catalogue read is the one Models makes when it is shown
     assert "OUROBOROS_PROMPT_CACHE_TTL" in search_settings(page, "prompt cache")
     page.locator(f'{HOME} [data-settings-result="OUROBOROS_PROMPT_CACHE_TTL"]').click()
     level = _settled(page, "models")
     page.wait_for_function("() => document.querySelector('#page-settings [data-setting-row=\"OUROBOROS_PROMPT_CACHE_TTL\"]')?.closest('details')?.open")
-    assert [url for url in subscription_ui["reads"] if "/api/model-catalog" in url], "the catalogue is read when Models is shown"
+    assert not [url for url in subscription_ui["reads"] if url.endswith("/api/model-catalog")], "navigating to Models does not read every provider"
     # The roles in the picture's order, each with its route.
     page.wait_for_function("() => document.querySelector('#page-settings [data-setting-row=\"models:light\"] [data-row-value]')?.textContent")
     assert level.locator("[data-entry-id]").evaluate_all("rows => rows.map((row) => row.dataset.entryId)") == [
         "main", "fallback/1", "fallback/2", "fallback/3", "light", "vision", "consciousness", "safety", "websearch"]
     assert "gpt-test" in level.locator('[data-entry-id="main"]').inner_text()
     values = level.locator("[data-row-value]").evaluate_all("spans => spans.map((span) => span.textContent)")
-    assert values[:6] == ["gpt-light", "Main model", "Main model", "Light model", "Auto", "Max"]
+    # An empty Safety Supervisor names the route it checks with now (Light's model) and whose it is.
+    assert values[:6] == ["gpt-light", "Main model", "Main model", "gpt-light · as Light", "Auto", "Max"]
 
     # The Context door shows the install's value, leads to Main and writes nothing.
     level.locator('[data-setting-row="models:context"]').click()
@@ -371,24 +599,43 @@ def test_models_from_search_a_role_saves_through_its_writer_and_the_context_door
     page.close()
 
 
+def _open_role(page, role):
+    """A role's page as the owner opens it: from Models, so it lies over that page and its Back leads there (beside
+    the list a first-level page has no Back: the list is its way back, docs/DESIGN.md "Settings")."""
+    open_settings(page, "models")
+    _settled(page, "models").locator(f'[data-entry-id="{role}"]').click()  # the role's row is its door
+    settings_page(page, f"models/role/{role}").wait_for(state="visible")
+    back = header_back(page)
+    assert back.is_visible() and back.get_attribute("aria-label") == "Back to Models"
+    return _settled(page, f"models/role/{role}")
+
+
 def test_a_role_left_with_unsaved_words_comes_back_as_it_was_left_and_a_saved_one_is_read_again(subscription_ui):
-    """Back from an editor with unsaved words puts its page aside: its path opens it again as it was left, and Save
-    then writes those words. Around the typed role the page follows the read: a key saved in Accounts meanwhile is
-    offered. With nothing unsaved the page is let go and shows what is stored the next time."""
+    """Back from an editor with unsaved words puts its page aside: its path opens it again as it was left (from
+    outside Settings too, as a first-level page beside the list), its row in Models does too, and Save then writes
+    those words. Around the typed role the page follows the read: a key saved in Accounts meanwhile is offered. With
+    nothing unsaved the page is let go and shows what is stored the next time."""
     from playwright.sync_api import expect
 
     page, server = _page(subscription_ui, 1087, 740, ANTHROPIC_API_KEY="")
-    open_settings(page, "models/role/vision")
-    editor = _settled(page, "models/role/vision")
+    editor = _open_role(page, "vision")
     editor.locator("[data-editor-save]").wait_for(state="visible")
     assert editor.locator('[data-model-role-source] option[value="api:anthropic"]').count() == 0, "no Anthropic key yet"
     editor.locator("[data-model-role-source]").select_option("api:openai")
     _type_model(editor, "gpt-vision")
     go_back(page)
     assert not server.posts, "leaving wrote nothing"
-    server.values["ANTHROPIC_API_KEY"] = "***set***"  # saved in Accounts and keys while the role waited aside
+    # Its path, asked from outside Settings (a deep link), brings the page back as it was left; another page opened
+    # beside the list puts it aside again.
     open_settings(page, "models/role/vision")
     editor = _settled(page, "models/role/vision")
+    assert editor.locator("[data-model-role-source]").input_value() == "api:openai"
+    assert editor.locator("[data-model-role-model]").input_value() == "gpt-vision"
+    assert editor.locator("[data-editor-discard]").is_visible()
+    open_settings(page, "models")
+    assert not server.posts, "leaving wrote nothing"
+    server.values["ANTHROPIC_API_KEY"] = "***set***"  # saved in Accounts and keys while the role waited aside
+    editor = _open_role(page, "vision")
     expect(editor.locator('[data-model-role-source] option[value="api:anthropic"]')).to_have_count(1)
     assert editor.locator("[data-model-role-source]").input_value() == "api:openai"
     assert editor.locator("[data-model-role-model]").input_value() == "gpt-vision"
@@ -398,8 +645,7 @@ def test_a_role_left_with_unsaved_words_comes_back_as_it_was_left_and_a_saved_on
     # Saved, the page holds nothing of its own: left and opened again, it reads what is stored now.
     go_back(page)
     server.values["OUROBOROS_MODEL_VISION"] = "openai::gpt-other"
-    open_settings(page, "models/role/vision")
-    editor = _settled(page, "models/role/vision")
+    editor = _open_role(page, "vision")
     page.wait_for_function("() => document.querySelector('#page-settings [data-settings-page=\"models/role/vision\"] "
                            "[data-model-role-model]')?.value === 'gpt-other'")
     assert not editor.locator("[data-editor-discard]").is_visible()
@@ -412,15 +658,13 @@ def test_a_kept_role_saves_only_what_was_changed_and_a_model_chosen_elsewhere_me
     from playwright.sync_api import expect
 
     page, server = _page(subscription_ui, 1087, 740, OUROBOROS_MODEL_VISION="openai::gpt-vision-old")
-    open_settings(page, "models/role/vision")
-    editor = _settled(page, "models/role/vision")
+    editor = _open_role(page, "vision")
     expect(editor.locator("[data-model-role-model]")).to_have_value("gpt-vision-old")
     editor.locator(".model-role-details > summary").click()  # processing and window wait behind More
     editor.locator("[data-model-role-processing]").select_option("fast")
     go_back(page)
     server.values["OUROBOROS_MODEL_VISION"] = "openai::gpt-vision-new"  # chosen elsewhere while the page waited aside
-    open_settings(page, "models/role/vision")
-    editor = _settled(page, "models/role/vision")
+    editor = _open_role(page, "vision")
     editor.locator(".model-role-details").evaluate("node => { node.open = true; }")
     assert editor.locator("[data-model-role-processing]").input_value() == "fast", "the typed field stays"
     assert press_editor_save(page).startswith("Saved")
@@ -436,7 +680,8 @@ def test_the_local_model_page_saves_a_row_for_its_own_restart_and_never_offers_a
     open_settings(page, "models")
     _settled(page, "models").locator('[data-setting-row="models:local"]').click()
     level = _settled(page, "models/local")
-    assert level.locator("[data-settings-back]").inner_text().strip() == "Models"
+    back = header_back(page)
+    assert back.is_visible() and back.get_attribute("aria-label") == back.get_attribute("title") == "Back to Models"
     page.wait_for_function("() => /Ready/.test(document.querySelector('#local-model-status')?.textContent || '')")
     assert commit_row(page, "LOCAL_MODEL_CONTEXT_LENGTH", 32768) == "Saved · applies when the local model is restarted · was 16384 · Undo"
     assert server.writes() == [{"LOCAL_MODEL_CONTEXT_LENGTH": 32768}]
@@ -476,3 +721,48 @@ def test_every_role_editor_keeps_vendor_program_inside_open_chooser(subscription
         expect(footer).to_be_hidden()
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     assert not world['posts']
+
+
+# A window a size refusal set, in context_view_facts.window_projection's shape: made up here, no provider was asked.
+REFUSED_WINDOW = {"tokens": 883_899, "kind": "input", "reserve": 65_536, "source": "refusal",
+                  "observed_at": "2026-11-15T12:00:00+00:00", "contradiction": None, "retired_ack": {},
+                  "usable": 883_899, "admitted": 883_899}
+
+
+@pytest.mark.parametrize("width,height", SIZES)
+def test_a_window_a_refusal_set_says_how_its_number_was_known(subscription_ui, width, height):
+    """A role's More: the window a size refusal set says whether the provider stated its number, a local instance
+    counted it exactly before sending, Ouroboros derived it from a refusal that stated none, or an earlier refusal kept
+    no basis; a projection naming none (a server from before bases were kept) claims none. Each opening of the fold
+    reads the route again, the page fits in both themes and nothing is written."""
+    from playwright.sync_api import expect
+
+    shown = {}
+    subscription_ui["backend"]["response_preview"] = lambda query: {
+        "route": {"provider": "claudexor", "model": query["model"][0], "base_url": "", "use_local": False, "options": None},
+        "response_limit": {"max_output_tokens": 0, "status": "unknown", "source": "none", "observed_at": "",
+                           "stale": False, "route_fp": "fixture"},
+        "window": {**REFUSED_WINDOW, **shown}, "window_route": {}, "window_ack": False}
+    page, server = _page(subscription_ui, width, height)
+    open_settings(page, "models/role/main")
+    editor = _settled(page, "models/role/main")
+    fold, note = editor.locator(".model-role-details"), editor.locator("[data-model-context-note]")
+    for basis, words in [(None, "from a refusal, basis unknown"),
+                         ("unrecorded", "from an earlier refusal, basis not recorded"),
+                         ("provider_stated", "stated by the provider in a refusal"),
+                         ("anchored_estimate", "derived from a refusal that stated no number"),
+                         ("exact_local_count", "derived from an exact local count before sending")]:
+        shown.clear()
+        shown.update({"basis": basis} if basis else {})
+        if fold.evaluate("node => node.open"):
+            fold.locator(":scope > summary").click()
+        fold.locator(":scope > summary").click()  # opening it reads the route's window again
+        expect(note).to_have_text(f"Window 884k tokens ({words}) · 884k usable for input")
+        note.scroll_into_view_if_needed()
+        assert editor.evaluate(FITS) == {"page": 0, "doc": 0, "out": []}, (basis, width)
+        setup_browser.capture(page, f"refusal-basis-{basis or 'none'}-{width}x{height}-dark")
+    page.evaluate("theme => window.ouroTheme.set(theme)", "light")  # the longest words, in the other theme
+    assert editor.evaluate(FITS) == {"page": 0, "doc": 0, "out": []}, ("light", width)
+    setup_browser.capture(page, f"refusal-basis-{basis}-{width}x{height}-light")
+    assert not server.posts
+    page.close()

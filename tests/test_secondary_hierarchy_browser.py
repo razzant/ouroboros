@@ -81,21 +81,23 @@ def _ledger(**accounting):
 
 
 COST_CASES = [
-    # width, theme, ledger, status, figure, meta line, {facts in Details}
+    # width, theme, ledger, status, figure, meta line, the quiet "Not counted" line, {facts in Details}. Money beside
+    # a limit is written at the limit's own precision: a whole-dollar limit reads the spend rounded up and what is
+    # left rounded down (docs/DESIGN.md "A limit's card", PR #3369); Details keep cents.
     (390, "light", _ledger(confirmed_usd=58.1, estimated_usd=5.32, reserved_usd=4.3, unresolved_upper_bound_usd=1.25,
                            unknown_unmetered=3, cost_final=False, non_final_rows=2),
-     200, "$63.42 of $200.00", "$136.58 left · up to $1.25 for calls without a known price",
+     200, "$64 of $200", "$136 left", "Not counted: up to $2 in calls without a known price",
      {"Final": "No (2 open)", "Unresolved upper bound": "$1.25", "Calls without a price": "3", "Reserved": "$4.30"}),
-    (1100, "dark", _ledger(), 200, "$63.42 of $200.00", "$136.58 left",
+    (1100, "dark", _ledger(), 200, "$64 of $200", "$136 left", "",
      {"Final": "Yes", "Unresolved upper bound": "$0.00", "Calls without a price": "0", "Reserved": "$0.00"}),
-    (390, "dark", {"error": "Spend records could not be read"}, 500, "Unavailable", "", {}),
+    (390, "dark", {"error": "Spend records could not be read"}, 500, "Unavailable", "", "", {}),
 ]
 
 
-@pytest.mark.parametrize("width,theme,ledger,status,figure,meta,facts", COST_CASES,
+@pytest.mark.parametrize("width,theme,ledger,status,figure,meta,open_line,facts", COST_CASES,
                          ids=["open-phone-light", "closed-window-dark", "unavailable-phone-dark"])
 def test_costs_names_the_known_spend_with_what_is_still_open_before_anything_else(
-        ui, width, theme, ledger, status, figure, meta, facts):
+        ui, width, theme, ledger, status, figure, meta, open_line, facts):
     page = _open(ui, width=width, theme=theme, place="dashboard", tab="costs",
                  routes=[("**/api/cost-breakdown", _json(ledger, status))])
     page.wait_for_function("document.querySelector('#cost-known-limit').textContent !== 'Loading…'")
@@ -109,7 +111,9 @@ def test_costs_names_the_known_spend_with_what_is_still_open_before_anything_els
         const facts = {};
         for (const dt of details.querySelectorAll('dt')) facts[dt.textContent] = dt.nextElementSibling.textContent;
         return {
-            figure: el('#cost-known-limit').textContent.trim(), meta: el('#cost-left').textContent.trim(), facts,
+            figure: ['#cost-spent', '#cost-of'].map((sel) => el(sel).textContent.trim()).filter(Boolean).join(' '),
+            meta: el('#cost-left').textContent.trim(), facts,
+            open: el('#cost-open').hidden ? '' : el('#cost-open').textContent.trim(),
             body: body.classList.contains('dashboard-body') && body.parentElement.classList.contains('dashboard-panel'),
             detailsInCard: card.contains(details) && !details.open,
             lead: top('#cost-known-limit'), metaTop: top('#cost-left'),
@@ -121,7 +125,7 @@ def test_costs_names_the_known_spend_with_what_is_still_open_before_anything_els
             sideways: body.scrollWidth > body.clientWidth + 1,
         };
     }""")
-    assert seen["figure"] == figure and seen["meta"] == meta, seen
+    assert seen["figure"] == figure and seen["meta"] == meta and seen["open"] == open_line, seen
     assert {key: seen["facts"].get(key) for key in facts} == facts, seen["facts"]
     # One tab body is the panel's root and scroller; the open facts are the hero card's own Details, closed.
     assert seen["body"] and (seen["detailsInCard"] or status != 200), seen
@@ -155,7 +159,8 @@ STATE = {"supervisor_ready": True, "active_chat_activities": [], "projects": [],
                                     "tasks_running": 0, "max_tasks": 2, "unknown_unmetered": 0}}
 
 
-@pytest.mark.parametrize("width,theme", [(390, "light"), (1100, "dark")], ids=["phone-light", "window-dark"])
+@pytest.mark.parametrize("width,theme", [(390, "light"), (1100, "dark"), (1500, "dark")],
+                         ids=["phone-light", "window-dark", "wide-window-dark"])
 def test_activity_rows_keep_each_name_whole_and_say_how_long_in_words(ui, width, theme):
     page = _open(ui, width=width, theme=theme, place="dashboard", tab="activity", routes=[
         ("**/api/tasks*", _json(_queue(LONG_TITLES), path="/api/tasks")),
@@ -224,13 +229,24 @@ def _storage():
         "pool": {"count": 0, "bytes": 0, "bytes_complete": True, "kinds": {}, "excluded": []}}}
 
 
-@pytest.mark.parametrize("width,theme", [(390, "light"), (1100, "dark")], ids=["phone-light", "window-dark"])
+@pytest.mark.parametrize("width,theme", [(390, "light"), (1100, "dark"), (1500, "dark")],
+                         ids=["phone-light", "window-dark", "wide-window-dark"])
 def test_temporary_space_keeps_a_groups_name_its_room_on_a_narrow_card(ui, width, theme):
     page = _open(ui, width=width, theme=theme, place="dashboard", tab="storage",
                  routes=[("**/api/storage", _json(_storage(), path="/api/storage"))])
     # The saved groups are one Cleanup decision row (DESIGN "Storage"); their checklist opens only on purpose.
     page.locator("[data-free-saved]").click()
     page.wait_for_selector("[data-free-group]")
+    # The size drops under the name by the Dashboard's own container width (style.css `@container dashboard`), not the
+    # window's: the sidebar takes part of it (498 px of a 1100 px window).
+    content = page.evaluate("""() => {
+        let node = document.querySelector('.storage-free-group');
+        while (node && getComputedStyle(node).containerName !== 'dashboard') node = node.parentElement;
+        const style = getComputedStyle(node);
+        return node.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+    }""")
+    assert content > 0, content
+    assert (content <= 520) == (width < 1200), (width, content)  # the three cases cover both sides of the container rule
     groups = page.evaluate("""() => [...document.querySelectorAll('.storage-free-group')].map((group) => {
         const label = group.querySelector('.storage-free-label'), size = group.querySelector('.storage-free-size');
         const l = label.getBoundingClientRect(), s = size.getBoundingClientRect();
@@ -243,7 +259,7 @@ def test_temporary_space_keeps_a_groups_name_its_room_on_a_narrow_card(ui, width
     evidence = next(group for group in groups if group["qualified"])
     assert evidence["name"] == "Reviewers’ saved files of finished tasks"
     assert evidence["lines"] <= 2, evidence
-    if width < 520:
+    if content <= 520:
         # The name keeps the card's width; the size that carries its qualifier stands under it.
         assert evidence["width"] > 200 and evidence["sizeBelowName"], evidence
         # A plain size stays on the name's line, where sizes are scanned.
@@ -274,7 +290,8 @@ WIDGET_TABS = [
 ]
 
 
-@pytest.mark.parametrize("width,theme", [(390, "light"), (1100, "dark")], ids=["phone-light", "window-dark"])
+@pytest.mark.parametrize("width,theme", [(390, "light"), (1100, "dark"), (1500, "dark")],
+                         ids=["phone-light", "window-dark", "wide-window-dark"])
 def test_widget_heads_keep_the_menu_and_the_move_handle_as_one_visible_quiet_pair(ui, width, theme):
     page = _open(ui, width=width, theme=theme, place="widgets",
                  routes=[("**/api/widgets", _json({"ui_tabs": WIDGET_TABS}, path="/api/widgets"))])

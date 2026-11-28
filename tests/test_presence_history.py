@@ -26,6 +26,8 @@ from ouroboros.gateway.history import make_chat_history_endpoint
 from ouroboros.place_arrivals import reading_key
 from ouroboros.presence_bindings import conversation_key
 from ouroboros.presence_runner import _stable_numeric_id, presence_turn_task_id
+from tests._place_wake_import import legacy_wake_install, wake_declaration
+from tests.conversation_carrier_support import lone_host_world as lone_host_world  # noqa: F401 -- fixture
 
 KEY = conversation_key("chat", "a", "r", "")
 CHAT = _stable_numeric_id("presence-conversation", KEY)
@@ -54,7 +56,7 @@ def body(*records, import_id="imp_test"):
 
 
 @pytest.fixture
-def room(tmp_path, monkeypatch):
+def room(tmp_path, monkeypatch, lone_host_world):  # its Hosts serve alone over tmp_path
     place = p.connect_place(tmp_path, connector="bridge", provider="chat", account_id="a", conversation_id="r",
                             wakes=["mention"])
     monkeypatch.setattr("ouroboros.presence_admission.focus_enabled", lambda _root: True)
@@ -141,6 +143,70 @@ def test_malformed_requests_record_nothing(room, change, field):
     assert response.json()["code"] == "presence_history_invalid" and response.json()["disposition"] == "rejected"
     assert response.json()["field"] == field and "results" not in response.json()
     assert not rows(room.root)
+
+
+def test_history_checks_the_room_before_any_import_or_history_write(tmp_path, monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock, Mock
+
+    from ouroboros import presence_admission, presence_history
+    from ouroboros.gateway.host_service_places import _api_presence_history
+    from ouroboros.presence_bindings import PresenceEndpoint
+
+    ctx = Mock(data_dir=tmp_path)
+    request = Mock(headers={}, json=AsyncMock(return_value={**body(record(1)), "binding_id": "sample"}))
+    request.app.state.host_service_context = ctx
+    admit = Mock(return_value=SimpleNamespace(origin=PresenceEndpoint("chat", "a", "another-room", "")))
+    write = Mock()
+    monkeypatch.setattr(host_service, "_authenticated", AsyncMock(return_value=("bridge", {})))
+    monkeypatch.setattr(host_service, "_bounded_host_read", AsyncMock(side_effect=lambda ctx, read: read()))
+    monkeypatch.setattr(presence_admission, "admit_presence_turn", admit)
+    monkeypatch.setattr(presence_history, "record_history", write)
+
+    refused = asyncio.run(_api_presence_history(request))
+    assert (refused.status_code, json.loads(refused.body)["code"]) == (403, "presence_origin_mismatch")
+    admit.assert_called_once_with(drive_root=tmp_path, authenticated_transport_skill="bridge",
+                                  binding_id="sample", live_event=False, persist_import=False,
+                                  provider="chat", account_id="a", conversation_id="r", thread_id="")
+    write.assert_not_called()
+
+
+@pytest.mark.usefixtures("lone_host_world")
+def test_history_leaves_import_pending_and_retry_of_a_heard_dm_stays_silent(tmp_path, monkeypatch):
+
+    with monkeypatch.context() as installed:
+        legacy_wake_install(tmp_path, installed)
+        place, = p.load_places(tmp_path)
+    published = []
+    monkeypatch.setattr("ouroboros.extension_registry_state.live_contribution_projection", lambda: published)
+    monkeypatch.setattr("ouroboros.presence_admission.focus_enabled", lambda _root: True)
+
+    async def authenticated(*_args):
+        return place.connector, {}
+
+    focused = []
+
+    def run(**kwargs):
+        focused.append(kwargs["event"].source_event_id)
+        return SimpleNamespace(outcome="message", text="Unexpected focus", task_id="focus", work_ref="")
+
+    monkeypatch.setattr(host_service, "_authenticated", authenticated)
+    historical, early = record(1), record(2)
+    for row in (historical, early):
+        row["event"].update(provider=place.provider, account_id=place.account_id, conversation_id=place.conversation_id,
+                            conversation_key=conversation_key(place.provider, place.account_id, place.conversation_id))
+    live = {"binding_id": place.place_id, "event": {**early["event"], "facts": ["direct_message"]}}
+    with TestClient(host_service.create_host_service_app(tmp_path, presence_runner=run)) as client:
+        first = client.post("/presence/turn", json=live)
+        assert first.status_code == 200 and first.json()["outcome"] == "silent", first.text
+        before = p.places_path(tmp_path).read_bytes()
+        published.append(wake_declaration("direct_message"))
+        history = client.post("/presence/history", json={**body(historical), "binding_id": place.place_id})
+        assert history.status_code == 200, history.text
+        assert p.places_path(tmp_path).read_bytes() == before
+        retry = client.post("/presence/turn", json=live)
+        assert retry.status_code == 200 and retry.json()["outcome"] == "silent", retry.text
+        assert not focused and p.get_place(tmp_path, place.place_id).wakes[-1] == p.WakeItem("direct_message", "connector")
 
 
 def test_history_takes_the_actor_fact_a_live_event_takes(room):
@@ -543,14 +609,22 @@ def _delivered(pages):
 
 
 def _metered(monkeypatch, read):
-    """Statements and SQLite VM instructions of one read (``tests/test_dialogue_store.py`` counts the same)."""
+    """Statements, SQLite VM instructions and rows handed to Python of one read (``tests/test_dialogue_store.py``
+    counts the first two the same way). A row handed over is a step that leaves SQLite and waits for the
+    interpreter lock again: on a busy server each costs up to a switch interval."""
     from ouroboros import store
-    counts, real = {"statements": 0, "steps": 0}, store.connect
+    counts, real = {"statements": 0, "steps": 0, "rows": 0}, store.connect
 
     def connect(*args, **kwargs):
         conn = real(*args, **kwargs)
         conn.set_trace_callback(lambda _statement: counts.__setitem__("statements", counts["statements"] + 1))
         conn.set_progress_handler(lambda: counts.__setitem__("steps", counts["steps"] + 1) or 0, 1)
+        factory = conn.row_factory
+
+        def counted(cursor, row):
+            counts["rows"] += 1
+            return factory(cursor, row) if factory is not None else row
+        conn.row_factory = counted
         return conn
     store.close_connections()
     with monkeypatch.context() as patch:
@@ -569,10 +643,15 @@ def test_a_time_ordered_page_costs_its_own_rows_newest_and_deep(tmp_path, monkey
     import math
 
     from ouroboros.gateway import history
+    from ouroboros.project_registry_recovery import registry_path
+    from ouroboros.server_boot import reconcile_projects
+
     measured = {}
     for size in (2_000, 20_000):
         root = tmp_path / f"rows{size}" / "data"
         _bulk_room(root, size, shared=lambda _n: shared)
+        reconcile_projects(root)  # normal boot reconciles the registry after dialogue import
+        assert registry_path(root).is_file()
 
         def read(cursor=None, around=None):
             return json.loads(history._assemble_history_response(root, BULK_CHAT, 100, 60, cursor, around))
@@ -743,6 +822,7 @@ def test_a_stored_order_cursor_after_the_first_import_asks_for_a_fresh_read(room
         assert [row["text"] for row in fresh["messages"]][0] == "message 1000"
 
 
+@pytest.mark.usefixtures("lone_host_world")  # its Host serves alone over tmp_path; its runner leaves with it
 def test_a_live_capture_under_an_earlier_binding_is_judged_by_its_frozen_identity(tmp_path, monkeypatch):
     """The Hub's case. A migrated place keeps its legacy binding id, so importing an event captured live
     under that binding answers ``duplicate, custody: live``. A room reconnected as a new place has a new
@@ -861,6 +941,7 @@ def test_real_pages_name_their_coverage_cuts_by_row_key(tmp_path):
     with pytest.raises(HistoryCursorError) as reset:
         _read(root, 20, arrived["after_cursor"])
     assert reset.value.reason == "history_delta_reset"
+    assert reset.value.fields == {"detail": "historical_import", "stream": "chat"}
 
 
 @pytest.mark.parametrize("own_day", ["2026-10-25", "2026-10-23"], ids=["own-newest", "own-older"])
@@ -948,14 +1029,18 @@ def test_main_keeps_its_own_newest_page_after_a_bulk_import_into_a_place_room(tm
     a place arrival, so its conversation probes leave rooms holding them out: 11,000 imported rows stored after
     Main's own leave Main's newest page whole, at the cost a 2,000-row import leaves. What Main shows from
     elsewhere stays: a chat-less legacy row, another non-Project room's row, a private Main contact and a focus's
-    narration stored under the place room."""
+    narration stored under the place room. Finding those rooms (one statement after the index check) and listing
+    the store's rooms (one row) cost the same whatever the places and rooms: forty more captured rooms in five
+    more places add no statement and no row handed to Python, where a statement per place and a row per room each
+    waited for the interpreter lock on the owner's busy server (#3399)."""
     import math
 
     from ouroboros.gateway import history
     from ouroboros.place_arrivals import _dialogue_indexes
+    from tests._dialogue import confirm_first_use
     measured = {}
-    for size in (2_000, 11_000):
-        root = tmp_path / f"main{size}" / "data"
+    for size, places in ((2_000, 0), (11_000, 0), (2_000, 5)):
+        root = tmp_path / f"main{size}-{places}" / "data"
         main = [{"ts": f"2026-10-25T09:{n:02d}:00+00:00", "direction": "in", "chat_id": 1, "text": f"main {n}",
                  "client_message_id": f"owner-{n}"} for n in range(30)]
         elsewhere = [{"ts": "2026-10-25T08:00:00+00:00", "direction": "in", "text": "legacy without a room"},
@@ -969,7 +1054,12 @@ def test_main_keeps_its_own_newest_page_after_a_bulk_import_into_a_place_room(tm
                      "task_id": f"turn-{n}", "place_id": "place", "sender_session_id": "person", "historical_import": {
                          "version": 1, "authorship": "participant", "received_at": "2026-10-26T09:00:00+00:00"}}
                     for n in reversed(range(size))]
+        imported += [{"ts": (OLD + timedelta(minutes=n)).isoformat(), "direction": "in", "chat_id": BULK_CHAT + 1 + place * 8 + n,
+                      "type": "place_arrival", "text": f"old elsewhere {place}-{n}", "source": "presence:chat",
+                      "client_message_id": f"elsewhere-{place}-{n}", "task_id": f"turn-{place}-{n}", "place_id": f"place-{place}",
+                      "sender_session_id": "person"} for place in range(places) for n in range(8)]
         (root / "logs").mkdir(parents=True)
+        confirm_first_use(root)  # a booted installation: first use is confirmed before any history is saved
         (root / "logs" / "chat.jsonl").write_text("".join(json.dumps(row) + "\n" for row in elsewhere + main + imported))
         ds.ensure(root)
         _dialogue_indexes(root)  # as the import writer builds them before its rows land (``record_history``)
@@ -985,14 +1075,17 @@ def test_main_keeps_its_own_newest_page_after_a_bulk_import_into_a_place_room(tm
         assert {"legacy without a room", "another room's row", "a private word for the owner",
                 "focus narration under the place room"} <= set(shown), shown
         assert not any(text.startswith("old ") for text in shown) and page["has_more"] is False
-        measured[size] = cost
+        measured[size, places] = cost
     allowance = 128 * math.ceil(math.log2(11_000 / 2_000))
-    assert measured[11_000]["statements"] == measured[2_000]["statements"], measured
-    assert measured[11_000]["steps"] <= measured[2_000]["steps"] + allowance, measured
+    assert measured[11_000, 0]["statements"] == measured[2_000, 0]["statements"], measured
+    assert measured[11_000, 0]["steps"] <= measured[2_000, 0]["steps"] + allowance, measured
+    assert measured[2_000, 5]["statements"] == measured[2_000, 0]["statements"], measured
+    assert measured[2_000, 5]["rows"] == measured[2_000, 0]["rows"], measured
     if target := os.environ.get("OUROBOROS_TEST_EVIDENCE_ROOT"):
         Path(target).mkdir(parents=True, exist_ok=True)
         (Path(target) / "main-read-after-place-import.json").write_text(json.dumps(
-            {"synthetic": True, "allowance_steps": allowance, "measured": measured}, indent=2))
+            {"synthetic": True, "allowance_steps": allowance,
+             "measured": {f"{size}-{places}": cost for (size, places), cost in measured.items()}}, indent=2))
 
 
 def test_recall_reads_from_the_latest_message_by_time_after_an_import(room):

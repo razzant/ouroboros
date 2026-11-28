@@ -79,6 +79,11 @@ REFUSAL_SNAPSHOT_RELEASED = "continuation_snapshot_released"
 REFUSAL_ENGINE_UNSUPPORTED = "continuation_engine_unsupported"
 REFUSAL_REMOTE_RESULT_UNREAD = "continuation_remote_result_unread"
 
+_PAYLOAD_SNAPSHOT_RECOVERY = (
+    "Inspect the prior result and preserve the edits you need. Apply or reject any outstanding patch with "
+    "integrate_delegated_patch. Start a new delegate_start with root='skill_payload' and the same bucket and skill_name without continue_from."
+)
+
 _ACCESS_RANK = {"readonly": 0, "workspace_write": 1, "full": 2}
 # Advice for the continuing child: one sentence per fact that no longer refuses.
 _ADVICE = {
@@ -102,6 +107,7 @@ class AdoptedSnapshot(NamedTuple):
     adopted_from: str
     excluded_untracked: tuple = ()  # the snapshot's own exclusions, for the start receipt
     restore: bool = False  # its checkout was released (or left half-made): the hand-over checks it out again
+    copy_root: str = ""  # Full root of the predecessor snapshot explicitly adopted for this start.
 
 
 class ContinuationStart(NamedTuple):
@@ -114,7 +120,7 @@ class ContinuationStart(NamedTuple):
     snapshot: Optional[AdoptedSnapshot] = None
     note: str = ""                   # the caller's text, for the prompt once the run is bound
     words: str = ""                  # my human's rows no START body of the line holds (``continuation_words``)
-    folder: str = ""                 # a plan-thread turn's: its thread's folder, as the engine names it ("" when it does not)
+    folder: Optional[str] = None    # fixed read scope: thread folder ("" if unknown) or payload target
 
 
 NO_CONTINUATION = ContinuationStart()
@@ -147,7 +153,7 @@ _UNDECIDED_OFFERS = frozenset({"execution_budget_unknown", "deadline_unknown", "
 
 
 def still_continuable(drive: Any, entry: Any, live_task_ids=None, *, recoverable_handles=(),
-                      every_offer: bool = False) -> bool:
+                      every_offer: bool = False, ownership: Any = None) -> bool:
     """Retain a registration until its owner line and every root's Continue offer end.
 
     Each root of the recorded Continue chain (the original root and every
@@ -155,14 +161,17 @@ def still_continuable(drive: Any, entry: Any, live_task_ids=None, *, recoverable
     the offer is read at every settled member the walk reaches, not only at the
     run's own root; child tasks never carry an offer. An author's stop is offered Continue, but that offer adds
     no hold here: its line keeps a finished root's ordinary retention (every other check below still applies),
-    and its successor's work order says so. An admitted claim is followed below, like any other.
+    and its successor's work order says so. An admitted claim is followed below, like any other. A row-only offer
+    adds no lifetime hold; retention, Keep, custody and successor holds remain.
     ``every_offer`` is the stricter reading a managed document's release needs (``delegate_documents``): any
     offer holds, an author's stop included, and so does one whose eligibility a later fact may still decide
     (``_UNDECIDED_OFFERS``); the registration reading above never passes it.
 
     The sweep supplies its live census and exact reserved handles. Addressed result
     reads validate retry and Continue edges; missing/changed evidence keeps the
-    registration. This observation grants no continuation or execution authority.
+    registration. A caller rechecking under the queue lock passes the signed
+    reads its unlocked check prepared, not the earlier verdict. This observation
+    grants no continuation or execution authority.
     """
     if entry.review_owned or not entry.run_id:
         return False
@@ -171,6 +180,10 @@ def still_continuable(drive: Any, entry: Any, live_task_ids=None, *, recoverable
         return True
     if live_task_ids is None or not entry.task_id:
         return True
+    from ouroboros.remote_stops import maintained
+
+    if maintained(entry):  # a Settings probe's own operation: no task line or Continue offer can hold it
+        return False
     from types import SimpleNamespace
     from ouroboros.owner_continue import AUTHOR_STOP_CAUSE, continuation_offer, recorded_continuation
     from ouroboros.task_status import SETTLED_STATUSES, load_effective_task_result
@@ -186,7 +199,7 @@ def still_continuable(drive: Any, entry: Any, live_task_ids=None, *, recoverable
             and row.get('superseded_by') == row.get('retry_task_id')))
 
     live = set(live_task_ids)
-    reads = TaskOwnershipRead(drive)
+    reads = ownership if ownership is not None else TaskOwnershipRead(drive)
     root = entry.root_task_id or entry.task_id
     pending, seen = [entry.task_id, root], set()
     try:
@@ -282,9 +295,15 @@ def bind_continuation(ctx: Any, drive: Any, run_id: str, *, actor: Dict[str, Any
             f"Run {rid} was already continued by run {entry.superseded_by}, which holds its snapshot and "
             "work now; continue from that run instead.")
     if entry.patch_apply_pending:
+        from ouroboros.delegate_capture_job import ordinary_git
+
+        step = ("First call integrate_delegated_patch for it with decision='apply': an earlier Git apply it can prove "
+                "is recorded without changing a file. Only if that call answers APPLY_AMBIGUOUS, inspect the tree and "
+                "resolve it with acknowledge_ambiguous=true" if ordinary_git(entry)
+                else "Resolve it through integrate_delegated_patch(acknowledge_ambiguous=true)")
         return {}, REFUSAL_APPLY_AMBIGUOUS, (
             f"Run {rid} has a pending apply intent with no disposition: the tree MAY already carry its patch. "
-            "Resolve it through integrate_delegated_patch(acknowledge_ambiguous=true) before continuing.")
+            f"{step} before continuing.")
     this_access = str(getattr(authority, "access", "") or "")
     if (entry.access not in _ACCESS_RANK or this_access not in _ACCESS_RANK
             or _ACCESS_RANK[this_access] > _ACCESS_RANK[entry.access]) and not promoted:
@@ -292,11 +311,12 @@ def bind_continuation(ctx: Any, drive: Any, run_id: str, *, actor: Dict[str, Any
             f"Run {rid} ran with access {entry.access or 'unrecorded'!r}; this start derives "
             f"{this_access or 'unrecorded'!r}. A continuation may keep or lower native access, never widen it"
             + ("; omit access to keep the run's own." if entry.access in _ACCESS_RANK else "."))
-    if this_access != "readonly" and (not entry.target_root or entry.target_root != str(target_root or "")):
+    ref = entry.resource_ref if isinstance(entry.resource_ref, dict) else {}
+    if (this_access != "readonly" or ref.get("root") == "skill_payload") and (
+            not entry.target_root or entry.target_root != str(target_root or "")):
         return {}, REFUSAL_TARGET_MISMATCH, (
             f"Run {rid} wrote for {entry.target_root or 'an unrecorded target'}; this task's present target is "
             f"{target_root or 'unrecorded'}. A writing continuation writes for the target the prior run held.")
-    ref = entry.resource_ref if isinstance(entry.resource_ref, dict) else {}
     needs_disposition = bool(entry.snapshot_id or (
         ref.get("workspace_kind") == "directory" and ref.get("strategy") == "copy"))
     advice: List[str] = []
@@ -352,8 +372,73 @@ def inherited_access(ctx: Any, run_id: Any) -> Optional[str]:
     return access if access in SESSION_ACCESS_LOWERING else None
 
 
+def inherited_processing(ctx: Any, run_id: Any) -> Optional[str]:
+    """The tier a ``continue_from`` keeps: the continued run's captured one ('' when it asked for none);
+    None when it recorded none or custody is unreadable, so the selected row's own resolution stands."""
+    from ouroboros.delegate_custody_current import run
+
+    drive = custody.custody_root(ctx)
+    try:
+        entry = None if custody.custody_log_unreadable(drive) else run(drive, str(run_id or "").strip())
+    except Exception:
+        log.debug("Continued run's processing unavailable for %s", run_id, exc_info=True)
+        return None
+    captured = getattr(entry, "processing_preference", None)
+    return captured if isinstance(captured, str) else None
+
+
+def payload_predecessor(ctx, drive, token, selector_root, bucket, skill_name):
+    """Resolve the selector from custody, not from the active workspace or a new payload."""
+    from ouroboros.delegate_custody_current import run
+    from ouroboros.delegate_shared import _fail
+
+    if custody.custody_log_unreadable(drive):
+        return None, _fail("delegate_start", REFUSAL_SOURCE_UNKNOWN,
+                           "The custody log cannot be read to bind the continuation.", definitely_unrun=True)
+    prior = run(drive, token)
+    ref = prior.resource_ref if prior is not None else {}
+    if ref.get("root") != "skill_payload":
+        refusal = _fail("delegate_start", "continuation_resource_conflict",
+                        "A payload selector can only continue a recorded payload run.",
+                        definitely_unrun=True) if selector_root else None
+        return None, refusal
+    if not _task_line(ctx, drive, {token: prior}, prior):
+        return None, _fail("delegate_start", REFUSAL_SOURCE_NOT_OWNED,
+                           "The payload run does not belong to this task line.", definitely_unrun=True)
+    if selector_root and (str(bucket).strip(), str(skill_name).strip()) != (ref.get("source"), ref.get("skill_name")):
+        return None, _fail("delegate_start", "continuation_resource_conflict",
+                           "Use the recorded payload selector exactly, or omit root, bucket and skill_name.",
+                           definitely_unrun=True)
+    return prior, None
+
+
+def _payload_baseline_refusal(entry, authority, requested_mode):
+    """Check the original payload base; only a plain start may take a new one."""
+    from ouroboros.skill_loader import SkillPayloadUnreadable
+    from ouroboros.tools.delegate_integration import payload_content_hash
+
+    if requested_mode == "plan":
+        return "plan_mode_required", "Start a new plan without continue_from; this payload run has no plan thread."
+    if authority.access != "readonly" and entry.patch_disposed:
+        return REFUSAL_SNAPSHOT_RELEASED, "No undisposed payload snapshot to continue. Start a new run for the current payload."
+    if authority.access != "readonly" and not entry.snapshot_id:
+        return REFUSAL_SNAPSHOT_MISSING, "The run has no recorded payload snapshot; no new baseline was taken."
+    baseline = entry.resource_ref.get("payload_hash")
+    if baseline:
+        try:
+            if payload_content_hash(entry.target_root) == baseline:
+                return "", ""
+        except (OSError, ValueError, SkillPayloadUnreadable):
+            return "payload_baseline_unverifiable", "The live skill payload could not be hashed."
+        return "payload_baseline_drift", (
+            "The live skill payload differs from the original snapshot baseline. The retained work stays separate; "
+            "reconcile it explicitly before starting from new live bytes.")
+    return "payload_baseline_unverifiable", "This run has no recorded payload baseline hash."
+
+
 def _adopted_snapshot(entry: Any, authority: Any) -> Tuple[Optional[AdoptedSnapshot], str, str]:
     """The predecessor's undisposed snapshot a WRITING continuation runs in, or a refusal."""
+    from ouroboros import work_domain
     from ouroboros.configured_subagents import SESSION_ACCESS_PROFILES
 
     if (str(getattr(authority, "access", "") or "") not in SESSION_ACCESS_PROFILES
@@ -363,18 +448,22 @@ def _adopted_snapshot(entry: Any, authority: Any) -> Tuple[Optional[AdoptedSnaps
         from ouroboros.subagent_worktrees import checkout_whole, find_execution_snapshot
 
         record = find_execution_snapshot(entry.snapshot_id) or {}
+        exists = bool(entry.execution_root and work_domain.exists(Path(entry.execution_root)))
     except Exception as exc:
         record = {"error": f"{type(exc).__name__}: {exc}"}
     # A checkout released after its saved capture comes back at the hand-over from commit C.
     if (not record.get("path") or not entry.execution_root or not entry.baseline_sha
-            or not (Path(entry.execution_root).exists() or record.get("result_sha"))):
+            or not (exists or record.get("result_sha"))):
+        recovery = (_PAYLOAD_SNAPSHOT_RECOVERY if entry.resource_ref.get("root") == "skill_payload" else
+                    "Apply or reject its captured patch with integrate_delegated_patch, then continue "
+                    "again: the next continuation starts from a fresh snapshot of the target.")
         return None, REFUSAL_SNAPSHOT_MISSING, (
             f"Run {entry.run_id}'s private snapshot {entry.snapshot_id} is gone or unreadable "
             f"({record.get('error') or 'no registry entry or directory'}), so its work cannot be continued in "
-            "the same tree. Apply or reject its captured patch with integrate_delegated_patch, then continue "
-            "again: the next continuation starts from a fresh snapshot of the target.")
+            f"the same tree. {recovery}")
     return AdoptedSnapshot(entry.snapshot_id, entry.baseline_sha, entry.execution_root, entry.run_id,
-                           tuple(record.get("excluded_untracked") or ()), not checkout_whole(record)), "", ""
+                           tuple(record.get("excluded_untracked") or ()), not checkout_whole(record),
+                           str(record["path"])), "", ""
 
 
 def continuation_prompt(facts: Dict[str, Any], caller_text: str, run_binding: str = "", words: str = "") -> str:
@@ -467,7 +556,7 @@ def line_start_bodies(root: Any, run_id: str) -> Optional[List[str]]:
 
 
 def with_run_binding(start: ContinuationStart, authority: Any, binding: str, workdir: str,
-                     inputs: str = "") -> ContinuationStart:
+                     inputs: str = "", *, named_notes: str = "") -> ContinuationStart:
     """Restate THIS run's access and workspace in an ordinary continuation's prompt (#2513).
 
     The engine's ``auto`` carrier may resume a native session that keeps an earlier
@@ -475,7 +564,8 @@ def with_run_binding(start: ContinuationStart, authority: Any, binding: str, wor
     (a fresh snapshot, a lowering, in place after a copy). Every ordinary continuation,
     not only a changed root, so carries the exact text its own instructions got from the
     same renderers after provisioning, or, where none applies, the directory it starts
-    in, plus this run's own selected ``input_files`` note, if any.
+    in, plus this run's own selected ``input_files`` note. A new named-note selection
+    is sent only in the current prompt, which is read by both the native and packet carriers.
     A plan-thread turn (no ``workspace`` fact) keeps its own contract, plus my human's rows its line
     lacks (``words``) and that note, even when the caller's text is empty. A turn owing either, or a
     promotion (whose access the thread's first instructions do not hold), restates this turn's typed
@@ -487,13 +577,19 @@ def with_run_binding(start: ContinuationStart, authority: Any, binding: str, wor
     if not start.facts:
         return start
     if "workspace" not in start.facts:
-        if not (start.words or inputs or start.facts.get("promotion")):
+        if not (start.words or inputs or named_notes or start.facts.get("promotion")):
             return start
         current = access_instruction(authority.access, investigation=authority.investigation).strip() if authority else ""
-        return start._replace(prompt="\n\n".join(part for part in (start.prompt, start.words, current, inputs) if part))
-    current = (access_instruction(authority.access, investigation=authority.investigation)
-               + (binding or no_copy_binding_instruction(workdir)) + inputs)
-    return start._replace(prompt=continuation_prompt(start.facts, start.note, current, start.words))
+        prompt = "\n\n".join(part for part in (start.prompt, start.words, current, inputs) if part)
+    else:
+        current = (access_instruction(authority.access, investigation=authority.investigation)
+                   + (binding or no_copy_binding_instruction(workdir)) + inputs)
+        prompt = continuation_prompt(start.facts, start.note, current, start.words)
+    if named_notes:
+        from ouroboros.held_notes import HELPER_NOTE
+
+        prompt = "\n\n".join(part for part in (prompt, named_notes, HELPER_NOTE) if part)
+    return start._replace(prompt=prompt)
 
 
 def engine_continues(gateway: Any) -> bool:
@@ -545,8 +641,12 @@ def start_binding(ctx: Any, drive: Any, token: str, *, gateway: Any, actor: Dict
         except ClaudexorUnavailable as exc:
             code, detail = exc.code, str(exc)
     adopted = None
-    if not code:  # the subscript keeps a missing row's KeyError
-        adopted, code, detail = _adopted_snapshot(current_runs(drive, "run_id=?", (token,))[token], authority)
+    if not code:  # use the bound row even if it only became visible during the floor check
+        prior = current_runs(drive, "run_id=?", (token,))[token]
+        if prior.resource_ref.get("root") == "skill_payload":
+            code, detail = _payload_baseline_refusal(prior, authority, requested_mode)
+        if not code:
+            adopted, code, detail = _adopted_snapshot(prior, authority)
     if not code and not engine_continues(gateway):
         code, detail = REFUSAL_ENGINE_UNSUPPORTED, (
             f"The serving Claudexor engine {getattr(gateway, 'engine_version', '') or '(unknown version)'} does "
@@ -555,7 +655,7 @@ def start_binding(ctx: Any, drive: Any, token: str, *, gateway: Any, actor: Dict
     if code:
         record_start_blocked(ctx, str(getattr(ctx, "task_id", "") or ""), code)
         return NO_CONTINUATION, _fail("delegate_start", code, detail, continue_from=token, definitely_unrun=True)
-    entry = current_runs(drive, "run_id=?", (token,))[token]
+    entry = prior
     preference = str(carrier or "")
     facts.update(workspace="same_snapshot" if adopted else "fresh", carrier_preference=preference or "auto",
                  **({"checkout": "recreated"} if adopted and adopted.restore else {}))
@@ -577,10 +677,11 @@ def start_binding(ctx: Any, drive: Any, token: str, *, gateway: Any, actor: Dict
         if route_grants_auxiliary_roots(_route_row(gateway, route.route_id)):
             execution["auxiliaryWritableRoots"] = []
         request["execution"] = execution
+    read_scope = target_root if authority.access == "readonly" and entry.resource_ref.get("root") == "skill_payload" else None
     return ContinuationStart(
         facts=facts, prompt=continuation_prompt(facts, caller),
         request=request,
-        custody=record, snapshot=adopted, note=caller, words=continuation_words(ctx, drive, token)), None
+        custody=record, snapshot=adopted, note=caller, words=continuation_words(ctx, drive, token), folder=read_scope), None
 
 
 def replayed_custody(record: Dict[str, Any]) -> ContinuationStart:
@@ -612,8 +713,9 @@ def _handover_refusal(drive: Any, row: Dict[str, Any]) -> Dict[str, Any]:
                 "detail": f"Run {rid} was continued by run {prior.superseded_by} meanwhile; continue from it."}
     if prior.patch_disposed or prior.snapshot_id != str(row.get("snapshot_id") or ""):
         return {"reason": REFUSAL_SNAPSHOT_RELEASED, "detail": (
-            f"Run {rid}'s snapshot was {prior.patch_disposed or 'rebound'} meanwhile; continue again "
-            "(a fresh snapshot of the target is used once its patch is disposed).")}
+            f"Run {rid}'s snapshot was {prior.patch_disposed or 'rebound'} meanwhile. " +
+            (_PAYLOAD_SNAPSHOT_RECOVERY if prior.resource_ref.get("root") == "skill_payload" else
+             "Continue again (a fresh snapshot of the target is used once its patch is disposed)."))}
     if prior.patch_apply_pending:
         return {"reason": REFUSAL_APPLY_AMBIGUOUS, "detail": f"Run {rid} has a pending apply intent."}
     rival = next((str(item.get("invocation_id") or "") for item in custody.pending_invocations(drive)
@@ -629,6 +731,7 @@ def _handover_refusal(drive: Any, row: Dict[str, Any]) -> Dict[str, Any]:
 def snapshot_handover(drive: Any, row: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
     """Hold the snapshot's ONE disposition lock while the hand-over is re-checked
     and its START_REQUESTED row written; yields the refusal ({} = proceed)."""
+    from ouroboros import work_domain
     from ouroboros.delegate_custody_current import run
     from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
 
@@ -654,7 +757,7 @@ def snapshot_handover(drive: Any, row: Dict[str, Any]) -> Iterator[Dict[str, Any
 
         # A released checkout, or the remnant of an interrupted release or restore, is checked out again.
         released = (find_execution_snapshot(str(row.get("snapshot_id") or "")) or {}).get("checkout_released")
-        if not refusal and (released or not Path(str(row.get("execution_root") or "")).exists()):
+        if not refusal and (released or not work_domain.exists(Path(str(row.get("execution_root") or "")))):
             try:
                 recreate_snapshot_checkout(str(row.get("snapshot_id") or ""))
             except Exception as exc:
@@ -736,6 +839,38 @@ def disposition_refusal(drive: Any, entry: Any) -> str:
     return ""
 
 
+def copy_generation_hold(drive: Any, entry: Any, record: Dict[str, Any]) -> str:
+    """Why RECORD's present checkout is not positively ENTRY's own terminal generation (``""`` when it is): the
+    durable record names the run's snapshot, its provisioning owner, target and baseline; the run's execution
+    root is that checkout or a folder in it; the run ended; no hand-over took the copy or is pending; and a
+    same-tree continuation's shared copy is its own only after its capture row (as ``_restored_from_pin``) or
+    when its predecessor's durable record names this run as the one that took this very snapshot over."""
+    from ouroboros.delegate_custody_current import run
+    from ouroboros.subagent_worktrees import checkout_whole
+    from ouroboros.workspace_copies import same_directory
+
+    copy = Path(str(record.get("path") or "."))
+    if drive is None or (record.get("snapshot_id") != entry.snapshot_id or not entry.baseline_sha
+                         or str(record.get("task_id") or "") != (entry.snapshot_task_id or entry.task_id)
+                         or not same_directory(record.get("target_root"), entry.target_root)
+                         or str(record.get("baseline_sha") or "") != entry.baseline_sha):
+        return "its copy's record does not name this run's snapshot, owner, target and baseline"
+    if not checkout_whole(record) or not Path(entry.execution_root).is_dir():  # a released remnant is not the copy
+        return "its recorded copy is no longer present whole"
+    if not Path(entry.execution_root).resolve().is_relative_to(copy.resolve()):
+        return "the run's execution root is not its recorded copy"
+    unreceipted = bool(entry.capture_id and not entry.patch_captured)
+    try:
+        prior = run(drive, entry.continuation_of) if unreceipted and entry.continuation_of else None
+    except Exception as exc:  # noqa: BLE001 - an unreadable hand-over proves nothing either way
+        return f"its predecessor's hand-over could not be read ({type(exc).__name__})"
+    if entry.terminal_state not in custody.TERMINAL_STATES or unreceipted and (
+            prior is None or prior.superseded_by != entry.run_id or prior.patch_disposed != custody.SUPERSEDED
+            or prior.snapshot_id != entry.snapshot_id):
+        return "the copy is not provably this run's own ended generation"
+    return "a hand-over holds its copy" if disposition_refusal(drive, entry) else ""
+
+
 def terminal_continuity(run_id: str, summary: Dict[str, Any]) -> Dict[str, Any]:
     """The engine's continuation facts for a terminal payload: its ``resumable``
     block as sent, and one line per continued try. An older engine reports
@@ -775,22 +910,175 @@ def _receipt_line(names: frozenset, row: Dict[str, Any]) -> str:
     return "; ".join(parts)
 
 
-__all__ = [
-    "AdoptedSnapshot",
-    "ContinuationStart",
-    "NO_CONTINUATION",
-    "bind_continuation",
-    "continuation_prompt",
-    "continuation_words",
-    "disposition_refusal",
-    "engine_continues",
-    "inherited_access",
-    "line_start_bodies",
-    "replayed_custody",
-    "retry_matches_caller_text",
-    "snapshot_handover",
-    "start_binding",
-    "terminal_continuity",
-    "unreturned_predecessor",
-    "with_run_binding",
-]
+def _pre_admission_event_key(event: Dict[str, Any]) -> Optional[Tuple[str, ...]]:
+    from ouroboros.gateways.claudexor_observation import PRE_ADMISSION_CONTINUATION_PRODUCERS
+
+    if (event.get("type") != custody.START_FAILED or event.get("definite") is not True
+            or event.get("pre_admission_rejected") is not True or event.get("start_sent") is not True
+            or event.get("reason") != REFUSAL_SUPERSEDED or int(event.get("status_code") or 0) != 409
+            or event.get("run_id")
+            or (str(event.get("engine_version") or ""), str(event.get("engine_build_sha") or ""))
+            not in PRE_ADMISSION_CONTINUATION_PRODUCERS):
+        return None
+    vals = tuple(str(event.get(k) or "") for k in ("invocation_id", "task_id", "continuation_of",
+                 "superseded_by_head", "daemon_store_id", "request_digest", "wire_idempotency_key"))
+    canonical = event.get("predecessor_canonical_run_id", "")
+    bad_canon = "predecessor_canonical_run_id" in event and (
+        not isinstance(canonical, str) or not canonical or canonical != canonical.strip()
+        or canonical in (vals[0], vals[2], vals[3]))
+    return ((*vals, canonical)
+            if not bad_canon and all(vals) and vals[6] == vals[0] and vals[3] not in (vals[2], vals[0]) else None)
+
+
+def _indexed_request_binding(record: Dict[str, Any], req: Dict[str, Any]) -> Dict[str, Any]:
+    from ouroboros.delegate_pending import head_references
+
+    inline = req.get("request")
+    return {"event_id": str(req.get("event_id") or ""), "request_ordinal": record.get("request_ordinal"),
+            "custody_ordinal": req.get("custody_ordinal"), "task_id": str(req.get("task_id") or ""),
+            "request_ref": req.get("request_ref"), "held_heads": head_references(req),
+            "inline_request": inline if isinstance(inline, dict) and inline else None}
+
+
+def _open_pending_request(
+    txn: Any, iid: str, *, check_free: bool = False,
+) -> Optional[Tuple[Dict[str, Any], Dict[str, Any]]]:
+    from ouroboros import delegate_invocation as inv
+
+    open_row = txn.get_row("custody_open", f"invocation:{iid}")
+    if not isinstance(open_row, dict) or (check_free and (
+            txn.get_row("custody_refused", iid) is not None or inv.bound_runs(txn, iid))):
+        return None
+    record = inv._read(txn, iid)
+    if (not isinstance(record, dict) or record.get("state") != "pending" or record.get("run_id")
+            or record.get("resume_decisions") or open_row.get("resume_decisions")):
+        return None
+    req = record.get("request")
+    return (record, req) if isinstance(req, dict) and req == open_row.get("request") else None
+
+
+def prepare_pre_admission_rejection_binding(
+    drive_root: Any, event: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """Off-lock CAS read and canonical digest check bound to the indexed START_REQUESTED row."""
+    from ouroboros import store
+    from ouroboros.delegate_pending import request_body
+    from ouroboros.gateways.claudexor_observation import canonical_request_digest
+
+    key = _pre_admission_event_key(event)
+    if key is None or drive_root is None or store.probe(drive_root)[0] != "present":
+        return None
+    iid, _tid, pred, _head, _store_id, digest, _wire_key, canonical = key
+    with store.open_store(drive_root, write=False) as txn:
+        if (pair := _open_pending_request(txn, iid)) is None:
+            return None
+    body = request_body(drive_root, pair[1])
+    if (not isinstance(body, dict) or body.get("_thread_id") or body.get("_use_thread")
+            or body.get("continueFrom") != pred or canonical_request_digest(body) != digest):
+        return None
+    return {"invocation_id": iid, "continuation_of": pred, "predecessor_canonical_run_id": canonical,
+            "request_digest": digest, "binding": _indexed_request_binding(*pair)}
+
+
+def can_settle_pre_admission_rejection(
+    txn: Any, event: Dict[str, Any], *, verified: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Guard open custody and the verified off-lock binding atomically, without CAS reads or hashing here."""
+    from ouroboros.delegate_accepted import predecessor_alias_custody_valid
+    from ouroboros.execution_domain import is_work_ref, recorded_ref
+
+    key = _pre_admission_event_key(event)
+    if key is None or not isinstance(verified, dict):
+        return False
+    iid, tid, pred, head, store_id, digest, _wire_key, canonical = key
+    if (verified.get("invocation_id") != iid or verified.get("continuation_of") != pred
+            or verified.get("predecessor_canonical_run_id", "") != canonical
+            or verified.get("request_digest") != digest or not isinstance(verified.get("binding"), dict)
+            or (pair := _open_pending_request(txn, iid, check_free=True)) is None):
+        return False
+    record, req = pair
+    binding, req_ref, evt_ref = _indexed_request_binding(record, req), recorded_ref(req), recorded_ref(event)
+    if (binding != verified["binding"] or not (binding["request_ref"] or binding["inline_request"])
+            or str(req.get("invocation_id") or "") != iid or str(req.get("task_id") or "") != tid
+            or str(req.get("root_task_id") or req.get("task_id") or "") != str(event.get("root_task_id") or tid)
+            or str(req.get("continuation_of") or "") != pred
+            or str(req.get("idempotency_key") or "") != str(event.get("idempotency_key") or "")
+            or (req.get("idempotency_key") and str(req["idempotency_key"]) in (head, canonical))
+            or req.get("surface") not in (None, "", "delegate") or (req.get("source") or "delegated_subagent") != "delegated_subagent"
+            or (req.get("category") or "subagent") != "subagent"
+            or any(req.get(k) for k in ("operation_id", "slot_id", *custody.REVIEW_ATTRIBUTION_KEYS))
+            or req.get("thread_id") or str(req.get("execution_mode") or "") == "plan"
+            or req.get("store_identity_unproven") is not True or str(req.get("daemon_store_id") or "")
+            or str(req.get("handshake_store_id") or "") != store_id or is_work_ref(req_ref) != is_work_ref(evt_ref)
+            or (is_work_ref(req_ref) and (req_ref.get("descriptor") != evt_ref.get("descriptor")
+                                          or req_ref.get("store") != store_id or evt_ref.get("store") != store_id))):
+        return False
+    head_row = txn.custody_row(head)
+    return (not (isinstance(head_row, dict) and str(head_row.get("invocation_id") or "") == iid) and (
+        not canonical or predecessor_alias_custody_valid(
+            txn, pred, canonical, store_id=store_id, engine_ref=evt_ref, exclude_invocation_id=iid)))
+
+
+def settle_pre_admission_continuation_rejection(
+    drive_root: Any, *, task_id: str, root_task_id: str, invocation_id: str, gateway: Any, exc: BaseException,
+    accepted_read: Optional[Dict[str, Any]], request_body: Any, idempotency_key: str = "",
+    engine: Optional[Dict[str, Any]] = None, owned_project_id: str = "", project_persistent: bool = False,
+    registration_resolution: Any = None, history_facts: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Durably close open custody for a first ordinary continuation whose ``POST /v2/runs``
+    a verified allowlisted producer rejected pre-admission with 409 ``continuation_superseded``."""
+    from ouroboros.delegate_accepted import prove_job_run_alias
+    from ouroboros.delegate_registration_policy import engine_facts, registration_proof
+    from ouroboros.execution_domain import is_work_ref, recorded_ref, same_engine
+    from ouroboros.gateways import claudexor_observation as obs
+
+    proof = getattr(exc, "pre_admission_continuation_rejection", None)
+    if (not isinstance(proof, obs.PreAdmissionContinuationRejection) or not invocation_id or not task_id
+            or proof.idempotency_key != invocation_id or not proof.verified_on(gateway)
+            or not isinstance(request_body, dict) or request_body.get("_thread_id") or request_body.get("_use_thread")
+            or request_body.get("continueFrom") != proof.requested_predecessor_id
+            or (idempotency_key and str(idempotency_key) in (proof.engine_head, proof.predecessor_run_id))
+            or obs.canonical_request_digest(request_body) != proof.request_digest
+            or not isinstance(accepted_read, dict) or accepted_read.get("lookup") != "not_found"
+            or accepted_read.get("reason") != "accepted_start_not_found" or accepted_read.get("store_id") != proof.store_id):
+        return None
+    pred, reported, proof_ref, start_ref = (
+        proof.requested_predecessor_id, proof.predecessor_run_id, dict(proof.engine_ref), recorded_ref(engine or {}))
+    if (not same_engine(gateway, {"engine_ref": proof_ref}) or is_work_ref(start_ref) != is_work_ref(proof_ref)
+            or (is_work_ref(proof_ref) and start_ref != proof_ref)):
+        return None
+    if not proof.predecessor_matched and (
+            not prove_job_run_alias(drive_root, gateway, pred, reported, store_id=proof.store_id,
+                                    engine_ref=proof_ref, exclude_invocation_id=invocation_id)
+            or not proof.verified_on(gateway)):
+        return None
+    alias_fact = {"predecessor_canonical_run_id": reported} if reported != pred else {}
+    retention = ("persistent_registration" if owned_project_id and project_persistent
+                 else "continuation_head_may_share_registration" if owned_project_id else "")
+    owed = ({**engine_facts(registration_resolution if registration_resolution is not None else gateway),
+             **registration_proof(registration_resolution or {})} if owned_project_id and not project_persistent else None)
+    event = {**(history_facts or {}), "run_id": "", "task_id": task_id, "root_task_id": root_task_id or task_id,
+             "invocation_id": invocation_id, "idempotency_key": str(idempotency_key or ""),
+             "wire_idempotency_key": proof.idempotency_key, "project_id": owned_project_id, "project_retired": False,
+             "reason": REFUSAL_SUPERSEDED, "status_code": 409, "definite": True, "pre_admission_rejected": True,
+             "start_sent": True, "continuation_of": pred, "superseded_by_head": proof.engine_head,
+             "daemon_store_id": proof.store_id, "request_digest": proof.request_digest,
+             "engine_version": proof.engine_version, "engine_build_sha": proof.engine_build_sha, **alias_fact,
+             **({"engine_ref": proof_ref} if proof_ref else {}), **({"project_retention_reason": retention} if retention else {}),
+             **({"registration_owed": owed} if owed is not None else {})}
+    try:
+        with custody.actor_decision_lock(drive_root, task_id):
+            if not custody.emit(drive_root, custody.START_FAILED, event):
+                return None
+    except (custody.ActorDecisionLockUnavailable, OSError, TimeoutError):
+        return None
+    return {"continuation_of": pred, "superseded_by_head": proof.engine_head,
+            "start_rejected_before_admission": True, "project_retired": False, **alias_fact,
+            **({"project_id": owned_project_id, "project_retention_reason": retention} if owned_project_id else {})}
+
+
+__all__ = ["AdoptedSnapshot", "ContinuationStart", "NO_CONTINUATION", "bind_continuation",
+           "can_settle_pre_admission_rejection", "continuation_prompt", "continuation_words", "disposition_refusal",
+           "engine_continues", "inherited_access", "line_start_bodies", "prepare_pre_admission_rejection_binding",
+           "replayed_custody", "retry_matches_caller_text", "settle_pre_admission_continuation_rejection",
+           "snapshot_handover", "start_binding", "terminal_continuity", "unreturned_predecessor", "with_run_binding"]

@@ -1,44 +1,406 @@
 /** Historical rows enrich the existing timeline without acquiring live authority. */
 import { foldWaitRow } from './task_checkpoints.js';
-
-export function compareHistoryPosition(left, right) {
-    if (!left || !right) return 0;
-    const stream = String(left.source || '').localeCompare(String(right.source || ''));
-    return stream || Number(left.offset) - Number(right.offset);
-}
+import { childLineCause } from './log_events.js';
+import { compareHistoryPosition } from './chat_timeline_order.js';
+export { compareHistoryPosition } from './chat_timeline_order.js';
 
 export function historyRowIds(row) {
     return [row.history_id, ...(row.review_group?.attempts || []).map(attempt => attempt.history_id)].filter(Boolean);
 }
 
+/** A stored owner row carries its physical room in its address. Old rows in their own feed can lack it. */
+export function ownerRowRoom(row, fallback) {
+    const address = /^row:(-?\d+)@/.exec(row?.row_address || '');
+    return address ? Number(address[1]) : Number(row?.chat_id ?? fallback);
+}
+
+/** Find the source bubble for a host receipt. A pending echo still belongs to its submitting room. */
+export function ownerMessageBubble(feed, row, chatId) {
+    if (!row?.client_message_id) return null;
+    const room = ownerRowRoom(row, chatId);
+    const bubble = [...(feed?.querySelectorAll('.chat-bubble.user[data-client-message-id]') || [])].find(({ dataset }) => {
+        if (dataset.clientMessageId !== row.client_message_id) return false;
+        if (row.origin_projected || dataset.originProjected) return Boolean(row.origin_projected && row.origin_id && row.origin_id === dataset.originId);
+        if (dataset.rowAddress && row.row_address) return dataset.rowAddress === row.row_address;
+        return ownerRowRoom({ row_address: dataset.rowAddress }, dataset.ownerChatId ?? chatId) === room;
+    }) || null;
+    if (bubble && row.origin_projected && row.opening_input_kind) {
+        const explanation = row.opening_input_kind === 'owner_press'
+            ? 'Button pressed without words. The label is the asking task’s text.'
+            : row.opening_input_kind === 'owner_card_input'
+                ? 'Card input received. Any button label is the asking task’s text, not the owner’s words.'
+                : 'Card answer. Any button label is the asking task’s text, not part of the answer.';
+        bubble.setAttribute?.('aria-description', explanation);
+        if (!bubble.title) bubble.title = explanation;
+    }
+    return bubble;
+}
+
+/**
+ * The room a mounted owner bubble's words were written in, as the host stated it: the physical address of the row it
+ * was drawn from, else the original's room a Project's retained copy names (`data-source-chat-id`). `null` when the
+ * host stated neither (a local echo, a copy from before copies named it): never the room on screen.
+ */
+export function statedOwnerRoom(node) {
+    const address = /^row:(-?\d+)@/.exec(node?.dataset?.rowAddress || '');
+    if (address) return Number(address[1]);
+    const copy = node?.dataset?.sourceChatId;
+    return copy === undefined || copy === '' ? null : Number(copy);
+}
+
+/** A receipt whose host stated that no row wears it (`source_row_address: ""`, live and saved alike): no mounted bubble
+ * is its row, whatever its client id, and a unique match is no authority. */
+export function statesNoRow(frame) {
+    return frame?.source_row_address === '';
+}
+
+/**
+ * In a Project, the one mounted owner bubble another room's routing receipt paints: the bubble the host showed as
+ * exactly that message, by the physical address the host stated (the row's own, or its retained copy's) and its stated
+ * room. No bubble is made for it, a bubble of this room or one whose room was never stated takes nothing from it, and
+ * a hidden panel or a synthetic room has no such receipt. A frame that names no room or no address (an older one) is
+ * no other room's: a mounted client id is no placement, so only Main's own path ever read it as Main's.
+ */
+export function foreignReceiptBubble(feed, frame, chatId) {
+    if (!Number.isInteger(frame?.chat_id) || !frame.source_row_address) return null;
+    const room = frame.chat_id;
+    const id = String(frame.client_message_id || '');
+    if (!id || chatId <= 0 || room <= 0 || room === chatId) return null;
+    const found = [...(feed?.querySelectorAll('.chat-bubble.user[data-client-message-id]') || [])]
+        .filter((node) => node.dataset.clientMessageId === id && statedOwnerRoom(node) === room
+            && (node.dataset.rowAddress || node.dataset.sourceRowAddress) === frame.source_row_address);
+    return found.length === 1 ? found[0] : null;
+}
+
+/** An exact receipt cannot be painted on a pending echo that has not learned its physical address. */
+export function receiptBubble(feed, frame, chatId) {
+    if (statesNoRow(frame)) return null;
+    const room = ownerRowRoom(frame, chatId);
+    const matches = [...feed.querySelectorAll('.chat-bubble.user[data-client-message-id]')].filter((node) => {
+        const data = node.dataset;
+        if (data.clientMessageId !== frame.client_message_id) return false;
+        if (frame.source_row_address) return (data.rowAddress || data.sourceRowAddress) === frame.source_row_address;
+        return !data.originProjected && (statedOwnerRoom(node) ?? Number(data.ownerChatId ?? chatId)) === room;
+    });
+    return matches.length === 1 ? matches[0] : null;
+}
+
+/** Whether a canonical history row adopts this mounted bubble as its own: the bubble is still a retained copy
+ * (`data-origin-projected`, before the row's adoption clears it) of that exact origin identity, never matched by words
+ * or time, and names no other row's address (a resolvable copy already wears this row's own). */
+export function adoptsRetainedCopy(node, opts) {
+    const data = node?.dataset || {};
+    if (opts.originProjected || !opts.originId || data.originProjected !== '1' || data.originId !== opts.originId) return false;
+    return !data.rowAddress || data.rowAddress === String(opts.reply?.row_address || '');
+}
+
+export function matchesHistoryBubble(node, opts, legacyKey, chatId) {
+    const data = node.dataset;
+    const address = opts.reply?.row_address;
+    if (data.rowAddress && address && data.rowAddress !== address) return false;
+    if (opts.originId && data.originId === opts.originId) return true;
+    if (!opts.clientMessageId) return !data.historyId && data.messageKey === legacyKey;
+    if (opts.originProjected || data.originProjected || data.clientMessageId !== opts.clientMessageId) return false;
+    if (data.historyId && data.historyId !== opts.historyId) return false;
+    if (data.rowAddress && address) return true;
+    return ownerRowRoom({ row_address: data.rowAddress }, data.ownerChatId ?? chatId) === ownerRowRoom(opts.reply, chatId);
+}
+
+/** Saved openings keep their own placement key; the old key is only for echo correlation. */
+export function messagePlacementKey(opts, legacyKey) {
+    if (opts.historyId) return `history:${opts.historyId}`;
+    if (opts.originId) return `origin|${opts.originId}`;
+    const address = ['user', 'assistant'].includes(opts.reply?.role) && opts.reply.row_address;
+    return address ? `row|${address}` : legacyKey;
+}
+
+/** Legacy delivery correlation; client ids are scoped to the room the owner wrote in. */
+export function buildMessageKey(role, text, timestamp, opts = {}) {
+    if (opts.clientMessageId) {
+        const room = role === 'user' && opts.ownerChatId !== opts.chatId ? `room:${opts.ownerChatId}|` : '';
+        return `${room}client|${opts.clientMessageId}`;
+    }
+    if (role !== 'user' && !opts.isProgress && opts.taskId) {
+        return [
+            'task',
+            role,
+            opts.systemType || '',
+            ...(opts.letterPartKey ? [opts.letterPartKey] : []),
+            opts.source || '',
+            opts.taskId,
+            text,
+        ].join('|');
+    }
+    if (!timestamp) return '';
+    return [
+        role,
+        opts.isProgress ? '1' : '0',
+        opts.systemType || '',
+        opts.source || '',
+        opts.senderLabel || '',
+        opts.senderSessionId || '',
+        opts.taskId || '',
+        timestamp,
+        text,
+    ].join('|');
+}
+
+/** The same stored fields label and identify a row. No node or read custody is acquired here. */
+export function messageIdentity(text, role, timestamp, isProgress, opts, chatId) {
+    const meta = Object.fromEntries([
+        'clientMessageId', 'senderLabel', 'senderSessionId', 'source', 'initiator',
+        'systemType', 'taskId', 'projectId', 'projectName', 'taskName', 'handoffId',
+        'originId', 'completionLimitation', 'deliveryId', 'letterPartKey',
+    ].map(key => [key, opts[key] || '']));
+    const ts = timestamp || new Date().toISOString();
+    meta.ownerChatId = ownerRowRoom(opts.reply, chatId);
+    const legacyKey = buildMessageKey(role, text, ts, { ...meta, isProgress, chatId });
+    return { meta, ts, legacyKey, messageKey: messagePlacementKey(opts, legacyKey),
+        deliveryKey: opts.deliveryId ? `delivery:${opts.deliveryId}` : '' };
+}
+
+/** The stable stem (`row:<chat>@<ts>`) before `#<sha12>`, invariant across `dialogue_store.revise_text`. */
+export function rowAddressStem(address) {
+    const value = String(address || '');
+    const hash = value.indexOf('#');
+    return hash > 0 && value.startsWith('row:') ? value.slice(0, hash) : '';
+}
+
+/** Stable caption identity for `live_call` rows whose words can be revised in place (`dialogue_store.revise_text`). */
+export function captionRevisionKey(row, role = row?.role, opts = {}) {
+    if (opts.originProjected || row?.origin_projected) return '';
+    const source = opts.source || row?.source || '';
+    if (source !== 'live_call') return '';
+    const cmid = opts.clientMessageId || row?.client_message_id || '';
+    const stem = rowAddressStem(row?.row_address) || String(row?.ts || opts.ts || '');
+    if (role === 'user' && cmid.startsWith('call:')) return `owner:${cmid}`;
+    const spoken = row?.spoken;
+    if (role === 'assistant' && spoken?.call_id && spoken?.item_id) return `spoken:${spoken.call_id}:${spoken.item_id}`;
+    const systemType = opts.systemType || row?.system_type || '';
+    const task = opts.taskId || row?.task_id || '';
+    if (role === 'assistant' && systemType === 'model_narration' && task && stem) return `spoken_ts:${task}:${stem}`;
+    if (role === 'system' && systemType === 'call_heard' && task && stem) return `heard:${task}:${stem}`;
+    return '';
+}
+
+export function priorHistoryBubble(bubbles, opts, keys, legacyKey, chatId) {
+    const caption = captionRevisionKey(opts.reply, opts.reply?.role, opts);
+    if (caption && (!keys || keys.caption.has(caption))) {
+        const exact = bubbles().find(({ dataset }) => !dataset.originProjected && dataset.captionKey === caption);
+        if (exact) return exact;
+    }
+    const address = opts.reply?.role === 'assistant' && !opts.originProjected && opts.reply.row_address;
+    if (address && (!keys || keys.address.has(address))) {
+        const exact = bubbles().find(({ dataset }) => !dataset.originProjected && dataset.rowAddress === address);
+        if (exact) return exact;
+    }
+    const mounted = !keys || keys.client.has(opts.clientMessageId)
+        || keys.origin.has(opts.originId) || keys.legacy.has(legacyKey);
+    return mounted ? bubbles().find(node => matchesHistoryBubble(node, opts, legacyKey, chatId)) : null;
+}
+
+/** Reuse a mounted node for its live echo without changing the attribution of a retained copy. */
+export function livePriorBubble(bubbles, opts, keys, legacyKey, chatId) {
+    if (opts.originId) return (!keys || keys.origin.has(opts.originId))
+        ? bubbles().find(node => node.dataset.originId === opts.originId) : null;
+    const caption = captionRevisionKey(opts.reply, opts.reply?.role, opts);
+    if (caption && (!keys || keys.caption.has(caption))) {
+        const exact = bubbles().find(({ dataset }) => !dataset.originProjected && dataset.captionKey === caption);
+        if (exact) return exact;
+    }
+    const row = opts.reply;
+    const address = ['user', 'assistant'].includes(row?.role) ? row.row_address : '';
+    const room = ownerRowRoom(row, chatId);
+    if (keys && !address && !keys.legacy.has(legacyKey)) return null;
+    const nodes = bubbles();
+    return (address && nodes.find(({ dataset }) => dataset.rowAddress === address)) || nodes.find(({ dataset: data }) => {
+        if (address && data.rowAddress) return false;
+        if (data.messageKey !== legacyKey) return false;
+        if (row?.role !== 'user') return !data.originProjected;
+        if (data.originProjected && (address || data.rowAddress)) return false;
+        return ownerRowRoom({ row_address: data.rowAddress }, data.ownerChatId ?? chatId) === room;
+    });
+}
+
+export function findPriorBubble(bubbles, historyNodes, opts, keys, legacyKey, chatId) {
+    if (opts.historyId) {
+        return keys && !keys.history.has(opts.historyId) ? null
+            : historyNodes(opts.historyId).find(node => node.classList.contains('chat-bubble')) || null;
+    }
+    return livePriorBubble(bubbles, opts, keys, legacyKey, chatId);
+}
+
 /** During a page replay, every identity key a mounted bubble carries (a superset: keys are only added, `note`): a row
  * looks for its prior bubble only when one could be mounted, not by scanning the feed per row (O(rows²) a page). */
 export function createReplayKeys() {
-    const keys = { history: new Set(), client: new Set(), origin: new Set(), legacy: new Set() };
+    const keys = { history: new Set(), client: new Set(), origin: new Set(), legacy: new Set(), address: new Set(), caption: new Set() };
     keys.note = (node) => {
         if (!node) return;
         const nodes = node.classList?.contains('chat-bubble') ? [node] : [];
         for (const bubble of [...nodes, ...(node.querySelectorAll?.('.chat-bubble') || [])]) {
-            const { historyId, clientMessageId, originId, messageKey } = bubble.dataset || {};
+            const { historyId, clientMessageId, originId, messageKey, rowAddress, captionKey } = bubble.dataset || {};
             if (historyId) keys.history.add(historyId);
             if (clientMessageId) keys.client.add(clientMessageId);
             if (originId) keys.origin.add(originId);
             if (messageKey) keys.legacy.add(messageKey);
+            if (rowAddress) keys.address.add(rowAddress);
+            if (captionKey) keys.caption.add(captionKey);
         }
     };
     return keys;
 }
 
 export function stampHistoryNode(node, id, position) {
-    if (!node || !id) return;
+    if (!node || !id) return false;
     node.dataset.historyId = id;
-    if (position) {
-        node.dataset.historySource = position.source;
-        node.dataset.historyOffset = String(position.offset);
-    }
+    if (!position || (node.dataset.historySource === position.source && node.dataset.historyOffset === String(position.offset))) return false;
+    node.dataset.historySource = position.source;
+    node.dataset.historyOffset = String(position.offset);
+    return true;
 }
 
-export function mergeHistoricalTimelineItem(record, summary, row, ts) {
+// Cause facts only a frame that states them replaces: an absent key keeps the last stated value, an explicit
+// empty debt list clears it. A reason survives only while the frame also states no typed axes or review —
+// those are the new authoritative cause and drop the old reason with it.
+const CARRIED_CAUSE_FACTS = ['_result_text_present', 'delegated_runs_unreconciled'];
+const REASON_FACTS = ['reason_code', 'reason_detail'];
+const REASON_AXES = ['outcome_axes', 'terminal_plan_review_open', 'review_status', 'task_completion'];
+
+function mergeChildCause(stated, before) {
+    if (!before) return stated;
+    let merged = stated;
+    const carry = (key) => {
+        if (merged[key] === undefined && before[key] !== undefined) merged = { ...merged, [key]: before[key] };
+    };
+    for (const key of CARRIED_CAUSE_FACTS) carry(key);
+    if (!REASON_FACTS.some((key) => merged[key] !== undefined) && !REASON_AXES.some((key) => merged[key] !== undefined)) {
+        for (const key of REASON_FACTS) carry(key);
+    }
+    return merged;
+}
+
+/** What a line keeps across the frames that rewrite it. A child's ending carries two independent facts: its report and
+ * trace (`fullOutput` with their `outputPreview`, free of cause words, from the newest frame that carried them) and its
+ * cause facts (`childCause`, the newest frame's, with facts it does not restate carried). A frame of the outcome alone
+ * (task_done, a late review's current outcome) carries no report: the line keeps the one it holds and words that
+ * frame's cause beside it, an emptied cause included. The answer's presence stays as last stated until a frame states it again. */
+export function timelineReadFields(summary, previous = {}) {
+    const stated = summary.childCause, before = previous.childCause;
+    const cause = stated ? mergeChildCause(stated, before) : stated;
+    const read = {
+        fullRef: summary.fullRef || previous.fullRef || '',
+        fullField: summary.fullField || previous.fullField,
+        truncated: summary.truncated || previous.truncated || false,
+        ...(summary.serviceStop ? { serviceStop: summary.serviceStop } : {}),
+        childCause: cause && before && JSON.stringify(cause) === JSON.stringify(before) ? before : cause,
+    };
+    if (!stated) return previous.fullOutput ? { ...read, fullOutput: '', outputPreview: '' } : read;
+    if (summary.fullOutput) return { ...read, fullOutput: summary.fullOutput, outputPreview: summary.outputPreview || '' };
+    const fullOutput = previous.fullOutput || '', outputPreview = previous.outputPreview || '';
+    // A status-only frame's fullBody is the cause detail composed from its own facts; word it from the
+    // carried facts instead, so an absent current debt does not drop a known open warning.
+    const detail = childLineCause(cause).detail;
+    return { ...read, fullOutput, outputPreview, body: summary.body || outputPreview,
+        fullBody: [fullOutput, detail].filter(Boolean).join('\n\n') };
+}
+
+const HOST_ROW_ADDRESS_RE = /^row:-?\d+@[^#\s]*#\S+$/;
+
+function hasHostRowAddress(address) {
+    return typeof address === 'string' && HOST_ROW_ADDRESS_RE.test(address);
+}
+
+function sameDisplayedCardRowWords(item, summary) {
+    const itemHead = String(item?.headline || ''), nextHead = String(summary?.headline || '');
+    const itemBody = String(item?.body || ''), nextBody = String(summary?.body || '');
+    if (!(itemHead || itemBody) || !(nextHead || nextBody)) return false;
+    const itemFullHead = String(item?.fullHeadline || itemHead), nextFullHead = String(summary?.fullHeadline || nextHead);
+    const itemFullBody = String(item?.fullBody || itemBody), nextFullBody = String(summary?.fullBody || nextBody);
+    return itemHead === nextHead
+        && itemFullHead === nextFullHead
+        && itemBody === nextBody
+        && itemFullBody === nextFullBody
+        && String(item?.evidenceRef?.href || '') === String(summary?.evidenceRef?.href || '')
+        && String(item?.evidenceRef?.label || '') === String(summary?.evidenceRef?.label || '')
+        && Boolean(item?.truncated) === Boolean(summary?.truncated)
+        && String(item?.fullRef || '') === String(summary?.fullRef || '')
+        && (!summary?.phase || !item?.phase || item.phase === summary.phase);
+}
+
+function sameSystemCardRowRevision(item, summary) {
+    return Boolean(item && summary
+        && typeof item.dedupeKey === 'string' && item.dedupeKey.startsWith('cardrow|')
+        && summary.dedupeKey === item.dedupeKey
+        && !item.serviceStop && !summary.serviceStop
+        && item.replyRole === 'system' && summary.replyRole === 'system'
+        && Number.isSafeInteger(item.cardRowRevision) && Number.isSafeInteger(summary.cardRowRevision)
+        && summary.cardRowRevision === item.cardRowRevision
+        && sameDisplayedCardRowWords(item, summary));
+}
+
+/** An already displayed unaddressed System card-row projection adopts a genuine host-addressed row's physical identity
+ * only when exact receipt key, System authorship, safe-integer revision and displayed words agree. */
+export function adoptsCardRowAddress(item, summary) {
+    return Boolean(sameSystemCardRowRevision(item, summary)
+        && !item.replyAddress && hasHostRowAddress(summary.replyAddress));
+}
+
+function exactRowAnchorAddress(anchor) {
+    return anchor?.state === 'found' && typeof anchor.row_address === 'string' && anchor.row_address.startsWith('row:')
+        ? anchor.row_address : '';
+}
+
+/** `anchor` itself when it names one found row (what a read around that row answered), else null. */
+export const exactRowAnchor = (anchor) => (exactRowAnchorAddress(anchor) ? anchor : null);
+
+export function itemMatchesExactAnchor(item, anchor) {
+    const address = exactRowAnchorAddress(anchor);
+    if (!address || item?.replyAddress !== address) return false;
+    return !anchor.history_id || (item.sourceHistoryId || item.historyId) === String(anchor.history_id);
+}
+
+/** The anchor of an addressed work-card line already on screen, as `itemMatchesExactAnchor` reads it from the item:
+ * a Reply that lands on it without a read holds it as an exact row. Any other node is no anchor. The address is
+ * judged first, so a node is touched only once it can be this row's (an unaddressed `undefined` matches nothing). */
+export function mountedLineAnchor(address, node) {
+    const id = node?.dataset?.sourceHistoryId || node?.dataset?.historyId;
+    const anchor = exactRowAnchor({ state: 'found', row_address: address, ...(id ? { history_id: id } : {}) });
+    return anchor && node?.dataset?.rowAddress === address && node.matches?.('.chat-live-line')
+        && !node.closest?.('[data-portal="1"]') ? anchor : null;
+}
+
+/** Demote a protected `cardrow|` item in place so its keyed DOM node keeps focus and words while a newer revision lands. */
+export function detachAnchoredCardRow(item, cardRowKey) {
+    const id = item?.sourceHistoryId || item?.historyId || item?.replyAddress || item?.lineKey;
+    if (!id) return false;
+    item.dedupeKey = `anchored:${id}`;
+    item.anchoredCardRow = cardRowKey;
+    return true;
+}
+
+/** Drop temporary anchored revisions from only the cards known to hold one (zero scan on ordinary replay). */
+export function clearAnchoredCardRows(records, keepAddress = '') {
+    if (!records?.size) return [];
+    const affected = [];
+    for (const record of Array.from(records)) {
+        const removed = [], kept = [];
+        let hasAnchored = false;
+        for (const item of record.items || []) {
+            if (item.anchoredCardRow && (!keepAddress || item.replyAddress !== keepAddress)) removed.push(item);
+            else {
+                if (item.anchoredCardRow) hasAnchored = true;
+                kept.push(item);
+            }
+        }
+        if (!hasAnchored) records.delete(record);
+        if (!removed.length) continue;
+        record.items = kept;
+        affected.push({ record, removed });
+    }
+    return affected;
+}
+
+export function mergeHistoricalTimelineItem(record, summary, row, ts, { anchor = null, anchoredRecords = null } = {}) {
     if (summary.visible === false || !(summary.headline || summary.body)) return false;
     const identity = String(row?.history_id || '');
     if (!identity) return false;
@@ -55,10 +417,15 @@ export function mergeHistoricalTimelineItem(record, summary, row, ts) {
     // never a line of work, and a finished card takes nothing from it (live: closedPhase).
     const outcome = String(summary.dedupeKey || '').startsWith('task_done|');
     if (outcome && !summary.terminal && record.finished) return false;
+    const isCardRow = String(summary.dedupeKey || '').startsWith('cardrow|');
     const evolving = summary.terminal || outcome || String(summary.dedupeKey || '').startsWith('subagent-lifecycle:')
-        || String(summary.dedupeKey || '').startsWith('cardrow|');
+        || isCardRow;
     const activity = summary.activity ? { activity: summary.activity } : {};
-    const key = evolving ? summary.dedupeKey : `history:${identity}`;
+    const anchorAddress = isCardRow ? exactRowAnchorAddress(anchor) : '';
+    const matchesAnchor = Boolean(anchorAddress && String(row?.row_address || '') === anchorAddress
+        && summary.replyAddress === anchorAddress
+        && (!anchor.history_id || identity === String(anchor.history_id)));
+    let key = evolving ? summary.dedupeKey : `history:${identity}`;
     // A child's words and a thought keep their live occurrence alias beside the physical history
     // identity: history may precede live delivery, or adopt a line before it is redelivered.
     const occurrence = /^(subagent-line|reasoning):/.test(String(summary.dedupeKey || ''))
@@ -70,35 +437,81 @@ export function mergeHistoricalTimelineItem(record, summary, row, ts) {
         item = record.items.find((entry) => !entry.historyId
             && (entry.occurrenceKey ?? entry.dedupeKey) === summary.dedupeKey && entry.sourceTs === row.ts);
     }
+    let anchoredCardRow = '';
     if (item && evolving) {
         // Source revision advances independently of live content: an older
         // fallback can yield to its canonical current row without rolling back
         // content, while stale sources cannot redirect an already newer locator.
         const existingPosition = item.historyPosition;
-        const adoptedSource = !item.sourceHistoryId || Number.isSafeInteger(summary.cardRowRevision)
-            && (!Number.isSafeInteger(item.sourceHistoryRevision) || summary.cardRowRevision > item.sourceHistoryRevision);
-        if (adoptedSource) Object.assign(item, source);
         const incomingTime = Date.parse(row.ts), existingTime = Date.parse(item.sourceTs || '');
+        let rejected = false;
+        let carryReport = false;
+        let adoptAddress = false;
+        let keepAddress = false;
         if (Number.isSafeInteger(item.cardRowRevision)) {
             // Only a newer revision of this merge's review can enrich an equal receipt revision.
             const newerReview = summary.cardReview?.record_id && Number.isSafeInteger(summary.cardReview.revision)
                 && (!item.cardReview || summary.cardReview.record_id === item.cardReview.record_id
                     && summary.cardReview.revision > item.cardReview.revision);
+            adoptAddress = !newerReview && adoptsCardRowAddress(item, summary);
+            keepAddress = Boolean(newerReview && sameSystemCardRowRevision(item, summary)
+                && hasHostRowAddress(item.replyAddress) && !hasHostRowAddress(summary.replyAddress));
             if (!Number.isSafeInteger(summary.cardRowRevision) || summary.cardRowRevision < item.cardRowRevision
-                || summary.cardRowRevision === item.cardRowRevision && !newerReview) return adoptedSource;
-        } else if (!Number.isSafeInteger(summary.cardRowRevision) && (incomingTime < existingTime || incomingTime === existingTime
-                && compareHistoryPosition(row.history_position, existingPosition) < 0)) return adoptedSource;
-        const update = { headline: summary.headline || item.headline,
-            cardRowRevision: summary.cardRowRevision,
-            cardReview: summary.cardReview || null, evidenceRef: summary.evidenceRef || null,
-            fullHeadline: summary.fullHeadline || summary.headline || item.fullHeadline,
-            body: summary.body || '', fullBody: summary.fullBody || summary.body || '',
-            phase: summary.phase || item.phase, sourceTs: row.ts || item.sourceTs,
-            ts, ...source };
-        if (Object.entries(update).every(([key, value]) => key === 'historyPosition'
-            ? JSON.stringify(item[key]) === JSON.stringify(value) : item[key] === value)) return adoptedSource;
-        Object.assign(item, update);
-        return true;
+                || summary.cardRowRevision === item.cardRowRevision && !newerReview && !adoptAddress) rejected = true;
+        } else if (!(outcome && summary.currentOutcome) && !Number.isSafeInteger(summary.cardRowRevision) && (incomingTime < existingTime || incomingTime === existingTime
+                && compareHistoryPosition(row.history_position, existingPosition) < 0)) {
+            // An older row still brings the report a newer frame of the outcome alone never carried: the line takes
+            // the report and keeps its newer cause (without a report its body and fullBody are that cause's words).
+            if (summary.childCause && summary.fullOutput && item.childCause && !item.fullOutput) carryReport = true;
+            else rejected = true;
+        }
+        // Explicit `around` navigation to an earlier System update keeps that exact row delivered on this
+        // bounded page beside the coalesced current status, preserving the anchored item's keyed DOM node.
+        if (rejected && matchesAnchor && item.replyAddress !== anchorAddress) {
+            anchoredCardRow = key;
+            key = `anchored:${identity}`;
+            item = record.items.find((entry) => entry.dedupeKey === key) || null;
+        } else if (!rejected && !carryReport && !adoptAddress && !keepAddress && anchorAddress
+            && itemMatchesExactAnchor(item, anchor)
+            && summary.replyAddress !== anchorAddress && detachAnchoredCardRow(item, key)) {
+            anchoredRecords?.add(record);
+            item = null;
+        }
+        if (item) {
+            const sameAddressedSource = Boolean(item.sourceHistoryId !== identity
+                && sameSystemCardRowRevision(item, summary)
+                && hasHostRowAddress(item.replyAddress) && summary.replyAddress === item.replyAddress);
+            const adoptedSource = !item.sourceHistoryId || adoptAddress || sameAddressedSource
+                || Number.isSafeInteger(summary.cardRowRevision)
+                && (!Number.isSafeInteger(item.sourceHistoryRevision) || summary.cardRowRevision > item.sourceHistoryRevision);
+            if (adoptedSource && !keepAddress) Object.assign(item, source);
+            if (adoptAddress) {
+                item.replyAddress = summary.replyAddress;
+                item.replyRole = summary.replyRole;
+                return true;
+            }
+            if (rejected) return adoptedSource;
+            if (carryReport) {
+                Object.assign(item, timelineReadFields({ ...item, fullRef: summary.fullRef, fullField: summary.fullField, truncated: summary.truncated },
+                    { ...item, childCause: summary.childCause, fullOutput: summary.fullOutput, outputPreview: summary.outputPreview }));
+                return true;
+            }
+            const update = { headline: summary.headline || item.headline,
+                cardRowRevision: summary.cardRowRevision,
+                replyAddress: keepAddress ? item.replyAddress : summary.replyAddress,
+                replyRole: keepAddress ? item.replyRole : summary.replyRole,
+                cardReview: summary.cardReview || null, evidenceRef: summary.evidenceRef || null,
+                fullHeadline: summary.fullHeadline || summary.headline || item.fullHeadline,
+                body: summary.body || '', fullBody: summary.fullBody || summary.body || '',
+                ...timelineReadFields(summary, item),
+                phase: summary.phase || item.phase,
+                sourceTs: keepAddress ? (item.sourceTs || row.ts) : (row.ts || item.sourceTs),
+                ts: keepAddress ? (item.ts || ts) : ts, ...(keepAddress ? {} : source) };
+            if (Object.entries(update).every(([k, value]) => k === 'historyPosition'
+                ? JSON.stringify(item[k]) === JSON.stringify(value) : item[k] === value)) return adoptedSource;
+            Object.assign(item, update);
+            return true;
+        }
     }
     if (item?.historyId === identity) return false;
     if (item) {
@@ -108,18 +521,28 @@ export function mergeHistoricalTimelineItem(record, summary, row, ts) {
         Object.assign(item, occurrence);
         item.count = 1;
         if (summary.evidenceRef && !item.evidenceRef) item.evidenceRef = summary.evidenceRef;
+        if (summary.replyAddress) {
+            item.replyAddress = summary.replyAddress;
+            item.replyRole = summary.replyRole;
+        }
     } else {
+        if (anchoredCardRow) anchoredRecords?.add(record);
         record.items.push({
             cardRowRevision: summary.cardRowRevision,
+            replyAddress: summary.replyAddress,
+            replyRole: summary.replyRole,
             cardReview: summary.cardReview || null,
             phase: summary.phase || 'working', headline: summary.headline || 'Update',
             fullHeadline: summary.fullHeadline || summary.headline || 'Update',
             body: summary.body || '', fullBody: summary.fullBody || summary.body || '',
-            fullRef: summary.fullRef || '', truncated: summary.truncated || false,
+            ...timelineReadFields(summary),
             evidenceRef: summary.evidenceRef || null,
-            ts: ts || '', sourceTs: row.ts || '', count: 1, dedupeKey: key, ...activity, ...occurrence,
+            ts: ts || '', sourceTs: row.ts || '', count: 1,
+            dedupeKey: key, ...activity, ...occurrence,
+            ...(anchoredCardRow ? { anchoredCardRow } : {}),
             ...(evolving ? source : { historyId: identity, historyPosition: row.history_position }),
-            lineKey: evolving && !String(key).startsWith('cardrow|') ? `terminal-${String(key).replace(/[^A-Za-z0-9_-]/g, '-')}`
+            lineKey: anchoredCardRow ? `anchored-${identity.replace(/[^A-Za-z0-9_-]/g, '-')}`
+                : evolving && !isCardRow ? `terminal-${String(key).replace(/[^A-Za-z0-9_-]/g, '-')}`
                 : `history-${identity.replace(/[^A-Za-z0-9_-]/g, '-')}`,
         });
     }
@@ -127,7 +550,7 @@ export function mergeHistoricalTimelineItem(record, summary, row, ts) {
     return true;
 }
 
-function sortBySource(record) {
+export function sortBySource(record) {
     record.items.sort((a, b) => {
         const first = Date.parse(a.sourceTs || ''), second = Date.parse(b.sourceTs || '');
         return (Number.isFinite(first) && Number.isFinite(second) ? first - second : 0)

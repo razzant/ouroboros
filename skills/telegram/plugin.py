@@ -11,7 +11,9 @@ from typing import Any, Dict
 
 import httpx
 
+from ouroboros.host_notice import notice_line, with_instruction
 from ouroboros.net_transport import env_proxies_configured
+from ouroboros.project_facts import project_display_name
 from ouroboros.utils import in_worker_process
 
 from .lib.telegram_api import (
@@ -24,31 +26,37 @@ from .lib.telegram_api import (
     is_transient_telegram_error,
     markdown_to_telegram_html,
     message_chunks,
+    replacing_request,
     next_telegram_retry_delay,
     _LOCALIZED_TEXTS,
     _MAX_TELEGRAM_UPLOAD_BYTES,
+    _u16len,
 )
 from .lib.telegram_state import (
     _state_file, _load_settings, _is_silent_mode_enabled,
     _get_silent_msg, _set_silent_msg, _clear_silent_msg, _subagent_cards_enabled,
     _mirror_progress_enabled, _render_subagent_card, _data_dir,
     _load_runtime_state, _child_row_held_for_root, _child_final_report,
-    _mirror_options, _old_reference_unlinked, _owner_message_seen, _owner_ingress_fields, _replaceable_progress,
-    _quiet_progress,
+    _mirror_options, _owner_message_seen, _owner_ingress_fields, _replaceable_progress,
+    _quiet_progress, _reply_target, _reply_ingress_transport, _carried_here, _bridged,
 )
-from .lib import telegram_i18n, telegram_inbound, telegram_quiz
+from .lib import telegram_i18n, telegram_inbound, telegram_pairing, telegram_places, telegram_quiz
+from .lib.telegram_origin import origin_label
 from .lib.telegram_health import _collect_health, _build_menu_tasks
 from .lib.telegram_notifier import _make_notifier, _notify_enabled, _completion_text, _relay_text, _routing_notice_text
+from .lib.telegram_outbox import outbox_for
+from .lib import telegram_group_wiring as group_wiring
 from .lib.telegram_share import make_prepare_share
 from .lib.telegram_typing import TypingCue, host_reply_preparation
 from .lib.telegram_poll_binding import (
-    PollCursor, bot_id, park_until_settings_change, saved_server as _saved_server, server_fingerprint, update_key,
+    InjectNotAccepted, PollCursor, bot_id, handle_poll_batch, park_until_settings_change,
+    saved_server as _saved_server, server_fingerprint, update_key,
 )
 from .lib.miniapp_registration import _read_status, register as register_miniapp
 from .lib.telegram_token import _report_failure, _wait_for_bot_token, binding_for, make_token_observer
 from .lib.telegram_connection import (  # status of the token, the bridge and the Mini App
     _COMMAND_MODE_FULL, _COMMAND_MODE_STRICT, _VALID_COMMAND_MODES, _fail_permanent_poll_rejection,
-    _make_connection, _make_status, _save_bridge_status, connection_components, poll_failure_reason,
+    _make_status, _save_bridge_status, connection_components, poll_failure_reason, register_connection,
 )
 from .lib.telegram_connection import _bridge_status, _connection_fields  # noqa: F401 — the plugin's status facade
 from .scripts.telegram_settings import (
@@ -77,10 +85,13 @@ def _bridge_client(api, event=None, chat_id: int = 0,
     if binding.state == "pending":
         binding.read_now(api)  # before the observer's first read: once, never per request
     token, generation = binding.snapshot()
+    if not token:
+        raise TelegramTokenMissing("TELEGRAM_BOT_TOKEN is missing")
     api_base_url, files_dir = server or _saved_server(api)
     client = TelegramClient(token, trust_env=_HONOR_ENV_PROXIES,
                             proxy=telegram_proxy(pathlib.Path(api.get_state_dir())),
                             **(_mirror_options(api, bot_id(token), event, chat_id) if event is not None else {}),
+                            origin_label=origin_label(event, telegram_i18n.language()) if event is not None else "",
                             api_base_url=api_base_url, files_dir=files_dir, binding=binding, generation=generation)
     return client, generation
 
@@ -324,9 +335,9 @@ def _target_chat(settings: Dict[str, Any], event: Dict[str, Any]) -> int:
         transport = event.get("transport") if isinstance(event.get("transport"), dict) else {}
         if transport.get("kind") == "telegram":
             return chat_id
-        # ...and the owner's notes, skill notices and the Safety Supervisor's notices: System rows
+        # ...and the owner's notes, skill and Safety Supervisor notices, a sign-in's «connected»: System rows
         # written for the owner, which an owner who left the web should still get on the phone.
-        if event.get("role") == "system" and event.get("system_type") in {"reminder", "skill_notice", "safety_notice"}:
+        if event.get("role") == "system" and event.get("system_type") in {"reminder", "skill_notice", "safety_notice", "sign_in_connected"}:
             return chat_id
         return 0
     # No pinned chat configured — only forward events that originate from
@@ -340,8 +351,9 @@ def _target_chat(settings: Dict[str, Any], event: Dict[str, Any]) -> int:
         return 0
 
 
-async def _host_post(api, path: str, payload: Dict[str, Any]) -> tuple[int, Dict[str, Any]]:
-    """POST one JSON payload to the loopback Host Service; return ``(status, body)``."""
+async def _host_post(api, path: str, payload: Dict[str, Any] | None,
+                     *, method: str = "POST") -> tuple[int, Dict[str, Any]]:
+    """POST one JSON payload (or ``method="GET"``, one read) to the loopback Host Service; return ``(status, body)``."""
     try:
         port = int(os.environ.get("OUROBOROS_HOST_SERVICE_PORT", "8767"))
     except (TypeError, ValueError):
@@ -353,16 +365,36 @@ async def _host_post(api, path: str, payload: Dict[str, Any]) -> tuple[int, Dict
         trust_env=False,
         follow_redirects=False,
     ) as client:
-        response = await client.post(
-            f"http://127.0.0.1:{port}{path}",
-            headers=_host_headers(api),
-            json=payload,
-        )
+        url = f"http://127.0.0.1:{port}{path}"
+        response = await (client.get(url, headers=_host_headers(api)) if method == "GET" else
+                          client.post(url, headers=_host_headers(api), json=payload))
     try:
         body = response.json()
     except Exception:
         body = {}
     return int(response.status_code), (body if isinstance(body, dict) else {})
+
+
+def _panic_update(update: Dict[str, Any]) -> bool:
+    """Whether an update is a /panic message: the one test for an owner Panic, early or in order; its sender is
+    checked by the caller (``_authorized_owner``)."""
+    message = update.get("message") or {}
+    return str(message.get("text") or message.get("caption") or "").strip().lower().startswith("/panic")
+
+
+# The pause before an update the host did not accept is asked again; any other failure is never retried.
+_NOT_ACCEPTED_RETRY_SEC = 2.0
+
+
+async def _accepted_after_unknown(api, payload: Dict[str, Any]) -> bool:
+    """After an unknown answer, the host's receipt for this exact message id, read once and never sent again:
+    True only when this skill's accepted row is there and its work was not lost (``GET /chat/operations``)."""
+    ref = f"{int(payload.get('chat_id') or 0)}:{payload.get('client_message_id') or ''}"
+    try:
+        status, body = await _host_post(api, f"/chat/operations/{ref}", None, method="GET")
+    except Exception:
+        return False
+    return status == 200 and body.get("ok") is True and body.get("status") != "lost"
 
 
 async def _inject(api, payload: Dict[str, Any]) -> None:
@@ -371,7 +403,18 @@ async def _inject(api, payload: Dict[str, Any]) -> None:
     if not pinned_chat:
         api.log("warning", "Host inject refused: TELEGRAM_CHAT_ID is not configured or bound.")
         return
-    status, _body = await _host_post(api, "/chat/inject", payload)
+    # An unknown outcome of an owner message (never Panic's door, never a press) is read back by its receipt.
+    reconcile = bool(payload.get("client_message_id")) and payload.get("text") != "/panic"
+    try:
+        status, body = await _host_post(api, "/chat/inject", payload)
+    except Exception:
+        if not (reconcile and await _accepted_after_unknown(api, payload)):
+            raise
+        status, body = 202, {}
+    if status == 503 and body.get("code") == "not_accepted":
+        raise InjectNotAccepted("Host inject did not record this attempt")
+    if status >= 500 and reconcile and await _accepted_after_unknown(api, payload):
+        status = 202  # its words are in the host's history: one ordinary answer follows, no failure notice
     if status >= 400:
         raise RuntimeError(f"Host inject returned HTTP {status}")
     # A new user turn starts here — break the silent-mode chain so the next
@@ -453,7 +496,7 @@ async def _compile_status_text(api, lang: str = "en") -> str:
 
     status_str = t.format("metrics_budget_status", spent_usd=spent_spec, total_budget=total_spec, rem=rem_spec,
                           branch=branch, bg_status=bg_status_raw)
-    status_str += "\n" + await asyncio.to_thread(_collect_health, api, lang)
+    status_str += "\n" + await asyncio.to_thread(_collect_health, api, lang, runtime_state)
     return status_str
 
 
@@ -480,7 +523,8 @@ async def _authorized_owner(api, client, update, pinned_chat: str, lang: str) ->
     if not pinned_chat:
         if str(chat.get("type") or "") != "private" or chat_id != user_id:
             return None
-        merge_settings(pathlib.Path(api.get_state_dir()), {"TELEGRAM_CHAT_ID": str(chat_id)})
+        if not await telegram_pairing.bind_unbound(api, client, update, chat_id, lang):
+            return None  # a link from setup waits and this is not it (lib/telegram_pairing.py)
         pinned_chat = str(chat_id)
     if str(chat_id) == pinned_chat and str(user_id) == pinned_chat:
         return pinned_chat
@@ -504,7 +548,8 @@ async def _edit_panel(api, client, chat_id: int, message_id: int, text: str, key
 
 async def _validate_bot(api, client, command_mode: str, lang: str, generation: int | None = None) -> None:
     """Validate the token (getMe) and finish bridge startup bookkeeping; ready names the exact binding proved."""
-    await client.call("getMe")
+    group_wiring.claim_before_contact(client)  # one local reader per bot: none if the connector holds it
+    me = await client.call("getMe")
     # Menu discovery follows command mode; owner Panic has its own immediate door.
     try:
         await client.call("setMyCommands", data={"commands": json.dumps(_bot_commands(command_mode, lang))})
@@ -518,6 +563,7 @@ async def _validate_bot(api, client, command_mode: str, lang: str, generation: i
         if not binding.current(generation):
             raise TelegramBindingChanged(getattr(client, "accepted", 0))
         binding.mark_validated(generation)
+        group_wiring.note_verified(api, generation, client.bot_id, me)  # the bot a group consent may name
     _save_bridge_status(api, "ready", bot=client.bot_id, generation=generation)
     api.log("info", f"Telegram poller started (command_mode={command_mode}, lang={lang})")
 
@@ -533,6 +579,12 @@ async def _start_poller(api):
         try:
             await _validate_bot(api, client, command_mode, lang, generation)
             validated = True
+        except group_wiring.TelegramBotInUse:
+            # The connector reads this bot here: the bridge does not contact Telegram with it. Record why (not a
+            # network deferral); the polling loop re-checks after its back-off, and only a restart frees the bot.
+            validated = False
+            _save_bridge_status(api, "degraded", "telegram_bot_in_use", bot=client.bot_id, generation=generation)
+            api.log("warning", "Telegram bot is read by the Telegram Bot connector here; this bridge waits.")
         except Exception as exc:
             if not is_transient_telegram_error(exc):
                 raise
@@ -565,6 +617,159 @@ async def _start_poller(api):
         raise
 
 
+async def _handle_poll_callback(api, client, update, pinned_chat, command_mode, lang, confirm):
+    """Handle an authorized inline panel press and return the language for this poll."""
+    callback_query = update["callback_query"]
+    cb_id = str(callback_query.get("id") or "")
+    cb_data = str(callback_query.get("data") or "").strip()
+    cb_message = callback_query.get("message") or {}
+    cb_message_id = int(cb_message.get("message_id") or 0)
+    cb_chat = cb_message.get("chat") or {}
+    cb_chat_id = int(cb_chat.get("id") or 0)
+    cb_sender = callback_query.get("from") or {}
+    if (
+        not pinned_chat
+        or str(cb_chat_id) != pinned_chat
+        or str(cb_sender.get("id") or "") != pinned_chat
+    ):
+        await client.answer_callback_query(cb_id, text=_LOCALIZED_TEXTS[lang]["not_authorized"])
+        return lang
+
+    # --- Dynamic Tab Navigation (Category 1) ---
+    if cb_data.startswith("nav:"):
+        target = cb_data.split(":", 1)[1]
+        await client.answer_callback_query(cb_id)
+        if target == "menu":
+            header, keyboard = _build_menu_keyboard(command_mode, lang)
+            await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard)
+        elif target == "status":
+            info_text = await _compile_status_text(api, lang)
+            header, keyboard = _build_menu_status(command_mode, lang, info_text)
+            await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard)
+        elif target == "mind":
+            bg_enabled = _is_bg_consciousness_active(api)
+            header, keyboard = _build_menu_mind(command_mode, lang, bg_enabled)
+            await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard)
+        elif target == "language":
+            header, keyboard = _build_language_keyboard(lang)
+            await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard)
+        elif target == "tasks":
+            header, keyboard = await asyncio.to_thread(  # the window's works (/api/state)
+                _build_menu_tasks, await _load_runtime_state(api), command_mode, lang
+            )
+            await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard)
+        elif target == "settings":
+            header, keyboard = _build_menu_settings(api, command_mode, lang)
+            await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard)
+        return lang
+
+    # --- Command Actions / Control (Category 2) ---
+    if cb_data.startswith("cmd_act:"):
+        action = cb_data.split(":", 1)[1]
+
+        if action == "update_status":
+            await client.answer_callback_query(cb_id, text=_LOCALIZED_TEXTS[lang]["updating_status"])
+            info_text = await _compile_status_text(api, lang)
+            header, keyboard = _build_menu_status(command_mode, lang, info_text)
+            await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard)
+            return lang
+
+        elif action == "toggle_silent":
+            # Toggle TELEGRAM_SILENT_MODE and refresh the Settings panel.
+            # This is a display preference (no LLM injection), so it is
+            # allowed in every command_mode including strict.
+            local_settings = _load_settings(api)
+            currently_on = _is_silent_mode_enabled(local_settings)
+            new_value = "off" if currently_on else "on"
+            merge_settings(pathlib.Path(api.get_state_dir()), {"TELEGRAM_SILENT_MODE": new_value})
+            confirm()  # the toggle is applied: a later token change must not replay it
+            # Clear any stale tracked message id for this chat so the
+            # next outbound starts a fresh bubble in either direction.
+            _clear_silent_msg(api, cb_chat_id)
+            toast_key = "quiet_toggled_on" if new_value == "on" else "quiet_toggled_off"
+            await client.answer_callback_query(cb_id, text=_LOCALIZED_TEXTS[lang][toast_key])
+            header, keyboard = _build_menu_settings(api, command_mode, lang)
+            await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard)
+            return lang
+
+        elif action == "bg_thoughts":
+            # The retired thoughts button of a panel sent earlier: settle its spinner
+            # and show the current panel, reading nothing.
+            await client.answer_callback_query(cb_id)
+            bg_enabled = _is_bg_consciousness_active(api)
+            header, keyboard = _build_menu_mind(command_mode, lang, bg_enabled)
+            await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard)
+            return lang
+
+        elif action in ("bg_start", "bg_stop"):
+            if command_mode != _COMMAND_MODE_FULL:
+                await client.answer_callback_query(cb_id, text=_LOCALIZED_TEXTS[lang]["restricted_safe"])
+                return lang
+            await client.answer_callback_query(cb_id, text=_LOCALIZED_TEXTS[lang]["injecting_consciousness"])
+            translated = "/bg start" if action == "bg_start" else "/bg stop"
+            sender_name = _extract_sender_label(cb_sender, cb_chat_id)
+            sender_label = f"Telegram ({sender_name})"
+            await _inject(api, {
+                "text": translated,
+                "chat_id": cb_chat_id,
+                "user_id": int(cb_sender.get("id") or cb_chat_id or 1),
+                "source": "telegram",
+                "sender_label": sender_label,
+                "transport": {
+                    "kind": "telegram",
+                    "conversation_id": str(cb_chat_id),
+                    "sender_label": sender_label,
+                },
+                "image_base64": "",
+                "image_mime": "",
+                "image_caption": "",
+                # The press is the owner's; the command is this button's words, not theirs.
+                "ui_control": {"name": "telegram_mind_panel"},
+            })
+            confirm()  # the host took the command: it is not injected again
+            # Give it a tiny moment to commit setting then refresh mind panel
+            await asyncio.sleep(0.8)
+            bg_enabled = _is_bg_consciousness_active(api)
+            header, keyboard = _build_menu_mind(command_mode, lang, bg_enabled)
+            await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard)
+            return lang
+
+    # --- Handle language selection buttons ---
+    if cb_data.startswith("set_lang:"):
+        requested = cb_data.split(":", 1)[1]
+
+        async def _toast(text: str, _cb_id: str = cb_id) -> None:
+            await client.answer_callback_query(_cb_id, text=text)
+
+        new_lang = await _choose_language(api, requested, lang, _toast)
+        confirm()  # the host settled the choice: it is not asked again
+        if new_lang or requested == "en":
+            lang = new_lang
+        # Smoothly return to menu panel in the language now in effect
+        header, keyboard = _build_menu_keyboard(command_mode, lang)
+        await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard)
+        return lang
+
+    # --- Quiz answers (#472): a tapped option reaches the host's
+    # decision ingress; the owner is already verified above.
+    if cb_data.startswith("qz:"):
+        await telegram_quiz.answer_from_callback(
+            api, client, cb_data, cb_id=cb_id,
+            request_key=update_key(update), lang=lang, post=_host_post,
+        )
+        return lang
+
+    if cb_data.startswith(("set_model:", "set_budget:")):
+        await client.answer_callback_query(
+            cb_id,
+            text=_LOCALIZED_TEXTS[lang]["use_miniapp"],
+        )
+        return lang
+
+    await client.answer_callback_query(cb_id, text=_LOCALIZED_TEXTS[lang]["unknown_command"])
+    return lang
+
+
 async def _poller(api) -> None:
     binding = binding_for(api)
 
@@ -582,6 +787,7 @@ async def _poller(api) -> None:
         except (TelegramBindingChanged, TelegramTokenMissing):
             continue
     client, generation, server, cursor, pinned_chat, max_updates, command_mode, lang, validated = started
+    feed = group_wiring.feed(api)
 
     retry_delay = TELEGRAM_RETRY_INITIAL_SEC
     degraded_cause = ""
@@ -600,6 +806,7 @@ async def _poller(api) -> None:
                 # own oldest update, while a rotated token of the same bot keeps its position.
                 validated = validated and not token_changed and server is not None and saved[0] == server[0]
                 (client, generation), server = _bridge_client(api, server=saved), saved
+                feed.accepted_poll = None
                 cursor.follow(saved[0], bot_id(client.token))
                 if token_changed:
                     _save_bridge_status(api, "connecting", "telegram_token_changed", bot=client.bot_id, generation=generation)
@@ -611,11 +818,9 @@ async def _poller(api) -> None:
                 revalidating = True
                 await _validate_bot(api, client, command_mode, lang, generation)  # it records ready
                 revalidating, validated, degraded = False, True, ""
-            offset, handled = cursor.offset, []
-            updates = await client.get_updates(offset)
+            updates, period = await group_wiring.get_updates(feed, client, cursor.offset)  # the batch's group consent
             if not binding.current(generation):
-                # Answered for the previous token: neither confirmed nor handled, so the same bot's
-                # rotated token receives these updates again and another bot never sees them.
+                # A previous token's answer stays unconfirmed for the same bot's next poll.
                 continue
             if degraded_cause:
                 api.log("info", f"Telegram poller recovered after {degraded_cause}; polling resumed.")
@@ -626,206 +831,13 @@ async def _poller(api) -> None:
             retry_delay = TELEGRAM_RETRY_INITIAL_SEC
             if updates:
                 local_settings, pinned_chat, max_updates, command_mode, lang = _poller_preferences(api)
-
-            for update in updates[:max_updates]:
-                if not binding.current(generation):
-                    break  # the rest stays unconfirmed for the new token's client
-                authorized_chat, confirmed = None, (offset, len(handled))
-                try:  # Isolate one bad update without changing offset/retry semantics.
-                    update_id = int(update.get("update_id") or 0)
-                    if update_id > 0:
-                        # Confirm what the server returned, even below the offset: a server
-                        # that lost its queue answers from its oldest update, again each poll.
-                        offset = update_id + 1
-                    handled.append(update_key(update))
-                    if cursor.is_replay(update):
-                        continue
-
-                    authorized_chat = await _authorized_owner(api, client, update, pinned_chat, lang)
-                    if not authorized_chat:
-                        continue
-                    pinned_chat = authorized_chat
-
-                    # --- Handle callback queries (inline button presses) ---
-                    callback_query = update.get("callback_query")
-                    if callback_query:
-                        cb_id = str(callback_query.get("id") or "")
-                        cb_data = str(callback_query.get("data") or "").strip()
-                        cb_message = callback_query.get("message") or {}
-                        cb_message_id = int(cb_message.get("message_id") or 0)
-                        cb_chat = cb_message.get("chat") or {}
-                        cb_chat_id = int(cb_chat.get("id") or 0)
-                        cb_sender = callback_query.get("from") or {}
-                        if (
-                            not pinned_chat
-                            or str(cb_chat_id) != pinned_chat
-                            or str(cb_sender.get("id") or "") != pinned_chat
-                        ):
-                            await client.answer_callback_query(cb_id, text=_LOCALIZED_TEXTS[lang]["not_authorized"])
-                            continue
-
-                        # --- Dynamic Tab Navigation (Category 1) ---
-                        if cb_data.startswith("nav:"):
-                            target = cb_data.split(":", 1)[1]
-                            await client.answer_callback_query(cb_id)
-                            if target == "menu":
-                                header, keyboard = _build_menu_keyboard(command_mode, lang)
-                                await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard)
-                            elif target == "status":
-                                info_text = await _compile_status_text(api, lang)
-                                header, keyboard = _build_menu_status(command_mode, lang, info_text)
-                                await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard)
-                            elif target == "mind":
-                                bg_enabled = _is_bg_consciousness_active(api)
-                                header, keyboard = _build_menu_mind(command_mode, lang, bg_enabled)
-                                await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard)
-                            elif target == "language":
-                                header, keyboard = _build_language_keyboard(lang)
-                                await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard)
-                            elif target == "tasks":
-                                header, keyboard = await asyncio.to_thread(
-                                    _build_menu_tasks, api, command_mode, lang
-                                )
-                                await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard)
-                            elif target == "settings":
-                                header, keyboard = _build_menu_settings(api, command_mode, lang)
-                                await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard)
-                            continue
-
-                        # --- Command Actions / Control (Category 2) ---
-                        if cb_data.startswith("cmd_act:"):
-                            action = cb_data.split(":", 1)[1]
-
-                            if action == "update_status":
-                                await client.answer_callback_query(cb_id, text=_LOCALIZED_TEXTS[lang]["updating_status"])
-                                info_text = await _compile_status_text(api, lang)
-                                header, keyboard = _build_menu_status(command_mode, lang, info_text)
-                                await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard)
-                                continue
-
-                            elif action == "toggle_silent":
-                                # Toggle TELEGRAM_SILENT_MODE and refresh the Settings panel.
-                                # This is a display preference (no LLM injection), so it is
-                                # allowed in every command_mode including strict.
-                                local_settings = _load_settings(api)
-                                currently_on = _is_silent_mode_enabled(local_settings)
-                                new_value = "off" if currently_on else "on"
-                                merge_settings(pathlib.Path(api.get_state_dir()), {"TELEGRAM_SILENT_MODE": new_value})
-                                confirmed = None  # the toggle is applied: a later token change must not replay it
-                                # Clear any stale tracked message id for this chat so the
-                                # next outbound starts a fresh bubble in either direction.
-                                _clear_silent_msg(api, cb_chat_id)
-                                toast_key = "quiet_toggled_on" if new_value == "on" else "quiet_toggled_off"
-                                await client.answer_callback_query(cb_id, text=_LOCALIZED_TEXTS[lang][toast_key])
-                                header, keyboard = _build_menu_settings(api, command_mode, lang)
-                                await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard)
-                                continue
-
-                            elif action == "bg_thoughts":
-                                # The retired thoughts button of a panel sent earlier: settle its spinner
-                                # and show the current panel, reading nothing.
-                                await client.answer_callback_query(cb_id)
-                                bg_enabled = _is_bg_consciousness_active(api)
-                                header, keyboard = _build_menu_mind(command_mode, lang, bg_enabled)
-                                await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard)
-                                continue
-
-                            elif action in ("bg_start", "bg_stop"):
-                                if command_mode != _COMMAND_MODE_FULL:
-                                    await client.answer_callback_query(cb_id, text=_LOCALIZED_TEXTS[lang]["restricted_safe"])
-                                    continue
-                                await client.answer_callback_query(cb_id, text=_LOCALIZED_TEXTS[lang]["injecting_consciousness"])
-                                translated = "/bg start" if action == "bg_start" else "/bg stop"
-                                sender_name = _extract_sender_label(cb_sender, cb_chat_id)
-                                sender_label = f"Telegram ({sender_name})"
-                                await _inject(api, {
-                                    "text": translated,
-                                    "chat_id": cb_chat_id,
-                                    "user_id": int(cb_sender.get("id") or cb_chat_id or 1),
-                                    "source": "telegram",
-                                    "sender_label": sender_label,
-                                    "transport": {
-                                        "kind": "telegram",
-                                        "conversation_id": str(cb_chat_id),
-                                        "sender_label": sender_label,
-                                    },
-                                    "image_base64": "",
-                                    "image_mime": "",
-                                    "image_caption": "",
-                                    # The press is the owner's; the command is this button's words, not theirs.
-                                    "ui_control": {"name": "telegram_mind_panel"},
-                                })
-                                confirmed = None  # the host took the command: it is not injected again
-                                # Give it a tiny moment to commit setting then refresh mind panel
-                                await asyncio.sleep(0.8)
-                                bg_enabled = _is_bg_consciousness_active(api)
-                                header, keyboard = _build_menu_mind(command_mode, lang, bg_enabled)
-                                await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard)
-                                continue
-
-                        # --- Handle language selection buttons ---
-                        if cb_data.startswith("set_lang:"):
-                            requested = cb_data.split(":", 1)[1]
-
-                            async def _toast(text: str, _cb_id: str = cb_id) -> None:
-                                await client.answer_callback_query(_cb_id, text=text)
-
-                            new_lang = await _choose_language(api, requested, lang, _toast)
-                            confirmed = None  # the host settled the choice: it is not asked again
-                            if new_lang or requested == "en":
-                                lang = new_lang
-                            # Smoothly return to menu panel in the language now in effect
-                            header, keyboard = _build_menu_keyboard(command_mode, lang)
-                            await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard)
-                            continue
-
-                        # --- Quiz answers (#472): a tapped option reaches the host's
-                        # decision ingress; the owner is already verified above.
-                        if cb_data.startswith("qz:"):
-                            await telegram_quiz.answer_from_callback(
-                                api, client, cb_data, cb_id=cb_id,
-                                request_key=update_key(update), lang=lang, post=_host_post,
-                            )
-                            continue
-
-                        if cb_data.startswith(("set_model:", "set_budget:")):
-                            await client.answer_callback_query(
-                                cb_id,
-                                text=_LOCALIZED_TEXTS[lang]["use_miniapp"],
-                            )
-                            continue
-
-                        await client.answer_callback_query(cb_id, text=_LOCALIZED_TEXTS[lang]["unknown_command"])
-                        continue
-
-                    # --- Handle regular messages ---
-                    await _handle_owner_message(api, client, update, update_id, command_mode, lang)
-                except TelegramBindingChanged:
-                    # Nothing more goes out through this token. An update stopped before its effect was
-                    # accepted (a download, a reply before the host took it) stays unconfirmed, so the same
-                    # bot's next client is given it again; the host accepts an owner message id and a quiz
-                    # request once. One whose local or host effect was applied here (``confirmed`` cleared)
-                    # stays confirmed: replaying it would apply that effect twice (a toggle would undo itself).
-                    if confirmed is not None:
-                        offset, handled = confirmed[0], handled[:confirmed[1]]
-                        api.log("info", "Telegram bot token changed while an update was handled; it stays unconfirmed.")
-                    else:
-                        api.log("info", "Telegram bot token changed after an update was applied; its reply was not sent.")
-                    break
-                except Exception as exc:
-                    api.log(
-                        "warning",
-                        f"Telegram update processing failed ({type(exc).__name__}).",
-                    )
-                    if authorized_chat:
-                        try:
-                            notice = _LOCALIZED_TEXTS[lang]["update_failed"]
-                            await client.send_message(int(authorized_chat), notice)
-                        except Exception:
-                            api.log("warning", "Telegram update failure notice could not be delivered.")
-            if updates and (handled or offset != cursor.offset):
-                cursor.save(offset, handled)
-            await asyncio.sleep(0.1)
+            deferred, lang = await handle_poll_batch(
+                api, client, updates, cursor, binding, generation, pinned_chat, max_updates, command_mode, lang,
+                authorize=_authorized_owner, is_panic=_panic_update, on_message=_handle_owner_message,
+                on_callback=_handle_poll_callback, group_period=period,
+                on_group=group_wiring.on_group(api, feed, client, period, cursor=cursor),
+            )
+            await asyncio.sleep(_NOT_ACCEPTED_RETRY_SEC if deferred else 0.1)
         except (TelegramBindingChanged, TelegramTokenMissing):
             continue  # the next cycle builds the client of the accepted token, or waits for one
         except (TelegramRequestRejected, TelegramTransportError) as exc:
@@ -858,7 +870,7 @@ async def _poller(api) -> None:
 
 
 async def _handle_owner_message(
-    api, client, update: Dict[str, Any], update_id: int, command_mode: str, lang: str,
+    api, client, update: Dict[str, Any], update_id: int, command_mode: str, lang: str, *, reply_target=None,
 ) -> None:
     """One authorized owner message: local /menu /language /help, command-mode
     translation, a reply to a quiz card (#472), then text/photo/file relay (#668).
@@ -872,12 +884,13 @@ async def _handle_owner_message(
     # Owner binding + filtering is already enforced at the top of
     # the update loop (TOFU for all command modes), so chat_id is
     # guaranteed to equal the pinned owner chat here.
-    text = str(message.get("text") or message.get("caption") or "").strip()
-    caption = str(message.get("caption") or "").strip()
+    caption = str(message.get("caption") or "")
+    text = str(message.get("text") or (caption if caption.strip() else ""))
+    if not caption:  # ordinary text and commands keep their earlier behavior
+        text = text.strip()
     # Handle /menu command locally — always allowed
     cleaned_text = text.lower().strip()
-    is_menu_cmd = _is_exact_bot_command(cleaned_text, "/menu")
-    if is_menu_cmd:
+    if _is_exact_bot_command(cleaned_text, "/menu"):
         header, keyboard = _build_menu_keyboard(command_mode, lang)
         if keyboard:
             await client.send_message_with_inline_keyboard(chat_id, header, keyboard)
@@ -888,19 +901,19 @@ async def _handle_owner_message(
     # Handle /language locally — always allowed. Bare: the keyboard. With an argument
     # ("/language Quenya", "/language pt-BR", "/language invent a language and translate
     # everything into it"): the owner's words go to the host's one language writer.
-    is_lang_cmd = _is_exact_bot_command(cleaned_text, "/language")
-    if is_lang_cmd:
+    if _is_exact_bot_command(cleaned_text, "/language"):
         header, keyboard = _build_language_keyboard(lang)
         await client.send_message_with_inline_keyboard(chat_id, header, keyboard)
         return
     # Handle /help command locally — always allowed
-    is_help_cmd = _is_exact_bot_command(cleaned_text, "/help")
-    if is_help_cmd:
-        help_text = _LOCALIZED_TEXTS[lang]["help_text"]
-        await client.send_message(chat_id, help_text)
+    if _is_exact_bot_command(cleaned_text, "/help"):
+        await client.send_message(chat_id, _LOCALIZED_TEXTS[lang]["help_text"])
+        return
+    if telegram_pairing.start_payload(text) is not None:  # Start is the bridge's own in every mode, never a command
+        await client.send_message(chat_id, _LOCALIZED_TEXTS[lang]["connected"])
         return
 
-    if text.lower().startswith("/panic"):
+    if _panic_update(update):
         # Compare Telegram's whole-second date with the host clock at import.
         # This assumes aligned clocks: a host ahead rejects fresh commands until
         # Telegram reaches that second; a host behind may admit retained ones.
@@ -914,9 +927,14 @@ async def _handle_owner_message(
                 "text": "/panic", "chat_id": chat_id,
                 "sender_label": sender_label, "transport": {"kind": "telegram", "conversation_id": str(chat_id), "sender_label": sender_label},
                 "user_id": int(sender.get("id") or chat_id), "source": "telegram"}), timeout=2)
+        except InjectNotAccepted:
+            raise
         except Exception:
             api.log("warning", "Immediate Telegram Panic was not confirmed; it will not be retried.")
-            await client.send_message(chat_id, _LOCALIZED_TEXTS[lang]["panic_unconfirmed"])
+            try:
+                await client.send_message(chat_id, _LOCALIZED_TEXTS[lang]["panic_unconfirmed"])
+            except TelegramBindingChanged:
+                pass  # the notice lost its client; the unknown Panic is still not retried
         return
 
     # Local commands are done. Look up the replied-to card once, before any payload forwarding;
@@ -962,30 +980,22 @@ async def _handle_owner_message(
         await telegram_quiz.answer_from_reply(api, client, quiz_ref, "", chat_id=chat_id,
                                               request_key=update_key(update), lang=lang, post=_host_post)
         return
-    if safe_text and not _SLASH_COMMAND_RE.match(text) and isinstance(reply_to, dict) and reply_to:
-        if quiz_ref is not None:
-            # A reply to a quiz card is the owner's own answer to
-            # that question, not a new chat turn (#472).
-            # Commands keep their existing dispatch even in replies. Other
-            # answers, including code-formatted command names, stay verbatim.
-            answer_text = str(message.get("text") or message.get("caption") or "")
-            await telegram_quiz.answer_from_reply(
-                api, client, quiz_ref, answer_text, chat_id=chat_id,
-                request_key=update_key(update), lang=lang, post=_host_post,
-            )
-            return
     photos = message.get("photo") or []
-    image_base64 = ""
-    image_mime = ""
-    if photos:
-        file_id = str((photos[-1] or {}).get("file_id") or "").strip()
-        if file_id:
-            image_base64, image_mime = await client.download_photo(file_id)
-    inbound = None if photos else telegram_inbound.inbound_file(message)
-    if inbound is not None and inbound.get("refusal"):
-        await client.send_message(chat_id, telegram_inbound.refusal_text(inbound, lang))
+    media = telegram_inbound.photo_media(photos[-1]) if photos else telegram_inbound.inbound_file(message)
+    if quiz_ref is not None and (safe_text or media) and not _SLASH_COMMAND_RE.match(text):
+        # A reply to a quiz card is the owner's own answer to that question, not a new chat turn (#472): its words
+        # verbatim (code-formatted command names included) and its file, received only while no answer of this very
+        # update is recorded, as ONE answer (owner's choice, 18 Nov). Commands keep their existing dispatch.
+        await telegram_quiz.answer_from_reply(
+            api, client, quiz_ref, str(message.get("text") or message.get("caption") or ""), chat_id=chat_id,
+            request_key=update_key(update), lang=lang, post=_host_post,
+            receive=(lambda: telegram_inbound.receive_media(api, client, media, park_photo=True)) if media else None)
         return
-    if not safe_text and not image_base64 and inbound is None:
+    def read_target():
+        return _reply_target(api, client.bot_id, chat_id, message)
+
+    target = reply_target(read_target) if reply_target is not None else read_target()
+    if not safe_text and media is None:
         # Acknowledge an unsupported message kind (sticker, poll,
         # location…) instead of silently swallowing it.
         if telegram_inbound.unsupported_kind(message):
@@ -993,34 +1003,26 @@ async def _handle_owner_message(
         return
     sender_name = _extract_sender_label(sender, chat_id)
     sender_label = f"Telegram ({sender_name})"
-    parked = None
-    if inbound is not None:
-        # Documents, video, audio and voice ride the host's shared
-        # attachment path (#668): parked in this skill's state dir,
-        # copied by the host into data/uploads, removed here after.
-        parked = await telegram_inbound.park_inbound_file(api, client, inbound)
+    # A photo rides inline; other files are parked for the host's shared attachment path (#668); media that
+    # did not arrive is a pathless fact beside the caption on the same accepted row (lib/telegram_inbound.py).
+    media_fields, parked = await telegram_inbound.receive_media(api, client, media) if media else ({}, None)
     try:
         await _inject(api, {
-            **_owner_ingress_fields(api, client.bot_id, chat_id, message, update_id),
+            **_owner_ingress_fields(api, client.bot_id, chat_id, message, update_id, target),
             "text": safe_text,
             "chat_id": chat_id,
             "user_id": int(sender.get("id") or chat_id or 1),
             "source": "telegram",
             "sender_label": sender_label,
-            "transport": {
-                "kind": "telegram",
-                "conversation_id": str(chat_id),
-                "sender_label": sender_label,
-            },
-            "image_base64": image_base64,
-            "image_mime": image_mime,
-            "image_caption": safe_caption,
-            **({"attachments": [parked.spec]} if parked is not None else {}),
+            "transport": {"kind": "telegram", "conversation_id": str(chat_id), "sender_label": sender_label,
+                          **_reply_ingress_transport(target, client.bot_id, int(message.get("message_id") or 0))},
+            "image_base64": "", "image_mime": "", "image_caption": safe_caption,
+            **media_fields,
         })
     finally:
         if parked is not None:
             parked.cleanup()
-    if _old_reference_unlinked(api, client.bot_id, chat_id, message):
+    if target.get("unlinked"):
         try:
             await client.send_message(chat_id, _LOCALIZED_TEXTS[lang]["reply_not_linked"])
         except Exception:
@@ -1028,18 +1030,17 @@ async def _handle_owner_message(
 
 
 def _make_poller(api):
-    return lambda: _poller(api)
+    return lambda: group_wiring.while_polling(api, _poller(api))  # the group feed is reachable only while polling
 
 
 def _make_outbound(api, cue: TypingCue | None = None):
     async def handle(event: Dict[str, Any]) -> None:
         try:
-            local_settings = _load_settings(api)
+            local_settings, event = _load_settings(api), _bridged(event)  # a helper's root address, as it reaches here
             chat_id = _target_chat(local_settings, event)
             if not chat_id:
                 return
-            client = _telegram_client(api, event, chat_id)
-            lang = telegram_i18n.language()
+            lang = telegram_i18n.language()  # a client (and so a bot token) only where a message goes
 
             # Subagent lifecycle → one dedicated bubble per subagent, edited in
             # place across its lifecycle (not a flood of new messages). Since 6.22
@@ -1049,7 +1050,8 @@ def _make_outbound(api, cue: TypingCue | None = None):
             sub_event = str(event.get("subagent_event") or "").strip().lower()
             if sub_event:
                 if _subagent_cards_enabled(local_settings):
-                    await _render_subagent_card(api, client, chat_id, event, sub_event, lang, quiet=_is_silent_mode_enabled(local_settings))
+                    await _render_subagent_card(api, _telegram_client(api, event, chat_id), chat_id, event, sub_event, lang,
+                                                quiet=_is_silent_mode_enabled(local_settings))
                 return
 
             # Card-internal host rows: the web shows them inside a task card, and
@@ -1082,10 +1084,15 @@ def _make_outbound(api, cue: TypingCue | None = None):
                 if notice:
                     if picker:
                         _clear_silent_msg(api, chat_id)
-                    await client.send_message(chat_id, notice, parse_mode="")
+                    await _telegram_client(api, event, chat_id).send_message(chat_id, notice, parse_mode="")
                 return
 
-            text = str(event.get("text") or "").strip()
+            # The host's one line (a notice's phrase and step, the technical pause), each part translated first: the
+            # frame's own line when the host assembled one, so the phone says what the window and Copy say. The phone
+            # has no Details: a notice's typed one-line instruction (a Git command) comes under that line.
+            line = event["notice"].get("line") if isinstance(event.get("notice"), dict) else None
+            text = line if isinstance(line, str) and line else notice_line(event, lang, drive_root=telegram_i18n.drive_root())
+            text = with_instruction(event, text)
             # A relay quotes the owner's own words above Ouroboros's note; they are sent verbatim, as plain text.
             relayed = event.get("system_type") == "relay_entry" and isinstance(event.get("relay"), dict)
             if relayed:
@@ -1101,6 +1108,7 @@ def _make_outbound(api, cue: TypingCue | None = None):
                     text = _completion_text(event, str(event.get("task_id") or ""), lang)
             if not text:
                 return
+            client = _telegram_client(api, event, chat_id)
             # Honor the host's markdown hint: plain text (markdown=False) is sent
             # verbatim so literal *, _, `, [] aren't mis-parsed as Telegram
             # formatting; an absent/True hint renders markdown→HTML as before.
@@ -1111,22 +1119,28 @@ def _make_outbound(api, cue: TypingCue | None = None):
             # note of its episode to replace. Any other host row, a typed problem among them, keeps its sound and run.
             host_row = event.get("role") == "system" and not _quiet_progress(event)
             quiet = _is_silent_mode_enabled(local_settings) and not host_row
-            single = quiet and event.get("is_progress") is True and len(message_chunks(text, parse_mode)) == 1
+            single = quiet and event.get("is_progress") is True and len(message_chunks(
+                text, parse_mode, limit=getattr(client, "text_limit", 4096))) == 1
             tracked_msg_id = _get_silent_msg(api, client.bot_id, chat_id) if single else 0
 
             # An answer never lands under, or revives, the typing it ends (DESIGN §9).
             async with _cue_message(cue, chat_id) as delivered:
-                # editMessageText returns False on any failure (too old, deleted, parse error): send instead.
-                if tracked_msg_id and _replaceable_progress(api, client.bot_id, chat_id, tracked_msg_id, event):
-                    edited = await client.edit_message_text(chat_id, tracked_msg_id, text, parse_mode=parse_mode)
-                    if not edited and parse_mode:
-                        edited = await client.edit_message_text(chat_id, tracked_msg_id, text, parse_mode="")
-                    if edited:
+                with contextlib.ExitStack() as fallbacks:
+                    # editMessageText returns False on any failure (too old, deleted, parse error): send instead.
+                    if tracked_msg_id and _replaceable_progress(api, client.bot_id, chat_id, tracked_msg_id, event):
+                        edited = await client.edit_message_text(chat_id, tracked_msg_id, text, parse_mode=parse_mode)
+                        if not edited:
+                            fallbacks.enter_context(replacing_request())
+                        if not edited and parse_mode:
+                            edited = await client.edit_message_text(chat_id, tracked_msg_id, text, parse_mode="")
+                            if not edited:
+                                fallbacks.enter_context(replacing_request())
+                        if edited:
+                            delivered()
+                            return
+                    msg_id = await client.send_message(chat_id, text, parse_mode=parse_mode, **({"disable_notification": True} if quiet else {}))
+                    if msg_id:
                         delivered()
-                        return
-                msg_id = await client.send_message(chat_id, text, parse_mode=parse_mode, **({"disable_notification": True} if quiet else {}))
-                if msg_id:
-                    delivered()
 
             if single and msg_id:
                 _set_silent_msg(api, client.bot_id, chat_id, msg_id)  # an edit of a split note would erase its last part
@@ -1147,10 +1161,11 @@ def _make_typing(cue: TypingCue):
 
 def _typing_cue(api) -> TypingCue:
     """The bridge's one typing refresher over the host's reply-preparation projection, paced per accepted token."""
-    def targets(state: Dict[str, Any]) -> set:
-        settings = _load_settings(api)
-        rows = [row for row in state.get("chats") or [] if isinstance(row, dict)]
-        return {chat for row in rows if (chat := _target_chat(settings, {"transport": row.get("transport") or {}}))}
+    def targets(state: Dict[str, Any]) -> set:  # a proven address types only in its bot and chat (TypingCue._send)
+        settings, bot = _load_settings(api), bot_id(binding_for(api).snapshot()[0])
+        transports = [row.get("transport") or {} for row in state.get("chats") or [] if isinstance(row, dict)]
+        return {chat for transport in transports if (chat := _target_chat(settings, {"transport": transport}))
+                and _carried_here(bot, transport, chat)}
 
     return TypingCue(read_state=lambda: host_reply_preparation(_data_dir(api)), targets=targets,
                      client_factory=lambda: _telegram_client(api), warn=lambda text: api.log("warning", text),
@@ -1167,16 +1182,18 @@ def _make_photo(api):
         try:
             local_settings = _load_settings(api)
             chat_id = _target_chat(local_settings, event)
-            client = _telegram_client(api, event, chat_id)
             image_base64 = str(event.get("image_base64") or "").strip()
             if chat_id and image_base64:
+                client = _telegram_client(api, event, chat_id)
                 # Media cannot replace a text bubble in Telegram — break the
                 # silent chain so the next outbound starts a fresh message.
                 _clear_silent_msg(api, chat_id)
+                caption = str(event.get("caption") or "")
+                caption = await client.media_caption(chat_id, caption)
                 await client.send_photo(
                     chat_id,
                     image_base64,
-                    caption=str(event.get("caption") or ""),
+                    caption=caption,
                     mime=str(event.get("mime") or "image/png"),
                 )
         except Exception as exc:
@@ -1189,12 +1206,13 @@ def _make_video(api):
         try:
             local_settings = _load_settings(api)
             chat_id = _target_chat(local_settings, event)
-            client = _telegram_client(api, event, chat_id)
             video_base64 = str(event.get("video_base64") or "").strip()
             if chat_id and video_base64:
+                client = _telegram_client(api, event, chat_id)
                 # Media cannot replace a text bubble — reset silent tracking.
                 _clear_silent_msg(api, chat_id)
                 caption = str(event.get("caption") or "")
+                caption = await client.media_caption(chat_id, caption)
                 mime = str(event.get("mime") or "video/mp4")
                 import base64 as _base64
                 files = {"video": ("video.mp4", _base64.b64decode(video_base64), mime)}
@@ -1211,10 +1229,10 @@ def _make_document(api):
         try:
             local_settings = _load_settings(api)
             chat_id = _target_chat(local_settings, event)
-            client = _telegram_client(api, event, chat_id)
             file_base64 = str(event.get("file_base64") or "").strip()
             file_ref = event.get("file_ref") if isinstance(event.get("file_ref"), dict) else None
             if chat_id and (file_base64 or file_ref):
+                client = _telegram_client(api, event, chat_id)
                 # Media/files cannot replace a text bubble — reset silent tracking.
                 _clear_silent_msg(api, chat_id)
                 import base64 as _base64
@@ -1237,6 +1255,9 @@ def _make_document(api):
                             except TelegramRequestRejected as exc:
                                 if not exc.plain_retry_safe:
                                     raise
+                                with replacing_request():
+                                    await client.send_message(chat_id, notice + " " + t["file_open_app_hint"], parse_mode="")
+                                return
                         await client.send_message(chat_id, notice + " " + t["file_open_app_hint"], parse_mode="")
                         return
                     file_handle = source.open("rb")
@@ -1244,6 +1265,7 @@ def _make_document(api):
                 else:
                     file_bytes = _base64.b64decode(file_base64)
                 mime = str(event.get("mime") or "application/octet-stream")
+                caption = await client.media_caption(chat_id, caption)
                 if _is_native_audio_document(filename, mime):
                     try:
                         await client.send_audio(
@@ -1262,12 +1284,13 @@ def _make_document(api):
                             raise
                         if file_handle is not None:
                             file_handle.seek(0)
-                        await client.send_document(
-                            chat_id,
-                            file_bytes,
-                            filename=filename,
-                            caption=caption,
-                        )
+                        with replacing_request():
+                            await client.send_document(
+                                chat_id,
+                                file_bytes,
+                                filename=filename,
+                                caption=caption,
+                            )
                 else:
                     await client.send_document(
                         chat_id,
@@ -1299,21 +1322,16 @@ def _make_links(api):
         try:
             local_settings = _load_settings(api)
             chat_id = _target_chat(local_settings, event)
-            client = _telegram_client(api, event, chat_id)
             if not chat_id:
                 return
+            client = _telegram_client(api, event, chat_id)
             title = str(event.get("title") or "").strip() or "Links"
-            raw_actions = event.get("actions") if isinstance(event.get("actions"), list) else []
-            actions = []
-            for action in raw_actions:
-                if not isinstance(action, dict):
-                    continue
-                label = str(action.get("label") or "").strip()
-                url = str(action.get("url") or "").strip()
-                if label and url:
-                    actions.append((label, url))
-            # Shared link-action contract cap: ouroboros.tools.core._MAX_LINK_ACTIONS.
-            actions = actions[:12]
+            # An address is a button; a place inside Ouroboros (a skill's sign-in) is a line saying where to finish it.
+            actions, places = telegram_places.link_rows(event.get("actions"))
+            if places:
+                _clear_silent_msg(api, chat_id)
+                await client.send_message(chat_id, telegram_places.finish_lines(
+                    places, _LOCALIZED_TEXTS[telegram_i18n.language()]), parse_mode="")  # a label is literal text
             if not actions:
                 return
             _clear_silent_msg(api, chat_id)
@@ -1325,7 +1343,8 @@ def _make_links(api):
                     raise
                 api.log("warning", "Telegram links keyboard failed; sending a plain list.")
                 plain_text = "\n".join([title, *(f"{label} — {url}" for label, url in actions)])
-                await client.send_message(chat_id, plain_text, parse_mode="")
+                with replacing_request():
+                    await client.send_message(chat_id, plain_text, parse_mode="")
         except Exception as exc:
             _report_failure(api, "links", exc)
     return handle
@@ -1336,9 +1355,9 @@ def _make_quiz(api, cue: TypingCue | None = None):
         try:
             local_settings = _load_settings(api)
             chat_id = _target_chat(local_settings, event)
-            client = _telegram_client(api, event, chat_id)
             if not chat_id:
                 return
+            client = _telegram_client(api, event, chat_id)
             question = str(event.get("question") or "").strip()
             raw_options = event.get("options") if isinstance(event.get("options"), list) else []
             # Shared quiz contract cap: ouroboros.tools.core._MAX_QUIZ_OPTIONS.
@@ -1362,14 +1381,22 @@ def _make_quiz(api, cue: TypingCue | None = None):
             # Both optional: events from an older host carry neither.
             project_name = str(event.get("project_name") or "").strip()
             host_facts = str(event.get("host_facts") or "").strip()
+            # Sends use the event client's fixed origin, so EVERY explanation part gets it.
+            # Edits use the remembered text on an unlabelled client (including the poller's).
+            heading = origin_label(event, lang)
+            # The label already names the source: a legacy Project line would repeat it. A
+            # minted ``proj_<hex>`` is no name at all. An empty label (a failed host lookup
+            # among them) keeps the named Project line.
+            render_project_name = "" if heading or not project_display_name(project_name, project_name) else project_name
             card = {
-                "project_name": project_name, "option_details": details,
+                "project_name": render_project_name, "option_details": details,
                 "recommended_index": recommended_index, "host_facts": host_facts, "lang": lang,
             }
             body = telegram_quiz.render_quiz_text(
                 question, plain_labels, stake, assumption, wait_for_answer=wait_for_answer, **card)
             compact = telegram_quiz.render_compact_text(
-                plain_labels, project_name=project_name, recommended_index=recommended_index, lang=lang)
+                plain_labels, project_name=render_project_name, recommended_index=recommended_index, lang=lang)
+            prefix = f"{heading}\n" if heading else ""  # TelegramClient.origin_prefix's plain form
             token = telegram_quiz.mint_token(task_id, quiz_id)
             # One button per option; a reply to the card is a free-form answer.
             # Both reach the host's decision ingress (#472). An overflowing card
@@ -1382,7 +1409,7 @@ def _make_quiz(api, cue: TypingCue | None = None):
                     hint_text=(telegram_quiz.hint_secret(lang) if secret else telegram_quiz.hint(lang) if labels
                                else telegram_quiz.hint_open(lang)),
                     keyboard=telegram_quiz.quiz_keyboard(token, labels),
-                    reserve=telegram_quiz.answered_edit_reserve(lang),
+                    reserve=telegram_quiz.answered_edit_reserve(lang) + _u16len(prefix),
                 )
                 delivered()
                 if overflowed:
@@ -1395,9 +1422,10 @@ def _make_quiz(api, cue: TypingCue | None = None):
                 telegram_quiz.remember_quiz(api, client.bot_id, token, {
                     "task_id": task_id, "quiz_id": quiz_id, "chat_id": chat_id,
                     "message_id": int(message_id or 0), "options": labels,
-                    "text": settled_text, **({"secret": True} if secret else {}),
+                    "text": prefix + settled_text, **({"secret": True} if secret else {}),
                 })
-                await telegram_quiz.apply_retained_fact(api, token, lang, client_factory=lambda: client, published=event)
+                await telegram_quiz.apply_retained_fact(
+                    api, token, lang, client_factory=lambda: _telegram_client(api), published=event)
         except Exception as exc:
             _report_failure(api, "quiz", exc)
     return handle
@@ -1426,20 +1454,28 @@ def register(api):
     api.register_supervised_task("poller", _make_poller(api), restart_policy="on_failure", max_restarts=10)
     api.register_supervised_task("notifier", _make_notifier(api, trust_env=_HONOR_ENV_PROXIES), restart_policy="on_failure", max_restarts=10)
     api.register_supervised_task("typing_cue", cue.run, restart_policy="on_failure", max_restarts=10)
-    api.subscribe_event("chat.outbound", _make_outbound(api, cue))
+    # Every mirrored message goes through one durable, ordered journal (lib/telegram_outbox.py).
+    outbox = outbox_for(api)
+    api.register_supervised_task("outbox", outbox.run, restart_policy="on_failure", max_restarts=10)
+
+    def routed(event):  # each content handler's first filter: no target chat, nothing to save
+        return bool(_target_chat(_load_settings(api), _bridged(event)))
+    api.subscribe_event("chat.outbound", outbox.subscriber("outbound", _make_outbound(api, cue), decide=True, routed=routed))
     api.subscribe_event("chat.typing", _make_typing(cue))
-    api.subscribe_event("chat.photo", _make_photo(api))
-    api.subscribe_event("chat.video", _make_video(api))
-    api.subscribe_event("chat.document", _make_document(api))
-    api.subscribe_event("chat.links", _make_links(api))
-    api.subscribe_event("chat.quiz", _make_quiz(api, cue))
-    api.subscribe_event("chat.quiz_state", _make_quiz_state(api))
+    api.subscribe_event("chat.photo", outbox.subscriber("photo", _make_photo(api), routed=routed))
+    api.subscribe_event("chat.video", outbox.subscriber("video", _make_video(api), routed=routed))
+    api.subscribe_event("chat.document", outbox.subscriber("document", _make_document(api), routed=routed))
+    api.subscribe_event("chat.links", outbox.subscriber("links", _make_links(api), routed=routed))
+    api.subscribe_event("chat.quiz", outbox.subscriber("quiz", _make_quiz(api, cue), routed=routed))
+    api.subscribe_event("chat.quiz_state", outbox.subscriber(  # a card's edit: only once a card is remembered
+        "quiz_state", _make_quiz_state(api), routed=lambda event: telegram_quiz.card_follows(api, event)))
     # GET hydrates the declarative form with what is stored; POST saves it.
     api.register_route("settings/save", handler=_make_settings_save(api), methods=("GET", "POST"))
     api.register_route("miniapp/status", handler=_make_status(api), methods=("POST",))
+    group_wiring.install(api, _bridge_client)  # your own bot in groups: route group_feed
     # Share… in the Mini App: the bridge's own client prepares the owner's message for Telegram's chat picker.
     api.register_route("miniapp/prepare-share", handler=make_prepare_share(api, _bridge_client), methods=("POST",))
-    api.register_route("connection", handler=_make_connection(api), methods=("GET", "POST"))
+    register_connection(api)  # Connection's status and its kept-copies form
     api.register_settings_section(
         "telegram",
         title="Telegram",
@@ -1448,7 +1484,7 @@ def register(api):
                 {
                     "type": "markdown",
                     "text": (
-                        "The bot token lives in Settings → Secrets (TELEGRAM_BOT_TOKEN). While this skill is on, a saved, "
+                        "The bot token lives in Settings → Accounts and keys (TELEGRAM_BOT_TOKEN). While this skill is on, a saved, "
                         "replaced or cleared token reaches the text bridge and the Mini App within seconds; saving it grants, "
                         "turns on or resumes nothing; Connection below shows what actually runs. "
                         "If Telegram needs a proxy, configure Telegram proxy below. It applies to all Telegram API calls, "

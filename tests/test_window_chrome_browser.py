@@ -14,13 +14,15 @@ gestures are the native qualification's.
 import json
 import os
 from pathlib import Path
-from urllib.parse import urlsplit
 
 import pytest
 
+from ouroboros import dialogue_store
 from ouroboros.launcher_window_chrome import DOCUMENT_SCRIPT, HANDLER, INTEGRATED
+from tests._dialogue import confirm_first_use
+from tests._room_browser_shared import serve_chat_history
 from tests._shared import answer_projects
-from tests.test_subscription_setup_browser import capture
+from tests.test_subscription_setup_browser import PREVIEW_SCOPE, capture
 from tests.test_subscription_setup_browser import subscription_ui as _subscription_ui
 
 subscription_ui = _subscription_ui  # re-exported pytest fixture (requested by name below)
@@ -43,12 +45,13 @@ def shell_page(ui, width, height=722):
     return page
 
 
-def apply(page, top=TOP, start=START):
-    # Like the native shell, answer the document's latest declaration (including page-cache returns).
-    page.evaluate("""([top, start]) => {
+def apply(page, top=TOP, start=START, mid=None):
+    # Like the native shell, answer the document's latest declaration (including page-cache returns); an older shell
+    # reports no centre.
+    page.evaluate("""([top, start, mid]) => {
         const doc = window.__shellMessages.filter(message => message.type === 'declare').at(-1).doc;
-        window.__ouroWindowChrome({doc, top, start});
-    }""", [top, start])
+        window.__ouroWindowChrome(mid === null ? {doc, top, start} : {doc, top, start, mid});
+    }""", [top, start, mid])
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
@@ -81,13 +84,15 @@ CONTROLS = """() => [...document.querySelectorAll('a[href], button, input, selec
                          x: r.x, y: r.y, width: r.width, height: r.height }))"""
 LAYOUT = """() => {
     const sidebar = document.getElementById('primary-sidebar');
-    const first = document.querySelector('[data-nav-page="chat"]').getBoundingClientRect();
+    const first = document.querySelector('#primary-sidebar .nav-projects-find').getBoundingClientRect();  // the column's first row
+    const card = document.querySelector('[data-nav-page="chat"]').getBoundingClientRect();
     const toggle = document.querySelector('#page-chat [data-mobile-nav-toggle]');  // a room's ☰: its composer's first control
     const handle = document.querySelector('.resize-handle');
     // The sidebar's top inset lives on its pinned head (#1998: three zones), the band adds to it.
     return { sidebar_position: getComputedStyle(sidebar).position,
              sidebar_padding_top: getComputedStyle(sidebar.querySelector('.sidebar-head')).paddingTop,
              sidebar_width: sidebar.getBoundingClientRect().width, first_row: { x: first.x, y: first.y, width: first.width, height: first.height },
+             card_top: card.y,
              drawer_toggle: toggle ? getComputedStyle(toggle).display : 'absent',
              resize_handle: handle ? getComputedStyle(handle).display : 'absent' };
 }"""
@@ -96,8 +101,8 @@ OPEN_PANEL = """() => window.dispatchEvent(new CustomEvent('ouro:open-project', 
     detail: { project: { id: 'window-chrome', name: 'A project' } } }))"""
 
 
-def serve_room(page):
-    answer = {"id": "window-chrome", "name": "A project", "chat_id": 101, "lifecycle": "active"}
+def serve_room(page, room=None):
+    answer = room or {"id": "window-chrome", "name": "A project", "chat_id": 101, "lifecycle": "active"}
     page.route("**/api/projects?id=*", lambda route: answer_projects(route, [answer]))
 
 
@@ -122,31 +127,27 @@ def drags(page):
     return [m["type"] for m in page.evaluate("window.__shellMessages || []") if m["type"] in ("drag", "double-click")]
 
 
-def seed_history(root, rows=40, chat_id=1):
-    """Ouroboros rows that each carry a link (and, like every row, a reply button): more than the column holds."""
-    (root / "logs").mkdir(parents=True, exist_ok=True)
-    (root / "logs" / "chat.jsonl").write_text("".join(json.dumps({
-        "ts": f"2026-10-17T09:00:{index:02d}Z", "chat_id": chat_id, "direction": "out",
-        "text": f"Note {index}: [the delivered report {index}](https://example.com/report-{index}) and a few words after it.",
-    }) + "\n" for index in range(rows)), encoding="utf-8")
+def seed_history(root, rows=40, *, project_id="", project_name="A project"):
+    """Ouroboros rows in the SQLite dialogue store over a confirmed registry, each carrying a link (and reply button).
 
+    Main confirms first use (empty ``projects.json``) and writes to chat 1; a Project registers its room via
+    ``projects_registry.create_project`` so Main and the Project keep distinct lenses on the real history endpoint.
+    """
+    if project_id:
+        from ouroboros.projects_registry import create_project
 
-def serve_history(page, root):
-    """Main's history from the real endpoint over ``root``; Playwright runs its routes in its own loop."""
-    from starlette.applications import Starlette
-    from starlette.routing import Route
-    from starlette.testclient import TestClient
-
-    from ouroboros.gateway.history import make_chat_history_endpoint
-
-    client = TestClient(Starlette(routes=[Route("/api/chat/history", make_chat_history_endpoint(root))]))
-
-    def answer(route):
-        url = urlsplit(route.request.url)
-        result = client.get(f"{url.path}?{url.query}")
-        route.fulfill(status=result.status_code, content_type="application/json", body=result.content)
-
-    page.route("**/api/chat/history**", answer)
+        project = create_project(root, project_id, name=project_name)
+        chat_id = project["chat_id"]
+    else:
+        confirm_first_use(root)
+        project = None
+        chat_id = 1
+    for index in range(rows):
+        dialogue_store.append(root, "chat", {
+            "ts": f"2026-10-17T09:00:{index:02d}Z", "chat_id": chat_id, "direction": "out",
+            "text": f"Note {index}: [the delivered report {index}](https://example.com/report-{index}) and a few words after it.",
+        })
+    return project
 
 
 GUTTER = 6  # the global ::-webkit-scrollbar width: the band leaves the feed its scrollbar
@@ -215,16 +216,166 @@ def test_the_spa_declares_and_reserves_only_the_measured_band(subscription_ui):
     assert restart["y"] < TOP and clear_of_lights(restart), "the header stays level with the lights, beside them"
     capture(page, "window-chrome-integrated-wide")
 
-    page.mouse.click(150, TOP / 2)  # the sidebar's empty band
+    page.mouse.click(150, 3)  # the band above Find a project, the sidebar's first row
     page.mouse.click(restart["x"] + restart["width"] / 2, restart["y"] + restart["height"] / 2)
     page.mouse.click(150, TOP + 200)  # below the band: the page's own press
-    page.mouse.dblclick(150, TOP / 2)
+    page.mouse.dblclick(150, 3)
     assert drags(page) == ["drag", "drag", "double-click"]
 
     apply(page, top=0, start=0)  # full screen or the ordinary bar
     assert page.locator("html").get_attribute("data-window-chrome") is None
     assert page.evaluate("getComputedStyle(document.querySelector('#primary-sidebar .sidebar-head')).paddingTop") == "16px"
-    page.mouse.click(150, TOP / 2)
+    page.mouse.click(150, 3)
+    assert drags(page) == ["drag", "drag", "double-click"]
+
+
+MID = 20  # the lights' centre one native run would report beside TOP (LIGHTS spans 18..34 in a sample; any inside the band)
+LINE = """() => { const mid = (s) => { const r = document.querySelector(s).getBoundingClientRect(); return (r.top + r.bottom) / 2; };
+    const top = (s) => document.querySelector(s).getBoundingClientRect().top;
+    return { restart: mid('[data-chat-command="restart"]'), find: mid('#primary-sidebar .nav-projects-find'),
+             add: mid('#nav-projects-add'), findLeft: document.querySelector('#primary-sidebar .nav-projects-find').getBoundingClientRect().left,
+             card: top('.sidebar-head [data-nav-page="chat"]'), rail: top('.nav-rail .nav-row'),
+             header: document.querySelector('.chat-page-header').getBoundingClientRect().height }; }"""
+
+
+def test_the_header_line_stands_on_the_lights_centre_and_an_older_shell_keeps_the_band(subscription_ui):
+    page = shell_page(subscription_ui, 1100)
+    apply(page, mid=MID)
+    page.wait_for_timeout(150)  # the head's measured card line (layout.js) follows the band a frame later
+    line = page.evaluate(LINE)
+    for name in ("restart", "find", "add"):
+        assert line[name] == pytest.approx(MID, abs=0.6), (name, line)  # one line: the lights', the header's, the column's
+    assert line["findLeft"] >= START, line  # the field starts past the lights
+    assert line["header"] == pytest.approx(2 * MID, abs=0.6), line  # as much air under the line as above it
+    assert line["card"] == pytest.approx(line["rail"], abs=0.6) and line["card"] >= 2 * MID, line
+    page.mouse.click(150, 3)  # the empty band above Find a project: the window's handle
+    card = box(page, '.sidebar-head [data-nav-page="chat"]')
+    assert 2 * MID < card["y"] < TOP, card  # the page's column now starts inside the native bar
+    below = (2 * MID + card["y"]) / 2  # the column's plain air between the find row and the card, under the row
+    page.mouse.click(150, below)
+    page.mouse.dblclick(150, below)
+    assert drags(page) == ["drag"], "a press on the page under its row never drags or zooms the window"
+    capture(page, "window-chrome-lights-line")
+    apply(page, mid=MID - 4)  # the same band, the lights 4 px higher: the line follows them
+    assert page.evaluate(LINE)["restart"] == pytest.approx(MID - 4, abs=0.6)
+    apply(page, mid=10)  # a large Interface size: twice the centre is under a control, the row keeps a control's height
+    line = page.evaluate(LINE)
+    assert line["header"] == pytest.approx(30, abs=0.6) and line["restart"] == pytest.approx(15, abs=0.6), line
+    between = page.evaluate("""() => { const h = document.querySelector('.chat-page-header');
+        const a = h.querySelector('.app-page-title-block').getBoundingClientRect(), b = h.querySelector('.app-page-actions').getBoundingClientRect();
+        return (a.right + b.left) / 2; }""")
+    page.mouse.click(between, 25)  # the row's floor strip, between the header's groups, inside the native bar
+    assert drags(page) == ["drag", "drag"], "the handle is the band the page renders, its floor included"
+
+    apply(page)  # an older shell: no centre, the whole band is the row (today's line)
+    line = page.evaluate(LINE)
+    assert line["restart"] == pytest.approx(TOP / 2, abs=0.6) and line["find"] == pytest.approx(TOP / 2, abs=0.6), line
+    assert line["header"] == pytest.approx(TOP, abs=0.6) and line["card"] >= TOP, line
+
+
+def test_a_narrow_window_stands_its_header_on_the_lights_line(subscription_ui):
+    """The stack layout (a narrow window, or 800 pt at a larger Interface size) centres its 44px controls on the lights
+    too; without a centre it keeps its 56px row centred at 28."""
+    page = shell_page(subscription_ui, 700)
+    apply(page, mid=MID + 6)
+    mid = """() => { const r = document.querySelector('[data-chat-command="panic"]').getBoundingClientRect();
+        return { panic: (r.top + r.bottom) / 2, header: document.querySelector('.chat-page-header').getBoundingClientRect().height }; }"""
+    state = page.evaluate(mid)
+    assert state["panic"] == pytest.approx(MID + 6, abs=0.6) and state["header"] == pytest.approx(2 * (MID + 6), abs=0.6), state
+    apply(page, top=42, start=58, mid=16)  # 800 pt at 125 %: twice the centre is under the 44px controls
+    assert page.evaluate(mid)["header"] == pytest.approx(44, abs=0.6)
+    gap = page.evaluate("""() => { const h = document.querySelector('.chat-page-header');
+        const a = h.querySelector('.app-page-title-block').getBoundingClientRect(), b = h.querySelector('.app-page-actions').getBoundingClientRect();
+        return (a.right + b.left) / 2; }""")
+    assert page.evaluate("([x, y]) => Boolean(document.elementFromPoint(x, y)?.closest('.chat-page-header'))", [gap, 36])
+    page.mouse.click(gap, 36)  # inside the native bar and the header's row: the window's handle, not the transcript
+    assert drags(page) == ["drag"]
+    apply(page)
+    assert page.evaluate(mid) == pytest.approx({"panic": 28, "header": 56}, abs=0.6)
+
+
+@pytest.mark.parametrize("width,panel_width,sidebar_width", [(1230, None, None), (1024, "650px", None), (800, None, "426px")],
+                         ids=["clear", "partly-under", "fills-the-column"])
+def test_an_rtl_project_panel_clears_the_lights_only_where_it_reaches_them(subscription_ui, width, panel_width, sidebar_width):
+    """In an RTL page the docked Project panel stands beside Main: at a wide window it keeps its own inset (no gap
+    beside the lights it is far from); where it reaches the window's left edge its Close and Panic start past them."""
+    page = shell_page(subscription_ui, width, 838)
+    page.evaluate("document.documentElement.dir = 'rtl'")
+    # With a mouse: a stored panel width that reaches part way under the lights, or a stored sidebar that leaves a
+    # content column narrower than the panel, which then fills it to the window's edge.
+    for name, value in (("--project-panel-width", panel_width), ("--sidebar-width", sidebar_width)):
+        if value:
+            page.evaluate("([n, v]) => document.documentElement.style.setProperty(n, v)", [name, value])
+    apply(page)
+    page.evaluate(OPEN_PANEL)
+    page.wait_for_selector("#project-panel.open:not([hidden])")  # its status bar is empty, so not drawn (room_work.css)
+    page.wait_for_function("""() => { const t = getComputedStyle(document.getElementById('project-panel')).transform;
+        return t === 'none' || t === 'matrix(1, 0, 0, 1, 0, 0)'; }""")  # the panel's open transition has ended
+    page.evaluate("document.documentElement.dir = 'rtl'")  # again: the app may have re-applied its language's direction
+    page.wait_for_timeout(150)
+    assert page.evaluate("document.documentElement.dir") == "rtl"
+    panel = box(page, "#project-panel")
+    close, panic = box(page, "#project-panel-close"), box(page, "#project-panel .project-panel-bar [data-chat-command='panic']")
+    facts = page.evaluate("""() => ({ dir: document.documentElement.dir, layout: document.documentElement.dataset.layout,
+        side: document.getElementById('primary-sidebar').getBoundingClientRect().toJSON(),
+        pad: getComputedStyle(document.querySelector('.project-panel-bar')).paddingLeft,
+        bardir: getComputedStyle(document.querySelector('.project-panel-bar')).direction })""")
+    assert clear_of_lights(close) and clear_of_lights(panic), (panel, close, panic, facts)
+    if panel["x"] >= START + 12:  # the panel's own edge already clears the lights: its ordinary 14px inset
+        assert close["x"] - panel["x"] == pytest.approx(14, abs=1), (panel, close, facts)
+    else:
+        assert close["x"] >= START, (panel, close)
+    assert (width == 1230) == (panel["x"] >= START + 12), (panel, box(page, "#primary-sidebar"))
+    if width == 1024:
+        assert 0 < panel["x"] < START + 12, panel  # partly under the lights
+    if width == 800:
+        assert panel["x"] <= 1, panel  # at the window's edge
+
+
+ROW = """() => { const b = (s) => document.querySelector(s).getBoundingClientRect();
+    const f = b('#primary-sidebar .nav-projects-find'), a = b('#nav-projects-add'), m = b('.sidebar-head [data-nav-page="chat"]');
+    const rail = b('.nav-rail .nav-rail-sections .nav-row');
+    return { findTop: f.top, findLeft: f.left, findWidth: f.width, addTop: a.top, addRight: a.right, cardLeft: m.left,
+             cardTop: m.top, cardRight: m.right, railTop: rail.top }; }"""
+
+
+def test_the_search_wraps_under_the_lights_when_its_row_cannot_hold_a_usable_field(subscription_ui):
+    """At a small Interface size a minimum-width column cannot hold a usable field beside the lights: the field and +
+    wrap together under the lights' row at the column's full width; a roomy row keeps them on the lights' line."""
+    page = shell_page(subscription_ui, 1100)
+    page.evaluate("document.getElementById('primary-sidebar').style.setProperty('--drag-width', '270px')")
+    apply(page, top=104, start=126, mid=40)  # 50 %: the native numbers in CSS px are large
+    page.wait_for_timeout(150)  # the head's measured card line (layout.js) after the band arrived
+    row = page.evaluate(ROW)
+    assert row["findTop"] >= 80 and row["addTop"] == pytest.approx(row["findTop"], abs=0.5), row  # under the 80 px row
+    assert row["findLeft"] == pytest.approx(row["cardLeft"], abs=0.5) and row["cardTop"] > row["findTop"], row
+    # The field and + take the column's whole width there, and the rail's first place stands beside Main, not the field.
+    assert row["addRight"] == pytest.approx(row["cardRight"], abs=0.5) and row["findWidth"] >= row["cardRight"] - row["cardLeft"] - 48, row
+    assert row["railTop"] == pytest.approx(row["cardTop"], abs=0.5), row
+    apply(page, mid=MID)  # 100 %: room beside the lights
+    page.wait_for_timeout(150)
+    row = page.evaluate(ROW)
+    assert row["findTop"] < 2 * MID and row["findLeft"] >= START and row["findWidth"] >= 160, row
+    assert row["railTop"] == pytest.approx(row["cardTop"], abs=0.5), row
+
+
+def test_the_search_capsule_is_a_text_target_and_the_band_beside_it_drags(subscription_ui):
+    """Find a project stands in the title band: its glyph, its padding and its words are the field's (a press focuses
+    the words, a double press never zooms the window); the empty band beside the lights stays the window's handle."""
+    page = shell_page(subscription_ui, 1100)
+    apply(page, mid=MID)
+    capsule = box(page, "#primary-sidebar .nav-projects-find")
+    glyph = box(page, "#primary-sidebar .nav-find-glyph")
+    words = box(page, "#primary-sidebar .nav-find-input")
+    middle = capsule["y"] + capsule["height"] / 2
+    for x in (glyph["x"] + glyph["width"] / 2, capsule["x"] + 2, words["x"] + 20):
+        page.evaluate("document.activeElement?.blur()")
+        page.mouse.click(x, middle)
+        assert page.evaluate("document.activeElement?.classList.contains('nav-find-input')"), x
+        page.mouse.dblclick(x, middle)
+    assert drags(page) == [], "no part of the capsule is the window's handle"
+    page.mouse.click(150, 3)  # the empty band above it
+    page.mouse.dblclick(150, 3)
     assert drags(page) == ["drag", "drag", "double-click"]
 
 
@@ -325,17 +476,19 @@ def test_from_the_minimum_window_width_every_top_control_clears_the_lights(subsc
     baseline = plain.evaluate(LAYOUT)
     assert baseline["sidebar_position"] != "fixed" and baseline["drawer_toggle"] == "none", "no drawer at this width"
     assert baseline["sidebar_padding_top"] == "16px"
-    assert not clear_of_lights(baseline["first_row"]), "without the reserve the first row would sit under the lights"
+    assert not clear_of_lights(baseline["first_row"]), "without the allowance the first row would sit under the lights"
 
     page = shell_page(ui, width, 600)
     apply(page)
     integrated = page.evaluate(LAYOUT)
     assert integrated["sidebar_position"] == baseline["sidebar_position"] and integrated["drawer_toggle"] == "none"
-    assert integrated["first_row"]["y"] >= TOP
+    # Find a project stands in the band past the lights (owner 27.11); the card starts under the band (no centre here).
+    assert integrated["card_top"] >= TOP and integrated["first_row"]["y"] < TOP
+    assert clear_of_lights(integrated["first_row"])
     blocked = [c for c in page.evaluate(CONTROLS) if not clear_of_lights(c)]
     assert blocked == []
     page.evaluate(OPEN_PANEL)
-    page.wait_for_selector("#project-panel.open:not([hidden]) .chat-panel-statusbar")
+    page.wait_for_selector("#project-panel.open:not([hidden])")  # its status bar is empty, so not drawn (room_work.css)
     page.wait_for_timeout(400)  # the panel's open transition
     panel = page.evaluate("() => ({ left: document.getElementById('project-panel').getBoundingClientRect().x })")
     with_panel = [c for c in page.evaluate(CONTROLS) if not clear_of_lights(c)]
@@ -357,7 +510,7 @@ def test_band_presses_over_a_scrolled_transcript_are_the_title_bars(request, mon
     (full screen, the ordinary bar) the header is as in a browser again."""
     monkeypatch.setenv("OUROBOROS_UI_BROWSER_ENGINE", engine)
     ui = request.getfixturevalue("subscription_ui")
-    seed_history(tmp_path, chat_id=101 if room == "project" else 1)
+    project = seed_history(tmp_path, project_id="window-chrome" if room == "project" else "")
     feed = "#project-panel .chat-messages" if room == "project" else "#chat-messages"
     header = ".project-panel-bar" if room == "project" else ".chat-page-header"
 
@@ -370,8 +523,8 @@ def test_band_presses_over_a_scrolled_transcript_are_the_title_bars(request, mon
 
     name = f"window-chrome-{width}-{room}-{engine}"
     page = ui["new_page"](viewport={"width": width, "height": 722})
-    serve_history(page, tmp_path)
-    serve_room(page)
+    serve_chat_history(page, tmp_path, scope=PREVIEW_SCOPE)
+    serve_room(page, project)
     page.add_init_script(PORT)
     page.add_init_script(DOCUMENT_SCRIPT)
     page.goto(ui["url"])

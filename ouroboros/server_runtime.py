@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 from typing import Awaitable, Callable
 
+from ouroboros.asgi_beat import ASGI_BEAT
 from ouroboros.provider_models import (
     DIRECT_PROVIDER_DEFAULTS,
     compute_direct_review_models_fallback,
@@ -21,14 +23,6 @@ _MODEL_ROLE_SETTING_KEYS = {
     "main": "OUROBOROS_MODEL",
     "light": "OUROBOROS_MODEL_LIGHT",
     "fallback": "OUROBOROS_MODEL_FALLBACKS",
-}
-_DIRECT_PROVIDER_AUTO_DEFAULTS = {
-    provider: {
-        setting_key: defaults[role]
-        for role, setting_key in _MODEL_ROLE_SETTING_KEYS.items()
-        if role in defaults
-    }
-    for provider, defaults in DIRECT_PROVIDER_DEFAULTS.items()
 }
 # Heavy is no longer an active role, but its bounded migration reader still
 # needs to distinguish an owner's custom value from values Ouroboros itself
@@ -88,7 +82,9 @@ _SCOPE_REVIEW_PRIOR_DEFAULTS = frozenset({
 # No table here declares an external model "retired": a saved model id is the owner's
 # choice and stays as written, and a model a provider really withdrew answers with that
 # provider's own error. Only equality with one of OUR former shipped defaults migrates
-# (the sets above), because only then is the value ours rather than the owner's.
+# (the sets above), because only then is the value ours rather than the owner's. Their
+# source is release history, under regression tests; a catalog shows availability, never
+# intent. If stale: over-broad classification overwrites an owner's choice.
 
 
 def _truthy_setting(value) -> bool:
@@ -302,28 +298,30 @@ def authored_model_slots(document) -> set[str]:
 def provider_slot_proposals(settings: dict) -> dict:
     """What an UNAUTHORED Main/Light/Fallbacks slot takes, from the configured access.
 
-    One exclusive direct provider: its own defaults. A local-only install: blank Light (it
-    follows Main) and blank Fallbacks (no chain onto the same runtime) — the setup contract's
-    ``local`` profile proposes the same — except a lane routed local while Main is not, whose
-    shipped id is then a route the install runs (for Fallbacks the only chain entry). Otherwise
-    the shipped defaults. Each proposal names its kind's ``proposal_connection`` (the built-in key
-    first, else the only named one). Several named ones and no built-in: the key the owner's Main
-    names; before that choice the shipped spelling, which no key here runs, while Settings asks for
-    it (``main_connection_choice``). A proposal never replaces a saved value (DEVELOPMENT: Provider
-    Independence).
+    One exclusive direct provider: its own defaults. Multiple direct providers without
+    OpenRouter (or a compatible endpoint), or a local-only install: blank Light (it follows
+    Main) and blank Fallbacks (no cross-model chain until chosen) — matching the setup
+    contract's ``direct-multi`` and ``local`` profiles — except a lane routed local while Main
+    is not, whose shipped id is then a route the install runs (for Fallbacks the only chain
+    entry). Otherwise the shipped defaults. Each proposal names its kind's
+    ``proposal_connection`` (the built-in key first, else the only named one). Several named
+    ones and no built-in: the key the owner's Main names; before that choice the shipped
+    spelling, which no key here runs, while Settings asks for it (``main_connection_choice``).
+    A proposal never replaces a saved value (DEVELOPMENT: Provider Independence).
     """
-    from ouroboros.provider_models import route_on_connection
+    from ouroboros.provider_connections import direct_provider_defaults
+    from ouroboros.provider_models import direct_only_kinds, route_on_connection
 
     provider, kind, name = _proposal_connection(settings)
-    name = name or ""  # None: the owner chooses; nothing is guessed
-
     def on_connection(value: str) -> str:  # Fallbacks is a chain: each entry on the connection
-        return _serialize_model_list([route_on_connection(model, kind, name) for model in _parse_model_list(value)])
+        return _serialize_model_list([route_on_connection(model, kind, name or "") for model in _parse_model_list(value)])
 
-    if provider:
-        return {key: on_connection(value) for key, value in _DIRECT_PROVIDER_AUTO_DEFAULTS[provider].items()}
+    if provider:  # its connection's own profile: an OpenAI one on Responses proposes that profile
+        defaults = direct_provider_defaults(provider, settings, name)
+        return {key: on_connection(defaults[role]) for role, key in _MODEL_ROLE_SETTING_KEYS.items() if role in defaults}
     proposals = {key: on_connection(_setting_text(SETTINGS_DEFAULTS, key)) for key in _ALL_MODEL_SLOT_KEYS}
-    if not has_remote_provider(settings) and _setting_text(settings, "LOCAL_MODEL_SOURCE"):
+    local_only = not has_remote_provider(settings) and bool(_setting_text(settings, "LOCAL_MODEL_SOURCE"))
+    if local_only or len(direct_only_kinds(settings)) > 1:
         local_main = _truthy_setting(settings.get("USE_LOCAL_MAIN"))
         proposals.update({key: "" for key, flag in _LOCAL_LANE_FLAG_FOR_SLOT.items()
                           if local_main or not _truthy_setting(settings.get(flag))})
@@ -533,17 +531,48 @@ def setup_remote_if_configured(settings: dict, log) -> None:
         log.warning("Remote configuration failed on startup: %s", remote_msg)
 
 
+# The browser's liveness frame; a client reconnects after about three silent beats (CLIENT_CONTRACT §5).
+WS_HEARTBEAT_INTERVAL_SEC = 15.0
+
+
 async def ws_heartbeat_loop(
     has_clients_fn: Callable[[], bool],
     broadcast_fn: Callable[[dict], Awaitable[None]],
-    interval_sec: float = 15.0,
+    interval_sec: float = WS_HEARTBEAT_INTERVAL_SEC,
+    on_beat: Callable[[float], None] | None = None,
 ) -> None:
-    """Keep embedded clients active and give watchdogs a steady liveness signal."""
-    while True:
-        await asyncio.sleep(interval_sec)
-        if not has_clients_fn():
-            continue
-        await broadcast_fn({
-            "type": "heartbeat",
-            "ts": utc_now_iso(),
-        })
+    """Keep embedded clients active and give watchdogs a steady liveness signal.
+
+    Every beat also stamps the ASGI loop's own beat (``asgi_beat.ASGI_BEAT``: when it came, how much later than
+    ``interval_sec``) and hands that lateness to ``on_beat``; the stamp ends with this coroutine."""
+    token = ASGI_BEAT.start(interval_sec)
+    try:
+        while True:
+            slept_since = time.monotonic()
+            await asyncio.sleep(interval_sec)
+            late = ASGI_BEAT.beat(slept_since)
+            if on_beat is not None:
+                on_beat(late)
+            if not has_clients_fn():
+                continue
+            await broadcast_fn({
+                "type": "heartbeat",
+                "ts": utc_now_iso(),
+            })
+    finally:
+        ASGI_BEAT.stop(token)
+
+
+def start_ws_heartbeat(
+    loop: asyncio.AbstractEventLoop,
+    bind_broadcast_loop: Callable[[asyncio.AbstractEventLoop], None],
+    has_clients_fn: Callable[[], bool],
+    broadcast_fn: Callable[[dict], Awaitable[None]],
+) -> asyncio.Task[None]:
+    """Bind thread-side broadcasts before starting this generation's heartbeat, whose lateness every open
+    socket keeps for its disconnect line (``gateway.ws.note_loop_lateness``)."""
+    from ouroboros.gateway.ws import note_loop_lateness
+
+    bind_broadcast_loop(loop)
+    return asyncio.create_task(ws_heartbeat_loop(has_clients_fn, broadcast_fn, on_beat=note_loop_lateness),
+                               name="ws-heartbeat")

@@ -1,10 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { computeHydratedDirectActivities } from '../modules/chat_activity.js';
-import { summarizeRoom } from '../modules/project_activity.js';
+import { IDLE_SUMMARY, pictureOwner, summarizeRoom } from '../modules/project_activity.js';
+import { tr } from '../modules/i18n.js';
+import { markView, paintStatusMark } from '../modules/status_mark.js';
 import { censusTaskPhase, desiredLiveCardPhase, setHistoricalUnavailable, setLiveCardPhase, syncParkedPhase } from '../modules/task_phase_chip.js';
 import { emptyWorkState, roomStatusView, workRowView } from '../modules/work_status.js';
 import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
 import { ElementStub, TextStub } from './chat_dom_fixture.js';
 import { projection, room, work } from './work_fixture.js';
 
@@ -34,7 +37,9 @@ test('a held task is stationary in Chat and the sidebar, its label beside the wo
     assert.deepEqual(roomStatusView(inRoom('waiting')),
         { kind: 'online', text: 'Waiting', tone: 'held', mark: 'still', owner: false, amber: '' });
     const sidebar = summarizeRoom({ ...room('waiting'), works: ['same-id'] }, [heldWork(held)]);
-    assert.deepEqual(sidebar, { mark: 'still', owner: false, word: 'Waiting', note: '', label: `Waiting · ${hold.label}` });
+    // The row's second line (owner 12.11, fifth round) carries the work's line, its own name and its focus.
+    assert.deepEqual(sidebar, { mark: 'still', owner: false, word: 'Waiting', note: '', line: hold.label, name: '', focus: '',
+        label: `Waiting · ${hold.label}` });
 });
 
 for (const [activity, extra, text, kind, mark, tone] of [
@@ -95,9 +100,6 @@ test('a held card with retained progress waits statically; Stop, terminal and sa
     assert.equal(setHistoricalUnavailable(card, false, ''), true);  // same-ID recovery
     assert.equal(card.phaseEl.textContent, 'Working');
     assert.deepEqual([markOf(card.phaseEl), card.phaseEl.dataset.chipTone], ['moving/ink', 'live']);
-    const chat = readFileSync(new URL('../modules/chat.js', import.meta.url), 'utf8');
-    assert.match(chat, /restoreCardActivity\(liveCardRecords\.get\(k\), v\.project_admission_hold\)/);
-    assert.match(chat, /function restoreCardActivity\(record, held = \{\}\) \{\r?\n\s+if \(!setHistoricalUnavailable\(record, false, held\)\)/);
 });
 
 
@@ -160,7 +162,9 @@ test('nested wait keeps the host cause as text and clears it only on a recovery 
     assert.equal(card.projectHoldDetail, unconfirmed.detail);
     setHistoricalUnavailable(card, false, {});
     assert.equal(card.projectHoldDetail, '');
-    assert.equal(desiredLiveCardPhase(card).text, 'Working');
+    assert.equal(desiredLiveCardPhase(card).text, 'Activity unconfirmed', 'releasing a hold does not show the child working');
+    syncParkedPhase(card, 'working');
+    assert.equal(desiredLiveCardPhase(card).text, 'Working', 'a positive observation of this child shows it working');
 });
 
 test('held children never vote on the room: the server room speaks whatever the cards hold', () => {
@@ -171,7 +175,9 @@ test('held children never vote on the room: the server room speaks whatever the 
     assert.equal(child.projectHold, hold.label, 'its hold stays its own card\'s fact');
 });
 
-test('actual child queue hydration refreshes room status once and reconciles departure without polling reviews', async () => {
+// `unconfirmed`: the work's member view names the child as unknown (its receipt cannot be read), so the recorded hold
+// speaks while connected; the client's own park on a lost connection still outranks it until a fresh queue read.
+async function childQueueHydration({ unconfirmed = false } = {}) {
     const { createChatInstance } = await import('../modules/chat.js');
     const { installDom, restoreDom, walkCard } = await import('./chat_dom_fixture.js');
     const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -201,6 +207,15 @@ test('actual child queue hydration refreshes room status once and reconciles dep
         const frame = (id, fields = {}) => handlers.get('chat')({ chat_id: 7, role: 'assistant', is_progress: true,
             task_id: id, content: 'Inspecting sources', ts: '2026-09-30T10:00:00Z', ...fields });
         frame('same-id');
+        if (!unconfirmed) {
+            // Exercise the actual room census writer that reads the hold, not the spelling of its call.
+            const chip = walkCard(globalThis.document.byId.get('chat-messages'), 'same-id').querySelector('[data-live-phase]');
+            instance.hydrateStateSnapshot({ active_chat_activities: [held], supervisor_ready: true });
+            assert.deepEqual([chip.textContent, markOf(chip)], [hold.label, 'still/ink']);
+            instance.hydrateStateSnapshot({ active_chat_activities: [{ ...held, phase: 'working', project_admission_hold: {} }],
+                supervisor_ready: true });
+            assert.deepEqual([chip.textContent, markOf(chip)], ['Working', 'moving/ink']);
+        }
         const childFrame = id => frame(id, { delegation_role: 'subagent', subagent_event: 'scheduled',
             subagent_task_id: id, parent_task_id: 'same-id', root_task_id: 'same-id', subagent_role: 'reader' });
         childFrame('child');
@@ -208,7 +223,9 @@ test('actual child queue hydration refreshes room status once and reconciles dep
         const members = () => ['same-id', ...[...queue.pending, ...queue.running].map(row => row.id)];
         const snapshot = () => instance.hydrateStateSnapshot({ active_chat_activities: [held],
             active_chat_activities_complete: true, supervisor_ready: true,
-            ...projection(7, [{ ...heldWork(held), members: { ids: members() } }], room('waiting')) });
+            ...projection(7, [{ ...heldWork(held), members: { ids: members(), ...(unconfirmed ? { states: members().includes('child') ? { child: {
+                activity: 'unknown', confirmed: false, transition: 'none', mark: 'ring', because: [], tails: [], turn: [] } } : {} } : {}) } }],
+            room('waiting')) });
         const status = () => globalThis.document.byId.get('chat-status').textContent;
         snapshot(); await settle();
         assert.equal(status(), 'Waiting', 'the room says what the server says');
@@ -230,13 +247,20 @@ test('actual child queue hydration refreshes room status once and reconciles dep
         assert.equal(child.querySelector('[data-live-phase]').textContent, hold.label,
             'a fresh child queue read restores its own hold after reconnect');
         assert.equal(markOf(child.querySelector('[data-live-phase]')), 'still/ink');
+        if (unconfirmed) return;
         queue.pending[0].task.project_admission_hold = {};
         snapshot(); await settle();
-        assert.equal(child.querySelector('[data-live-phase]').textContent, 'Queued');
+        assert.equal(child.querySelector('[data-live-phase]').textContent, 'Activity unconfirmed');
         assert.deepEqual([markOf(child.querySelector('[data-live-phase]')),
-            child.querySelector('[data-live-phase]').dataset.chipTone], ['still/ink', 'neutral']);
+            child.querySelector('[data-live-phase]').dataset.chipTone], ['ring/ink', 'neutral']);
         queue.pending[0].task.project_admission_hold = hold;
         snapshot(); await settle();
+        const heldRow = queue.pending[0];
+        queue.pending = [{ id: 'child' }];
+        snapshot(); await settle();
+        assert.equal(child.querySelector('[data-live-phase]').textContent, hold.label);
+        assert.equal(reads.filter(url => url === '/api/tasks/child').length, 0);
+        queue.pending = [heldRow];
         frame('working-sibling');
         assert.equal(status(), 'Waiting', 'a card the projection does not list never sets the header');
         handlers.get('log')({ chat_id: 7, data: { type: 'task_done', task_id: 'working-sibling', status: 'cancelled' } });
@@ -267,4 +291,71 @@ test('actual child queue hydration refreshes room status once and reconciles dep
         for (let pass = 0; pass < 3; pass++) { snapshot(); await settle(); }
         assert.equal(reads.filter(url => url === '/api/tasks/child').length, 5);
     } finally { instance?.destroy(); restoreDom(prior); }
+}
+
+test('actual child queue hydration refreshes room status once and reconciles departure without polling reviews', () => childQueueHydration());
+
+test('a held child whose member state is unconfirmed shows its hold; a lost connection parks it as unconfirmed until a fresh read',
+    () => childQueueHydration({ unconfirmed: true }));
+
+// A named work with a focus line (owner 12.11, the fifth round): a room's summary carries the line of its work, the
+// work's own name and its focus, and Ouroboros's card says on its second line what Main is doing now (app.js
+// paintMainRow): the work's name, else its focus, else its line, after the word while it is paused, nothing at rest.
+test("a named work with a focus line: the summary carries its name and focus, and Ouroboros's card says them", () => {
+    const named = work(held, { activity: 'waiting', because: [{ code: 'project_admission', text: hold.label }],
+        name: 'Tidy the release notes', focus: { text: 'Reading the changelog' } });
+    const summary = summarizeRoom({ ...room('waiting'), works: ['same-id'] }, [named]);
+    assert.deepEqual(summary, { mark: 'still', owner: false, word: 'Waiting', note: '', line: hold.label,
+        name: 'Tidy the release notes', focus: 'Reading the changelog', label: `Waiting · ${hold.label}` });
+    // Another room's work listed first never lends its name: not to a room it speaks for, and not to a room whose
+    // word no work says (there the room's own listed work leads).
+    const elsewhere = work({ activity_id: 'elsewhere', chat_id: 9, kind: 'managed_task' },
+        { activity: 'waiting', because: [{ code: 'project_admission', text: 'Another room' }],
+            name: "Another room's work", focus: { text: 'Somewhere else' } });
+    assert.deepEqual(summarizeRoom({ ...room('waiting'), works: ['same-id'] }, [elsewhere, named]), summary);
+    const unsaid = summarizeRoom({ ...room('paused'), works: ['same-id'] }, [elsewhere, named]);
+    assert.deepEqual([unsaid.word, unsaid.line, unsaid.name, unsaid.focus],
+        ['Paused', '', 'Tidy the release notes', 'Reading the changelog'], 'its own work, though none says Paused');
+
+    const app = readFileSync(new URL('../app.js', import.meta.url), 'utf8').replace(/\r\n?/g, '\n');
+    const from = app.indexOf('\nfunction paintMainRow(');
+    assert.ok(from >= 0, 'paintMainRow is a top-level function in app.js');
+    const nodes = { '.nav-mark': { dataset: { shape: 'none', hue: 'ink' }, hidden: true }, '.nav-row-words': { textContent: '' },
+        '.nav-ava-mark': { dataset: { shape: 'none', hue: 'ink' }, hidden: true }, '.nav-ouro-work': { textContent: '', hidden: true } };
+    // A Project room stands before Main in the map: the card reads Main's room ('1'), never the first one.
+    const project = summarizeRoom({ ...room('waiting'), works: ['elsewhere'] }, [elsewhere]);
+    const context = vm.createContext({ IDLE_SUMMARY, markView, paintStatusMark, pictureOwner, tr, MAIN_ROW_TITLE: 'Main Ouroboros chat',
+        projectRooms: new Map([['9', project]]), projectActivityIndex: { aggregate: { owner: false } },
+        navMainRow: { title: 'Main Ouroboros chat', querySelector: (selector) => nodes[selector] || null } });
+    vm.runInContext(`let mainRowTitle = MAIN_ROW_TITLE;\n${app.slice(from + 1, app.indexOf('\n}\n', from + 1) + 2)}\nglobalThis.paint = paintMainRow;`, context);
+    const second = (main) => {
+        if (main) context.projectRooms.set('1', main); else context.projectRooms.delete('1');
+        context.paint();
+        const line = nodes['.nav-ouro-work'];
+        return line.hidden ? null : line.textContent;
+    };
+    assert.equal(second(summary), 'Tidy the release notes', "the work's own name first");
+    assert.equal(second({ ...summary, name: '' }), 'Reading the changelog', 'its focus when it has no name');
+    assert.equal(second({ ...summary, name: '', focus: '' }), hold.label, 'its line when it has neither');
+    assert.equal(second({ ...summary, mark: 'pause', word: 'Paused' }), 'Paused · Tidy the release notes', 'paused: the word first');
+    assert.equal(second({ ...summary, mark: 'ring' }), null, 'unconfirmed: no line');
+    assert.equal(second(null), null, 'at rest: no line');
+    assert.equal(nodes['.nav-ouro-work'].textContent, '');
+
+    // The card's picture says the owner's move for Main and the Projects the feed can show: its own dot (never the
+    // mark of Main's room), the card's words for readers and its tooltip. Without such a wait all three rest.
+    const picture = () => [nodes['.nav-ava-mark'].hidden ? 'none' : `${nodes['.nav-ava-mark'].dataset.shape}/${nodes['.nav-ava-mark'].dataset.hue}`,
+        nodes['.nav-row-words'].textContent, context.navMainRow.title];
+    assert.deepEqual(picture(), ['none', '', 'Main Ouroboros chat']);
+    context.projectActivityIndex = { aggregate: { owner: true } };
+    second(summary);
+    assert.deepEqual(picture(), ['dot/owner', ` · ${summary.label} · Something in a project waits for you`,
+        'Main Ouroboros chat · something waits for you']);
+    assert.equal(nodes['.nav-mark'].dataset.hue, 'ink', "Main's own mark keeps Main's room");
+    context.projectActivityIndex = { aggregate: { owner: false } };
+    second({ ...summary, owner: true });
+    assert.deepEqual(picture(), ['dot/owner', ` · ${summary.label}`, 'Main Ouroboros chat · something waits for you']);
+    assert.equal(nodes['.nav-mark'].dataset.hue, 'owner');
+    second(null);
+    assert.deepEqual(picture(), ['none', '', 'Main Ouroboros chat']);
 });

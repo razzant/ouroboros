@@ -13,7 +13,10 @@ from typing import Any, Dict, List, Optional
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from ouroboros.gateway._helpers import coerce_int, json_error, json_exception, migrating_error, request_drive_root, request_json_or, request_repo_dir, run_sync_to_completion, stage_initial_task_attachments, task_time_limits
+from ouroboros.gateway._helpers import (
+    UTF8JSONResponse, coerce_int, json_error, json_exception, migrating_error, request_drive_root,
+    request_json_or, request_repo_dir, run_sync_to_completion, stage_initial_task_attachments, task_time_limits,
+)
 from ouroboros.gateway.cost_breakdown import _task_cost_breakdown_view  # noqa: F401
 from ouroboros.gateway.contracts import TaskCreateRequest
 from ouroboros.gateway.completion_gist import short_gist
@@ -38,8 +41,8 @@ from ouroboros.gateway.task_hurry import api_task_hurry  # noqa: F401
 from ouroboros.gateway.task_pause import api_task_pause, owner_tree_control_routes  # noqa: F401 -- same split as hurry
 from ouroboros.gateway.task_decision import api_decision_answer  # noqa: F401
 from ouroboros.gateway.task_archive import (
-    chat_media_identity, directory_archives, plain_segments, serve_directory_archive, serve_task_file,
-    task_artifact_location, recorded_identity, serve_task_source, serve_wrap_up_document,
+    chat_media_identity, directory_archives, download_refusal, plain_segments, serve_directory_archive, serve_task_file,
+    task_artifact_location, recorded_identity, serve_letter_words, serve_task_source, serve_wrap_up_document,
 )
 from ouroboros.confined_files import root_spellings
 from ouroboros.task_custody import task_artifact_stores
@@ -63,12 +66,14 @@ from ouroboros.contracts.task_contract import (
 )
 from ouroboros.outcomes import public_task_result
 from ouroboros import artifacts as artifact_store
-from ouroboros.artifacts import render_attachment_lines as _render_attachment_lines
+from ouroboros.artifacts import render_attachment_lines as _render_attachment_lines  # noqa: F401 - the chat lanes read it here
+from ouroboros.workspace_admission import compose_task_text as _compose_task_text
 from ouroboros.store import StoreError, StoreMigrating
 from ouroboros.task_results import (
     STATUS_FAILED,
     STATUS_SCHEDULED,
     load_task_result,
+    new_task_id,
     validate_task_id,
     write_task_result,
 )
@@ -91,7 +96,7 @@ log = logging.getLogger(__name__)
 
 _RESERVED_METADATA_KEYS = frozenset({
     "work_kind", "schedule_writer_kind", "wake_cause", "focus", "consciousness_cause", "origin_wake_task_id",
-    "task_id", "lead",
+    "task_id", "lead", "processing", "started_recipient",
     "parent_task_id",
     "root_task_id",
     "session_id",
@@ -103,6 +108,7 @@ _RESERVED_METADATA_KEYS = frozenset({
     "budget_drive_root",
     "task_constraint",
     "task_contract",
+    "requested_executor_route",  # a helper's frozen selection (subagent_messages), never a root caller's claim
     "input_sources",
     "allowed_resources",
     "deadline_at",
@@ -110,11 +116,13 @@ _RESERVED_METADATA_KEYS = frozenset({
     "workspace_executor",
     "project_id",
     # Owner provenance (its recorded absence, a late answer's place relation) belongs to the host, never a caller.
-    "origin_message_ref",
+    "origin_message_ref", "origin_message_snapshot", "reply_reference",
     "origin_suppressed", "origin_message_absent", "presence_binding_relation",
     # Who wrote the text, the words a tree carries and a control press: host attestations, never a caller's.
-    "objective_author", "context_author", "owner_corpus", "ui_control",
+    "objective_author", "context_author", "owner_corpus", "ui_control", "declared_author", "admission_author",
     "governing_owner_words", "governing_owner_words_absent", "governing_schedule_text",
+    # A linked Ouroboros's letter and its agent author: stamped by the letter door alone (gateway/peer_letters_api).
+    "peer_letter", "letter_author",
 })
 
 
@@ -493,8 +501,9 @@ def _api_executor_metadata(body: dict, raw_metadata: dict, workspace_root: Optio
     }}
 
 
-def _create_task_from_body(request: Request, body: Any) -> JSONResponse:
-    """Settle the existing reservation, staging and durable admission as one unit."""
+def _create_task_from_body(request: Request, body: Any, *, host_facts: Optional[dict] = None) -> JSONResponse:
+    """Settle the existing reservation, staging and durable admission as one unit. ``host_facts`` (the letter
+    door's: its room ``chat_id`` and reserved ``metadata``) are facts no request body can carry."""
     if not isinstance(body, dict):
         return json_error("request body must be a JSON object", 400)
     if schema_errors := validate_ingress(body, TaskCreateRequest):  # executable gateway ABI (ABI-3, Q7=A): derived-schema ingress gate
@@ -509,7 +518,7 @@ def _create_task_from_body(request: Request, body: Any) -> JSONResponse:
         return ready_error
     repo_dir = request_repo_dir(request)
     try:
-        task_id = validate_task_id(body.get("task_id") or uuid.uuid4().hex[:16])
+        task_id = validate_task_id(body.get("task_id") or new_task_id())
         created_at = utc_now_iso() if not body.get("task_id") else ""
     except ValueError as exc:
         return json_error(str(exc), 400)
@@ -558,8 +567,8 @@ def _create_task_from_body(request: Request, body: Any) -> JSONResponse:
     if workspace_root and task_type != "task":
         return json_error("external workspace tasks must use type='task'", 400)
     try:
-        chat_id = ingress_chat_id(body.get("chat_id"), drive_root, _task_project_id,
-                                  source=body.get("source"), project_basis=project_basis)
+        chat_id = host_facts["chat_id"] if host_facts else ingress_chat_id(
+            body.get("chat_id"), drive_root, _task_project_id, source=body.get("source"), project_basis=project_basis)
         depth = parse_task_depth(body.get("depth"), default=0)
     except ProjectThreadConflict as exc:
         return json_error(str(exc), 400)
@@ -590,6 +599,7 @@ def _create_task_from_body(request: Request, body: Any) -> JSONResponse:
     except ValueError as exc:
         return json_error(str(exc), 400)
     metadata = {str(k): v for k, v in raw_metadata.items() if str(k) not in _RESERVED_METADATA_KEYS}
+    metadata.update((host_facts or {}).get("metadata") or {})
     allowed_resources, resource_policy, disabled_tools, acceptance_claims, policy_error = (
         _fold_contract_policies(body, raw_metadata, metadata)
     )
@@ -864,7 +874,7 @@ async def api_tasks_list(request: Request) -> JSONResponse:
         payload = await asyncio.to_thread(_tasks_list_payload, drive_root, wanted, limit, queue_only)
     except StoreMigrating:
         return json_error("the task store is importing; retry shortly", 503, reason_code="migrating")
-    return JSONResponse(payload)
+    return UTF8JSONResponse(payload)
 
 
 def _plan_objections_view(drive_root: pathlib.Path, task_id: str, result: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -918,6 +928,19 @@ def _task_get_response(request: Request) -> JSONResponse:
     payload["question_rooms"] = question_display_rooms(drive_root, task_id, payload.get("owner_quiz"))
     from ouroboros.owner_continue import continuation_offer  # Batch4: a Continue, or its accepted successor
     payload["continuation_offer"] = continuation_offer(data, task_id)
+    from ouroboros.subagent_messages import place_origin, requested_executor_route
+    from ouroboros.task_results import resolve_task_lineage
+
+    # The missed terminal frame and history name the same frozen selection of a child, not a cached display copy, its
+    # lineage read top-level first, then legacy ``metadata``; a root selected no helper executor, whatever its row carries.
+    lineage = resolve_task_lineage(task_id, metadata=data.get("metadata"), **{key: data.get(key) for key in (
+        "root_task_id", "parent_task_id", "delegation_role", "original_task_id", "timeout_retry_from")})
+    if lineage["delegation_role"] == "subagent" and not lineage["is_root_task"] and (selected := requested_executor_route(data)):
+        payload["requested_executor_route"] = selected
+    else:
+        payload.pop("requested_executor_route", None)
+    if origin := place_origin(data["metadata"] if isinstance(data.get("metadata"), dict) else {}):
+        payload["place_origin"] = origin
     objections = _plan_objections_view(drive_root, task_id, data)  # the host's fold; the browser never re-derives it
     if objections is not None:
         payload["plan_objections"] = objections
@@ -930,7 +953,7 @@ def _task_get_response(request: Request) -> JSONResponse:
     breakdown_view = _task_cost_breakdown_view(drive_root, data)
     if breakdown_view is not None:
         payload["cost_breakdown"] = breakdown_view
-    return JSONResponse(payload)
+    return UTF8JSONResponse(payload)
 
 
 def api_task_artifact(request: Request):
@@ -938,12 +961,13 @@ def api_task_artifact(request: Request):
     name selects only a top-level file (several nested matches: 409 ``artifact_name_ambiguous`` naming
     their ``relpaths``), ``?relpath=a/b/{name}`` is exact, ``?archive=<dir>`` with ``{name}`` =
     ``<basename>.zip`` streams a recorded directory, ``?wrap_up=<Stop request>`` writes the detail's
-    ``wrap_up_document`` on read; a file's bytes leave only through ``serve_task_file``."""
+    ``wrap_up_document`` on read, ``?letter=<letter id>`` a letter's whole words (``serve_letter_words``); a file's
+    bytes leave only through ``serve_task_file``."""
     try:
         task_id = validate_task_id(request.path_params.get("task_id"))
     except ValueError as exc:
         return json_error(str(exc), 400)
-    name = str(request.path_params.get("name") or "").strip()
+    name = str(request.path_params.get("name") or "")
     if plain_segments(name) != [name]:
         return json_error("artifact name must be a simple filename", 400)
     source, relpath = request.query_params.get("source"), request.query_params.get("relpath")
@@ -953,8 +977,11 @@ def api_task_artifact(request: Request):
         return json_error("relpath must be store-relative plain segments ending in the name, without source",
                           400, reason_code="artifact_relpath_invalid", task_id=task_id, artifact=name)
     drive_root = request_drive_root(request)
-    # One selector per request: ``archive`` and ``wrap_up`` refuse each other and relpath/source.
-    archive, stop = request.query_params.get("archive"), request.query_params.get("wrap_up")
+    # One selector per request: ``archive``, ``wrap_up`` and ``letter`` refuse each other and relpath/source.
+    archive, stop, letter = (request.query_params.get(key) for key in ("archive", "wrap_up", "letter"))
+    if letter is not None:
+        return serve_letter_words(drive_root, task_id, name, letter, other_selectors=any(
+            selector is not None for selector in (source, relpath, archive, stop)))
     if archive is not None:
         return serve_directory_archive(drive_root, task_id, name, archive, other_selectors=(
             source is not None or relpath is not None or stop is not None))
@@ -968,10 +995,15 @@ def api_task_artifact(request: Request):
         return (serve_task_file(drive_root, stores[0], media[2], name, chat_media_identity(name), task_id=task_id)
                 if media else json_error("artifact not found", 404, task_id=task_id, artifact=name))
     registered = artifact_store.registered_task_artifact(drive_root, task_id, name) if relpath in (None, name) else None
-    # A registered immutable top-level file needs one identity check, not a result projection.
+    # The immutable fast path can serve a running task. The byte reader checks its addressed
+    # release state once after the confined open, even when this registration predates a move.
     fast = bool(not source and registered and registered.get("immutable")
-                and (at := task_artifact_location(stores, registered.get("path"), spellings)) and at[2] == name)
-    result = {} if fast else (load_effective_task_result(drive_root, task_id) or {})
+                and (at := task_artifact_location(stores, registered.get("path"), spellings)) and at[2] == name
+                and pathlib.Path(str(registered.get("path"))).exists())
+    try:
+        result = {} if fast else (load_effective_task_result(drive_root, task_id) or {})
+    except (StoreError, OSError, ValueError) as exc:
+        return json_error("task record unavailable", 503, reason_code="artifact_unavailable", cause=type(exc).__name__)
     if not result and not registered:
         return json_error("task not found", 404)
     if source:
@@ -986,6 +1018,8 @@ def api_task_artifact(request: Request):
         return json_error("artifact name matches several nested files; select one with ?relpath=", 409,
                           reason_code="artifact_name_ambiguous", task_id=task_id, artifact=name, relpaths=nested)
     if not matches:
+        if refusal := download_refusal(drive_root, task_id, relpath or name):
+            return refusal
         if relpath is None and any(at[2].rsplit("/", 1)[-1] != name for at, _order, _row in located):
             return json_error("artifact metadata path does not match requested name", 500)
         if (rows or registered) and not located and relpath is None:
@@ -993,7 +1027,7 @@ def api_task_artifact(request: Request):
         return json_error("artifact not found", 404, task_id=task_id, artifact=name)
     (index, _path, relative), _order, artifact = min(matches, key=lambda item: (item[0][0], item[1]))
     return serve_task_file(drive_root, stores[index], relative, name, recorded_identity(artifact), task_id=task_id,
-                           mutable=not artifact.get("immutable"))
+                           mutable=not artifact.get("immutable"), head_only=request.method == "HEAD")
 
 
 def _record_cascade_incident(task_id: str, kind: str, detail: str = "") -> None:
@@ -1041,9 +1075,9 @@ def _record_cascade_incident(task_id: str, kind: str, detail: str = "") -> None:
 
 
 def _cascade_waits_only_on_runs(task_id: str) -> bool:
-    """Whether a cascade that did not settle left only its tree's open delegated runs live.
+    """Whether the cascade awaits delegated work in its tree or a witnessed inline Presence runner.
 
-    Their cancel is in flight (an engine confirms a cancel asynchronously), refused (a containment fault,
+    A lookup-only start awaits binding. A known run's cancel is in flight (an engine confirms a cancel asynchronously), refused (a containment fault,
     critical until a verified terminal) or not sent (the engine is unreachable: pending until it answers).
     A witnessed live inline Presence root waits the same way: its runner observes the open intent at its
     next stop check and writes the terminal itself (#2012). The Stop stays pending and the cancel-intent
@@ -1052,12 +1086,12 @@ def _cascade_waits_only_on_runs(task_id: str) -> bool:
     stays; only a Presence root's own row reads that census.
     """
     try:
-        from ouroboros.delegate_custody_reconcile import tree_open_runs
+        from ouroboros.delegate_custody_current import cascade_work_open
         from ouroboros.presence_runner import presence_execution_witness
         from supervisor.cancel_publication import live_presence_row
         from supervisor.queue import DRIVE_ROOT, task_subtree_is_live
 
-        waits = tree_open_runs(DRIVE_ROOT, task_id) or (live_presence_row(load_task_result(DRIVE_ROOT, task_id))
+        waits = cascade_work_open(DRIVE_ROOT, task_id) or (live_presence_row(load_task_result(DRIVE_ROOT, task_id))
                                                          and presence_execution_witness(task_id, drive_root=DRIVE_ROOT) is True)
         return bool(waits) and not task_subtree_is_live(task_id, ignore_intents=True, count_runs=False)
     except Exception:
@@ -1096,8 +1130,10 @@ def _run_cascade_cancel(task_id: str) -> bool:
         return False
 
 
-def _record_stop(task_id: str, *, cascade: bool, stop_action_id: str) -> Optional[Dict[str, Any]]:
-    """Record a hard Stop's durable intent before anything is torn down.
+def _record_stop(task_id: str, *, cascade: bool, stop_action_id: str, source: str = "",
+                 request_origin: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    """Record a hard Stop's durable intent before anything is torn down. ``source`` and ``request_origin`` name an
+    ingress that is not the app's Stop (a linked Ouroboros cancelling its letter); absent, it is the app's.
 
     No liveness probe precedes it: a live, queued, or persisted but never
     admitted target gets its intent first, so an admission racing the click is
@@ -1134,11 +1170,11 @@ def _record_stop(task_id: str, *, cascade: bool, stop_action_id: str) -> Optiona
                 return None
         elif not row and not still_owned():
             return None
-    source = "http_cascade" if cascade else "http_single"
+    source = source or ("http_cascade" if cascade else "http_single")
     record = functools.partial(
         request_cancel, DRIVE_ROOT, task_id, source=source, stop_action_id=stop_action_id,
         observation=observe_cancellation_target(
-            DRIVE_ROOT, task_id, request_origin={"kind": "http_client", "source": source}),
+            DRIVE_ROOT, task_id, request_origin=request_origin or {"kind": "http_client", "source": source}),
         # §13.1: an omitted/empty-body or explicit-immediate request IS the
         # immediate policy — it monotonically HARDENS a pending graceful
         # intent (Stop-now during the wait) and mints a legacy row otherwise.
@@ -1311,9 +1347,9 @@ async def api_task_cancel(request: Request) -> JSONResponse:
     if raw_policy is not None and not isinstance(raw_policy, str):
         return json_error("stop_policy must be a string", 400, task_id=task_id)
     stop_policy_value = str(raw_policy or "").strip()
-    if stop_policy_value not in {"", "immediate", "finalize_then_cancel"}:
+    if stop_policy_value not in {"", "immediate", "finalize_then_cancel", "close_expired"}:
         return json_error(
-            "stop_policy must be 'immediate' or 'finalize_then_cancel'",
+            "stop_policy must be 'immediate', 'finalize_then_cancel', or 'close_expired'",
             400, task_id=task_id,
         )
     action_id = body.get("stop_action_id", "")
@@ -1321,6 +1357,14 @@ async def api_task_cancel(request: Request) -> JSONResponse:
         return json_error("stop_action_id must be a string of at most 200 characters", 400, task_id=task_id)
     if migrating := await run_sync_to_completion(migrating_error, request_drive_root(request)):
         return migrating  # P1: Cancel writes the result's custody; 503 while the boot import owns the store
+    if stop_policy_value == "close_expired":
+        # The mandatory policy discriminator is rejected by older bodies, never an ordinary Stop.
+        if set(body) != {"stop_policy", "close_expired"}:
+            return json_error("Close takes only the exact expired park offer", 400, task_id=task_id)
+        from ouroboros.gateway.task_close import close_expired_response
+        return await asyncio.to_thread(close_expired_response, task_id, body["close_expired"])
+    if "close_expired" in body:
+        return json_error("Close needs stop_policy='close_expired'", 400, task_id=task_id)
     if stop_policy_value == "finalize_then_cancel":
         # Graceful ingress: immediate typed pending acknowledgement; the hard
         # Stop below records its intent first and answers once it was driven.
@@ -1389,16 +1433,30 @@ async def api_task_resume(request: Request) -> JSONResponse:
         return json_error(str(exc), 400)
     body = await request_json_or(request, {})
     named = body.get("accept_unknown", []) if isinstance(body, dict) else None
-    if (not isinstance(named, list) or set(body) - {"accept_unknown", "reason"}
+    expected_panic = body.get("expected_panic_hold_id") if isinstance(body, dict) else None
+    if (not isinstance(named, list) or set(body) - {"accept_unknown", "reason", "expected_panic_hold_id"}
             or not all(isinstance(value, str) for value in named)):
-        return json_error('resume accepts only {"accept_unknown", "reason"}', 400, task_id=task_id,
+        return json_error("Unexpected Resume fields or invalid accept_unknown.", 400, task_id=task_id,
                           reason_code="unexpected_fields")
-    try:
+    if "expected_panic_hold_id" in body and (set(body) != {"expected_panic_hold_id"}
+                                             or not isinstance(expected_panic, str) or not expected_panic.strip()):
+        return json_error("A Panic selection requires only its current hold ID.", 400, task_id=task_id,
+                          reason_code="invalid_panic_selection")
+    if any(value.startswith("delegate_start:") for value in named) and not (
+            isinstance(body.get("reason"), str) and body["reason"].strip()):
+        return json_error("Give a reason for accepting the delegated start risk.", 400, task_id=task_id,
+                          reason_code="missing_resume_reason")
+    def resume() -> Dict[str, Any]:
         from ouroboros.control_actor import accepting_unknown, owner_door
         from supervisor.queue import resume_budget_paused_task
 
+        # Bound on the worker thread itself: the grant decisions read these where the call runs.
         with owner_door("api_task_resume"), accepting_unknown(named, str(body.get("reason") or "")):
-            result = resume_budget_paused_task(task_id)
+            return (resume_budget_paused_task(task_id, expected_panic_hold_id=expected_panic) if expected_panic
+                    else resume_budget_paused_task(task_id))
+
+    try:
+        result = await asyncio.to_thread(resume)  # its writes wait on Q and the disk, never on the web loop
     except Exception as exc:
         return json_exception(exc, 503)
     if result.get("ok"):
@@ -1411,27 +1469,12 @@ async def api_task_resume(request: Request) -> JSONResponse:
         return json_error(message + " The task stays paused; budget exhaustion was not established.", 409,
                           code=error, reason_code=result.get("cause", ""), task_id=task_id,
                           **({"action": result["action"]} if result.get("action") else {}))
-    status = 409 if error in {
-        "task_not_budget_paused", "replay_unsafe", "root_budget_fence_missing",
-        # exact-continuation refusals (#1196): the task stays paused
-        "budget_still_exhausted", "root_hard_cap_exhausted", "cancel_intent_active",
-        "deadline_passed", "lifetime_exhausted", "root_still_paused", "resume_already_granted",
-        "restart_no_resume", "update_in_progress", "pause_record_missing", "pause_source_missing", "pause_source_unreadable",
-        "pause_record_unreadable", "grant_not_recorded", "snapshot_not_persisted",
-        "monetary_authority_unavailable", "cancellation_authority_unavailable", "task_terminal",
-        # holds and root-grant refusals (#1196, owner Q9): the row stays paused/held
-        "root_resume_grant_missing", "root_resume_generation_stale", "root_replay_unsafe",
-        "root_accounting_unavailable", "root_accounting_degraded", "external_custody_unreadable",
-        "accounting_unavailable", "resume_grant_revocation_unwritten",
-        # fresh custody at grant (#1196, owner Q8): a delegated run not proven
-        # terminal keeps the task paused; a marker/attempt drift is typed too
-        "external_runs_unsettled", "pause_attempt_mismatch",
-        "owner_pause_effects_unsettled", "owner_pause_custody_unreadable", "selection_authority_changed",
-        # a held Continue's observed blockers (#1721): an existing successor, never Not Found
-        "predecessor_writers_unsettled", "selection_owner_held",
-    } else 404
+    # Only a task the queue does not hold is Not Found; every other answer is a typed refusal of a task that
+    # exists (Panic's owner-only hold, an unresumable stop, a selection still to observe, money, custody...).
+    status = 404 if error in {"task_not_pending", "missing_task_id"} else 409
     return JSONResponse({"error": error, "task_id": task_id, **{key: result[key] for key in (
-                             "action", "blockers", "message", "acceptable_unknown") if result.get(key)}},
+                             "action", "blockers", "message", "refusal_basis",
+                             "acceptable_unknown", "accepted_start_risks") if result.get(key)}},
                         status_code=status)
 
 
@@ -1474,39 +1517,6 @@ def _normalize_attachments(value: Any) -> List[Dict[str, str]]:
         # ``stage_task_attachments`` owns the typed rejection reason.
         out.append({"path": path, "label": label})
     return out
-
-
-def _compose_task_text(
-    description: str,
-    *,
-    workspace_root: Optional[pathlib.Path],
-    workspace_mode: str,
-    memory_mode: str,
-    workspace_preflight: Dict[str, Any],
-    attachments: Any,
-) -> str:
-    parts = [description]
-    if workspace_root is not None:
-        from ouroboros.workspace_admission import compose_workspace_block
-
-        # SSOT block (v6.58.0): the same [HEADLESS_WORKSPACE] guidance the promote
-        # path embeds, so the two admission surfaces render identical context.
-        workspace_lines = compose_workspace_block(
-            workspace_root=workspace_root,
-            workspace_mode=workspace_mode,
-            memory_mode=memory_mode,
-            workspace_preflight=workspace_preflight,
-        )
-        if "[HEADLESS_WORKSPACE]" in description and "[END_HEADLESS_WORKSPACE]" in description:
-            marker = "[END_HEADLESS_WORKSPACE]"
-            idx = description.rfind(marker)
-            parts = [description[:idx].rstrip(), "\n", workspace_lines, description[idx:]]
-        else:
-            parts.append(f"\n\n[HEADLESS_WORKSPACE]\n{workspace_lines}[END_HEADLESS_WORKSPACE]")
-    rendered = _render_attachment_lines(attachments)
-    if rendered:
-        parts.append(f"\n\n[ATTACHMENTS]\n{rendered}\n[END_ATTACHMENTS]")
-    return "".join(parts)
 
 
 def _queue_snapshot(drive_root: pathlib.Path) -> Dict[str, Any]:

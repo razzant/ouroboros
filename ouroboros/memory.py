@@ -118,7 +118,7 @@ def _history_timestamp(value: Any, *, field: str = "ts") -> datetime:
     return parsed.astimezone(timezone.utc)
 
 
-def _chat_history_filter(filters: Mapping[str, str], search: str):
+def chat_history_filter(filters: Mapping[str, str], search: str):
     exact_transport = {
         key: str(filters.get(key) or "").strip()
         for key in ("provider", "account_id", "conversation_id", "thread_id")
@@ -167,7 +167,7 @@ def _chat_history_filter(filters: Mapping[str, str], search: str):
     return matches
 
 
-def _normalized_chat_history_query(filters: Mapping[str, str], search: str) -> Dict[str, str]:
+def normalized_chat_history_query(filters: Mapping[str, str], search: str) -> Dict[str, str]:
     """Canonical actor-query identity for one chat-history snapshot."""
 
     normalized = {
@@ -197,7 +197,7 @@ def _chat_history_snapshot_id(
         })
     payload = {
         "schema_version": 1,
-        "query": _normalized_chat_history_query(filters, search),
+        "query": normalized_chat_history_query(filters, search),
         "generations": generations,
         # Existing consolidator gap blocks are the durable truth that an older
         # span is unknowable after its cursor is rebased.  Their small stable IDs
@@ -536,16 +536,19 @@ class Memory:
             return []
 
     def load_identity(self) -> str:
+        """The identity's exact text: its bytes decoded, no newline translation, so the revision of what a context
+        shows is the sha256 of the file it was read from (a missing file is seeded with the default first)."""
         path = self.identity_path()
         if path.exists():
-            return read_text(path)
+            return path.read_bytes().decode("utf-8")
         default = self._default_identity()
         write_text(path, default)
         return default
 
     def load_world_profile(self) -> str:
+        """The map's exact text (bytes decoded, as ``load_identity``), or "" when there is none."""
         p = self.world_path()
-        return read_text(p) if p.exists() else ""
+        return p.read_bytes().decode("utf-8") if p.exists() else ""
 
     def ensure_files(self) -> None:
         for path, default in ((self.scratchpad_path(), self._default_scratchpad), (self.identity_path(), self._default_identity)):
@@ -581,7 +584,7 @@ class Memory:
             # only A2A virtual transport is excluded. The project-task FOCUS lives
             # in the passive default context (build_recent_sections), NOT in this
             # explicit recall tool — the one mind can deliberately recall anything.
-            matches = _chat_history_filter(filters, search)
+            matches = chat_history_filter(filters, search)
             entries, coverage = self.read_chat_generations(
                 exclude_a2a=True,
                 predicate=matches,
@@ -667,7 +670,7 @@ class Memory:
         Explicit recall requests the whole biography. Room consumers supply their
         room address so filtering never reads another room's history first.
         """
-        from ouroboros import chat_chain, dialogue_store as ds, dialogue_positions as dp
+        from ouroboros import chat_chain, dialogue_store as ds
 
         upper = ds.stream_end(self.drive_root, "chat")
         imported = ds.range_coverage(self.drive_root, "chat", upper=upper)
@@ -677,33 +680,9 @@ class Memory:
         entries = [entry.row for entry in source
                    if not (exclude_a2a and is_a2a_chat_id(entry.row.get("chat_id")))
                    and (predicate is None or predicate(entry.row))]
-        gaps = [{"kind": "jsonl_malformed" if gap.kind == "invalid" else "jsonl_non_object",
-                 "path": str(ds.path(self.drive_root)), "offset": gap.seq, "length": gap.length}
-                for gap in dp.skipped_between(self.drive_root, "chat", upper=upper)]
-        if imported["pending"]:
-            gaps.append({"kind": "history_importing", "detail": "Dialogue history is still importing"})
-        if imported["mismatch"]:
-            gaps.append({"kind": "history_import_failed", "detail": "A segment could not be imported"})
-        if shown:
-            from ouroboros.room_appearances import GAP_DETAILS
+        from ouroboros.dialogue_recall import capture_coverage  # the words reader's postings path shares it
 
-            gaps.extend({"kind": kind, "detail": GAP_DETAILS[kind]} for kind in sorted(shown))
-        coverage = {
-            "generations": ([{"path": str(ds.path(self.drive_root)), "first_line_sha256": "dialogue:chat",
-                              "size": upper, "rows": len(entries)}] if upper else []),
-            "matched_rows": len(entries), "gaps": gaps, "capture_attempts": 1,
-            "snapshot_changed_during_read": False, "snapshot_stable": bool(imported["imported"]),
-            "reader": "chat_history(count, offset, search)",
-        }
-        if imported["imported"]:
-            _position, missing = chat_chain.generation_cursor(self.drive_root, self.load_dialogue_meta())
-            if missing:
-                gaps.append({"kind": "consolidation_cursor_generation_missing",
-                             "detail": "The consolidation cursor names a generation that is no longer readable."})
-        durable_gaps, durable_gap_ids = self._durable_dialogue_gaps()
-        gaps.extend(durable_gaps)
-        coverage["durable_gap_ids"] = durable_gap_ids
-        return entries, coverage
+        return entries, capture_coverage(self, upper=upper, imported=imported, matched=len(entries), shown=shown)
 
     def read_task_recent(
         self, log_name: str, task_id: str, want: int, *, iter_objects=None, list_archives=None, stat=None,
@@ -759,7 +738,7 @@ class Memory:
                         "quota_met": own >= limit, "older_available": bounded, "gaps": gaps,
                         "archives_bounded": False, "archives": 0, "archives_available": 0,
                         "live_size": upper, "live_window": upper - lower}
-            return [entry.row for entry in reversed(records)], coverage
+            return [{**entry.row, "history_id": entry.history_id} for entry in reversed(records)], coverage
 
         from ouroboros.jsonl_tail import read_rotated_jsonl_entries, remembered_listing, task_archive_parser
         from ouroboros.tool_call_log import counts_as_call, logical_calls
@@ -862,6 +841,7 @@ class Memory:
         archives unopened without a row is disclosed even when nothing rendered.
         """
         from ouroboros.jsonl_tail import coverage_line
+        from ouroboros.section_floor import report_text
 
         sections: List[str] = []
         for log_name, header, formatter, want, note in self._recent_sections():
@@ -878,7 +858,8 @@ class Memory:
                 coverage["rendered"] = note(shown)
             summary = formatter(entries)
             if summary or coverage.get("gaps") or coverage.get("archives_bounded"):
-                sections.append(f"{header} ({coverage_line(coverage)})" + (f"\n\n{summary}" if summary else ""))
+                text = f"{header} ({coverage_line(coverage)})" + (f"\n\n{summary}" if summary else "")
+                sections.append(report_text(text, 'recent_' + log_name.removesuffix('.jsonl')))
         return sections
 
     def _recent_sections(self) -> tuple:
@@ -907,6 +888,7 @@ class Memory:
         """The newest ``limit`` progress rows, oldest first; each run of host waits among them is
         one line that does not count against ``limit`` (``checkpoint_waits.fold_progress``)."""
         from ouroboros.checkpoint_waits import fold_progress
+        from ouroboros.host_notice import mind_text
 
         lines, own = [], 0
         for e in reversed(fold_progress(entries or [])):
@@ -914,7 +896,8 @@ class Memory:
             if own > limit:
                 break
             ts = str(e.get('ts', ''))
-            lines.append(f"⚙️ {ts[11:16] if len(ts) >= 16 else ''} {short(str(e.get('text', '')), 800)}")
+            body = str(e.get('text', '')) + mind_text(e)  # a clipped row names where its whole text is stored
+            lines.append(f"⚙️ {ts[11:16] if len(ts) >= 16 else ''} {short(body, 800)}" + (f" [whole row: {e['history_id']}]" if len(body) > 800 and e.get('history_id') else ""))
         return "\n".join(reversed(lines))
 
     def summarize_tools(self, entries: List[Dict[str, Any]]) -> str:

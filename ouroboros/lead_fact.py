@@ -22,8 +22,14 @@ MAX_CITED_CHARS = 1024  # a published copy; the durable primary keeps the entire
 
 def cited_fields(carrier: Any) -> dict:
     """One bounded provenance shape on the acting primary or the primary it left."""
-    span = (carrier or {}).get("cited") if isinstance(carrier, Mapping) and carrier.get("source") == "owner_words" else None
+    span = (carrier or {}).get("cited") if isinstance(carrier, Mapping) and carrier.get("source") in route_choice.CITED_LEAD_SOURCES else None
     return {"cited": {"text": span[:MAX_CITED_CHARS], "clipped": len(span) > MAX_CITED_CHARS}} if isinstance(span, str) and span else {}
+
+
+def copied_fields(carrier: Any) -> dict:
+    """A room's model it only copied from the Main chat at registration, said on the fact as on its carrier."""
+    return {"copied": True} if (isinstance(carrier, Mapping) and carrier.get("source") == "room"
+                                and carrier.get("copied") is True) else {}
 
 
 def primary_basis(ctx: Any) -> str:
@@ -83,8 +89,10 @@ def lead_fact(ctx: Any, *, model: str | None = None, use_local: bool | None = No
         fact["basis"] = "owner"
     if departed:
         fact["primary"] = {"model": home[0], "use_local": home[1], "basis": basis}
-    if basis == "owner_words" and (departed or fact["basis"] == basis):
+    if basis in route_choice.CITED_LEAD_SOURCES and (departed or fact["basis"] == basis):
         (fact["primary"] if departed else fact).update(cited_fields((getattr(ctx, "task_metadata", None) or {}).get("lead")))
+    if basis == "room" and (departed or fact["basis"] == basis):
+        (fact["primary"] if departed else fact).update(copied_fields((getattr(ctx, "task_metadata", None) or {}).get("lead")))
     if source in {"fallback", "switch_model", "wait_card"} and departed:
         identity = [model, local, fact["basis"], role, list(acting)]
         episode = getattr(ctx, "_lead_episode", None) or {}
@@ -120,9 +128,46 @@ def publish_lead(ctx: Any, **route: Any) -> None:
     ctx._lead_last_request_id = request_id  # an applied act retires the host projection's pending route
 
 
-def adopt_fallback(ctx: Any, is_primary: bool, failure: Mapping, role: str) -> None:
-    """Publish after adoption, never while the chain is merely trying a row."""
-    ctx.route_choice = route_choice.after_fallback(ctx, is_primary)
+_NO_HELD_OVERRIDE = object()
+
+
+def _wait_card_override_changed(waiter: Any, role: str, held: Any) -> bool:
+    """True when ``waiter.overrides[role]`` is a fresh entry distinct from ``held`` (Switch, not Retry)."""
+    overrides = getattr(waiter, "overrides", None)
+    entry = overrides.get(role) if isinstance(overrides, Mapping) else None
+    return bool(entry) and entry is not held
+
+
+def wait_card_switched(model_call: Any, role: str, waiter: Any) -> bool:
+    """Whether ``role`` received a Switch on a wait card: ordinary main calls keep prior behavior,
+    while provisional fallback trials require a newer override object than ``fallback_held_override``."""
+    if getattr(model_call, "fallback_is_primary", None) is None:
+        return _wait_card_override_changed(waiter, role, None)
+    held = getattr(model_call, "fallback_held_override", _NO_HELD_OVERRIDE)
+    return held is not _NO_HELD_OVERRIDE and _wait_card_override_changed(waiter, role, held)
+
+
+def fallback_trial_choice(ctx: Any, model_call: Any, waiter: Any = None) -> dict:
+    """One route-choice resolution for a provisional fallback trial (checkpoint write and adoption).
+
+    ``TaskModelWait.wait`` stores a fresh dict in ``overrides[role]`` on every Switch (even to the
+    same binding) and leaves it untouched on Retry, so identity against ``fallback_held_override``
+    separates this trial's Switch from Retry and earlier overrides.
+    """
+    if waiter is None:
+        from ouroboros.model_wait import current_model_wait
+
+        waiter = current_model_wait() or getattr(ctx, "model_wait_context", None)
+    role = str(getattr(model_call, "model_role", "") or "")
+    held = getattr(model_call, "fallback_held_override", _NO_HELD_OVERRIDE)
+    if held is not _NO_HELD_OVERRIDE and _wait_card_override_changed(waiter, role, held):
+        return route_choice.explicit("wait_card")
+    return route_choice.after_fallback(ctx, bool(getattr(model_call, "fallback_is_primary", False)))
+
+
+def adopt_fallback(ctx: Any, is_primary: bool, failure: Mapping, role: str, choice: Mapping | None = None) -> None:
+    """Publish after adoption, never while the chain is merely trying a row; an owner's ``choice`` stays the owner's."""
+    ctx.route_choice = dict(choice) if choice else route_choice.after_fallback(ctx, is_primary)
     ctx._lead_return_from = None
     ctx._lead_role = role
     ctx._lead_cause = str(failure.get("failure_code") or "configured fallback")
@@ -155,33 +200,48 @@ def project_lead(fact: Any = None, task: Mapping | None = None, *, queued: bool 
         if carrier["source"] == "main":
             model, local = route_choice.following_route("main")
             return {"model": model, "use_local": local, "basis": "main"}
-        return {"model": carrier["model"], "use_local": carrier["use_local"], "basis": carrier["source"], **cited_fields(carrier)}
+        return {"model": carrier["model"], "use_local": carrier["use_local"], "basis": carrier["source"],
+                **cited_fields(carrier), **copied_fields(carrier)}
     if not isinstance(fact, dict) or not fact.get("model"):
         return {}
     result = copy.deepcopy(fact)
     result.pop("pending", None)
     basis = result.get("basis")
     control = task.get("owner_model") or {}
+    pending_basis = None
+    binding_changed = False
     if control.get("request_id") and control["request_id"] != task.get("_lead_request_id"):
         from ouroboros.owner_model import recorded_primary
 
         primary = recorded_primary(task)
         model, local = primary["model"], primary["use_local"]
-        carrier = (task.get("metadata") or {}).get("lead")
+        carrier = route_choice.lead_snapshot((task.get("metadata") or {}).get("lead"))
+        action = control.get("action")
+        # Set/follow/keep replace the primary and clear its wait override at handover. Return/wait only
+        # retry it: an active override is not in this projection, so don't assert that account policy.
+        if action in {"set", "keep", "follow"} and carrier:
+            pending_basis = carrier["source"]
+            acting_on_lead = (basis in route_choice.LEAD_SOURCES and basis != "mind"
+                              and result.get("cause") != "wait_card")
+            binding_changed = basis != "main" if pending_basis == "main" else not acting_on_lead
+        moved = binding_changed or (model, local) != (result["model"], result["use_local"])
         if citation := cited_fields(carrier):
             result.pop("cited", None)
             # A fallback may be the primary's own model on another account: only an accepted reply ends it.
-            if basis != "fallback" and (model, local) == (result["model"], result["use_local"]):
+            if basis != "fallback" and not moved:
                 result.pop("primary", None)
-                result.update(basis="owner_words", **citation)
+                result.update(basis=carrier["source"], **citation)
             else:
-                result["primary"] = {"model": model, "use_local": local, "basis": "owner_words", **citation}
+                result["primary"] = {"model": model, "use_local": local, "basis": carrier["source"], **citation}
     elif basis in MODEL_ROLE_SETTINGS and basis != "fallback":
         model, local = route_choice.following_route(basis)
+        pending_basis = basis
     else:
         return result
-    if (model, local) != (result["model"], result["use_local"]):
+    if model and (binding_changed or (model, local) != (result["model"], result["use_local"])):
         result["pending"] = {"model": model, "use_local": local}
+        if pending_basis:
+            result["pending"]["basis"] = pending_basis
     return result
 
 
@@ -190,12 +250,66 @@ def lead_fields(fact: Any = None, task: Mapping | None = None, *, queued: bool =
     return {"lead": lead} if lead else {}
 
 
+def processing_fact(metadata: Any, last: Any = None, route: Any = None) -> dict:
+    """The work's own tier as its card says it: the choice and who made it (``""``: the default resolution),
+    and the newest receipt of its own calls when this host saw one, so a choice never reads as what ran.
+    A tier confirmed for one destination is the work's own only for calls bound to it (``route``, as
+    ``route_choice.task_processing`` reads it), and the fact says so (``bound``): its helpers and its calls elsewhere
+    take the default. While its calls go to another model or profile, or the confirmation a destination without a
+    named profile needs no longer stands, the card says no choice and names the tier as ``withheld``, so its words
+    can say why those calls take the default."""
+    carrier = route_choice.processing_snapshot(metadata.get(route_choice.PROCESSING_KEY)) if isinstance(metadata, Mapping) else None
+    fact: dict = {"choice": carrier["tier"], "source": carrier["source"]} if carrier and carrier.get("tier") else {"choice": ""}
+    if carrier and "route" in carrier:
+        fact = ({**fact, "bound": True} if route_choice.task_processing(metadata, route)
+                else {"choice": "", "withheld": carrier["tier"]})
+    if isinstance(last, Mapping) and last.get("observed"):
+        fact["last"] = {key: last.get(key) for key in RECEIPT_FIELDS if key in last}
+    return fact
+
+
+# What a call's processing receipt keeps for the card: what was asked, sent and seen, natively too (an older Codex
+# may report a native mode the vocabulary folds into another one).
+RECEIPT_FIELDS = ("requested", "submitted", "submittedNative", "observed", "observedNative", "reason")
+
+
+def processing_fields(task: Mapping | None, lead: Mapping | None = None) -> dict:
+    """The card's tier fact of a root (``/api/state`` only: the model's routing context does not carry it)."""
+    task = task if isinstance(task, Mapping) else {}
+    from ouroboros.model_slots import route_binding, task_model_binding, task_processing_preference
+
+    task = dict(task)
+    lead = lead or task.get("lead") or {}
+    control = task.get("owner_model") or {}
+    changing = control.get("request_id") and control["request_id"] != task.get("_lead_request_id")
+    role = str(lead.get("role") or "") if lead.get("basis") == "fallback" and not changing else ""
+    # The destination these calls are bound to, as their sends bind it: the acting route, or the primary an accepted
+    # act hands over to at the next step. Read only for a tier confirmed for one destination.
+    shown = lead.get("pending") if changing and isinstance(lead.get("pending"), Mapping) else lead
+
+    def acting():
+        return route_binding(str(shown.get("model") or ""), bool(shown.get("use_local")), role or task_model_binding(task)[0])
+
+    fact = processing_fact(task.get("metadata"), task.get("processing_last"), acting)
+    fact["resolved"] = task_processing_preference(task, model_role=role, route=acting)
+    return {"processing": fact}
+
+
+def lead_processing_fields(fact: Any = None, task: Mapping | None = None, *, queued: bool = False) -> dict:
+    """A census row's lead and, beside it, its tier: the card names a tier only beside its model, as ``works[]``
+    publishes it; a row without a lead carries neither."""
+    lead = lead_fields(fact, task, queued=queued)
+    return {**lead, **processing_fields(task, lead["lead"])} if lead else {}
+
+
 def chooser_words(basis: str, carrier: Any = None) -> str:
     words = {"room": "set by my human for this chat", "owner": "set by my human for this work",
-            "owner_words": "set by my human's words", "place": "set for this place",
+            "owner_press": "selected by my human's press", "owner_words": "set by my human's words", "place": "set for this place",
             "circle": "inherited from this circle", "mind": "chosen by me",
             "fallback": "fallback from Settings"}.get(basis, "")
-    cited = cited_fields(carrier).get("cited") if basis == "owner_words" else None
+    if basis == "room" and copied_fields(carrier):
+        words = "copied from the Main chat's model when this chat was made"
+    cited = cited_fields(carrier).get("cited") if basis in route_choice.CITED_LEAD_SOURCES else None
     return words + (f": «{cited['text']}»" + (" [quote clipped]" if cited["clipped"] else "") if cited else "")
 
 

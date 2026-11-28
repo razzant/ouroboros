@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
 import pytest
+from tests._wizard_walk import untick_starter_skills, walk
 
 from ouroboros.test_evidence import diagnostic_directory
 from tests.test_ui_smoke_playwright import direct_server_with_data as direct_server_with_data
@@ -26,7 +27,10 @@ def _server():
 
         def do_GET(self):
             calls.append({"path": self.path, "authorization": self.headers.get("Authorization")})
-            body = json.dumps({"data": [{"id": "same-model"}]}).encode()
+            # At /props it names its program as llama.cpp does: a private server that names none sends only with
+            # its connection's consent (ouroboros/llm_ollama_guard.py), and this journey is about routes and keys.
+            body = json.dumps({"default_generation_settings": {"n_ctx": 2_000_000}, "total_slots": 1}
+                              if self.path == "/props" else {"data": [{"id": "same-model"}]}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -67,6 +71,16 @@ def _frame(page, evidence, name):
             .map(el => ({tag: el.tagName, id: el.id, right: el.getBoundingClientRect().right}))})""")
 
 
+def _open_compatible_card(page):
+    """With settings.json gone the wizard's own read finds no route (#4149: the process mirror of the deleted document no
+    longer poses as launch environment), so "API keys and local models" and its compatible card start closed: open them as an
+    owner would."""
+    page.locator("[data-collapse='api-access'] > summary").click()
+    toggle = page.locator('[data-provider-card="compatible"] [data-provider-toggle]')
+    if toggle.get_attribute("aria-expanded") != "true":
+        toggle.click()
+
+
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_first_run_named_servers_keep_routes_and_credentials_in_settings(direct_server_with_data, tmp_path, engine):
     from playwright.sync_api import expect, sync_playwright
@@ -84,16 +98,21 @@ def test_first_run_named_servers_keep_routes_and_credentials_in_settings(direct_
         errors, failed = record_console_errors(page), record_failed_loads(page)
         # These are deliberate no-engine fixture reads; retain all raw diagnostics below.
         page.goto(ui["url"] + "/onboarding", wait_until="networkidle")
+        _open_compatible_card(page)
         expect(page.locator('[data-connection-add="openai-compatible"]')).to_be_visible()
         # The card's shared renderer resolves assets beside its own builtin module,
         # independently of the main interface's selected /static tree.
         icon = page.locator('[data-provider-card="compatible"] .settings-provider-icon')
         expect(icon).to_have_attribute('src', ui["url"] + '/onboarding/static/providers/openai-compatible.svg')
         assert icon.evaluate('(img) => img.complete && img.naturalWidth > 0')
-        page.locator('#s-openai-compatible-base-url').fill('')
-        page.locator('#s-openai-compatible-key').fill('')
         default = page.locator('[data-connection-row][data-kind="openai-compatible"][data-builtin="1"]')
+        expect(default.locator('[data-connection-status]')).to_have_text('No key')  # a first install starts with no route
+        page.locator('#s-openai-compatible-base-url').fill(alpha_url)  # the owner types one: an unsaved draft
+        page.locator('#s-openai-compatible-key').fill('typed')
         expect(default.locator('[data-connection-status]')).to_have_text('Not saved')
+        page.locator('#s-openai-compatible-base-url').fill('')  # and takes it back: the baseline again
+        page.locator('#s-openai-compatible-key').fill('')
+        expect(default.locator('[data-connection-status]')).to_have_text('No key')
         report['cleared_default'] = {
             'base_url': default.locator('[data-connection-field="base_url"]').input_value(),
             'status': default.locator('[data-connection-status]').inner_text(),
@@ -174,11 +193,9 @@ def test_first_run_named_servers_keep_routes_and_credentials_in_settings(direct_
         page.set_viewport_size({'width': 1360, 'height': 900})
         page.click('#next-btn')  # Review
         page.locator('[data-runtime-mode="light"]').click()
-        page.click('#next-btn')  # Budget
-        page.click('#next-btn')  # Summary
+        walk(page, 'review_mode', 'summary')  # Consciousness and Skills where offered, Budget, Summary
         # Disable optional starter installation: this test makes no public network requests.
-        page.locator('[data-starter-toggle]').click()
-        page.locator('[data-starter-all="0"]').click()
+        untick_starter_skills(page)
         receipts = []
 
         def keep_receipt(route):
@@ -267,14 +284,16 @@ def test_undo_named_server_edits_restores_the_current_wizard_draft(direct_server
         page = browser.new_page(viewport={"width": 1360, "height": 900})
         errors, failed = record_console_errors(page), record_failed_loads(page)
         page.goto(ui["url"] + "/onboarding", wait_until="networkidle")
+        _open_compatible_card(page)
         default = page.locator('[data-connection-row][data-kind="openai-compatible"][data-builtin="1"]')
         base = default.locator('[data-connection-field="base_url"]')
         initial_url = base.input_value()
-        expect(default.locator('[data-connection-status]')).to_have_text('Ready')
-        page.locator('#s-openai-compatible-base-url').fill('')
+        assert initial_url == '', "first install: no route is configured until the owner adds one"
+        expect(default.locator('[data-connection-status]')).to_have_text('No key')
+        page.locator('#s-openai-compatible-base-url').fill(url)
         expect(default.locator('[data-connection-status]')).to_have_text('Not saved')
         base.fill(initial_url)
-        expect(default.locator('[data-connection-status]')).to_have_text('Ready')
+        expect(default.locator('[data-connection-status]')).to_have_text('No key')
         base.fill('')
         page.locator('#s-openai-compatible-key').fill('')
         page.locator('[data-connection-add="openai-compatible"]').click()

@@ -141,6 +141,11 @@ test('composing the target restores every spelling the backend routes on', () =>
     assert.equal(routeTargetFromModel(api('claudexor::codex=gpt-test'), 'gpt-next'), 'claudexor::codex=gpt-next');
     // A model id the owner types WITH a prefix still re-homes the row itself.
     assert.equal(routeTargetFromModel(api(''), 'openai::owner-model'), 'openai::owner-model');
+    assert.equal(routeTargetFromModel(api('base/model'), 'openai::owner-model', 'openrouter::openai::owner-model'),
+        'openrouter::openai::owner-model');
+    assert.equal(routeTargetFromModel(api('base/model'), 'base/model', 'openrouter::base/model'), 'base/model');
+    assert.equal(routeTargetFromModel(api('openrouter::base/model'), 'base/model', 'base/model'), 'openrouter::base/model');
+    assert.equal(routeTargetFromModel(api('base/model'), 'owner-model', 'openai::owner-model'), 'base/model');
     assert.equal(routeTargetFromModel({ kind: 'agent_session', target_id: 'cursor=old' }, 'new'), 'cursor=new');
 });
 
@@ -151,7 +156,9 @@ test('catalog suggestions are scoped to the chosen provider and shown without it
     assert.deepEqual(routeModelSuggestions(api('claudexor::codex='), catalog), ['gpt-test']);
     const html = routeModelInputHtml('data-model', api('openai::gpt-5.6-terra'), catalog, 'models');
     assert.match(html, /value="gpt-5\.6-terra"/);
-    assert.doesNotMatch(html, /openai::|claude-opus-5/, 'no prefix and no other provider in the list');
+    assert.match(html, /data-model-selection-value="openai::gpt-5\.6-terra"/);
+    assert.doesNotMatch(html.replace(/ data-model-selection-value="[^"]*"/g, ''), /openai::|claude-opus-5/,
+        'no visible prefix and no other provider in the list');
     // Suggestions assist; they never become an allowlist.
     assert.match(routeModelInputHtml('data-model', api('openai::owner-only'), catalog, 'models'),
         /value="owner-only"/);
@@ -177,6 +184,33 @@ test('every surface draws the same groups, in the same order, with the same word
         .map((group) => group.label), ['Subscriptions · models', 'API keys']);
     assert.deepEqual(routeChoiceGroups({ ...args, includeSubscriptions: false })
         .map((group) => group.label), ['API keys', 'Agents · sessions']);
+});
+
+// A source option is named by the one visual answer (harness_presentation.sourcePresentation): the held record's
+// label, else, for a saved source no record lists, the id's own exact mark entry. A saved choice is presented, never
+// judged by its spelling: `native` and `api` are subscription ids here, not the API channel, and `CLAUDE` borrows
+// nothing, while `claude` and `agy` are those programs' own mark entries and say so. What the option saves and the
+// availability word after it stay the owner's facts.
+test('a subscription option names its source by the record or its own mark entry, never by an id read as another thing', () => {
+    const option = (args) => routeChoiceGroups(args).find((group) => group.label === 'Subscriptions · models').options[0];
+    assert.deepEqual(['native', 'api', 'CLAUDE', 'claude', 'agy'].map((id) => option({ currentChoice: `subscription:${id}` })),
+        [{ value: 'subscription:native', label: 'native (model) · not checked' },
+            { value: 'subscription:api', label: 'api (model) · not checked' },
+            { value: 'subscription:CLAUDE', label: 'CLAUDE (model) · not checked' },
+            { value: 'subscription:claude', label: 'Claude Code (model) · not checked' },
+            { value: 'subscription:agy', label: 'Antigravity (model) · not checked' }]);
+    assert.deepEqual([
+        [{ id: 'codex-models', label: 'Codex', credentialHarness: 'codex' }],
+        [{ id: 'kleshonik', credentialHarness: 'codex' }],
+        [{ id: 'personal', credentialHarness: '' }],
+    ].map((sources) => option({ modelSources: sources })),
+    [
+        // The record's own word; a record that states no label is named by the program its credential names; an
+        // explicitly unbound record claims none and keeps its own name.
+        { value: 'subscription:codex-models', label: 'Codex (model)' },
+        { value: 'subscription:kleshonik', label: 'Codex (model)' },
+        { value: 'subscription:personal', label: 'personal (model)' },
+    ]);
 });
 
 test('a saved provider whose key is gone stays selectable and is labelled, never silently swapped', () => {

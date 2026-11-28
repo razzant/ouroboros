@@ -88,16 +88,18 @@ test('each ending says what happened and offers its one next step', () => {
     }
     // The host's own refusals are the host's words, never framed as Google's.
     assert.deepEqual(show(ended('engine_refused', { detail: 'A live route requires the provider’s model ID.' })),
-        ['The call could not start: A live route requires the provider’s model ID.', ['Open Settings'], 'error']);
+        ['The call could not start: A live route requires the provider’s model ID.', ['Open Calls'], 'error']);
+    assert.deepEqual(show(ended('calls_disabled')), ['Calls are off — turn on Calls (beta) in Extensions › Skills', ['Open Calls'], 'error']);
     assert.deepEqual(show(ended('backpressure')), ['The call fell behind the voice stream', ['Try again'], 'error']);
     // The server's own action wins over the page's table; an action this page does not know offers nothing.
-    assert.deepEqual(show(ended('engine_unavailable', { action: 'settings' })), ['Can’t reach the selected voice service', ['Open Settings'], 'error']);
+    assert.deepEqual(show(ended('engine_unavailable', { action: 'settings' })), ['Can’t reach the selected voice service', ['Open Calls'], 'error']);
     assert.deepEqual(show(ended('provider_closed', { action: 'other_engine' })), ['The voice service closed the call', [], 'error']);
     // Settings opens where the step is: the key among the keys skills asked for, the model on the skill's own page,
     // the spending limit on the Dashboard's Costs.
     const target = (code) => callPresentation(ended(code)).actions.map(a => a.path);
     assert.deepEqual(target('missing_credential'), ['accounts']);
     assert.deepEqual(target('authentication'), ['accounts']);
+    assert.deepEqual(target('calls_disabled'), ['skill/live_conversation']);
     assert.deepEqual(target('engine_refused'), ['skill/live_conversation']);
     assert.deepEqual(target('budget_exceeded'), ['dashboard:costs']);
     // Nothing about another engine is left in the words.
@@ -110,6 +112,10 @@ test('a reasonless or unknown ending still shows the capsule: the call ended, an
         const p = callPresentation(ended(code));
         assert.deepEqual([p.mode, p.title, p.sub, p.small, p.actions], ['sheet', 'The call ended', 'The room has its transcript', '', []]);
     }
+    // The owner's End before the call opened: the server's own sentence, calm, and no transcript claimed.
+    const unstarted = callPresentation(ended('finished', { detail: 'Call ended before it started.' }));
+    assert.deepEqual([unstarted.mode, unstarted.title, unstarted.sub, unstarted.actions, unstarted.tone, unstarted.light],
+        ['sheet', 'Call ended before it started.', '', [], '', 'still']);
     const unknown = callPresentation(ended('a_code_from_the_future'));
     assert.deepEqual([unknown.mode, unknown.title, unknown.small], ['sheet', 'The call ended', '']);
     // Ending codes stay internal; the owner sees words.
@@ -177,6 +183,18 @@ test('thinking runs from the owner\'s final words to the first heard answer, on 
     const empty = createTalkFacts();
     empty.caption({ speaker: 'owner', text: '  ', final: true });
     assert.equal(empty.facts.thinking, false);
+    // An older recognition that failed (an empty final) asks and answers nothing: a question still awaiting stands.
+    const failed = createTalkFacts();
+    failed.caption({ speaker: 'owner', text: 'What time is it?', final: true });
+    failed.caption({ speaker: 'owner', text: '', final: true });
+    assert.equal(failed.facts.thinking, true);
+    // The words being said end "speaking" with their own empty final; another item's empty final leaves it.
+    const said = createTalkFacts();
+    said.caption({ speaker: 'owner', item_id: 'now', text: 'What', final: false });
+    said.caption({ speaker: 'owner', item_id: 'older', text: '', final: true });
+    assert.equal(said.facts.ownerSpeaking, true);
+    said.caption({ speaker: 'owner', item_id: 'now', text: '', final: true });
+    assert.equal(said.facts.ownerSpeaking, false);
     // An answer that was never heard (text only) still ends thinking when it is complete.
     const silent = createTalkFacts();
     silent.caption({ speaker: 'owner', text: 'Hi', final: true });
@@ -206,6 +224,13 @@ class FakeNode {
     replaceChildren(...nodes) { for (const child of [...this.children]) child.remove(); this.append(...nodes); }
     insertBefore(node, before) { node.remove(); node.parentNode = this; this.children.splice(this.children.indexOf(before), 0, node); }
     remove() { if (!this.parentNode) return; this.parentNode.children.splice(this.parentNode.children.indexOf(this), 1); this.parentNode = null; }
+    cloneNode(deep = false) {
+        const copy = new FakeNode(this.tagName.toLowerCase(), this.ownerDocument);
+        Object.assign(copy, { className: this.className, ownText: this.ownText, dataset: { ...this.dataset },
+            attributes: { ...this.attributes } });
+        if (deep) for (const child of this.children) copy.append(child.cloneNode(true));
+        return copy;
+    }
     querySelector(selector) {
         const name = selector.replace(/^\./, '');
         for (const child of this.children) {
@@ -623,7 +648,7 @@ test('shared-limit endings use the same words and action for both host codes', (
 });
 
 test('unknown ending codes show the server sentence and never the raw code', () => {
-    for (const code of ['context_capacity', 'future_code', 'call_model_missing']) {
+    for (const code of ['future_code', 'call_model_missing']) {
         const sentence = 'This room cannot fit the selected voice model.';
         const shown = callPresentation(ended(code, {detail:sentence, action:'settings'}));
         assert.equal(shown.title, sentence);
@@ -634,6 +659,24 @@ test('unknown ending codes show the server sentence and never the raw code', () 
         assert.equal(bare.small, '');
     }
     assert.equal(callPresentation(ended('owner_bye', {detail:'Provider detail'})).title, 'Call ended');
+});
+
+test('a call that could not start for lack of room is a calm fact with the Calls settings, never amber or a raw code', () => {
+    // The numbers are the room's System line (translated there from its template); the sheet carries none.
+    const sentence = 'The call could not start on voice-test: this room needs 90,123 tokens of input.';
+    const refused = callPresentation(ended('context_capacity', { detail: sentence, action: 'settings' }));
+    // A serving call that could not renew leaves no numbered row: its sheet does not point at one.
+    const renewal = callPresentation(ended('context_capacity', { detail: 'This room no longer fits.' }));
+    assert.match(refused.title, /numbers/);
+    assert.doesNotMatch(renewal.title, /numbers/);
+    for (const shown of [refused, renewal, callPresentation(ended('context_capacity'))]) {
+        assert.equal(shown.tone, '');
+        assert.equal(shown.light, 'still');
+        assert.ok(shown.title && !shown.title.includes('context_capacity') && !shown.title.includes('90,123'));
+        assert.equal(shown.actions[0].kind, 'settings');
+        assert.equal(shown.actions[0].path, 'skill/live_conversation');
+        assert.equal(shown.actions[0].label, 'Open Calls');
+    }
 });
 
 test('the real admission opening echo folds into one call card live and after reload', () => {
@@ -668,6 +711,29 @@ test('the real admission opening echo folds into one call card live and after re
     assert.equal(feed.children.filter(n => n.className === 'call-card').length, 2);
     assert.equal(ordinary.classList.contains('call-folded'), false);
     reloaded.destroy();
+});
+
+test('a refusal that arrived while this page held the call folds into its one line when the call ends', () => {
+    const { feed, cards, card, row, setLive } = feedFixture({ live: () => 'c7' });
+    row('system', 'The owner has just opened this call and can hear you now. Engine: Grok · xAI, grok-voice-3.0; no screen vision.',
+        { clientMessageId: 'call:c7:open', systemType: 'call_open', rowAddress: 'row:1@t#7' }, 1000);
+    const sentence = 'The call could not start on Grok · xAI: this room needs at least 94,000 tokens of input.';
+    const notice = row('system', sentence, { taskId: 't7' }, 2000);
+    const details = new FakeNode('details', feed.ownerDocument);
+    details.className = 'ui-disclosure';
+    details.textContent = 'Stage: before the engine was reached.';
+    const quote = new FakeNode('div', feed.ownerDocument);
+    quote.className = 'chat-quote';
+    quote.dataset.address = 'row:1@t#7';
+    notice.append(details, quote);
+    cards.scan();
+    assert.equal(card().dataset.callCard, 'live');  // the call is still this page's
+    setLive(() => '');
+    cards.finish();  // the call socket's closed state
+    assert.equal(card().dataset.callCard, 'silent');
+    assert.equal(card().querySelector('.call-card-title').textContent, sentence);
+    const copied = card().querySelector('.call-card-details').querySelector('.ui-disclosure');
+    assert.ok(copied && copied !== details && copied.textContent === details.textContent);
 });
 
 test('obsolete time caps have no ending words or action; a deliberate goodbye names Ouroboros', () => {
@@ -710,4 +776,25 @@ test('a call nobody joined folds to one notice line, and the engine line reads f
     assert.deepEqual([card().dataset.callCard, card().querySelector('.call-card-title').textContent], ['ended', 'Call']);
     assert.equal(card().querySelector('.call-card-facts').textContent, '19 s · 1 line');
     assert.deepEqual(lines().map(([, text]) => text), ['YouHello?', 'The call did not start: no one joined the call.']);
+});
+
+test('a call that is one notice line reads its phrase as the title and its next step under it', () => {
+    const phrase = 'The call could not start on Grok · xAI: this room needs more input than the model takes.';
+    const step = 'Calls (beta) in Extensions › Skills shows the selected model\'s window.';
+    for (const [sent, title, under] of [[phrase, phrase, step], ['', `${phrase} ${step}`, '']]) {
+        const { feed, cards, card, row } = feedFixture({ live: () => '' });
+        row('system', 'The owner opened this call. Engine: Grok · xAI, grok-voice-3.0; no screen vision.',
+            { clientMessageId: 'call:c8:open', systemType: 'call_open', rowAddress: 'row:1@t#8' }, 1000);
+        // The server sends the line and, beside it, its phrase alone (host_notice.view); an older row has no phrase.
+        const notice = row('system', `${phrase} ${step}`, { taskId: 't8', ...(sent ? { noticePhrase: sent } : {}) }, 2000);
+        const quote = new FakeNode('div', feed.ownerDocument);
+        quote.className = 'chat-quote';
+        quote.dataset.address = 'row:1@t#8';
+        notice.append(quote);
+        cards.scan();
+        assert.equal(card().dataset.callCard, 'silent');
+        assert.equal(card().querySelector('.call-card-title').textContent, title);
+        assert.equal(card().querySelector('.call-card-step').textContent, under);
+        assert.equal(card().querySelector('.call-card-step').hidden, !under);
+    }
 });

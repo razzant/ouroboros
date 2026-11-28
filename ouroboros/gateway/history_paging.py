@@ -21,10 +21,14 @@ never "no older history".
 from __future__ import annotations
 
 import base64
+import contextvars
 import hashlib
+import itertools
 import json
 import logging
 import pathlib
+import zlib
+from contextlib import nullcontext
 from typing import Any, Dict, NamedTuple, Tuple
 
 from ouroboros import dialogue_store as ds
@@ -32,9 +36,10 @@ from ouroboros.checkpoint_waits import wait_episode
 from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID, is_a2a_chat_id
 from ouroboros.dialogue_positions import skipped_between
 from ouroboros.subagent_messages import DELIVERY_KINDS, is_conversation_card_content as _card_content
-from ouroboros.project_dialogue import (
-    _ANNOTATIONS_NAME, MAIN_PINNED_ROW_TYPES, ORIGIN_ADDRESSED_NOTICE_TYPES, WORK_SPEECH_ELSEWHERE_TYPES, entry_matches_source_ref,
-)
+from ouroboros.chat_annotations import _ANNOTATIONS_NAME, InferredPlacement
+from ouroboros.gateway.completion_gist import short_gist
+from ouroboros.project_dialogue import ROOM_FIXED_ROW_TYPES, owner_message_entries
+from ouroboros.room_archive import ordinary_room
 from ouroboros.store import StoreError, StoreMigrating
 from ouroboros.subagent_messages import subagent_message_meta
 
@@ -66,6 +71,12 @@ _CHRONOLOGICAL = ":reading-order"
 # Bound on an opaque cursor's length (a query parameter): an ``after`` cursor carries the versions
 # of the tasks its window shows, and a window too large to name them reads its newest page instead.
 _CURSOR_CHARS = 8192
+# What a cursor this server issues leaves of that bound (a read accepts the whole of it): a request line carrying it
+# stays within a common proxy's 8190 bytes with the longest path and query a client adds (a place's chat id,
+# ``repair`` and the read tags of ``history_attribution``, at most 256).
+_REQUEST_LINE_RESERVE = 8192 - 8190 + 256
+# Bound on a packed cursor's JSON once inflated: a cursor that fits the query bound never needs more.
+_UNPACKED_CURSOR_BYTES = 256 * 1024
 # A projection that failed part-way: the rows after the failing one are missing
 # from the response, so neither its coverage nor its newest arrival is known.
 PROJECTION_FAILED = "projection_failed"
@@ -79,6 +90,8 @@ _GAP_NAMES = {"invalid": "malformed_jsonl", "non_object": "invalid_jsonl_row"}
 # renders them before a child's words are routed to its card, and their
 # producers (message_bus ``send_photo`` ...) count every one.
 _STANDALONE_KINDS = DELIVERY_KINDS
+QUESTION_EVIDENCE_KINDS = ("quiz_answer", "quiz_closed", "secret_allow_result")
+QUESTION_HISTORY_KINDS = ("quiz", *QUESTION_EVIDENCE_KINDS)
 # A read around one task (``around=task:<id>``, DESIGN "Room work status") holds a quarter of
 # each stream's quota before the task's earliest row in the room and the rest from it on.
 _AROUND_OLDER_SHARE = 4
@@ -136,10 +149,47 @@ def room_member_predicate(row_matches_thread, stored_chat_id):
     return member
 
 
+# Why an ``after`` read refused (``history_delta_reset``), named by the branch that knew it: its error body's
+# ``detail`` (CLIENT_CONTRACT "Reading history"); ``history_view_changed`` is a code of its own.
+DELTA_RESET_DETAILS = frozenset({
+    "notes_changed", "task_settled", "task_missing", "task_versions_unavailable", "stream_rewound",
+    "delta_byte_limit", "replay_gap", "historical_import", "lifecycle_ended", "cursor_size"})
+
+
+# The kind of the cursor a request's selection decoded, and whether an ``after`` read answered with ``repairs``, for
+# the route's read count (``history_attribution``): a per-request mapping the route sets around the read; nothing
+# selects, authorizes or answers by it.
+DECODED_CURSOR: contextvars.ContextVar = contextvars.ContextVar("history_decoded_cursor", default=None)
+# What a client that applies ``repairs`` asks for (``?repair=settled``, CLIENT_CONTRACT "Reading history"): its window's
+# ``after`` reads answer a shown task that settled with that task's rows the window holds, projected anew.
+REPAIR_SETTLED = "settled"
+
+
 class HistoryCursorError(ValueError):
-    def __init__(self, reason: str, status: int = 409):
+    def __init__(self, reason: str, status: int = 409, detail: str = "", stream: str = ""):
         super().__init__(reason)
         self.reason, self.status = reason, status
+        # What the error body adds for a client: the refusing branch's cause and the stream it met, when one did.
+        self.fields = {key: value for key, value in (("detail", detail), ("stream", stream)) if value}
+
+
+class RegistryUnavailable(StoreError):
+    """Main's rows cannot be told from a Project's (a registry row's identity unreadable): its 503 offers ``room_archive``."""
+    fields = {"project_registry": "unavailable"}
+
+
+def failed_read_facts(exc: Exception, data_dir: Any, thread_id: int, newest: bool, profile_scope: str) -> Dict[str, Any]:
+    """What a failed read's answer says beside its reason, read off the event loop. Main's refusal offers its archive
+    (``RegistryUnavailable.fields``). A newest read whose room is still one of this profile's ordinary rooms
+    (``room_archive.ordinary_room``) names that room with the serving generation's scope: the one fact on which a page
+    shows the sends it kept for that room while the room's history cannot be read. A refused cursor read adds the cause
+    its branch knew (``HistoryCursorError.fields``, ``DELTA_RESET_DETAILS``). Any other failure names nothing."""
+    if isinstance(exc, RegistryUnavailable):
+        return dict(exc.fields)
+    facts = dict(exc.fields) if isinstance(exc, HistoryCursorError) else {}
+    if profile_scope and newest and ordinary_room(data_dir, thread_id):
+        facts.update(ordinary_room=thread_id, profile_scope=profile_scope)
+    return facts
 
 
 def parse_around(value):
@@ -168,8 +218,14 @@ def room_view_fingerprint(thread_id, project_ids, source_refs, bindings):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def encode_cursor(value):
-    return base64.urlsafe_b64encode(json.dumps(value, separators=(",", ":")).encode()).decode().rstrip("=")
+def encode_cursor(value, packed=False):
+    """An opaque cursor: its JSON in URL-safe base64; ``packed`` (``z`` and the deflated JSON) only for an ``after``
+    cursor naming a window's held rows (``_held_rows``), so every other stays as it was; "" for one past the inflate bound."""
+    text = json.dumps(value, separators=(",", ":")).encode()
+    if packed and len(text) > _UNPACKED_CURSOR_BYTES:  # one this server could not read back: none
+        return ""
+    return ("z" + base64.urlsafe_b64encode(zlib.compress(text, 9)).decode() if packed
+            else base64.urlsafe_b64encode(text).decode()).rstrip("=")
 
 
 def _row_key(key) -> bool:
@@ -180,14 +236,42 @@ def _row_key(key) -> bool:
             and type(key[2]) is int and key[2] >= 0)
 
 
+def _unpack_cursor(value):
+    if not isinstance(value, str) or len(value) > _CURSOR_CHARS:
+        raise ValueError
+    packed = value.startswith("z")  # a plain cursor is base64 of ``{"``: it starts with ``e``
+    encoded = value[packed:]
+    decoded = base64.b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True)
+    if packed:
+        inflate = zlib.decompressobj()
+        decoded = inflate.decompress(decoded, _UNPACKED_CURSOR_BYTES)
+        if not inflate.eof or inflate.unconsumed_tail:
+            raise ValueError
+    cursor = json.loads(decoded)
+    if not isinstance(cursor, dict) or cursor.get("v") != 1 or cursor.get("kind") not in {"older", "page", "after"}:
+        raise ValueError
+    return cursor
+
+
+def _cursor_window(cursor):
+    return (not cursor or (cursor["kind"] == "page" and cursor.get("recent") is True),
+            bool(cursor) and cursor["kind"] == "after")
+
+
+def live_overlays(cursor, around):
+    """Admission hints only; the assembly still validates selectors against the real room view."""
+    if around is not None:
+        return False, False
+    try:
+        recent, after = _cursor_window(_unpack_cursor(cursor) if cursor else None)
+    except (ValueError, TypeError, RecursionError, zlib.error):
+        return False, False  # the malformed cursor cannot select a page
+    return recent or after, not cursor or after
+
+
 def decode_cursor(value, thread_id, view):
     try:
-        if not isinstance(value, str) or len(value) > _CURSOR_CHARS:
-            raise ValueError
-        decoded = base64.b64decode(value + "=" * (-len(value) % 4), altchars=b"-_", validate=True)
-        cursor = json.loads(decoded)
-        if not isinstance(cursor, dict) or cursor.get("v") != 1 or cursor.get("kind") not in {"older", "page", "after"}:
-            raise ValueError
+        cursor = _unpack_cursor(value)
         for field in ("upper", "before"):
             if set(cursor[field]) != set(_SOURCES):
                 raise ValueError
@@ -215,6 +299,13 @@ def decode_cursor(value, thread_id, view):
         tasks = cursor.setdefault("tasks", {})  # see ``history_page_tokens``
         if not isinstance(tasks, dict) or any(type(seq) is not int or seq < 0 for seq in tasks.values()):
             raise ValueError
+        held = cursor.setdefault("held", None)  # see ``_held_rows``: shown tasks' rows, per stream, below ``upper``
+        if held is not None:
+            if cursor["kind"] != "after" or not isinstance(held, dict) or set(held) - set(tasks):
+                raise ValueError
+            cursor["held"] = {task: _held_seqs(rows, cursor["upper"]) for task, rows in held.items()}
+        if type(cursor.setdefault("revised", 0)) is not int or cursor["revised"] < 0:  # see ``_text_revision``
+            raise ValueError
         if type(cursor.setdefault("newest", "")) is not str or len(cursor["newest"]) > 64:  # see ``latest_arrival``
             raise ValueError
         if type(cursor.setdefault("lifecycle", False)) is not bool:
@@ -224,12 +315,15 @@ def decode_cursor(value, thread_id, view):
         ):
             raise ValueError
         if cursor["kind"] == "page":
+            answer = cursor.get("answer_seq")
+            if answer is not None and (type(answer) is not int or not 0 <= answer < cursor["upper"]["chat"]):
+                raise ValueError
             if type(cursor.get("recent")) is not bool or set(cursor["lower"]) != set(_SOURCES):
                 raise ValueError
             if any(type(cursor["lower"][source]) is not int
                    or not 0 <= cursor["lower"][source] <= cursor["before"][source] for source in _SOURCES):
                 raise ValueError
-    except (ValueError, TypeError, KeyError):
+    except (ValueError, TypeError, KeyError, zlib.error):
         raise HistoryCursorError("history_cursor_invalid", 400) from None
     if cursor.get("chat_id") != thread_id or cursor.get("view") != view:
         raise HistoryCursorError("history_view_changed")
@@ -260,11 +354,12 @@ class RoomLens(NamedTuple):
     chrono: bool = False
 
 
-def _descendants(data_dir: pathlib.Path, tasks: list) -> list:
+def _descendants(data_dir: pathlib.Path, tasks: list, strict: bool = False) -> list:
     """The task ids the store's lineage places under ``tasks``: the whole tree of a bound root by
     ``root_task_id``, and the children of a bound mid-tree task generation by generation by
     ``parent_task_id`` (one indexed read per generation, 500 ids per statement). An unavailable store
-    names none (their rows then stay where they were written, as the room rule itself would leave them)."""
+    names none (their rows then stay where they were written, as the room rule itself would leave them);
+    ``strict`` (a search's "no match", ``chat_search``) raises it."""
     from ouroboros.task_store import task_facts
 
     known, found, frontier = set(tasks), set(), sorted(tasks)
@@ -277,6 +372,8 @@ def _descendants(data_dir: pathlib.Path, tasks: list) -> list:
                 facts = task_facts(data_dir, where=f"root_task_id IN ({marks}) OR parent_task_id IN ({marks})",
                                    params=(*chunk, *chunk))
             except StoreError:
+                if strict:
+                    raise
                 log.debug("task lineage unavailable for the room lens", exc_info=True)
                 return sorted(found)
             generation.update(task for task in facts if task not in known)
@@ -287,7 +384,7 @@ def _descendants(data_dir: pathlib.Path, tasks: list) -> list:
 
 
 def room_lens(data_dir: pathlib.Path, thread_id: int, project_chat_ids: set, source_refs: list,
-               bindings_by_task: Dict[str, int]) -> Dict[str, RoomLens]:
+               bindings_by_task: Dict[str, int], *, strict: bool = False) -> Dict[str, RoomLens]:
     """How the room's rows are addressed in the store, per stream (``room_membership`` decides each
     candidate; the lens is its superset). A Project reads its own chat, the lineage columns of the
     tasks bound to it, the task ids of their descendants (the store's lineage: a child's row the
@@ -304,26 +401,12 @@ def room_lens(data_dir: pathlib.Path, thread_id: int, project_chat_ids: set, sou
         keys: list = [("chat_id", thread_id)]
         for task in bound:
             keys.extend((("task_id", task), ("parent_task_id", task), ("root_task_id", task)))
-        descendants = _descendants(data_dir, bound)
+        descendants = _descendants(data_dir, bound, strict)
         keys.extend(("task_id", task) for task in descendants)
         # Rows written elsewhere that this room also shows (``room_membership.appearance_keys``).
         shown = (("appearance", f"room:{thread_id}"), *(("appearance", f"task:{task}") for task in (*bound, *descendants)))
-        owners, seqs = [], []
-        for ref in source_refs:
-            if not isinstance(ref, dict):
-                continue
-            if ref.get("client_message_id"):
-                owners.append(("client_message_id", str(ref["client_message_id"])))
-            elif ref.get("ts"):  # a binding older than client ids names its owner row by chat and time
-                try:
-                    chat = int(ref["chat_id"]) if ref.get("chat_id") not in (None, "") else 1
-                except (TypeError, ValueError):
-                    chat = 1
-                candidates = ds.rows_by_identity(data_dir, chat, str(ref["ts"]))
-                if chat == 1:
-                    candidates += ds.rows_by_identity(data_dir, None, str(ref["ts"]))
-                seqs.extend(row.seq for row in candidates if entry_matches_source_ref(row.row, [ref]))
-        return {"chat": RoomLens((*keys, *shown, *dict.fromkeys(owners)), tuple(sorted(set(seqs)))),
+        seqs = {entry.seq for entry in owner_message_entries(data_dir, source_refs).values() if entry is not None}
+        return {"chat": RoomLens((*keys, *shown), tuple(sorted(seqs))),
                 "progress": RoomLens(tuple(keys))}
     if thread_id != 1:
         from ouroboros.place_arrivals import holds_history_import
@@ -337,15 +420,17 @@ def room_lens(data_dir: pathlib.Path, thread_id: int, project_chat_ids: set, sou
     keys = [("chat_id", chat) for chat in chats] + [("chat_id", None)]
     placed = place_room_chats(data_dir)
     spoken = [key for key in keys if key[1] not in placed]
-    return {"chat": RoomLens((*spoken, ("kind", "quiz"), ("kind", "quiz_answer"), ("kind", "quiz_closed"))),
+    # A Project number can also be the physical address of the owner bot. The indexed
+    # inbound candidates still pass the canonical row/room check, including for old rows.
+    telegram = tuple(("telegram_inbound_chat", chat) for chat in sorted(project_chat_ids))
+    return {"chat": RoomLens((*spoken, *telegram, ("appearance", "room:1"),
+                              *(("kind", kind) for kind in QUESTION_HISTORY_KINDS))),
             "progress": RoomLens(tuple(keys))}
 
 
-def import_floor(root: pathlib.Path, source: str) -> int:
-    """The coordinate below which the archive import has not reached yet (0 when it has): the
-    end of the newest pending segment (segments never overlap), one seek of the ledger's state
-    index whatever the archive holds. Rows below it are "still importing", never absent."""
-    with ds.transaction(root, write=False) as conn:
+def import_floor(root: pathlib.Path, source: str, *, snapshot=None) -> int:
+    """One indexed seek for the newest pending segment's end (zero if none). Rows below it are still importing."""
+    with (nullcontext(snapshot) if snapshot is not None else ds.transaction(root, write=False)) as conn:
         record = conn.execute("SELECT base + size AS stop FROM import_ledger INDEXED BY ledger_state "
                               "WHERE stream=? AND state='pending' ORDER BY base DESC LIMIT 1", (source,)).fetchone()
     return int(record["stop"]) if record else 0
@@ -388,21 +473,26 @@ class HistorySource:
                        if isinstance(row, dict)} - {""})
         return rows
 
-    def _entries(self, rows):
-        from ouroboros.chat_references import projection_fields  # the row's address, from the stored row alone
-        return self._warmed([{**row.row, **projection_fields(row.row), "history_id": row.history_id,
-                              "history_position": {"source": self.source, "offset": row.seq},
-                              "_history_end": row.end} for row in rows])
+    def _stored_entry(self, row):
+        from ouroboros.chat_chain import source_row_id
+        from ouroboros.chat_references import projection_fields
+        body = {**row.row, ds.ROW_SHA_KEY: source_row_id(row.row)}
+        return {**body, **projection_fields(body, self.root), "history_id": row.history_id,
+                "history_position": {"source": self.source, "offset": row.seq}, "_history_end": row.end}
 
-    def _candidates(self, lower: int, before: int, *, newest_first: bool = True):
+    def _entries(self, rows):
+        return self._warmed([self._stored_entry(row) for row in rows])
+
+    def _candidates(self, lower: int, before: int, *, newest_first: bool = True, max_bytes=None):
         """One probe page of the room's rows in ``[lower, before)`` plus the named owner rows the
-        page's range covers (a short page covers the whole range)."""
+        page's range covers (a short page covers the whole range). ``max_bytes`` ends the probe page
+        at the row whose stored lengths reach it: a reader ends its page there or before."""
         rows = ds.probe_rows(self.root, self.source, self.lens.keys, before=before, lower=lower,
-                             limit=_PROBE_ROWS, newest_first=newest_first)
+                             limit=_PROBE_ROWS, newest_first=newest_first, max_bytes=max_bytes)
         if not self.lens.seqs:
             return rows
         found = {row.seq: row for row in rows}
-        if len(rows) < _PROBE_ROWS:
+        if len(rows) < _PROBE_ROWS and (max_bytes is None or sum(row.length for row in rows) < max_bytes):
             covered = (lower, before)
         else:
             covered = (rows[-1].seq, before) if newest_first else (lower, rows[-1].seq + 1)
@@ -431,20 +521,24 @@ class HistorySource:
         (``_RECENT_WINDOW_ROWS`` rows or ``_RECENT_WINDOW_BYTES``), the import frontier or the read ceiling."""
         return self._page(self.upper, want, counts, _READ_CEILING_ROWS, window=True)
 
-    def older(self, before, want, counts, ceiling=None):
+    def older(self, before, want, counts, ceiling=None, *, byte_ceiling=None):
         """Consume one backward page of ``want`` counted rows below ``before``; the read ceiling
-        ends it early. At the import frontier nothing older is readable yet: the page is empty and
-        stays at the frontier (the request's caller answers "still importing")."""
+        ends it early, as ``byte_ceiling`` does once the stored rows read reach that many bytes (a soft
+        bound: the row crossing it is read whole, never split, and none past it decoded; ``chat_search``'s
+        page). At the import
+        frontier nothing older is readable yet: the page is empty and stays at the frontier (the
+        request's caller answers "still importing")."""
         if want <= 0:
             return [], before, set()
         if 0 < self.floor >= before:
             return [], self.floor, set()
-        return self._page(before, want, counts, _READ_CEILING_ROWS if ceiling is None else ceiling)
+        return self._page(before, want, counts, _READ_CEILING_ROWS if ceiling is None else ceiling,
+                          byte_ceiling=byte_ceiling)
 
-    def _page(self, before, want, counts, ceiling, window=False):
+    def _page(self, before, want, counts, ceiling, window=False, *, byte_ceiling=None):
         top, selected, counted, read, seen = before, [], 0, 0, 0
         while True:
-            rows = self._candidates(self.floor, before)
+            rows = self._candidates(self.floor, before, max_bytes=None if byte_ceiling is None else byte_ceiling - seen)
             for entry in self._entries(rows):  # newest first
                 selected.append(entry)
                 before = entry["history_position"]["offset"]
@@ -452,7 +546,7 @@ class HistorySource:
                 read += 1
                 seen += entry["_history_end"] - before  # the stored row's exact length
                 windowed = not window or read >= _RECENT_WINDOW_ROWS or seen >= _RECENT_WINDOW_BYTES
-                if (counted >= want and windowed) or read >= ceiling:
+                if (counted >= want and windowed) or read >= ceiling or (byte_ceiling is not None and seen >= byte_ceiling):
                     return list(reversed(selected)), before, self.gaps(before, top)
             if len(rows) < _PROBE_ROWS:  # the room's rows above the frontier are exhausted
                 return list(reversed(selected)), self.floor, self.gaps(self.floor, top)
@@ -516,12 +610,15 @@ def history_source(root, source, lens, upper=None, *, physical=False):
 
 
 def select_history_page(data_dir, thread_id, view, cursor, quotas, predicates, caps, lens, notes="", warm=None,
-                        around=None, thread_filter=None, row_target=None):
+                        around=None, thread_filter=None, row_target=None, repair=""):
     """``lens``: the room's ``RoomLens`` per stream (``history._room_lens``); ``notes``:
     ``notes_stamp``; ``warm``: the room rule's lineage batch read, given rows before they are counted;
     ``around``: a task or exact row (``row_target`` is its resolved source/seq); ``thread_filter``: the
-    room rule and stored-chat coercion it decides membership with (``room_member_predicate``).
+    room rule and stored-chat coercion it decides membership with (``room_member_predicate``); ``repair``:
+    the client's ``?repair=`` (``REPAIR_SETTLED``: it applies ``repairs``, so the window's rows of a settled
+    task it shows are selected again with the arrivals, ``repair_ids``, instead of a refusal).
     A chronological room has its own view: its cursors never continue a stored-order chain."""
+    repair = repair == REPAIR_SETTLED
     if lens["chat"].chrono:
         view = f"{view}{_CHRONOLOGICAL}"
     if around is not None:
@@ -530,15 +627,23 @@ def select_history_page(data_dir, thread_id, view, cursor, quotas, predicates, c
         return _select_around(data_dir, thread_id, view, parse_around(around), quotas, predicates, lens, notes, warm,
                               room_member_predicate(*thread_filter), row_target)
     continuation = decode_cursor(cursor, thread_id, view) if cursor else None
-    if continuation and continuation["kind"] == "after" and (
-            continuation["notes"] != notes or _settled_since(data_dir, continuation["tasks"])):
-        raise HistoryCursorError("history_delta_reset")
+    if continuation and (decoded := DECODED_CURSOR.get()) is not None:
+        decoded["kind"] = continuation["kind"]
+    settled, repair_ids, held, revised = set(), set(), None, 0
+    if repair and (not continuation or continuation["kind"] == "after"):
+        revised = _text_revision(data_dir)  # taken before the rows: a revision after it is a change
+    if continuation and continuation["kind"] == "after":
+        # Words revised in place since the window's newest page reach it only through a newest page.
+        held = continuation["held"] if repair and continuation["revised"] == revised else None
+        changed, settled = ("notes_changed", set()) if continuation["notes"] != notes else _settled_since(
+            data_dir, continuation["tasks"], held)
+        if changed:
+            raise HistoryCursorError("history_delta_reset", detail=changed)
     if continuation:
         quotas = continuation["quotas"]
         if any(quotas[key] > caps[key] for key in quotas):
             raise HistoryCursorError("history_cursor_invalid", 400)
-    recent = not continuation or (continuation["kind"] == "page" and continuation["recent"])
-    after = bool(continuation) and continuation["kind"] == "after"
+    recent, after = _cursor_window(continuation)
     selections, upper, before, page_ends, importing = {}, {}, {}, {}, []
     horizon, chains, chrono = {}, {}, {}
     for source, quota in (("chat", "human"), ("progress", "progress")):
@@ -555,14 +660,20 @@ def select_history_page(data_dir, thread_id, view, cursor, quotas, predicates, c
         if after:
             seen = continuation["upper"][source]
             if not seen <= reader.upper or reader.upper - seen > _DELTA_CEILING_BYTES:
-                raise HistoryCursorError("history_delta_reset")
+                raise HistoryCursorError("history_delta_reset", stream=source,
+                                         detail="delta_byte_limit" if seen <= reader.upper else "stream_rewound")
             selections[source] = reader.replay(seen, reader.upper)
             if selections[source][2]:  # rows it could not read stay unaccounted for
-                raise HistoryCursorError("history_delta_reset")
+                raise HistoryCursorError("history_delta_reset", detail="replay_gap", stream=source)
             if lens[source].chrono and any(isinstance(entry.get("historical_import"), dict)
                                            for entry in selections[source][0]):
                 # Earlier messages imported since land inside the window's past, not after it.
-                raise HistoryCursorError("history_delta_reset")
+                raise HistoryCursorError("history_delta_reset", detail="historical_import", stream=source)
+            if settled:  # the window's rows of the tasks that settled, projected with what arrived
+                entries, lower, gaps = selections[source]
+                again = _held_entries(reader, held, settled, source)
+                repair_ids.update(entry["history_id"] for entry in again)
+                selections[source] = (again + entries, lower, gaps)  # in stored order: ties keep it
         elif continuation and continuation["kind"] == "page":
             selections[source] = reader.replay(continuation["lower"][source], page_ends[source])
         elif continuation:
@@ -576,11 +687,22 @@ def select_history_page(data_dir, thread_id, view, cursor, quotas, predicates, c
             importing.append(source)
     if importing and not any(selections[source][0] for source in _SOURCES):
         raise StoreMigrating("Dialogue history is still importing")  # nothing on this page is readable yet
+    evidence = []
+    answer_seq = continuation.get("answer_seq") if continuation and continuation["kind"] == "page" else None
+    if answer_seq is not None:
+        entry = ds.row_at(data_dir, "chat", answer_seq)
+        if not entry or entry.row.get("type") != "quiz_answer" or not room_member_predicate(*thread_filter)(entry.row, False):
+            raise HistoryCursorError("history_cursor_invalid", 400)
+        evidence = [entry.row]
     return {"v": 1, "chat_id": thread_id, "view": view, "upper": upper, "unfinished": [],
+            "answer_seq": answer_seq, "projection_entries": evidence,
             "quotas": quotas, "recent": recent, "after": after, "replayed": bool(continuation),
             "quiet": bool(continuation and continuation["quiet"]), "lens": lens, "notes": notes,
             "selections": selections, "before": before, "page_ends": page_ends, "importing": importing,
             "horizon": horizon, "chains": chains, "chrono": chrono,
+            "repair": repair, "repaired": settled, "repair_ids": repair_ids, "held": held,
+            "revision_now": (lambda: _text_revision(data_dir)) if settled else None,  # read again once projected
+            "revised": continuation["revised"] if after else revised,
             **({key: continuation[key] for key in ("tasks", "newest", "lifecycle")} if after else {})}
 
 
@@ -591,15 +713,15 @@ def _select_around(data_dir, thread_id, view, task_id, quotas, predicates, lens,
     and the row a client lands on, ``moved`` (the task's rows belong to another room) or ``absent``
     (the store holds no row of it a client could show; while the archive still imports that is not
     known yet: 503 ``migrating``). ``row_target`` instead pins one resolved source/seq, with no task
-    fallback. A stream holding none of the target's rows has no known place near
-    it: the page and the chain it starts carry none of that stream (its quota is 0, so its coverage
-    is unknown) and the page names the gap (``around_unpositioned``)."""
+    fallback; an owner's answer to a card pins its question's row (DESIGN "Replies"), the anchor still the answer's.
+    A stream holding none of the target's rows has no known place near it: the page and the chain it starts carry
+    none of that stream (its quota is 0, so its coverage is unknown) and the page names the gap (``around_unpositioned``)."""
     quotas = dict(quotas)
     page = {"v": 1, "chat_id": thread_id, "view": view, "upper": {}, "unfinished": [], "quotas": quotas,
             "recent": False, "after": False, "replayed": False, "quiet": False, "lens": lens, "notes": notes,
             "selections": {}, "before": {}, "page_ends": {}, "importing": [], "horizon": {}, "chains": {},
             "chrono": {}}
-    readers, pivots, states = {}, {}, set()
+    readers, pivots, states, target = {}, {}, set(), None
     for source in _SOURCES:
         reader = readers[source] = history_source(data_dir, source, lens[source])
         reader.warm = warm
@@ -612,6 +734,12 @@ def _select_around(data_dir, thread_id, view, task_id, quotas, predicates, lens,
             state = "none"
             if pivots[source] is not None:
                 quotas["progress" if progress else "human"] = max(1, quotas["progress" if progress else "human"])
+                target = pivots[source]
+                question = row_target.get("question")
+                if question and member(question.row, False):
+                    pivots[source] = reader._entries([question])[0]
+                    # One exact source is projection evidence, not a delivered span. Its page replay keeps it.
+                    page.update(answer_seq=entry.seq, projection_entries=[entry.row])
         else:
             state, pivots[source] = reader.task_pivot(task_id, lambda row, progress=progress: member(row, progress),
                                                       lambda row, progress=progress: member.in_room(row, progress))
@@ -638,33 +766,70 @@ def _select_around(data_dir, thread_id, view, task_id, quotas, predicates, lens,
                                       "origin": reader.keys.get("origin")}
         if 0 < reader.floor == lower:
             page["importing"].append(source)
-    anchor = pivots["chat"] or pivots["progress"]
+    anchor = target or pivots["chat"] or pivots["progress"]  # an exact target keeps its own id, wherever the page stands
     identity = {"row_address": task_id, "chat_id": thread_id} if row_target else {"task_id": task_id}
     page["anchor"] = ({"state": "found", **identity, "history_id": anchor["history_id"]} if anchor else
                       {"state": "unavailable" if row_target else "moved" if "moved" in states else "absent", **identity})
     return page
 
 
-def _settled_since(data_dir, tasks):
-    """Whether a task the window shows changed since its read while it no longer runs: a question
-    that closed, a late phase that settled. Its own rows cannot say so, so the window reads its
-    newest page again; a running task's rows carry its facts. Unknown is a change."""
+def _settled_since(data_dir, tasks, held=None):
+    """Which change of a task the window shows sends it to its newest page again, "" for none, and the
+    settled tasks this read answers instead: one that changed since its read while it no longer runs
+    (a question that closed, a late phase that settled). Its new rows cannot say so for the rows the window
+    already holds; a running task's rows carry its facts. A task whose rows the cursor ``held`` (a client
+    that applies ``repairs``) is answered by those rows projected anew; any other is ``task_settled``.
+    Unknown is a change: a task gone (``task_missing``) or versions unread (``task_versions_unavailable``)."""
     if not tasks:
-        return False
+        return "", set()
     from ouroboros import task_store
     from ouroboros.task_status import FINAL_STATUSES
 
     try:
         now = task_store.task_versions(data_dir, tasks)
     except Exception:
-        return True
+        return "task_versions_unavailable", set()
+    settled = set()
     for task_id, seen in tasks.items():
         if task_id not in now:
-            return True
+            return "task_missing", set()
         seq, status, owes = now[task_id]
         if seq != seen and status in FINAL_STATUSES and not (owes and status in ("completed", "failed")):
-            return True  # settled since (a cancelled record is terminal even while it owes its late phase)
-    return False
+            # settled since (a cancelled record is terminal even while it owes its late phase)
+            if held is None or task_id not in held:
+                return "task_settled", set()
+            settled.add(task_id)
+    return "", settled
+
+
+def _held_seqs(rows, upper):
+    """A held task's rows as an ``after`` cursor carries them (``_held_steps``): per stream (``_SOURCES``) the
+    first coordinate, then each next one's step from the one before (at least 1), all below the stream's ``upper``."""
+    if not isinstance(rows, list) or len(rows) != len(_SOURCES):
+        raise ValueError
+    decoded = []
+    for source, steps in zip(_SOURCES, rows):
+        if not isinstance(steps, list) or any(type(step) is not int or step < bool(index) for index, step in enumerate(steps)):
+            raise ValueError
+        seqs = list(itertools.accumulate(steps))
+        if seqs and seqs[-1] >= upper[source]:
+            raise ValueError
+        decoded.append(seqs)
+    return decoded
+
+
+def _held_steps(seqs):
+    return [seq - prior for prior, seq in zip([0, *seqs], seqs)]
+
+
+def _held_entries(reader, held, settled, source):
+    """The rows of the ``settled`` tasks the window holds in ``source``, read by their coordinates: the read sends
+    them again, projected with the page (``repairs``). A row it cannot read leaves the window unaccounted for."""
+    seqs = sorted({seq for task in settled for seq in held[task][_SOURCES.index(source)]})
+    rows = ds.rows_at(reader.root, source, seqs) if seqs else {}
+    if len(rows) != len(seqs):
+        raise HistoryCursorError("history_delta_reset", detail="replay_gap", stream=source)
+    return reader._entries([rows[seq] for seq in seqs])
 
 
 def history_page_coverage(page, stream_gaps):
@@ -713,7 +878,7 @@ def delivered_history_gaps(root, page, stream_gaps):
     return stream_gaps
 
 
-def history_page_tokens(page, messages=(), reads=None):
+def history_page_tokens(page, messages=(), reads=None, partial=False):
     """The conversation decides whether older history remains: narration (progress)
     keeps paging alongside it but never keeps a press alive on its own, so no press
     lands narration alone. A narration-only read (no human quota) pages narration.
@@ -721,7 +886,9 @@ def history_page_tokens(page, messages=(), reads=None):
     The ``after`` cursor also carries what its window shows besides rows: the version of each
     task the projection read (``reads``, the page's ``TaskReads``), the newest message's time and
     whether a running skill operation was shown. A later ``after`` read refuses when a shown task
-    settled or changed without running, or the operation is gone (``history_delta_reset``)."""
+    settled or changed without running, or the operation is gone (``history_delta_reset``). ``partial``: the read
+    failed or projected part-way, so its caller drops ``after_cursor`` and a settlement is answered by the newest
+    page, never by ``repairs`` no window can continue from."""
     anchor = page.get("anchor")
     if anchor is not None and anchor["state"] != "found":  # an around read with no place to land: no page
         return {"has_more": False, "next_cursor": None, "page_cursor": None, "anchor": anchor}
@@ -732,21 +899,48 @@ def history_page_tokens(page, messages=(), reads=None):
     versions, overlaid = getattr(reads, "versions", {}), getattr(reads, "overlaid", set)
     # Tasks whose facts the rows show: not an owner's row, a notice naming another room's task or a pointer.
     shown = {str(row.get("task_id")) for row in messages if row.get("task_id") and row.get("role") != "user"
-             and row.get("system_type") not in ("project_question_pointer", *ORIGIN_ADDRESSED_NOTICE_TYPES,
-                                                *MAIN_PINNED_ROW_TYPES, *WORK_SPEECH_ELSEWHERE_TYPES)}
+             and row.get("system_type") not in ROOM_FIXED_ROW_TYPES}
     lifecycle = any(row.get("lifecycle_virtual") for row in messages)
-    if page.get("after") and page.get("lifecycle") and not lifecycle:
-        raise HistoryCursorError("history_delta_reset")  # the shown operation ended: nothing here says so
+    if page.get("after") and page.get("lifecycle") and not lifecycle:  # the shown operation ended: nothing here says so
+        raise HistoryCursorError("history_delta_reset", detail="lifecycle_ended")
+    tasks = {**page.get("tasks", {}), **{tid: versions[tid] for tid in sorted(overlaid(shown)) if tid in versions}}
+    issues = page.get("after") or (page["recent"] and not page["replayed"])  # the reads that name new arrivals
+    held = _held_rows(page, messages, shown, reads) if page.get("repair") and issues else None
+    if page.get("repair") and page.get("after"):
+        if page["repaired"] and (held is None and page.get("held") is not None or partial
+                                 or page["repaired"] - shown or held is not None and page["repaired"] - set(held)
+                                 or page["repaired"] - versions.keys()  # its document went: no version to move on from
+                                 or page["revision_now"]() != page["revised"]):
+            # A task sent again turned out to need another's rows, shows no facts of its own on them now (its version
+            # would never move), the read failed or projected part-way (rows it left, or arrivals past a fault: no
+            # cursor follows), or words were revised in place since the revision this read was taken at (they reach
+            # a window only through a newest page): the newest page.
+            raise HistoryCursorError("history_delta_reset", detail="task_settled")
+        # A task's earlier rows keep the version they were projected at until a read sends them again (``repairs``).
+        tasks.update((task, seq) for task, seq in page.get("tasks", {}).items() if task not in page["repaired"])
+    if held is not None:
+        held = {task: [_held_steps(seqs) for seqs in rows] for task, rows in held.items() if task in tasks}
     arrivals = {**state, "kind": "after", "before": dict(page["upper"]), "quiet": False, "notes": page["notes"],
-                "tasks": {**page.get("tasks", {}),
-                          **{tid: versions[tid] for tid in sorted(overlaid(shown)) if tid in versions}},
-                "newest": page.get("newest", ""), "lifecycle": lifecycle}
-    after_cursor = encode_cursor(arrivals)
-    after_cursor = after_cursor if len(after_cursor) <= _CURSOR_CHARS else None
+                "tasks": tasks, "newest": page.get("newest", ""), "lifecycle": lifecycle}
+    # Held rows always travel packed (a request line stays short behind a proxy); too many even so: none held.
+    after_cursor = encode_cursor({**arrivals, "held": held, "revised": page["revised"]}, packed=True) if held is not None else ""
+    issued = _CURSOR_CHARS - _REQUEST_LINE_RESERVE
+    if not after_cursor or len(after_cursor) > issued:
+        after_cursor = encode_cursor(arrivals)
+    after_cursor = after_cursor if len(after_cursor) <= issued else None
     if page.get("after"):  # a read of what arrived after the window's last read: it never pages older
         if after_cursor is None:
-            raise HistoryCursorError("history_delta_reset")
-        return {"has_more": False, "next_cursor": None, "page_cursor": None, "after_cursor": after_cursor}
+            raise HistoryCursorError("history_delta_reset", detail="cursor_size")
+        # The rows sent again for the tasks that settled (and a carrier projected anew for one) leave ``messages``
+        # (what arrived) for ``repairs``.
+        again = [row.get("history_id") in page["repair_ids"] or not row.get("history_id")
+                 and row.get("task_id") in page["repaired"] for row in messages]
+        repairs = [short_gist(row) for row, sent in zip(messages, again) if sent]
+        if repairs and (decoded := DECODED_CURSOR.get()) is not None:
+            decoded["repairs"] = REPAIR_SETTLED
+        messages[:] = [row for row, sent in zip(messages, again) if not sent]
+        return {"has_more": False, "next_cursor": None, "page_cursor": None, "after_cursor": after_cursor,
+                **({"repairs": repairs} if repairs else {})}
     keys = (page.get("chrono") or {}).get("chat")  # a time-ordered room continues from row keys
     origin = {"origin": keys["origin"]} if keys and keys.get("origin") is not None else {}  # a pivot's own chain
     older_keys = {"chrono": {"before": _chrono_bound(page, "chat", before["chat"]), **origin}} if keys else {}
@@ -757,11 +951,75 @@ def history_page_tokens(page, messages=(), reads=None):
                                       "quiet": page.get("quiet_below", False), **older_keys}) if has_more else None,
         "page_cursor": encode_cursor({**state, "kind": "page", "before": page["page_ends"], "quiet": page["quiet"],
                                       "lower": {source: value[1] for source, value in page["selections"].items()},
+                                      **({"answer_seq": page["answer_seq"]} if page.get("answer_seq") is not None else {}),
                                       "recent": page["recent"], **page_keys}),
         # The newest page names where the next read of new arrivals starts.
         **({"after_cursor": after_cursor} if after_cursor and page["recent"] and not page["replayed"] else {}),
         **({"anchor": anchor} if anchor is not None else {}),
     }
+
+
+def _text_revision(data_dir) -> int:
+    """The dialogue store's count of chat rows whose words were revised in place (``dialogue_store.revise_text``): a
+    window whose held rows were named before it moved sees those words only on a newest page."""
+    return int(ds.meta(data_dir, "chat_text_revision") or 0)
+
+
+def _held_rows(page, messages, shown, reads):
+    """The rows the window holds of each task it shows whose settling a later ``after`` read answers by sending them
+    again (``repairs``), by coordinate per stream, carried from read to read: every stored row of the task the page
+    drew (an owner's aside) and the answers and closures of its questions in the page's selection, which its question
+    rows were projected with though the page drew none of them. None: this window shows what such a read could not
+    bring up to date, so a task that settles takes the newest page again (``task_settled``) until the next one: a room
+    other than Main or a Project (a place's rows also project its accounts and decisions), an owner's send shown
+    pending (its dispatch can enter with no row to say so), a routing receipt whose row the journal does not name (an
+    older one placed by its client id, ``InferredPlacement``: the dialogue's rows can move it without the journal), words revised in place since the window's
+    newest page (``_text_revision``). A task is not held when the page projects it with another task's document or
+    rows, or with what only a newest page decides: an overlaid successor or a child drive's replica, a child or a
+    parent of one (the newest page anchors and places children), a folded review group or a review presented for
+    another task, folded model waits, a row stamped with a historical receipt; nor when it shows no stored row of it (only its current
+    work, or only rows fixed elsewhere, ``ROOM_FIXED_ROW_TYPES``, that show no facts of it); one not held in a window is
+    never held again in it."""
+    if not any(column == "appearance" for column, _key in page["lens"]["chat"].keys):  # Main and Projects only
+        return None
+    carried = page.get("held") if page.get("after") else {}
+    if carried is None or any(row.get("ingress_pending") or isinstance(note := row.get("chat_annotation"), dict)
+                              and ("source_row_address" not in note or isinstance(note, InferredPlacement))
+                              for row in messages):
+        return None
+    overlays = {task: reads.overlaid({task}) - {task} for task in shown} if reads is not None else {}
+    blocked = {*getattr(reads, "replica_results", ()), *(task for task, after in overlays.items() if after),
+               *(task for after in overlays.values() for task in after)}
+    if page.get("after"):
+        blocked |= set(page.get("tasks", {})) - set(carried)  # shown earlier in this window, not held then
+    held = {task: [list(seqs) for seqs in rows] for task, rows in carried.items()}
+    for row in messages:
+        task, owner, group = str(row.get("task_id") or ""), str(row.get("presentation_owner_task_id") or ""), row.get(
+            "review_group")
+        if (owner and owner != task) or isinstance(group, dict):
+            blocked |= {task, owner, *(str(attempt.get("task_id") or "") for attempt in (group or {}).get("attempts", ()))}
+        if row.get("parent_task_id") or row.get("subagent_task_id") or row.get("delegation_role") == "subagent":
+            blocked |= {task, str(row.get("parent_task_id") or ""), str(row.get("subagent_task_id") or "")}
+        if not task or row.get("role") == "user" or row.get("system_type") in ROOM_FIXED_ROW_TYPES:
+            continue  # an owner's row (its receipts and delivery are the notes stamp's and the pending send's), a fixed row
+        # A row stamped with the page's newest receipt (its result gone) is the page's choice; the task's own receipt
+        # (replay evidence, the one row keeping ``summary_kind``) projects its stored row with the result, like any row.
+        if (row.get("historical_terminal") and not row.get("summary_kind") or row.get("system_type") == "task_model_wait"
+                or row.get("history_id") in page.get("stripped", ())):
+            blocked.add(task)
+        elif isinstance(position := row.get("history_position"), dict):  # else a carrier projected anew each read
+            held.setdefault(task, [[], []])[_SOURCES.index(position["source"])].append(position["offset"])
+    lineage = page.get("lineage")  # the task facts the page anchors parents by (``RoomResolver.lineage``)
+    for task in (set(held) - set(carried) - blocked) if lineage else ():  # a child row may name no lineage (an earlier
+        facts = lineage(task)  # attempt's, a review): its facts do; none (no record, not readable now) is unknown
+        if not facts or facts.get("parent_task_id") or str(facts.get("delegation_role") or "").lower() == "subagent":
+            blocked |= {task, str(facts.get("parent_task_id") or "")}  # anchored by the newest page: neither is held
+    for source, (entries, _lower, _gaps) in page["selections"].items():
+        for entry in entries:
+            if entry.get("type") in QUESTION_EVIDENCE_KINDS and (rows := held.get(str(entry.get("task_id") or ""))):
+                rows[_SOURCES.index(source)].append(entry["history_position"]["offset"])
+    return {task: [sorted(set(seqs)) for seqs in rows] for task, rows in held.items()
+            if task not in blocked and (task in shown or task in carried)}
 
 
 def _chrono_bound(page, source, boundary):
@@ -829,12 +1087,22 @@ def _skipped_row_after(root, after, upper):
     return bool(skipped_between(root, "chat", after, upper))
 
 
+def message_elsewhere(row, row_matches_thread) -> bool:
+    """Main draws a Project's question only as a copy of that room's (it never counted here), and a started or
+    handed-over Project as its work's portal (work_portal.js ``row``): no message of their own to read (unread) or
+    find (``chat_search``). Both are Main's rows alone (room_membership pins the one; ``question_project_chat`` names
+    nothing off Main). ``row`` is a stored chat row or its projection."""
+    kind = str(row.get("system_type") or row.get("type") or "")
+    return kind == "project_question_pointer" or bool(getattr(row_matches_thread, "question_project_chat", lambda _row: 0)(
+        row)) or (kind in ("project_started", "project_handoff") and bool(row.get("task_id") and row.get("project_id")))
+
+
 def _stored_message(row_matches_thread, stored_chat_id, child):
     """A stored chat row the history projection turns into a standalone message."""
     def message(entry):
         kind = str(entry.get("type") or "")
         return (str(entry.get("direction") or "").lower() in ("out", "system")
-                and kind not in ("routing_options", "quiz_answer", "quiz_closed", "task_summary", "skill_review")
+                and kind not in ("routing_options", *QUESTION_EVIDENCE_KINDS, "task_summary", "skill_review")
                 and not is_a2a_chat_id(entry.get("chat_id", 1))
                 and (str(entry.get("text") or "").strip() not in ("", "\u200b") or kind in _STANDALONE_KINDS)
                 and row_matches_thread(stored_chat_id(entry.get("chat_id"), 1), entry)
@@ -912,16 +1180,9 @@ def latest_arrival(rows, page, data_dir, row_matches_thread, stored_chat_id, pro
     offset = lambda row: row["history_position"]["offset"]  # noqa: E731
     words = lambda row: _card_content(row, str(row.get("system_type") or ""), child)  # noqa: E731
     arrived = _arrived_unread(data_dir, page["chat_id"])
-    question_chat = getattr(row_matches_thread, "question_project_chat", lambda _row: 0)
-
-    def elsewhere(row):
-        # Main draws a Project's question only as a copy of that room's (it never counted here), and a started or
-        # handed-over Project as its work's portal (work_portal.js ``row``): no message of their own to read. Both are
-        # Main's rows alone (room_membership pins the one; ``question_project_chat`` names nothing off Main).
-        kind = str(row.get("system_type") or row.get("type") or "")
-        return kind == "project_question_pointer" or bool(question_chat(row)) or (
-            kind in ("project_started", "project_handoff") and bool(row.get("task_id") and row.get("project_id")))
-    feed = [row for row in rows if _feed_message(row) and not elsewhere(row)]
+    repaired = page.get("repair_ids", ())  # rows sent again for a task that settled arrived before: never the newest
+    feed = [row for row in rows if _feed_message(row) and not message_elsewhere(row, row_matches_thread)
+            and row.get("history_id") not in repaired]
     spoken = sorted((row for row in feed if row.get("role") != "user" and arrived(row) and (
         str(row.get("text") or "").strip() not in ("", "\u200b") or row.get("msg_type"))), key=offset)
     latest = next((row for row in reversed(spoken) if not words(row)), None)
@@ -945,7 +1206,8 @@ def latest_arrival(rows, page, data_dir, row_matches_thread, stored_chat_id, pro
         return {"latest_absent": True} if start == 0 and not gaps else {}
     if latest is None and start > 0:
         stored = _stored_message(row_matches_thread, stored_chat_id, child)
-        message = lambda entry: stored(entry) and arrived(entry) and not elsewhere(entry)  # noqa: E731
+        message = lambda entry: (stored(entry) and arrived(entry)  # noqa: E731
+                                 and not message_elsewhere(entry, row_matches_thread))
         entries, before, gaps = HistorySource(data_dir, "chat", page["lens"]["chat"], end).older(
             start, 1, message, min(_ARRIVAL_SEARCH_ROWS, _READ_CEILING_ROWS))
         found = next(filter(message, entries), None)  # ``older`` stops at the newest one
@@ -962,24 +1224,24 @@ def latest_arrival(rows, page, data_dir, row_matches_thread, stored_chat_id, pro
         offset(row) < offset(latest) and str(row.get("ts") or "") > ts and not words(row) for row in feed)}}
 
 
-def replay_evidence_rows(messages, evidence, results=None, drive_root=None):
-    """Carry cross-page evidence only when this page has no equivalent fact. A task's ending-row fact stays as it was
-    recorded; when a late review revised the stored outcome since, the row also carries that current outcome
-    (``late_review_marks.late_current_outcome``), read from the results this page already loaded, never a new read."""
+def replay_evidence_rows(messages, evidence):
+    """Emit the page's annotated receipts once, respecting the phase of an early answer on a visible row."""
+    from ouroboros.project_completion_facts import recorded_ending_details
+
     visible = {row.get("history_id") for row in messages if row.get("history_id")}
     settled = {(row.get("task_id"), row["quiz"].get("quiz_id"), row["quiz"].get("state")) for row in messages
                if row.get("msg_type") == "quiz" and row["quiz"].get("state") in {"answered", "closed"}}
-    terminals = {row["task_id"]: row["historical_terminal"] for row in messages
-                 if row.get("task_id") and row.get("historical_terminal")}
+    terminals = {row["task_id"]: row for row in messages if row.get("task_id") and row.get("historical_terminal")}
     rows = [row for row in evidence if row.get("history_id") not in visible
             and not (row.get("system_type") in {"quiz_answer", "quiz_closed"}
                      and (row.get("task_id"), row["quiz"].get("quiz_id"), row["quiz"].get("state")) in settled)
-            and not (row.get("historical_terminal")
-                     and terminals.get(row.get("task_id")) == row["historical_terminal"])]
-    from ouroboros.late_review_marks import late_current_outcome  # D11->D15
-
+            and not (row.get("historical_terminal") and (other := terminals.get(row.get("task_id")))
+                     and all(other.get(key) == value for key, value in recorded_ending_details(row).items())
+                     and all(other.get(key) == row.get(key) for key in ("historical_terminal", "task_outcome", "current_outcome")))]
+    # A frozen receipt keeps its own ending even when the stored work reopened. It follows a visible early
+    # answer's phase, whichever other row of the task (another attempt's summary) sorts beside it.
+    answered = {row["task_id"] for row in messages if row.get("task_id") and row.get("task_phase") == "finalizing"}
     for row in rows:
-        loaded = (results or {}).get(row.get("task_id")) if row.get("historical_terminal") else None
-        if isinstance(loaded, dict) and (current := late_current_outcome(drive_root, loaded)):
-            row["current_outcome"] = current
+        if row.get("historical_terminal") and row["task_id"] in answered:
+            row.update(task_phase="finalizing", outcome_final=False)
     return rows

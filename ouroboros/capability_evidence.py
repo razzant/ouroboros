@@ -6,7 +6,7 @@ fingerprint (provider + base_url + model + headers/beta + relevant options):
 
   status:
     confirmed   — a trustworthy live/local source reported it
-                  (source = provider_metadata | local_health)
+                  (source = provider_metadata | server_metadata | local_health)
     asserted    — the owner acknowledged it for an EXACT route fingerprint
                   (source = owner_ack); auditable, invalidated on ANY route change
     unprobeable — no metadata source and no owner-ack (e.g. OpenAI/Anthropic
@@ -25,6 +25,9 @@ from training metadata or the persistent probe cache.
 """
 
 from __future__ import annotations
+from ouroboros.server_window import (SOURCE_LOCAL_HEALTH, SOURCE_SERVER_METADATA, SOURCE_PROVIDER_METADATA,
+    MetadataWindow, physical_statement as _physical_statement, local_health_window as _local_health_window)
+
 
 from ouroboros.density_probe import (  # noqa: F401 — public compatibility surface
     cold_start_density_probe, DENSITY_PROBE_MAX_TOKENS, DENSITY_PROBE_EFFORT, DENSITY_PROBE_SYSTEM_PROMPT,
@@ -64,15 +67,13 @@ STATUS_ASSERTED = "asserted"
 STATUS_UNPROBEABLE = "unprobeable"
 STATUS_FAILED = "failed"
 
-SOURCE_PROVIDER_METADATA = "provider_metadata"
-SOURCE_LOCAL_HEALTH = "local_health"
 SOURCE_OWNER_ACK = "owner_ack"
 SOURCE_USER_SETTING = "user_setting"
 SOURCE_NONE = "none"
 
 #: The refused request's whole input where the provider states it beside the limit: OpenAI ("your messages
-#: resulted in N tokens"), Anthropic ("prompt is too long: N tokens", "context limit: N + R") and Gemini
-#: ("input token count (N)").
+#: resulted in N tokens"), Anthropic ("prompt is too long: N tokens", "context limit: N + R"), Gemini
+#: ("input token count (N)") and vLLM ("your request has N input tokens").
 _CTX_INPUT_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"resulted in\s*([0-9][0-9,]*)\s*tokens", re.I),
     re.compile(r"prompt is too long:\s*([0-9][0-9,]*)\s*tokens", re.I),
@@ -80,15 +81,18 @@ _CTX_INPUT_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"(?:input length|the input)\s*\(\s*([0-9][0-9,]*)\s*tokens?\b", re.I),
     re.compile(r"([0-9][0-9,]*)\s*tokens? from the input messages", re.I),
     re.compile(r"input token count\s*\(?\s*([0-9][0-9,]*)", re.I),
+    re.compile(r"request has\s*([0-9][0-9,]*)\s*input tokens", re.I),
 )
 #: Shares of the input where only the parts are stated: OpenAI's messages and functions (tool definitions),
 #: OpenRouter's "N of <kind> input".
 _CTX_INPUT_PART = re.compile(r"([0-9][0-9,]*)\s*(?:of [a-z]+ input|in the (?:messages|functions))", re.I)
-#: The reply the refused request reserved ("R in the completion" / "in the output", Anthropic's "+ R").
+#: The reply the refused request reserved ("R in the completion" / "in the output", Anthropic's "+ R", vLLM's
+#: "max_tokens … is too large: R").
 _CTX_REPLY_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"([0-9][0-9,]*)\s*tokens? for the completion", re.I),
     re.compile(r"([0-9][0-9,]*)\s*in the (?:completion|output)", re.I),
     re.compile(r"context limit:\s*[0-9][0-9,]*\s*\+\s*([0-9][0-9,]*)", re.I),
+    re.compile(r"max(?:_completion)?_tokens'?\s+is too large:\s*([0-9][0-9,]*)", re.I),
 )
 #: OpenAI's and OpenRouter's "you requested (about) N tokens" is a total: the input plus that reserved reply.
 _CTX_TOTAL_PATTERN = re.compile(r"you requested (?:(?:about|a total of)\s*)?([0-9][0-9,]*)\s*tokens", re.I)
@@ -123,6 +127,12 @@ def _parse_ctx_requested(text: str) -> Tuple[int, int, int]:
     if reply and total > reply:
         return total - reply, reply, total
     stated = first(_CTX_INPUT_PATTERNS) or sum(int(n.replace(",", "")) for n in _CTX_INPUT_PART.findall(text))
+    if not (stated or reply or total):  # a server form the patterns above do not know (``size_refusal.FORMS``)
+        from ouroboros.size_refusal import form_numbers
+
+        found = form_numbers(text)
+        if found is not None and found.units == "tokens":
+            return found.requested, found.reply, 0
     return stated, reply, total
 
 
@@ -153,6 +163,10 @@ class CapabilityEvidence:
     window_kind: str = "total"  # metadata may explicitly state an input-only limit
     retired_ack: Dict[str, Any] = field(default_factory=dict)
     server_window: Dict[str, Any] = field(default_factory=dict)
+    window_read_id: str = ""
+    window_instance_id: str = ""
+    window_sequence: int = 0  # captured publication order, scoped to one observation route
+    window_sequence_route: str = ""
     read: str = ""  # this resolution's own metadata read (``answered``/``failed``/none): a receipt fact, never stored
 
     def to_json(self) -> Dict[str, Any]:
@@ -209,6 +223,33 @@ def _canonical_options(options: Optional[Dict[str, Any]]) -> Tuple[Tuple[str, st
     return tuple(sorted((k, str(options[k])) for k in relevant if k in options))
 
 
+def _fingerprint_endpoint(base_url: Any, provider: Any) -> str:
+    """OpenRouter uses the SDK's API namespace; others keep their shipped key."""
+    text = str(base_url or "").strip()
+    if not text or str(provider or "").strip().lower() != "openrouter":
+        return text.rstrip("/").lower()
+    from ouroboros.openrouter_attribution import INVALID_OPENROUTER_API_BASE, normalized_openrouter_api_base
+
+    endpoint = normalized_openrouter_api_base(text)
+    # Remove only the SDK's final separator from the hash to keep existing single-separator keys.
+    return endpoint.removesuffix("/") if endpoint else INVALID_OPENROUTER_API_BASE
+
+
+def _ack_names_endpoint(ack: Any, provider: Any, base_url: Any) -> bool:
+    """Whether a window confirmation was written for this endpoint (its record keeps the URL it named).
+
+    An older OpenRouter key folded path case, so a record under this key may name another gateway: no proof here."""
+    route = ack.get("route") if isinstance(ack, dict) else None
+    stored = route.get("base_url") if isinstance(route, dict) else None
+    if str(provider or "").strip().lower() == "openrouter":
+        from ouroboros.openrouter_attribution import INVALID_OPENROUTER_API_BASE, openrouter_capability_base_url
+
+        endpoint = openrouter_capability_base_url(base_url) if base_url else ""
+        saved = openrouter_capability_base_url(stored) if stored else stored
+        return isinstance(stored, str) and endpoint != INVALID_OPENROUTER_API_BASE and saved == endpoint
+    return stored is None or _fingerprint_endpoint(stored, provider) == _fingerprint_endpoint(base_url, provider)
+
+
 def route_fingerprint(
     *,
     provider: str,
@@ -220,9 +261,13 @@ def route_fingerprint(
     """Stable, NON-generic fingerprint of an exact route. Any change to provider,
     base_url, model, beta/headers, or relevant options yields a new fingerprint —
     so an owner-ack can never silently outlive the configuration it approved."""
+    return _route_hash(provider, _fingerprint_endpoint(base_url, provider), model, headers, options)
+
+
+def _route_hash(provider, endpoint, model, headers, options) -> str:
     payload = json.dumps({
         "provider": str(provider or "").strip().lower(),
-        "base_url": str(base_url or "").strip().rstrip("/").lower(),
+        "base_url": endpoint,
         "model": str(model or "").strip(),
         "headers": _canonical_headers(headers),
         "options": _canonical_options(options),
@@ -247,8 +292,12 @@ def model_account_options(model: str, *, role: str = "", settings: Any = None,
     a profile name alone never supplies the missing account fingerprint.
     """
     from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
-    from ouroboros.provider_models import parse_claudexor_model
+    from ouroboros.provider_models import parse_claudexor_model, parse_model_route
 
+    if not parse_model_route(model).valid:  # an unreadable route is a typed refusal, never a crash of the reader
+        from ouroboros.llm_attempt import ConnectionUnavailable
+
+        raise ConnectionUnavailable(str(model)[:120], "invalid")
     source, native_model = parse_claudexor_model(model)
     pin = (credential_profile_id if credential_profile_id is not None else
            model_role_option(MODEL_ACCOUNTS_KEY, role, settings=settings, model=model))
@@ -267,6 +316,16 @@ def evidence_model_route(evidence: Any, model: str) -> Dict[str, str]:
     return {"source": str(getattr(evidence, "source_id", "") or ""), "model": str(model).partition("=")[2],
             "credentialProfileId": str(getattr(evidence, "credential_profile_id", "") or ""),
             "accountFingerprint": str(getattr(evidence, "account_fingerprint", "") or "")}
+
+
+def carried_model_route(plan: Any, model: str) -> Dict[str, str]:
+    """The route ``plan`` observed, carried to a send of ``model`` only on the engine it was observed on (as
+    ``llm_substitution.plan_account`` names it for a send): a move to another engine asks that
+    engine for its own (``{}``). A rebind holding an explicit receipt passes that instead and never asks here."""
+    from ouroboros.provider_models import claudexor_engine
+
+    same_engine = claudexor_engine(str(getattr(plan, "model", "") or "")) == claudexor_engine(model)
+    return getattr(plan, "model_route", {}) if same_engine else {}
 
 
 # --- Persistence ---------------------------------------------------------------
@@ -338,7 +397,7 @@ def _store_transaction(drive_root: Any) -> Iterator[None]:
         yield
 
 
-def _store_evidence(drive_root: Any, kind: str, fp: str, value: Dict[str, Any]) -> bool:
+def _store_evidence(drive_root: Any, kind: str, fp: str, value: Dict[str, Any], *, previous=...) -> bool:
     """One ``_store_transaction`` writing one evidence entry of namespace ``kind``.
 
     It re-reads the CURRENT file inside the transaction, so no writer in any process saves a
@@ -354,9 +413,12 @@ def _store_evidence(drive_root: Any, kind: str, fp: str, value: Dict[str, Any]) 
     try:
         with _store_transaction(drive_root):
             data = _load(drive_root)
-            if data.get(kind, {}).get(fp) == value:
+            held = data.get(kind, {}).get(fp)
+            if held == value:
                 return True
-            if _later_statement(data.get(kind, {}).get(fp), value):
+            if previous is not ... and held != previous:
+                return False
+            if not _physical_statement(value) and _later_statement(held, value):
                 return False
             _drop_expired_probes(data)
             data.setdefault(kind, {})[fp] = value
@@ -398,7 +460,7 @@ def _drop_expired_probes(data: Dict[str, Any]) -> None:
             continue
         if parse_deadline_ts(str(record.get("ts") or "")) is None:
             continue  # unreadable timestamp: fail-closed, keep
-        age = _age_seconds(str(record.get("ts") or ""))
+        age = _probe_age(record)
         status = str(record.get("status") or "")
         if status == STATUS_CONFIRMED:
             if age > confirmed_max_age_sec:
@@ -427,6 +489,23 @@ def _age_seconds(ts: str) -> float:
     parsed = parse_deadline_ts(ts)
     age = (utc_now() - parsed).total_seconds() if parsed is not None else -1.0
     return age if age >= 0 else float("inf")
+
+
+def _probe_age(row: Dict[str, Any]) -> float:
+    if _physical_statement(row):
+        parsed = parse_deadline_ts(str(row.get("ts") or ""))
+        return max(0.0, (utc_now() - parsed).total_seconds()) if parsed else float("inf")
+    return _age_seconds(str(row.get("ts") or ""))
+
+
+def stamp_receipt(evidence, *, instance_id=""):
+    """New transport receipt, not a new claim: publication coalesces equal claims."""
+    from uuid import uuid4
+    if evidence.window_tokens > 0 and _physical_statement(evidence.to_json()):
+        evidence.window_read_id = uuid4().hex
+        evidence.window_instance_id = instance_id
+        evidence.stale = _probe_age(evidence.to_json()) > _CONFIRMED_TTL_SEC
+    return evidence
 
 
 # --- Measured tokenizer density -------------------------------------------------
@@ -648,6 +727,38 @@ def _fresh_density_pairs(
     ]
 
 
+def _main_density_witnesses(store: Dict[str, Any], route_fp: str, model_id: str,
+                            view_kind: str) -> Tuple[List[Tuple[Dict[str, Any], float]], List[Tuple[Dict[str, Any], float]]]:
+    """Fresh ``MAIN_DENSITY_BASIS`` witnesses of one view kind, of any size: ``(this exact route's, its model
+    bucket's)``. Only a Claudexor model has a bucket: its accounts share one engine, serializer and tokenizer."""
+    route = str(route_fp or "").strip()
+
+    def same_view(item):
+        return str(item[0].get("view_kind") or "") == view_kind
+
+    route_pairs = [item for item in _fresh_density_pairs(store, basis=MAIN_DENSITY_BASIS)
+                   if route and str(item[0].get("route_fp") or "") == route and same_view(item)]
+    model_pairs = [item for item in _fresh_density_pairs(store, _normalized_density_model(model_id), basis=MAIN_DENSITY_BASIS)
+                   if _engine_route(model_id) and item[0].get("route_fp") and same_view(item)]
+    return route_pairs, model_pairs
+
+
+def lowest_main_token_density(drive_root: Any, route_fp: str, model_id: str, *, view_kind: str) -> Optional[float]:
+    """The lowest fresh witness of this route and view (and of a Claudexor model's bucket), whatever its size, capped
+    at 1.0; 1.0 without one; None when the store cannot be read.
+
+    A lower bound of every density a fit of this route applies: ``resolve_main_token_density`` takes one of these
+    witnesses, or a cold estimate of at least 1.0. The start bound (``context_start_bound``) multiplies by it.
+    """
+    try:
+        store = (json_snapshot(_store_path(drive_root), strict=True) or {}).get("token_density", {}) or {}
+        witnesses = _main_density_witnesses(store, route_fp, model_id, view_kind)
+    except Exception:
+        log.debug("Density witnesses unreadable; no lower bound", exc_info=True)
+        return None
+    return min([1.0, *(density for pairs in witnesses for _pair, density in pairs)])
+
+
 def resolve_main_token_density(
     drive_root: Any, route_fp: str, model_id: str, *, estimate_tokens: Optional[int] = None,
     view_kind: str = "",
@@ -663,23 +774,17 @@ def resolve_main_token_density(
     """
     try:
         store = _read(drive_root).get("token_density", {}) or {}
-        route = str(route_fp or "").strip()
 
         def comparable(item):
-            return str(item[0].get("view_kind") or "") == view_kind and (estimate_tokens is None
-                or estimate_tokens / 2 <= int(item[0]["prompt_chars"]) / 4 <= estimate_tokens * 2)
+            return estimate_tokens is None or estimate_tokens / 2 <= int(item[0]["prompt_chars"]) / 4 <= estimate_tokens * 2
 
         def newest(items):
             return max(enumerate(items), key=lambda item: (*_density_recency_key(item[1][0]), item[0]))[1][1]
 
-        route_pairs = [
-            item for item in _fresh_density_pairs(store, basis=MAIN_DENSITY_BASIS)
-            if route and str(item[0].get("route_fp") or "") == route and comparable(item)
-        ]
+        route_pairs, model_pairs = ([item for item in pairs if comparable(item)]
+                                    for pairs in _main_density_witnesses(store, route_fp, model_id, view_kind))
         if route_pairs:
             return newest(route_pairs), "fresh_route_usage"
-        model_pairs = [item for item in _fresh_density_pairs(store, _normalized_density_model(model_id), basis=MAIN_DENSITY_BASIS)
-                       if _engine_route(model_id) and item[0].get("route_fp") and comparable(item)]
         if model_pairs:
             return newest(model_pairs), "fresh_model_usage"
     except Exception:
@@ -721,6 +826,71 @@ def resolve_token_density(drive_root: Any, model_id: str) -> Tuple[float, str]:
 
 
 # --- Owner acknowledgement (asserted) -----------------------------------------
+
+
+def _openrouter_window_key(fp):
+    # The old lowercase key can still belong to another path; never write over it.
+    return f"openrouter-window:{fp}"
+
+
+def _openrouter_window_base(base_url):
+    from ouroboros.openrouter_attribution import openrouter_capability_base_url
+
+    return openrouter_capability_base_url(base_url) if base_url else ""
+
+
+def _window_ack_rows(acks, fp, *, provider="", base_url="", model="", headers=None, options=None):
+    """Matching keys only; no store scan. An old hash is a lookup hint, not proof."""
+    if not acks:
+        return
+    if provider.strip().lower() != "openrouter":
+        ack = acks.get(fp)
+        route = ack.get("route") if isinstance(ack, dict) else None
+        if not provider and isinstance(route, dict) and str(route.get("provider") or "").strip().lower() == "openrouter":
+            return
+        if isinstance(ack, dict) and (not provider or _ack_names_endpoint(ack, provider, base_url)):
+            yield fp, ack
+        return
+
+    from urllib.parse import urlsplit
+
+    from ouroboros.openrouter_attribution import PUBLIC_OPENROUTER_BASE_URL
+
+    endpoint = _openrouter_window_base(base_url)
+    canonical = _route_hash(provider, _fingerprint_endpoint(endpoint, provider), model, headers, options)
+    identity = (provider.strip().lower(), model.strip(), list(map(list, _canonical_headers(headers))),
+                list(map(list, _canonical_options(options))))
+
+    def keys():
+        yield _openrouter_window_key(canonical)
+        # The prior writer stored the declared URL; httpx joins the same path and omits :80/:443.
+        url = urlsplit(endpoint or PUBLIC_OPENROUTER_BASE_URL)
+        default_ports = {"http": 80, "https": 443}
+        raw = url.geturl().rstrip("/")
+        with_port = (url._replace(netloc=f"{url.netloc}:{default_ports[url.scheme]}").geturl().rstrip("/")
+                     if url.scheme in default_ports and url.port is None else raw)
+        yield from dict.fromkeys((fp, canonical, *(_route_hash(provider, spelling.lower(), model, headers, options)
+                                                  for spelling in (raw, with_port))))
+
+    for key in keys():
+        ack = acks.get(key)
+        if not _ack_names_endpoint(ack, provider, base_url):
+            continue
+        route = ack["route"]
+        if (str(route.get("provider") or "").strip().lower(), str(route.get("model") or "").strip(),
+            route.get("headers"), route.get("options")) == identity:
+            yield key, ack
+
+
+def stored_window_ack(data, fp, *, provider="", base_url="", model="", headers=None, options=None):
+    rows = _window_ack_rows(data.get("owner_acks", {}), fp, provider=provider, base_url=base_url,
+                            model=model, headers=headers, options=options)
+    key, ack = next(rows, ("", None))
+    if ack and provider.strip().lower() == "openrouter" and not key.startswith("openrouter-window:"):
+        # An endpoint could have several old spellings: prefer its most recent recorded confirmation.
+        return max((ack, *(row for _, row in rows)), key=lambda row: str(row.get("ts") or ""))
+    return ack
+
 
 def record_owner_ack(
     drive_root: Any,
@@ -766,7 +936,9 @@ def record_owner_ack(
     }
     if binding_evidence is not None:
         record["binding_evidence"] = binding_evidence.to_json()
-    if not _store_evidence(drive_root, "owner_acks", fp, record):
+    key = _openrouter_window_key(route_fingerprint(provider=provider, base_url=_openrouter_window_base(base_url),
+        model=model, headers=headers, options=options)) if provider.strip().lower() == "openrouter" else fp
+    if not _store_evidence(drive_root, "owner_acks", key, record):
         raise OSError("Could not persist the capability acknowledgement")
     return record
 
@@ -783,12 +955,15 @@ def list_owner_acks(drive_root: Any) -> List[Dict[str, Any]]:
     return [{**row, "retired": retired_owner_ack(row)} for row in _read(drive_root).get("owner_acks", {}).values()]
 
 
-def revoke_owner_ack(drive_root: Any, route_fp: str) -> bool:
-    """Remove one acknowledgement; a busy or unwritable store raises, never reporting a removal."""
+def revoke_owner_ack(drive_root: Any, route_fp: str, **route) -> bool:
+    """Remove matching spellings of one route. OpenRouter requires its route fields, not just a legacy hash."""
     with _store_transaction(drive_root):
         data = _load(drive_root)
-        if route_fp in data.get("owner_acks", {}):
-            del data["owner_acks"][route_fp]
+        acks = data.get("owner_acks", {})
+        keys = [key for key, _ in _window_ack_rows(acks, route_fp, **route)]
+        if keys:
+            for key in keys:
+                del acks[key]
             if not _save(drive_root, data):
                 raise OSError("Could not persist the capability acknowledgement removal")
             return True
@@ -830,6 +1005,10 @@ def _cached_evidence(record: Dict[str, Any], fp: str, model: str, provider: str,
 
 
         window_kind=str(record.get("window_kind") or "total"),
+        window_read_id=str(record.get("window_read_id") or ""),
+        window_instance_id=str(record.get("window_instance_id") or ""),
+        window_sequence=int(record.get("window_sequence") or 0),
+        window_sequence_route=str(record.get("window_sequence_route") or ""),
     )
 
 
@@ -896,53 +1075,21 @@ def _claudexor_metadata_evidence(model: str, base_url: str, headers: Any,
 def _openai_compatible_metadata_window(
     model: str, base_url: str, allow_fetch: bool, api_key: Optional[str] = None, *, provider: str = "", evidence_root=None,
 ) -> int:
-    """CW6 (v6.34.0): an OpenAI-compatible server (vLLM, Ollama, LM Studio, TGI, ...)
-    commonly publishes the per-model window in GET {base_url}/models — under
-    max_model_len / context_length / context_window. Best-effort, fail-closed to 0
-    (network/auth/parse error, no base_url, or hot-path allow_fetch=False all => 0).
+    """The window ``_openai_compatible_metadata_reading`` reads, as a number that names its source."""
+    window, source = _openai_compatible_metadata_reading(model, base_url, allow_fetch, api_key, provider=provider,
+                                                         evidence_root=evidence_root)
+    return MetadataWindow(window, source or SOURCE_PROVIDER_METADATA)
 
-    ``api_key`` may be passed by callers that already hold the key in scope (e.g.
-    the settings-save gate, which has the not-yet-persisted value in ``current``).
-    When omitted it is the key of the connection ``model`` names (``_route_api_key``)."""
+
+def _openai_compatible_metadata_reading(
+    model: str, base_url: str, allow_fetch: bool, api_key: Optional[str] = None, *, provider: str = "", evidence_root=None,
+) -> Tuple[int, str]:
+    """Read through the server owner, binding the key and persistence root here."""
     if not allow_fetch or not str(base_url or "").strip() or not str(model or "").strip():
-        return 0
-    try:
-        import httpx
-
-        if api_key is None:
-            api_key = _route_api_key(model)
-        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-        from ouroboros.net_transport import verify_kwargs
-        resp = httpx.get(str(base_url).rstrip("/") + "/models", headers=headers, timeout=5.0, **verify_kwargs())
-        resp.raise_for_status()
-        payload = resp.json()
-        items = payload.get("data") if isinstance(payload, dict) else payload
-        if provider == "openai-compatible":  # MiniMax /models carries no modality field
-            from ouroboros.vision_routing import record_catalog_image_input
-            # Scoped to the key this request sent ("" = none), never one resolved after the response.
-            record_catalog_image_input(provider, base_url, items, source="the OpenAI-compatible gateway's /models",
-                                       api_key=api_key)
-        # The saved model is normally route-prefixed (e.g. ``openai-compatible::llama-3``)
-        # while /models lists the BARE id — match either spelling.
-        from ouroboros.provider_models import parse_model_route
-        wanted = {str(model), parse_model_route(model).model}
-        matched = [item for item in (items or []) if isinstance(item, dict)
-                   and str(item.get("id") or item.get("name") or "") in wanted]
-        from ouroboros.response_limits import positive_limit, record_metadata_limit
-        # A listing that was read is an observation even when it publishes no maximum.
-        record_metadata_limit(evidence_root or canonical_evidence_root(), provider=provider, model=model,
-            base_url=base_url, maximum=max((positive_limit(item.get("max_output_tokens")) for item in matched), default=0),
-            source="/models max_output_tokens")
-        for item in matched:
-            sources = [item, item.get("meta") if isinstance(item.get("meta"), dict) else {}]
-            for src in sources:
-                for key in ("max_model_len", "context_length", "context_window", "max_context_length"):
-                    val = src.get(key)
-                    if isinstance(val, (int, float)) and int(val) > 0:
-                        return int(val)
-        return 0
-    except Exception:
-        return 0
+        return 0, ""
+    from ouroboros.server_window import read_metadata_window
+    return read_metadata_window(model, base_url, _route_api_key(model) if api_key is None else api_key,
+                                provider=provider, evidence_root=evidence_root or canonical_evidence_root())
 
 
 def _route_api_key(model: str) -> str:
@@ -955,13 +1102,21 @@ def _route_api_key(model: str) -> str:
         return ""
 
 
+def _uses_public_router_metadata(provider: str, model: str, base_url: str) -> bool:
+    from ouroboros.openrouter_attribution import is_public_openrouter_api
+
+    p = str(provider or "").strip().lower()
+    return ("openrouter" in p or (not p and "/" in str(model or ""))) and (
+        not base_url or is_public_openrouter_api(base_url))
+
+
 def _provider_metadata_window(
     provider: str, model: str, base_url: str, allow_fetch: bool, api_key: Optional[str] = None
 ) -> Tuple[int, str]:
     """Provider window and its observation time; cached facts keep their original date."""
     p = str(provider or "").strip().lower()
     # OpenRouter publishes context_length in /models (one cached fetch).
-    if "openrouter" in p or (not p and "/" in str(model or "")):
+    if _uses_public_router_metadata(provider, model, base_url):
         try:
             from ouroboros.llm import LLMClient
             from ouroboros.provider_models import parse_model_route
@@ -973,33 +1128,20 @@ def _provider_metadata_window(
     # CW6: OpenAI-compatible /models probe (vLLM/Ollama/...) before falling to unprobeable.
     if p in {"openai-compatible", "minimax"}:
         window = _openai_compatible_metadata_window(model, base_url, allow_fetch, api_key=api_key, provider=p)
-        return window, utc_now_iso() if window else ""
+        source = getattr(window, "source", SOURCE_PROVIDER_METADATA)
+        return (int(window), utc_now_iso(), source) if window else (0, "")
     # GigaChat's /models (aget_models) lists model ids but does NOT publish a per-model
     # context window, so a gigachat route stays unprobeable (owner-ack path) — no probe.
     return 0, ""
 
 
-def _local_health_window(model: str) -> int:
-    """Confirmed window of the current serving instance; 0 says nothing about health."""
-    try:
-        from ouroboros.local_model import get_manager
-        evidence = get_manager().serving_context_evidence() or {}
-        return max(0, int(evidence.get("context_window") or 0)) if evidence.get("confirmed") is True else 0
-    except Exception:
-        return 0
-
-
-def _metadata_fetch_transport_failed(provider: str, model: str, use_local: bool) -> bool:
+def _metadata_fetch_transport_failed(provider: str, model: str, base_url: str, allow_fetch: bool) -> bool:
     """True only when a metadata fetch was ATTEMPTED and failed at transport level
     (provider unreachable) — distinct from a route that simply has no metadata source.
     Only the OpenRouter /models fetch reports transport failure; the CW6 OpenAI-compatible
     probe instead fails closed to a 0 window (-> unprobeable -> owner-ack), so a flaky
     OpenAI-compatible endpoint reads as 'unknown', not as a hard connectivity error."""
-    if use_local:
-        return False  # local health is in-process; its absence is not an outage
-    p = str(provider or "").strip().lower()
-    is_openrouter = "openrouter" in p or (not p and "/" in str(model or ""))
-    if not is_openrouter:
+    if not allow_fetch or not _uses_public_router_metadata(provider, model, base_url):
         return False
     try:
         from ouroboros.llm import LLMClient
@@ -1019,6 +1161,7 @@ def _probe_window(
     use_local: bool = False,
     allow_fetch: bool = True,
     force: bool = False,
+    target: Optional[dict] = None,
     api_key: Optional[str] = None,
 ) -> Tuple[CapabilityEvidence, str]:
     """Resolve Capability Evidence for a route, using the cache unless ``force``; with the fact of this call's
@@ -1040,18 +1183,39 @@ def _probe_window(
         # Stored local rows have no serving-instance binding and may contain
         # training metadata or an invented fallback. Keep them as history only.
         window = _local_health_window(model)
-        return CapabilityEvidence(
+        return stamp_receipt(CapabilityEvidence(
             window, STATUS_CONFIRMED if window > 0 else STATUS_UNPROBEABLE,
             SOURCE_LOCAL_HEALTH if window > 0 else SOURCE_NONE, fp, model, provider,
             ts=utc_now_iso(), detail="live serving window" if window > 0 else "serving window unknown",
-        ), "answered" if window > 0 else ""
+        ), instance_id=getattr(window, "instance_id", "")), "answered" if window > 0 else ""
 
-    cached = data.get("probes", {}).get(fp)
+    cache_key = fp
+    from ouroboros.server_window import ollama_window_request, private_host, read_metadata_window, read_ollama_window
+    from ouroboros.llm_ollama import OllamaRouteUnsettledError, OllamaUpgradeRequired
+    try:
+        native = ollama_window_request(provider, model, base_url, api_key=api_key, headers=headers,
+                                       target=target, allow_fetch=allow_fetch, force=force, probes=data.get("probes"))
+    except OllamaUpgradeRequired:
+        raise
+    except OllamaRouteUnsettledError as exc:
+        return CapabilityEvidence(0, STATUS_FAILED, SOURCE_NONE, fp, model, provider, detail=str(exc)), "failed"
+    native_mode = ""
+    if native is not None:
+        from ouroboros.llm_ollama_policy import native_target_key
+        cache_key = native_target_key(native[0])
+        requested = native[1]
+        native_mode = f"Ollama /api/show ({requested})" if requested else "Ollama /api/ps"
+    cached = data.get("probes", {}).get(cache_key)
+    if native_mode and (cached or {}).get("detail") != native_mode:
+        cached = None  # Settings changed the load this route will request.
+    elif not native_mode and str((cached or {}).get("detail", "")).startswith("Ollama /api/"):
+        cached = None  # Pre-binding native receipts cannot identify the answering account.
+
     if subscription and not account_bound and str((cached or {}).get("status") or "") in _KNOWN_STATUS:
         # Model-only legacy evidence cannot certify any subscription account.
         cached = None
-    if cached and not force:
-        age = _age_seconds(str(cached.get("ts") or ""))
+    if cached and not force and not (native and allow_fetch):
+        age = _probe_age(cached)
         ttl = _CONFIRMED_TTL_SEC if cached.get("status") == STATUS_CONFIRMED else _FAILED_TTL_SEC
         if age <= ttl:
             return _cached_evidence(cached, fp, model, provider), ""
@@ -1084,32 +1248,82 @@ def _probe_window(
         _store_evidence(drive_root, "probes", ev.route_fp, ev.to_json())
         return ev, read
 
-    window, observed_at = _provider_metadata_window(provider, model, base_url, allow_fetch=allow_fetch, api_key=api_key)
-    if window > 0:
-        ev = CapabilityEvidence(window, STATUS_CONFIRMED, SOURCE_PROVIDER_METADATA, fp, model, provider,
+    if native is not None:
+        from ouroboros.llm_ollama import OllamaProgramChanged
+        try:
+            window, observed_at, stated = read_ollama_window(*native), utc_now_iso(), [SOURCE_SERVER_METADATA]
+        except OllamaProgramChanged:
+            native, native_mode, cached, cache_key = None, "", None, fp
+        except OllamaUpgradeRequired:
+            raise
+        except OllamaRouteUnsettledError as exc:
+            return CapabilityEvidence(0, STATUS_FAILED, SOURCE_NONE, fp, model, provider, detail=str(exc)), "failed"
+    if native is None and headers and target and provider == "openai-compatible" and private_host(base_url):
+        # A private gateway can route the same model name to a different runner by header.
+        window, source = read_metadata_window(model, base_url, target.get("api_key", ""), provider=provider,
+                                              evidence_root=drive_root, headers=headers)
+        observed_at, stated = utc_now_iso(), [source]
+    elif native is None:
+        window, observed_at, *stated = _provider_metadata_window(provider, model, base_url, allow_fetch=allow_fetch,
+                                                                 api_key=api_key)
+    if native is not None and window == 0:
+        # The current selected model has no reported load. An earlier /ps
+        # cannot size this call, or a subsequent cache-only projection.
+        ev = CapabilityEvidence(0, STATUS_UNPROBEABLE, SOURCE_NONE, fp, model, provider,
+                                ts=observed_at, detail=native_mode)
+        from ouroboros.llm_ollama_policy import record_window
+        record_window(native[0], 0, root=drive_root, previous=data.get("probes", {}).get(cache_key))
+        return ev, "answered"
+    if window and window > 0:
+        if native is not None:
+            # A positive native read publishes through the load's own conditional
+            # writer, under the same transaction as an empty read: a probe whose
+            # network read paused cannot overwrite (or re-number) the statement a
+            # concurrent sender published meanwhile. On a win, the assigned order
+            # rides back to the planner on the stored row; a losing read returns
+            # the winner's current statement instead of replacing the current load.
+            from ouroboros.llm_ollama_policy import record_window
+            sequence = record_window(native[0], window, requested=native[1], root=drive_root,
+                                     previous=data.get("probes", {}).get(cache_key))
+            held = _read(drive_root).get("probes", {}).get(cache_key)
+            if isinstance(held, dict) and (sequence is not None or str(held.get("status") or "") in _KNOWN_STATUS):
+                # This call's own answer only while the stored row still carries the order its
+                # write was given: a statement published since is recorded, never just measured.
+                return _cached_evidence(held, fp, model, provider, stale=_probe_age(held) > _CONFIRMED_TTL_SEC), (
+                    "answered" if sequence is not None and held.get("window_sequence") == sequence else "")
+            # The winning statement was itself retired (a concurrent Auto read found
+            # no load): this call's sizing stays unknown, never its superseded read.
+            return CapabilityEvidence(0, STATUS_UNPROBEABLE, SOURCE_NONE, fp, model, provider,
+                                      ts=observed_at, detail=native_mode), "answered"
+        ev = CapabilityEvidence(window, STATUS_CONFIRMED, (stated or [SOURCE_PROVIDER_METADATA])[0], fp, model, provider,
                                 ts=observed_at, stale=_age_seconds(observed_at) > _CONFIRMED_TTL_SEC,
-                                detail="provider metadata")
-        _store_evidence(drive_root, "probes", fp, ev.to_json())
+                                detail=native_mode or "provider metadata")
+        stamp_receipt(ev)
+        _store_evidence(drive_root, "probes", cache_key, ev.to_json())
         return ev, "answered"
 
-    # window <= 0. A provider OUTAGE must NEVER erase a prior confirmed record
-    # (the module invariant) — keep it, surfaced as stale, and do not overwrite the
-    # cache. Otherwise distinguish a transient outage (STATUS_FAILED, so the owner
-    # sees an error: "no connection") from a route that simply has no metadata
-    # source (STATUS_UNPROBEABLE -> the owner-ack path).
+    # window <= 0. A failed read must NEVER erase a prior known record (the module
+    # invariant): it is kept unwritten, with this read named ``failed``. Inside its TTL
+    # it still sizes the route, as the unforced probe would return it (shown as recorded,
+    # with its own date, never live); past the TTL it is stale. Without a prior,
+    # distinguish a transient outage (STATUS_FAILED, so the owner sees an error: "no
+    # connection") from a route with no metadata source (STATUS_UNPROBEABLE -> owner-ack).
     prior = cached if isinstance(cached, dict) else None
     prior_win = int((prior or {}).get("window_tokens") or 0)
     prior_status = str((prior or {}).get("status") or "")
     if prior is not None and prior_status in _KNOWN_STATUS and prior_win > 0:
+        if _probe_age(prior) <= (_CONFIRMED_TTL_SEC if prior_status == STATUS_CONFIRMED else _FAILED_TTL_SEC):
+            return _cached_evidence(prior, fp, model, provider, detail=(
+                f"kept the record of {prior.get('ts') or 'unknown date'}: this read stated no window")), "failed"
         return _cached_evidence(prior, fp, model, provider, stale=True,
-                                detail="kept prior evidence (probe blip)"), ""
-    if _metadata_fetch_transport_failed(provider, model, use_local):
+                                detail="kept prior evidence (probe blip)"), "failed"
+    if _metadata_fetch_transport_failed(provider, model, base_url, allow_fetch):
         ev = CapabilityEvidence(0, STATUS_FAILED, SOURCE_NONE, fp, model, provider, ts=utc_now_iso(),
                                 detail="provider unreachable during probe")
     else:
         ev = CapabilityEvidence(0, STATUS_UNPROBEABLE, SOURCE_NONE, fp, model, provider, ts=utc_now_iso(),
                                 detail="no provider window metadata; sizing evidence is unknown")
-    _store_evidence(drive_root, "probes", fp, ev.to_json())
+    _store_evidence(drive_root, "probes", cache_key, ev.to_json())
     return ev, "failed" if ev.status == STATUS_FAILED else ""
 
 
@@ -1189,8 +1403,12 @@ def _pinned_record(drive_root: Any, route: Dict[str, Any], fingerprint: str = ""
                             detail="recorded capacity of the pinned account (catalog unavailable)")
 
 
-def probe(drive_root: Any, *, ask: Optional[Dict[str, Any]] = None, **route) -> CapabilityEvidence:
+def probe(drive_root: Any, *, ask: Optional[Dict[str, Any]] = None, target: Optional[dict] = None, **route) -> CapabilityEvidence:
     """Resolve independent context and output facts; one owner's window ack cannot suppress output discovery.
+
+    Declaration precedence, owned here: a role window (``with_role_window``) > the route's acknowledgement > fresh
+    metadata > a failed Auto read's pool minimum (``_pool_bound``) > unknown; discovery dates and cadence are its
+    own. ``context_window.window_authority`` receives the one declaration this returns and the serving read.
 
     One catalog read serves both: a read that answered also states the output limit, and a read that failed (live, its
     ten-minute record, or a live failure that kept an exact prior record stale) is named by it, so neither is
@@ -1206,21 +1424,30 @@ def probe(drive_root: Any, *, ask: Optional[Dict[str, Any]] = None, **route) -> 
     from dataclasses import asdict, replace
     from ouroboros.response_limits import probe_response_limit
 
+    from ouroboros.server_window import private_host
+    if target and route["provider"] == "openai-compatible" and private_host(target.get("base_url")):
+        if target.get("default_headers"):
+            route["headers"] = target["default_headers"]
+        if not (target.get("api_key") or target.get("keyless")):
+            route["allow_fetch"] = False
     identity = str((route.get("options") or {}).get("account_fingerprint") or "") if ask is not None else ""
-    evidence, read = _probe_window(drive_root, **{**route, "allow_fetch": False}) if identity else (None, "")
+    evidence, read = _probe_window(drive_root, target=target, **{**route, "allow_fetch": False}) if identity else (None, "")
     if evidence is None or evidence.stale or evidence.source == SOURCE_NONE:  # no usable record of the identity
         route = {**route, "options": ask} if identity else route
-        evidence, read = _probe_window(drive_root, **route)
+        evidence, read = _probe_window(drive_root, target=target, **route)
     read_failed, stated = read == "failed" or evidence.status == STATUS_FAILED, dict(evidence.response_limit or {})
-    if is_known(evidence, require_fresh=True):
+    if is_known(evidence, require_fresh=True):  # with the order a native read was published under: never renumbered
         evidence.server_window = dict(tokens=evidence.window_tokens, kind=evidence.window_kind,
-                                      source=evidence.source, observed_at=evidence.ts)
+                                      source=evidence.source, observed_at=evidence.ts, read_id=evidence.window_read_id,
+                                      instance_id=evidence.window_instance_id, sequence=evidence.window_sequence,
+                                      sequence_route=evidence.window_sequence_route)
     lent = None  # the pin's own record after a failed read: that account's output is read only from its records
     if read_failed and route.get("allow_fetch", True):  # after the server's word: the pool's bound or the pin's record
         pool = _pool_bound(drive_root, evidence, route)
         lent = None if pool else _pinned_record(drive_root, route, identity)
         evidence = pool or lent or evidence
-    ack = _read(drive_root).get("owner_acks", {}).get(evidence.route_fp)
+    ack = stored_window_ack(_read(drive_root), evidence.route_fp, **{
+        key: route[key] for key in ("provider", "base_url", "model", "headers", "options") if key in route})
     options = {**(route.get("options") or {}), **{key: getattr(evidence, key) for key in (
         "source_id", "credential_profile_id", "account_fingerprint") if getattr(evidence, key)}}
     bound = route["provider"] != "claudexor" or all(options.get(key) for key in (
@@ -1234,7 +1461,7 @@ def probe(drive_root: Any, *, ask: Optional[Dict[str, Any]] = None, **route) -> 
             **{key: str(options.get(key) or "") for key in (
                 "source_id", "credential_profile_id", "account_fingerprint")})
     evidence.response_limit = asdict(probe_response_limit(drive_root, evidence, route if lent is None else {
-        **route, "allow_fetch": False}, read_failed=read_failed, read=stated))  # this read's failure is never that account's
+        **route, "allow_fetch": False}, read_failed=read_failed, read=stated, target=target))  # this read's failure is never that account's
     evidence.read = read
     return evidence
 
@@ -1247,7 +1474,8 @@ def window_evidence(evidence: Any, record: Any) -> Tuple[str, str]:
     if limit is None:
         return "unknown", ""
     kind = "pool" if limit.source == "pool" else "live" if (getattr(evidence, "read", "") == "answered"
-                                                            and limit.source in {SOURCE_PROVIDER_METADATA, SOURCE_LOCAL_HEALTH}) else "recorded"
+                                                            and limit.source in {SOURCE_PROVIDER_METADATA, SOURCE_SERVER_METADATA,
+                                                                                    SOURCE_LOCAL_HEALTH}) else "recorded"
     return kind, str(limit.observed_at or "")
 
 
@@ -1277,7 +1505,11 @@ def observe_token_density(request: Any, usage: Optional[Dict[str, Any]], *, driv
         # store is keyed by the requested one, so there is nothing to learn.
         if (normalized.get("claudexor") or {}).get("served_other_model"):
             return
-        real = int(normalized.get("prompt_tokens") or normalized.get("input_tokens") or 0)
+        from ouroboros._usage_response import text_token_counts
+
+        # The ledger's inclusive prompt. An explicit unknown (a native reply whose writes have no total) is no
+        # measurement: its ``input_tokens`` is then only the fresh subtotal, never the window's size or a density.
+        real = text_token_counts(normalized)[0] or 0
         # A cache-inclusive total landing on 2 x cached_tokens (+-1) is a gateway
         # adding the cache read on top of an already inclusive total, not a
         # tokenizer measurement (paid run 2026-09-04: 22 openrouter gemini rows
@@ -1288,7 +1520,8 @@ def observe_token_density(request: Any, usage: Optional[Dict[str, Any]], *, driv
         # uncached == cached +-1 is a coincidence whose loss costs nothing
         # (writes are throttled and five pairs retained); uncached ABOVE cached
         # is ordinary and stays measurable.
-        if gateway_double_counted_cache(real, cached):
+        count_basis = getattr(request, "prompt_count_basis", "prompt")
+        if not count_basis or count_basis == "prompt" and gateway_double_counted_cache(real, cached):
             return
         # The witness MUST calibrate the basis the fit estimator measures on
         # (MAIN_DENSITY_BASIS: bounded image proxy, system counted) — the
@@ -1310,7 +1543,10 @@ def observe_token_density(request: Any, usage: Optional[Dict[str, Any]], *, driv
         main = bool(getattr(physical, "view_kind", ""))
         route = str(getattr(physical, "route_fp", "") or "")
         bound = provider != "claudexor" and bool(getattr(physical, "window_witness_bound", True))
-        if main and bound and route:
+        if getattr(physical, "first_contact_plan", None) and not bound:
+            return  # a moved Chat candidate has no bound route density or window witness
+        if main and bound and route and count_basis == "prompt":
+            # Backend evaluation can include padding beyond the serving window.
             from ouroboros.context_window import record_observation
             record_observation(drive_root_resolver(request.drive_root),
                 getattr(physical, "window_observation_fp", ""), accepted=real, kind="input",

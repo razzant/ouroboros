@@ -13,6 +13,7 @@ import { createModelRolesEditor } from '../modules/model_roles.js';
 import { modelSuggestions } from '../modules/place_sheet.js';
 import { routeModelInputHtml, routeModelSuggestions } from '../modules/route_editor_primitives.js';
 import { mountPair } from './composer_controls_fixture.js';
+import { domDouble } from './dom_double.js';
 
 // The row exactly as the server writes it for LOCAL_MODEL_SOURCE=~/models/qwen3.gguf.
 const LOCAL = { provider_id: 'local', provider: 'Local', source: 'Local', id: 'qwen3.gguf', name: 'qwen3.gguf',
@@ -35,60 +36,10 @@ const isLocal = (text) => /qwen3|local::|\bLocal\b/.test(text);
 /* The editor rendered into a host that keeps each role row's real chooser: the editor binds the field and fills it
    through model_chooser.js as in a page, and focusing the field shows what it offers. */
 function rolesEditor({ settings, slots, options = {}, adopt = (editor, catalog) => editor.adoptCatalog(catalog) }) {
-    const inert = () => new Proxy(function () {}, {
-        get: (target, key) => (key === Symbol.iterator ? function* () {} : key === Symbol.toPrimitive ? () => ''
-            : key === 'then' ? undefined : key in target ? target[key] : inert()),
-        set: (target, key, value) => { target[key] = value; return true; },
-        apply: () => inert(),
-    });
-    const win = { addEventListener() {}, removeEventListener() {} };
-    const lists = new Map();
-    const fields = new Map();  // role row id → its chooser's field
-    const doc = { defaultView: win, addEventListener() {}, removeEventListener() {},
-        body: { appendChild(node) { node.parentElement = doc.body; } },
-        getElementById: (id) => (id === 'roles' ? host : lists.get(id) || inert()) };
-    const field = (rowId, listId) => {
-        const attrs = new Map([['aria-controls', listId]]);
-        const listeners = new Map();
-        // The list and its non-option footer share the chooser's portalled popup.
-        const footer = { hidden: true, innerHTML: '', contains: () => false, addEventListener() {}, removeEventListener() {} };
-        const owner = { querySelector: (selector) => selector === '[data-model-footer]' ? footer : null,
-            appendChild(node) { node.parentElement = owner; } };
-        const popup = { ownerDocument: doc, parentElement: owner, hidden: true, isConnected: false,
-            addEventListener() {}, removeEventListener() {}, contains: (node) => node === list || node === footer };
-        const list = { id: listId, ownerDocument: doc, parentElement: popup, innerHTML: '', closest: () => popup,
-            setAttribute() {}, querySelectorAll: () => [], addEventListener() {}, removeEventListener() {}, contains: () => false };
-        lists.set(listId, list);
-        return { rowId, list, listeners, ownerDocument: doc, value: '', disabled: false, dataset: {}, closest: () => null,
-            getAttribute: (key) => attrs.get(key) ?? null, setAttribute: (key, value) => attrs.set(key, value),
-            removeAttribute: (key) => attrs.delete(key), addEventListener: (type, fn) => listeners.set(type, fn),
-            removeEventListener() {}, focus() {}, dispatchEvent() {} };
-    };
-    const host = new Proxy(function () {}, {
-        get(target, key) {
-            if (key === 'querySelectorAll') return (selector) => (selector === '[data-model-chooser]' ? [...fields.values()] : []);
-            if (key === 'querySelector') return (selector) => {
-                const rowId = /^\[data-model-role="([^"]+)"\]$/.exec(selector)?.[1];
-                if (!rowId) return selector === '[data-global-processing]' ? null : inert();
-                const row = inert();
-                return new Proxy(row, { get: (_row, name) => (name === 'querySelector'
-                    ? (inner) => (inner === '[data-model-role-model]' ? fields.get(rowId) : inert()) : row[name]) });
-            };
-            return key in target ? target[key] : inert();
-        },
-        set(target, key, value) {
-            if (key === 'innerHTML') {
-                // A new paint replaces the rows: each row's field is the one its markup names.
-                fields.clear();
-                for (const [, rowId, rest] of String(value).matchAll(/data-model-role="([^"]+)"([\s\S]*?)(?=data-model-role="|$)/g)) {
-                    const listId = /aria-controls="([^"]+)"/.exec(rest)?.[1];
-                    if (listId) fields.set(rowId, field(rowId, listId));
-                }
-            }
-            target[key] = value;
-            return true;
-        },
-    });
+    const { doc } = domDouble({ parseHtml: true });
+    const host = doc.createElement('div');
+    host.id = 'roles';
+    doc.body.appendChild(host);
     const editor = createModelRolesEditor({ hostId: 'roles', doc: () => doc, store: { snapshot: {}, accountsKnown: false },
         // The source-scoped read answers as the server does: that subscription's own models, nothing else.
         catalogFetch: async () => ({ items: CATALOG.items.filter((item) => item.source_id === 'codex'), model_sources: CATALOG.model_sources }),
@@ -101,9 +52,14 @@ function rolesEditor({ settings, slots, options = {}, adopt = (editor, catalog) 
         async offered() {
             await new Promise((resolve) => setImmediate(resolve));
             const out = {};
-            for (const [rowId, made] of fields) {
-                made.listeners.get('focus')();
-                out[rowId] = [...made.list.innerHTML.matchAll(/data-model-value="([^"]*)" aria-selected="false">([^<]*)</g)].map(([, value, label]) => [value, label]);
+            for (const row of host.querySelectorAll('[data-model-role]')) {
+                const field = row.querySelector('[data-model-role-model]');
+                field.value = '';  // Show every suggestion, including any Local row this source leaked.
+                field.emit('focus');
+                const list = doc.getElementById(field.getAttribute('aria-controls'));
+                out[row.dataset.modelRole] = [...list.querySelectorAll('[role="option"]')]
+                    .map(option => [option.dataset.modelValue, option.textContent]);
+                field.emit('blur');
             }
             editor.destroy();
             return out;
@@ -172,19 +128,20 @@ test('the Model capsule alone offers it, as the artifact with use_local and neve
     const index = buildModelIndex({ catalog: CATALOG });
     assert.deepEqual(index.sources.map((source) => source.id), ['subscription:codex', 'openrouter', 'openai', 'openai-compatible', 'local']);
     assert.deepEqual(searchModels(index, 'qwen').map((row) => row.route), [{ model: 'qwen3.gguf', use_local: true }]);
-    // And through the capsule itself: Search, the Local source, the row, the save.
+    // And through the capsule itself: its sheet, All sources, the Local source, the row, the save.
     const store = createModelCatalogStore({ readCatalog: async () => CATALOG, readPreferences: async () => ({}) });
     const m = mountPair({ projectId: 'p7', chatId: 7, model: { store } });
     m.controls.syncState({ main_route: { model: 'claudexor::codex=gpt-6-astra', use_local: false }, projects: [{ id: 'p7', model_choice: { kind: 'main' } }] });
     await m.press(m.modelHead);
     await new Promise((resolve) => setImmediate(resolve));
-    m.controls.model.startSearch();
-    const list = m.doc.body.children.find((node) => node.classList.contains('chat-model-list'));
+    const list = m.doc.body.children.find((node) => node.classList.contains('model-sheet')).querySelector('.model-sheet-list');
     const row = (key) => list.querySelectorAll('.chat-model-row').find((node) => node.dataset.row === key);
+    const press = (key) => m.fire(list, 'click', { target: { closest: (selector) => (selector === '.chat-model-row' ? row(key) : null) } });
+    await press('sources');
     assert.match(list.innerHTML, /data-row="source:local"[^>]*>.*?Local<\/span><span class="chat-model-row-facts" data-i18n-skip>1 model · on this computer</);
-    await m.fire(list, 'click', { target: { closest: () => row('source:local') } });
+    await press('source:local');
     assert.match(list.innerHTML, /data-row="local\|qwen3\.gguf"[^>]*>.*?qwen3\.gguf<\/span><span class="chat-model-row-facts" data-i18n-skip>33K · Local · on this computer</);
-    await m.fire(list, 'click', { target: { closest: () => row('local|qwen3.gguf') } });
+    await press('local|qwen3.gguf');
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual(m.posts.at(-1), ['/api/owner/chat-model', { kind: 'model', model: 'qwen3.gguf', use_local: true, project_id: 'p7' }]);
     m.controls.destroy();

@@ -8,12 +8,14 @@ import { wakeFactWord } from '../modules/consciousness_words.js';
 import { mountPlaceHistory, capturedWindowNote, historySpeaker, historyFactWords, placeHistoryState, placeRoomsHtml, shownTime } from '../modules/place_history.js';
 import { openPlaceSheet } from '../modules/place_sheet.js';
 import { mountConnectorPlaces } from '../modules/connector_places.js';
-import { PREVIEW_KEY } from '../modules/chat_preview.js';
+import { previewEntryKey, PREVIEW_KEY } from '../modules/chat_preview.js';
+import { memoryStorage, PREVIEW_SCOPE } from './chat_dom_fixture.js';
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const deferred = () => { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; };
 const unsafeText = '<img src="x" onerror="bad()"> & "hello"';
 const rawPlace = (id = 'one') => ({ place_id: id, connector: 'telegram-user-session', label: unsafeText, account_id: `account-${id}`, state: 'active' });
 const place = normalizePlace(rawPlace());
+const called = (fields = {}) => normalizePlace({ ...rawPlace(), wakes: [{ fact: 'mention', author: 'owner' }], ...fields });
 const room = { room_chat_id: 5_000_000_123, address: unsafeText, unanswered_count: null, label: null, last_at: '', conversation_id: '', thread_id: '' };
 const coverage = { discovery: 'arrivals', importing: false, gaps: false };
 const index = (rooms = [room]) => ({ place_id: place.id, rooms, coverage });
@@ -60,15 +62,31 @@ function mount(f, options = {}, currentPlace = place) {
     return reader;
 }
 
-test('the conversation\'s state card says a place only hears while consciousness is off; Paused keeps its words', () => {
-    // Owner 06.11: Off left 28 places hearing while every card still said it «hears, wakes, speaks and acts here».
-    const off = (state) => placeHistoryState(normalizePlace({ ...rawPlace(), state, only_hears: true }));
-    assert.equal(off('active'), 'Active, consciousness off: it only hears here.');
-    assert.equal(off('silent'), 'Silent, consciousness off: it only hears here.');
-    assert.equal(off('paused'), 'Paused now: it does not wake or act here; what the connector still reports is saved.');
-    assert.equal(placeHistoryState(place), 'Active now: it hears, wakes, speaks and acts here.');
-    assert.equal(placeHistoryState(normalizePlace({ ...rawPlace(), state: 'silent' })),
+test('the conversation\'s state card says why a place is quiet in the host\'s words; Paused keeps its words', () => {
+    // Owner 06.11: Off left 28 places hearing while every card still said it «hears, wakes, speaks and acts here»;
+    // owner 15.11 (5A): the same one cause the row and the sheet say.
+    const note = 'Consciousness is off: it only hears here, and nothing here wakes it until you turn it on.';
+    const quiet = { cause: 'off', word: 'Hears only · consciousness off', note, door: 'consciousness' };
+    const off = (state, extra = { quiet }) => placeHistoryState(normalizePlace({ ...rawPlace(), state, ...extra }));
+    assert.equal(off('active'), note);
+    assert.equal(off('silent'), note);
+    assert.equal(off('paused', {}), 'Paused now: it does not wake or act here; what the connector still reports is saved.');
+    assert.equal(placeHistoryState(called()), 'Active now: it hears, wakes, speaks and acts here.');
+    assert.equal(placeHistoryState(called({ state: 'silent' })),
         'Silent now: it still hears and wakes here; what it would say or change here is held.');
+});
+
+test('with no wake kind checked the state card says that setting; Paused and Off keep their own words', () => {
+    // An empty list read «hears, wakes, speaks and acts here». The card now promises neither a wake nor silence: no
+    // event starts a new conversation at once, and an ongoing one can still wake its author.
+    const none = (fields = {}) => placeHistoryState(normalizePlace({ ...rawPlace(), wakes: [], ...fields }));
+    assert.equal(none(), 'Active now, no wake kinds checked: it hears, speaks and acts here; an ongoing conversation can still wake it.');
+    assert.equal(none({ state: 'silent' }),
+        'Silent now, no wake kinds checked: it hears here, and an ongoing conversation can still wake it; what it would say or change here is held.');
+    assert.equal(none({ state: 'paused' }), 'Paused now: it does not wake or act here; what the connector still reports is saved.');
+    assert.equal(none({ quiet: { cause: 'off', word: 'Hears only · consciousness off', note: 'Consciousness is off: it only hears here, and nothing here wakes it until you turn it on.', door: 'consciousness' } }), 'Consciousness is off: it only hears here, and nothing here wakes it until you turn it on.');
+    assert.equal(placeHistoryState(called({ wakes: [{ fact: 'from_bot', author: 'owner' }] })), 'Active now: it hears, wakes, speaks and acts here.',
+        'a bot check alone is a checked kind');
 });
 
 test('role-first names and facts never infer delivery or exact wake', () => {
@@ -80,6 +98,19 @@ test('role-first names and facts never infer delivery or exact wake', () => {
     assert.deepEqual(historyFactWords({place_history: {attention: {decision:'heard', reason:'own_account'}}}), ['Heard; written by the account it sends as']);
     assert.deepEqual(historyFactWords({place_history: {attention: {decision:'heard', reason:'conversation_work', recipient:'work-7'}}}), ['Passed to work work-7']);
     assert.deepEqual(historyFactWords({place_history: {attention: {decision:'heard', reason:'conversation_work'}}}), ['Passed to work in this conversation']);
+});
+
+test('a recorded program keeps its name and shows a Program fact', async (t) => {
+    const f = fixture(t);
+    const program = { ...row('program', 'The weekly report is ready.'), sender_label: 'Calendar & Reports',
+        place_history: { kind: 'message', actor_origin: 'machine', owner_confirmed: false } };
+    const reader = mount(f, { readHistory: async () => page([program]) }); await tick();
+    const message = f.q('.place-convo-row');
+    assert.equal(message.className, 'place-convo-row is-participant');
+    assert.equal(message.querySelector('.place-convo-who').textContent, 'Calendar & Reports');
+    assert.equal(message.querySelector('.place-convo-fact').textContent, 'Program');
+    assert.equal(message.querySelector('.place-convo-text').textContent, program.text);
+    reader.close();
 });
 
 test('a retained row without new fields renders byte for byte as on e3bd98c20', async (t) => {
@@ -126,6 +157,59 @@ test('a reaction row reads as its fact, never as an empty or spoken message', as
     assert.ok(rows[0].querySelector('.place-convo-who').textContent.includes('Anonymous reactions'));
     assert.ok(rows[0].querySelector('.place-convo-meta').textContent.includes('Heard as context'));
     assert.equal(rows[1].querySelector('.chat-markdown'), null, 'no markdown body is mounted for a receipt');
+    reader.close();
+});
+
+test('a change or content without words reads as its fact beside the row, never as an empty or spoken message', async (t) => {
+    const f = fixture(t);
+    const change = (description) => ({ kind: 'state_change', description });
+    const reader = mount(f, { readHistory: async () => page([
+        { ...row('requested', ''), sender_label: 'Maya', place_history: { kind: 'message', non_text: [change('review requested from lantern-bot')] } },
+        { ...row('unknown', ''), sender_label: '', place_history: { kind: 'message', attention: { decision: 'heard', reason: 'change_actor_unknown' },
+            non_text: [change(unsafeText)] } },
+        { ...row('edited', 'The revised words.'), sender_label: 'Maya', place_history: { kind: 'message', non_text: [change('edited by Maya')] } },
+        { ...row('sticker', ''), sender_label: 'Maya', place_history: { kind: 'message',
+            non_text: [{ kind: 'sticker', description: 'sticker from the set "Cats"' }, { kind: 'poll', description: ' poll "Lunch?": Pizza; Sushi ' }] } },
+        { ...row('malformed', ''), sender_label: 'Maya', place_history: { kind: 'message',
+            non_text: [{ kind: 'state_change' }, { description: 'no kind' }, 'words', null, change('   ')] } },
+        { ...row('scalar', ''), sender_label: 'Maya', place_history: { kind: 'message', non_text: 'review requested' } },
+    ]) });
+    await tick();
+    const rows = [...f.doc.body.querySelectorAll('.place-convo-row')];
+    assert.deepEqual(rows.map((node) => [...node.querySelectorAll('.place-convo-nontext')].map((line) => line.textContent)), [
+        ['Change: review requested from lantern-bot'], [`Change: ${unsafeText}`], ['Change: edited by Maya'],
+        ['Without words: sticker from the set "Cats"', 'Without words: poll "Lunch?": Pizza; Sushi'], [], []]);
+    // No body where the row has no words of its own; words beside a change stay speech; what is not this fact changes nothing.
+    assert.deepEqual(rows.map((node) => node.querySelector('.place-convo-text')?.textContent), [undefined, undefined, 'The revised words.', undefined, '', '']);
+    assert.equal(rows[1].querySelector('.place-convo-nontext').querySelector('[data-i18n-authored]').textContent, unsafeText, 'the description is text');
+    assert.equal(f.q('img'), null);
+    // The author nobody recorded is said as a gap in host words, never as a participant; a recorded one stays authored.
+    assert.equal(rows[1].querySelector('.place-convo-who').textContent, 'Author not recorded');
+    assert.equal(rows[1].querySelector('.place-convo-who').hasAttribute('data-i18n-authored'), false);
+    assert.equal(rows[0].querySelector('.place-convo-who').hasAttribute('data-i18n-authored'), true);
+    assert.ok(rows[1].querySelector('.place-convo-meta').textContent.includes('Heard as background; who made this change is unknown'));
+    assert.equal(f.q('[data-history-status]').textContent, '', 'rows of facts alone are stored messages');
+    reader.close();
+});
+
+test('only the prefix of a wordless fact translates; a row no one named says so in the reader\'s language', async (t) => {
+    const f = fixture(t);
+    setMissTransport(() => Promise.resolve(null));
+    applyPayload({ language: 'fr', english: false, entries: {
+        'code:places.history.change': { text: 'Changement :' }, 'code:places.history.non_text': { text: 'Sans mots :' },
+        'code:places.author_unknown': { text: 'Auteur non enregistré' }, Settings: { text: 'Réglages' },
+    } });
+    t.after(() => applyPayload({ language: '', english: true, entries: {} }));
+    const reader = mount(f, { readHistory: async () => page([
+        { ...row('change', ''), sender_label: '', sender_session_id: '', place_history: { kind: 'message', non_text: [{ kind: 'state_change', description: 'Settings' }] } },
+        { ...row('poll', ''), sender_label: 'Settings', place_history: { kind: 'message', non_text: [{ kind: 'poll', description: 'Settings' }] } },
+    ]) });
+    await tick();
+    createTranslator({ skipRoots: '[data-i18n-authored]', userContent: '', excludeSelector: '' }).applyTo(f.doc.body);
+    const rows = [...f.doc.body.querySelectorAll('.place-convo-row')];
+    assert.deepEqual(rows.map((node) => node.querySelector('.place-convo-nontext').textContent), ['Changement : Settings', 'Sans mots : Settings']);
+    assert.equal(rows[0].querySelector('.place-convo-who').textContent, 'Auteur non enregistré');
+    assert.equal(rows[1].querySelector('.place-convo-who').textContent, 'Settings', 'a recorded name is never translated');
     reader.close();
 });
 
@@ -412,9 +496,9 @@ const viewChanged = () => Object.assign(new Error('history_view_changed'), { sta
 const shownTexts = (f) => [...f.q('[data-history-messages]').children].map((node) => node.querySelector('.chat-markdown').textContent);
 
 test('a changed view rereads the newest page and replaces the shown ranges only once it arrives', async (t) => {
-    const f = fixture(t); const requests = []; const fresh = deferred(); let busyOnce = true;
-    const reader = mount(f, { readHistory: async ({ cursor }) => {
-        requests.push(cursor);
+    const f = fixture(t); const requests = []; const fresh = deferred(); let busyOnce = true; const told = [];
+    const reader = mount(f, { readHistory: async ({ cursor, tags }) => {
+        requests.push(cursor); told.push(tags);
         if (requests.length === 1) return page([row('live', 'newest live')], 'stored-order');
         if (cursor === 'stored-order') throw viewChanged();  // the room's first import changed its view
         if (busyOnce) { busyOnce = false; throw new Error('Saved history is busy.'); }
@@ -434,13 +518,18 @@ test('a changed view rereads the newest page and replaces the shown ranges only 
     assert.equal(f.q('[data-history-retry]').hidden, true);
     assert.equal(f.doc.activeElement, f.q('[data-history-older]'), 'focus stays in the reader');
     f.q('[data-history-older]').click(); await tick();
-    assert.equal(requests.at(-1), 'time-order'); reader.close();
+    assert.equal(requests.at(-1), 'time-order');
+    // Each read says why, which the server counts: the same vocabulary as a room's reads.
+    assert.deepEqual(told, [{ reason: 'open', mode: 'newest' }, { reason: 'navigate', mode: 'older' },
+        { reason: 'navigate', mode: 'newest', decision: 'view_changed' }, { reason: 'retry', mode: 'newest' },
+        { reason: 'navigate', mode: 'older' }]);
+    reader.close();
 });
 
 test('a changed view met by Retry this range replaces the chain too; closing ignores the late fresh page', async (t) => {
-    const f = fixture(t); const requests = []; const fresh = deferred(); let signal;
-    const reader = mount(f, { readHistory: async ({ cursor, signal: aborted }) => {
-        requests.push(cursor);
+    const f = fixture(t); const requests = []; const fresh = deferred(); let signal; const told = [];
+    const reader = mount(f, { readHistory: async ({ cursor, signal: aborted, tags }) => {
+        requests.push(cursor); told.push(tags);
         if (requests.length === 1) return { ...page([row('live', 'newest live')], 'older'), page_cursor: 'same-page', window: { complete: false, truncated_by: ['chat_malformed_jsonl'] } };
         if (cursor === 'same-page') throw viewChanged();
         signal = aborted; return fresh.promise;
@@ -448,6 +537,7 @@ test('a changed view met by Retry this range replaces the chain too; closing ign
     await tick();
     f.q('[data-history-range]').click(); await tick(); await tick();
     assert.deepEqual(requests, [null, 'same-page', null]);
+    assert.deepEqual(told.slice(1), [{ reason: 'retry', mode: 'page' }, { reason: 'retry', mode: 'newest', decision: 'view_changed' }]);
     reader.close(); assert.equal(signal.aborted, true);
     fresh.resolve(page([row('late', 'late answer')])); await tick();
     assert.equal(f.q('.place-convo'), null);
@@ -466,9 +556,9 @@ test('a time outside the current year names its year, in rows and in the room li
 });
 
 test('the start is the record saved when it was read; Refresh history reads the newest page again', async (t) => {
-    const f = fixture(t); const requests = [];
-    const reader = mount(f, { readHistory: async ({ cursor }) => {
-        requests.push(cursor);
+    const f = fixture(t); const requests = []; const told = [];
+    const reader = mount(f, { readHistory: async ({ cursor, tags }) => {
+        requests.push(cursor); told.push(tags);
         if (requests.length === 1) return page([row('b', 'newest')], 'older');
         if (cursor === 'older') return page([row('a', 'oldest as read')]);
         return page([row('z', 'imported since'), row('b', 'newest')], 'after-import');
@@ -481,6 +571,7 @@ test('the start is the record saved when it was read; Refresh history reads the 
     assert.equal(f.q('[data-history-refresh]').disabled, true, 'one read at a time');
     await tick();
     assert.deepEqual(requests, [null, 'older', null]);
+    assert.deepEqual(told.at(-1), { reason: 'refresh', mode: 'newest' });
     assert.deepEqual(shownTexts(f), ['imported since', 'newest']);
     assert.match(f.q('[data-history-coverage]').textContent, /Earlier saved records are available\./);
     assert.equal(f.q('[data-history-refresh]').disabled, false); reader.close();
@@ -502,23 +593,69 @@ test('a row shows the send time its arrival recorded; the title keeps when it wa
 
 test('a current refused read takes the saved conversation text; a failed one, or one the closed sheet left, does not', async (t) => {
     // The Place sheet reads history outside any room (chat_preview.js previewsRefused): the session's refusal is the same.
-    const f = fixture(t), values = new Map(), prior = globalThis.localStorage;
-    globalThis.localStorage = { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => values.set(key, String(value)),
-        removeItem: (key) => values.delete(key) };
+    const f = fixture(t), prior = globalThis.localStorage, storage = memoryStorage(), { values } = storage;
+    globalThis.localStorage = storage;
     t.after(() => { globalThis.localStorage = prior; });
-    const seed = () => values.set(PREVIEW_KEY, '{"v":2,"rooms":[]}');
+    const room = previewEntryKey(PREVIEW_SCOPE, [1, '']);
+    const seed = () => { values.set(PREVIEW_KEY, '{"v":3}'); values.set(room, '{"read":1,"rows":[]}'); };
     const failing = (status) => async () => { throw Object.assign(new Error('Authentication required.'), { status }); };
     seed();
     let reader = mount(f, { readHistory: failing(500) }); await tick();
-    assert.equal(values.has(PREVIEW_KEY), true, 'a failed read is no statement about the session');
+    assert.equal(values.has(room), true, 'a failed read is no statement about the session');
     reader.close();
     reader = mount(f, { readHistory: failing(401) }); await tick();
-    assert.equal(values.has(PREVIEW_KEY), false, 'a current refusal takes it at once');
+    assert.deepEqual([...values.keys()], [], 'a current refusal takes the record and every entry at once');
     reader.close();
     seed();
     const pending = deferred();
     reader = mount(f, { readHistory: () => pending.promise.then(failing(403)) });
     f.q('[data-history-back]').click(); reader.close();
     pending.resolve(); await tick(); await tick();
-    assert.equal(values.has(PREVIEW_KEY), true, 'a read the closed sheet abandoned decides nothing');
+    assert.equal(values.has(room), true, 'a read the closed sheet abandoned decides nothing');
+});
+
+test('a room opened for a work a letter started reads that work\'s own rows; any other room stays its speech only', async (t) => {
+    // The receiving side of a linked Ouroboros: the work's room holds its answer and summary, which carry no place facts
+    // (they are the work's, not the place's speech). Opened from that work's record, they read under one line naming it.
+    const f = fixture(t);
+    const answer = { history_id: 'chat:a', role: 'assistant', text: 'It failed on a space in %TEMP%.', task_id: 'letter-1' };
+    const summary = { history_id: 'chat:s', role: 'system', text: 'Done. Root task letter-1.', task_id: 'letter-1' };
+    const other = { history_id: 'chat:o', role: 'assistant', text: 'Another work\'s answer.', task_id: 'letter-2' };
+    const progress = { history_id: 'progress:p', role: 'assistant', text: 'still working', task_id: 'letter-1', is_progress: true };
+    const host = f.doc.createElement('div'); f.doc.body.append(host);
+    const work = { taskId: 'letter-1', title: 'Installer test', from: 'Mac', status: 'completed' };
+    const reader = mountPlaceHistory(host, place, { ...room, work }, { onBack: () => reader.close(),
+        readHistory: async () => page([answer, summary, other, progress]) });
+    await tick();
+    const rows = [...host.querySelectorAll('.place-convo-row')];
+    assert.deepEqual(rows.map((node) => node.querySelector('.place-convo-text').textContent), [answer.text, summary.text]);
+    assert.deepEqual(rows.map((node) => node.querySelector('.place-convo-who').textContent), ['Ouroboros', 'System']);
+    const line = host.querySelector('[data-history-work]');
+    assert.equal(line.hidden, false);
+    assert.equal(line.textContent, 'Work from Mac: Installer test');
+    reader.close();
+    const plain = f.doc.createElement('div'); f.doc.body.append(plain);
+    const ordinary = mountPlaceHistory(plain, place, room, { onBack: () => ordinary.close(),
+        readHistory: async () => page([answer, summary, row('m', 'An ordinary message.')]) });
+    await tick();
+    assert.deepEqual([...plain.querySelectorAll('.place-convo-text')].map((node) => node.textContent), ['An ordinary message.'],
+        'without a named work a room reads its speech only, as before');
+    assert.equal(plain.querySelector('[data-history-work]').hidden, true);
+    ordinary.close();
+});
+
+test('a work\'s door opens its room as its record names it, though the arrival index lists none; Back finds that index as it is', async (t) => {
+    const f = fixture(t);
+    const answer = { history_id: 'chat:a', role: 'assistant', text: 'It failed on a space in %TEMP%.', task_id: 'letter-1' };
+    f.reply(() => page([answer]));
+    const work = { taskId: 'letter-1', title: 'Installer test', from: 'Mac', status: 'completed' };
+    const sheet = openPlaceSheet(place, { readRooms: async () => index([]), openRoom: { room_chat_id: 3381, work } });
+    t.after(() => sheet.close());
+    await tick(); await tick();
+    assert.equal(f.q('[data-history-work]').textContent, 'Work from Mac: Installer test');
+    assert.equal(f.q('.place-convo-text').textContent, answer.text);
+    assert.ok(f.requests.some(({ url }) => url.includes('chat_id=3381')), 'the history of the room the record names');
+    f.q('[data-history-back]').click(); await tick();
+    assert.match(f.doc.body.textContent, /No saved conversation found in this index\./, 'the index still says only what it found');
+    assert.equal(f.q('[data-place-room="3381"]'), null, 'no room is added to the index for it');
 });

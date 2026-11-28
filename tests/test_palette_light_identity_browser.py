@@ -104,16 +104,19 @@ LIGHT = {
         "backgroundImage": "linear-gradient(rgba(232, 121, 249, 0.08), rgba(232, 121, 249, 0.08)), none",
         "boxShadow": REST,
         "opacity": "1"},
+    # Send is the question's primary action: the strong crimson, solid with white ink in either theme (the approved
+    # shell, PR #3369; docs/DESIGN.md "strong for where you are and for the primary action").
     "Send": {
-        "color": "rgb(181, 43, 59)",
-        "backgroundColor": "rgba(201, 53, 69, 0.1)",
+        "color": "rgb(255, 255, 255)",
+        "backgroundColor": "rgb(211, 45, 67)",
         "boxShadow": REST,
         "opacity": "1"},
     "answer frame": {"backgroundColor": "rgba(32, 35, 43, 0.03)", "borderTopColor": "rgba(32, 35, 43, 0.08)"},
     "chosen answer": {
         "color": "rgb(23, 107, 73)",
         "backgroundColor": "rgba(34, 197, 94, 0.14)",
-        "boxShadow": "none",
+        # Flat on white, yet one transparent shadow layer a quote's ring can join (ui.css, #3971): never elevated.
+        "boxShadow": "rgba(0, 0, 0, 0) 0px 0px 0px 0px",
         "opacity": "1"},
     "chosen detail": {"color": "rgb(85, 93, 105)"},
     "chosen recommendation": {"color": "rgb(23, 107, 73)"},

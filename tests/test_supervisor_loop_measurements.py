@@ -78,9 +78,7 @@ def _live_liveness(phase: str = "maintenance") -> list:
     from ouroboros import server_liveness
 
     liveness = [time.monotonic(), {}, time.thread_time(), None]
-    server_liveness.observe_worker_event_lag(liveness, {
-        "type": "task_heartbeat", "task_id": "t-1", "ts": _iso_ago(4.0),
-    })
+    server_liveness.observe_worker_event_lag(liveness, 4.0)  # an event that waited 4 s in the bus
     liveness[1] = server_liveness.loop_phase_facts(liveness, phase)
     return liveness
 
@@ -169,19 +167,25 @@ def test_a_healthy_loop_journals_neither_row(monkeypatch, journal):
     assert journal == []
 
 
-def test_an_event_without_a_worker_stamp_never_produces_a_lag(monkeypatch):
-    """Events carry the worker's own ``ts``; an unstamped one is skipped, not invented."""
-    from ouroboros import server_liveness
+def test_the_lag_is_the_buss_own_wait_never_a_producers_stamp(monkeypatch):
+    """An event a worker stamped long ago but the bus took in just now waited only that long: the lag is the bus's
+    own put-to-take wait (``drain``) plus the pass's batch wait; a bus without put stamps measures none."""
+    import queue
 
+    from ouroboros import server_liveness
+    from supervisor.event_observation import ObservedEventQueue
+
+    monkeypatch.setattr("supervisor.events.dispatch_event", lambda _evt, _ctx: None)
     liveness = [time.monotonic(), {}, time.thread_time(), None]
-    for unstamped in ({"type": "task_message_injected"}, {"type": "x", "ts": ""},
-                      {"type": "x", "ts": "not-a-timestamp"}, {"type": "x", "ts": None}):
-        server_liveness.observe_worker_event_lag(liveness, unstamped)
+    plain = queue.Queue()
+    plain.put({"type": "task_heartbeat", "task_id": "t-1", "ts": _iso_ago(600.0)})
+    server_liveness.drain_worker_events(plain, None, liveness, on_restart=lambda *_a: None)
     assert "max_event_lag_sec" not in server_liveness.loop_phase_facts(liveness, "maintenance")
-    # The other direction: a worker-stamped event IS measured.
-    server_liveness.observe_worker_event_lag(liveness, {"type": "task_heartbeat", "ts": _iso_ago(7.0)})
-    facts = server_liveness.loop_phase_facts(liveness, "maintenance")
-    assert facts["max_event_lag_sec"] == pytest.approx(7.0, abs=2.0)
+    bus = ObservedEventQueue()
+    bus.put({"type": "task_heartbeat", "task_id": "t-1", "ts": _iso_ago(600.0)})
+    time.sleep(0.2)  # its real wait in the bus
+    server_liveness.drain_worker_events(bus, None, liveness, on_restart=lambda *_a: None)
+    assert 0.2 <= server_liveness.loop_phase_facts(liveness, "maintenance")["max_event_lag_sec"] < 60
 
 
 def test_the_drain_maximum_is_scoped_to_one_tick(monkeypatch):
@@ -189,7 +193,7 @@ def test_the_drain_maximum_is_scoped_to_one_tick(monkeypatch):
     from ouroboros import server_liveness
 
     liveness = [time.monotonic(), {}, time.thread_time(), None]
-    server_liveness.observe_worker_event_lag(liveness, {"type": "task_heartbeat", "ts": _iso_ago(5.0)})
+    server_liveness.observe_worker_event_lag(liveness, 5.0)
     opening = server_liveness.loop_phase_facts(liveness, "events", new_tick=True)
     assert opening["max_event_lag_sec"] == pytest.approx(5.0, abs=2.0)
     assert "max_event_lag_sec" not in server_liveness.loop_phase_facts(liveness, "maintenance")
@@ -235,10 +239,8 @@ def test_the_loop_publishes_one_monotonic_stamp_per_tick_phase():
     helper = inspect.getsource(server_liveness.run_startup_phase)
     assert re.findall(r'loop_phase_facts\(liveness, (\w+|"\w+")\), time\.(\w+)\(\)', helper) == [
         ("phase", "monotonic"), ('"startup"', "monotonic")], helper
-    # The bounded drain receives the loop's own liveness list and observes the lag itself.
-
+    # The bounded drain receives the loop's own liveness list; what it observes there is the lag test's.
     assert re.search(r"drain_worker_events\(\s*get_event_q\(\), _event_ctx, _loop_liveness,", source), source
-    assert "observe_worker_event_lag(liveness, evt)" in inspect.getsource(server_liveness.drain_worker_events)
 
 
 def _run_custody_tick(monkeypatch, *, failing_step=None):
@@ -282,10 +284,10 @@ def _run_custody_tick(monkeypatch, *, failing_step=None):
     sm._periodic_supervisor_maintenance([0.0], [time.time()])
     for thread in threads:
         thread.join(5)
-    # A process's first pass also reserves its one maintenance child, whose thread may spawn
-    # a due job's process; a slow runner is still inside it at teardown. Join it here, as its owner.
-    if maintenance_child._thread is not None:
-        maintenance_child._thread.join(60)
+    # A process's first pass reserves each owed lane. Join both lane threads at teardown.
+    for lane in maintenance_child._lanes:
+        if lane._thread is not None:
+            lane._thread.join(60)
     assert all(not thread.is_alive() for thread in threads)
 
 
@@ -501,9 +503,10 @@ def test_a_stamp_names_the_interval_its_cpu_covers():
 def test_the_watchdog_watches_startup_and_every_generation_exit_stops_it():
     """Source pin: the watchdog starts BEFORE the init block, so a hung recovery,
     worktree prune or worker spawn is a journaled "startup" stall with its stack
-    instead of a silent wedge behind ``_supervisor_ready``; and BOTH generation
-    exits — the init-failure return and the loop exit — set the per-generation
-    stop token, so no watchdog outlives the liveness list it reads."""
+    instead of a silent wedge behind ``_supervisor_ready``; and all THREE generation
+    exits — a Stop before init (its behaviour: test_boot_readiness), the init-failure
+    return and the loop exit — set the per-generation stop token, so no watchdog
+    outlives the liveness list it reads."""
     import server
 
     source = inspect.getsource(server._run_supervisor)
@@ -511,7 +514,10 @@ def test_the_watchdog_watches_startup_and_every_generation_exit_stops_it():
     assert start < source.index("migrate_from_journal("), "the watchdog must start before init"
     assert source.index("\n    try:\n", source.index("prior_worker_pids:")) < start, "watchdog setup must use the init failure rail"
     assert source.index('loop_phase_facts(_loop_liveness, "startup", new_tick=True)') < start
-    assert source.count("_watchdog_stop.set()") == 2, "init-failure exit and loop exit"
+    assert source.count("_watchdog_stop.set()") == 3, "Stop-before-init exit, init-failure exit and loop exit"
+    stopped = source.index("server_boot.wait_event_queue(")
+    assert start < stopped, "a Stop before init comes after the watchdog started"
+    assert source.index("_watchdog_stop.set()", stopped) < source.index("\n            return\n", stopped)
     failure = source.index('_supervisor_error = f"Supervisor init failed: {exc}"')
     assert source.index("_watchdog_stop.set()", failure) < source.index("\n        return\n", failure)
 
@@ -770,10 +776,21 @@ def test_a_recurring_step_failure_backs_off_to_powers_of_two_and_reports_recover
     assert all(r.exc_info for r in caplog.records if "failure" in r.getMessage() and "recovered" not in r.getMessage())
 
 
+def _rows_written(sm) -> None:
+    """The stall rows are captured on the tick and written by the display-projection pass that tick starts:
+    wait for that pass, then for the next tick's, which writes what a pass that ended meanwhile queued."""
+    from ouroboros import display_projections
+
+    _wait_until(lambda: not display_projections.LATCH.locked())
+    sm._periodic_supervisor_maintenance([time.time()], [time.time()])
+    _wait_until(lambda: not display_projections.LATCH.locked() and not sm._DUTIES)
+
+
 def test_a_due_cadence_finding_its_latch_held_journals_the_duty_stall_with_its_stack(monkeypatch, journal):
     """An off-loop pass that outlives its own cadence is a host duty stall: the next due tick
-    journals it once with the pass thread's stack (its threshold is the pass's cadence, never
-    the loop deadline), and the pass's end journals the closing row."""
+    captures it once with the pass thread's stack (its threshold is the pass's cadence, never
+    the loop deadline) and the display-projection pass writes it; the pass's end queues the
+    closing row behind it."""
     import ouroboros.server_maintenance as sm
     from ouroboros import update_generation_facts
 
@@ -799,11 +816,12 @@ def test_a_due_cadence_finding_its_latch_held_journals_the_duty_stall_with_its_s
         assert not journal and not observed, "...but the pass has not run a cadence yet: a due tick alone is no stall"
         sm._DUTIES[id(sm._CUSTODY_SWEEP_LOCK)]["since"] -= 601  # now it has outlived its cadence
         sm._periodic_supervisor_maintenance(last_custody, last_reconcile)
+        assert observed == ["custody-maintenance"], "counted at detection, on the tick"
         sm._periodic_supervisor_maintenance(last_custody, last_reconcile)  # journaled once, not per tick
     finally:
         release.set()
         _wait_until(lambda: not sm._CUSTODY_SWEEP_LOCK.locked())
-        _wait_until(lambda: any(row["type"] == "host_duty_stall_end" for _p, row in journal))
+        _rows_written(sm)
     kinds = [row["type"] for _p, row in journal]
     assert kinds == ["host_duty_stall", "host_duty_stall_end"], kinds
     stall = journal[0][1]
@@ -840,12 +858,14 @@ def test_a_reconcile_pass_just_started_after_an_old_end_stamp_is_not_a_stall(mon
         assert not journal, journal
         sm._DUTIES[id(sm._RECONCILE_SWEEP_LOCK)]["since"] -= 301
         sm._periodic_supervisor_maintenance(last_custody, last_reconcile)
+        _wait_until(lambda: journal)
         assert [row["type"] for _p, row in journal] == ["host_duty_stall"]
         assert journal[0][1]["duty"] == "reconcile-maintenance" and journal[0][1]["running_sec"] >= 300
     finally:
         release.set()
         _wait_until(lambda: not sm._RECONCILE_SWEEP_LOCK.locked())
-        _wait_until(lambda: any(row["type"] == "host_duty_stall_end" for _p, row in journal))
+        _rows_written(sm)
+    assert [row["type"] for _p, row in journal] == ["host_duty_stall", "host_duty_stall_end"]
 
 
 def test_a_finished_pass_never_drops_the_duty_its_successor_registered(monkeypatch, journal):
@@ -888,10 +908,12 @@ def test_a_finished_pass_never_drops_the_duty_its_successor_registered(monkeypat
         successor["since"] -= 601
         last_custody[0] = 0.0
         sm._periodic_supervisor_maintenance(last_custody, last_reconcile)
+        _wait_until(lambda: journal)
         assert [row["type"] for _p, row in journal] == ["host_duty_stall"]
     finally:
         first_may_return.set()
         second_release.set()
         _wait_until(lambda: not sm._CUSTODY_SWEEP_LOCK.locked())
-        _wait_until(lambda: any(row["type"] == "host_duty_stall_end" for _p, row in journal))
+        _rows_written(sm)
+    assert [row["type"] for _p, row in journal] == ["host_duty_stall", "host_duty_stall_end"]
     assert not sm._DUTIES, "the successor closed its own duty"

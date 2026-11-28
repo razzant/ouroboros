@@ -1,14 +1,16 @@
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
-import { bindScrollFade } from './scroll_fade.js';
+import { revealPastFade, bindScrollFade } from './scroll_fade.js';
 import { SHELL_ICONS } from './page_icons.js';
 import { pageLabel } from './pages.js';
 import { statusMarkHtml } from './status_mark.js';
 import { currentLayout, onLayoutChange } from './layout.js';
+import { fmt, translateString } from './i18n.js';
 
 function classAttr(parts) {
     return parts.filter(Boolean).join(' ');
 }
 
+// The control is Ouroboros's own picture: press him, and his places open, with his card on top.
 // The shell's ☰: one of the shell's icon controls (style.css .shell-icon-control), shown in the stack layout. A
 // page's header carries it in its leading slot, where the drawer's × then sits; a room (Main, a Project) carries it
 // as the composer row's first control instead, under the thumb (owner 19.10, 1A), as tall as the capsules beside it
@@ -17,8 +19,53 @@ function classAttr(parts) {
 export function renderMobileNavToggle({ inComposer = false } = {}) {
     const classes = inComposer ? 'shell-icon-control mobile-nav-toggle composer-menu ui-hit-area' : 'shell-icon-control mobile-nav-toggle';
     return `
-        <button class="${classes}" type="button" data-mobile-nav-toggle aria-label="Open navigation" aria-controls="primary-sidebar" aria-expanded="false">${SHELL_ICONS.menu}${statusMarkHtml()}</button>
+        <button class="${classes}" type="button" data-mobile-nav-toggle aria-label="Open navigation" aria-controls="primary-sidebar" aria-expanded="false"><span class="places-face" aria-hidden="true"></span>${statusMarkHtml()}</button>
     `;
+}
+
+/** A room's edge (style.css "A room's edges"): its two blur steps, then its tint, each on the shared edge curve. A
+ * room's bar and its composer's area each carry it. */
+export const ROOM_EDGE_HTML = ['soft', 'deep', 'tint']
+    .map((step) => `<i class="room-edge" data-edge="${step}" aria-hidden="true"></i>`).join('');
+
+// A room bar's capsules (style.css "Telegram's shared row" names the same set): what a room's top edge ends at.
+const CAPSULES = '.chat-header-btn, .cx-chip, .rw-trigger, .shell-icon-control, .chat-budget-pill';
+
+/** Where a room's edges end (style.css "A room's edges"): the lower side of the bar's capsules and the upper side of the
+ * composer's capsule row, wherever they stand (a safe area, Telegram's row, a staged attachment or reply above the
+ * row), in the room's own pixels (a phone's drawer scales the room). Called with the room's other measurements. */
+export function placeRoomEdges(bar, area) {
+    const own = (host, length) => (host.offsetHeight && host.getBoundingClientRect().height
+        ? host.offsetHeight / host.getBoundingClientRect().height : 1) * length;
+    const shown = (node) => node?.getClientRects?.().length && !node.closest?.('.rw-surface, .cx-shade');
+    // Written only when it changes; an empty value hands the edge back to the stylesheet's estimate.
+    const write = (node, prop, value, set) => {
+        if (!node.style?.setProperty || node.style.getPropertyValue?.(prop) === value) return;
+        if (value) set(value);
+        else node.style.removeProperty?.(prop);
+    };
+    if (bar) {
+        const capsules = [...(bar.querySelectorAll?.(CAPSULES) || [])].filter(shown);
+        const end = Math.max(...capsules.map((node) => node.getBoundingClientRect().bottom));
+        write(bar, '--edge-chips-measured', capsules.length ? `${own(bar, end - bar.getBoundingClientRect().top).toFixed(2)}px` : '',
+            (value) => bar.style.setProperty('--edge-chips-measured', value));
+    }
+    const row = area?.querySelector?.('.chat-toolbar-row');
+    if (area) {
+        write(area, '--edge-row-measured', shown(row)
+            ? `${own(area, row.getBoundingClientRect().top - area.getBoundingClientRect().top).toFixed(2)}px` : '',
+            (value) => area.style.setProperty('--edge-row-measured', value));
+    }
+}
+
+/** The page's layout facts move a bar's capsules without resizing it (the window's band, the layout, Telegram's row):
+ * `place` runs again when one changes. Returns the disposer. */
+export function watchRoomEdges(win, place) {
+    if (typeof win?.MutationObserver !== 'function') return () => {};
+    const watch = new win.MutationObserver(place);
+    watch.observe(win.document.documentElement, { attributes: true,
+        attributeFilter: ['data-window-chrome', 'data-layout', 'data-telegram-fullscreen', 'data-telegram-back', 'dir'] });
+    return () => watch.disconnect();
 }
 
 /**
@@ -45,6 +92,8 @@ export function renderPageHeader({
     toolbarClass = '',
     showMobileNav = true,
     named = true,
+    leadHtml = '',  // the page's own navigation written straight into the lead (Settings): the bar is never empty
+    roomEdge = false,  // a room's bar floats over its feed and carries the room's edge
 } = {}) {
     const variantClass = variant ? `app-page-header-${escapeHtml(variant)}` : '';
     const words = title ?? pageLabel(page);
@@ -62,16 +111,17 @@ export function renderPageHeader({
         : '';
     const facts = [
         named ? ' data-sidebar-names' : '',
-        named && !toolbar && !trailing && !tabs ? ' data-empty' : '',
+        named && !toolbar && !trailing && !tabs && !leadHtml ? ' data-empty' : '',
+        leadHtml ? ' data-lead' : '',
     ].join('');
     const id = titleId ? ` id="${escapeHtml(titleId)}"` : '';
     return `
-        <div class="${classAttr(['page-header', 'app-page-header', variantClass, className])}"${facts}>
+        <div class="${classAttr(['page-header', 'app-page-header', variantClass, className])}"${facts}>${roomEdge ? ROOM_EDGE_HTML : ''}
             <div class="app-page-leading">${leading}</div>
             <div class="app-page-title-block">
                 <div class="app-page-title-row">
                     <h2 class="app-page-title"${id}>${escapeHtml(words)}</h2>
-                </div>${named ? '<div class="app-page-lead"></div>' : ''}
+                </div>${!leadHtml ? '<span class="app-page-return" data-page-return></span>' : ''}${named || leadHtml ? `<div class="app-page-lead">${leadHtml}</div>` : ''}
             </div>
             ${toolbar}
             ${trailing}
@@ -81,11 +131,103 @@ export function renderPageHeader({
 }
 
 /**
+ * Back (docs/DESIGN.md "Page header", the Back control): one recipe for the whole app, a jump's return and a level's
+ * Back alike. The shell's round icon control, as ☰ and × are (style.css .shell-icon-control: the chrome height on a
+ * desk, the touch minimum in the stack layout), holding the chevron-left at 20 px; where it leads is its tooltip and
+ * accessible name. A return to another place also draws that destination after the chevron on a desk (`‹ Settings`,
+ * owner 27.11.2026; bindPageBack writes it), a level's Back stays the circle. `attrs` are the caller's hooks (a data
+ * attribute its handler finds it by).
+ */
+export function renderBackControl({ to = '', title = to, attrs = '' } = {}) {
+    const name = title ? `Back to ${title}` : 'Back';
+    return `<button type="button" class="shell-icon-control shell-back" ${attrs} aria-label="${escapeHtml(name)}" title="${escapeHtml(name)}">${SHELL_ICONS.back}</button>`;
+}
+
+// A place is a page, a Project its own room: `settings:models` and `settings:tools` are one place, `project:a` and
+// `project:b` two (the keys page_navigation.js writes).
+const placeOf = (key) => (String(key).startsWith('project:') ? String(key) : String(key).split(':')[0]);
+
+/** The destination's localized steps in the capsule, one node each (style.css draws the › between them). A Project's
+ * name is the owner's: written as it is, in its own direction. */
+function nameBack(button, steps, own, doc) {
+    let label = button.querySelector('.shell-back-label');
+    if (!steps) {
+        label?.remove();
+        button.removeAttribute('data-named');
+        return;
+    }
+    if (!label) {
+        label = doc.createElement('span');
+        label.className = 'shell-back-label';
+        button.append(label);
+    }
+    label.replaceChildren(...steps.map((part) => {
+        const step = doc.createElement('span');
+        step.textContent = part;
+        return step;
+    }));
+    if (own) label.setAttribute('dir', 'auto'); else label.removeAttribute('dir');
+    button.setAttribute('data-named', '');
+}
+
+/** An owed jump occupies the level's one Back slot until spent. Placement is a writer fact;
+ * late children never decide layout through :has(:empty). A return to another place names it (nameBack) and marks the
+ * header `data-return-named`, so the page's own name stands after it. */
+export function bindPageBack({ layers, currentHeader, doc = document, win = window }) {
+    let previous = null;
+    function paint() {
+        const header = currentHeader();
+        if (previous && previous !== header) {
+            previous.removeAttribute('data-return');
+            previous.removeAttribute('data-return-named');
+            previous.querySelector('[data-page-return]')?.replaceChildren();
+        }
+        previous = header;
+        if (!header) return;
+        const slot = header.querySelector('[data-page-return]');
+        const column = slot?.closest('.section-lead-page');
+        const primary = layers.page();  // the top page layer: a level opened after a jump peels before the jump
+        const from = primary?.returnTo?.key;
+        const crossing = Boolean(slot && primary?.back && from && placeOf(from) !== placeOf(primary.destination));
+        if (primary?.back) header.setAttribute('data-return', column ? 'column' : 'leading');
+        else header.removeAttribute('data-return');
+        if (crossing) header.setAttribute('data-return-named', ''); else header.removeAttribute('data-return-named');
+        if (!slot) return;
+        let button = slot.querySelector('[data-shell-back]');
+        const back = primary?.back;
+        if (!back) { button?.remove(); return; }
+        if (!button) {
+            const holder = doc.createElement('span');
+            holder.innerHTML = renderBackControl({ attrs: 'data-shell-back' });
+            button = holder.firstElementChild;
+            slot.append(button);
+            button.addEventListener('click', event => layers.back(event.detail ? 'pointer' : 'keyboard', button.dataset.pageLayer));
+        }
+        button.dataset.pageLayer = primary.id;
+        // One localized destination for the words, the accessible name and the tooltip, composed here once: the product's
+        // words translated, the names a person gave (a Project's name, a Files path: the layer's `literal`) as written.
+        // The page overlay never enters the control (data-i18n-authored), so nothing rewrites it afterwards.
+        const own = String(from).startsWith('project:');
+        const literal = new Set(back.literal || []);
+        const steps = String(back.title || back.label).split(' › ').map((part) => (own || literal.has(part) ? part : translateString(part)));
+        const name = fmt('Back to {place}', { place: steps.join(' › ') });
+        button.setAttribute('data-i18n-authored', '');
+        button.setAttribute('aria-label', name);
+        button.title = name;
+        nameBack(button, crossing ? steps : null, own, doc);
+    }
+    const off = layers.onChange(paint);
+    win.addEventListener('ouro:page-shown', paint);
+    win.addEventListener('ouro:language-changed', paint);
+    paint();
+    return () => { off(); win.removeEventListener('ouro:page-shown', paint); win.removeEventListener('ouro:language-changed', paint); };
+}
+
+/**
  * A page's own navigation in its bar (docs/DESIGN.md "Page header", owner 19.10 A): on a desk the bar of a page the
  * sidebar names starts with the page's tabs or location, where the hidden title stood, and ends with its actions, so
  * it has two ends as Main's bar has; in the stack layout the same nodes return under the row, where a phone keeps
- * them. Navigation sharing a toolbar also returns there when the content column is too narrow (including a
- * sidebar drag). `lead` defaults to what renderPageHeader wrote under the row (the tab strip); `actions` join the toolbar's
+ * them. `lead` defaults to what renderPageHeader wrote under the row (the tab strip); `actions` join the toolbar's
  * start. Nodes move and are never re-rendered, so their listeners, selection and focus stay theirs; the selected
  * tab is revealed again by its strip's own observer. Returns the disposer.
  */
@@ -101,39 +243,31 @@ export function bindPageHeader(header, { lead = null, actions = null } = {}) {
             node.before(home);
             return { node, bar, how, home };
         });
-    const toolbar = header?.querySelector('.app-page-toolbar');
-    // A bar whose actions are already in it (Circles) still lays out as the desk band of every named page; only a
-    // header with no bar and nothing to move has nothing to do here.
-    if (!moves.length && !toolbar) return () => {};
+    // A bar whose actions are already in it (Circles), or that holds the place's name alone (Widgets), still lays out
+    // as the desk band of every page.
+    if (!header) return () => {};
     let docked = null;
     const place = (layout) => {
-        // Navigation competes with both moved actions (Files) and actions already in the bar (Skills).
-        // A tab-only bar can scroll at any column width; a toolbar needs its own row in a narrow column.
-        const narrow = toolbar && header.clientWidth > 0 && header.clientWidth < 440;
-        const desk = (typeof layout === 'string' ? layout : currentLayout()) === 'docked';
-        header.toggleAttribute('data-narrow', desk && narrow);
-        const next = desk && !narrow;
+        const active = doc.activeElement;
+        const next = (typeof layout === 'string' ? layout : currentLayout()) === 'docked'
+            || doc.documentElement?.dataset.telegramFullscreen === 'active';
         if (next === docked) return;
         docked = next;
-        const active = doc.activeElement;
         for (const { node, bar, how, home } of moves) {
             if (docked) bar[how](node); else home.after(node);
         }
+        if (under) under.hidden = docked;
         header.toggleAttribute('data-lead', docked);  // the bar's two ends: style.css lays them on one line
+        header.toggleAttribute('data-scroll-x', docked); // this band owns overflow, like its tab and folder rails
+        header.classList.toggle('scroll-fade-x', docked);
         // An engine drops focus from a node it moves: the owner's place in the page stays where it was.
         if (active?.isConnected && doc.activeElement !== active) active.focus?.({ preventScroll: true });
     };
     place();
+    const disposeFade = bindScrollFade(header, { axis: 'x' });
     const offLayout = onLayoutChange(place);
-    const view = doc.defaultView;
-    let frame = 0;
-    // Moving the nodes can change the bar's height. Do that in the next frame, outside observer delivery.
-    const observer = view?.ResizeObserver && toolbar ? new view.ResizeObserver(() => {
-        view.cancelAnimationFrame(frame);
-        frame = view.requestAnimationFrame(place);
-    }) : null;
-    observer?.observe(header);
-    return () => { offLayout(); observer?.disconnect(); if (frame) view.cancelAnimationFrame(frame); };
+    doc.defaultView?.addEventListener?.('ouro:host-chrome', place);
+    return () => { disposeFade(); offLayout(); doc.defaultView?.removeEventListener?.('ouro:host-chrome', place); };
 }
 
 /** A bar narrower than this (px) cannot hold the status, the consciousness chip, Restart, Panic and the budget. */
@@ -157,6 +291,8 @@ export function bindHeaderControlPlacement({ headerActions, budgetPill = null, s
         || (Number(bar?.clientWidth) > 0 && bar.clientWidth < HEADER_FULL_ROW_MIN_WIDTH);
     // Called with the layout name by the layout switch, with entries by the observer, with nothing at bind.
     const place = (arg) => {
+        // A retained room out of sight has no width. Keep its controls where the return captured them.
+        if (bar?.clientWidth === 0) return;
         const next = compact(typeof arg === 'string' ? arg : currentLayout()) ? 'shade' : 'row';
         if (next === placed) return;
         placed = next;
@@ -185,19 +321,26 @@ export function bindHeaderControlPlacement({ headerActions, budgetPill = null, s
 // written inline, and no hover title carries a sentence the owner needs. Buttons
 // keep the data-effort-* hooks the controls layer binds on. `modifier` is a bare
 // boolean data-attribute (e.g. 'data-place-state') scripts find the group by.
-export function renderSegmentedField({ target, options = [], modifier = '' } = {}) {
+// A caller that knows the choice marks it here (`chosen`; else its reader marks it
+// after the paint, as place_sheet.js does), names the group (`label`) and holds every
+// option while a write is in flight (`busy`: disabled, the group aria-busy).
+export function renderSegmentedField({ target, options = [], modifier = '', chosen, label = '', busy = false } = {}) {
     const tgt = String(target || '').trim();
     if (!tgt) {
         throw new Error('renderSegmentedField requires target');
     }
+    const marked = chosen !== undefined && chosen !== null;
     const buttons = options.map((opt) => {
         const value = String(opt.value ?? '');
-        return `<button type="button" class="ui-segment" data-effort-value="${escapeHtml(value)}">${escapeHtml(opt.label ?? value)}</button>`;
+        const on = marked && value === String(chosen);
+        const state = (marked ? ` aria-pressed="${on}"` : '') + (busy ? ' disabled' : '');
+        return `<button type="button" class="ui-segment${on ? ' active' : ''}" data-effort-value="${escapeHtml(value)}"${state}>${escapeHtml(opt.label ?? value)}</button>`;
     }).join('');
     const mod = String(modifier || '').trim();
     const modAttr = mod ? ` ${mod}` : '';
+    const named = (label ? ` role="group" aria-label="${escapeHtml(label)}"` : '') + (busy ? ' aria-busy="true"' : '');
     return `
-        <div class="ui-segment-group" data-effort-group${modAttr} data-effort-target="${escapeHtml(tgt)}">
+        <div class="ui-segment-group" data-effort-group${modAttr} data-effort-target="${escapeHtml(tgt)}"${named}>
             ${buttons}
         </div>
     `;
@@ -241,7 +384,7 @@ export function renderTabStrip({
         `;
     }).join('');
     return `
-        <div class="${classAttr(['app-tab-strip', stripClass])}" role="tablist" aria-label="${escapeHtml(ariaLabel)}">
+        <div class="${classAttr(['app-tab-strip', 'scroll-fade-x', stripClass])}" role="tablist" aria-label="${escapeHtml(ariaLabel)}">
             ${buttons}
         </div>
     `;
@@ -252,6 +395,11 @@ export function renderTabStrip({
  * select(value) synchronizes an external navigation without calling onChange;
  * user activation calls it once, only when the selection actually changes.
  */
+export function revealStripChoice(strip, tab) {
+    if (!tab || !strip.clientWidth) return;
+    revealPastFade(strip, tab, { axis: 'x' });
+}
+
 export function bindTabStrip(strip, { dataAttr, activeClass = 'active', onChange } = {}) {
     if (!dataAttr) throw new Error('bindTabStrip requires dataAttr');
     let disposed = false;
@@ -264,21 +412,27 @@ export function bindTabStrip(strip, { dataAttr, activeClass = 'active', onChange
         && !tab.matches('[hidden], [inert]');
     const enabled = (tab) => selectable(tab) && !tab.closest('[hidden], [inert]');
     let selected = null;
+    // A vertical list (the Dashboard's) scrolls in its own box, the list or the rail around it: a chosen row out of
+    // that box's view comes in just past its edge fade (as Settings' rail), and nothing beyond the
+    // box moves (never the page). A row already clear of the fade never moves.
+    function revealInScroller(tab) {
+        const view = strip.ownerDocument.defaultView;
+        const doc = strip.ownerDocument;
+        let box = strip;
+        while (box && box !== doc.body && box !== doc.documentElement) {
+            const overflow = view.getComputedStyle(box).overflowY;
+            if ((overflow === 'auto' || overflow === 'scroll') && box.scrollHeight > box.clientHeight) break;
+            box = box.parentElement;
+        }
+        if (!box || box === doc.body || box === doc.documentElement) return;
+        revealPastFade(box, tab);
+    }
     function revealSelected() {
         if (disposed || !strip.clientWidth) return;
         const tab = tabs().find((item) => item.getAttribute(dataAttr) === selected);
         if (!tab) return;
-        const bounds = strip.getBoundingClientRect();
-        const rect = tab.getBoundingClientRect();
-        const style = strip.ownerDocument.defaultView.getComputedStyle(strip);
-        const inset = parseFloat(style.scrollPaddingInlineStart) || 0;
-        const endInset = parseFloat(style.scrollPaddingInlineEnd) || 0;
-        const left = bounds.left + strip.clientLeft + inset;
-        const right = bounds.left + strip.clientLeft + strip.clientWidth - endInset;
-        // Scroll only this strip. scrollIntoView can also move the page or its
-        // scroll panel when restoring an inactive page's saved selection.
-        if (rect.left < left) strip.scrollLeft += rect.left - left;
-        else if (rect.right > right) strip.scrollLeft += rect.right - right;
+        if (strip.getAttribute('aria-orientation') === 'vertical') { revealInScroller(tab); return; }
+        revealStripChoice(strip, tab);  // only the strip moves, never its page or scroll panel
     }
     function select(value, { focus = false } = {}) {
         if (disposed) return false;

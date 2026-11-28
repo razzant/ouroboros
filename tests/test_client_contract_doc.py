@@ -16,7 +16,8 @@ from ouroboros.gateway.schema import contract_typed_dict
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 DOC = (REPO / "docs" / "CLIENT_CONTRACT.md").read_text(encoding="utf-8")
-TOKENS = [token for token in (*HTTP_ENDPOINTS, *endpoint_index.AUTH_ENDPOINTS) if not token.startswith("WS ")]
+TOKENS = [token for token in (*HTTP_ENDPOINTS, *endpoint_index.AUTH_ENDPOINTS, *endpoint_index.PEER_DOOR_ENDPOINTS)
+          if not token.startswith("WS ")]
 
 
 def _segments(path: str) -> list:
@@ -59,6 +60,14 @@ def test_every_cited_shape_is_a_contract_type():
     assert len(cited) > 40, "the shape extractor lost the document's shapes"
     for name in sorted(cited):
         assert contract_typed_dict(name), name
+
+
+def test_the_client_work_lead_contract_names_every_published_chooser():
+    from ouroboros.route_choice import LEAD_SOURCES
+
+    [chooser_line] = [line for line in DOC.splitlines() if line.startswith("`basis` names a followed role")]
+    documented_bases = set(re.findall(r"`([a-z_]+)`", chooser_line)) - {"basis"}
+    assert documented_bases == {*LEAD_SOURCES, "fallback"}
 
 
 def test_every_named_websocket_type_is_indexed_and_every_section_reference_exists():

@@ -12,10 +12,10 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict
 
-from ouroboros.provider_models import PROVIDER_KINDS
+from ouroboros.provider_models import CONNECTIONS_KEY, PROVIDER_KINDS
 from ouroboros.secret_masking import (
-    MCP_RESPONSE_ONLY_FIELDS, looks_masked_mcp_secret, looks_masked_settings_secret, mask_mcp_url,
-    mask_prefixed_secret, mask_settings_secret, rehydrate_mcp_url,
+    MCP_RESPONSE_ONLY_FIELDS, looks_masked_mcp_secret, looks_masked_settings_secret,
+    mask_mcp_url, mask_prefixed_secret, mask_settings_secret, rehydrate_mcp_url,
 )
 
 
@@ -146,6 +146,39 @@ def mask_connections(rows: Any) -> list:
                     clone[field] = mask_settings_secret(flat, clone[field])
             out.append(clone)
     return out
+
+
+def public_rows(key: str, rows: Any) -> list | None:
+    """Registration sees only public identity/status fields, not the owner Settings editor's row shape."""
+    if not isinstance(rows, list):
+        return None
+    if key == "MCP_SERVERS":
+        return [
+            {**{field: row[field] for field in ("id", "name", "transport") if isinstance(row.get(field), str)},
+             **({"enabled": row["enabled"]} if isinstance(row.get("enabled"), bool) else {}),
+             "auth_configured": bool(str(row.get("auth_token") or "").strip())}
+            for row in rows if isinstance(row, dict)
+        ]
+    if key == CONNECTIONS_KEY:
+        return [{"kind": row["kind"], "name": row["name"]} for row in rows if isinstance(row, dict)
+                and isinstance(row.get("kind"), str) and row["kind"] in PROVIDER_KINDS
+                and isinstance(row.get("name"), str)]
+    return None
+
+
+def typed_connection_secret_fields(rows: Any) -> set:
+    """``(field, value)`` of each typed secret a row list carries, exactly as stored; a placeholder is not one."""
+    return {(field, row[field]) for row in (rows if isinstance(rows, list) else []) if isinstance(row, dict)
+            for field, flat in _secret_fields(row)
+            if isinstance(row.get(field), str) and row[field].strip() and not looks_masked_settings_secret(flat, row[field])}
+
+
+def typed_connection_secrets(rows: Any) -> set:
+    """The secrets a posted row list carries as typed text, a placeholder not among them: what this request's
+    author may send anywhere, while a kept secret goes only where it was saved for (Provider Test's rule)."""
+    return {str(row[field]).strip() for row in (rows if isinstance(rows, list) else []) if isinstance(row, dict)
+            for field, flat in _secret_fields(row)
+            if str(row.get(field) or "").strip() and not looks_masked_settings_secret(flat, row[field])}
 
 
 class ConnectionSecretIdentityAmbiguous(ValueError):

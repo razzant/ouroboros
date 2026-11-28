@@ -38,7 +38,8 @@ the Pause lets finish never keep it pausing (the fence lists them as
 from __future__ import annotations
 
 import logging
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import dataclass
 from contextvars import ContextVar, copy_context
 import pathlib
 import threading
@@ -47,6 +48,8 @@ import uuid
 from typing import Any, Dict, Iterable, Optional, Tuple
 
 from ouroboros.store import StoreBusy, StoreError, acquisition_budget, admission_acquisition, physical_acquisition
+
+from ouroboros.work_stop import direct_selection
 
 log = logging.getLogger(__name__)
 
@@ -79,7 +82,12 @@ NOT_STARTED_TEXT = ("⚠️ OWNER_PAUSE_NOT_STARTED: NOT STARTED — a Pause of 
 
 
 class OwnerPauseRefused(Exception):
-    """Pause authority refused fence installation or a new launch."""
+    """Pause authority refused fence installation or a new launch. ``held``: the owner's positively read, closed
+    Pause fence held this launch and nothing was submitted; an unreadable fence or another refusal is not held."""
+
+    def __init__(self, *args: Any, held: bool = False) -> None:
+        super().__init__(*args)
+        self.held = bool(held)
 
 
 class LaunchBusy(OwnerPauseRefused):
@@ -169,6 +177,29 @@ def root_stopped(root_drive: Any, root_task_id: str) -> bool:
         return False
 
 
+def answered_phase_work(root, task_id, row, *, txn=None):
+    """An answered actor's (upkeep, review), shared by Pause and late-start publication.
+
+    The latter sees the pointers in its write snapshot without probing a controller process.
+    Neither caller reads the actor's row again to see its own pointers.
+    """
+    from ouroboros.post_task_checkpoint import post_task_synthesis_in_flight, post_task_synthesis_is_open
+    from ouroboros.review_operation import task_has_live_review_operation
+    from ouroboros.task_results import load_task_result
+
+    def load(tid):
+        if tid == task_id:
+            return row
+        return (txn.load(tid) if txn is not None else load_task_result(root, tid, strict=True)) or {}
+
+    checkpoint = row.get("root_phase_checkpoint")
+    upkeep = (isinstance(checkpoint, dict) and post_task_synthesis_is_open(checkpoint.get("post_task_synthesis"))
+              or post_task_synthesis_in_flight(root, task_id))
+    review = bool(row) and task_has_live_review_operation(root, task_id, result_loader=load,
+                                                         probe_controller=txn is None)
+    return upkeep, review
+
+
 def paused_gap(root_drive: Any, task_id: str) -> Dict[str, Any]:
     """``{"membership_gaps": ...}`` the task's still-closed Pause last named, as its Resume reads it,
     else ``{}``: the fence's current fact, never the episode's older notice. Never raises."""
@@ -224,6 +255,21 @@ def _resume_outstanding(current: Dict[str, Any], fence: Dict[str, Any]) -> bool:
                 and not grant.get("revoked_at") and row.get("state") in {STATE_RESUME_GRANTED, STATE_RESUMED})
 
 
+def next_fence(root_task_id, old, request_id, attribution):
+    """One new launch generation, including its superseded fence and earlier request identities."""
+    from ouroboros.utils import utc_now_iso
+
+    requests = dict(old.get("requests") or {})
+    if old.get("request_id"):
+        requests.setdefault(old["request_id"], {"fence_id": old.get("fence_id"), "generation": old.get("generation")})
+    fence = {**attribution, "fence_id": uuid.uuid4().hex, "request_id": request_id,
+             "state": FENCE_REQUESTED, "requested_at": utc_now_iso(), "requested_at_ts": time.time(),
+             "root_task_id": str(root_task_id), "generation": int(old.get("generation") or 0) + 1,
+             **({"supersedes_fence_id": old["fence_id"]} if fence_closed(old) else {})}
+    requests[request_id] = {**attribution, "fence_id": fence["fence_id"], "generation": fence["generation"]}
+    return {**fence, "requests": requests}
+
+
 def install_fence(root_drive: Any, root_task_id: str, *, request_id: str,
                   late_work: bool = False,
                   actor_id: str = "", by: Optional[dict] = None) -> Tuple[Dict[str, Any], bool]:
@@ -250,8 +296,6 @@ def install_fence(root_drive: Any, root_task_id: str, *, request_id: str,
         _TRULY_TERMINAL_STATUSES, load_task_result, require_writable_task_result_schema, stamp_task_result_schema,
     )
     from ouroboros.task_store import patch_document
-    from ouroboros.utils import utc_now_iso
-
     from ouroboros.control_actor import control_actor, pause_author
     author = {**control_actor(), **(by or {})}
     attribution = {"by": author} if author else {}
@@ -277,21 +321,13 @@ def install_fence(root_drive: Any, root_task_id: str, *, request_id: str,
         late_open = isinstance(checkpoint, dict) and post_task_synthesis_is_open(checkpoint.get("post_task_synthesis"))
         if current.get("status") in _TRULY_TERMINAL_STATUSES and not (late_work or late_open):
             raise OwnerPauseRefused("task_terminal")
-        if fence_closed(old) and not _resume_outstanding(actor_current if actor_current is not None else current, old):
+        if (fence_closed(old) and not old.get("observe_only")
+                and not _resume_outstanding(actor_current if actor_current is not None else current, old)):
             requests[request_id] = {**attribution, "fence_id": old["fence_id"], "generation": old.get("generation")}
             fence = {**old, **({} if pause_author(old)["actor"] else attribution), "requests": requests}
             outcome.update(fence=fence, created=False)
             return stamp_task_result_schema({**current, "owner_pause": fence})
-        fence = {
-            **attribution, "fence_id": uuid.uuid4().hex, "request_id": str(request_id or ""),
-            "state": FENCE_REQUESTED, "requested_at": utc_now_iso(),
-            "requested_at_ts": time.time(), "root_task_id": str(root_task_id),
-            "generation": int(old.get("generation") or 0) + 1,
-            # Still closed here only under outstanding Resume authority: name it.
-            **({"supersedes_fence_id": old["fence_id"]} if fence_closed(old) else {}),
-        }
-        requests[request_id] = {**attribution, "fence_id": fence["fence_id"], "generation": fence["generation"]}
-        fence["requests"] = requests
+        fence = next_fence(root_task_id, old, request_id, attribution)
         outcome.update(fence=fence, created=True)
         return stamp_task_result_schema({**current, "owner_pause": fence})
 
@@ -362,7 +398,7 @@ def set_fence_state(root_drive: Any, root_task_id: str, *, fence_id: str, state:
     return dict(written)
 
 
-def release_fence(root_drive: Any, root_task_id: str, *, reason: str) -> Dict[str, Any]:
+def release_fence(root_drive: Any, root_task_id: str, *, reason: str, _wake: bool = True) -> Dict[str, Any]:
     """Reopen the root's fence for an explicit Resume (a no-op when already open).
 
     Called where the resumed ROOT actually starts: the worker consuming its
@@ -372,8 +408,28 @@ def release_fence(root_drive: Any, root_task_id: str, *, reason: str) -> Dict[st
     fence = read_fence(root_drive, root_task_id)
     if not fence_closed(fence):
         return fence
-    return set_fence_state(root_drive, root_task_id, fence_id=str(fence.get("fence_id") or ""),
-                           state=FENCE_RELEASED, release_reason=str(reason or "owner_resume"))
+    released = set_fence_state(root_drive, root_task_id, fence_id=str(fence.get("fence_id") or ""),
+                               state=FENCE_RELEASED, release_reason=str(reason or "owner_resume"))
+    if _wake:
+        from ouroboros.peer_channel_queue import wake_for_task_control
+
+        wake_for_task_control(root_drive, task_id=root_task_id)
+    return released
+
+
+def _keeps_newer_hold(current, fence_id):
+    if not fence_id or not fence_closed(current):
+        return False
+    return current.get("supersedes_fence_id") == fence_id or bool(
+        current.get("active_delegated_start") and any(
+            press.get("fence_id") == fence_id for press in (current.get("requests") or {}).values()))
+
+
+def recovered_start_over_latch(current, latch):
+    """A recovered writer replaced this exact owner Pause before its queue latch was projected."""
+    return bool(current.get("active_delegated_start") and latch and latch.get("cause") == "owner_pause"
+                and current.get("fence_id") != latch.get("fence_id")
+                and _keeps_newer_hold(current, latch.get("fence_id")))
 
 
 def reopen_for_resume(root_drive: Any, root_task_id: str, task_id: str, *,
@@ -387,21 +443,30 @@ def reopen_for_resume(root_drive: Any, root_task_id: str, task_id: str, *,
     Resume is superseded, releases nothing, and the member parks at its next
     safe boundary. Any other identity change refuses.
     """
+    if not fence_id:  # A grant minted under an open tree cannot release a later hold.
+        return
     publication_gap = None
+    reopened = False
     with launch_lock(root_drive, root_task_id), acquisition_budget(0):
-        current = read_fence(root_drive, root_task_id) if fence_id else {}
-        if fence_id and current.get("fence_id") != fence_id:
-            if not fence_closed(current) or current.get("supersedes_fence_id") != fence_id:
+        current = read_fence(root_drive, root_task_id)
+        if current.get("fence_id") != fence_id:
+            if not _keeps_newer_hold(current, fence_id):
                 raise ValueError("owner_pause_fence_changed")
         elif root_actor(root_drive, root_task_id, task_id):
             try:
-                release_fence(root_drive, root_task_id, reason="owner_resume_consumed")
+                release_fence(root_drive, root_task_id, reason="owner_resume_consumed", _wake=False)
+                reopened = True
             except StoreBusy as exc:
                 publication_gap = exc
         else:
-            select_member_resume(root_drive, root_task_id, task_id, fence_id=fence_id, grant_id=grant_id)
+            select_member_resume(root_drive, root_task_id, task_id, fence_id=fence_id, grant_id=grant_id, _wake=False)
+            reopened = True
     if publication_gap is not None:
         _finish_resume_publication(root_drive, root_task_id, task_id, fence_id, grant_id, publication_gap)
+    elif reopened:
+        from ouroboros.peer_channel_queue import wake_for_task_control
+
+        wake_for_task_control(root_drive, task_id=task_id)
 
 
 def _finish_resume_publication(root_drive: Any, root_task_id: str, task_id: str, fence_id: str, grant_id: str,
@@ -431,7 +496,7 @@ def _finish_resume_publication(root_drive: Any, root_task_id: str, task_id: str,
             with launch_lock(root_drive, root_task_id, wait=False), acquisition_budget(0):
                 current = read_fence(root_drive, root_task_id)
                 if current.get("fence_id") != fence_id:
-                    if fence_closed(current) and current.get("supersedes_fence_id") == fence_id:
+                    if _keeps_newer_hold(current, fence_id):
                         return  # The newer Pause keeps the original resumed work held.
                     raise OwnerPauseRefused("owner_pause_fence_changed")
                 if task_id != root_task_id and _validated_single_cancel_target(root_drive, root_task_id) != task_id:
@@ -445,15 +510,18 @@ def _finish_resume_publication(root_drive: Any, root_task_id: str, task_id: str,
                         or row.get("status") == "cancelled"):
                     raise OwnerPauseRefused("cancelled")
                 needs_rollback = True
-                release_fence(root_drive, root_task_id, reason="owner_resume_consumed")
-                return
+                release_fence(root_drive, root_task_id, reason="owner_resume_consumed", _wake=False)
+            from ouroboros.peer_channel_queue import wake_for_task_control
+
+            wake_for_task_control(root_drive, task_id=task_id)
+            return
         except (StoreBusy, LaunchBusy) as exc:
             error = exc
 
 
 @acquisition_budget(0)
 def select_member_resume(root_drive: Any, root_task_id: str, task_id: str, *,
-                         fence_id: str, grant_id: str) -> None:
+                         fence_id: str, grant_id: str, _wake: bool = True) -> None:
     """Consume one child Resume under a terminal root; keep its siblings fenced.
 
     Caller holds ``launch_lock``. The consumed explicit grant, root terminality
@@ -473,7 +541,7 @@ def select_member_resume(root_drive: Any, root_task_id: str, task_id: str, *,
             or row.get("state") != STATE_RESUMED or not grant_id
             or grant.get("grant_id") != grant_id or not grant.get("consumed_at")
             or grant.get("revoked_at") or grant.get("authority") != "explicit_resume"
-            or grant.get("selected_by") != "owner"
+            or not direct_selection(grant)
             or grant.get("owner_pause_fence_id") != fence_id):
         raise OwnerPauseRefused("member_resume_authority_changed")
     fence = read_fence(root_drive, root_task_id)
@@ -483,6 +551,10 @@ def select_member_resume(root_drive: Any, root_task_id: str, task_id: str, *,
     selected[task_id] = {"grant_id": grant_id, "selected_at": utc_now_iso()}
     set_fence_state(root_drive, root_task_id, fence_id=fence_id, state=fence["state"],
                     selected_members=selected)
+    if _wake:
+        from ouroboros.peer_channel_queue import wake_for_task_control
+
+        wake_for_task_control(root_drive, task_id=task_id)
 
 
 def consumed_member_resume(root_drive: Any, root_task_id: str, task_id: str, *, attempt: int) -> Dict[str, str]:
@@ -533,7 +605,7 @@ def interrupted_member_resume(root_drive: Any, root_task_id: str, task_id: str, 
         grant = row.get("grant") or {}
         own = bool(row.get("state") == STATE_RESUMED and int(row.get("task_attempt") or 0) == int(attempt)
                    and grant.get("grant_id") and grant.get("consumed_at") and not grant.get("revoked_at")
-                   and grant.get("authority") == "explicit_resume" and grant.get("selected_by") == "owner")
+                   and grant.get("authority") == "explicit_resume" and direct_selection(grant))
     except Exception:
         return None
     if not own:  # the member's own facts already say no: its root is never read
@@ -550,30 +622,37 @@ def interrupted_member_resume(root_drive: Any, root_task_id: str, task_id: str, 
 
 
 def complete_consumed_member_resume(root_drive: Any, root_task_id: str, task_id: str, consumed: Dict[str, str],
-                                    publish: Any, withdraw: Any) -> str:
+                                    publish: Any, withdraw: Any, *, locked_tree: tuple[pathlib.Path, str] | None = None) -> str:
     """Release one owner-selected member on its consumed Resume's fence; ``""`` or why not.
 
     The caller holds the queue lock, so the launch lock is never awaited: a busy
-    tree refuses. Under it the queue selection is published first (``publish``),
+    tree refuses. A conditional Panic selection already holds its exact tree's
+    launch lock and passes its scope. The queue selection is published first (``publish``),
     while this member's launch is still fenced, so a failed snapshot leaves the
     fence untouched; then ``select_member_resume`` re-checks the grant and fence and
     releases the member. A failed release withdraws the selection; a process lost
     in between leaves the member fenced, so nothing starts, and restore treats the
     row like any other selected, undispatched one.
     """
+    from contextlib import nullcontext
+
     try:
-        with launch_lock(root_drive, root_task_id, wait=False):
+        with (nullcontext() if locked_tree == (pathlib.Path(root_drive), root_task_id)
+              else launch_lock(root_drive, root_task_id, wait=False)):
             if not publish():
                 return "snapshot_not_persisted"
             try:
                 select_member_resume(root_drive, root_task_id, task_id, fence_id=consumed["fence_id"],
-                                     grant_id=consumed["grant_id"])
+                                     grant_id=consumed["grant_id"], _wake=False)
             except Exception:
                 withdraw()
                 raise
     except Exception as exc:
         log.warning("Consumed Resume of %s was not completed; its fence stays closed", task_id, exc_info=True)
         return f"{type(exc).__name__}: {str(exc)[:200]}"
+    from ouroboros.peer_channel_queue import wake_for_task_control
+
+    wake_for_task_control(root_drive, task_id=task_id)
     return ""
 
 
@@ -588,6 +667,7 @@ def admit_delegated_start(drive_root: Any, payload: Dict[str, Any]) -> bool:
     from types import SimpleNamespace
     from ouroboros._usage_wait import retry_presend
     from ouroboros.delegate_custody import emit, START_REQUESTED
+    from ouroboros.delegate_workspace_hold import start_fence
     from ouroboros.model_wait import current_model_wait
     from ouroboros.usage_admission import task_billing_fields
     from ouroboros.utils import utc_now_iso
@@ -619,7 +699,7 @@ def admit_delegated_start(drive_root: Any, payload: Dict[str, Any]) -> bool:
                 from ouroboros.llm_attempt import PhysicalDispatchInterrupted
                 raise PhysicalDispatchInterrupted(reason)
         retrying = True
-        with launch_admission(source, wait=False):
+        with start_fence(drive_root, payload), launch_admission(source, wait=False):  # links and claim: one fence
             return emit(drive_root, START_REQUESTED, payload, propagate_contention=True)
 
     return retry_presend(claim_once, check=False)  # The POST remains outside this unsent claim.
@@ -832,7 +912,7 @@ def _validate_launch(source: Any, root_resume=None):
             row = controls(task_id).get("budget_pause") or {}
             grant = row.get("grant") or {}
             root_allowed = root_actor(root_drive, root_id, task_id)
-            if not root_allowed and grant.get("selected_by") == "owner":
+            if not root_allowed and direct_selection(grant):
                 from ouroboros.task_results import _TRULY_TERMINAL_STATUSES
                 root_allowed = controls(root_id).get("status") in _TRULY_TERMINAL_STATUSES
             allowed = bool(row.get("state") == STATE_RESUME_GRANTED
@@ -842,8 +922,8 @@ def _validate_launch(source: Any, root_resume=None):
                 and grant.get("grant_id") == root_resume.get("grant_id")
                 and grant.get("authority") == "explicit_resume"
                 and not grant.get("revoked_at") and not grant.get("consumed_at"))
-        if not allowed:
-            raise OwnerPauseRefused(str(fence.get("reason") or "owner_pause"))
+        if not allowed:  # only a positively read Pause holds; an unreadable fence stays a plain refusal
+            raise OwnerPauseRefused(str(fence.get("reason") or "owner_pause"), held=fence_closed(fence))
     from ouroboros.budget_pause import STATE_PAUSING, STATE_PAUSED, STATE_RESUME_GRANTED
 
     if root_drive and task_id:
@@ -921,18 +1001,24 @@ def launch_admission(source: Any, *, root_resume: Optional[Dict[str, Any]] = Non
             _REVIEW_ADMISSION.reset(token)
 
 
-def tree_member_results(root_drive: Any, root_task_id: str, *, linked: Iterable[str] = ()) -> Any:
+def tree_member_results(root_drive: Any, root_task_id: str, *, linked: Iterable[str] = (),
+                        known: Optional[Dict[str, tuple]] = None) -> Any:
     """Select complete retained membership, then strictly read its authority.
 
     ``task_store.tree_facts`` selects the tree (``linked``: ids the caller's own queue,
     custody or model-request sources tie to it) and names the rows it could not read. A
     member whose strict read refuses or no longer finds its own record joins them as linked:
     it holds this tree while the others still answer. An unavailable store refuses the census.
-    Selection never supplies live status or custody. Returns a ``TreeCensus``.
+    Selection never supplies live status or custody. ``known``: ``{task_id: (signature, row)}``, rows
+    the caller's earlier census admitted for this tree, each read at or after that store signature
+    (``tree_census``). An offered member is confirmed by its signature read after every strict read
+    of this census: still that one, its row is returned as given (unchecked, in the caller's own
+    projection) as if read last, not decoded again; moved, it is read, and the rest are confirmed
+    again. Returns a ``TreeCensus``.
     """
     from ouroboros.store_hot_facts import lineage_root
     from ouroboros.task_results import load_task_result
-    from ouroboros.task_store import TreeCensus, tree_facts
+    from ouroboros.task_store import TreeCensus, signatures, tree_facts
 
     try:
         census = tree_facts(root_drive, root_task_id, linked=linked)
@@ -941,19 +1027,34 @@ def tree_member_results(root_drive: Any, root_task_id: str, *, linked: Iterable[
     except StoreError as exc:
         raise ValueError("tree_membership_unreadable") from exc
     members, unresolved = {}, dict(census.unresolved)
-    for task_id in census.members:
+
+    def strict(task_id: str) -> None:
         try:
             row = load_task_result(root_drive, task_id, strict=True)
         except StoreError:
             raise
         except (ValueError, TypeError, AttributeError, KeyError, RecursionError):
             unresolved[task_id] = {"reason": "record_unreadable", "linked": True}
-            continue
+            return
         if row is None:  # its row without the body that answers for it (or gone since): it alone is unknown
             unresolved[task_id] = {"reason": "body_missing", "linked": True}
-            continue
+            return
         if lineage_root(row) == root_task_id:
             members[task_id] = row
+
+    pending = [task_id for task_id in census.members if known and task_id in known]
+    for task_id in [task_id for task_id in census.members if task_id not in set(pending)]:
+        strict(task_id)
+    while pending:  # each pass confirms the offered rows after every strict read so far, or reads what moved
+        standing = signatures(root_drive, pending)
+        moved = [task_id for task_id in pending if standing.get(task_id) != known[task_id][0]]
+        if not moved:
+            members.update((task_id, known[task_id][1]) for task_id in pending)
+            break
+        for task_id in moved:
+            strict(task_id)
+        pending = [task_id for task_id in pending if task_id not in set(moved)]
+    members = {task_id: members[task_id] for task_id in census.members if task_id in members}
     return TreeCensus(members, dict(sorted(unresolved.items())))
 
 
@@ -1088,6 +1189,32 @@ def submit_tool(source: Any, name: str, submit: Any, function: Any, *args: Any):
         return handed
 
 
+@dataclass(frozen=True)
+class CheckedSubmission:
+    """An operation with a custody decision held only across its executor handoff.
+
+    ``admission`` is entered before Pause admission and holds its own lock outside the launch lock.
+    """
+    function: Any
+    admission: Any
+
+    def __call__(self, *args, **kwargs):
+        return self.function(*args, **kwargs)
+
+    @contextmanager
+    def handoff(self):
+        released = threading.Event()
+
+        def run(*args, **kwargs):
+            released.wait()
+            return self.function(*args, **kwargs)
+
+        try:
+            yield run
+        finally:
+            released.set()  # Even an immediately scheduled worker starts I/O after both locks exit.
+
+
 def run_operation(source: Any, function: Any, /, *args: Any, **kwargs: Any):
     """Submit an opaque synchronous call; join outside the short launch lock.
 
@@ -1100,10 +1227,13 @@ def run_operation(source: Any, function: Any, /, *args: Any, **kwargs: Any):
     from concurrent.futures import ThreadPoolExecutor
 
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="operation") as executor:
-        with operation_start(source):
+        handoff = function.handoff() if isinstance(function, CheckedSubmission) else nullcontext(function)
+        admission = function.admission() if isinstance(function, CheckedSubmission) else nullcontext()
+        # A checked submission's actor lock precedes the root's launch lock, as in every START claim.
+        with handoff as submitted, admission, operation_start(source):
             with physical_acquisition():
                 context = copy_context()
-                future = executor.submit(context.run, function, *args, **kwargs)
+                future = executor.submit(context.run, submitted, *args, **kwargs)
         return future.result()
 
 

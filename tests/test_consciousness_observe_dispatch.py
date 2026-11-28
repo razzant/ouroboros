@@ -109,6 +109,8 @@ def model_effects(monkeypatch):
                         lambda _request, choice, **kw: writes.append(("main", choice)) or {"ok": True})
     monkeypatch.setattr("ouroboros.composer_cognition.update_project_model_choice",
                         lambda root, pid, choice: writes.append((pid, choice)) or ({"kind": "main"}, choice))
+    monkeypatch.setattr("ouroboros.gateway.owner_effort.write_main_chat_model",
+                        lambda _request, choice, **kw: writes.append(("new", choice)) or ({"kind": "main"}, choice))
     monkeypatch.setattr("ouroboros.gateway.ui_preferences.record_model_recent", lambda *a: recents.append(a))
     return writes, recents
 
@@ -138,7 +140,7 @@ def _place_model_registry(focus, monkeypatch, level):
     return reg, task
 
 
-@pytest.mark.parametrize("scope", ["room", "main"])
+@pytest.mark.parametrize("scope", ["room", "new", "main"])  # every scope that writes a saved choice, new work's too
 @pytest.mark.parametrize("level", ["observe", "act", "full"])
 def test_place_cited_settings_choices_require_full_at_dispatch(focus, monkeypatch, model_effects, level, scope):
     reg, _task = _place_model_registry(focus, monkeypatch, level)
@@ -151,7 +153,7 @@ def test_place_cited_settings_choices_require_full_at_dispatch(focus, monkeypatc
     if level == "full":
         assert result.status == "ok", result.text
         assert json.loads(result.text.splitlines()[0])["ok"] is True
-        assert writes == [("alpha" if scope == "room" else "main",
+        assert writes == [("alpha" if scope == "room" else scope,
                            {"kind": "model", "model": "vendor/chosen", "use_local": False})]
         assert len(recents) == 1
     else:
@@ -210,7 +212,7 @@ def test_place_model_start_keeps_the_existing_level_boundary(focus, monkeypatch,
 
 @pytest.mark.parametrize("actor", ["main_chat", "project_chat", "owner_root"])
 @pytest.mark.parametrize("source", ["initial_user", "live_call"])
-@pytest.mark.parametrize("scope", ["work", "room", "main"])
+@pytest.mark.parametrize("scope", ["work", "room", "new", "main"])
 def test_owner_foci_keep_cited_model_choices_at_dispatch(tmp_path, monkeypatch, model_effects, actor, source, scope):
     reg = _registry(tmp_path, {"work_kind": "owner", "client_message_id": "owner-message"})
     ctx = reg._ctx
@@ -227,11 +229,12 @@ def test_owner_foci_keep_cited_model_choices_at_dispatch(tmp_path, monkeypatch, 
     assert result.status == "ok" and json.loads(result.text.splitlines()[0])["ok"], result.text
     writes, recents = model_effects
     if scope == "work":
-        assert requests == [{"kind": "model", "model": "vendor/chosen", "use_local": False, "cited": "use the other model"}]
+        assert requests == [{"kind": "model", "model": "vendor/chosen", "use_local": False, "cited": "use the other model",
+                             "source": "owner_words"}]
         assert not writes and not recents
     else:
         assert not requests and len(recents) == 1
-        assert writes == [("alpha" if scope == "room" else "main",
+        assert writes == [("alpha" if scope == "room" else scope,
                            {"kind": "model", "model": "vendor/chosen", "use_local": False})]
 
 
@@ -606,8 +609,33 @@ def test_full_can_create_and_edit_circle_models_through_dispatch(tmp_path, monke
         "expected_revision": created["revision"]}))["circle"]
     assert edited["model"] == "circle/next" and edited["revision"] > created["revision"]
     inspected = json.loads(wake.execute("configure_presence", {"action": "inspect", "place_id": place.place_id}))
-    assert inspected["place"]["model_route"] == {"value": "circle/next", "layer": "circle"}
+    assert inspected["place"]["model_route"] == {"value": "circle/next", "layer": "circle", "local": False}
     cleared = json.loads(wake.execute("configure_presence", {
         "action": "edit_circle", "circle_id": created["circle_id"], "model": "",
         "expected_revision": edited["revision"]}))["circle"]
     assert cleared["model"] == ""
+
+
+def test_a_full_wake_keeps_my_humans_place_note_and_removes_its_own_through_dispatch(tmp_path, monkeypatch):
+    """14.11: a wake at Full removed my human's note of 11.11 from two places and nothing kept the words. Through the
+    real dispatch a Full wake is refused their note, which stays, and still removes its own; what it removed stays
+    readable by inspect, signed by the wake."""
+    from ouroboros import places
+    from tests._safety_fixtures import disable_safety
+    disable_safety(monkeypatch)
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
+    monkeypatch.setattr("ouroboros.place_projection.place_declarations", lambda _root: [])
+    wake = _registry(tmp_path, _wake_task("full")["metadata"])
+    root = tmp_path / "drive"
+    place = places.connect_place(root, connector="bridge", provider="chat")
+    places.edit_place(root, place.place_id, "add_note", author="owner", text="Owner's note of 11.11.")
+    places.edit_place(root, place.place_id, "add_note", author="ouroboros", text="The wake's own note.")
+    theirs, own = (note.note_id for note in places.get_place(root, place.place_id).notes)
+    remove = {"action": "remove_note", "place_id": place.place_id}
+    assert "place_owner_words_owner_only" in wake.execute("configure_presence", {**remove, "note_id": theirs})
+    assert json.loads(wake.execute("configure_presence", {**remove, "note_id": own}))["ok"]
+    assert [note.text for note in places.get_place(root, place.place_id).notes] == ["Owner's note of 11.11."]
+    inspected = json.loads(wake.execute("configure_presence", {"action": "inspect", "place_id": place.place_id}))
+    assert [(word["text"], word["author"], word["changed_by"]) for word in inspected["earlier"]] == [
+        ("The wake's own note.", "ouroboros", "ouroboros")]
+    assert inspected["earlier"][0]["writer"]["focus"]["role"] == "consciousness"

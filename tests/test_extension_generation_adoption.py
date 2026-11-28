@@ -15,7 +15,6 @@ fail-closed on a registry it cannot read.
 
 from __future__ import annotations
 
-import os
 import pathlib
 import types
 
@@ -34,6 +33,12 @@ from ouroboros.skill_loader import save_enabled
 from ouroboros.utils import atomic_write_json
 
 from tests._shared import clean_extension_runtime_state
+from tests._extension_dispatch_harness import _restore_server_pid  # noqa: F401  (autouse fixture applies on import)
+from tests._extension_dispatch_harness import as_server as _as_server
+from tests._extension_dispatch_harness import batch as _batch
+from tests._extension_dispatch_harness import brief_place as _brief_place
+from tests._extension_dispatch_harness import settings_and_repo as _settings_and_repo
+from tests._extension_dispatch_harness import supervisor as _supervisor
 from tests._extension_loader_shared import _prepare_extension
 from tests._extension_loader_shared import (  # noqa: F401  (autouse fixture applies on import)
     _clear_loader_state,
@@ -47,19 +52,6 @@ _PROBE_PLUGIN = (
 # Imports cleanly in the publisher and raises in the adopter — the shape that
 # would let a worker's local failure demote a globally healthy skill.
 _BROKEN_PLUGIN = "raise RuntimeError('this extension never imports')\n"
-
-
-@pytest.fixture(autouse=True)
-def _restore_server_pid():
-    original = os.environ.get("OUROBOROS_SERVER_PROCESS_PID")
-    yield
-    init_server_process_pid(int(original) if original else -1)
-    if original is None:
-        os.environ.pop("OUROBOROS_SERVER_PROCESS_PID", None)
-
-
-def _as_server() -> None:
-    init_server_process_pid(os.getpid())
 
 
 def _as_worker() -> None:
@@ -84,13 +76,6 @@ def _published_by_a_server_that_loaded_it(tmp_path: pathlib.Path, name: str = "g
     surface = extension_loader.extension_surface_name(name, "echo")
     assert extension_loader.get_tool(surface) is not None
     return loaded, repo_root, drive_root, surface, empty_generation, loaded_generation
-
-
-def _settings_and_repo(monkeypatch, repo_root: pathlib.Path) -> None:
-    from ouroboros import config
-
-    monkeypatch.setattr(config, "load_settings", lambda: {})
-    monkeypatch.setattr(config, "get_skills_repo_path", lambda: str(repo_root))
 
 
 # ---------------------------------------------------------------------------
@@ -141,15 +126,39 @@ def test_dispatching_an_unknown_extension_surface_adopts_before_answering(
     assert descriptor.get("skill") == "genprobe"
 
 
+def test_a_skill_name_loads_what_a_late_enable_published_and_nothing_once_disabled(tmp_path, monkeypatch):
+    """enable_tools("<skill>") sees the skill as a single surface name does: a worker spawned before the enable
+    adopts the published generation and loads the whole skill; once the owner disables it, the descriptor this
+    worker still holds is not live and the name answers Not found, never Hidden by policy."""
+    from ouroboros.tools import tool_discovery as td
+    from ouroboros.tools.registry import ToolRegistry
+
+    loaded, repo_root, drive_root, surface, _empty, _published = _published_by_a_server_that_loaded_it(tmp_path)
+    _settings_and_repo(monkeypatch, repo_root)
+    clean_extension_runtime_state()
+    _as_worker()
+    assert extension_loader.get_tool(surface) is None, "premise: the worker spawned before the enable"
+    registry = ToolRegistry(repo_dir=pathlib.Path(__file__).resolve().parents[1], drive_root=drive_root)
+
+    resident: list = []
+    out = td.enable_tools(registry, registry._ctx, loaded.name, resident, set())
+    assert [schema["function"]["name"] for schema in resident] == [surface], out
+
+    save_enabled(drive_root, loaded.name, False)
+    untouched: list = []
+    refusal = td.enable_tools(registry, registry._ctx, loaded.name, untouched, set())
+    assert untouched == [] and f"Not found: {loaded.name}." in refusal and "Hidden by policy" not in refusal
+
+
 _SLOW_PLUGIN = _PROBE_PLUGIN.replace("schema={})", "schema={}, timeout_sec=1200)")
 
 
-def _update_published_by_another_server(repo_root, drive_root, name="genprobe"):
+def _update_published_by_another_server(repo_root, drive_root, name="genprobe", plugin=_SLOW_PLUGIN):
     """Review a new payload and let a genuinely separate server process publish it."""
     from ouroboros.skill_loader import SkillReviewState, find_skill, save_review_state
     from tests.test_extension_freshness_cross_process import _in_another_process
 
-    (repo_root / name / "plugin.py").write_text(_SLOW_PLUGIN, encoding="utf-8")
+    (repo_root / name / "plugin.py").write_text(plugin, encoding="utf-8")
     updated = find_skill(drive_root, name, repo_path=str(repo_root))
     save_review_state(drive_root, name, SkillReviewState(status="pass", content_hash=updated.content_hash))
     before = published_extension_generation(drive_root)
@@ -182,21 +191,6 @@ def _live_worker_behind_an_update(tmp_path, monkeypatch):
                         lambda *a, **kw: (reloads.append("reload"), real_reload(*a, **kw))[1])
     registry = ToolRegistry(repo_dir=pathlib.Path(__file__).resolve().parents[1], drive_root=drive_root)
     return registry, drive_root, surface, reloads
-
-
-def _batch(registry, drive_root, *calls):
-    from ouroboros.loop_tool_execution import execute_tool_batch
-
-    logs = drive_root / "logs"
-    logs.mkdir(parents=True, exist_ok=True)
-    results, control = execute_tool_batch(list(calls), registry, logs, "genprobe-task", None, {})
-    assert control is None
-    starts = {}
-    for line in (logs / "tools.jsonl").read_text(encoding="utf-8").splitlines():
-        row = __import__("json").loads(line)
-        if row.get("type") == "tool_call_started":
-            starts[row["tool_call_id"]] = row
-    return results, starts
 
 
 def _call(call_id, surface, message="hi"):
@@ -285,7 +279,7 @@ def test_parallel_same_name_calls_each_dispatch_the_descriptor_their_own_timeout
 
     monkeypatch.setattr(extension_dispatch, "_extension_dispatch_candidate", candidate)
     monkeypatch.setattr(extension_dispatch, "_dispatch_extension_tool_result", dispatch)
-    monkeypatch.setattr(loop_tool_execution, "tool_calls_can_run_parallel", lambda calls: True)
+    monkeypatch.setattr(loop_tool_execution, "call_segments", lambda names: [list(range(len(names)))])  # one group
     monkeypatch.setattr(loop_tool_execution, "load_settings", lambda: {})  # no global floor hides the per-call timeout
     monkeypatch.delenv("OUROBOROS_TOOL_TIMEOUT_SEC", raising=False)
     drive_root = tmp_path / "drive"
@@ -371,41 +365,6 @@ _SPEAKER_PLUGIN = (
 _SPEAKS = "tools:\n  - name: say\n    effect: message\n    target: channel\n    conversation: channel\n"
 
 
-def _supervisor(monkeypatch, verdict="SAFE", runtime="advanced"):
-    """The real Safety path; only the physical model call is recorded and answers ``verdict`` (an exception: no answer)."""
-    import json
-
-    from ouroboros import safety
-    from tests._safety_fixtures import reset_safety_stores
-
-    prompts: list[str] = []
-    reset_safety_stores()
-    monkeypatch.setattr(safety, "_SAFETY_STORM_UNTIL", 0)
-    monkeypatch.setattr(safety, "_CHAIN_STORMS", {})
-    monkeypatch.setattr(safety, "_resolve_safety_routing", lambda: (False, False, None))
-    monkeypatch.setattr(safety, "get_safety_model", lambda: "fixture/checker")
-    monkeypatch.setattr(safety, "get_safety_mode", lambda *_a: "full")
-    monkeypatch.setattr(safety, "get_runtime_mode", lambda: runtime)
-    monkeypatch.setattr(safety, "_emit_durable_safety_event", lambda *_a, **_k: None)
-
-    def model(**kwargs):
-        prompts.append(kwargs["user_prompt"])
-        if isinstance(verdict, Exception):
-            raise verdict
-        return {"content": json.dumps({"status": verdict, "reason": "fixture verdict"})}, {}
-
-    monkeypatch.setattr(safety, "_safety_model_call", model)
-    return prompts
-
-
-def _brief_place(prompt):
-    """The ``subject.place`` host facts of one Supervisor prompt."""
-    import json
-
-    evidence = prompt.split("Host evidence (provenance is not consent):\n", 1)[1].split("\nProposed tool call:\n", 1)[0]
-    return json.loads(evidence)["subject"]["place"]
-
-
 def _speaker_call(tmp_path, monkeypatch, *, replacement="message", then=None, out_of_process=False):
     """Bind a real message connector's call to one Active place, then before it dispatches publish a reviewed
     replacement declaring ``replacement`` (None: no replacement) and run ``then(drive_root, place)``."""
@@ -469,12 +428,14 @@ def test_a_bound_message_handler_keeps_its_speech_refusal_across_a_replacement(
 
 @pytest.mark.parametrize("replacement", ["read", "write"])
 def test_a_checked_bound_handler_runs_with_its_own_route_in_the_brief(tmp_path, monkeypatch, replacement):
-    """The Safety brief describes the handler that runs, never the replacement's declaration read by name."""
+    """The Safety brief, and the destination facts written after the call, describe the handler that runs, never the
+    replacement's declaration read by name: its words reached Room two, so that place's facts trail its own text."""
     prompts = _supervisor(monkeypatch, "SAFE")
 
     result, place = _speaker_call(tmp_path, monkeypatch, replacement=replacement)
 
-    assert result["is_error"] is False and result["result"] == "said hi in C2", result
+    assert result["is_error"] is False and result["result"] == (
+        "said hi in C2\n\n[DESTINATION] Room two: your human's notes for this place: none"), result
     facts = _brief_place(prompts[0])
     assert (facts["effect"], facts["declared"], facts["targets"]) == ("message", True, {"channel": ["C2"]}), facts
     assert [row["place_id"] for row in facts["places"]] == [place.place_id]
@@ -663,6 +624,58 @@ def test_a_worker_adopts_the_disable_direction_too(tmp_path, monkeypatch):
     assert extension_loader.get_tool(surface) is None, "disabled surface survived the adopt"
 
 
+def test_worker_adopts_published_key_changes_without_new_payload(tmp_path, monkeypatch):
+    """The ordinary worker probe follows an exact-byte grant and later loss of a custom setting."""
+    from ouroboros import config
+    from ouroboros.extension_registry_state import _extensions
+    from tests.test_extension_freshness_cross_process import _in_another_process
+
+    name, key = "genprobe", "GENPROBE_FIXTURE_FIELD"
+    configured = {key: True}
+
+    def read_settings(**_kwargs):
+        return configured.copy()
+
+    monkeypatch.setattr(config, "load_settings", read_settings)
+    loaded, repo, root = _prepare_extension(tmp_path, name, _PROBE_PLUGIN, permissions=["tool"], env_from_settings=[key])
+    _as_server()
+    assert extension_loader.reconcile_extension(name, root, read_settings, repo_path=str(repo))["live_loaded"]
+    _as_worker()
+    assert _extensions[name].published_granted_keys == frozenset()
+
+    for give in (True, False):
+        previous = live_extension_fingerprint()
+        assert published_extension_generation(root) == previous
+        _in_another_process(
+            "import os, pathlib\n"
+            "from ouroboros import config, extension_loader\n"
+            "from ouroboros.extension_companion import init_server_process_pid\n"
+            "from ouroboros.skill_loader import save_skill_grants\n"
+            "root = pathlib.Path(drive)\n"
+            "configured = {key: True}\n"
+            "config.load_settings = lambda **_kw: configured.copy()\n"
+            "init_server_process_pid(os.getpid())\n"
+            "def reconcile():\n"
+            "    return extension_loader.reconcile_extension(name, root, config.load_settings, repo_path=repo)\n"
+            "assert reconcile()['live_loaded']\n"
+            "if give:\n"
+            "    save_skill_grants(root, name, [key], content_hash=digest, requested_keys=[key])\n"
+            "else:\n"
+            "    configured.clear()\n"
+            "assert reconcile()['live_loaded']\n",
+            drive=str(root), repo=str(repo), name=name, key=key, digest=loaded.content_hash, give="yes" if give else "",
+        )
+        if not give:
+            configured.clear()
+        adopted = adopt_published_extension_generation(root, read_settings, repo_path=str(repo))
+        assert (adopted["action"], adopted.get("converged")) == ("reloaded", True), adopted
+        assert _extensions[name].content_hash == loaded.content_hash
+        assert _extensions[name].published_granted_keys == ({key} if give else set())
+        assert adopt_published_extension_generation(root, read_settings, repo_path=str(repo)) == {
+            "action": "in_sync", "generation": adopted["generation"],
+        }
+
+
 # ---------------------------------------------------------------------------
 # The three properties that keep the mechanism cheaper than the defect.
 # ---------------------------------------------------------------------------
@@ -805,3 +818,27 @@ def test_the_server_publishes_and_never_adopts(tmp_path, monkeypatch):
 
     assert adopt_published_extension_generation(
         drive_root, lambda: {}, repo_path=str(repo_root)) == {"action": "server_process"}
+
+
+_TWO_TOOL_PLUGIN = _PROBE_PLUGIN + (
+    "    api.register_tool('echo2', lambda ctx, message='hi': f'echo2: {message}',\n"
+    "                      description='second echo probe', schema={})\n")
+
+
+def test_a_skill_name_loads_a_tool_an_update_added_while_the_worker_ran(tmp_path, monkeypatch):
+    """A worker that loaded genprobe's one tool before a reviewed update added a second one loads both by the
+    skill's name: the family is read after the call's one adoption, never from the pre-update registry."""
+    from ouroboros.tools import tool_discovery as td
+    from ouroboros.tools.registry import ToolRegistry
+
+    loaded, repo_root, drive_root, surface, _empty, _published = _published_by_a_server_that_loaded_it(tmp_path)
+    _settings_and_repo(monkeypatch, repo_root)
+    _as_worker()
+    second = extension_loader.extension_surface_name(loaded.name, "echo2")
+    _update_published_by_another_server(repo_root, drive_root, plugin=_TWO_TOOL_PLUGIN)
+    assert extension_loader.get_tool(second) is None, "premise: the worker still holds the one-tool registry"
+    registry = ToolRegistry(repo_dir=pathlib.Path(__file__).resolve().parents[1], drive_root=drive_root)
+
+    resident: list = []
+    out = td.enable_tools(registry, registry._ctx, loaded.name, resident, set())
+    assert sorted(schema["function"]["name"] for schema in resident) == sorted([surface, second]), out

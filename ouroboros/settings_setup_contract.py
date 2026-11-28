@@ -9,7 +9,9 @@ from typing import Any, Dict, Optional, Tuple
 
 from ouroboros.config import SETTINGS_DEFAULTS, VALID_RUNTIME_MODES
 from ouroboros.review_run_isolation import run_cap_from_env
-from ouroboros.provider_models import DIRECT_PROVIDER_DEFAULTS, MINIMAX_REGION_ENDPOINTS
+from ouroboros.provider_models import (
+    DIRECT_PROVIDER_DEFAULTS, MINIMAX_REGION_ENDPOINTS, OPENAI_RESPONSES_DIRECT_DEFAULTS, PROVIDER_KINDS, choice_error,
+)
 from ouroboros.secret_masking import (
     CONFIGURED_SECRET_PLACEHOLDER,
     MASKED_SECRET_SETTING_KEYS as SECRET_SETTING_KEYS,
@@ -19,8 +21,8 @@ from ouroboros.model_slots import (
     PROCESSING_PREFERENCE_KEY, normalize_model_role_options, normalize_processing_preference,
 )
 from ouroboros.provider_models import compatible_endpoint_configured, parse_claudexor_model, provider_for_model
-from ouroboros.provider_connections import configured_connections, connection_rows, normalize_connections
-from ouroboros.gateway.secret_rows import mask_connections, rehydrate_connections
+from ouroboros.provider_connections import canonical_builtin_consent, configured_connections, connection_rows, normalize_connections
+from ouroboros.gateway.secret_rows import mask_connections, rehydrate_connections, typed_connection_secrets
 from ouroboros.settings_integrity import operator_variables, skill_environ
 
 
@@ -124,9 +126,10 @@ _MODEL_DEFAULTS = {
         "consciousness": str(SETTINGS_DEFAULTS["OUROBOROS_MODEL_CONSCIOUSNESS"]),
         "fallback": str(SETTINGS_DEFAULTS["OUROBOROS_MODEL_FALLBACKS"]),
     },
-    # Every direct provider's own defaults (provider_models.DIRECT_PROVIDER_DEFAULTS), never a second list.
+    # Every direct provider's own defaults (provider_models.DIRECT_PROVIDER_DEFAULTS), never a second list;
+    # an OpenAI connection on Responses has its own (``direct_provider_defaults``).
     **{kind: {key: value for key, value in defaults.items() if key != "heavy"}
-       for kind, defaults in DIRECT_PROVIDER_DEFAULTS.items()},
+       for kind, defaults in {**DIRECT_PROVIDER_DEFAULTS, "openai-responses": OPENAI_RESPONSES_DIRECT_DEFAULTS}.items()},
     # No defaults: model names are server-specific; user must fill all slots.
     "openai-compatible": {"main": "", "light": "", "vision": "", "fallback": ""},
     # Several direct providers and no router: the owner chooses Main; no provider is guessed.
@@ -140,12 +143,15 @@ for _profile_defaults in _MODEL_DEFAULTS.values():
     _profile_defaults.setdefault("vision", "")
     _profile_defaults.setdefault("safety", "")
 
-_STEPS = _rows(("id", "title", "railCopy", "copy", "footer"), (
-    ("accounts", "Connect your accounts", "Subscriptions + API", "Connect Codex to start without an API key, or add an API key or local model. The same account can serve models and agents.", "Add more subscriptions or API access later in Settings → Accounts and keys."),
-    ("models", "Choose models", "model slots", "Review the visible model defaults derived from your current setup, then edit anything you want before launch.", "Each slot names its source. OpenRouter stays the source for ids such as openai/gpt-5.6-terra; a provider's own key routes that slot straight to the provider."),
-    ("review_mode", "Choose access", "Reach", "Choose how much access Ouroboros gets.", ""),
-    ("budget", "Review limits", "Quota + API budget", "Review subscription quotas and optional API spending limits.", ""),
-    ("summary", "Review before launch", "Final check", "Check the final provider, model, and budget picture. Ouroboros will save these onboarding values before starting.", "The same onboarding values remain editable later in Settings."),
+# ``railTitle`` names a step in the rail (one short word, so seven fit one line); ``title`` heads the step itself.
+_STEPS = _rows(("id", "title", "railTitle", "railCopy", "copy", "footer"), (
+    ("accounts", "Connect your accounts", "Accounts", "Subscriptions + API", "Connect Codex to start without an API key, or add an API key or local model. The same account can serve models and agents.", "Add more subscriptions or API access later in Settings → Accounts and keys."),
+    ("models", "Choose models", "Models", "model slots", "Review the visible model defaults derived from your current setup, then edit anything you want before launch.", "Each slot names its source. OpenRouter stays the source for ids such as openai/gpt-5.6-terra; a provider's own key routes that slot straight to the provider."),
+    ("review_mode", "Choose access", "Access", "Reach", "Choose how much access Ouroboros gets.", ""),
+    ("consciousness", "Consciousness", "Consciousness", "When it acts", "", ""),
+    ("skills", "Skills", "Skills", "What it can do", "Ouroboros starts with the ticked skills; clear any you do not want.", "Add or remove skills any time in Extensions."),
+    ("budget", "Review limits", "Limits", "Quota + API budget", "Review subscription quotas and optional API spending limits.", ""),
+    ("summary", "Review before launch", "Review", "Final check", "Check your choices. Start Ouroboros saves them.", "The same onboarding values remain editable later in Settings."),
 ))
 _STEP_ORDER = [step["id"] for step in _STEPS]
 
@@ -155,6 +161,8 @@ _STEP_ORDER = [step["id"] for step in _STEPS]
 _PROVIDER_FIELDS = _rows(("id", "stateKey", "settingKey", "settingsInputId", "label", "placeholder", "note", "inputType", "group"), (
     ("openrouter-key", "openrouterKey", "OPENROUTER_API_KEY", "s-openrouter", "OpenRouter API Key", "sk-or-v1-...", "Best when you want one router for OpenAI, Anthropic, Google, and more.", "password", "primary"),
     ("openai-key", "openaiKey", "OPENAI_API_KEY", "s-openai", "OpenAI API Key", "sk-...", "", "password", "primary"),
+    # Drawn as the key card's API strip under the key, never as a text field: only its label names it, in a refusal.
+    ("openai-api-surface", "openaiApiSurface", "OPENAI_API_SURFACE", "s-openai-api-surface", "OpenAI API", "", "", "text", "more"),
     ("cloudru-key", "cloudruKey", "CLOUDRU_FOUNDATION_MODELS_API_KEY", "s-cloudru-key", "Cloud.ru Foundation Models API Key", "Cloud.ru API key", "", "password", "more"),
     # GigaChat is ready with an authorization key, or a user and password (provider_models.PROVIDER_KINDS).
     ("gigachat-credentials", "gigachatCredentials", "GIGACHAT_CREDENTIALS", "s-gigachat-credentials", "GigaChat Authorization Key", "Base64 client_id:secret", "", "password", "more"),
@@ -168,7 +176,12 @@ _PROVIDER_FIELDS = _rows(("id", "stateKey", "settingKey", "settingsInputId", "la
     ("anthropic-key", "anthropicKey", "ANTHROPIC_API_KEY", "s-anthropic", "Anthropic API Key", "sk-ant-...", "Saved for models routed straight to Anthropic, and for Claude tooling.", "password", "primary"),
     ("openai-compatible-url", "compatibleBaseUrl", "OPENAI_COMPATIBLE_BASE_URL", "s-compatible-url", "OpenAI-compatible Base URL", "http://localhost:11434/v1", "Base URL for your OpenAI-compatible endpoint (e.g. Ollama, LM Studio, vLLM). Required whenever a slot uses the OpenAI-compatible endpoint as its source.", "url", "more"),
     ("openai-compatible-key", "compatibleApiKey", "OPENAI_COMPATIBLE_API_KEY", "s-compatible-key", "OpenAI-compatible API Key", "Leave empty for no auth", "API key for the endpoint. Leave empty if your server does not require authentication.", "password", "more"),
+    # Drawn as the compatible card's consent box, never as a text field. It holds the base URL the owner lets Ouroboros
+    # send to although its server names no program (saved as that address's id); empty withdraws it.
+    ("openai-compatible-continue", "compatibleContinueUnconfirmed", "OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED", "s-compatible-continue", "Continue via the compatible API without confirmation that history is preserved", "", "The Base URL you let Ouroboros send to although that server names no program, saved as the address's id. Empty withdraws it; it never opens an address where Ollama was seen.", "text", "more"),
 ))
+# The built-in compatible key's consent: a field of the draft, sent or absent (an older client never clears a saved one).
+_COMPATIBLE_CONSENT = PROVIDER_KINDS["openai-compatible"].flat_key("continue_unconfirmed")
 
 # Secret-key membership and its configured marker are re-exported from the
 # leaf wire contract so onboarding, Settings, repair, and persistence cannot drift.
@@ -179,7 +192,7 @@ _PROFILE_SPECS = {
     "gigachat": ("GigaChat", "GigaChat is present, so the next step prefills GigaChat's own model ids.", "GigaChat-only setup detected. These defaults use GigaChat's own model ids."),
     "cloudru": ("Cloud.ru Foundation Models", "Cloud.ru is present, so the next step prefills Cloud.ru's own model ids.", "Cloud.ru-only setup detected. These defaults use Cloud.ru's own model ids."),
     "minimax": ("MiniMax", "MiniMax is present, so the next step prefills MiniMax's own model ids.", "MiniMax-only setup detected. These defaults include MiniMax-M3 and MiniMax-M3.1-Flash."),
-    "deepseek": ("DeepSeek", "DeepSeek is present, so the next step prefills DeepSeek's own model ids.", "DeepSeek-only setup detected. These defaults use deepseek-v4-pro for main work and deepseek-v4-flash for the light lane."),
+    "deepseek": ("DeepSeek", "DeepSeek is present, so the next step prefills DeepSeek's own model ids.", "DeepSeek-only setup detected. These defaults use deepseek-v4-pro for main work and deepseek-flash for the light lane."),
     "zai": ("Z.ai (GLM)", "Z.ai is present, so the next step prefills Z.ai's own GLM model ids.", "Z.ai-only setup detected. These defaults use glm-5.3 for main work and glm-5.3-flash for the light lane. The plan setting selects the pay-as-you-go or Coding Plan endpoint."),
     "anthropic": ("Anthropic", "Anthropic is present, so the next step prefills Anthropic's own model ids.", "Anthropic-only setup detected. These defaults are explicit and official."),
     "openai-compatible": ("OpenAI-compatible endpoint", "An OpenAI-compatible base URL is configured. Enter the model names your server exposes in the next step.", "OpenAI-compatible endpoint detected. Choose the OpenAI-compatible endpoint as the source and enter the model names your server exposes. The model list is whatever your server supports."),
@@ -189,7 +202,7 @@ _PROFILE_SPECS = {
 
 _MODEL_SLOTS = _rows(("slot", "stateKey", "settingKey", "inputId", "label", "note", "settingsInputId", "settingsToggleId"), (
     ("main", "mainModel", "OUROBOROS_MODEL", "main-model", "Main Model", "Primary reasoning and long-form work.", "s-model", "s-local-main"),
-    ("light", "lightModel", "OUROBOROS_MODEL_LIGHT", "light-model", "Light Model", "Fast summaries, lightweight internal work and the default Fast scout. Empty uses Main.", "s-model-light", "s-local-light"),
+    ("light", "lightModel", "OUROBOROS_MODEL_LIGHT", "light-model", "Light Model", "Memory consolidation, Light subagents, review verdicts, duplicate checks, names and translation; Safety when it inherits. Empty uses Main.", "s-model-light", "s-local-light"),
     ("safety", "safetyModel", "OUROBOROS_MODEL_SAFETY", "safety-model", "Safety Supervisor", "Empty uses the Light model.", "s-model-safety", ""),
     ("vision", "visionModel", "OUROBOROS_MODEL_VISION", "vision-model", "Vision Model", "Caption and VLM lane. Empty uses Main.", "s-model-vision", ""),
     ("consciousness", "consciousnessModel", "OUROBOROS_MODEL_CONSCIOUSNESS", "consciousness-model", "Consciousness Model", "High-horizon background consciousness. Empty uses Main.", "s-model-consciousness", "s-local-consciousness"),
@@ -199,7 +212,7 @@ _MODEL_SLOTS = _rows(("slot", "stateKey", "settingKey", "inputId", "label", "not
 _RUNTIME_MODES = _rows(("value", "label", "tone", "className", "copy"), (
     ("light", "Light", "Safest", "light", "Works on your projects. Never changes its own code."),
     ("advanced", "Advanced", "Default", "advanced", "May grow its own skills and outer layer."),
-    ("pro", "Pro", "Power", "pro", "May change its protected core. Reads a review before each change."),
+    ("pro", "Pro", "Power", "pro", "May change its protected core. Asks for a review before committing new code."),
     ("cyber_pro", "Cyber Pro", "Maximum power", "cyber-pro", "Full say over itself and this computer. Asks for reviews when it judges."),
 ))
 
@@ -284,6 +297,11 @@ ONBOARDING_COMPLETED_KEY = "OUROBOROS_ONBOARDING_COMPLETED_AT"
 # still ask about its own save when the answer is lost. The same write carries it.
 ONBOARDING_ATTEMPT_KEY = "OUROBOROS_ONBOARDING_ATTEMPT_ID"
 ATTEMPT_ID_FIELD = "attempt_id"
+# The setup's Consciousness switch (owner decision 2026-11-20): the optional completion field, and the completion fact
+# that carries "on" into the first state a mint creates (``state_initialization.first_state``). It counts only while
+# that first state is still to come; afterwards the state's flag alone decides and the fact is history.
+CONSCIOUSNESS_CHOICE_FIELD = "consciousness"
+ONBOARDING_CONSCIOUSNESS_KEY = "OUROBOROS_ONBOARDING_CONSCIOUSNESS"
 _ATTEMPT_ID = re.compile(r"[A-Za-z0-9_-]{16,128}")
 
 _SUBSCRIPTION_FIELDS = _rows(("id", "payloadKey", "label", "note"), (
@@ -291,7 +309,7 @@ _SUBSCRIPTION_FIELDS = _rows(("id", "payloadKey", "label", "note"), (
     ("skip-subscription-presets", SKIP_SUBSCRIPTION_PRESETS_FIELD, "Finish without agent defaults", "Completes onboarding without moving reviewers and subagents onto the connected subscriptions. Everything stays editable in Settings afterwards."),
 ))
 
-_MODEL_SUGGESTIONS = list(dict.fromkeys(("google/gemini-3.8-flash", "x-ai/grok-4.6", "openai/gpt-6.1-sol", "openai/gpt-6-luna", "anthropic/claude-opus-5.5", "openai/gpt-5.6-terra", "openai/gpt-5.6-sol", "openai/gpt-5.6-luna", "openai::gpt-5.6-terra", "openai::gpt-5.6-sol", "openai::gpt-5.6-luna", "anthropic/claude-sonnet-5", "anthropic/claude-opus-5", "anthropic::claude-sonnet-5", "anthropic::claude-opus-5-5", "anthropic::claude-opus-5", "anthropic::claude-opus-4-6", "deepseek/deepseek-v4-pro", "deepseek::deepseek-v4-pro", "deepseek::deepseek-v4-flash", "zai::glm-5.3", "zai::glm-5.3-flash", "openai-compatible::meta-llama/compatible", "cloudru::zai-org/GLM-4.7", "minimax::MiniMax-M3", "minimax::MiniMax-M3.1-Flash")))
+_MODEL_SUGGESTIONS = list(dict.fromkeys(("google/gemini-4-hydrogen", "google/gemini-3.8-flash", "x-ai/grok-4.6", "openai/gpt-6.1-sol", "openai/gpt-6-luna", "openai/gpt-6.1-terra", "anthropic/claude-opus-5.5", "openai/gpt-5.6-terra", "openai/gpt-5.6-sol", "openai/gpt-5.6-luna", "openai::gpt-6.1-terra", "openai::gpt-6.1-sol", "openai::gpt-6-luna", "openai::gpt-5.6-terra", "openai::gpt-5.6-sol", "openai::gpt-5.6-luna", "anthropic/claude-sonnet-5", "anthropic/claude-opus-5", "anthropic::claude-sonnet-5-5", "anthropic::claude-sonnet-5", "anthropic::claude-opus-5-5", "anthropic::claude-opus-5", "anthropic::claude-opus-4-6", "deepseek/deepseek-v4-pro", "deepseek::deepseek-v4-pro", "deepseek::deepseek-flash", "deepseek::deepseek-v4-flash", "zai::glm-5.3", "zai::glm-5.3-flash", "openai-compatible::meta-llama/compatible", "cloudru::zai-org/GLM-4.7", "minimax::MiniMax-M3", "minimax::MiniMax-M3.1-Flash")))
 
 
 def _string(value: Any) -> str:
@@ -374,6 +392,10 @@ def derive_provider_profile(settings: dict) -> str:
     configured = [name for key, name in direct if flags[key]]
     if len(configured) > 1:
         return "direct-multi"
+    from ouroboros.provider_connections import direct_provider_defaults
+
+    if configured == ["openai"] and direct_provider_defaults("openai", settings) is OPENAI_RESPONSES_DIRECT_DEFAULTS:
+        return "openai-responses"
     return configured[0] if configured else ("local" if _string(settings.get("LOCAL_MODEL_SOURCE")) else "openrouter")
 
 
@@ -404,6 +426,7 @@ def build_setup_contract(host_mode: str = "desktop") -> dict:
 
     managed_checker = checker() is not None
     return {
+        "scopedModelCatalogs": True,
         "version": 1,
         "hostMode": "web" if host_mode == "web" else "desktop",
         "steps": [dict(item) for item in _STEPS],
@@ -441,6 +464,19 @@ def parse_completion_attempt(data: Any) -> Tuple[str, str]:
     if isinstance(raw, str) and _ATTEMPT_ID.fullmatch(raw):
         return raw, ""
     return "", "attempt_id must be 16-128 letters, digits, '-' or '_'."
+
+
+def completion_facts(data: dict, attempt_id: str, *, first_state_pending: bool) -> dict:
+    """The onboarding completion facts one completion writes in its single settings write: when, which client attempt,
+    and the setup's Consciousness switch. The switch counts only when ``first_state_pending`` (decided before this
+    write): then it is the first state's pending choice, ``true`` writing "on" and ``false`` clearing an earlier
+    attempt's "on". Where a state exists the field changes nothing, so setup never lifts an owner or Panic stop."""
+    from ouroboros.utils import utc_now_iso
+
+    choice = data.get(CONSCIOUSNESS_CHOICE_FIELD)
+    return {ONBOARDING_COMPLETED_KEY: utc_now_iso(), ONBOARDING_ATTEMPT_KEY: attempt_id,
+            **({ONBOARDING_CONSCIOUSNESS_KEY: "on" if choice else ""}
+               if first_state_pending and isinstance(choice, bool) else {})}
 
 
 def build_initial_setup_state(settings: dict, host_mode: str = "desktop", document: Optional[dict] = None) -> dict:
@@ -497,6 +533,17 @@ def build_initial_setup_state(settings: dict, host_mode: str = "desktop", docume
         )
         for field in _PROVIDER_FIELDS
     })
+    # The consent box stands for the endpoint shown: a saved consent that names another endpoint (one changed outside
+    # this form) is not mounted as given, on the built-in key or a row, so the box is never ticked by a token alone.
+    from ouroboros.llm_ollama_guard import CONSENT_FIELD, consented
+    from ouroboros.provider_models import compatible_endpoint
+
+    mounted = next(field["stateKey"] for field in _PROVIDER_FIELDS if field["settingKey"] == _COMPATIBLE_CONSENT)
+    if not consented(compatible_endpoint(lambda key: _string(settings.get(key)))[1], state[mounted]):
+        state[mounted] = ""
+    for row in state["connections"]:
+        if CONSENT_FIELD in row and not consented(row.get("base_url"), row[CONSENT_FIELD]):
+            del row[CONSENT_FIELD]
     state.update(budget_state)
     state["modelAccounts"] = normalize_model_role_options(MODEL_ACCOUNTS_KEY, settings.get(MODEL_ACCOUNTS_KEY))[0]
     state["modelContextWindows"] = normalize_model_role_options(MODEL_CONTEXT_WINDOWS_KEY, settings.get(MODEL_CONTEXT_WINDOWS_KEY))[0]
@@ -516,34 +563,43 @@ def build_initial_setup_state(settings: dict, host_mode: str = "desktop", docume
     return state
 
 
-def consciousness_offer(settings: dict, *, enabled: Optional[bool] = None) -> dict:
-    """The Summary's optional Consciousness row. It is offered while setup has never completed here
-    (an unticked choice the owner makes now; a completed setup neither shows nor repeats one), with
-    the limits consciousness runs under now, as the runtime's own readers report them. ``enabled``
-    is the control as the state shows it (``None``: unknown). Nothing here is saved or started:
-    a ticked row sends the ordinary Start after the save, from the wizard."""
+def consciousness_offer(settings: dict, *, enabled: Optional[bool] = None, first_state: bool = True) -> dict:
+    """The setup's Consciousness step. It is offered only while the next boot mints a first state (``first_state``:
+    ``state_initialization.first_state_pending``) and setup has never completed here; where any state exists the step
+    is absent, whatever the state says, and Dashboard › Consciousness changes it. ``enabled`` is the control as the
+    state shows it, ``None`` on an offered step (no state yet: the switch starts on) and when unknown. The limits are
+    the ones consciousness runs under now, as the runtime's own readers report them; the words are the host's
+    (``first_run_words``)."""
     from ouroboros.runtime_limits import (
         get_consciousness_autonomy, get_consciousness_daily_usd, get_consciousness_max_tasks,
     )
 
-    return {"offered": not _string(settings.get(ONBOARDING_COMPLETED_KEY)),
-            "enabled": enabled if isinstance(enabled, bool) else None,
+    from ouroboros.consciousness_view import first_run_words
+
+    offered = first_state and not _string(settings.get(ONBOARDING_COMPLETED_KEY))
+    return {"offered": offered,
+            "enabled": enabled if isinstance(enabled, bool) and not offered else None,
             "autonomy": get_consciousness_autonomy(), "dailyUsd": get_consciousness_daily_usd(),
-            "maxTasks": get_consciousness_max_tasks()}
+            "maxTasks": get_consciousness_max_tasks(), "words": first_run_words(get_consciousness_autonomy())}
 
 
 def build_setup_bootstrap(settings: dict, host_mode: str = "desktop", *, fresh_install: bool = False,
-                          consciousness_enabled: Optional[bool] = None, document: Optional[dict] = None) -> dict:
+                          consciousness_enabled: Optional[bool] = None, consciousness_first_state: bool = True,
+                          document: Optional[dict] = None, starter_choice: bool = True) -> dict:
+    """The wizard's bootstrap. ``starter_choice``: completion honors the starter ticks here
+    (``skill_starter.starter_choice_open``); without it the Skills step is absent, as Consciousness is without its offer."""
     from ouroboros.deployment_policy import policy_state
 
     normalized_host = "web" if host_mode == "web" else "desktop"
+    offer = consciousness_offer(settings, enabled=consciousness_enabled, first_state=consciousness_first_state)
+    optional = {"consciousness": offer["offered"], "skills": starter_choice}
     return {
         "hostMode": normalized_host,
         # Display provenance only; completion re-proves install eligibility.
         # Unknown/legacy callers preserve existing model choices conservatively.
         "freshInstall": fresh_install,
         "supportsLocalRuntimeControls": normalized_host == "web",
-        "stepOrder": list(_STEP_ORDER),
+        "stepOrder": [step for step in _STEP_ORDER if optional.get(step, True)],
         "modelDefaults": {key: dict(value) for key, value in _MODEL_DEFAULTS.items()},
         "localPresets": {key: dict(value) for key, value in _LOCAL_PRESETS.items()},
         "modelSuggestions": list(_MODEL_SUGGESTIONS),
@@ -552,7 +608,7 @@ def build_setup_bootstrap(settings: dict, host_mode: str = "desktop", *, fresh_i
         "secretPlaceholder": CONFIGURED_SECRET_PLACEHOLDER,
         "contract": build_setup_contract(normalized_host),
         "initialState": build_initial_setup_state(settings, normalized_host, document),
-        "consciousnessOffer": consciousness_offer(settings, enabled=consciousness_enabled),
+        "consciousnessOffer": offer,
         "deployment": policy_state(),
     }
 
@@ -574,6 +630,51 @@ def wizard_authors_safety_light() -> bool:
     return not SETTINGS_PATH.exists()
 
 
+def draft_access(data: dict, current_settings: dict) -> Tuple[Any, Dict[str, str], set, str | None]:
+    """A setup draft's access as it would be saved: its connection rows and its provider fields, every kept
+    secret restored from ``current_settings`` (an untouched field posts back its marker; a row keeps its secret by
+    kind and name). ``(connections, keys, typed, error)``: what the validator below prepares and what the draft's
+    own catalog read asks the providers with (``gateway/onboarding.api_onboarding_model_catalog``); ``typed`` is
+    the secrets this draft carries as text its author typed, never a restored one."""
+    secret_keys = secret_provider_setting_keys()
+    keys: Dict[str, str] = {}
+    typed: set = set()
+    connections = current_settings.get("OUROBOROS_CONNECTIONS", [])
+    if "OUROBOROS_CONNECTIONS" in data:
+        connections, error = normalize_connections(data["OUROBOROS_CONNECTIONS"])
+        if error:
+            return [], {}, typed, error
+        typed |= typed_connection_secrets(connections)
+        try:
+            connections = rehydrate_connections(connections, current_settings.get("OUROBOROS_CONNECTIONS"))
+        except ValueError as exc:
+            return [], {}, typed, str(exc)
+    for field in _PROVIDER_FIELDS:
+        setting_key = field["settingKey"]
+        raw_value = data.get(setting_key)
+        if raw_value is not None and not isinstance(raw_value, str):
+            # A JSON object/array/number here is a malformed API post, never a
+            # credential: str()-ing it would persist unusable garbage as a
+            # "successful" setup. Honest rejection over silent stringification.
+            return [], {}, typed, f"{field['label']} must be a text value."
+        value = _string(raw_value)
+        # An untouched credential field posts back the marker it was prefilled
+        # with. It means "keep the stored secret" and NEVER "store this string":
+        # resolving it to the stored value here — before the length check, the
+        # has-remote gate and the prepared merge — is what keeps the marker out
+        # of settings.json on every host, since every save path (the atomic
+        # completion endpoint, the desktop bridge) shares this validator. With
+        # nothing stored the marker resolves to empty, so it cannot become a key.
+        if setting_key in secret_keys and _is_secret_placeholder(value):
+            value = _string(current_settings.get(setting_key))
+        elif setting_key in secret_keys and value:
+            typed.add(value)
+        keys[setting_key] = value
+    if _COMPATIBLE_CONSENT not in data:  # a client that does not know the field keeps what is saved; '' withdraws it
+        keys[_COMPATIBLE_CONSENT] = _string(current_settings.get(_COMPATIBLE_CONSENT))
+    return connections, keys, typed, None
+
+
 def validate_setup_payload(data: dict, current_settings: dict) -> Tuple[dict, str | None]:
     """Structural validation shared by the desktop and web wizard.
 
@@ -588,42 +689,17 @@ def validate_setup_payload(data: dict, current_settings: dict) -> Tuple[dict, st
     so an unchanged short stored value cannot discard the whole form."""
     subscriptions_connected, skip_presets = parse_subscription_intent(data)
     pending_subscription = subscriptions_connected and not skip_presets
+    if not isinstance(data.get(CONSCIOUSNESS_CHOICE_FIELD, False), bool):
+        return {}, "consciousness must be true or false."
     selected_subscription = provider_for_model(_string(data.get("OUROBOROS_MODEL"))) == "claudexor"
     if selected_subscription:
         try:
             parse_claudexor_model(_string(data.get("OUROBOROS_MODEL")))
         except ValueError as exc:
             return {}, str(exc)
-    secret_keys = secret_provider_setting_keys()
-    keys: Dict[str, str] = {}
-    connections = current_settings.get("OUROBOROS_CONNECTIONS", [])
-    if "OUROBOROS_CONNECTIONS" in data:
-        connections, error = normalize_connections(data["OUROBOROS_CONNECTIONS"])
-        if error:
-            return {}, error
-        try:
-            connections = rehydrate_connections(connections, current_settings.get("OUROBOROS_CONNECTIONS"))
-        except ValueError as exc:
-            return {}, str(exc)
-    for field in _PROVIDER_FIELDS:
-        setting_key = field["settingKey"]
-        raw_value = data.get(setting_key)
-        if raw_value is not None and not isinstance(raw_value, str):
-            # A JSON object/array/number here is a malformed API post, never a
-            # credential: str()-ing it would persist unusable garbage as a
-            # "successful" setup. Honest rejection over silent stringification.
-            return {}, f"{field['label']} must be a text value."
-        value = _string(raw_value)
-        # An untouched credential field posts back the marker it was prefilled
-        # with. It means "keep the stored secret" and NEVER "store this string":
-        # resolving it to the stored value here — before the length check, the
-        # has-remote gate and the prepared merge — is what keeps the marker out
-        # of settings.json on every host, since every save path (the atomic
-        # completion endpoint, the desktop bridge) shares this validator. With
-        # nothing stored the marker resolves to empty, so it cannot become a key.
-        if setting_key in secret_keys and _is_secret_placeholder(value):
-            value = _string(current_settings.get(setting_key))
-        keys[setting_key] = value
+    connections, keys, _typed, error = draft_access(data, current_settings)
+    if error:
+        return {}, error
     local_source = _string(data.get("LOCAL_MODEL_SOURCE"))
     local_filename = _string(data.get("LOCAL_MODEL_FILENAME"))
     local_chat_format = _string(data.get("LOCAL_MODEL_CHAT_FORMAT"))
@@ -653,7 +729,8 @@ def validate_setup_payload(data: dict, current_settings: dict) -> Tuple[dict, st
     has_remote = any(
         value
         for setting_key, value in keys.items()
-        if setting_key not in {"OPENAI_COMPATIBLE_API_KEY", "MINIMAX_REGION", "ZAI_PLAN", "GIGACHAT_USER", "GIGACHAT_PASSWORD"}
+        if setting_key not in {"OPENAI_COMPATIBLE_API_KEY", _COMPATIBLE_CONSENT, "MINIMAX_REGION", "ZAI_PLAN",
+                               "OPENAI_API_SURFACE", "GIGACHAT_USER", "GIGACHAT_PASSWORD"}
     )
     has_remote = has_remote or bool(configured_connections({**keys, "OUROBOROS_CONNECTIONS": connections}))
     has_local = bool(local_source)
@@ -663,6 +740,11 @@ def validate_setup_payload(data: dict, current_settings: dict) -> Tuple[dict, st
     if minimax_region and minimax_region not in MINIMAX_REGION_ENDPOINTS:
         return {}, "MiniMax Region must be global_en or cn_zh."
     keys["MINIMAX_REGION"] = minimax_region
+    if not keys.get("OPENAI_API_SURFACE"):  # no choice sent (or an older client) never clears a saved one
+        keys["OPENAI_API_SURFACE"] = _string(current_settings.get("OPENAI_API_SURFACE"))
+    if surface_error := choice_error("openai", "api_surface", keys.get("OPENAI_API_SURFACE")):
+        return {}, f"OpenAI API {surface_error}."
+    keys["OPENAI_API_SURFACE"] = keys.get("OPENAI_API_SURFACE", "").lower()
     if has_local and "/" in local_source and not local_source.startswith(("/", "~")) and not local_filename:
         return {}, "Local HuggingFace sources need a GGUF filename."
     if runtime_mode not in VALID_RUNTIME_MODES:
@@ -675,6 +757,13 @@ def validate_setup_payload(data: dict, current_settings: dict) -> Tuple[dict, st
     # onboarding-wizard validateModelsStep.
     if not models.get("OUROBOROS_MODEL") and not pending_subscription:
         return {}, "Confirm the Main model before starting Ouroboros."
+    from ouroboros.remote_placement import save_route_error  # where a route may name another computer, as in Settings
+
+    judged = dict(models)
+    if data.get("OUROBOROS_SUBAGENTS"):
+        judged["OUROBOROS_SUBAGENTS"] = data["OUROBOROS_SUBAGENTS"]
+    if route_error := save_route_error(judged, current_settings):
+        return {}, route_error
 
     parsed_budget: dict[str, float] = {}
     for field in _BUDGET_FIELDS:
@@ -710,6 +799,11 @@ def validate_setup_payload(data: dict, current_settings: dict) -> Tuple[dict, st
             return {}, str(exc)
     prepared.update(models)
     prepared.update(keys)
+    if _COMPATIBLE_CONSENT in data:
+        canonical_builtin_consent(prepared, data)  # a consent the body names is saved as the id of its endpoint
+    from ouroboros.provider_connections import seed_new_api_surfaces
+
+    seed_new_api_surfaces(prepared, current_settings)  # a key new to this install starts on Responses
     prepared.update(parsed_budget)
     prepared.update({
         "OUROBOROS_RUNTIME_MODE": runtime_mode,

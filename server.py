@@ -1,7 +1,6 @@
 """Self-editable Starlette/uvicorn entry point for UI and supervisor runtime."""
 
 import asyncio
-import base64  # noqa: F401
 import json
 import subprocess as subprocess
 import os
@@ -12,29 +11,34 @@ import time
 import uuid
 # Before any import resolves a path: the executing checkout is the implicit repository and the data root is
 # settled; an explicit value wins, and APP_ROOT alone never silently leaves historical memory (#1239).
-from ouroboros.launch_roots import enter_direct, same_location  # noqa: E402 — standard library only
+from ouroboros.launch_roots import enter_direct  # noqa: E402 — standard library only
 os.environ.update(enter_direct(os.path.dirname(os.path.abspath(__file__))))
+# Protect Python import diagnostics too. Only the forkserver's preload stays thread-free (it forks
+# every pool child); a spawned child, the event-bus manager's included, relays from here.
+from ouroboros.process_logging import _install_output_relay, preloading_forkserver  # noqa: E402
+_install_output_relay(start_thread=not preloading_forkserver())
 from ouroboros.utils import read_json_dict as read_json_dict, utc_now_iso  # noqa: E402
 from typing import Any, Dict, Optional
 
 from starlette.applications import Starlette
 from starlette.routing import Route
 import uvicorn
-from ouroboros.server_control import (PanicIngress, execute_panic_stop as _execute_panic_stop_impl,
-                                      exit_after_shutdown, panic_termination_requested,
+from ouroboros.server_control import (PanicIngress, drain_display_projections, execute_panic_stop as _execute_panic_stop_impl,
+                                      exit_after_shutdown, finish_display_and_socket_lines, panic_termination_requested,
                                       restart_current_process as _restart_current_process_impl)  # noqa: F401 — restart lifecycle binding
 from ouroboros.owned_shutdown import (begin_owned_stop, finish_unconfirmed_stops, start_inherited_import,
                                        stop_owned_work)
 from ouroboros.server_auth import (
-    NetworkAuthGate,
+    NetworkAuthGate, recall_serving_app,
     get_network_auth_startup_warning,
     validate_network_auth_configuration,
 )
-from ouroboros.server_entrypoint import (ServerAdmissionRefused, admit_data_root, bound_service_socket,
-                                         find_free_port, parse_server_args, reserved_service_ports, write_port_file)
+from ouroboros.server_entrypoint import (ResetLaunch, ServerAdmissionRefused, admit_data_root, bound_service_socket,
+                                         find_free_port, parse_server_args, raise_gc_threshold, reserved_service_ports,
+                                         shorten_switch_interval, unisolated_test_root, write_port_file)
 from ouroboros.launcher_bootstrap import automatic_launch_allowed
-from ouroboros import body_adoption, places, process_scope, server_boot, store_switch
-from ouroboros.server_web import ServedUI
+from ouroboros import body_adoption, consciousness_clock, display_projections, host_notice, places, process_scope, server_boot, store_switch
+from ouroboros.server_web import TEXT_COMPRESSION, ServedUI
 from ouroboros.config import resolve_port_file
 from ouroboros.process_logging import configure_process_logging
 from ouroboros.task_finalization import host_operation_reply_kwargs
@@ -53,13 +57,12 @@ from ouroboros.server_process import (  # noqa: F401
     DATA_DIR, _owner_restart_requested,
     _request_restart_exit, _restart_requested,
     _supervisor_stop, _exit_signalled,
-    _SignalStopServer, _embedded_uvicorn_server,
+    _SignalStopServer,
     capture_server_source_baseline, server_stop_cause, log, restart_gate_line, restored_queue_sentence,
     FAULT_BUS_LOST, FAULT_LOOP_FAILED, bind_fault_exit, end_generation_on_fault, fault_cancel_reason,
     fault_exit, held_saved_work_count, previous_fault_sentence, end_fault_held_runs, raise_open_file_limit,
 )
 from ouroboros.server_routing_context import (  # noqa: F401
-    _active_direct_roots,
     _addressable_root_tasks,
     _chat_running_tasks,
     _clip_marked,
@@ -67,35 +70,28 @@ from ouroboros.server_routing_context import (  # noqa: F401
     _latest_project_task_result,
     _main_routing_manifest,
     _owner_binding_chat_id,
-    _project_id_for_registered_chat,
     _reserved_project_for_chat,
     _scoped_task_metadata,
-    _task_result_ground_truth,
     main_lane_routing_metadata,
 )
 from ouroboros.server_owner_routing import (  # noqa: F401
     _owner_evolution_stop,
-    _record_routing_receipt,
     _route_owner_message,
     _route_project_chat_to_running_task,
-    _stage_mailbox_attachments,
 )
 from ouroboros.server_liveness import (  # noqa: F401
-    _alert_chat_turn_wedge,
     _chat_turn_wedged,
     _start_supervisor_liveness_watchdog,
     _supervisor_loop_stalled,
-    drain_worker_events, flush_budget_projection, publish_supervisor_load,
+    drain_worker_events, publish_supervisor_load,
 )
 from ouroboros.server_liveness import BOOT, start_boot_coordinator, wait_event
 from ouroboros.server_maintenance import (  # noqa: F401
     bind_body_lifespan,
-    _LAST_CANCEL_INTENT_SWEEP,
     _migrate_startup_cancel_latches,
     _startup_worker_pids,
     _installed_skill_names,
     _periodic_supervisor_maintenance,
-    _periodic_zombie_reconcile,
     _prune_delegated_snapshots,
     _prune_worktrees,
     _reconcile_delegated_runs,
@@ -115,7 +111,7 @@ from ouroboros.server_restart import (  # noqa: F401
     _begin_task_teardown, _live_running_task_ids, _managed_update_pending_kwargs,
     _perform_owner_restart, _safe_restart_serialized,
     _shutdown_supervisor_event_bus, _shutdown_task_cleanup_args,
-    _stop_owned_daemon_for_new_pin, _stop_owned_work,
+    _stop_owned_daemon_for_new_pin,
 )
 
 REPO_DIR = pathlib.Path(os.environ["OUROBOROS_REPO_DIR"])
@@ -131,11 +127,7 @@ if isinstance(sys.executable, str) and sys.executable:  # this host's interprete
 # Logging is configured in main(), not at import: a spawn/forkserver worker re-imports
 # this module as ``__mp_main__`` and configures itself in ``worker_main``
 # (ouroboros/process_logging.py), so importing the server never attaches handlers.
-_pytest_default_real_data_dir = (
-    "pytest" in sys.modules
-    and not os.environ.get("OUROBOROS_DATA_DIR")
-    and same_location(DATA_DIR, pathlib.Path.home() / "Ouroboros" / "data")
-)
+_pytest_default_real_data_dir = unisolated_test_root(DATA_DIR)
 
 RESTART_EXIT_CODE = 42
 PANIC_EXIT_CODE = 99
@@ -179,19 +171,21 @@ from ouroboros.config import (
     SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_SEC,
     SETTINGS_DEFAULTS,
     SettingsIntegrityError,
-    load_settings, save_settings, verify_settings_integrity,
-    apply_settings_to_env as _apply_settings_to_env,
+    load_settings, save_settings, verify_settings_integrity, apply_settings_to_env as _apply_settings_to_env,
 )
 from ouroboros.server_runtime import (
     apply_runtime_provider_defaults,
     has_startup_ready_provider,
     needs_local_model_autostart,
     setup_remote_if_configured,
-    ws_heartbeat_loop,
+    start_ws_heartbeat,
 )
+from ouroboros.settings_integrity import skill_settings
 
 _supervisor_ready = threading.Event()  # a live generation finished init: the API's `supervisor_ready`
-_supervisor_init_done = threading.Event()  # init reached an outcome (ready OR `_supervisor_error`): boot waiters
+# Init reached ready or `_supervisor_error`. Stop before init is deliberately no outcome:
+# a dying generation must not release the update finalizer waiting on this event.
+_supervisor_init_done = threading.Event()
 _supervisor_error: Optional[str] = None
 _bootstrap_ok: Optional[bool] = None  # this generation's `_bootstrap_supervisor_repo` outcome; None until it ran
 _event_loop: Optional[asyncio.AbstractEventLoop] = None
@@ -288,8 +282,9 @@ def _process_bridge_updates(bridge, offset: int, ctx: Any, *, timeout: float = 1
 
 
 def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: list) -> int:
-    from supervisor.message_bus import coerce_chat_identity
-    from ouroboros.chat_uploads import attachment_placeholder
+    from supervisor.message_bus import coerce_chat_identity, record_inbound_message
+    from ouroboros.chat_uploads import attachment_placeholder, local_message_words
+    from ouroboros.dialogue_provenance import declared_author
 
     for upd in updates:
         cursor[0] += 1
@@ -302,8 +297,9 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
         if hasattr(bridge, "activate_update_transport"):
             bridge.activate_update_transport(msg)
 
-        chat_id = coerce_chat_identity((msg.get("chat") or {}).get("id"), 1)
-        user_id = coerce_chat_identity((msg.get("from") or {}).get("id"), chat_id or 1)
+        sender_id, conversation_id = (msg.get("from") or {}).get("id"), (msg.get("chat") or {}).get("id")
+        chat_id = coerce_chat_identity(conversation_id, 1)
+        user_id = coerce_chat_identity(sender_id, chat_id or 1)
         text = str(msg.get("text") or "")
         source = str(msg.get("source") or "web")
         sender_session_id = str(msg.get("sender_session_id") or "")
@@ -313,9 +309,9 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
         image_mime = str(msg.get("image_mime") or "image/jpeg")
         image_caption = str(msg.get("image_caption") or "")
         task_constraint = msg.get("task_constraint") if isinstance(msg.get("task_constraint"), dict) else None
-        task_metadata = msg.get("task_metadata") if isinstance(msg.get("task_metadata"), dict) else None
         image_data = (image_base64, image_mime, image_caption) if image_base64 else None
-        log_text = text.strip() or image_caption.strip() or attachment_placeholder(image_base64, task_metadata)
+        declared = declared_author(msg.get("accepted_source_row"))
+        log_text = text if declared else local_message_words(source, text, image_caption) or attachment_placeholder(image_base64, msg.get("task_metadata"))
         now_iso = utc_now_iso()
         if not client_message_id:
             # Some owner transports have no client-generated id.  Give the
@@ -339,13 +335,14 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
             )
             client_message_id = f"host-{uuid.uuid5(uuid.NAMESPACE_URL, identity).hex}"
 
-        lowered = text.strip().lower()
+        # An agent's note (its accepted row's recorded author) is literal text: no command, Panic, stamp or binding.
+        lowered = "" if declared else text.strip().lower()
         is_slash_command = lowered.startswith("/")
         is_external_transport = source != "web"
         external_identity_present = (not is_external_transport) or (chat_id > 0 and user_id > 0)
         # Emergency Stop Invariant (#1307): the local door stops before any state read,
-        # chat record, state update or reply; an external transport needs a POSITIVELY
-        # bound owner (one lock-free read) and never registers a stranger from an unknown slot.
+        # chat record, state update or reply; an external transport's Panic goes to its door
+        # (``PanicIngress``: a positively bound pair, or a slot observed free) and never registers anyone.
         panic = lowered.startswith("/panic")
         if panic and not is_external_transport:
             _execute_panic_stop(ctx.consciousness, ctx.kill_workers)
@@ -358,26 +355,26 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
         from ouroboros.server_control import external_owner_binding
 
         ext_known, owner_ext_id, bound_pair = external_owner_binding(st)
-        if panic and external_identity_present and ext_known and owner_ext_id is not None and (
-                bound_pair == (user_id, chat_id)):
+        bound_owner = external_identity_present and ext_known and owner_ext_id is not None and bound_pair == (user_id, chat_id)
+        if panic and bound_owner:
             _execute_panic_stop(ctx.consciousness, ctx.kill_workers)
             return offset
+        # A task's owner binding and the owner's zone match the bridge's positive identities, not the display defaults above.
+        bound_external_owner = is_external_transport and bound_owner and all(type(value) is int and value > 0 for value in (sender_id, conversation_id))
 
-        from supervisor.message_bus import record_inbound_message
-
-        # The same writer mints ordinary ingress and validates preaccepted
-        # skill deliveries; the latter already have their one canonical row.
+        # The writer validates or mints the canonical row and may resolve Reply in task metadata.
         origin_message_ref = record_inbound_message(
             bridge, msg, chat_id=chat_id, user_id=user_id,
             client_message_id=client_message_id, text=log_text, ts=now_iso,
         )
+        task_metadata = msg.get("task_metadata") if isinstance(msg.get("task_metadata"), dict) else None
         if task_metadata or msg.get("accepted_source_ref"):
             task_metadata = {k: v for k, v in (task_metadata or {}).items() if k != "_host_operation"}
             if msg.get("accepted_source_ref"):
                 task_metadata["_host_operation"] = True
         reply_source = origin_message_ref if msg.get("accepted_source_ref") else None
-        def reply(body: str, status: str = "completed") -> None:
-            ctx.send_with_budget(chat_id, body, **host_operation_reply_kwargs(reply_source, status, client_message_id), role="system", system_type="command_reply")
+        def reply(body: str, status: str = "completed", said=None) -> None:  # said: a host notice's fields (principle 7)
+            ctx.send_with_budget(chat_id, body, **host_notice.carried(host_operation_reply_kwargs(reply_source, status, client_message_id), said), role="system", system_type="command_reply")
         def _stamp_owner_activity(live: dict) -> None:
             # Global owner = primary chat for outbound notices (web on desktop, the first
             # transport on headless Colab), bound once — only into a slot KNOWN to be empty.
@@ -385,9 +382,11 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
                 live["owner_id"] = user_id
                 live["owner_chat_id"] = _owner_binding_chat_id(ctx, chat_id, is_external_transport)
             live["last_owner_message_at"] = now_iso
+            consciousness_clock.note_owner_zone(live, task_metadata, own=not is_external_transport or bound_external_owner, message=origin_message_ref, at=now_iso, accepted=msg.get("accepted_source_row"))
 
         try:
-            ctx.update_state(_stamp_owner_activity)
+            if not declared:
+                ctx.update_state(_stamp_owner_activity)
         except StateUnavailable as exc:
             log.warning("Owner activity not stamped: %s", exc)  # the message itself still proceeds
 
@@ -430,7 +429,7 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
             reply("♻️ Restarting." + restart_gate_line(REPO_DIR, DATA_DIR), "")
             ok, restart_msg = _perform_owner_restart(ctx, reply)
             if not ok:
-                reply(f"⚠️ Restart cancelled: {restart_msg}", "failed")
+                reply("The restart was cancelled.", "failed", host_notice.fields("restart_cancelled", details=restart_msg))
                 continue
             _preserve_unprocessed_updates(bridge, updates, cursor[0])  # best effort; this generation handles nothing more
             return offset  # Remaining accepted rows stay durable; no replay is promised.
@@ -453,7 +452,7 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
                 from supervisor.events_runtime_controls import owner_evolution_start
 
                 refusal = owner_evolution_start(objective, source="owner_chat")
-                reply(refusal or "🧬 Evolution campaign: ON", "failed" if refusal else "completed")
+                reply(refusal.get("text") or "🧬 Evolution campaign: ON", "failed" if refusal else "completed", refusal)
             else:
                 reply(f"🧬 Evolution campaign: {_owner_evolution_stop(ctx, chat_id)}")
         elif lowered.startswith("/bg"):
@@ -461,17 +460,14 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
             action = parts[1] if len(parts) > 1 else "status"
             if action in ("start", "on", "1", "stop", "off", "0"):
                 from ouroboros.consciousness import OWNER_STOP
-
-                on = action in ("start", "on", "1")  # the owner's door: app, Telegram and onboarding all send /bg
+                on = action in ("start", "on", "1")  # the owner's door: the app, Telegram and a custom setup page send /bg
                 result = ctx.consciousness.start() if on else ctx.consciousness.stop(source=OWNER_STOP)
                 reply(f"🧠 {result}")
             else:
-                from supervisor.state import control_value
-
                 known, enabled = control_value(ctx.load_state(), "bg_consciousness_enabled")
                 described = _describe_bg_consciousness_state(bool(enabled) if known else None)
-                note = f" {described['detail_note']}" if described.get("detail_note") else ""
-                reply(f"🧠 Background consciousness: {described['status']} — {described['detail']}{note}")
+                from ouroboros.consciousness_view import status_reply
+                reply(status_reply(described))  # the switch's position, its level while on, the state line (5A)
         elif lowered.startswith("/status"):
             from supervisor.state import status_text
 
@@ -489,9 +485,11 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
                     "image_data": image_data,
                     "task_constraint": task_constraint,
                     "task_metadata": task_metadata,
-                    "log_text": log_text,
-                    "origin_message_ref": origin_message_ref,
+                    "log_text": log_text, "origin_message_ref": origin_message_ref,
+                    "accepted_source_row": msg.get("accepted_source_row") if reply_source else None,
+                    "origin_message_snapshot": msg.get("_origin_snapshot"), "origin_unkept": msg.get("_origin_unkept") is True,
                     "source": source, "received_at": str(msg.get("received_at") or ""),
+                    "bound_external_owner": bound_external_owner, "declared_author": declared,
                 },
             )
     return offset
@@ -645,6 +643,8 @@ def _run_supervisor(settings: dict) -> None:
         _consciousness = None
     prior_worker_pids: set[int] | None = None
     _watchdog_stop = threading.Event()  # per-generation: set on EVERY exit of this generation
+    def stop_requested(stop=_watchdog_stop) -> bool:  # this generation's token bound now; shared stops read per call
+        return any(e.is_set() for e in (stop, _supervisor_stop, _restart_requested, _exit_signalled))
     try:
         BOOT.step_started("supervisor")  # tasks_ready is this generation's; its sub-steps follow
         # Watch startup stalls; even a failed watchdog start publishes an init outcome.
@@ -657,7 +657,7 @@ def _run_supervisor(settings: dict) -> None:
         from supervisor.state import control_is, load_state, save_state, update_state
         from supervisor.state import append_jsonl, update_budget_from_usage, rotate_jsonl_log_if_needed
         # The dialogue opened at the store's publication; this generation attaches to it.
-        bridge = _open_dialogue(settings, stop_requested=lambda stop=_watchdog_stop: any(e.is_set() for e in (stop, _supervisor_stop, _restart_requested, _exit_signalled)))
+        bridge = _open_dialogue(settings, stop_requested=stop_requested)
 
         from supervisor.git_ops import safe_restart
         ok, msg = run_startup_phase(_loop_liveness, "startup:bootstrap", lambda: _bootstrap_supervisor_repo(settings))
@@ -680,39 +680,43 @@ def _run_supervisor(settings: dict) -> None:
         )
 
         # Managed manifest branch defaults must drive worker commit/restart flows too.
-        _workers_branch_dev, _workers_branch_stable = _runtime_branch_defaults()
-        workers_init(
+        branch_dev, branch_stable = _runtime_branch_defaults()
+        if not server_boot.wait_event_queue(lambda: panic_termination_requested() or stop_requested()):
+            _watchdog_stop.set()
+            BOOT.step_ended("supervisor", error="stopped before init")
+            return
+        run_startup_phase(_loop_liveness, "startup:workers_init", lambda: workers_init(
             repo_dir=REPO_DIR, drive_root=DATA_DIR,
-            branch_dev=_workers_branch_dev, branch_stable=_workers_branch_stable,
-        )
+            branch_dev=branch_dev, branch_stable=branch_stable,
+        ))
 
         from supervisor.message_bus import send_with_budget
-        from ouroboros.consciousness import BackgroundConsciousness
+        from ouroboros.consciousness import BackgroundConsciousness, owner_chat_of
         import types
 
         prior_worker_pids = _startup_worker_pids(DATA_DIR)
         interrupted_running: list = []
-        restored_pending = restore_pending_from_snapshot(terminalized=interrupted_running)
-        _start_preparation_generation(stop=lambda stop=_watchdog_stop: any(e.is_set() for e in (stop, _supervisor_stop, _restart_requested, _exit_signalled)))
-        kill_workers(preserve_pending=True)
-        spawn_workers()
+        restored_pending = run_startup_phase(_loop_liveness, "startup:queue_restore", lambda: restore_pending_from_snapshot(terminalized=interrupted_running))
+        _start_preparation_generation(stop=stop_requested)
+        run_startup_phase(_loop_liveness, "startup:old_workers_stop", lambda: kill_workers(preserve_pending=True, startup=True))
+        run_startup_phase(_loop_liveness, "startup:worker_spawn", spawn_workers)
         from ouroboros.server_process import record_applied_restart_settings
         record_applied_restart_settings({"OUROBOROS_SKILLS_REPO_PATH": settings.get("OUROBOROS_SKILLS_REPO_PATH", "")})
         persist_queue_snapshot(reason="startup")
         try:
             from ouroboros.delegate_recovery import pre_adopt_planned_handoffs
 
-            pre_adopt_planned_handoffs(DATA_DIR, list(PENDING))
+            run_startup_phase(_loop_liveness, "startup:delegate_pre_adopt", lambda: pre_adopt_planned_handoffs(DATA_DIR, list(PENDING)))
         except Exception:
             log.debug("Planned delegate pre-adoption failed", exc_info=True)
-        _startup_custody_sweep()
+        run_startup_phase(_loop_liveness, "startup:custody", _startup_custody_sweep)
         recovered_files = run_startup_phase(_loop_liveness, "startup:task_recovery", lambda: _run_startup_task_recovery(
             DATA_DIR, REPO_DIR, skip_live_data=_pytest_default_real_data_dir,
             prior_worker_pids=prior_worker_pids,
         ))
         _resume_interrupted_project_deletions()
-        _startup_prune_sweeps(preserve_task_sources=bool(
-            recovered_files["unresolved"] or recovered_files["protected"] or recovered_files["errors"]), recovery_report=recovered_files)
+        run_startup_phase(_loop_liveness, "startup:prune", lambda: _startup_prune_sweeps(preserve_task_sources=bool(
+            recovered_files["unresolved"] or recovered_files["protected"] or recovered_files["errors"]), recovery_report=recovered_files))
 
         previous_fault = previous_fault_sentence(held_saved_work_count(PENDING))  # the last generation's fault, if one
         if restored_pending > 0 or interrupted_running or previous_fault:
@@ -736,25 +740,21 @@ def _run_supervisor(settings: dict) -> None:
         from ouroboros.upgrade_notices import startup_upgrade_notices
         startup_upgrade_notices(settings)
 
-        auto_resume_after_restart()
+        run_startup_phase(_loop_liveness, "startup:resume", auto_resume_after_restart)
+        from supervisor.first_meeting import admit_first_meeting  # setup's Start opens one root, at most once a state
+        run_startup_phase(_loop_liveness, "startup:first_meeting", lambda: admit_first_meeting(DATA_DIR))
 
-        def _get_owner_chat_id() -> Optional[int]:
-            try:
-                return int((load_state() or {}).get("owner_chat_id") or 0) or None
-            except Exception:
-                return None
-
-        _consciousness = BackgroundConsciousness(
-            drive_root=DATA_DIR, repo_dir=REPO_DIR, owner_chat_id_fn=_get_owner_chat_id,
+        _consciousness = BackgroundConsciousness(  # wakes speak in the bound chat, or Main while it is known empty
+            drive_root=DATA_DIR, repo_dir=REPO_DIR, owner_chat_id_fn=lambda: owner_chat_of(load_state()),
             routing_metadata_fn=lambda cid: main_lane_routing_metadata(_event_ctx, cid))  # _event_ctx is built below
-
+        from supervisor.panic_choice import bind_launcher_start
+        bind_launcher_start(lambda: _consciousness if _supervisor_ready.is_set() else None)
         # A boot grant needs a KNOWN True and no unconsumed Panic flag (#1307).
         from ouroboros.installation_stop import installation_panic
         if control_is(load_state(), "bg_consciousness_enabled", True) and not installation_panic(DATA_DIR):
             _consciousness.start()
             log.info("Background consciousness auto-restored from saved state.")
 
-        branch_dev, branch_stable = _runtime_branch_defaults()
         _event_ctx = types.SimpleNamespace(
             DRIVE_ROOT=DATA_DIR, REPO_DIR=REPO_DIR,
             BRANCH_DEV=branch_dev, BRANCH_STABLE=branch_stable,
@@ -808,6 +808,7 @@ def _run_supervisor(settings: dict) -> None:
     # The watchdog was started before startup recovery; never start another here.
     tick_publisher_started()  # queue marks publish on this loop's tick while it lives (queue_publication)
     start_queue_writer()  # ...and their documents are written on the publisher thread, never on this one
+    display_projections.bind(_event_ctx)  # the exit's last display pass takes a mark no tick took (drain)
     while not _restart_requested.is_set() and not _supervisor_stop.is_set() and not _exit_signalled.is_set():
         try:
             _loop_liveness[1], _loop_liveness[0] = loop_phase_facts(_loop_liveness, "events", new_tick=True), time.monotonic()
@@ -830,8 +831,7 @@ def _run_supervisor(settings: dict) -> None:
             )
 
             if _restart_requested.is_set():
-                flush_budget_projection(_event_ctx)  # this turn's drained llm_usage still reaches state.json
-                break
+                break  # this turn's drained llm_usage reaches state.json in the generation's last display pass (drain)
 
             # WS3: intake new bridge messages EARLY — before the heavy steps
             # (enforce_task_timeouts / assign_tasks / evolution) — so a later
@@ -839,13 +839,11 @@ def _run_supervisor(settings: dict) -> None:
             # where no task_received fired for hours until a full restart). A drain that stopped
             # at its bound only polls: the idle wait would steal its backlog's second.
             offset = _process_bridge_updates(bridge, offset, _event_ctx, timeout=0 if backlog else 1)
-            # The one budget-projection write of this turn (llm_usage events only mark it dirty).
-            flush_budget_projection(_event_ctx)
 
             _loop_liveness[1], _loop_liveness[0] = loop_phase_facts(_loop_liveness, "maintenance"), time.monotonic()
             enforce_due_task_timeouts(lambda: pending_idle_observations(get_event_q()))
-            _periodic_supervisor_maintenance(  # includes the off-loop schedule duty
-                _last_custody_reap, _last_review_job_reconcile, stop_event=_watchdog_stop,
+            _periodic_supervisor_maintenance(  # starts the off-loop duties, the turn's display projections last
+                _last_custody_reap, _last_review_job_reconcile, stop_event=_watchdog_stop, ctx=_event_ctx,
             )
             _loop_liveness[1], _loop_liveness[0] = loop_phase_facts(_loop_liveness, "assign"), time.monotonic()
             # The requester's finalization starts the drain; its accepted intent
@@ -932,11 +930,12 @@ def _boot_managed_update_tasks() -> None:
     try:
         from ouroboros.gateway.update_progress import observe_boot
         from supervisor.git_ops import advance_recovery_point, compute_managed_update_status
-        from supervisor.update_merge import active_update_tx, finalize_managed_update_on_boot
+        from supervisor.update_merge import active_update_tx, boot_outcome_notice, finalize_managed_update_on_boot
 
         ready = _wait_for_supervisor_update_finalize()
-        # Observation only: the finalizer's result and every decision below stay its own.
-        result = observe_boot(finalize_managed_update_on_boot, ready=ready, bootstrap_ok=_bootstrap_ok is True)
+        # Keep any exact store transfer with this boot's restart decision.
+        with store_switch.capture_history_handoff() as handoff:
+            result = observe_boot(finalize_managed_update_on_boot, ready=ready, bootstrap_ok=_bootstrap_ok is True)
         # A failed bootstrap (dependency sync or the import test of this tree) is not a
         # ready generation even when the supervisor thread survived it: the adoption
         # of a tree that does not import is returned, not finalized.
@@ -952,7 +951,7 @@ def _boot_managed_update_tasks() -> None:
 
                 owner_chat = int((_load_state() or {}).get("owner_chat_id") or 0)
                 if owner_chat:
-                    send_with_budget(owner_chat, f"📦 Managed update: {stash_note}", role="system", system_type="managed_update_notice")
+                    send_with_budget(owner_chat, **boot_outcome_notice(result), role="system", system_type="managed_update_notice")
             except Exception:
                 log.debug("stash note owner notification failed", exc_info=True)
         if result.get("rolled_back") is True and active_update_tx():
@@ -963,6 +962,8 @@ def _boot_managed_update_tasks() -> None:
             close_repo_writer_admission("managed_update:rollback_restart")
             _request_restart_exit()
             return
+        if result.get("rolled_back") is True and not result.get("rollback_deferred"):
+            handoff.resume_inline()  # completed restore, no restart follows
         advance_recovery_point(ready and _bootstrap_ok is True and result.get("rolled_back") is not True)
         update_status = compute_managed_update_status(fetch=True)
         try:
@@ -1037,7 +1038,7 @@ def _startup_owner_command(command: str, *, send_kwargs=None, source="web", user
         if not ok:
             log.error("Startup owner restart cancelled: %s", message)
             if reply is not None:
-                reply(f"⚠️ Restart cancelled: {message}", "failed")
+                reply("The restart was cancelled.", "failed", host_notice.fields("restart_cancelled", details=message))
         return True
 
     return execute
@@ -1093,92 +1094,92 @@ async def lifespan(app):
     BOOT.reset()
     _extensions_ready.clear()  # this generation's extensions have not registered yet
     _supervisor_ready.clear()  # readiness is this generation's: its recovery or its supervisor proves it
+    display_projections.reopen()  # an earlier lifespan's end closed the display duty: this generation's opens it again
     _dialogue_bridge = None
     lifespan_drive_root = pathlib.Path(getattr(getattr(app, "state", None), "drive_root", DATA_DIR))
-    default_real_data_dir = pathlib.Path.home() / "Ouroboros" / "data"
-    pytest_default_real_data_dir = (
-        (bool(os.environ.get("PYTEST_CURRENT_TEST")) or "pytest" in sys.modules)
-        and same_location(lifespan_drive_root, default_real_data_dir)
-        and not os.environ.get("OUROBOROS_DATA_DIR")
-    )
-    if not pytest_default_real_data_dir:  # an imported ASGI app is admitted here; main() already was
+    pytest_default_real_data_dir = unisolated_test_root(lifespan_drive_root)
+    live = not pytest_default_real_data_dir  # a bare pytest run must not initialize the real data root
+    if live:  # an imported ASGI app is admitted here; main() already was
         admit_data_root(lifespan_drive_root)
-        process_scope.initialize_installation_scope(lifespan_drive_root)  # idempotent after main(); first for an imported app
-    _event_loop = asyncio.get_running_loop()
-    _set_ws_event_loop(_event_loop)
-    ws_heartbeat_task = asyncio.create_task(
-        ws_heartbeat_loop(_has_ws_clients, broadcast_ws),
-        name="ws-heartbeat",
-    )
-
-    # Boot APPLIES the provider normalization in-process and persists none of it
-    # (mirror of launcher_onboarding.prepare_first_run_settings); its read does
-    # persist the two compatibility upgrades (``migrate=True``). Two
-    # normalizations, two re-derivations: the VOCABULARY one is the read seam
-    # every reader applies (config.normalize_settings_raw); the PROVIDER one is
-    # re-derived by every consumer that needs the route — the task-start
-    # projection, the settings GET and onboarding reads, the context-fit route
-    # resolver — so writing it at start would only make boot a second author.
-    settings, _provider_defaults_changed, _provider_default_keys = apply_runtime_provider_defaults(load_settings(migrate=True))
+        server_boot.prepare_process_scope(lifespan_drive_root)  # local Panic recovery before any owner endpoint opens
+    held_reset = live and server_boot.hold_interrupted_reset(lifespan_drive_root, BOOT)
+    if held_reset:
+        settings, _, _ = apply_runtime_provider_defaults(load_settings())
+    else:
+        _event_loop = asyncio.get_running_loop()
+        ws_heartbeat_task = start_ws_heartbeat(_event_loop, _set_ws_event_loop, _has_ws_clients, broadcast_ws)
+        # Only an ordinary settings read persists the two compatibility upgrades. Boot
+        # applies the provider defaults in-process, as launcher_onboarding.prepare_first_run_settings does.
+        # The two normalizations are read-side: every reader applies the vocabulary
+        # through config.normalize_settings_raw; readers that need a route re-derive
+        # the provider defaults (task-start projection, Settings GET, onboarding and
+        # the context-fit route resolver). Boot must not be a second author of those defaults.
+        # Like the wizard, readiness takes operator input, not a previous projection.
+        settings, _, _ = apply_runtime_provider_defaults(
+            skill_settings(lambda: load_settings(migrate=True)))
     _apply_settings_to_env(settings)
-    served_ui.apply(app, settings)  # this generation's main interface, before any request is served
+    served_ui.apply(app, settings)  # the saved UI choice and process-local restart facts, before serving
     # Pin boot-time runtime-mode after env apply; save_settings compares to this owner baseline.
     from ouroboros.config import initialize_runtime_mode_baseline
     initialize_runtime_mode_baseline()
+    if held_reset:
+        yield  # keep the owner controls available, with no store, old queue, supervisor or first-run setup
+        return
     has_local = needs_local_model_autostart(settings)
 
-    if not pytest_default_real_data_dir:
+    from ouroboros.gateway.history_reader import begin_generation
+    history_reader = begin_generation(lifespan_drive_root) if live else None
+    if live:
         store_switch.start(lifespan_drive_root, repo_dir=REPO_DIR, request_restart=_request_restart_exit)  # a pending switch, then the import owner off the ready path (P1)
-
     if not _exit_signalled.is_set():
-        _supervisor_stop.clear()  # a fresh lifespan owns a fresh generation (symmetric with the teardown set)
-    body_stop = threading.Event()  # lifespan ownership survives a cognitive supervisor revival; the boot coordinator's stop
-    start_body = (lambda: None) if pytest_default_real_data_dir else bind_body_lifespan(
-        lifespan_drive_root, body_stop, collection_ready=_supervisor_ready.is_set)
-    # A provider-ready boot starts the supervisor once the store published and the extensions registered.
+        _supervisor_stop.clear()  # symmetric with teardown
+    body_stop = threading.Event()  # lifespan-owned, survives supervisor revival
+    start_body = bind_body_lifespan(
+        lifespan_drive_root, body_stop, collection_ready=_supervisor_ready.is_set) if live else (lambda: None)
     startup_provider_ready = has_startup_ready_provider(settings)
     if not startup_provider_ready:  # readiness follows the store's publication (store_switch.when_ready below)
         _supervisor_init_done.set()
         log.info("No supported provider or local routing configured. Supervisor not started.")
 
     boot = SimpleNamespace(host_service_task=None, host_service_server=None, host_service_listener=ExitStack(),
+                           peer_door_task=None, peer_door_server=None, peer_door_listener=ExitStack(),
                            extension_reconcile_task=None)
 
-    # --- at the store's publication (on the import thread): the dialogue first, repairs after ---
     def _dialogue() -> None:
-        """Owner messages are accepted durably from here on (T2: a new chat before old repairs). A
-        providerless generation has no executor for them: its dialogue opens with the supervisor a
-        later settings save starts."""
-        if startup_provider_ready and not body_stop.is_set() and not pytest_default_real_data_dir:
+        """Import callback: cut over surviving dialogue before repairs (T2), even providerless.
+        Open the owner bridge once provider-ready: here, or when settings start the supervisor."""
+        from ouroboros import dialogue_store
+
+        has_dialogue = dialogue_store.present(lifespan_drive_root) or dialogue_store.holds_dialogue_files(lifespan_drive_root)
+        if (startup_provider_ready or has_dialogue) and not body_stop.is_set() and live:
             _dialogue_cutover(lifespan_drive_root)
+        if startup_provider_ready and not body_stop.is_set() and live:
             _open_dialogue(settings, stop_requested=lambda: any(
                 e.is_set() for e in (body_stop, _supervisor_stop, _restart_requested, _exit_signalled)))
 
-    recovery = None
-    if not startup_provider_ready:  # after the store's publication: the recovery writes, then readiness (P1)
-        recovery = lambda: not body_stop.is_set() and _run_startup_task_recovery(  # noqa: E731
-            lifespan_drive_root, REPO_DIR, skip_live_data=pytest_default_real_data_dir,
-            prior_worker_pids=None if pytest_default_real_data_dir else _startup_worker_pids(lifespan_drive_root),
-        )
-
     def _after_extensions() -> None:
-        """The body runtime and the supervisor (or the providerless recovery and readiness), only
-        once the extensions registered their bus subscribers: the first tick may consume an
-        overdue note, and a subscriber attached later never sees it."""
+        """Ready stores and subscribers, before any worker consumes their events (even providerless)."""
         if body_stop.is_set() or not _await_extensions_ready(body_stop):
             return
+        if history_reader is not None:
+            history_reader.start(lifespan_drive_root, REPO_DIR, check_checkout=True)
         start_body()
-        if recovery is not None:
-            recovery()
-            _supervisor_ready.set()
+        if not startup_provider_ready:  # after the store's publication: recovery writes, then readiness (P1)
+            if not body_stop.is_set():
+                _run_startup_task_recovery(
+                    lifespan_drive_root, REPO_DIR, skip_live_data=pytest_default_real_data_dir,
+                    prior_worker_pids=_startup_worker_pids(lifespan_drive_root) if live else None,
+                )
+            if not body_stop.is_set():
+                if live:
+                    server_boot.recover_dialogue(lifespan_drive_root, REPO_DIR)
+                _supervisor_ready.set()
         else:
             _start_supervisor_if_needed(settings)
 
     store_switch.when_ready(lifespan_drive_root, _dialogue, _after_extensions)  # never on this thread: it starts the coordinator next
 
     # --- the boot coordinator's steps, in the order the lifespan ran them before it served ---
-    live = not pytest_default_real_data_dir  # the real data root: every step; a bare pytest run: none that touches it
-
     def _usage_store() -> None:  # the one journal import, on every door (providerless included)
         if not live:
             return
@@ -1219,19 +1220,23 @@ async def lifespan(app):
         ("owned_stops", lambda: live and finish_unconfirmed_stops(lifespan_drive_root)),  # before any extension/replacement process (§9)
         ("inherited_records", lambda: live and start_inherited_import(lifespan_drive_root)),  # the one-time disk walk, off the ready path
         ("usage_store", _usage_store),
+        ("event_queue_preparation", lambda: live and startup_provider_ready and server_boot.prepare_event_queue(lifespan_drive_root, lambda: (
+            panic_termination_requested() or any(e.is_set() for e in (body_stop, _supervisor_stop, _restart_requested, _exit_signalled))))),
+        ("pinned_node", lambda: live and server_boot.prepare_pinned_node(lifespan_drive_root)),  # local, before any Playwright
         ("skills", lambda: live and server_boot.seed_skills(lifespan_drive_root, settings, provider_ready=startup_provider_ready)),
         ("projects", lambda: live and server_boot.reconcile_projects(lifespan_drive_root)),
         ("log_listings", lambda: live and server_boot.remember_log_listings(lifespan_drive_root)),
         ("services", lambda: server_boot.start_background_services(
             settings, local_model=has_local, boot_managed_update=_boot_managed_update_tasks, warm_daemon=live)),
         ("host_service", lambda: server_boot.on_loop(_event_loop, server_boot.serve_host_service(lifespan_drive_root, boot))),
+        ("peer_door", lambda: live and server_boot.on_loop(_event_loop, server_boot.serve_peer_door(lifespan_drive_root, boot, supervisor_ready_event=_supervisor_ready, repo_dir=REPO_DIR))),
         ("review_jobs", lambda: live and server_boot.reconcile_review_jobs(lifespan_drive_root)),
         ("extensions", _extensions),
         ("ui_translation", lambda: live and _start_ui_translation(lifespan_drive_root, _supervisor_stop)),  # after the skills registered their tables
         ("mcp", server_boot.mcp_startup),
         ("extension_reconcile", lambda: live and server_boot.on_loop(_event_loop, _start_extension_reconcile())),
         ("store", lambda: live and server_boot.wait_store_published(lifespan_drive_root, body_stop)),
-        ("supervisor", lambda: server_boot.wait_supervisor_outcome(_supervisor_ready, lambda: _supervisor_error, body_stop)),
+        ("supervisor_outcome", lambda: server_boot.wait_supervisor_outcome(_supervisor_ready, lambda: _supervisor_error, body_stop)),
     ]
     start_boot_coordinator(steps, stop=body_stop)
     BOOT.serving()
@@ -1247,11 +1252,10 @@ async def lifespan(app):
         maintenance_child.stop()
         begin_owned_stop(lifespan_drive_root, cause=server_stop_cause())  # the grace starts here; cause and pending stops are recorded before any wait
         log.info("Server shutting down...")
-        # Let the loop leave its current tick BEFORE workers are killed and the
-        # bridge/Manager go down: a tick still running would otherwise respawn
-        # a killed worker or meet BrokenPipe/EOF. Bounded well inside the
-        # launcher's force-exit budget; the stop flag already suppresses the
-        # crash counter if the join times out.
+        if history_reader is not None:
+            history_reader.stop()
+        # Let the tick leave before killing workers or closing their bridge, or it can respawn
+        # a killed worker or meet EOF. Bounded inside the force-exit budget; stop suppresses crash counting.
         supervisor_thread = _supervisor_thread
         if supervisor_thread is not None and supervisor_thread.is_alive():
             supervisor_thread.join(timeout=2)
@@ -1289,6 +1293,7 @@ async def lifespan(app):
                 log.debug("Failed to record server_shutdown event", exc_info=True)
         except Exception:
             pass
+        finish_display_and_socket_lines()  # the last display pass, then the socket lines, while the grace is fresh
         if _restart_requested.is_set():
             try:
                 _stop_owned_daemon_for_new_pin()
@@ -1300,20 +1305,7 @@ async def lifespan(app):
             extension_reconcile_task.cancel()
             with suppress(asyncio.CancelledError, asyncio.TimeoutError):
                 await asyncio.wait_for(extension_reconcile_task, timeout=30)
-        if boot.host_service_server is not None:
-            try:
-                boot.host_service_server.should_exit = True
-            except Exception:
-                pass
-        host_service_task = boot.host_service_task
-        if host_service_task is not None:
-            with suppress(asyncio.CancelledError, asyncio.TimeoutError):
-                await asyncio.wait_for(host_service_task, timeout=5)
-            if not host_service_task.done():
-                host_service_task.cancel()
-                with suppress(asyncio.CancelledError, asyncio.TimeoutError):
-                    await asyncio.wait_for(host_service_task, timeout=2)
-        boot.host_service_listener.close()
+        await server_boot.stop_embedded_services(boot)
         ws_heartbeat_task.cancel()
         with suppress(asyncio.CancelledError):
             await ws_heartbeat_task
@@ -1340,7 +1332,7 @@ async def lifespan(app):
         _shutdown_supervisor_event_bus()
 
 
-app = NetworkAuthGate(Starlette(routes=routes, lifespan=lifespan), served_ui=served_ui)
+app = NetworkAuthGate(Starlette(routes=routes, lifespan=lifespan, middleware=TEXT_COMPRESSION), served_ui=served_ui)
 app.app.state.drive_root = pathlib.Path(DATA_DIR)  # type: ignore[attr-defined]
 app.app.state.repo_dir = pathlib.Path(REPO_DIR)  # type: ignore[attr-defined]
 app.app.state.broadcast_ws_sync = broadcast_ws_sync  # type: ignore[attr-defined]
@@ -1370,21 +1362,18 @@ def _restart_cleanup_kwargs() -> dict:
 def _emergency_process_cleanup() -> dict:
     """Kill child processes, workers and companions; the kill census. The main and
     Host Service listeners close with this process: no port is swept."""
-    from ouroboros.maintenance import child as maintenance_child
-    from ouroboros.storage import count as storage_count
-    from ouroboros.storage_free import free as storage_free
-    maintenance_child.stop()
-    storage_count.stop()
-    storage_free.stop()
+    from ouroboros.startup_historical_audit import live_background_children, stop_background_children
+    background = stop_background_children()
+    with suppress(Exception):  # a teardown cut short may not have stopped the local model: ask the loaded one, if any
+        if (model := sys.modules["ouroboros.local_model"].get_manager(create=False)) is not None:  # no import: it waits
+            model.panic_stop(request_only=True)  # its server, an install and a stop still waiting: no lock, no wait
     begin_owned_stop(DATA_DIR, cause=server_stop_cause())  # the grace starts here; cause and pending stops are recorded before any wait
     worker_exits = None  # the pool's own PID census; None until kill_workers ran to its end
     try:
         from supervisor.workers import kill_workers, last_worker_exit_census
         cleanup_kwargs = _restart_cleanup_kwargs()
         if _restart_requested.is_set():
-            # A restart that hung past the uvicorn shutdown timeout still reaches
-            # here; finalize running tasks as an honest interrupted-by-restart,
-            # not a worker death.
+            # Even after a Uvicorn timeout, finalize tasks as interrupted by restart, not worker death.
             cleanup_status, cleanup_reason = _shutdown_task_cleanup_args(True)
             cleanup_kwargs.update(terminal_status=cleanup_status, result_reason=cleanup_reason,
                                   stop_source="server_shutdown")
@@ -1411,19 +1400,19 @@ def _emergency_process_cleanup() -> dict:
             child.join(timeout=2)
         except Exception:
             pass
-    if _restart_requested.is_set():  # only the restart that carried an adoption can arm it; never a wait
+    if _restart_requested.is_set() and not panic_termination_requested():
+        from ouroboros.gateway.history_reader import reader
+        reader.wait_stopped()  # unfinished history still appears in the census below
         body_adoption.arm(DATA_DIR, worker_exits=worker_exits,
-                          live_children=multiprocessing.active_children() + maintenance_child.live_children()
-                          + storage_count.live_children() + storage_free.live_children(),
+                          live_children=multiprocessing.active_children() + live_background_children(background),
                           owned_stop=owned_stop, owner_restart=_owner_restart_requested.is_set())
     try:
         from ouroboros.extension_companion import panic_kill_all
         panic_kill_all()
     except Exception:
         pass
-    return {"worker_exits": worker_exits, "owned_stop": owned_stop,
-            "live_children": multiprocessing.active_children() + maintenance_child.live_children()
-            + storage_count.live_children() + storage_free.live_children()}
+    return {"worker_exits": worker_exits, "owned_stop": owned_stop, "display_pass_alive": not drain_display_projections(),
+            "live_children": multiprocessing.active_children() + live_background_children(background)}
 
 def main() -> int:
     from ouroboros.delegate_recovery import observe_restart_parent
@@ -1433,10 +1422,10 @@ def main() -> int:
         configure_process_logging(drive_logs=None)
         log.critical("The previous server generation exited by Panic; its restart successor stops")
         return PANIC_EXIT_CODE
-    # Admission before any write: one server per actual data root (server_entrypoint).
+    reset_launch = ResetLaunch(REPO_DIR, _LAUNCHER_MANAGED) if not _pytest_default_real_data_dir else None
     if not _pytest_default_real_data_dir:
         try:
-            admit_data_root(DATA_DIR)
+            admit_data_root(DATA_DIR, reset_launch=reset_launch)
         except ServerAdmissionRefused as refusal:
             configure_process_logging(drive_logs=None)
             log.error("Server not started: %s", refusal)
@@ -1444,6 +1433,8 @@ def main() -> int:
     # Sole server.log writer; tests on the real default data root retain only the stream handler.
     configure_process_logging(drive_logs=None if _pytest_default_real_data_dir else DATA_DIR / "logs")
     raise_open_file_limit()  # the body follows each live run on its own transport: hundreds of runs are hundreds of files
+    shorten_switch_interval()  # a computing thread is asked to hand over after 1 ms, not 5, when another waits
+    raise_gc_threshold()  # a large JSON decode no longer starts a collection every 700 new objects
     if not _pytest_default_real_data_dir:  # a pending Panic sweep ends and the installation marker is planted before any child (§9)
         process_scope.initialize_installation_scope(DATA_DIR)
     if not automatic_launch_allowed(os.environ.get("OUROBOROS_LAUNCH_INTENT", "owner"), DATA_DIR, log):
@@ -1460,7 +1451,7 @@ def main() -> int:
     except Exception:
         saved_host = ""
     env_host = os.environ.get("OUROBOROS_SERVER_HOST", "").strip()
-    default_host = env_host or saved_host or DEFAULT_HOST
+    default_host = (reset_launch and reset_launch.boot_host) or env_host or saved_host or DEFAULT_HOST
     args = parse_server_args(default_host, DEFAULT_PORT)
     host_source = "cli" if args.host_explicit else (
         ("launcher" if _LAUNCHER_MANAGED else "environment") if env_host else "settings")
@@ -1483,7 +1474,7 @@ def main() -> int:
         log.info("Stop requested before the server started serving; exiting.")
         return 0
     server.config = uvicorn.Config(
-        app,
+        **recall_serving_app(app),  # proxy headers apply inside the recall door's raw-peer check (server_auth)
         host=args.host,
         port=actual_port,
         log_level="warning",
@@ -1520,8 +1511,12 @@ def main() -> int:
                         force_exit_timeout_sec)
         try:
             # Our listeners close on exit/exec; port sweeps add no ownership proof.
-            store_switch.switch_at_restart(DATA_DIR, REPO_DIR, _emergency_process_cleanup())  # the seam: after every reader is dead, before the exit
+            cleanup = _emergency_process_cleanup()
+            restart_drained = _uvicorn_exited.is_set() and not _exit_signalled.is_set() and not panic_termination_requested()
+            outcome = store_switch.switch_at_restart(DATA_DIR, REPO_DIR, cleanup, restart_drained=restart_drained)
             if not _LAUNCHER_MANAGED:
+                if reset_launch is not None:
+                    reset_launch.select_reset_reexec(outcome)
                 if _planned_delegate_restart_transaction_id:
                     from ouroboros.delegate_recovery import PLANNED_RESTART_TRANSACTION_ENV
 
@@ -1534,11 +1529,14 @@ def main() -> int:
 
     restart_thread = threading.Thread(target=_check_restart, daemon=True)
     restart_thread.start()
+    app.app.state.restart_consumer = restart_thread  # type: ignore[attr-defined]  # actual Reset consumer
 
     try:
         with bound_service_socket(DATA_DIR, "main", args.host, actual_port,
                                   server_host_source=host_source) as listener:
-            actual_port = listener.getsockname()[1]
+            bound_host, actual_port = listener.getsockname()[:2]
+            if reset_launch is not None:
+                app.app.state.reset_launch_protection = lambda root: reset_launch.approve(bound_host, root)
             write_port_file(PORT_FILE, actual_port)
             bind_fault_exit(args.host, actual_port, launcher_managed=_LAUNCHER_MANAGED, repo_dir=REPO_DIR, cleanup=_emergency_process_cleanup, restart=_restart_current_process_impl)  # the fault door: main's return and its backstop
             log.info("Starting Ouroboros server on %s:%d", args.host, actual_port)

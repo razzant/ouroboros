@@ -101,12 +101,14 @@ def test_finalize_blocked_review_records_block_class(tmp_path, monkeypatch):
 
 
 def test_an_owner_stop_is_named_by_its_cause_never_as_a_review_refusal(tmp_path, monkeypatch):
-    """The owner's stop of a commit review: its cause in words, its own phase and continuation source, the review's
-    findings kept, and no light-model call spent after the stop; a reviewer's refusal still synthesizes."""
+    """The owner's stop of a commit review: its cause in words, its own phase and continuation
+    source, and no commit. Neither the stop nor a blocked review asks a model about the findings or turns them into
+    obligations or debt: each attempt and its continuation keep the findings exactly as the reviewers gave them, and
+    the state file gains no obligation or debt key."""
     import ouroboros.cancel_intents as intents
     import ouroboros.tools.git as git_mod
-    from ouroboros import review_custody
-    from ouroboros.review_state import load_state, make_repo_key
+    from ouroboros import llm, review_custody
+    from ouroboros.review_state import _STATE_RELPATH, load_state, make_repo_key
     from ouroboros.task_continuation import load_review_continuation
 
     ctx = types.SimpleNamespace(drive_root=tmp_path, task_id="t1")
@@ -119,30 +121,33 @@ def test_an_owner_stop_is_named_by_its_cause_never_as_a_review_refusal(tmp_path,
     assert "owner" not in review_custody.REVIEW_STOP_WORDS["stopped"], "a stop is not always the owner's"
 
     monkeypatch.setattr(git_mod, "run_cmd", lambda *a, **k: "")
-    calls = []
-    monkeypatch.setattr("ouroboros.tools.review_synthesis.synthesize_to_canonical_issues",
-                        lambda findings, **k: calls.append("synthesis") or list(findings))
-    monkeypatch.setattr("ouroboros.review_state.compute_obligation_semantic_redirects",
-                        lambda *a, **k: calls.append("dedup") or {})
-    findings = [{"item": "x", "reason": "r", "severity": "critical", "verdict": "FAIL"}]
-    for task, reason in (("t-stop", "owner_stopped"), ("t-refused", "critical_findings")):
+    monkeypatch.setattr(llm.LLMClient, "chat", lambda *a, **k: pytest.fail("no model is asked about the findings"))
+    findings = [{"item": "x", "reason": "r", "severity": "critical", "verdict": "FAIL"},
+                {"item": "bug_x", "reason": "the same root cause, worded by another seat", "severity": "critical",
+                 "verdict": "FAIL"}]
+    cases = (("t-stop", "owner_stopped", "owner_control", "owner_stopped"),
+             ("t-refused", "critical_findings", "blocking_review", "blocked_review"))
+    for task, reason, phase, _source in cases:
         work = types.SimpleNamespace(
             repo_dir=tmp_path, drive_root=tmp_path, task_id=task, task_metadata={},
             _current_review_tool_name="commit_reviewed", _last_triad_models=[], _last_scope_model="",
             _last_triad_raw_results=[], _last_scope_raw_result={}, _review_degraded_reasons=[])
-        git_mod._finalize_blocked_review(
-            work, "msg", 0.0, combined_msg=f"{reason} words", block_reason=reason, combined_findings=findings,
+        returned = git_mod._finalize_blocked_review(
+            work, "msg", 0.0, combined_msg=f"{reason} words", block_reason=reason, combined_findings=list(findings),
             pre_fingerprint={"fingerprint": "fp"}, post_fingerprint={"fingerprint": "fp"}, block_class="verdict",
-            phase="owner_control" if reason == "owner_stopped" else "blocking_review")
-        if reason == "owner_stopped":
-            assert calls == [], "no model is spent after the owner's stop"
+            phase=phase)
+        assert returned == f"{reason} words"
     rows = {row.task_id: row for row in load_state(pathlib.Path(tmp_path)).filter_attempts(
         repo_key=make_repo_key(pathlib.Path(tmp_path)))}
-    assert rows["t-stop"].phase == "owner_control" and rows["t-stop"].block_reason == "owner_stopped"
-    assert rows["t-stop"].critical_findings, "the review's findings stay on the stopped attempt"
-    assert rows["t-refused"].phase == "blocking_review" and calls == ["synthesis", "dedup"]
-    assert load_review_continuation(pathlib.Path(tmp_path), "t-stop").source == "owner_stopped"
-    assert load_review_continuation(pathlib.Path(tmp_path), "t-refused").source == "blocked_review"
+    for task, reason, phase, source in cases:
+        assert (rows[task].phase, rows[task].block_reason, rows[task].status) == (phase, reason, "blocked")
+        assert rows[task].critical_findings == findings and rows[task].obligation_ids == []
+        continuation = load_review_continuation(pathlib.Path(tmp_path), task)
+        assert continuation.source == source and continuation.critical_findings == findings
+        assert continuation.obligation_ids == [] and continuation.open_obligations == []
+    saved = json.loads((pathlib.Path(tmp_path) / _STATE_RELPATH).read_text(encoding="utf-8"))
+    for key in ("open_obligations", "next_obligation_seq", "commit_readiness_debts", "next_commit_readiness_debt_seq"):
+        assert key not in saved, key
 
 
 # ---------------------------------------------------------------------------
@@ -251,6 +256,180 @@ def test_resolve_root_task_id_ignores_the_followup_chain():
         task_id="child-1",
     )
     assert resolve_root_task_id(subtask) == "tree-root"
+
+
+def _paid_row(drive, tool, root, attempt, *, repo, task=None, record="", started=""):
+    from ouroboros.review_state import CommitAttemptRecord, make_repo_key, update_state, _utc_now
+
+    update_state(pathlib.Path(drive), lambda state: state.attempts.append(CommitAttemptRecord(
+        ts=_utc_now(), commit_message="wave", status="reviewed", repo_key=make_repo_key(pathlib.Path(repo)),
+        tool_name=tool, task_id=task or root, root_task_id=root, attempt=attempt, phase="review_only", paid=True,
+        review_retry_key=f"{tool}-{root}-{attempt}", review_record_id=record, started_ts=started)))
+
+
+def test_code_review_spends_one_pool_and_result_and_skill_waves_keep_their_own(tmp_path):
+    """``review_change`` and the commit gate (its alias included) spend one allowance of a root and repository;
+    another repository of that root, another root, and the root's result and skill waves are other pools."""
+    from ouroboros.tools.commit_gate import count_paid_review_cycles
+
+    repo, other = tmp_path / "repo", tmp_path / "other-repo"
+    for path in (repo / ".git", other / ".git"):
+        path.mkdir(parents=True)
+    for attempt, tool in enumerate(("commit_reviewed", "vcs_commit_reviewed", "review_change",
+                                    "review_result", "review_result", "review_skill"), 1):
+        _paid_row(tmp_path, tool, "root-1", attempt, repo=repo)
+    _paid_row(tmp_path, "review_change", "root-1", 9, repo=other)
+    _paid_row(tmp_path, "commit_reviewed", "root-2", 1, repo=repo)
+
+    def paid(tool, root="root-1", checkout=repo):
+        ctx = types.SimpleNamespace(repo_dir=checkout, drive_root=tmp_path, task_id=root, _current_review_tool_name=tool)
+        return count_paid_review_cycles(ctx, root_task_id=root)
+
+    assert paid("commit_reviewed") == paid("review_change") == 3
+    assert paid("commit_reviewed", checkout=other) == paid("review_change", checkout=other) == 1
+    assert paid("review_change", root="root-2") == 1 and paid("commit_reviewed", root="root-3") == 0
+    assert (paid("review_result"), paid("review_skill")) == (2, 1)
+    assert paid("review_result", checkout=other) == 2  # a root's result allowance, wherever the material lives
+
+
+def test_one_wave_is_counted_once_however_many_drives_hold_its_row(tmp_path):
+    """A task's fork can hold a copy of a numbered attempt beside the drive that owns it: the wave's record is its
+    identity, so the copy adds nothing, while a second paid send that reuses the local number stays a second wave."""
+    from ouroboros.tools.commit_gate import count_paid_review_cycles
+
+    repo, canonical = tmp_path / "repo", tmp_path / "data"
+    (repo / ".git").mkdir(parents=True)
+    fork = canonical / "state" / "headless_tasks" / "root-1" / "data"
+    fork.mkdir(parents=True)
+    ctx = types.SimpleNamespace(repo_dir=repo, drive_root=fork, task_id="root-1", _current_review_tool_name="commit_reviewed",
+                                task_metadata={"budget_drive_root": str(canonical)})
+
+    def paid():
+        return count_paid_review_cycles(ctx, root_task_id="root-1")
+
+    _paid_row(canonical, "commit_reviewed", "root-1", 1, repo=repo, record="rl-one", started="2026-11-20T10:00:00+00:00")
+    assert paid() == 1
+    _paid_row(fork, "commit_reviewed", "root-1", 1, repo=repo, record="rl-one", started="2026-11-20T12:00:00+00:00")
+    assert paid() == 1, "the same recorded wave, copied with another start time"
+    _paid_row(fork, "commit_reviewed", "root-1", 1, repo=repo, record="rl-two", started="2026-11-21T10:00:00+00:00")
+    assert paid() == 2, "another paid send under the same local number"
+    for drive in (canonical, fork):  # rows older than their record id: an exact copy is one wave
+        _paid_row(drive, "review_change", "root-1", 7, repo=repo, started="2026-11-19T10:00:00+00:00")
+    assert paid() == 3
+
+
+def test_a_paid_commit_wave_on_a_tasks_own_drive_stays_counted_after_that_drive_is_retired(tmp_path):
+    """The paid stamp of a commit wave on a task's own drive leaves one canonical fact: a Continue successor still
+    counts the wave once its predecessor's drive is retired, a parent counts its child's, and the fact is no attempt
+    of the canonical drive."""
+    from ouroboros.headless import prepare_task_drive
+    from ouroboros.owner_continue import binding_sha
+    from ouroboros.review_dispatch import invoke_review_paid_stamp
+    from ouroboros.review_cycles import note_paid_code_wave
+    from ouroboros.review_state import load_state, make_repo_key, update_state
+    from ouroboros.task_custody import settle_child_drive
+    from ouroboros.task_results import write_task_result
+    from ouroboros.task_store import patch_document
+    from ouroboros.tools import git
+    from ouroboros.tools.commit_gate import count_paid_review_cycles
+
+    repo, canonical = tmp_path / "repo", tmp_path / "data"
+    (repo / ".git").mkdir(parents=True)
+
+    def ctx(task, drive, root=None):
+        return types.SimpleNamespace(repo_dir=repo, drive_root=drive, task_id=task, _current_review_tool_name="commit_reviewed",
+                                     task_metadata={"budget_drive_root": str(canonical), "root_task_id": root or task})
+
+    def buy(author, retry_key, reserved=False):
+        author._current_review_retry_key = retry_key
+        before = len(load_state(canonical).paid_code_waves)
+        git._install_paid_dispatch_stamp(author, "candidate", 0.0, {"fingerprint": "fp-" + retry_key})
+        if reserved:  # the ordinary branch: the row is reserved before its first send
+            author._review_paid_stamp.reserve()
+        invoke_review_paid_stamp(author._review_paid_stamp)
+        assert len(load_state(canonical).paid_code_waves) == before + 1, "the paid stamp itself notes the wave"
+        for _again in range(2):  # noting the same stamped wave again adds nothing
+            note_paid_code_wave(author, author.drive_root, repo_key=make_repo_key(repo), tool_name="commit_reviewed",
+                                task_id=author.task_id, attempt=1)
+
+    def paid(reader):
+        return count_paid_review_cycles(reader, root_task_id=reader.task_metadata["root_task_id"])
+
+    drive = prepare_task_drive(canonical, "first", "empty")
+    first = ctx("first", drive)
+    buy(first, "wave-1")
+    update_state(drive, lambda state: setattr(state.attempts[0], "review_record_id", "rl-wave-1"))  # as its settlement binds it
+    assert paid(first) == 1, "its own row and the canonical fact are one wave"
+    [fact] = load_state(canonical).paid_code_waves
+    assert (fact["task_id"], fact["root_task_id"], fact["tool_name"]) == ("first", "first", "commit_reviewed")
+    assert load_state(canonical).attempts == [], "the fact is no attempt of the canonical drive"
+
+    write_task_result(canonical, "first", "failed", root_task_id="first", reason_code="llm_api_error", memory_mode="empty",
+                      headless_child_drive_root=str(drive), budget_drive_root=str(canonical))
+    write_task_result(canonical, "second", "running")
+    binding = {"successor_task_id": "second"}
+    patch_document(canonical, "second", lambda row: {**row, "metadata": {"continuation": {"predecessor_task_id": "first"}}})
+    patch_document(canonical, "first", lambda row: {**row, "continued_by": {
+        "successor_task_id": "second", "binding": binding, "binding_sha256": binding_sha(binding), "state": "admitted"}})
+    second = ctx("second", prepare_task_drive(canonical, "second", "empty"))
+    assert paid(second) == 1
+    assert settle_child_drive(canonical, "first", drive, live=lambda _task: False)["status"] == "removed"
+    assert not drive.exists() and paid(second) == 1, "the wave outlives the drive it was bought on"
+
+    child = ctx("child", prepare_task_drive(canonical, "child", "empty"), root="second")
+    buy(child, "wave-2", reserved=True)
+    assert paid(second) == paid(child) == 2, "a child's wave on its own drive is its tree's"
+    assert paid(ctx("stranger", canonical)) == 0
+
+
+@pytest.mark.parametrize("link", ["valid", "tampered", "missing"])
+def test_a_continue_successor_inherits_the_waves_its_predecessors_spent_on_their_own_drives(tmp_path, monkeypatch, link):
+    """The roots a recorded Continue chain leads from share the successor's pool, their commit-gate rows read on
+    their own retained drives; a chain that is not proved, like any independent task, starts a fresh allowance."""
+    from ouroboros.owner_continue import binding_sha
+    from ouroboros.task_results import write_task_result
+    from ouroboros.task_store import patch_document
+    from ouroboros.tools.commit_gate import check_review_cycles_ceiling, count_paid_review_cycles
+
+    monkeypatch.setenv(KEY, "2")
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    canonical = tmp_path / "data"
+
+    def drive(task):
+        path = canonical / "state" / "headless_tasks" / task / "data"
+        path.mkdir(parents=True)
+        return path
+
+    chain = ["first", "middle", "last"]
+    for task in (*chain, "independent"):
+        write_task_result(canonical, task, "running")
+    for predecessor, successor in zip(chain, chain[1:]):
+        binding = {"successor_task_id": successor}
+        patch_document(canonical, successor, lambda row, p=predecessor: {
+            **row, "metadata": {**(row.get("metadata") or {}), "continuation": {"predecessor_task_id": p}}})
+        if link != "missing":
+            patch_document(canonical, predecessor, lambda row, s=successor, b=binding: {**row, "continued_by": {
+                "successor_task_id": s, "binding": b,
+                "binding_sha256": binding_sha(b) if link == "valid" else "tampered", "state": "admitted"}})
+    _paid_row(drive("first"), "commit_reviewed", "first", 1, repo=repo)   # a predecessor's own drive
+    _paid_row(canonical, "review_change", "middle", 1, repo=repo)         # a review_change wave: canonical
+    _paid_row(canonical, "commit_reviewed", "independent", 1, repo=repo)  # another task: never this pool
+
+    def ctx(task, tool="commit_reviewed"):
+        return types.SimpleNamespace(repo_dir=repo, drive_root=drive(task) if task == "last" else canonical, task_id=task,
+                                     task_metadata={"budget_drive_root": str(canonical)}, _current_review_tool_name=tool)
+
+    last = ctx("last")
+    assert count_paid_review_cycles(last, root_task_id="last") == (2 if link == "valid" else 0)
+    exhausted = check_review_cycles_ceiling(last, root_task_id="last")
+    if link != "valid":
+        assert exhausted is None
+        return
+    assert exhausted["cycles_paid"] == 2 and "middle, first" in exhausted["message"], exhausted
+    assert "review_change and the commit gate" in exhausted["message"]
+    assert check_review_cycles_ceiling(ctx("independent", "review_change"), root_task_id="independent") is None
+    assert count_paid_review_cycles(ctx("first"), root_task_id="first") == 1  # a predecessor never counts its successors
 
 
 # ---------------------------------------------------------------------------

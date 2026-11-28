@@ -34,7 +34,8 @@ class Node extends Events {
         this.disabled = false;
         this.rect = { left: 0, top: 0, right: 100, bottom: 30, width: 100, height: 30 };
         this.classes = new Set();
-        this.classList = { toggle: (name, active) => active ? this.classes.add(name) : this.classes.delete(name) };
+        this.classList = { toggle: (name, active) => active ? this.classes.add(name) : this.classes.delete(name),
+            contains: (name) => this.classes.has(name) };
         this.css = new Map();
         this.style = { setProperty: (key, value) => this.css.set(key, value) };
     }
@@ -44,6 +45,7 @@ class Node extends Events {
     }
     set tabIndex(value) { this.setAttribute('tabindex', String(value)); }
     setAttribute(key, value) { this.attrs.set(key, String(value)); }
+    toggleAttribute(key, force) { if (force) this.setAttribute(key, ''); else this.removeAttribute(key); }
     getAttribute(key) { return this.attrs.get(key) ?? null; }
     removeAttribute(key) { this.attrs.delete(key); }
     matches(selector) {
@@ -58,10 +60,19 @@ class Node extends Events {
             });
         });
     }
+    get parentElement() { return this.parent || null; }
     closest(selector) { return this.matches(selector) ? this : this.parent?.closest(selector) || null; }
     contains(node) { return this === node || this.children.some((child) => child.contains(node)); }
     querySelectorAll(selector) { return this.children.flatMap((child) => [...(child.matches(selector) ? [child] : []), ...child.querySelectorAll(selector)]); }
-    append(...nodes) { for (const node of nodes) { node.parent = this; this.children.push(node); } }
+    get childNodes() { return this.children; }
+    get firstElementChild() { return this.children[0] || null; }
+    append(...nodes) {
+        for (const node of nodes) {
+            if (node.parent) node.parent.children = node.parent.children.filter(child => child !== node);
+            node.parent = this;
+            this.children.push(node);
+        }
+    }
     getClientRects() { return this.isConnected && !this.closest('[hidden]') ? [this.rect] : []; }
     getBoundingClientRect() { return this.rect; }
     // The laid-out size, as a browser reports it without the element's own transform.
@@ -77,8 +88,12 @@ function environment() {
         ResizeObserver: Observer, MutationObserver: Observer,
         requestAnimationFrame: () => 1, cancelAnimationFrame() {},
         getComputedStyle: (node) => ({ visibility: node.visibility || 'visible',
-            scrollPaddingInlineStart: node.scrollPadding || '0px', scrollPaddingInlineEnd: node.scrollPadding || '0px' }),
+            scrollPaddingLeft: node.scrollPadding || '0px', scrollPaddingRight: node.scrollPadding || '0px',
+            scrollPaddingTop: node.scrollPadding || '0px', scrollPaddingBottom: node.scrollPadding || '0px',
+            overflowY: node.overflowY || 'visible', getPropertyValue: name => ({
+                '--scroll-fade-edge': '32px', '--scroll-fade-inline-edge': '16px' })[name] || '' }),
     });
+    doc.createElement = tag => new Node(doc, tag);
     doc.body = new Node(doc, 'body');
     doc.activeElement = doc.body;
     return { doc, node: (tag, attrs) => new Node(doc, tag, attrs) };
@@ -232,11 +247,47 @@ test('restored/offscreen tab scrolls only its strip, and hidden-page resize obse
 
 test('revealed tabs keep the strip padding clear of the edge fade', () => {
     const { strip, tabs, controller } = tabFixture();
-    strip.clientWidth = 200; strip.clientLeft = 0; strip.scrollLeft = 0;
+    strip.clientWidth = 200; strip.clientLeft = 0; strip.scrollLeft = 0; strip.scrollWidth = 600;
     strip.scrollPadding = '16px'; strip.rect = {left: 20, right: 220};
     tabs[2].rect = {left: 300, right: 370};
     controller.select('three');
-    assert.equal(strip.scrollLeft, 166);
+    assert.equal(strip.scrollLeft, 182, '150px to the edge, plus 16px of padding inside the 16px fade');
+    controller.destroy();
+});
+
+test('a vertical list brings the chosen row into view inside its own scroller, never the page', () => {
+    const { doc, node } = environment();
+    const page = node('main');
+    page.overflowY = 'auto'; page.scrollHeight = 2000; page.clientHeight = 400; page.scrollTop = 0;
+    const rail = node('nav');
+    rail.overflowY = 'auto'; rail.scrollHeight = 300; rail.clientHeight = 120; rail.scrollTop = 0; rail.clientTop = 0;
+    rail.rect = { left: 0, right: 200, top: 40, bottom: 160 };
+    const strip = node('div', { role: 'tablist', 'aria-orientation': 'vertical' });
+    strip.clientWidth = 200; strip.scrollHeight = strip.clientHeight = 300;
+    const tabs = ['one', 'two', 'three'].map((value, i) => node('button', {
+        role: 'tab', 'data-view': value, 'aria-selected': String(i === 0),
+    }));
+    tabs.forEach((tab, i) => { tab.rect = { left: 0, right: 200, top: 40 + i * 100, bottom: 80 + i * 100 }; });
+    strip.append(...tabs);
+    rail.append(strip);
+    page.append(rail);
+    doc.body.append(page);
+    const controller = bindTabStrip(strip, { dataAttr: 'data-view' });
+    tabs[0].focus();
+    // End chooses the last row, below the rail's visible edge (160): the rail scrolls by what it lacks and the edge
+    // fade's clearance (32, so the row is not dimmed under the fade), the page not.
+    strip.emit('keydown', { target: tabs[0], key: 'End' });
+    assert.equal(doc.activeElement, tabs[2]);
+    assert.deepEqual([rail.scrollTop, page.scrollTop, strip.scrollLeft ?? 0], [152, 0, 0]);
+    // A row already in view moves nothing; one above the top edge comes back to it, the same clearance inside it.
+    tabs.forEach((tab, i) => { tab.rect = { left: 0, right: 200, top: -20 + i * 100, bottom: 20 + i * 100 }; });
+    strip.emit('keydown', { target: tabs[2], key: 'ArrowUp' });
+    assert.equal(rail.scrollTop, 152, 'the second row stands clear of both fades');
+    tabs[1].rect = { top: 50, bottom: 90 };
+    controller.select('two');
+    assert.equal(rail.scrollTop, 130, 'a geometrically visible row under the top fade comes clear');
+    strip.emit('keydown', { target: tabs[1], key: 'ArrowUp' });
+    assert.deepEqual([rail.scrollTop, page.scrollTop], [38, 0]);
     controller.destroy();
 });
 
@@ -450,6 +501,85 @@ test('listbox positioning follows its input without claiming keyboard, ARIA or f
     assert.equal(doc.defaultView.listenerCount(), 0);
 });
 
+test('a popup filling the space below its anchor ends on the edge whatever fraction of a pixel the anchor stands at', () => {
+    const { doc, node } = environment();
+    const input = node('input');
+    const popup = node('div', { role: 'listbox' });
+    // Its content is taller than the viewport leaves, so its height is the max-height it is given.
+    popup.rect = { width: 240, get height() { return Math.min(300, parseFloat(popup.css.get('--ui-popup-max-height')) || 300); } };
+    doc.body.append(input, popup);
+    const place = () => { const top = parseFloat(popup.css.get('--ui-popup-top')); return [top, top + popup.rect.height]; };
+    input.rect = { left: 28, right: 268, top: 20, bottom: 40.094, width: 240, height: 20.094 };
+    const binding = bindPopoverPosition(popup, { anchor: input });
+    const at = (bottom) => { input.rect.bottom = bottom; binding.reposition(); return place(); };
+    // Its top 4 px below the anchor on a whole pixel, its foot on the bottom edge (240 less the 8 px margin).
+    assert.deepEqual(place(), [44, 232], 'its foot on the edge, not 0.094 px above it');
+    assert.deepEqual(at(40), [44, 232], 'the anchor moving by a fraction of a pixel moves nothing at its foot');
+    assert.deepEqual(at(40.6), [45, 232], 'a fraction that rounds its top a pixel lower keeps its foot on the edge, not 0.4 px past it');
+    binding.destroy();
+});
+
+test('a popup filling the space above its anchor stands on whole pixels whatever fraction of a pixel the anchor stands at', () => {
+    const { doc, node } = environment();
+    const input = node('input');
+    const popup = node('div', { role: 'listbox' });
+    popup.rect = { width: 240, get height() { return Math.min(300, parseFloat(popup.css.get('--ui-popup-max-height')) || 300); } };
+    doc.body.append(input, popup);
+    const place = () => { const top = parseFloat(popup.css.get('--ui-popup-top')); return [top, top + popup.rect.height]; };
+    // Near the bottom, so it opens above: its top on the top edge (the 8 px margin), its foot 4 px above the anchor.
+    input.rect = { left: 28, right: 268, top: 200.094, bottom: 220.094, width: 240, height: 20 };
+    const binding = bindPopoverPosition(popup, { anchor: input });
+    const at = (top) => { Object.assign(input.rect, { top, bottom: top + 20 }); binding.reposition(); return place(); };
+    assert.deepEqual(place(), [8, 196], 'its foot on a whole pixel, not 0.094 px lower');
+    assert.deepEqual(at(200), [8, 196], 'the anchor moving by a fraction of a pixel moves nothing at its foot');
+    assert.deepEqual(at(200.6), [8, 197], 'a fraction that rounds a pixel lower moves its foot by that pixel and its top not at all');
+    binding.destroy();
+});
+
+test('a chooser clears its whole field above or below and stays in its scroller', () => {
+    const { doc, node } = environment();
+    doc.defaultView.innerHeight = 800;
+    const scroller = node('section');
+    Object.assign(scroller, { overflowY: 'auto', scrollHeight: 1200, clientHeight: 400, scrollTop: 0 });
+    scroller.rect = { top: 100, bottom: 500, left: 0, right: 320 };
+    const field = node('label'), input = node('input'), popup = node('div');
+    field.rect = { top: 430, bottom: 490, left: 28, right: 268, width: 240, height: 60 };
+    input.rect = { ...field.rect, top: 450, height: 40 };
+    popup.rect = { width: 240, height: 100 };
+    field.append(input); scroller.append(field); doc.body.append(scroller, popup);
+    const binding = bindPopoverPosition(popup, { anchor: input, field });
+    assert.equal(popup.css.get('--ui-popup-top'), '326px', 'above the label, with a four-pixel gap');
+    assert.equal(scroller.scrollTop, 0, 'enough room above: the reading place stays');
+    field.rect.top = 120; field.rect.bottom = 180;
+    input.rect.top = 140; input.rect.bottom = 180;
+    binding.reposition();
+    assert.equal(popup.css.get('--ui-popup-top'), '184px');
+    assert.equal(popup.css.get('--ui-popup-max-height'), '308px', 'the page ends at 500, even in an 800px window');
+    scroller.rect.left = 20; scroller.rect.right = 290;
+    binding.reposition();
+    assert.equal(popup.css.get('--ui-popup-max-width'), '254px', 'the scroller bounds the horizontal box too');
+    binding.destroy();
+});
+
+test('a chooser with neither side free scrolls its field into room before placing the popup', () => {
+    const { doc, node } = environment();
+    doc.defaultView.innerHeight = 600;
+    const scroller = node('section');
+    Object.assign(scroller, { overflowY: 'auto', scrollHeight: 1000, clientHeight: 400, scrollTop: 200 });
+    scroller.rect = { top: 100, bottom: 500, left: 0, right: 320 };
+    const field = node('label'), input = node('input'), popup = node('div');
+    field.getBoundingClientRect = () => ({ top: 460 - scroller.scrollTop, bottom: 520 - scroller.scrollTop, height: 60 });
+    input.getBoundingClientRect = () => ({ ...field.getBoundingClientRect(), left: 28, right: 268, width: 240 });
+    popup.rect = { width: 240, height: 220 };
+    field.append(input); scroller.append(field); doc.body.append(scroller, popup); input.focus();
+    const binding = bindPopoverPosition(popup, { anchor: input, field });
+    assert.equal(scroller.scrollTop, 252);
+    assert.equal(popup.css.get('--ui-popup-top'), '272px');
+    assert.equal(popup.css.get('--ui-popup-max-height'), '220px');
+    assert.equal(doc.activeElement, input);
+    binding.destroy();
+});
+
 test('popup uses visual viewport bounds and point coordinates without an input owner', () => {
     const { doc, node } = environment();
     doc.defaultView.visualViewport = Object.assign(new Events(), { offsetLeft: 20, offsetTop: 30, width: 260, height: 180 });
@@ -562,4 +692,24 @@ test('composition, a held key and an unavailable field or button send nothing', 
     assert.equal(field.enterKeyHint, undefined);
     press();
     assert.equal(sent(), 1);
+});
+
+// The dialog body wears the one shared edge cue while its dialog is mounted (ui_interactions.bindDialogFocus);
+// closing releases that binding. The edge travel and the mask's disposal are measured in scroll_fade.test.js.
+test('the shared dialog body fades while mounted and releases its binding on close', () => {
+    const { node } = environment();
+    const worn = new Set();
+    const body = node('div');
+    body.classList = { add: (name) => worn.add(name), remove: (name) => worn.delete(name),
+        contains: (name) => worn.has(name),
+        toggle: (name, force) => { const on = force === undefined ? !worn.has(name) : Boolean(force);
+            if (on) worn.add(name); else worn.delete(name); return on; } };
+    const dialog = node('div', { role: 'dialog' });
+    dialog.querySelector = (selector) => (selector === '.ui-modal-body' ? body : null);
+    const quiet = body.listenerCount();
+    const dispose = bindDialogFocus(dialog);
+    assert.equal(body.classList.contains('scroll-fade-y'), true, 'the open dialog body wears the shared cue');
+    assert.ok(body.listenerCount() > quiet, 'the cue is bound on the body itself');
+    dispose();
+    assert.equal(body.listenerCount(), quiet, 'closing the dialog releases the body cue');
 });

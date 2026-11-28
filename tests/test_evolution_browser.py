@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 
 from tests import test_subscription_setup_browser as setup_browser
+from tests._queue_state import assignment_with_an_evolution_row, gateway, read_state  # noqa: F401
 
 subscription_ui = setup_browser.subscription_ui
 pytestmark = [pytest.mark.ui_browser]
@@ -84,6 +85,43 @@ def open_evolution(ui, answer, *, width=1100, height=750, scheme="dark", state=S
     return page
 
 
+def test_parked_cycle_shows_budget_until_its_explicit_resume(subscription_ui, gateway, monkeypatch):  # noqa: F811
+    from playwright.sync_api import expect
+
+    from supervisor import state
+    from tests.worker_pool_support import fixed_pool
+
+    monkeypatch.setenv("OUROBOROS_MODEL", "openai/gpt-5.2")
+    fixed_pool(monkeypatch)
+    state.save_state({"owner_chat_id": 1, "evolution_mode_enabled": True})
+    workers, pending, _ = assignment_with_an_evolution_row(gateway.root, monkeypatch, settle_at=5.0)
+    pending[0]["admitted_dispatch"] = "none"
+    workers.assign_tasks()
+    assert pending[0]["_budget_pause"]["status"] == "paused_before_dispatch"
+
+    stopped = read_state(gateway)["evolution_state"]
+    assert (stopped["queued_task_id"], stopped["status"], stopped["budget_remaining_usd"]) == (
+        "evo-1", "budget_stopped", 0.0)
+    state.set_budget_limit(20.0)
+    workers.assign_tasks()
+    replenished = read_state(gateway)
+    evolution = replenished["evolution_state"]
+    assert (evolution["queued_task_id"], evolution["status"], evolution["budget_remaining_usd"]) == (
+        "evo-1", "budget_stopped", 15.0)
+    page = open_evolution(subscription_ui, history(), state=replenished)
+    chip = page.locator("#evo-campaign-chip")
+    expect(chip).to_have_text("Budget")
+    expect(chip).to_have_attribute("data-tone", "warn")
+    note = page.locator("#evo-campaign-note")
+    expect(note).to_contain_text("spending limit")
+    expect(note).to_contain_text("Resume the task in Activity")
+
+    answer = gateway.client.post("/api/tasks/evo-1/resume")
+    assert answer.status_code == 200 and answer.json()["ok"], answer.text
+    ready = read_state(gateway)["evolution_state"]
+    assert (ready["queued_task_id"], ready["status"]) == ("evo-1", "queued")
+
+
 def overflow(page):
     return page.evaluate("""() => {
         const box = document.querySelector('#page-evolution');  // the tab body is its own scroller
@@ -114,7 +152,13 @@ def test_one_measure_milestones_and_the_chosen_version_beneath(subscription_ui, 
             for (const [b, text] of labels) if (p.x > b.x && p.x < b.x + b.width && p.y > b.y && p.y < b.y + b.height) out.push(text); }
         return [...new Set(out)]; }""")
     assert covered == [], f"the line runs through these milestone labels: {covered}"
-    assert page.locator(".evo-chart text", has_text="no releases").count() == (1 if width > 500 else 0), "the quiet months are a gap"
+    # The quiet months are a break in the axis at every width; its words stand in the break only where the chart's own
+    # box gives the break 54 px (evolution.js `timeAxis`: 40 px under a 420 px axis, the chart keeping 78 px at its end).
+    # The page's box decides, not the window: beside the Dashboard list a 1100 px window holds a chart under that.
+    axis = page.evaluate("() => document.querySelector('.evo-chart').clientWidth") - 78
+    assert page.locator(".evo-chart .evo-ch-break").count() == 1, "the quiet months are a gap"
+    assert page.locator(".evo-chart text", has_text="no releases").count() == (1 if axis >= 420 else 0), \
+        ("the gap names the quiet months where it holds the words", axis)
     assert page.locator("#evo-campaign-chip").inner_text() == "Off"
     # One quiet pointer to the Consciousness tab; its allowance is that tab's fact.
     assert page.locator("#evo-consciousness").inner_text().startswith("Consciousness: sleeping")
@@ -153,6 +197,11 @@ def test_one_measure_milestones_and_the_chosen_version_beneath(subscription_ui, 
     assert page.locator(".evo-chart .evo-ch-strong").text_content() == "26,500 characters", "the newest journal record ends the line"
     assert overflow(page) == {"page": 0, "panel": 0}
     setup_browser.capture(page, f"evolution-identity-{width}")
+    if width > 500:
+        # A desktop window wide enough for the chart's own box names the quiet months in their gap.
+        page.set_viewport_size({"width": 1600, "height": 750})
+        page.wait_for_function("() => [...document.querySelectorAll('.evo-chart text')].some((n) => n.textContent === 'no releases')")
+        assert page.evaluate("() => document.querySelector('.evo-chart').clientWidth") - 78 >= 420
 
 
 @pytest.mark.parametrize("running", [False, True])
@@ -268,28 +317,62 @@ def test_detail_controls_keep_keyboard_focus_across_repaints(subscription_ui):
         "the pressed control keeps keyboard focus after the detail repaints"
     page.keyboard.press("Enter")  # and a second press keeps stepping without reaching for the mouse
     page.locator(".evo-detail-body").wait_for()
+    assert page.locator(".evo-detail-body").get_attribute("data-fold-clipped") == ""
     more = page.locator("[data-full]")
     more.focus()
     page.keyboard.press("Enter")
     page.wait_for_function("() => document.querySelector('[data-full]')?.textContent === 'Show less'")
     assert page.evaluate("() => document.activeElement?.hasAttribute('data-full')"), "Show more keeps focus as Show less"
+    assert page.locator(".evo-detail-body").get_attribute("data-fold-clipped") is None
 
 
 def test_show_more_appears_when_a_narrower_window_starts_clipping_the_body(subscription_ui):
+    expected_body = ("Memory keeps an open conversation verbatim and turns a closed matter into an "
+                     "authored page whose quotations are checked.")
     short = history()
-    short["versions"][-1]["release"]["body"] = ("Memory keeps an open conversation verbatim and turns a closed matter into an "
-                                                "authored page whose quotations are checked.")
+    short["versions"][-1]["release"]["body"] = expected_body
     page = open_evolution(subscription_ui, short, width=1100)
     body = page.locator(".evo-detail-body")
     body.wait_for()
     assert page.locator("[data-full]").is_hidden(), "two lines fit: nothing to show more of"
+    assert body.get_attribute("data-fold-clipped") is None
     page.set_viewport_size({"width": 390, "height": 844})
     page.wait_for_function("() => { const b = document.querySelector('.evo-detail-body'); return b.scrollHeight > b.clientHeight + 1; }")
     page.locator("[data-full]").wait_for(state="visible", timeout=5000)
+    assert body.get_attribute("data-fold-clipped") == ""
+    folded = page.evaluate("""() => {
+        const b = document.querySelector('.evo-detail-body');
+        const cs = getComputedStyle(b);
+        return {
+            mask: cs.maskImage !== 'none' ? cs.maskImage : cs.webkitMaskImage,
+            clamp: cs.webkitLineClamp || cs.lineClamp || '',
+            height: b.clientHeight,
+            twoLines: parseFloat(cs.lineHeight) * 2,
+        };
+    }""")
+    assert "linear-gradient" in folded["mask"], folded
+    assert folded["clamp"] in ("none", ""), folded
+    assert abs(folded["height"] - folded["twoLines"]) <= 1.5, folded
+    page.locator(".evo-detail").scroll_into_view_if_needed()
+    setup_browser.capture(page, "evolution-detail-narrow-folded")
+    page.locator("[data-full]").click()
+    page.wait_for_function("() => document.querySelector('[data-full]')?.textContent === 'Show less'")
+    assert body.get_attribute("data-fold-clipped") is None
+    assert page.evaluate("() => { const cs = getComputedStyle(document.querySelector('.evo-detail-body')); return cs.maskImage !== 'none' ? cs.maskImage : cs.webkitMaskImage; }") == "none"
+    assert body.inner_text() == expected_body
+    assert body.evaluate("b => b.scrollHeight <= b.clientHeight + 1")
+    page.locator(".evo-detail").scroll_into_view_if_needed()
+    setup_browser.capture(page, "evolution-detail-narrow-expanded")
+    page.locator("[data-full]").click()
+    page.wait_for_function("() => document.querySelector('.evo-detail-body')?.hasAttribute('data-fold-clipped')")
+    page.set_viewport_size({"width": 1100, "height": 844})
+    page.wait_for_function("() => { const b = document.querySelector('.evo-detail-body'); return b && b.scrollHeight <= b.clientHeight + 1 && !b.hasAttribute('data-fold-clipped'); }")
+    assert page.locator("[data-full]").is_hidden()
 
 
 def test_milestone_labels_follow_the_room_and_never_drop_a_version(subscription_ui):
-    page = open_evolution(subscription_ui, history(), width=1360, height=800)
+    # Wide enough that the page beside the Dashboard list holds a chart with room for more names than a phone's.
+    page = open_evolution(subscription_ui, history(), width=1600, height=800)
     page.locator(".evo-detail-title").wait_for()
     wide = page.locator(".evo-ch-mlabel").count()
     page.set_viewport_size({"width": 390, "height": 844})
@@ -465,6 +548,8 @@ def test_release_words_stay_as_written_in_a_translated_interface(subscription_ui
     page.wait_for_function("() => document.documentElement.lang === 'ru'")
     page.locator(".evo-detail-title").wait_for()
     page.wait_for_function("() => document.querySelector('[data-measure=\"code_lines\"]').textContent === 'Код'")
+    # Below the campaign card the chart starts under a 750 px window's fold: bring it into view before pointing at it.
+    page.locator(".evo-chart-hit").scroll_into_view_if_needed()
     box = page.locator(".evo-chart-hit").bounding_box()
     page.mouse.move(box["x"] + box["width"] * 0.6, box["y"] + 60)
     page.locator(".evo-tip").wait_for(state="visible")

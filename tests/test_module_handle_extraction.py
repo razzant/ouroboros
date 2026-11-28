@@ -107,7 +107,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     # L5 (server-saturation sprint): publication left the restore leaf for its own owner; the
     # capture reads the live maps and the publication record through the same handle.
     "supervisor/queue_publication.py": ("supervisor/queue.py", "_queue", frozenset({
-        "ACCEPTANCE_FENCES", "BUDGET_ROOT_FENCES", "INITIALIZED", "PENDING", "QUEUE_PUBLICATION",
+        "ACCEPTANCE_FENCES", "BUDGET_ROOT_FENCES", "INITIALIZED", "PENDING", "PRIOR_DIRECT_ROOTS", "QUEUE_PUBLICATION",
         "QUEUE_SNAPSHOT_PATH", "RUNNING", "_queue_lock", "atomic_write_text", "persist_queue_snapshot",
     })),
     "supervisor/queue_timeouts.py": ("supervisor/queue.py", "_queue", frozenset({
@@ -216,10 +216,8 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     })),
     "ouroboros/tools/git_vcs_ops.py": ("ouroboros/tools/git.py", "_git", frozenset({
         "_acquire_git_lock", "_authorized_managed_update_resolver",
-        "_binding_relative_path", "_current_runtime_mode", "_ff_pull",
-        "_limit_git_output", "_release_git_lock",
-        "_run_git_network_cmd", "_vcs_binding", "_vcs_result",
-        "binding_targets_system_repo", "build_resolved_resource_binding",
+        "_current_runtime_mode", "_release_git_lock", "_run_git_network_cmd",
+        "binding_targets_system_repo",
         "is_protected_runtime_path", "normalize_repo_path", "protected_paths_in",
         "run_cmd",
     })),
@@ -277,7 +275,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     "ouroboros/delegate_custody_reconcile.py": ("ouroboros/delegate_custody.py", "_custody", frozenset({
         "CANCEL_CONFIRMED", "RECONCILED", "RunCustody", "START_FAILED", "_reconcile_one", "admitted_store_id",
         "cancel_and_verify", "close_absent_run", "daemon_says_absent", "emit",
-        "is_terminal", "output_disposition", "pending_invocations",
+        "is_terminal", "names_another_run", "output_disposition", "pending_invocations",
         "record_containment_fault", "record_settled_unread",
         "retire_settled_registrations", "review_owned_source",
         "settle_run", "summary_of",
@@ -303,7 +301,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     # plain preamble imports and declared only _emit).
     "ouroboros/tools/delegate_terminal_evidence.py": ("ouroboros/tools/delegate.py", "_delegate", frozenset({
         "_Breach", "_PAYLOAD_ENVELOPE_HEADROOM", "_emit", "_home_isolation_breach",
-        "_preview_payload", "_resolve_full_primary_output", "_stage_full_output",
+        "_preview_payload", "_stage_full_output",
         "_widened_access", "add_terminal_source_verification", "custody",
         "home_nested_under_operator_home", "tool_result_limit",
     })),
@@ -344,6 +342,10 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         "_publish_delivery_candidate",
         "_record_forced_finalization", "_server_web_allowed_by_task",
     })),
+    "ouroboros/delivery_facts.py": ("ouroboros/loop.py", "_loop", frozenset({
+        "_arm_delivery_control", "_append_or_merge_user_message", "_publish_delivery_candidate",
+        "_emit_round_progress", "_delivery_evidence_state", "_replace_delivery_candidate",
+    })),
     "ouroboros/loop_delivery.py": ("ouroboros/loop.py", "_loop", frozenset({
         'DeliveryCandidate', 'TERMINAL_ORIGIN_MODEL_FINAL', '_LoopExitContext',
         '_append_or_merge_user_message', '_arm_delivery_control', '_begin_task_acceptance_fence',
@@ -378,8 +380,11 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         '_replace_delivery_candidate', '_resolve_forced_delivery_control_body', '_retire_main_reasoning',
         '_server_web_allowed_by_task', '_service_finalization_evidence',
         'call_llm_with_retry',
+        '_rebind_context_fit_plan',  # fit the forced candidate's acting route before pricing or sending
+        'last_physical_attempt_capture',  # a usable wrap-up answers its own send's start hint (#3896)
     })),
     "ouroboros/loop_messages.py": ("ouroboros/loop.py", "_loop", frozenset({
+        "_append_or_merge_user_message",
         "_record_owner_directive",
         # context-attention 5A: the per-round facts line measures through the
         # loop's fit wrapper so the measurement is the one the round records.
@@ -389,7 +394,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     })),
     "ouroboros/loop_model_call.py": ("ouroboros/loop.py", "_loop", frozenset({
         "_RoundModelCallContext", "_append_or_merge_user_message",
-        "_call_round_model", "_fallback_chain_allowed",
+        "_fallback_chain_allowed",
         "_reconcile_transport_wait", "_run_cross_model_fallback_chain",
         "_context_overflow_retries", "_dispatch_round_model", "_emit_checkpoint_event",
         "_measure_round_main_fit", "_output_exhausted_notice", "_rebind_context_fit_plan",
@@ -398,6 +403,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     })),
     "ouroboros/loop_routes.py": ("ouroboros/loop.py", "_loop", frozenset({
         "_apply_runtime_overrides", "_rebind_context_fit_plan",
+        "_measure_round_main_fit",  # a start hint's rebound resend (#3896)
     })),
     "ouroboros/loop_nudges.py": ("ouroboros/loop.py", "_loop", frozenset({
         "_TREE_ACCOUNTING_MAX_STALE_SEC", "_append_or_merge_user_message",
@@ -423,18 +429,15 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         "review_executions_from_actor_usage",
     })),
     "ouroboros/review_state_custody.py": ("ouroboros/review_state.py", "_rs", frozenset({
-        "ReviewStateMutation", "_truncate_review_artifact", "_utc_now", "load_state", "update_state",
+        "ReviewStateMutation", "_STATE_RELPATH", "_load_state_unlocked",
+        "_truncate_review_artifact", "_utc_now", "load_state", "update_state",
     })),
     "ouroboros/review_state_model.py": ("ouroboros/review_state.py", "_rs", frozenset({
-        "CommitReadinessDebtItem", "ObligationItem", "_DEFAULT_TOOL_NAME",
-        "_LEGACY_CURRENT_REPO_KEY", "_MAX_ATTEMPT_HISTORY", "_MAX_COMMIT_READINESS_DEBTS",
-        "_OPEN_COMMIT_READINESS_DEBT_STATUSES", "_allocate_prefixed_id",
+        "_DEFAULT_TOOL_NAME", "_LEGACY_CURRENT_REPO_KEY", "_MAX_ATTEMPT_HISTORY",
         "_attempt_has_active_review_custody", "_attempt_history_evictable",
         "_attempt_identity_tuple", "_attempt_review_roster_rows",
-        "_commit_readiness_debts_view", "_dedupe_strings", "_filter_lifecycle_records",
-        "_filter_repo_scope", "_looks_like_public_obligation_id",
-        "_make_obligation_fingerprint", "_max_iso_ts", "_merge_attempt", "_min_iso_ts",
-        "_parse_iso_ts", "_review_roster_row_is_pending",
+        "_dedupe_strings", "_filter_lifecycle_records", "_filter_repo_scope",
+        "_merge_attempt", "_parse_iso_ts", "_review_roster_row_is_pending",
         "_strip_attempt_heavy_payload", "_utc_now",
     })),
     "ouroboros/review_state_records.py": ("ouroboros/review_state.py", "_rs", frozenset({
@@ -454,10 +457,15 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         "review_drive_root", "slot_id_for_row",
     })),
     "ouroboros/loop_round_limits.py": ("ouroboros/loop.py", "_loop", frozenset({
-        "DeliveryCandidate", "_append_or_merge_user_content",
+        "DeliveryCandidate",
+        # The #4247 lane (97ca81c0) re-homed this leaf's four inline finalization
+        # prompts onto the wrap-up rail's one shared tail, so its read moved into
+        # the declared set; it stays late-bound on the loop facade exactly as the
+        # budget leaf's reads of the same name do.
+        "_FORCED_BEST_EFFORT_TAIL",
+        "_append_or_merge_user_content",
         "_append_or_merge_user_message", "_current_delivery_candidate",
         "_emit_checkpoint_event", "_finalize_forced_services",
-        "_finalize_loop_candidate",  # a pending routeless note's retained final finishes before a rail (#2570)
         "_forced_fallback_result", "_forced_final_answer",
         "_handle_forced_finalization", "_last_assistant_text", "_owner_marked_content",
         "_measure_main_context_view", "_measure_round_main_fit",

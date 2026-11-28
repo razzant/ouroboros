@@ -1,7 +1,7 @@
 ---
 name: telegram
 description: Owner-only Telegram text bridge and Mini App gateway for the existing Ouroboros interface.
-version: 1.4.11
+version: 1.6.1
 type: extension
 entry: plugin.py
 plugin_api: "2.4"
@@ -11,11 +11,28 @@ permissions: [net, read_settings, widget, route, supervised_task, subscribe_even
 env_from_settings: [TELEGRAM_BOT_TOKEN]
 secret_fields:
   botToken: TELEGRAM_BOT_TOKEN
+connection_card:
+  title: "Phone via Telegram"
+  pitch: "Chat with Ouroboros anywhere"
+  steps:
+    - {text: "Open @BotFather in Telegram", link: "https://t.me/BotFather", action: "Open @BotFather"}
+    - {text: "Send /newbot, then choose a name and a username ending in “bot”"}
+    - {text: "BotFather replies with a token: paste it here and press Check"}
+  token: botToken
+  pairing:
+    code: {key: TELEGRAM_PAIRING_CODE, store: skill_settings, route: settings/save}
+    link: "https://t.me/{username}?start={code}"
+    identity: "lib/telegram_pairing.py:bot_identity"
+    api_base: "lib/telegram_pairing.py:saved_api_base"
+    hint: "Scan it with your phone’s camera, then press Start in Telegram."
+    note: "You can finish setup now; the bot answers Connected once Ouroboros starts."
+  options:
+    - {key: TELEGRAM_NOTIFY_TASKS, label: "Send results and errors of work here", "on": "on", "off": "off", new_connection: true, store: skill_settings, route: settings/save}
 subscribe_events: [chat.outbound, chat.typing, chat.photo, chat.video, chat.document, chat.links, chat.quiz, chat.quiz_state]
 conflicts: [telegram-bridge, telegram-miniapp-poc]
 when_to_use: The owner wants to communicate with and control Ouroboros through Telegram.
 model_experience:
-  what_model_sees: No new tools; setup can ask for the bot token with showSecretHitl('telegram', ['botToken']), whose protected form saves it to Settings and grants, enables or resumes nothing; the enabled bridge applies a saved or cleared token by itself. Telegram owner text, photos and files enter normal chat. Replies to mirrored messages carry host reply references for the mind to interpret, never routing instructions. Quiz answers use the web card's decision ingress. Answers to earlier owner messages use native Telegram replies.
+  what_model_sees: Setup can request the bot token with the existing showSecretHitl('telegram', ['botToken']). Its protected form saves the token in Settings → Accounts and keys. Saving grants, enables or resumes nothing. The enabled bridge applies a saved or cleared token by itself. Telegram owner text, photos and files enter normal chat. Replies to mirrored messages carry host reply references for the mind to interpret, never instructions to running work; a Reply to any message of a Project opens its own turn in that Project. Quiz answers use the web card's decision ingress; a Reply's file (or why it never arrived) answers with its caption. Answers to earlier owner messages use native Telegram replies.
   token_effect: Near-zero while idle — no per-round schema cost; incoming Telegram media arrive as ordinary attachments and cost what any chat attachment costs.
 timeout_sec: 60
 companion_processes:
@@ -29,19 +46,34 @@ companion_processes:
 # Telegram
 
 One owner-only Telegram integration provides both the established bot bridge
-and the optional Mini App. The first positive private Telegram chat binds as
-the sole owner. Text, photos and files (documents, video, audio and voice notes within
-this integration's 10 MiB download cap) can be sent to Ouroboros, with or without a
-caption; replies, photos, videos, documents, typing state, subagent cards, quiz
-cards, and opt-in notifications are mirrored back to that owner. A helper's own final report
+and the optional Mini App. Its card in the setup wizard shows a QR of a one-time link to the bot: while that link
+waits, only its own Start binds the owner chat and the bot answers Connected; where no link was shown, the first
+positive private Telegram chat binds as the sole owner. /panic from that chat stops Ouroboros in every command
+mode from its first message. Text, photos and files (documents, video, audio and voice notes) can be sent
+to Ouroboros, with or without a caption. The bridge checks the complete download against any size Telegram announced.
+A file over this integration's 10 MiB cap or one that failed to download still delivers its caption and why it is missing, as one
+message you can Reply to; only intake Ouroboros cannot confirm gets a bot notice. Replies,
+photos, videos, documents, typing state, subagent cards, quiz cards, and opt-in notifications are mirrored back to that owner;
+a link to a skill's sign-in inside Ouroboros arrives as a line saying to finish it on the computer running Ouroboros. A helper's own final report
 stays in the app, where its card shows it; Ouroboros's answer speaks for it, while a helper's
-message to you, question or file still comes here. Telegram's typing
+message to you, question or file still comes here. A helper's card and its notices for work begun
+from this chat also come in Telegram-only mode, from a Project room too, but only through the bot and
+chat that took the message that began it; the card quotes nothing. Telegram's typing
 indicator stays on while a reply you asked for, mirrored to this chat, is actively
 being prepared by Ouroboros or a working helper; it stops for Pause, Stop now and
 after the answer, and a question waiting for you, a model-access wait or background work
 never keep it on (DESIGN §9). A quiz card is
-answered by tapping an option or by replying to the card with a free-form
-answer; both reach the same host decision ingress as the web UI. Owner `/panic`
+answered by tapping an option or by replying to the card with a free-form answer, a file, or both
+(received first; one that never arrives goes as why); all reach the same host decision ingress as
+the web UI. Before receiving a reply's file, the bridge checks the host's record for that request:
+a recognized reply rejoins without redownloading or resending, an already answered or closed card
+skips the download and tells the owner once, a finished task's unanswered card still takes a late
+answer, and an unconfirmed lookup downloads and submits nothing and sends one notice without asking
+to resend or blocking later updates. Each Telegram update carries one item (Telegram albums are not
+combined, and there is no multi-file queue): when multiple album updates each reply to the same
+card, the first item (with its caption) answers, later items skip the download with the conflict
+notice once answered, and non-reply album updates or non-quiz media continue separately. Owner
+`/panic`
 is available in every command mode, including strict: it sends once through the emergency door,
 never queues or replays. Telegram dates before the host's whole-second import time are refused;
 their previous outcome is unknown. This assumes aligned clocks: a host ahead rejects fresh Panic
@@ -49,16 +81,138 @@ until Telegram reaches that second; a host behind can accept retained commands. 
 boundary second are accepted. Other slash commands keep their command-mode rules even in replies; quote a literal command
 as code or include it inside an explanation to send it as a quiz answer.
 
-The bridge remembers every mirrored part, including media and completion
-notices, in a bounded durable message map. Replying passes its host row or work
-reference through normal chat; Ouroboros decides what it means. Unknown or
-evicted ids add nothing. Answers to an earlier owner message from this Telegram
-chat use a native reply; answers to its latest owner message stay unquoted.
+A Project's mirrored messages lead with its name in italics; named work of its own
+in Main leads with that work's name. Direct replies in Main, completion and refusal notices
+that already name their work, and sources the host cannot name get no label; no
+label never means Main. Names are literal text and follow each new event, so a
+renamed Project updates its worker bubble. Long messages repeat the label on each
+part; a caption that no longer fits goes out as full text before its media.
+Quizzes keep the label through answers and edits.
+
+The bridge remembers every mirrored part, including media, completion notices
+and helper cards (also after an edit), in a bounded durable message map. A Reply
+to any message of a Project opens its own turn in that Project; one whose Project
+is gone or retired is refused and never lands in Main. Every other Reply stays an
+ordinary turn here: to the owner's own words, Main or this conversation, a question's
+earlier parts, a row the store cannot read now, quoted as a reference Ouroboros
+interprets; to a bot message no map knows (evicted, older, /help), unquoted. Answers to
+an earlier owner message from this Telegram chat use a native reply; answers to its
+latest owner message stay unquoted. A Project Reply's turn (its answer, questions,
+media, cards, progress, typing and completion notice) and its helpers stay with
+the bot and chat that took the Reply, without replacing the room's binding.
+Refusals use that same address. A new Project work retains it; Continue and helpers
+do not reuse the anchor. The turn answers with a strict native reply on the card the owner pressed,
+however old, else on the card of the helper the replied notice is about, else on his
+message; its parts keep that anchor, and only when Telegram definitely says the card
+is gone before any part arrived does the owner's own message take its place, once.
+A deferred update keeps its original quote and card for that bot, even if the server URL changes.
 Relay success stays silent; a host-reported failure arrives as one line. A relayed row quotes the owner's words verbatim as
 plain text, under where he wrote them and with the file names, above the note; a
 note between works that quotes none of his words stays in its room.
 Quiz buttons and replies keep their decision path; earlier parts of a long
-question carry ordinary references.
+question carry ordinary references. A late answer's own turn replies through the
+bot and chat the answer came from.
+
+Mirrored messages, files, cards and their updates leave through one outbox that
+survives restarts (`outbox/` in this skill's state): each is saved before it is sent
+or waits, and nothing that could not be saved is sent; what waits is bounded (500
+messages, 256 MiB), and one that does not fit is not sent. One that never left this
+computer, because Telegram or its proxy could not be reached, waits there and goes out
+by itself when Telegram answers, as does one Telegram's flood control asked to send
+later; while the outbox runs, nothing mirrored after it overtakes it, and a long
+message continues from its first part that did not arrive. When the answer is lost
+after a request was sent (a timeout, a dropped connection, a server error), the
+message or edit may already be on the phone, so nothing is sent again for it. One
+still waiting after a day is no longer sent, nor one that mirroring settings changed to
+leave out while it waited. Delivery, in the Telegram skill's settings, says what waits and
+whether the outbox can save; Delivery issues lists each recent one whose delivery was not
+confirmed (without a clear answer it may still have arrived), never its words: when, what,
+from which room, how many parts arrived, what happened, and where its content is: in the
+app, or kept on this computer as its only copy (a document whose task file is gone keeps its
+message and the file's reference). Progress, routing and subagent notes are never kept. Kept
+copies have no bound of their own, so no only copy is dropped to make room: their list starts
+with the space they take (they can fill the disk, and a message a full disk cannot save is not
+sent), and a saved file the outbox could not remove is listed there too. A kept copy is never
+sent again and stays until the owner ticks the box and presses Delete copies, which deletes
+exactly the ids its own field lists (names are never read back); one kept later stays, and a
+deleted copy's outcome stays listed. After a deletion that field is empty until the page is
+opened again. Completion notices keep their own retry; the bot's replies to commands, typing
+and `/panic` are sent once, as before.
+
+Your bot can also take part in groups through the Official `telegram-bot` connector, which then
+handles those groups (files, topics, replies) as it does for its own bot; this bridge stays the bot's
+only reader and keeps its token. Off by default: until the owner chooses this bot in Add a place
+(`POST group_feed` with the bot shown, refused for another bot or before the bot is bound to the
+owner), and whenever no owner is bound, group updates are dropped as before. Off (`enabled: false`
+with the `consent_account_id` shown) withdraws only that bot's consent, also while Telegram is away;
+a successful poll marks the new consent ready. Each consent gathers membership afresh; an existing quiet
+place can refresh only its own group's membership. getUpdates asks for membership and reactions
+(`callback_query` kept). Only a group connected as an exact `owner_bot` place is passed whole; any
+other group the bot is in leaves only its newest id, type, title and membership for the chooser,
+never words, senders or files. Private chats, callbacks and channels never leave this bridge, a
+group `/panic` is no Panic, and the owner's private Panic never waits behind group work. Kept items
+wait in `group_feed.sqlite3` until the connector confirms them; one that cannot be written at once
+is counted (`write_gaps`) and the owner's updates never wait. The connector, an unchanged Official
+release, sends only through the Host relay: listed methods and arguments, the exact place at its
+connection, Active, in its topic (an edit, deletion or reaction in its message's topic, the bot's
+replies included; a restriction or ban only from a chat-wide place). One bot has one reader here:
+before its first request with a token this bridge takes the bot unless that connector already reads
+it with its own token, then waits (Connection: the Telegram Bot connector is already reading this
+bot) and asks Telegram nothing until another bot is saved or Ouroboros restarts. Wire and rules:
+`lib/telegram_group_feed.py` and `ouroboros/telegram_owner_bot.py`.
+
+Before a body rollback or skill downgrade to native Telegram 1.4.14 or older,
+export needed kept copies with the recipe below and verify the saved artifacts.
+The older outbox does not honor `held` and can delete these only copies; rollback
+does not guarantee their retention.
+
+To give the owner a kept copy, save it as this task's file: never send it through
+Telegram, `send_file`, `send_photo` or `send_video`, and never paste a kept message's words
+into a reply. Run the script below with `run_script(script=…, cwd="task_drive", args=["<id>",
+"<name>"], outputs=["<name>"])`: `<id>` as Kept copies lists it (a record id or a `stray-` handle),
+`<name>` a plain file name. By default it saves the file's bytes regardless of extension,
+including `.txt`; a message without a file saves its words as UTF-8. To choose explicitly,
+append `"bytes"` or `"words"` as the third argument. `words` saves the message text or a
+photo's, video's or file's caption, not the file content. A reference-only file refuses
+byte extraction; its caption needs explicit `words`. Output reports the file name, size,
+SHA-256 and `words`: true when words were saved, false for file bytes. Give the owner the
+file's address `/api/tasks/<task id>/artifacts/<name>`. Your words with that address are
+mirrored as usual; the copy is not. Run it from a task whose `runtime_data` is this
+installation's (its `task_drive` is `runtime_data/task_drives/<task id>`).
+
+<!-- telegram-kept-copy-recipe -->
+```python
+import base64, hashlib, json, pathlib, sys
+copy_id, name = sys.argv[1], sys.argv[2]
+outbox = pathlib.Path.cwd().resolve().parents[1] / "state" / "skills" / "telegram" / "outbox"
+handle = lambda path: "stray-" + hashlib.sha256(path.name.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+found = [path for path in outbox.glob("*.event.json") if copy_id in (path.name[:-len(".event.json")], handle(path))]
+if pathlib.Path(name).name != name or len(found) != 1:
+    sys.exit(f"No kept copy {copy_id!r} in {outbox}, or {name!r} is not a plain file name.")
+event = json.loads(found[0].read_bytes())
+blob = next((event[key] for key in ("image_base64", "video_base64", "file_base64") if event.get(key) is not None), None)
+mode = sys.argv[3] if len(sys.argv) > 3 else ("bytes" if blob is not None or event.get("file_ref") else "words")
+if mode not in ("bytes", "words"):
+    sys.exit("Choose bytes or words as the third argument.")
+if mode == "bytes" and blob is None:
+    sys.exit(f"This copy holds no bytes, only its task file's reference: {json.dumps(event['file_ref'])}"
+             if event.get("file_ref") else "This copy holds no file bytes; use words for its message.")
+options = [o if isinstance(o, dict) else {"label": o} for o in event.get("options") or []]
+notice = event.get("completion_notice") if isinstance(event.get("completion_notice"), dict) else {}
+relay = event.get("relay") if isinstance(event.get("relay"), dict) else {}
+quotes = [quote.get("text") for quote in relay.get("quotes") or [relay] if isinstance(quote, dict)]
+words = [*quotes, event.get("text") or event.get("question") or event.get("title"), event.get("caption"),
+         notice.get("detail"), notice.get("review_gate"), notice.get("salvage"),
+         *(" — ".join(filter(None, (str(o.get("label") or ""), str(o.get("detail") or "")))) for o in options),
+         event.get("stake"), event.get("assumption"), event.get("host_facts"),
+         *(f"{a.get('label', '')} — {a.get('url', '')}" for a in event.get("actions") or [] if isinstance(a, dict))]
+text = "\n".join(str(word) for word in words if word)
+data = base64.b64decode(blob, validate=True) if mode == "bytes" else text.encode("utf-8")
+pathlib.Path(name).write_bytes(data)
+print(json.dumps({"file": name, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+                  "words": mode == "words"}))
+```
+<!-- /telegram-kept-copy-recipe -->
 
 A derived reference map that cannot be saved only warns, blocking no owner message
 or later outbound part. Completion notifications
@@ -78,11 +232,13 @@ of its task episode and reply origin (Continue episodes stay separate); question
 and problems keep their sound. A question card is the
 answer's receipt: it shows the answer Ouroboros recorded, never the words or option sent
 from here, and whether its delivery is saved for the task, pending or unknown; no line
-says the task read it. A tap also gets a toast. A tap or a text answer gets one message
-only for a conflict, which names the recorded answer, a closed question, an error, an
+says the task read it. A tap also gets a toast. A tap or a reply gets one message
+only for a conflict, which names the recorded answer (when known), a closed question, an error, an
 unconfirmed answer, or a card that could not be updated.
-A card goes out as one message only while its answered form still fits in the install's
-language. A request Ouroboros refused is told in one message replying to it, even to the
+A card goes out as one message only while its answered form still fits in the install's language;
+host file/limit facts appear on a separate line from any caption, and near Telegram's text limit
+the settled edit reserves room for the file/result fact even with a long caption. A request
+Ouroboros refused is told in one message replying to it, even to the
 latest message: its target and the host's reason, then the choice of target when one is
 needed, then the files that were not attached. The System line the web shows for the same
 refusal comes here only when no acknowledgement carried the reason, and an accepted
@@ -98,8 +254,8 @@ batch unconfirmed at the upgrade may repeat a turn.
 
 Version 1.4.1 declares `secret_fields` (`botToken` → `TELEGRAM_BOT_TOKEN`), so setup can
 ask for the bot token with `showSecretHitl('telegram', ['botToken'])`: the owner types it
-into Ouroboros's protected form in the web or desktop app, it goes to Settings, and the
-agent learns only that it was saved. Saving grants, enables and resumes nothing. Another
+into Ouroboros's protected form in the web or desktop app. The token goes to Settings → Accounts and keys,
+and the agent learns only that it was saved. Saving grants, enables and resumes nothing. Another
 secret request mirrored here arrives as a short note saying where to enter it, without
 buttons; a reply to that note, whatever it holds (text, a photo, a file, a voice message, a
 slash-looking token), is answered here and sent nowhere, apart from the local `/menu`, `/help`,
@@ -135,7 +291,11 @@ The bridge speaks the install's interface language (Settings → Appearance → 
 one writer, and the bridge's own menu, buttons, card hints and notifications are
 English source read through the install's translation memory (a line it lacks is
 generated like a browser miss), so the bot ships no dictionary and follows any
-chosen language. The retired bridge-only `TELEGRAM_LANGUAGE` setting is migrated once.
+chosen language. A host notice arrives as the host's one line (`ouroboros/host_notice.py`): its
+phrase and its next step, each translated before they are joined; its raw details stay behind
+Details in the web. A notice's one-line instruction (the Git command that puts kept local
+changes back after an update) comes under the line, after a blank line, as plain text; the
+details never do. The retired bridge-only `TELEGRAM_LANGUAGE` setting is migrated once.
 
 The bridge starts the Mini App when the Ouroboros server is a container's
 PID 1 without an init. PID 1 counts as the server only when the host named
@@ -155,7 +315,10 @@ the host's compact cause projection retain their original reason text when On.
 
 The Mini App exposes the Ouroboros SPA through the owner-authenticated sidecar
 and a pinned Cloudflare Quick Tunnel. The sidecar relays WebSocket failure codes
-without private exception text, within its 8 MiB message limit. Requests wait
+without private exception text, within its 8 MiB message limit. Every answer is
+`no-store` except a builtin `/static` file fetched by GET in the owner's session, which
+keeps the core's `private, no-cache` revalidation (ETag, 304), so reopening the
+app downloads only what changed; bodies, gzip included, pass raw. Requests wait
 for an upstream socket with no pool timeout (32 connections, 8 kept alive). An
 upstream response closes however delivery ends; a stream stops
 once its phone leaves, which uvicorn tells only `receive()`. A request whose phone
@@ -181,19 +344,19 @@ when retained), followed by problems and compact activity counts. These are
 attributed observations, not the supervising task's narration or a completion
 receipt; journal gaps and preview omissions remain visible.
 
-Set `TELEGRAM_BOT_TOKEN` in Settings (or enter it in the form setup asks with),
+Set `TELEGRAM_BOT_TOKEN` in Settings → Accounts and keys (or enter it in the form setup asks with),
 grant it to this skill, enable the skill, and send the bot a private message to
-bind the owner. No legacy Telegram skill
+bind the owner (or press Start on the setup wizard's link). No legacy Telegram skill
 state is copied or changed. Installations that use `telegram-bridge` or
 `telegram-miniapp-poc` must disable or remove those skills before enabling this
 one.
 
-If Telegram requires a proxy, open this skill's Telegram settings and enter
+On the Telegram skill's card, choose **⋮ → Settings** to open its form. If Telegram requires a proxy, enter
 `TELEGRAM_PROXY` as `scheme://[user:password@]host[:port]` (`socks5`, `socks5h`,
 `http` or `https`; SOCKS needs an explicit port). Leave the masked field empty
 to keep a saved value, or use **Clear saved Telegram proxy** to remove it.
 Disable and re-enable the skill after changing the proxy so its poller and
-companion also pick up the change. No additional Secrets grant is needed.
+companion also pick up the change. No additional grant in Settings is needed.
 
 A Bot API server you already run (`tdlib/telegram-bot-api`) can replace
 `https://api.telegram.org`. `TELEGRAM_API_BASE` names its origin: `http://` or
@@ -201,8 +364,8 @@ A Bot API server you already run (`tdlib/telegram-bot-api`) can replace
 example `http://127.0.0.1:8081`). Every Telegram call of this skill then goes
 there: polling, replies, downloads, notifications and the Mini App menu button.
 Moving the bot to a different server follows the procedure with Ouroboros quit,
-below. Another address of the same running server can be saved live in this
-skill's Telegram settings on the Settings page of the computer running
+below. Another address of the same running server can be saved live in the
+Telegram skill's settings on the computer running
 Ouroboros (the Mini App and remote clients cannot change it, as with the owner
 binding). A Save applies to the next send; polling moves after its current long
 poll or retry wait (up to about a minute). An empty value means
@@ -302,6 +465,18 @@ fallback. A nonempty machine value takes precedence over the interpreter build;
 macOS and Linux use only the machine value.
 
 The Mini App is Beta. Its best-effort Cloudflare Quick Tunnel has no SLA and
-lacks Server-Sent Events (SSE). Each run is a new origin: an earlier one's saved text
+lacks Server-Sent Events (SSE). Each new link costs a request to Cloudflare and gets two minutes
+to register. A response with the Mini App's marker can make it ready immediately. After that
+grace, or once a link has served, three confirmations that its hostname is absent from public DNS
+or its endpoint responds without the marker trigger a replacement. An unavailable observer adds
+no confirmation. A replacement must return the marker before installing the menu
+button and again after a menu retry delay, without extending the grace.
+When cloudflared reports Cloudflare's HTTP 429 for that request,
+the companion plans the next one for an hour later (90 minutes after each further
+refusal until a link is allocated), and the Mini App status shows that planned time.
+The wait ends at that time on this computer's clock or after its full length, whichever
+comes first, so changing the clock meanwhile can bring the request sooner.
+Only the running companion process remembers this wait: a restart, an Update or a new
+token starts without it. Each run is a new origin: an earlier one's saved text
 preview stays in Telegram's storage after a later sign-out. It targets native clients;
 Telegram WebA/WebK are unsupported.

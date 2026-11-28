@@ -53,6 +53,24 @@ def isolated_settings(tmp_path, monkeypatch):
     cfg.reset_runtime_mode_baseline_for_tests()
 
 
+@pytest.mark.parametrize("provenance", ["echo", "digest", "changed", "unmarked"])
+def test_retiring_a_catalog_mirror_requires_its_own_projection_proof(isolated_settings, provenance):
+    from ouroboros import config
+    from ouroboros.settings_integrity import PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV, _value_digest
+    from tests.review_pool_rosters import packet_pool
+
+    key, old = "OUROBOROS_SUBAGENTS", packet_pool(["vendor/old"])
+    current = packet_pool(["vendor/operator"]) if provenance == "changed" else old
+    env = {key: current, PROJECTED_PROPOSALS_ENV: json.dumps({key: old} if provenance == "echo" else {}),
+           PROJECTED_SETTINGS_ENV: json.dumps({key: _value_digest(old)} if provenance in {"digest", "changed"} else {})}
+    # Equality with the CURRENT document is not provenance: an unmarked operator input must survive.
+    isolated_settings.write_text(json.dumps({key: current}))
+    config.apply_settings_to_env({key: packet_pool(["vendor/new"])}, environ=env)
+    assert env.get(key) == (None if provenance in {"echo", "digest"} else current)
+    assert key not in json.loads(env[PROJECTED_PROPOSALS_ENV])
+    assert key not in json.loads(env[PROJECTED_SETTINGS_ENV])
+
+
 def test_the_singular_fallback_alias_is_read_from_env_and_never_reaches_disk(
         isolated_settings, monkeypatch):
     """The env-only alias: a live benchmark contract on the read side, invisible on
@@ -224,7 +242,10 @@ def test_the_exemption_sets_are_exactly_the_declared_ones():
         "OUROBOROS_MODEL_SAFETY", "OUROBOROS_DESKTOP_KEEP_RUNNING")
     assert cfg.ENDPOINT_AUTHORED_SETTINGS == frozenset(
         {"OUROBOROS_SUBSCRIPTION_PRESET_VERSION", "OUROBOROS_SUBAGENT_PRESET_RECEIPT",
-         "OUROBOROS_ONBOARDING_COMPLETED_AT", "OUROBOROS_ONBOARDING_ATTEMPT_ID"})
+         "OUROBOROS_ONBOARDING_COMPLETED_AT", "OUROBOROS_ONBOARDING_ATTEMPT_ID",
+         "OUROBOROS_ONBOARDING_CONSCIOUSNESS",
+         # The Main chat's own model and tier for new work: the composer's two writers alone, never a generic save.
+         "OUROBOROS_MAIN_CHAT_MODEL", "OUROBOROS_MAIN_CHAT_PROCESSING"})
     # One writer, but an ordinary runtime setting otherwise: exported to the environment like the rest.
     assert cfg.ENDPOINT_WRITTEN_SETTINGS == frozenset({"OUROBOROS_UI_LANGUAGE"})
     assert "OUROBOROS_UI_LANGUAGE" not in cfg.SETTINGS_KEYS_NOT_EXPORTED_TO_ENV
@@ -233,3 +254,151 @@ def test_the_exemption_sets_are_exactly_the_declared_ones():
     # an exclusion is a decision written into the one list.
     assert set(cfg.settings_env_keys()) == (
         set(cfg.SETTINGS_DEFAULTS) - set(cfg.SETTINGS_KEYS_NOT_EXPORTED_TO_ENV))
+
+
+_ROW_TEXTS = {"ascii": "Reviews the change and names the risk. " * 13,
+              "cyrillic": "Проверяет изменение и называет риск. " * 13,
+              "astral": "🦊 сверяет 𝔘 каждую строку. " * 18}
+
+
+def _catalog(text, rows=50, *, enabled=True):
+    from ouroboros.configured_subagents import normalize_configured_subagents
+
+    return normalize_configured_subagents({"enabled": enabled, "items": [
+        {"subagent_id": f"row-{i:02d}", "recommended_use": f"{i} {text}", "review_eligible": i % 2 == 0,
+         "route": {"kind": "api_model", "target_id": f"openai/model-{i}"}} for i in range(rows)]})[1]
+
+
+@pytest.mark.parametrize("rows", [26, 50])
+@pytest.mark.parametrize("text", list(_ROW_TEXTS.values()), ids=list(_ROW_TEXTS))
+def test_the_catalog_rides_no_environment_and_its_document_keeps_it_whole(isolated_settings, rows, text):
+    """Rows of free text outgrow one environment entry (Linux execve: 32 pages per string; Windows: 32,767
+    characters per variable), so neither the catalog nor a proposal echo of it leaves the document."""
+    from ouroboros import config as cfg
+    from ouroboros.settings_integrity import projected_proposals
+
+    raw = _catalog(text, rows)
+    isolated_settings.write_text(json.dumps({"OUROBOROS_SUBAGENTS": raw}), encoding="utf-8")
+    environ: dict = {}
+    cfg.apply_settings_to_env(cfg.load_settings(), environ=environ)
+    assert "OUROBOROS_SUBAGENTS" not in environ and "OUROBOROS_SUBAGENTS" not in projected_proposals(environ)
+    assert max(len(f"{key}={value}".encode("utf-16-le")) // 2 for key, value in environ.items()) < 32767
+    assert cfg.load_settings()["OUROBOROS_SUBAGENTS"] == raw
+
+
+def test_an_earlier_projections_catalog_retires_and_an_operators_stays(isolated_settings, monkeypatch):
+    """Only equality with this tree's own echo proves a variable ours; anything else is an operator's input, which
+    stands in only for a document that sets no catalog: a saved one, an explicit empty list or a switched-off
+    catalog stay the owner's."""
+    from ouroboros import config as cfg
+    from ouroboros.settings_integrity import PROJECTED_PROPOSALS_ENV, projected_proposals
+
+    raw, operator = _catalog(_ROW_TEXTS["cyrillic"]), _catalog("Operator row.", 1)
+    echo = json.dumps({"OUROBOROS_SUBAGENTS": raw, "OUROBOROS_MODEL": "vendor/old-proposal"})
+    isolated_settings.write_text(json.dumps({"OUROBOROS_SUBAGENTS": raw}), encoding="utf-8")
+    settings = cfg.load_settings()
+    mirrored = {"OUROBOROS_SUBAGENTS": raw, PROJECTED_PROPOSALS_ENV: echo}
+    cfg.apply_settings_to_env(settings, environ=mirrored)
+    assert "OUROBOROS_SUBAGENTS" not in mirrored and "OUROBOROS_SUBAGENTS" not in projected_proposals(mirrored)
+    for kept in ({"OUROBOROS_SUBAGENTS": operator, PROJECTED_PROPOSALS_ENV: echo}, {"OUROBOROS_SUBAGENTS": raw}):
+        value = kept["OUROBOROS_SUBAGENTS"]
+        cfg.apply_settings_to_env(settings, environ=kept)
+        assert kept["OUROBOROS_SUBAGENTS"] == value and "OUROBOROS_SUBAGENTS" not in projected_proposals(kept)
+
+    monkeypatch.delenv(PROJECTED_PROPOSALS_ENV, raising=False)
+    monkeypatch.setenv("OUROBOROS_SUBAGENTS", operator)
+    isolated_settings.write_text("{}", encoding="utf-8")
+    assert cfg.load_settings()["OUROBOROS_SUBAGENTS"] == operator
+    monkeypatch.setenv(PROJECTED_PROPOSALS_ENV, json.dumps({"OUROBOROS_SUBAGENTS": operator}))
+    assert cfg.load_settings()["OUROBOROS_SUBAGENTS"] != operator  # our own mirror never stands in
+    monkeypatch.delenv(PROJECTED_PROPOSALS_ENV)
+    for saved in (raw, json.dumps({"enabled": True, "items": []}), _catalog("Off.", 2, enabled=False)):
+        isolated_settings.write_text(json.dumps({"OUROBOROS_SUBAGENTS": saved}), encoding="utf-8")
+        assert cfg.load_settings()["OUROBOROS_SUBAGENTS"] == saved
+
+
+def _bare_environ(monkeypatch) -> dict:
+    """This test's own process environment: no settings keys and no projection records of this tree."""
+    from ouroboros import config as cfg
+    from ouroboros.settings_integrity import PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV
+
+    env = {key: value for key, value in os.environ.items()
+           if key not in cfg.SETTINGS_DEFAULTS and key not in (PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV)}
+    monkeypatch.setattr(os, "environ", env)
+    return env
+
+
+def test_the_loader_reports_the_choices_it_took_from_the_environment(isolated_settings):
+    """``settings_of_document`` reports each valid choice it took from the environment it binds, as it read it: the
+    default spelled the operator's way is their choice, normalized; a key the document sets is not taken. The
+    projection's record decides ownership from this report (``settings_integrity.note_proposal_projection``)."""
+    from ouroboros import config as cfg
+    from ouroboros.settings_integrity import settings_read_environ
+
+    environ = {"OUROBOROS_PRESENCE_MAX_ACTIVE": "02", "OUROBOROS_EFFORT_TASK": "High",
+               "OUROBOROS_MODEL": "vendor/model-fixture", "OUROBOROS_TOOL_TIMEOUT_SEC": "450"}
+    sources: dict = {}
+    with settings_read_environ(environ):
+        settings = cfg.settings_of_document({"OUROBOROS_TOOL_TIMEOUT_SEC": 300}, sources_out=sources)
+    assert sources == {"OUROBOROS_PRESENCE_MAX_ACTIVE": 2, "OUROBOROS_EFFORT_TASK": "high",
+                       "OUROBOROS_MODEL": "vendor/model-fixture"}
+    assert settings["OUROBOROS_TOOL_TIMEOUT_SEC"] == 300
+
+
+def test_an_operator_re_spelling_our_earlier_default_keeps_the_new_value_theirs(isolated_settings, monkeypatch):
+    """An earlier projection recorded the default 2 as ours; the operator has since set ``02`` on purpose. The record
+    describes the variable this projection found, not the text it writes: the 2 written now is the operator's."""
+    from ouroboros import config as cfg
+    from ouroboros.settings_integrity import PROJECTED_SETTINGS_ENV, _value_digest, projected_settings, skill_settings
+
+    key = "OUROBOROS_PRESENCE_MAX_ACTIVE"
+    env = _bare_environ(monkeypatch)
+    env.update({key: "02", PROJECTED_SETTINGS_ENV: json.dumps({key: _value_digest("2")})})
+    cfg.apply_settings_to_env(skill_settings(cfg.load_settings))
+    assert env[key] == "2" and key not in projected_settings(env)
+
+
+@pytest.mark.parametrize(("key", "spelled", "projected", "read"), [
+    ("OUROBOROS_PRESENCE_MAX_ACTIVE", "03", "3", 3),
+    ("OUROBOROS_PRESENCE_MAX_ACTIVE", "02", "2", 2),  # the default, spelled the operator's way
+    ("OUROBOROS_FALLBACK_COOLDOWN_ENABLED", "off", "False", False),
+    ("OUROBOROS_FALLBACK_COOLDOWN_ENABLED", "true", "True", True),  # the default
+    ("OUROBOROS_MODEL_CONTEXT_WINDOWS", '{ "main" : 131072, "fallback" : [ 0, 65536 ] }',
+     '{"fallback":[0,65536],"main":131072}', '{"fallback":[0,65536],"main":131072}'),
+    ("OUROBOROS_EFFORT_TASK", "High", "high", "high"),
+    ("OUROBOROS_MAX_ROUNDS", "inf", "unlimited", "unlimited"),  # its default until a document makes it finite
+], ids=["number", "default-number", "boolean", "default-boolean", "json-map", "effort-tier", "unlimited-bound"])
+def test_an_operator_variable_the_projection_respells_keeps_its_meaning(isolated_settings, monkeypatch, key, spelled,
+                                                                        projected, read):
+    """A deployment's own variable means the same through the launcher's projection, the server's after it and the
+    setup reads, which never take this tree's mirrors (``skill_settings``): the projection writes it as the loader
+    reads it and introduces nothing of ours, the key's default spelled the operator's way included."""
+    from ouroboros import config as cfg
+    from ouroboros.settings_integrity import projected_settings, skill_settings
+
+    env = _bare_environ(monkeypatch)
+    env[key] = spelled
+    for _process in ("launcher", "server"):
+        cfg.apply_settings_to_env(skill_settings(cfg.load_settings))
+        assert env[key] == projected and key not in projected_settings(env)
+    isolated_settings.write_text("{}", encoding="utf-8")  # Finish has saved a document
+    assert skill_settings(cfg.load_settings)[key] == read
+
+
+@pytest.mark.parametrize("case", ["unset", "document", "earlier-record"])
+def test_values_the_projection_supplies_stay_ours(isolated_settings, monkeypatch, case):
+    """What this tree supplies never passes for an operator's variable: the default of a key no variable sets, the
+    document's own value over an operator's spelling of the same, and a value an earlier projection recorded."""
+    from ouroboros import config as cfg
+    from ouroboros.settings_integrity import PROJECTED_SETTINGS_ENV, _value_digest, projected_settings, skill_settings
+
+    key = "OUROBOROS_PRESENCE_MAX_ACTIVE"
+    env = _bare_environ(monkeypatch)
+    if case != "unset":
+        env[key] = "03"
+    if case == "document":
+        isolated_settings.write_text(json.dumps({key: 3}), encoding="utf-8")
+    if case == "earlier-record":
+        env[PROJECTED_SETTINGS_ENV] = json.dumps({key: _value_digest("03")})
+    cfg.apply_settings_to_env(skill_settings(cfg.load_settings))
+    assert env[key] == ("3" if case == "document" else "2") and key in projected_settings(env)

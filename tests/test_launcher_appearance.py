@@ -102,10 +102,12 @@ def _registry(state):
 
 @pytest.fixture
 def windows(monkeypatch):
-    """The Windows path with its native seams replaced by recorders (the macOS title bar: test_launcher_window_chrome)."""
+    """The Windows path with its native seams replaced by recorders (the macOS title bar and Windows' fit to the
+    screen, which hooks each window once more: test_launcher_window_chrome)."""
     monkeypatch.setattr(la, "_WINDOWS", True)
     monkeypatch.setattr(launcher_window_chrome, "_MACOS", False)
     monkeypatch.setattr(launcher_window_chrome, "_LINUX", False)
+    monkeypatch.setattr(launcher_window_chrome, "_WINDOWS", False)
     # app_mode: AppsUseLightTheme as (value, type); None = no value, "no key" = no Personalize key.
     state = types.SimpleNamespace(writes=[], refreshes=[], high_contrast=False, hresult=0, app_mode=None, read=[])
     monkeypatch.setitem(sys.modules, "winreg", _registry(state))
@@ -312,6 +314,7 @@ def _desktop_windows(monkeypatch, create=None):
 
     fake.create_window, fake.start = create_window, lambda *args, **kwargs: None
     monkeypatch.setitem(sys.modules, "webview", fake)
+    monkeypatch.setattr(launcher_onboarding, "_setup_page_status", lambda _port: 405)  # no request to port 1
     launcher_onboarding.present_first_run_onboarding({}, 1, open_external_url=lambda url: {"ok": False})
     return main, created["window"]
 
@@ -446,6 +449,7 @@ def test_each_desktop_window_owns_its_appearance_and_bridge(windows, monkeypatch
 
     fake.create_window, fake.start = create_window, lambda *args, **kwargs: None
     monkeypatch.setitem(sys.modules, "webview", fake)
+    monkeypatch.setattr(launcher_onboarding, "_setup_page_status", lambda _port: 405)  # no request to port 1
     launcher_onboarding.present_first_run_onboarding({}, 1, open_external_url=lambda url: {"ok": False})
     setup = created["window"]
     assert created["js_api"].set_native_appearance("dark", PAGE_A, 1) == {"ok": True, "state": "pending"}

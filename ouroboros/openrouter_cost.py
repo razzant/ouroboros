@@ -10,10 +10,11 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from ouroboros._usage_response import consumed_cost_value, provider_cost_value
 from ouroboros.observability import call_manifest_path, persist_call, read_blob_ref, read_call_payload, write_blob
+from ouroboros.openrouter_attribution import normalized_openrouter_api_base
 from ouroboros.utils import utc_now_iso
 
 _IDENTITY = ("attempt_id", "provider", "generation_id", "endpoint", "credential_sha256")
@@ -24,15 +25,8 @@ def binding_for_target(target: dict) -> dict | None:
     if target.get("provider") != "openrouter":
         return None
     key = str(target.get("api_key") or "")
-    try:
-        url = urlsplit(str(target.get("base_url") or ""))
-        if (url.scheme not in {"https", "http"} or not url.hostname
-                or url.username is not None or url.password is not None or url.query or url.fragment):
-            return None  # A credential-bearing URL must never become ledger metadata.
-        endpoint = urlunsplit((url.scheme, url.netloc.lower(), url.path.rstrip("/"), "", ""))
-    except ValueError:
-        return None
-    if not key:
+    endpoint = normalized_openrouter_api_base(str(target.get("base_url") or ""))
+    if not key or not endpoint:
         return None
     return {"endpoint": endpoint, "credential_sha256": hashlib.sha256(key.encode("utf-8")).hexdigest()}
 
@@ -44,6 +38,30 @@ def generation_binding(row: dict) -> dict | None:
                 for key in ("generation_id", "endpoint", "credential_sha256"))):
         return None
     return {key: binding[key] for key in ("generation_id", "endpoint", "credential_sha256")}
+
+
+def _compatible_legacy_base(legacy: str, exact: str) -> bool:
+    historical = normalized_openrouter_api_base(legacy)
+    return bool(not legacy.endswith("/") and historical and exact
+                and historical.rstrip("/") == exact.rstrip("/"))
+
+
+def legacy_lookup_recipient(row: dict, target: dict) -> str | None:
+    """A configured, historically compatible GET recipient; never derived from CLI input."""
+    binding = generation_binding(row)
+    if not binding or binding["endpoint"].endswith("/"):
+        return None
+    current = binding_for_target(target)
+    if not current or current["credential_sha256"] != binding["credential_sha256"]:
+        return None
+    # Reproduce the old writer's lossy projection over the configured spelling.
+    parts = urlsplit(str(target.get("base_url") or ""))
+    projected = urlunsplit((parts.scheme, parts.netloc.lower(), parts.path.rstrip("/"), "", ""))
+    exact = current["endpoint"]
+    if projected != binding["endpoint"] or not _compatible_legacy_base(projected, exact):
+        return None
+    recipient = exact + "generation"
+    return None if str(target["api_key"]) in unquote(recipient) else recipient
 
 
 def bind_generation(generation_id: str, *, reservation=None) -> None:
@@ -106,13 +124,15 @@ def _call_id(attempt_id: str, *, price: bool = True) -> str:
 
 
 def retain_generation_receipt(root, row: dict, payload, *, status_code: int = 200,
-                              retry_after: str | None = None) -> dict:
+                              retry_after: str | None = None, legacy_lookup: dict | None = None) -> dict:
     """Retain the exact response/binding before publishing its addressed receipt."""
     binding = generation_binding(row)
     if binding is None:
         return {"status": "binding_unavailable"}
     root = Path(root).resolve()
     identity = {"attempt_id": row["attempt_id"], "provider": "openrouter", **binding}
+    if legacy_lookup is not None:
+        identity["legacy_lookup"] = legacy_lookup
     outcome = parse_generation_receipt(payload, binding["generation_id"], status_code=status_code)
     evidence = {**identity, "status_code": status_code, "response": payload,
                 "observed_at": utc_now_iso(), "retry_after": retry_after}
@@ -127,7 +147,10 @@ def retain_generation_receipt(root, row: dict, payload, *, status_code: int = 20
 
 
 def validate_retained_receipt(root, attempt_id: str, receipt: dict) -> bool:
-    """Verify source bytes and derived money; the accounting owner checks the row binding."""
+    """Verify source bytes and derived money; the accounting owner checks the row binding. Evidence whose
+    bytes cannot be located now raises ``EvidenceUnavailable``: such a receipt is neither valid nor invalid yet."""
+    from ouroboros.evidence_packs import EvidenceUnavailable
+
     if (not isinstance(receipt, dict) or receipt.get("attempt_id") != attempt_id
             or receipt.get("provider") != "openrouter" or receipt.get("status") != "price"):
         return False
@@ -135,10 +158,25 @@ def validate_retained_receipt(root, attempt_id: str, receipt: dict) -> bool:
         evidence = read_blob_ref(Path(root).resolve(), receipt.get("evidence_ref"))
         if not isinstance(evidence, dict) or any(evidence.get(key) != receipt.get(key) for key in _IDENTITY):
             return False
+        if "legacy_lookup" in evidence or "legacy_lookup" in receipt:
+            lookup = receipt.get("legacy_lookup")
+            if not isinstance(lookup, dict) or lookup != evidence.get("legacy_lookup"):
+                return False
+            recipient = lookup.get("recipient")
+            if (not isinstance(recipient, str) or not recipient.endswith("/generation")
+                    or lookup.get("confirmed_recipient") != recipient):
+                return False
+            exact = recipient.removesuffix("generation")
+            legacy = receipt.get("endpoint")
+            if (not isinstance(legacy, str) or normalized_openrouter_api_base(exact) != exact
+                    or not _compatible_legacy_base(legacy, exact)):
+                return False
         parsed = parse_generation_receipt(evidence.get("response"), receipt.get("generation_id"),
                                            status_code=evidence.get("status_code"))
         return (parsed.get("status") == "price" and provider_cost_value(receipt.get("cost_usd")) is not None
                 and parsed["cost_usd"] == receipt["cost_usd"])
+    except EvidenceUnavailable:
+        raise
     except (OSError, ValueError, TypeError):
         return False
 
@@ -161,36 +199,55 @@ def read_retained_receipt(root, row: dict) -> dict | None:
     return receipt
 
 
-def fetch_generation_receipt(root, row: dict, target: dict) -> dict:
+def fetch_generation_receipt(root, row: dict, target: dict, *, confirmed_legacy_recipient: str | None = None) -> dict:
     """Explicit producer: exactly one GET with the original key and endpoint, no redirects."""
     binding = generation_binding(row)
     if binding is None:
         return {"status": "binding_unavailable"}
-    current = binding_for_target(target)
-    if current is None:
-        return {"status": "credential_unavailable"}
-    if current != {key: binding[key] for key in ("endpoint", "credential_sha256")}:
-        return {"status": "credential_mismatch"}
-    import requests
-    from ouroboros.net_transport import requests_verify_kwargs
+    legacy_lookup = None
+    if not binding["endpoint"].endswith("/"):
+        if row.get("cost_final") is True:
+            return {"status": "already_final"}
+        recipient = legacy_lookup_recipient(row, target)
+        if not recipient or confirmed_legacy_recipient is None:
+            return {"status": "legacy_endpoint_unverified",
+                    **({"legacy_endpoint_candidate": recipient} if recipient else {})}
+        if confirmed_legacy_recipient != recipient:
+            return {"status": "legacy_endpoint_confirmation_mismatch", "legacy_endpoint_candidate": recipient}
+        # The historical binding remains unchanged. The GET's actual address and
+        # this invocation's confirmation are evidence, not a future permission.
+        legacy_lookup = {"recipient": recipient, "confirmed_recipient": confirmed_legacy_recipient}
+    else:
+        if confirmed_legacy_recipient is not None:
+            return {"status": "legacy_endpoint_not_applicable"}
+        current = binding_for_target(target)
+        if current is None:
+            return {"status": "credential_unavailable"}
+        if current != {key: binding[key] for key in ("endpoint", "credential_sha256")}:
+            return {"status": "credential_mismatch"}
+        recipient = binding["endpoint"] + "generation"
+    import httpx
+    from ouroboros.net_transport import verify_kwargs
 
     try:
-        response = requests.get(binding["endpoint"] + "/generation", params={"id": binding["generation_id"]},
-                                headers={"Authorization": f"Bearer {target['api_key']}"},
-                                timeout=(5, 15), allow_redirects=False, **requests_verify_kwargs())
+        response = httpx.get(recipient, params={"id": binding["generation_id"]},
+                             headers={"Authorization": f"Bearer {target['api_key']}"},
+                             timeout=httpx.Timeout(15.0, connect=5.0), follow_redirects=False, **verify_kwargs())
         try:
             try:
                 payload = response.json()
             except ValueError:
                 payload = {"unparsed_body": response.text}
             receipt = retain_generation_receipt(root, row, payload, status_code=response.status_code,
-                                                 retry_after=response.headers.get("Retry-After"))
+                                                 retry_after=response.headers.get("Retry-After"),
+                                                 legacy_lookup=legacy_lookup)
         finally:
             try:
                 response.close()
             except Exception:
                 pass  # The retained response remains evidence even if socket cleanup fails.
         return receipt
-    except requests.RequestException as exc:
+    except httpx.RequestError as exc:
         # Exception messages may contain a URL/secret. Preserve only the class.
-        return retain_generation_receipt(root, row, {"error_type": type(exc).__name__}, status_code=0)
+        return retain_generation_receipt(root, row, {"error_type": type(exc).__name__}, status_code=0,
+                                         legacy_lookup=legacy_lookup)

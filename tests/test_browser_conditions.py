@@ -12,10 +12,9 @@ CI browser lane, ``tests/test_browser_tools_smoke.py``.
 """
 from __future__ import annotations
 
-from tests._tool_result_delivery_shared import measured_fit
-
 import base64
 import json
+import sys
 import threading
 import time
 import types
@@ -26,7 +25,10 @@ import pytest
 import ouroboros.tools.browser as browser_mod
 from ouroboros import chromium_runtime, owner_pause
 from ouroboros.task_results import write_task_result
+from ouroboros.tools import browser_session
 from ouroboros.tools.registry import ToolRegistry
+from tests._browser_fakes import Error, close_generations, coro, install_async_api, track_sessions, wait_event
+from tests._tool_result_delivery_shared import measured_fit
 
 PINNED = chromium_runtime.CHROMIUM_VERSION
 CHROMIUM_SUPPLY = ("(Playwright; pinned Chrome for Testing headless shell, Chromium sandbox requested at launch "
@@ -40,35 +42,43 @@ class FakeStealth:
     def __init__(self, **options):
         self.options = options
 
-    def apply_stealth_sync(self, page):
+    async def apply_stealth_async(self, page):
         FakeStealth.applied.append((self.options, page))
 
 
 class FakePage:
     def __init__(self, ctx, text="Fake page body", on_read=None):
         self.ctx, self.text, self.on_read, self.url = ctx, text, on_read, "https://observed.example/"
+        self.main_frame, self.listeners = object(), {}
 
     def set_default_timeout(self, _ms):
         pass
 
-    def on(self, *_a):
-        pass
+    def on(self, event, callback):
+        self.listeners.setdefault(event, []).append(callback)
 
-    def goto(self, url, **_kw):
+    def remove_listener(self, event, callback):
+        self.listeners[event].remove(callback)
+
+    def emit(self, event, value):
+        for callback in tuple(self.listeners.get(event, ())):
+            callback(value)
+
+    async def goto(self, url, **_kw):
         self.url = url
 
-    def title(self):
+    async def title(self):
         return "Observed"
 
-    def inner_text(self, _selector):
+    async def inner_text(self, _selector):
         if self.on_read:
             self.on_read()
         return self.text
 
-    def content(self):
+    async def content(self):
         return f"<html><body>{self.text}</body></html>"
 
-    def evaluate(self, expression, *_a):
+    async def evaluate(self, expression, *_a):
         if "__obo_result" in expression and "MARKDOWN_PROBE" in expression:
             return "# Fake markdown"
         if "__obo_result" in expression and "querySelectorAll('canvas')" in expression:
@@ -77,30 +87,33 @@ class FakePage:
             return 42
         return None
 
-    def wait_for_function(self, *_a, **_kw):
+    async def wait_for_function(self, *_a, **_kw):
         pass
 
-    def wait_for_timeout(self, _ms):
+    async def wait_for_timeout(self, _ms):
         pass
 
-    def screenshot(self, **_kw):
+    async def screenshot(self, **_kw):
         return PNG
 
-    def click(self, *_a, **_kw):
+    async def click(self, *_a, **_kw):
         pass
+
+    async def close(self):
+        pass  # as Playwright's: a page closes, and one whose target is already gone answers as closed too
 
 
 def _fake_playwright(ctx, launches, page_factory):
     def engine(name, version):
-        def launch(**_kw):
+        async def launch(**_kw):
             launches.append(name)
-            context = types.SimpleNamespace(new_page=lambda: page_factory(ctx), route=lambda *_a: None,
-                                            close=lambda: None)
-            return types.SimpleNamespace(new_context=lambda **_kw: context, is_connected=lambda: True,
-                                         close=lambda: None, version=version)
+            context = types.SimpleNamespace(new_page=coro(lambda: page_factory(ctx)), route=coro(lambda *_a: None),
+                                            close=coro(lambda: None))
+            return types.SimpleNamespace(new_context=coro(lambda **_kw: context), is_connected=lambda: True,
+                                         close=coro(lambda: None), version=version)
         return types.SimpleNamespace(launch=launch)
     return types.SimpleNamespace(chromium=engine("chromium", PINNED), webkit=engine("webkit", "26.0"),
-                                 devices={}, stop=lambda: None)
+                                 devices={}, stop=coro(lambda: None))
 
 
 def pinned_install(*, engine="chromium", **_kw):
@@ -108,13 +121,20 @@ def pinned_install(*, engine="chromium", **_kw):
     return "/pinned/chrome-headless-shell" if engine == "chromium" else None
 
 
+@pytest.fixture(autouse=True)
+def _sessions_close(monkeypatch):
+    """Every generation a test opened closes with it, as at a task's end: no session loop outlives it."""
+    seen = track_sessions(monkeypatch)
+    yield
+    close_generations(*seen)
+
+
 @pytest.fixture
 def fake_browser(monkeypatch):
     def install(ctx, *, stealth=True, page_factory=FakePage):
         launches = []
         playwright = _fake_playwright(ctx, launches, page_factory)
-        sync_api = types.SimpleNamespace(sync_playwright=lambda: types.SimpleNamespace(start=lambda: playwright))
-        monkeypatch.setitem(__import__("sys").modules, "playwright.sync_api", sync_api)
+        install_async_api(monkeypatch, playwright)
         monkeypatch.setattr(browser_mod, "_ensure_playwright_installed", pinned_install)
         monkeypatch.delenv(chromium_runtime.SANDBOX_ENV, raising=False)
         monkeypatch.setattr(browser_mod, "_HAS_STEALTH", stealth)
@@ -255,8 +275,9 @@ def test_markdown_output_is_annotated_like_the_other_reads(sticky, monkeypatch):
 def test_a_blocked_subrequest_and_the_conditions_are_both_host_notes(sticky):
     ctx = sticky.registry._ctx
     reason = "BROWSER_REQUEST_BLOCKED: a subresource target was refused"
-    sticky.install(page_factory=lambda c: FakePage(c, on_read=lambda: setattr(
-        ctx.browser_state, "request_block_reason", reason)))
+    # The page's own request guard records it on the call's generation while the read runs.
+    sticky.install(page_factory=lambda c: FakePage(c, on_read=lambda: browser_session.record_block(
+        ctx.browser_state, reason)))
 
     result = sticky.call("browse_page", {"url": "https://observed.example/"})
 
@@ -270,10 +291,80 @@ def test_refusals_and_action_receipts_are_never_relabelled(sticky, monkeypatch):
     assert clicked.text == "Clicked: #go" and clicked.producer_text is None
     missing = sticky.call("browser_action", {"action": "evaluate", "value": ""})
     assert missing.producer_text is None and CONDITIONS not in missing.text
-    monkeypatch.setattr(browser_mod, "_navigation_block_reason", lambda *a, **k: "BROWSER_URL_BLOCKED: refused")
+    monkeypatch.setattr(browser_mod, "_navigation_block_reason", coro(lambda *a, **k: "BROWSER_URL_BLOCKED: refused"))
     blocked = sticky.call("browse_page", {"url": "https://observed.example/"})
     assert blocked.text == "⚠️ BROWSER_URL_BLOCKED: refused" and blocked.status != "ok"
     assert blocked.producer_text is None
+
+
+@pytest.mark.parametrize('nullable_fields', [False, True])
+def test_download_keeps_old_and_new_subframe_observations(sticky, monkeypatch, nullable_fields):
+    monkeypatch.setitem(sys.modules, 'playwright._impl._connection', None)
+    base = "https://observed.example"
+    document, download = base + "/document", base + "/notes.txt"
+    subframe = object()
+
+    def request(url, frame, previous=None):
+        return types.SimpleNamespace(url=url, frame=frame, method="GET", redirected_from=previous,
+                                     is_navigation_request=lambda: True)
+
+    class Page(FakePage):
+        def __init__(self, *args):
+            super().__init__(*args)
+            self.main_frame = types.SimpleNamespace(_impl_obj=types.SimpleNamespace(
+                _event_emitter=types.SimpleNamespace(on=lambda _name, callback: setattr(self, 'commit', callback))))
+
+        def frame_redirect(self, name):
+            start = request(f"{base}/frame/{name}", subframe)
+            final = request(start.url + "/finished", subframe, start)
+            self.emit("response", types.SimpleNamespace(frame=subframe, request=final))
+
+        def navigation_event(self, **event):
+            if nullable_fields:
+                event = {'error': None, 'newDocument': None, **event}
+            self.commit(event)
+
+        async def goto(self, url, **kwargs):
+            if url == document:
+                await super().goto(url, **kwargs)
+                self.navigation_event(newDocument={})
+                self.frame_redirect("old")
+                return None
+            self.frame_redirect("during")
+            root = request(download, self.main_frame)
+            self.emit("request", root)
+            self.emit("response", types.SimpleNamespace(frame=self.main_frame, request=root, status=200, headers={}))
+            self.navigation_event(error='synthetic aborted navigation',
+                                  newDocument={'request': types.SimpleNamespace(_object=root)})
+            self.frame_redirect("later")
+            self.emit("download", types.SimpleNamespace(url=download, delete=coro(lambda: None)))
+            raise Error("Page.goto: Download is starting")
+
+    targets_seen = []
+
+    def decide(targets, *_args):
+        targets_seen.append(set(targets))
+        return "BROWSER_URL_BLOCKED: synthetic document decision" if download in targets else ""
+
+    sticky.install(page_factory=Page)
+    monkeypatch.setattr(browser_mod, "_first_url_block", decide)
+    assert sticky.call("browse_page", {"url": document}).producer_text == "Fake page body"
+    page = sticky.registry._ctx.browser_state.page
+    page.navigation_event(url=document + '#part')
+    denied = sticky.call("browse_page", {"url": download})
+    assert denied.status == "blocked" and "synthetic document decision" in denied.text
+    assert sticky.call("browser_action", {"action": "screenshot"}).status == "ok"
+    assert targets_seen[-1] == {document} | {
+        f"{base}/frame/{name}{suffix}" for name in ("old", "during", "later") for suffix in ("", "/finished")
+    }
+    # Only the generation's passive observers remain, one of each. No
+    # navigation capture callback retains the finished call.
+    assert {event: len(callbacks) for event, callbacks in page.listeners.items() if callbacks} == dict.fromkeys(
+        ("request", "requestfinished", "requestfailed", "response", "download"), 1,
+    )
+    page.navigation_event(newDocument={})
+    assert sticky.call("browser_action", {"action": "screenshot"}).status == "ok"
+    assert targets_seen[-1] == {document}
 
 
 class DyingPage(FakePage):
@@ -284,9 +375,9 @@ class DyingPage(FakePage):
         self.closed, self.release = False, release
         self.generation = ctx.browser_state
 
-    def goto(self, url, **_kw):
+    async def goto(self, url, **_kw):
         if self.release is not None:
-            assert self.release.wait(10)
+            assert await wait_event(self.release, 10)
         self.generation.browser_conditions = "Browser conditions: FAILED FIRST ATTEMPT"
         self.closed = True
         raise RuntimeError("Target page, context or browser has been closed")
@@ -373,15 +464,13 @@ def test_engine_switch_then_infrastructure_retry_keeps_its_own_expectation(stick
         executor.shutdown()
 
 
-@pytest.mark.parametrize("replacement_kind", ["engine", "disconnected", "thread"])
+@pytest.mark.parametrize("replacement_kind", ["engine", "disconnected"])
 def test_timeout_wins_ensure_replacement_race(fake_browser, monkeypatch, replacement_kind):
     ctx = _ctx()
     launches = fake_browser(ctx)
     _, own = browser_mod._ensure_browser(ctx)
     if replacement_kind == "disconnected":
         own.browser.is_connected = lambda: False
-    elif replacement_kind == "thread":
-        own._thread_id = -1
     detach = browser_mod._detach_browser
     retirements = []
 
@@ -463,22 +552,28 @@ def test_abandoned_a_unwinds_while_b_opens_on_the_replacement(sticky, tmp_path, 
         assert release_a.wait(10)
         trace.append("A released")
 
+    async def hold_a_on_its_loop():  # the page waits without blocking its session's other requests
+        trace.append(f"A entered {a_stage}")
+        a_entered.set()
+        assert await wait_event(release_a, 10)
+        trace.append("A released")
+
     class Page(FakePage):
         def __init__(self, c):
             super().__init__(c)
             self.generation = c.browser_state
 
-        def goto(self, url, **kw):
+        async def goto(self, url, **kw):
             navigations.append(url)
             if self.generation is first:
-                hold_a()
+                await hold_a_on_its_loop()
                 trace.append("A raises")
                 raise RuntimeError("Target page, context or browser has been closed")
-            return super().goto(url, **kw)
+            return await super().goto(url, **kw)
 
-        def click(self, selector, **_kw):
+        async def click(self, selector, **_kw):
             clicks.append(selector)
-            hold_a()
+            await hold_a_on_its_loop()
             raise RuntimeError("Target page, context or browser has been closed")
 
     sticky.install(page_factory=Page)

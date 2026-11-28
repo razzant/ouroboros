@@ -19,7 +19,7 @@ def test_setup_contract_exposes_cyber_pro_as_fourth_access_level():
     cyber = modes[-1]
     assert cyber["label"] == "Cyber Pro"
     assert cyber["copy"] == "Full say over itself and this computer. Asks for reviews when it judges."
-    assert modes[2]["copy"] == "May change its protected core. Reads a review before each change."
+    assert modes[2]["copy"] == "May change its protected core. Asks for a review before committing new code."
     # Panic and the owner's other controls still stop it, so the copy never says nothing blocks.
     assert "Blocking" not in cyber["copy"] and "Advisory" not in cyber["copy"]
     assert "nothing blocks" not in cyber["copy"] and "owner-controlled" not in cyber["copy"]
@@ -29,9 +29,8 @@ def test_policy_projection_distinguishes_restart_and_next_task(monkeypatch):
     import ouroboros.config as config
     import ouroboros.gateway.settings as gateway
 
-    monkeypatch.setattr(config, "get_runtime_mode", lambda: "advanced")
+    config.initialize_runtime_mode_baseline("advanced")
     monkeypatch.setattr(config, "get_safety_mode", lambda kind="owner": "full")
-    monkeypatch.setattr(config, "normalize_runtime_mode", lambda value: str(value or "advanced"))
     monkeypatch.setattr(config, "normalize_safety_mode", lambda value: str(value or "full"))
     monkeypatch.setattr(gateway, "_has_started_agent_tasks", lambda: True)
 

@@ -170,7 +170,7 @@ def _validate_candidate_facts(row: Dict[str, Any], sequence: int) -> None:
         if not all(isinstance(context.get(key), str) for key in ("route_fp", "round_id")):
             raise UsageLedgerCorrupt(f"invalid physical_context identity in usage row seq={sequence}")
         if context.get("preferred_mode", "") not in {"", "max", "low", "nano"} or context.get("mode_cause", "") not in {
-                "", "memory", "route", "window", "after_start"}:  # both absent on rows written before they existed
+                "", "memory", "request", "route", "window", "after_start"}:  # both absent on rows written before they existed
             raise UsageLedgerCorrupt(f"invalid physical_context preferred mode/cause in usage row seq={sequence}")
         density = context.get("measurement_density")  # absent on rows written before the field existed
         if density is not None and (isinstance(density, bool) or not isinstance(density, (int, float))
@@ -319,7 +319,7 @@ def validate_row_fields(row: Dict[str, Any], sequence: int) -> None:
     _validate_candidate_facts(row, sequence)
     for numeric_field in (
         "cost_usd", "reservation_upper_bound_usd", "reservation_usd",
-        "max_budget_usd", "global_limit_usd", "root_limit_usd", "billing_group_limit_usd",
+        "max_budget_usd", "global_limit_usd", "root_limit_usd", "billing_group_limit_usd", "request_root_limit_usd",
     ):
         # Nonfinite money is not a torn row. Its distinct error is never
         # quarantined and never stored.

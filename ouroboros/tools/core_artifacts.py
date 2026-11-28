@@ -7,7 +7,6 @@ wire shapes; ``supervisor.message_bus`` re-validates through the same functions.
 from __future__ import annotations
 
 import base64
-import ipaddress
 import mimetypes
 import pathlib
 import uuid
@@ -17,6 +16,7 @@ from ouroboros.delegate_reply import REPLY_TO_SCHEMA, validate_reply_target, rep
 from ouroboros.tools.arg_feedback import argument_refusal
 from ouroboros.tools.registry import ToolContext
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
+from ouroboros.utils import path_for_prose
 
 
 _MAX_PHOTO_FILE_BYTES = 10 * 1024 * 1024  # 10 MB
@@ -38,8 +38,9 @@ def _delivery_path(ctx: ToolContext, file_path: str) -> tuple[Optional[pathlib.P
 
 def _file_not_found(ctx: ToolContext, file_path: str, fp: pathlib.Path) -> str:
     """A delivery miss; a relative request also names the workspace file it looked for."""
-    where = "" if pathlib.Path(file_path).expanduser().is_absolute() else f" (resolved: {fp})"
-    return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text=f"⚠️ File not found: {file_path}{where}"))
+    where = "" if pathlib.Path(file_path).expanduser().is_absolute() else f" (resolved: {path_for_prose(str(fp))})"
+    text = f"⚠️ File not found: {path_for_prose(file_path)}{where}"
+    return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text=text))
 
 
 def _detect_image_mime(data: bytes) -> str:
@@ -62,8 +63,7 @@ def _send_photo(ctx: ToolContext, file_path: str = "", image_base64: str = "",
     if _photo_chat_id is None or _photo_chat_id == "":  # 0 is a real hidden session
         return _publish_tool_result(ctx, ToolResult(status="unavailable", code="LEGACY_UNAVAILABLE", text="⚠️ No active chat — cannot send photo."))
 
-    actual_b64 = ""
-    mime = "image/png"
+    actual_b64, mime, name = "", "image/png", "image"  # name: what the receipt's show line calls it
 
     if file_path:
         fp, refusal = _delivery_path(ctx, file_path)
@@ -75,7 +75,7 @@ def _send_photo(ctx: ToolContext, file_path: str = "", image_base64: str = "",
             return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text=f"⚠️ File too large ({fp.stat().st_size} bytes). Max: {_MAX_PHOTO_FILE_BYTES} bytes."))
         try:
             raw = fp.read_bytes()
-            mime = _detect_image_mime(raw)
+            mime, name = _detect_image_mime(raw), fp.name
             actual_b64 = base64.b64encode(raw).decode()
         except Exception as e:
             return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text=f"⚠️ Failed to read image file: {e}"))
@@ -83,7 +83,7 @@ def _send_photo(ctx: ToolContext, file_path: str = "", image_base64: str = "",
         if image_base64 == "__last_screenshot__":
             if not ctx.browser_state.last_screenshot_b64:
                 return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text="⚠️ No screenshot stored. Take one first with browse_page(output='screenshot')."))
-            actual_b64 = ctx.browser_state.last_screenshot_b64
+            actual_b64, name = ctx.browser_state.last_screenshot_b64, "last browser screenshot"
         else:
             actual_b64 = image_base64
     else:
@@ -92,7 +92,7 @@ def _send_photo(ctx: ToolContext, file_path: str = "", image_base64: str = "",
     if not actual_b64 or len(actual_b64) < 100:
         return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text="⚠️ Image data is empty or too short."))
 
-    from ouroboros.tools.owner_delivery import deliver_owner_event, publish_delivery_receipt
+    from ouroboros.tools.owner_delivery import deliver_owner_event, publish_delivery_receipt, shown_material
     event = {
         "type": "send_photo",
         "chat_id": _photo_chat_id,
@@ -100,7 +100,8 @@ def _send_photo(ctx: ToolContext, file_path: str = "", image_base64: str = "",
         "mime": mime,
         "caption": caption or "",
     }
-    return publish_delivery_receipt(ctx, event, deliver_owner_event(ctx, event), "photo")
+    shown = [shown_material(name, b64=actual_b64)]
+    return publish_delivery_receipt(ctx, event, deliver_owner_event(ctx, event), "photo", shown)
 
 
 _MAX_VIDEO_FILE_BYTES = 50 * 1024 * 1024  # 50 MB
@@ -141,7 +142,7 @@ def _send_video(ctx: ToolContext, file_path: str = "", caption: str = "") -> str
     except Exception as e:
         return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text=f"⚠️ Failed to read video file: {e}"))
 
-    from ouroboros.tools.owner_delivery import deliver_owner_event, publish_delivery_receipt
+    from ouroboros.tools.owner_delivery import deliver_owner_event, publish_delivery_receipt, shown_material
     event = {
         "type": "send_video",
         "chat_id": chat_id,
@@ -149,7 +150,7 @@ def _send_video(ctx: ToolContext, file_path: str = "", caption: str = "") -> str
         "mime": mime,
         "caption": caption or "",
     }
-    return publish_delivery_receipt(ctx, event, deliver_owner_event(ctx, event), "video")
+    return publish_delivery_receipt(ctx, event, deliver_owner_event(ctx, event), "video", [shown_material(fp.name, raw)])
 
 
 _MAX_DOCUMENT_FILE_BYTES = 50 * 1024 * 1024  # 50 MB (Telegram bot sendDocument limit)
@@ -222,7 +223,9 @@ def _send_file(ctx: ToolContext, file_path: str = "", caption: str = "") -> str:
     except ValueError as exc:
         return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text=f"⚠️ Failed to capture file: {exc}"))
 
-    from ouroboros.tools.owner_delivery import deliver_owner_event, publish_delivery_receipt
+    from ouroboros.tools.owner_delivery import deliver_owner_event, publish_delivery_receipt, shown_material
+    shown = [{"name": fp.name, "sha256": file_ref["sha256"], "size": file_ref["size"]} if file_ref
+             else shown_material(fp.name, b64=actual_b64)]  # captured bytes, else the inline copy the frame carries
     event = {
         "type": "send_document",
         "chat_id": chat_id,
@@ -234,87 +237,12 @@ def _send_file(ctx: ToolContext, file_path: str = "", caption: str = "") -> str:
         "download_url_compat": compat_url,
         "file_ref": file_ref,
     }
-    return publish_delivery_receipt(ctx, event, deliver_owner_event(ctx, event), f"file '{fp.name}'")
+    return publish_delivery_receipt(ctx, event, deliver_owner_event(ctx, event), f"file '{path_for_prose(fp.name)}'", shown)
 
 
-_MAX_LINK_ACTIONS = 12
-
-
-class LinkActionsValidationError(ValueError):
-    """Typed atomic refusal from the shared link-action validator."""
-
-    def __init__(self, code: str, message: str) -> None:
-        super().__init__(message)
-        self.code = code
-
-
-def validate_link_actions(actions: Any) -> List[Dict[str, str]]:
-    """Return one cleaned HTTP(S) action batch, or refuse the entire batch."""
-    from urllib.parse import urlparse
-
-    if not isinstance(actions, list) or not actions:
-        raise LinkActionsValidationError(
-            "SEND_LINKS_ARG_ERROR", "provide a non-empty links array."
-        )
-    if len(actions) > _MAX_LINK_ACTIONS:
-        raise LinkActionsValidationError(
-            "SEND_LINKS_TOO_MANY", f"maximum {_MAX_LINK_ACTIONS} links."
-        )
-    cleaned: List[Dict[str, str]] = []
-    for item in actions:
-        if not isinstance(item, dict):
-            raise LinkActionsValidationError(
-                "SEND_LINKS_ARG_ERROR", "each link must contain label and url."
-            )
-        label = str(item.get("label") or "")
-        url = str(item.get("url") or "")
-        invalid_url_char = any(
-            ord(char) < 0x20 or ord(char) == 0x7F or char.isspace() for char in url
-        )
-        invalid_label_char = any(
-            ord(char) < 0x20 or ord(char) == 0x7F
-            or (char.isspace() and char != " ") for char in label
-        )
-        label = label.strip()
-        if len(url) > 2048 or invalid_url_char:
-            raise LinkActionsValidationError(
-                "SEND_LINKS_URL_BLOCKED",
-                "URL contains disallowed characters or exceeds 2048 characters.",
-            )
-        try:
-            parsed = urlparse(url)
-            hostname = parsed.hostname
-            port = parsed.port
-            if "[" in parsed.netloc:
-                ipaddress.ip_address(hostname or "")
-        except ValueError as exc:
-            raise LinkActionsValidationError(
-                "SEND_LINKS_URL_BLOCKED", "URL has an invalid authority."
-            ) from exc
-        if parsed.scheme not in {"http", "https"}:
-            raise LinkActionsValidationError(
-                "SEND_LINKS_URL_BLOCKED", "only http:// and https:// URLs are allowed."
-            )
-        if not hostname or (port is not None and not 0 <= port <= 65535):
-            raise LinkActionsValidationError(
-                "SEND_LINKS_URL_BLOCKED", "URL has an invalid authority."
-            )
-        if "\\" in parsed.netloc:
-            raise LinkActionsValidationError("SEND_LINKS_URL_BLOCKED", "URL has an invalid authority.")
-        invalid_reg_name = "[" not in parsed.netloc and any(
-            not ((char.isascii() and (char.isalnum() or char in "._~-")) or
-                 (not char.isascii() and char.isalpha())) for char in hostname
-        )
-        if "%" in hostname or invalid_reg_name:
-            raise LinkActionsValidationError(
-                "SEND_LINKS_URL_BLOCKED", "URL has an invalid authority."
-            )
-        if not label or invalid_label_char:
-            raise LinkActionsValidationError(
-                "SEND_LINKS_ARG_ERROR", "each link requires a label and absolute URL."
-            )
-        cleaned.append({"label": label[:120], "url": url})
-    return cleaned
+from ouroboros.link_actions import (  # noqa: E402,F401 — the tool and the bus import them from here too
+    _MAX_LINK_ACTIONS, LinkActionsValidationError, validate_link_actions,
+)
 
 
 _MAX_QUIZ_OPTIONS = 6
@@ -416,40 +344,35 @@ ESCALATE_TOOL_SCHEMA: Dict[str, Any] = {
     "description": (
         "Escalate one decision outside your authority, or one your human asked you to ask, to the nearest "
         "mind that holds it; within your authority, decide. A root task asks its human through a quiz card; a "
-        "subagent asks its parent through a typed mailbox frame, which the parent answers with forward_to_worker "
-        "or escalates higher verbatim. From Presence work answering a place conversation, the card goes privately to Main. "
-        "In a private place conversation with your human, briefly tell them through its connector what you asked and where "
-        "before any requested wait, so they can find the question. In a shared conversation, judge what is appropriate for that audience.\n\n"
-        "The card may be the only thing your human sees. It may be read later, outside "
-        "this room, by someone who remembers the purpose of the work without remembering "
-        "its mechanisms or your earlier discussion. Issue, specification and question "
-        "numbers, function names and reviewer names belong to your working context; they "
-        "are not shared context by themselves. The card carries the explanation needed to "
-        "understand this decision and its consequences.\n\n"
-        "The source of the fork belongs in that explanation, in ordinary prose: the human's "
-        "words, a document they supplied, your idea, or a helper's or reviewer's proposal. Human words "
-        "the fork rests on are quoted exactly when available; missing wording is disclosed, "
-        "and your paraphrase is identified as your interpretation. Your own proposal is a "
-        "distinct option, not an assumed premise of every option.\n\n"
-        "Offer 0-6 real alternatives for this decision: none for an open question the human "
-        "answers in their own words; with options, mark your recommendation with "
-        "recommended=true. A substantive position you or a helper set aside is one of them, "
-        "stated at its strongest with its cost and why you set it aside. "
-        "By default, state the assumption you continue under and keep "
-        "working; the card stays answerable and a late answer still arrives. Set "
-        "wait_for_answer=true on a live root, including an ordinary conversation, when the "
-        "next step is irreversible or costly to redo, or the work cannot go on without the answer; "
-        "your judgment decides. A requested wait begins after the current tool batch, without model "
-        "calls. Waiting questions in one batch share one wait, ending on the first incoming "
-        "message, not necessarily an owner answer. A plain-text clarification ends this "
-        "turn; a waited question keeps it alive. How many decisions to raise and when "
-        "remains your judgment. Unanswered questions remain available from Main after the "
-        "task ends. To explicitly retire a question, use action=close, quiz_id and a "
-        "non-empty reason; question_task_id may identify a recorded Continue or retry predecessor, "
-        "or another task that has already finished. Before you finish, close each of your own "
-        "unanswered questions whose answer would no longer change anything, saying why; leave the "
-        "rest open. Closing is your decision, never the human's approval. "
-        "Materials may name existing task artifacts needed for the decision."
+        "subagent asks its parent through a typed mailbox frame, answered with forward_to_worker or escalated "
+        "higher verbatim. From Presence work in a place conversation, the card goes privately to Main: in a "
+        "private one with your human, briefly tell them through its connector what you asked and where before any "
+        "requested wait, so they can find it; in a shared one, judge what suits that audience.\n\n"
+        "The card may be the only thing your human sees, possibly read later outside this room by someone who "
+        "remembers the work's purpose but not its mechanisms or your earlier discussion. Issue, specification and "
+        "question numbers, function and reviewer names are your working context, not shared context by "
+        "themselves. The card carries the explanation needed to understand this decision and its consequences.\n\n"
+        "That explanation names the fork's source in ordinary prose: the human's words, a document they "
+        "supplied, your idea, or a helper's or reviewer's proposal. Human words the fork rests on are quoted "
+        "exactly if available; missing wording is disclosed, and your paraphrase is marked as your "
+        "interpretation. Your own proposal is a distinct option, not a premise of every option.\n\n"
+        "Offer 0-6 real alternatives: none for an open question the human answers in their own words; with "
+        "options, mark your recommendation with recommended=true. A substantive position you or a helper set "
+        "aside is one of them, at its strongest, with its cost and why you set it aside. By default, state the "
+        "assumption you continue under and keep working. A card stays answerable, from Main after the task ends "
+        "too, and a late answer still arrives. Set wait_for_answer=true on a live root, including an ordinary "
+        "conversation, when the next step is irreversible or costly to redo, or the work cannot go on without the "
+        "answer; your judgment decides. A requested wait starts after this tool batch, without model calls; one "
+        "batch's waiting questions share it, ending on the first incoming message, not necessarily an owner "
+        "answer. A plain-text clarification ends this turn; a waited question keeps it alive. How many "
+        "decisions to raise and when remains your judgment. A decision whose cause other works share is framed at "
+        "that reach, naming whom it concerns. An applicable answer your human already gave, in view, needs no new "
+        "card; keep your open cards consistent with it. Another work's open card may already ask the same decision. "
+        "To retire a question, use action=close, quiz_id and a non-empty reason; question_task_id may name a "
+        "recorded Continue or retry predecessor, or another finished task. Before you finish, close each of your "
+        "own unanswered questions whose answer would no longer change anything, saying why; leave the rest open. "
+        "Closing is your decision, never the human's approval. Materials may name existing task artifacts the "
+        "decision needs."
     ),
     "parameters": {"type": "object", "properties": {
         "reply_to": REPLY_TO_SCHEMA,
@@ -531,6 +454,18 @@ def _validate_wait_bound(max_wait_minutes: Any, *, wait_for_answer: bool, task: 
     return int(max_wait_minutes)
 
 
+def _known_sign_in_places(actions: list) -> None:
+    """A sign-in place names a skill that declares that service: a typo would draw a button to no card, and the
+    mind would hear it was delivered. The host's sign-in answers name the exact place."""
+    from ouroboros.link_actions import sign_in_place
+    from ouroboros.service_sign_in import declared_service
+
+    for skill, service in filter(None, (sign_in_place(action.get("place")) for action in actions)):
+        if declared_service(skill, service) is None:
+            raise LinkActionsValidationError("SEND_LINKS_ARG_ERROR", f"skill {skill} declares no sign-in service "
+                                             f"{service}; offer the place the host's sign-in answer names.")
+
+
 def _send_links(
     ctx: ToolContext,
     links: list | None = None,
@@ -542,6 +477,7 @@ def _send_links(
         return "⚠️ SEND_LINKS_NO_CHAT: no active chat."
     try:
         actions = validate_link_actions(links)
+        _known_sign_in_places(actions)
     except LinkActionsValidationError as exc:
         # Validation rejects the whole batch before delivery. The adapter keeps
         # URL policy denials distinct from bad arguments, including TOO_MANY;
@@ -643,6 +579,7 @@ def _escalate(
     materials: list | None = None,
     reply_to: dict | None = None,
     request_id: str = "",
+    *, _computer_offer: Any = None,
 ) -> str:
     """One escalation verb for the whole tree (owner decision 31 hierarchy).
 
@@ -689,7 +626,6 @@ def _escalate(
         # through the same decision ingress.
         return ("⚠️ ESCALATE_UNAVAILABLE: this is a live owner conversation — "
                 "ask the question directly in your reply instead of a card.")
-    parent_task_id = str(meta.get("parent_task_id") or "").strip()
     delegation_role = str(meta.get("delegation_role") or "").strip()
     wait_owner = callable(getattr(ctx, "owner_wait_callback", None)) or (
         origin is not None and callable(getattr(ctx, "review_wait_callback", None)))
@@ -847,6 +783,7 @@ def _escalate(
         **({"reply_to": reply_to} if reply_to else {}),
         presence_contact=origin,
         request_fingerprint=fingerprint,
+        **({"_computer_offer": _computer_offer} if _computer_offer is not None else {}),
     )
     if asked.get("refused"):
         if asked["refused"] in {"request_id_conflict", "wait_ended"}:
@@ -864,7 +801,7 @@ def _escalate(
         return ("⚠️ ESCALATE_UNAVAILABLE: this task already has the maximum "
                 "number of unanswered owner questions open; proceed under your "
                 f"stated assumption: {payload['assumption']}")
-    from ouroboros.tools.owner_delivery import deliver_owner_event
+    from ouroboros.tools.owner_delivery import deliver_owner_event, show_record
 
     if asked.get("state") != "open":
         return f"OK: quiz {quiz_id} already {asked.get('state')}; no new question or wait was selected."
@@ -885,6 +822,8 @@ def _escalate(
         **({"wait_for_answer": True} if wait_for_answer else {}),
     })
     delivered = "accepted for delivery" if mode == "live" else "queued for delivery"
+    show = show_record(ctx, mode, [{**item, "name": item["label"]} for item in material_refs])  # as a send of them
+    show = f"\n{show}" if show else ""
     if wait_for_answer:
         bound = payload.get("max_wait_minutes")
         ctx._owner_wait_requested = quiz_id
@@ -905,11 +844,11 @@ def _escalate(
         return (f"OK: quiz {quiz_id} {delivered}; {limit}, "
                 "preserving its live browser and releasing active execution capacity. "
                 "Any incoming mail or an owner hurry request ends the wait; only an owner answer "
-                "answers the question. Other mail leaves the card open. Stop and task deadlines still apply.")
+                "answers the question. Other mail leaves the card open. Stop and task deadlines still apply." + show)
     return (f"OK: quiz {quiz_id} {delivered}; continuing under assumption: "
             f"{payload['assumption']}. The answer (if any) arrives as an owner "
             "quiz answer in a later round; the card stays answerable after this "
-            f"task ends — a later answer reaches this chat as an ordinary owner message.{ignored_bound}")
+            f"task ends — a later answer reaches this chat as an ordinary owner message.{ignored_bound}{show}")
 
 
 def _close_owner_question(ctx: ToolContext, quiz_id: str, reason: str, question_task_id: str) -> str:
@@ -942,7 +881,7 @@ def _close_owner_question(ctx: ToolContext, quiz_id: str, reason: str, question_
 
 
 def _question_materials(ctx: ToolContext, root: pathlib.Path, task_id: str, materials: Any) -> list:
-    """Retain explicitly named existing artifacts under this question author's custody."""
+    """Retain explicitly named existing artifacts under this question author's custody. ``label`` is display text: a POSIX name byte shows as its unquoted ``path_for_prose`` escape (distinct, since a backslash name is refused above); valid names, quote-leading included, stay as they are. Identity: the retained name, size and sha256."""
     if materials in (None, []):
         return []
     from types import SimpleNamespace
@@ -987,12 +926,12 @@ def _question_materials(ctx: ToolContext, root: pathlib.Path, task_id: str, mate
                        and pathlib.Path(str(item["path"])).name == name and any(
             pathlib.Path(str(item["path"])).resolve().parent == store for store in stores)), None)
         if not record or record.get("status") not in (None, "", "ready") or record.get("errors"):
-            raise ValueError(f"material {source_id}/{name} is not an available registered task artifact")
+            raise ValueError(f"material {source_id}/{path_for_prose(name)} is not an available registered task artifact")
         retained = copy_file_to_task_artifacts(SimpleNamespace(drive_root=root, task_id=task_id),
                                               record["path"], immutable=True, expected={key: record[key] for key in ("size", "sha256", "immutable") if key in record})
         if not retained:
-            raise ValueError(f"material {source_id}/{name} could not be retained")
-        selected.append({"task_id": task_id, "name": retained["name"], "label": name,
+            raise ValueError(f"material {source_id}/{path_for_prose(name)} could not be retained")
+        selected.append({"task_id": task_id, "name": retained["name"], "label": name.encode("utf-8", "backslashreplace").decode("utf-8"),
                          "size": retained["size"], "sha256": retained["sha256"],
                          "download_url": f"/api/tasks/{quote(task_id, safe='')}/artifacts/{quote(retained['name'], safe='')}"})
     return selected

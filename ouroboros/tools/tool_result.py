@@ -473,7 +473,7 @@ TOOL_CODE_SPECS: Mapping[str, ToolCodeSpec] = MappingProxyType(
             "unavailable",
             "unavailable",
             "warning",
-            "the owner signs in (Settings → Tools, or a link from remote_mcp_sign_in)",
+            "the owner signs in (Extensions → MCP servers, or a link from remote_mcp_sign_in)",
         ),
         "EXTENSION_UNAVAILABLE": _code_spec(
             "unavailable",
@@ -940,6 +940,7 @@ _EXACT_IDENTIFIER_CODES = MappingProxyType(
         "SAFETY_UNAVAILABLE": "SAFETY_UNAVAILABLE",
         "CAPABILITY_UNAVAILABLE": "CAPABILITY_UNAVAILABLE",
         "MCP_DISABLED": "MCP_UNAVAILABLE",
+        "MCP_SKILL_UNAVAILABLE": "MCP_UNAVAILABLE",  # a skill-bound server whose skill cannot run it now
         # Catalog gaps differ from proven absence and disabled providers.
         "MCP_CATALOG_UNAVAILABLE": "MCP_CATALOG_UNAVAILABLE",
         "MCP_TOOL_NOT_FOUND": "UNKNOWN_TOOL",

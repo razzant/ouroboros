@@ -78,32 +78,59 @@ def test_real_directory_producer_recovers_owed_capture_under_each_existing_owner
     assert (entry.run_id in current.runs(ctx.drive_root, "state=?", (current.HELD,))) == (strategy == "copy")
 
 
-def test_actual_terminal_boundary_retries_money_without_an_extra_runtime(tmp_path, monkeypatch):
+@pytest.mark.parametrize("state", sorted(custody.TERMINAL_STATES))
+def test_actual_terminal_boundary_retries_money_without_an_extra_runtime(tmp_path, monkeypatch, state):
+    """A run delegate_wait delivered, its end recorded and its ledger write failed (#3329): the finish door names no
+    open execution and takes no extra round, the forced note says only that its collection/accounting has not settled,
+    and the terminal boundary books its money and never cancels it."""
     from ouroboros import usage_accounting
+    from ouroboros.loop_nudges import _forced_delegation_note, _maybe_inject_finalization_nudges
     entry = started(tmp_path)
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id=entry.task_id)
-    calls = []
+    calls, cancels = [], []
     def record(*a, **kw):
         calls.append(True)
         if len(calls) == 1:
             raise OSError("controlled ledger gap")
     monkeypatch.setattr(usage_accounting, "record_subscription_session", record)
-    first = collect_and_deliver_terminal(ctx, entry.run_id, terminal(), body._shape(entry), entry, None)
+    def ended(rid="run-one"):
+        detail = terminal(rid)
+        detail["summary"]["state"] = state
+        return detail
+    first = collect_and_deliver_terminal(ctx, entry.run_id, ended(), body._shape(entry), entry, None)
     assert first["output_delivery"]["complete"] and not first["settlement"]["settled"]
+    owed = current.run(tmp_path, entry.run_id)
+    assert (owed.terminal_state, owed.settled) == (state, False)
+    tools, messages = SimpleNamespace(_ctx=ctx, available_tools=lambda: ["delegate_start", "delegate_wait"]), []
+    assert _maybe_inject_finalization_nudges(tools, tmp_path, entry.task_id, {"reasoning_notes": [], "tool_calls": []},
+                                             "done", messages, lambda *_: None) is False, "no extra round"
+    assert messages == [] and not getattr(ctx, "_completion_hold_cause", "")
+    ctx._nanny_route_dispatched = True
+    note = _forced_delegation_note(ctx, {"tool_calls": []})
+    assert "collection/accounting" in note and "not settled" in note and "1 of 1" in note
+    assert "not in this transcript" not in note, "delegate_wait delivered its output"
     class Gateway:
         def handshake(self): pass
-        def get_run(self, rid): return terminal(rid)
+        def get_run(self, rid): return ended(rid)
+        def cancel_run(self, rid, reason=""): cancels.append((rid, reason))
         def close(self): pass
-    assert custody.release_task_runs(tmp_path, entry.task_id, gateway_factory=Gateway)
-    assert len(calls) == 2 and current.run(tmp_path, entry.run_id).settled
+    assert [row["action"] for row in custody.release_task_runs(tmp_path, entry.task_id, gateway_factory=Gateway)] == [
+        "settle_attempted"]
+    assert len(calls) == 2 and current.run(tmp_path, entry.run_id).settled and cancels == []
     assert body.body_runtime(tmp_path) is None
 
 
 def test_public_wait_delivers_verified_local_output_without_any_gateway(tmp_path, monkeypatch, money):  # noqa: F811
+    """Verified local output that owes nothing (its collection read the engine's catalog, which offers no earlier
+    answer) answers the public wait with no transport at all; an earlier answer still owed is the one read an explicit
+    wait attaches for (``test_delegate_retained_recovery``)."""
     from ouroboros import delegate_supervision
+    from ouroboros.delegate_capture_attempt import output_owed
     from ouroboros.gateways import claudexor
+    from tests._terminal_answer_pair import SILENT, PairEngine
     entry = started(tmp_path)
-    body.collect_terminal(tmp_path, entry.run_id, detail=terminal())
+    body.collect_terminal(tmp_path, entry.run_id, detail=terminal(), gateway=PairEngine(terminal(), catalog=SILENT))
+    assert not output_owed(current.run(tmp_path, entry.run_id))
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id=entry.task_id)
     monkeypatch.setattr(claudexor, "ClaudexorGateway", lambda *a, **k: pytest.fail("available output opened transport"))
     result = json.loads(delegate_supervision.run_wait(ctx, entry.run_id).text)
@@ -142,7 +169,7 @@ def test_public_wait_still_reads_engine_when_full_local_source_is_unavailable(tm
     assert result["output_delivery"]["complete"]
 
 
-@pytest.mark.parametrize("kind", ["review", "ordinary", "retained_review"])
+@pytest.mark.parametrize("kind", ["review", "ordinary", "retained_review", "collection_unavailable"])
 def test_registered_wait_preserves_collection_outcome(tmp_path, monkeypatch, money, kind):  # noqa: F811
     """The public string ABI must keep the native failure, not just wake the model."""
     from ouroboros.gateways import claudexor
@@ -151,7 +178,11 @@ def test_registered_wait_preserves_collection_outcome(tmp_path, monkeypatch, mon
         _install_tool_result_sidecar, _published_tool_result, _restore_tool_result_sidecar,
     )
 
-    entry = started(tmp_path, source="review_substrate_commit" if kind != "ordinary" else "")
+    review = kind in {"review", "retained_review"}
+    entry = started(tmp_path, source="review_substrate_commit" if review else "")
+    if kind == "collection_unavailable":
+        # A collector that loses its custody row under the collection lock reports this failure.
+        monkeypatch.setattr(body, "collect_terminal", lambda *a, **kw: {"status": "unavailable", "reason": "custody_missing"})
     if kind == "retained_review":
         assert body.collect_terminal(tmp_path, entry.run_id, detail=terminal(), allow_review=True)["status"] == "collected"
     else:  # the body saw the run end; its output is the engine's to give
@@ -183,16 +214,24 @@ def test_registered_wait_preserves_collection_outcome(tmp_path, monkeypatch, mon
     payload = json.loads(text)
     fresh = current.run(tmp_path, entry.run_id)
     assert not fresh.output_consumed and not fresh.patch_captured and not fresh.patch_disposed
-    assert fresh.review_owned == (kind != "ordinary")
-    assert calls == ([] if kind == "retained_review" else [entry.run_id])
-    assert bool(closed) == bool(calls)
-    if kind == "review":
+    assert fresh.review_owned == review
+    assert calls == ([] if review else [entry.run_id])
+    assert len(closed) == len(calls)
+    if review:
         assert native.code == "TOOL_REPORTED_FAILURE" and str(native.status) == "error"
         assert payload["status"] == "refused" and payload["ok"] is False
-        assert payload["reason"] == "collection_owner_mismatch"
+        assert payload["reason"] == "review_panel_owns_run" and payload["slept"] is False
+        [redirect] = payload["review_runs"]
+        assert redirect["run_id"] == entry.run_id and redirect["collection"]["status"] == "reference_unavailable"
+        assert "primary_output" not in payload
+        retained = kind == "retained_review"
+        assert bool(fresh.output_source) == fresh.ledger_recorded == retained
+        assert len(money) == int(retained)
+    elif kind == "collection_unavailable":
+        assert native.code == "TOOL_REPORTED_FAILURE" and str(native.status) == "error"
+        assert payload["ok"] is False and payload["reason"] == "custody_missing"
         assert payload["collection"]["status"] == "unavailable"
-        assert "review" in payload["detail"].lower()
-        assert not money and not fresh.ledger_recorded and not fresh.output_source
+        assert not money and not fresh.output_source
     else:
         assert native.code == "OK"
         assert payload["status"] == "terminal" and payload["primary_output"]["text"] == "complete answer"

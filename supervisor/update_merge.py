@@ -23,6 +23,7 @@ import os
 import pathlib
 import subprocess
 import sys
+from contextlib import contextmanager
 from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros.utils import append_jsonl, utc_now_iso
@@ -37,7 +38,7 @@ from supervisor.update_candidate import (  # noqa: F401
     record_managed_tests_proof, update_tx_phase, update_tx_phase_or_keep,
     worktree_snapshot_tree,
     find_update_stash_sha, restore_stash_with_marker, restore_update_stash,
-    stash_local_changes_for_update, lookup_update_stash,
+    stash_local_changes_for_update, lookup_update_stash, stash_recovery_command,
     destructive_apply_guard, project_version_carriers,
     quarantine_corrupt_update_tx_marker, StashRestoreResult,
     RESOLVER_POOL, ensure_assisted_resolver_ready, refuse_unready_boot_resolver, resolver_slot_owed,
@@ -287,6 +288,12 @@ def active_update_tx() -> Dict[str, Any]:
     return tx or {"phase": "corrupt"}
 
 
+def assisted_checkout_active() -> bool:
+    """A boot may already have conflict markers or will re-materialize them."""
+    status, tx = read_update_tx_strict()
+    return status == "valid" and tx.get("phase") in _ASSISTED_PHASES
+
+
 def authorized_assisted_task_strict(
     task_id: str, task_metadata: Optional[Dict[str, Any]] = None
 ) -> Tuple[str, Dict[str, Any]]:
@@ -478,6 +485,17 @@ def apply_managed_merge_update(branch: str, merge_commit: str) -> Tuple[bool, st
     return True, f"applied merge {merge_commit[:12]} to {branch}"
 
 
+@contextmanager
+def _before_rollback_tree_effects(proven: bool = True):
+    """Retain the original failure and its phase at a preparation-only boundary."""
+    try:
+        yield
+    except Exception as exc:
+        if proven:
+            exc.before_tree_effects = True
+        raise
+
+
 def rollback_managed_update(
     reason: str = "update_rollback", *, reopen_writer_admission: bool = True
 ) -> Tuple[bool, str]:
@@ -494,16 +512,19 @@ def rollback_managed_update(
     BEFORE any marker write or destructive reset/checkout/clean (the raw marker stays
     byte-identical, left for the owner); a corrupt marker keeps its raw evidence and
     refuses on the missing pre_update_sha exactly as before."""
-    status, tx = read_update_tx_strict()
+    from ouroboros.store_switch import UnappliedCheckout
+
+    with _before_rollback_tree_effects():
+        status, tx = read_update_tx_strict()
     if status == "future":
-        return False, (
+        return UnappliedCheckout(False,
             "update tx marker was recorded by a newer version of Ouroboros; "
             "rollback refuses to interpret it — marker left untouched for the owner"
         )
     pre = str(tx.get("pre_update_sha") or "")
     branch = str(tx.get("pre_update_branch") or _g.BRANCH_DEV)
     if not pre:
-        return False, "no pre_update_sha in update tx marker"
+        return UnappliedCheckout(False, "no pre_update_sha in update tx marker")
     # Read the write-ahead fact BEFORE phase writes or any reset. A restore
     # may have changed files even when its final marker never reached disk.
     if tx.get("stash_restore"):
@@ -515,62 +536,63 @@ def rollback_managed_update(
         if not _g._clear_update_intent():
             return False, "rollback could not clear update intent; " + result.note
         return _finish_rollback(tx, pre, branch, reason, result, reopen_writer_admission)
-    tx["phase"] = "rolling_back"
-    tx["rollback_reason"] = str(reason or "update_rollback")
-    write_update_tx(tx)
-    # Legacy replay guard: a durable stash_restored marker proves a completed
-    # apply. It retains that meaning for older transactions. When
-    # HEAD already sits at the pre-update SHA on the right branch, the repo part
-    # of the rollback is done — skip the destructive re-reset and re-restore.
-    resume_with_restored_work = False
-    if bool(tx.get("stash_restored")):
-        rc_rh, resumed_head, _rhe = _g.git_capture(["git", "rev-parse", "--verify", "HEAD"])
-        rc_rb, resumed_branch, _rbe = _g.git_capture(["git", "rev-parse", "--abbrev-ref", "HEAD"])
-        resume_with_restored_work = (
-            rc_rh == 0 and resumed_head == pre and rc_rb == 0 and resumed_branch == branch
-        )
-    # Disarm launcher replay before touching the checkout. If interrupted from
-    # here onward, the durable rolling_back phase resumes this exact operation.
-    if not _g._clear_update_intent():
-        return False, "rollback could not clear update intent before restoring the repository"
+    # A first rollback's preparation cannot move the checkout. A resumed marker
+    # may follow tree effects from an earlier attempt even if this call has run none.
+    fresh_rollback = tx.get("phase") not in {"rolling_back", MARKER_CLEANUP_RETRY_PHASE} and not tx.get("stash_restored")
+    with _before_rollback_tree_effects(fresh_rollback):
+        tx["phase"] = "rolling_back"
+        tx["rollback_reason"] = str(reason or "update_rollback")
+        write_update_tx(tx)
+        # Legacy stash_restored: if HEAD and branch match, skip reset and re-apply.
+        resume_with_restored_work = False
+        if tx.get("stash_restored"):
+            rc_rh, resumed_head, _rhe = _g.git_capture(["git", "rev-parse", "--verify", "HEAD"])
+            rc_rb, resumed_branch, _rbe = _g.git_capture(["git", "rev-parse", "--abbrev-ref", "HEAD"])
+            resume_with_restored_work = (rc_rh == 0 and resumed_head == pre and rc_rb == 0 and resumed_branch == branch)
+        # Disarm launcher replay before touching the tree; rolling_back can resume.
+        if not _g._clear_update_intent():
+            message = "rollback could not clear update intent before restoring the repository"
+            return UnappliedCheckout(False, message) if fresh_rollback else (False, message)
     if resume_with_restored_work:
         return _finish_rollback(tx, pre, branch, reason, StashRestoreResult("restored"), reopen_writer_admission)
-    # Fresh rescue BEFORE the destructive reset; the persisted pointer is the replay guard.
-    if not tx.get("rollback_rescue"):
-        _g.rescue_into_tx(tx, key="rollback_rescue", reason=str(reason),
-                          context="rollback", writer=write_update_tx)
 
-    def _fail(message: str) -> Tuple[bool, str]:
+    def _fail(message: str, *, unapplied: bool = False) -> Tuple[bool, str]:
         # Drop the marker (best-effort) so a RETRY re-rescues the tree it actually finds.
         if tx.pop("rollback_rescue", None) is not None:
             try:
                 write_update_tx(tx)
             except Exception:
                 _g.log.warning("could not drop the stale rollback_rescue marker", exc_info=True)
-        return False, message
+        return UnappliedCheckout(False, message) if unapplied else (False, message)
 
-    failed_ref = _preserve_failed_update_attempt(tx)
-    if failed_ref:
-        tx["failed_update_ref"] = failed_ref
-        write_update_tx(tx)
-    # These commands only reach the verified target below. A checkout that already IS it
-    # (read directly, never inferred from a refused first step) is left alone, so an index
-    # lock Git cannot take stops only a rollback that still has tree work to do. A clean index
-    # can still belong to an unfinished operation (an empty cherry-pick or revert): its marker
-    # denies only the skip, since reset ends those but leaves a stopped sequence or rebase.
-    in_place = not _rollback_target_unmet(pre, branch) and not any(
-        (_g._git_dir() / name).exists()
-        for name in ("CHERRY_PICK_HEAD", "REVERT_HEAD", "sequencer", "rebase-merge", "rebase-apply"))
+    with _before_rollback_tree_effects(fresh_rollback):
+        # The saved rescue and branch keep failed work; neither changes the tree.
+        if not tx.get("rollback_rescue"):
+            _g.rescue_into_tx(tx, key="rollback_rescue", reason=str(reason), context="rollback", writer=write_update_tx)
+        if failed_ref := _preserve_failed_update_attempt(tx):
+            tx["failed_update_ref"] = failed_ref
+            write_update_tx(tx)
+        # Skip tree commands only for the verified target, without an unfinished Git operation.
+        in_place = not _rollback_target_unmet(pre, branch) and not any(
+            (_g._git_dir() / name).exists()
+            for name in ("CHERRY_PICK_HEAD", "REVERT_HEAD", "sequencer", "rebase-merge", "rebase-apply"))
     if not in_place:
-        for cmd, failure in (
+        from ouroboros.gateway.history_reader import reader
+        from supervisor.git_ops_reset import _index_lock_refused
+
+        if blocked := reader.retire_for_checkout(_g.current_drive_root()):
+            return _fail(blocked, unapplied=fresh_rollback)
+        for step, (cmd, failure) in enumerate((
                 (["git", "reset", "--hard", "HEAD"], "rollback reset failed before checkout"),
                 (["git", "clean", "-fd"], "rollback clean failed before checkout"),
                 (["git", "checkout", "-B", branch, pre], f"rollback checkout -B {branch} {pre[:12]} failed"),
                 (["git", "reset", "--hard", pre], f"rollback reset --hard {pre[:12]} failed"),
-                (["git", "clean", "-fd"], "rollback clean failed")):
-            rc, _out, error = _g.git_capture(cmd)
+                (["git", "clean", "-fd"], "rollback clean failed"))):
+            rc, out, error = _g.git_capture(cmd)
             if rc != 0:
-                return _fail(f"{failure}: {error}")
+                unapplied = fresh_rollback and step == 0 and _index_lock_refused(
+                    cmd, subprocess.CompletedProcess(cmd, rc, out, error))
+                return _fail(f"{failure}: {error}", unapplied=unapplied)
         detail = _rollback_target_unmet(pre, branch)
         if detail:
             return _fail(f"rollback could not be verified: {detail}")
@@ -917,7 +939,7 @@ def _cleanup_observed(tx: Dict[str, Any]) -> Dict[str, Any]:
     reason = tx.get("gate_blocked_reason")
     if reason == "rollback_restart_pending":
         return _observed(tx, tx.get("rollback_outcome") or "rolled_back")
-    if reason == "replace_abandon_tx_cleanup_failed":
+    if reason in ("replace_abandon_tx_cleanup_failed", _ABANDON_INTENT_CLEANUP):
         return _observed(tx, "not_applied")
     if reason == "stash_marker_cleanup_failed" and tx.get("gate_blocked_from_phase") == "pending_boot_smoke":
         return _observed(tx, "applied")
@@ -931,6 +953,9 @@ def _complete_stash_recovery(
     restored = restore_stash_with_marker(tx, context)
     disclosure = ({"stash_note": restored.note, "stash_restore_status": restored.status}
                   if restored.note else {})
+    if restored.status == "preserved" and tx.get("stash_sha"):  # Q1=C: the exact command; an interrupted apply: look first
+        disclosure.update(stash_command=stash_recovery_command(str(tx["stash_sha"])),
+                          stash_interrupted=bool(restored.evidence.get("interrupted")))
     if not restored.complete:
         return {"finalized": False, "reason": "stash_recovery_incomplete", **disclosure}
     cleared = clear_update_tx()
@@ -957,17 +982,21 @@ def rollback_managed_update_on_boot(reason: str) -> Tuple[bool, str]:
 
 def _rollback_raised(exc: Exception) -> Tuple[bool, str]:
     """A boot rollback door that raised: an unfinished rollback naming its cause."""
+    from ouroboros.store_switch import UnappliedCheckout
+
     _g.log.warning("boot rollback failed", exc_info=True)
-    return False, f"rollback raised {type(exc).__name__}: {exc}"
+    message = f"rollback raised {type(exc).__name__}: {exc}"
+    return UnappliedCheckout(False, message) if getattr(exc, "before_tree_effects", False) else (False, message)
 
 
-def _boot_smoke_rollback(tx: Dict[str, Any], reason: str) -> Tuple[bool, str]:
+def _boot_smoke_rollback(tx: Dict[str, Any], reason: str) -> Tuple[bool, str, Dict[str, Any]]:
     """The boot-smoke door: a pre-update tree WITHOUT the store is reached through the authority
     switch (intent now, export and reset at the restart exit the caller requests); one with it
-    through today's restore. A second intent before the restart is a refusal, not a reset."""
+    through today's restore. A second intent before the restart is a refusal, not a reset. The
+    third item is the result's facts: ``rollback_deferred`` while only the intent is recorded."""
     pre = str(tx.get("pre_update_sha") or "")
     if not pre:
-        return rollback_managed_update_on_boot(reason)  # its own typed refusal
+        return (*rollback_managed_update_on_boot(reason), {})  # its own typed refusal
     try:
         from ouroboros.store_switch import switch_or_reset
 
@@ -976,10 +1005,10 @@ def _boot_smoke_rollback(tx: Dict[str, Any], reason: str) -> Tuple[bool, str]:
             reason=reason, door="boot_smoke_rollback",
             reset=lambda: rollback_managed_update_on_boot(reason))
     except RuntimeError as exc:
-        return False, str(exc)  # the switch's own refusal, e.g. an intent already recorded
+        return False, str(exc), {}  # the switch's own refusal, e.g. an intent already recorded
     except Exception as exc:  # the whole door, its Git probes and intent write included
-        return _rollback_raised(exc)
-    return ok, msg
+        return (*_rollback_raised(exc), {})
+    return ok, msg, ({"rollback_deferred": True} if _deferred else {})  # HEAD still holds the update
 
 
 def _finalize_pending_boot_smoke(tx: Dict[str, Any], supervisor_ready: bool) -> Dict[str, Any]:
@@ -1002,23 +1031,23 @@ def _finalize_pending_boot_smoke(tx: Dict[str, Any], supervisor_ready: bool) -> 
     ):
         smoke = update_restart_smoke()
         if not smoke.get("ok"):
-            ok, msg = _boot_smoke_rollback(tx, "recovered_pre_restart_smoke_failed")
+            ok, msg, door = _boot_smoke_rollback(tx, "recovered_pre_restart_smoke_failed")
             _log_supervisor({
                 "type": "managed_update_recovered_smoke_failed",
                 "ok": ok,
                 "msg": msg,
                 "smoke": smoke,
             })
-            return {"finalized": False, "rolled_back": ok, "msg": msg, "stash_note": msg, "smoke": smoke}
+            return {"finalized": False, "rolled_back": ok, "msg": msg, "stash_note": msg, "smoke": smoke, **door}
         tx["pre_restart_smoke"] = _PRE_RESTART_SMOKE_PASSED
         write_update_tx(tx)
     if bool(supervisor_ready) and merge_in_head:
         native_smoke = external_host_restart_smoke()
         if not native_smoke.get("ok"):
-            ok, msg = _boot_smoke_rollback(tx, "external_host_post_boot_smoke_failed")
+            ok, msg, door = _boot_smoke_rollback(tx, "external_host_post_boot_smoke_failed")
             _log_supervisor({"type": "managed_update_native_host_failed", "ok": ok,
                              "msg": msg, "smoke": native_smoke})
-            return {"finalized": False, "rolled_back": ok, "msg": msg, "stash_note": msg, "smoke": native_smoke}
+            return {"finalized": False, "rolled_back": ok, "msg": msg, "stash_note": msg, "smoke": native_smoke, **door}
         if not _g._clear_update_intent():
             mark_update_tx_gate_blocked("finalize_intent_cleanup_failed")
             return {"finalized": False, "reason": "could not clear update intent"}
@@ -1027,10 +1056,10 @@ def _finalize_pending_boot_smoke(tx: Dict[str, Any], supervisor_ready: bool) -> 
             {"type": "managed_update_finalized", "head": head},
         )
     if (bool(supervisor_ready) and head_resolved and not merge_in_head) or attempts >= 2:
-        ok, msg = _boot_smoke_rollback(tx, "post_boot_smoke_failed")
+        ok, msg, door = _boot_smoke_rollback(tx, "post_boot_smoke_failed")
         _log_supervisor({"type": "managed_update_rollback_after_failed_boot",
                          "ok": ok, "msg": msg, "boot_attempts": attempts})
-        return {"finalized": False, "rolled_back": ok, "msg": msg, "stash_note": msg}
+        return {"finalized": False, "rolled_back": ok, "msg": msg, "stash_note": msg, **door}
     tx["boot_attempts"] = attempts
     write_update_tx(tx)
     return {"finalized": False, "boot_attempts": attempts}
@@ -1360,10 +1389,15 @@ def abort_orphaned_assisted_tx(
             release_update_lock(lock_fh)
 
 
-def abandon_unapplied_replace(head: str, **event: Any) -> Dict[str, Any]:
-    """Disarm a replace that never moved HEAD off ``pre_update_sha`` (intent, then tx); earlier rescue/keep refs stay."""
+_ABANDON_INTENT_CLEANUP = "replace_abandon_intent_cleanup_failed"
+
+
+def abandon_unapplied_replace(tx: Dict[str, Any], **event: Any) -> Dict[str, Any]:
+    """Disarm a replace that never moved HEAD off ``pre_update_sha`` (intent, then tx); earlier rescue/keep refs stay
+    and its attempt reads not_applied. A failed cleanup leaves the clear-only phase: bootstrap defers over it and boot
+    only retries the unlinks."""
     if not _g._clear_update_intent():
-        mark_update_tx_gate_blocked("replace_abandon_intent_cleanup_failed")
+        mark_update_tx_gate_blocked(_ABANDON_INTENT_CLEANUP, cleanup_only=True)
         return {"finalized": False, "reason": "could not disarm replace replay"}
     cleared = clear_update_tx()
     if cleared is None:
@@ -1371,8 +1405,29 @@ def abandon_unapplied_replace(head: str, **event: Any) -> Dict[str, Any]:
     if not cleared:
         mark_update_tx_gate_blocked("replace_abandon_tx_cleanup_failed", cleanup_only=True)
         return {"finalized": False, "reason": "could not clear replace transaction"}
-    _log_supervisor({"type": "managed_update_replace_apply_abandoned", "head": head, **event})
-    return {"finalized": False, "abandoned": True, "reason": "replace_not_applied"}
+    _log_supervisor({"type": "managed_update_replace_apply_abandoned", "head": tx["pre_update_sha"], **event})
+    return {"finalized": False, "abandoned": True, "reason": "replace_not_applied", **_observed(tx, "not_applied")}
+
+
+def settle_replace_refusal(tx: dict, *, before_tree_effects: bool, cause: str, detail: str,
+                           git_failure: Optional[dict] = None) -> Optional[dict]:
+    """Under the update lock (its door's or boot's), disarm only this replacement at its pinned base; held otherwise
+    (a reason, nothing touched). None leaves rollback in charge."""
+    status, live = read_update_tx_strict()
+    keys = ("attempt_id", "pre_update_sha", "pre_update_branch", "target_sha", "strategy", "phase")
+    if status != "valid" or any(not tx.get(key) or live.get(key) != tx[key] for key in keys):
+        return {"reason": "could not confirm the matching replacement transaction"} if before_tree_effects else None
+    if git_failure is not None:
+        live["git_failure"] = git_failure
+        write_update_tx(live)
+    if not before_tree_effects:
+        return None
+    # A dirty tree and index are expected; only verify the pinned branch and HEAD.
+    if (_g.git_capture(["git", "rev-parse", "--verify", "HEAD"])[:2] != (0, live["pre_update_sha"])
+            or _g.git_capture(["git", "rev-parse", "--abbrev-ref", "HEAD"])[:2] != (0, live["pre_update_branch"])):
+        return {"reason": "could not confirm the replacement's original checkout"}
+    event = {"cmd": git_failure["cmd"], "stderr": detail} if git_failure else {"detail": detail}
+    return abandon_unapplied_replace(live, cause=cause, attempt_id=live["attempt_id"], **event)
 
 
 def _recover_replace_on_boot(tx: Dict[str, Any], supervisor_ready: bool) -> Dict[str, Any]:
@@ -1391,11 +1446,38 @@ def _recover_replace_on_boot(tx: Dict[str, Any], supervisor_ready: bool) -> Dict
         if head == pre:
             # No target checkout is visible. Disarm replay and leave the current tree alone;
             # the rescue already exists, but a crash before reset must not erase dirty work.
-            abandoned = abandon_unapplied_replace(head)
-            return {**abandoned, **_observed(tx, "not_applied")} if abandoned.get("abandoned") else abandoned
+            return abandon_unapplied_replace(tx)
         reason = "replace_apply_interrupted"
     ok, msg = rollback_managed_update_on_boot(reason)
     return {"finalized": False, "rolled_back": ok, "msg": msg, "stash_note": msg}
+
+
+def boot_outcome_notice(result: Dict[str, Any]) -> Dict[str, Any]:
+    """The owner's row for a boot finalization that left a note: one phrase chosen from the outcome its branch observed
+    (a deferred rollback has only recorded its switch) and from its stash restore's verified status, with the note
+    (Git's facts) as the notice's details. A kept stash (Q1=C) adds the step and, as the one-line instruction, the exact
+    command; an ``incomplete`` restore stays the next start's to finish, so it sends nobody to Git by hand."""
+    from ouroboros.host_notice import fields
+
+    outcome = str((result.get("observed") or {}).get("outcome") or "")
+    if result.get("rollback_deferred") is True:
+        lead, code = "The last update will be rolled back as the app restarts", "managed_update_rollback_recorded"
+    elif result.get("rolled_back") is True or outcome == "rolled_back":
+        lead, code = "The last update was rolled back", "managed_update_rolled_back"
+    elif outcome == "not_applied":
+        lead, code = "The last update was not applied", "managed_update_not_applied"
+    elif result.get("finalized") is True and outcome in ("", "applied"):
+        lead, code = "The update is in place", "managed_update_finalized"
+    else:
+        lead, code = "The last update did not finish cleanly", "managed_update_unfinished"
+    status = str(result.get("stash_restore_status") or "")
+    tail = {"restored": ", and your local changes were put back.", "": ".", "not_needed": ".",
+            "preserved": "; Git kept your local changes aside, so they are not lost."}.get(
+        status, "; your local changes have not been put back yet.")
+    command = str(result.get("stash_command") or "") if status == "preserved" else ""
+    step = ("inspect_then_restore_kept_changes" if result.get("stash_interrupted") else "restore_kept_changes") if command else ""
+    return {"text": lead + tail, "progress_meta": fields(code, step=step, details=str(result.get("stash_note") or ""),
+                                                         instruction=command)}
 
 
 def finalize_managed_update_on_boot(supervisor_ready: bool = True) -> Dict[str, Any]:
@@ -1431,10 +1513,7 @@ def _finalize_managed_update_locked(supervisor_ready: bool) -> Dict[str, Any]:
 
     if refusal := body_replacement_refusal():  # neither finalized nor rolled back here: the administrator's tree
         return {"finalized": False, "reason": "managed_by_deployment", "message": refusal}
-    if status == "corrupt":
-        # Quarantined aside byte-intact (evidence survives, the admission
-        # latch does not) unless MERGE_HEAD shows a live merge (#447);
-        # mechanics in update_candidate.quarantine_corrupt_update_tx_marker.
+    if status == "corrupt":  # set aside byte-intact unless a live merge holds MERGE_HEAD (its docstring: #447)
         return quarantine_corrupt_update_tx_marker()
     if status == "future":
         # Recorded by a NEWER release (this process is the rollback
@@ -1484,6 +1563,9 @@ def _finalize_managed_update_locked(supervisor_ready: bool) -> Dict[str, Any]:
             {"finalized": False, "reason": "recovered pre-apply stash crash", **_observed(tx, "not_applied")},
             {"type": "managed_update_stash_recovered_on_boot"},
         )
+    from ouroboros.store_switch import refused_switch
+    if phase == "pending_boot_smoke" and refused_switch(_g.DRIVE_ROOT, "update_replace", tx.get("attempt_id")):
+        return settle_replace_refusal(tx, before_tree_effects=True, cause="switch_refused", detail="intent set aside unconsumed")
     if phase == "pending_boot_smoke":
         return _rollback_incomplete(tx, _finalize_pending_boot_smoke(tx, supervisor_ready))
     if phase == "applying_replace":
@@ -1493,12 +1575,14 @@ def _finalize_managed_update_locked(supervisor_ready: bool) -> Dict[str, Any]:
         return _rollback_incomplete(tx, {"finalized": False, "rolled_back": ok, "msg": msg, "stash_note": msg})
     if phase in _ASSISTED_PHASES:
         return _rollback_incomplete(tx, _recover_assisted_on_boot(tx, supervisor_ready))
-    if phase == MARKER_CLEANUP_RETRY_PHASE:
-        # This includes completed rollback crossing a process restart:
-        # bootstrap kept the files, so ONLY unlink, never reset/reapply.
+    abandoned_replace = tx.get("gate_blocked_reason") == _ABANDON_INTENT_CLEANUP  # its intent may remain
+    if phase == MARKER_CLEANUP_RETRY_PHASE or (phase == GATE_BLOCKED_PHASE and abandoned_replace):
+        # This includes completed rollback crossing a process restart and a replace abandoned before
+        # its tree (gate_blocked when 7.7 recorded it): bootstrap kept the files, so ONLY unlink
+        # (that replace's intent first), never reset/reapply.
         stash_note = (str(tx.get("gate_blocked_detail") or "")
                       if tx.get("gate_blocked_reason") == "rollback_restart_pending" else "")
-        cleared = clear_update_tx()
+        cleared = clear_update_tx() if not abandoned_replace or _g._clear_update_intent() else False
         if cleared is True:
             _log_supervisor({"type": "managed_update_cleanup_retry_succeeded",
                              "reason": str(tx.get("gate_blocked_reason") or ""), "stash_note": stash_note})

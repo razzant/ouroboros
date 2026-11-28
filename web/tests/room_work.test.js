@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { cardRowView, createRoomWork, latestRepresentedRoot, workCard } from '../modules/room_work.js';
+import { cardRowView, createRoomWork, latestRepresentedRoot, rowDetailLines, workCard } from '../modules/room_work.js';
+import { createTimelineAnchors } from '../modules/chat_render_batch.js';
 import { markView } from '../modules/status_mark.js';
 import { desiredLiveCardPhase } from '../modules/task_phase_chip.js';
 import { emptyWorkState, reconcileWorkState, roomStatusView } from '../modules/work_status.js';
@@ -107,6 +108,8 @@ test('the mounted list holds its order while open, settles ended work and only n
         const anchor = header.children.find((child) => child.classList.contains('rw-shade-anchor'));
         const surface = anchor.children.find((child) => child.classList.contains('rw-surface'));
         assert.ok(surface.classList.contains('rw-shade'));
+        assert.equal(surface.classList.contains('scroll-fade-y'), false);
+        assert.ok(surface.querySelector('.rw-shade-body').classList.contains('scroll-fade-y'));
         const list = surface.querySelector('.rw-list');
         const ids = () => list.children.map((row) => row.dataset.id);
         assert.ok(trigger.contains(badge), 'the real status badge is the control’s word');
@@ -487,7 +490,7 @@ test('a row names its card\'s coined name first, then its work\'s own name; a ho
     } finally { shade?.destroy(); restoreDom(prior); }
 });
 
-test('the one mark after the word is the room\'s shape, the owner\'s amber dot in its place, Online\'s own dot at rest', () => {
+test('the one mark after the word is the room\'s shape, in the owner\'s hue while the owner\'s move stands, Online\'s own dot at rest', () => {
     const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
     let work;
     try {
@@ -516,6 +519,7 @@ test('the one mark after the word is the room\'s shape, the owner\'s amber dot i
         // owner's move together, as chat.js writes them.
         const paint = (view) => {
             badge.textContent = view.text;
+            badge.title = view.title || '';  // a failed start's cause (chat.js setStatus), the list's Details
             Object.assign(badge.dataset, { tone: view.tone, mark: view.mark, owner: view.owner ? '1' : '', amber: view.amber,
                 step: view.step || '' });
             work.update();
@@ -550,6 +554,20 @@ test('the one mark after the word is the room\'s shape, the owner\'s amber dot i
             ['online', 'dot', 'owner', 'An unanswered question is here']);
         assert.deepEqual(paint(roomStatusView(inRoom('working', question), { connected: false })), ['offline', 'ring', 'ink', '']);
         assert.deepEqual(paint(roomStatusView(emptyWorkState(), { ready: false })), ['starting', 'hidden', 'ink', '']);
+        // A failed start says its word and cause beside its red dot, its list heading with the failure and Restart. A
+        // question still waiting there keeps the owner's dot instead (DESIGN "One mark per place": the owner's move
+        // comes first, then an outcome), said in words too, and the failure's word, cause and Restart stay.
+        const failedStart = { ready: false, boot: { phase: 'failed', dialogue_ready: true, steps: [],
+            error: 'Supervisor init failed: boot dependency refused' } };
+        const failure = header.querySelector('.rw-failure');
+        assert.deepEqual(paint(roomStatusView(emptyWorkState(), failedStart)), ['failed', 'dot', 'failed', '']);
+        assert.deepEqual(paint(roomStatusView(inRoom('idle', unanswered), failedStart)),
+            ['failed', 'dot', 'owner', 'An unanswered question is here']);
+        assert.deepEqual([badge.textContent, badge.dataset.step, trigger.disabled],
+            ['Start failed', failedStart.boot.error, false]);
+        assert.deepEqual([failure.hidden, failure.querySelector('.rw-failure-lead').textContent,
+            failure.querySelector('.btn').textContent, failure.querySelector('.ui-result-details').textContent],
+            [false, 'Ouroboros could not finish starting.', 'Restart', failedStart.boot.error]);
         assert.deepEqual(paint(roomStatusView(emptyWorkState(), { sending: true })), ['live', 'moving', 'ink', '']);
         assert.deepEqual(paint(roomStatusView(inRoom('working'), { stopping: 'finalize' })), ['live', 'moving', 'ink', '']);
         // One mark node throughout, repainted in place.
@@ -708,7 +726,7 @@ test('a Project\'s list opens on its whole name, also with no work, and says whe
         works = [running('t-run')];
         work.update();
         assert.deepEqual(list.children.map((row) => row.dataset.id), ['t-run']);
-        assert.equal(surface.children[0], head);
+        assert.equal(surface.querySelector('.rw-shade-body').children[0], head);
         assert.equal(note.hidden, true, 'nothing to say while work is listed');
         work.close();
         assert.equal(work.isOpen(), false);
@@ -774,6 +792,49 @@ test('Main with no work opens its list for that sentence, and closes it when the
         connected = true;
         work.update();
         assert.deepEqual([work.isOpen(), trigger.disabled], [false, true], 'the open socket ends the sentence and its list');
+    } finally { work?.destroy(); restoreDom(prior); }
+});
+
+test('a starting host opens even an empty Main\'s list, which says in words what runs; readiness ends it', () => {
+    const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
+    let work;
+    try {
+        const node = (tag, cls, parent) => {
+            const el = document.createElement(tag); el.className = cls; parent.appendChild(el); return el;
+        };
+        const page = node('div', 'page', mount);
+        const header = node('div', 'chat-page-header', page);
+        const titleRow = node('div', 'app-page-title-row', node('div', 'app-page-title-block', header));
+        const badge = node('span', 'status-badge starting', node('div', 'app-page-actions ui-chrome-group', header));
+        let ready = false, connected = true;
+        let latest = { supervisor_ready: false, boot: { phase: 'serving', dialogue_ready: true, steps: [
+            { name: 'extensions', state: 'running' }, { name: 'startup:event_queue', state: 'running' }] } };
+        work = createRoomWork({ page, statusBadge: badge, messagesDiv: node('div', 'chat-messages', page),
+            ws: { isConnected: () => connected }, hostReady: () => ready, hostBoot: () => latest.boot || null,
+            reading: { cancel() {}, scroll() {} }, works: () => workState(), liveCardRecords: new Map(),
+            pendingSubmissions: new Map() });
+        const trigger = titleRow.children.find((el) => el.classList.contains('rw-trigger'));
+        work.update();
+        assert.equal(trigger.disabled, false, 'the start is something to say, without a pointer over the title');
+        trigger.click();
+        assert.equal(work.isOpen(), true);
+        const note = header.querySelector('.rw-note');
+        assert.deepEqual([note.textContent, note.hidden], ['Messages are saved and answered once the start finishes. '
+            + 'Now: loading extensions, preparing task transport.', false]);
+        latest = { ...latest, boot: { ...latest.boot, steps: [{ name: 'startup:worker_spawn', state: 'running' }] } };
+        work.update();
+        assert.equal(note.textContent, 'Messages are saved and answered once the start finishes. Now: starting executors.',
+            'the open list follows the start');
+        connected = false;
+        work.update();
+        assert.deepEqual([work.isOpen(), trigger.disabled], [false, true], 'a plain reconnect in an empty Main lists nothing, as before');
+        connected = true;
+        work.update();
+        assert.equal(trigger.disabled, false, 'the socket back, the start is said again');
+        ready = true;
+        latest = { supervisor_ready: true };
+        work.update();
+        assert.deepEqual([work.isOpen(), trigger.disabled], [false, true], 'readiness ends the sentence and its list');
     } finally { work?.destroy(); restoreDom(prior); }
 });
 
@@ -1006,4 +1067,344 @@ for (const asPanel of [false, true]) for (const [words, expected] of [
         assert.equal(list.children[0].querySelector('.rw-focus').textContent, expected);
         assert.equal(list.children[0].querySelector('.rw-focus').hidden, !expected);
     } finally { shade?.destroy(); restoreDom(prior); }
+});
+
+test('Back to reading and bookmark serialization keep a straddling top card when a temporary neighbour below it disappears', async () => {
+    const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
+    let shade;
+    try {
+        const node = (cls, parent) => { const el = document.createElement('div'); el.className = cls; parent.appendChild(el); return el; };
+        const page = node('page', mount);
+        const header = node('chat-page-header', page);
+        const titleRow = node('app-page-title-row', node('app-page-title-block', header));
+        const badge = node('status-badge thinking', node('app-page-actions ui-chrome-group', header));
+        const messages = node('chat-messages', page);
+        messages.offsetHeight = 750;
+        messages.clientHeight = 750;
+        let scrollTop = 2000;
+        Object.defineProperty(messages, 'scrollTop', {
+            get: () => scrollTop,
+            set: (value) => { scrollTop = Math.max(0, Math.min(4250, value)); },
+        });
+        messages.getBoundingClientRect = () => ({ top: 0, bottom: 750, left: 0, right: 600, width: 600, height: 750 });
+
+        const placeRow = (el, y, height) => {
+            el.getBoundingClientRect = () => ({ top: y - scrollTop, bottom: y - scrollTop + height, left: 0, right: 600, width: 600, height });
+            el.getClientRects = () => [el.getBoundingClientRect()];
+            el.closest = (selector) => {
+                if (selector === '[data-history-id]' && el.dataset.historyId) return el;
+                if (selector === '.chat-live-card' && el.classList.contains('chat-live-card')) return el;
+                return null;
+            };
+            return el;
+        };
+
+        const topCard = placeRow(node('chat-bubble chat-card-bubble', messages), 1700, 380);
+        topCard.dataset.historyId = 'card:top';
+        const tempQuestion = placeRow(node('chat-bubble project-question', messages), 2094, 140);
+        const targetCard = placeRow(node('chat-live-card', messages), 3800, 200);
+        targetCard.dataset.taskId = 't-jump';
+        messages.scrollHeight = 5000;
+
+        const records = new Map([['t-jump', { root: targetCard, groupId: 't-jump', phase: 'working' }]]);
+        const anchors = createTimelineAnchors({ messagesDiv: messages, liveCardRecords: records });
+        const pageLookups = [];
+        const historyPager = {
+            pageOf: (id) => { pageLookups.push(id); return id === 'card:top' ? 'replay:top-card' : null; },
+            revisit: async () => ({ status: 'applied' }),
+            around: async () => ({ status: 'applied' }),
+        };
+        const reading = { stick: false, nearBottom: () => false, cancel() {}, scroll() {}, claim: () => () => true };
+        shade = createRoomWork({
+            page, statusBadge: badge, messagesDiv: messages, ws: { isConnected: () => true }, reading, historyPager,
+            captureVisibleTimelineAnchor: anchors.captureVisibleTimelineAnchor,
+            restoreVisibleTimelineAnchor: anchors.restoreVisibleTimelineAnchor,
+            works: () => workState([running('t-jump', { name: 'Target work' })], room('working')),
+            liveCardRecords: records, pendingSubmissions: new Map(),
+        });
+
+        assert.equal(anchors.captureVisibleTimelineAnchor().node, tempQuestion, 'in-place capture still steps to the visible neighbour');
+        const serialized = anchors.serializeTimelineAnchor();
+        assert.equal(serialized.historyId, 'card:top');
+        assert.equal(serialized.offset, -300);
+
+        const trigger = titleRow.children.find((el) => el.classList.contains('rw-trigger'));
+        const list = header.children.find((el) => el.classList.contains('rw-shade-anchor')).children[0].querySelector('.rw-list');
+        const back = page.children.find((el) => el.classList.contains('rw-back'));
+        const live = page.children.find((el) => el.getAttribute('role') === 'status');
+
+        trigger.click();
+        list.children[0].querySelector('.rw-main').click();
+        assert.equal(scrollTop, 3780);
+        assert.equal(back.hidden, false);
+        assert.deepEqual(pageLookups, ['card:top']);
+
+        tempQuestion.remove();
+        back.click();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+
+        assert.equal(back.hidden, true);
+        assert.equal(live.textContent, 'Returned to where you were reading.');
+        assert.equal(scrollTop, 2000);
+    } finally { shade?.destroy(); restoreDom(prior); }
+});
+
+test('Back to reading restores the +74 px neighbour message when a straddling temporary card above it disappears', async () => {
+    for (const viaQuestion of [false, true]) {
+        const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
+        let shade;
+        try {
+            const node = (cls, parent) => { const el = document.createElement('div'); el.className = cls; parent.appendChild(el); return el; };
+            const page = node('page', mount);
+            const header = node('chat-page-header', page);
+            const titleRow = node('app-page-title-row', node('app-page-title-block', header));
+            const badge = node('status-badge thinking', node('app-page-actions ui-chrome-group', header));
+            const messages = node('chat-messages', page);
+            messages.offsetHeight = 750;
+            messages.clientHeight = 750;
+            let scrollTop = 2000;
+            Object.defineProperty(messages, 'scrollTop', {
+                get: () => scrollTop,
+                set: (value) => { scrollTop = Math.max(0, Math.min(4250, value)); },
+            });
+            messages.getBoundingClientRect = () => ({ top: 0, bottom: 750, left: 0, right: 600, width: 600, height: 750 });
+
+            const placeRow = (el, state) => {
+                el.getBoundingClientRect = () => ({ top: state.y - scrollTop, bottom: state.y - scrollTop + state.h, left: 0, right: 600, width: 600, height: state.h });
+                el.getClientRects = () => [el.getBoundingClientRect()];
+                el.closest = (selector) => {
+                    if (selector === '[data-history-id]' && el.dataset.historyId) return el;
+                    if (selector === '.chat-live-card' && el.classList.contains('chat-live-card')) return el;
+                    return null;
+                };
+                return el;
+            };
+
+            const tempPos = { y: 1760, h: 300 }; // [-240..+60], tail visible at top
+            const msgPos = { y: 2074, h: 120 }; // +74 px
+            const targetPos = { y: 3800, h: 200 };
+            const tempCard = placeRow(node('chat-live-card', messages), tempPos);
+            tempCard.dataset.taskId = 't-temp';
+            const message = placeRow(node('chat-bubble', messages), msgPos);
+            message.dataset.historyId = 'chat:42';
+            const targetCard = placeRow(node('chat-live-card', messages), targetPos);
+            targetCard.dataset.taskId = 't-jump';
+            messages.scrollHeight = 5000;
+
+            const records = new Map([
+                ['t-temp', { root: tempCard, groupId: 't-temp', phase: 'working', items: [] }],
+                ['t-jump', { root: targetCard, groupId: 't-jump', phase: 'working', items: [] }],
+            ]);
+            const anchors = createTimelineAnchors({ messagesDiv: messages, liveCardRecords: records });
+            const reading = { stick: false, nearBottom: () => false, cancel() {}, scroll() {}, claim: () => () => true };
+            shade = createRoomWork({
+                page, statusBadge: badge, messagesDiv: messages, ws: { isConnected: () => true }, reading,
+                revealQuestion: async () => { scrollTop = 3600; return true; },
+                captureVisibleTimelineAnchor: anchors.captureVisibleTimelineAnchor,
+                restoreVisibleTimelineAnchor: anchors.restoreVisibleTimelineAnchor,
+                works: () => workState([viaQuestion ? asking('t-jump', 'q-1') : running('t-jump', { name: 'Target work' })], room('working')),
+                liveCardRecords: records, pendingSubmissions: new Map(),
+            });
+
+            const trigger = titleRow.children.find((el) => el.classList.contains('rw-trigger'));
+            const list = header.children.find((el) => el.classList.contains('rw-shade-anchor')).children[0].querySelector('.rw-list');
+            const back = page.children.find((el) => el.classList.contains('rw-back'));
+
+            trigger.click();
+            if (viaQuestion) list.children[0].querySelector('.rw-verb').children[0].click();
+            else list.children[0].querySelector('.rw-main').click();
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            assert.equal(back.hidden, false);
+
+            // Temporary card vanishes while away; message shifts up in flow, still loaded in the feed.
+            tempCard.remove();
+            records.delete('t-temp');
+            msgPos.y = 1760;
+
+            back.click();
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            assert.equal(back.hidden, true, `Back succeeds (${viaQuestion ? 'View question' : 'work'}) instead of reporting unloaded`);
+            assert.equal(message.getBoundingClientRect().top, 74, 'neighbour message is restored to its original +74 px');
+        } finally { shade?.destroy(); restoreDom(prior); }
+    }
+});
+
+test('navigating from the bottom edge through View question and Back keeps auto-follow for the next 160 px reply', async () => {
+    const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
+    let shade;
+    try {
+        const node = (cls, parent) => { const el = document.createElement('div'); el.className = cls; parent.appendChild(el); return el; };
+        const page = node('page', mount);
+        const header = node('chat-page-header', page);
+        const titleRow = node('app-page-title-row', node('app-page-title-block', header));
+        const badge = node('status-badge', node('app-page-actions ui-chrome-group', header));
+        const messages = node('chat-messages', page);
+        messages.offsetHeight = 400;
+        let scrollHeight = 2000, scrollTop = 1600;
+        Object.defineProperty(messages, 'clientHeight', { get: () => 400 });
+        Object.defineProperty(messages, 'scrollHeight', { get: () => scrollHeight, set: (v) => { scrollHeight = v; } });
+        Object.defineProperty(messages, 'scrollTop', {
+            get: () => scrollTop,
+            set: (value) => { scrollTop = Math.max(0, Math.min(scrollHeight - 400, value)); },
+        });
+        messages.getBoundingClientRect = () => ({ top: 0, bottom: 400, left: 0, right: 600, width: 600, height: 400 });
+        const bottomRow = node('chat-bubble', messages);
+        bottomRow.dataset.historyId = 'chat:99';
+        bottomRow.getBoundingClientRect = () => ({ top: 1900 - scrollTop, bottom: 2000 - scrollTop, left: 0, right: 600, width: 600, height: 100 });
+        bottomRow.getClientRects = () => [bottomRow.getBoundingClientRect()];
+        scrollHeight = 2000;
+
+        const anchors = createTimelineAnchors({ messagesDiv: messages, liveCardRecords: new Map() });
+        const reading = {
+            stick: true,
+            nearBottom: () => messages.scrollHeight - messages.scrollTop - messages.clientHeight <= 48,
+            cancel() {},
+            scroll() {},
+            claim: () => () => true,
+        };
+        shade = createRoomWork({
+            page, statusBadge: badge, messagesDiv: messages, ws: { isConnected: () => true }, reading,
+            historyPager: { pageOf: () => 'replay:present', revisit: async () => ({ status: 'applied' }), around: async () => ({ status: 'applied' }) },
+            showLatest: async () => { messages.scrollTop = messages.scrollHeight; reading.stick = true; },
+            revealQuestion: async () => { reading.stick = false; messages.scrollTop = 400; return true; },
+            captureVisibleTimelineAnchor: anchors.captureVisibleTimelineAnchor,
+            restoreVisibleTimelineAnchor: anchors.restoreVisibleTimelineAnchor,
+            works: () => workState([asking('t-ask', 'q-present')], room('waiting')),
+            liveCardRecords: new Map(), pendingSubmissions: new Map(),
+        });
+
+        const trigger = titleRow.children.find((el) => el.classList.contains('rw-trigger'));
+        const list = header.children.find((el) => el.classList.contains('rw-shade-anchor')).children[0].querySelector('.rw-list');
+        const back = page.children.find((el) => el.classList.contains('rw-back'));
+
+        trigger.click();
+        list.children[0].querySelector('.rw-verb').children[0].click();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        assert.equal(reading.stick, false);
+        assert.equal(messages.scrollTop, 400);
+
+        back.click();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        assert.equal(reading.stick, true, 'Back from View question restores present auto-follow');
+        // Next 160 px reply arrives while following.
+        messages.scrollHeight += 160;
+        if (reading.stick) messages.scrollTop = messages.scrollHeight;
+        assert.equal(messages.scrollHeight - messages.scrollTop - messages.clientHeight, 0, 'zero gap after 160 px reply');
+    } finally { shade?.destroy(); restoreDom(prior); }
+});
+
+test('a queued row\'s details say behind which work it stands only while it is listed; an ended row never does', () => {
+    // Review round 1 (B2): a row that left the list keeps its place and old facts; its details must not still claim
+    // that it stands behind another work.
+    const queued = SERVER_CASES.queued_behind_folder.works[1];
+    const row = { kind: 'task', confirmed: true, settled: false, view: {}, work: queued };
+    const behind = (lines) => lines.filter(([label]) => label === 'Behind').map(([, words]) => words);
+    assert.deepEqual(behind(rowDetailLines(row)), ['qh keeps the folder /work/shared']);
+    assert.deepEqual(behind(rowDetailLines({ ...row, settled: true })), [], 'an ended row');
+    assert.deepEqual(behind(rowDetailLines({ ...row, confirmed: false })), [], 'an unconfirmed row');
+});
+
+test('an open room menu withdraws actions whose target changed under the same label while keeping unchanged commands actionable', async () => {
+    const posts = [];
+    const { prior, mount } = installDom(async (url, init) => {
+        if ((init?.method || 'GET') === 'POST') posts.push([String(url), init?.body ? JSON.parse(init.body) : null]);
+        return { ok: true, json: async () => ({ ok: true, status: 'completed', state: 'paused' }) };
+    });
+    const priorObserver = globalThis.IntersectionObserver;
+    globalThis.IntersectionObserver = class { observe() {} disconnect() {} takeRecords() { return []; } };
+    globalThis.window.innerWidth = 1024;
+    globalThis.window.setTimeout = setTimeout;
+    globalThis.window.clearTimeout = clearTimeout;
+    let shade = null;
+    try {
+        const node = (tag, cls, parent) => {
+            const el = document.createElement(tag); el.className = cls; parent.appendChild(el); return el;
+        };
+        const page = node('div', 'page', mount);
+        const header = node('div', 'chat-page-header', page);
+        const titleRow = node('div', 'app-page-title-row', node('div', 'app-page-title-block', header));
+        const badge = node('span', 'status-badge thinking', node('div', 'app-page-actions ui-chrome-group', header));
+        const messages = node('div', 'chat-messages', page);
+        const answeredWork = (pauseTarget, stopTargets) => work_({ activity_id: 'w-chain', chat_id: 1, kind: 'managed_task' }, {
+            name: 'Release follow-up', episode: { task_id: 's-latest', live: false }, outcome: 'completed', members: { ids: [] },
+            controls: [
+                { action: 'pause', target: pauseTarget },
+                ...stopTargets.map((target) => ({ action: 'stop', target, scope: 'cascade' })),
+            ],
+        });
+        let works = [answeredWork('p-1', ['p-1', 'p-2'])];
+        shade = createRoomWork({
+            page, statusBadge: badge, messagesDiv: messages, ws: { isConnected: () => true },
+            reading: { cancel() {}, scroll() {} },
+            works: () => workState(works, room('working')),
+            liveCardRecords: new Map(), pendingSubmissions: new Map(),
+        });
+        const trigger = titleRow.children.find((el) => el.classList.contains('rw-trigger'));
+        const list = header.children.find((el) => el.classList.contains('rw-shade-anchor')).children[0].querySelector('.rw-list');
+        const more = () => list.children.find((el) => el.dataset.id === 'w-chain')?.querySelector('.rw-more');
+        const menu = () => document.body.querySelector('.task-control-menu');
+        const press = (el) => {
+            for (const fn of el.listeners.get('click') || []) fn({ stopPropagation() {}, target: el });
+        };
+        const settle = async () => { for (let i = 0; i < 6; i += 1) await new Promise((resolve) => setTimeout(resolve, 0)); };
+        const openMenu = async () => {
+            press(more());
+            await settle();
+            const portal = menu();
+            assert.ok(portal, 'room menu opened');
+            return portal;
+        };
+
+        trigger.click();
+        assert.equal(shade.isOpen(), true);
+
+        // Fresh state shifts Pause from p-1 to p-2 under the exact same labels (Pause, Stop now) and episode (s-latest):
+        // before repaint, pressing stale Pause dispatches nothing.
+        let portal = await openMenu();
+        assert.deepEqual(portal.querySelectorAll('[data-task-control]').map((item) => [item.dataset.taskControl, item.textContent]),
+            [['pause', 'Pause'], ['stop_now', 'Stop now']]);
+        works = [answeredWork('p-2', ['p-1', 'p-2'])];
+        press(portal.querySelector('[data-task-control="pause"]'));
+        await settle();
+        assert.deepEqual(posts, [], 'stale Pause whose target moved p-1 -> p-2 sends no control request');
+
+        // Same target shift on Pause (p-2 -> p-1) while Stop now keeps identical targets (['p-1', 'p-2']):
+        // before repaint, unchanged Stop now stays actionable on its recorded targets.
+        portal = await openMenu();
+        works = [answeredWork('p-1', ['p-1', 'p-2'])];
+        press(portal.querySelector('[data-task-control="stop_now"]'));
+        await settle();
+        assert.deepEqual(posts.map(([url]) => url), ['/api/tasks/p-1/cancel', '/api/tasks/p-2/cancel'],
+            'unchanged Stop now stays actionable on its exact targets');
+        posts.length = 0;
+
+        // Repaint with unchanged targets keeps the open portal mounted; repaint after Pause target changes under
+        // the same labels withdraws it immediately, and flapping back cannot revive the withdrawn menu.
+        portal = await openMenu();
+        shade.update();
+        assert.equal(menu(), portal, 'repaint with unchanged targets keeps the open menu mounted');
+        assert.equal(more().getAttribute('aria-expanded'), 'true');
+        works = [answeredWork('p-2', ['p-1', 'p-2'])];
+        shade.update();
+        assert.equal(menu(), null, 'repaint after Pause target change withdraws the stale portal');
+        assert.equal(more().getAttribute('aria-expanded'), 'false');
+        works = [answeredWork('p-1', ['p-1', 'p-2'])];
+        press(portal.querySelector('[data-task-control="pause"]'));
+        await settle();
+        assert.deepEqual(posts, [], 'withdrawn menu item cannot regain authority even if state flaps back');
+
+        // Reopening after withdrawal binds the current target (p-2), and with unchanged state Pause acts on p-2.
+        works = [answeredWork('p-2', ['p-1', 'p-2'])];
+        shade.update();
+        portal = await openMenu();
+        press(portal.querySelector('[data-task-control="pause"]'));
+        await settle();
+        assert.deepEqual(posts.map(([url]) => url), ['/api/tasks/p-2/pause'],
+            'reopened menu dispatches Pause to the fresh proven target p-2');
+    } finally {
+        shade?.destroy();
+        for (const toast of document.body.querySelectorAll('.toast')) toast.dispose?.();
+        globalThis.IntersectionObserver = priorObserver;
+        restoreDom(prior);
+    }
 });

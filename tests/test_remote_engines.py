@@ -18,7 +18,7 @@ from ouroboros import delegate_custody_current as current
 from ouroboros import execution_domain as domain
 from ouroboros import remote_engines, remote_stops, remote_workspace
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
-from tests._remote_engine_stand import STORE, TOKEN, alive as _alive, tunnel_pids as _tunnel_pids
+from tests._remote_engine_stand import PRINCIPAL, STORE, TOKEN, alive as _alive, tunnel_pids as _tunnel_pids
 
 pytest_plugins = ("tests._remote_engine_stand",)
 
@@ -81,8 +81,9 @@ def test_a_session_route_carries_its_engine_and_a_local_one_keeps_its_bytes():
     parsed = parse_configured_subagents({"enabled": True, "items": [local, remote]})
     assert (parsed.items[0].route.engine, parsed.items[1].route.engine) == ("", "vps")
     assert parsed.items[1].route.workspace == "/srv/project"
-    saved = configured_subagents_dict(parsed)["items"]
-    assert "engine" not in saved[0]["route"] and saved[1]["route"]["engine"] == "vps"
+    saved = configured_subagents_dict(parsed)["items"]  # the computer is saved beside the roster (remote_placement)
+    assert "engine" not in saved[0]["route"] and "engine" not in saved[1]["route"]
+    assert "workspace" not in saved[1]["route"]
     for bad, word in (({"engine": "vps", "workspace": "relative"}, "workspace"),
                       ({"workspace": "/srv/p"}, "needs route.engine")):
         with pytest.raises(ValueError, match=word):
@@ -93,7 +94,8 @@ def test_a_session_route_carries_its_engine_and_a_local_one_keeps_its_bytes():
 
 
 def test_engine_predicates_are_total_and_another_engines_absence_never_settles_a_remote_run(tmp_path):
-    ref = {"kind": "remote", "connection": "vps", "ssh_host": "ouroboros@vds", "engine_home": "/e", "store": STORE}
+    ref = {"kind": "remote", "connection": "vps", "ssh_host": "ouroboros@vds", "engine_home": "/e", "store": STORE,
+           "principal": PRINCIPAL}
     other = {**ref, "connection": "other"}
     assert domain.is_bound_ref(ref) and domain.is_remote_ref(ref) and not domain.is_work_ref(ref)
     assert domain.engine_key(ref)[1] == STORE and domain.engine_key({}) is None
@@ -133,8 +135,8 @@ def test_attach_reads_the_running_engine_publishes_a_private_descriptor_and_star
     try:
         assert client.store_identity == STORE
         assert client.engine_ref == {"kind": "remote", "connection": "vps", "ssh_host": "ouroboros@vds",
-                                     "engine_home": str(host.engine_home), "store": STORE,
-                                     "remote_root": str(host.remote_root)}
+                                     "engine_home": str(host.engine_home), "store": STORE, "principal": PRINCIPAL,
+                                     "remote_root": str(host.remote_root.parent)}
     finally:
         client.close()
     published = remote_engines.published("vps")
@@ -146,10 +148,14 @@ def test_attach_reads_the_running_engine_publishes_a_private_descriptor_and_star
     commands = [" ".join(call["command"]) for call in calls if call["command"]]
     assert any("control-api.json" in command for command in commands)
     assert not any(word in command for command in commands for word in ("bootstrap", "claudexor", "stop", "kill"))
-    forwards = [call for call in calls if call["forward"]]
-    assert len(forwards) == 1 and forwards[0]["no_command"]
-    for option in ("BatchMode=yes", "StrictHostKeyChecking=yes", "ControlMaster=no", "ControlPath=none"):
-        assert option in forwards[0]["options"]
+    forwards, masters = [call for call in calls if call["forward"]], [call for call in calls if call["master"]]
+    assert len(forwards) == 1 and forwards[0]["control"] == "forward"  # asked of the session
+    assert len(masters) == 1 and masters[0]["no_command"] and not masters[0]["forward"]
+    for option in ("BatchMode=yes", "StrictHostKeyChecking=yes", "ControlMaster=yes", "ControlPersist=no"):
+        assert option in masters[0]["options"]
+    path = next(option for option in masters[0]["options"] if option.startswith("ControlPath="))
+    assert all({"ControlMaster=no", "ProxyCommand=false", path} <= set(call["options"])
+               for call in calls if not call["master"])  # every step rides that one session, nowhere without it
     # a second process view reuses the published tunnel: no second attach
     again = remote_engines.gateway("vps")
     again.close()
@@ -169,6 +175,7 @@ def test_no_running_engine_or_a_prompt_refuses_typed_and_never_attaches(host):
     with pytest.raises(ClaudexorUnavailable) as stopped:
         remote_engines.gateway("vps")
     assert stopped.value.code == "remote_engine_not_running"
+    assert stopped.value.target["principal"] == PRINCIPAL
     for destination, code in (("deny@vds", "remote_ssh_needs_interaction"),
                               ("unknown@vds", "remote_ssh_host_key_unverified")):
         host.set_rows([{**host.rows[0], "ssh_host": destination}])
@@ -244,7 +251,7 @@ def test_a_staged_start_sends_the_private_copy_and_its_inputs_and_the_result_com
                       "auxiliaryWritableRoots": [str(scratch)]},
         "harnesses": ["codex"], "primaryHarness": "codex",
         "_host_inputs": [{"path": str(selected / "brief.pdf"), "kind": "input"},
-                         {"path": str(manifest), "kind": "input"}, {"path": str(skill), "kind": "reference"}],
+                         {"path": str(manifest), "kind": "input"}, {"path": str(skill), "kind": "reference", "type": "dir"}],
     }
     client = remote_engines.gateway("vps")
     try:
@@ -277,15 +284,17 @@ def test_a_staged_start_sends_the_private_copy_and_its_inputs_and_the_result_com
     assert trust and trust[0]["body"]["repoRoot"] == str(work)  # the grant is the staged copy's, never a local root
     uploads = len([call for call in host.ssh_calls() if "tar -xf" in " ".join(call["command"])])
     replay = remote_engines.gateway("vps")
-    replay.start_run(request, idempotency_key="inv-remote-1")  # an unknown-outcome replay finds the same copy
+    with pytest.raises(ClaudexorUnavailable) as again:  # a start once sent is looked for, never sent again
+        replay.start_run(request, idempotency_key="inv-remote-1")
     replay.close()
+    assert again.value.code == "remote_start_not_replayed"
     assert len([call for call in host.ssh_calls() if "tar -xf" in " ".join(call["command"])]) == uploads
     # the remote session works in its copy
     (work / "a.txt").write_text("alpha fixed\n")
     (work / "sub" / "b.txt").unlink()
     (work / "new.txt").write_text("added remotely\n")
     ref = {"kind": "remote", "connection": "vps", "ssh_host": "ouroboros@vds", "engine_home": str(host.engine_home),
-           "store": STORE, "remote_root": str(host.remote_root)}
+           "store": STORE, "principal": PRINCIPAL, "remote_root": str(host.remote_root.parent)}
     entry = SimpleNamespace(execution_root=str(copy), invocation_id="inv-remote-1", snapshot_id="inv-remote-1")
     cap_dir = tmp_path / "capture"
     first = remote_workspace.mirror_result(entry, ref, cap_dir)
@@ -319,8 +328,8 @@ def test_a_missing_declared_input_refuses_the_start_before_anything_is_sent(host
 def test_a_baseline_that_does_not_list_exactly_the_manifest_sent_commits_nothing_and_starts_nothing(
         host, tmp_path, monkeypatch):
     """The host commits the baseline only when its index lists exactly the manifest sent; here the manifest names
-    one file twice, which no index can list, so the host refuses before the commit and nothing is POSTed. The same
-    invocation key, staged again from the copy's real selection, then proves its baseline and starts."""
+    one file twice, so the host refuses before the commit and nothing is POSTed. The
+    work started under a fresh key from the copy's real selection then proves its baseline."""
     copy = _local_copy(tmp_path)
     real = remote_workspace._selected_files
 
@@ -342,20 +351,20 @@ def test_a_baseline_that_does_not_list_exactly_the_manifest_sent_commits_nothing
     monkeypatch.setattr(remote_workspace, "_selected_files", real)
     retry = remote_engines.gateway("vps")
     try:
-        retry.start_run(request, idempotency_key="inv-mismatch")
+        retry.start_run(request, idempotency_key="inv-mismatch-fixed")
     finally:
         retry.close()
+    folder = host.remote_root / "inv-mismatch-fixed"
     assert (folder / remote_workspace.STAGED_MARKER).exists()
     assert _git(folder / "work", "ls-files").split() == sorted(["a.txt", "sub/b.txt", "c.txt", ".env", ".gitignore"])
-    assert [call["key"] for call in host.state["calls"] if call["path"] == "/v2/runs"] == ["inv-mismatch"]
+    assert [call["key"] for call in host.state["calls"] if call["path"] == "/v2/runs"] == ["inv-mismatch-fixed"]
 
 
-@pytest.mark.parametrize("answer, removed", [((429, "rate_limited"), True), ((409, "idempotency_conflict"), False),
-                                             ((503, "engine_busy"), False)])
+@pytest.mark.parametrize("answer, removed", [((409, "run_deadline_passed"), True), ((429, "rate_limited"), False),
+                                             ((409, "idempotency_conflict"), False),
+                                             ((409, "run_deadline_expired"), False), ((503, "engine_busy"), False)])
 def test_a_definite_refusal_of_the_post_removes_only_the_copy_this_call_staged(host, tmp_path, answer, removed):
-    """The engine's own definite refusal of the POST (a 4xx) started nothing, so the folder THIS call staged for it goes
-    again, as after a refusal before the POST; an answer that leaves a run possible (a 5xx, a key the engine already
-    holds) keeps it for that run's custody, and a folder an earlier call staged (its answer lost) is never touched."""
+    """A canonical non-admission can release this call's copy. Generic errors and an earlier lost answer cannot."""
     request = {"prompt": "p", "instructions": "i", "scope": {"kind": "project", "root": str(_local_copy(tmp_path))}}
 
     def start(key):
@@ -375,8 +384,10 @@ def test_a_definite_refusal_of_the_post_removes_only_the_copy_this_call_staged(h
     host.state["refuse_start"], host.state["lose_start_answer"] = None, True
     start("inv-earlier")  # accepted there, its answer lost: the copy is that run's
     host.state["refuse_start"], host.state["lose_start_answer"] = answer, False
-    assert start("inv-earlier").status_code == answer[0]  # its retry refused: this call staged nothing
+    again = start("inv-earlier")  # its key is never sent again: nothing is staged or posted, its copy stays
+    assert again.code == "remote_start_not_replayed" and not getattr(again, "unsent", False)
     assert (host.remote_root / "inv-earlier" / "work").is_dir() and len(host.state["runs"]) == 1
+    assert [call["key"] for call in host.state["calls"] if call["path"] == "/v2/runs"].count("inv-earlier") == 1
 
 
 @pytest.mark.parametrize("harness", ["codex", "claude"])
@@ -454,7 +465,7 @@ def test_a_declared_remote_workspace_works_there_and_reports_its_remote_effects(
     assert f"{brief} -> {host.remote_root / 'inv-ws-next' / 'inputs' / '0' / 'brief.md'}" in tail
     assert not (host.remote_root / "inv-ws" / "work").exists()  # nothing of the local project travelled
     ref = {"kind": "remote", "connection": "vps", "ssh_host": "ouroboros@vds", "engine_home": str(host.engine_home),
-           "store": STORE, "remote_root": str(host.remote_root), "workspace": target}
+           "store": STORE, "principal": PRINCIPAL, "remote_root": str(host.remote_root.parent), "workspace": target}
     block = remote_workspace.remote_workspace_block(SimpleNamespace(engine_ref=ref, run_id="run-remote-1",
                                                                     snapshot_id="", patch_disposed=""))
     # with nowhere to retain its returns, nothing came back: never a final projection, nothing released
@@ -529,7 +540,7 @@ def test_panic_never_waits_on_a_remote_engine_its_census_ends_the_forward_and_th
     host.state["hang_control"] = threading.Event()  # the engine accepts the stop and never answers it
     started = time.monotonic()
     outcome = remote_stops.panic_stop_work(data)
-    assert time.monotonic() - started < 1.0 and outcome["remote_stops_sent"] == 1  # nothing waited
+    assert time.monotonic() - started < 1.0 and outcome["remote_stops_scheduled"] == 1  # nothing waited
     assert current.run(data, "run-remote-live").containment_fault["reason"] == remote_stops.PANIC_STOP_UNCONFIRMED
     assert not current.run(data, "run-owned").containment_fault
     census = panic_scope_census(data, exclude={os.getpid(), os.getppid(), 1})
@@ -656,7 +667,7 @@ def test_a_tasks_conversation_stays_on_the_engine_it_began_on(host, tmp_path, ch
 
     def send(slot, key, payload):
         data = json.dumps(payload, sort_keys=True).encode("utf-8")
-        invocation = _ModelInvocation(target, payload, {"model_turn_state": slot, "timeout": 30})
+        invocation = _ModelInvocation(target, payload, {"model_turn_state": slot, "timeout": 30, "model_role": "main"})
         try:
             invocation.prepare(SimpleNamespace(attempt_id=key, drive_root=drive), canonical_bytes=data,
                                sha256=hashlib.sha256(data).hexdigest(), size_bytes=len(data))
@@ -666,21 +677,28 @@ def test_a_tasks_conversation_stays_on_the_engine_it_began_on(host, tmp_path, ch
     def uploaded():
         return [item["bytes"] for item in host.state.get("uploads", {}).values() if item["bytes"] is not None]
 
+    # Main's conversation goes there: the owner consented to that recipient (this address, home, store and source)
+    # beside the engine's trust (remote_recipients); every engine it is re-pointed to below is consented again.
+    host.confirm("main", "codex")
     task = ModelTurnState()
     send(task, "att-1", {"x": 1, "nativeContinuation": None})  # the task's turn starts on this engine
     task.envelope = {"turn": "issued-by-the-first-engine"}  # what that engine's result handed back
     send(task, "att-2", {"x": 2, "nativeContinuation": dict(task.envelope)})  # the same engine: its token travels there
     assert b"issued-by-the-first-engine" in uploaded()[-1]
     count = len(uploaded())
-    if change == "store":  # the same address and home, a reinstalled engine
+    if change == "store":  # the same address and home, a reinstalled engine the owner trusted again
         host.state["store"] = "store-remote-2"
+        host.set_trust({"vps": "store-remote-2"})
+        host.confirm("main", "codex", store="store-remote-2")  # and consented again to what goes there
         remote_engines.retire("vps")
     elif change == "ssh_host":
         host.set_rows([{**host.rows[0], "ssh_host": "ouroboros@vds-moved"}])
+        host.confirm("main", "codex", row={**host.rows[0], "ssh_host": "ouroboros@vds-moved"})
     else:
         moved = tmp_path / "host" / "engine-moved"
         shutil.copytree(host.engine_home, moved)
         host.set_rows([{**host.rows[0], "engine_home": str(moved)}])
+        host.confirm("main", "codex", row={**host.rows[0], "engine_home": str(moved)})
     native = {"route": {"source": "codex", "model": "gpt-6-remote", "credentialProfileId": "first-engine-account",
                         "accountFingerprint": "fp-first"}}
     for key, payload in (("att-3", {"x": 3, "nativeContinuation": dict(task.envelope)}),
@@ -738,7 +756,7 @@ def test_a_cold_restored_conversation_stays_on_the_engine_that_issued_it(host, t
 
     def upload(slot, key, payload):
         data = json.dumps(payload, sort_keys=True).encode("utf-8")
-        invocation = _ModelInvocation(dict(target), payload, {"model_turn_state": slot, "timeout": 30})
+        invocation = _ModelInvocation(dict(target), payload, {"model_turn_state": slot, "timeout": 30, **auto})
         try:
             invocation.prepare(SimpleNamespace(attempt_id=key, drive_root=drive), canonical_bytes=data,
                                sha256=hashlib.sha256(data).hexdigest(), size_bytes=len(data))
@@ -747,7 +765,9 @@ def test_a_cold_restored_conversation_stays_on_the_engine_that_issued_it(host, t
             raise
         return invocation
 
-    # The first engine answers; its message, as the real result seam hands it to the loop, joins the transcript.
+    # The first engine answers; its message, as the real result seam hands it to the loop, joins the transcript. Main's
+    # conversation going there is consented for this recipient beside the trust (remote_recipients).
+    host.confirm("main", "codex")
     first = ModelTurnState()
     invocation = upload(first, "att-1", build([{"role": "user", "content": "start"}], first))
     try:
@@ -778,11 +798,14 @@ def test_a_cold_restored_conversation_stays_on_the_engine_that_issued_it(host, t
     assert b"issued-by-the-first-engine" in uploaded()[-1] and b"first-engine-account" in uploaded()[-1]
 
     count = len(uploaded())
-    if change == "store":  # the same address and home, a reinstalled engine
+    if change == "store":  # the same address and home, a reinstalled engine the owner trusted again
         host.state["store"] = "store-remote-2"
+        host.set_trust({"vps": "store-remote-2"})
+        host.confirm("main", "codex", store="store-remote-2")  # and consented again to what goes there
         remote_engines.retire("vps")
     else:
         host.set_rows([{**host.rows[0], "ssh_host": "ouroboros@vds-moved"}])
+        host.confirm("main", "codex", row={**host.rows[0], "ssh_host": "ouroboros@vds-moved"})
     fresh = ModelTurnState()  # restored again: its first request after the re-point
     payload = build(restored, fresh)
     assert payload["account"] == {"mode": "auto", "preferredProfileId": "first-engine-account"}  # what it would send
@@ -855,8 +878,9 @@ def test_a_reviewers_rounds_without_a_turn_slot_stay_on_the_engine_that_issued_t
     send(same, payload, "seat-2").close()
     assert b"issued-by-the-first-engine" in uploaded()[-1] and b"_host_engine" not in uploaded()[-1]
     count = len(uploaded())
-    if change == "store":  # the same address and home, a reinstalled engine
+    if change == "store":  # the same address and home, a reinstalled engine the owner trusted again
         host.state["store"] = "store-remote-2"
+        host.set_trust({"vps": "store-remote-2"})
         remote_engines.retire("vps")
     else:
         host.set_rows([{**host.rows[0], "ssh_host": "ouroboros@vds-moved"}])
@@ -1217,7 +1241,7 @@ def test_a_start_whose_answer_was_lost_is_found_on_its_store_and_stopped_never_s
     ours = host.state["runs"][-1]
     assert ours["key"] == invocation and bool(ours["taskGroupId"]) is task_groups  # accepted on the engine
     assert ours["taskGroupId"] in (None, remote_stops.task_group_id(invocation))
-    outcome = remote_stops.panic_stop_work(data)  # the server's own door: intent first, then the addressed stop
+    outcome = remote_stops.panic_stop_work(data)  # the server's own door: its task group asked on its store, intent written
     assert outcome["owed"] == {"runs": 0, "starts": 1}
     [pending] = _pending(data, invocation)
     assert remote_stops.owed(pending)
@@ -1699,12 +1723,16 @@ def test_after_panic_each_open_remote_model_operation_gets_one_best_effort_cance
 
 # --- what returns: fact files, products and evidence (``remote_engines``, ``remote_workspace``) --------------------
 
-def test_a_remote_runs_facts_are_read_through_its_artifact_routes_and_an_unread_file_is_never_absent(host, tmp_path):
+def test_a_remote_runs_facts_are_read_through_its_artifact_routes_and_an_unread_file_is_never_absent(
+        host, tmp_path, monkeypatch):
     """Observed model, containment and session events come from the engine's own artifact routes, each read whole
     now into a snapshot of this read (a size never stands for content), the event log only once the run is terminal;
     a text fact the route refuses for its size (413) is read whole from the run's own folder over SSH. A read that is
     not complete names what it did not read and offers no run folder, never an earlier read's files as current."""
+    from ouroboros import remote_returns
     from ouroboros.gateways.claudexor import attempt_containment, final_attempt_facts
+
+    monkeypatch.setattr(remote_returns, "MAC_FREE_FLOOR", 0)
 
     run = "run-facts"
     telemetry = (f"run_id: {run}\nfinal_attempt_id: a01\nattempts:\n  - attempt_id: a01\n    harness_id: codex\n"
@@ -1747,11 +1775,92 @@ def test_a_remote_runs_facts_are_read_through_its_artifact_routes_and_an_unread_
         client.close()
 
 
-def test_a_fact_snapshot_belongs_to_one_engine_address_and_one_read(host, tmp_path):
+def test_short_remote_poll_shares_transport_budget_with_live_facts_and_leaves_full_collection_to_its_owner(
+        tmp_path, monkeypatch):
+    import hashlib
+
+    from ouroboros import remote_deadline, remote_fact_mirror, remote_returns, review_execution
+    from ouroboros.gateways.claudexor import attempt_containment
+
+    run = "run-facts"
+    route = f"/v2/runs/{run}"
+    attempt, events, telemetry = "attempts/a01/attempt.yaml", "attempts/a01/events.jsonl", "final/telemetry.yaml"
+    gateway = object.__new__(remote_engines.RemoteEngineGateway)
+    gateway.engine_ref = {}
+    gateway.tunnel = {"connection": "example", "ssh_host": "synthetic", "engine_home": "/e", "principal": "uid-1",
+                      "store": "s1"}
+    now, state = 0.0, "running"
+    calls, ends = [], []
+    for owner in (remote_engines, remote_fact_mirror):
+        monkeypatch.setattr(owner, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: 0.0))
+    monkeypatch.setattr(remote_fact_mirror, "fact_mirror_root", lambda *_: tmp_path / "mirror")
+    monkeypatch.setattr(remote_returns, "MAC_FREE_FLOOR", 0)
+    monkeypatch.setattr(remote_deadline, "note_run_end", lambda *_a, **_k: ends.append(state))
+
+    def request(method, path, *, timeout_sec=None):
+        nonlocal now
+        assert method == "GET"
+        calls.append((path, timeout_sec))
+        if path == route:
+            now += 1
+            return {"summary": {"runId": run, "state": state, "runDir": f"/synthetic/{run}"}}
+        assert path == route + "/artifacts"
+        now += 1
+        return {"runId": run, "artifacts": [{"path": path} for path in (attempt, events, telemetry)]}
+
+    def stream(run_id, path, sink, *, timeout_sec=None):
+        nonlocal now
+        assert run_id == run
+        calls.append((path, timeout_sec))
+        now += 1
+        if path == events:
+            raise ClaudexorUnavailable("artifact_too_large", "synthetic size refusal", status_code=413)
+        data = b"attempt_id: a01\nharness_home_isolated: true\n" if path == attempt else b"model: synthetic\n"
+        sink.write(data)
+        return {"sha256": hashlib.sha256(data).hexdigest()}
+
+    def fallback(*_a, sink, **_kw):
+        calls.append(("fallback", None))
+        sink.write(b"{}\n")
+
+    monkeypatch.setattr(gateway, "_request", request)
+    monkeypatch.setattr(gateway, "stream_run_artifact", stream)
+    monkeypatch.setattr(remote_engines, "run_ssh", fallback)
+    live = gateway.get_run(run, timeout_sec=4)["summary"]
+    assert calls == [(route, 4), (route + "/artifacts", 3), (attempt, 2), (telemetry, 1)]
+    assert set(live["remoteArtifacts"]["files"]) == {attempt, telemetry}
+    [applied] = attempt_containment(live["runDir"])
+    assert applied.home_isolated is True
+
+    calls.clear()
+    state = "succeeded"
+    short = gateway.get_run(run, timeout_sec=4)
+    assert calls == [(route, 4)]
+    assert not ends and short["summary"]["state"] == "succeeded" and "runDir" not in short["summary"]
+    assert short["summary"]["remoteArtifacts"] == {"state": "deferred"}
+
+    calls.clear()
+    monkeypatch.setattr(review_execution, "time", SimpleNamespace(monotonic=lambda: now))
+    poll_deadline = now + 1
+    late, enriched = review_execution._complete_review_observation(gateway, run, short, poll_deadline)
+    assert not late and now > poll_deadline  # fact collection does not date the original terminal
+    full = enriched["summary"]
+    assert ends == ["succeeded"]
+    assert calls == [(route + "/artifacts", None), (attempt, None), (events, None),
+                     ("fallback", None), (telemetry, None)]
+    assert pathlib.Path(full["runDir"], events).read_bytes() == b"{}\n"
+    assert full["remoteArtifacts"]["state"] == "mirrored" and "runDir" not in short["summary"]
+
+
+def test_a_fact_snapshot_belongs_to_one_engine_address_and_one_read(host, tmp_path, monkeypatch):
     """Two engines behind one connection name (a re-pointed address or home, a reinstalled store) never share a
     run's fact snapshots; two reads of the same content share one, two of different content never do."""
     one = {"connection": "vps", "ssh_host": "ouroboros@vds", "engine_home": "/e", "store": "s1"}
-    for other in ({**one, "ssh_host": "root@vds"}, {**one, "engine_home": "/f"}, {**one, "store": "s2"}):
+    from ouroboros import remote_returns
+
+    monkeypatch.setattr(remote_returns, "MAC_FREE_FLOOR", 0)
+    for other in ({**one, "ssh_host": "root@vds"}, {**one, "engine_home": "/f"}, {**one, "store": "s2"},
+                  {**one, "principal": "uid-2"}):
         assert remote_engines.fact_mirror_root(one, "run-1") != remote_engines.fact_mirror_root(other, "run-1")
     run, path = "run-same", "final/telemetry.yaml"
     host.state["artifacts"] = {(run, path): b"model: before\n"}
@@ -1791,10 +1900,11 @@ def test_a_staged_result_returns_binary_directory_mode_link_and_evidence_whole(h
     (work / ".review-evidence" / "shots").mkdir(parents=True)
     (work / ".review-evidence" / "report.md").write_text("what I found")
     (work / ".review-evidence" / "shots" / "page.png").write_bytes(b"\x89PNG\r\n\x1a\n" + blob[:100])
-    ref = {**_remote_ref(), "remote_root": str(host.remote_root)}
+    ref = {**_remote_ref(), "remote_root": str(host.remote_root.parent)}
     entry = SimpleNamespace(execution_root=str(copy), invocation_id="inv-products")
     result = remote_workspace.mirror_result(entry, ref, tmp_path / "capture-products")
     assert result["state"] == "applied", result
+    assert result['postimage_bytes'] == len(blob) + len(b'a new folder\n') + len(b'alpha\n') + len(b'a.txt')
     assert (copy / "assets" / "deep" / "logo.bin").read_bytes() == blob
     assert (copy / "assets" / "notes.txt").read_text() == "a new folder\n" and not (copy / "sub" / "b.txt").exists()
     assert (copy / "a.txt").stat().st_mode & 0o111 and (copy / "link-to-a").is_symlink()
@@ -1819,7 +1929,7 @@ def test_the_result_waits_for_the_runs_evidence_and_never_carries_it_in_the_patc
     (work / "a.txt").write_text("alpha changed remotely\n")
     (work / ".review-evidence").mkdir()
     (work / ".review-evidence" / "log.txt").write_text("only on the host")
-    ref = {**_remote_ref(), "remote_root": str(host.remote_root)}
+    ref = {**_remote_ref(), "remote_root": str(host.remote_root.parent)}
     entry = SimpleNamespace(execution_root=str(copy), invocation_id="inv-evidence")
     real = remote_workspace._return_evidence
     monkeypatch.setattr(remote_workspace, "_return_evidence",
@@ -1834,8 +1944,8 @@ def test_the_result_waits_for_the_runs_evidence_and_never_carries_it_in_the_patc
     with monkeypatch.context() as old_python:  # before 3.10.12 tarfile has no safe filter: nothing is extracted
         old_python.delattr(tarfile, "data_filter")
         unsafe = remote_workspace.mirror_result(entry, ref, tmp_path / "cap")
-    assert unsafe["state"] == "evidence_unread" and unsafe["evidence"] == {
-        "state": "unsupported", "code": "tar_data_filter_unavailable"}
+    assert unsafe["state"] == "evidence_unread" and unsafe["evidence"]["state"] == "unsupported"
+    assert unsafe["evidence"]["code"] == "tar_data_filter_unavailable" and unsafe["evidence"]["returned"] == []
     assert (copy / "a.txt").read_text() == "alpha\n" and not (copy / ".review-evidence").exists()
     assert len([call for call in host.ssh_calls() if "tar -cf" in " ".join(call["command"])]) == uploads
     done = remote_workspace.mirror_result(entry, ref, tmp_path / "cap")
@@ -1877,7 +1987,7 @@ def test_returned_evidence_stays_in_its_folder_across_returns_and_a_link_is_neve
     (evidence / "report.md").write_text("what I found")
     (evidence / "a").symlink_to("../.git")
     (evidence / "latest").symlink_to("report.md")
-    ref = {**_remote_ref(), "remote_root": str(host.remote_root)}
+    ref = {**_remote_ref(), "remote_root": str(host.remote_root.parent)}
     entry = SimpleNamespace(execution_root=str(copy), invocation_id="inv-links")
     first = remote_workspace.mirror_result(entry, ref, tmp_path / "capture-1")
     assert first["state"] == "no_changes" and first["evidence"]["state"] == "returned", first
@@ -1984,7 +2094,8 @@ def test_a_continuation_in_the_same_copy_brings_its_remote_predecessors_work_hom
                                                                           "code": "remote_ssh_timeout"})
     started, refusal = claim()  # the negative control: a definite no-run, nothing recorded or sent
     assert not started and refusal["reason"] == "continuation_remote_result_unread", refusal
-    assert refusal["remote_result"] == {"state": "evidence_unread"} and "Nothing was started" in refusal["detail"]
+    assert refusal["remote_result"] == {"state": "evidence_unread", "code": "remote_ssh_timeout"} and (
+        "Nothing was started" in refusal["detail"])
     assert not [row for row in custody.pending_invocations(data) if row["invocation_id"] == "inv-2"]
     prior = current.run(data, first)
     assert capture_required(prior) and not prior.patch_captured and not prior.superseded_by
@@ -2047,7 +2158,7 @@ def test_a_superseded_run_whose_result_never_came_home_keeps_its_host_copy_and_o
 
     data = tmp_path / "custody"
     data.mkdir()
-    ref = {**_remote_ref(), "remote_root": str(host.remote_root)}
+    ref = {**_remote_ref(), "remote_root": str(host.remote_root.parent)}
     for key in ("inv-a", "inv-b"):
         (host.remote_root / key / "work").mkdir(parents=True)
     (host.remote_root / "inv-a" / "work" / "only-on-host.txt").write_text("never brought home\n")
@@ -2108,7 +2219,7 @@ def test_a_host_copy_is_retired_only_when_its_runs_retention_ends(host, tmp_path
 
     data = tmp_path / "custody"
     data.mkdir()
-    ref = {**_remote_ref(), "remote_root": str(host.remote_root)}
+    ref = {**_remote_ref(), "remote_root": str(host.remote_root.parent)}
     folder = host.remote_root / "inv-keep"
     (folder / "work").mkdir(parents=True)
     (folder / "inputs").mkdir()
@@ -2201,8 +2312,8 @@ def test_imported_remote_documents_are_released_only_through_their_recorded_engi
 def test_bytes_that_change_on_the_way_under_the_same_name_are_refused_before_the_post(host, tmp_path, monkeypatch,
                                                                                       change):
     """The negative control of the baseline check: the host receives the same paths, but one file's content, mode
-    or link target is not what was hashed here. The host commits nothing and nothing is POSTed; the same key, sent
-    the real bytes, then proves its baseline (paths, modes and blobs) and starts."""
+    or link target is not what was hashed here. The host commits nothing and nothing is POSTed. A fresh start with
+    the real bytes then proves its baseline (paths, modes and blobs)."""
     import shutil
 
     copy = _local_copy(tmp_path)
@@ -2231,10 +2342,10 @@ def test_bytes_that_change_on_the_way_under_the_same_name_are_refused_before_the
         assert not [call for call in host.state["calls"] if call["path"] == "/v2/runs" and call.get("key") == key]
         assert not (host.remote_root / key / remote_workspace.STAGED_MARKER).exists()
         monkeypatch.setattr(remote_workspace, "_tar_feed", real)
-        client.start_run(request, idempotency_key=key)
+        client.start_run(request, idempotency_key=key + "-fixed")
     finally:
         client.close()
-    work = host.remote_root / key / "work"
+    work = host.remote_root / (key + "-fixed") / "work"
     expected = remote_workspace._expected_index(copy, remote_workspace._selected_files(copy, git=True)[0], git=True)
     assert subprocess.run(["git", "-C", str(work), "ls-files", "-s", "-z"], capture_output=True).stdout == expected
     assert b"120000 " in expected and (work / "link").is_symlink()  # the link travelled as a link, mode and target
@@ -2260,7 +2371,7 @@ def test_declared_inputs_and_references_travel_whole_and_owner_words_stay_byte_f
                "instructions": f"Inputs: {outside / 'bundle'}. Governance: {design}.",
                "scope": {"kind": "project", "root": str(copy)},
                "_host_inputs": [{"path": str(outside / "scan.bin"), "kind": "input"},
-                                {"path": str(outside / "bundle"), "kind": "input"},
+                                {"path": str(outside / "bundle"), "kind": "input", "type": "dir"},
                                 {"path": str(design), "kind": "reference"}]}
     key = f"inv-sources-{mode}"
     client = remote_engines.gateway("vps")
@@ -2318,7 +2429,7 @@ def test_inputs_are_proven_on_the_host_and_a_reused_copy_must_be_the_one_selecte
     (folder_input / "empty").mkdir()
     request = {"prompt": "p", "instructions": "i", "scope": {"kind": "project", "root": str(copy)},
                "harnesses": ["codex"], "primaryHarness": "codex",
-               "_host_inputs": [{"path": str(folder_input), "kind": "input"}]}
+               "_host_inputs": [{"path": str(folder_input), "kind": "input", "type": "dir"}]}
 
     def start(key, body=request):
         client = remote_engines.gateway("vps")
@@ -2362,8 +2473,19 @@ def test_inputs_are_proven_on_the_host_and_a_reused_copy_must_be_the_one_selecte
     assert escape.value.code == "remote_input_link_outside" and escape.value.unsent
     assert not (host.remote_root / "inv-escape").exists()
     (folder_input / "escape").unlink()
-    # the same invocation staged again from other files: the copy on the host is not reused
-    start("inv-identity")
+    # the same invocation staged again from other files (its first attempt died before its POST): the copy on the
+    # host is not reused
+    real_phase = remote_engines.RemoteEngineGateway._record_phase
+
+    def died_before_post(self, invocation_id, phase):
+        if phase == "posting":
+            raise SystemExit("the process ended before its POST")
+        return real_phase(self, invocation_id, phase)
+
+    monkeypatch.setattr(remote_engines.RemoteEngineGateway, "_record_phase", died_before_post)
+    with pytest.raises(SystemExit):
+        start("inv-identity")
+    monkeypatch.setattr(remote_engines.RemoteEngineGateway, "_record_phase", real_phase)
     (copy / "a.txt").write_text("changed locally\n")
     with pytest.raises(ClaudexorUnavailable) as changed:
         start("inv-identity")
@@ -2409,3 +2531,13 @@ def test_a_review_panels_owed_start_is_never_re_sent_by_its_rejoin(host, tmp_pat
     with pytest.raises(ClaudexorUnavailable) as refused:
         domain.seat_gateway({**record, "ledger_root": str(data)}, str(tmp_path), "vps")
     assert refused.value.code == "remote_stop_owed" and not _posts(host)
+
+
+def test_an_open_invocations_own_facts_are_named_by_the_custody_vocabulary():
+    """``delegate_pending.OPEN_FACT_TYPES`` spells the custody rows an open invocation keeps as its own facts; the
+    facade's names stay the one vocabulary (the pending module cannot import the facade at load)."""
+    from ouroboros import delegate_custody as custody
+    from ouroboros import delegate_pending
+
+    assert set(delegate_pending.OPEN_FACT_TYPES) == {custody.CONTAINMENT_FAULT, custody.CONTAINMENT_RESOLVED,
+                                                    custody.REMOTE_START_PHASE}

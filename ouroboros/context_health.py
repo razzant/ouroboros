@@ -20,7 +20,7 @@ from collections import Counter
 from typing import Any, Dict, List, Mapping, Optional
 
 from ouroboros.jsonl_tail import cached_tail_objects
-from ouroboros.utils import read_json_dict, read_text
+from ouroboros.utils import read_text
 from ouroboros.store import StoreError
 from ouroboros.context_timing import timed_section
 
@@ -418,7 +418,7 @@ def _own_run_outcome_lines(custody_root: Any, custody_state: Any, task_id: str,
     if not task_id or not attempt_key or custody_state is None:
         return []
     from ouroboros.delegate_custody import TERMINAL_STATES, settled_output_unread
-    from ouroboros.delegate_output import staged_output_address
+    from ouroboros.delegate_output import recorded_engine_locator, staged_output_address
 
     runs = sorted((run for run in custody_state.values()
                    if run.task_id == task_id and run.settled and not run.review_owned
@@ -427,7 +427,7 @@ def _own_run_outcome_lines(custody_root: Any, custody_state: Any, task_id: str,
                   key=lambda run: (run.settled_at, run.run_id), reverse=True)
     lines = []
     for run in runs[:_OWN_RUN_OUTCOME_LINES]:
-        locator = run.engine_locator or {}
+        locator = recorded_engine_locator(run) or {}
         primary = locator.get("primary_output") if isinstance(locator.get("primary_output"), dict) else {}
         engine = [f"run folder {locator['run_dir']}"] if locator.get("run_dir") else []
         if primary:
@@ -541,20 +541,6 @@ def build_health_invariants(env: Any, task_id: str = "", active_root: str = "",
             checks.append(f"CRITICAL: VERSION DESYNC — VERSION={ver_file}, {', '.join(desync_parts)}")
     except Exception:
         pass
-
-    # The drift check saved its own like-for-like pair and baseline (supervisor.state._apply_openrouter_ground_truth):
-    # the line says the two changes since that baseline, the ones its percentage compares (as /status prints them),
-    # with no usage-store read on a context build.
-    state_data = read_json_dict(env.drive_path("state/state.json")) or {}
-    if state_data.get("budget_drift_alert"):
-        try:
-            ledger = state_data.get("openrouter_checked_ledger_settled_usd", state_data.get("openrouter_ledger_settled_usd"))
-            ledger_since = float(ledger) - float(state_data["session_openrouter_settled_snapshot"])
-            key_since = float(state_data["openrouter_total_usd"]) - float(state_data["session_total_snapshot"])
-            checks.append(f"WARNING: BUDGET DRIFT {float(state_data['budget_drift_pct']):.1f}% — since its baseline the "
-                          f"ledger counted ${ledger_since:.2f} of OpenRouter spend, the key's usage grew ${key_since:.2f}")
-        except (KeyError, TypeError, ValueError):
-            checks.append("WARNING: BUDGET DRIFT — the saved drift figures are unreadable (state/state.json)")
 
     checks.extend(_self_update_lines(env))
 

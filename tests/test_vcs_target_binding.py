@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import functools
 import pathlib
 import subprocess
 
 import pytest
+
+from tests._workspace_git import commit, git_repository, world_git
+from tests._worlds import clone_repository, world
 
 
 def _git(repo: pathlib.Path, *args: str) -> str:
@@ -12,16 +16,20 @@ def _git(repo: pathlib.Path, *args: str) -> str:
     ).strip()
 
 
-def _repo(path: pathlib.Path, marker: str) -> pathlib.Path:
-    path.mkdir()
-    subprocess.run(["git", "init", "-q"], cwd=path, check=True)
-    _git(path, "config", "user.email", "test@example.com")
-    _git(path, "config", "user.name", "Test")
+def _lay_repo(folder: pathlib.Path, marker: str) -> None:
+    path = git_repository(folder / "repo", unborn=True)
+    world_git(path, "config", "user.email", "test@example.com")
+    world_git(path, "config", "user.name", "Test")
     (path / "BIBLE.md").write_text(f"{marker} base\n", encoding="utf-8")
     (path / f"{marker}.txt").write_text("base\n", encoding="utf-8")
-    _git(path, "add", ".")
-    _git(path, "commit", "-qm", "base")
-    return path
+    world_git(path, "add", ".")
+    world_git(path, "commit", "-qm", "base")
+
+
+def _repo(path: pathlib.Path, marker: str) -> pathlib.Path:
+    """One commit "base" of the marker's two files, copied from that marker's world."""
+    template = world(f"vcs-target-binding-{marker}", functools.partial(_lay_repo, marker=marker))
+    return clone_repository(template / "repo", path)
 
 
 def _registry(tmp_path: pathlib.Path):
@@ -232,12 +240,12 @@ def test_review_exempt_revert_keeps_child_authority(tmp_path, monkeypatch, const
 
 
 def test_pull_uses_the_same_selected_binding_as_other_generic_vcs(tmp_path, monkeypatch):
-    from ouroboros.tools import git as git_tools
+    from ouroboros.tools import git_vcs_ops
 
     registry, _ctx, system, project = _registry(tmp_path)
     seen = []
     monkeypatch.setattr(
-        git_tools,
+        git_vcs_ops,
         "_ff_pull",
         lambda repo: seen.append(pathlib.Path(repo)) or "pull simulated",
     )
@@ -248,6 +256,44 @@ def test_pull_uses_the_same_selected_binding_as_other_generic_vcs(tmp_path, monk
     assert seen == [project, system]
     assert f"root=active_workspace; repo={project}" in project_result
     assert f"root=system_repo; repo={system}" in system_result
+
+
+@pytest.mark.parametrize("diverged", [False, True], ids=["fast-forward", "diverged"])
+def test_pull_fetches_and_only_fast_forwards_the_selected_working_copy(tmp_path, monkeypatch, diverged):
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    registry, _ctx, system, working = _registry(tmp_path)
+    origin = _repo(tmp_path / "origin", "project")  # Same immutable base as the working copy.
+    _git(working, "remote", "add", "origin", origin.as_uri())
+    system_sha = _git(system, "rev-parse", "HEAD")
+
+    if diverged:
+        # An ordinary merge could succeed: the two branches edit different files.
+        (working / "local.txt").write_text("local work\n", encoding="utf-8")
+        local_sha = commit(working)
+    (origin / "project.txt").write_text("origin advanced\n", encoding="utf-8")
+    origin_sha = commit(origin)
+    assert subprocess.check_output(
+        ["git", "cat-file", "--batch-check"], cwd=working, input=f"{origin_sha}\n", text=True,
+    ).strip() == f"{origin_sha} missing"
+
+    result = registry.execute("vcs_pull_ff", {})
+
+    assert f"root=active_workspace; repo={working}" in result
+    assert _git(working, "symbolic-ref", "--short", "HEAD") == "master"
+    assert _git(working, "rev-parse", "origin/master") == origin_sha
+    if diverged:
+        assert "PULL_ERROR" in result
+        assert local_sha[:8] in result and origin_sha[:8] in result
+        assert _git(working, "rev-parse", "HEAD") == local_sha
+        assert (working / "local.txt").read_text(encoding="utf-8") == "local work\n"
+        assert (working / "project.txt").read_text(encoding="utf-8") == "base\n"
+        assert _git(working, "status", "--porcelain") == ""
+    else:
+        assert "PULL_ERROR" not in result and origin_sha[:8] in result
+        assert _git(working, "rev-parse", "HEAD") == origin_sha
+        assert (working / "project.txt").read_text(encoding="utf-8") == "origin advanced\n"
+    assert _git(system, "rev-parse", "HEAD") == system_sha
+    assert (system / "BIBLE.md").read_text(encoding="utf-8") == "system base\n"
 
 
 def test_light_mode_uses_selected_vcs_target_and_commit_stays_system_intrinsic(

@@ -1,19 +1,23 @@
 // A work's model on its card (card_model.js; DESIGN "A work's model on its card"): the first fact of the card's meta
 // line in a node of its own, said from the server's published fact (CLIENT_CONTRACT §5), pressable only where the server
-// offers the work's `model` control, amber while the work runs on a fallback, and one POST per act (CLIENT_CONTRACT §5).
-// Fixtures are in the contract's shapes; geometry and the real page are covered by the browser tests.
+// offers the work's `model` control, amber while the work runs on a fallback, with the work's processing tier beside it
+// when that is not Standard, and one POST per act (CLIENT_CONTRACT §5). The control opens the Model sheet the composer
+// opens (model_sheet.js), this work's own words and acts above its field and its tier at its foot. Fixtures are in the
+// contract's shapes; geometry and the real page are covered by the browser tests.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { APPLIED_WORDS, basisWords, causeWords, closeCardModel, leadView, openCardModel, paintCardModel, refusalWords } from '../modules/card_model.js';
+import { APPLIED_WORDS, basisWords, causeWords, closeCardModel, disposeCardModel, followCardCatalogue, leadView, openCardModel, paintCardModel, refusalWords } from '../modules/card_model.js';
+import { GENERIC_HARNESS_MARK, HARNESS_MARKS } from '../modules/harness_presentation.js';
 import { createModelCatalogStore } from '../modules/model_catalog_store.js';
 import { applyCardWorkViews, emptyWorkState, reconcileWorkState } from '../modules/work_status.js';
-import { stubDocument } from './composer_controls_fixture.js';
+import { modelSheetOutline, modelSheetRows, stubDocument } from './composer_controls_fixture.js';
 
 const ASTRA = 'claudexor::codex=gpt-6-astra';
 const OPUS = 'anthropic::claude-opus-5.5';
 const GLM = 'z-ai/glm-5.3';
 const route = (model, local = false) => ({ model, use_local: local });
 const lead = (model, basis, extra = {}) => ({ ...route(model), basis, ...extra });
+const STANDARD = { main: '', default: 'standard' };
 const CATALOG = {
     model_sources: [{ id: 'codex', label: 'Codex', credentialHarness: 'codex' }],
     items: [{ provider_id: 'claudexor', provider: 'Codex', source_id: 'codex', id: 'gpt-6-astra', name: 'gpt-6-astra',
@@ -24,7 +28,7 @@ const CATALOG = {
 const flush = async () => { for (let i = 0; i < 4; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
 
 /* One card's meta line as chat_activity.js leaves it, with everything the fact's acts reach injected. */
-function card({ recents = [route(GLM)], answer = null } = {}) {
+function card({ recents = [route(GLM)], pins = [], answer = null, catalog = CATALOG, settings = {}, processing = null, follow = true } = {}) {
     const doc = stubDocument();
     doc.body = doc.createElement('body');
     const meta = doc.createElement('div');
@@ -35,13 +39,33 @@ function card({ recents = [route(GLM)], answer = null } = {}) {
     tools.textContent = '3 tool calls';
     meta.append(tools);
     const record = { groupId: 't1', metaEl: meta };
+    // The room's own live record map (chat.js): a repaint on a store notify is the room's, over the cards it holds.
+    const records = new Map([['t1', record]]);
     const calls = [];
     const ids = [];  // each act's request id, in order
     const toasts = [];
     const rerenders = [];
     const reply = { value: answer };
-    const store = createModelCatalogStore({ readCatalog: async () => CATALOG,
-        readPreferences: async () => ({ model_recents: recents }), readSettings: async () => ({ _meta: { connections: [] } }) });
+    const pinned = { routes: pins, writes: [] };
+    // `reads`: the settings documents read, the catalog reads, and the key models whose own endpoints were asked
+    // for (`processing` answers them by routed value; without it that read fails, as offline).
+    const reads = { catalog: 0, settings: 0, processing: [] };
+    const store = createModelCatalogStore({ readCatalog: async () => { reads.catalog += 1; return catalog; },
+        readPreferences: async () => ({ model_recents: recents, model_pins: pinned.routes }),
+        readSettings: async () => {
+            reads.settings += 1;
+            if (settings instanceof Error) throw settings;
+            return { OUROBOROS_MODEL: ASTRA, USE_LOCAL_MAIN: 'false',
+                _meta: { connections: [{ id: 'openrouter', enabled: true, configured: true }] }, ...settings };
+        },
+        readProcessing: async (value) => { reads.processing.push(value); if (!processing) throw new Error('not read'); return processing(value); },
+        savePreferences: async (body) => {
+            pinned.writes.push(body);
+            const { pin = [], unpin = [] } = body.model_pins;
+            pinned.routes = [...pinned.routes.filter((seen) => !unpin.some((gone) => gone.model === seen.model)), ...pin];
+            return { model_pins: pinned.routes };
+        } });
+    const unfollow = follow ? followCardCatalogue({ store, records, viewport: (write) => write() }) : () => {};
     const deps = {
         store, coarse: () => false, place: () => ({ reposition() {}, destroy() {} }),
         toast: (message, tone) => toasts.push([message, tone]),
@@ -52,7 +76,10 @@ function card({ recents = [route(GLM)], answer = null } = {}) {
             assert.ok(requestId, 'every act carries a request id');
             const said = await reply.value;
             if (said instanceof Error) throw said;
-            return said || { ok: true, task_id: taskId, applied: 'next_step', lead: lead(act.model || ASTRA, act.action === 'follow' ? 'main' : 'owner') };
+            if (said) return said;
+            // The endpoint's own answers: a tier act's is the work's tier, every other act's its new fact.
+            return act.action === 'processing' ? { ok: true, task_id: taskId, applied: 'next_step', processing: { choice: act.processing, source: 'owner' } }
+                : { ok: true, task_id: taskId, applied: 'next_step', lead: lead(act.model || ASTRA, act.action === 'follow' ? 'main' : 'owner') };
         },
     };
     const paint = (view) => paintCardModel(record, view && { target: 't1', main: route(ASTRA), since: '', queued: false, ...view }, deps);
@@ -64,7 +91,7 @@ function card({ recents = [route(GLM)], answer = null } = {}) {
         if (node.hidden) return '';
         return (name === 'name' ? node.children.map((child) => child.textContent).join('') : node.querySelector('.card-model-words').textContent).replaceAll('\u00a0', ' ');
     };
-    const popup = () => doc.body.children.find((node) => node.classList.contains('card-model-pop')) || null;
+    const popup = () => doc.body.children.find((node) => node.classList.contains('model-sheet')) || null;
     const fire = (node, type, event) => Promise.all((node.listeners.get(type) || []).map((fn) => fn(event)));
     const acts = () => popup().querySelector('.card-model-acts').children
         .map((node) => [node.dataset.act, node.children[0].textContent, node.children[1].textContent]);
@@ -72,20 +99,40 @@ function card({ recents = [route(GLM)], answer = null } = {}) {
         const box = popup().querySelector('.card-model-acts');
         return fire(box, 'click', { target: { closest: () => box.children.find((node) => node.dataset.act === name) } });
     };
-    const list = () => popup().querySelector('.card-model-list');
-    const rows = () => [...list().innerHTML.matchAll(/<div class="chat-model-row[^"]*" role="option" data-row="([^"]*)" aria-selected="(true|false)">(.*?)<\/div>/g)]
-        .map(([, key, selected, inner]) => ({ key, selected: selected === 'true',
-            text: inner.replace(/<svg.*?<\/svg>/g, '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim() }));
-    const take = (key) => fire(list(), 'click', { target: { closest: () => list().querySelectorAll('.chat-model-row').find((node) => node.dataset.row === key) } });
-    return { doc, meta, record, tools, calls, ids, toasts, rerenders, reply, store, paint, part, fact, said, popup, acts, pressAct, list, rows, take, fire };
+    const list = () => popup().querySelector('.model-sheet-list');
+    const rows = () => modelSheetRows(list().innerHTML);
+    const rowNode = (key) => list().querySelectorAll('.chat-model-row').find((node) => node.dataset.row === key);
+    // A press on a row's first cell, and one on its Pin (the list asks the press's target what it is in).
+    const take = (key) => fire(list(), 'click', { target: { closest: (selector) => (selector === '.chat-model-row' ? rowNode(key) : null) } });
+    const pin = (key) => fire(list(), 'click', { stopPropagation() {}, target: { closest: (selector) => (selector === '.chat-model-row' ? rowNode(key)
+        : selector === '.chat-model-pin' ? list().querySelectorAll('.chat-model-pin').find((node) => node.dataset.pin === key) : null) } });
+    // The tier strip at the sheet's foot: a press on a tier ('' is Default), and the strip as it is painted.
+    const strip = () => popup().querySelector('.model-tier');
+    const segs = () => strip().querySelectorAll('.model-tier-seg');
+    const chooseTier = (tier) => fire(strip(), 'click', { target: { closest: (selector) => (selector !== '[data-tier]' ? null
+        : tier === '' ? strip().querySelector('.model-tier-default') : segs().find((seg) => seg.dataset.tier === tier)) } });
+    const tierView = () => ({
+        checked: segs().filter((seg) => seg.getAttribute('aria-checked') === 'true').map((seg) => seg.dataset.tier),
+        ring: segs().filter((seg) => seg.dataset.resolved === 'true').map((seg) => seg.dataset.tier),
+        busy: segs().every((seg) => seg.getAttribute('aria-disabled') === 'true'),
+        reset: !strip().querySelector('.model-tier-default').hidden,
+        scope: strip().querySelector('.model-tier-scope').textContent,
+        means: strip().querySelector('.model-tier-means').textContent,
+    });
+    return { doc, meta, record, records, unfollow, tools, calls, ids, toasts, rerenders, reply, store, pinned, reads, paint, part, fact, said, popup, acts, pressAct, list,
+        rows, outline: () => modelSheetOutline(list().innerHTML), take, pin, chooseTier, tierView, fire };
 }
 
 test('the words of a fact follow its basis; a follower says nothing beside its model', () => {
     const words = (basis, extra) => leadView(lead(GLM, basis, extra)).why;
     assert.equal(words('main'), '');
     assert.equal(words('room'), 'this room\'s model');
+    // A room's model nobody chose there (a new room copies the Main chat's) is told apart from a choice made in it.
+    assert.equal(words('room', { copied: true }), 'copied from Main');
+    assert.equal(words('owner', { copied: true }), words('owner'), 'only a room\'s model is a copy');
     assert.equal(words('owner'), 'you chose it');
     assert.equal(words('owner_words'), 'you asked for it');
+    assert.equal(words('owner_press'), 'you pressed this option');
     assert.equal(words('mind'), 'Ouroboros switched to it');
     assert.equal(words('light'), 'follows Light', 'any other basis is the role the work follows');
     assert.equal(words('circle'), 'its circle\'s model');
@@ -133,7 +180,7 @@ test('a wait-card move names its unchanged primary in ordinary ink, with no infe
     assert.equal(c.popup().querySelector('.card-model-pop-words').textContent,
         'Model for this work · you chose it · left Main (gpt-6-astra)');
     assert.deepEqual(c.acts(), []);
-    assert.equal(c.rows()[0].text, 'gpt-6-astra Main this work will follow Main');
+    assert.deepEqual([c.rows()[0].key, c.rows()[0].name, c.rows()[0].facts], ['main', 'Main', 'this work will follow Main']);
     c.paint({ lead: { ...moved, pending: route(GLM) } });
     assert.equal(c.said('pending'), '→ glm-5.3 at the next step', 'a published pending route is still shown');
     assert.equal(c.said('why'), 'you chose it · left Main (gpt-6-astra)', 'a different pending route does not hide the primary left');
@@ -235,6 +282,159 @@ test('the fact is the first node of the line and a repaint of the line never tou
     assert.equal(c.part().querySelector('.chat-live-meta-sep').hidden, true, 'none when the fact stands alone');
 });
 
+test('a subscription source wears a program mark before any catalog read, and a late descriptor repaints the mounted card', async () => {
+    const c = card();
+    const mark = () => c.part().querySelector('.card-model-mark').innerHTML;
+    c.paint({ lead: lead(ASTRA, 'main') });
+    // Cold start: the source's id is Codex's own key, so the program's glyph stands before any read answers.
+    assert.equal(c.reads.catalog, 1, 'the fact asks for the store\'s one first read');
+    assert.ok(mark().includes(HARNESS_MARKS.codex.path), 'Codex wears its own glyph, never a letter');
+    await flush();  // the read the paint asked for settles before its descriptor is replaced
+    // A late descriptor whose harness binding is explicitly empty repaints to the neutral mark.
+    c.store.adopt({ ...CATALOG, model_sources: [{ id: 'codex', label: 'Codex Work', credentialHarness: '' }] });
+    await flush();
+    assert.ok(mark().includes(GENERIC_HARNESS_MARK.path), 'the record wins: the generic mark, never an invented logo');
+    assert.equal(c.said('name'), 'Codex Work · gpt-6-astra');
+    assert.equal(c.reads.catalog, 1, 'a repaint starts no second read');
+    // The descriptor naming the program again repaints back.
+    c.store.adopt(CATALOG);
+    await flush();
+    assert.ok(mark().includes(HARNESS_MARKS.codex.path), 'the descriptor names the program again');
+    assert.equal(c.said('name'), 'Codex · gpt-6-astra');
+    assert.equal(c.reads.catalog, 1);
+});
+
+test('a truly unknown subscription source wears the generic mark beside its own name, and a descriptor overrides it', async () => {
+    const c = card();
+    const mark = () => c.part().querySelector('.card-model-mark').innerHTML;
+    c.paint({ lead: lead('claudexor::claude-code=claude-opus-5.5', 'main') });
+    // claude-code is no HARNESS_MARKS key: the neutral mark beside its own name, never a letter or a guess.
+    assert.ok(mark().includes(GENERIC_HARNESS_MARK.path), 'a source no key names keeps the neutral mark');
+    assert.equal(c.said('name'), 'claude-code · claude-opus-5.5');
+    await flush();  // the read the paint asked for settles before its descriptor is replaced
+    c.store.adopt({ ...CATALOG, model_sources: [{ id: 'claude-code', label: 'Claude Code', credentialHarness: 'claude' }] });
+    await flush();
+    assert.ok(mark().includes(HARNESS_MARKS.claude.path), 'the descriptor\'s program takes over the mark');
+    assert.equal(c.said('name'), 'Claude Code · claude-opus-5.5');
+});
+
+test('the room\'s catalogue follow repaints its mounted subscription cards through the viewport seam, and teardown releases it', async () => {
+    // Only the instrumented room listener below subscribes to `store`, so teardown cannot be masked by a second one.
+    const c = card({ follow: false });
+    const record2 = { groupId: 't2', metaEl: c.doc.createElement('div') };
+    c.records.set('t2', record2);
+    let subscribes = 0;
+    let unsubscribes = 0;
+    const origSubscribe = c.store.subscribe.bind(c.store);
+    c.store.subscribe = (fn) => {
+        subscribes += 1;
+        const off = origSubscribe(fn);
+        return () => { unsubscribes += 1; off(); };
+    };
+    // The room's one follow over its own record map; each pass into the viewport seam counts here.
+    const seams = [];
+    // A name's real words are its own three spans, joined. A parent's stub textContent is empty whatever the card
+    // says, so it could never show a repaint or its absence.
+    const nameOf = (node) => node.children.map((span) => span.textContent).join('').replaceAll('\u00a0', ' ');
+    const unfollow = followCardCatalogue({ store: c.store, records: c.records, viewport: (write) => { seams.push(1); return write(); } });
+    assert.equal(subscribes, 1, 'one subscription for the room, whatever it holds');
+    c.paint({ lead: lead(ASTRA, 'main') });
+    paintCardModel(record2, { target: 't2', main: route(ASTRA), lead: lead('claudexor::claude-code=claude-opus-5.5', 'main') },
+        { store: c.store, coarse: () => false, place: () => ({ reposition() {}, destroy() {} }), toast() {}, rerender() {}, act: async () => ({}) });
+    await flush();
+    // The follow repaints only subscription cards; a plain API card is not its pass.
+    seams.length = 0;
+    c.store.adopt({ ...CATALOG, model_sources: [{ id: 'claude-code', label: 'Claude Code', credentialHarness: 'claude' }] });
+    await flush();
+    assert.ok(seams.length >= 1, 'a new catalogue repaints through the room\'s seam');
+    assert.ok(c.part().querySelector('.card-model-mark').innerHTML.includes(HARNESS_MARKS.codex.path));
+    assert.ok(record2.cardModel.part.querySelector('.card-model-mark').innerHTML.includes(HARNESS_MARKS.claude.path));
+    // An announce that brings no new catalogue is no reason to touch the room: a tier press or a pin enters the
+    // seam no time, and one new catalogue enters it once.
+    seams.length = 0;
+    c.store.adoptTiers({ main: 'fast', default: 'standard' });
+    await c.store.setPinned(route(GLM), true);
+    await flush();
+    assert.equal(seams.length, 0, 'a tier or pin announce repaints no card: the seam is not entered');
+    c.store.adopt({ ...CATALOG, model_sources: [{ id: 'codex', label: 'Codex II', credentialHarness: 'codex' },
+        { id: 'claude-code', label: 'Claude Code', credentialHarness: 'claude' }] });
+    await flush();
+    assert.equal(seams.length, 1, 'one new catalogue, one pass through the room\'s seam');
+    // A card the room let go is not repainted; its disposal needs no rerender of the dying card. The words of both
+    // cards are read from their own spans: the catalogue now names the released card's source by another label,
+    // which the held card took and the released one never saw.
+    const rerendersBefore = c.rerenders.length;
+    const goneName = c.record.cardModel.name;
+    const goneSaid = nameOf(goneName);
+    assert.equal(disposeCardModel(c.record), true);
+    assert.equal(c.rerenders.length, rerendersBefore, 'teardown does not rerender the dying card');
+    c.records.delete('t1');
+    c.store.adopt({ ...CATALOG, model_sources: [{ id: 'codex', label: 'Codex Later', credentialHarness: 'codex' },
+        { id: 'claude-code', label: 'CC Later', credentialHarness: 'claude' }] });
+    await flush();
+    assert.equal(nameOf(record2.cardModel.name), 'CC Later · claude-opus-5.5', 'the card the room holds follows the rename');
+    assert.equal(goneSaid, 'Codex II · gpt-6-astra', 'before it went, the released card carried the words it was given');
+    assert.equal(nameOf(goneName), goneSaid, 'a disposed card is not the room\'s anymore: the rename left its words alone');
+    // The disposer ends the room's subscription: a store change repaints nothing after it,
+    // and any card still held keeps the label and mark it already drew.
+    seams.length = 0;
+    unfollow();
+    assert.equal(unsubscribes, 1, 'the room\'s teardown unsubscribes its one follow');
+    c.store.adopt({ ...CATALOG, model_sources: [{ id: 'claude-code', label: 'CC After Teardown', credentialHarness: '' }] });
+    await flush();
+    assert.equal(seams.length, 0, 'no repaint pass after the room\'s disposer');
+    assert.equal(nameOf(record2.cardModel.name), 'CC Later · claude-opus-5.5', 'a held card keeps its label after room teardown');
+    assert.ok(record2.cardModel.part.querySelector('.card-model-mark').innerHTML.includes(HARNESS_MARKS.claude.path),
+        'a held card keeps its mark after room teardown');
+});
+
+test('a detached card stays the room\'s: a remount or a reveal repaints, and no catalogue read is asked again', async () => {
+    const c = card();
+    c.paint({ lead: lead(ASTRA, 'main') });
+    await flush();
+    assert.equal(c.reads.catalog, 1);
+    const node = c.fact();
+    // A reveal detaches the DOM only: the record stays on the room\'s map and repaints when the catalogue changes.
+    c.record.root = { isConnected: false };
+    c.store.adopt({ ...CATALOG, model_sources: [{ id: 'codex', label: 'Codex Detached', credentialHarness: '' }] });
+    await flush();
+    assert.ok(c.part().querySelector('.card-model-mark').innerHTML.includes(GENERIC_HARNESS_MARK.path),
+        'a detached card is repainted like any other: the room decides what is live, not isConnected');
+    assert.equal(c.said('name'), 'Codex Detached · gpt-6-astra');
+    assert.equal(c.fact(), node, 'the same nodes: the repaint never re-created the fact');
+    assert.equal(c.reads.catalog, 1, 'a repaint asks for no read');
+});
+
+test('a catalogue repaint brings no tiers back: a Main tier press stands after the store announces it', async () => {
+    const c = card();
+    c.paint({ lead: lead(ASTRA, 'main'), tiers: { main: '', default: 'standard' } });
+    await flush();
+    c.store.adoptTiers({ main: 'fast', default: 'standard' });  // the owner's Main tier press (composer_model.js)
+    await flush();
+    assert.deepEqual(c.store.tiers(), { main: 'fast', default: 'standard' }, 'the pressed tier stays after the store announces it');
+});
+
+test('two mounted cards that remember different tiers and one catalog change: the adoptions stop', async () => {
+    const d = card();
+    let adopts = 0;
+    const adopt = d.store.adoptTiers;
+    d.store.adoptTiers = (tiers) => { adopts += 1; if (adopts <= 50) adopt(tiers); };
+    d.paint({ lead: lead(ASTRA, 'main'), tiers: { main: '', default: 'standard' } });
+    await flush();
+    paintCardModel(card().record, { lead: lead(ASTRA, 'main'), target: 't2', main: route(ASTRA), tiers: { main: 'fast', default: 'standard' } },
+        { store: d.store, coarse: () => false, place: () => ({ reposition() {}, destroy() {} }), toast() {}, rerender() {}, act: async () => ({}) });
+    await flush();
+    assert.equal(adopts, 2, 'each body that arrives adopts its tiers once; repaints adopt none, so the chain ends');
+});
+
+test('a new view from the server adopts its tiers, also on a card that already holds one', () => {
+    const c = card();
+    c.paint({ lead: lead(ASTRA, 'main'), tiers: { main: '', default: 'standard' } });
+    assert.deepEqual(c.store.tiers(), { main: '', default: 'standard' });
+    c.paint({ lead: lead(ASTRA, 'main'), tiers: { main: 'fast', default: 'standard' } });
+    assert.deepEqual(c.store.tiers(), { main: 'fast', default: 'standard' }, 'a body naming new tiers is adopted');
+});
+
 test('the meta separator stays with the last visible model fact across repaints', () => {
     const c = card();
     const separator = () => c.part().querySelector('.chat-live-meta-sep');
@@ -295,19 +495,23 @@ test('a work whose fact is gone gets back the line it had', () => {
     assert.equal(c.rerenders.length, 2);
 });
 
-test('the popover is the capsule\'s list; its Main row is the one way to follow Main and says so', async () => {
+test('the sheet is the composer\'s Model sheet; its Main row is the one way to follow Main and says so', async () => {
     const c = card();
     c.paint({ lead: lead(GLM, 'owner') });
     c.fact().click();
     await flush();
     assert.equal(c.fact().getAttribute('aria-expanded'), 'true');
+    assert.deepEqual([c.popup().getAttribute('role'), c.popup().getAttribute('aria-label'), c.popup().parentNode === c.doc.body],
+        ['dialog', 'Model for this work', true]);
+    assert.deepEqual(c.popup().children.map((node) => node.className), ['card-model-head', 'chat-model-search', 'model-sheet-list', 'model-tier'],
+        'this work\'s own words and acts above the field, its tier at the foot');
     assert.equal(c.popup().querySelector('.card-model-pop-words').textContent, 'Model for this work · you chose it');
     assert.deepEqual(c.acts(), [], 'no separate action: the list\'s Main row is the way');
     assert.equal(c.popup().querySelector('.card-model-acts').hidden, true);
-    assert.deepEqual(c.rows().slice(0, 2).map((row) => [row.key, row.selected]), [[`route|${ASTRA}`, false], [`route|${GLM}`, true]]);
-    assert.equal(c.rows()[0].text, 'gpt-6-astra Main this work will follow Main');
-    assert.match(c.rows()[1].text, /OpenRouter · paid by key$/, 'any other row keeps its route\'s facts');
-    assert.match(c.list().innerHTML, new RegExp(APPLIED_WORDS.next_step.replace(/[.;]/g, '\\$&')));
+    assert.deepEqual(c.outline(), ['main', '§ Recent', `route|${GLM} * -pin`, 'sources'], 'the work\'s own model is the chosen row');
+    assert.deepEqual([c.rows()[0].name, c.rows()[0].facts, c.rows()[0].pin], ['Main', 'this work will follow Main', null]);
+    assert.equal(c.rows()[1].facts, 'OpenRouter · paid by key', 'any other row keeps its route\'s facts');
+    assert.equal(c.tierView().scope, 'Default · for this work from its next call and its new subagents without a tier of their own; the running call and started subagents keep theirs');
     assert.ok(c.doc.activeElement === c.popup().querySelector('.chat-model-query'), 'a keyboard types at once');
     c.fact().click();
     assert.equal(c.popup(), null, 'a second press closes it');
@@ -318,17 +522,17 @@ test('the popover is the capsule\'s list; its Main row is the one way to follow 
     await flush();
     assert.deepEqual(c.acts(), []);
     assert.equal(c.popup().querySelector('.card-model-pop-words').textContent, 'Model for this work · follows Main');
-    assert.deepEqual([c.rows()[0].selected, c.rows()[0].text], [true, 'gpt-6-astra Main this work follows Main'], 'Main\'s row is its own');
-    assert.match(c.list().innerHTML, /Applies when it starts\./, 'a queued work says when its change lands');
+    assert.deepEqual([c.rows()[0].selected, c.rows()[0].facts], [true, 'this work follows Main'], 'Main\'s row is its own');
+    assert.equal(c.tierView().scope, 'Default · for this work when it starts, and its new subagents without a tier of their own', 'a queued work says when a change lands');
     // A follower whose next step is another route has not arrived yet: the row still says what a press does.
     c.paint({ lead: lead(GLM, 'main', { pending: route(ASTRA) }) });
-    assert.equal(c.rows()[0].text, 'gpt-6-astra Main this work will follow Main');
+    assert.deepEqual([c.rows()[0].selected, c.rows()[0].facts], [false, 'this work will follow Main']);
     closeCardModel();
     assert.equal(c.popup(), null);
 });
 
 test('a pick sets this work\'s model, Main\'s row follows Main, and the answer says when it applies', async () => {
-    const c = card();
+    const c = card({ recents: [route(GLM), route(ASTRA)] });
     c.paint({ lead: lead(ASTRA, 'main') });
     c.fact().click();
     await flush();
@@ -336,30 +540,108 @@ test('a pick sets this work\'s model, Main\'s row follows Main, and the answer s
     await flush();
     assert.deepEqual(c.calls, [['t1', { action: 'set', model: GLM, use_local: false }]]);
     assert.deepEqual(c.toasts, [[APPLIED_WORDS.next_step, 'ok']]);
-    assert.equal(c.popup(), null, 'the act closes its popover');
+    assert.equal(c.popup(), null, 'the act closes its sheet');
     assert.equal(c.said('name'), 'OpenRouter · glm-5.3', 'the answer\'s own fact stands on the card');
     assert.equal(c.said('why'), 'you chose it');
 
     c.reply.value = { ok: true, task_id: 't1', applied: 'at_start', lead: lead(GLM, 'owner', { pending: route(ASTRA) }) };
     c.fact().click();
     await flush();
-    await c.take(`route|${ASTRA}`);
+    await c.take('main');
     await flush();
-    assert.deepEqual(c.calls[1], ['t1', { action: 'follow' }], 'Main\'s model is Main: the work follows it');
+    assert.deepEqual(c.calls[1], ['t1', { action: 'follow' }], 'Main\'s row: the work follows Main');
     assert.deepEqual(c.toasts[1], [APPLIED_WORDS.at_start, 'ok']);
     assert.equal(c.said('pending'), '→ gpt-6-astra at the next step');
     assert.equal(c.calls.length, 2, 'one write per press');
 
-    // A work that already follows Main: its own row is no act.
+    // Main's model as a row is that model: it becomes this work's own, never a follow of Main.
+    c.reply.value = null;
     c.paint({ lead: lead(ASTRA, 'main') });
     c.fact().click();
     await flush();
     await c.take(`route|${ASTRA}`);
     await flush();
-    assert.deepEqual([c.calls.length, c.popup()], [2, null], 'nothing is sent; the popover closes');
+    assert.deepEqual(c.calls[2], ['t1', { action: 'set', model: ASTRA, use_local: false }]);
+    assert.equal(c.said('why'), 'you chose it');
+
+    // A work that already follows Main: its Main row is no act; a work's own model again is none either.
+    c.paint({ lead: lead(ASTRA, 'main') });
+    c.fact().click();
+    await flush();
+    await c.take('main');
+    await flush();
+    assert.deepEqual([c.calls.length, c.popup()], [3, null], 'nothing is sent; the sheet closes');
+    c.paint({ lead: lead(GLM, 'owner') });
+    c.fact().click();
+    await flush();
+    await c.take(`route|${GLM}`);
+    await flush();
+    assert.deepEqual([c.calls.length, c.popup()], [3, null]);
 });
 
-test('a refusal is said in the popover in the owner\'s words; the fact and the popover stay as they were', async () => {
+test('a pending switch is this work\'s choice in its sheet, and the route still serving cancels it before the next step', async () => {
+    const c = card({ recents: [route(GLM), route(OPUS)] });
+    const title = () => c.popup().querySelector('.card-model-pop-words').textContent;
+    // Model A (GLM) serves the sent call; the owner chose B (Astra), which lands at the next step.
+    c.paint({ lead: lead(GLM, 'owner', { pending: route(ASTRA) }) });
+    c.fact().click();
+    await flush();
+    assert.equal(title(), 'Model for this work · you chose it · → gpt-6-astra at the next step');
+    assert.deepEqual(c.outline().slice(0, 4), ['main', '§ Recent', `route|${GLM} -pin`, `route|${OPUS} -pin`], 'A is no longer the chosen row');
+    assert.equal(c.rows()[0].facts, 'this work will follow Main');
+    c.reply.value = { ok: true, task_id: 't1', applied: 'next_step', lead: lead(GLM, 'owner') };
+    await c.take(`route|${GLM}`);
+    await flush();
+    assert.deepEqual(c.calls, [['t1', { action: 'set', model: GLM, use_local: false }]], 'A again is an act: it cancels B');
+    assert.equal(c.said('pending'), '', 'the card stays on A');
+    // A work that follows Main with a chosen B pending: Main's row is the cancel, B the chosen row.
+    c.paint({ lead: lead(GLM, 'main', { pending: route(OPUS) }) });
+    c.fact().click();
+    await flush();
+    assert.deepEqual([c.rows()[0].selected, c.outline().includes(`route|${OPUS} * -pin`)], [false, true]);
+    c.reply.value = { ok: true, task_id: 't1', applied: 'next_step', lead: lead(GLM, 'main') };
+    await c.take('main');
+    await flush();
+    assert.deepEqual(c.calls[1], ['t1', { action: 'follow' }]);
+    // A work on its own A asked to follow Main (Main is Astra): A cancels that too.
+    c.paint({ lead: lead(GLM, 'owner', { pending: route(ASTRA) }) });
+    c.fact().click();
+    await flush();
+    let answer;
+    c.reply.value = new Promise((resolve) => { answer = resolve; });
+    const press = c.take(`route|${GLM}`);
+    await flush();
+    // A stale answer: the switch landed in a newer body while the press was on its way; the card keeps that body.
+    c.paint({ lead: lead(ASTRA, 'owner') });
+    answer({ ok: true, task_id: 't1', applied: 'next_step', lead: lead(GLM, 'owner') });
+    await press;
+    await flush();
+    assert.deepEqual(c.calls[2], ['t1', { action: 'set', model: GLM, use_local: false }]);
+    assert.equal(c.said('name'), 'Codex · gpt-6-astra', 'the newer body stands, not the stale answer');
+    // A withdrawn control takes the open sheet with it; nothing is sent from it.
+    c.paint({ lead: lead(GLM, 'owner', { pending: route(ASTRA) }) });
+    c.fact().click();
+    await flush();
+    assert.ok(c.popup());
+    c.paint({ lead: lead(GLM, 'owner', { pending: route(ASTRA) }), target: null });
+    assert.equal(c.popup(), null, 'the control went: so did its sheet');
+    assert.equal(c.calls.length, 3);
+});
+
+test('a Pin in a work\'s sheet acts on no work: it pins the model for every sheet and leaves this one open', async () => {
+    const c = card();
+    c.paint({ lead: lead(ASTRA, 'main') });
+    c.fact().click();
+    await flush();
+    await c.pin(`route|${GLM}`);
+    await flush();
+    assert.deepEqual([c.pinned.writes, c.calls, c.toasts], [[{ model_pins: { pin: [route(GLM)] } }], [], []]);
+    assert.ok(c.popup(), 'still open');
+    assert.deepEqual(c.outline(), ['main *', '§ Pinned', `route|${GLM} +pin`, 'sources']);
+    closeCardModel();
+});
+
+test('a refusal is said in the sheet in the owner\'s words; the fact and the sheet stay as they were', async () => {
     const refused = (code, status, message = code.replaceAll('_', ' ')) => Object.assign(new Error(message), { status, body: { error: message, reason_code: code, task_id: 't1' } });
     const c = card({ answer: refused('task_not_live', 404) });
     const status = () => c.popup().querySelector('.card-model-refusal');
@@ -368,7 +650,7 @@ test('a refusal is said in the popover in the owner\'s words; the fact and the p
     c.fact().click();
     await flush();
     assert.equal(status().hidden, true, 'nothing is said before an act is refused');
-    await c.take(`route|${ASTRA}`);
+    await c.take('main');
     await flush();
     assert.deepEqual([words(), status().children[1].hidden], ['This work has already ended.', true], 'a decided refusal offers no retry');
     assert.deepEqual(c.toasts, [], 'said on the card, not beside it');
@@ -377,7 +659,7 @@ test('a refusal is said in the popover in the owner\'s words; the fact and the p
 
     // A 503: the decision is saved; Retry sends the same request id again.
     c.reply.value = refused('model_wake_failed', 503);
-    await c.take(`route|${ASTRA}`);
+    await c.take('main');
     await flush();
     assert.deepEqual([words(), status().children[1].hidden, status().children[1].textContent],
         ['Your choice is saved, but the work could not be told yet.', false, 'Retry']);
@@ -387,7 +669,7 @@ test('a refusal is said in the popover in the owner\'s words; the fact and the p
     assert.deepEqual(c.calls.slice(-2), [['t1', { action: 'follow' }], ['t1', { action: 'follow' }]]);
     assert.equal(c.ids.length, 3);
     assert.ok(c.ids[1] === c.ids[2] && c.ids[0] !== c.ids[1], 'the retry carries the refused request\'s id; another press has its own');
-    assert.equal(c.popup(), null, 'accepted: the popover closes');
+    assert.equal(c.popup(), null, 'accepted: the sheet closes');
     assert.deepEqual(c.toasts.at(-1), [APPLIED_WORDS.next_step, 'ok']);
 });
 
@@ -441,7 +723,7 @@ test('a fallback\'s popover offers Return, Wait and Keep, each its own act', asy
     closeCardModel();
 });
 
-test('an open popover follows its work\'s fact and closes with the control, with Escape or with a press outside', async () => {
+test('an open sheet follows its work\'s fact and closes with the control, with Escape or with a press outside', async () => {
     const c = card();
     c.paint({ lead: lead(GLM, 'owner') });
     c.fact().click();
@@ -449,7 +731,7 @@ test('an open popover follows its work\'s fact and closes with the control, with
     c.paint({ lead: lead(ASTRA, 'main') });
     assert.deepEqual(c.acts(), [], 'the work follows Main now: nothing to return to');
     c.paint({ lead: lead(ASTRA, 'main'), target: '' });
-    assert.equal(c.popup(), null, 'the control is gone: so is its popover');
+    assert.equal(c.popup(), null, 'the control is gone: so is its sheet');
 
     c.paint({ lead: lead(GLM, 'owner') });
     c.fact().click();
@@ -465,11 +747,428 @@ test('an open popover follows its work\'s fact and closes with the control, with
     assert.equal(c.popup(), null, 'a press outside closes it');
     assert.deepEqual([c.doc.count('pointerdown'), c.doc.count('keydown')], [0, 0], 'and takes its listeners with it');
 
-    // Under a finger nothing in the popover holds focus: Escape closes it from the page too.
+    // Under a finger nothing in the sheet holds focus: Escape closes it from the page too.
     c.fact().click();
     await flush();
     c.doc.fire('keydown', { key: 'Escape', target: c.meta, defaultPrevented: false, preventDefault() {}, stopPropagation() {} });
     assert.equal(c.popup(), null);
+});
+
+/* --- the work's processing tier: beside its model on the card, and at the foot of its sheet --- */
+
+test('beside its model the fact names the work\'s tier when it is not Standard, and what its newest call was served as when that differs', () => {
+    const c = card();
+    const tierFact = (view) => { c.paint(view); return c.said('tier'); };
+    assert.equal(tierFact({ lead: lead(ASTRA, 'main'), tiers: { main: 'fast', default: 'standard' } }), 'Fast', 'a follower takes Main\'s tier');
+    assert.equal(c.part().querySelector('.chat-live-meta-sep').parentNode, c.part().querySelector('.card-model-tier'),
+        'the line\'s dot stays with the last fact');
+    assert.equal(tierFact({ lead: lead(GLM, 'owner'), tiers: { main: 'fast', default: 'standard' } }), '', 'its own model runs as a lead on the default tier');
+    assert.equal(c.part().querySelector('.chat-live-meta-sep').parentNode, c.part().querySelector('.card-model-why'));
+    // After the words of why ("you chose it") the tier follows a real separator.
+    assert.equal(tierFact({ lead: lead(GLM, 'owner'), tiers: { main: '', default: 'economy' } }), '· Flex');
+    assert.equal(tierFact({ lead: lead(GLM, 'owner'), processing: { choice: 'fast', source: 'owner' }, tiers: STANDARD }), '· Fast', 'its own tier first');
+    assert.equal(tierFact({ lead: lead(GLM, 'owner'), processing: { choice: 'ultrafast', source: 'owner' }, tiers: STANDARD }), '· Ultrafast');
+    assert.equal(tierFact({ lead: lead(ASTRA, 'main'), processing: { choice: 'standard', source: 'room' }, tiers: { main: 'fast', default: 'fast' } }), '',
+        'an explicit Standard is not named');
+    assert.equal(tierFact({ lead: lead(GLM, 'owner'), processing: { choice: 'fast', last: { requested: 'fast', submitted: 'fast', observed: 'standard' } }, tiers: STANDARD }),
+        '· Fast · Fast asked · served Standard', 'what was served, beside what was chosen');
+    assert.equal(tierFact({ lead: lead(GLM, 'owner'), processing: { choice: '', last: { requested: 'fast', submitted: null, observed: 'unknown',
+        reason: 'processing_not_submitted' } }, tiers: STANDARD }), '· Fast asked · sent with no tier', 'not sent is never called Standard');
+    assert.equal(tierFact({ lead: lead(GLM, 'owner'), processing: { choice: 'ultrafast', source: 'owner', last: { requested: 'ultrafast', submitted: 'ultrafast',
+        submittedNative: 'ultrafast', observed: 'fast', observedNative: ['priority'], reason: 'provider_mode_changed', source: 'provider_response' } }, tiers: STANDARD }),
+    '· Ultrafast · Ultrafast asked · served Fast', 'the provider\'s own change');
+    assert.equal(tierFact({ lead: lead(GLM, 'owner'), processing: { choice: 'ultrafast', source: 'owner', last: { requested: 'ultrafast', submitted: 'ultrafast',
+        observed: 'unknown', observedNative: [], source: 'host_request' } }, tiers: STANDARD }), '· Ultrafast · Ultrafast asked · not confirmed', 'nothing echoed it');
+    assert.equal(tierFact({ lead: lead(GLM, 'owner'), processing: { choice: 'fast', last: { requested: 'fast', submitted: 'fast', observed: 'fast' } }, tiers: STANDARD }),
+        '· Fast', 'served as asked: nothing more');
+    assert.equal(tierFact({ lead: lead(GLM, 'owner') }), '', 'no tier fact and no tiers: nothing');
+    // On a fallback a work still asks the tier of what it left (model_slots.task_processing_preference): Main's, when
+    // it followed Main.
+    const fell = (primary) => lead('moonshotai/kimi-k3', 'fallback', { role: 'fallback:1', primary });
+    assert.equal(tierFact({ lead: fell(lead(ASTRA, 'main')), tiers: { main: 'fast', default: 'standard' } }), '· Fast');
+    assert.equal(c.record.processingDetail, '', 'no receipt yet: Details say nothing of a last call');
+    assert.equal(tierFact({ lead: fell(lead(ASTRA, 'owner')), tiers: { main: 'fast', default: 'standard' } }), '',
+        'a work that left its own model takes the default');
+});
+
+test('a tier press is this work\'s own act from its next call: the sheet stays open and the answer says when it applies', async () => {
+    const c = card();
+    c.paint({ lead: lead(GLM, 'owner'), tiers: STANDARD });
+    c.fact().click();
+    await flush();
+    assert.deepEqual(c.tierView(), { checked: [], ring: ['standard'], busy: false, reset: false,
+        scope: 'Default · Standard · for this work from its next call and its new subagents without a tier of their own; the running call and started subagents keep theirs',
+        means: 'Request Standard processing. Price unknown.' });
+    let answer;
+    c.reply.value = new Promise((resolve) => { answer = resolve; });
+    await c.chooseTier('fast');
+    assert.deepEqual(c.calls, [['t1', { action: 'processing', processing: 'fast' }]], 'a tier moves nothing else');
+    assert.equal(c.ids.length, 1);
+    assert.deepEqual([c.tierView().busy, c.popup().getAttribute('aria-busy')], [true, 'true'], 'the strip waits for the answer');
+    answer({ ok: true, task_id: 't1', applied: 'next_step', processing: { choice: 'fast', source: 'owner' } });
+    await flush();
+    assert.ok(c.popup(), 'a tier is no pick: the sheet stays open');
+    assert.deepEqual(c.toasts, [['Fast for this work. Switches at the next step; the running call finishes.', 'ok']]);
+    assert.deepEqual([c.tierView().checked, c.tierView().ring, c.tierView().busy, c.tierView().reset, c.tierView().scope],
+        [['fast'], [], false, true, 'Fast · for this work from its next call and its new subagents without a tier of their own; the running call and started subagents keep theirs']);
+    assert.equal(c.popup().hasAttribute('aria-busy'), false);
+    assert.deepEqual([c.said('tier'), c.said('name')], ['· Fast', 'OpenRouter · glm-5.3'], 'the answer\'s own tier stands on the card; its model is untouched');
+    c.reply.value = { ok: true, task_id: 't1', applied: 'at_start', processing: { choice: '', source: 'owner' } };
+    await c.chooseTier('');
+    await flush();
+    assert.deepEqual(c.calls.at(-1), ['t1', { action: 'processing', processing: '' }], 'Default is a tier act too');
+    assert.deepEqual(c.toasts.at(-1), ['Default tier for this work. Applies when it starts.', 'ok']);
+    assert.deepEqual([c.tierView().checked, c.tierView().ring, c.said('tier'), Boolean(c.popup())], [[], ['standard'], '', true]);
+    closeCardModel();
+});
+
+test('the strip says before a press what a tier means for this work\'s route; the sheet\'s head says what the newest call was served as', async () => {
+    const c = card();
+    c.paint({ lead: lead(GLM, 'owner'), queued: true, tiers: STANDARD,
+        processing: { choice: 'economy', source: 'room', last: { requested: 'economy', submitted: 'economy', observed: 'standard', observedNative: ['default'] } } });
+    c.fact().click();
+    await flush();
+    const served = () => { const node = c.popup().querySelector('.card-model-served'); return node.hidden ? '' : node.textContent; };
+    // Above the field, so a receipt arriving while the sheet is open never moves the strip at its foot.
+    assert.deepEqual([c.tierView().checked, c.tierView().scope, served()],
+        [['economy'], 'Flex · for this work when it starts, and its new subagents without a tier of their own', 'Flex asked · served Standard']);
+    c.paint({ lead: lead(GLM, 'owner'), queued: true, tiers: STANDARD,
+        processing: { choice: 'economy', source: 'room', last: { requested: 'economy', submitted: 'economy', observed: 'economy' } } });
+    assert.deepEqual([c.tierView().scope.endsWith('of their own'), served()], [true, ''], 'served as asked: the head says nothing');
+    c.paint({ lead: lead(GLM, 'owner'), queued: true, tiers: STANDARD,
+        processing: { choice: 'economy', source: 'room', last: { requested: 'economy', submitted: 'economy', observed: 'standard', observedNative: ['default'] } } });
+    assert.equal(c.tierView().means, 'Requests slower processing at a discount when capacity is available. Not confirmed for glm-5.3 here: a provider may serve it as Standard. Price unknown.',
+        'the catalog does not say this route serves Flex, nor what Flex is listed at on it');
+    assert.deepEqual(c.popup().querySelector('.model-tier').querySelectorAll('.model-tier-seg').map((seg) => seg.dataset.support), ['unknown', 'listed', 'unknown', 'unknown']);
+    assert.equal(c.said('tier'), '· Flex · Flex asked · served Standard');
+    // The whole receipt (asked, sent, served) stands in the card's Details, not in the sheet or the meta line.
+    assert.equal(c.record.processingDetail, 'Flex · last call: asked Flex · sent Flex · served Standard');
+    closeCardModel();
+});
+
+test('a work on a named tier holds its receipt line in an open sheet, so the receipt\'s arrival moves nothing', async () => {
+    const c = card();
+    const node = () => c.popup().querySelector('.card-model-served');
+    c.paint({ lead: lead(GLM, 'owner'), tiers: STANDARD, processing: { choice: 'fast', source: 'owner' } });
+    c.fact().click();
+    await flush();
+    const held = node();
+    assert.deepEqual([held.hidden, held.textContent], [false, ''], 'held empty: CSS keeps its one line');
+    c.paint({ lead: lead(GLM, 'owner'), tiers: STANDARD,
+        processing: { choice: 'fast', source: 'owner', last: { requested: 'fast', submitted: null, reason: 'processing_not_submitted' } } });
+    assert.deepEqual([node() === held, held.hidden, held.textContent], [true, false, 'Fast asked · sent with no tier']);
+    closeCardModel();
+    // A Standard work holds nothing: no receipt of another tier is coming.
+    c.paint({ lead: lead(GLM, 'owner'), tiers: STANDARD, processing: { choice: '', source: '' } });
+    c.fact().click();
+    await flush();
+    assert.equal(node().hidden, true);
+    closeCardModel();
+});
+
+test('the strip offers Ultrafast where the work\'s source and model list it, or where it is already the work\'s tier', async () => {
+    const listed = { ...CATALOG, model_sources: [{ ...CATALOG.model_sources[0], processingPreferences: ['standard', 'fast', 'economy', 'ultrafast'] }],
+        items: CATALOG.items.map((item) => (item.value === ASTRA ? { ...item, processing: { modes: ['standard', 'fast', 'ultrafast'] } } : item)) };
+    const offered = async (view) => {
+        const c = card({ catalog: listed });
+        c.paint({ tiers: STANDARD, ...view });
+        c.fact().click();
+        await flush();
+        const shown = c.popup().querySelector('.model-tier').querySelectorAll('.model-tier-seg').filter((seg) => !seg.hidden).map((seg) => seg.dataset.tier);
+        closeCardModel();
+        return shown;
+    };
+    assert.deepEqual(await offered({ lead: lead(ASTRA, 'owner') }), ['economy', 'standard', 'fast', 'ultrafast']);
+    assert.deepEqual(await offered({ lead: lead(GLM, 'owner') }), ['economy', 'standard', 'fast'], 'nothing lists it: not offered');
+    assert.deepEqual(await offered({ lead: lead(GLM, 'owner'), processing: { choice: 'ultrafast', source: 'owner' } }),
+        ['economy', 'standard', 'fast', 'ultrafast'], 'the work\'s own Ultrafast can be seen and left');
+});
+
+test('a tier sent as Standard (a native setting, or the host\'s continuation of a refused Fast or Flex) reads as that on the card and in Details', () => {
+    // The receipt of a call sent as Standard: the host retried it after the engine refused its tier before any
+    // generation (owner 13.11: continue on Standard and say so), or the route's own native setting stood over it. It
+    // keeps what the work asked beside what was sent and served, and never reads as the provider's own change.
+    for (const [tier, word] of [['fast', 'Fast'], ['economy', 'Flex']]) {
+        const c = card();
+        c.paint({ lead: lead(GLM, 'owner'), tiers: STANDARD, processing: { choice: tier, source: 'owner', last: { requested: tier,
+            submitted: 'standard', submittedNative: 'default', observed: 'standard', observedNative: ['default'], reason: 'submitted_mode_differs' } } });
+        assert.equal(c.said('tier'), `· ${word} · ${word} asked · sent as Standard`);
+        assert.equal(c.record.processingDetail, `${word} · last call: asked ${word} · sent Standard · served Standard`);
+    }
+});
+
+/* --- the strip follows the next route as it is bound --- */
+
+// Codex with two accounts as one read gives them: `home` lists Ultrafast for gpt-6-astra, `work` does not.
+const account = (id, modes) => ({ credentialProfileId: id, availability: 'available', problem: null,
+    catalog: { source: 'codex', credentialProfileId: id, provenance: 'live', models: [{ id: 'gpt-6-astra', processing: { modes } }] } });
+const TWO_ACCOUNTS = { ...CATALOG, model_sources: [{ ...CATALOG.model_sources[0], processingPreferences: ['standard', 'fast', 'ultrafast'] }],
+    account_catalogs: [{ source: 'codex', partial: false, accounts: [account('home', ['standard', 'fast', 'ultrafast']), account('work', ['standard', 'fast'])] }] };
+const stripOf = (c) => {
+    const el = c.popup().querySelector('.model-tier');
+    const segs = el.querySelectorAll('.model-tier-seg');
+    return { hidden: el.querySelector('.model-tier-row').hidden, offered: segs.filter((seg) => !seg.hidden).map((seg) => seg.dataset.tier),
+        support: Object.fromEntries(segs.map((seg) => [seg.dataset.tier, seg.dataset.support])) };
+};
+
+test('an accepted handover moves the chosen row, endpoint read and strip together, not the last call', async (t) => {
+    t.after(closeCardModel);
+    const c = card({ catalog: TWO_ACCOUNTS, recents: [route(GLM), route(ASTRA)],
+        settings: { OUROBOROS_MODEL_ACCOUNTS: { main: 'home' } },
+        processing: (value) => ({ value, processing: { complete: true, modes: ['standard', 'economy'], endpoints: [] } }) });
+    const last = { requested: 'fast', submitted: 'fast', observed: 'standard' };
+    const tiers = { main: 'ultrafast', default: 'standard' };
+    const paint = (acting, basis, pending) => c.paint({ lead: lead(acting, basis, { pending }), tiers, processing: { choice: '', last } });
+    paint(ASTRA, 'main', lead(GLM, 'owner'));
+    c.fact().click();
+    await flush();
+    assert.ok(c.rows().find((row) => row.key === `route|${GLM}`).selected);
+    assert.deepEqual([c.reads.processing, c.reads.settings, stripOf(c).offered], [[GLM], 0, ['economy', 'standard']]);
+    assert.match(c.tierView().scope, /^Default · Standard/);
+    assert.equal(c.said('name'), 'Codex · gpt-6-astra');
+    assert.match(c.record.processingDetail, /last call: asked Fast · sent Fast · served Standard/);
+
+    paint(GLM, 'owner', lead(ASTRA, 'main'));
+    await flush();
+    assert.ok(c.rows()[0].selected);
+    assert.equal(c.said('name'), 'OpenRouter · glm-5.3');
+    assert.deepEqual([c.reads.processing, c.reads.settings, stripOf(c).offered, stripOf(c).support.ultrafast],
+        [[GLM], 1, ['standard', 'fast', 'ultrafast'], 'listed']);
+    assert.match(c.tierView().scope, /^Default · Ultrafast/);
+    assert.match(c.tierView().means, /^Pinned account home · /);
+    assert.match(c.record.processingDetail, /last call: asked Fast · sent Fast · served Standard/);
+
+    paint(ASTRA, 'main', lead(ASTRA, 'owner'));
+    assert.deepEqual([c.rows()[0].selected, stripOf(c).support.ultrafast], [false, 'some'], 'the same model as its own choice uses Auto');
+    c.paint({ lead: lead(GLM, 'fallback', { primary: lead(ASTRA, 'main'), role: 'fallback:0', pending: route(ASTRA) }), tiers });
+    assert.deepEqual([c.rows()[0].selected, stripOf(c).support.ultrafast], [false, 'unknown'], 'retry or legacy pending does not prove a pin');
+    assert.equal(c.fact().classList.contains('model-fallback'), true, 'no accepted primary reply yet');
+});
+
+test('an earlier settings read cannot lend its pin to a different next Main route, and repaint is not a retry', async (t) => {
+    t.after(closeCardModel);
+    const c = card({ catalog: TWO_ACCOUNTS, settings: { OUROBOROS_MODEL: 'claudexor::codex=other',
+        OUROBOROS_MODEL_ACCOUNTS: { main: 'home' } } });
+    await c.store.readConnections();
+    const view = { lead: lead(GLM, 'owner', { pending: lead(ASTRA, 'main') }), tiers: STANDARD };
+    c.paint(view);
+    c.fact().click();
+    await flush();
+    assert.deepEqual([c.reads.settings, stripOf(c).support.ultrafast], [2, 'unknown']);
+    c.paint(view);
+    await flush();
+    assert.equal(c.reads.settings, 2);
+});
+
+test('a follower of Main reads Main\'s own account, its pin or Auto; a work on a model of its own reads Auto, never Main\'s pin', async () => {
+    const strip = async (view, settings) => {
+        const c = card({ catalog: TWO_ACCOUNTS, settings });
+        c.paint({ tiers: STANDARD, ...view });
+        c.fact().click();
+        await flush();
+        await flush();
+        const said = [stripOf(c).offered, stripOf(c).support.ultrafast, c.reads.settings];
+        closeCardModel();
+        return said;
+    };
+    assert.deepEqual(await strip({ lead: lead(ASTRA, 'main') }, { OUROBOROS_MODEL_ACCOUNTS: { main: 'work' } }), [['standard', 'fast', 'ultrafast'], 'unknown', 1],
+        'Main is pinned to the account that does not list Ultrafast: never confirmed on the other account\'s word (the transport carries it, so it can be tried); Flex is beyond the transport');
+    assert.deepEqual(await strip({ lead: lead(ASTRA, 'main') }, { OUROBOROS_MODEL_ACCOUNTS: { main: 'removed' } }), [['standard', 'fast', 'ultrafast'], 'unknown', 1],
+        'a pin to an account that is gone confirms nothing');
+    assert.deepEqual(await strip({ lead: lead(ASTRA, 'main') }, new Error('offline')), [['standard', 'fast', 'ultrafast'], 'unknown', 1],
+        'the pin could not be read: it is unknown, never Auto');
+    assert.deepEqual(await strip({ lead: lead(ASTRA, 'main') }, { OUROBOROS_MODEL_ACCOUNTS: { main: 'home' } }), [['standard', 'fast', 'ultrafast'], 'listed', 1]);
+    assert.deepEqual(await strip({ lead: lead(ASTRA, 'main') }, {}), [['standard', 'fast', 'ultrafast'], 'some', 1], 'Main on Auto: some of its accounts');
+    for (const source of ['owner', 'owner_words', 'owner_press']) {
+        assert.deepEqual(await strip({ lead: lead(ASTRA, source) }, { OUROBOROS_MODEL_ACCOUNTS: { main: 'work' } }),
+            [['standard', 'fast', 'ultrafast'], 'some', 0], `${source}: this work uses Auto, not Main’s pin`);
+    }
+    assert.deepEqual(await strip({ lead: lead(ASTRA, 'fallback', { role: 'fallback:0' }) }, {}),
+        [['standard', 'fast', 'ultrafast'], 'unknown', 0], 'the acting fallback did not publish its pin');
+    assert.deepEqual(await strip({ lead: lead(GLM, 'owner') }, {}), [['economy', 'standard', 'fast'], 'unknown', 0], 'another route, its own word');
+});
+
+test('a work whose route is proven to have only its ordinary service has no strip; its own tier stays in view and can be left', async () => {
+    const c = card({ catalog: { ...CATALOG, model_sources: [{ ...CATALOG.model_sources[0], processingPreferences: ['standard'] }] } });
+    c.paint({ lead: lead(ASTRA, 'owner'), tiers: STANDARD });
+    c.fact().click();
+    await flush();
+    assert.deepEqual([stripOf(c).hidden, stripOf(c).offered], [true, []]);
+    // The work is given Fast (a room's tier at admission, an older choice): said, with what this route makes of it.
+    c.paint({ lead: lead(ASTRA, 'owner'), tiers: STANDARD, processing: { choice: 'fast', source: 'room' } });
+    assert.deepEqual([stripOf(c).hidden, stripOf(c).offered, c.tierView().checked, c.tierView().reset, stripOf(c).support.fast],
+        [false, ['standard', 'fast'], ['fast'], true, 'unlisted']);
+    assert.equal(c.tierView().means, 'Account: Auto · Requests faster processing. It may cost more. Codex does not list Fast for gpt-6-astra: its calls may go as Standard.');
+    assert.equal(c.said('tier'), '· Fast', 'and the card still names the wish');
+    // Main's Fast inherited by a follower is the same: Default is not Standard.
+    c.paint({ lead: lead(ASTRA, 'main'), tiers: { main: 'fast', default: 'standard' } });
+    assert.deepEqual([stripOf(c).offered, c.tierView().checked, c.tierView().ring], [['standard', 'fast'], [], ['fast']]);
+    closeCardModel();
+});
+
+test('a key model\'s own endpoints are read for the route the work acts on, when its sheet opens or that route changes', async () => {
+    const standard = { tag: 'a', service_tier: null, mode: 'standard', price: { input: 1, output: 4 } };
+    const listed = { [GLM]: [standard, { tag: 'a:fast', service_tier: 'priority', mode: 'fast', price: { input: 2, output: 8 } },
+        { tag: 'b:fast', service_tier: 'priority', mode: 'fast', price: { input: 3, output: 9 } }],
+    'moonshotai/kimi-k3': [standard, { tag: 'a:flex', service_tier: 'flex', mode: 'economy' }] };
+    const processing = (value) => ({ value, processing: { modes: [...new Set(listed[value].map((endpoint) => endpoint.mode))], complete: true, endpoints: listed[value] } });
+    const c = card({ processing, recents: [route(GLM), route('moonshotai/kimi-k3')] });
+    c.paint({ lead: lead(GLM, 'owner'), tiers: STANDARD, processing: { choice: 'fast', source: 'owner' } });
+    assert.deepEqual(c.reads.processing, [], 'a card that is only shown asks nothing');
+    c.fact().click();
+    await flush();
+    assert.deepEqual([c.reads.processing, stripOf(c).offered, stripOf(c).support], [[GLM], ['standard', 'fast'],
+        { economy: 'unlisted', standard: 'listed', fast: 'listed', ultrafast: 'unlisted' }], 'its route, once; no row of the list');
+    assert.equal(c.tierView().means, 'Requests faster processing. It may cost more. Listed at $2–3 in / $8–9 out per 1M tokens, depending on the provider.',
+        'two providers, two prices: their range, neither quoted as the price');
+    c.paint({ lead: lead(GLM, 'owner'), tiers: STANDARD, processing: { choice: 'fast', source: 'owner' } });
+    await flush();
+    assert.deepEqual(c.reads.processing, [GLM], 'a repaint asks nothing again');
+    // The work moves to another model under the open sheet: that route is asked, and the first answer is not its.
+    c.paint({ lead: lead('moonshotai/kimi-k3', 'owner'), tiers: STANDARD, processing: { choice: 'economy', source: 'owner' } });
+    await flush();
+    assert.deepEqual([c.reads.processing, stripOf(c).offered], [[GLM, 'moonshotai/kimi-k3'], ['economy', 'standard']]);
+    assert.equal(c.tierView().means, 'Requests slower processing at a discount when capacity is available. Price unknown.', 'a tier listed without a price');
+    closeCardModel();
+    const codex = card({ processing });
+    codex.paint({ lead: lead(ASTRA, 'main'), tiers: STANDARD });
+    codex.fact().click();
+    await flush();
+    assert.deepEqual(codex.reads.processing, [], 'a subscription route has no such read');
+    closeCardModel();
+});
+
+test('a card can request Standard over a workspace default without adding a tier label to the card', async (t) => {
+    t.after(closeCardModel);
+    const c = card({ catalog: { ...CATALOG, api_sources: [{ id: 'openrouter', processing_transport: ['standard', 'economy', 'fast', 'ultrafast'] }] },
+        processing: (value) => ({ value, processing: { complete: true, modes: ['standard'], endpoints: [] } }) });
+    c.paint({ lead: lead(GLM, 'owner'), tiers: { main: '', default: '' } });
+    c.fact().click();
+    await flush();
+    assert.deepEqual([stripOf(c).offered, c.tierView().reset, c.said('tier')], [['standard'], false, '']);
+    assert.match(c.tierView().means, /No tier requested.*OpenRouter may apply a workspace default/);
+    await c.chooseTier('standard');
+    await flush();
+    assert.deepEqual([c.tierView().checked, c.tierView().reset, c.said('tier')], [['standard'], true, '']);
+    await c.chooseTier('');
+    await flush();
+    assert.deepEqual([stripOf(c).offered, c.tierView().checked, c.tierView().reset], [['standard'], [], false]);
+    assert.deepEqual(c.calls, ['standard', ''].map((processing) => ['t1', { action: 'processing', processing }]));
+});
+
+test('a refused tier is said in the sheet; one the server saved offers Retry with the same request', async () => {
+    const c = card({ answer: Object.assign(new Error('model wake failed'), { status: 503, body: { reason_code: 'model_wake_failed' } }) });
+    c.paint({ lead: lead(GLM, 'owner'), tiers: STANDARD });
+    c.fact().click();
+    await flush();
+    await c.chooseTier('economy');
+    await flush();
+    const status = c.popup().querySelector('.card-model-refusal');
+    assert.deepEqual([status.hidden, status.children[0].textContent, status.children[1].hidden],
+        [false, 'Your choice is saved, but the work could not be told yet.', false]);
+    assert.deepEqual([c.toasts, c.tierView().checked, c.tierView().busy, c.said('tier')], [[], [], false, '']);
+    c.reply.value = null;
+    await c.fire(status.children[1], 'click', {});
+    await flush();
+    assert.deepEqual(c.calls, [['t1', { action: 'processing', processing: 'economy' }], ['t1', { action: 'processing', processing: 'economy' }]]);
+    assert.equal(c.ids[0], c.ids[1], 'the retry carries the refused request\'s id');
+    assert.deepEqual([status.hidden, Boolean(c.popup()), c.said('tier'), c.tierView().checked], [true, true, '· Flex', ['economy']]);
+    assert.deepEqual(c.toasts.at(-1), ['Flex for this work. Switches at the next step; the running call finishes.', 'ok']);
+    closeCardModel();
+});
+
+test('a tier act\'s answer lands on the card as it stands now: a newer body\'s model, receipt, tier and control stay', async () => {
+    const KIMI = 'moonshotai/kimi-k3';
+    const older = { requested: 'economy', submitted: 'economy', observed: 'standard' };
+    const newer = { requested: 'standard', submitted: 'standard', observed: 'fast' };
+    const pending = (c) => { let answer; c.reply.value = new Promise((resolve) => { answer = resolve; }); return (tier) => answer({ ok: true,
+        task_id: 't1', applied: 'next_step', processing: { choice: tier, source: 'owner' } }); };
+
+    // A body with another model and a newer receipt arrives while the press is on its way: both stay, the tier lands.
+    let c = card();
+    c.paint({ lead: lead(GLM, 'owner'), tiers: STANDARD, processing: { choice: '', last: older } });
+    c.fact().click();
+    await flush();
+    let answer = pending(c);
+    await c.chooseTier('fast');
+    c.paint({ lead: lead(KIMI, 'owner'), tiers: STANDARD, processing: { choice: '', last: newer } });
+    answer('fast');
+    await flush();
+    assert.deepEqual([c.said('name'), c.said('tier'), c.record.processingDetail],
+        ['OpenRouter · kimi-k3', '· Fast · Standard asked · served Fast', 'Fast · last call: asked Standard · sent Standard · served Fast']);
+    assert.deepEqual([Boolean(c.popup()), c.tierView().checked], [true, ['fast']]);
+    closeCardModel();
+
+    // The control is withdrawn meanwhile: the answer brings back neither it nor the view the press was made in.
+    c = card();
+    c.paint({ lead: lead(GLM, 'owner'), tiers: STANDARD, processing: { choice: '', last: older } });
+    c.fact().click();
+    await flush();
+    answer = pending(c);
+    await c.chooseTier('fast');
+    c.paint({ lead: lead(KIMI, 'owner'), tiers: STANDARD, target: '', processing: { choice: '', last: newer } });
+    assert.equal(c.popup(), null, 'the sheet goes with its control');
+    answer('fast');
+    await flush();
+    assert.deepEqual([c.fact().tagName, c.fact().hasAttribute('aria-expanded'), c.said('name'), c.said('tier')],
+        ['SPAN', false, 'OpenRouter · kimi-k3', '· Standard asked · served Fast']);
+    assert.deepEqual(c.toasts, [['Fast for this work. Switches at the next step; the running call finishes.', 'ok']], 'the server took it');
+
+    // Another window set this work's tier meanwhile: the newer body's tier stands until the next body.
+    c = card();
+    c.paint({ lead: lead(GLM, 'owner'), tiers: STANDARD, processing: { choice: '' } });
+    c.fact().click();
+    await flush();
+    answer = pending(c);
+    await c.chooseTier('fast');
+    c.paint({ lead: lead(GLM, 'owner'), tiers: STANDARD, processing: { choice: 'economy', source: 'owner' } });
+    answer('fast');
+    await flush();
+    assert.deepEqual([c.said('tier'), c.tierView().checked], ['· Flex', ['economy']]);
+    closeCardModel();
+});
+
+test('a model act\'s answer lands on the card as it stands now: its model only where no newer body named one', async () => {
+    const KIMI = 'moonshotai/kimi-k3';
+    const newer = { requested: 'fast', submitted: 'fast', observed: 'standard' };
+    const pending = (c) => { let answer; c.reply.value = new Promise((resolve) => { answer = resolve; }); return () => answer({ ok: true,
+        task_id: 't1', applied: 'next_step', lead: lead(GLM, 'owner') }); };
+    // A body with a newer receipt and the same model: the answer's model lands beside that receipt.
+    let c = card();
+    c.paint({ lead: lead(ASTRA, 'main'), tiers: STANDARD, processing: { choice: 'fast', source: 'owner' } });
+    c.fact().click();
+    await flush();
+    let answer = pending(c);
+    await c.take(`route|${GLM}`);
+    c.paint({ lead: lead(ASTRA, 'main'), tiers: STANDARD, processing: { choice: 'fast', source: 'owner', last: newer } });
+    answer();
+    await flush();
+    assert.deepEqual([c.said('name'), c.said('why'), c.said('tier')], ['OpenRouter · glm-5.3', 'you chose it', '· Fast · Fast asked · served Standard']);
+    assert.equal(c.popup(), null);
+
+    // A body that already names another model (the mind switched meanwhile): the answer's older model is not put back.
+    c = card();
+    c.paint({ lead: lead(ASTRA, 'main'), tiers: STANDARD });
+    c.fact().click();
+    await flush();
+    answer = pending(c);
+    await c.take(`route|${GLM}`);
+    c.paint({ lead: lead(KIMI, 'mind'), tiers: STANDARD });
+    answer();
+    await flush();
+    assert.deepEqual([c.said('name'), c.said('why')], ['OpenRouter · kimi-k3', 'Ouroboros switched to it']);
+
+    // The control is withdrawn meanwhile: the card stays plain text.
+    c = card();
+    c.paint({ lead: lead(ASTRA, 'main'), tiers: STANDARD });
+    c.fact().click();
+    await flush();
+    answer = pending(c);
+    await c.take(`route|${GLM}`);
+    c.paint({ lead: lead(ASTRA, 'main'), tiers: STANDARD, target: '' });
+    answer();
+    await flush();
+    assert.deepEqual([c.fact().tagName, c.said('name')], ['SPAN', 'Codex · gpt-6-astra']);
 });
 
 /* --- from one state body to the card (work_status.js applyCardWorkViews) --- */
@@ -530,4 +1229,83 @@ test('a direct turn\'s card takes its fact from its activity row; a Main portal 
     c.read(direct);
     assert.equal(c.part(), null);
     assert.deepEqual(reconcileWorkState(state, { ...direct, main_route: undefined }, 42).main, route(ASTRA), 'a body that does not say Main keeps the last one said');
+});
+
+test('a work\'s tier and its newest call\'s receipt reach its card from the state body', (t) => {
+    const c = liveCard(t);
+    const tier = () => { const node = c.part().querySelector('.card-model-tier'); return node.hidden ? '' : node.querySelector('.card-model-words').textContent; };
+    const state = c.read(body({ works: [work({ lead: lead(ASTRA, 'main') })], processing_tiers: { main: 'economy', default: 'standard' } }));
+    assert.equal(tier(), 'Flex', 'a follower of Main takes Main\'s tier');
+    assert.deepEqual(state.tiers, { main: 'economy', default: 'standard' });
+    c.read(body({ works: [work({ lead: lead(GLM, 'room'), processing: { choice: 'fast', source: 'room',
+        last: { requested: 'fast', submitted: 'fast', observed: 'standard' } } })] }), state);
+    assert.equal(tier(), '·\u00a0Fast · Fast asked · served Standard', 'its own tier, and what was served (after why, a real dot)');
+    c.read(body({ works: [work({ lead: lead(GLM, 'room') })] }), state);
+    assert.equal(tier(), '', 'a lead on the default tier says nothing more');
+});
+
+test('the server-resolved fallback tier drives both the card and its open footer, separately from the receipt', async () => {
+    const c = card();
+    const fallback = { ...lead(GLM, 'fallback'), role: 'fallback:0', primary: lead(ASTRA, 'main') };
+    c.paint({ lead: fallback, tiers: { main: 'fast', default: 'standard' },
+        processing: { choice: '', resolved: 'economy', last: { requested: 'fast', submitted: null,
+            observed: 'unknown', reason: 'processing_not_submitted' } } });
+    assert.equal(c.said('tier'), '· Flex · Fast asked · sent with no tier');
+    c.fact().click();
+    await flush();
+    assert.match(c.tierView().scope, /^Default · Flex/);
+    assert.equal(c.record.processingDetail, 'Default · Flex · last call: asked Fast · sent with no tier · served as not reported');
+    c.paint({ lead: fallback, tiers: { main: 'fast', default: 'standard' },
+        processing: { choice: 'standard', resolved: 'standard', source: 'owner' } });
+    assert.equal(c.said('tier'), '');
+    assert.match(c.tierView().scope, /^Standard ·/);
+    closeCardModel();
+});
+
+test('a tier confirmed for another model or account than the work is on reads Default, and the strip says why', async () => {
+    const c = card();
+    // The work carries the Main chat's Ultrafast, confirmed for Main's model and profile; its calls now go to a
+    // fallback, so the server withholds it there (`processing.withheld`) and resolves what those calls take. The
+    // same fact stands for an Auto or keyed route whose confirmation the chat no longer holds.
+    const fallback = { ...lead(GLM, 'fallback'), role: 'fallback:0', primary: lead(ASTRA, 'main') };
+    c.paint({ lead: fallback, tiers: { main: 'fast', default: 'standard' }, processing: { choice: '', withheld: 'ultrafast', resolved: 'fast' } });
+    assert.equal(c.said('tier'), '· Fast', 'the card names the tier these calls take, never the one withheld');
+    c.fact().click();
+    await flush();
+    assert.deepEqual([c.tierView().checked, c.tierView().ring], [[], ['fast']], 'no tier of its own stands here');
+    assert.equal(c.tierView().scope, 'Default · Fast · Ultrafast from the Main chat is not confirmed now for the model, profile and connection this work is on, so its calls take Default; a tier chosen here is this work’s own');
+    // Back on the confirmed model and account it is the work's tier again, for those calls alone (`bound`): its
+    // subagents and its calls elsewhere take Default, and the strip says that instead of the ordinary words.
+    c.paint({ lead: lead(ASTRA, 'main'), tiers: { main: 'fast', default: 'standard' }, processing: { choice: 'ultrafast', source: 'room', bound: true, resolved: 'ultrafast' } });
+    assert.equal(c.said('tier'), 'Ultrafast');
+    assert.equal(c.tierView().scope, 'Ultrafast · from the Main chat, for this work’s own calls where it was confirmed (that model, profile or connection); its subagents and calls elsewhere take Default, and a tier chosen here is this work’s own');
+    // The owner's own Ultrafast on the card is this work's everywhere, with the ordinary words.
+    c.paint({ lead: lead(ASTRA, 'main'), tiers: { main: 'fast', default: 'standard' }, processing: { choice: 'ultrafast', source: 'owner', resolved: 'ultrafast' } });
+    assert.match(c.tierView().scope, /^Ultrafast · for this work from its next call and its new subagents/);
+    closeCardModel();
+});
+
+test('a model act drops only the previous route resolution; Default awaits a newer body if its route raced', async () => {
+    let c = card();
+    const fallback = { ...lead(GLM, 'fallback'), role: 'fallback:0', primary: lead(ASTRA, 'main') };
+    c.paint({ lead: fallback, tiers: { main: 'fast', default: 'standard' }, processing: { choice: '', resolved: 'economy' } });
+    c.fact().click();
+    await flush();
+    c.reply.value = { ok: true, applied: 'next_step', lead: lead(ASTRA, 'main') };
+    await c.take('main');
+    await flush();
+    assert.equal(c.said('tier'), 'Fast');
+    closeCardModel();
+    c = card();
+    c.paint({ lead: fallback, tiers: STANDARD, processing: { choice: 'fast', resolved: 'fast', source: 'owner' } });
+    c.fact().click();
+    await flush();
+    let resolve;
+    c.reply.value = new Promise((done) => { resolve = done; });
+    await c.chooseTier('');
+    c.paint({ lead: lead(ASTRA, 'main'), tiers: STANDARD, processing: { choice: 'fast', resolved: 'fast', source: 'owner' } });
+    resolve({ ok: true, applied: 'next_step', processing: { choice: '', resolved: 'economy' } });
+    await flush();
+    assert.equal(c.said('tier'), 'Fast', 'a stale Default resolution cannot repaint the newer route');
+    closeCardModel();
 });

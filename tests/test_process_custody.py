@@ -1,5 +1,6 @@
-"""Process custody: supervised spawn chokepoint, ledger, reaper, lifeline."""
+"""Process custody: supervised spawn chokepoint, who stops each process kind, ledger, reaper, lifeline."""
 
+import ast
 import json
 import multiprocessing
 import os
@@ -36,9 +37,7 @@ _SPAWN_ALLOWLIST = {
     # The pool's one ``ctx.Process``: the pool's _record_worker_processes ledgers it by measured birth.
     "supervisor/worker_process.py",
     "launcher.py",                        # custody host process (pre-runtime)
-    # exec_source_launcher spawns the next custody host and exits. Interactive OS
-    # installers keep Popen roots in launcher_bootstrap's live Panic stop list;
-    # unlike contained commands, they may outlive an ordinary setup-window close.
+    # exec_source_launcher spawns the next custody host and exits.
     "ouroboros/launcher_bootstrap.py",
     # The same one-shot launcher replacement, before package imports/adoption can wait.
     "ouroboros/launcher_windows_runtime.py",
@@ -52,6 +51,8 @@ _SPAWN_ALLOWLIST = {
     "ouroboros/cli.py",                   # dev CLI (foreground)
     "ouroboros/server_control.py",        # restart exec path
     "ouroboros/workspace_patch_capture.py",  # waited synchronous child
+    # One review delta's blob reader: waited in the call, killed at the same 600 s bound as review Git reads.
+    "ouroboros/delegate_named_evidence.py",
     # One raw-blob fast-import per staging call: reaped before the call returns,
     # killed on any early exit (stage_raw_payload_inventory).
     "ouroboros/subagent_worktrees.py",
@@ -139,6 +140,404 @@ def test_spawn_sites_are_custodied_or_allowlisted():
         "process_custody.spawn_supervised (or record_process write-through) "
         "or extend the allowlist with a justification comment."
     )
+
+
+# Who stops each kind of child process at each door (owner, 21.11, «4A»). The gate below finds every function that
+# holds a start (a custody launch, a tracked start or a raw birth spelled with a name in _START_CALLS) and fails one
+# that names no kind here, a kind no start names any more and a kind left without an entry at a door. It keys by
+# function: a second start inside a listed function, a new caller of a listed wrapper (ProcessContainer.spawn, as
+# process_lifeline.py's guardian is) and children a library starts (MCP stdio servers, the Playwright driver, the
+# forkserver) pass unseen. An entry is "<routine>: <name>", a stop the door's routine calls, hands to Panic's attempt
+# or, at worker exit, names as "module.method" in a dispatcher row whose module defines it (checked; that the stop
+# works stays with its owner's tests), or "<fate>: <why>" where no door routine stops it:
+# survives (a recorded decision keeps it), lifeline (it ends with its parent: a POSIX lifeline, the Windows Job),
+# waited (its starter's call or context waits for and ends it), exits (the process ends itself at this door), next
+# start (the next start's custody sweep reaps its row), outside (no server generation starts it).
+_DOOR_ROUTINES = {
+    "teardown": "server.py::lifespan:finally",  # Quit/close, then the start of Restart and Fault
+    "cleanup": "server.py::_emergency_process_cleanup",  # Restart (planned, owner) and a direct install's Fault
+    "owner restart": "ouroboros/server_restart.py::_stop_owned_work",
+    "owned stop": "ouroboros/owned_shutdown.py::_memory_owners",  # what stop_owned_work asks in this process
+    "panic": "ouroboros/server_control.py::execute_panic_stop",
+    "worker exit": "supervisor/worker_process.py::request_worker_owned_stops",  # a worker's own owners
+    "launcher close": "launcher.py::main._on_closing",
+    "launcher reaper": "ouroboros/launcher_server_reaper.py::kill_runtime_orphans",
+    "quit engine": "ouroboros/launcher_server_reaper.py::QuitEngineStop._stop",
+    "launcher panic": "ouroboros/launcher_background.py::Background.request_panic",
+}
+_DOORS = {
+    "quit": {"teardown", "owned stop", "launcher close", "launcher reaper", "quit engine"},
+    "restart": {"teardown", "cleanup", "owner restart", "owned stop"},
+    "panic": {"panic", "worker exit", "launcher reaper", "launcher panic"},
+    "fault": {"teardown", "cleanup", "owned stop"},
+}
+_FATES = {"survives", "lifeline", "waited", "exits", "next start", "outside"}
+_START_CALLS = {"spawn_supervised", "record_process", "spawn_maintenance_job", "tracked_start", "contained_popen",
+                "Popen", "create_subprocess_exec", "create_subprocess_shell", "open_process", "posix_spawn"}
+_LAUNCH_FUNCTIONS = {"ouroboros/process_custody.py::spawn_supervised",  # the shared launches: their callers start
+                     "ouroboros/startup_historical_audit.py::spawn_maintenance_job"}
+_PROCESS_KINDS = {
+    "ouroboros/claudexor_daemon.py::OwnedClaudexorDaemon._spawn": "engine",
+    "ouroboros/extension_companion.py::CompanionSupervisor.start": "companion",
+    "ouroboros/gateway/history_reader.py::HistoryReader._run": "room history reader",
+    "ouroboros/local_model.py::LocalModelManager.start_server": "local model",
+    "ouroboros/local_model.py::LocalModelManager._run_install": "local model",  # no ledger row: no next-start reap
+    "ouroboros/maintenance.py::MaintenanceChild._recover_dialogue": "maintenance child",
+    "ouroboros/maintenance.py::MaintenanceChild._run": "maintenance child",
+    "ouroboros/storage.py::StorageCounter._run": "storage count",
+    "ouroboros/storage_free.py::FreeSpace._size": "free space sizing",
+    "ouroboros/startup_historical_audit.py::HistoricalAudit._run": "historical audit",
+    "ouroboros/server_control.py::restart_current_process": "restart successor",
+    "supervisor/worker_process.py::spawn_worker_process": "pool worker",
+    "supervisor/worker_pool_lifecycle.py::_record_worker_processes": "pool worker",
+    "supervisor/workers.py::get_event_q": "event bus",
+    "ouroboros/tools/services.py::_start_service": "task service",
+    "ouroboros/workspace_executor.py::start_service": "task service",
+    "ouroboros/workspace_executor.py::_handed_off_popen": "executor process",
+    "ouroboros/tools/shell_process.py::execute_local_gated.spawn": "executor process",  # the memory-gated start
+    "ouroboros/query_data_sql.py::run_sql": "data query",
+    "ouroboros/skill_publish_scanner.py::_run_capture": "publish scanner",
+    "ouroboros/skill_publish_scanner.py::_run_detect": "publish scanner",
+    "ouroboros/extension_process_runner.py::_child_process": "tracked command",
+    "ouroboros/marketplace/isolated_deps.py::_run": "tracked command",
+    "ouroboros/remote_engines.py::run_tracked": "tracked command",  # one waited SSH step on the tunnel's session
+    "ouroboros/remote_engines.py::_open_tunnel": "remote SSH master",
+    "ouroboros/tools/shell_process.py::_tracked_subprocess_run": "tracked command",
+    "ouroboros/tools/shell_process.py::_tracked_subprocess_run.spawn": "tracked command",  # the memory-gated start
+    "ouroboros/tools/skill_exec.py::_run_skill_subprocess": "tracked command",
+    "ouroboros/tools/skill_preflight.py::_run_check": "tracked command",
+    "ouroboros/work_domain.py::run_in_work": "tracked command",
+    "supervisor/git_ops.py::_attach_detached_head_locked": "tracked command",
+    "supervisor/git_ops.py::_run_git_process_bounded": "tracked command",
+    "supervisor/git_ops_reset.py::sync_runtime_dependencies": "tracked command",
+    "supervisor/update_merge.py::_run_update_smoke": "tracked command",
+    "ouroboros/delegate_named_evidence.py::private_review_paths": "waited helper",
+    "ouroboros/tools/github.py::_capture_stdout": "waited helper",
+    "ouroboros/tools/vcs_read.py::_capture_read_git": "waited helper",
+    "ouroboros/workspace_patch_capture.py::_append_git_output": "waited helper",
+    "supervisor/update_carriers.py::_run_git": "waited helper",
+    "ouroboros/subagent_worktrees.py::_RawBlobWriter.write": "fast-import writer",
+    "ouroboros/process_containment.py::ProcessContainer.spawn": "contained run",
+    "ouroboros/test_bytecode.py::run": "contained run",
+    "launcher.py::_hidden_popen": "server generation",
+    "ouroboros/launcher_bootstrap.py::exec_source_launcher": "bootstrap command",  # the source launcher successor
+    "ouroboros/platform_layer.py::open_path_external": "owner's program",
+    "ouroboros/body_switch.py::_windows_handoff": "outside the server",
+    "ouroboros/cli.py::_start_local_server": "outside the server",
+    "ouroboros/colab_bootstrap.py::_run_colab_git_network": "outside the server",
+    "ouroboros/launcher_windows_runtime.py::rehome_legacy_handoff": "outside the server",
+    "ouroboros/packaged_cli.py::_launch_desktop_app": "outside the server",
+}
+_STOPPERS = {
+    "engine": {
+        "quit": ("quit engine: OwnedClaudexorDaemon().stop_outcome",
+                 "survives: a close that keeps running, a crash, launcher EOF or a direct server's signal keep it"),
+        "restart": ("survives: Restart keeps the shared engine (owner 3A, 06.11)",
+                    "teardown: _stop_owned_daemon_for_new_pin", "cleanup: _stop_owned_daemon_for_new_pin"),
+        "panic": ("panic: daemon.panic_stop", "panic: get_owned_daemon().stop_outcome",
+                  "panic: stop_ledgered_processes"),
+        "fault": ("survives: the installation's engine outlives a fault; the launcher's crash path spares it",),
+    },
+    "companion": {
+        "quit": ("teardown: supervisor.stop_all", "launcher reaper: _pl.force_kill_pid"),
+        "restart": ("teardown: supervisor.stop_all", "cleanup: panic_kill_all"),
+        "panic": ("panic: panic_kill_all", "launcher reaper: _pl.force_kill_pid"),
+        "fault": ("teardown: supervisor.stop_all", "cleanup: panic_kill_all"),
+    },
+    "local model": {
+        "quit": ("teardown: get_manager().stop_server",),
+        "restart": ("teardown: get_manager().stop_server", "cleanup: model.panic_stop"),
+        "panic": ("panic: model.panic_stop", "panic: model.stop_server"),
+        "fault": ("teardown: get_manager().stop_server", "cleanup: model.panic_stop",
+                  "next start: a launcher Fault's backstop may exit before the teardown asks; its row is reaped"),
+    },
+    "maintenance child": {
+        "quit": ("teardown: maintenance_child.stop",),
+        "restart": ("teardown: maintenance_child.stop", "cleanup: stop_background_children"),
+        "panic": ("panic: maintenance_child.stop",),
+        "fault": ("teardown: maintenance_child.stop", "cleanup: stop_background_children"),
+    },
+    "room history reader": {
+        "quit": ("teardown: history_reader.stop",),
+        "restart": ("teardown: history_reader.stop", "cleanup: stop_background_children"),
+        "panic": ("panic: history_reader.stop",),
+        "fault": ("teardown: history_reader.stop", "cleanup: stop_background_children"),
+    },
+    "storage count": {
+        "quit": ("lifeline: not asked; on POSIX its parent lifeline, under a Windows launcher the launcher's Job",
+                 "next start: a direct Windows server leaves it to finish; the next start reaps its session row"),
+        "restart": ("cleanup: stop_background_children",),
+        "panic": ("panic: storage_count.stop",),
+        "fault": ("cleanup: stop_background_children", "lifeline: under a launcher, as at Quit"),
+    },
+    "free space sizing": {
+        "quit": ("lifeline: not asked; on POSIX its parent lifeline, under a Windows launcher the launcher's Job",
+                 "next start: a direct Windows server leaves it to finish; the next start reaps its session row"),
+        "restart": ("cleanup: stop_background_children",),
+        "panic": ("panic: storage_free.stop",),
+        "fault": ("cleanup: stop_background_children", "lifeline: under a launcher, as at Quit"),
+    },
+    "historical audit": {  # no product path starts it since 05.10
+        "quit": ("lifeline: a started one ends by its parent lifeline",),
+        "restart": ("lifeline: under a launcher, as at Quit",
+                    "next start: a direct restart execs the same pid, so its lifeline holds until the sweep"),
+        "panic": ("panic: audit.stop",),
+        "fault": ("lifeline: under a launcher, as at Quit", "next start: a direct fault execs, as at Restart"),
+    },
+    "restart successor": {
+        "quit": ("survives: it is the next server generation (daemon scope), started by a direct restart or fault",),
+        "restart": ("survives: it is the handover itself",),
+        "panic": ("panic: stop_restart_successor",),
+        "fault": ("survives: a direct install's fault hands over to it",),
+    },
+    "pool worker": {
+        "quit": ("teardown: kill_workers",),
+        "restart": ("teardown: kill_workers", "cleanup: kill_workers", "cleanup: force_kill_pid",
+                    "owner restart: ctx.kill_workers"),
+        "panic": ("panic: kill_worker_tree",),
+        "fault": ("teardown: kill_workers", "cleanup: kill_workers", "cleanup: force_kill_pid"),
+    },
+    "event bus": {
+        "quit": ("teardown: _shutdown_supervisor_event_bus",),
+        "restart": ("teardown: _shutdown_supervisor_event_bus", "cleanup: force_kill_pid"),
+        "panic": ("panic: kill_worker_tree",),  # each multiprocessing child, this manager among them
+        "fault": ("teardown: _shutdown_supervisor_event_bus", "cleanup: force_kill_pid"),
+    },
+    "task service": {
+        "quit": ("teardown: stop_owned_work", "owned stop: kill_all_services"),
+        "restart": ("cleanup: stop_owned_work", "owner restart: stop_owned_work"),
+        "panic": ("panic: kill_all_services", "panic: panic_stop_kept",
+                  "worker exit: ouroboros.tools.services.kill_all_services"),
+        "fault": ("teardown: stop_owned_work", "cleanup: stop_owned_work"),
+    },
+    "executor process": {
+        "quit": ("teardown: stop_owned_work",),
+        "restart": ("cleanup: stop_owned_work", "owner restart: stop_owned_work"),
+        "panic": ("panic: kill_all_foreground", "panic: kill_all_services",
+                  "worker exit: ouroboros.workspace_executor.kill_all_foreground"),
+        "fault": ("teardown: stop_owned_work", "cleanup: stop_owned_work"),
+    },
+    "data query": {  # a worker's task tool, in its own group; its env keeps no scope marker for the Panic census
+        "quit": ("teardown: stop_owned_work", "teardown: kill_workers"),
+        "restart": ("cleanup: stop_owned_work", "owner restart: stop_owned_work", "cleanup: kill_workers"),
+        "panic": ("panic: kill_worker_tree", "lifeline: on POSIX its parent lifeline ends it once the worker is gone",
+                  "exits: a direct Windows server gives it no lifeline; it ends at its query budget (10 s at most) "
+                  "or naturally",
+                  "lifeline: under a Windows launcher the generation's Job, retired at the server's exit, can end it",
+                  "next start: a query still running is a task row the next start reaps"),
+        "fault": ("teardown: stop_owned_work", "cleanup: stop_owned_work"),
+    },
+    "publish scanner": {  # a task scan in its own session (POSIX) or group, or the owner's preflight on a server thread
+        "quit": ("waited: each scan waits for its child to a deadline and kills it there",
+                 "teardown: stop_owned_work", "teardown: kill_workers",
+                 "next start: a preflight scan the server leaves behind is a session row the next start reaps"),
+        "restart": ("waited: as at Quit", "cleanup: stop_owned_work", "cleanup: kill_workers",
+                    "next start: as at Quit"),
+        "panic": ("launcher panic: kill_process_tree",
+                  "exits: the worker request misses a scan's own session or group; detect ends at its own --timeout, "
+                  "a capture at its natural end",
+                  "lifeline: under a Windows launcher the generation's Job, retired at the server's exit, can end it",
+                  "next start: a scan still running, task or preflight, is a row the next start reaps"),
+        "fault": ("waited: as at Quit", "teardown: stop_owned_work", "next start: as at Quit"),
+    },
+    "tracked command": {
+        "quit": ("teardown: stop_owned_work", "owned stop: kill_all_tracked_subprocesses", "teardown: kill_workers"),
+        "restart": ("cleanup: stop_owned_work", "owner restart: stop_owned_work", "cleanup: kill_workers"),
+        "panic": ("panic: kill_all_tracked_subprocesses",
+                  "worker exit: ouroboros.tools.shell_process.kill_all_tracked_subprocesses"),
+        "fault": ("teardown: stop_owned_work", "cleanup: stop_owned_work"),
+    },
+    "remote SSH master": {"quit": ("survives: daemon scope; its retire (Disconnect, a removed row) or Panic ends it",),
+                          "restart": ("survives: as at Quit; a next body without remote engines retires it first",),
+                          "fault": ("survives: as at Quit",), "panic": ("panic: panic_scope_census", "panic: _remote_panic_step")},
+    "waited helper": ("waited: its call waits for it and kills it on a timeout or a failure",),
+    "fast-import writer": ("waited: its staging context ends it on finish or error, with no timeout; a dead caller's "
+                           "pipe ends it",),
+    "contained run": ("lifeline: a gate or test run's container; its guardian ends members whose owner is gone",),
+    "server generation": {
+        "quit": ("launcher close: stop_agent",),
+        "restart": ("exits: it exits 42 and the launcher starts the next generation",),
+        "panic": ("exits: it exits 99 from execute_panic_stop", "launcher panic: kill_process_tree"),
+        "fault": ("exits: it exits 1 and the launcher starts it again",),
+    },
+    "bootstrap command": {
+        "quit": ("launcher close: stop_bootstrap_commands",),
+        "restart": ("outside: the launcher runs it before any server generation",),
+        "panic": ("launcher panic: stop_bootstrap_commands",),
+        "fault": ("outside: the launcher runs it before any server generation",),
+    },
+    "owner's program": ("survives: a path the launcher opened in the owner's own application is theirs",),
+    "outside the server": ("outside: a CLI's server or app start, a body or launcher handover, Colab's bootstrap",),
+}
+
+
+def _starts_a_process(func) -> bool:
+    """A call whose name is in ``_START_CALLS``, or ``*.Process`` but ``psutil.Process``."""
+    name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+    return name in _START_CALLS or (name == "Process" and ast.unparse(func) != "psutil.Process")
+
+
+def _process_starts(root: pathlib.Path) -> set:
+    """``file::function`` of every start under the production trees, the shared launches excluded."""
+    starts = set()
+    for path in [*(root / "ouroboros").rglob("*.py"), *(root / "supervisor").rglob("*.py"),
+                 root / "server.py", root / "launcher.py"]:
+        text = path.read_text(encoding="utf-8") if path.exists() else ""
+        if not any(name in text for name in (*_START_CALLS, "Process")):
+            continue  # no start can be spelled here: parsing only the files that name one keeps the floor fast
+        rel = path.relative_to(root).as_posix()
+
+        def visit(node, scope):
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, ast.Call) and _starts_a_process(child.func):
+                    starts.add(f"{rel}::{scope or '<module>'}")
+                named = isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                visit(child, f"{scope}.{child.name}".lstrip(".") if named else scope)
+
+        visit(ast.parse(text), "")
+    return starts - _LAUNCH_FUNCTIONS
+
+
+def _defines(root: pathlib.Path, module: str) -> set:
+    """The top-level names (functions, classes, assignments, imports) of a dotted ``module`` under ``root``."""
+    base = root / module.replace(".", "/")
+    try:
+        body = ast.parse((base.with_suffix(".py") if base.with_suffix(".py").is_file() else base / "__init__.py")
+                         .read_text(encoding="utf-8")).body
+    except OSError:
+        return set()
+    return ({stmt.name for stmt in body if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
+            | {alias.asname or alias.name for stmt in body if isinstance(stmt, (ast.Import, ast.ImportFrom))
+               for alias in stmt.names}
+            | {target.id for stmt in body if isinstance(stmt, ast.Assign) for target in stmt.targets
+               if isinstance(target, ast.Name)})
+
+
+def _door_calls(root: pathlib.Path, ref: str):
+    """What a door routine (``file::qualname``; ``:finally``, the finally around a lifespan's ``yield``) calls, the
+    callables it hands to Panic's ``attempt`` and, for the worker's dispatcher alone, ``module.method`` of each
+    literal (module, method, ...) row whose module defines that method; None when the routine, or that finally,
+    is gone."""
+    file, _, qualname = ref.partition("::")
+    qualname, _, part = qualname.partition(":")
+    try:
+        node = ast.parse((root / file).read_text(encoding="utf-8"))
+        for name in qualname.split("."):
+            node = next(child for child in ast.iter_child_nodes(node) if getattr(child, "name", None) == name)
+    except (OSError, StopIteration):
+        return None
+    if part == "finally" and (node := next((ast.Module(body=stmt.finalbody, type_ignores=[]) for stmt in ast.walk(node)
+                                            if isinstance(stmt, ast.Try) and stmt.finalbody and any(
+                                                isinstance(sub, ast.Yield) for each in stmt.body
+                                                for sub in ast.walk(each))), None)) is None:
+        return None
+    calls, rows = set(), ref == _DOOR_ROUTINES["worker exit"]
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call):
+            calls.add(target := ast.unparse(sub.func))
+            if target == "attempt" and len(sub.args) > 1:  # Panic's dispatcher calls what it is handed
+                calls.add(ast.unparse(sub.args[1]))
+        elif rows and isinstance(sub, ast.For) and isinstance(sub.iter, ast.Tuple):  # it looks each pair up, calls it
+            for row in sub.iter.elts:
+                module, method, *_ = [getattr(item, "value", None) for item in getattr(row, "elts", ())] + [None, None]
+                if isinstance(module, str) and isinstance(method, str) and method in _defines(root, module):
+                    calls.add(f"{module}.{method}")  # the pair: two owners may share a name
+    return calls
+
+
+def _stopper_problems(root: pathlib.Path, kinds: dict, stoppers: dict) -> list:
+    """Where the table disagrees with the tree at ``root``; empty when every start, row and entry holds."""
+    starts = _process_starts(root)
+    problems = [f"{start}: starts a process; name its kind in _PROCESS_KINDS" for start in sorted(starts - set(kinds))]
+    problems += [f"{start}: starts no process any more" for start in sorted(set(kinds) - starts)]
+    problems += [f"{kind}: no row in _STOPPERS" for kind in sorted(set(kinds.values()) - set(stoppers))]
+    problems += [f"{kind}: no start names this row" for kind in sorted(set(stoppers) - set(kinds.values()))]
+    calls = {}  # one parse per door routine, on its first use
+    for kind, row in sorted(stoppers.items()):
+        cells = row if isinstance(row, dict) else dict.fromkeys(_DOORS, row)
+        for door in sorted(set(_DOORS) | set(cells)):
+            for entry in cells.get(door) or ("",):
+                head, _, rest = entry.partition(": ")
+                if head in _FATES and rest:
+                    continue
+                if door not in _DOORS or head not in _DOORS[door] or not rest:
+                    problems.append(f"{kind} at {door}: {entry!r} is no stop of this door's routines and no fate")
+                    continue
+                if head not in calls:
+                    calls[head] = _door_calls(root, _DOOR_ROUTINES[head])
+                if calls[head] is None:
+                    problems.append(f"{kind} at {door}: {_DOOR_ROUTINES[head]} is gone")
+                elif rest not in calls[head]:
+                    problems.append(f"{kind} at {door}: {_DOOR_ROUTINES[head]} does not call {rest}")
+    return problems
+
+
+def test_every_process_kind_names_who_stops_it_at_each_door(tmp_path):
+    """The real tree agrees with the table, and the gate reports each way a table and a tree part: a start with no
+    kind, a start gone, a kind with no row, a row no start names, a door left out, an unknown fate, a routine at a
+    door it does not run in, a stop its routine only mentions, logs from a tuple or calls outside the teardown, a
+    worker row naming a module without that method or another real owner of the same name, a teardown gone."""
+    assert _stopper_problems(REPO_ROOT, _PROCESS_KINDS, _STOPPERS) == []
+    (tmp_path / "ouroboros").mkdir()
+    (tmp_path / "supervisor").mkdir()
+    (tmp_path / "supervisor" / "worker_process.py").write_text(
+        "def request_worker_owned_stops():\n    for module_name, method, manager in (\n"
+        "            ('ouroboros.owner', 'stop_all', False), ('ouroboros.tool', 'stop_rest', False)):\n"
+        "        request(module_name, method)\n", encoding="utf-8")
+    (tmp_path / "ouroboros" / "owner.py").write_text("def stop_all():\n    pass\n\n\ndef stop_rest():\n    pass\n",
+                                                     encoding="utf-8")  # tool.py defines no stop_rest
+    (tmp_path / "ouroboros" / "tool.py").write_text(
+        "def start():\n    spawn_supervised(['x'])\n\n\ndef started_raw():\n    subprocess.Popen(['y'])\n\n\n"
+        "def start_new():\n    asyncio.create_subprocess_exec('z')\n\n\ndef start_more():\n    tracked_start()\n",
+        encoding="utf-8")
+    (tmp_path / "ouroboros" / "pool.py").write_text("def start_pool():\n    multiprocessing.Process(target=run)\n",
+                                                    encoding="utf-8")  # a file that spells no other start name
+    (tmp_path / "server.py").write_text(
+        "async def lifespan(app):\n    thing.stop()\n    try:\n        yield\n    finally:\n        thing.halt()\n\n\n"
+        "def _emergency_process_cleanup():\n    log.debug('%s', thing.stop)\n"
+        "    for module, text in (('local', 'thing.stop'), ('ouroboros.owner', 'stop_all')):\n"
+        "        log.info(text)\n", encoding="utf-8")  # a real pair, outside the worker's dispatcher
+    kinds = {"ouroboros/tool.py::start": "thing", "ouroboros/gone.py::run": "thing",
+             "ouroboros/tool.py::start_new": "rowless", "ouroboros/tool.py::start_more": "half",
+             "ouroboros/pool.py::start_pool": "half"}
+    stoppers = {"thing": {"quit": ("teardown: thing.halt",),
+                          "panic": ("teardown: thing.halt", "worker exit: ouroboros.owner.stop_all",
+                                    "worker exit: ouroboros.tool.stop_rest"),
+                          "restart": ("teardown: thing.stop", "cleanup: thing.stop",
+                                      "cleanup: ouroboros.owner.stop_all"),
+                          "fault": ("magic: x",)},
+                "half": dict.fromkeys(("quit", "restart", "fault"), ("survives: x",)),
+                "spare": ("survives: no start",)}
+    assert _stopper_problems(tmp_path, kinds, stoppers) == [
+        "ouroboros/tool.py::started_raw: starts a process; name its kind in _PROCESS_KINDS",
+        "ouroboros/gone.py::run: starts no process any more",
+        "rowless: no row in _STOPPERS",
+        "spare: no start names this row",
+        "half at panic: '' is no stop of this door's routines and no fate",
+        "thing at fault: 'magic: x' is no stop of this door's routines and no fate",
+        "thing at panic: 'teardown: thing.halt' is no stop of this door's routines and no fate",
+        "thing at panic: supervisor/worker_process.py::request_worker_owned_stops does not call "
+        "ouroboros.tool.stop_rest",
+        "thing at restart: server.py::lifespan:finally does not call thing.stop",
+        "thing at restart: server.py::_emergency_process_cleanup does not call thing.stop",
+        "thing at restart: server.py::_emergency_process_cleanup does not call ouroboros.owner.stop_all",
+    ]
+    (tmp_path / "server.py").write_text("async def lifespan(app):\n    thing.halt()\n    yield\n", encoding="utf-8")
+    quit_only = {door: ("teardown: thing.halt",) if door == "quit" else ("survives: x",) for door in _DOORS}
+    assert _stopper_problems(tmp_path, dict.fromkeys(_process_starts(tmp_path), "thing"), {"thing": quit_only}) == [
+        "thing at quit: server.py::lifespan:finally is gone"]  # never the whole lifespan, boot side included
+    worker = (REPO_ROOT / "supervisor" / "worker_process.py").read_text(encoding="utf-8")
+    row = '("ouroboros.tools.services", "kill_all_services", False)'  # its own registry and the executor's
+    assert worker.count(row) == 1
+    for rel in ("ouroboros/tools/services.py", "ouroboros/workspace_executor.py"):
+        (tmp_path / "real" / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "real" / rel).write_text((REPO_ROOT / rel).read_text(encoding="utf-8"), encoding="utf-8")
+    (tmp_path / "real" / "supervisor").mkdir()
+    (tmp_path / "real" / "supervisor" / "worker_process.py").write_text(
+        worker.replace(row, row.replace("tools.services", "workspace_executor")), encoding="utf-8")
+    calls = _door_calls(tmp_path / "real", _DOOR_ROUTINES["worker exit"])  # the executor's registry alone
+    assert "ouroboros.workspace_executor.kill_all_services" in calls
+    assert "ouroboros.tools.services.kill_all_services" not in calls, "a same-named owner passed for the task one"
 
 
 @_POSIX_ONLY
@@ -626,6 +1025,207 @@ def test_live_kept_service_pids_reports_only_live_session_services(tmp_path):
         for p in (keep, task_svc, ws_keep, ws_task):
             p.kill()
             p.wait(timeout=5)
+
+
+_LOOPBACK_PAGE_CODE = (
+    "import functools, http.server, os, socketserver, sys, threading\n"
+    "h = functools.partial(http.server.SimpleHTTPRequestHandler, directory=sys.argv[1])\n"
+    "with socketserver.TCPServer(('127.0.0.1', 0), h) as s:\n"
+    "    threading.Timer(float(sys.argv[2]), os._exit, (124,)).start()\n"
+    "    print(f'http://127.0.0.1:{s.server_address[1]} READY', flush=True)\n"
+    "    s.serve_forever()\n"
+)
+
+
+def _forked_service_worker(root_str: str, fork_str: str, session_id: str, watchdog_sec: float, conn) -> None:
+    import threading
+    from ouroboros import config as cfg, launch_custody, process_scope, safety
+    from ouroboros.tools import registry, services
+
+    os.setsid()
+    timer = threading.Timer(watchdog_sec, os._exit, (124,))
+    timer.daemon = True
+    timer.start()
+    root, fork = pathlib.Path(root_str), pathlib.Path(fork_str)
+    cfg.DATA_DIR = root
+    cfg.reset_runtime_mode_baseline_for_tests()
+    process_custody.adopt_session_id(session_id)
+    process_scope.plant_installation_scope(root)
+    safety.check_safety = lambda *a, **k: (True, "")
+    reg = registry.ToolRegistry(repo_dir=root.parent / "repo", drive_root=fork)
+    reg._ctx.task_id, reg._ctx.budget_drive_root = "producer", str(root)
+    try:
+        for name, keep in (("kept-page", True), ("task-page", False)):
+            cmd = [sys.executable, "-u", "-c", _LOOPBACK_PAGE_CODE, str(root.parent / "pages" / name), str(watchdog_sec)]
+            raw = reg.execute("start_service", {
+                "name": name, "cwd": str(fork / "task_drives" / "producer"), "cmd": cmd,
+                "keep_alive": keep, "readiness": {"log_contains": "READY", "timeout_sec": 20}})
+            assert raw.lstrip().startswith("{"), raw
+            row = json.loads(raw)
+            conn.send((name, {**row, "address": launch_custody._log_address(row["log_path"])}))
+        conn.recv()
+        conn.send({i["name"]: (i["lifecycle"], i["state"], i["launch_id"]) for i in services.stop_task_services(reg._ctx)})
+    except BaseException:
+        services.kill_all_services(fork)
+        raise
+    while True:
+        time.sleep(60)
+
+
+def _run_panic_stop(root_str: str) -> None:
+    import logging
+    from ouroboros import config, server_control
+    from supervisor import state
+
+    os.setsid()
+    root = config.DATA_DIR = pathlib.Path(root_str)
+    state.init(root)
+    server_control.execute_panic_stop(None, lambda **kw: None, data_dir=root, panic_exit_code=99, log=logging.getLogger("panic-test"))
+
+
+def _wait_identity_gone(pid: int, birth: str, timeout: float = 10.0) -> bool:
+    from ouroboros.process_census import IDENTITY_ABSENT, IDENTITY_ALIVE, IDENTITY_ZOMBIE, read_identities
+
+    deadline = time.monotonic() + timeout
+    while True:
+        ident = read_identities([pid])[pid]
+        if ident.state in (IDENTITY_ABSENT, IDENTITY_ZOMBIE) or (
+            ident.state == IDENTITY_ALIVE and birth and ident.birth and ident.birth != birth):
+            return True
+        if time.monotonic() >= deadline:
+            return False  # preserves IDENTITY_UNREADABLE as unknown
+        time.sleep(0.05)
+
+
+@_POSIX_ONLY
+@pytest.mark.parametrize("door", ["restart", "panic"])
+def test_forked_kept_service_lifetime_across_worker_exit(tmp_path, monkeypatch, door):
+    """Secondary-drive ``start_service``: finalization stops task-page, real ``reap_idle_worker``
+    spares kept-page at its exact GET URL/body, and Restart or owner Panic then stops it."""
+    import contextlib, queue as stdqueue, socket, threading, urllib.request
+    from ouroboros import claudexor_daemon, config, launch_custody, owned_shutdown, server_restart
+    from ouroboros.process_census import canonical_birth, measure_birth
+    from supervisor import queue, task_reaper, workers, worker_pool_lifecycle as lifecycle
+    from tests._launch_stop_shared import _end, _same_process_alive
+    from tests.test_claudexor_custody_lifetime import _supervisor_rows
+    from tests.test_manual_restart_execution import _ctx
+
+    watchdog = 300
+    root = tmp_path / "data"
+    fork = root / "state" / "headless_tasks" / "producer" / "data"
+    (tmp_path / "repo").mkdir()
+    (fork / "task_drives" / "producer").mkdir(parents=True)
+    for name, body in (("kept-page", "kept-page-ok"), ("task-page", "task-page-ok")):
+        (page_dir := tmp_path / "pages" / name).mkdir(parents=True)
+        (page_dir / "page.txt").write_text(body, encoding="utf-8")
+    for key in ("OUROBOROS_CLAUDEXOR_ATTACH_HOME", "CLAUDEXOR_DAEMON_SOCK", "CLAUDEXOR_CONTROL_PORT", config.BOOT_RUNTIME_MODE_ENV_KEY):
+        monkeypatch.delenv(key, raising=False)
+    for key, val in (("OUROBOROS_DATA_DIR", root), ("OUROBOROS_APP_ROOT", root), ("CLAUDEXOR_CONFIG_DIR", root / "claudexor"),
+                     ("OUROBOROS_SETTINGS_PATH", root / "state" / "settings.json"), ("OUROBOROS_RUNTIME_MODE", "advanced")):
+        monkeypatch.setenv(key, str(val))
+    for mod, attr, val in ((config, "DATA_DIR", root), (server_restart, "DATA_DIR", root), (claudexor_daemon, "_MANAGER", None),
+                           (queue, "DRIVE_ROOT", root), (queue, "RETURNS_NAMED", {}), (workers, "DRIVE_ROOT", root)):
+        monkeypatch.setattr(mod, attr, val)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    def get_page(url: str) -> bytes:
+        with opener.open(url, timeout=5) as resp:
+            assert resp.status == 200
+            return resp.read()
+    def assert_refused(port: int) -> None:
+        with pytest.raises(ConnectionRefusedError), socket.create_connection(("127.0.0.1", port), timeout=1):
+            pass
+
+    mp = multiprocessing.get_context("spawn")
+    parent_conn, child_conn = mp.Pipe()
+    started_monotonic = time.monotonic()
+    worker = mp.Process(target=_forked_service_worker,
+                        args=(str(root), str(fork), process_custody.current_custody_session_id(), watchdog, child_conn))
+    worker.start()
+    child_conn.close()
+    launches: dict[str, tuple[int, str]] = {}
+    panic_proc = None
+    try:
+        worker_birth = measure_birth(worker.pid)
+        rows = {}
+        for _ in range(2):
+            assert parent_conn.poll(30.0), f"worker timed out (exitcode={worker.exitcode})"
+            name, row = parent_conn.recv()
+            pid, lid = int(row["pid"]), str(row.get("launch_id") or "")
+            saved = [e for e in process_custody._read_ledger(fork)
+                     if process_custody.custody_record_id(e) == lid and int(e.get("pid") or 0) == pid]
+            birth = canonical_birth(saved[0].get("scope_birth") or "") if len(saved) == 1 else ""
+            assert birth and _same_process_alive(pid, birth)
+            launches[name], rows[name] = (pid, birth), row
+        kept, task = rows["kept-page"], rows["task-page"]
+        (kept_pid, kept_birth), (task_pid, task_birth) = launches["kept-page"], launches["task-page"]
+        assert worker_birth
+        assert kept["address"].startswith("http://127.0.0.1:") and task["address"].startswith("http://127.0.0.1:")
+        kept_port, task_port = int(kept["address"].rsplit(":", 1)[1]), int(task["address"].rsplit(":", 1)[1])
+        kept_url, task_url = f"{kept['address']}/page.txt", f"{task['address']}/page.txt"
+        assert kept_port != task_port
+        assert process_custody._read_ledger(root) == []
+        assert get_page(kept_url) == b"kept-page-ok"
+        assert get_page(task_url) == b"task-page-ok"
+
+        parent_conn.send("finalize")
+        assert parent_conn.poll(30.0), f"worker timed out during finalization (exitcode={worker.exitcode})"
+        assert parent_conn.recv() == {
+            "task-page": ("stopped", "exited", task["launch_id"]), "kept-page": ("kept", "running", kept["launch_id"])}
+        assert _wait_identity_gone(task_pid, task_birth), "task-scoped page must stop at finalization"
+        assert_refused(task_port)
+        assert _same_process_alive(kept_pid, kept_birth)
+        assert get_page(kept_url) == b"kept-page-ok"
+
+        assert worker.is_alive() and _same_process_alive(worker.pid, worker_birth)
+        slot = workers.Worker(1, worker, stdqueue.Queue(), process_birth=worker_birth)
+        slot.retiring, slot.quiescence_token = True, "idle-ack"
+        for attr, val in (("WORKERS", {0: object(), 1: slot}), ("RUNNING", {}), ("_WORKER_POOL_DISABLED_REASON", "")):
+            monkeypatch.setattr(workers, attr, val)
+        job = {"worker": slot, "token": "idle-ack", "drive_root": str(root), "first_stop": True}
+        reap_deadline = time.monotonic() + 10.0
+        while True:
+            try:
+                lifecycle.reap_idle_worker(job)
+                break
+            except task_reaper.TerminalFileRecoveryPending:
+                assert time.monotonic() < reap_deadline, "idle worker retirement did not confirm death"
+                time.sleep(0.05)
+        assert 1 not in workers.WORKERS
+        assert worker.exitcode is not None and worker.exitcode < 0
+        assert _wait_identity_gone(worker.pid, worker_birth)
+        retired, = _supervisor_rows(root, "worker_retired")
+        assert (retired["worker_id"], retired["pid"], retired["process_birth"], retired["replaced"]) == (1, worker.pid, worker_birth, False)
+        assert _same_process_alive(kept_pid, kept_birth)
+        assert get_page(kept_url) == b"kept-page-ok"
+        assert [s["launch_id"] for s in launch_custody.kept_services(root)["services"]] == [kept["launch_id"]]
+
+        if door == "restart":
+            for mod, attr, val in ((server_restart, "_OWNER_STOP_BEGAN", threading.Event()), (server_restart, "_LAST_RETURNING", set()),
+                                   (server_restart, "_LAST_RETURN_TX", {"id": ""}), (owned_shutdown, "_GENERATION_STOP", owned_shutdown._Stop())):
+                monkeypatch.setattr(mod, attr, val)
+            ctx = _ctx([], kill=lambda **kw: True)
+            ctx.PENDING = []
+            server_restart._stop_owned_work(ctx)
+        else:
+            panic_proc = mp.Process(target=_run_panic_stop, args=(str(root),))
+            panic_proc.start()
+            panic_proc.join(timeout=15)
+            assert panic_proc.exitcode == 99
+        assert _wait_identity_gone(kept_pid, kept_birth), f"{door} left secondary-drive kept page alive"
+        assert_refused(kept_port)
+        assert launch_custody.kept_services(root) == {"services": [], "complete": True, "note": ""}
+        assert (time.monotonic() - started_monotonic) < (watchdog - 5)
+    finally:
+        parent_conn.close()
+        for proc in (p for p in (worker, panic_proc) if p is not None):
+            if proc.is_alive():
+                proc.kill()
+            proc.join(timeout=10)
+        for pid, birth in launches.values():
+            if _same_process_alive(pid, birth):
+                with contextlib.suppress(ProcessLookupError):
+                    _end(pid, birth)
+                _wait_identity_gone(pid, birth, timeout=5.0)
 
 
 def test_installed_skill_names_is_disk_derived_and_none_on_failure(monkeypatch):

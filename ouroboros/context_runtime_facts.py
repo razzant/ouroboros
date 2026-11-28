@@ -174,7 +174,8 @@ def round_clock_fact(ctx: Any, now: Optional[float] = None) -> str:
 def _owner_wait_fact(ctx: Any) -> str:
     """This turn's own wait, from the process-local registry (``TurnExecution.receipt``): when my human's
     message was accepted and how much later this request comes, so far, with the slowest phase; once
-    the first dispatch was observed, when it went out and on which basis. Elapsed only, never a
+    the first dispatch was observed, when it went out and on which basis. A resumed attempt's wait
+    starts at its own entry, the message's acceptance named beside it. Elapsed only, never a
     dispatch that has not happened; "" for a turn nobody awaits or a process that serves none."""
     from supervisor.active_activity import turn_execution
 
@@ -186,6 +187,9 @@ def _owner_wait_fact(ctx: Any) -> str:
                if receipt.get("slowest_phase") else "")
     if receipt.get("accepted_at"):
         origin, wait = f"my human's message accepted at {receipt['accepted_at']}", receipt["owner_wait_sec"]
+    elif receipt.get("resumed"):
+        origin, wait = (f"my resumed turn ({receipt['resumed']}) began at {receipt['entered_at']}, its message accepted "
+                        f"at {receipt.get('origin_accepted_at') or 'an unknown time'}"), receipt["handler_wait_sec"]
     else:
         origin, wait = f"my turn began at {receipt['entered_at']} (acceptance stamp unknown)", receipt["handler_wait_sec"]
     if receipt["dispatch"] == "not_observed":
@@ -223,14 +227,14 @@ def snapshot_labelled(section: str, captured_at: str) -> str:
 
 def _queue_context_fact(task: Dict[str, Any]) -> Dict[str, Any]:
     """One dated canonical-queue view, frozen with the task's ContextCore."""
-    from ouroboros.config import DATA_DIR, get_max_active_subagents_per_root, get_max_workers
+    from ouroboros.config import DATA_DIR, MAX_ACTIVE_SUBAGENTS_HARD_CAP, get_max_active_subagents_per_root, get_max_workers
     from ouroboros.task_status import _load_queue_snapshot, queue_snapshot_observation
 
     root = pathlib.Path(task.get("budget_drive_root") or DATA_DIR)
     snapshot = _load_queue_snapshot(root)
     fact = {**queue_snapshot_observation(snapshot), "source_root": str(root),
             "max_workers": get_max_workers(),  # the owner's cap on acting tasks as configured here; None: no number
-            "max_active_subagents_per_root": int(get_max_active_subagents_per_root())}
+            "max_active_subagents_per_root": get_max_active_subagents_per_root()}  # the owner's number; None: none
     if snapshot.get("_snapshot_missing") or snapshot.get("_snapshot_invalid"):
         return {**fact, "note": "Queue observation unavailable; current capacity is unknown."}
     from ouroboros.project_admission import project_hold_fact
@@ -283,6 +287,11 @@ def _queue_context_fact(task: Dict[str, Any]) -> Dict[str, Any]:
         # conversation lane's carriers are apart. A snapshot's max_workers is its writer's cap (null: none).
         fact["recorded_max_workers" if key == "max_workers" else key] = (
             snapshot.get(key) if observed == "observed" else None)
+    if isinstance(fact["memory_admission"], dict):
+        # A macOS reading's measurement-only figures (``pool_admission``; issue #3397) stay with operators in the queue
+        # documents: the mind sees the admission facts it always saw. A copy: the loaded document is the reader cache's.
+        fact["memory_admission"] = {name: value for name, value in fact["memory_admission"].items()
+                                    if name != "vm_measurement"}
     assignable = snapshot.get("assignable_idle_workers")
     if observed != "observed":
         fact["free_worker_slots"] = None
@@ -299,17 +308,18 @@ def _queue_context_fact(task: Dict[str, Any]) -> Dict[str, Any]:
         fact["free_worker_slots"] = None
         fact["free_worker_slots_basis"] = "unknown"
     fact["note"] = (
-        "Last recorded queue counts at ts; freshness and age were measured when this context "
-        "was built and do not refresh during the task. Stale or unknown observations do not "
+        "Last recorded queue counts at ts; freshness and age date from this context's build "
+        "and do not refresh during the task. Stale or unknown observations do not "
         "establish current load. Legacy free-slot estimates are not measured capacity. "
-        "pending_count counts rows, not runnable demand: paused or held rows and cold sleepers (no process) say so "
-        "explicitly, and other rows record no wait cause here. acting_worker_count holds a task and acts; parked_worker_count waits on its own process "
-        "(a warm sleep, an owner wait or an in-slot wait) and is not counted against the owner's cap, which counts "
-        "acting tasks only (recorded_max_workers; null: no number, the machine's memory is the limit). "
+        "pending_count counts rows, not runnable demand: paused or held rows and cold sleepers (no process) say so; "
+        "other rows record no wait cause here. acting_worker_count holds a task and acts; parked_worker_count waits on "
+        "its own process (warm sleep, owner wait or in-slot wait), uncounted by the owner's cap, which counts acting "
+        "tasks only (recorded_max_workers; null: no number, the machine's memory limits; "
+        f"max_active_subagents_per_root likewise, within {MAX_ACTIVE_SUBAGENTS_HARD_CAP} children per root). "
         "free_worker_slots is assignable idle existing capacity, not headroom; booting and reaping overlap for "
         "fresh slots. memory_admission is the supervisor's last reading of the machine (dated read_at): available, "
-        "reserve, the typical worker size, the processes still starting, how many new processes it admitted and why "
-        "a start waits. Scheduling owns admission; these observations reserve no slots."
+        "reserve, typical worker size, processes still starting, new processes admitted and why a start waits. "
+        "Scheduling owns admission; these observations reserve no slots."
     )
     return fact
 
@@ -397,21 +407,75 @@ def _runtime_budget_info(env: Any, task: Dict[str, Any], ctx: Any = None) -> Dic
         root_cap = float(runtime_setting("OUROBOROS_PER_TASK_COST_USD", "0") or 0)
     except (TypeError, ValueError):
         root_cap = 0.0
-    if root_cap > 0:
-        budget_info["per_task_tree_cap_usd"] = root_cap
+    money = _addressed_work_money(env, task, root_cap)
+    effective_cap = None
+    if isinstance(money, dict):
+        cap_value = money.get("root_limit_usd")
+        effective_cap = float(cap_value) if cap_value is not None else None
+    if effective_cap is not None and effective_cap > 0:
+        budget_info["per_task_tree_cap_usd"] = effective_cap
+        budget_info["per_task_tree_cap_basis"] = "task_money_snapshot"
+        # Spend and cap co-observed from ONE snapshot (P1): the allowance is GROUP-based —
+        # sibling roots' known spend rides in it — so the group's known spend and this
+        # tree's remaining room are rendered beside it, and the ROOT's own limit is
+        # labelled when it binds this tree's own spend separately.
+        group_spent = money.get("settled_usd")
+        if group_spent is not None:
+            budget_info["per_task_tree_group_spent_usd"] = float(group_spent)
+        room = money.get("remaining_known_usd")
+        if room is not None:
+            budget_info["per_task_tree_room_usd"] = float(room)
+        root_axis = money.get("root_axis") if isinstance(money.get("root_axis"), dict) else {}
+        root_limit = root_axis.get("limit_usd")
+        if root_limit is not None:
+            budget_info["per_task_root_limit_usd"] = float(root_limit)
         budget_info["per_task_tree_cap_rule"] = (
-            "Hard cap for THIS task's WHOLE tree (own model calls + all subagents), enforced "
-            "by the physical-attempt ledger: new dispatches are refused once the tree's KNOWN "
-            "spend (confirmed and estimated) reaches it. A task with an exact continuation then "
-            "pauses with its work saved; an actor without one (no continuation owner, task id or "
-            "durable root) ends with a typed budget_exhausted result and no paid recap. "
-            "Open reservations and unresolved charges are not counted as spending, and calls "
-            "in flight or charged late can take the tree past the cap. The facts line of each "
-            "round reports the live tree number."
+            "Effective hard cap for THIS task's WHOLE tree (own model calls + all subagents), read "
+            "from the work's money snapshot: the whole billing GROUP's KNOWN spend (confirmed and "
+            "estimated, other roots' spend included) plus this tree's remaining room on that basis; "
+            "the ROOT's own limit, labelled separately, binds this tree's own spend when tighter. "
+            "The per-task setting only defaulted the start cap; a mid-run amendment "
+            "(set_task_cost_cap) may since have changed it. Enforced by the physical-attempt "
+            "ledger: new dispatches are refused once KNOWN spend reaches a binding axis's own "
+            "limit — the root tree's or the whole group's; the room, when shown, is what this "
+            "tree can still add before that refusal. A task with an exact continuation then "
+            "pauses with its work saved; an actor without one (no continuation owner, task id "
+            "or durable root) ends with a typed budget_exhausted result and no paid recap. Open "
+            "reservations and unresolved charges are not counted as spending, and calls in flight "
+            "or charged late can take the tree past the cap. The facts line of each round "
+            "reports the live tree number."
+        )
+    elif root_cap > 0:
+        budget_info["per_task_tree_cap_default_usd"] = root_cap
+        budget_info["per_task_tree_cap_rule"] = (
+            f"The per-task setting (OUROBOROS_PER_TASK_COST_USD, ${root_cap:.2f}) is the DEFAULT "
+            "cap for new works, not this task's measured limit: this work's own effective cap could "
+            "not be read right now, so no number is shown for it. The ledger still enforces the "
+            "work's actual cap on every call; at it, a task with an exact continuation then pauses "
+            "with its work saved, an actor without one (no continuation owner, task id or durable "
+            "root) ends with a typed budget_exhausted result and no paid recap. The facts line of "
+            "each round reports the live tree number."
         )
     if ctx is not None:
         budget_info["in_task_cost_ceiling"] = _in_task_cost_ceiling(ctx, budget_info.get("remaining_usd"))
     return budget_info
+
+
+def _addressed_work_money(env: Any, task: Dict[str, Any], default_cap: float) -> Optional[Dict[str, Any]]:
+    """The addressed work's ONE money snapshot; the default setting is the root limit's
+    fallback input, never shown as the work's measured limit (P1)."""
+    root_id = str(task.get("root_task_id") or task.get("id") or "")
+    if not root_id:
+        return None
+    try:
+        from ouroboros.usage_admission import task_money_snapshot
+
+        budget_root = pathlib.Path(task.get("budget_drive_root") or env.drive_root)
+        return task_money_snapshot(budget_root, task, root_id,
+                                   root_limit=(default_cap if default_cap > 0 else None))
+    except Exception:
+        log.debug("Addressed work money snapshot unavailable for runtime context", exc_info=True)
+        return None
 
 
 def disk_view(path: Any, *, observed_at: Optional[str] = None) -> Dict[str, Any]:
@@ -431,7 +495,7 @@ def disk_view(path: Any, *, observed_at: Optional[str] = None) -> Dict[str, Any]
 def storage_fact(data_root: Any, *, observed_at: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """What the mind knows about its disk, as one compact fact, every turn: free and total space of the
     data folder's disk, read fresh with or without a count, in bytes and the Storage page's decimal GB with
-    when it was read (``disk_view``); what every retirer holds and why
+    when it was read (``disk_view``) and the preceding dated reading (``previous_free``); what every retirer holds and why
     (``holds``: by remover, each class with its count, one example and since when, from the job rows the
     server's five retirer passes and the custody sweep's engine record keep; never an engine call while a
     turn is prepared) and what the last pass of each released; the last finished storage count when there
@@ -469,6 +533,10 @@ def storage_fact(data_root: Any, *, observed_at: Optional[str] = None) -> Option
             "previous_at": count.get("growth_since"),
             "growth_bytes": count.get("growth_bytes"),
         })
+        volume = count.get("volume")
+        if (isinstance(volume, dict) and type(volume.get("free_bytes")) is int and isinstance(volume.get("observed_at"), str)
+                and volume["observed_at"] and volume.get("total_bytes") == fact.get("volume_total_bytes")):
+            fact["previous_free"] = {"free_bytes": volume["free_bytes"], "observed_at": volume["observed_at"]}
         if count.get("growth_flag"):
             fact["growth_flag"] = count["growth_flag"]  # either count had unreadable items: the growth is qualified
     if removers:
@@ -555,13 +623,17 @@ def _supervisor_tail(root: pathlib.Path) -> Dict[str, Any]:
 
 
 def _owner_turn(row: Dict[str, Any], ended: Dict[str, Any], today: Any) -> str:
-    """One receipt in one line: when, the chat, how long my human waited to my first request (the
-    handler's own wait when the acceptance stamp was unknown), the slowest phase, the dispatch basis
-    when it was not a seen send, the turn's transactions per store (r/w) and chronicle opens, the stall
-    episode's top frame when its end row is still in the tail, and a journal row that was not written."""
-    wait = row.get("owner_wait_sec")
-    text = f"{_clock(row.get('ts'), today)} chat {row.get('chat_id')} waited " + (
-        _sec(wait) if wait is not None else f"{_sec(row.get('handler_wait_sec'))} from entry (acceptance stamp unknown)")
+    """One receipt in one line: when, the chat, how long my human waited to my first request (the handler's own wait
+    when the acceptance stamp was unknown; a resumed attempt's from its own entry), the slowest phase, the dispatch
+    basis when it was not a seen send, the turn's transactions per store (r/w) and chronicle opens, the stall episode's
+    top frame when its end row is still in the tail, and a journal row that was not written."""
+    wait, entry = row.get("owner_wait_sec"), _sec(row.get("handler_wait_sec"))
+    waited = (f"waited {_sec(wait)}" if wait is not None
+              else f"resumed ({row['resumed']}) {entry} from its own entry, its message accepted "
+                   f"{_clock(row.get('origin_accepted_at'), today) if row.get('origin_accepted_at') else 'at an unknown time'}"
+              if row.get("resumed")
+              else f"waited {entry} from entry (acceptance stamp unknown)")
+    text = f"{_clock(row.get('ts'), today)} chat {row.get('chat_id')} {waited}"
     if row.get("slowest_phase"):
         text += f", slowest {row['slowest_phase']} {_sec(row.get('slowest_phase_sec'))}"
     if row.get("dispatch") not in (None, "observed_send"):

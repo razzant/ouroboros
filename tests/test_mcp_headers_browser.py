@@ -126,10 +126,30 @@ def _enable(page, identity):
 
 
 def _facts(card):
-    """The exact stamps and the engine's words on a server's page: {name: value}."""
+    """The exact stamps and the engine's words on a server's page: {name: value}. The engine's raw words ride behind
+    a Details disclosure kept out of translation (mcp_settings.js): such a fact is read as ``Details`` (its collapsed
+    summary, as the owner sees it); the words themselves are only read through ``_reveal``, which opens the real summary."""
     return card.locator('[data-mcp-facts]').evaluate(
-        "dl => Object.fromEntries([...dl.children].map((fact) => [fact.querySelector('dt').textContent,"
-        " fact.querySelector('dd').textContent]))")
+        "dl => Object.fromEntries([...dl.children].map((fact) => { const raw = fact.querySelector('dd details > summary');"
+        " return [fact.querySelector('dt').textContent, raw ? raw.textContent : fact.querySelector('dd').textContent]; }))")
+
+
+def _reveal(scope, words):
+    """Open the ACTUAL Details summary inside ``scope`` (a click on the control the owner sees, not a label the test
+    supplies) and require the raw diagnostics it reveals to be visible and exactly ``words``."""
+    from playwright.sync_api import expect
+    disclosure = scope.locator('details.ui-disclosure')
+    summary = disclosure.locator(':scope > summary')
+    expect(summary).to_be_visible()
+    expect(summary).to_have_text('Details')
+    if not disclosure.evaluate('el => el.open'):
+        summary.click()
+    raw = disclosure.locator(':scope > .ui-result-details')
+    expect(raw).to_be_visible()
+    expect(raw).to_have_text(words)
+    if isinstance(words, str):
+        assert raw.text_content() == words
+    return raw
 
 
 @pytest.mark.parametrize('engine', ['chromium', 'webkit'])
@@ -498,7 +518,8 @@ def test_late_status_keeps_tools_disclosure(direct_server_with_data, loopback, e
             assert not re.search(r'2026-10-21|offline', badge.inner_text()), badge.inner_text()
             facts = _facts(card)
             assert facts['Listed'] and (facts['Last attempt'], facts['Error']) == (
-                f"{stamp('2026-10-21T10:00:00+00:00')} · failed", 'offline'), facts
+                f"{stamp('2026-10-21T10:00:00+00:00')} · failed", 'Details'), facts
+            _reveal(card.locator('[data-mcp-facts] > div').filter(has_text='Error'), 'offline')
             badge.scroll_into_view_if_needed()
             _capture(page, 'mcp-catalog-failed-with-tools')
             answer(lambda entry: entry.update(tools=[], tool_count=0, listed_at=None, latest_attempt=None,
@@ -508,7 +529,8 @@ def test_late_status_keeps_tools_disclosure(direct_server_with_data, loopback, e
                 latest_attempt={'at': '2026-10-21T10:00:00+00:00', 'ok': False, 'error': 'offline', 'partial': False}))
             expect(badge).to_have_text(re.compile(r'^Listing failed [^·]+$'))
             assert _facts(card) == {'Last attempt': f"{stamp('2026-10-21T10:00:00+00:00')} · failed",
-                                    'Error': 'offline'}, _facts(card)  # never listed: no Listed stamp
+                                    'Error': 'Details'}, _facts(card)  # never listed: no Listed stamp
+            _reveal(card.locator('[data-mcp-facts] > div').filter(has_text='Error'), 'offline')
             badge.scroll_into_view_if_needed()
             _capture(page, 'mcp-catalog-never-listed')
             page.set_viewport_size({'width': 390, 'height': 844})
@@ -519,18 +541,22 @@ def test_late_status_keeps_tools_disclosure(direct_server_with_data, loopback, e
             _capture(page, 'mcp-catalog-never-listed-narrow')
             page.route('**/api/mcp/refresh', lambda route: route.fulfill(json={
                 'ok': True, 'published': False, 'tool_count': 1, 'publication_error': 'disk full'}))
-            answer(lambda entry: entry.update(publication_error='disk full'), expected='Refresh failed: disk full')
+            answer(lambda entry: entry.update(publication_error='disk full'), expected='Refresh failed.')
+            _reveal(message, 'disk full')  # the raw words, behind the message's own Details summary
             expect(badge).to_have_text(re.compile(r'^1 tool · listed [^·]+ · catalog not published$'))
-            assert _facts(card)['Catalog publication'] == 'disk full', _facts(card)
+            assert _facts(card)['Catalog publication'] == 'Details', _facts(card)
+            _reveal(card.locator('[data-mcp-facts] > div').filter(has_text='Catalog publication'), 'disk full')
             assert 'Listed again.' not in message.inner_text()
             page.unroute('**/api/mcp/refresh')
             page.route('**/api/mcp/refresh', lambda route: route.fulfill(json={'ok': False, 'error': 'offline'}))
             answer(lambda entry: entry.update(latest_attempt={'at': '2026-10-21T11:00:00+00:00',
-                'ok': False, 'error': 'offline', 'partial': False}), expected='Refresh failed: offline')
+                'ok': False, 'error': 'offline', 'partial': False}), expected='Refresh failed.')
+            _reveal(message, 'offline')
             expect(badge).to_have_text(re.compile(r'^1 tool · listed [^·]+ · listing failed [^·]+$'))
             facts = _facts(card)
             assert (facts['Last attempt'], facts['Error']) == (f"{stamp('2026-10-21T11:00:00+00:00')} · failed",
-                                                               'offline'), facts
+                                                               'Details'), facts
+            _reveal(card.locator('[data-mcp-facts] > div').filter(has_text='Error'), 'offline')
             page.unroute('**/api/mcp/refresh')
             page.unroute('**/api/mcp/status')
         finally:
@@ -625,8 +651,11 @@ def _disk(data_dir):
 
 
 def test_stdio_task_session_choice(direct_server_with_data):  # noqa: F811
-    """Opt an existing server in and out through Settings; preserve an imported browser policy."""
+    """Opt an existing server in and out through Settings; preserve an imported browser policy, and a Connect-tools
+    row's skill binding and manifest-owned lifetime through every Save of its neighbours."""
     from playwright.sync_api import expect, sync_playwright
+
+    from ouroboros import mcp_client
 
     url, data_dir = direct_server_with_data['url'], direct_server_with_data['data_dir']
     servers = [
@@ -634,13 +663,44 @@ def test_stdio_task_session_choice(direct_server_with_data):  # noqa: F811
         {'id': 'guarded_browser', 'transport': 'stdio', 'command': 'python3', 'enabled': False,
          'task_session': True, 'browser_policy': True},
         {'id': 'remote', 'transport': 'sse', 'url': 'http://127.0.0.1:9/mcp', 'enabled': False},
+        {'id': 'chrome_browser', 'name': 'Chrome (shared tab)', 'transport': 'stdio', 'skill': 'chrome_browser',
+         'enabled': False, 'task_session': True, 'browser_policy': True},
     ]  # Disabled fixtures never launch a helper or contact an endpoint.
+
+    def still_bound(row):  # the loader reads the saved row as this skill's server, never as a command-less stdio row
+        errors = []
+        cfg = mcp_client.normalize_server_config(row, errors=errors)
+        assert cfg is not None and not errors and cfg.skill == 'chrome_browser', (row, errors)
+        assert not any(row.get(key) for key in ('command', 'args', 'cwd'))
+        assert (row['enabled'], row['task_session'], row['browser_policy']) == (False, True, True)
+
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True)
         page = browser.new_page(viewport={'width': 1440, 'height': 1000})
         page._evidence_engine = 'chromium'
         try:
             _seed(page, url, servers)
+            posts = _settings_posts(page)
+            card = _card(page, 'chrome_browser')
+            # Not installed here: the state says its skill can't run it (the reason is the Error fact), not "not listed yet".
+            expect(card.locator('[data-mcp-state]')).to_have_text('Its skill can’t run it now')
+            assert _facts(card)['Error'] == 'Details'
+            assert 'MCP_SKILL_UNAVAILABLE' in _reveal(card.locator('[data-mcp-facts] > div').filter(has_text='Error'),
+                                                      re.compile('MCP_SKILL_UNAVAILABLE')).text_content()
+            bound_choice = card.locator('[data-mcp-field="task_session"]')
+            expect(bound_choice).to_be_checked()
+            expect(bound_choice).to_be_disabled()  # the skill's reviewed manifest decides it at each start
+            expect(card.locator('[data-mcp-lifetime]')).to_contain_text(
+                'That process may ask Ouroboros’s browser rules about its requests. '
+                'The skill chrome_browser sets this lifetime; each start follows its reviewed files.')
+            expect(card.locator('[data-mcp-field="id"]')).to_have_attribute('readonly', '')
+            expect(card.locator('[data-mcp-field="transport"]')).to_be_disabled()
+            expect(card.locator('[data-mcp-field="command"]')).to_have_count(0)  # the skill derives its launch
+            expect(card.locator('#mcp-3-endpoint')).to_contain_text('The server the skill chrome_browser declares.')
+            _edit(card)
+            expect(card.locator('[data-mcp-field="args"], [data-mcp-field="cwd"], [data-mcp-field="env"]')).to_have_count(0)
+            bound_choice.scroll_into_view_if_needed()
+            _capture(page, 'mcp-skill-bound-lifetime')
             card = _card(page, 'local_browser')
             choice = card.locator('[data-mcp-field="task_session"]')
             expect(choice).not_to_be_checked()
@@ -653,6 +713,9 @@ def test_stdio_task_session_choice(direct_server_with_data):  # noqa: F811
             _capture(page, 'mcp-task-session-on')
             _save(page)
             assert _disk(data_dir)['local_browser']['task_session'] is True
+            bound_row = _disk(data_dir)['chrome_browser']
+            still_bound(bound_row)
+            assert [row.get('skill') for row in posts[-1]['MCP_SERVERS']] == [None, None, None, 'chrome_browser']
             _open_mcp(page, url)
             card = _card(page, 'local_browser')
             expect(choice).to_be_checked()
@@ -660,6 +723,16 @@ def test_stdio_task_session_choice(direct_server_with_data):  # noqa: F811
             choice.uncheck()
             _save(page)
             assert _disk(data_dir)['local_browser']['task_session'] is False
+            assert _disk(data_dir)['chrome_browser'] == bound_row  # a neighbour's Save leaves the binding exactly
+            # What this guards: without its skill the same row is a command-less stdio row the loader refuses.
+            assert mcp_client.normalize_server_config({key: value for key, value in bound_row.items() if key != 'skill'},
+                                                      errors=[]) is None
+            card = _card(page, 'chrome_browser')  # its own Save keeps the binding and writes only what it shows
+            card.locator('[data-mcp-field="name"]').fill('Chrome (my tab)')
+            _save(page)
+            renamed = _disk(data_dir)['chrome_browser']
+            still_bound(renamed)
+            assert renamed['name'] == 'Chrome (my tab)'
             card = _card(page, 'guarded_browser')
             _edit(card)
             guarded = card.locator('[data-mcp-field="task_session"]')
@@ -749,7 +822,7 @@ def test_mcp_header_editor_ui(direct_server_with_data, loopback, engine):  # noq
             assert renamed_save.value.ok and answer["status"] == "saved" and answer.get("no_changes") is True, answer
             assert renamed_save.value.request.post_data_json["MCP_SERVERS"][0]["id"] == "Legacy Docs"
             expect(legacy.locator('[data-editor-save]')).to_be_enabled()
-            expect(legacy.locator('[data-editor-result]')).to_have_text('')  # unchanged is quiet
+            expect(legacy.locator('[data-editor-result]')).to_have_text('Already saved.')
             assert json.loads((data_dir / "settings.json").read_text(encoding="utf-8")) == json.loads(saved_before)
             disk = _disk(data_dir)
             assert disk["legacy_docs"]["auth_token"] == BEARER and disk["legacy_docs"]["headers"] == {"X-Tenant": TENANT}

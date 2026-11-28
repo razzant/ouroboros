@@ -2,17 +2,17 @@
 // settings_secrets.js; docs/DESIGN.md "Settings"): the list, a provider's page, a key's page and the stored keys, each
 // mounted the way the shell mounts it, against a server that answers like the settings server with its receipt.
 // What must never happen by itself is proved in both directions: showing the list reads no status, starts no daemon
-// and calls no provider, while showing a provider's page reads once.
+// and calls no provider, while a provider's page observes accounts/quota independently of full discovery and wake.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { claudexorStatus } from '../modules/claudexor_status_store.js';
-import { accountGroups, destroyHarnessAccounts, harnessFamilyMarkup } from '../modules/harness_accounts.js';
-import { otherKeyRows, providerRowFacts, quotaBars, quotaLeft } from '../modules/settings_accounts.js';
+import { accountGroups, destroyHarnessAccounts, familyAction, harnessFamilyMarkup } from '../modules/harness_accounts.js';
+import { otherKeyRows, providerPending, providerRowFacts, quotaBars, quotaLeft } from '../modules/settings_accounts.js';
 import { editorLine, keyHeads, keyPath, keyTitle, parseKeyPath, referencesLine, setKeyEnabled } from '../modules/settings_connections.js';
 import { forgetSettingRows, readSettings } from '../modules/settings_controls.js';
 import { settingsPageFor } from '../modules/settings_pages.js';
-import { PROVIDER_CARDS, providerSettingsCard } from '../modules/settings_provider_cards.js';
+import { PROVIDER_CARDS, createFlatKeyChoices, providerSettingsCard } from '../modules/settings_provider_cards.js';
 import { HAND_WRITTEN, ROWS, rowById } from '../modules/settings_rows.js';
 import { secretRowHtml, storedKeyRow } from '../modules/settings_secrets.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
@@ -77,7 +77,9 @@ function server(t, { values = {}, status = statusAnswer(), skills = [] } = {}) {
             return [{ kind, name: '', builtin: true, enabled: !off, configured, source: configured ? 'settings' : 'none', id: kind, display: LABELS[kind] },
                 ...rows.filter((row) => row.kind === kind && row.name !== 'default').map((row) => ({ kind, name: row.name, label: row.label || '', builtin: false,
                     enabled: row.enabled !== false, configured: Boolean(row.api_key), source: 'settings', id: `${kind}@${row.name}`,
-                    display: `${LABELS[kind]} · ${row.label || row.name}` }))];
+                    display: `${LABELS[kind]} · ${row.label || row.name}`,
+                    // The server's own reading of a private compatible key: its consent stands for the address it has.
+                    ...(state.unidentified ? { unidentified: { ...state.unidentified, admission: row.continue_unconfirmed && row.continue_unconfirmed === row.base_url ? 'consent' : '' } } : {}) }))];
         });
         return { ...Object.fromEntries(Object.entries(now).map(([key, value]) => [key, secret(key) && value ? MASK : structuredClone(value)])),
             OUROBOROS_CONNECTIONS: rows.map((row) => ({ ...row, ...(row.api_key ? { api_key: MASK } : {}) })),
@@ -90,7 +92,7 @@ function server(t, { values = {}, status = statusAnswer(), skills = [] } = {}) {
         const path = String(url).split('?')[0];
         const method = init.method || 'GET';
         const body = init.body ? JSON.parse(init.body) : null;
-        state.calls.push({ method, path, url: String(url), body });
+        state.calls.push({ method, path, url: String(url), body, key: init.headers?.['Idempotency-Key'] || '' });
         if (path === '/api/settings' && method === 'GET') return response(state.document());
         if (path === '/api/settings') {
             if (state.refuse) { const refusal = state.refuse; state.refuse = null; return response(...refusal); }
@@ -115,10 +117,35 @@ function server(t, { values = {}, status = statusAnswer(), skills = [] } = {}) {
             return response({ status: 'saved', saved: true, changes, ...(state.references ? { connection_references: state.references } : {}) });
         }
         if (path === '/api/extensions') return response({ skills, live: { settings_sections: [] } });
-        if (path === '/api/claudexor/status') return response(state.status);
-        if (path === '/api/claudexor/wake') { state.wakes += 1; return response(statusAnswer()); }
-        if (path === '/api/claudexor/maintenance/harnesses') return response({ harnesses: [] });
-        if (path === '/api/providers/test') { state.askedTests.push(body); return response({ ok: false, error: 'No credits' }); }
+        if (path === '/api/claudexor/status') {
+            if (state.statusRefused) return response({ error: 'The app could not reach the engine.' }, 503);
+            if (new URL(String(url), 'http://fixture').searchParams.get('view') === 'quota') {
+                const { profiles, quota, quota_absences, unified_accounts, reads } = state.status;
+                return response({ view: 'quota', profiles, quota, quota_absences, unified_accounts,
+                    reads: { catalog: 'not_read', accounts: reads.accounts, quota: reads.quota }, read_errors: {}, timings_ms: {} });
+            }
+            return response(state.status);
+        }
+        if (path === '/api/claudexor/wake') { state.wakes += 1; state.onWake?.(); return state.wakeAnswer?.() ?? response(statusAnswer()); }
+        if (path === '/api/claudexor/maintenance/harnesses') return state.inventoryRefused
+            ? response({ error: { code: 'daemon_unreachable', message: typeof state.inventoryRefused === 'string' ? state.inventoryRefused : 'The engine is not running.' } }, 503)
+            : state.executableGone
+                // The engine's own typed observation: the executable its last inspection reported is gone (#2461).
+                ? response({ error: { code: 'ENOENT', message: `spawn ${state.executableGone} ENOENT`, retryable: false, requiredActions: [],
+                    context: { observation: 'reported_executable_missing', observedAt: '2026-11-27T02:00:00Z', engineVersion: '6.4.2',
+                        engineBuildSha: 'f10efc2f' } } }, 500)
+                : response({ harnesses: state.inventory || [] });
+        if (path === '/api/claudexor/maintenance/operations' && method === 'POST') {
+            if (state.installAnswer) {
+                const answer = state.installAnswer(body);
+                if (answer) return answer;
+            }
+            return response({ id: 'op-1', harness: body.harness, state: 'running', phase: 'installing', target: { kind: 'latest', version: null },
+                outcome: 'unknown', mutation: 'unknown', termination: 'not_applicable', commands: [], limitations: [], progress: [] }, 202);
+        }
+        if (path === '/api/claudexor/login' && method === 'POST') return state.login ? state.login(body) : response({ error: 'refused', code: 'refused' }, 400);
+        if (path.startsWith('/api/claudexor/login/') && method === 'GET' && state.job) return response(state.job);
+        if (path === '/api/providers/test') { state.askedTests.push(body); return response(state.testAnswer?.(body) ?? { ok: false, error: 'No credits' }); }
         if (path === '/api/settings/secret') return response({ value: state.values[body.key] });
         throw new Error(`Unexpected request ${method} ${url}`);
     };
@@ -129,8 +156,15 @@ function server(t, { values = {}, status = statusAnswer(), skills = [] } = {}) {
     const opened = [];
     const ctx = { readSettings, openSettings: (path) => { opened.push(path); return true; },
         ask: async (question) => { asked.push(question); return state.answer ?? true; } };
-    const show = (path) => globalThis.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path } });
+    let mountedPath = '';
+    const show = (path) => {
+        // The shell makes the mounted provider visible; the text-only DOM has no layout engine.
+        const groups = container.querySelector('#harness-accounts-groups');
+        if (groups) groups.offsetParent = path === mountedPath ? container : null;
+        return globalThis.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path } });
+    };
     const mount = async (path) => {
+        mountedPath = path;
         const handle = await settingsPageFor(path).mount(container, { path, row: '', ctx });
         show(path);
         await settle();
@@ -140,7 +174,7 @@ function server(t, { values = {}, status = statusAnswer(), skills = [] } = {}) {
     return { ...state, state, container, ctx, asked, opened, mount, show, posts,
         find: (selector) => container.querySelector(selector), all: (selector) => container.querySelectorAll(selector) };
 }
-const starts = (world) => world.state.calls.filter((call) => STARTS.includes(call.path)).map((call) => `${call.method} ${call.path}`);
+const starts = (world) => world.state.calls.filter((call) => STARTS.includes(call.path)).map((call) => `${call.method} ${call.url}`);
 
 test('the family is registered, and every path of it names its page', () => {
     assert.equal(settingsPageFor('accounts')?.prefix, 'accounts');
@@ -171,16 +205,77 @@ test('the rows of the page are data with one control per key, and search finds a
 test('a provider\'s head says how many take turns and who needs the owner, from what was read; nothing read is "Not checked"', () => {
     const payload = statusAnswer();
     const [codex, claude, cursor] = accountGroups(payload, { accountsRead: 'ok' });
-    assert.deepEqual(providerRowFacts(codex), { meta: '16 of 18 in rotation', chip: { text: '1 needs sign-in', tone: 'warn' } });
-    assert.deepEqual(providerRowFacts(claude), { meta: '2 of 2 in rotation', chip: null });
-    assert.deepEqual(providerRowFacts(cursor), { meta: 'No account connected', chip: null }, 'a provider with no account says so once it was read');
+    assert.deepEqual(providerRowFacts(codex), { meta: '16 of 18 in rotation', chip: { text: '1 needs sign-in', tone: 'warn' }, action: null });
+    assert.deepEqual(providerRowFacts(claude), { meta: '2 of 2 in rotation', chip: null, action: null });
+    assert.deepEqual(providerRowFacts(cursor), { meta: 'No account connected', chip: null, action: null }, 'a provider with no account says so once it was read');
     // A store nobody read claims nothing, and a remembered row is dated and raises no alarm.
-    assert.deepEqual(providerRowFacts(codex, { asked: false }), { meta: 'Not checked', chip: null });
-    assert.deepEqual(providerRowFacts(codex, { accountsRead: 'failed' }), { meta: '17 of 18 in rotation · last known', chip: null });
+    assert.deepEqual(providerRowFacts(codex, { asked: false }), { meta: 'Not checked', chip: null, action: null });
+    assert.deepEqual(providerRowFacts(codex, { accountsRead: 'failed' }), { meta: '17 of 18 in rotation · last known', chip: null, action: null });
     // The program's one fact rides only when this session already read it, and only when it asks for the owner.
-    assert.equal(providerRowFacts(claude, { program: { updateAvailable: 'yes', newest: { status: 'available', version: '2.5.0' } } }).meta,
+    const installed = { selection: { path: '/vendor/claude', version: '2.4.0' } };
+    assert.equal(providerRowFacts(claude, { program: { ...installed, updateAvailable: 'yes', newest: { status: 'available', version: '2.5.0' } } }).meta,
         '2 of 2 in rotation · program update: 2.5.0 available');
-    assert.equal(providerRowFacts(claude, { program: { updateAvailable: 'no' } }).meta, '2 of 2 in rotation');
+    assert.equal(providerRowFacts(claude, { program: { ...installed, updateAvailable: 'no' } }).meta, '2 of 2 in rotation');
+
+    // A program the engine reads as absent: where it is missing, and the one press that installs it (and signs in, for
+    // a provider with no account; its saved accounts need the program alone). Accounts unread still know the absence.
+    const absent = (install = { available: true, reason: null, commands: [] }, operation = null) => ({ harness: 'cursor',
+        selection: { path: null, version: null }, actions: { install }, updateAvailable: 'cannot_tell', newest: { status: 'not_read' }, operation });
+    const connect = { label: 'Install & connect', connect: true };
+    assert.deepEqual(providerRowFacts(cursor, { program: absent() }), { meta: 'Not installed where Claudexor runs', chip: null, action: connect });
+    assert.deepEqual(providerRowFacts(cursor, { asked: false, program: absent() }).action, connect);
+    // Accounts that could not be read (a refused roster, an engine on the retired account model) may hold one a first
+    // sign-in would duplicate: the head installs the program alone and never promises to connect.
+    for (const accountsRead of ['failed', 'not_read']) {
+        assert.deepEqual(providerRowFacts(cursor, { accountsRead, program: absent() }).action, { label: 'Install', connect: false }, accountsRead);
+    }
+    assert.deepEqual(providerRowFacts(claude, { program: absent() }),
+        { meta: '2 of 2 in rotation · program not installed', chip: null, action: { label: 'Install', connect: false } });
+    assert.deepEqual(providerRowFacts({ harness: 'opencode', rows: [], programOnly: true }, { program: absent() }),
+        { meta: 'Not installed where Claudexor runs', chip: null, action: { label: 'Install', connect: false } });
+    assert.deepEqual(providerRowFacts({ harness: 'opencode', rows: [], programOnly: true }, { program: { ...absent(), ...installed } }),
+        { meta: 'Program 2.4.0', chip: null, action: null }, 'installed, a program alone stays found by its version');
+    // Where the engine cannot install it, its own reason is said and nothing is pressed; a failed install keeps its press.
+    assert.deepEqual(providerRowFacts(cursor, { program: absent({ available: false, reason: 'cursor has no installer for linux.', commands: [] }) }),
+        { meta: 'Not installed · cursor has no installer for linux.', chip: null, action: null });
+    assert.deepEqual(providerRowFacts(cursor, { program: absent(undefined, { id: 'op-1', state: 'failed', termination: 'confirmed' }) }),
+        { meta: 'Not installed where Claudexor runs · the last install failed', chip: null, action: connect });
+});
+
+test('an unsettled press of the owner\'s own outranks the newest read of the program: no new install over it', () => {
+    const absent = (install = { available: true, reason: null, commands: [] }) => ({ harness: 'cursor',
+        selection: { path: null, version: null }, actions: { install }, updateAvailable: 'cannot_tell', newest: { status: 'not_read' }, operation: null });
+    // What the press itself says. A request on its way is not proof that an installer runs.
+    assert.deepEqual(providerPending({ request: { verb: 'Install' }, busy: true, entry: absent() }),
+        { words: 'Install requested' });
+    assert.deepEqual(providerPending({ request: { verb: 'Install' }, busy: false, entry: absent() }),
+        { words: 'Install request unconfirmed' });
+    // A newer press outranks a historical receipt: the receipt of an earlier operation says nothing about the press
+    // now open, and its own words never stand over it.
+    assert.deepEqual(providerPending({ request: { verb: 'Install' }, busy: false, entry: absent(),
+        operation: { id: 'op-old', state: 'succeeded', outcome: 'changed' } }),
+    { words: 'Install request unconfirmed' });
+    // An operation the engine accepted and has not settled speaks in the engine's own words.
+    assert.deepEqual(providerPending({ entry: absent(), operation: { id: 'op-1', state: 'running', phase: 'installing' } }),
+        { words: 'Installing…' });
+    // A settled press is no press: the ordinary absence stands again.
+    assert.equal(providerPending({ entry: absent(), operation: { id: 'op-1', state: 'succeeded', outcome: 'changed' } }), null);
+
+    const press = { words: 'Install request unconfirmed' };
+    // A program alone: the press speaks, and no Install is offered over it.
+    assert.deepEqual(providerRowFacts({ harness: 'opencode', rows: [], programOnly: true }, { program: absent(), pending: press }),
+        { meta: 'Install request unconfirmed', chip: null, action: null });
+    // An empty family: no "Install & connect" over the press either.
+    assert.deepEqual(providerRowFacts({ harness: 'cursor', rows: [], status: { label: 'No account connected' } },
+        { program: absent(), pending: press }),
+    { meta: 'Install request unconfirmed', chip: null, action: null });
+    // A family with accounts keeps its own line; the press rides beside it.
+    const codex = accountGroups(statusAnswer(), { accountsRead: 'ok' })[0];
+    assert.deepEqual(providerRowFacts(codex, { pending: press }),
+        { meta: '16 of 18 in rotation · Install request unconfirmed', chip: { text: '1 needs sign-in', tone: 'warn' }, action: null });
+    // Without a press the ordinary absence and its one press stand as they did.
+    assert.deepEqual(providerRowFacts({ harness: 'cursor', rows: [], status: { label: 'No account connected' } }, { program: absent() }),
+        { meta: 'Not installed where Claudexor runs', chip: null, action: { label: 'Install & connect', connect: true } });
 });
 
 test('the glance is one bar per account from windows that were read; the accounts that need sign-in stand first on the page', () => {
@@ -206,13 +301,17 @@ test('the glance is one bar per account from windows that were read; the account
     assert.equal([...stale.matchAll(/data-profile="([^"]+)"/g)][0][1], 'studio-01');
     // A row's place in rotation is a switch; what is rare waits behind More; the program's row stands above.
     assert.equal((html.match(/role="switch" data-harness-toggle/g) || []).length, 18);
-    assert.match(html, /data-harness-login>Sign in<\/button>\s*<label class="ui-switch">/, 'Sign in stands in the row of the account that needs it');
+    assert.match(html, /data-harness-login>Sign in<\/button><button[^>]*data-harness-remove data-rare>/, 'Sign in stands on the line under the words of the account that needs it, the switch keeps the row\'s end');
     assert.equal((html.match(/data-harness-login data-rare>Sign in again</g) || []).length, 17);
+    const actionsOf = [...html.matchAll(/<div class="harness-account-actions">([\s\S]*?)<\/div>/g)].map((hit) => hit[1]);
+    assert.equal(actionsOf.length, 18);
+    assert.ok(actionsOf.every((part) => /data-harness-toggle/.test(part) && /data-resources/.test(part) && !/data-harness-login|data-harness-remove/.test(part)),
+        'every row keeps only its switch and More at its end, whether or not it needs sign-in');
     assert.equal((html.match(/data-harness-remove data-rare>Remove</g) || []).length, 18);
     assert.doesNotMatch(html, /title="/, 'no fact lives in a hover title');
 });
 
-test('showing the list reads no status, starts no daemon and calls no provider; showing a provider\'s page reads once', async (t) => {
+test('showing the list reads no status, starts no daemon and calls no provider; a provider observes independently and wakes once', async (t) => {
     const world = server(t, { status: statusAnswer({ daemon: { state: 'stale', runtime: { state: 'ready' } }, reads: 'not_read' }) });
     t.after(() => { destroyHarnessAccounts(); });
     const before = { subscribers: claudexorStatus.subscriberCount, polling: claudexorStatus.polling };
@@ -220,24 +319,29 @@ test('showing the list reads no status, starts no daemon and calls no provider; 
     world.show('accounts');
     world.show('');
     await settle();
-    assert.deepEqual(starts(world), [], 'the list is drawn from what the shared store already holds');
+    const inventory = 'GET /api/claudexor/maintenance/harnesses';
+    assert.deepEqual(starts(world).filter((line) => line !== inventory), [], 'the list is drawn from what the shared store already holds');
+    assert.ok(starts(world).includes(inventory), 'and the program inventory as it stands: never fresh, never its latest, so never a start');
     assert.equal(claudexorStatus.polling, before.polling, 'and its subscriber arms no poll');
     // One head per provider, never a row per account; an unread store says so in words and offers one Check.
-    assert.deepEqual(world.all('[data-provider-rows]')[0].children.map((head) => head.dataset.entryId), ['codex', 'claude', 'cursor']);
+    assert.deepEqual(world.all('[data-provider-rows]')[0].children.map((head) => head.dataset.entryId), ['codex', 'claude', 'cursor', 'agy']);
     assert.match(world.find('[data-provider-rows]').textContent, /Not checked/);
     assert.equal(world.find('[data-accounts-check]').hidden, false);
-    // The remote engines' read is what this computer last observed of them: it contacts no host (CLIENT_CONTRACT).
+    // Claudexor engines have their own page (settings_computers.js): this list reads nothing of them.
     assert.deepEqual([...new Set(world.state.calls.map((call) => `${call.method} ${call.path}`))].sort(),
-        ['GET /api/engine-connections', 'GET /api/extensions', 'GET /api/settings'],
-        'only the settings document, the skills and the remote engines\' last observation are read');
+        ['GET /api/claudexor/maintenance/harnesses', 'GET /api/extensions', 'GET /api/settings'],
+        'only the settings document, the skills and the programs are read');
     list.unmount();
 
-    // The provider's page: its showing is the owner's act. One status read, one program read, and the idle daemon it
-    // found provisioned is started once.
+    // The provider's page starts one full discovery and one independent passive observation.
+    // The passive envelope carries no lifecycle: activation joins that full read and wakes the stale home once.
     world.state.calls.length = 0;
     const page = await world.mount('accounts/codex');
-    assert.deepEqual(starts(world).filter((line) => line.includes('status')), ['GET /api/claudexor/status']);
+    assert.deepEqual(starts(world).filter((line) => line.includes('status')), [
+        'GET /api/claudexor/status', 'GET /api/claudexor/status?view=quota']);
     assert.deepEqual(starts(world).filter((line) => line.includes('wake')), ['POST /api/claudexor/wake']);
+    assert.deepEqual(starts(world).filter((line) => !/\/claudexor\/(status|wake|maintenance\/harnesses)(\?|$)/.test(line)), [],
+        'opening the provider starts no provider refresh, login, model catalog or review-pool read');
     const programs = world.state.calls.filter((call) => call.path === '/api/claudexor/maintenance/harnesses' && /checkLatest=true/.test(call.url));
     assert.equal(programs.length, 1, 'the program is read once, with its latest version');
     assert.equal(world.all('.harness-account-row').length, 18, 'this provider\'s accounts, and no other\'s');
@@ -246,6 +350,13 @@ test('showing the list reads no status, starts no daemon and calls no provider; 
     assert.equal(world.find('#btn-harness-refresh').textContent, 'Refresh');
     assert.equal(world.find('#btn-claudexor-restart').textContent, 'Restart Claudexor');
     assert.ok(world.find('[data-family-maintenance]'), 'the program\'s row has its host above the accounts');
+    const family = world.find('[data-family="codex"]');
+    const login = family.querySelector('[data-family-login]');
+    const program = family.querySelector('[data-family-maintenance]');
+    await claudexorStatus.observe({ afterCurrent: true });
+    assert.equal(world.find('[data-family="codex"]'), family);
+    assert.equal(world.find('[data-family-login]'), login);
+    assert.equal(world.find('[data-family-maintenance]'), program);
     // Another page of Settings shown while this one stands reads nothing more.
     world.state.calls.length = 0;
     world.show('accounts');
@@ -254,6 +365,295 @@ test('showing the list reads no status, starts no daemon and calls no provider; 
     assert.deepEqual(starts(world), []);
     page.unmount();
     assert.equal(claudexorStatus.subscriberCount, before.subscribers, 'both pages let the store go');
+});
+
+test('a program the engine reads as absent stands in the list with its one press; its page does the press once', async (t) => {
+    const install = { available: true, reason: null, commands: [] };
+    const absent = (harness) => ({ harness, selection: { path: null, realPath: null, version: null, versionOutput: null, overrideEnv: null, overrideValue: null },
+        newest: { status: 'not_read', source: null }, updateAvailable: 'cannot_tell', releaseNotesUrl: null, observedAt: '2026-11-26T12:00:00Z', operation: null,
+        actions: { install, update: { available: false, reason: 'No program is selected; use Install.', commands: [] }, exactVersion: { available: false, reason: 'x', commands: [] } } });
+    const world = server(t);
+    world.state.inventory = [absent('agy'), absent('opencode')];
+    let answer;
+    world.state.login = () => new Promise((resolve) => { answer = resolve; });
+    t.after(() => { destroyHarnessAccounts(); });
+    const list = await world.mount('accounts');
+    const heads = () => world.find('[data-provider-rows]').children;
+    assert.deepEqual(heads().map((head) => head.dataset.entryId), ['codex', 'claude', 'cursor', 'agy', 'opencode']);
+    const head = (id) => heads().find((node) => node.dataset.entryId === id);
+    assert.match(head('agy').textContent, /Not installed where Claudexor runs/);
+    const words = (text) => String(text).replace(/&amp;/g, '&');  // the text-only DOM keeps the markup's entities
+    assert.equal(words(head('agy').querySelector('[data-program-install]').textContent), 'Install & connect');
+    assert.equal(words(head('agy').querySelector('[data-program-install]').getAttribute('aria-label')), 'Install & connect Antigravity');
+    assert.equal(head('opencode').querySelector('[data-program-install]').textContent, 'Install', 'a program alone is installed, no sign-in promised');
+    assert.equal(head('codex').querySelector('[data-program-install]'), null, 'a program not read as absent has no such press');
+
+    // The press opens the program's page, which does it once: Install & connect is Connect, which installs it first.
+    const page = new Stub('div');
+    globalThis.document.body.appendChild(page);
+    const handles = [];
+    world.ctx.openSettings = (path) => { world.opened.push(path); handles.push(settingsPageFor(path).mount(page, { path, row: '', ctx: world.ctx })); return true; };
+    const press = (id) => world.container.fire('click', { target: head(id).querySelector('[data-program-install]') });
+    await press('agy');
+    assert.deepEqual(world.opened, ['accounts/agy']);
+    await settle();
+    const logins = () => world.state.calls.filter((call) => call.path === '/api/claudexor/login');
+    assert.deepEqual(logins().map((call) => call.body), [{ harness: 'agy', login_flow: 'device_auth' }]);
+    // The first sign-in only asks for a name: nothing is said installed, only what may happen.
+    assert.match(page.querySelector('[data-login-state]').textContent, /^Connecting Antigravity; if it is still missing where Claudexor runs, it is installed first…$/);
+    answer(response({ error: 'Antigravity keeps each account under its own name.', code: 'credential_profile_required',
+        required_actions: ['add_named_account'] }, 400));
+    await settle();
+    assert.ok(page.querySelector('[data-profile-name-entry]'), 'the engine\'s own next step: a name for the account');
+    const rereads = () => world.state.calls.filter((call) => /maintenance\/harnesses\?harness=agy&fresh=true/.test(call.url)).length;
+    assert.equal(rereads(), 1, 'the program it met absent is read again');
+    // The named sign-in: the engine saves the name, then installs the program first. An installer that failed: the program
+    // row says so and reads it again; a release-notes page is no install guide and what the engine ran never runs again.
+    const name = async (value) => {
+        const field = page.querySelector('[data-profile-name-input]');
+        field.value = value;
+        await field.fire('input');
+        await page.querySelector('[data-profile-name-submit]').fire('click');
+        await settle();
+    };
+    world.state.inventory = [{ ...absent('agy'), releaseNotesUrl: 'https://vendor.invalid/agy/releases', operation: { id: 'op-9', harness: 'agy', state: 'failed', termination: 'confirmed',
+        outcome: 'unknown', mutation: 'none', finishedAt: '2026-11-26T12:01:00Z',
+        commands: [{ binary: 'npm', args: ['install', '-g', 'vendor-agy'], env: {}, script: null }] } }, absent('opencode')];
+    world.state.login = () => response({ error: 'The installer exited with 1.', code: 'installer_failed', context: { operationId: 'op-9' } }, 503);
+    await name('work');
+    assert.deepEqual(logins().at(-1).body, { harness: 'agy', login_flow: 'device_auth', profile_id: 'work' });
+    assert.equal(rereads(), 2, 'the named answer reads it again too');
+    const program = () => page.querySelector('[data-family-maintenance="agy"]').textContent;
+    assert.match(program(), /Install failed/);
+    assert.match(program().split('Details')[0], /Install[\s\S]*Check again/);
+    assert.doesNotMatch(program().split('Details')[0], /npm install|To install it by hand/);
+    // The saved name keeps its place: the list's head now has an account, so its press installs the program alone, and
+    // the engine's earlier accounts stand as they were.
+    world.state.status.profiles.profiles.push({ profile: { harness_id: 'agy', profile_id: 'work', credential_kind: 'config_dir_login' },
+        status: { verification: 'failed', verification_source: 'vendor' }, identity: {} });
+    await claudexorStatus.refresh();
+    await settle();
+    assert.equal(head('agy').querySelector('[data-program-install]').textContent, 'Install', 'no second account from the list');
+    assert.match(head('codex').textContent, /16 of 18 in rotation/);
+    // Again, and installed: the program row says so, while the sign-in it opened stands as it is.
+    const installed = { ...absent('agy'), updateAvailable: 'no', selection: { path: '/vendor/agy', realPath: '/vendor/agy', version: '1.11.3',
+        versionOutput: '1.11.3', overrideEnv: null, overrideValue: null } };
+    world.state.inventory = [installed, absent('opencode')];
+    world.state.job = { job_id: 'job-agy', job: { state: 'waiting_for_input', phase: 'awaiting_user', harness: 'agy' }, sequence: 1,
+        cursor: 'c', deviceCode: { flow: 'oauth_url_input', verificationUrl: 'https://signin.example/agy' } };
+    world.state.login = () => response(world.state.job);
+    await page.querySelector('[data-login-retry]').fire('click');
+    await settle();
+    assert.deepEqual(logins().at(-1).body, { harness: 'agy', login_flow: 'device_auth', profile_id: 'work' }, 'retried on the same name');
+    assert.deepEqual([...new Set(logins().map((call) => call.body.profile_id).filter(Boolean))], ['work'], 'no second account');
+    assert.equal(rereads(), 3);
+    const card = page.querySelector('[data-login-card]');  // the text-only DOM draws it in the page's own host
+    assert.ok(card.querySelector('[data-open-signin]'), 'the sign-in link stands');
+    assert.match(program(), /Program 1\.11\.3/);
+    assert.doesNotMatch(words(page.querySelector('[data-family="agy"]').textContent), /Install & connect/);
+    await claudexorStatus.observe({ afterCurrent: true });
+    await settle();
+    assert.equal(page.querySelector('[data-login-card]'), card, 'a repaint keeps the open sign-in');
+    assert.ok(card.querySelector('[data-open-signin]'));
+    // Opened again, the page installs and signs in nothing by itself.
+    const before = logins().length;
+    handles.splice(0).forEach((handle) => handle?.unmount?.());
+    handles.push(settingsPageFor('accounts/agy').mount(page, { path: 'accounts/agy', row: '', ctx: world.ctx }));
+    await settle();
+    assert.equal(logins().length, before);
+
+    // Install on a program alone runs the program row's Install, once.
+    await press('opencode');
+    await settle();
+    const installs = () => world.state.calls.filter((call) => call.path === '/api/claudexor/maintenance/operations');
+    assert.deepEqual(installs().map((call) => call.body), [{ harness: 'opencode', target: { kind: 'latest' } }]);
+    assert.equal(page.querySelector('[data-provider-lead]').textContent, '', 'a program alone has no account to speak of');
+    assert.match(page.querySelector('[data-family-maintenance="opencode"]').textContent, /Installing…[\s\S]*Cancel install/);
+    handles.splice(0).forEach((handle) => handle?.unmount?.());
+    handles.push(settingsPageFor('accounts/opencode').mount(page, { path: 'accounts/opencode', row: '', ctx: world.ctx }));
+    await settle();
+    assert.equal(installs().length, 1);
+    assert.equal(logins().length, before);
+    // Installed, a program alone stays in the list, found by its version and with nothing more to press. The inventory
+    // carries the install's own receipt, as the engine's does: the shared session leaves no press unresolved here.
+    world.state.inventory = [installed, { ...installed, harness: 'opencode', selection: { ...installed.selection, path: '/vendor/opencode', version: '0.9.0' },
+        operation: { id: 'op-1', harness: 'opencode', state: 'succeeded', outcome: 'changed', mutation: 'none', termination: 'not_applicable',
+            before: null, after: { version: '0.9.0' }, finishedAt: '2026-11-26T12:02:00Z', commands: [], limitations: [], progress: [] } }];
+    world.show('accounts');
+    await settle();
+    assert.match(head('opencode').textContent, /Program 0\.9\.0/);
+    assert.equal(head('opencode').querySelector('[data-program-install]'), null);
+    handles.forEach((handle) => handle?.unmount?.());
+    list.unmount();
+    world.state.status.profiles.profiles.pop();  // the shared store as the next test expects it: no Antigravity account
+    await claudexorStatus.refresh();
+});
+
+test('a head\'s Install is an install to its page: it reads once, sends one install, and never an update', async (t) => {
+    const install = { available: true, reason: null, commands: [] };
+    // A program of its own in this file: the session keeps what it read of each, and a neighbour's operation is not this test's.
+    const program = (installed) => ({ harness: 'copilot', selection: installed ? { path: '/vendor/copilot', realPath: '/vendor/copilot', version: '1.0.0', versionOutput: '1.0.0', overrideEnv: null, overrideValue: null }
+        : { path: null, realPath: null, version: null, versionOutput: null, overrideEnv: null, overrideValue: null },
+    newest: { status: installed ? 'available' : 'not_read', version: '2.0.0', source: null }, updateAvailable: installed ? 'yes' : 'cannot_tell', releaseNotesUrl: null,
+    observedAt: '2026-11-26T12:00:00Z', operation: null, actions: { install, update: { available: installed, reason: installed ? null : 'No program is selected; use Install.', commands: [] },
+        exactVersion: { available: installed, reason: null, commands: [] } } });
+    const world = server(t);
+    world.state.inventory = [program(true)];  // another read found it installed, with an update offered
+    t.after(() => { destroyHarnessAccounts(); });
+    const list = await world.mount('accounts');
+    const page = new Stub('div');
+    globalThis.document.body.appendChild(page);
+    const handle = settingsPageFor('accounts/copilot').mount(page, { path: 'accounts/copilot', row: '', ctx: world.ctx });
+    await settle();
+    const calls = () => world.state.calls.filter((call) => /maintenance\/(operations|harnesses\?harness=copilot)/.test(call.url))
+        .map((call) => `${call.method} ${call.path}${call.body ? ` ${JSON.stringify(call.body)}` : ''}`);
+    const press = async () => { const at = calls().length; assert.equal(familyAction('copilot', 'install'), true); await settle(); return calls().slice(at); };
+    // The press the list head captured says Install. The page holds the program installed: nothing is sent, in particular
+    // no update, and nothing is read for it either.
+    assert.deepEqual(await press(), []);
+    // Read absent again, as the list's own read does when shown: the press reads the program once more first. A refused
+    // read sends nothing and leaves the press free; the answer that finds it absent sends one install.
+    world.state.inventory = [program(false)];
+    world.show('accounts');
+    await settle();
+    world.state.inventoryRefused = true;
+    assert.deepEqual(await press(), ['GET /api/claudexor/maintenance/harnesses']);
+    world.state.inventoryRefused = false;
+    assert.deepEqual(await press(), ['GET /api/claudexor/maintenance/harnesses', 'POST /api/claudexor/maintenance/operations {"harness":"copilot","target":{"kind":"latest"}}']);
+    // The install the engine accepted reports its own receipt in the next inventory, as it does live: no press of this
+    // test stays open in the shared session for a neighbour's list to carry.
+    world.state.inventory = [{ ...program(true), operation: { id: 'op-1', harness: 'copilot', state: 'succeeded', outcome: 'changed',
+        mutation: 'none', termination: 'not_applicable', before: null, after: { version: '2.0.0' }, finishedAt: '2026-11-26T12:02:00Z',
+        commands: [], limitations: [], progress: [] } }];
+    world.show('accounts');
+    await settle();
+    handle.unmount();
+    list.unmount();
+});
+
+test('an install the engine accepted and has not settled keeps the provider\'s head and offers no new install', async (t) => {
+    const install = { available: true, reason: null, commands: [] };
+    const program = (installed) => ({ harness: 'copilot', selection: installed ? { path: '/vendor/copilot', realPath: '/vendor/copilot', version: '1.0.0', versionOutput: '1.0.0', overrideEnv: null, overrideValue: null }
+        : { path: null, realPath: null, version: null, versionOutput: null, overrideEnv: null, overrideValue: null },
+    newest: { status: installed ? 'available' : 'not_read', version: '2.0.0', source: null }, updateAvailable: installed ? 'yes' : 'cannot_tell', releaseNotesUrl: null,
+    observedAt: '2026-11-26T12:00:00Z', operation: null, actions: { install, update: { available: installed, reason: installed ? null : 'No program is selected; use Install.', commands: [] },
+        exactVersion: { available: installed, reason: null, commands: [] } } });
+    const world = server(t);
+    world.state.inventory = [program(false)];
+    const settled = { id: 'op-2', harness: 'copilot', state: 'succeeded', outcome: 'changed',
+        mutation: 'none', termination: 'not_applicable', before: null, after: { version: '2.0.0' }, finishedAt: '2026-11-26T12:10:00Z',
+        commands: [], limitations: [], progress: [] };
+    t.after(() => { destroyHarnessAccounts(); });
+    const list = await world.mount('accounts');
+    const headOf = (id) => [...world.find('[data-provider-rows]').children].find((node) => node.dataset.entryId === id);
+    const page = new Stub('div');
+    globalThis.document.body.appendChild(page);
+    let handle = null;
+    try {
+        // The ordinary absence: the head says it and offers the one press that installs it.
+        assert.match(headOf('copilot').textContent, /Not installed where Claudexor runs/);
+        assert.equal(headOf('copilot').querySelector('[data-program-install]').textContent, 'Install');
+        // The press: the provider's page stands for it, and the engine accepts the install.
+        handle = settingsPageFor('accounts/copilot').mount(page, { path: 'accounts/copilot', row: '', ctx: world.ctx });
+        await settle();
+        assert.equal(familyAction('copilot', 'install'), true);
+        await settle();
+        // The install has not settled: the head says the press itself and offers no new install over it.
+        assert.match(headOf('copilot').textContent, /Installing…/);
+        assert.equal(headOf('copilot').querySelector('[data-program-install]'), null, 'no new install over an unsettled press');
+        assert.equal(headOf('copilot').dataset.openPath, 'accounts/copilot',
+            'the head opens the same provider, where the operation is recovered');
+        // The operation settles: the ordinary head stands again.
+        world.state.inventory = [{ ...program(true), operation: settled }];
+        world.show('accounts');
+        await settle();
+        assert.match(headOf('copilot').textContent, /Program 1\.0\.0/);
+        assert.equal(headOf('copilot').querySelector('[data-program-install]'), null);
+    } finally {
+        // The session keeps an unsettled press across tests: settle it here, whatever the assertions above did.
+        world.state.inventory = [{ ...program(true), operation: settled }];
+        world.show('accounts');
+        await settle();
+        handle?.unmount?.();
+        list.unmount();
+    }
+});
+
+test('a program row left from an earlier read is no current fact: a list whose own read was refused offers no install', async (t) => {
+    const world = server(t);
+    world.state.inventory = [{ harness: 'opencode', selection: { path: null, version: null }, newest: { status: 'not_read', source: null },
+        updateAvailable: 'cannot_tell', operation: null, actions: { install: { available: true, reason: null, commands: [] } } }];
+    let list = await world.mount('accounts');
+    const heads = () => world.find('[data-provider-rows]').children.map((head) => head.dataset.entryId);
+    assert.ok(heads().includes('opencode') && world.find('[data-program-install]'));
+    list.unmount();
+    world.state.inventoryRefused = true;  // the engine has stopped since: the session's row stays, the list says nothing of it
+    list = await world.mount('accounts');
+    assert.deepEqual(heads(), ['codex', 'claude', 'cursor', 'agy']);
+    assert.equal(world.find('[data-program-install]'), null);
+    assert.doesNotMatch(world.find('[data-provider-rows]').textContent, /Not installed/);
+    list.unmount();
+});
+
+test('Claudexor stopped: the list says once that Connect installs a missing program, and one press that says it starts the daemon lists them', async (t) => {
+    const absent = (harness) => ({ harness, selection: { path: null, version: null }, newest: { status: 'not_read', source: null },
+        updateAvailable: 'cannot_tell', operation: null, actions: { install: { available: true, reason: null, commands: [] } } });
+    const world = server(t, { status: statusAnswer({ daemon: { state: 'stale', runtime: { state: 'ready' } }, reads: 'not_read' }) });
+    world.state.inventoryRefused = true;
+    t.after(() => { destroyHarnessAccounts(); });
+    await claudexorStatus.refresh();  // the engine as the app last heard it: installed and idle
+    let list = await world.mount('accounts');
+    const line = () => world.find('[data-programs-unknown]');
+    const press = () => line().querySelector('[data-program-action="find"]');
+    const heads = () => world.find('[data-provider-rows]').children;
+    const effects = () => world.state.calls.filter((call) => /\/api\/claudexor\/(wake|login|maintenance\/operations)/.test(call.path));
+    assert.equal(line().hidden, false);
+    assert.match(line().textContent, /^If a program is missing, Connect tries to install it first\./);
+    assert.equal(press().textContent, 'Show programs to install (starts the agent daemon)');
+    assert.deepEqual(heads().map((head) => head.dataset.entryId), ['codex', 'claude', 'cursor', 'agy']);
+    assert.doesNotMatch(world.find('[data-provider-rows]').textContent, /Not installed|Install &amp; connect/, 'an unread program is never said absent');
+    // Observed and shown again, the list starts nothing.
+    await claudexorStatus.observe({ afterCurrent: true });
+    world.show('accounts');
+    await settle();
+    assert.deepEqual(effects(), []);
+
+    // A start the engine refuses says so in its words and leaves the press.
+    world.state.wakeAnswer = () => response({ error: 'claudexor_unavailable: The engine could not start.' }, 503);
+    await world.container.fire('click', { target: press() });
+    await settle();
+    assert.equal(world.state.wakes, 1);
+    assert.match(line().textContent, /Could not start the agent daemon: claudexor_unavailable: The engine could not start\./);
+    assert.equal(press().textContent, 'Show programs to install (starts the agent daemon)');
+    // It starts: the programs as it reads them, each missing one with its one press; the line has said its part.
+    world.state.wakeAnswer = null;
+    world.state.onWake = () => { world.state.inventoryRefused = false; world.state.inventory = [absent('agy'), absent('opencode')]; };
+    await world.container.fire('click', { target: press() });
+    await settle();
+    assert.equal(world.state.wakes, 2);
+    assert.equal(line().hidden, true);
+    assert.deepEqual(heads().map((head) => head.dataset.entryId), ['codex', 'claude', 'cursor', 'agy', 'opencode']);
+    const head = (id) => heads().find((node) => node.dataset.entryId === id);
+    assert.match(head('agy').textContent, /Not installed where Claudexor runs/);
+    assert.equal(head('opencode').querySelector('[data-program-install]').textContent, 'Install');
+    assert.deepEqual(effects().map((call) => call.path), ['/api/claudexor/wake', '/api/claudexor/wake'], 'it installs and signs in nothing');
+    list.unmount();
+
+    // An engine that runs yet refuses its inventory (one too old for it): its own words, and a press that only reads
+    // the programs again — the right side always offers a way past a refusal, and it promises no start.
+    world.state.inventoryRefused = 'Update the app or connect an engine at version 6.0.0 or newer to install or update harness programs.';
+    world.state.status = statusAnswer();
+    await claudexorStatus.refresh();
+    list = await world.mount('accounts');
+    assert.equal(line().hidden, false);
+    assert.match(line().textContent, /Connect tries to install it first\.[\s\S]*Update the app or connect an engine at version 6\.0\.0 or newer/);
+    assert.equal(press().textContent, 'Show programs to install (reads the programs again)');
+    const wakes = world.state.wakes;
+    world.container.fire('click', { target: press() });
+    await settle();
+    assert.equal(world.state.wakes, wakes, 'the engine serves already: the press starts nothing');
+    assert.equal(line().hidden, false, 'the refusal stands until a fresh read answers');
+    list.unmount();
 });
 
 test('the list draws a head per key that exists and a row per provider that has none; a head\'s switch writes one entry at once', async (t) => {
@@ -418,6 +818,205 @@ test('a key\'s write whose outcome is unknown is judged by what a read shows, fi
     page.unmount();
 });
 
+test('a compatible key\'s consent is its own box: it stores the address shown, a new address clears it, Test checks the draft', async (t) => {
+    const LAB = { kind: 'openai-compatible', name: 'lab', label: 'Lab', base_url: 'http://lab.lan/v1', api_key: 'sk-lab' };
+    const world = server(t, { values: { OUROBOROS_CONNECTIONS: [LAB] } });
+    world.state.unidentified = { checked: { type: 'unknown', observed_at: '2026-11-19T10:00:00Z' } };
+    await world.mount(keyPath('openai-compatible', 'lab'));
+    const box = () => world.find('[data-connection-consent]');
+    const field = (name) => world.find(`[data-connection-field="${name}"]`);
+    const press = async (selector) => { await world.container.fire('click', { target: world.find(selector) }); await settle(); };
+    const tick = async (on) => { box().checked = on; await world.container.fire('input', { target: box() }); };
+    const stored = () => world.state.values.OUROBOROS_CONNECTIONS[0].continue_unconfirmed;
+    assert.equal(box().checked, false);
+    assert.match(world.container.textContent, /Continue via the compatible API without confirmation that history is preserved/);
+    assert.match(world.find('[data-connection-unidentified]').textContent, /^Server type not confirmed at the last check.*A request goes to one only with your consent\.$/);
+    // Ticked and not saved: Test checks what a save would allow, and nothing is stored.
+    await tick(true);
+    await press('[data-connection-test]');
+    assert.deepEqual(world.state.askedTests.at(-1), { provider_id: 'openai-compatible', connection: 'lab', overrides: { continue_unconfirmed: 'http://lab.lan/v1' } });
+    assert.equal(stored(), undefined);
+    await press('[data-editor-save]');
+    assert.equal(stored(), 'http://lab.lan/v1', 'the consent names the address shown');
+    assert.equal(box().checked, true, 'read back, it stands');
+    assert.match(world.find('[data-connection-unidentified]').textContent, /may shorten a long conversation without saying so\.$/, 'the ticked box says the rest');
+    // Another address typed: the consent was not given for it, and saving so withdraws it.
+    field('base_url').value = 'http://other.lan/v1';
+    await world.container.fire('input', { target: field('base_url') });
+    assert.equal(box().checked, false, 'a new address asks again');
+    await press('[data-editor-save]');
+    assert.deepEqual([world.state.values.OUROBOROS_CONNECTIONS[0].base_url, stored()], ['http://other.lan/v1', ''], 'no consent is left behind');
+    await tick(true);
+    await press('[data-editor-save]');
+    assert.deepEqual([world.state.values.OUROBOROS_CONNECTIONS[0].base_url, stored()], ['http://other.lan/v1', 'http://other.lan/v1']);
+    // Revoked by clearing the box.
+    await tick(false);
+    await press('[data-editor-save]');
+    assert.equal(stored(), '');
+    assert.equal(box().checked, false);
+    // Only the kind whose server can be a private one of unknown program has such a box.
+    assert.deepEqual(PROVIDER_CARDS.filter((card) => card.consent).map((card) => card.kind), ['openai-compatible']);
+});
+
+test('the consent box is offered only where a consent can matter', async (t) => {
+    const LAB = { kind: 'openai-compatible', name: 'lab', label: 'Lab', base_url: 'http://lab.lan/v1', api_key: 'sk-lab' };
+    const page = async (unidentified, row = LAB) => {
+        const world = server(t, { values: { OUROBOROS_CONNECTIONS: [row] } });
+        world.state.unidentified = unidentified;
+        await world.mount(keyPath('openai-compatible', 'lab'));
+        return world;
+    };
+    const offered = (world) => !world.find('.accounts-key-consent').hidden;
+    const seen = { type: 'ollama', version: '0.40.16', observed_at: '2026-11-19T10:00:00Z' };
+    // A private server that named no program, at its last check or before any.
+    assert.equal(offered(await page({ checked: { type: 'unknown' } })), true);
+    assert.equal(offered(await page({})), true);
+    // An identified server and an address where Ollama was seen: no consent changes what they send.
+    assert.equal(offered(await page({ checked: { type: 'llama.cpp' } })), false);
+    assert.equal(offered(await page({ ollama: seen })), false);
+    // A public address keeps no such fact, and typing another offers nothing: the page cannot tell a private server from a
+    // public one, so only a Test that was refused for want of the consent (or a consent that stands) opens the box.
+    const open = await page(null);
+    assert.equal(offered(open), false);
+    const address = open.find('[data-connection-field="base_url"]');
+    address.value = 'http://127.0.0.1:8000/v1';
+    await open.container.fire('input', { target: address });
+    assert.equal(offered(open), false);
+    // A consent that stands stays shown even where it decides nothing, so that it can be withdrawn.
+    const held = await page({ ollama: seen }, { ...LAB, continue_unconfirmed: LAB.base_url });
+    assert.deepEqual([offered(held), held.find('[data-connection-consent]').checked], [true, true]);
+    // A key with no address yet offers none either: its first Test says whether the server needs one.
+    const empty = server(t);
+    await empty.mount(keyPath('openai-compatible'));
+    assert.equal(offered(empty), false);
+});
+
+
+/** A compatible key's page and what it needs to be driven: the box, the note, the Test and its line. */
+async function compatiblePage(t, { unidentified, row = { kind: 'openai-compatible', name: 'lab', label: 'Lab', base_url: 'http://lab.lan/v1', api_key: 'sk-lab' } } = {}) {
+    const world = server(t, { values: { OUROBOROS_CONNECTIONS: [row] } });
+    world.state.unidentified = unidentified;
+    await world.mount(keyPath('openai-compatible', 'lab'));
+    const press = async (selector) => { await world.container.fire('click', { target: world.find(selector) }); await settle(); };
+    const type = async (name, value) => { const input = world.find(`[data-connection-field="${name}"]`); input.value = value; await world.container.fire('input', { target: input }); };
+    const tick = async (on) => { world.find('[data-connection-consent]').checked = on; await world.container.fire('input', { target: world.find('[data-connection-consent]') }); };
+    const view = () => ({ offered: !world.find('.accounts-key-consent').hidden, why: world.find('.accounts-key-consent').dataset.consentOffer,
+        ticked: world.find('[data-connection-consent]').checked, note: world.find('[data-connection-unidentified]'),
+        line: world.find('[data-editor-result]') });
+    return { world, press, type, tick, view };
+}
+const REFUSAL = (code, error) => ({ ok: false, code, error });
+const NO_PROGRAM = 'The server at http://lab.lan does not show which program it runs, so Ouroboros cannot confirm that it keeps the whole history; nothing was sent.';
+
+test('a Test that is refused for want of the consent opens its box unticked, even where the saved key knew a program; Test and Save then carry it', async (t) => {
+    // The key was identified at its last check; now the server names nothing.
+    const page = await compatiblePage(t, { unidentified: { checked: { type: 'llama.cpp', observed_at: '2026-11-18T10:00:00Z' } } });
+    const { world, press, tick, view } = page;
+    assert.deepEqual([view().offered, view().note.dataset.serverState], [false, 'identified'], 'a named program needs no consent, so no box yet');
+    world.state.testAnswer = () => REFUSAL('ollama_guard_consent', NO_PROGRAM);
+    await press('[data-connection-test]');
+    assert.deepEqual(world.state.askedTests.at(-1), { provider_id: 'openai-compatible', connection: 'lab', overrides: {} }, 'a Test of an untouched form sends nothing of the consent');
+    assert.deepEqual([view().offered, view().why, view().ticked], [true, 'test', false], 'actionable and unticked');
+    assert.equal(view().line.textContent, `Not ready — ${NO_PROGRAM}`);
+    assert.deepEqual([view().line.dataset.tone, view().line.dataset.testCode], ['warn', 'ollama_guard_consent']);
+    // Ticking is an edit of the form: the answer to the old request goes, the box stays where the owner put the cursor.
+    await tick(true);
+    assert.deepEqual([view().offered, view().ticked, view().line.textContent, view().line.dataset.testCode], [true, true, '', undefined]);
+    world.state.testAnswer = () => ({ ok: true, caution: 'Server type not confirmed: Ouroboros cannot tell whether it keeps the whole history.' });
+    await press('[data-connection-test]');
+    assert.deepEqual(world.state.askedTests.at(-1), { provider_id: 'openai-compatible', connection: 'lab', overrides: { continue_unconfirmed: 'http://lab.lan/v1' } },
+        'the Test checks what a save would allow');
+    assert.equal(view().line.dataset.tone, 'warn', 'a pass on a server that named no program is a warning');
+    assert.equal(world.state.values.OUROBOROS_CONNECTIONS[0].continue_unconfirmed, undefined, 'a Test saves no consent');
+    assert.equal(world.posts().length, 0, 'nor anything else');
+    await tick(false);
+    assert.equal(view().offered, true, 'unticked again it is still there: the control that was asked for does not leave');
+    await tick(true);
+    await press('[data-editor-save]');
+    assert.equal(world.state.values.OUROBOROS_CONNECTIONS[0].continue_unconfirmed, 'http://lab.lan/v1');
+});
+
+test('a hold or an old Ollama found by a Test is told in the server\'s words and offers no consent; the head says it short', async (t) => {
+    for (const [code, error, chip] of [['ollama_guard_held', 'Ollama was seen at http://lab.lan before, but this connection\'s program was not identified for this request, so nothing was sent.', 'Ollama was seen at this address'],
+        ['ollama_guard_unavailable', 'Ollama 0.12.5 can silently truncate history. Upgrade to 0.12.6 or later.', 'Ollama needs an update']]) {
+        const { world, press, view } = await compatiblePage(t, { unidentified: { admission: '', checked: { type: 'unknown', observed_at: '2026-11-18T10:00:00Z' } } });
+        assert.deepEqual([view().offered, view().why], [true, 'facts'], 'before the Test, the saved facts offer it');
+        world.state.testAnswer = () => REFUSAL(code, error);
+        await press('[data-connection-test]');
+        assert.deepEqual([view().offered, view().line.textContent, view().line.dataset.tone, view().line.dataset.testCode], [false, `Not ready — ${error}`, 'warn', code], code);
+        const head = keyHeads(await readSettings()).keys.find((key) => key.id === 'openai-compatible@lab');
+        assert.deepEqual(head.chip, { text: chip, tone: 'warn' }, 'a long sentence is no chip');
+    }
+});
+
+test('a held address shows no box to open it, and a consent that stands is shown only to be withdrawn', async (t) => {
+    const seen = { type: 'ollama', version: '0.40.16', observed_at: '2026-11-19T10:00:00Z' };
+    const { world, press, tick, view } = await compatiblePage(t, { unidentified: { ollama: seen, checked: { type: 'unknown', observed_at: '2026-11-19T10:00:00Z' } },
+        row: { kind: 'openai-compatible', name: 'lab', label: 'Lab', base_url: 'http://lab.lan/v1', api_key: 'sk-lab', continue_unconfirmed: 'http://lab.lan/v1' } });
+    assert.deepEqual([view().offered, view().why, view().ticked, view().note.dataset.serverState, view().note.dataset.admission], [true, 'ticked', true, 'held', 'consent']);
+    assert.doesNotMatch(view().note.textContent, /consent/, 'the hold says nothing a consent could change');
+    await tick(false);
+    await press('[data-editor-save]');
+    assert.equal(world.state.values.OUROBOROS_CONNECTIONS[0].continue_unconfirmed, '', 'withdrawn');
+    assert.deepEqual([view().offered, view().ticked], [false, false], 'withdrawn and held: nothing to offer');
+});
+
+test('a draft whose address is not the saved one leaves the saved facts out, starts unticked and carries no old answer', async (t) => {
+    const LAB = { kind: 'openai-compatible', name: 'lab', label: 'Lab', base_url: 'http://lab.lan/v1', api_key: 'sk-lab', continue_unconfirmed: 'http://lab.lan/v1' };
+    const { world, press, type, view } = await compatiblePage(t, { row: LAB, unidentified: { checked: { type: 'unknown', observed_at: '2026-11-19T10:00:00Z' } } });
+    assert.deepEqual([view().note.dataset.serverState, view().note.dataset.admission, view().ticked], ['unconfirmed', 'consent', true]);
+    world.state.testAnswer = () => REFUSAL('ollama_guard_consent', NO_PROGRAM);
+    await type('base_url', 'http://other.lan/v1');
+    assert.deepEqual([view().note.dataset.serverState, view().note.dataset.admission, view().ticked, view().offered], ['draft', undefined, false, false],
+        'the earlier note is labelled as of the saved address; the consent was not given for this one');
+    assert.match(view().note.textContent, /^This address has not been checked/);
+    await press('[data-connection-test]');
+    assert.deepEqual(world.state.askedTests.at(-1).overrides, { base_url: 'http://other.lan/v1', continue_unconfirmed: '' }, 'the draft is tested without the consent the saved address had');
+    assert.deepEqual([view().offered, view().why, view().ticked], [true, 'test', false]);
+    assert.equal(keyHeads(await readSettings()).keys.find((key) => key.id === 'openai-compatible@lab').chip, null, 'a Test of another address is not the saved key\'s word');
+    // Another address typed: what the Test found at the last is gone, and so is the offer.
+    await type('base_url', 'https://api.example.com/v1');
+    assert.deepEqual([view().offered, view().line.dataset.testCode], [false, undefined]);
+    // The saved address typed back: its facts and its consent stand again.
+    await type('base_url', 'http://lab.lan/v1');
+    assert.deepEqual([view().note.dataset.serverState, view().ticked, view().offered], ['unconfirmed', true, true]);
+    assert.equal(world.posts().length, 0, 'none of it was saved');
+});
+
+test('Default and named keys, fresh or saved, start without a consent and say nothing until something asks', async (t) => {
+    const world = server(t, { values: { OPENAI_COMPATIBLE_BASE_URL: 'http://lab.lan/v1', OPENAI_COMPATIBLE_API_KEY: 'sk-lab' } });
+    for (const path of [keyPath('openai-compatible'), 'accounts/key/new']) {
+        await world.mount(path);
+        if (path.endsWith('/new')) {  // the provider is chosen first
+            Object.assign(world.find('[data-key-kind]'), { value: 'openai-compatible' });
+            await world.container.fire('change', { target: world.find('[data-key-kind]') });
+        }
+        assert.equal(world.find('[data-connection-consent]').checked, false, path);
+        assert.equal(world.find('.accounts-key-consent').hidden, true, path);
+        assert.equal(world.find('[data-connection-unidentified]').hidden, true, path);
+    }
+});
+
+test('Remove on the built-in compatible key clears its address, key and consent; a consent the organization\'s checker reads stays', async (t) => {
+    const saved = { OPENAI_COMPATIBLE_BASE_URL: 'http://lab.lan/v1', OPENAI_COMPATIBLE_API_KEY: 'sk-lab', OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED: 'http://lab.lan/v1' };
+    for (const [checker, cleared] of [[null, Object.keys(saved)], [{ fields: ['OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED'] }, Object.keys(saved).slice(0, 2)]]) {
+        const world = server(t, { values: { ...saved } });
+        const read = world.state.document;
+        world.state.document = () => {  // the built-in key is saved; a managed deployment names what its checker reads
+            const document = read();
+            Object.assign(document._meta.connections.find((row) => row.id === 'openai-compatible'), { configured: true, source: 'settings' });
+            if (checker) document._meta.policy_state = { deployment: { checker } };
+            return document;
+        };
+        const page = await world.mount(keyPath('openai-compatible'));
+        await world.container.fire('click', { target: world.find('[data-editor-remove]') });
+        await settle();
+        assert.deepEqual(world.posts().at(-1), Object.fromEntries(cleared.map((key) => [key, ''])), JSON.stringify(checker));
+        assert.deepEqual(world.opened, ['accounts'], 'and the page returns to the list');
+        page.unmount();
+    }
+});
+
 test('a key\'s switch whose outcome is unknown is not called saved until a read shows it', async (t) => {
     const world = server(t);
     world.state.refuse = TIMED_OUT;
@@ -482,12 +1081,15 @@ test('a stored key\'s row says only whether a value is saved: no echo, no "was",
     assert.equal(row('GITHUB_TOKEN').querySelector('[data-setting-undo]'), null);
     assert.equal(row('GITHUB_TOKEN').querySelector('[data-setting-control]').value, '', 'the field is emptied');
     assert.equal(row('GITHUB_TOKEN').querySelector('[data-secret-field]').hidden, true, 'and put away once the write landed');
-    // The plain row beside it keeps the row helper's words: what it was, and Undo.
+    // The plain row beside it keeps the old free text in raw Details, and Undo separately.
     const repo = row('GITHUB_REPO').querySelector('[data-setting-control]');
     repo.value = 'studio/other';
     await row('GITHUB_REPO').parentElement.fire('change', { target: repo });
     await settle();
-    assert.equal(row('GITHUB_REPO').querySelector('[data-setting-result]').textContent, 'Saved · applies to new tasks · was studio/home · Undo');
+    const repoResult = row('GITHUB_REPO').querySelector('[data-setting-result]');
+    assert.doesNotMatch(repoResult.textContent, /was studio\/home/);
+    assert.equal(repoResult.querySelector('.ui-result-details')?.textContent, 'studio/home');
+    assert.ok(repoResult.querySelector('[data-setting-undo]'));
     // Remove asks first; declined, nothing is sent; confirmed, the key is cleared and the row offers Add.
     const sent = world.posts().length;
     world.state.answer = false;
@@ -552,6 +1154,383 @@ test('the wizard\'s provider step renders and collects as before', async (t) => 
     editor.destroy();
 });
 
+test('the wizard\'s compatible rows carry the same consent box: it opens by a Test, rides the Test and the draft, and a new address starts it false', async (t) => {
+    const { createConnectionsEditor } = await import('../modules/settings_connections.js');
+    server(t);
+    const element = globalThis.Element;
+    globalThis.Element = NodeStub;
+    t.after(() => { globalThis.Element = element; });
+    const mount = (settings, answer = () => ({ ok: true })) => {
+        const root = new Stub('div');
+        root.innerHTML = `<div data-settings-panel="providers">${PROVIDER_CARDS.map(providerSettingsCard).join('')}</div>`;
+        const sent = [];
+        const editor = createConnectionsEditor({ root, test: async (body) => { sent.push(body); return answer(body); } });
+        const draft = { OPENAI_COMPATIBLE_BASE_URL: '', OPENAI_COMPATIBLE_API_KEY: '', OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED: '', OUROBOROS_CONNECTIONS: [], ...settings };
+        for (const field of PROVIDER_CARDS.find((card) => card.kind === 'openai-compatible').fields) {  // the wizard puts the draft in the built-in fields first
+            root.querySelector(`#${field.id}`).value = draft[field.settingKey];
+        }
+        editor.load(draft, { modelSlots: [] });
+        const panel = root.querySelector('[data-settings-panel="providers"]');
+        const row = (named) => root.querySelectorAll('[data-connection-row]').find((each) => each.dataset.kind === 'openai-compatible'
+            && (named ? each.dataset.name === named || each.dataset.draft === '1' : each.dataset.builtin === '1'));
+        const view = (each) => ({ offered: !each.querySelector('.accounts-key-consent').hidden, why: each.querySelector('.accounts-key-consent').dataset.consentOffer,
+            ticked: each.querySelector('[data-connection-consent]').checked, line: each.querySelector('[data-connection-test-status]') });
+        const type = async (each, field, value) => { const input = each.querySelector(`[data-connection-field="${field}"]`); input.value = value; await panel.fire('input', { target: input }); };
+        const tick = async (each, on) => { each.querySelector('[data-connection-consent]').checked = on; await panel.fire('input', { target: each.querySelector('[data-connection-consent]') }); };
+        const test = async (each) => { await panel.fire('click', { target: each.querySelector('[data-connection-test]') }); await settle(); };
+        return { root, editor, sent, panel, row, view, type, tick, test };
+    };
+    const NONAME = REFUSAL('ollama_guard_consent', NO_PROGRAM);
+
+    // The built-in key: nothing is offered, ticked or sent before something asks.
+    const wizard = mount({}, () => NONAME);
+    const key = wizard.row();
+    assert.deepEqual([wizard.view(key).offered, wizard.view(key).ticked, wizard.editor.consent('openai-compatible')], [false, false, null]);
+    await wizard.type(key, 'base_url', 'http://lab.lan/v1');
+    assert.equal(wizard.view(key).offered, false, 'typing an address offers nothing');
+    await wizard.test(key);
+    assert.equal(wizard.sent.at(-1).overrides.OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED, undefined, 'an unticked draft sends no consent');
+    assert.deepEqual([wizard.view(key).offered, wizard.view(key).why, wizard.view(key).ticked], [true, 'test', false], 'the refusal opens the box, unticked');
+    assert.deepEqual([wizard.view(key).line.textContent, wizard.view(key).line.dataset.tone, wizard.view(key).line.dataset.testCode], [`Not ready — ${NO_PROGRAM}`, 'warn', 'ollama_guard_consent']);
+    await wizard.tick(key, true);
+    assert.equal(wizard.view(key).line.textContent, '', 'ticking is an edit: the answer to the old request goes');
+    assert.equal(wizard.editor.consent('openai-compatible'), 'http://lab.lan/v1', 'the draft names the address shown');
+    await wizard.test(key);
+    assert.equal(wizard.sent.at(-1).overrides.OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED, 'http://lab.lan/v1', 'a Test checks what finishing would allow');
+    assert.equal(wizard.sent.at(-1).api_key_setting, 'OPENAI_COMPATIBLE_API_KEY');
+    await wizard.type(key, 'base_url', 'http://other.lan/v1');
+    assert.deepEqual([wizard.view(key).ticked, wizard.view(key).offered, wizard.view(key).line.dataset.testCode, wizard.editor.consent('openai-compatible')], [false, false, undefined, null],
+        'a consent given for one address is not given for another, and nothing is left behind');
+
+    // A named key: the same box, its consent one field of the row the draft collects.
+    const named = mount({}, () => NONAME);
+    await named.panel.fire('click', { target: named.root.querySelector('[data-connection-add="openai-compatible"]') });
+    const fresh = named.row('new');
+    fresh.querySelector('[data-connection-label]').value = 'Lab';
+    await named.type(fresh, 'base_url', 'http://lab.lan/v1');
+    await named.test(fresh);
+    assert.deepEqual([named.view(fresh).offered, named.view(fresh).why], [true, 'test']);
+    await named.tick(fresh, true);
+    assert.deepEqual(named.editor.collect().OUROBOROS_CONNECTIONS, [{ kind: 'openai-compatible', name: 'lab', label: 'Lab', base_url: 'http://lab.lan/v1', continue_unconfirmed: 'http://lab.lan/v1' }]);
+    await named.test(fresh);
+    assert.deepEqual(named.sent.at(-1), { provider_id: 'openai-compatible', connection: 'lab', overrides: { base_url: 'http://lab.lan/v1', continue_unconfirmed: 'http://lab.lan/v1' } });
+    assert.equal(named.editor.consent('openai-compatible'), null, 'the built-in key is another row');
+
+    // A hold or an old Ollama is found by the Test: no box, the server's words, whatever is ticked before.
+    for (const code of ['ollama_guard_held', 'ollama_guard_unavailable']) {
+        const held = mount({ OPENAI_COMPATIBLE_BASE_URL: 'http://lab.lan/v1' }, () => REFUSAL(code, 'Ollama 0.12.5 can silently truncate history. Upgrade to 0.12.6 or later.'));
+        await held.test(held.row());
+        assert.deepEqual([held.view(held.row()).offered, held.view(held.row()).line.dataset.testCode], [false, code]);
+    }
+
+    // A draft that already holds a consent (an install's, or the wizard's own after Back): shown ticked, as loaded; withdrawing is an edit.
+    const loaded = mount({ OPENAI_COMPATIBLE_BASE_URL: 'http://lab.lan/v1', OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED: 'http://lab.lan/v1' });
+    const stood = loaded.row();
+    assert.deepEqual([loaded.view(stood).offered, loaded.view(stood).why, loaded.view(stood).ticked, loaded.editor.consent('openai-compatible')], [true, 'ticked', true, null]);
+    await loaded.tick(stood, false);
+    assert.equal(loaded.editor.consent('openai-compatible'), '');
+    await loaded.type(stood, 'base_url', 'http://other.lan/v1');
+    assert.deepEqual([loaded.view(stood).ticked, loaded.editor.consent('openai-compatible')], [false, ''], 'a new address withdraws the consent that stood');
+    await loaded.type(stood, 'base_url', 'http://lab.lan/v1');
+    assert.deepEqual([loaded.view(stood).ticked, loaded.editor.consent('openai-compatible')], [true, null], 'typed back, it covers the address again');
+    // A key that serves no private server has no such box.
+    assert.equal(loaded.root.querySelector('[data-connection-row][data-kind="openrouter"] [data-connection-consent]'), null);
+    for (const each of [wizard, named, loaded]) each.editor.destroy();
+});
+
+test('an added key\'s card row draws its API: a new one is saved and tested on Responses, a loaded one keeps what it stored', async (t) => {
+    const { createConnectionsEditor } = await import('../modules/settings_connections.js');
+    const world = server(t, { values: { OUROBOROS_CONNECTIONS: [
+        { kind: 'openai', name: 'lab', label: 'Lab', api_key: 'sk-lab', api_surface: 'responses' },
+        { kind: 'openai', name: 'old', label: 'Old', api_key: 'sk-old' }] } });
+    const element = globalThis.Element;
+    globalThis.Element = NodeStub;
+    t.after(() => { globalThis.Element = element; });
+    const root = new Stub('div');
+    root.innerHTML = `<div data-settings-panel="providers">${PROVIDER_CARDS.map(providerSettingsCard).join('')}</div>`;
+    const sent = [];
+    const editor = createConnectionsEditor({ root, test: async (body) => { sent.push(body); return { ok: true }; } });
+    const document = world.state.document();
+    editor.load(document, { modelSlots: document._meta.setup_contract.modelSlots });
+    const panel = root.querySelector('[data-settings-panel="providers"]');
+    const row = (name) => root.querySelectorAll('[data-connection-row]').find((each) => each.dataset.name === name);
+    const shown = (each) => each.querySelector('[data-connection-choice-value][aria-pressed="true"]')?.dataset.connectionChoiceValue;
+    assert.equal(root.querySelectorAll('[data-connection-row][data-builtin="1"] [data-connection-choice]').length, 0,
+        'the built-in key\'s choice stands on its own page and under the wizard\'s flat key');
+    assert.deepEqual([shown(row('lab')), shown(row('old'))], ['responses', 'chat_completions'], 'a stored word, or none: Chat');
+    assert.deepEqual(editor.collect(), {}, 'loading changes nothing');
+    await panel.fire('click', { target: row('old').querySelector('[data-connection-test]') });
+    assert.deepEqual(sent.pop(), { provider_id: 'openai', connection: 'old', overrides: {} }, 'a legacy row is tested as saved');
+    await panel.fire('click', { target: root.querySelector('[data-connection-add="openai"]') });
+    const fresh = root.querySelectorAll('[data-connection-row][data-draft="1"]').at(-1);
+    assert.equal(shown(fresh), 'responses', 'a new key starts where its save would put it');
+    fresh.querySelector('[data-connection-label]').value = 'Work';
+    fresh.querySelector('[data-connection-field="api_key"]').value = 'sk-work';
+    await panel.fire('click', { target: fresh.querySelector('[data-connection-test]') });
+    assert.equal(sent.pop().overrides.api_surface, 'responses', 'Test asks on the API Save stores');
+    assert.deepEqual(editor.collect().OUROBOROS_CONNECTIONS.at(-1), { kind: 'openai', name: 'work', label: 'Work', api_key: 'sk-work', api_surface: 'responses' });
+    await panel.fire('click', { target: fresh.querySelector('[data-connection-choice-value="chat_completions"]') });
+    assert.equal(editor.collect().OUROBOROS_CONNECTIONS.at(-1).api_surface, 'chat_completions', 'the owner\'s press is what travels');
+    await panel.fire('click', { target: row('old').querySelector('[data-connection-choice-value="chat_completions"]') });
+    assert.equal(editor.collect().OUROBOROS_CONNECTIONS.find((each) => each.name === 'old').api_surface, undefined,
+        'pressing the option a legacy row already shows stores nothing');
+    editor.destroy();
+});
+
+/* ---- An OpenAI key's API (settings_provider_cards.js: a choice among a kind's fields) -------------------------------
+   The stored words are the selected contract's: the flat `OPENAI_API_SURFACE`, a row's `api_surface`, `chat_completions`
+   or `responses`. A key saved before the choice existed stores neither and keeps Chat Completions. */
+const OPENAI = PROVIDER_CARDS.find((card) => card.kind === 'openai');
+const API = OPENAI.fields.find((field) => field.choices);
+const NOTES = Object.fromEntries(API.choices.map((choice) => [choice.value, choice.note]));
+/** The API strip of the key page mounted in `box`: what it shows, what travels, and a press. */
+function apiStrip(box) {
+    const input = () => box.querySelector('[data-connection-field="api_surface"]');
+    const options = () => box.querySelectorAll('[data-connection-choice-value]');
+    return {
+        input,
+        shown: () => options().filter((option) => option.getAttribute('aria-pressed') === 'true').map((option) => option.textContent),
+        marked: () => options().filter((option) => option.classList.contains('active')).map((option) => option.textContent),
+        held: () => options().map((option) => option.disabled),
+        note: () => box.querySelector('[data-connection-choice-note]').textContent,
+        tone: () => box.querySelector('[data-connection-choice-note]').dataset.tone || '',
+        press: async (value) => { await box.fire('click', { target: options().find((option) => option.dataset.connectionChoiceValue === value) }); await settle(); },
+    };
+}
+const pressOn = async (box, selector) => { await box.fire('click', { target: box.querySelector(selector) }); await settle(); };
+
+test('an OpenAI key saved before the choice keeps Chat Completions; only a pressed change is tested and saved, alone', async (t) => {
+    const world = server(t, { values: { OPENAI_API_KEY: 'sk-openai-real', OUROBOROS_MODEL: 'openai::gpt-kept' } });
+    const page = await world.mount('accounts/key/openai');
+    const api = apiStrip(world.container);
+    assert.deepEqual([api.shown(), api.marked(), api.input().value], [['Chat Completions'], ['Chat Completions'], ''],
+        'no stored word reads as Chat Completions, and nothing stands to be sent');
+    assert.equal(api.note(), NOTES.chat_completions);
+    assert.match(world.container.textContent, /Test checks a short tool call through the API chosen above\./);
+    // An ordinary save of another field is no migration: the key travels alone.
+    const key = world.find('[data-connection-field="api_key"]');
+    key.value = 'sk-openai-new';
+    await world.container.fire('input', { target: key });
+    await pressOn(world.container, '[data-editor-save]');
+    assert.deepEqual(world.posts(), [{ OPENAI_API_KEY: 'sk-openai-new' }]);
+    assert.equal('OPENAI_API_SURFACE' in world.state.values, false, 'the choice was not written by the way');
+    // A press is a draft: it ends what the last Test said of the key as it was, Test asks with it, nothing is saved
+    // until Save, and the line says what the option means.
+    const verdict = () => [world.find('[data-editor-result]').textContent, keyHeads(world.state.document()).keys.find((head) => head.id === 'openai').chip];
+    await pressOn(world.container, '[data-connection-test]');
+    assert.deepEqual(verdict(), ['Not ready — No credits', { text: 'Not ready — No credits', tone: 'warn' }]);
+    await api.press('responses');
+    assert.deepEqual(verdict(), ['', null], 'the verdict was about the draft that was tested');
+    assert.deepEqual([api.shown(), api.input().value, api.note()], [['Responses'], 'responses', NOTES.responses]);
+    assert.equal(world.posts().length, 1, 'a press writes nothing');
+    await pressOn(world.container, '[data-connection-test]');
+    assert.deepEqual(world.state.askedTests.at(-1), { provider_id: 'openai', overrides: { OPENAI_API_SURFACE: 'responses' } });
+    // Pressing the option the key already holds undoes the draft: nothing is left to send, and Test asks the saved key.
+    await api.press('chat_completions');
+    assert.deepEqual([api.shown(), api.input().value], [['Chat Completions'], '']);
+    await pressOn(world.container, '[data-connection-test]');
+    assert.deepEqual(world.state.askedTests.at(-1), { provider_id: 'openai', overrides: {} });
+    await pressOn(world.container, '[data-editor-save]');
+    assert.equal(world.posts().length, 1);
+    assert.equal(world.find('[data-editor-result]').textContent, 'Nothing changed.');
+    // The deliberate change: one key in the body, and the page shows what is stored after it.
+    await api.press('responses');
+    await pressOn(world.container, '[data-editor-save]');
+    assert.deepEqual(world.posts().at(-1), { OPENAI_API_SURFACE: 'responses' });
+    assert.match(world.find('[data-editor-result]').textContent, /^Saved/);
+    assert.deepEqual([apiStrip(world.container).shown(), apiStrip(world.container).input().value], [['Responses'], 'responses']);
+    assert.equal(world.state.values.OUROBOROS_MODEL, 'openai::gpt-kept', 'the model a role names is left as it was');
+    assert.match(keyHeads(world.state.document()).keys.find((head) => head.id === 'openai').meta, /^Responses API · Main$/);
+    // Back to the earlier API is stored as its own word: the key now has a choice on record.
+    await apiStrip(world.container).press('chat_completions');
+    await pressOn(world.container, '[data-editor-save]');
+    assert.deepEqual(world.posts().at(-1), { OPENAI_API_SURFACE: 'chat_completions' });
+    page.unmount();
+});
+
+test('a new OpenAI key starts on Responses and stores it with the key; the proposal is never sent alone', async (t) => {
+    const world = server(t);
+    // The built-in key that holds nothing yet (More providers): the strip proposes Responses.
+    let page = await world.mount('accounts/key/openai');
+    let api = apiStrip(world.container);
+    assert.deepEqual([api.shown(), api.input().value, api.note()], [['Responses'], 'responses', NOTES.responses]);
+    await pressOn(world.container, '[data-editor-save]');
+    assert.equal(world.posts().length, 0, 'a proposal nobody pressed is stored with the key, never alone');
+    assert.equal(world.find('[data-editor-result]').textContent, 'Nothing changed.');
+    await pressOn(world.container, '[data-connection-test]');
+    assert.deepEqual(world.state.askedTests.at(-1), { provider_id: 'openai', overrides: { OPENAI_API_SURFACE: 'responses' } }, 'Test asks through what a save would store');
+    const key = world.find('[data-connection-field="api_key"]');
+    key.value = 'sk-openai-first';
+    await world.container.fire('input', { target: key });
+    await pressOn(world.container, '[data-editor-save]');
+    assert.deepEqual(world.posts(), [{ OPENAI_API_KEY: 'sk-openai-first', OPENAI_API_SURFACE: 'responses' }]);
+    assert.deepEqual(apiStrip(world.container).shown(), ['Responses']);
+    page.unmount();
+    // A key added beside it, the provider chosen first: its row carries the word.
+    page = await world.mount('accounts/key/new');
+    assert.equal(world.find('[data-connection-choice]'), null, 'a kind without the choice draws no strip');
+    Object.assign(world.find('[data-key-kind]'), { value: 'openai' });
+    await world.container.fire('change', { target: world.find('[data-key-kind]') });
+    api = apiStrip(world.container);
+    assert.deepEqual([api.shown(), api.input().value], [['Responses'], 'responses']);
+    world.find('[data-connection-label]').value = 'Work account';
+    world.find('[data-connection-field="api_key"]').value = 'sk-work';
+    await pressOn(world.container, '[data-editor-save]');
+    assert.deepEqual(world.posts().at(-1).OUROBOROS_CONNECTIONS.at(-1), { kind: 'openai', name: 'work-account', label: 'Work account', api_key: 'sk-work', api_surface: 'responses' });
+    page.unmount();
+    // The owner may start a new key on the earlier API: that press is stored as its own word.
+    page = await world.mount('accounts/key/new');
+    Object.assign(world.find('[data-key-kind]'), { value: 'openai' });
+    await world.container.fire('change', { target: world.find('[data-key-kind]') });
+    await apiStrip(world.container).press('chat_completions');
+    world.find('[data-connection-label]').value = 'Old tools';
+    world.find('[data-connection-field="api_key"]').value = 'sk-old';
+    await pressOn(world.container, '[data-editor-save]');
+    assert.equal(world.posts().at(-1).OUROBOROS_CONNECTIONS.at(-1).api_surface, 'chat_completions');
+    page.unmount();
+    // Beside an older setup (the legacy base address this key reaches) the built-in key starts on the earlier API, as
+    // the server seeds it, and the word shown is stored with the key.
+    const older = server(t, { values: { OPENAI_BASE_URL: 'http://127.0.0.1:8080/v1' } });
+    page = await older.mount('accounts/key/openai');
+    api = apiStrip(older.container);
+    assert.deepEqual([api.shown(), api.input().value, api.input().dataset.seeded], [['Chat Completions'], 'chat_completions', '1']);
+    const reached = older.find('[data-connection-field="api_key"]');
+    reached.value = 'sk-openai-legacy';
+    await older.container.fire('input', { target: reached });
+    await pressOn(older.container, '[data-editor-save]');
+    assert.deepEqual(older.posts(), [{ OPENAI_API_KEY: 'sk-openai-legacy', OPENAI_API_SURFACE: 'chat_completions' }]);
+    page.unmount();
+});
+
+test('named OpenAI keys choose on their own; an unknown stored word is said; the environment\'s and the organization\'s keys keep the rule', async (t) => {
+    const world = server(t, { values: { OPENAI_API_KEY: 'sk-openai-real', OPENAI_API_SURFACE: 'responses', OUROBOROS_CONNECTIONS: [
+        { kind: 'openai', name: 'work', label: 'Work account', api_key: 'sk-work' },
+        { kind: 'openai', name: 'lab', label: 'Lab', api_key: 'sk-lab', api_surface: 'responses' },
+        { kind: 'openai', name: 'odd', label: 'Odd', api_key: 'sk-odd', api_surface: 'Response' }] } });
+    const metaOf = (id) => keyHeads(world.state.document()).keys.find((head) => head.id === id).meta;
+    assert.deepEqual(['openai', 'openai@work', 'openai@lab', 'openai@odd'].map(metaOf),
+        ['Responses API · No role uses it', 'Chat Completions API · No role uses it', 'Responses API · No role uses it', 'Unknown API · No role uses it']);
+    assert.equal(keyHeads(world.state.document()).keys.find((head) => head.id === 'openrouter').meta, 'Main', 'a kind without the choice says nothing of it');
+    // The key saved before the choice: its own row changes, the others and the built-in key stay as they were.
+    let page = await world.mount('accounts/key/openai/work');
+    let api = apiStrip(world.container);
+    assert.deepEqual([api.shown(), api.input().value], [['Chat Completions'], '']);
+    world.find('[data-connection-label]').value = 'Work';
+    await pressOn(world.container, '[data-editor-save]');
+    assert.deepEqual(world.posts().at(-1).OUROBOROS_CONNECTIONS[0], { kind: 'openai', name: 'work', label: 'Work', api_key: MASK }, 'renaming it writes no choice');
+    await apiStrip(world.container).press('responses');
+    await pressOn(world.container, '[data-connection-test]');
+    assert.deepEqual(world.state.askedTests.at(-1), { provider_id: 'openai', connection: 'work', overrides: { api_surface: 'responses' } });
+    await pressOn(world.container, '[data-editor-save]');
+    assert.deepEqual(world.posts().at(-1).OUROBOROS_CONNECTIONS.map((row) => row.api_surface), ['responses', 'responses', 'Response']);
+    assert.equal(world.state.values.OPENAI_API_SURFACE, 'responses');
+    page.unmount();
+    // A stored word that is neither option: neither is shown pressed, the line says so, and nothing travels by itself.
+    page = await world.mount('accounts/key/openai/odd');
+    api = apiStrip(world.container);
+    assert.deepEqual([api.shown(), api.marked(), api.tone()], [[], [], 'error']);
+    assert.equal(api.note(), 'Saved value “Response” is none of these. Choose one.');
+    await api.press('responses');
+    assert.deepEqual([api.shown(), api.tone(), api.note()], [['Responses'], '', NOTES.responses]);
+    await pressOn(world.container, '[data-editor-save]');
+    assert.equal(world.posts().at(-1).OUROBOROS_CONNECTIONS[2].api_surface, 'responses');
+    page.unmount();
+    // The server's refusal of a word is said on the page and the pressed option stays.
+    page = await world.mount('accounts/key/openai');
+    await apiStrip(world.container).press('chat_completions');
+    world.state.refuse = [{ saved: false, error: 'OPENAI_API_SURFACE must be chat_completions or responses.' }, 400];
+    await pressOn(world.container, '[data-editor-save]');
+    assert.match(world.find('[data-editor-result]').textContent, /^Not saved\. OPENAI_API_SURFACE must be chat_completions or responses\./);
+    assert.deepEqual(apiStrip(world.container).shown(), ['Chat Completions']);
+    page.unmount();
+
+    // A key the environment provides, with no word in the document, is an existing key: Chat Completions, not the seed.
+    const fromEnvironment = server(t, { values: { OPENAI_API_KEY: '' } });
+    const document = fromEnvironment.state.document;
+    fromEnvironment.state.document = () => {
+        const answer = document();
+        Object.assign(answer._meta.connections.find((entry) => entry.id === 'openai'), { configured: true, source: 'environment' });
+        return answer;
+    };
+    page = await fromEnvironment.mount('accounts/key/openai');
+    api = apiStrip(fromEnvironment.container);
+    assert.deepEqual([api.shown(), api.input().value, api.input().dataset.fresh || ''], [['Chat Completions'], '', '']);
+    assert.equal(keyHeads(fromEnvironment.state.document()).keys.find((head) => head.id === 'openai').meta, 'From the environment · Chat Completions API · No role uses it');
+    page.unmount();
+
+    // The organization's Supervisor sends through the key: the choice is shown, never changed.
+    const managed = server(t, { values: { OPENAI_API_KEY: 'sk-openai-real' } });
+    const plain = managed.state.document;
+    managed.state.document = () => ({ ...plain(), _meta: { ...plain()._meta, policy_state: { deployment: { checker: { connections: ['openai'], fields: [] } } } } });
+    page = await managed.mount('accounts/key/openai');
+    api = apiStrip(managed.container);
+    assert.deepEqual([api.shown(), api.held()], [['Chat Completions'], [true, true]]);
+    assert.equal(managed.find('[data-editor-save]'), null);
+    page.unmount();
+});
+
+test('the wizard\'s flat OpenAI key: a key typed where none was starts on Responses, a configured one keeps what it stored', async () => {
+    const fields = [{ id: 'openrouter-key', stateKey: 'openrouterKey', settingKey: 'OPENROUTER_API_KEY' },
+        { id: 'openai-key', stateKey: 'openaiKey', settingKey: 'OPENAI_API_KEY' }];
+    const mounted = ({ initial, held }) => {
+        const state = { ...initial };
+        let edits = 0;
+        const choices = createFlatKeyChoices({ state, initial, providerFields: fields, held, onChange: () => { edits += 1; } });
+        const root = new Stub('div');
+        root.innerHTML = `<input id="openai-key">${choices.html('OPENAI_API_KEY')}`;
+        choices.bind(root);
+        const holder = root.querySelector('[data-flat-key-choice]');
+        const type = async (text) => { state.openaiKey = text; await root.querySelector('#openai-key').fire('input', { target: { value: text } }); };
+        return { state, choices, root, holder, api: apiStrip(holder), type, edits: () => edits };
+    };
+    assert.equal(createFlatKeyChoices({ state: {}, providerFields: fields }).html('OPENROUTER_API_KEY'), '', 'a kind without the choice draws nothing');
+    // A fresh install: the strip waits for a key, comes with it on Responses, and the draft stores the word with the key.
+    let wizard = mounted({ initial: { openaiKey: '', openaiApiSurface: '' } });
+    assert.equal(wizard.holder.hidden, true);
+    assert.deepEqual([wizard.choices.draft(), wizard.choices.words('openaiKey')], [{}, []], 'no key, no choice');
+    await wizard.type('sk-typed');
+    assert.equal(wizard.holder.hidden, false);
+    assert.deepEqual([wizard.api.shown(), wizard.choices.draft(), wizard.choices.words('openaiKey')], [['Responses'], { OPENAI_API_SURFACE: 'responses' }, ['Responses API']]);
+    await wizard.api.press('chat_completions');
+    assert.deepEqual([wizard.api.shown(), wizard.choices.draft(), wizard.edits()], [['Chat Completions'], { OPENAI_API_SURFACE: 'chat_completions' }, 1]);
+    assert.match(wizard.choices.html('OPENAI_API_KEY'), /class="ui-segment active" data-connection-choice-value="chat_completions" aria-pressed="true"/, 'a later render draws the pressed option');
+    await wizard.type('');
+    assert.deepEqual([wizard.holder.hidden, wizard.choices.draft()], [true, {}], 'the key gone, its choice is no part of the draft');
+    // An install that already has a key (the bootstrap's configured marker, from the document or the environment) and
+    // no stored word: Chat Completions, and an untouched choice sends nothing.
+    wizard = mounted({ initial: { openaiKey: '***configured***' } });
+    assert.deepEqual([wizard.holder.hidden, wizard.api.shown(), wizard.choices.draft(), wizard.choices.words('openaiKey')],
+        [false, ['Chat Completions'], {}, ['Chat Completions API']]);
+    await wizard.type('sk-replaced');
+    assert.deepEqual([wizard.api.shown(), wizard.choices.draft()], [['Chat Completions'], {}], 'replacing its key does not switch it');
+    await wizard.api.press('responses');
+    assert.deepEqual(wizard.choices.draft(), { OPENAI_API_SURFACE: 'responses' });
+    await wizard.api.press('chat_completions');
+    assert.deepEqual([wizard.choices.draft(), wizard.state.openaiApiSurface], [{}, ''], 'pressed back, nothing is left to send');
+    // A stored word is kept as it is; the organization's key shows it and takes no press.
+    wizard = mounted({ initial: { openaiKey: '***configured***', openaiApiSurface: 'responses' }, held: (kind, key) => kind === 'openai' && key === 'OPENAI_API_SURFACE' });
+    assert.deepEqual([wizard.api.shown(), wizard.api.held(), wizard.choices.draft()], [['Responses'], [true, true], {}]);
+    // The setup contract lists the stored word as a field of its own: it is this strip, never a text field.
+    const listed = createFlatKeyChoices({ state: {}, providerFields: [...fields, { id: 'openai-api-surface', stateKey: 'openaiApiSurface', settingKey: 'OPENAI_API_SURFACE' }] });
+    assert.deepEqual([listed.owns({ settingKey: 'OPENAI_API_SURFACE' }), listed.owns({ settingKey: 'OPENAI_API_KEY' })], [true, false]);
+    // Beside an older setup a typed key starts on the earlier API, and the draft stores that word with it.
+    wizard = mounted({ initial: { openaiKey: '', legacyCompatibleBaseUrl: 'http://127.0.0.1:8080/v1' } });
+    await wizard.type('sk-typed');
+    assert.deepEqual([wizard.api.shown(), wizard.choices.draft()], [['Chat Completions'], { OPENAI_API_SURFACE: 'chat_completions' }]);
+    // The profile a proposal on one key takes is that key's own choice: the built-in key's as the draft holds it, an
+    // added key's as its row stores it (connectionDefaults asks per key, never one table for the whole kind).
+    wizard = mounted({ initial: { openaiKey: '', connections: [] } });
+    wizard.state.connections = [{ kind: 'openai', name: 'lab', api_surface: 'responses' }, { kind: 'openai', name: 'old' }];
+    assert.equal(wizard.choices.profileOf('openai'), '', 'no OpenAI key in the draft: the kind\'s own');
+    await wizard.type('sk-typed');
+    assert.equal(wizard.choices.profileOf('openai'), 'openai-responses');
+    assert.deepEqual([wizard.choices.profileOf('openai', 'lab'), wizard.choices.profileOf('openai', 'old')], ['openai-responses', ''],
+        'an added key answers by its own stored word; none is the earlier API');
+    await wizard.api.press('chat_completions');
+    assert.equal(wizard.choices.profileOf('openai'), '', 'the earlier API proposes the kind\'s own defaults');
+    assert.equal(wizard.choices.profileOf('anthropic', 'corp'), '', 'a kind without the choice has one profile');
+});
+
 test('a key saved, turned off or removed names the rows that still point at a key which cannot send; none, nothing is added', () => {
     const references = [{ setting: 'OUROBOROS_MODEL_LIGHT', route: 'openai@work::gpt-light', connection: 'openai@work' },
         { setting: 'OUROBOROS_MODEL_FALLBACKS', entry: '2', route: 'anthropic::claude-a', connection: 'anthropic' }];
@@ -610,3 +1589,292 @@ test('a key turned off, added or removed on its page while a role names a key th
     list.unmount();
 });
 
+
+// W2 (rl-20261126T182402-74fd5ad4e9aa): a refused inventory is no fact about the engine's readiness, and the list
+// keeps its own read; a stale 'running' row may not promise a daemon that stopped, nor hide what the engine said.
+test('a daemon that stopped since the list last knew it: the refused inventory reads the status again and offers the start', async (t) => {
+    const world = server(t);
+    t.after(() => { destroyHarnessAccounts(); });
+    await claudexorStatus.refresh();   // as a provider's visit left the store: the engine serving, the accounts read
+    world.state.status = statusAnswer({ daemon: { state: 'stale', runtime: { state: 'ready' } }, reads: 'not_read' });
+    world.state.inventoryRefused = true;   // the daemon has stopped since: the engine's inventory is refused
+    const list = await world.mount('accounts');
+    await settle();
+    const line = () => world.find('[data-programs-unknown]');
+    assert.equal(line().hidden, false);
+    const press = line().querySelector('[data-program-action="find"]');
+    assert.ok(press, 'the start stands again: a stopped daemon is not masked by the row an older visit left');
+    assert.equal(press.textContent, 'Show programs to install (starts the agent daemon)');
+    assert.equal(world.find('[data-accounts-check]').hidden, false, 'the list keeps its one read');
+    const status = () => world.state.calls.filter((call) => call.path === '/api/claudexor/status' && !call.url.includes('view=quota'));
+    assert.ok(status().length > 1, 'the refused inventory read the status once more, so no stale row decides');
+    assert.deepEqual(world.state.calls.filter((call) => /wake|login|operations/.test(call.path)), [], 'and started nothing by itself');
+    list.unmount();
+});
+
+test('an engine that serves yet refuses its inventory: its own words stand, the press only reads them again, and the Check stays', async (t) => {
+    const world = server(t);   // a fresh load: nobody read the engine yet, and it is serving
+    world.state.inventoryRefused = 'Update the app or connect an engine at version 6.0.0 or newer to install or update harness programs.';
+    t.after(() => { destroyHarnessAccounts(); });
+    const list = await world.mount('accounts');
+    await settle();
+    const line = () => world.find('[data-programs-unknown]');
+    assert.equal(line().hidden, false);
+    assert.match(line().textContent, /Program inspection unavailable/);
+    assert.match(line().textContent, /at version 6\.0\.0 or newer/, 'what the engine said is not hidden behind a generic start');
+    // An engine the client already sees serving is only read again: the press stays — the right side always offers a
+    // way past a refusal — promises no start, and the owner's own press asks for a fresh read, not an answer.
+    const press = line().querySelector('[data-program-action="find"]');
+    assert.ok(press, 'the refusal keeps its own action');
+    assert.equal(press.textContent, 'Show programs to install (reads the programs again)');
+    const reads = () => world.state.calls.filter((call) => call.path === '/api/claudexor/maintenance/harnesses');
+    const before = reads().length;
+    world.container.fire('click', { target: press });
+    await settle();
+    const after = reads().slice(before);
+    assert.ok(after.length >= 1, 'the press reads the programs at all');
+    assert.ok(after.every((call) => call.url.includes('fresh=true')), 'and asks for a fresh read: an answered cache proves nothing current');
+    assert.deepEqual(world.state.calls.filter((call) => /wake|login|operations/.test(call.path)), [], 'and starts nothing: the engine serves already');
+    assert.equal(line().hidden, false, 'the refusal stands until a fresh read answers');
+    assert.equal(world.find('[data-accounts-check]').hidden, false, 'the refused programs keep the list\'s one read');
+    list.unmount();
+});
+
+test('a cached answer never hides a standing refusal: its own words, its press and the list\'s own read stay', async (t) => {
+    const world = server(t);
+    t.after(() => { destroyHarnessAccounts(); });
+    await claudexorStatus.refresh();   // the store answered: from here the list's own read may answer from the cache
+    const list = await world.mount('accounts');
+    await settle();
+    world.state.inventoryRefused = true;   // the engine refuses the inventory...
+    world.container.fire('click', { target: world.find('[data-accounts-check]') });   // ...to the owner's own fresh read
+    await settle();
+    const line = () => world.find('[data-programs-unknown]');
+    assert.equal(line().hidden, false, 'the refused fresh read says why a program cannot be seen');
+    assert.match(line().textContent, /Program inspection unavailable/);
+    // The engine answers again, and the next read is the list's own — a cached 200 (U106) that proves nothing current.
+    world.state.inventoryRefused = false;
+    world.show('accounts');
+    await settle();
+    assert.equal(line().hidden, false, 'a cached success does not hide why a program is missing');
+    assert.match(line().textContent, /Program inspection unavailable/);
+    assert.equal(world.find('[data-accounts-check]').hidden, false, 'nor the list\'s one read that asks again');
+    list.unmount();
+});
+
+test('the list\'s own read is the way back: it lists a program the refused inventory had hidden, and the focused head keeps focus', async (t) => {
+    const absent = (harness) => ({ harness, selection: { path: null, version: null }, newest: { status: 'not_read', source: null },
+        updateAvailable: 'cannot_tell', operation: null, actions: { install: { available: true, reason: null, commands: [] } } });
+    const world = server(t);
+    world.state.inventoryRefused = true;
+    t.after(() => { destroyHarnessAccounts(); });
+    const list = await world.mount('accounts');
+    await settle();
+    const heads = () => world.find('[data-provider-rows]').children;
+    assert.equal(world.find('[data-accounts-check]').hidden, false, 'a refused inventory leaves the list\'s own read');
+    const focused = [];
+    const original = NodeStub.prototype.focus;
+    NodeStub.prototype.focus = function focusThrough(options) { focused.push(options); original.call(this); };
+    t.after(() => { NodeStub.prototype.focus = original; });
+    const held = heads().find((node) => node.dataset.entryId === 'codex').querySelector('[data-entry-open]');
+    held.focus();
+    world.state.inventoryRefused = false;   // the engine answers now: the same read lists what it had hidden
+    world.state.inventory = [absent('opencode')];
+    world.container.fire('click', { target: world.find('[data-accounts-check]') });
+    await settle();
+    assert.deepEqual(heads().map((node) => node.dataset.entryId), ['codex', 'claude', 'cursor', 'agy', 'opencode']);
+    const again = heads().find((node) => node.dataset.entryId === 'codex').querySelector('[data-entry-open]');
+    assert.notEqual(again, held, 'the heads were written again around the new row');
+    assert.equal(globalThis.document.activeElement, again, 'the same provider\'s control takes focus back');
+    assert.deepEqual(focused.at(-1), { preventScroll: true }, 'restored without scrolling to it');
+    list.unmount();
+});
+
+// W5 (rl-20261126T225718-5d096a3dc84c): an unresolved press is the owner's own way back; the engine's typed
+// missing-executable observation is one explained fact, not the same sentence twice; and a press that starts nothing
+// says it is reading. Each holds across an inventory that came back refused, empty or shorter.
+const unreadable = (harness) => ({ harness,
+    selection: { path: null, realPath: null, version: null, versionOutput: null, overrideEnv: null, overrideValue: null },
+    newest: { status: 'not_read', source: null }, updateAvailable: 'cannot_tell', releaseNotesUrl: null,
+    observedAt: '2026-11-27T02:00:00Z', operation: null,
+    actions: { install: { available: true, reason: null, commands: [] }, update: { available: false, reason: 'No program is selected; use Install.', commands: [] },
+        exactVersion: { available: false, reason: 'x', commands: [] } } });
+
+test('an install the owner pressed keeps its head across a Back, whatever the next inventory answers', async (t) => {
+    const world = server(t);
+    world.state.inventory = [unreadable('warp'), unreadable('lume'), unreadable('mote')];
+    // One press the engine never received, one it accepted and has not finished, and one the owner never pressed.
+    world.state.installAnswer = (body) => (body.harness === 'warp'
+        ? response({ error: { code: 'network_lost', message: 'The engine did not answer.' } }, 503) : null);
+    t.after(() => { destroyHarnessAccounts(); });
+    const list = await world.mount('accounts');
+    const heads = () => world.find('[data-provider-rows]').children;
+    const head = (id) => heads().find((node) => node.dataset.entryId === id);
+    const page = new Stub('div');
+    globalThis.document.body.appendChild(page);
+    const sends = () => world.state.calls.filter((call) => call.path === '/api/claudexor/maintenance/operations'
+        && call.body?.harness === 'warp');
+    let handle = settingsPageFor('accounts/warp').mount(page, { path: 'accounts/warp', row: '', ctx: world.ctx });
+    await settle();
+    assert.equal(familyAction('warp', 'install'), true);
+    await settle();
+    assert.equal(sends().length, 1, 'the press went once');
+    handle.unmount();
+    handle = settingsPageFor('accounts/lume').mount(page, { path: 'accounts/lume', row: '', ctx: world.ctx });
+    await settle();
+    assert.equal(familyAction('lume', 'install'), true);
+    await settle();
+    handle.unmount();
+    // Back to the list, whose next read answers with an inventory that names no program at all. The rows the owner
+    // pressed keep their route, because that route is the only place their request can be retried or carried on; the
+    // row nobody pressed is gone, since an inventory that left it out is no fact about it.
+    world.state.inventory = [];
+    world.show('accounts');
+    await settle();
+    assert.ok(head('warp'), 'the press the engine never received survives an empty inventory');
+    assert.ok(head('lume'), 'and so does the operation still running');
+    assert.ok(!head('mote'), 'a program the owner never pressed is no current fact');
+    assert.equal(head('warp').dataset.openPath, 'accounts/warp', 'the head is the route back to the row');
+    assert.equal(head('warp').querySelector('[data-program-install]'), null, 'and offers no second install');
+    assert.equal(head('lume').querySelector('[data-program-install]'), null, 'nor does the running one');
+    assert.match(head('lume').textContent, /Installing…/, 'the open operation says itself');
+    assert.match(head('warp').textContent, /Install request unconfirmed/,
+        'the press without a receipt says itself: nothing confirms that the engine received it');
+    assert.doesNotMatch(head('warp').textContent, /Not installed ·?\s*$/);
+    // The route works: reopening the head reaches the same request. The list's next read answered with an
+    // inventory that names no program at all, so no current absence stands under the press: an Install sent on
+    // that answer could be carried out as an Update. The row keeps the request and its reason, and the way on is
+    // the read-only Check again, never a Retry.
+    handle = settingsPageFor('accounts/warp').mount(page, { path: 'accounts/warp', row: '', ctx: world.ctx });
+    await settle();
+    const row = () => page.querySelector('[data-family-maintenance="warp"]');
+    const control = (action) => row().querySelector(`[data-maintenance-action="${action}"]`);
+    const reads = () => world.state.calls.filter((call) => call.path === '/api/claudexor/maintenance/harnesses').length;
+    assert.equal(control('rejoin'), null, 'an omission is no current absence to send the press on');
+    assert.match(row().textContent, /This Install is not sent again: a fresh read no longer finds the program absent\./,
+        'and the row says why the press is withheld');
+    assert.equal(control('inspect').textContent, 'Check again', 'the way on is a read-only check');
+    assert.equal(sends().length, 1, 'the visit itself sent nothing new');
+    // The read-only check reads and starts nothing: the answer still names no program, so the press stays unsent.
+    let readsBefore = reads();
+    await control('inspect').fire('click');
+    await settle();
+    assert.equal(reads(), readsBefore + 1, 'Check again is one fresh read of this program');
+    assert.equal(sends().length, 1, 'and sends no Install');
+    assert.equal(control('rejoin'), null, 'a read that names no absence keeps the reason');
+    // A fresh read that names the program absent again is the fact an Install is sent on: the row offers the same
+    // request, and nothing is sent until the owner presses it.
+    world.state.inventory = [unreadable('warp')];
+    readsBefore = reads();
+    await control('inspect').fire('click');
+    await settle();
+    assert.equal(reads(), readsBefore + 1, 'the check reads this program again');
+    assert.equal(sends().length, 1, 'and the read itself starts nothing');
+    assert.equal(control('rejoin').textContent, 'Retry same request', 'the row the head leads to offers the same request again');
+    await control('rejoin').fire('click');
+    await settle();
+    assert.equal(sends().length, 2, 'and the owner\'s retry went');
+    assert.equal(sends()[1].key, sends()[0].key, 'under the same key: the press is rejoined, never replaced');
+    assert.deepEqual(sends()[1].body, sends()[0].body, 'and with the same body: the retained request, never a second Install');
+    handle.unmount();
+    list.unmount();
+});
+
+test('an engine whose reported executable is gone says so once: explained on its own line, not repeated in the section', async (t) => {
+    const world = server(t);
+    world.state.executableGone = '/Applications/Moved.app/Contents/Frameworks/node-standalone/bin/node';
+    t.after(() => { destroyHarnessAccounts(); });
+    await claudexorStatus.refresh();   // the engine answers its status; only the program read is refused
+    const list = await world.mount('accounts');
+    await settle();
+    const line = () => world.find('[data-programs-unknown]');
+    const engine = () => world.find('[data-accounts-engine]');
+    assert.match(engine().textContent, /executable reported by the last program inspection is no longer present/, 'the typed observation is explained where it belongs');
+    assert.equal((world.container.textContent.match(/no longer present/g) || []).length, 1, 'said once on the tab');
+    assert.doesNotMatch(line().textContent, /ENOENT/, 'the programs section does not repeat the raw sentence');
+    assert.match(line().textContent, /If a program is missing, Connect tries to install it first\./, 'and still says its part');
+    assert.ok(line().querySelector('[data-program-action="find"]'), 'the way back stands');
+    assert.equal(line().querySelector('[data-program-action="find"]').textContent, 'Show programs to install (reads the programs again)',
+        'the engine serves: the press promises only a read');
+    assert.equal(world.find('[data-accounts-check]').hidden, false, 'the refusal keeps the list\'s one read');
+    // And it is a real fresh read that retires it: the engine-wide current answer speaks again, and the tab stops.
+    // saying anything about an observation the engine no longer makes.
+    world.state.executableGone = null;
+    world.state.inventory = [unreadable('gast')];
+    world.container.fire('click', { target: world.find('[data-accounts-check]') });
+    await settle();
+    assert.doesNotMatch(world.find('[data-accounts-engine]').textContent, /no longer present/, 'a fresh answered read retires it');
+    assert.doesNotMatch(world.container.textContent, /no longer present/);
+    list.unmount();
+});
+
+test('the press behind a standing refusal is one fresh read that starts nothing, and says it is checking programs', async (t) => {
+    const world = server(t);
+    world.state.inventoryRefused = 'Update the app or connect an engine at version 6.0.0 or newer to install or update harness programs.';
+    t.after(() => { destroyHarnessAccounts(); });
+    await claudexorStatus.refresh();   // the engine answering, no error on the store
+    const list = await world.mount('accounts');
+    await settle();
+    const line = () => world.find('[data-programs-unknown]');
+    const reads = () => world.state.calls.filter((call) => call.path === '/api/claudexor/maintenance/harnesses');
+    const before = reads().length;
+    world.container.fire('click', { target: line().querySelector('[data-program-action="find"]') });
+    assert.match(line().textContent, /Checking programs/, 'while a read that starts nothing runs, the note says what it is doing');
+    assert.doesNotMatch(line().querySelector('[data-program-action="find"]').textContent, /Starting the agent daemon/,
+        'and it never claims a start the press is not making');
+    await settle();
+    const after = reads().slice(before);
+    assert.equal(after.length, 1, 'one read per press');
+    assert.ok(after.every((call) => call.url.includes('fresh=true')), 'and it is the fresh one the press asked for');
+    assert.deepEqual(world.state.calls.filter((call) => /\/api\/claudexor\/(wake|login|maintenance\/operations)/.test(call.path)), [],
+        'an answering engine is read again, never started');
+    assert.doesNotMatch(line().textContent, /Checking programs/, 'the words go when the read answers');
+    // A `running` the store kept behind its own failed status read proves nothing: the press says the start it will do,
+    // and does it, rather than quietly waiting on a daemon nobody confirmed.
+    world.state.statusRefused = true;
+    world.container.fire('click', { target: world.find('[data-accounts-check]') });
+    await settle();
+    const press = line().querySelector('[data-program-action="find"]');
+    assert.doesNotMatch(press.textContent, /reads the programs again/, 'the retained row no longer signs a mere read');
+    assert.match(press.textContent, /the agent daemon/, 'and the press is the labelled start');
+    const wakes = world.state.wakes;
+    world.container.fire('click', { target: press });
+    await settle();
+    assert.equal(world.state.wakes, wakes + 1, 'one start');
+    list.unmount();
+});
+
+test('a refusal of a row the newest answered inventory left out is not the section\'s fact', async (t) => {
+    const world = server(t);
+    world.state.inventory = [unreadable('gast')];
+    t.after(() => { destroyHarnessAccounts(); });
+    await claudexorStatus.refresh();
+    const list = await world.mount('accounts');
+    await settle();
+    // A whole-inventory refusal the session still carries from an earlier read is retired only by a current answered
+    // one: this test's own fresh Check gives a clean start, so what follows is this scenario's, not a neighbour's.
+    world.container.fire('click', { target: world.find('[data-accounts-check]') });
+    await settle();
+    assert.match(world.find('[data-provider-rows]').textContent, /Gast|gast/, 'the program stood in the list');
+    // The press reads that one program fresh, and this read is refused: the refusal stands as that row's own fact.
+    world.state.inventoryRefused = true;
+    const page = new Stub('div');
+    globalThis.document.body.appendChild(page);
+    const handle = settingsPageFor('accounts/gast').mount(page, { path: 'accounts/gast', row: '', ctx: world.ctx });
+    await settle();
+    assert.equal(familyAction('gast', 'install'), true);
+    await settle();
+    assert.equal(world.state.calls.filter((call) => call.path === '/api/claudexor/maintenance/operations').length, 0,
+        'a read that did not answer sends no install');
+    handle.unmount();
+    // The list's own next read answers the whole inventory and simply does not include that program: the row is not a
+    // live row any more, so the refusal its own read left says nothing about this list, and the section falls away.
+    world.state.inventoryRefused = false;
+    world.state.inventory = [];
+    world.show('accounts');
+    await settle();
+    assert.equal(world.find('[data-programs-unknown]').hidden, true, 'the omitted row holds no warning here');
+    assert.doesNotMatch(world.container.textContent, /Program inspection unavailable/);
+    assert.equal(world.find('[data-accounts-check]').hidden, true, 'and the list has nothing left to read again');
+    list.unmount();
+});

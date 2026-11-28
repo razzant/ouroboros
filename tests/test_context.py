@@ -334,7 +334,7 @@ def test_health_invariants_come_first_in_dynamic_context(tmp_path):
     dynamic_text = messages[0]["content"][-1]["text"]
     # Knowledge and my rooms lead the changing block; the runtime sections follow, health first.
     assert dynamic_text.startswith("## Shared understanding")
-    assert dynamic_text.index("## This room (Main)") < dynamic_text.index("## Health Invariants")
+    assert dynamic_text.index("## This room (Main [chat_id=1])") < dynamic_text.index("## Health Invariants")
     assert dynamic_text.index("## Health Invariants") < dynamic_text.index("## Scratchpad")
     assert dynamic_text.index("## Health Invariants") < dynamic_text.index("## Drive state")
     # #1731: the root keeps its contract discipline, and no root context orders a result review
@@ -400,7 +400,7 @@ def test_health_invariants_come_first_in_a_consciousness_wake_context(tmp_path):
 
     dynamic_text = messages[0]["content"][-1]["text"]
     assert dynamic_text.startswith("## Shared understanding")
-    assert "\n## This room (Main) — head " in dynamic_text  # a wake reads Main as its room, as the Main turn does
+    assert "\n## This room (Main [chat_id=1]) — head " in dynamic_text  # a wake reads Main as its room, as the Main turn does
     assert dynamic_text.index("## Health Invariants") < dynamic_text.index("## Scratchpad")
     assert dynamic_text.index("## Health Invariants") < dynamic_text.index("## Drive state")
 
@@ -447,7 +447,8 @@ def test_project_room_keeps_the_retention_proof_cross_room_directive_once(tmp_pa
     project_chat = int(project["chat_id"])
     directive = "d" * 500 + " CLAUDEXOR_ONLY; L1 MUST ASK L2 TO SPAWN L3"
     ref = build_owner_message_ref(chat_id=1, client_message_id="cat-origin", ts="2026-08-21T00:00:00Z", text=directive)
-    bind_task_to_project(root, "cat-root", "cat-tower", project_chat, origin={"ref": ref, "text": directive})
+    bind_task_to_project(root, "cat-root", "cat-tower", project_chat,
+                         origin={"ref": ref, "text": directive, "snapshot": {"projectable": True}})
     source_row = {**ref, "direction": "in", "text": directive}
     follow = {"chat_id": project_chat, "direction": "in", "ts": "2026-08-21T00:01:00Z", "text": "continue"}
     # The chain does not hold the owner's row (an older install never stored it): the binding kept the words.

@@ -9,17 +9,20 @@ import test from 'node:test';
 import { applyPayload, CODE_PREFIX, currentPayload, setMissTransport } from '../modules/i18n.js';
 import {
     ACTION_FINALIZE, ACTION_HURRY, ACTION_PAUSE, ACTION_RESUME, ACTION_STOP_EARLIER, ACTION_STOP_NOW,
-    TASK_CONTROL_LABELS, requestStopAll,
+    TASK_CONTROL_LABELS, requestStopAll, taskControlTriggerLabel,
 } from '../modules/task_control_menu.js';
-import { censusTaskPhase, desiredLiveCardPhase, pausePhaseLabel, taskActivityPresentation } from '../modules/task_phase_chip.js';
+import {
+    censusTaskPhase, desiredLiveCardPhase, observeChildPhase, pausePhaseLabel, taskActivityPresentation,
+} from '../modules/task_phase_chip.js';
 import { markView } from '../modules/status_mark.js';
 import { summarizeRoom } from '../modules/project_activity.js';
 import {
-    OUTCOME_TONES, activityWord, amberNote, applyCardWorkViews, cardControls, cardMenuActions, cardWorkView, clock, emptyWorkState,
-    memberPaused, memberState, ownStopPress, reasonText, reconcileWorkState, resumeAttemptClause, resumeAttemptWords,
+    OUTCOME_TONES, activityWord, amberNote, applyCardWorkViews, behindWords, cardControlGuard, cardControls, cardMenuActions, cardWorkView, clock,
+    emptyWorkState, indexDeadlineExpired, memberDeadlineExpired, memberPaused, memberState, ownStopPress, promoteChildCard, reasonText, reconcileWorkState, resumeAttemptClause,
+    resumeAttemptWords,
     resumeTargets, roomAmber, roomStatusView, workControls, workLine, workMenuActions, workQuestion, workRowView,
 } from '../modules/work_status.js';
-import { SERVER_REASONS, SERVER_SLEEPS, room, serverMark, work as builtWork } from './work_fixture.js';
+import { SERVER_REASONS, SERVER_SLEEPS, projection, room, serverMark, work as builtWork } from './work_fixture.js';
 
 setMissTransport(() => Promise.resolve(null));
 const CASES = JSON.parse(readFileSync(new URL('./fixtures/work_projection_cases.json', import.meta.url), 'utf8')).cases;
@@ -72,7 +75,7 @@ test('the mark is the server\'s shape; whose move it is stands beside it, said i
         'a Pause still settling: neutral ink, the server\'s moving mark');
     const queued = roomStatusView({ room: room('queued') });
     assert.deepEqual([queued.text, queued.mark, queued.tone], ['Queued', 'still', 'queued']);
-    // A working room with a question elsewhere keeps its word and its shape; the owner's dot takes the mark's place.
+    // A working room with a question elsewhere keeps its word and its moving shape, in the owner's hue.
     const mixed = roomStatusView({ room: room('working', { turn: [{ kind: 'question', task_id: 'x', quiz_id: 'q' }] }) });
     assert.deepEqual([mixed.text, mixed.tone, mixed.mark, mixed.owner, mixed.amber], ['Working', 'live', 'moving', true, 'question']);
     assert.deepEqual(markView(mixed), { shape: 'moving', hue: 'owner' });
@@ -131,9 +134,22 @@ test('only the client facts overlay the room, each with its mark: socket closed,
     assert.deepEqual(roomStatusView({ room: room('idle', { turn: [{ kind: 'open_question', task_id: 't', quiz_id: 'q' }] }) }),
         { kind: 'online', text: 'Online', tone: 'online', mark: 'none', owner: true, amber: 'unanswered' });
     assert.deepEqual(roomStatusView(idle, { ready: false }),
-        { kind: 'starting', text: 'Starting…', tone: 'starting', mark: 'none', owner: false, amber: '', title: '' });
+        { kind: 'starting', text: 'Starting…', tone: 'starting', mark: 'none', owner: false, amber: '', step: '', title: '', detail: '' });
+    // The start lies over the room's word, never over its owner's turn: an open question stays amber while the host
+    // starts (as while it catches up), whether the start goes on or failed.
+    const asked = { room: room('idle', { turn: [{ kind: 'open_question', task_id: 't', quiz_id: 'q' }] }) };
+    const askedStart = roomStatusView(asked, { ready: false, boot: { phase: 'serving', dialogue_ready: true,
+        steps: [{ name: 'extensions', state: 'running' }] } });
+    assert.deepEqual(['kind', 'text', 'step', 'mark', 'owner', 'amber'].map((key) => askedStart[key]),
+        ['starting', 'Chat ready', 'loading extensions', 'none', true, 'unanswered']);
+    assert.deepEqual(markView(askedStart), { shape: 'dot', hue: 'owner' });
+    const askedFailed = roomStatusView(asked, { ready: false, boot: { phase: 'failed', error: 'Supervisor init failed: x', steps: [] } });
+    assert.deepEqual([askedFailed.text, askedFailed.tone, askedFailed.owner, askedFailed.amber], ['Start failed', 'failed', true, 'unanswered']);
     // The owner's own unconfirmed send outranks a quiet room, never work the room already does; it moves.
     const said = (state, overlay) => ['text', 'mark', 'owner'].map((key) => roomStatusView(state, overlay)[key]);
+    // Work the room does keeps its own word and the owner's move while the host starts.
+    assert.deepEqual(said(working, { ready: false }), said(working));
+    assert.deepEqual(said(stateOf('spending_limit'), { ready: false }), said(stateOf('spending_limit')));
     assert.deepEqual(said(idle, { sending: true }), ['Sending', 'moving', false]);
     assert.deepEqual(said(stateOf('paused_by_owner'), { sending: true }), ['Sending', 'moving', false]);
     assert.deepEqual(said(stateOf('spending_limit'), { sending: true }), ['Sending', 'moving', true],
@@ -170,13 +186,13 @@ test('a turn still preparing says its start step beside Preparing on the bar and
     assert.ok(!('step' in roomStatusView(called)) && !('step' in roomStatusView(stateOf('working_call'))),
         'a working room says no start step');
     // Only a preparing room says a line in the bar: a working room's reason stays beside its work.
-    assert.equal(workLine(stateOf('held_continue').works[0]), 'Continue starts when 3 helpers of the earlier attempt finish');
+    assert.equal(workLine(stateOf('held_continue').works[0]), 'Continue starts when 3 subagents of the earlier attempt finish');
     assert.equal(roomStatusView(stateOf('held_continue')).text, 'Working');
 });
 
 test('reasons read their code through the catalog; counts stay parameters; an unknown code reads its sentence', () => {
     const held = work('held_continue');
-    assert.equal(reasonText(held.because[0]), 'Continue starts when 3 helpers of the earlier attempt finish');
+    assert.equal(reasonText(held.because[0]), 'Continue starts when 3 subagents of the earlier attempt finish');
     assert.equal(reasonText({ code: 'brand_new_reason', text: 'A sentence no client knows yet' }), 'A sentence no client knows yet');
     assert.equal(reasonText({ code: '', text: 'raw' }), 'raw');
     assert.equal(reasonText(null), '');
@@ -193,9 +209,11 @@ test('reasons read their code through the catalog; counts stay parameters; an un
     const prior = currentPayload();
     try {
         applyPayload({ language: 'ru', english: false, entries: {
-            'Continue starts when {count} helpers of the earlier attempt finish':
+            'Continue starts when {count} subagents of the earlier attempt finish':
                 { text: 'Продолжение начнётся, когда закончат {count} помощника прошлой попытки' },
             '{count} external runs may still be running': { text: 'Возможно, ещё работают внешние запуски: {count}' },
+            '{count} external runs are open': { text: 'Открыто внешних запусков: {count}' },
+            [CODE_PREFIX + 'work.because.external_runs_open']: { text: 'Открыт один внешний запуск' },
             'Ouroboros: {reason}': { text: 'Уроборос: {reason}' },
             [CODE_PREFIX + 'work.because.earlier_attempt_finishing']: { text: 'Продолжение начнётся, когда закончит помощник' },
             [CODE_PREFIX + 'work.because.model_access']: { text: 'Модели нужен вход' },
@@ -204,10 +222,12 @@ test('reasons read their code through the catalog; counts stay parameters; an un
         } });
         // The count is a parameter of the translated template, never a number baked into a translation.
         assert.equal(reasonText(held.because[0]), 'Продолжение начнётся, когда закончат 3 помощника прошлой попытки');
-        assert.equal(reasonText({ ...held.because[0], count: 18, text: 'Continue starts when 18 helpers of the earlier attempt finish' }),
+        assert.equal(reasonText({ ...held.because[0], count: 18, text: 'Continue starts when 18 subagents of the earlier attempt finish' }),
             'Продолжение начнётся, когда закончат 18 помощника прошлой попытки');
         assert.equal(reasonText({ ...held.because[0], count: 1 }), 'Продолжение начнётся, когда закончит помощник');
         assert.equal(reasonText({ ...unconfirmed, count: 2, text: '2 external runs may still be running' }), 'Возможно, ещё работают внешние запуски: 2');
+        assert.equal(reasonText({ code: 'external_runs_open', count: 1 }), 'Открыт один внешний запуск');
+        assert.equal(reasonText({ code: 'external_runs_open', count: 4 }), 'Открыто внешних запусков: 4');
         assert.equal(reasonText(work('model_access').because[0]), 'Модели нужен вход');
         assert.equal(reasonText(work('paused_by_owner').because[0]), 'Вы поставили на паузу');
         // Ouroboros's sentence is its own prose: only the frame is translated, never its words, never by its code.
@@ -257,14 +277,14 @@ test('a sleep whose chosen helper still awaits its own Resume says so beside Wai
     const state = stateOf('sleeping_on_paused_helper');
     const row = workRowView(state.works[0]);
     assert.deepEqual(row, { word: 'Waiting', tone: 'held', mark: 'still', owner: false, outcome: '', focus: '',
-        secondary: 'Sleeping until the task it chose finishes or a message arrives · 1 helper it waits for is paused until Ouroboros resumes it' });
+        secondary: 'Sleeping until the task it chose finishes or a message arrives · 1 subagent it waits for is paused until Ouroboros resumes it' });
     // The sleeping root keeps exactly its own controls; the helper's Resume stays Ouroboros's selection.
     const grouped = workControls(state.works[0]);
     assert.deepEqual(grouped, { stop: ['sw'], stopEarlier: [], pause: 'sw', resume: '', hurry: 'sw', wrapUp: 'sw', model: '' });
     assert.deepEqual([roomStatusView(state).owner, roomStatusView(state).amber], [false, '']);
     // A translation keeps the count; the helper's own Activity sentence is unchanged.
     assert.equal(reasonText({ code: 'awaited_helpers_mind', count: 3, text: 'x' }),
-        '3 helpers it waits for are paused until Ouroboros resumes them');
+        '3 subagents it waits for are paused until Ouroboros resumes them');
     assert.equal(memberState(state, 'sw-c').because[0].code, 'awaiting_selection');
 });
 
@@ -278,7 +298,7 @@ test('a held Continue with three helpers of its failed earlier attempt: one work
     const state = stateOf('held_continue');
     assert.equal(state.works.length, 1, 'one work, one row: the Continue and its earlier helpers are inside it');
     const row = workRowView(state.works[0]);
-    assert.deepEqual(row, { word: 'Working', secondary: 'Continue starts when 3 helpers of the earlier attempt finish',
+    assert.deepEqual(row, { word: 'Working', secondary: 'Continue starts when 3 subagents of the earlier attempt finish',
         tone: 'live', mark: 'moving', owner: false, outcome: '', focus: '' });
     const grouped = workControls(state.works[0]);
     assert.deepEqual(grouped, { stop: ['c', 'p'], stopEarlier: ['p'], pause: '', resume: '', hurry: '', wrapUp: '', model: '' });
@@ -288,13 +308,87 @@ test('a held Continue with three helpers of its failed earlier attempt: one work
     const card = cardControls(state, 'c');
     assert.deepEqual([card.resume, card.menu, Boolean(card.work)], [false, true, true]);
     assert.deepEqual(cardWorkView(state.works[0]), { phase: 'working', text: 'Working',
-        secondary: 'Continue starts when 3 helpers of the earlier attempt finish', classes: 'working',
+        secondary: 'Continue starts when 3 subagents of the earlier attempt finish', classes: 'working',
         tone: 'live', waiting: false });
     // A count says itself the same from one helper to eighteen; the structure does not change.
     const many = { ...state.works[0], because: [{ code: 'earlier_attempt_finishing', count: 18,
-        text: 'Continue starts when 18 helpers of the earlier attempt finish' }] };
+        text: 'Continue starts when 18 subagents of the earlier attempt finish' }] };
     assert.deepEqual(Object.keys(workRowView(many)), Object.keys(row));
     assert.equal(workRowView(many).tone, row.tone);
+});
+
+test('a waiting Continue the server lets the owner check offers one Resume at its own card, in its menu beside Stop', () => {
+    const waiting = builtWork({ activity_id: 'c', chat_id: 42, kind: 'managed_task' }, {
+        activity: 'waiting',
+        because: [{ code: 'earlier_work_unconfirmed', text: "Continue starts when the earlier attempt's work is confirmed finished" }],
+        controls: [{ action: 'resume', target: 'c' }, { action: 'stop', target: 'c', scope: 'cascade' }] });
+    assert.equal(workRowView(waiting).word, 'Waiting');
+    const grouped = workControls(waiting);
+    assert.deepEqual(grouped, { stop: ['c'], stopEarlier: [], pause: '', resume: 'c', hurry: '', wrapUp: '', model: '' });
+    assert.deepEqual(workMenuActions(grouped), [ACTION_STOP_NOW], 'Resume stands as its own button');
+    assert.deepEqual(workMenuActions(grouped, { resume: true }), [ACTION_RESUME, ACTION_STOP_NOW]);
+    assert.deepEqual([...resumeTargets({ works: [waiting] })], ['c']);
+    const state = { episodes: new Map([['c', waiting]]) };
+    const card = cardControls(state, 'c');
+    assert.deepEqual([card.resume, card.menu, Boolean(card.work)], [true, true, true]);
+    assert.equal(cardControls(state, 'other').resume, false, 'only its own card carries the button');
+});
+
+test('an ended work whose latest episode is an answered Continue lays its card on that episode and keeps one Stop at the earlier root', () => {
+    const ended = builtWork({ activity_id: 'p', chat_id: 42, kind: 'managed_task' }, {
+        episode: { task_id: 's', live: false }, outcome: 'completed', members: { ids: [] }, unbound_start: true,
+        controls: [{ action: 'stop', target: 'p', scope: 'cascade' }] });
+    const state = reconcileWorkState(emptyWorkState(), { supervisor_ready: true, ...projection(42, [ended], room('working')) }, 42);
+    assert.equal(state.episodes.get('s')?.work_id, 'p', 'the answered Continue is the work\'s episode');
+    assert.equal(state.episodes.has('p'), false, 'the earlier root is no card of this work');
+    const card = cardControls(state, 's');
+    assert.deepEqual([card.resume, card.menu, card.work?.work_id], [false, true, 'p']);
+    const grouped = workControls(ended);
+    assert.deepEqual(grouped, { stop: ['p'], stopEarlier: [], pause: '', resume: '', hurry: '', wrapUp: '', model: '' });
+    assert.deepEqual(cardMenuActions(state, { groupId: 's' }), [ACTION_STOP_NOW]);
+    assert.equal(taskControlTriggerLabel(workMenuActions(grouped)), TASK_CONTROL_LABELS[ACTION_STOP_NOW],
+        'one Stop stays a direct trigger so its addressed confirmation remains intact');
+});
+
+test('answered Continue action composition keeps exact server targets, earlier Pause, independent stops and no invented targets', () => {
+    // Proven working earlier helper/run: card sits on `s`, Pause and Stop both address `p`, no duplicate Stop earlier.
+    const withEarlierPause = builtWork({ activity_id: 'p', chat_id: 42, kind: 'managed_task' }, {
+        episode: { task_id: 's', live: false }, outcome: 'completed', members: { ids: [] },
+        controls: [{ action: 'pause', target: 'p' }, { action: 'stop', target: 'p', scope: 'cascade' }] });
+    const pauseState = reconcileWorkState(emptyWorkState(),
+        { supervisor_ready: true, ...projection(42, [withEarlierPause], room('working')) }, 42);
+    assert.deepEqual(workControls(withEarlierPause),
+        { stop: ['p'], stopEarlier: [], pause: 'p', resume: '', hurry: '', wrapUp: '', model: '' });
+    assert.deepEqual(cardMenuActions(pauseState, { groupId: 's' }), [ACTION_PAUSE, ACTION_STOP_NOW]);
+    const pauseGuard = cardControlGuard({ groupId: 's' }, (rec) => cardControls(pauseState, rec.groupId));
+    assert.deepEqual([pauseGuard(ACTION_PAUSE), pauseGuard(ACTION_STOP_NOW), pauseGuard(ACTION_STOP_EARLIER), pauseGuard(ACTION_RESUME)],
+        ['p', ['p'], '', ''], 'card guard dispatches Pause and Stop strictly to proven target p, never inventing s');
+
+    // Unknown outcome behind an ended episode holding nothing: never declared Done, single Stop with no duplicate.
+    const unknownOutcome = builtWork({ activity_id: 'p', chat_id: 42, kind: 'managed_task' }, {
+        episode: { task_id: 's', live: false }, activity: 'unknown', members: { ids: [] }, unbound_start: true,
+        controls: [{ action: 'stop', target: 'p', scope: 'cascade' }] });
+    assert.equal(workRowView(unknownOutcome).word, 'Activity unconfirmed');
+    assert.deepEqual(workMenuActions(workControls(unknownOutcome)), [ACTION_STOP_NOW]);
+    assert.equal(taskControlTriggerLabel(workMenuActions(workControls(unknownOutcome))), TASK_CONTROL_LABELS[ACTION_STOP_NOW]);
+
+    // Independent targets stay independent when the latest episode owns its own tail beside the earlier root.
+    const independent = builtWork({ activity_id: 'p', chat_id: 42, kind: 'managed_task' }, {
+        episode: { task_id: 's', live: false }, outcome: 'completed', members: { ids: [] },
+        controls: [
+            { action: 'pause', target: 's' },
+            { action: 'stop', target: 's', scope: 'cascade' },
+            { action: 'stop', target: 'p', scope: 'cascade' },
+            { action: 'stop_earlier', target: 'p', scope: 'cascade' },
+        ] });
+    const bothState = reconcileWorkState(emptyWorkState(),
+        { supervisor_ready: true, ...projection(42, [independent], room('working')) }, 42);
+    assert.deepEqual(workControls(independent),
+        { stop: ['s', 'p'], stopEarlier: ['p'], pause: 's', resume: '', hurry: '', wrapUp: '', model: '' });
+    assert.deepEqual(cardMenuActions(bothState, { groupId: 's' }), [ACTION_PAUSE, ACTION_STOP_EARLIER, ACTION_STOP_NOW]);
+    const bothGuard = cardControlGuard({ groupId: 's' }, (rec) => cardControls(bothState, rec.groupId));
+    assert.deepEqual([bothGuard(ACTION_PAUSE), bothGuard(ACTION_STOP_EARLIER), bothGuard(ACTION_STOP_NOW)],
+        ['s', ['p'], ['s', 'p']]);
 });
 
 test('rows: their word, the line beside it, tone, mark and the owner\'s move from the work alone', () => {
@@ -326,7 +420,7 @@ test('rows: their word, the line beside it, tone, mark and the owner\'s move fro
     assert.deepEqual(markView(row('finalizing_failed')), { shape: 'dot', hue: 'failed' });
     assert.deepEqual(['word', 'tone', 'mark'].map((key) => row('unknown')[key]), ['Activity unconfirmed', 'unknown', 'ring']);
     assert.deepEqual([row('ended_with_runs').word, row('ended_with_runs').secondary], ['Working', '2 external runs still working']);
-    assert.deepEqual([row('helper_after_parent').word, row('helper_after_parent').secondary], ['Working', '1 helper still working']);
+    assert.deepEqual([row('helper_after_parent').word, row('helper_after_parent').secondary], ['Working', '1 subagent still working']);
     // A paused work whose review still finishes stays Paused, its bars on its row; the review is the line's second fact.
     assert.deepEqual(['word', 'secondary', 'tone', 'mark'].map((key) => row('paused_review_finishing')[key]),
         ['Paused', `You paused it · ${PRESSED} · Review work finishing`, 'held', 'pause']);
@@ -424,7 +518,7 @@ test('a sleep says every source it chose in the server\'s words, joined by "or",
         `Sleeping until Draft the release notes finishes or writes or ${clock(at)}`);
     // The chosen helper by its census name, never its id; what still runs beside it stays its own fact.
     assert.equal(workLine(work('sleeping_on_named_helper')),
-        'Sleeping until Draft the release notes finishes or writes · 1 helper still working');
+        'Sleeping until Draft the release notes finishes or writes · 1 subagent still working');
     assert.equal(workLine(work('sleeping_until_time')), `Sleeping until a message arrives or ${clock(at)}`);
     assert.ok(!workLine(work('sleeping_on_named_helper')).includes('sn-c'));
     // A clause this client does not know, or a time it cannot read, keeps the server's sentence whole.
@@ -443,6 +537,38 @@ test('a sleep says every source it chose in the server\'s words, joined by "or",
         assert.equal(reasonText(SERVER_SLEEPS.reviewer), 'Спит, пока не ответит ревьюер');
         assert.equal(reasonText(SERVER_SLEEPS.task_and_time), `Спит, пока не закончится Draft the release notes или ${clock(at)}`);
         assert.equal(reasonText(SERVER_SLEEPS.task_and_sender), 'Спит, пока Draft the release notes finishes or writes');
+    } finally { applyPayload(prior); }
+});
+
+test('a queued work says the work it stands behind by its name; its details give that id and the lane', () => {
+    // Owner 21.11.2026 («5A»): the queue stays as it is; beside Queued a quiet line says behind which work it stands.
+    const project = work('queued_behind_project', 1);
+    const folder = work('queued_behind_folder', 1);
+    for (const queued of [project, folder]) {
+        assert.equal(queued.activity, 'queued');
+        assert.equal(workRowView(queued).secondary, 'behind “Add Ollama support”');
+        assert.ok(!workRowView(queued).secondary.includes('qh'), 'never by its id');
+    }
+    assert.equal(behindWords(project), 'qh keeps its Project');
+    assert.equal(behindWords(folder), 'qh keeps the folder /work/shared');
+    // A retried holder and one whose queue row named nothing are named as their work reads in the list.
+    assert.equal(workRowView(work('queued_behind_retry', 1)).secondary, 'behind “Add Ollama support”');
+    assert.equal(workRowView(work('queued_behind_derived_name', 1)).secondary, 'behind “Add Ollama support”');
+    // The message card's chip says the same line; its details give the id and the lane (no new control or style).
+    assert.deepEqual([cardWorkView(project)?.secondary, cardWorkView(project)?.note],
+        ['behind “Add Ollama support”', 'qh keeps its Project']);
+    assert.equal(cardWorkView(work('queued_behind_unlisted'))?.note, undefined, 'no holder, no details line');
+    // A holder the census does not list, an older payload, a non-queued work: no claim, no details line.
+    const unlisted = work('queued_behind_unlisted');
+    assert.deepEqual([workRowView(unlisted).secondary, behindWords(unlisted)], ['', '']);
+    assert.equal(behindWords({ ...project, activity: 'waiting' }), '');
+    assert.equal(behindWords(null), '');
+    assert.equal(reasonText({ code: 'queued', text: '' }), '');
+    const prior = currentPayload();
+    try {
+        applyPayload({ language: 'ru', english: false, entries: {
+            'behind “{name}”': { text: 'за «{name}»' } } });
+        assert.equal(workRowView(project).secondary, 'за «Add Ollama support»', 'a translation keeps the name as written');
     } finally { applyPayload(prior); }
 });
 
@@ -470,6 +596,76 @@ test('a member is paused only where a confirmed work in any room says so', () =>
     assert.equal(memberPaused(emptyWorkState(), 'o'), false);
     const unconfirmed = { episodes: new Map([['o', { ...work('paused_by_owner'), confirmed: false }]]) };
     assert.equal(memberPaused(unconfirmed, 'o'), false, 'an unconfirmed work proves nothing');
+});
+
+test('per-member expiry clears memberPaused and sets memberDeadlineExpired only from confirmed member state', () => {
+    const expired = { code: 'deadline_expired', text: 'Deadline expired' };
+    const paused = { code: 'paused_by_owner', text: 'You paused it' };
+    const state = reconcileWorkState(emptyWorkState(), {
+        supervisor_ready: true, works_complete: true, rooms: {},
+        works: [{
+            work_id: 'root', room: 2, confirmed: true, episode: { task_id: 'root', live: true },
+            activity: 'paused', because: [expired, paused],
+            members: {
+                ids: ['root', 'healthy', 'unconfirmed-member', 'missing-confirmed'],
+                states: {
+                    root: { confirmed: true, activity: 'paused', because: [expired, paused] },
+                    healthy: { confirmed: true, activity: 'paused', because: [paused] },
+                    'unconfirmed-member': { confirmed: false, activity: 'paused', because: [expired] },
+                    'missing-confirmed': { activity: 'paused', because: [expired] },
+                },
+            },
+        }],
+    }, 1);
+    assert.deepEqual([memberPaused(state, 'root'), memberDeadlineExpired(state, 'root')], [false, true]);
+    // Work-level expiry never leaks onto a sibling member whose own state is resumable paused.
+    assert.deepEqual([memberPaused(state, 'healthy'), memberDeadlineExpired(state, 'healthy')], [true, false]);
+    // Unconfirmed / unknown member states prove neither paused nor expired.
+    assert.deepEqual([memberPaused(state, 'unconfirmed-member'), memberDeadlineExpired(state, 'unconfirmed-member')], [false, false]);
+    assert.equal(memberDeadlineExpired(state, 'missing-confirmed'), false);
+    assert.deepEqual([memberPaused(state, 'absent'), memberDeadlineExpired(state, 'absent')], [false, false]);
+    // A confirmed expired member survives an unrelated unknown sibling making the aggregate work unconfirmed.
+    const mixedBody = {
+        supervisor_ready: true, works_complete: true, rooms: {},
+        works: [{
+            work_id: 'mixed', room: 2, confirmed: false, episode: { task_id: 'mixed', live: true },
+            activity: 'unknown', because: [],
+            members: {
+                ids: ['mixed', 'expired-helper', 'unknown-sibling', 'healthy-helper'],
+                states: {
+                    mixed: { confirmed: true, activity: 'paused', because: [paused] },
+                    'expired-helper': { confirmed: true, activity: 'paused', because: [expired, paused] },
+                    'unknown-sibling': { confirmed: false, activity: 'unknown', because: [] },
+                    'healthy-helper': { confirmed: true, activity: 'paused', because: [paused] },
+                },
+            },
+        }],
+    };
+    const mixed = reconcileWorkState(emptyWorkState(), mixedBody, 1);
+    assert.equal(memberDeadlineExpired(mixed, 'expired-helper'), true);
+    assert.equal(memberDeadlineExpired(mixed, 'unknown-sibling'), false);
+    assert.equal(memberDeadlineExpired(mixed, 'healthy-helper'), false);
+    // Disconnected, unready, partial-omitted, synthetic-without-memberStates or failed reads never carry stale expiry.
+    assert.equal(memberDeadlineExpired(reconcileWorkState(mixed, mixedBody, 1, false), 'expired-helper'), false);
+    assert.equal(memberDeadlineExpired(reconcileWorkState(mixed, { ...mixedBody, supervisor_ready: false }, 1, true), 'expired-helper'), false);
+    assert.equal(memberDeadlineExpired(reconcileWorkState(mixed, { supervisor_ready: true, works_complete: false, rooms: {}, works: [] }, 1, true), 'expired-helper'), false);
+    const unconfirmedWork = { episodes: new Map([['root', { ...state.episodes.get('root'), confirmed: false }]]) };
+    assert.deepEqual([memberPaused(unconfirmedWork, 'root'), memberDeadlineExpired(unconfirmedWork, 'root')], [false, false]);
+    const failedRead = reconcileWorkState(mixed, null, 1, true);
+    assert.deepEqual([memberPaused(failedRead, 'expired-helper'), memberDeadlineExpired(failedRead, 'expired-helper')], [false, false]);
+    assert.deepEqual([memberPaused(reconcileWorkState(state, null, 1, true), 'healthy'), memberDeadlineExpired(reconcileWorkState(state, null, 1, true), 'healthy')], [false, false]);
+
+    // indexDeadlineExpired matches per-source authority independently of Close tokens.
+    const indexed = indexDeadlineExpired({
+        active_chat_activities: [{ activity_id: 'act-exp', deadline_expired: true }, { activity_id: 'act-close-only', close_expired: { action: 'close', target: 'act-close-only', close_expired: 'a'.repeat(64) } }],
+        main_attention: [{ task_id: 'attn-exp', attention_reason: 'deadline_expired' }],
+        works: [
+            ...mixedBody.works,
+            { work_id: 'ep-exp', room: 1, confirmed: true, episode: { task_id: 'ep-exp', live: true }, activity: 'paused', because: [expired] },
+            { work_id: 'ep-unconf', room: 1, confirmed: false, episode: { task_id: 'ep-unconf', live: true }, activity: 'paused', because: [expired] },
+        ],
+    });
+    assert.deepEqual([...indexed].sort(), ['act-exp', 'attn-exp', 'ep-exp', 'expired-helper']);
 });
 
 test('controls group by action with exact targets; Resume is a button, a pending Stop leaves its escalation', () => {
@@ -522,6 +718,8 @@ test('Activity reads each member from the server, so only an executing helper sa
     const data = body('pausing_with_queued_helper');
     assert.equal(workRowView(memberState(data, 'pc-new')).word, 'Paused');
     assert.equal(workRowView(memberState(data, 'pc-run')).word, 'Pausing…');
+    const partial = { ...data, works: data.works.map(work => ({ ...work, confirmed: false })) };
+    assert.equal(workRowView(memberState(partial, 'pc-new')).word, 'Paused', 'the member itself was confirmed');
     assert.equal(memberState(data, 'absent'), null);
     const sleeping = memberState(body('sleeping'), work('sleeping').episode.task_id);
     assert.equal(workRowView(sleeping).word, 'Waiting');
@@ -581,9 +779,12 @@ test('an incomplete body keeps what it omitted, unconfirmed and without controls
     assert.equal(reconcileWorkState(seen, { ...body('held_continue'), works: [], rooms: {} }, 42, false).works.length, 1);
     const cleared = reconcileWorkState(partial, { supervisor_ready: true, works: [], rooms: {}, works_complete: true }, 42);
     assert.deepEqual([cleared.works.length, cleared.room.activity, roomStatusView(cleared).text], [0, 'idle', 'Online']);
-    // A failed read or a body without the projection changes nothing.
-    assert.equal(reconcileWorkState(seen, null, 42), seen);
-    assert.equal(reconcileWorkState(seen, { active_chat_activities: [] }, 42), seen);
+    for (const missing of [null, { active_chat_activities: [] }]) {
+        const gap = reconcileWorkState(seen, missing, 42);
+        assert.equal(gap.room, seen.room);
+        assert.equal(gap.episodes, seen.episodes);
+        assert.equal(gap.memberStates.size, 0);
+    }
     // Nothing seen before and nothing listed: the room is quiet, never invented work.
     assert.equal(roomStatusView(reconcileWorkState(emptyWorkState(), { works: [], works_complete: false }, 42)).text, 'Online');
 });
@@ -638,9 +839,9 @@ test('a work card says its work\'s word alone, its line beside it; plain running
     assert.equal(view('unconfirmed_run'), null, 'unconfirmed work keeps the card\'s own words');
     assert.equal(view('ended_with_runs'), null, 'an ended episode keeps its own outcome');
     // Plain running work says its own word too once something runs beside it: the line names what.
-    const helper = { kind: 'helper', state: 'live', code: 'helpers_running', text: '1 helper still working', count: 1, ids: ['h'] };
+    const helper = { kind: 'helper', state: 'live', code: 'helpers_running', text: '1 subagent still working', count: 1, ids: ['h'] };
     const busy = cardWorkView({ ...work('working_call'), tails: [helper] });
-    assert.deepEqual([busy.text, busy.secondary, busy.tone, busy.waiting], ['Sending', '1 helper still working', 'live', false]);
+    assert.deepEqual([busy.text, busy.secondary, busy.tone, busy.waiting], ['Sending', '1 subagent still working', 'live', false]);
     // Its exact model call still explains that word in the card's details, never another word.
     const sending = { groupId: 'w', censusPhase: 'working', modelActivity: { phase: 'awaiting_response' }, workView: busy,
         workLook: { mark: 'moving', owner: false } };
@@ -651,18 +852,90 @@ test('a work card says its work\'s word alone, its line beside it; plain running
     assert.deepEqual(['text', 'secondary', 'className'].map((key) => taskActivityPresentation({ phase: 'budget_paused', workView })[key]),
         ['Paused', `You paused it · ${PRESSED}`, 'chat-live-phase paused']);
     assert.equal(taskActivityPresentation({ phase: 'unknown', workView }).text, 'Activity unconfirmed');
-    const records = new Map([['o', { groupId: 'o' }], ['child', { groupId: 'o', isSubagent: true }]]);
+    const records = new Map([['o', { groupId: 'o' }], ['child', { groupId: 'child', isSubagent: true }]]);
     assert.equal(applyCardWorkViews(records, stateOf('paused_by_owner')), true);
     assert.equal(records.get('o').workView.text, 'Paused');
     assert.deepEqual(records.get('o').workLook, { mark: 'pause', owner: false }, 'the work\'s own shape, nobody\'s move');
-    assert.equal(records.get('child').workView, undefined, 'a helper card keeps its own presenter');
+    assert.equal(records.get('child').workView.text, 'Activity unconfirmed', 'the parent cannot speak for a missing member');
     assert.equal(applyCardWorkViews(records, stateOf('paused_by_owner')), false, 'an equal view is no change');
 });
 
+test('member confirmation, finalization and Stop each belong to the addressed card', () => {
+    const body = CASES.paused_by_owner;
+    const parent = body.works[0];
+    const { mark, ...legacy } = parent.members.states.o;
+    const record = { groupId: 'nested', isSubagent: true };
+    const read = (member, requestedAt = Infinity) => {
+        const work = { ...parent, confirmed: false, members: { ids: ['nested'], states: { nested: member } } };
+        const state = reconcileWorkState(emptyWorkState(), { works: [work], works_complete: false }, 42, true, requestedAt);
+        applyCardWorkViews([record], state);
+        return desiredLiveCardPhase(record);
+    };
+    assert.equal(read(legacy).mark, mark, 'older member states still name their own activity');
+    assert.equal(read(legacy).text, 'Paused', 'another member may make the work incomplete');
+    // An older read against a newer live frame: only a frame the card agreed with outranks it, and only its silence.
+    const silent = (requestedAt) => {
+        const work = { ...parent, confirmed: false, members: { ids: ['nested'], states: {} } };
+        applyCardWorkViews([record], reconcileWorkState(emptyWorkState(), { works: [work], works_complete: false }, 42, true, requestedAt));
+        return desiredLiveCardPhase(record).text;
+    };
+    const frame = (at) => { if (observeChildPhase(record, 'working')) record.livePhaseAt = at; };
+    record.lastLiveObservedAt = 20;  // any frame bars absence; it decides no phase
+    assert.equal(read({ ...legacy, activity: 'queued' }, 19).text, 'Queued', 'an older read\'s explicit state applies');
+    frame(20);
+    assert.equal(desiredLiveCardPhase(record).text, 'Queued', 'a recorded hold ignores a working frame');
+    assert.equal(silent(19), 'Activity unconfirmed', 'so that frame outranks no read');
+    frame(30);
+    assert.equal(desiredLiveCardPhase(record).text, 'Working', 'an unconfirmed card takes the frame\'s phase');
+    assert.equal(silent(29), 'Working', 'a read begun before that frame says nothing against it');
+    assert.equal(silent(31), 'Activity unconfirmed', 'a read begun after it speaks for the child');
+    frame(40);
+    const seen = reconcileWorkState(emptyWorkState(), { works: [{ ...parent, confirmed: false,
+        members: { ids: ['nested'], states: { nested: legacy } } }], works_complete: false }, 42, true, 35);
+    applyCardWorkViews([record], reconcileWorkState(seen, null, 42, true, 35));
+    assert.equal(desiredLiveCardPhase(record).text, 'Activity unconfirmed', 'a failed read is never outranked');
+    assert.deepEqual([read({ ...legacy, confirmed: false }).text, record.workLook.mark], ['Activity unconfirmed', 'ring']);
+    record.observedOutcome = 'error';
+    const closing = read({ ...legacy, activity: 'working', transition: 'finalizing', because: [], mark: 'moving' });
+    assert.deepEqual([closing.text, closing.secondary], ['Failed', 'Finalizing…']);
+    record.finalizingHold = true;
+    const finalizing = read(legacy);
+    assert.deepEqual([finalizing.text, finalizing.secondary], ['Failed', 'Finalizing…']);
+    record.cancelPendingPolicy = 'immediate';
+    assert.equal(read(legacy).text, 'Cancelling…');
+});
+
+test('a failed read speaks once a body spoke the member contract; a promoted shell follows the same rule', () => {
+    const parent = CASES.paused_by_owner.works[0];
+    const queued = { activity: 'queued', transition: 'none', call: '', release: 'self', live: false, confirmed: true,
+        turn: [], because: [], tails: [], mark: 'still' };
+    const read = (states, requestedAt) => reconcileWorkState(emptyWorkState(), { works: [{ ...parent, confirmed: false,
+        members: { ids: ['shell'], states } }], works_complete: false }, 42, true, requestedAt);
+    const before = emptyWorkState();
+    assert.equal(reconcileWorkState(before, null, 42, true, 5), before, 'before any body spoke the contract a failure changes nothing');
+    const failed = reconcileWorkState(read({}, 5), null, 42, true, 10);
+    assert.deepEqual([failed.memberReadFailed, failed.memberReadAt, failed.memberStates.size], [true, 10, 0],
+        'an empty member map is a body that spoke the contract');
+    // Frames reached a root-shaped card at 20, before its lineage; it kept a root's look.
+    const promoted = (state) => {
+        const record = { groupId: 'shell', isSubagent: true, livePhaseAt: 20, workView: { phase: 'paused', text: 'Paused' },
+            workLook: { mark: 'pause', owner: true } };
+        promoteChildCard(record, state);
+        return record;
+    };
+    const silent = promoted(read({}, 10));
+    assert.deepEqual([desiredLiveCardPhase(silent).text, silent.workView, silent.workLook], ['Working', null, null],
+        'an older silent read keeps the live phase and none of the root look');
+    assert.equal(desiredLiveCardPhase(promoted(read({ shell: queued }, 10))).text, 'Queued', 'a recorded hold applies');
+    assert.equal(desiredLiveCardPhase(promoted(read({}, 30))).text, 'Activity unconfirmed', 'a read begun after the frame speaks');
+    assert.equal(desiredLiveCardPhase(promoted(reconcileWorkState(read({ shell: queued }, 5), null, 42, true, 10))).text,
+        'Activity unconfirmed', 'a failed read applies');
+});
+
 // The work's look reaches its card apart from the word: a running parent whose helper waits for the owner keeps
-// its own live word with the owner's amber dot (the server takes the turn from every member), and the look survives
-// the card's outcome, its record adapter and its painter (docs/DESIGN.md "Status marks").
-test('a work card keeps its work\'s look beside its own words: the owner\'s dot reaches a running parent', () => {
+// its own live word and its moving dots in the owner's hue (the server takes the turn from every member), and the
+// look survives the card's outcome, its record adapter and its painter (docs/DESIGN.md "Status marks").
+test('a work card keeps its work\'s look beside its own words: the owner\'s hue reaches a running parent', () => {
     const parent = structuredClone(CASES.working_call.works[0]);
     assert.equal(cardWorkView(parent), null, 'plain running work keeps the card\'s own words');
     parent.turn = [{ kind: 'question', task_id: 'helper', quiz_id: 'q1' }];
@@ -674,7 +947,7 @@ test('a work card keeps its work\'s look beside its own words: the owner\'s dot 
         [null, { mark: 'moving', owner: true, note: 'A question waits for your answer' }]);
     const view = desiredLiveCardPhase(record);
     assert.deepEqual([view.text, view.tone, view.owner, view.mark], ['Working', 'live', true, 'moving']);
-    // The outcome owns the chip while its work finalizes; the owner's move stays its dot.
+    // The outcome owns the chip while its work finalizes; the owner's move keeps its hue.
     const late = desiredLiveCardPhase({ ...record, finalizingHold: true, observedOutcome: 'done' });
     assert.deepEqual([late.text, late.tone, late.owner, late.secondary], ['Done', 'ok', true, 'Finalizing…']);
     // The work's own word that is the owner's move takes the amber body too.
@@ -682,7 +955,7 @@ test('a work card keeps its work\'s look beside its own words: the owner\'s dot 
     const waits = { ...record, workView: cardWorkView(limit), workLook: { mark: limit.mark, owner: limit.turn.length > 0 } };
     assert.deepEqual(['text', 'secondary', 'tone', 'owner'].map((key) => desiredLiveCardPhase(waits)[key]),
         ['Paused', 'Spending limit reached', 'owner', true]);
-    // A turn the body lists is a fact even when another member could not be confirmed: the dot stays.
+    // A turn the body lists is a fact even when another member could not be confirmed: the owner's hue stays.
     const partial = { ...parent, confirmed: false };
     const read = reconcileWorkState(emptyWorkState(), { ...body, works_complete: false, works: [partial] }, 42);
     applyCardWorkViews(new Map([['w', record]]), read);
@@ -808,9 +1081,9 @@ test('helpers and external runs still working side by side are said once; either
         { code: 'external_runs_unconfirmed', kind: 'run', state: 'unknown', count: 1, text: 'u' },
     ];
     const line = (helpers, runs) => workLine({ activity: 'working', transition: 'none', because: [], tails: tails(helpers, runs) });
-    assert.equal(line(3, 2), '3 helpers and 2 external runs still working · 1 external run may still be running');
-    assert.equal(line(1, 1), '1 helper and 1 external run still working · 1 external run may still be running');
-    assert.equal(line(2, 0), '2 helpers still working · 1 external run may still be running');
+    assert.equal(line(3, 2), '3 subagents and 2 external runs still working · 1 external run may still be running');
+    assert.equal(line(1, 1), '1 subagent and 1 external run still working · 1 external run may still be running');
+    assert.equal(line(2, 0), '2 subagents still working · 1 external run may still be running');
     assert.equal(line(0, 1), '1 external run still working · 1 external run may still be running');
 });
 

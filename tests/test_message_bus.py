@@ -1,7 +1,7 @@
 import pytest
 
 import supervisor.message_bus as message_bus
-from tests._dialogue import chat_rows
+from tests._dialogue import chat_rows, healthy_main_fixture  # noqa: F401 -- the "healthy_main" fixture
 import ouroboros.event_bus as event_bus
 
 
@@ -72,7 +72,7 @@ def test_web_ingress_write_failure_never_echoes_or_enqueues(monkeypatch, tmp_pat
     assert bridge.get_updates(offset=0, timeout=0) == []
 
 
-def test_saved_web_ingress_replays_from_canonical_history(monkeypatch, tmp_path):
+def test_saved_web_ingress_replays_from_canonical_history(monkeypatch, tmp_path, healthy_main):
     """The live echo and reload agree about a saved input, not task admission."""
     import asyncio
     import json
@@ -194,7 +194,7 @@ def test_requeue_updates_replays_the_tail_before_new_arrivals_with_ids_intact(mo
 
 
 def test_project_completion_summary_keeps_event_time_label_live_and_on_reload(
-    monkeypatch, tmp_path,
+    monkeypatch, tmp_path, healthy_main,
 ):
     """The message bus is the one live/durable transport for Main's host row."""
     import asyncio
@@ -251,7 +251,7 @@ def test_project_completion_summary_keeps_event_time_label_live_and_on_reload(
 
 
 def test_terminal_incident_persists_and_replays_as_system_without_raw_salvage(
-    monkeypatch, tmp_path,
+    monkeypatch, tmp_path, healthy_main,
 ):
     import asyncio
     import json
@@ -375,7 +375,11 @@ def test_send_links_broadcasts_publishes_and_persists_compact_row(monkeypatch, t
     assert live["task_id"] == "task-links"
     topic, payload = events[-1]
     assert topic == event_bus.CHAT_LINKS
-    assert set(payload) == {"chat_id", "transport", "title", "actions", "ts"}
+    # The phone mirror also receives the stored row's reply address and author label.
+    assert set(payload) == {"chat_id", "transport", "title", "actions", "ts", "message_origin", "task_id",
+                            "row_address", "reply_author_label"}
+    assert payload["reply_author_label"] == live["reply_author_label"] == "Ouroboros"
+    assert payload["task_id"] == "task-links" and payload["message_origin"] == {}
     assert payload["actions"] == actions
     row = chat_rows(tmp_path)[-1]
     assert row["type"] == "links"
@@ -763,10 +767,11 @@ def test_dequeue_reads_the_retained_row_when_a_web_item_carries_no_witness(monke
     )
     [update] = bridge.get_updates(offset=0, timeout=0)
     assert update["message"].get("accepted_source_row", {}) == {}
+    from ouroboros.chat_chain import source_row_id
     assert message_bus.record_inbound_message(
         bridge, update["message"], chat_id=1, user_id=1, client_message_id="bare-1",
         text="no witness", ts="ignored",
-    ) == ref
+    ) == {**ref, "row_sha256": source_row_id(row)}
     forged = dict(update["message"], accepted_source_ref={**ref, "text_sha256": "0" * 64})
     with pytest.raises(ValueError, match="accepted source does not match"):
         message_bus.record_inbound_message(

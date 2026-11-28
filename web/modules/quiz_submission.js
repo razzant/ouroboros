@@ -3,7 +3,7 @@
 // save as they are typed and an emptied field releases them: no separate control
 // clears them (docs/DESIGN.md "Quiz card").
 import { MAX_DECISION_COMMENT } from './api_types.js';
-import { ANSWERABLE_QUIZ_STATES } from './question_presentation.js';
+import { ANSWERABLE_QUIZ_STATES, hasAnswerFiles } from './question_presentation.js';
 import { tr } from './i18n.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { attachChatInputSizing } from './chat_input_sizing.js';
@@ -117,8 +117,10 @@ export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, o
             const close = card.querySelector('.chat-quiz-close');
             if (close) close.disabled = held || !ANSWERABLE_QUIZ_STATES.includes(card.dataset.state) || Boolean(String(field?.value || '').trim());
             if (reason) { reason.readOnly = held; if (held && reason.value !== record.reason) reason.value = record.reason; }
+            // The recorded choice stays inert (chat_decision.setCardState keeps it focusable for a Reply's landing).
             for (const selector of ['.chat-quiz-option', '.chat-quiz-send', '.chat-quiz-close', '.chat-quiz-close-submit', '.chat-quiz-dismiss'])
-                card.querySelectorAll(selector).forEach(button => button.setAttribute('aria-disabled', held ? 'true' : 'false'));
+                card.querySelectorAll(selector).forEach(button => button.setAttribute('aria-disabled',
+                    held || button.classList.contains('chosen') ? 'true' : 'false'));
             card.querySelectorAll('.chat-quiz-option').forEach((button, index) =>
                 { const chosen = held && attempt.option_index === index;
                     if (button.classList.contains('pending-choice') !== chosen) button.classList.toggle('pending-choice', chosen); });
@@ -169,7 +171,8 @@ export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, o
         if (body.state === 'answered') {
             const index = Number.isInteger(body.answered_index) ? body.answered_index : null;
             if ((index !== null && (index < 0 || index >= view.quiz.options.length))
-                || (index === null && !(typeof body.comment === 'string' && body.comment.trim()))) return false;
+                || (index === null && !(typeof body.comment === 'string' && body.comment.trim())
+                    && !hasAnswerFiles(body.attachments))) return false;
             // 503 explicitly describes a durable answer with owed delivery; 409 names
             // the winner. A success response without ok:true is not confirmation.
             if (!(response?.ok && body.ok === true) && response?.status !== 409

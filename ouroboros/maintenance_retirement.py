@@ -16,7 +16,8 @@ to a delegate capture that child's capture pass never had, the rest waiting for 
 What the step newly saved of the engine's answers (``observed``) reaches ``logs/events.jsonl`` once.
 Task trees and service logs retire only behind the recovery gate. A pass that finds it closed (no
 startup recorded, a startup gap, unreadable recovery links) says so on its job row as the typed hold
-``source_recovery_pending``, which Storage and the mind's ``storage`` fact read; an open gate leaves no hold.
+``source_recovery_pending``, its example naming the gap's first error or the first link that could not be
+followed, which Storage and the mind's ``storage`` fact read; an open gate leaves no hold.
 """
 from __future__ import annotations
 
@@ -125,10 +126,15 @@ def release_opened(txn, *, restored_tasks=()):
         maintenance_jobs.record_in(txn, JOB, **{JOB_FIELD: {**state, "floor": position}})
 
 
-def task_written(txn, task_id, columns):
-    """A task can wake retirement only for its own physical inputs or managed import obligations."""
+def task_written(txn, task_id, columns, *, current=None, document=None):
+    """A task can wake retirement only for its own physical inputs or managed import obligations; its saved states
+    for exact return are ``saved_state_retirement``'s to owe, a running work's too (``current``, ``document``)."""
+    from ouroboros.saved_state_retirement import task_written as saved_states_written
     from ouroboros.task_status import SETTLED_STATUSES
-    if txn.root is None or columns.get("status") not in SETTLED_STATUSES:
+    if txn.root is None:
+        return
+    saved_states_written(txn, task_id, columns, current, document)
+    if columns.get("status") not in SETTLED_STATUSES:
         return
     if (txn.get_row("custody_marks", task_id) or {}).get("managed_imports"):
         # An import can end before START and leave no filesystem retirement input. Its terminal
@@ -195,6 +201,7 @@ def run(root, should_stop):
     from ouroboros.extension_reconcile_queue import prune_failed_reconcile_markers
     from ouroboros.headless import prune_task_trees
     from ouroboros.review_thread_retention import retire_finished_review_threads
+    from ouroboros.saved_state_retirement import prune_worked_copies
     from ouroboros.skill_uninstall_state import sweep_uninstalled_skill_state
     from ouroboros.startup_task_files import startup_tree_exclusions
     from ouroboros.tools.services import prune_service_logs
@@ -214,19 +221,21 @@ def run(root, should_stop):
         steps = [("delegate_state", sweep_settled_delegate_state),
                  ("skill_state", sweep_uninstalled_skill_state), ("code_intel", prune_stale_code_intel_roots),
                  ("failed_reconcile", prune_failed_reconcile_markers), ("agent_media", prune_agent_media_uploads),
-                 ("call_wire", prune_call_wire_journals), *steps, ("bytecode", prune_stale_bytecode)]
+                 ("call_wire", prune_call_wire_journals), ("worked_copies", prune_worked_copies), *steps,
+                 ("bytecode", prune_stale_bytecode)]
         # Read the durable gate again immediately before source retirement. A fresh child
         # must never substitute its empty memory for the server's recovery result.
         with store.open_store(root, write=False) as txn:
             startup = txn.meta(STARTUP)
         if not should_stop():
             judged, hold = True, _startup_hold(startup)
-            exclusions = None if hold else startup_tree_exclusions(root)
+            exclusions, link = (None, "") if hold else startup_tree_exclusions(root)
             if exclusions is not None:
                 steps[:0] = [("task_trees", lambda root: prune_task_trees(root, exclude_root_ids=exclusions)),
                              ("services", prune_service_logs)]
             elif hold is None:
-                hold = {"class": RECOVERY_HOLD, "count": None, "example": "recovery links unreadable"}
+                hold = {"class": RECOVERY_HOLD, "count": None,
+                        "example": f"recovery links unreadable: {link}"[:maintenance_jobs.HOLD_EXAMPLE_CHARS]}
     for name, retire in steps:
         if should_stop():
             break
@@ -252,8 +261,8 @@ def run(root, should_stop):
                 # An open gate holds nothing. The field goes: Storage reads any ``holds``, an empty
                 # list too, as a retirer pass's report.
                 maintenance_jobs.forget_in(txn, JOB, "holds")
-    if errors or any(report.get(key) for report in reports.values()
-                     for key in ("removed", "swept", "restored", "deleted_dirs", "deleted_files", "observed")):
+    if errors or any(report.get(key) for report in reports.values() for key in (
+            "removed", "pruned", "unlinked", "swept", "restored", "deleted_dirs", "deleted_files", "observed")):
         append_jsonl(pathlib.Path(root) / "logs/events.jsonl",
                      {"ts": utc_now_iso(), "type": "runtime_retirement", "reports": reports, "errors": errors})
     return {"state": state, "items": len(reports)}

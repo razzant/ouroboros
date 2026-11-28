@@ -14,7 +14,7 @@ import { setup, NodeStub } from './dashboard_dom_fixture.js';
 
 const strip = (html) => html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
 const raw = (id, fields = {}) => ({ place_id: id, connector: 'chat-bridge', provider: 'chat', label: `Chat · ${id}`, state: 'active',
-    revision: 2, notes: [], wakes: [], owner_accounts: [], readiness: { text: 'Connector on', tone: 'ok' }, ...fields });
+    revision: 2, notes: [], wakes: [{ fact: 'mention', author: 'owner' }], owner_accounts: [], readiness: { text: 'Connector on', tone: 'ok' }, ...fields });
 const RESPONSE = {
     connectors: [{ connector: 'chat-bridge', label: 'Chat', destination: 'vendor:chat', readiness: { text: 'Connector on', tone: 'ok' } }],
     circles: [
@@ -34,50 +34,73 @@ const [team, home] = VIEW.circles;
 
 test('a place row: its own name, the service, the state word, readiness only when not simply on, the last event, its description', () => {
     const row = placeRowHtml(alpha, { title: 'alpha', source: 'Chat' });
-    assert.match(strip(row), /^alpha Chat active · 39 min ago Where the team asks$/);
+    // The last event rides the quiet service label; the status slot holds the state and why it is quiet (owner 15.11, 5A).
+    assert.match(strip(row), /^alpha Chat · 39 min ago active Where the team asks$/);
     assert.match(row, /<span class="ui-status" data-tone="ok">active<\/span>/);
     assert.match(row, /<span class="place-row-meta" data-i18n-authored>Where the team asks<\/span>/);
     assert.match(row, /aria-label="Open alpha \(Chat\): active; last event 39 min ago"/);
     assert.doesNotMatch(row, /Connector on/, 'a connector that is simply on says nothing on its row');
     const off = placeRowHtml(beta);
     assert.match(off, /data-tone="muted">paused</);
-    assert.match(strip(off), /paused · Off in Skills · no captured event/, 'never «no activity»: what was captured');
+    assert.match(strip(off), /Chat · no captured event paused · Off in Skills/, 'never «no activity»: what was captured');
     assert.doesNotMatch(off, /place-row-meta/, 'an empty description leaves no line; nothing is copied from a note');
     assert.equal(lastEventText({ lastActivityAt: 'not a time' }), 'last event unknown');
     assert.doesNotMatch(placeRowHtml(alpha), /wakes for|spent|\$/, 'no wake list or spend on the row');
 });
 
-test('while consciousness is off a place that is not Paused says it only hears, muted, to the eye and to a screen reader', () => {
-    // Owner 06.11: Off silenced every place for 28 hours while each row went on reading «active» with the ok dot.
-    const [active, silent, paused] = normalizePlacesResponse({ ...RESPONSE, places: [raw('a', { only_hears: true }),
-        raw('s', { state: 'silent', only_hears: true }), raw('p', { state: 'paused' })] }).places;
+test('a place a cause keeps quiet says why, muted, to the eye and to a screen reader; its stored word stays the sheet\'s', () => {
+    // Owner 06.11: Off silenced every place for 28 hours while each row went on reading «active» with the ok dot; owner
+    // 15.11 (5A): a place says why it is quiet, by one cause, in the host's words.
+    const off = { cause: 'off', word: 'Hears only · consciousness off', note: 'Consciousness is off: …', door: 'consciousness' };
+    const [active, silent, paused] = normalizePlacesResponse({ ...RESPONSE, places: [raw('a', { quiet: off }),
+        raw('s', { state: 'silent', quiet: off }), raw('p', { state: 'paused' })] }).places;
     const row = placeRowHtml(active, { title: 'a', source: 'Chat' });
-    assert.match(row, /<span class="ui-status" data-tone="muted">active · consciousness off<\/span>/);
-    assert.match(row, /aria-label="Open a \(Chat\): active · consciousness off; last event /);
-    assert.match(placeRowHtml(silent), /data-tone="muted">silent · consciousness off</);
+    assert.match(row, /<span class="ui-status" data-tone="muted">Hears only · consciousness off<\/span>/);
+    assert.match(row, /aria-label="Open a \(Chat\): Hears only · consciousness off; last event /);
+    assert.match(placeRowHtml(silent), /data-tone="muted">Hears only · consciousness off</);
     assert.match(placeRowHtml(paused), /data-tone="muted">paused</);
     assert.doesNotMatch(placeRowHtml(paused), /consciousness off/, 'a Paused place hears nothing new to say');
-    assert.equal(alpha.onlyHears, false, 'without the host\'s fact the row keeps its stored word and the ok dot');
+    assert.equal(alpha.quiet, null, 'without the host\'s cause the row keeps its stored word and the ok dot');
     assert.match(placeRowHtml(alpha), /data-tone="ok">active</);
-    assert.equal(normalizePlacesResponse({ ...RESPONSE, places: [raw('t', { only_hears: 'true' })] }).places[0].onlyHears, false);
+    assert.equal(normalizePlacesResponse({ ...RESPONSE, places: [raw('t', { quiet: { cause: 'off' } })] }).places[0].quiet, null,
+        'a cause without its words is no cause');
+});
+
+test('a place with no wake kind checked says that setting beside its state, muted; Paused and Off keep their own words', () => {
+    // An Active place with an empty list read «active» with the ok dot, as if events called it at once. The row states
+    // the setting and promises neither a wake nor silence: an ongoing conversation can still wake it.
+    const [active, silent, paused, off, bots] = normalizePlacesResponse({ ...RESPONSE, places: [raw('a', { wakes: [] }),
+        raw('s', { state: 'silent', wakes: [] }), raw('p', { state: 'paused', wakes: [] }), raw('o', { wakes: [], quiet: { cause: 'off', word: 'Hears only · consciousness off', note: 'Consciousness is off: it only hears here, and nothing here wakes it until you turn it on.', door: 'consciousness' } }),
+        raw('b', { wakes: [{ fact: 'from_bot', author: 'owner' }] })] }).places;
+    const row = placeRowHtml(active, { title: 'a', source: 'Chat' });
+    assert.match(row, /<span class="ui-status" data-tone="muted">active · no wake kinds checked<\/span>/);
+    assert.match(row, /aria-label="Open a \(Chat\): active · no wake kinds checked; last event /);
+    assert.match(placeRowHtml(silent), /data-tone="muted">silent · no wake kinds checked</);
+    assert.match(placeRowHtml(paused), /data-tone="muted">paused</);
+    assert.doesNotMatch(placeRowHtml(paused), /kinds checked/, 'Paused already says nothing wakes it');
+    assert.match(placeRowHtml(off), /data-tone="muted">Hears only · consciousness off</);
+    assert.doesNotMatch(placeRowHtml(off), /kinds checked/, 'Off says the nearer cause once');
+    assert.match(placeRowHtml(bots), /data-tone="ok">active</, 'a bot check alone is a checked kind');
+    assert.doesNotMatch(row, /mentions|replies|every message/i, 'the wake list stays in the sheet');
+    assert.doesNotMatch(row, /nothing|never|silent|no event/i, 'the row promises no silence');
 });
 
 test('a row whose name is its service says the service once, to the eye and to a screen reader', () => {
     const [whole] = normalizePlacesResponse({ ...RESPONSE, places: [raw('whole', { label: 'Chat' })] }).places;
     const row = placeRowHtml(whole, { title: 'Chat', source: 'Chat' });
-    assert.doesNotMatch(row, /place-row-source/);
+    assert.match(row, /<span class="place-row-source">no captured event<\/span>/, 'only the last event beside the name');
     assert.match(row, /aria-label="Open Chat: active; last event no captured event"/);
     assert.equal((strip(row).match(/Chat/g) || []).length, 1);
     // Two such rows in one list keep the instance that tells them apart.
     const twins = placeRowsHtml([whole, { ...whole, id: 'twin', accountId: 'acct-2' }]);
-    assert.match(twins, /place-row-source" data-i18n-authored>Chat · acct-2</);
+    assert.match(twins, /place-row-source"><span data-i18n-authored>Chat · acct-2<\/span>/);
 });
 
 test('rows drop the service and the circle\'s own name from titles; the instance tells two same titles apart', () => {
     const html = placeRowsHtml([gamma, { ...gamma, id: 'delta', conversationId: 'room-2' }], { circle: team });
     assert.equal((html.match(/consciousness-place-name" data-i18n-authored>gamma</g) || []).length, 2);
-    assert.match(html, /place-row-source" data-i18n-authored>Chat · room-2</);
-    assert.match(placeRowsHtml([alpha]), /place-row-source" data-i18n-authored>Chat</);
+    assert.match(html, /place-row-source"><span data-i18n-authored>Chat · room-2<\/span>/);
+    assert.match(placeRowsHtml([alpha]), /place-row-source"><span data-i18n-authored>Chat<\/span>/);
     assert.equal(placeCountText([alpha, beta]), '2 places · 1 paused');
     assert.equal(placeCountText([alpha]), '1 place');
 });
@@ -146,9 +169,10 @@ test('a circle\'s head names its model only when it has one; an alias is named b
 
 test('a place row shows a model only when the place overrides; an inheriting place shows none', () => {
     const [inherits, overrides, follows, aliased] = MODELLED.places;
-    assert.deepEqual([inherits.modelRoute, overrides.modelRoute], [{ value: GLM, layer: 'circle' }, { value: 'openai::gpt-6', layer: 'place' }]);
+    assert.deepEqual([inherits.modelRoute, overrides.modelRoute],
+        [{ value: GLM, layer: 'circle', local: false }, { value: 'openai::gpt-6', layer: 'place', local: false }]);
     const own = placeRowHtml(overrides, { title: 'beta', source: 'Chat' });
-    assert.match(strip(own), /^beta Chat paused · Off in Skills · no captured event · model gpt-6$/);
+    assert.match(strip(own), /^beta Chat · no captured event paused · Off in Skills · model gpt-6$/);
     assert.match(own, /aria-label="Open beta \(Chat\): paused; Off in Skills; last event no captured event; model gpt-6"/);
     assert.match(strip(placeRowHtml(aliased, { title: 'epsilon', source: 'Chat' })), /· model Main$/, 'a kept alias is named as it was chosen');
     for (const place of [inherits, follows, alpha]) {
@@ -757,4 +781,182 @@ test('a circle editor names a model\'s catalog price while its places pay it, an
     } finally {
         language({ language: '', english: true, revision: 52, entries: {} });
     }
+});
+
+
+test('returning after Telegram setup reopens Add once with its original circle and draft', async (t) => {
+    const view = page(t);
+    await settled();
+    await view.press('[data-circles-act="add-place"][data-circle="team"]');
+    const draft = { words: 'Answer when asked.', description: 'Group plans', branch: 'separate' };
+    view.connects[0].onTelegramSetup(draft);
+    view.state.activePage = 'skills';
+    view.env.window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: 'skills' } }));
+    assert.equal(view.connects.length, 1);
+    view.state.activePage = 'circles';
+    await shownAgain(view);
+    assert.equal(view.connects.length, 2);
+    assert.equal(view.connects[1].circle.id, 'team');
+    assert.deepEqual(view.connects[1].resumeTelegram, draft);
+    await shownAgain(view);
+    assert.equal(view.connects.length, 2);
+});
+
+test('Telegram setup resume preserves a changed circle (or none) and clears stale drafts on manual Add; non-telegram owner_bot status is not ignored', async (t) => {
+    const customResponse = {
+        ...RESPONSE,
+        connectors: [
+            ...RESPONSE.connectors,
+            { connector: 'custom-bot', contribution_id: 'owner_bot', label: 'Custom Bot', source: { url: '/api/extensions/custom-bot/status' },
+                readiness: { text: 'Connector on', tone: 'ok' } },
+        ],
+        places: [
+            ...RESPONSE.places,
+            raw('custom-1', { connector: 'custom-bot', contribution_id: '', label: 'Custom Bot', circle: { circle_id: 'team', placed_by: 'owner', placed_at: '' } }),
+        ],
+    };
+    const view = page(t, {
+        response: customResponse,
+        readStatus: async () => ({ team_name: 'Custom Space' }),
+    });
+    await settled();
+    await settled();
+
+    // Non-telegram `owner_bot` connector status resolves cleanly for its legacy place.
+    await view.press('[data-place-open="custom-1"]');
+    assert.equal(view.opened.at(-1)[0], 'custom-1');
+    assert.deepEqual(view.opened.at(-1)[1].connectorStatus, { team_name: 'Custom Space' });
+
+    // onTelegramSetup(draft, nextCircle) updates the resumed circle (including null -> Not in a circle) and carries pending consent key.
+    await view.press('[data-circles-act="add-place"][data-circle="team"]');
+    const draft = { words: 'Keep concise.', description: 'Other chat', branch: 'separate', other: true,
+        consentPending: { accountId: '101', enabled: true, legacy: false } };
+    view.connects.at(-1).onTelegramSetup(draft, null);
+    view.state.activePage = 'settings';
+    view.env.window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: 'settings' } }));
+    view.state.activePage = 'circles';
+    await shownAgain(view);
+    assert.equal(view.connects.at(-1).circle, null);
+    assert.deepEqual(view.connects.at(-1).resumeTelegram, draft);
+
+    // Manually pressing Add a place clears any pending telegramSetup so a later page-shown does not reopen an old draft.
+    view.connects.at(-1).onTelegramSetup(draft, { id: 'home', name: 'Home' });
+    await view.press('[data-circles-act="add-place"][data-circle="team"]');
+    await shownAgain(view);
+    assert.equal(view.connects.at(-1).circle.id, 'team');
+    assert.equal(view.connects.at(-1).resumeTelegram, null);
+});
+
+test('Telegram setup draft survives leaving Circles while return refresh is in flight and clears only when Add actually reopens', async (t) => {
+    const view = page(t);
+    await settled();
+    await view.press('[data-circles-act="add-place"][data-circle="team"]');
+    const draft = { words: 'Keep family private.', description: 'Family chat', branch: 'personal',
+        consentPending: { accountId: '101', enabled: true, legacy: false } };
+    view.connects[0].onTelegramSetup(draft);
+
+    // 1. User returns to Circles, then leaves again before refresh() finishes: Add does not open while away and draft is kept.
+    view.state.activePage = 'settings';
+    const releaseFirst = view.hold();
+    view.state.activePage = 'circles';
+    view.env.window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: 'circles' } }));
+    view.state.activePage = 'settings';
+    releaseFirst();
+    await settled();
+    assert.equal(view.connects.length, 1, 'must not open Add after user already left Circles');
+
+    // Next return settles on Circles -> opens once with the preserved circle and draft, then clears it.
+    view.state.activePage = 'circles';
+    await shownAgain(view);
+    assert.equal(view.connects.length, 2);
+    assert.equal(view.connects[1].circle.id, 'team');
+    assert.deepEqual(view.connects[1].resumeTelegram, draft);
+    await shownAgain(view);
+    assert.equal(view.connects.length, 2, 'cleared once Add actually reopened');
+
+    // 2. Rapid bounce (Circles -> Settings -> Circles) while first refresh is still out: stale return neither clears nor double-opens.
+    const draft2 = { words: 'Second draft.', description: 'Ops', branch: 'separate' };
+    view.connects[1].onTelegramSetup(draft2, { id: 'home', name: 'Home' });
+    const releaseStale = view.hold();
+    view.state.activePage = 'circles';
+    view.env.window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: 'circles' } }));
+    view.state.activePage = 'settings';
+    const releaseFresh = view.hold();
+    view.state.activePage = 'circles';
+    view.env.window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: 'circles' } }));
+    releaseStale();
+    await settled();
+    assert.equal(view.connects.length, 2, 'stale return refresh must ignore superseded visit');
+    releaseFresh();
+    await settled();
+    assert.equal(view.connects.length, 3);
+    assert.equal(view.connects[2].circle.id, 'home');
+    assert.deepEqual(view.connects[2].resumeTelegram, draft2);
+
+    // 3. Manual Add during an in-flight return refresh replaces/clears the older draft without wiping a newer setup draft.
+    const olderDraft = { words: 'Older draft.', description: '', branch: 'personal' };
+    const newerDraft = { words: 'Newer draft.', description: 'New', branch: 'separate' };
+    view.connects[2].onTelegramSetup(olderDraft, { id: 'team', name: 'Team' });
+    const releaseOld = view.hold();
+    view.state.activePage = 'circles';
+    view.env.window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: 'circles' } }));
+    await view.press('[data-circles-act="add-place"][data-circle="home"]');
+    assert.equal(view.connects.length, 4);
+    view.connects[3].onTelegramSetup(newerDraft, { id: 'home', name: 'Home' });
+    releaseOld();
+    await settled();
+    assert.equal(view.connects.length, 4, 'superseded in-flight return must not reopen older draft or clear newer draft');
+    view.state.activePage = 'circles';
+    await shownAgain(view);
+    assert.equal(view.connects.length, 5);
+    assert.equal(view.connects[4].circle.id, 'home');
+    assert.deepEqual(view.connects[4].resumeTelegram, newerDraft);
+});
+
+test('an active owner_bot Telegram group with non-green readiness mutes its dot without muting a healthy separate bot or other connectors', () => {
+    const familyCircle = { circle_id: 'family', name: 'Family', text: 'Keep family chat private.', text_author: 'owner', text_at: '', revision: 1 };
+    const quietOff = { cause: 'off', word: 'Hears only · consciousness off', note: 'Consciousness is off.', door: 'consciousness' };
+    const normalized = normalizePlacesResponse({
+        connectors: [
+            { connector: 'telegram-bot', contribution_id: 'place', label: 'Telegram', destination: 'vendor:telegram',
+                readiness: { text: 'Connector on', tone: 'ok' } },
+        ],
+        circles: [familyCircle],
+        places: [
+            raw('tg-family', { connector: 'telegram-bot', contribution_id: 'owner_bot', provider: 'telegram', label: 'Family group',
+                circle: { circle_id: 'family', placed_by: 'owner', placed_at: '' }, readiness: { text: 'Connector unavailable', tone: 'warn' } }),
+            raw('tg-ops', { connector: 'telegram-bot', contribution_id: 'place', provider: 'telegram', label: 'Ops group',
+                circle: { circle_id: 'family', placed_by: 'owner', placed_at: '' }, readiness: { text: 'Connector on', tone: 'ok' } }),
+            raw('tg-family-ok', { connector: 'telegram-bot', contribution_id: 'owner_bot', provider: 'telegram', label: 'Family ready',
+                readiness: { text: 'Connector on', tone: 'ok' } }),
+            raw('tg-family-noreadiness', { connector: 'telegram-bot', contribution_id: 'owner_bot', provider: 'telegram', label: 'Family plain',
+                readiness: null }),
+            raw('tg-family-quiet', { connector: 'telegram-bot', contribution_id: 'owner_bot', provider: 'telegram', label: 'Family quiet',
+                quiet: quietOff, readiness: { text: 'Connector unavailable', tone: 'warn' } }),
+            raw('other-unready', { connector: 'chat-bridge', contribution_id: 'owner_bot', provider: 'chat', label: 'Other unready',
+                readiness: { text: 'Off in Skills', tone: 'warn' } }),
+        ],
+    });
+    const [family, ops, familyOk, familyNoReadiness, familyQuiet, otherUnready] = normalized.places;
+    const rows = placeRowsHtml([family, ops], { circle: normalized.circles[0] });
+    const familyRow = placeRowHtml(family, { title: 'Family group', source: 'telegram' });
+    const opsRow = placeRowHtml(ops, { title: 'Ops group', source: 'Telegram' });
+
+    assert.match(rows, /data-place-open="tg-family" data-state="active"[\s\S]*?<span class="ui-status" data-tone="muted">active<\/span> · <span data-tone="warn">Connector unavailable<\/span>/);
+    assert.match(rows, /data-place-open="tg-ops" data-state="active"[\s\S]*?<span class="ui-status" data-tone="ok">active<\/span>/);
+    assert.match(familyRow, /data-state="active"/, 'saved state stays active');
+    assert.match(familyRow, /aria-label="Open Family group \(telegram\): active; Connector unavailable; last event no captured event"/);
+    assert.doesNotMatch(opsRow, /Connector on/);
+    assert.match(placeRowHtml(familyOk), /<span class="ui-status" data-tone="ok">active<\/span>/, 'healthy owner_bot stays green');
+    assert.match(placeRowHtml(familyNoReadiness), /<span class="ui-status" data-tone="ok">active<\/span>/, 'owner_bot without readiness stays green');
+    assert.match(placeRowHtml(familyQuiet), /<span class="ui-status" data-tone="muted">Hears only · consciousness off<\/span> · <span data-tone="warn">Connector unavailable<\/span>/, 'quiet cause stays intact');
+    assert.match(placeRowHtml(otherUnready), /<span class="ui-status" data-tone="ok">active<\/span> · <span data-tone="warn">Off in Skills<\/span>/, 'other connectors are unchanged');
+
+    const off = { v: 1, enabled: false, reason: 'feed_off', connect: null };
+    const mixed = placeRowsHtml([familyOk, ops], { statuses: { 'telegram-bot:owner_bot': off,
+        'telegram-bot:place': { text: 'Polling ok', tone: 'ok' } } });
+    assert.match(mixed, /data-place-open="tg-family-ok" data-state="active"[\s\S]*?<span class="ui-status" data-tone="muted">active<\/span> · <span data-tone="warn">Group feed off in Telegram<\/span>/);
+    const separate = mixed.slice(mixed.indexOf('data-place-open="tg-ops"'));
+    assert.match(separate, /data-tone="ok">active/);
+    assert.doesNotMatch(separate, /Group feed off/);
 });

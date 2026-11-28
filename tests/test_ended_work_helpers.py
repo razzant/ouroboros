@@ -19,6 +19,8 @@ from ouroboros.work_stop import SELECTION_KEY, stop_record
 from supervisor.ended_work_helpers import WORK_FINISHED, close_abandoned_helpers
 from supervisor.task_lifecycle import sweep_cancel_intents
 from tests._budget_pause_exact_helpers import _install_queue, _parked, _supervisor_ctx
+from tests._workspace_git import git_repository, world_git
+from tests._worlds import clone_repository, world
 
 ROOT, CHILD = "work-root", "work-child"
 
@@ -87,6 +89,167 @@ def test_every_ordinary_end_of_the_root_closes_its_exact_paused_helper(env, stat
     assert row["pause_at_close"]["_budget_pause"]["exact_continuation"] is True
     assert budget_pause_row(env.root, CHILD)["source_ref"]  # the exact saved source remains addressable
     assert load_task_result(env.root, ROOT)["status"] == status and load_task_result(env.root, ROOT)["result"] == "the answer"
+
+
+@pytest.mark.parametrize("shape", ["helper", "tree"])
+def test_owner_close_expired_uses_parked_capture_and_never_closes_another_park(env, shape):
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.gateway.tasks import api_task_cancel
+    from supervisor.expired_park_close import observe
+
+    deadline = "2026-01-01T00:00:00Z"
+    extra = {"deadline_at": deadline, "chat_id": 7}
+    if shape == "tree":
+        target, _ = _parked(env.root, env.monkeypatch, task_id=ROOT, extra=extra)
+        write_task_result(env.root, ROOT, "scheduled", root_task_id=ROOT, **extra)
+        _paused_helper(env.root, env.monkeypatch)
+    else:
+        write_task_result(env.root, ROOT, "running", root_task_id=ROOT)
+        target = _paused_helper(env.root, env.monkeypatch, extra=extra)
+    _paused_helper(env.root, env.monkeypatch, task_id="untouched", work="other-tree")
+    saved_ref = budget_pause_row(env.root, CHILD)["source_ref"]
+    before = read_actor_source_bytes(env.root, CHILD, saved_ref)
+    tid = target["id"]
+    offer = observe(env.q, tid)["offer"]  # what /api/state publishes for it
+    request = {"stop_policy": "close_expired", "close_expired": offer["close_expired"]}
+    app = Starlette(routes=[Route("/api/tasks/{task_id}/cancel", api_task_cancel, methods=["POST"])])
+    app.state.drive_root = env.root
+
+    with TestClient(app) as client:
+        assert client.post("/api/tasks/untouched/cancel", json=request).status_code == 409
+        assert client.post(f"/api/tasks/{tid}/cancel", json={"close_expired": request["close_expired"]}).status_code == 400
+        response = client.post(f"/api/tasks/{tid}/cancel", json=request)
+        assert response.status_code == 200, response.text
+        again = client.post(f"/api/tasks/{tid}/cancel", json=request)  # an exact retry reports the finished Close
+        assert again.status_code == 200 and again.json()["request_id"] == response.json()["request_id"]
+        assert "cancel_state" not in again.json()
+
+    assert read_actor_source_bytes(env.root, CHILD, saved_ref) == before
+    assert load_task_result(env.root, CHILD)["cancel_origin"]["source"] == "deadline_close"
+    assert load_task_result(env.root, ROOT)["status"] == ("cancelled" if shape == "tree" else "running")
+    _retained(env, "untouched")
+
+
+def test_expired_reminder_and_the_direct_parent_tool_share_one_exact_park(env, monkeypatch):
+    from ouroboros import model_sleep
+    from ouroboros.owner_mailbox import acknowledge_task_messages, drain_owner_entries
+    from ouroboros.tools import control, join_ledger
+    from supervisor import expired_park_close, queue_timeouts, workspace_preparation
+    from supervisor.events_runtime_controls import _drive_cancel_task_event
+    from tests.test_model_sleep import _ctx
+
+    write_task_result(env.root, ROOT, "running", root_task_id=ROOT)
+    env.workers.RUNNING[ROOT] = {"task": {"id": ROOT, "root_task_id": ROOT}, "attempt": 1}
+    task = _paused_helper(env.root, monkeypatch, extra={"deadline_at": "2026-01-01T00:00:00Z"})
+    captures = []
+    generation = SimpleNamespace(launches_closed=lambda: False, submit=lambda job, lane: captures.append((job, lane)) or True)
+    monkeypatch.setattr(workspace_preparation, "current_generation", lambda: generation)
+
+    def pass_and_deliver():
+        with env.q._queue_lock:
+            queue_timeouts._expire_pending_deadlines_locked(env.workers, time.time())
+            ((job, lane),) = captures
+        captures.clear()
+        assert lane == workspace_preparation.ADMISSION_LANE and not env.q._queue_lock._is_owned()
+        job()
+
+    pass_and_deliver()
+    ctx = _ctx(env.root, ROOT, root=ROOT)
+    write_task_result(env.root, "unrelated", "running", parent_task_id=ROOT, root_task_id=ROOT)
+    assert model_sleep.wake_reason(ctx, model_sleep.selectors(ctx, tasks=[CHILD])) == f"work_attention:{CHILD}"
+    assert model_sleep.wake_reason(ctx, model_sleep.selectors(ctx, tasks=["unrelated"])) == ""
+    [reminder] = drain_owner_entries(env.root, ROOT)
+    assert not drain_owner_entries(env.root, CHILD)
+    token = reminder["work_attention"]["episode_id"]
+    assert token in reminder["text"] and reminder["provenance"] == "system"
+    assert (f"cancel_task(task_id={CHILD!r}, close_expired={token!r})" in reminder["text"]
+            and "you can start a new separate task" in reminder["text"])
+    assert acknowledge_task_messages(env.root, ROOT, [reminder["msg_id"]], wake_id="fixture-read")
+    task.pop("_expired_park_notice")  # handoff to another supervisor, no in-memory delivery knowledge
+    pass_and_deliver()
+    assert not drain_owner_entries(env.root, ROOT)
+    assert not ci.active_intent(env.root, CHILD)  # the reminder is not a Close
+
+    events = []
+    monkeypatch.setattr(control, "_emit_control_event", lambda _ctx, event: events.append(event) or "live")
+    unrelated = _ctx(env.root, "unrelated", root="unrelated")
+    assert "refused" in join_ledger._cancel_task(unrelated, CHILD, close_expired=token) and not events
+    assert not ci.active_intent(env.root, CHILD)
+    assert "recorded" in join_ledger._cancel_task(ctx, CHILD, close_expired=token)
+    assert ci.active_intent(env.root, CHILD, include_close=True)["parked_close"] == {"requested_by": ROOT, "token": token}  # before the ack
+    [event] = events
+    assert event["type"] == "cancel_task"
+    _drive_cancel_task_event(event, env)
+    assert load_task_result(env.root, CHILD)["status"] == "cancelled" and not ci.active_intent(env.root, CHILD)
+    [outcome] = drain_owner_entries(env.root, ROOT)
+    assert outcome["text"] == f"Close of {CHILD}: closed; its materials are kept."
+    retried = expired_park_close.request_close(env.q, CHILD, token, parent_id=ROOT)
+    assert retried["ok"] and retried["settled"] == "cancelled"  # the exact offer's finished Close, never another
+
+
+def test_an_open_expired_close_is_not_an_old_stop_or_a_running_worker_signal(env, monkeypatch):
+    from supervisor.expired_park_close import CHANGED, observe, request_close
+
+    write_task_result(env.root, ROOT, "running", root_task_id=ROOT)
+    task = _paused_helper(env.root, monkeypatch, extra={"deadline_at": "2026-01-01T00:00:00Z"})
+    offer = observe(env.q, CHILD)["offer"]
+    asked = request_close(env.q, CHILD, offer["close_expired"])
+    assert asked["ok"]
+    from json import loads
+    cancel_file = env.root / "state/cancel_intents.json"
+    [persisted] = loads(cancel_file.read_text())["intents"]
+    from ouroboros.task_results import validate_task_id
+    with pytest.raises(ValueError):
+        validate_task_id(persisted)  # the unchanged older watchdog's task lookup refuses this key
+    assert not ci.cancel_pending(env.root, CHILD)
+    env.workers.PENDING.remove(task)
+    env.workers.RUNNING[CHILD] = {"task": task, "attempt": 2}
+    assert env.q.drive_cancel_intent_scope(CHILD) == CHANGED
+    assert env.workers.RUNNING[CHILD]["attempt"] == 2
+    assert not ci.active_intent(env.root, CHILD)
+
+
+def test_expired_answered_root_closes_parked_tree_without_replacing_the_answer(env):
+    from ouroboros.owner_pause import FENCE_PAUSED, FENCE_REQUESTED, install_fence, read_fence, set_fence_state
+    from supervisor.expired_park_close import CHANGED, observe, request_close
+
+    _work_root(env.root, deadline_at="2026-01-01T00:00:00Z")
+    fence, _ = install_fence(env.root, ROOT, request_id="expired-late-fixture", late_work=True)
+    set_fence_state(env.root, ROOT, fence_id=fence["fence_id"], expected_state=FENCE_REQUESTED, state=FENCE_PAUSED)
+    _paused_helper(env.root, env.monkeypatch)
+    before = load_task_result(env.root, ROOT)
+    offer = observe(env.q, ROOT, late=True)["offer"]  # the answered root's own record carries its deadline
+    live_id = "still-running"
+    env.workers.RUNNING[live_id] = {"task": {"id": live_id, "root_task_id": ROOT, "parent_task_id": ROOT}, "attempt": 1}
+    assert request_close(env.q, ROOT, offer["close_expired"])["error"] == CHANGED
+    assert not ci.active_intent(env.root, ROOT) and _pending(env) is not None
+    env.workers.RUNNING.pop(live_id)
+    assert request_close(env.q, ROOT, offer["close_expired"])["ok"]
+    assert env.q.drive_cancel_intent_scope(ROOT) == "already_settled"  # its answer is kept; nothing pends
+    after = load_task_result(env.root, ROOT)
+    assert (after["status"], after["result"]) == (before["status"], before["result"])
+    assert read_fence(env.root, ROOT)["state"] == "released"
+    assert load_task_result(env.root, CHILD)["status"] == "cancelled"
+
+
+def test_expired_close_revalidates_after_prepare_before_its_final_write(env, monkeypatch):
+    from ouroboros.budget_pause import set_budget_pause
+    from supervisor.expired_park_close import CHANGED, observe, request_close
+
+    write_task_result(env.root, ROOT, "running", root_task_id=ROOT)
+    task = _paused_helper(env.root, monkeypatch, extra={"deadline_at": "2026-01-01T00:00:00Z"})
+    offer = observe(env.q, CHILD)["offer"]
+    assert request_close(env.q, CHILD, offer["close_expired"])["ok"]
+    point = budget_pause_row(env.root, CHILD)
+    fired = _fire_before_write(env, monkeypatch, "inside_write", lambda: set_budget_pause(
+        env.root, CHILD, {**point, "pause_generation": point["pause_generation"] + 1}))
+    assert env.q.drive_cancel_intent_scope(CHILD) == CHANGED
+    assert fired and _pending(env) is task
+    assert load_task_result(env.root, CHILD)["status"] == "scheduled" and not ci.active_intent(env.root, CHILD)
 
 
 @pytest.mark.parametrize("hold", [
@@ -235,7 +398,9 @@ def test_a_refusal_that_offers_resume_closes_with_the_ended_work(env, reason):
 @pytest.mark.parametrize("marks", [
     {"_continuation_prepared": True}, {"_owner_hold": {"reason": "owner"}},
     {"_budget_pause_hold": {"reason": "dispatch_outcome_unknown"}},
-], ids=["publication_unconfirmed", "owner_hold", "dispatch_unknown"])
+    {"_budget_pause": {"refusal": {"reason": "dispatch_outcome_unknown", "dispatch_unknown": True,
+                                  "refusal_basis": "saved_work_unverified"}}},
+], ids=["publication_unconfirmed", "owner_hold", "dispatch_unknown", "saved_source_unverified"])
 def test_an_unknown_dispatch_or_an_owner_hold_keeps_the_helper(env, marks):
     _work_root(env.root)
     write_task_result(env.root, CHILD, "scheduled", root_task_id=ROOT, parent_task_id=ROOT, delegation_role="subagent")
@@ -353,6 +518,38 @@ def test_capture_runs_before_the_cancelled_write_and_natural_completion_wins(env
     assert _pending(env) is None and not ci.active_intent(env.root, CHILD)
 
 
+def test_a_busy_terminal_file_copy_keeps_the_helpers_own_end_for_the_next_pass(env, monkeypatch):
+    """The helper's own settled end waits on its child drive while another publisher holds the store; the
+    closure must not spend that wait as its cancel. Given back, the watchdog's next pass completes the same
+    publication and the real ending stands."""
+    import ouroboros.headless as headless
+    from ouroboros.task_custody import CustodyBusy
+
+    _work_root(env.root)  # the work truly ended: without this, discovery owes the helper no closure at all
+    child = headless.prepare_task_drive(env.root, CHILD, "empty")
+    _paused_helper(env.root, monkeypatch, extra={
+        "drive_root": str(child), "budget_drive_root": str(env.root),
+        "task_constraint": {"mode": "local_readonly_subagent"}})
+    write_task_result(child, CHILD, "completed", result="the helper's own answer")
+    calls, real_copy = {"n": 0}, headless.copy_child_task_result
+
+    def busy_once(parent_drive_root, task):
+        calls["n"] += 1
+        if calls["n"] == 1:  # the store's other publisher: the copy waits, nothing failed
+            raise CustodyBusy(f"custody lock of {task['id']} is held by another publisher")
+        return real_copy(parent_drive_root, task)
+
+    monkeypatch.setattr(headless, "copy_child_task_result", busy_once)
+    assert _sweep(env)[1] == {CHILD: "failed"} and calls["n"] == 1  # a busy copy is no ending to replace with this cancel
+    assert _pending(env) is not None and ci.active_intent(env.root, CHILD)  # given back, never withdrawn
+    assert load_task_result(env.root, CHILD)["status"] == "scheduled"
+    assert load_task_result(child, CHILD)["result"] == "the helper's own answer"
+    assert _sweep(env)[1] == {CHILD: "already_settled"}  # the freed store completes the same publication
+    row = load_task_result(env.root, CHILD)
+    assert row["status"] == "completed" and row["result"] == "the helper's own answer"
+    assert not row.get("cancel_origin") and _pending(env) is None and not ci.active_intent(env.root, CHILD)
+
+
 def test_workspace_patch_and_external_custody_are_taken_before_the_close(env, monkeypatch):
     import ouroboros.headless as headless
     import supervisor.cancel_publication as publication
@@ -385,14 +582,7 @@ def test_a_real_workspace_patch_is_captured_before_the_cancelled_write(env, tmp_
     """No mock of the capture: a real repository whose saved edit the helper never got to hand in."""
     import subprocess
 
-    workspace = tmp_path_factory.mktemp("helper-workspace")
-    def git(*args):
-        subprocess.run(["git", "-C", str(workspace), "-c", "user.name=t", "-c", "user.email=t@t", *args], check=True, capture_output=True)
-
-    git("init", "-q")
-    (workspace / "note.txt").write_text("base\n", encoding="utf-8")
-    git("add", ".")
-    git("commit", "-qm", "base")
+    workspace = _helper_repository(tmp_path_factory)
     base = subprocess.run(["git", "-C", str(workspace), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
     (workspace / "note.txt").write_text("base\nsaved by the paused helper\n", encoding="utf-8")
 
@@ -699,7 +889,7 @@ def test_an_owners_stop_that_joined_the_closure_still_kills_the_dispatched_worke
 
     monkeypatch.setattr(ci, "request_cancel", dispatch_first)
     monkeypatch.setattr(lifecycle, "kill_worker_tree", lambda pid, **kw: killed.append(pid) or alive.__setitem__(0, False))
-    monkeypatch.setattr(env.workers, "respawn_worker", lambda wid: None, raising=False)  # the killed slot starts no process
+    monkeypatch.setattr(env.workers, "respawn_worker", lambda wid, **_kwargs: None, raising=False)  # the killed slot starts no process
     assert close_abandoned_helpers() == [CHILD]
     monkeypatch.setattr(ci, "request_cancel", real_request)
     joined = real_request(env.root, CHILD, reason="the owner pressed Stop", source="http_single", requested_by="owner")
@@ -797,7 +987,7 @@ def _close_after_a_dispatch(env, monkeypatch, task):
 
     monkeypatch.setattr(ci, "request_cancel", dispatch_first)
     monkeypatch.setattr(lifecycle, "kill_worker_tree", lambda pid, **kw: killed.append(pid) or alive.__setitem__(0, False))
-    monkeypatch.setattr(env.workers, "respawn_worker", lambda wid: None, raising=False)
+    monkeypatch.setattr(env.workers, "respawn_worker", lambda wid, **_kwargs: None, raising=False)
     assert close_abandoned_helpers() == [CHILD]
     return killed
 
@@ -1254,3 +1444,256 @@ def test_one_custody_read_serves_every_ended_work_with_a_parked_helper(env, monk
     write_task_result(env.root, "work-root-2", "completed", result="the answer")
     assert sorted(close_abandoned_helpers()) == sorted([CHILD, SIBLING, "work-2-child"])
     assert sorted(reads) == ["open_held_runs", "pending"]
+
+
+def _lay_helper_repository(folder):
+    """The paused helper's repository: note.txt in one commit "base" by t <t@t> (no author kept in its config)."""
+    workspace = git_repository(folder / "workspace", unborn=True)
+    (workspace / "note.txt").write_text("base\n", encoding="utf-8")
+    world_git(workspace, "add", ".")
+    world_git(workspace, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base")
+
+
+def _helper_repository(tmp_path_factory):
+    """A private copy of that repository, in its own numbered folder."""
+    return clone_repository(world("ended-work-helper-repository", _lay_helper_repository) / "workspace",
+                            tmp_path_factory.mktemp("helper-workspace") / "workspace")
+
+
+def _helper_workspace(env, tmp_path_factory, *, carrier="copy"):
+    """A real repository holding the paused helper's saved edit and evidence, and that helper parked with it.
+    ``native``: its own registered self_worktree copy; ``split``: it runs on its own child drive under the canonical
+    budget root its scheduling names (``control_scheduling``)."""
+    import subprocess
+
+    from ouroboros.headless import prepare_task_drive
+
+    workspace = _helper_repository(tmp_path_factory)
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(workspace), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    base = git("rev-parse", "HEAD")
+    (workspace / "note.txt").write_text("base\nfirst edit\n", encoding="utf-8")
+    (workspace / ".review-evidence").mkdir()
+    (workspace / ".review-evidence" / "probe.txt").write_text("first probe\n", encoding="utf-8")
+    meta = {"workspace_root": str(workspace), "workspace_mode": "self_worktree", "workspace_base_sha": base}
+    fields = {"workspace_root": str(workspace), "workspace_mode": "self_worktree", "workspace_base_sha": base, "metadata": meta}
+    if carrier == "native":
+        fields["task_constraint"] = {"mode": "acting_subagent", "surface": "self_worktree", "write_root": str(workspace),
+                                     "return_kind": "workspace_patch", "base_sha": base}
+    if carrier == "split":
+        fields.update(drive_root=str(prepare_task_drive(env.root, CHILD, "empty")), budget_drive_root=str(env.root))
+    _work_root(env.root)
+    task = _paused_helper(env.root, env.monkeypatch, extra={**fields, "admitted_dispatch": "possible"})
+    write_task_result(env.root, CHILD, "scheduled", **fields)
+    return workspace, task
+
+
+def _withdrawn_after_capture(env, monkeypatch):
+    """The closure captures, then a retry of the root lands before its write: the closure is withdrawn.
+    Returns the capture it left: each current capture row's path and the sha256 of its bytes."""
+    assert close_abandoned_helpers() == [CHILD]
+
+    def publish_retry():
+        write_task_result(env.root, ROOT, "completed", superseded_by="work-retry", retry_task_id="work-retry")
+        write_task_result(env.root, "work-retry", "running", root_task_id=ROOT, parent_task_id="", delegation_role="root",
+                          supersedes_task_id=ROOT, original_task_id=ROOT, timeout_retry_from=ROOT)
+
+    fired = _fire_before_write(env, monkeypatch, "before_write", publish_retry)
+    assert sweep_cancel_intents(now=time.time() + 3600) == {CHILD: "not_found"} and fired
+    _withdrawn(env)
+    row = load_task_result(env.root, CHILD)
+    assert row["artifact_status"] == "ready_with_changes" and "first edit" in _current(row, "workspace_patch")
+    return _bytes(row)
+
+
+def _bytes(row):
+    """``{path: sha256}`` of the row's current capture files, read from disk now."""
+    import hashlib
+    import pathlib
+
+    return {item["path"]: hashlib.sha256(pathlib.Path(item["path"]).read_bytes()).hexdigest() for item in row["artifacts"]
+            if item.get("kind") in {"workspace_patch", "workspace_patch_manifest"}}
+
+
+def _kept(first):
+    """The first capture's files are still at their addresses with their bytes."""
+    import hashlib
+    import pathlib
+
+    assert {path: hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest() for path in first} == first
+
+
+def _current(row, kind):
+    import pathlib
+
+    [item] = [item for item in row["artifacts"] if item.get("kind") == kind]
+    return pathlib.Path(item["path"]).read_text(encoding="utf-8")
+
+
+def _history(row, kind):
+    import pathlib
+
+    return [pathlib.Path(item["path"]).read_text(encoding="utf-8") for item in row["artifacts"]
+            if item.get("kind") == "workspace_capture_history" and item.get("capture_kind") == kind]
+
+
+def _worker(env, put=None):
+    from tests.worker_pool_support import affirm_ready
+
+    sent = []
+    env.workers.WORKERS[0] = affirm_ready(SimpleNamespace(wid=0, busy_task_id=None, reaping=False,
+                                                          in_q=SimpleNamespace(put=put or (lambda t: sent.append(dict(t))))))
+    return sent
+
+
+def _resumed(env):
+    from supervisor.queue_transitions import resume_budget_paused_task
+
+    assert resume_budget_paused_task(CHILD)["ok"] is True
+
+
+def _stop_queued(env):
+    ci.request_cancel(env.root, CHILD, reason="the owner pressed Stop", source="http_single", requested_by="owner")
+    assert sweep_cancel_intents(now=time.time() + 3600) == {CHILD: "cancelled"}
+    return load_task_result(env.root, CHILD)
+
+
+def _closures_capture_stands(row, first):
+    """No execution entered since the withdrawn closure: its capture is still the row's own, bytes and addresses."""
+    assert row["artifact_status"] == "ready_with_changes" and row["artifact_bundle"]["status"] == "ready_with_changes"
+    assert _bytes(row) == first and "first edit" in _current(row, "workspace_patch")
+    _kept(first)
+
+
+def _entered(env, task):
+    """The resumed worker's entry. Its start first records itself on its own drive, naming its attempt (the ``agent``
+    start write): for a split helper that is the child drive its end then extends, as the dispatch mirror named the
+    attempt on the canonical row. Then ``loop._resume_continuation`` reopens the capture once the continuation is
+    consumed and before any effect (that order, through the real handover, is pinned in test_resume_handover): on the
+    canonical row the loop names, its budget root, else its own drive."""
+    import pathlib
+
+    from ouroboros.headless import reopen_capture_at_entry
+
+    if task.get("drive_root"):  # only a split helper runs on a drive of its own
+        write_task_result(task["drive_root"], CHILD, "running", task_attempt=task["_attempt"])
+    reopen_capture_at_entry(pathlib.Path(task.get("budget_drive_root") or task.get("drive_root") or env.root), CHILD)
+
+
+@pytest.mark.parametrize("carrier,ending", [("copy", "changes"), ("native", "changes"), ("split", "changes"),
+                                            ("copy", "no_changes"), ("copy", "failed")])
+def test_a_resumed_helper_hands_in_its_new_work_not_the_withdrawn_closures_capture(env, monkeypatch, tmp_path_factory,
+                                                                                  carrier, ending):
+    """#3248: the withdrawn closure's capture stays the helper's snapshot through its Resume's dispatch, since nothing
+    has run; the worker's entry makes it history and owes a new one, and the finish captures the new tree beside
+    the earlier bytes."""
+    import subprocess
+
+    import ouroboros.headless as headless
+
+    workspace, task = _helper_workspace(env, tmp_path_factory, carrier=carrier)
+    first = _withdrawn_after_capture(env, monkeypatch)
+    _resumed(env)
+    sent = _worker(env)
+    env.workers.assign_tasks()
+    assert [launched["id"] for launched in sent] == [CHILD]
+    _closures_capture_stands(load_task_result(env.root, CHILD), first)  # put: nothing reopened before the worker
+    _entered(env, sent[0])
+    entered = load_task_result(env.root, CHILD)
+    assert entered["artifact_status"] == entered["artifact_bundle"]["status"] == "pending"  # the new execution owes one
+    assert set(first) <= {item["path"] for item in entered["artifacts"] if item.get("kind") == "workspace_capture_history"}
+    with pytest.raises(FileNotFoundError):  # no current pointer names the closure's capture while one is owed
+        headless.current_workspace_manifest(env.root, CHILD, entered)
+    if ending == "no_changes":
+        subprocess.run(["git", "-C", str(workspace), "checkout", "-q", "--", "note.txt"], check=True)
+    else:
+        (workspace / "note.txt").write_text("base\nfirst edit\nsecond edit after Resume\n", encoding="utf-8")
+    (workspace / ".review-evidence" / "probe.txt").write_text("second probe\n", encoding="utf-8")
+    if ending == "failed":
+        monkeypatch.setattr(headless, "write_workspace_patch_artifacts", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+    write_task_result(task.get("drive_root") or env.root, CHILD, "completed", result="done after Resume")
+    assert headless.prepare_terminal_task_files(env.root, task)["error"] == ""
+    row = load_task_result(env.root, CHILD)
+    assert row["status"] == "completed"
+    assert row["artifact_status"] == {"changes": "ready_with_changes", "no_changes": "ready_no_changes", "failed": "failed"}[ending]
+    if ending == "changes":
+        assert "second edit after Resume" in _current(row, "workspace_patch")
+        assert "second probe" in "".join(path.read_text() for path in headless.task_artifacts_dir(env.root, CHILD).rglob("probe.txt"))
+    if ending == "failed":
+        assert not [item for item in row["artifacts"] if item.get("kind") == "workspace_patch"]  # no old patch passes as current
+    if carrier == "native":
+        assert row["native_capture_pending"] == {}
+    if carrier == "split":  # a Continue reads this capture's memory export, never the closure's earlier one
+        import pathlib
+
+        from ouroboros.owner_continue import owner_sources
+
+        [export] = [item for item in row["artifacts"] if item.get("kind") == "memory_export"]
+        assert pathlib.Path(export["path"]).parent.parent.name == "captures"
+        assert owner_sources(env.root, row, CHILD)["memory_export"] == export["path"]
+    # The earlier capture, its patch and its evidence, are still there to read; nothing was rewritten in place.
+    _kept(first)
+    assert set(first) <= {item["path"] for item in row["artifacts"] if item.get("kind") == "workspace_capture_history"}
+    assert any("first edit" in old and "second edit" not in old for old in _history(row, "workspace_patch")), row["artifacts"]
+    assert "first probe" in "".join(path.read_text() for path in headless.task_artifacts_dir(env.root, CHILD).rglob("probe.txt"))
+
+
+def test_a_withdrawn_closure_alone_keeps_the_ready_snapshot_for_a_later_stop(env, monkeypatch, tmp_path_factory):
+    """No new execution, no reopen: a queued Stop after the withdrawal settles with the closure's capture."""
+    _helper_workspace(env, tmp_path_factory)
+    first = _withdrawn_after_capture(env, monkeypatch)
+    _resumed(env)
+    row = _stop_queued(env)
+    assert row["status"] == "cancelled"
+    _closures_capture_stands(row, first)
+
+
+@pytest.mark.parametrize("before", ["no_put", "worker_lost_before_consumption"])
+def test_a_resume_that_never_entered_leaves_the_closures_capture_to_its_stop(env, monkeypatch, tmp_path_factory, before):
+    """A dispatch that put nothing, or a put whose worker died before it consumed the Resume (the real dead-worker
+    recovery parks the same task on its exact pause), ran nothing: the row keeps the closure's capture, and a queued
+    Stop settles with it, its bytes at their addresses (the r3 launch reopen left ``missing`` here)."""
+    import supervisor.worker_assignment as assignment
+    from supervisor import worker_health
+
+    _helper_workspace(env, tmp_path_factory)
+    first = _withdrawn_after_capture(env, monkeypatch)
+    _resumed(env)
+    if before == "no_put":
+        monkeypatch.setattr(assignment, "_mark_launch_row",
+                            lambda *a: (_ for _ in ()).throw(OSError("occurrence row unwritable")))
+    sent = _worker(env)
+    env.workers.assign_tasks()
+    if before == "no_put":
+        assert sent == [] and _pending(env) is not None
+    else:
+        assert [launched["id"] for launched in sent] == [CHILD]
+        meta = env.workers.RUNNING[CHILD]
+        monkeypatch.setattr(worker_health, "_dead_job_is_current", lambda job: True)
+        job = {"worker": env.workers.WORKERS[0], "task_id": CHILD, "task": dict(meta["task"]), "meta": meta,
+               "worker_id": 0, "exitcode": 1, "drive_root": str(env.root)}
+        assert worker_health._complete_exact_budget_pause_after_death(
+            job, env.root, meta["task"], CHILD, meta["attempt"]) == (True, True)
+        assert CHILD not in env.workers.RUNNING and _pending(env) is not None
+        assert budget_pause_row(env.root, CHILD)["grant"]["revoke_reason"] == "worker_death_before_consumption"
+    _closures_capture_stands(load_task_result(env.root, CHILD), first)
+    row = _stop_queued(env)
+    assert row["status"] == "cancelled"
+    _closures_capture_stands(row, first)
+
+
+def test_a_second_closure_versions_its_capture_and_keeps_the_first_ones_bytes(env, monkeypatch, tmp_path_factory):
+    """An unfinished row's published capture is never rewritten in place: the closure that finally wins captures
+    again as a version, and the withdrawn one's files keep their bytes at their addresses."""
+    workspace, _task = _helper_workspace(env, tmp_path_factory)
+    first = _withdrawn_after_capture(env, monkeypatch)
+    (workspace / "note.txt").write_text("base\nfirst edit\nedited while parked\n", encoding="utf-8")
+    write_task_result(env.root, "work-retry", "completed", result="the retry's answer")
+    assert _sweep(env) == ([CHILD], {CHILD: "cancelled"})
+    row = _closed(env)
+    assert row["artifact_status"] == "ready_with_changes" and "edited while parked" in _current(row, "workspace_patch")
+    _kept(first)
+    assert set(first) <= {item["path"] for item in row["artifacts"] if item.get("kind") == "workspace_capture_history"}

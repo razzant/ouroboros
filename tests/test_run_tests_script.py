@@ -4,6 +4,11 @@ import importlib.util
 import json
 import os
 import pathlib
+import signal
+import subprocess
+import sys
+import textwrap
+import time
 import types
 
 import pytest
@@ -47,6 +52,13 @@ def standalone_budget(monkeypatch, tmp_path):
     monkeypatch.setattr(test_parallelism, "other_runs", lambda: test_parallelism.HostRuns())
     monkeypatch.setattr(test_parallelism, "_ledger_dir", lambda: tmp_path / "slots")
     return tmp_path / "slots"
+
+
+def _started(argv, workers=3):
+    """A pass's command as ``_run`` starts it on a reservation admitting ``workers`` (a builder gets that Admission)."""
+    from ouroboros import test_parallelism
+
+    return argv(test_parallelism.Admission(workers, test_parallelism.HostRuns())) if callable(argv) else argv
 
 
 def _item(nodeid, *, serial, parent=None):
@@ -158,12 +170,228 @@ def test_the_worker_override_steers_xdist_like_the_gate(run_tests, monkeypatch, 
     assert list(standalone_budget.glob("*.json")) == [], "the lease outlived its run"
 
 
-@pytest.mark.parametrize("interrupted, diagnostic, expected", [
-    (False, "overload_stop: largest pid=123 rss=456", 1),
-    (True, "", 130),
+def test_a_pass_waits_out_critical_memory_pressure_says_so_and_then_starts_by_itself(
+        run_tests, monkeypatch, capsys, standalone_budget):
+    """A new pass starts nothing while the kernel confirms critical pressure: the runner names the wait and its end
+    with each reading's date, holds no ledger row meanwhile, and starts the tree at the first reading that is not
+    critical, with the admission that reading allows (owner choice, 2026-11-14)."""
+    from ouroboros import config, host_memory, process_containment, test_parallelism
+
+    seen, verdicts = {}, [True, True, False, False]  # first and last: the admissions; between: the wait's readings
+    monkeypatch.setattr(config, "TEST_PROCESS_SAMPLE_SEC", 0.01)
+
+    def physical_memory():
+        seen.setdefault("rows", []).append(len(list(standalone_budget.glob("*.json"))))
+        return host_memory.MemorySnapshot(100 * 1024 ** 3, 100 * 1024 ** 3, verdicts.pop(0))
+
+    monkeypatch.setattr(test_parallelism, "physical_memory", physical_memory)
+
+    class Owner:
+        def __init__(self, **options):
+            pass
+
+        def spawn(self, argv, *, cwd, env):
+            seen["leases"] = [json.loads(path.read_text(encoding="utf-8")) for path in standalone_budget.glob("*.json")]
+            return types.SimpleNamespace(wait=lambda **kwargs: 0)
+
+        def reap(self):
+            return ""
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(process_containment, "ProcessContainer", Owner)
+    monkeypatch.setenv("OUROBOROS_PREFLIGHT_TEST_WORKERS", "3")
+    assert run_tests._run("focused", [run_tests.sys.executable, "-m", "pytest", "-n", "8"], REPO) == 0
+    lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith("=== focused: ")]
+    assert lines[0].startswith("=== focused: waiting to start: the kernel reports critical memory pressure (read ")
+    assert lines[1].startswith("=== focused: memory pressure no longer critical (read ") and "pytest -n 3" in lines[2]
+    assert seen["rows"] == [0, 0, 0, 0] and not verdicts, "no row while it waited"
+    assert [lease["workers"] for lease in seen["leases"]] == [3], "the tree started on the cleared admission"
+    assert list(standalone_budget.glob("*.json")) == []
+
+
+def test_a_pass_sized_by_its_workers_is_built_from_the_one_admission_it_reserved(
+        run_tests, monkeypatch, standalone_budget):
+    """Carbon r1: the warm's shards and the Node lane's concurrency were read before the pass reserved, so after a
+    wait for memory during which another run took seven of eight slots the ledger held one while the warm (which no
+    bound reaches) started eight. Each is now built once, from the admission its reservation returned, wait included."""
+    from ouroboros import host_memory, preflight_node, process_containment, test_parallelism
+
+    state = {"cleared": False}
+    monkeypatch.setenv("OUROBOROS_PREFLIGHT_TEST_WORKERS", "8")
+    monkeypatch.setattr(test_parallelism, "physical_memory", lambda: host_memory.MemorySnapshot(
+        100 * 1024 ** 3, 100 * 1024 ** 3, not state["cleared"]))
+    monkeypatch.setattr(test_parallelism, "other_runs", lambda: test_parallelism.HostRuns(7 * state["cleared"]))
+
+    def until_not_critical(stop=None):  # meanwhile pressure clears and another run reserves seven slots
+        state["cleared"] = True
+        return "2026-11-15T00:00:00Z", "not_critical"
+
+    monkeypatch.setattr(test_parallelism, "_until_not_critical", until_not_critical)
+    monkeypatch.setattr(preflight_node, "candidate_node_tests", lambda repo: ["tests/one.test.js"])
+    monkeypatch.setattr(preflight_node, "resolve_node", lambda: "node")
+    monkeypatch.setattr(preflight_node, "probe_node_version", lambda node: "24.0.0")
+    started = []
+
+    class Owner:
+        def __init__(self, **options):
+            pass
+
+        def spawn(self, argv, *, cwd, env):
+            leases = [json.loads(path.read_text(encoding="utf-8")) for path in standalone_budget.glob("*.json")]
+            started.append((argv, [lease["workers"] for lease in leases]))
+            return types.SimpleNamespace(wait=lambda **kwargs: 0)
+
+        def reap(self):
+            return ""
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(process_containment, "ProcessContainer", Owner)
+    for lane in (run_tests._warm_bytecode, run_tests._node_lane):
+        state["cleared"] = False
+        assert lane() in (None, (0, "node"))  # the Node lane also returns the Node it ran
+    (warm, warm_held), (node, node_held) = started
+    assert (warm[-2:], warm_held) == (["--workers", "1"], [1])
+    assert ([arg for arg in node if arg.startswith("--test-concurrency")], node_held) == (["--test-concurrency=1"], [1])
+    admissions, state["cleared"] = [], False
+    assert run_tests._run("parallel", lambda admitted: admissions.append(admitted) or [
+        run_tests.sys.executable, "-m", "pytest", "-n", "8"], run_tests.REPO) == 0
+    assert started[-1][0][-2:] == ["-n", "1"] and started[-1][1] == [1]
+    (admitted,) = admissions
+    assert admitted.workers == 1 and admitted.waited[1:] == ("2026-11-15T00:00:00Z", "not_critical")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX SIGINT/SIGTERM delivery to one process; Windows Ctrl-C reaches a "
+                    "console group and its Stop is the Job")
+@pytest.mark.parametrize("ending", ["clears", "interrupt", "stop"])
+def test_a_real_runner_waits_out_pressure_and_then_runs_or_is_ended_with_nothing_started(tmp_path, ending):
+    """A real runner process waiting out critical pressure holds neither the ledger's lock (another run reserves
+    meanwhile) nor a row. When a reading clears it starts its own small child through the real container; an
+    interrupt (Ctrl-C, safe_test's forwarded INT) ends the wait at once with exit 130, said; a stop (a task's Stop
+    kills its worker) ends it with no row left. Ended either way, its command never ran."""
+    from ouroboros import platform_layer as pl, test_parallelism
+
+    ledger, ran = tmp_path / "slots", tmp_path / "ran"
+    readings = [True] * 40 + [False] if ending == "clears" else [True]  # clears after about two seconds
+    child = textwrap.dedent(f"""
+        import os, runpy, sys
+        sys.path.insert(0, {str(REPO)!r})
+        from pathlib import Path
+        from ouroboros import config, host_memory, test_parallelism as budget
+        os.environ.pop(budget.NESTED_WORKERS_ENV, None)  # a run of its own, not a test's child
+        budget._ledger_dir = lambda: Path({str(ledger)!r})
+        budget._process_table = lambda: ([], "")
+        verdicts = {readings!r}
+        budget.physical_memory = lambda: host_memory.MemorySnapshot(
+            2 ** 40, 2 ** 40, verdicts.pop(0) if len(verdicts) > 1 else verdicts[0])
+        config.TEST_PROCESS_SAMPLE_SEC = 0.05
+        runner = runpy.run_path({str(REPO / "scripts" / "run_tests.py")!r})
+        raise SystemExit(runner["_run"]("focused", [sys.executable, "-c", "open({str(ran)!r}, 'w')"], Path.cwd()))
+    """)
+    env = {key: value for key, value in os.environ.items() if key != test_parallelism.NESTED_WORKERS_ENV}
+    proc = subprocess.Popen([sys.executable, "-c", child], cwd=tmp_path, env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True)
+    try:
+        lines = []
+        while not any("waiting to start" in line for line in lines):
+            line = proc.stdout.readline()
+            assert line, "".join(lines)
+            lines.append(line)
+        descriptor = os.open(ledger / "ledger.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            pl.file_lock_exclusive_nb(descriptor)  # raises if the waiting run still held the lock
+            pl.file_unlock(descriptor)
+        finally:
+            os.close(descriptor)
+        assert not list(ledger.glob("*.json")), "a waiting run holds no row"
+        started = time.monotonic()
+        if ending != "clears":
+            proc.send_signal(signal.SIGINT if ending == "interrupt" else signal.SIGTERM)
+        out, _ = proc.communicate(timeout=60 if ending != "clears" else 300)  # a loaded host starts the child slowly
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+    out = "".join(lines) + out
+    assert ending == "clears" or time.monotonic() - started < 30, "an ended wait must end promptly:\n" + out
+    assert not list(ledger.glob("*.json")), out
+    if ending == "clears":
+        assert proc.returncode == 0 and ran.exists(), out
+        assert "=== focused: memory pressure no longer critical (read " in out and "=== focused: exit 0" in out
+    else:
+        assert proc.returncode == (130 if ending == "interrupt" else -signal.SIGTERM) and not ran.exists(), out
+        assert ("=== focused: interrupted before it started; the run ends with exit 130" in out) is (
+            ending == "interrupt")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX SIGINT delivery to one process; Windows Ctrl-C reaches a console group")
+def test_an_interrupt_while_the_warm_waits_for_memory_ends_the_whole_battery(tmp_path):
+    """The warm decides nothing when it fails (the passes run cold), but an interrupt while it waits out critical
+    pressure is the owner cancelling the run: the real ``main`` ends with 130 before any pass, instead of carrying
+    on into the next pass's wait. Only the machine's readings are substituted (always critical); the Node lane is
+    taken as green so the battery reaches its warm."""
+    import queue
+    import threading
+
+    from ouroboros import test_parallelism
+
+    ledger = tmp_path / "slots"
+    child = textwrap.dedent(f"""
+        import os, runpy, sys
+        sys.path.insert(0, {str(REPO)!r})
+        from pathlib import Path
+        from ouroboros import config, host_memory, test_parallelism as budget
+        os.environ.pop(budget.NESTED_WORKERS_ENV, None)  # a battery of its own, not a test's child
+        budget._ledger_dir = lambda: Path({str(ledger)!r})
+        budget._process_table = lambda: ([], "")
+        budget.physical_memory = lambda: host_memory.MemorySnapshot(2 ** 40, 2 ** 40, True)
+        config.TEST_PROCESS_SAMPLE_SEC = 0.05
+        main = runpy.run_path({str(REPO / "scripts" / "run_tests.py")!r})["main"]
+        main.__globals__["_node_lane"] = lambda: (0, "")  # run_path returns a copy: the functions read their own globals
+        raise SystemExit(main([]))
+    """)
+    env = {key: value for key, value in os.environ.items() if key != test_parallelism.NESTED_WORKERS_ENV}
+    proc = subprocess.Popen([sys.executable, "-c", child], cwd=tmp_path, env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True)
+    arrived: queue.Queue = queue.Queue()
+    threading.Thread(target=lambda: [*map(arrived.put, proc.stdout), arrived.put("")], daemon=True).start()
+    lines = []
+    try:
+        while not any(line.startswith("=== warm: waiting to start") for line in lines):
+            line = arrived.get(timeout=120)
+            assert line and ("waiting to start" not in line or line.startswith("=== warm:")), "".join(lines) + line
+            lines.append(line)
+        proc.send_signal(signal.SIGINT)
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=10)
+            while (line := arrived.get(timeout=30)):
+                lines.append(line)
+            pytest.fail("the battery went on after its warm's wait was interrupted:\n" + "".join(lines))
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+    while (line := arrived.get(timeout=30)):
+        lines.append(line)
+    out = "".join(lines)
+    assert proc.returncode == 130, out
+    assert "=== warm: interrupted before it started; the run ends with exit 130" in out, out
+    assert "decides nothing" not in out and "=== parallel" not in out and not list(ledger.glob("*.json")), out
+
+
+@pytest.mark.parametrize("child_code, interrupted, diagnostic, expected", [
+    (0, False, "overload_stop: largest pid=123 rss=456", 1),
+    (1, False, "overload_stop: largest pid=123 rss=456", 2),
+    (0, True, "", 130),
 ])
 def test_runner_never_greens_an_overload_or_interrupt(
-    run_tests, monkeypatch, capsys, interrupted, diagnostic, expected,
+    run_tests, monkeypatch, capsys, child_code, interrupted, diagnostic, expected,
 ):
     from ouroboros import process_containment
 
@@ -180,7 +408,7 @@ def test_runner_never_greens_an_overload_or_interrupt(
             if interrupted and timeout is None:
                 raise KeyboardInterrupt
             events.extend([f"wait {timeout}"] if timeout is not None else [])
-            return 0
+            return child_code
 
         def interrupt_root(self):
             events.append("interrupted")
@@ -197,7 +425,7 @@ def test_runner_never_greens_an_overload_or_interrupt(
             events.append("closed")
 
     monkeypatch.setattr(process_containment, "ProcessContainer", Owner)
-    assert run_tests._run("x", [run_tests.sys.executable, "-c", "pass"], REPO) == expected
+    assert run_tests._run("parallel", [run_tests.sys.executable, "-c", "pass"], REPO) == expected
     # The export wait and TERM grace are allotted inside safe_test's window; its deadline bounds the reap.
     assert run_tests._INTERRUPT_EXPORT_SEC + run_tests._INTERRUPT_TERM_SEC < SAFE_TEST_INT_WINDOW_SEC
     stop = ["interrupted", "wait 7", "terminate 2"] if interrupted else []
@@ -256,10 +484,33 @@ def test_node_lane_uses_the_shared_worker_budget(run_tests, monkeypatch):
     monkeypatch.setattr(preflight_node, "candidate_node_tests", lambda repo: ["tests/one.test.js"])
     monkeypatch.setattr(preflight_node, "resolve_node", lambda: "node")
     monkeypatch.setattr(preflight_node, "probe_node_version", lambda node: "24.0.0")
-    monkeypatch.setattr(run_tests, "_workers", lambda: 3)
-    monkeypatch.setattr(run_tests, "_run", lambda label, argv, cwd: seen.append(argv) or 0)
-    assert run_tests._node_lane() == 0
-    assert seen == [["node", "--test", "--test-timeout=300000", "--test-concurrency=3", "tests/one.test.js"]]
+    monkeypatch.setattr(run_tests, "_run", lambda label, argv, cwd, node: seen.append((_started(argv), node)) or 0)
+    assert run_tests._node_lane() == (0, "node")  # the Node it ran, for the passes after it
+    assert seen == [(["node", "--test", "--test-timeout=300000", "--test-concurrency=3", "tests/one.test.js"], "node")]
+
+
+def test_the_passes_after_the_node_lane_run_the_node_it_ran(run_tests, monkeypatch, tmp_path):
+    """The battery and --selected carry the lane's Node to every pass after it; a lane that ran none (inactive, a
+    stubbed one) leaves the passes to name one without running anything. The warm runs no Node."""
+    from ouroboros import preflight_inventory, test_selection
+
+    calls = []
+    monkeypatch.setattr(run_tests, "_run", lambda label, argv, cwd, node="": calls.append((label, node)) or 0)
+    for lane in ((0, "/lane/node"), (0, "")):
+        calls.clear()
+        monkeypatch.setattr(run_tests, "_node_lane", lambda lane=lane: lane)
+        assert run_tests.main([]) == 0
+        assert calls == [("warm", ""), ("parallel", lane[1]), ("serial", lane[1])]
+    chosen = test_selection.TestSelection("selected", "base", ("tests/test_floor.py",), (), (), "policy", 3)
+    monkeypatch.setattr(test_selection, "select_tests", lambda *a, **k: chosen)
+    monkeypatch.setattr(preflight_inventory, "read_inventory", lambda root, label: ({}, ""))
+    monkeypatch.setattr(preflight_inventory, "inventory_problem", lambda selection, inventory: "")
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    monkeypatch.delenv("OUROBOROS_PREFLIGHT_SERIAL", raising=False)
+    calls.clear()
+    monkeypatch.setattr(run_tests, "_node_lane", lambda: (0, "/lane/node"))
+    assert run_tests.main(["--selected", "--evidence-dir", str(tmp_path / "selected")]) == 0
+    assert [node for label, node in calls if label != "warm"] == ["/lane/node", "/lane/node"]
 
 
 def test_empty_lane_with_cleanup_error_makes_the_battery_red(run_tests, monkeypatch, capsys):
@@ -273,7 +524,7 @@ def test_empty_lane_with_cleanup_error_makes_the_battery_red(run_tests, monkeypa
     diagnostic = "overload_stop: largest pid=123 rss=456"
     owners = iter([owner(0, ""), owner(5, diagnostic)])
     monkeypatch.setattr(process_containment, "ProcessContainer", lambda **options: next(owners))
-    monkeypatch.setattr(run_tests, "_node_lane", lambda: 0)
+    monkeypatch.setattr(run_tests, "_node_lane", lambda: (0, ""))
     assert run_tests.main([]) == 1
     captured = capsys.readouterr()
     assert diagnostic in captured.err
@@ -282,12 +533,125 @@ def test_empty_lane_with_cleanup_error_makes_the_battery_red(run_tests, monkeypa
 
 def test_the_node_option_runs_only_the_owned_node_lane(run_tests, monkeypatch):
     lanes = []
-    monkeypatch.setattr(run_tests, "_node_lane", lambda: lanes.append("node") or 7)
+    monkeypatch.setattr(run_tests, "_node_lane", lambda: lanes.append("node") or (7, ""))
     monkeypatch.setattr(run_tests, "_run", lambda label, argv, cwd: pytest.fail("pytest must not start"))
     assert run_tests.main(["--node"]) == 7 and lanes == ["node"]  # its exit status is the step's
     for combined in (["--node", "--keep-going"], ["--node", "--selected"], ["--node", "tests/test_x.py"]):
         with pytest.raises(SystemExit):
             run_tests.main(combined)
+
+
+@pytest.mark.parametrize("node_exit, cleanup, expected", [
+    (0, "", 0), (1, "", 1),  # a test pass and a test failure each leave their record
+    (0, "reap incomplete", 2), (1, "reap incomplete", 2),  # an unconfirmed cleanup is the launcher's, never a test result
+    (None, "", 2),  # no Node: NOT_RUN, nothing ran
+    (2, "", 2), (137, "", 137),  # any other exit of a Node that ran is no test result either
+])
+def test_node_evidence_requires_the_test_process_and_its_cleanup(
+        run_tests, monkeypatch, tmp_path, standalone_budget, node_exit, cleanup, expected):
+    from ouroboros import preflight_node, process_containment
+
+    monkeypatch.setattr(preflight_node, "candidate_node_tests", lambda root: ["tests/one.test.js"])
+    monkeypatch.setattr(preflight_node, "resolve_node", lambda: "inert-node" if node_exit is not None else None)
+    monkeypatch.setattr(preflight_node, "probe_node_version", lambda node: "24.0.0")
+    proc = types.SimpleNamespace(wait=lambda **kwargs: node_exit)
+    monkeypatch.setattr(process_containment, "ProcessContainer", lambda **options: types.SimpleNamespace(
+        spawn=lambda *args, **kw: proc, reap=lambda: cleanup, close=lambda: None))
+    receipt = tmp_path / "node" / "node.json"
+    assert run_tests.main(["--node", "--evidence-dir", str(receipt.parent)]) == expected
+    if expected in (0, 1):
+        assert json.loads(receipt.read_text(encoding="utf-8")) == {"exit": expected}
+    else:
+        assert not receipt.exists()
+
+
+def test_node_receipt_is_written_after_the_lane_and_never_inherited(run_tests, monkeypatch, tmp_path):
+    receipt = tmp_path / "node" / "node.json"
+    receipt.parent.mkdir()
+    receipt.write_text('{"exit": 0}', encoding="utf-8")  # an earlier run's
+    during = []
+    monkeypatch.setattr(run_tests, "_node_lane", lambda: during.append(receipt.exists()) or (1, "/lane/node"))
+    assert run_tests.main(["--node", "--evidence-dir", str(receipt.parent)]) == 1
+    assert during == [False] and json.loads(receipt.read_text(encoding="utf-8")) == {"exit": 1}
+    monkeypatch.setattr(run_tests, "_node_lane", lambda: (1, ""))  # a run that leaves no result
+    assert run_tests.main(["--node", "--evidence-dir", str(receipt.parent)]) == 2 and not receipt.exists()
+
+
+def test_node_receipt_needs_the_explicit_evidence_dir_and_a_place_to_keep_it(run_tests, monkeypatch, tmp_path):
+    from tests import ci_verdicts
+
+    lanes = []
+    monkeypatch.setattr(run_tests, "_node_lane", lambda: lanes.append("lane") or (0, "/lane/node"))
+    monkeypatch.setenv("OUROBOROS_TEST_EVIDENCE_ROOT", str(tmp_path / "root"))
+    assert run_tests.main(["--node"]) == 0
+    assert not list(tmp_path.rglob("node.json"))  # the environment's evidence root asks for no receipt
+    blocker = tmp_path / "blocker"
+    blocker.write_text("a file where the evidence directory should be", encoding="utf-8")
+    assert run_tests.main(["--node", "--evidence-dir", str(blocker / "node")]) == 2
+    assert lanes == ["lane"]  # refused before Node started
+    monkeypatch.setattr(ci_verdicts, "write_json", lambda path, value: (_ for _ in ()).throw(OSError("disk full")))
+    assert run_tests.main(["--node", "--evidence-dir", str(tmp_path / "full")]) == 2 and lanes == ["lane", "lane"]
+
+
+def test_a_lane_pass_is_the_batterys_pass_over_the_callers_paths(run_tests, monkeypatch, tmp_path):
+    """CI's form: the lane brings the gate's -m and flags, the caller its paths (or a retry's argument file) and
+    output options; a caller that sets what the lane sets, or mixes the lane with another mode, is refused."""
+    monkeypatch.delenv("OUROBOROS_TEST_EVIDENCE_ROOT", raising=False)
+    calls = []
+    monkeypatch.setattr(run_tests, "_node_lane", lambda: pytest.fail("a lane pass runs no Node lane"))
+    monkeypatch.setattr(run_tests, "_run", lambda label, argv, cwd: calls.append((label, argv)) or 0)
+    battery = dict((label, argv[4:]) for label, argv in run_tests.battery_commands())  # after `tests/`
+    argsfile = tmp_path / "retry targets.txt"
+    argsfile.write_text("tests/test_a.py::test_case[x@y::z]\n", encoding="ascii")
+    for lane, label in (("parallel", "parallel"), ("exclusive", "serial")):
+        for paths in (["tests/"], ["tests/test_a.py", "tests/test_b.py"], [f"@{argsfile}"]):
+            calls.clear()
+            assert run_tests.main(["--lane-pass", lane, *paths, "-q", "--tb=short"]) == 0
+            assert calls == [("focused", [run_tests.sys.executable, "-m", "pytest", *battery[label], *paths,
+                                          "-q", "--tb=short"])]
+    for refused in (["--lane-pass", "parallel", "tests/", "-m", "slow"], ["--lane-pass", "parallel", "-n", "2"],
+                    ["--lane-pass", "parallel", "tests/", "-n4"],
+                    ["--lane-pass", "parallel", "tests/", "--numprocesses=4"],
+                    ["--lane-pass", "exclusive", "--timeout=5"], ["--lane-pass", "exclusive", "--dist", "load"],
+                    ["--lane-pass", "exclusive", "tests/", "--timeout-method=thread"],
+                    ["--lane-pass", "exclusive", "-q", "--tb=short"],
+                    ["--lane-pass", "serial", "tests/"], ["--lane-pass", "parallel", "--selected"],
+                    ["--lane-pass", "parallel", "--node"]):
+        with pytest.raises(SystemExit):
+            run_tests.main(refused)
+    argsfile.write_text("tests/test_a.py\n-n4\n", encoding="ascii")
+    with pytest.raises(SystemExit):
+        run_tests.main(["--lane-pass", "parallel", f"@{argsfile}"])
+
+
+def test_lane_pass_retry_file_uses_the_external_callers_directory(tmp_path):
+    """The real CLI changes to the checkout in safe_test, not before locating the caller's list."""
+    from ouroboros.test_evidence import diagnostic_directory
+    from tests.ci_verdicts import final
+
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    argsfile = caller / "retry targets.txt"
+    targets = [f"tests/test_test_environment.py::{name}" for name in (
+        "test_pytest_cache_belongs_to_session_boundary", "test_static_settings_scrub_covers_runtime_vocabulary",
+    )]
+    argsfile.write_text("\n".join(targets) + "\n", encoding="ascii")
+    evidence = diagnostic_directory(tmp_path / "evidence", "lane-pass-retry-path")
+    env = {**os.environ, "OUROBOROS_TEST_EVIDENCE_ROOT": str(evidence), "OUROBOROS_PREFLIGHT_TEST_WORKERS": "1"}
+    for spelling, path in (("absolute", argsfile), ("relative", argsfile.name)):
+        report_dir = evidence / spelling
+        result = subprocess.run(
+            [sys.executable, str(REPO / "scripts/run_tests.py"), "--lane-pass", "parallel", f"@{path}",
+             "-q", "--tb=short", f"--ci-evidence-dir={report_dir}"],
+            cwd=caller, env=env, capture_output=True, encoding="utf-8", timeout=90,
+        )
+        assert result.returncode == 0, f"{spelling}:\n{result.stdout}\n{result.stderr}"
+        report, error = final(report_dir)
+        assert not error, error
+        assert report["session_exit_code"] == 0 and report["tests_collected"] == len(targets)
+        assert sorted((row["nodeid"], row["outcome"]) for row in report["reports"] if row["phase"] == "call") == [
+            (target, "passed") for target in sorted(targets)
+        ]
 
 
 @pytest.mark.parametrize("tier", ["full", "selected"])
@@ -301,8 +665,8 @@ def test_a_deferred_full_escalation_runs_the_floor_and_says_so(run_tests, monkey
     summary, ran = tmp_path / "summary.md", []
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
     monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "outputs"))
-    monkeypatch.setattr(run_tests, "_node_lane", lambda: ran.append("node") or 0)
-    monkeypatch.setattr(run_tests, "_run", lambda label, argv, cwd: ran.append((label, argv)) or 0)
+    monkeypatch.setattr(run_tests, "_node_lane", lambda: ran.append("node") or (0, ""))
+    monkeypatch.setattr(run_tests, "_run", lambda label, argv, cwd: ran.append((label, _started(argv))) or 0)
     exit_after_warm = run_tests.main(["--selected", "--defer-full", "--evidence-dir", str(tmp_path / "evidence")])
     record = json.loads((tmp_path / "evidence" / "selection.json").read_text(encoding="utf-8"))
     # The leg still runs the Node lane, warms the prefix for the selection, and runs a pytest pass.
@@ -318,7 +682,8 @@ def test_a_deferred_full_escalation_runs_the_floor_and_says_so(run_tests, monkey
         assert not summary.exists()
     # The warm decides nothing: a warm stopped for memory (-9, run 42126810926) leaves the leg its own exit.
     before = len(ran)
-    monkeypatch.setattr(run_tests, "_run", lambda label, argv, cwd: ran.append((label, argv)) or -9 * (label == "warm"))
+    monkeypatch.setattr(run_tests, "_run",
+                        lambda label, argv, cwd: ran.append((label, _started(argv))) or -9 * (label == "warm"))
     assert run_tests.main(["--selected", "--defer-full", "--evidence-dir", str(tmp_path / "cold")]) == exit_after_warm
     assert ran[before] == "node" and ran[before + 1][0] == "warm" and ran[before + 2][0] == "parallel"
 
@@ -330,6 +695,7 @@ def test_a_deferred_full_escalation_keeps_what_the_other_changes_select(run_test
 
     from ouroboros import test_selection
 
+    real_select = test_selection.select_from_paths  # the selector itself, for the fixture tree at the end
     changed = ("ouroboros/utils.py", "tests/_store_journal_shared.py", "tests/test_jsonl_lock_budget.py")
     chosen = test_selection.TestSelection(
         "full", "b" * 40, ("tests/test_everything.py",), (("tests/_store_journal_shared.py", "verification apparatus changed"),
@@ -343,17 +709,22 @@ def test_a_deferred_full_escalation_keeps_what_the_other_changes_select(run_test
 
     monkeypatch.setattr(test_selection, "select_tests", lambda *a, **k: chosen)
     monkeypatch.setattr(test_selection, "select_from_paths", select_from_paths)
-    monkeypatch.setattr(run_tests, "_node_lane", lambda: 0)
+    monkeypatch.setattr(run_tests, "_node_lane", lambda: (0, ""))
     monkeypatch.setattr(run_tests, "_run", lambda label, argv, cwd: 0)
     summary = tmp_path / "summary.md"
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
     monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    github = {"sha": "c" * 40, "run_id": "5", "run_attempt": "2"}
+    for name, value in github.items():  # the record names the commit, run and attempt that wrote it
+        monkeypatch.setenv("GITHUB_" + name.upper(), value)
     run_tests.main(["--selected", "--defer-full", "--evidence-dir", str(tmp_path / "kept")])
     record = json.loads((tmp_path / "kept" / "selection.json").read_text(encoding="utf-8"))
     # The escalating helper is left to the matrix; the other two changes are selected as if alone.
     assert asked == [(["ouroboros/utils.py", "tests/test_jsonl_lock_budget.py"], "b" * 40)]
     assert record["deferred_full"] is True and record["files"] == sorted(
         {*test_selection.FLOOR_TESTS, "tests/test_importer.py", "tests/test_jsonl_lock_budget.py"})
+    assert "selection_problem" not in record  # a genuine deferral selects what the other changes select
+    assert (record["github"], record["system"]) == (github, run_tests._system())  # the typed origin that wrote it
     assert "2 module(s) the other changes select" in summary.read_text(encoding="utf-8")
 
     def unavailable(*args, **kwargs):
@@ -363,6 +734,9 @@ def test_a_deferred_full_escalation_keeps_what_the_other_changes_select(run_test
     run_tests.main(["--selected", "--defer-full", "--evidence-dir", str(tmp_path / "floor")])
     record = json.loads((tmp_path / "floor" / "selection.json").read_text(encoding="utf-8"))
     assert record["files"] == sorted(test_selection.FLOOR_TESTS)  # the floor still runs, and the note says why
+    assert record["selection_problem"] == run_tests._DEFER_FALLBACK  # fixed text, so no reader promotes the floor
+    assert "test_broken" not in json.dumps(record)  # the scan's own thrown path stays out of the public evidence
+    assert (record["github"], record["system"]) == (github, run_tests._system())
     assert "the other changes could not be selected: import scan unavailable" in summary.read_text(encoding="utf-8")
 
     # The other changes escalate too (a reason this leg does not name): the floor alone, never the whole suite.
@@ -371,13 +745,65 @@ def test_a_deferred_full_escalation_keeps_what_the_other_changes_select(run_test
     run_tests.main(["--selected", "--defer-full", "--evidence-dir", str(tmp_path / "again")])
     record = json.loads((tmp_path / "again" / "selection.json").read_text(encoding="utf-8"))
     assert record["files"] == sorted(test_selection.FLOOR_TESTS)
+    assert record["selection_problem"] == run_tests._DEFER_FALLBACK  # the floor alone, never the whole suite
+    assert (record["github"], record["system"]) == (github, run_tests._system())
     assert "the other changes escalate too (a renamed escalation)" in summary.read_text(encoding="utf-8")
+
+    # Mixed escalations through the selector itself, on a fixture tree. It names a changed helper (one that pytest
+    # configuration loads, or that no test imports) only while nothing else already forces full, so the window's
+    # own answer shows the cutover, the apparatus change and the author's request alone: each answer that is still
+    # full is read for what it names and asked again without it, until the independent changes select.
+    fixture_repo = tmp_path / "fixture"
+    tree = {path: "def test_ok(): pass\n" for path in (*test_selection.FLOOR_TESTS, "tests/test_changed.py",
+                                                       "tests/test_extra.py")}
+    tree.update({"tests/conftest.py": "from tests._guard import guard\n", "tests/_guard.py": "guard = 1\n",
+                 "tests/_orphan.py": "orphan = 1\n", "tests/test_guarded.py": "from tests._guard import guard\n",
+                 "tests/test_leaf_user.py": "from ouroboros import leaf\n", "tests/fixtures/rows.json": "{}\n",
+                 "ouroboros/leaf.py": "value = 1\n"})
+    for path, text in tree.items():
+        (fixture_repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (fixture_repo / path).write_text(text, encoding="utf-8")
+    window = ("server.py", "ouroboros/leaf.py", "tests/_guard.py", "tests/_orphan.py", "tests/fixtures/rows.json",
+              "tests/test_changed.py")
+    first = real_select(fixture_repo, window, base="d" * 40, extra_tests=("tests/test_extra.py",), full_tests=True,
+                        test_reason="reads rows by path")
+    named = {path for path, reason in first.reasons if reason == "verification apparatus changed"}
+    assert first.tier == "full" and named == {"tests/fixtures/rows.json"}, "no helper is named while others force full"
+    layers = []
+    monkeypatch.setattr(test_selection, "select_tests", lambda *a, **k: first)
+    monkeypatch.setattr(test_selection, "select_from_paths", lambda repo, paths, **kwargs: (
+        layers.append(list(paths)) or real_select(fixture_repo, paths, **kwargs)))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "mixed.md"))
+    run_tests.main(["--selected", "--defer-full", "--evidence-dir", str(tmp_path / "mixed")])
+    record = json.loads((tmp_path / "mixed" / "selection.json").read_text(encoding="utf-8"))
+    note = (tmp_path / "mixed.md").read_text(encoding="utf-8")
+    assert layers == [["ouroboros/leaf.py", "tests/_guard.py", "tests/_orphan.py", "tests/test_changed.py"],
+                      ["ouroboros/leaf.py", "tests/_orphan.py", "tests/test_changed.py"],
+                      ["ouroboros/leaf.py", "tests/test_changed.py"]]
+    # The floor, the changed test module, the importer of the changed module and the author's extra run; the importer
+    # of the helper that forces full stays with the landed matrix, and the note names every cause.
+    assert record["deferred_full"] is True and record["files"] == sorted(
+        {*test_selection.FLOOR_TESTS, "tests/test_changed.py", "tests/test_extra.py", "tests/test_leaf_user.py"})
+    for cause in ("server.py: body cutover/recovery changed", "author requested full: reads rows by path",
+                  "tests/fixtures/rows.json: verification apparatus changed",
+                  "tests/_guard.py: verification apparatus changed", "tests/_orphan.py: verification apparatus changed"):
+        assert cause in note
+    assert "2 module(s) the other changes select, plus 1 extra test module(s) named by the author" in note
+
+    # An unreadable selection stays reported, and the floor and the author's extra test still run.
+    (fixture_repo / "tests/test_broken.py").write_text("not python !!!", encoding="utf-8")
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "unreadable.md"))
+    run_tests.main(["--selected", "--defer-full", "--evidence-dir", str(tmp_path / "unreadable")])
+    record = json.loads((tmp_path / "unreadable" / "selection.json").read_text(encoding="utf-8"))
+    assert record["files"] == sorted({*test_selection.FLOOR_TESTS, "tests/test_extra.py"})
+    assert "the other changes could not be selected: import scan unavailable for tests/test_broken.py" in (
+        tmp_path / "unreadable.md").read_text(encoding="utf-8")
 
 
 def test_a_bare_call_never_means_a_subset(run_tests, monkeypatch):
     monkeypatch.delenv("OUROBOROS_TEST_EVIDENCE_ROOT", raising=False)
     calls = []
-    monkeypatch.setattr(run_tests, "_node_lane", lambda: 0)
+    monkeypatch.setattr(run_tests, "_node_lane", lambda: (0, ""))
     monkeypatch.setattr(run_tests, "_run", lambda label, argv, cwd: calls.append((label, argv)) or 0)
     assert run_tests.main([]) == 0
     assert [label for label, _ in calls] == ["warm", "parallel", "serial"]
@@ -398,9 +824,8 @@ def test_evidence_option_keeps_selection_and_gives_each_pytest_phase_its_own_arg
     """A battery warms the run's bytecode prefix once, after the Node lane and before its pytest phases (one owned
     root with the run's workers as shards); a focused run does not."""
     calls, node = [], []
-    monkeypatch.setattr(run_tests, "_node_lane", lambda: node.append(True) or 0)
-    monkeypatch.setattr(run_tests, "_workers", lambda: 3)
-    monkeypatch.setattr(run_tests, "_run", lambda label, argv, cwd: calls.append((label, argv)) or 0)
+    monkeypatch.setattr(run_tests, "_node_lane", lambda: node.append(True) or (0, ""))
+    monkeypatch.setattr(run_tests, "_run", lambda label, argv, cwd: calls.append((label, _started(argv))) or 0)
     monkeypatch.chdir(tmp_path)
     assert run_tests.main(["--evidence-dir", "diagnostics", *arguments]) == 0
     assert [label for label, _ in calls] == phases
@@ -428,10 +853,11 @@ def test_a_missing_node_is_a_red_not_run_never_a_silent_skip(run_tests, monkeypa
     monkeypatch.setattr(preflight_node, "resolve_node", lambda: None)
     monkeypatch.setattr(preflight_node, "candidate_node_tests", lambda repo: ["tests/x.test.js"])
     assert run_tests.main([]) == 1
+    assert run_tests.main(["--node"]) == 2  # a retry could not run any of them
 
 
 def test_a_red_lane_stops_the_battery_and_an_empty_battery_is_red(run_tests, monkeypatch):
-    monkeypatch.setattr(run_tests, "_node_lane", lambda: 0)
+    monkeypatch.setattr(run_tests, "_node_lane", lambda: (0, ""))
     codes = iter([0, 1])  # the warm, then a red first lane
     seen = []
     monkeypatch.setattr(run_tests, "_run", lambda label, argv, cwd: seen.append(label) or next(codes))
@@ -512,9 +938,10 @@ def test_lane_groups_are_inert_outside_the_one_xdist_pass():
     assert [item.nodeid for item in items] == ["tests/test_s.py::test_one", "tests/test_a.py::test_one"]
 
 
-def test_a_real_xdist_pass_runs_a_resources_tests_in_its_group_on_one_worker(tmp_path):
+@pytest.mark.parametrize("workers", [1, 2])
+def test_a_real_xdist_pass_runs_a_resources_tests_in_its_group_on_one_worker(tmp_path, workers, run_tests, monkeypatch):
     """The groups are pinned where items are collected, inside xdist's workers, so they are witnessed there: a
-    real two-worker `--dist loadgroup` session under this conftest. The controller schedules by the group each
+    real `--dist loadgroup` session under this conftest and the inventory plugin. The controller schedules by the group each
     worker's collection report carries (`id@group`): one resource's tests in two files ran on one worker, an
     unmarked test rides its file's group. A test, and so every result, lane proof, inventory and retry, keeps
     its plain id, a parameter's own `@` included; every worker holds the controller's reading of the durations
@@ -522,14 +949,20 @@ def test_a_real_xdist_pass_runs_a_resources_tests_in_its_group_on_one_worker(tmp
     import subprocess
     import sys
 
+    from ouroboros import test_selection
+    from ouroboros.preflight_inventory import read_inventory
+    from ouroboros.preflight_probe import probe_dir
     from ouroboros.test_environment import isolated_environment
     from ouroboros.test_parallelism import NESTED_WORKERS_ENV
+    from scripts import post_merge_check as pmc
     from tests.ci_verdicts import TEST_DURATIONS_ENV, platform_name
 
     assert [conftest._plain_id(nodeid) for nodeid in ("t.py::test_a@serial:port", "t.py::test_a[x@y]@t.py",
                                                       "t.py::test_a[x@y]", "t.py::test_a")] == [
         "t.py::test_a", "t.py::test_a[x@y]", "t.py::test_a[x@y]", "t.py::test_a"]
-    suite, seen, owner = tmp_path / "suite", tmp_path / "seen", tmp_path / "owner"
+    # The child's scratch is not where its evidence goes: diagnostics a session finds inside its own scratch keep
+    # that scratch on purpose (tests/conftest.py pytest_configure), which here would be this test's own folder.
+    suite, seen, owner, scratch = tmp_path / "suite", tmp_path / "seen", tmp_path / "owner", tmp_path / "scratch"
     (suite / "tests").mkdir(parents=True)
     seen.mkdir()
     seconds = {"tests/test_a.py": 10, "tests/test_b.py": 5000}
@@ -554,15 +987,37 @@ def test_a_real_xdist_pass_runs_a_resources_tests_in_its_group_on_one_worker(tmp
             "    @pytest.mark.parametrize('who', ['x@y', 'x::y', 'x@y::z'])\n"
             "    def test_free(self, request, who):\n"
             f"        note(request, {name + '-class-'!r} + who.replace('::', '-').replace('@', '-at-'))\n", encoding="utf-8")
-    env = {**isolated_environment(owner, REPO), "OUROBOROS_TEST_TEMP_ROOT": str(owner), NESTED_WORKERS_ENV: "2",
+    # Exercise the selected CLI on this two-module tree. Supply the changed path and the floor,
+    # then let both real pytest processes produce the inventory and the public reports.
+    base = "b" * 40
+    monkeypatch.setattr(run_tests, "REPO", suite)
+    monkeypatch.setattr(test_selection, "FLOOR_TESTS", {"tests/test_a.py": "fixture floor"})
+    monkeypatch.setattr(test_selection, "changed_paths", lambda repo, ref, *, each_commit: (base, ["tests/test_b.py"]))
+    monkeypatch.delenv("OUROBOROS_PREFLIGHT_SERIAL", raising=False)
+    monkeypatch.setenv("GITHUB_OUTPUT", str(owner / "outputs"))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(owner / "summary"))
+    env = {**isolated_environment(scratch, REPO), "OUROBOROS_TEST_TEMP_ROOT": str(scratch),
+           NESTED_WORKERS_ENV: str(workers),
+           "PYTHONPATH": os.pathsep.join((str(probe_dir(owner)), str(REPO))),
            TEST_DURATIONS_ENV: str(tmp_path / "durations.json")}
-    run = subprocess.run([sys.executable, "-m", "pytest", "-p", "tests.conftest", "--rootdir", str(suite), "--confcutdir",
-                          str(suite), "-o", "addopts=", "-q", "-p", "no:cacheprovider", "-n", "2", "--dist", "loadgroup",
-                          str(suite / "tests")], cwd=REPO, env=env, text=True, capture_output=True, timeout=300)
-    assert run.returncode == 0, run.stdout + run.stderr
+
+    def run(label, command, cwd):
+        if label == "warm":
+            return 0
+        argv = _started(command, workers)
+        if "-n" in argv:
+            argv[argv.index("-n") + 1] = str(workers)
+        child = subprocess.run([*argv, "-p", "tests.conftest", "--rootdir", str(suite), "--confcutdir", str(suite),
+                                "-o", "addopts=", "-p", "no:cacheprovider"], cwd=cwd, env=env, text=True,
+                               capture_output=True, timeout=300)
+        assert child.returncode in ((0, 5) if label == "serial" else (0,)), child.stdout + child.stderr
+        return child.returncode
+
+    monkeypatch.setattr(run_tests, "_run", run)
+    assert run_tests.main(["--selected", "--keep-going", "--base", base, "--evidence-dir", str(owner)]) == 0
     ran = {path.name: json.loads(path.read_text(encoding="utf-8")) for path in seen.iterdir()}
     reported = [ran.pop(name) for name in sorted(ran) if name.startswith("reported-")]
-    assert len(reported) == 2 and reported[0] == reported[1], "two workers reported two collections"
+    assert len(reported) == workers and all(ids == reported[0] for ids in reported)
     # Longest group first: the resource's (its two files' 5010 ms), then b's (5000), then a's (10).
     expected = {f"{name}-shared": f"tests/test_{name}.py::test_shared" for name in ("a", "b")}
     collection = [node + "@serial:port" for node in expected.values()]
@@ -575,8 +1030,184 @@ def test_a_real_xdist_pass_runs_a_resources_tests_in_its_group_on_one_worker(tmp
                 expected[f"{name}-{kind}-" + value.replace("::", "-").replace("@", "-at-")] = plain
     assert reported[0] == collection
     assert {name: row[0] for name, row in ran.items()} == expected
+    inventory, problem = read_inventory(owner, "parallel")
+    assert not problem and inventory["collection_reports"] == workers
+    assert sorted(inventory["expected"]) == sorted(inventory["executed"]) == sorted(expected.values())
     assert ran["a-shared"][1] == ran["b-shared"][1], "one resource's tests ran on two workers"
     assert [row[2] for row in ran.values()] == [seconds] * 14
+    classify = ["classify", "--evidence-dir", str(owner), "--head", "f" * 40, "--base", base]
+    summary = ["summary", "--evidence-dir", str(owner), "--os", "windows"]
+    assert pmc.main(classify) == pmc.main(summary) == 0
+    record = json.loads((owner / "classification.json").read_text(encoding="utf-8"))
+    assert record["selection_executed"] and record["not_run"] == {}
+    assert record["failed"] == record["flaky"] == []
+    assert "parallel 14, serial empty" in (owner / "summary").read_text(encoding="utf-8")
+    # The same completed run, losing only the parallel export. Its inventory and phases still agree.
+    (owner / "parallel" / "results.json").unlink()
+    assert pmc.main(classify) == 0 and pmc.main(summary) == 1
+    record = json.loads((owner / "classification.json").read_text(encoding="utf-8"))
+    assert record["diagnostics_incomplete"] == ["parallel"] and record["selection"]["calls"] == {"serial": 0}
+    assert not record["selection_executed"] and any("no valid results.json" in why for why in record["problems"])
+    journal = owner / "parallel" / "events.jsonl"
+    rows = journal.read_bytes().splitlines(keepends=True)
+    del rows[next(i for i, line in enumerate(rows) if json.loads(line).get("phase") == "call")]
+    journal.write_bytes(b"".join(rows))
+    assert pmc.main(classify) == 0 and pmc.main(summary) == 1
+    assert not json.loads((owner / "classification.json").read_text(encoding="utf-8"))["selection_executed"]
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_the_selected_xdist_retry_distinguishes_persistent_and_flaky_ids(tmp_path, workers, run_tests, monkeypatch):
+    """Keep each exact public ID through loadgroup, the ordinary retry, attribution and the red summary. The pass
+    holds two groups (the resource's repeated red; the file's fail-once test and its healthy control), so two
+    workers each run one, as the tests themselves record; the retry is one session without workers."""
+    from ouroboros import test_selection
+    from ouroboros.preflight_probe import observed_worker_ids
+    from ouroboros.test_evidence import diagnostic_directory
+    from ouroboros.test_parallelism import NESTED_WORKERS_ENV, WORKERS_ENV
+    from scripts import post_merge_check as pmc
+    from tests.ci_verdicts import TEST_DURATIONS_ENV
+
+    # Every child here inherits this run's scratch, and evidence inside it would keep that whole root on purpose
+    # (tests/conftest.py pytest_configure): under an owner the evidence goes with the owner's.
+    suite, ran = tmp_path / "suite", tmp_path / "ran"
+    evidence = diagnostic_directory(tmp_path / "evidence", "selected-retry-" + tmp_path.name)
+    ran.mkdir()
+    module = "tests/test_retry_case.py"
+    persistent = f"{module}::test_persistent[persistent@case::red]"
+    transient = f"{module}::test_transient[transient@case::once]"
+    control = f"{module}::test_transient[control@case::green]"
+    for directory in ("tests", "scripts"):
+        (suite / directory).mkdir(parents=True)
+    (suite / "pytest.ini").write_text("[pytest]\naddopts = -p tests.conftest -p no:cacheprovider\n", encoding="utf-8")
+    (suite / "tests/conftest.py").write_text("# The real test plugins are loaded by pytest.ini.\n", encoding="utf-8")
+    # Two groups the pass can run side by side: the resource's and the file's. Each test names the process that ran it.
+    (suite / module).write_text(textwrap.dedent(f'''
+        import os
+        from pathlib import Path
+        import pytest
+
+        def note(request):
+            who = os.environ.get("PYTEST_XDIST_WORKER", "main")
+            with Path({str(ran)!r}, who).open("a", encoding="utf-8") as stream:
+                stream.write(request.node.nodeid + "\\n")
+
+
+        @pytest.mark.serial("retry-case")
+        @pytest.mark.parametrize("case", ["persistent@case::red"])
+        def test_persistent(request, case):
+            note(request)
+            assert not Path("broken").is_file(), "synthetic persistent failure"
+
+
+        @pytest.mark.parametrize("case", ["transient@case::once", "control@case::green"])
+        def test_transient(request, case):
+            note(request)
+            if case == "control@case::green":
+                return
+            try:
+                Path("transient-seen").touch(exist_ok=False)
+            except FileExistsError:
+                return
+            raise AssertionError("synthetic first-call failure")
+        '''), encoding="utf-8")
+    # The ordinary retry/probe subprocess finds its normal entry point in each miniature checkout.
+    # The adapter changes only the root; the real runner handles argv, process exit and pytest evidence.
+    (suite / "scripts/run_tests.py").write_text(
+        "import runpy, sys\nfrom pathlib import Path\n"
+        f"main = runpy.run_path({str(REPO / 'scripts/run_tests.py')!r})['main']\n"
+        "main.__globals__['REPO'] = Path(__file__).resolve().parents[1]\n"
+        "raise SystemExit(main(sys.argv[1:]))\n", encoding="utf-8")
+
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=suite, check=True, capture_output=True,
+                              text=True, encoding="utf-8", timeout=30).stdout.strip()
+
+    git("init", "-q", "--template=")
+    identity = ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"]
+    git("add", ".")
+    git(*identity, "commit", "--no-gpg-sign", "-qm", "passing base")
+    base = git("rev-parse", "HEAD")
+    (suite / "broken").touch()
+    git("add", "broken")
+    git(*identity, "commit", "--no-gpg-sign", "-qm", "break one test")
+    head = git("rev-parse", "HEAD")
+
+    monkeypatch.setattr(run_tests, "REPO", suite)
+    monkeypatch.setattr(pmc, "REPO_ROOT", suite)
+    monkeypatch.setattr(test_selection, "FLOOR_TESTS", {module: "fixture floor"})
+    for key in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTEST_DISABLE_PLUGIN_AUTOLOAD", "OUROBOROS_PREFLIGHT_SERIAL",
+                "POST_MERGE_CLASSIFY_OUTCOME", "POST_MERGE_ATTRIBUTE_OUTCOME", "POST_MERGE_ROUTE_OUTCOME"):
+        monkeypatch.delenv(key, raising=False)
+    summary = tmp_path / "summary.md"
+    for key, value in (("PYTHONPATH", REPO), (NESTED_WORKERS_ENV, workers), (WORKERS_ENV, workers),
+                       (TEST_DURATIONS_ENV, tmp_path / "durations.json"), ("GITHUB_OUTPUT", tmp_path / "outputs"),
+                       ("GITHUB_STEP_SUMMARY", summary)):
+        monkeypatch.setenv(key, str(value))
+    where = ["--evidence-dir", str(evidence)]
+    window = ["--base", base, "--head", head]
+    exit_code = run_tests.main(["--selected", "--base", base, "--each-commit", "--keep-going", *where])
+    assert exit_code == pytest.ExitCode.TESTS_FAILED
+    selection = json.loads((evidence / "selection.json").read_text(encoding="utf-8"))
+    inventory = selection["inventory"]["parallel"]
+    assert selection["tier"] == "selected" and selection["files"] == [module]
+    assert selection["outcomes"] == {"parallel": "failure", "serial": "success"}
+    assert inventory["collection_reports"] == len(observed_worker_ids(evidence)) == workers
+    assert sorted(inventory["expected"]) == sorted(inventory["executed"]) == sorted([persistent, transient, control])
+    assert sorted(inventory["failed"]) == sorted([persistent, transient])
+
+    def executed():
+        """{process: the ids it ran since the last reading}: an xdist worker's id, "main" for a session without workers."""
+        rows = {path.name: sorted(path.read_text(encoding="utf-8").splitlines()) for path in ran.iterdir()}
+        for name in rows:
+            (ran / name).unlink()
+        return rows
+
+    # Every worker that reported also ran tests: with two, each ran one whole group and nothing of the other's.
+    first = executed()
+    assert set(first) == observed_worker_ids(evidence) and len(first) == workers
+    assert sorted(first.values()) == ([[persistent], sorted([transient, control])] if workers == 2
+                                      else [sorted([persistent, transient, control])])
+
+    def checked_session(label, calls, *, session_id=None):
+        session = pmc.read_session(evidence / label, session_id=session_id)
+        assert session["final"] and session["exit"] == 1 and session["collected"] == len(calls)
+        assert not (session["running"] or session["collection"] or session["collection_skips"])
+        rows = session["rows"]
+        assert not any(row.get("is_subtest") or row.get("wasxfail") for row in rows)
+        assert sorted((row["nodeid"], row["phase"], row["outcome"]) for row in rows) == sorted(
+            (node, phase, result if phase == "call" else "passed")
+            for node, result in calls.items() for phase in ("setup", "call", "teardown"))
+        assert all(row.get("error_type") == "AssertionError" for row in rows if row["outcome"] == "failed")
+        return session
+
+    checked_session("parallel", {persistent: "failed", transient: "failed", control: "passed"},
+                    session_id=inventory["session"])
+    assert pmc.main(["classify", *where, *window, "--selected-outcome", "failure"]) == 0
+    retry = checked_session("retry", {persistent: "failed", transient: "passed"})
+    assert retry["selected"] is not None and sorted(retry["selected"]) == sorted([persistent, transient])
+    # The retry is one focused session without workers (post_merge_check.run_pytest): both groups' reds, once each.
+    assert executed() == {"main": sorted([persistent, transient])}
+    classified = json.loads((evidence / "classification.json").read_text(encoding="utf-8"))
+    assert classified["complete"] and classified["selection_executed"]
+    assert classified["not_run"] == {} and classified["problems"] == []
+    assert classified["selection"]["calls"] == {"parallel": 3, "serial": 0}
+    assert [(row["id"], row["pass"], row["retry"]) for row in classified["failed"]] == [(persistent, "parallel", "failed")]
+    assert [(row["id"], row["pass"], row["retry"]) for row in classified["flaky"]] == [(transient, "parallel", "passed")]
+
+    assert pmc.main(["attribute", *where, *window, "--work-dir", str(tmp_path)]) == 0
+    attribution = json.loads((evidence / "attribution.json").read_text(encoding="utf-8"))
+    [probe] = attribution["probes"]
+    assert probe["sha"] == base and probe["ids"] == [persistent] and probe["answers"] == {persistent: "pass"}
+    assert attribution["verdicts"] == [{"id": persistent, "verdict": "culprit", "culprit": head, "last_good": base}]
+    # Use the Windows-shaped, test-only summary on both hosts: this fixture does not run Linux's extra gates.
+    assert pmc.main(["summary", *where, "--os", "windows"]) == 1
+    text = summary.read_text(encoding="utf-8")
+    failed_text, _, flaky_text = text.partition("### Flaky (1)")
+    assert text.startswith("## Post-merge check on Windows — RED\n") and "parallel 3, serial empty" in text
+    assert "### Failed checks (1)" in failed_text and f"`{persistent}`" in failed_text and transient not in failed_text
+    assert f"`{transient}`" in flaky_text and persistent not in flaky_text
+    assert "The check is incomplete" not in text and "never ran" not in text
 
 
 def test_the_documented_command_is_the_script():
@@ -592,7 +1223,9 @@ def test_runner_evidence_stays_with_its_controller_across_nested_and_sequential_
     import subprocess
     import sys
     import textwrap
-    from tests.test_ci_evidence import _results, _started
+    from scripts.post_merge_check import read_session
+    from tests._shared import retire_injected_export_fault
+    from tests.ci_verdicts import final
 
     outer, inner = tmp_path / "outer", tmp_path / "inner"
     outer.mkdir()
@@ -600,7 +1233,7 @@ def test_runner_evidence_stays_with_its_controller_across_nested_and_sequential_
     (inner / "test_child.py").write_text("def test_child():\n    assert True\n", encoding="utf-8")
     evidence, child_evidence = tmp_path / "diagnostics", tmp_path / "child-diagnostics"
     public = evidence / "focused"
-    public.mkdir(parents=True)
+    break_export = tmp_path / "break-export"
     child_args = ["-p", "tests.conftest", "-o", "addopts=", "--rootdir", str(inner),
                   "--confcutdir", str(inner), "-q", str(inner)]
     (outer / "test_parent.py").write_text(textwrap.dedent(f"""
@@ -609,13 +1242,22 @@ def test_runner_evidence_stays_with_its_controller_across_nested_and_sequential_
         def test_parent():
             assert "--ci-evidence-dir" not in os.environ.get("PYTEST_ADDOPTS", "")
             public = Path({str(public)!r})
-            before = {{name: (public / name).read_bytes() for name in ("events.jsonl", "results.json")}}
+            assert not (public / "results.json").exists()
+            if Path({str(break_export)!r}).exists():
+                replace = os.replace
+                def refuse_final(src, dst, *args, **kwargs):
+                    if Path(dst) == public / "results.json":
+                        raise PermissionError("synthetic final export fault")
+                    return replace(src, dst, *args, **kwargs)
+                os.replace = refuse_final
+                return
+            before = {{path: path.read_bytes() for path in public.iterdir() if path.is_file()}}
             for explicit in ([], ["--ci-evidence-dir", {str(child_evidence)!r}]):
                 result = subprocess.run([sys.executable, "-m", "pytest", *{child_args!r}, *explicit],
                                         cwd={str(REPO)!r}, capture_output=True, text=True,
                                         encoding="utf-8", timeout=60)
                 assert result.returncode == 0, result.stdout + result.stderr
-                assert {{name: (public / name).read_bytes() for name in before}} == before
+                assert {{path: path.read_bytes() for path in before}} == before
         """), encoding="utf-8")
     arguments = ["--evidence-dir", str(evidence), "-p", "tests.conftest", "-o", "addopts=",
                  "--rootdir", str(outer), "--confcutdir", str(outer), "-q", str(outer)]
@@ -626,19 +1268,151 @@ def test_runner_evidence_stays_with_its_controller_across_nested_and_sequential_
         f"raise SystemExit(runner['main']({arguments!r}))\n", encoding="utf-8")
     command = [sys.executable, "-I", "-S", str(REPO / "scripts/safe_test.py"),
                "--temp-parent", str(tmp_path), "--", sys.executable, str(entry)]
-    # Reuse after the preceding controller exited is valid, without stale ownership locks.
-    for previous in range(2):
-        (public / "results.json").write_text(json.dumps({"previous": previous}), encoding="utf-8")
+    # Reuse only after the preceding controller exited. The third run reaches pytest but loses its final export.
+    history = set()
+    for failed_export in (False, False, True):
+        if failed_export:
+            break_export.touch()
         result = subprocess.run(command, cwd=REPO, capture_output=True, text=True,
                                 encoding="utf-8", timeout=180)
-        assert result.returncode == 0, result.stdout + result.stderr
-        assert _results(public)["tests_collected"] == 1
-        assert _results(public)["session_exit_code"] == 0
-        assert {row["nodeid"] for row in _results(public)["reports"]} == {"test_parent.py::test_parent"}
-        raw = (public / "events.jsonl").read_text(encoding="utf-8")
-        assert "\x00" not in raw
-        rows = [json.loads(line) for line in raw.splitlines()]
-        assert _started(rows) == ["test_parent.py::test_parent"]
-        assert rows[-1]["event"] == "finish"
-        assert _results(child_evidence)["session_exit_code"] == 0
-        assert {row["nodeid"] for row in _results(child_evidence)["reports"]} == {"test_child.py::test_child"}
+        try:
+            assert result.returncode == 0, result.stdout + result.stderr
+            current = read_session(public)
+            assert {row["nodeid"] for row in current["rows"]} == {"test_parent.py::test_parent"}
+            raw = (public / "events.jsonl").read_bytes()
+            assert b"\x00" not in raw and all(raw != old for _, old in history)
+            rows = [json.loads(line) for line in raw.splitlines()]
+            assert [row["nodeid"] for row in rows if row.get("event") == "start"] == ["test_parent.py::test_parent"]
+            assert rows[-1]["event"] == "finish"
+            archived = {(path.read_bytes(), path.with_name(path.name.replace("results", "events", 1) + "l").read_bytes())
+                        for path in public.glob("results.previous*.json")}
+            assert archived == history
+            if failed_export:
+                assert not (public / "results.json").exists()
+                assert not current["final"] and current["journal_intact"]
+                assert "safe result export failed (PermissionError)" in result.stdout
+            else:
+                assert current["final"] and current["collected"] == 1 and current["exit"] == 0
+                assert rows[0]["session"] == final(public)[0]["session"]
+                history.add(((public / "results.json").read_bytes(), raw))
+                child, error = final(child_evidence)
+                assert not error and child["session_exit_code"] == 0
+                assert {row["nodeid"] for row in child["reports"]} == {"test_child.py::test_child"}
+        finally:
+            if failed_export:
+                retire_injected_export_fault(result, "PermissionError")
+
+
+_DRIVER_KEYS = ("PLAYWRIGHT_NODEJS_PATH", "OUROBOROS_PLAYWRIGHT_NODE_SELECTED", "OUROBOROS_PINNED_NODE_CARRIED")
+
+
+def _prepared_caller(data):
+    """A caller installation's data root ``data`` holding only the pinned Node, prepared (record and file)."""
+    from ouroboros import claudexor_runtime as runtime
+    from ouroboros.platform_layer import embedded_node_candidates, node_distribution_platform
+
+    pin, key = runtime.load_runtime_pin(), node_distribution_platform()
+    artifact = pin.node_artifacts.get(key)
+    if artifact is None:
+        pytest.skip("this host has no pinned Node archive")
+    root = runtime.managed_runtime_root(data) / "node" / f"{pin.node_version}-{key}.g-{artifact.sha256[:12]}-00000000"
+    node = embedded_node_candidates(root)[0]
+    node.parent.mkdir(parents=True)
+    node.write_bytes(b"prepared pinned node")
+    (root / "managed-node.json").write_text(json.dumps({
+        "schema_version": 1, "version": pin.node_version, "platform": key, "archive_url": artifact.archive_url,
+        "archive_sha256": artifact.sha256, "archive_size": artifact.size_bytes,
+        "archive_executable": artifact.executable}), encoding="utf-8")
+    return data, str(node)
+
+
+@pytest.mark.parametrize("operator,layout", [("", "explicit"), ("/operator/chosen-node", "explicit"),
+                                             ("=carried", "explicit"), ("", "default"), ("", "app_root")])
+def test_safe_test_keeps_an_operators_driver_node_and_carries_the_callers_prepared_pin(tmp_path, operator, layout):
+    """Carbon R2: safe_test replaced the data root and scrubbed PLAYWRIGHT_NODEJS_PATH, so the prepared pinned Node of
+    the installation running it was invisible inside (Node lane NOT_RUN or PATH) and an operator's literal override
+    was lost. The launcher keeps a literal value and carries the caller's prepared Node as one selected executable;
+    the hermetic gate keeps scrubbing both. ``default``: a shell with neither OUROBOROS_DATA_DIR nor APP_ROOT, whose
+    installation is ``~/Ouroboros/data`` (``launch_roots``), carried the same (plan rev5). Plan rev12 (Carbon R5): the
+    carried executable is its own fact, so an operator's literal driver equal to it stays unmarked, the operator's.
+    ``app_root``: only OUROBOROS_APP_ROOT, whose installation is ``<APP_ROOT>/data`` (R7: now derived without an
+    import from the tree, ``test_safe_test_stage_one_derives_the_default_root_without_importing_the_tree``)."""
+    import subprocess
+    import sys
+
+    data, node = _prepared_caller(tmp_path / {"default": "home/Ouroboros/data", "app_root": "app/data"}.get(
+        layout, "caller-data"))
+    operator = node if operator == "=carried" else operator
+    probe = ("import json, os; print('FACTS ' + json.dumps({key: os.environ.get(key, '') for key in "
+             f"{_DRIVER_KEYS + ('OUROBOROS_DATA_DIR',)!r}}}))")
+    env = {key: value for key, value in os.environ.items() if key not in _DRIVER_KEYS
+           and key not in ("OUROBOROS_DATA_DIR", "OUROBOROS_APP_ROOT")}
+    if layout == "default":
+        env["HOME"] = env["USERPROFILE"] = str(tmp_path / "home")
+    elif layout == "app_root":
+        env["OUROBOROS_APP_ROOT"] = str(tmp_path / "app")
+    else:
+        env["OUROBOROS_DATA_DIR"] = str(data)
+    if operator:
+        env["PLAYWRIGHT_NODEJS_PATH"] = operator
+    (tmp_path / "t").mkdir()
+    launcher = [sys.executable, "-I", "-S", str(REPO / "scripts" / "safe_test.py"), "--temp-parent",
+                str(tmp_path / "t"), "--evidence-dir", str(tmp_path / "evidence"), "--", sys.executable, "-c", probe]
+    if layout != "explicit":  # the conftest Popen gives every child the test's data root; this caller has none
+        launcher = [sys.executable, "-I", "-S", "-c", "import os, subprocess, sys; os.environ.pop("
+                    "'OUROBOROS_DATA_DIR'); raise SystemExit(subprocess.call(sys.argv[1:]))", *launcher]
+    run = subprocess.run(launcher, cwd=REPO, env=env, capture_output=True, text=True, timeout=180)
+    assert run.returncode == 0, run.stderr[-2000:]
+    facts = json.loads(next(line for line in run.stdout.splitlines() if line.startswith("FACTS "))[6:])
+    assert facts["OUROBOROS_DATA_DIR"] != str(data)  # still a disposable data root: only the executable crossed
+    assert facts["OUROBOROS_PINNED_NODE_CARRIED"] == node
+    assert facts["PLAYWRIGHT_NODEJS_PATH"] == (operator or node)  # a literal override stays the driver's ...
+    assert facts["OUROBOROS_PLAYWRIGHT_NODE_SELECTED"] == ("" if operator else node)  # ... never marked automatic
+
+
+def test_safe_test_stage_one_derives_the_default_root_without_importing_the_tree(tmp_path, monkeypatch):
+    """R7 (Fable): stage one imported ``ouroboros.launch_roots`` (and the package, ``version``, ``installation_stop``)
+    from the tree under verification, before its boundary and outside the audit it gives ``test_environment.py``. The
+    derivation equals ``launch_roots.data_dir`` for each layout, and loading and calling it imports no ``ouroboros``.
+    R8: equal for the spellings ``Path`` normalizes too (an empty value, ``./``, doubled and trailing separators),
+    which the first derivation returned raw."""
+    import runpy
+    import subprocess
+    import sys
+
+    from ouroboros.launch_roots import data_dir
+
+    derive = runpy.run_path(str(REPO / "scripts" / "safe_test.py"),
+                            run_name="safe_test_under_test")["_default_data_root"]
+    home = str(tmp_path / "home")
+    for layout in ({}, {"OUROBOROS_APP_ROOT": str(tmp_path / "app")}, {"OUROBOROS_DATA_DIR": str(tmp_path / "data")},
+                   {"OUROBOROS_APP_ROOT": str(tmp_path / "app"), "OUROBOROS_DATA_DIR": str(tmp_path / "data")},
+                   {"OUROBOROS_DATA_DIR": ""}, {"OUROBOROS_DATA_DIR": "./data"},
+                   {"OUROBOROS_DATA_DIR": f"{tmp_path}//data/"}, {"OUROBOROS_APP_ROOT": ""},
+                   {"OUROBOROS_APP_ROOT": "./app/"}, {"OUROBOROS_APP_ROOT": f"{tmp_path}//app//"},
+                   {"HOME": f"{home}//"}, {"HOME": f"{home}/./"}):
+        for key in ("OUROBOROS_APP_ROOT", "OUROBOROS_DATA_DIR"):
+            monkeypatch.delenv(key, raising=False)
+        monkeypatch.setenv("HOME", home)
+        monkeypatch.setenv("USERPROFILE", home)
+        for key, value in layout.items():
+            monkeypatch.setenv(key, value)
+        assert derive() == str(data_dir()), layout
+    # The conftest Popen gives every child the test's data root; this caller has none.
+    probe = ("import os, runpy, sys; os.environ.pop('OUROBOROS_DATA_DIR', None); "
+             "derive = runpy.run_path(sys.argv[1], run_name='probe')['_default_data_root']; "
+             "print(derive()); print(sorted(m for m in sys.modules if m.split('.')[0] == 'ouroboros'))")
+    ran = subprocess.run([sys.executable, "-I", "-S", "-c", probe, str(REPO / "scripts" / "safe_test.py")],
+                         cwd=REPO, capture_output=True, text=True, timeout=60,
+                         env={**os.environ, "HOME": str(tmp_path / "home"), "OUROBOROS_APP_ROOT": str(tmp_path / "a")})
+    assert ran.returncode == 0, ran.stderr
+    assert ran.stdout.splitlines() == [str(tmp_path / "a" / "data"), "[]"]
+
+
+def test_the_hermetic_gate_scrubs_the_driver_variables_and_the_carried_node(tmp_path, monkeypatch):
+    from ouroboros import preflight_runner
+
+    for key in _DRIVER_KEYS:
+        monkeypatch.setenv(key, "/carried/node")
+    env = preflight_runner._preflight_env(tmp_path / "gate", tmp_path / "gate" / "repo", create=False, workers=1)
+    assert not set(_DRIVER_KEYS) & set(env)

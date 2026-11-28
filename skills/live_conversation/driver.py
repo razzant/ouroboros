@@ -39,6 +39,13 @@ INITIAL_TOOLS = ("send_user_message", "schedule_subagent", "get_task_result")
 # How long a call waits for its peers before ending: nobody joining is `not_connected`, everyone
 # leaving is `peers_left` (a transport bound, not a judgment).
 EMPTY_CALL_GRACE_S = 15
+# How long a recognition-language change waits for its engine's acknowledgement before the list goes the renewal way
+# (a transport bound on one echo, not a judgment).
+LANGUAGE_ECHO_S = 10
+# A session declaring ``languages_take_effect = NEXT_CONNECTION`` takes a new list only in a fresh connection's setup.
+NEXT_CONNECTION = "next_connection"
+# A written language update its engine never answered: the call switches now to a fresh connection holding the list.
+RECONNECTING = "reconnecting"
 
 CALL_INSTRUCTIONS = """## Live calls
 
@@ -82,7 +89,7 @@ def engine_sentence(model):
 
 def languages_opening_sentence(languages):
     if languages:
-        return (f"Speech recognition expects {', '.join(languages)}, as you recorded for these calls; the first is "
+        return (f"You recorded {', '.join(languages)} for these calls' speech recognition; the first is "
                 f"the owner's language, so greet in it and stay in the spoken language. When someone "
                 "speaks a language that is not listed, record the new list with set_call_languages. Recognition "
                 "can still take one language for another: when unsure, ask rather than switch.")
@@ -141,12 +148,20 @@ def call_tools(state_dir):
         if not isinstance(arguments, dict) or set(arguments) != {"languages"}:
             raise ValueError("set_call_languages takes a languages list")
         languages = record_call_languages(state_dir, arguments["languages"], binding_id=host.hub.spec.presence_binding_id)
-        if languages != host.state.get("languages", ()):
-            host.state.update(languages=languages, refit_after_answer=True)
-        if not languages:
-            return "Recorded: no languages. Speech recognition guesses each utterance again from the next pause."
-        return (f"Recorded: speech recognition expects {', '.join(languages)} from the next pause, "
-                "and later calls start with it.")
+        if languages == host.state.get("languages", ()):
+            return languages_result(languages, None if host.state.get("refit_after_answer") else "unchanged")
+        # The list is the call's from now on: any later connection carries it. The serving one takes it in place
+        # when its engine can (#4426); otherwise a renewal at the next quiet moment applies it, as before.
+        host.state["languages"] = languages
+        take = host.state.get("take_languages")
+        taken = await take(languages) if take is not None else None
+        if taken is None:
+            host.state["refit_after_answer"] = True
+        else:  # held in place, or left to the engine's next fresh connection: no renewal for this list
+            host.state.pop("refit_after_answer", None)
+            if taken not in (NEXT_CONNECTION, RECONNECTING):  # a fresh open records what it opens with
+                host.state["recognition"] = languages
+        return languages_result(languages, taken)
 
     return (
         CallTool("end_call", CALL_ENDING_GUIDANCE + " Say your goodbye first; the call ends once it has been heard.",
@@ -154,17 +169,47 @@ def call_tools(state_dir):
         CallTool("set_call_languages", "Record the languages speech recognition should expect in calls with these people, the most "
                  "spoken first, as BCP-47 tags such as ru-RU or en-US; an empty list lets recognition guess "
                  "each utterance again. Judge them from the correspondence and your memory, and add a language "
-                 "you hear someone use. Recognition takes the list at the next pause and later calls start "
-                 "with it. It never decides the language you answer in.",
+                 "you hear someone use. Recognition takes the list at once where the engine can; otherwise from "
+                 "its next fresh connection, which some engines open for it at the next pause and others only "
+                 "when they reconnect for another reason; the result says which. Later calls start with it. It "
+                 "never decides the language you answer in.",
                  {"type": "object", "properties": {"languages": {"type": "array", "items": {"type": "string"}}},
                   "required": ["languages"], "additionalProperties": False}, set_languages),
         attend_tool(),
     )
 
 
+def languages_result(languages, taken):
+    """What the tool tells the mind, from what the serving session reported (``taken``: the tags its engine accepted
+    now, () for detection; None when nothing was applied; "unchanged", RECONNECTING, NEXT_CONNECTION), never from the
+    engine's name. An echo proves the engine accepted a setting, so the words say "accepted"."""
+    listed = ", ".join(languages) or "no languages"
+    if taken == "unchanged":
+        return f"Recorded: unchanged ({listed}); later calls start with it."
+    if taken == RECONNECTING:
+        return (f"Recorded: {listed}. The engine did not confirm the change, so the call reconnects now; the new "
+                "connection starts with the list, and later calls start with it.")
+    if taken == NEXT_CONNECTION:
+        return (f"Recorded: {listed}. This engine takes the list only when it starts a fresh connection for another "
+                "reason, or on the next call; until then recognition keeps the setting this connection started with.")
+    if taken is None:
+        return (f"Recorded: {listed}. The list is saved; a short reconnection at the next pause applies it, and "
+                "later calls start with it.")
+    if taken:
+        return (f"Recorded: {listed}. The engine accepted {', '.join(taken)} for speech recognition now; later calls "
+                "start with it.")
+    if languages:
+        return (f"Recorded: {listed}. Speech recognition takes one language at a time, so with several recorded it now "
+                "detects the language of each utterance itself; later calls start with the list.")
+    return "Recorded: no languages. Speech recognition now detects the language of each utterance itself."
+
+
 def session_options(host, resume_handle=""):
+    """A native resume keeps the recognition its session holds (``recognition``): no vendor documents a changed setup
+    on resume, so a newer recorded list waits for a fresh connection or the next call."""
     config, honours = host.config, host.model.honours
-    languages = tuple(host.state.get("languages", ()))
+    key = "recognition" if resume_handle and "recognition" in host.state else "languages"
+    languages = tuple(host.state.get(key, ()))
     knobs = {key: getattr(config, key) for key in ("pause", "interruptions", "thinking", "search") if key in honours}
     if "thinking" in knobs and knobs["thinking"] not in host.model.thinking_levels:
         knobs["thinking"] = host.model.thinking_default or host.model.thinking_levels[0]
@@ -210,6 +255,7 @@ class _Call:
         self.tool_refit = asyncio.Event()
         self.pending_offers = []
         self.attention = host.state["attention"] = Attention(host)
+        host.state["take_languages"] = self.take_languages
         self.participants, self.meeting_speakers = {}, set()
         self.session = self.last_session = None
         self.played, self.audio_ms, self.pending_spoken = {}, {}, {}
@@ -232,6 +278,7 @@ class _Call:
         self.session_ended = asyncio.Event()  # set when the current connection is gone
         self.preparing = None
         self.preparing_options = None
+        self.language_policy = None
         self.failed_preparation_revision = None
         # What waits for a connection, in order: one connection-owned worker sends it (delivery).
         self.deferred_tool_outputs = []
@@ -263,6 +310,19 @@ class _Call:
         # request that crossed new speech stay owed, and a transcript landing after the answer finds nothing to owe.
         # A fresh fit holds recognised words, so a fresh switch owes them as room words; other words stay the gap fact's.
         self.spoken_answers, self.spoken_known = None, False
+        # Speaking order. History is append-only, so an answer's row is placed before it is queued: it follows the owner's
+        # words begun before its response and never waits for words begun after it; owner rows never wait. Recognition can
+        # close words after their answer was heard (ordinary Gemini closes both captions at one turn completion paced to
+        # the end of playback; OpenAI and xAI transcribe beside the response). Utterances are counted as they begin. A
+        # final owner caption closes the words of the item it names (OpenAI and xAI name each utterance's item as it
+        # begins, and their transcripts of different utterances land in any order; a failed recognition is an empty
+        # final); a caption whose item was never named closes the oldest open words no item names. Once a converted
+        # batch leaves nothing said or awaiting recognition, all have closed. ``answer_words`` is how many had begun when
+        # each response did (a response the adapter names for lagging words counts them too); ``spoken_rows`` holds
+        # heard or interrupted answers until those have all closed.
+        self.words_begun = self.words_closed = 0
+        self.word_items, self.words_shut = {}, set()  # item -> its utterance; utterances closed ahead of an older one
+        self.answer_words, self.item_answer, self.spoken_rows, self.answering = {}, {}, [], ""
 
     async def run(self):
         writer = self.writer = asyncio.create_task(self.save_rows())
@@ -327,6 +387,7 @@ class _Call:
             opening = self.session_ended
             try:
                 if lease is not None:
+                    self.host.state["recognition"] = tuple(self.host.state.get("languages", ()))  # its promise held
                     try:
                         result = await lease.run(self.consume)
                         if result or self.preparing is None or not self.preparation_ready():
@@ -337,6 +398,8 @@ class _Call:
                             raise
                         lease = None
                 if lease is None:
+                    if not handle:  # a fresh session's recognition holds the recorded list it opens with
+                        self.host.state["recognition"] = tuple(self.host.state.get("languages", ()))
                     result = await self.host.session(self.consume, session_options(self.host, handle))
             except RealtimeSetupError as exc:
                 if exc.code != 'prepared_stale' or not handle:
@@ -353,11 +416,14 @@ class _Call:
             handle = result
 
     async def consume(self, session):
+        previous = self.last_session
         self.session = self.last_session = session
+        self.language_policy = getattr(session, "languages_take_effect", None)  # read between connections too
         self.resume_tool_output = None
         self.expiry_announced = False
+        if not self.resume or self.declared_anew(previous, session):
+            self.delivered_catalog = None  # this connection's opening declared the catalog the engine holds now
         if not self.resume:
-            self.delivered_catalog = None
             self.conversation += 1  # calls an earlier conversation issued can no longer be answered natively
         self.connection_resumed = self.resume
         self.session_ended = asyncio.Event()
@@ -448,6 +514,14 @@ class _Call:
                 await joined(self.finalize())
 
     @staticmethod
+    def declared_anew(previous, session):
+        """A native resume whose fit selected other tools: its opening declares them (Gemini's resumed setup carries
+        its selected tools), so they replace the catalog the conversation was last delivered; an unchanged selection
+        keeps that record."""
+        before, now = (getattr(getattr(item, 'selected', None), 'tools_json', None) for item in (previous, session))
+        return before is not None and now is not None and before != now
+
+    @staticmethod
     def owed_calls(output):
         return {row.get('tool_call_id') for row in output.messages
                 if row.get('role') == 'tool' and row.get('tool_call_id') not in output.silent}
@@ -463,7 +537,7 @@ class _Call:
         result = await session.send(output)
         self.sent_unrecorded(session, output.messages)
         self.retire_calls(output.messages)  # answered natively
-        if self.conversation == current:  # a replacement records its own deliveries
+        if self.conversation == current and self.session is session:  # the replacement owns its own delivery record
             # Adapters may distinguish native response writes from pixels
             # and queue acceptance. Older sessions keep send-boundary order.
             if getattr(session, 'resume_after_tool_response', False) is not None:
@@ -555,6 +629,34 @@ class _Call:
             deadline = time.monotonic() + float(within)
             self.renewal_deadline = min(self.renewal_deadline, deadline) if self.renewal_deadline else deadline
 
+    async def take_languages(self, languages):
+        """The serving connection takes recorded languages in place when its adapter offers ``update_languages``;
+        None leaves them to a renewal. The wait ends at its answer, the connection's end or LANGUAGE_ECHO_S."""
+        session, ended = self.session, self.session_ended
+        update = getattr(session, "update_languages", None)
+        policy = getattr(session, "languages_take_effect", None) or self.language_policy
+        if update is None and policy == NEXT_CONNECTION:
+            return NEXT_CONNECTION  # setup-only engine, connected or between connections (a resume keeps its setting)
+        if update is None or not self.connected.is_set():
+            return None
+        if getattr(session, "language_update_unanswered", False) and self.host.state.get("refit"):
+            return RECONNECTING  # an earlier unanswered update is already switching: the fresh connection takes this list
+        asked, gone = asyncio.ensure_future(update(languages)), asyncio.ensure_future(ended.wait())
+        try:
+            await asyncio.wait((asked, gone), timeout=LANGUAGE_ECHO_S, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in (asked, gone):
+                task.cancel()
+            await asyncio.gather(asked, gone, return_exceptions=True)
+        if asked.cancelled() or asked.exception() is not None or self.session is not session:
+            if self.session is session and getattr(session, "language_update_unanswered", False):
+                # Written and never answered: what waits behind it (this result included) is released only with this
+                # connection, so the withheld-result refit switches now and the old socket retires with its late echo.
+                self.host.state["refit"] = True
+                return RECONNECTING
+            return None  # unsent, refused or replaced: the list goes the renewal way
+        return asked.result()
+
     def preparation_ready(self):
         return self.preparing is None or (self.preparing.done() and not self.preparing.cancelled()
                                          and self.preparing.exception() is None)
@@ -563,25 +665,46 @@ class _Call:
         task = self.preparing
         if task is None or not task.done() or not task.cancelled() and task.exception() is None:
             return
-        self.preparing = None
         try:
             await task
         except RealtimeSetupError as exc:
-            if exc.code == 'prepared_stale':
-                return  # the existing sequential fallback can now take the quiet boundary
             if exc.code != 'context_capacity':
+                self.preparing = None
+                if exc.code == 'prepared_stale':
+                    return  # the existing sequential fallback can now take the quiet boundary
                 raise  # credentials, quota and policy keep their terminal contract
-            revision = getattr(exc, 'source_revision', None)
-        except (OSError, ConnectionClosed) as exc:
+            revision, rejected = getattr(exc, 'source_revision', None), getattr(exc, 'proposed_schemas', None)
+        except BaseException as exc:
             from ouroboros.realtime_session import transport_loss
-            if transport_loss(exc):
+            self.preparing = None
+            if isinstance(exc, (OSError, ConnectionClosed)) and transport_loss(exc):
                 return
             raise
+        # The failed preparation stays visible until the rollback is recorded: "no preparation" must not read as a
+        # ready successor and retire the serving socket meanwhile.
         self.failed_preparation_revision = revision if revision is not None else self.preparing_revision
         self.renewing = self.resume = False
         self.renewal_deadline = None
+        note, restore = None, getattr(self.host, 'restore_serving_catalog', None)
+        try:
+            if restore is not None and rejected is not None:
+                serving = self.serving_catalog()
+                note = await restore(rejected, serving, revision)
+        finally:
+            self.preparing = None
+        if note is not None:
+            self.failed_preparation_revision = getattr(self.host, '_history_version', None)
+            # The note rides the deferred enable_tools output that carried the refused tools, else it waits as a row.
+            for i in reversed(range(len(self.deferred_tool_outputs))):
+                output, offers = self.deferred_tool_outputs[i]
+                if output is not None and offers is not None and list(output.tools) == rejected:
+                    self.deferred_tool_outputs[i] = (
+                        ToolOutputs((*output.messages, note), serving, silent=output.silent), offers)
+                    break
+            else:
+                self.pending_context_rows.append(note)
         current = getattr(self.host, "_history_version", None)
-        if revision is not None and current is not None and revision != current:
+        if note is None and revision is not None and current is not None and revision != current:
             self.request_renewal()  # the changed view gets its fit before the old socket can refuse
             return
         self.host.state.pop('refit', None)
@@ -645,10 +768,19 @@ class _Call:
             await self.connected.wait()
             if self.owed_calls(output):
                 self.response_open = True
+            refit = False
             tools = output.tools if offers is None else self.serving_catalog()
+            if offers is None and self.connection_resumed and getattr(self.session, 'selected', None) is not None:
+                # The result survives a failed write, not a full catalog from before this opening's fit.
+                tools = tuple(self.host.schemas)
+                needs_renewal = getattr(self.session, 'tools_need_renewal', None)
+                if needs_renewal is not None and needs_renewal(tools):
+                    tools, refit = self.serving_catalog(), True
             await self.custody_write(self.send(ToolOutputs(rows, tools, silent=output.silent)))
             self.deferred_tool_outputs.pop(0)
             self.pending_offers[:] = [row for row in self.pending_offers if all(row is not offer for offer in offers or ())]
+            if refit:
+                self.request_renewal()  # a genuine new declaration follows the result at a quiet boundary
         rows = tuple(self.pending_context_rows)
         if rows and not self.tool_refit.is_set():
             try:
@@ -675,7 +807,7 @@ class _Call:
     def refit_ready(self):
         return (self.preparation_ready() and not self.input_unsettled()
                 and not (self.active_responses - self.tool_responses)
-                and not self.pending_spoken and not self.unheard() and not self.delivering)
+                and not self.pending_spoken and not self.spoken_rows and not self.unheard() and not self.delivering)
 
     def input_unsettled(self):
         """Words being said or awaiting recognition, by the adapter's own fact where it has one: a VAD edge or an older
@@ -699,7 +831,7 @@ class _Call:
     def quiet_blockers(self):
         blocked = [name for name, active in (
             ("response_open", self.response_open), ("input_open", self.input_open), ("delivering", self.delivering),
-            ("pending_spoken", bool(self.pending_spoken)), ("unheard", self.unheard())) if active]
+            ("pending_spoken", bool(self.pending_spoken or self.spoken_rows)), ("unheard", self.unheard())) if active]
         if self.session is None:
             blocked.append("connection")
         elif not self.session.renewal_ready:
@@ -716,8 +848,23 @@ class _Call:
     async def finish_spoken(self, item, *, interrupted=False, completed=False):
         caption = self.pending_spoken.pop(item, None)
         if caption is not None:
-            await self.rows.put(dict(speaker="ouroboros", item_id=item, heard=False,
-                played_ms=self.played.get(item, 0), interrupted=interrupted, completed=completed, **caption))
+            self.spoken_rows.append((self.answer_words.get(self.item_answer.get(item), 0), dict(
+                speaker="ouroboros", item_id=item, heard=False, played_ms=self.played.get(item, 0),
+                interrupted=interrupted, completed=completed, **caption)))
+            await self.write_spoken(self.words_closed)
+
+    async def write_spoken(self, closed):
+        """Queue every held answer whose words have closed, in the order they finished, once the first ``closed``
+        utterances have closed; one still waiting holds back no other. Only an owner caption, the end of a converted
+        batch and the connection's end close words; a played receipt never decides it."""
+        self.words_closed = max(self.words_closed, closed)
+        while self.words_closed + 1 in self.words_shut:
+            self.words_closed += 1
+        self.words_shut = {number for number in self.words_shut if number > self.words_closed}
+        ready = [row for need, row in self.spoken_rows if need <= self.words_closed]
+        self.spoken_rows = [(need, row) for need, row in self.spoken_rows if need > self.words_closed]
+        for row in ready:
+            await self.rows.put(row)
 
     async def caption(self, data):
         speaker, item = data["speaker"], data["item_id"]
@@ -736,9 +883,20 @@ class _Call:
                 if item in self.interrupted or self.heard(item):
                     await self.finish_spoken(item, interrupted=item in self.interrupted, completed=item not in self.interrupted)
             else:
-                await self.rows.put(dict(speaker=speaker, text=text, item_id=item, heard=heard,
-                    **({"speaker_label": ", ".join(sorted(self.meeting_speakers))} if heard and self.meeting_speakers else {})))
-            if speaker == "owner":
+                if data["text"]:  # an empty final is a recognition that failed: it closes its words and says none
+                    await self.rows.put(dict(speaker=speaker, text=text, item_id=item, heard=heard,
+                        **({"speaker_label": ", ".join(sorted(self.meeting_speakers))} if heard and self.meeting_speakers else {})))
+                words = self.word_items.get(item)
+                if words is None:  # an item never named: the oldest words still open that no item names, if any
+                    named = set(self.word_items.values())
+                    words = next((number for number in range(self.words_closed + 1, self.words_begun + 1)
+                                  if number not in self.words_shut and number not in named), 0)
+                    if item:
+                        self.word_items[item] = words  # its repeat closes nothing more, nor later words
+                if words > self.words_closed:
+                    self.words_shut.add(words)
+                await self.write_spoken(self.words_closed)
+            if speaker == "owner" and data["text"]:  # words carry the meeting's evidence; an empty final has none
                 self.meeting_audio = False
                 self.meeting_speakers.clear()
 
@@ -762,6 +920,7 @@ class _Call:
                 await self.caption(event.data)
         for item in tuple(self.pending_spoken):
             await self.finish_spoken(item, interrupted=item in self.interrupted)
+        await self.write_spoken(self.words_begun)  # an ending connection waits for no words
         drain = asyncio.create_task(self.rows.join())
         try:
             done, _ = await asyncio.wait((drain, self.writer), return_when=asyncio.FIRST_COMPLETED)
@@ -922,6 +1081,7 @@ class _Call:
                 if event.kind == 'audio' or event.kind == 'caption' and data['speaker'] == 'ouroboros':
                     # Refit must wait for speech to finish; continuation custody is unchanged.
                     self.tool_responses.difference_update(self.active_responses)
+                    self.item_answer.setdefault(data['item_id'], self.answering)
                 if event.kind == "ready":
                     if self.tool_refit.is_set():
                         continue  # a late ready cannot release work to the retiring connection
@@ -963,6 +1123,11 @@ class _Call:
                 elif event.kind == "input_started":
                     self.input_open = True
                     self.spoken_answers = {data["response_id"]} if data.get("response_id") else set()
+                    self.words_begun += 1
+                    if data.get("item_id"):  # the item its transcript will name
+                        self.word_items[data["item_id"]] = self.words_begun
+                    if data.get("response_id"):  # begun already for these words: its spoken rows follow them
+                        self.answer_words[data["response_id"]] = self.words_begun
                     await self.reader_wrote(self.input_frames())
                 elif event.kind == "input_done":
                     self.input_open = False
@@ -978,11 +1143,13 @@ class _Call:
                             refusal = exc
                             continue
                         self.started_responses.add(response)
+                        self.answer_words[response] = self.words_begun
                         for due in settles:
                             if due is self.answer_due or due is self.room_due:
                                 due.answering.add(response)
                         if self.spoken_answers is not None:
                             self.spoken_answers.add(response)
+                    self.answering = response
                     if response not in self.receipts:
                         self.active_responses.add(response)
                     self.response_open = bool(self.active_responses) or self.response_open
@@ -1022,6 +1189,9 @@ class _Call:
                         raise RealtimeSetupError("provider_closed", data.get("detail") or "provider ended the live connection")
                     self.lost_connection(resuming=resumable and self.resume_allowed())
                     return
+            # Every input fact this batch moved is applied: words no longer said or awaited have closed, including a
+            # failed recognition that its adapter reports with no caption.
+            await self.write_spoken(self.words_closed if self.input_unsettled() else self.words_begun)
             if refusal is not None:
                 raise refusal
 

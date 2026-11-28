@@ -164,6 +164,7 @@ def _accept_verification_summary(receipts: list) -> Dict[str, Any]:
         **({"latest_duration_ms": latest.get("duration_ms")} if latest.get("duration_ms") is not None else {}),
         **({"latest_signal": str(latest.get("signal") or "")} if latest.get("signal") else {}),
         **({"latest_resolved_runtime": _accept_cap(str(latest.get("resolved_runtime") or ""), 300)} if latest.get("resolved_runtime") else {}),
+        **({"latest_memory_oom": latest.get("memory_oom")} if isinstance(latest.get("memory_oom"), dict) else {}),
         "latest_expected_match": str(latest.get("expected_match") or ""),
         "latest_summary": _accept_cap(str(latest.get("summary") or ""), 2000),
         # C: aggregate the after-only artifact-lifecycle flag across ALL receipts (a deleted
@@ -345,16 +346,22 @@ def _accept_owner_directives(ctx: Any, drive_root: Any, task_id: str) -> List[Di
     def add(source: str, content: Any, msg_id: str = "", origin: Any = None, reply_to: Any = None,
             exact: Any = ()) -> None:
         text = _owner_content_projection(content)
-        if not text.strip():
+        if not text.strip() and not dict(exact).get("attachments"):
             return
         # One source is one row: an identified row repeats only a row of one of its ids (a mailbox msg_id, a chat
         # message's room and client id), never another message in the same words; a row with no id repeats words.
         client = str((origin or {}).get("client_message_id") or "")
-        ids = {("msg", str(msg_id))} if msg_id else set()
-        ids |= {("client", str((origin or {}).get("chat_id") or ""), client)} if client else set()
+        digest = (origin or {}).get("row_sha256")
+        ids = {("row", digest)} if digest else set()
+        if msg_id and not digest:
+            ids.add(("msg", str(msg_id)))
+        if client and not digest:
+            ids.add(("client", str((origin or {}).get("chat_id") or ""), client))
         if ids & seen_ids or (not ids and text in seen_texts):
             return
         seen_ids.update(ids)
+        if digest and msg_id:
+            seen_ids.add(("msg", str(msg_id)))  # the exact mailbox may also be read by its delivery id
         seen_texts.add(text)
         row = {"source": source, "content": text}
         if msg_id:
@@ -370,17 +377,28 @@ def _accept_owner_directives(ctx: Any, drive_root: Any, task_id: str) -> List[Di
 
     recorded = getattr(ctx, "_owner_directives", None)
     if isinstance(recorded, list):
+        from ouroboros.safety_evidence import trusted_mail_kind
         for item in recorded:
             if isinstance(item, dict):
+                facts = {key: item[key] for key in ("words", "ts", "received") if key in item}
+                if item.get("source") in {"initial_user", "origin_message"} and item.get("carried"):
+                    facts["carried"] = True
+                if item.get("attachments"):
+                    from ouroboros.chat_uploads import stored_refs
+                    facts["attachments"] = stored_refs(item["attachments"])
+                mail_kind = trusted_mail_kind(item.get("mail_kind"), source=item.get("source"))
                 add(
                     str(item.get("source") or "task_local"),
                     item.get("content"),
                     str(item.get("msg_id") or ""),
-                    {key: item.get(key) for key in ("source_task_id", "relayed_from_task_id", "quiz_id",
-                                                    "client_message_id", "chat_id",
-                                                    # a schedule's text keeps its schedule, field and supplier
-                                                    "schedule_id", "field", "supplier", "supplier_task_id", "supplied_at")},
-                    item.get("reply_to"), {key: item[key] for key in ("words",) if key in item},
+                    {**{key: item.get(key) for key in ("source_task_id", "relayed_from_task_id", "quiz_id",
+                                                       "client_message_id", "chat_id", "row_sha256", "relay_source_root",
+                                                       # a confirmed place row keeps its provider identity
+                                                       "conversation_id", "message_id",
+                                                       # a schedule's text keeps its schedule, field and supplier
+                                                       "schedule_id", "field", "supplier", "supplier_task_id", "supplied_at")},
+                     **({"mail_kind": mail_kind} if mail_kind else {})},
+                    item.get("reply_to"), facts,
                 )
 
     messages = getattr(ctx, "messages", None)
@@ -404,11 +422,18 @@ def _accept_owner_directives(ctx: Any, drive_root: Any, task_id: str) -> List[Di
 
     if drive_root is not None and task_id:
         try:
-            from ouroboros.owner_mailbox import KIND_OWNER_TEXT, drain_owner_entries
+            from ouroboros.owner_mailbox import KIND_CARD_INPUT, KIND_OWNER_TEXT, drain_owner_entries
+            from ouroboros.owner_words import mailbox_owner_input
+            from ouroboros.safety_evidence import mailbox_mail_kind
 
             for entry in drain_owner_entries(pathlib.Path(drive_root), task_id, seen_ids=set()):
-                if str(entry.get("kind") or KIND_OWNER_TEXT) == KIND_OWNER_TEXT:
-                    add("owner_mailbox", entry.get("text"), str(entry.get("msg_id") or ""))
+                if (entry.get("kind") or KIND_OWNER_TEXT) in (KIND_OWNER_TEXT, KIND_CARD_INPUT):
+                    item = mailbox_owner_input(drive_root, entry)
+                    mail_kind = mailbox_mail_kind(entry, item)
+                    add(item["source"], item["content"], str(entry.get("msg_id") or ""),
+                        {**{key: item.get(key) for key in ("source_task_id", "quiz_id")},
+                         **({"mail_kind": mail_kind} if mail_kind else {})},
+                        item.get("reply_to"))
         except Exception:
             log.debug("Failed to collect owner mailbox for the owner corpus", exc_info=True)
     return rows

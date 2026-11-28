@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 import ouroboros.capability_evidence as ce
+from tests._ollama import install_http as install_http
 
 
 def test_route_fingerprint_stable_and_route_sensitive():
@@ -77,12 +78,19 @@ def test_local_health_confirmed(tmp_path, monkeypatch):
     assert ev.window_tokens == 256_000
 
 
+def _age_probes(root):  # every stored probe record dated past the confirmed TTL
+    data = ce._read(root)
+    data["probes"] = {fp: {**row, "ts": "2000-01-01T00:00:00+00:00"} for fp, row in data["probes"].items()}
+    ce._save(root, data)
+
+
 def test_provider_outage_keeps_prior_confirmed(tmp_path, monkeypatch):
     """A transient provider outage must NEVER erase a prior CONFIRMED record
-    (module invariant) — it is kept, surfaced as stale (v6.33.0 P4)."""
+    (module invariant) — it is kept, surfaced as stale once past its TTL (v6.33.0 P4)."""
     monkeypatch.setattr(ce, "_provider_metadata_window", lambda *a, **k: (1_000_000, ce.utc_now_iso()))
     ev1 = ce.probe(tmp_path, provider="openrouter", model="x/y", allow_fetch=True)
     assert ev1.status == ce.STATUS_CONFIRMED and ev1.window_tokens == 1_000_000
+    _age_probes(tmp_path)
     # Provider now unreachable: metadata 0 + a transport failure.
     monkeypatch.setattr(ce, "_provider_metadata_window", lambda *a, **k: (0, ce.utc_now_iso()))
     monkeypatch.setattr(ce, "_metadata_fetch_transport_failed", lambda *a, **k: True)
@@ -202,18 +210,24 @@ def test_provider_metadata_window_routes_openai_compatible(monkeypatch):
     assert ce._provider_metadata_window("gigachat", "GigaChat", "", allow_fetch=True) == (0, "")
 
 
-def test_probe_threads_api_key_through_metadata(tmp_path, monkeypatch):
-    """Onboarding's unsaved API key reaches metadata discovery."""
+def test_probe_threads_api_key_through_metadata(tmp_path, monkeypatch, install_http):
+    """Onboarding's unsaved API key reaches metadata discovery: the private server's program check (a synthetic
+    gateway that names none) and then its listing."""
+    from tests._ollama import GatewayHTTP
+
     seen = {}
 
     def metadata(model, base_url, allow_fetch, api_key=None, provider=""):
         seen["key"] = api_key
         return 0
 
+    gateway = install_http(GatewayHTTP())
     monkeypatch.setattr(ce, "_openai_compatible_metadata_window", metadata)
     ce.probe(tmp_path, provider="openai-compatible", model="m", base_url="http://x/v1",
              allow_fetch=True, force=True, api_key="THEKEY")
     assert seen["key"] == "THEKEY"
+    assert gateway.requests and {request.headers.get("authorization") for request in gateway.requests} == {
+        "Bearer THEKEY"} and gateway.chats == []
 
 
 def test_active_main_route_sets_cloudru_base_url():
@@ -801,8 +815,9 @@ def test_freshness_is_an_explicit_axis_of_the_owned_predicate(tmp_path, monkeypa
     fresh = ce.probe(tmp_path, provider="openrouter", model="x/y", allow_fetch=True)
     assert fresh.stale is False
     assert ce.is_known(fresh, require_fresh=True) is True
+    _age_probes(tmp_path)
 
-    # Provider now unreachable: the prior record is KEPT (module invariant) but stale.
+    # Provider now unreachable: the prior record past its TTL is KEPT (module invariant) but stale.
     monkeypatch.setattr(ce, "_provider_metadata_window", lambda *a, **k: (0, ce.utc_now_iso()))
     monkeypatch.setattr(ce, "_metadata_fetch_transport_failed", lambda *a, **k: True)
     stale = ce.probe(tmp_path, provider="openrouter", model="x/y", allow_fetch=True, force=True)

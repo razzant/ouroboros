@@ -442,6 +442,7 @@ def test_project_call_names_and_reveals_its_room_across_navigation(subscription_
         page.locator('.nav-project-row[data-project-id="voice-room"]').click()
     room = "#panel-pchat-voice-room"
     start_call(page, room)
+    retained = page.locator(room).element_handle()
     assert posts[-1]["chat_id"] == 71
     page.locator('[data-nav-page="settings"]').click()
     mark = page.locator(".call-mark")
@@ -463,7 +464,10 @@ def test_project_call_names_and_reveals_its_room_across_navigation(subscription_
     page.locator('[data-nav-page="settings"]').click()
     mark.locator(".call-mark-end").click()
     assert_ended(page)
-    expect(page.locator(room)).to_have_count(0)
+    # DESIGN.md:3353–3356: a visited room "stays whole and quiet for its return" until teardown or deletion.
+    expect(page.locator(room)).to_have_count(1)
+    expect(page.locator(room)).to_be_hidden()
+    assert retained.evaluate("el => el.isConnected"), "ending the call keeps the same visited room"
     expect(mark).to_be_hidden()
     assert not subscription_ui["errors"]
 
@@ -484,15 +488,18 @@ def test_composer_inserted_text_restores_send(subscription_ui, monkeypatch, widt
 
 
 def open_calls_settings(page):
-    """The Calls skill's own page in Settings: the form it registered (settings_extension_forms.js)."""
+    """The Calls skill's own page, in Extensions over Skills: the form it registered (settings_extension_forms.js)."""
     page.wait_for_function("() => Boolean(window.__ouroSettings)")
     assert page.evaluate("() => window.__ouroSettings.open('skill/live_conversation')") is not False
 
 
 def navigate(page, name):
     target = page.locator(f'[data-nav-page="{name}"]')
-    if page.viewport_size['width'] < 980 and not page.locator('body').evaluate("node => node.classList.contains('nav-drawer-open')"):
-        page.locator('[data-mobile-nav-toggle]:visible').first.click()
+    if page.locator('html').get_attribute('data-layout') == 'stack' and not page.locator('body').evaluate("node => node.classList.contains('nav-drawer-open')"):
+        toggle = page.locator('[data-mobile-nav-toggle]:visible').first
+        while not toggle.count():
+            page.locator('.page.active .app-page-header .shell-back:visible').first.click()
+        toggle.click()
     target.click()
 
 
@@ -503,9 +510,8 @@ def test_catalog_settings_save_and_client_devices(subscription_ui, monkeypatch, 
     open_calls_settings(page)
     form = page.locator('[data-extension-settings-form][data-skill="live_conversation"]')
     catalogs = subscription_ui['call_config']['catalogs']
-    expect(page.locator('#page-settings')).to_contain_text(
-        'The call skills are on by default. To talk, turn on Calls (beta), choose an engine and add its API key in '
-        'Settings → Accounts and keys, under the keys the skills request. Gemini and OpenAI do not serve Russia or Belarus.')
+    setup_help = page.locator('#extension-settings-sections .settings-extension-components > .settings-section-copy')
+    expect(setup_help).to_contain_text('Russia or Belarus')  # General disclosure, independent of the selected engine's help.
     by_id = {catalog['id']: catalog for catalog in catalogs}
     expect(form.locator('[name="provider"] option')).to_have_count(len(catalogs))
     assert form.locator('[name="provider"] option').evaluate_all('(nodes) => nodes.map(n => n.value)') == list(by_id)
@@ -549,7 +555,8 @@ def test_catalog_settings_save_and_client_devices(subscription_ui, monkeypatch, 
         f"Default ({grok_model['thinking_default'] or grok_model['thinking_levels'][0]})")
     expect(form).not_to_contain_text('Google does not offer Gemini Live in Russia or Belarus.')
     form.locator('[name="provider"]').select_option('openai_realtime:openai')
-    expect(form.locator('[data-call-memory]')).to_contain_text('not yet measured')
+    openai = by_id['openai_realtime:openai']  # its window is measured now (516830f85): the panel reads the catalogue's own facts
+    assert_catalog_model(openai, next(model for model in openai['models'] if model['default']))
     form.locator('[name="instructions"]').fill('Speak briefly in this synthetic call.')
     form.locator('[data-call-device="mic"]').select_option('test-mic')
     form.locator('[data-call-processing="echoCancellation"]').uncheck()
@@ -586,11 +593,13 @@ def test_catalog_settings_save_and_client_devices(subscription_ui, monkeypatch, 
     page.wait_for_function('__settingsSignals.length === 1')
     assert subscription_ui['call_saves'][-1]['instructions'] == 'Speak briefly in this synthetic call.'
     assert not any('device' in key or key == 'echoCancellation' for key in subscription_ui['call_saves'][-1])
-    # A device option changed, then Back, then another skill's form drawn (its signal), then Calls again: the form is
-    # drawn anew and the skill binds it again, so its device controls and its autosave still work.
+    # Back returns to Main, retaining Extensions. Choosing another page explicitly removes the old form;
+    # another skill's mount signal and a fresh Calls form must still bind the device controls and autosave once.
     form.locator('[data-call-processing="echoCancellation"]').check()
-    page.locator('#page-settings [data-settings-page="skill/live_conversation"] [data-settings-back]').click()
-    expect(page.locator('#page-settings [data-settings-page="skill/live_conversation"]')).to_have_count(0)
+    page.locator('#page-skills .app-page-header [data-shell-back]').click()
+    expect(page.locator('#page-chat')).to_be_visible()
+    page.evaluate("window.__ouroSettings.open('tools', {map: true})")
+    expect(page.locator('#page-skills [data-settings-page="skill/live_conversation"]')).to_have_count(0)
     page.evaluate("window.dispatchEvent(new CustomEvent('ouro:extension-settings-mounted'))")
     open_calls_settings(page)
     expect(form.locator('[data-call-device="mic"]')).to_have_count(1)
@@ -605,6 +614,83 @@ def test_catalog_settings_save_and_client_devices(subscription_ui, monkeypatch, 
     navigate(page, 'chat')
     assert page.locator("[data-call-entry='talk']").count() == 0
     assert not subscription_ui['errors']
+
+
+def test_leaving_calls_settings_stops_the_preview_and_keeps_the_draft(subscription_ui, monkeypatch):
+    from playwright.sync_api import expect
+
+    # open_call_ui supplies synthetic tracks and a local config route; no hardware or call is opened.
+    page, calls = open_call_ui(subscription_ui, monkeypatch, width=1360, scheme='light')
+    rail = page.locator('#page-skills [data-extensions-open="tools"]')
+    form = page.locator('[data-extension-settings-form][data-skill="live_conversation"]')
+    words = form.locator('[name="instructions"]')
+    subscription_ui['call_read_error'] = True
+    open_calls_settings(page)
+    expect(words).to_be_disabled()
+    expect(form.locator('button[type="submit"]')).to_be_disabled()
+    rail.click()
+    expect(form).to_have_count(0)
+    subscription_ui['call_read_error'] = False
+    open_calls_settings(page)
+    expect(form.locator('[data-call-device="mic"]')).to_be_visible()
+    subscription_ui['call_save_error'] = True
+    words.fill('Keep this draft when I change pages.')
+    form.locator('[name="provider"]').focus()
+    expect(form.locator('[data-extension-settings-status]')).to_contain_text('Synthetic save failed')
+    form.locator('[data-call-test="mic"]').click()
+    expect(form.locator('[data-call-meter]')).to_be_visible()
+    track = page.evaluate_handle('() => window.__callFixture.tracks.at(-1)')
+    assert track.evaluate('t => t.readyState') == 'live'
+    rail.click()
+    expect(form).to_have_count(0, timeout=3000)
+    assert track.evaluate('t => t.readyState') == 'ended', 'leaving the level releases its own preview now'
+    open_calls_settings(page)
+    expect(words).to_have_value('Keep this draft when I change pages.')
+    expect(form.locator('[data-call-meter]')).to_be_hidden()
+    assert calls == []
+    page.close()
+
+
+@pytest.mark.parametrize('start_width,end_width', [(390, 1087), (1440, 390)])
+def test_retained_calls_form_keeps_autosave_and_devices_after_another_skill_mount(subscription_ui, monkeypatch, start_width, end_width):
+    from playwright.sync_api import expect
+    from tests.settings_browser_helpers import settings_page
+    from tests.settings_section_helpers import header_back
+
+    page, _ = open_call_ui(subscription_ui, monkeypatch, width=start_width, scheme='light')
+    open_calls_settings(page)
+    form = page.locator('[data-extension-settings-form][data-skill="live_conversation"]')
+    expect(form.locator('[data-call-device="mic"]')).to_have_count(1)
+    # A failed autosave keeps the existing typed words. It does not turn Calls into an explicit-Save form.
+    subscription_ui['call_save_error'] = True
+    form.locator('[name="instructions"]').fill('Keep these words for my return.')
+    form.locator('[name="provider"]').focus()
+    expect(form.locator('[data-extension-settings-status]')).to_contain_text('Synthetic save failed')
+    page.evaluate("window.__retainedCalls = document.querySelector('[data-extension-settings-form][data-skill=\"live_conversation\"]')")
+    page.evaluate("window.__ouroSettings.open('accounts')")
+    settings_page(page, 'accounts').wait_for(state='visible')
+    page.evaluate("window.__ouroSettings.open('skill/without_settings')")
+    expect(settings_page(page, 'skill/without_settings')).to_contain_text('No extension settings registered.')
+    assert page.evaluate('!window.__retainedCalls.isConnected')
+    page.set_viewport_size({'width': end_width, 'height': 844})
+    page.locator('#page-skills [data-extensions-rail]').wait_for(state='visible' if end_width == 1087 else 'hidden')
+    header_back(page).click()
+    settings_page(page, 'accounts').wait_for(state='visible')
+    header_back(page).click()
+    expect(form).to_be_visible()
+    assert form.evaluate('node => node === window.__retainedCalls'), 'Back retains the actual enhanced form'
+    expect(form.locator('[name="instructions"]')).to_have_value('Keep these words for my return.')
+    expect(form.locator('[data-call-device="mic"]')).to_have_count(1)
+    subscription_ui['call_save_error'] = False
+    saves = len(subscription_ui['call_saves'])
+    form.locator('[name="instructions"]').fill('Save once after the return.')
+    form.locator('[name="provider"]').focus()
+    expect(form.locator('[data-extension-settings-status]')).to_contain_text('Saved')
+    assert len(subscription_ui['call_saves']) == saves + 1
+    assert subscription_ui['call_saves'][-1]['instructions'] == 'Save once after the return.'
+    assert page.url.startswith(subscription_ui['url'])
+    assert not subscription_ui['errors']
+    page.close()
 
 
 @pytest.mark.parametrize('provider', ['gemini_live:gemini', 'grok_realtime:grok'])
@@ -680,3 +766,82 @@ def test_settings_device_change_reaches_live_call_without_stealing_its_capture(s
     form.locator('button[type="submit"]').click()
     assert_ended(page)
     assert not subscription_ui['errors']
+
+
+
+def seed_refused_call(root):
+    """A room after a call its context could not fit (path 1, memory not measured), stored as the host stores it: the
+    call's opening row and the one System line the refusal leaves, its notice built by the real producer."""
+    from ouroboros import dialogue_store
+    from ouroboros.chat_chain import row_address
+    from ouroboros.realtime_setup import capacity_notice
+    from supervisor.message_ingress import _chat_record
+
+    call, task = "c" * 32, "t-refused"
+    said = capacity_notice("Grok · xAI", {"basis": "estimator", "source": "the engine's catalogue",
+                                          "observed": "2026-11-26"}, stage="task_preparation", need=93_857,
+                           measured=False, reserve=12_000, window=80_000, model="grok-voice-3.0",
+                           parts=(("marks", 37_935), ("constitution", 12_061), ("identity", 11_622)))
+    _root, opening = _chat_record("in", 1, 0, "The owner opened this call. Engine: Grok · xAI, grok-voice-3.0; no screen vision.",
+                                  ts="2026-11-26T09:00:00+00:00", client_message_id=f"call:{call}:open", task_id=task,
+                                  drive_root=root, message_meta={"role": "system", "system_type": "call_open",
+                                                                 "host_fact": {"kind": "call_open", "call_id": call}})
+    dialogue_store.append(root, "chat", opening)
+    _root, refusal = _chat_record("out", 1, 0, said["text"], ts="2026-11-26T09:00:05+00:00", task_id=task,
+                                  drive_root=root, message_meta={"role": "system", "system_type": "", **said,
+                                                                 "reply_to": {"address": row_address(opening)}})
+    dialogue_store.append(root, "chat", refusal)
+    return said
+
+
+@pytest.mark.parametrize("width", [282, 581, 1280])
+def test_a_call_that_could_not_start_shows_one_line_whose_details_open(subscription_ui, monkeypatch, tmp_path, width):
+    """The room after a refused call reads as one System line, the folded call card, and the refusal's Details (stage,
+    window, reserve, parts) open from that card: its own row, which carries them, is folded out of sight. The card's
+    head is the refusal's phrase alone, in the body's weight (owner 27.10: one short system line with the reason);
+    the next step reads under it, then Details, whose every line a reader scrolled to the end sees above the composer
+    at the owner's working widths."""
+    from playwright.sync_api import expect
+    from ouroboros.host_notice import STEPS
+    from tests._room_browser_shared import serve_chat_history
+
+    root = tmp_path / "data"
+    (root / "state").mkdir(parents=True)
+    said = seed_refused_call(root)
+    page, _ = open_call_ui(subscription_ui, monkeypatch, width=width, scheme="light", engine="grok")
+    # The history endpoint answers for the data profile this document proves, as the host does.
+    serve_chat_history(page, root, page.evaluate(
+        "document.querySelector('meta[name=\"ouroboros-chat-preview-scope\"]')?.content || ''"))
+    page.reload()
+    card = page.locator("#page-chat .call-card")
+    expect(card).to_have_count(1)
+    expect(card).to_have_attribute("data-call-card", "silent")
+    title, step = card.locator(".call-card-title"), card.locator(".call-card-step")
+    expect(title).to_have_text(said["text"])
+    expect(step).to_have_text(STEPS["open_calls"])
+    weights = page.evaluate("""() => [document.querySelector('#page-chat .call-card-title'), document.body]
+        .map(node => Number(getComputedStyle(node).fontWeight))""")
+    assert weights[0] == weights[1], weights
+    below = lambda upper, lower: lower.bounding_box()["y"] >= upper.bounding_box()["y"] + upper.bounding_box()["height"] - 1
+    assert below(title, step) and below(step, card.locator("details.ui-disclosure summary"))
+    expect(page.locator("#page-chat .chat-bubble.system:visible")).to_have_count(0)
+    browser.capture(page, f"refused-call-folded-{width}")
+    details = card.locator("details.ui-disclosure")
+    expect(details).to_have_count(1)
+    expect(details.locator("pre")).to_be_hidden()
+    details.locator("summary").click()
+    shown = details.locator("pre")
+    expect(shown).to_be_visible()
+    for fact in ("80,000", "12,000", "marks 37,935", "at least 93,857", "grok-voice-3.0"):
+        expect(shown).to_contain_text(fact)
+    voice.no_page_scroll(page)
+    page.evaluate("() => { const feed = document.querySelector('#chat-messages'); feed.scrollTop = feed.scrollHeight; }")
+    hidden = page.evaluate("""() => {  // the Details' last line, at its left and right, is the topmost element there
+        const pre = document.querySelector('#page-chat .call-card details.ui-disclosure pre');
+        const box = pre.getBoundingClientRect(), y = box.bottom - 6;
+        return [box.left + 8, box.right - 8].filter(x => !pre.contains(document.elementFromPoint(x, y)))
+            .map(x => [x, y, document.elementFromPoint(x, y)?.className || 'outside the window']);
+    }""")
+    assert not hidden, hidden
+    browser.capture(page, f"refused-call-details-{width}")
+    assert not subscription_ui["errors"].unexpected(), subscription_ui["errors"].report()

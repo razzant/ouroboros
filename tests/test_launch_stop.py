@@ -954,12 +954,12 @@ def test_a_kept_service_is_listed_after_its_task_and_one_reasoned_stop_ends_only
     from ouroboros.tools.services import stop_task_services
 
     registry = _registry(tmp_path, monkeypatch, task_id="producer")
-    _start(registry, scripts, tmp_path / "kept.port", "preview", keep_alive=True)
+    started = _start(registry, scripts, tmp_path / "kept.port", "preview", keep_alive=True)
     _start(registry, scripts, tmp_path / "other.port", "sidecar", keep_alive=True)
     _start(registry, scripts, tmp_path / "plain.port", "plain")
     servers = {name: _server(tmp_path / f"{name}.port") for name in ("kept", "other", "plain")}
     drive = tmp_path / "data"
-    log = drive / "services" / "producer" / "preview.log"
+    log = Path(started["log_path"])
     with log.open("a", encoding="utf-8") as handle:
         handle.write("  Local:   http://127.0.0.1:4173/?token=secret\n")
     try:
@@ -1039,8 +1039,11 @@ def test_a_root_task_stops_only_a_finished_producers_kept_service_and_a_delegate
         assert "SERVICE_STOP_BLOCKED" in refused and _answers(port), refused
         monkeypatch.setattr(services, "active_tool_profile", real_profile)
 
-        unreasoned = registry.execute("stop_service", {"service_id": launch_id})
+        unreasoned_result = registry.execute_result("stop_service", {"service_id": launch_id})
+        unreasoned = unreasoned_result.text
         assert "SERVICE_STOP_REFUSED" in unreasoned and "a reason is required" in unreasoned and _answers(port)
+        # The typed refusal the classifier's native row pairs with (TOOL_ARG_ERROR:SERVICE_STOP_REFUSED).
+        assert (unreasoned_result.status, unreasoned_result.code) == ("error", "TOOL_ARG_ERROR"), unreasoned_result
 
         _queue_view(drive)
         unknown = _payload(registry.execute("stop_service", {"service_id": launch_id, "reason": "cleanup"}))
@@ -1059,8 +1062,10 @@ def test_a_root_task_stops_only_a_finished_producers_kept_service_and_a_delegate
         assert _kept_view(drive)["services"][0]["state"] == "running"
 
         _queue_view(drive)
-        too_long = registry.execute("stop_service", {"service_id": launch_id, "reason": "x" * 1001})
+        too_long_result = registry.execute_result("stop_service", {"service_id": launch_id, "reason": "x" * 1001})
+        too_long = too_long_result.text
         assert "SERVICE_STOP_REFUSED" in too_long and "longer than 1000 characters" in too_long and _answers(port)
+        assert (too_long_result.status, too_long_result.code) == ("error", "TOOL_ARG_ERROR"), too_long_result
         done = registry.execute("stop_service", {"service_id": launch_id, "reason": "integrated; preview not needed"})
         receipt = _payload(done)
         assert receipt["outcome"] == "stopped" and receipt["actor"] == "agent:integrator", receipt
@@ -1128,11 +1133,10 @@ def _start_late_writer(registry, scripts, tmp_path):
 def test_a_kept_services_output_written_after_its_task_ended_is_captured_into_that_task_by_the_owners_stop(
         tmp_path, monkeypatch, scripts):
     """The declared output exists only after the task ended. The owner's stop captures it as that task's own stop
-    would, into ITS store (never the stopper's), names who stopped it and why, and ordinary retention then archives
-    the log under that task while the output stays addressable."""
+    would, into ITS store (never the stopper's), names who stopped it and why, and ordinary retention then keeps the
+    log under that task, as its private copy, while the output stays addressable."""
     from ouroboros.artifacts import registered_task_artifact
     from ouroboros.launch_custody import stop_kept_service
-    from ouroboros.observability import read_blob_ref
     from ouroboros.tools.kept_service_outputs import declaration_path
     from ouroboros.tools.services import prune_service_logs, stop_task_services
 
@@ -1173,7 +1177,8 @@ def test_a_kept_services_output_written_after_its_task_ended_is_captured_into_th
         events = [json.loads(line) for line in (drive / "logs" / "events.jsonl").read_text(encoding="utf-8").splitlines()]
         (pruned,) = [row for row in events if row.get("type") == "service_log_pruned"]
         assert (pruned["task_id"], pruned["name"]) == ("producer", "reporter")
-        assert "(report.txt written)" in read_blob_ref(drive, pruned["full_log_ref"], expected_kind="txt")
+        private = drive / "observability" / "service_logs" / f"{pruned['private_log']['sha256']}.log"
+        assert b"(report.txt written)" in private.read_bytes() and "full_log_ref" not in pruned
         assert Path(registered_task_artifact(drive, "producer", "report.txt")["path"]).read_bytes() == payload
     finally:
         registry._ctx.task_id = "producer"

@@ -269,7 +269,7 @@ test('each item keeps its own outcome and reason, in the server’s order; a los
     const html = trayHtml(free('done', { run: run({ selected: 6 }) }), { ...read(), outcomes });
     assert.match(html, /<summary[^>]*>Each item \(4\)<\/summary>/);
     assert.match(html, /data-outcome="failed"[\s\S]*Work folder · Could not be deleted\./);
-    assert.match(html, /data-outcome="kept"[\s\S]*Working copy · Kept: changed after the check\./);
+    assert.match(html, /data-outcome="kept"[\s\S]*Worktree · Kept: changed after the check\./);
     assert.match(html, /data-outcome="not_started"[\s\S]*Temporary environment · Not started: left as it was\./);
     assert.match(html, /data-outcome="deleting"[\s\S]*Moved aside; still being deleted\./);
     assert.match(html, /data-outcome="stuck"[\s\S]*Not deleted yet; the app retries at its next maintenance run\./);
@@ -295,7 +295,7 @@ test('what the pool leaves out is named by reason, item by item, and the saved g
     assert.match(html, /Kept ·[\s\S]*2 unique work not verified saved · 1 still in use/);
     const reasons = trayHtml(free('ready', { pool: pool({ excluded: [{ reason: 'unproven_excluded_inputs', count: 1 }, { reason: 'never_seen_before', count: 2 }] }) }), read());
     assert.match(reasons, /1 files only a patch rule calls disposable · 2 for another reason/, 'a reason this client lacks words for is still counted');
-    assert.match(html, /data-free-excluded="capture_unproven"[\s\S]*Working copy · unique work not verified saved/);
+    assert.match(html, /data-free-excluded="capture_unproven"[\s\S]*Worktree · unique work not verified saved/);
     assert.match(html, /data-free-excluded="unreadable_record"[\s\S]*Other item · their task record could not be read[\s\S]*\/data\/state\/headless_tasks\/z\.json/);
     assert.doesNotMatch(html.split('data-free-excluded')[1], /size unknown/, 'an item the pool leaves out is not sized, which says nothing');
     assert.match(html, /Saved work in/);
@@ -368,7 +368,7 @@ test('names from the server are escaped text; titles and accessible names are fi
 
 // Revision 4 of the backend contract (sections 2 and 3): every typed reason a page, a pool or a run's kept rows can carry.
 const CONTRACT_REASONS = ['results_pending', 'in_use', 'busy', 'unreadable_record', 'restart', 'other', 'capture_unproven', 'retained_evidence',
-    'undeclared_environment', 'owner_keep', 'changed', 'unproven_excluded_inputs', 'advanced_group'];
+    'undeclared_environment', 'owner_keep', 'changed', 'unproven_excluded_inputs', 'advanced_group', 'payload_offer'];
 
 test('every reason the server can send has its own words; none falls through to "another reason"', () => {
     for (const reason of CONTRACT_REASONS.filter((name) => name !== 'other')) {
@@ -386,7 +386,8 @@ const CONTRACT_CAUSES = ['child_result_unadopted', 'child_refs_pending', 'call_i
     'inputs_uncustodied', 'unread_mailbox_uncustodied', 'verification_receipts_uncustodied', 'raw_evidence_uncustodied',
     'artifact_source_missing', 'canonical_changed', 'drive_occupant_changed', 'canonical_not_settled', 'post_work_open',
     'artifacts_not_terminal', 'child_drive_mismatch', 'task_live', 'liveness_unknown', 'owner_processes_live', 'owner_not_terminal',
-    'task_not_terminal', 'parent_not_terminal', 'not_proven_over', 'custody_held', 'owner_paused', 'review_custody_active',
+    'task_not_terminal', 'parent_not_terminal', 'parent_decision_pending', 'parent_unreadable', 'not_proven_over',
+    'custody_held', 'owner_paused', 'review_custody_active',
     'seat_checking', 'operation_live', 'review_environment_held', 'custody_busy', 'mailbox_busy', 'store_busy', 'record_busy',
     'task_result_unreadable', 'unread_mailbox_unreadable', 'record_unreadable', 'review_state_unreadable', 'marker_unreadable',
     'capture_unproven', 'capture_incomplete', 'retained_process_environment', 'undeclared_environment', 'producer_retained',
@@ -408,6 +409,14 @@ test('every exact cause reads its own words from the one map, the same in the Fr
     const tray = resultSentences(free('done', { run: run({ kept: [{ reason: 'in_use', count: 1, causes: [{ cause: 'some_new_hold', count: 1 }] }] }) })).rest.join(' ');
     assert.match(tray, /1 was kept: 1 still in use \(some_new_hold\)\./);
     assert.equal(holdsPhrase({ holds: [{ class: 'some_new_hold', count: 1 }] }, NOW), 'holding 1: 1 some new hold');
+});
+
+test('a saved state the queue holds is said true whether a work may load it or the queue could not be read', () => {
+    // saved_state_retirement holds as lent_to_receiver both a state a queued or running work may load and every state
+    // of a work while the published queue is missing, stale or unreadable.
+    const said = holdsPhrase({ holds: [{ class: 'lent_to_receiver', count: 2 }] }, NOW);
+    assert.match(said, /^holding 2: 2 a queued or running work may still load it/);
+    assert.match(said, /or the queue could not be read$/);
 });
 
 test('saved-group items the pool leaves out are counted by the saved groups, not under what cannot go', () => {
@@ -502,7 +511,7 @@ test('a plan holding only copies by hand is still a review, and an item left out
         copy('x'), entry('y', { reason: 'in_use', availability: 'none', bytes: null }), entry('z', { reason: 'advanced_group', availability: 'saved_group', kind: 'other', bytes: null }) ] };
     const html = trayHtml(free('ready', { pool: pool({ manual: { count: 1, bytes: 2 * GB, bytes_complete: true }, excluded: [
         { reason: 'capture_unproven', count: 1, manual_count: 1 }, { reason: 'in_use', count: 1 }, { reason: 'advanced_group', count: 1 }] }) }), { ...read(), excluded: listed });
-    assert.match(html, /data-free-excluded="capture_unproven" data-availability="manual_discard"[\s\S]*Working copy · unique work not verified saved · can be discarded by hand/);
+    assert.match(html, /data-free-excluded="capture_unproven" data-availability="manual_discard"[\s\S]*Worktree · unique work not verified saved · can be discarded by hand/);
     assert.doesNotMatch(html.match(/data-free-excluded="in_use"[\s\S]*?<\/li>/)[0], /discarded by hand/);
     assert.doesNotMatch(html.match(/data-free-excluded="advanced_group"[\s\S]*?<\/li>/)[0], /discarded by hand/);
     assert.match(html, /Kept · 1 still in use</);
@@ -525,7 +534,7 @@ test('the copies screen lists every copy unchosen, with what it would lose said 
     assert.doesNotMatch(html, /Choose all/, 'there is no select-all on this screen');
     assert.match(html, /Nothing selected/);
     assert.doesNotMatch(html, /btn-danger|data-free-manual-go|data-free-go|data-free-saved-go/);
-    assert.match(html, /Task m0[\s\S]*2\.0 GB[\s\S]*Working copy · the whole folder goes[\s\S]*\/data\/state\/headless_tasks\/m0[\s\S]*3 files not verified saved · 4\.2 MB\./);
+    assert.match(html, /Task m0[\s\S]*2\.0 GB[\s\S]*Worktree · the whole folder goes[\s\S]*\/data\/state\/headless_tasks\/m0[\s\S]*3 files not verified saved · 4\.2 MB\./);
     assert.match(html, /Show the 3 files[\s\S]*notes\/draft\.md[\s\S]*3\.0 MB[\s\S]*\.cache\/x\.bin/);
     assert.match(html, /Task m1[\s\S]*size unknown[\s\S]*61 files not verified saved · 9\.0 MB\./);
     assert.match(html, /Show the 50 largest of 61 files[\s\S]*11 more are not listed\./, 'the sample is disclosed as a sample');
@@ -660,10 +669,10 @@ test('a manual run reports in the existing outcome words; a copy whose work coul
         copy('a', { outcome: 'removed', reason: null }), copy('b', { outcome: 'kept', reason: 'capture_unproven' }), copy('c', { outcome: 'kept', reason: 'changed' }),
         copy('d', { outcome: 'kept', reason: 'in_use' }), copy('e', { outcome: 'failed', reason: null }) ] };
     const html = trayHtml(free('done', { run: run({ selected: 5, removed: 1 }) }), { ...read(), outcomes });
-    assert.match(html, /data-outcome="removed"[\s\S]*Working copy · Removed\./);
-    assert.match(html, /data-outcome="kept"[\s\S]*Working copy · Kept: its work could not be saved first, so nothing was removed\./);
-    assert.match(html, /Working copy · Kept: changed after the check\./);
-    assert.match(html, /Working copy · Kept: still in use\./);
+    assert.match(html, /data-outcome="removed"[\s\S]*Worktree · Removed\./);
+    assert.match(html, /data-outcome="kept"[\s\S]*Worktree · Kept: its work could not be saved first, so nothing was removed\./);
+    assert.match(html, /Worktree · Kept: changed after the check\./);
+    assert.match(html, /Worktree · Kept: still in use\./);
     assert.match(html, /data-outcome="failed"[\s\S]*Could not be deleted\./);
     // The pool's own kept item keeps the pool's words.
     const pooled = trayHtml(free('done', { run: run() }), { ...read(), outcomes: { ...outcomes, items: [entry('p', { outcome: 'kept', reason: 'capture_unproven', availability: 'none' })] } });

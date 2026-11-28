@@ -27,9 +27,11 @@ from tests.test_host_service_api import _seed_presence_behavior, _seed_token
 @pytest.fixture(autouse=True)
 def _host_lane_roots(tmp_path, monkeypatch):
     """A Host-only process: its turns run on the disclosed degraded executor in this process (no pool generation)."""
-    from tests.conversation_carrier_support import host_lane
+    from tests.conversation_carrier_support import host_lane, join_host_lane_carriers
 
     host_lane(monkeypatch, tmp_path)
+    yield
+    join_host_lane_carriers()  # its carriers settle after the waiters: that tail stays in this world
 
 TOKEN = "presence-token"
 BUDGET = "telegram-bot:presence"
@@ -96,7 +98,11 @@ def _resolve_preparation_once(monkeypatch, ctx, binding_id: str) -> None:
     """
     identity = ctx.authenticate_token_payload(TOKEN)
     ctx.require_permission(*identity, "presence")
-    admission = host_service._admit_presence(ctx, identity[0], binding_id)
+    event = _event("fixture")
+    admission = host_service._admit_presence(
+        ctx, identity[0], binding_id, persist_import=False,
+        provider=event["provider"], account_id=event["account_id"],
+        conversation_id=event["conversation_id"], thread_id=event["thread_id"])
     authenticate, require = ctx.authenticate_token_payload, ctx.require_permission
     monkeypatch.setattr(ctx, "authenticate_token_payload",
                         lambda raw: identity if raw == TOKEN else authenticate(raw))

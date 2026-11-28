@@ -1,325 +1,180 @@
 /**
  * The Model capsule (docs/DESIGN.md "Composer owner controls"): the first capsule of the composer's row, before
- * Subagents, Context and Effort, and one of their family. A Project room's capsule holds the model new work in that
- * room starts on and saves it for the room; until the room chooses it follows Main and says so: the name word is
- * `Main`, the value Main's model. In the Main chat the capsule is Main itself, and a pick there asks first (owner
- * 10.11, «1. A», «6. A»). Closed it always shows the room's choice, never the model of a running work (owner 11.11);
- * open, its hint adds one fact line when works here run on other models.
+ * Subagents, Context and Effort, and one of their family closed. It holds the model the next work in its room starts
+ * on and keeps it until its owner changes it; the Main chat's own is also what a new room copies. Until a room
+ * chooses it follows Main and says so: the name word is `Main`, the value Main's model. Closed, the capsule shows the
+ * room's model and its non-Standard tier, never the model of a running work. No pick here writes Main the role.
  *
- * It opens inline into its strip on the capsule machine (capsule.js): `Main · the two most recent models · Search`
- * (one recent in the stack layout). Search turns the strip into a field on the composer's line; its suggestions float
- * above the row like the hint and never move the composer (owner 10.11, «9. A»). They list only the sources that can
- * lead a work, one row per (source, model) (chat_model_routes.js); the catalog suggests and never admits, so any id
- * can still be typed. A room's pick saves at once through `POST /api/owner/chat-model`; Send waits for it.
+ * A press opens the Model sheet (model_sheet.js; never hover): search, the pinned and recent models, all sources, and
+ * at its foot the room's processing tier. The sheet lists only the sources that can lead a work, one row per
+ * (source, model) (chat_model_routes.js); the catalog suggests and never admits, so any id can still be typed. A row
+ * is always that route: the one current now changes nothing, and none follows Main again. A pick saves at once
+ * through `POST /api/owner/chat-model`, its tier through `POST /api/owner/chat-processing`; Send waits for both. The
+ * strip offers what the scope's own route says where it is bound (processing_choice.js): what follows Main runs on
+ * Main's account, its pin or Auto, which the settings say (until they do nothing of an account is confirmed: an
+ * unread pin is never read as Auto); a room's own model on Auto across its source's accounts.
+ *
+ * A pick that leaves the room on another model than it was arms this window: its next message is sent as new work on
+ * that model (`newWork`), whatever work already runs here. The frame names only the saved choice's token; the host
+ * assigns the model and tier from what is saved and says on the echo whether the message was taken so.
+ *
+ * A model on a server engine names its computer beside it, and its pick is saved with the owner's answer to what the
+ * server says goes there (recipient_disclosure.js): this room's or this chat's own consent, never Main's or a
+ * checker's, which stay in Settings. A room holding such a model without its own answer (a new room copies the model,
+ * never the answer) gives it by choosing that model again.
  */
-import { apiClient, taskModel } from './api_client.js';
-import { createCapsule } from './capsule.js';
-import { APPLIED_WORDS, basisWords, leadView, refusalWords } from './card_model.js';
-import { openConfirmDialog } from './confirm_dialog.js';
-import { fmt, fmtInto, tr, translateString } from './i18n.js';
-import { createModelList, modelSearchField, routeFacts, SEARCH_ICON } from './model_list.js';
+import { apiClient } from './api_client.js';
+import { fmt, tr } from './i18n.js';
 import { haptic } from './haptics.js';
-import { isCoarsePointer, isStackLayout, onLayoutChange } from './layout.js';
+import { isCoarsePointer, isStackLayout } from './layout.js';
 import { modelCatalog } from './model_catalog_store.js';
-import { MAIN_FOLLOW_NOTE } from './model_roles.js';
+import { openModelSheet } from './model_sheet.js';
 import { sourceMark } from './model_source_mark.js';
+import { confirmChatUltrafast, resolvedTier, routeTiers, tierNamed, tierWord } from './processing_choice.js';
+import { modalNotice } from './toast.js';
 import { bindPopoverPosition } from './ui_interactions.js';
-import { escapeHtmlAttr as esc } from './ui_primitives.js';
-import { clock, workControls } from './work_status.js';
+import { openConfirmDialog } from './confirm_dialog.js';
+import { computerMarkHtml, computersOf, connected, engineOf } from './computers.js';
+import { CONFIRMATION_FIELD, confirmRecipients, withRecipients } from './recipient_disclosure.js';
 import {
-    MAIN_CHOICE, describeRoute, normalizeChoice, normalizeRoute, routeKey, sameRoute, shortName, sourceUnlisted,
+    MAIN_CHOICE, describeRoute, normalizeChoice, normalizeRoute, routeSource, sameRoute, sourceUnlisted,
 } from './chat_model_routes.js';
 
-// When a pick takes effect, the hint's rule line: for a room, and for Main itself.
-export const MODEL_RULE = 'Applies to new work here; running work keeps its model.';
-export const MAIN_RULE = 'New work starts on it everywhere, unless a room has its own model.';
-const MAIN_KEY = 'main';
-// How long Main's sheet waits for a state read taken for it before it lists what the page already has.
-const FRESH_STATE_MS = 700;
-let serial = 0;
+/** Whether two saved choices are one: both follow Main, or both name the same route. */
+export const sameChoice = (one, other) => one?.kind === other?.kind
+    && (one?.kind === 'main' || sameRoute(normalizeRoute(one), normalizeRoute(other)));
+
+/** A room's sheet, the Main chat's included, says before the pick what a server engine's model carries for it (the
+ *  preview of the pick names the rest). */
+export const ROOM_SERVER_NOTE = 'On a server engine, this work\'s context can include other rooms\' memory; '
+    + 'checks of other rooms stay where they are.';
+/** Said instead while new work here has its own model on a server engine: a new room copies the model, never its
+ *  answer, and choosing that model again gives this room's own (`pick`). */
+export const ROOM_SERVER_OWN_NOTE = `${ROOM_SERVER_NOTE} Choose the current model again to confirm what goes there for new work here.`;
+
+/** Said instead of saving when this window is newer than the server it reached: nothing is sent there. */
+export const SERVER_OLDER = 'Ouroboros is running an older version than this window, so nothing was changed here. Finish the update or restart Ouroboros, then reload.';
+export const CHAT_NOT_READ = 'This chat’s model is not read from Ouroboros yet. Try again in a moment.';
 
 /**
- * The models of this room's live works that differ from what the capsule shows, by their short names: the hint's one
- * fact line (CLIENT_CONTRACT §5 `works[].lead`). A work without the fact says nothing, so a server that does not publish it
- * yet shows no line.
- */
-export function modelsRunningElsewhere(works, chatId, shown) {
-    if (!Array.isArray(works) || chatId == null) return [];
-    const names = [];
-    for (const work of works) {
-        const lead = normalizeRoute(work?.lead);
-        if (!lead || !work.live || String(work.room || 0) !== String(chatId) || sameRoute(lead, shown)) continue;
-        const name = shortName(lead);
-        if (!names.includes(name)) names.push(name);
-    }
-    return names;
-}
-
-/**
- * What a change of Main does not move, from the state the page already has (CLIENT_CONTRACT §5 `works[].lead`, §9
- * `projects[].model_choice`): how many running works follow Main, the works that are not on Main, and the rooms that
- * start new work on their own model. `followers` is null when the census is incomplete: an unknown count is never
- * said as zero. A work on a fallback is one that is not on Main, whatever it left, and never one that will switch.
- * A row's `id` is the task or the room its tick acts on; a work the server offers no model control for has none.
- */
-export function mainSheetLists({ works = null, complete = false, projects = [], index = null } = {}) {
-    const rooms = (Array.isArray(projects) ? projects : []).filter((project) => project?.id);
-    const roomOf = (work) => (work.project_id ? rooms.find((project) => project.id === work.project_id)?.name || work.project_id
-        : tr('model.sheet.main_chat', 'Main Chat'));
-    const off = [];
-    let followers = 0;
-    for (const work of Array.isArray(works) ? works : []) {
-        if (!work || work.confirmed === false) continue;
-        const said = leadView(work.lead, { index, since: clock(work.lead?.since) });
-        if (!said) continue;
-        if (said.basis === 'main') { if (work.activity !== 'queued') followers += 1; continue; }
-        off.push({ kind: 'work', id: workControls(work).model, room: roomOf(work),
-            name: String(work.name || '') || tr('model.sheet.unnamed', 'Unnamed work'),
-            model: `${said.said.sourceLabel} · ${said.said.short}`, fallback: said.fallback,
-            why: said.fallback ? (said.since ? fmt('fallback since {time}', { time: said.since }) : basisWords('fallback'))
-                : said.basis === 'room' ? tr('model.basis.room.elsewhere', 'its room\'s model') : basisWords(said.basis) });
-    }
-    const own = rooms.filter((project) => normalizeChoice(project.model_choice).kind === 'model' && !project.closed
-        && !['deleting', 'tombstoned'].includes(project.lifecycle)).map((project) => {
-        const said = describeRoute(index, project.model_choice);
-        return { kind: 'room', id: project.id, name: String(project.name || project.id), model: `${said.sourceLabel} · ${said.short}` };
-    });
-    return { followers: complete && Array.isArray(works) ? followers : null, works: off, rooms: own };
-}
-
-// One row of the sheet's lists: a name over its facts and, where it can be moved, its own tick (a label, so the
-// whole row presses it). After the change the same row says its result instead.
-function offRow(doc, entry, { result = null } = {}) {
-    const made = (tag, className, text) => {
-        const node = doc.createElement(tag);
-        node.className = className;
-        if (text !== undefined) node.textContent = text;
-        return node;
-    };
-    const row = made(entry.id && !result ? 'label' : 'div', 'chat-model-off');
-    const name = made('span', 'chat-model-off-name', entry.name);
-    name.dataset.i18nAuthored = '';
-    const meta = made('span', 'chat-model-off-meta');
-    meta.dataset.i18nSkip = '';
-    if (result) {
-        row.dataset.result = result.ok ? 'moved' : 'refused';
-        meta.append(made('span', '', result.words));
-        row.append(name, meta);
-        return { row, input: null };
-    }
-    meta.append(made('span', '', entry.why ? `${entry.model} · ` : entry.model));
-    if (entry.why) meta.append(made('span', entry.fallback ? 'model-fallback' : '', entry.why));
-    if (entry.room) meta.append(made('span', '', ` · ${entry.room}`));
-    let input = null;
-    if (entry.id) {
-        input = made('input', 'ui-checkbox');
-        input.setAttribute('type', 'checkbox');
-        input.dataset.move = `${entry.kind}:${entry.id}`;
-        input.checked = false;  // nothing is ticked until the owner ticks it
-    }
-    row.append(...[name, input, meta].filter(Boolean));
-    return { row, input };
-}
-function offList(doc, rows) {
-    const list = doc.createElement('ul');
-    list.className = 'chat-model-off-list';
-    for (const { row } of rows) {
-        const item = doc.createElement('li');
-        item.append(row);
-        list.append(item);
-    }
-    return list;
-}
-
-/**
- * The confirming sheet of a pick in the Main chat, on the shared dialog: what Main becomes and what it was, the new
- * route's facts, what running work does, how many running works follow Main, and in its one sentence what else the
- * change resets. Under them, what is not on Main now (`census`: the page's last state, see mainSheetLists): the works
- * on other models and the rooms with their own, each with a tick to move it too, none ticked beforehand.
- * Resolves false when the owner cancels, else `{ moves }`: the ticked rows, each to be moved by its own act.
- */
-export async function confirmMainChange({ next, previous, census = null, dialog = openConfirmDialog, doc = globalThis.document }) {
-    // A pin names one engine's account: a change of source or of engine (`remote:<engine>:…`) drops it.
-    const resets = ['subscription', 'remote'].includes(previous?.lane) && next.source !== previous.source
-        ? 'If Main\'s account is pinned it becomes Auto, and a context window set by hand for Main is cleared.'
-        : 'A context window set by hand for Main is cleared.';
-    const lists = mainSheetLists(census || {});
-    const ticks = [];
-    const confirmed = await dialog({
-        title: 'Change Main',
-        body: resets,
-        confirmLabel: 'Change Main',
-        content: { label: 'Main model', mount(container, sheet) {
-            const line = (text) => {
-                const made = doc.createElement('p');
-                made.className = 'chat-model-sheet-fact';
-                if (text !== undefined) made.textContent = text;
-                return made;
-            };
-            const row = doc.createElement('p');
-            row.className = 'chat-model-sheet-row';
-            row.innerHTML = `${sourceMark(next)}<b data-i18n-skip>${esc(next.id)}</b>`
-                + (previous ? `<span data-i18n-skip>${esc(fmt('was {model}', { model: previous.short }))}</span>` : '');
-            const facts = line(`${routeFacts(next)}.`);
-            facts.dataset.i18nSkip = '';
-            const count = line();
-            count.dataset.mainFollowers = lists.followers === null ? 'unknown' : String(lists.followers);
-            if (lists.followers === null) count.textContent = 'How many running works follow Main is unknown right now: the list of running work is incomplete.';
-            else if (lists.followers === 0) count.textContent = 'No running work follows Main now.';
-            else if (lists.followers === 1) count.textContent = '1 running work follows Main now.';
-            else fmtInto(count, '{n} running works follow Main now.', { n: lists.followers });
-            container.append(row, facts, line(`${MAIN_RULE} ${MAIN_FOLLOW_NOTE}`), count);
-            const sub = (text) => { const made = line(text); made.className = 'chat-model-sheet-sub'; return made; };
-            const section = (entries, heading) => {
-                if (!entries.length) return;
-                const rows = entries.map((entry) => ({ entry, ...offRow(doc, entry) }));
-                ticks.push(...rows.filter((made) => made.input));
-                container.append(heading, offList(doc, rows));
-            };
-            section(lists.works, sub(lists.works.some((entry) => entry.id) ? 'Not on Main now · tick to move too' : 'Not on Main now'));
-            const roomsHead = sub();
-            fmtInto(roomsHead, 'Rooms that start new work on their own model · {n}', { n: lists.rooms.length });
-            section(lists.rooms, roomsHead);
-            if (!ticks.length) return undefined;
-            container.append(line('A ticked work follows Main from its next step; a ticked room starts new work on Main.'));
-            // The confirming button says how many more it moves, as the ticks change.
-            const onTick = () => {
-                const n = ticks.filter((made) => made.input.checked).length;
-                if (n) sheet?.setConfirmLabel('Change Main and move {n} more', { n });
-                else sheet?.setConfirmLabel('Change Main');
-            };
-            container.addEventListener('change', onTick);
-            return () => container.removeEventListener('change', onTick);
-        } },
-    });
-    return confirmed ? { moves: ticks.filter((made) => made.input.checked).map((made) => made.entry) } : false;
-}
-
-/**
- * What the ticked rows did, each in its own words, on the shared dialog: every tick was one act after Main was
- * written, so every row has its own result (a work's answer says when it switches; a refusal says the server's words).
- */
-export function showMainMoves({ results, dialog = openConfirmDialog, doc = globalThis.document }) {
-    const moved = results.filter((result) => result.ok).length;
-    return dialog({
-        title: 'Main changed',
-        alert: true,
-        body: moved === results.length ? (moved === 1 ? '1 more was moved to Main.' : fmt('{n} more were moved to Main.', { n: moved }))
-            : fmt('{moved} of {n} were moved to Main.', { moved, n: results.length }),
-        content: { label: 'What was moved', mount(container) {
-            container.append(offList(doc, results.map((result) => offRow(doc, result, { result }))));
-        } },
-    });
-}
-
-/**
- * The capsule in its room's composer row. `save(body)` is the owner write (`apiClient.ownerChatModel`), `openSettings()`
- * Settings › Accounts and keys, `askMain({next, previous, census})` the Main chat's confirming sheet, `moveWork(taskId)` one
- * work's return to Main and `sayMoves({results})` the sheet of what its ticks did, `store` the window's catalog store,
- * `placeList(list)` the suggestions' place above the row.
- * Returns `{ el, capsule, syncState(data), hasPendingSave, pendingSave, pick, startSearch, destroy }`.
+ * The capsule in its room's composer row. `save(body)` is the owner write (`apiClient.ownerChatModel`),
+ * `saveTier(body)` the room's own processing tier (`apiClient.ownerChatProcessing`), `openSettings()`
+ * Settings › Accounts and keys, `askTier(facts)` the question before the Main chat takes Ultrafast
+ * (processing_choice.js), `askRecipients(options)` the shared dialog in which the owner answers what a pick of a server
+ * engine's model sends there (recipient_disclosure.js), `onNewWork()` follows every change of what the next message
+ * would be sent as, `store` the window's catalog store, `place(sheet, anchor)` the sheet's place above the row.
+ * Returns `{ el, capsule, syncState(data), hasPendingSave, pendingSave, pick, chooseTier, newWork, open, destroy }`.
  */
 export function createModelControl({
-    el, row, projectId = '', chatId = projectId ? null : 1, save = apiClient.ownerChatModel, openSettings = () => {},
-    showToast = () => {}, refreshState = () => {}, onLayout, onSettled, askMain = confirmMainChange, store = modelCatalog,
-    moveWork = (taskId) => taskModel(taskId, globalThis.crypto?.randomUUID?.() || `main-sheet-${Date.now()}-${++serial}`, { action: 'follow' }),
-    sayMoves = showMainMoves,
+    el, row, projectId = '', chatId = projectId ? null : 1, save = apiClient.ownerChatModel,
+    saveTier = apiClient.ownerChatProcessing, openSettings = () => {},
+    showToast = () => {}, refreshState = () => {}, onLayout, onSettled, onNewWork = () => {},
+    askTier = confirmChatUltrafast, askRecipients = openConfirmDialog, store = modelCatalog,
     isStack = () => isStackLayout(), isCoarse = () => isCoarsePointer(),
     // Anchored to the row, as the hint is to its capsule: the composer under it never moves.
-    placeList = (list) => bindPopoverPosition(list, { anchor: row, align: 'start' }),
-    watchLayout = (handler) => (typeof win?.addEventListener === 'function' ? onLayoutChange(handler, { w: win }) : () => {}),
+    place = (sheet) => bindPopoverPosition(sheet, { anchor: row, align: 'start' }),
     win = globalThis.window, doc = globalThis.document,
 }) {
     const isMain = !projectId;
-    const id = `chat-model-${++serial}`;
     el.classList.add('chat-capsule');
     el.setAttribute('role', 'group');
     el.setAttribute('aria-label', 'Model');
     el.dataset.known = 'false';
-    const node = (tag, className, attrs = {}) => {
-        const made = doc.createElement(tag);
-        made.className = className;
-        for (const [key, text] of Object.entries(attrs)) made.setAttribute(key, text);
-        return made;
-    };
-    // The head's words are written by render(): the mark, whose model this is, and the model.
-    el.innerHTML = '<button type="button" class="chat-capsule-head ui-hit-area chat-model-head" aria-expanded="false"><span class="chat-capsule-glyph" aria-hidden="true"></span><span class="chat-capsule-name"></span><span class="chat-capsule-value" data-i18n-skip></span></button><div class="chat-capsule-body"></div>';
+    // The head's words are written by render(): the mark, whose model this is, the model, and its tier when not Standard.
+    el.innerHTML = '<button type="button" class="chat-capsule-head ui-hit-area chat-model-head" aria-expanded="false" aria-haspopup="dialog"><span class="chat-capsule-glyph" aria-hidden="true"></span><span class="chat-capsule-name"></span><span class="chat-capsule-value" data-i18n-skip></span><span class="chat-capsule-tier" data-i18n-skip hidden></span><span class="chat-capsule-computer" hidden></span></button>';
     const head = el.querySelector('.chat-model-head');
     const glyph = el.querySelector('.chat-capsule-glyph');
     const name = el.querySelector('.chat-capsule-name');
     const value = el.querySelector('.chat-capsule-value');
-    const strip = node('div', 'chat-context-strip chat-model-strip', { role: 'radiogroup', 'aria-label': 'Model' });
-    strip.dataset.scroll = 'none';
-    el.querySelector('.chat-capsule-body').append(strip);
+    const tierWordEl = el.querySelector('.chat-capsule-tier');
+    const computerEl = el.querySelector('.chat-capsule-computer');  // the computer whose engine answers, beside the model
 
-    // `main` is what Main is now (the state body's `main_route` field), `choice` the room's own (`projects[].model_choice`); the
-    // Main chat's capsule is Main, so it has no choice of its own.
-    // `works`, `complete` and `projects` are the last state body's census, for the hint's fact line and Main's sheet.
-    const state = { main: null, choice: { ...MAIN_CHOICE }, works: null, complete: false, projects: [], saving: null,
-        lastOk: true, destroyed: false };
-    const search = { on: false, rows: null, list: null, position: null };  // rows: the list of models while Search is on
-    const segs = [];          // the strip's values as the machine's fit measures them: Main, the recents, Search
-    const routes = new Map(); // a segment's key → its route
-    let segsKey = null, markKey = null, nameWords = null, control = null;
-
-    const shown = () => (isMain || state.choice.kind === 'main' ? state.main : normalizeRoute(state.choice));
-    const follows = () => isMain || state.choice.kind === 'main';
-    const describe = (route) => (route ? describeRoute(store.index(), route) : null);
-    // The strip's models after Main: the room's own, then the owner's recent ones, none twice. Main's model is the
-    // Main segment; only a room that chose that same model for itself keeps it as its own.
-    function quick() {
-        const own = isMain ? null : normalizeRoute(state.choice);
-        const out = own ? [own] : [];
-        for (const route of store.recents()) {
-            if (!sameRoute(route, state.main) && !out.some((seen) => sameRoute(seen, route))) out.push(route);
-        }
-        return out.slice(0, isStack() ? 1 : 2);
-    }
-
-    /* --- the strip: Main · recents · Search, the chosen one under the family's glass thumb --- */
-    function seg(key, words, { model = false } = {}) {
-        const made = node('button', 'chat-seg ui-hit-area', { type: 'button', role: 'radio', tabindex: '-1', 'aria-checked': 'false' });
-        made.dataset.mode = key;
-        const text = node('span', 'chat-seg-text', model ? { 'data-i18n-skip': '' } : {});
-        text.textContent = words;
-        made.append(text);
-        return made;
-    }
-    function buildStrip() {
-        const mainWords = isMain ? (state.main ? shortName(state.main) : 'Main') : 'Main';
-        const models = quick();
-        const key = JSON.stringify([mainWords, models.map(routeKey)]);
-        if (key === segsKey && !search.on && segs.length) return false;
-        segsKey = key;
-        routes.clear();
-        routes.set(MAIN_KEY, state.main);
-        const made = [seg(MAIN_KEY, mainWords, { model: isMain && Boolean(state.main) })];
-        for (const route of models) {
-            routes.set(routeKey(route), route);
-            made.push(seg(routeKey(route), shortName(route), { model: true }));
-        }
-        const find = node('button', 'chat-seg ui-hit-area chat-model-find', { type: 'button', tabindex: '-1',
-            'aria-label': 'Search all models' });
-        find.innerHTML = `<span class="chat-seg-text">${SEARCH_ICON}<span class="chat-model-find-word">Search</span></span>`;
-        const thumb = node('span', 'chat-context-thumb', { 'aria-hidden': 'true' });
-        strip.replaceChildren(thumb, ...made, find);
-        segs.length = 0;
-        segs.push(...made, find);
+    // `main` is what Main the role is now (the state body's `main_route`), `choice` the room's own model for new work
+    // (`projects[].model_choice`; the Main chat's is `main_chat.model_choice`) and `tier` its own processing tier
+    // (`processing_choice`, '' = Default).
+    // `withheld`: the Main chat's saved Ultrafast names another model or account than its new work runs on now
+    // (`main_chat.processing_withheld`), so its tier reads Default and the strip says why. `keepsChat`: whether the running server keeps the Main chat's own model
+    // and tier apart from Main the role, which its state body says by carrying `main_chat` (null until one is read).
+    // `computers`: the state body's engines (computers.js `computersOf`, null until read), for the sheet's server note.
+    const state = { main: null, choice: { ...MAIN_CHOICE }, tier: '', withheld: false, keepsChat: null, computers: null,
+        saving: null, tierSaving: null, lastOk: true, destroyed: false };
+    // The scope each save names: a room by its id, the Main chat by `scope` (a body with neither is an older page's
+    // write of Main the role, which the host refuses).
+    const scoped = (body) => (projectId ? { ...body, project_id: projectId } : { ...body, scope: 'main_chat' });
+    // A window newer than its server (an update not finished, or rolled back) never sends the Main chat's choice
+    // there: an older server reads a body without a room as Main the role's own and would change that instead.
+    // `say` is the press's own notice (a tier's, pressed in the sheet it leaves open); a pick's sheet has closed.
+    const serverOlder = (say = showToast) => {
+        if (!isMain || state.keepsChat === true) return false;
+        say(state.keepsChat === false ? tr('chat.model_server_older', SERVER_OLDER) : tr('chat.model_not_read', CHAT_NOT_READ), 'info');
         return true;
+    };
+    // This window's pick left the room on another model than it was: `token` names the saved choice, `choice` is it,
+    // `baseline` what the room had before. Null: an ordinary message. `flight` is that record once a message went
+    // out naming it (`id`), kept until the host says how it took the message; `freed` when the owner gave the
+    // message's unconfirmed copy up first. A pick made while it waits is another choice with its own record.
+    let armed = null, flight = null;
+    let sheet = null, markKey = null, nameWords = null;
+    let detailAsked = null;  // the routed value whose own endpoints the open sheet asked for
+
+    const follows = () => state.choice.kind === 'main';
+    const shown = () => (follows() ? state.main : normalizeRoute(state.choice));
+    const tiers = () => store.tiers?.() || null;
+    // The tier this room's new work takes: its own, else Main's for what follows Main, else the default one.
+    const resolved = () => resolvedTier({ choice: state.tier, follows: follows(), tiers: tiers() });
+    // The tier a pick would run on here, for the catalog's price beside it (a catalog price is Standard's). The row
+    // current now changes nothing when pressed, so it keeps the tier the room's work runs on: Main's while it follows.
+    const tierOf = (route, { main = false, current = false } = {}) => (current ? resolved()
+        : state.tier || resolvedTier({ follows: main, tiers: tiers() }));
+    const describe = (route) => (route ? describeRoute(store.index(), route, { tier: resolved() }) : null);
+    // A server engine's computer by its saved name: as the state body names it now (a rename reaches it first), else as
+    // the window's catalog read named it (the list's words), else by its id; '' for a route on no server engine.
+    const computerName = (said) => (said?.computer ? engineOf(state.computers, said.computer)?.label || said.computerLabel || said.computer : '');
+    // The account `route` runs on here: Main's own for what follows Main (its pin, '' for Auto, null until the
+    // settings say which: then no account's word is taken), Auto for a room's own model (CLIENT_CONTRACT: a carried
+    // model has no pinned account).
+    const accountOf = (route) => (follows() ? store.mainAccount?.(route) ?? null : '');
+    const tiersOf = (route, account = accountOf(route)) => routeTiers({ index: store.index(), route, account,
+        detail: store.detail?.(route) || null, sourceLabel: describe(route)?.sourceLabel });
+    // The open sheet asks once for its route's own endpoints, and again when the route under it changes.
+    function syncDetail() {
+        const route = shown();
+        // Asked again when the held answers were dropped (a connection changed under the same routed value).
+        const asking = `${route?.model}|${store.detailEpoch?.() ?? ''}`;
+        if (!sheet || !route || asking === detailAsked) return;
+        detailAsked = asking;
+        void store.readDetail?.(route);
     }
-    const chosenKey = () => (follows() ? MAIN_KEY : routeKey(shown()));
-    const chosenSeg = () => segs.find((made) => made.dataset.mode === chosenKey()) || segs[0];
+    function arm(next) {
+        armed = next;
+        if (!state.destroyed) onNewWork();
+    }
+    // The message in flight landed: `spent` (new work started on its choice), `waits` (the host gave it to a work, or
+    // its owner gave its copy up: the choice waits for a message again) or `void` (refused: the choice is not the
+    // room's any more). A pick made meanwhile is its own choice, never this message's: it only learns what the room
+    // stood on before it, which was read as this message's choice while it flew.
+    function land(how) {
+        const { token, choice, baseline } = flight;
+        const read = flight.freed ? baseline : choice, stands = how === 'spent' ? choice : baseline;
+        if (how === 'waits') flight = { ...flight, freed: true };  // a copy given up may still prove taken
+        else flight = null;
+        if (!armed) return void (how === 'waits' && arm({ token, choice, baseline }));
+        if (how === 'void' && armed.token === token) return void arm(null);
+        if (!sameChoice(armed.baseline, read) || sameChoice(read, stands)) return;
+        arm(sameChoice(armed.choice, stands) ? null : { ...armed, baseline: stands });
+    }
 
     function render() {
-        const open = Boolean(control?.isOpen());
         const said = describe(shown());
         el.dataset.known = String(Boolean(said));
         el.dataset.own = String(Boolean(said) && !follows());
-        const mark = said ? `${said.lane}|${said.harness}|${said.kind}|${said.sourceLabel}` : '';
-        if (mark !== markKey) { markKey = mark; glyph.innerHTML = sourceMark(said); }
-        // Open, the name says what the strip sets; closed, whose model this is: Main's, or its own source's.
-        const sourceNamed = !open && Boolean(said) && !follows();
-        const words = open ? (isMain ? 'Main model' : 'New work here') : sourceNamed ? said.sourceLabel : 'Main';
+        // The mark itself is the identity: what it is drawn from (a subscription's descriptor) can arrive
+        // after the words it stands beside, and a key of hand-picked fields would hide that change.
+        const mark = sourceMark(said);
+        if (mark !== markKey) { markKey = mark; glyph.innerHTML = mark; }
+        // Whose model this is: Main's, or its own source's.
+        const sourceNamed = Boolean(said) && !follows();
+        const words = sourceNamed ? said.sourceLabel : 'Main';
         if (words !== nameWords) {  // the overlay may have translated the word it was given
             nameWords = words;
             if (sourceNamed) name.dataset.i18nSkip = ''; else delete name.dataset.i18nSkip;  // a source's name is not chrome
@@ -327,64 +182,142 @@ export function createModelControl({
         }
         const model = said ? said.short : '—';
         if (value.textContent !== model) value.textContent = model;
-        head.setAttribute('aria-label', !said ? 'Model for new work: not read yet'
-            : isMain ? fmt('Main model: {model}, {source}.', { model: said.short, source: said.sourceLabel })
-                : follows() ? fmt('Model for new work here: {model}, {source}. Follows Main.', { model: said.short, source: said.sourceLabel })
-                    : fmt('Model for new work here: {model}, {source}.', { model: said.short, source: said.sourceLabel }));
-        if (!search.on) {
-            const rebuilt = buildStrip();
-            const key = chosenKey();
-            const stop = chosenSeg();
-            for (const made of segs) {
-                if (made.dataset.mode !== undefined) made.setAttribute('aria-checked', String(made.dataset.mode === key));
-                made.tabIndex = open && made === stop ? 0 : -1;  // one tab stop; arrows move within
-            }
-            const on = segs.find((made) => made.dataset.mode === key);
-            strip.style.setProperty('--thumb-left', `${Number(on?.offsetLeft) || 0}px`);
-            strip.style.setProperty('--thumb-width', `${Number(on?.offsetWidth) || 0}px`);
-            if (rebuilt && open) control.relayout();
+        // A tier other than Standard is said beside the model, closed too (owner 12.11: the word only when not Standard).
+        const tier = resolved();
+        const tierText = tierNamed(tier) ? tierWord(tier) : '';
+        if (tierWordEl.textContent !== tierText) tierWordEl.textContent = tierText;
+        tierWordEl.hidden = !tierText;
+        el.dataset.tier = tier || 'default';
+        // The computer whose engine answers a server engine's model, by its saved name (a rename too), beside the model
+        // and in the head's name: the mark the list draws for it.
+        const computer = said?.computer || '';
+        const where = computerName(said);
+        if ((computerEl.dataset.computer || '') !== computer || (computerEl.dataset.computerLabel || '') !== where) {
+            computerEl.dataset.computer = computer;
+            computerEl.dataset.computerLabel = where;
+            computerEl.innerHTML = computer ? `<span class="chat-capsule-sep" aria-hidden="true">·</span>${computerMarkHtml(computer, { engines: [{ name: computer, label: where }] }, { size: 12 })}` : '';
         }
+        computerEl.hidden = !computer;
+        const facts = said ? { model: `${said.short}${tierText ? `, ${tierText}` : ''}${where ? `, on ${where}` : ''}`,
+            source: said.sourceLabel } : null;
+        head.setAttribute('aria-label', !facts ? 'Model for new work: not read yet'
+            : isMain ? fmt(follows() ? 'Model for new work here and in new rooms: {model}, {source}. Set in Settings › Models.'
+                : 'Model for new work here and in new rooms: {model}, {source}.', facts)
+                : fmt(follows() ? 'Model for new work here: {model}, {source}. Set in Settings › Models.'
+                    : 'Model for new work here: {model}, {source}.', facts));
         // The settings document, read only when it changes a word: why a saved API source this catalog did not list
-        // cannot send, or Main's processing tier where the catalog states prices (Fast and Economy price otherwise).
-        if (said && store.status().read && !store.status().failed
-            && (sourceUnlisted(store.index(), shown()) || store.index().priced)) void store.readConnections();
-        control?.sayHint();
-        if (search.on) search.rows.paint();
+        // cannot send.
+        if (said && store.status().read && !store.status().failed && sourceUnlisted(store.index(), shown())) void store.readConnections();
+        syncDetail();
+        sheet?.paint();
     }
 
-    // The chosen route, or the one a mouse rests on; under it, the models this room's works run on when they differ.
-    const say = (preview) => {
-        const rule = isMain ? MAIN_RULE : MODEL_RULE;
-        const previewed = preview && routes.has(preview);
-        const said = describe(previewed ? routes.get(preview) : shown());
-        if (!said) return { text: 'Main\'s model has not been read yet.', rule };
-        const ofMain = previewed ? preview === MAIN_KEY : follows();
-        const elsewhere = modelsRunningElsewhere(state.works, chatId, shown());
-        return {
-            word: ofMain ? translateString('Main') : said.short,
-            text: `${ofMain ? `${said.short} · ` : ''}${routeFacts(said)}.`,
-            fact: elsewhere.length ? { word: tr('model.running_here', 'Running here'),
-                text: fmt('on other models: {models}', { models: elsewhere.join(', ') }) } : null,
-            rule,
-        };
-    };
+    /* --- the sheet's words: what a pick leaves behind, what the tier strip applies to --- */
+    // Said above the rows while the room still follows Main, before any pick. It names where that model is set
+    // (Settings › Models: "Main" alone reads as the Main chat's own capsule) and Main's pinned account, then what a
+    // pick does: new tasks take it as every room's own model runs (Auto across its source's accounts, the model's own
+    // window, never Main's binding), and running ones keep theirs.
+    function followNote() {
+        if (!follows() || !state.main) return '';
+        const pin = accountOf(state.main);
+        const picks = tr('model.note.own_route', 'New tasks here take the model you pick, on Auto across its source’s accounts and with its own context window; running tasks keep theirs.');
+        return `${pin ? fmt('This model is set in Settings › Models, on its pinned account {account}.', { account: pin }) : tr('model.note.follows', 'This model is set in Settings › Models.')} ${picks}`;
+    }
+    function scopeWords() {
+        const tier = resolved();
+        const state_ = state.tier || !tier ? tierWord(tier)
+            : fmt(follows() ? 'Default · {tier} as Main' : 'Default · {tier}', { tier: tierWord(tier) });
+        // The tier a work runs on, its own or Default's (Main's included), reaches its new subagents without one
+        // (owner 13.11).
+        const scope = !isMain ? tr('processing.scope.room_helpers', 'for new work here and its new subagents without a tier of their own; running work keeps its own')
+            // The Main chat's Ultrafast stands on the one route it was asked for, and no room copies it. On a
+            // work carries it from the first call; API work must still use the same connection.
+            : state.withheld ? tr('processing.scope.chat_ultrafast_withheld', 'The saved Ultrafast no longer matches the destination of new work here. New work takes Default until you confirm again.')
+            : state.tier === 'ultrafast' && profiled() ? tr('processing.scope.chat_ultrafast_profile', 'for new work here, on its own calls to this model and profile from the first one; no new room copies it, running work keeps its own')
+            : state.tier === 'ultrafast' ? tr('processing.scope.chat_ultrafast', 'for new work here, on calls to this model through the confirmed destination; no new room copies it, running work keeps its own')
+                : tr('processing.scope.chat_helpers', 'for new work here and its new subagents without a tier of their own; a new room copies it, running work keeps its own');
+        return `${state_} · ${scope}`;
+    }
+    // Whether a route's accounts are a subscription's own, this computer's or a server engine's (a pin names one of them).
+    const subscribed = (route) => /^(subscription|remote):/.test(routeSource(route));
+    // Whether new work here has its own model on a server engine (never one it follows Main to).
+    const ownRemote = () => !follows() && Boolean(shown()) && routeSource(shown()).startsWith('remote:');
+    // Whether new work here runs pinned to a named subscription profile (never while its pin is Auto or not read).
+    const profiled = () => { const route = shown(); return Boolean(route && subscribed(route) && accountOf(route)); };
+    const tierView = () => ({ choice: state.tier, resolved: resolved(), busy: Boolean(state.tierSaving),
+        scope: scopeWords(), ...tiersOf(shown()) });
+    // The Main chat's Ultrafast asks first: for the route the sheet shows, with what the tier follows there, what
+    // that route says of it and what it is listed at where that is told. The answer is what was asked about, by
+    // name: the model, its locality, the subscription profile its new work is pinned to ('' on Auto and where a
+    // route has none) and on an API route its connection's revision as read. Nothing identifies the account signed
+    // in to a profile: the tier follows its name, and the question says so; Auto is said as its
+    // source's pool. The host saves the tier for that route: on another model, profile or connection new work is
+    // Default again. A route that moved under the question, or a pin or connection not read yet, was not asked
+    // about: nothing is written.
+    // `say` is the press's own notice (toast.js `modalNotice`): the sheet's while it stays open, the page's once it has closed.
+    async function confirmUltrafast(say) {
+        const fromSheet = sheet;
+        const route = shown();
+        if (!route) return null;
+        const subscription = subscribed(route);
+        // This source's endpoints, never another's (the price below is theirs), the settings that name Main's account
+        // and each connection's revision, and for a server engine's model that computer's own catalog: the accounts
+        // and tiers it serves, never this computer's.
+        await Promise.all([store.readDetail?.(route), store.readConnections?.(),
+            routeSource(route).startsWith('remote:') ? store.readRemoteSources?.() : null]);
+        if (state.destroyed || sheet !== fromSheet || !sameRoute(route, shown())) return null;
+        const said = describe(route);
+        // The profile's name where the route has accounts (null: its pin is not read), '' where it has none.
+        const bound = () => ({ account: subscription ? accountOf(route) : '', revision: store.revisionOf?.(route) ?? '' });
+        const first = bound();
+        if (first.account === null || store.revisionOf?.(route) === null) {
+            say('Main’s account or this connection is not read yet, so Ultrafast was not set. Try again.', 'info');
+            return null;
+        }
+        const here = tiersOf(route);
+        closeSheet({ focus: true });  // the question opens alone
+        // A server engine's model is asked for on that computer, by its name: its accounts are that computer's own.
+        const yes = await askTier({ model: said?.short || '', source: [said?.sourceLabel, computerName(said), here.accountLabel].filter(Boolean).join(' · '),
+            follows: first.account ? 'profile' : subscription ? 'auto' : first.revision ? 'api' : '', account: first.account,
+            explain: here.explain('ultrafast'), priceSaid: Boolean(here.priceOf('ultrafast')), doc });
+        if (!yes || state.destroyed) return null;
+        const now = bound();
+        if (sameRoute(route, shown()) && now.account === first.account && now.revision === first.revision) {
+            return { model: route.model, use_local: Boolean(route.use_local), account: first.account,
+                ...(first.revision ? { connection: first.revision } : {}) };
+        }
+        say('The model, profile or connection here changed while you were asked: Ultrafast was not set.', 'info');
+        return null;
+    }
 
-    /* --- saving: a room's pick posts at once; Main's asks first, then writes Main itself --- */
-    function write(body, accept) {
+    /* --- saving: a pick posts at once and answers for itself --- */
+    function saveChoice(choice) {
         if (state.saving || state.destroyed) return state.saving;
+        // What the room had before this window's picks; once another window moved its model, or a message went out
+        // on the pick (the room is read as standing on it until the host says otherwise), what it has now.
+        const baseline = armed && sameChoice(state.choice, armed.choice) ? armed.baseline : { ...state.choice };
         el.dataset.disabled = 'true';
         state.saving = (async () => {
             try {
-                const reply = await save(projectId ? { ...body, project_id: projectId } : body);
+                // A model on a server engine: the server names what goes there and the owner answers on this same write
+                // (recipient_disclosure.js), for this room or this chat alone; Cancel saves and arms nothing.
+                const sent = scoped(choice);
+                const reply = await withRecipients((answer) => save(answer ? { ...sent, [CONFIRMATION_FIELD]: answer } : sent),
+                    { ask: (preview) => confirmRecipients({ preview, dialog: askRecipients, doc }) });
                 if (state.destroyed) return false;
                 if ((reply?.project_id || '') !== projectId) throw new Error('The answer belongs to another room.');
-                if (reply?.ok !== true) throw new Error('The server did not confirm the model.');
-                accept(reply);
+                const saved = reply?.model_choice;
+                if (reply?.ok !== true || (saved?.kind !== 'main' && !normalizeRoute(saved))) throw new Error('The server did not confirm the model.');
+                state.choice = normalizeChoice(saved);
                 state.lastOk = true;
+                // Back on the model it was, the room is as it was: the next message is an ordinary one again.
+                const token = String(reply.choice_token || '');
+                arm(token && !sameChoice(state.choice, baseline) ? { token, choice: state.choice, baseline } : null);
             } catch (error) {
                 if (state.destroyed) return false;
                 state.lastOk = false;
-                showToast(error?.message || 'Could not change the model.', 'error');
+                if (error?.declined) showToast('Nothing was changed.', 'info');
+                else showToast(error?.message || 'Could not change the model.', 'error');
             } finally {
                 state.saving = null;
                 if (!state.destroyed) {
@@ -398,201 +331,196 @@ export function createModelControl({
         })();
         return state.saving;
     }
-    function saveRoom(choice) {
-        return write(choice, (reply) => {
-            const saved = reply.model_choice;
-            if (saved?.kind !== 'main' && !normalizeRoute(saved)) throw new Error('The server did not confirm the model.');
-            state.choice = normalizeChoice(saved);
-        });
-    }
-    // One act per tick, after Main itself was written (there is no batch endpoint): a work follows Main again, a
-    // room's own model is cleared. Each answers for itself, and a refusal of one stops none of the others.
-    async function moveToMain(moves) {
-        const results = [];
-        for (const move of moves) {
-            try {
-                if (move.kind === 'work') {
-                    const reply = await moveWork(move.id);
-                    results.push({ ...move, ok: true, words: APPLIED_WORDS[reply?.applied] || tr('model.sheet.follows', 'Follows Main now.') });
-                } else {
-                    const reply = await save({ project_id: move.id, kind: 'main' });
-                    if (reply?.ok !== true || reply.model_choice?.kind !== 'main') throw new Error('The server did not confirm it.');
-                    results.push({ ...move, ok: true, words: tr('model.sheet.room_follows', 'New work here starts on Main.') });
-                }
-            } catch (error) {
-                results.push({ ...move, ok: false, words: fmt('Not moved: {reason}', { reason: refusalWords(error).words }) });
-            }
-        }
-        if (state.destroyed) return;
-        refreshState(true);
-        await sayMoves({ results, doc });
-    }
-    async function changeMain(route) {
-        const next = describe(route);
-        // The sheet lists the works and rooms of the page's last state: read it once more first, so an act made a
-        // moment ago (a card's model, another room's capsule) is in it. A slow read does not hold the sheet back.
-        await Promise.race([Promise.resolve().then(() => refreshState(true)).catch(() => {}),
-            new Promise((resolve) => { setTimeout(resolve, FRESH_STATE_MS); })]);
-        if (state.destroyed) return false;
-        const answer = await askMain({ next, previous: describe(state.main), doc,
-            census: { works: state.works, complete: state.complete, projects: state.projects, index: store.index() } });
-        if (!answer || state.destroyed) return false;
-        const written = await writeMain(route);
-        if (written && answer.moves?.length && !state.destroyed) await moveToMain(answer.moves);
-        return written;
-    }
-    function writeMain(route) {
-        return write({ kind: 'model', model: route.model, use_local: route.use_local }, (reply) => {
-            const written = normalizeRoute(reply.main_route);
-            if (!written) throw new Error('The server did not confirm the model.');
-            state.main = written;
-            // What else the write changed, from its own answer: a dropped pin and a cleared manual window.
-            const also = [reply.account === 'auto' ? 'Main\'s account is Auto now.' : '',
-                reply.window_reset === true ? 'Main\'s context window set by hand was cleared.' : ''].filter(Boolean);
-            if (also.length) showToast(also.join(' '), 'info');
-        });
-    }
-    /** One pick, from the strip or the suggestions: null follows Main again; a route becomes the room's own. */
+    /** One pick from the sheet. A row is always that route, Main's model now included; the row current now changes
+     *  nothing, so the room keeps what it has (a room that follows Main keeps following it). Its own model on a server
+     *  engine is the exception: chosen again, the same choice is saved again, so the server asks for this room's own
+     *  answer when it has none (a new room copies the model, never the answer); it stays the choice and arms nothing. */
     function pick(route) {
-        if (state.saving || state.destroyed) return undefined;
-        if (isMain) {
-            if (!route || sameRoute(route, state.main)) return undefined;
-            control.setOpen(false);
-            return changeMain(route);
+        if (state.saving || state.destroyed || !normalizeRoute(route)) return undefined;
+        const again = sameRoute(route, shown());
+        if ((again && !ownRemote()) || serverOlder()) return undefined;
+        if (!again) haptic('tick');  // another model, chosen by a press (haptics.js)
+        return saveChoice({ kind: 'model', model: route.model, use_local: route.use_local });
+    }
+    /** The room's own tier ('' = Default) for its new work. It moves nothing else and arms no new work. */
+    function chooseTier(tier) {
+        if (state.tierSaving || state.destroyed) return state.tierSaving;
+        const say = modalNotice(sheet?.el, showToast);  // named at the press: the sheet it was pressed in, never a later one
+        if (serverOlder(say)) return Promise.resolve(false);
+        let settle = () => {};
+        state.tierSaving = new Promise((resolve) => { settle = resolve; });
+        sheet?.paint();  // the strip shows the save in flight before it is sent
+        const saving = state.tierSaving;
+        void (async () => {
+            let ok = false;
+            try {
+                const asked = isMain && tier === 'ultrafast' ? await confirmUltrafast(say) : null;
+                if (isMain && tier === 'ultrafast' && !asked) return;
+                const reply = await saveTier(scoped({ processing: tier, ...(asked ? { confirmed: asked } : {}) }));
+                if (state.destroyed) return;
+                if ((reply?.project_id || '') !== projectId || reply?.ok !== true) throw new Error('The server did not confirm the tier.');
+                state.tier = String(reply.processing_choice || '');
+                state.withheld = false;  // the answer of a save is what stands now
+                haptic('tick');
+                ok = true;
+            } catch (error) {
+                if (!state.destroyed) say(error?.message || 'Could not change the processing tier.', 'error');
+            } finally {
+                state.tierSaving = null;
+                if (!state.destroyed) { render(); refreshState(true); }
+                settle(ok);
+            }
+        })();
+        return saving;
+    }
+    async function setPinned(route, pinned) {
+        const say = modalNotice(sheet?.el, showToast);
+        try {
+            await store.setPinned(route, pinned);
+        } catch (error) {
+            if (!state.destroyed) say(error?.message || 'Could not change the pinned models.', 'error');
         }
-        if (route ? sameRoute(route, normalizeRoute(state.choice)) : state.choice.kind === 'main') return undefined;
-        haptic('tick');  // another model, chosen by a press (haptics.js)
-        return saveRoom(route ? { kind: 'model', model: route.model, use_local: route.use_local } : { kind: 'main' });
     }
 
-    /* --- Search: the strip becomes a field in the row; its suggestions float above the row (model_list.js) --- */
-    function startSearch({ focus = !isCoarse() } = {}) {
-        if (search.on || state.destroyed) return;
-        search.on = true;
-        el.dataset.search = 'true';
-        row.dataset.ownerSearch = 'true';
-        const { label, input } = modelSearchField(doc, `${id}-list`);
-        strip.replaceChildren(label);
-        segs.length = 0;
-        const list = node('div', 'ui-popup chat-model-list', { role: 'listbox', 'aria-label': 'Models' });
-        list.id = `${id}-list`;
-        doc.body.append(list);
-        search.list = list;
-        search.rows = createModelList({
-            el: list, input, id, store, main: () => state.main, current: shown, rule: isMain ? MAIN_RULE : MODEL_RULE,
-            recents: () => (isMain ? store.recents().filter((route) => !sameRoute(route, state.main)) : quick()),
-            // Main's own row follows Main; every other row is that route. A room's closed capsule then says what was set.
-            onRoute: (route) => { if (!isMain) control.setOpen(false); pick(sameRoute(route, state.main) ? null : route); },
-            onSettings: () => { control.setOpen(false); openSettings(); },
-            // Escape with nothing typed leaves the search for the strip; the capsule's own Escape closes it.
-            onLeave: endSearch,
-            onPaint: () => search.position?.reposition(),
+    /* --- the sheet: opened by a press, never hover; one capsule or sheet open at a time --- */
+    function openSheet() {
+        if (sheet || state.destroyed) return;
+        control.peers.forEach((peer) => peer.snapClosed());
+        head.setAttribute('aria-expanded', 'true');
+        el.dataset.sheetOpen = 'true';
+        row.dataset.ownerSheet = 'true';
+        // A room, the Main chat included, with a connected server engine says before the pick what a model there
+        // carries (the preview of the pick names the engine and asks when it is not confirmed yet) and, while its own
+        // model is there, how its own answer is given.
+        const serverNote = (state.computers?.engines || []).some(connected) ? doc.createElement('p') : null;
+        if (serverNote) {
+            serverNote.className = 'model-sheet-note';
+            serverNote.textContent = ownRemote() ? ROOM_SERVER_OWN_NOTE : ROOM_SERVER_NOTE;
+        }
+        sheet = openModelSheet({
+            anchor: row, label: isMain ? 'Model for new work here and in new rooms' : 'Model for new work here', doc, place, head: serverNote,
+            stack: isStack, coarse: isCoarse, returnFocus: head,
+            list: {
+                store, main: () => state.main, current: shown, mainRow: false, tierOf, lead: followNote,
+                // The room's model now, then the owner's recent ones: the row it stands on is always in view.
+                recents: () => [shown(), ...store.recents()].filter(Boolean),
+                onRoute: (route) => { closeSheet({ focus: true }); pick(route); },
+                onPin: setPinned,
+                onSettings: () => { closeSheet(); openSettings(); },
+            },
+            tier: { onChoose: chooseTier, view: tierView, mainRoute: () => (follows() ? shown() : null) },
+            onClose: () => {
+                sheet = null;
+                head.setAttribute('aria-expanded', 'false');
+                delete el.dataset.sheetOpen;
+                delete row.dataset.ownerSheet;
+                onLayout?.();
+                onSettled?.();
+            },
         });
         void store.read();
         void store.readRecents();
-        search.rows.paint();
-        search.position = placeList(list);
-        control.relayout();
-        // A finger's press on Search shows the field and the list; the keyboard waits for a press on the field itself.
-        if (focus) input.focus({ preventScroll: true });
+        detailAsked = null;
+        render();  // the open sheet's own reads: its route's endpoints, and Main's account where it decides a tier
         onLayout?.();
     }
-    function endSearch({ focus = false } = {}) {
-        if (!search.on) return;
-        search.position?.destroy();
-        search.rows?.destroy();
-        search.list?.remove();
-        Object.assign(search, { on: false, rows: null, list: null, position: null });
-        delete el.dataset.search;
-        delete row.dataset.ownerSearch;
-        segsKey = null;
-        if (state.destroyed) return;
-        render();
-        if (control.isOpen()) control.relayout();
-        if (focus) segs.at(-1)?.focus({ preventScroll: true });
+    function closeSheet({ focus = false } = {}) {
+        sheet?.close({ focus });
     }
+    const onHead = () => { if (sheet) closeSheet(); else openSheet(); };
+    head.addEventListener('click', onHead);
 
-    /* --- the strip's presses and keys --- */
-    const onStripClick = (event) => {
-        const made = event.target?.closest?.('.chat-seg');
-        if (!made || search.on) return undefined;
-        if (made.classList.contains('chat-model-find')) { startSearch(); return undefined; }
-        return pick(made.dataset.mode === MAIN_KEY ? null : routes.get(made.dataset.mode));
+    // The composer's row treats it as one of its capsules: it fits closed like them, and opening one closes the others.
+    const control = {
+        el, kind: 'model', hoverCapable: false, peers: [],
+        isOpen: () => Boolean(sheet), isPinned: () => Boolean(sheet), isSettled: () => true,
+        measureName() {}, sayHint() {}, relayout() { sheet?.reposition(); },
+        setOpen(open) { if (open) openSheet(); else closeSheet(); },
+        snapClosed() { closeSheet(); },
+        destroy() {},
     };
-    // Arrows, Home and End move among the values; a model is chosen by its own press, never by passing over it.
-    const onStripKey = (event) => {
-        const at = segs.indexOf(event.target?.closest?.('.chat-seg'));
-        if (at < 0) return;
-        const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];
-        const to = step ? Math.min(segs.length - 1, Math.max(0, at + step))
-            : event.key === 'Home' ? 0 : event.key === 'End' ? segs.length - 1 : -1;
-        if (to < 0) return;
-        event.preventDefault?.();
-        segs[to].focus({ preventScroll: true });
-        control.reveal(Number(segs[to].offsetLeft), Number(segs[to].offsetLeft) + Number(segs[to].offsetWidth));
-    };
-    const revealChosen = () => {
-        const made = chosenSeg();
-        if (made) control.reveal(Number(made.offsetLeft), Number(made.offsetLeft) + Number(made.offsetWidth));
-    };
-
-    control = createCapsule({
-        el, row, kind: 'model', strip, segs, render, focusTarget: chosenSeg, say, onLayout, onSettled, win, doc,
-        // The suggestions stand outside the capsule's element and are its own; a search in progress holds the strip.
-        parts: () => [search.list], busy: () => search.on,
-        onClosed: () => endSearch(),
-        afterOpen: () => {
-            void store.read();
-            void store.readRecents();
-            control.relayout();  // the open name differs from the closed one: the fit measures it as it stands
-            revealChosen();
-        },
-        afterOverflow: revealChosen,
-    });
-    // The hint's first line and its fact name models: authored words, not chrome.
-    for (const selector of ['.ui-hint-word', '.ui-hint-text']) {
-        for (const part of el.querySelectorAll(selector)) part.dataset.i18nSkip = '';
-    }
-    strip.addEventListener('click', onStripClick);
-    strip.addEventListener('keydown', onStripKey);
     const unsubscribe = store.subscribe(() => { if (!state.destroyed) render(); });
-    const unwatchLayout = watchLayout(() => { if (!state.destroyed && !search.on) render(); });
     render();
 
     return {
         el,
         capsule: control,
-        /** One `/api/state` body (or a room's own read): what Main is now, this room's choice, and its works' models. A
-         *  save in flight answers for itself; a body without a field keeps what was last read. */
+        /** One `/api/state` body (or a room's own read): what Main is now, this room's own model and tier, and the
+         *  server engines (`computers`). A save in flight answers for itself; a body without a field keeps what was
+         *  last read. */
         syncState(data) {
             if (state.destroyed || !data) return;
-            if (Array.isArray(data.works)) {
-                state.works = data.works;
-                state.complete = data.works_complete === true && data.supervisor_ready === true;
+            if (data.computers !== undefined) state.computers = computersOf(data);
+            if (data.processing_tiers) store.adoptTiers?.(data.processing_tiers);
+            // A whole state body names Main's route; the server that also keeps the Main chat's own choice names it.
+            if (isMain && data.main_route) {
+                state.keepsChat = Boolean(data.main_chat);
+                if (!state.keepsChat && armed) armed = null;  // an older server takes no new task: Send says so again
             }
-            if (Array.isArray(data.projects)) state.projects = data.projects;
             if (!state.saving) {
                 const main = normalizeRoute(data.main_route);
                 if (main) state.main = main;
-                const room = projectId ? data.projects?.find?.((project) => project?.id === projectId) : null;
+                const room = projectId ? data.projects?.find?.((project) => project?.id === projectId) : data.main_chat;
                 if (room) state.choice = normalizeChoice(room.model_choice);
+                if (room && !state.tierSaving) {
+                    state.tier = String(room.processing_choice || '');
+                    state.withheld = !projectId && room.processing_withheld === 'ultrafast';
+                }
             }
             render();
+            onNewWork();  // another window's change of this room's model voids a pick made here (`newWork.armed`)
         },
-        hasPendingSave: () => Boolean(state.saving),
-        /** Resolves once the save settled: true when it was accepted. */
-        pendingSave: () => state.saving || Promise.resolve(state.lastOk),
-        /** The capsule's one save path: a route, or null to follow Main again. */
+        hasPendingSave: () => Boolean(state.saving || state.tierSaving),
+        /** Resolves once the saves settled: true unless a model save in flight was refused (a refused tier keeps the
+         *  old one and says so; an earlier refusal already said its own). */
+        pendingSave: async () => {
+            const model = state.saving;
+            await state.tierSaving;
+            return model ? model : true;
+        },
+        /** The capsule's one save path: a route. */
         pick,
-        startSearch,
+        chooseTier,
+        /** What this window's next message is sent as (composer.js). */
+        newWork: {
+            /** Null for an ordinary message; else the saved choice's `token` the frame names, the `model` in the
+             *  owner's word and `changed`: the room's model is no longer the one picked here (another window's
+             *  pick), so nothing may be sent on it. */
+            armed: () => (armed ? { token: armed.token, model: describe(normalizeRoute(armed.choice))?.short || '',
+                changed: !sameChoice(state.choice, armed.choice) } : null),
+            /** The message `id` went out naming the choice `token`: no later message names it too, until the host
+             *  says how it took that one. A pick made since (while the message's files were uploading) is another
+             *  choice: it stays armed, and this message's word never touches it. */
+            sent(id, token) {
+                if (!id || !armed || armed.token !== token) return;
+                flight = { ...armed, id: String(id), freed: false };
+                arm(null);
+            },
+            /** The host's word on that message, by its live echo or by its saved row in history: taken as new work
+             *  (`spent`), the room stands on the choice it named; taken otherwise (a Reply addressed to a work), the
+             *  choice waits for a message again. A word on any other message changes nothing. */
+            settled(id, spent) {
+                if (flight?.id !== String(id || '')) return;
+                if (spent) land('spent');
+                else if (flight.freed) flight = null;  // already waiting again
+                else { land('waits'); flight = null; }
+            },
+            /** The host refused that message because the choice it named is no longer the room's: nothing started
+             *  on it, and it does not wait either. */
+            refused(id) { if (flight?.id === String(id || '')) land('void'); },
+            /** The owner gave up the unconfirmed copy of message `id` (Discard, or its words went back to the
+             *  composer) before the host's word came: the choice it named waits for a message again, as if the
+             *  message had not been taken; a later word that it was still settles it. */
+            released(id) { if (flight?.id === String(id || '') && !flight.freed) land('waits'); },
+            /** The pick made here no longer stands (said to the owner): the next message is an ordinary one. */
+            drop() { if (armed) arm(null); },
+        },
+        open: openSheet,
         destroy() {
             state.destroyed = true;
-            endSearch();
+            closeSheet();
             unsubscribe();
-            unwatchLayout?.();
-            control.destroy();
-            strip.removeEventListener('click', onStripClick);
-            strip.removeEventListener('keydown', onStripKey);
+            head.removeEventListener('click', onHead);
         },
     };
 }

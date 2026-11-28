@@ -106,8 +106,22 @@ MEASURE = """root => {
             (r.width < 43.9 || r.height < 43.9) && !hits(e, r))
             small.push({node:name(e),label:(e.getAttribute('aria-label') || e.textContent).trim().slice(0,65),
                 width:Math.round(r.width*10)/10,height:Math.round(r.height*10)/10});
-        if (e.matches('.app-page-header') && r.height > 56.1)
-            headers.push({node:name(e),height:Math.round(r.height*10)/10});
+        if (e.matches('.app-page-header')) {
+            // A narrow Skills column lends its tabs one line under the header, as the Logs rail can have.
+            const skillsBelow = e.closest('#page-skills') && s.gridTemplateAreas.includes('"tabs tabs"');
+            const rail = e.querySelector(skillsBelow ? '.app-tab-strip' : '.logs-kinds'), rb = rail?.getBoundingClientRect();
+            const secondLine = rb?.height && rb.top >= r.top + 28;
+            const gap = secondLine ? parseFloat(getComputedStyle(skillsBelow ? e : rail.closest('.section-lead-page')).rowGap) || 0 : 0;
+            const margin = secondLine ? parseFloat(getComputedStyle(rail).marginBottom) || 0 : 0;
+            const height = r.height - (secondLine ? rb.height + gap + margin : 0);
+            const docked = document.documentElement.dataset.layout === 'docked';
+            // A phone's page row stands 18px below a browser's top, a room's bar at its own (DESIGN "Page header").
+            const band = docked && !e.closest('#page-chat') ? (coarse ? 80 : 66) : e.closest('#page-chat') ? 56 : 67;
+            if (height > band + .1)
+                headers.push({node:name(e),height:Math.round(height*10)/10});
+            if (secondLine && new Set([...rail.children].filter(shown).map(n=>Math.round(n.getBoundingClientRect().top))).size > 1)
+                headers.push({node:name(rail),wrapped:true});
+        }
     }
     return {overflow, small, headers};
 }"""
@@ -131,6 +145,7 @@ def seed_page(ui, width, height, telegram=False, touch=None):
         page.add_init_script(TG_STUB)
         # Put the host flag on the real document before any app script runs.
         html = (WEB / 'index.html').read_text(encoding='utf-8').replace('<html', '<html data-ouroboros-host="telegram"', 1)
+        html = html.replace('<head>', '<head>' + setup_browser.PREVIEW_META, 1)
         page.route(ui['url'] + '/', lambda r: r.fulfill(content_type='text/html', body=html))
     payloads = {
         '/api/projects': {'projects': PROJECTS},
@@ -183,16 +198,49 @@ def rest(page, timeout=5000):
 
 
 def nav_pages(page):
-    # The one registry of places (web/modules/pages.js): a new page is gated here with no further edit.
-    ids = page.evaluate("async () => (await import('/static/modules/pages.js')).PAGES.map(p => p.id)")
+    # The one registry of places (web/modules/pages.js): a new page is gated here with no further edit. A place behind a
+    # door (zone `door`: Extensions, owner 24.11) has no row of its own and is reached through that door (open_nav).
+    places = page.evaluate("async () => (await import('/static/modules/pages.js')).PAGES.map(p => [p.id, p.door || ''])")
     rows = page.locator('[data-nav-page]').evaluate_all('rows => rows.map(e=>e.dataset.navPage)')
-    assert sorted(ids) == sorted(rows), f'registry {ids} and rendered rows {rows} disagree'
-    return ids
+    assert sorted(id for id, door in places if not door) == sorted(rows), f'registry {places} and rendered rows {rows} disagree'
+    return [id for id, _door in places]
 
 
 def open_nav(page, name):
+    door = page.evaluate("async (name) => (await import('/static/modules/pages.js')).pageById(name)?.door || ''", name)
+    if door:
+        # A place behind a door is opened as a person opens it (Extensions: Settings → Connections → Extensions): the
+        # place that holds the door, its list back in view where one column shows a page, then the door's row.
+        open_nav(page, door)
+        opener = page.locator(f'#page-{door} [data-settings-open="page:{name}"]').first
+        while not opener.is_visible():
+            if page.locator('html').get_attribute('data-telegram-back') == 'back':
+                page.evaluate('Telegram.WebApp.BackButton.callback()')
+                rest(page)
+                continue
+            back = page.locator(f'#page-{door} .app-page-header .shell-back:visible').first
+            if not back.count():
+                break
+            back.click()
+            rest(page)
+        opener.click()
+        page.locator(f'#page-{name}').wait_for(state='visible')
+        rest(page)
+        return
     row = page.locator(f'[data-nav-page="{name}"]')
     toggle = page.locator('[data-mobile-nav-toggle]:visible').first
+    # A one-column section page has Back in place of Places. Return through its real header controls.
+    if page.locator('html').get_attribute('data-layout') == 'stack':
+        while not toggle.count():
+            if page.locator('html').get_attribute('data-telegram-back') == 'back':
+                page.evaluate('Telegram.WebApp.BackButton.callback()')
+                rest(page)
+                continue
+            back = page.locator('.page.active .app-page-header .shell-back:visible').first
+            if not back.count():
+                break
+            back.click()
+            rest(page)
     drawer = bool(toggle.count())
     if drawer and toggle.get_attribute('aria-expanded') != 'true':
         toggle.click()
@@ -218,7 +266,7 @@ def save_evidence(tmp_path, name, facts):
     root = Path(os.environ.get('OUROBOROS_UI_EVIDENCE_DIR', str(tmp_path)))
     root.mkdir(parents=True, exist_ok=True)
     path = root / f'{name}.json'
-    path.write_text(json.dumps(facts, indent=2))
+    path.write_text(json.dumps(facts, indent=2), encoding='utf-8')
     return path
 
 
@@ -250,14 +298,28 @@ def test_every_page_and_settings_tab_meets_shell_contract(gate_ui, tmp_path, wid
             open_nav(page, name)
             root = f'#page-{name}'
             if name == 'settings':
-                def measure_settings(view, root=root):
+                def measure_settings(view):
+                    # A page that moved to Extensions (MCP servers, a skill's form, the skill sources) is walked by its
+                    # old address and measured where it is shown, under the same rules.
+                    shown_root = '#page-skills' if page.locator('#page-skills').is_visible() else '#page-settings'
                     key = f'settings/{view}'
-                    facts[key] = page.evaluate(MEASURE, root)
+                    facts[key] = page.evaluate(MEASURE, shown_root)
                     if any(facts[key].values()):
                         failures[key] = facts[key]
-                    # The way to the other places stays on every Settings view: ☰ in the header on a phone.
-                    if width < 720 and not page.locator(root + ' .app-page-header [data-mobile-nav-toggle]').is_visible():
-                        failures[key + '/menu'] = 'the menu button left the header'
+                    if view != 'home':
+                        label = page.locator(shown_root + ' :is([data-settings-lead-name], [data-extensions-lead-name])').text_content().strip()
+                        if label and not page.locator(shown_root + ' > .app-page-header').get_by_role('heading', name=label, exact=True).count():
+                            failures[key + '/heading'] = 'the level heading left the accessibility tree'
+                    # One leading slot: a deeper level owns Back even when its list still fits beside it.
+                    if width < 720:
+                        host_back = page.locator('html').get_attribute('data-telegram-back') == 'back'
+                        page_back = page.evaluate('() => Boolean(window.__ouroLayers.page()?.back)')
+                        control = '[data-shell-back]' if page_back else '[data-mobile-nav-toggle]'
+                        if host_back:
+                            if page.locator(shown_root + ' .app-page-header [data-shell-back]:visible').count():
+                                failures[key + '/navigation'] = 'the page duplicates Telegram Back'
+                        elif not page.locator(shown_root + ' .app-page-header ' + control).is_visible():
+                            failures[key + '/navigation'] = f'the expected {control} left the header'
                 # The home, every page a module registered (the list of skill forms and the fixture skill's form
                 # among them), and one editor of a page that lists entries.
                 views = walk_settings(page, measure_settings, skill='gate_skill', settle=lambda: rest(page))
@@ -265,21 +327,68 @@ def test_every_page_and_settings_tab_meets_shell_contract(gate_ui, tmp_path, wid
                 facts['settings-views'] = views
                 continue
             if name == 'skills':
-                page.wait_for_selector('.skills-card')
+                # Extensions is a place with pages, as the Dashboard is: every row of its list opens its page (one
+                # column: from the list, which Back returns to), and each is measured.
+                door = page.evaluate("async () => (await import('/static/modules/pages.js')).pageById('skills')?.door || ''")
+                rows = page.locator(root + ' [data-extensions-open]').all()
+                assert [row.get_attribute('data-extensions-open') for row in rows] == ['installed', 'tools', 'browse', 'sources']
+                rail = page.locator(root + ' [data-extensions-rail]')
+                back = page.locator(root + ' .app-page-header [data-shell-back]')
+                for row in rows:
+                    row.click()
+                    assert row.get_attribute('aria-current') == 'page'
+                    if row.get_attribute('data-extensions-open') == 'installed':
+                        page.wait_for_selector('.skills-card')
+                    # Section levels queue their arrival two frames ahead, before getAnimations() can see it.
+                    page.locator(root + ' [data-settings-arrive]:visible').wait_for(state='hidden')
+                    rest(page)
+                    key = f"{name}/{row.get_attribute('data-extensions-open')}"
+                    facts[key] = page.evaluate(MEASURE, root)
+                    if any(facts[key].values()):
+                        failures[key] = facts[key]
+                    # A page alone has Back; beside its list the Places control stays with that list.
+                    if not rail.is_visible():
+                        if telegram:
+                            assert page.evaluate('Telegram.WebApp.BackButton.isVisible'), key
+                            assert not back.is_visible(), f'{key} duplicates Telegram Back'
+                            page.evaluate('Telegram.WebApp.BackButton.callback()')
+                        else:
+                            back.click()
+                        rail.wait_for(state='visible')
+                        rest(page)
+                    elif width < 720:
+                        # Beside its list one control leads the header: Extensions, reached through Settings' door
+                        # (owner 24.11), is a jump and leads with its Back to Settings, as base did for that door;
+                        # a place reached by its row leads with the Places control.
+                        lead = '[data-shell-back]' if door else '[data-mobile-nav-toggle]'
+                        if not page.locator(root + ' .app-page-header ' + lead).is_visible():
+                            failures[key + '/navigation'] = f'the leading control {lead} left the header'
+                continue
             if name == 'widgets':
                 page.wait_for_selector('.widgets-card')
-            # Dashboard and Skills subviews use the shared tab strip.
-            tabs = page.locator(root + ' .app-tab-strip [role="tab"]').all()
+            # Dashboard's vertical rail replaced its strip; every registered view still gets measured.
+            tab_selector = ' [data-dashboard-tab]' if name == 'dashboard' else ' .app-tab-strip [role="tab"]'
+            tabs = page.locator(root + tab_selector).all()
+            if name == 'dashboard':
+                registered = ['logs', 'activity', 'consciousness', 'costs', 'updates', 'storage', 'evolution']
+                assert [tab.get_attribute('data-dashboard-tab') for tab in tabs] == registered
             for index in range(max(1, len(tabs))):
                 tab_name = 'page'
                 if tabs:
+                    if name == 'dashboard' and not tabs[index].is_visible():
+                        page.evaluate("() => window.__ouroLayers.back('control')")
+                        rest(page)
                     tabs[index].click()
-                    tab_name = tabs[index].inner_text().strip()
-                settle(page)
+                    tab_name = tabs[index].get_attribute('data-dashboard-tab') if name == 'dashboard' else tabs[index].inner_text().strip()
+                rest(page)
                 key = f'{name}/{tab_name}'
                 facts[key] = page.evaluate(MEASURE, root)
                 if any(facts[key].values()):
                     failures[key] = facts[key]
+                if name == 'dashboard':
+                    label = page.locator(root + ' [data-dashboard-lead-name]').text_content().strip()
+                    if label and not page.locator(root + ' > .app-page-header').get_by_role('heading', name=label, exact=True).count():
+                        failures[key + '/heading'] = 'the page heading left the accessibility tree'
         facts['sidebar'] = sidebar_metrics(page)
         if len(facts['sidebar']) != 1:
             failures['sidebar'] = facts['sidebar']
@@ -388,14 +497,17 @@ def test_content_regions_fit_with_touch_controls_and_local_table_scroll(gate_ui)
     """Independent green proof for L3's bodies while L1's shell is integrating."""
     page = seed_page(gate_ui, 360, 844)
     results = {}
+    # Settings' walk reaches the pages that moved to Extensions by their old addresses: the shown place's shell.
     scopes = {'files': '.files-layout', 'skills': '.skills-scroll',
-              'widgets': '.widgets-scroll', 'dashboard': '.dashboard-shell', 'settings': '.settings-shell'}
+              'widgets': '.widgets-scroll', 'dashboard': '.dashboard-shell', 'settings': '.page.active .settings-shell'}
     try:
         page.goto(gate_ui['url'] + '/')
         page.wait_for_selector('#chat-input', state='attached')
         for name, scope in scopes.items():
             open_nav(page, name)
             if name == 'skills':
+                # A phone opens Extensions as its list; its Skills row opens the installed skills.
+                page.locator('#page-skills [data-extensions-open="installed"]').click()
                 page.wait_for_selector('.skills-card')
             if name == 'widgets':
                 page.wait_for_selector('.widgets-card')
@@ -409,7 +521,8 @@ def test_content_regions_fit_with_touch_controls_and_local_table_scroll(gate_ui)
             if name == 'settings':
                 walk_settings(page, lambda view: results.__setitem__('settings/' + view, page.evaluate(MEASURE, scope)),
                               skill='gate_skill', settle=lambda: rest(page))
-                for row in page.locator(f'{HOME} [data-settings-open]').all():
+                # The overview's rail row exists only in two panes; hidden rows have no touch target.
+                for row in page.locator(f'{HOME} [data-settings-open]:visible').all():
                     assert row.bounding_box()['height'] >= 44, row.get_attribute('data-settings-open')
             else:
                 settle(page)

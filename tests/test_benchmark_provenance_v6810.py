@@ -71,6 +71,10 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
     "model_recents_pending": (False, "owner_model.py: the primary was saved but its suggestion write needs retry; no work is truncated"),
     "model_queue_publish_failed": (False, "owner_model.py: primary saved, queue publication unconfirmed; not a task terminal"),
     "model_wake_failed": (False, "owner_model.py: primary saved, wake unconfirmed; the same request can repair delivery"),
+    "main_binding_invalid": (False, "gateway/owner_settings.py and task_model_wait.py: a Main model/account binding refused with HTTP 400 before it is saved or served; no execution is truncated"),
+    "provider_response_failed": (False, "tools/search.py: a web-search provider's failed or incomplete response is reported to the calling tool as its own error; the task continues, never a task terminal"),
+    "authoring_handover_incomplete": (False, "loop_nudges.py: after a handover reminder the successor returned text without doing work or selecting the result; a degraded outcome, not a runtime cutoff"),
+    "tool_failure": (False, "an unrecovered tool failure is a failed outcome; a legacy schedule retains its full report when confirmation is refused, not a cut-short trial"),
     # Logs reads refuse selectors, sources or byte ranges; no task is stopped.
     "invalid_view": (False, "gateway/logs.py unknown view (400); not a task terminal"),
     "invalid_log_source": (False, "gateway/logs.py scope/projection refusal (400); not execution truncation"),
@@ -82,10 +86,14 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
     "request_invalid": (False, "gateway/skill_publish.py: unreadable publish-preflight body; HTTP 400 before any action, not a task terminal"),
     "secret_request_form_only": (False, "protected secret-form policy refuses an ordinary quiz answer; no execution or source is truncated"),
     "project_routing_fence_lookup_failed": (False, "gateway/tasks.py: Project authority unreadable before admission; HTTP 409, no running attempt truncated"),
+    "invalid_panic_selection": (False, "gateway/tasks.py: malformed Panic selection returns HTTP 400 before Resume is attempted; no task attempt is truncated"),
+    "missing_resume_reason": (False, "gateway/tasks.py: a Resume that accepts an unknown delegated start risk without a written reason is refused with HTTP 400 before the task resumes; no execution is truncated"),
     "input_source_selection_unsupported": (False, "HTTP 400 before root-task admission; no execution was truncated"),
     "task_source_invalid": (False, "gateway/task_archive.py: source selector basename differs from the requested artifact; HTTP 400, not a task terminal or trial truncation"),
     "artifact_archive_empty": (False, "gateway/task_archive.py: no eligible recorded directory member; HTTP refusal, not a task terminal"),
     "artifact_archive_invalid": (False, "gateway/task_archive.py: invalid selector; HTTP refusal, not a task terminal"),
+    "artifact_archive_released": (False, "gateway/task_archive.py: no archive member remains after an owner release; 410 read response, not a task terminal"),
+    "payload_release_pending": (False, "gateway/task_archive.py: owner release is not yet accounted, before or during archive capture; 503 read refusal, not a task terminal"),
     "artifact_archive_unavailable": (False, "gateway/task_archive.py: confined read or spool unavailable; HTTP refusal, not a task terminal"),
     "artifact_archive_unverified": (False, "gateway/task_archive.py: member drift or capture verification failure; HTTP refusal, not a task terminal"),
     "artifact_identity_changed": (False, "gateway/task_archive.py: a mutable file's bytes no longer match its recorded identity; HTTP 409, not a task terminal"),
@@ -98,6 +106,7 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
     "artifact_unverified": (False, "gateway/task_archive.py: single-file drift or capture verification failure; HTTP refusal, not a task terminal"),
     "wrap_up_document_invalid": (False, "gateway/task_archive.py: the Wrap up document selector combined with relpath or source; HTTP 400, not a task terminal"),
     "wrap_up_document_unavailable": (False, "gateway/task_archive.py: no Wrap up receipt by that name and Stop, or its on-read document could not be written; HTTP 404/503, not a task terminal"),
+    "letter_words_invalid": (False, "gateway/task_archive.py: malformed letter-part name or extra selector; HTTP 400 on the read-only letter-words route, the task keeps running, never a task terminal"),
     "upload_unavailable": (False, "gateway/files.py: a chat attachment is missing or not a regular file; HTTP 404, not a task terminal"),
     "upload_unreadable": (False, "gateway/files.py: a chat attachment's confined read failed; HTTP 503, not a task terminal"),
     "history_source_unavailable": (False, "gateway/history_paging.py: readable recent projection with explicit source gap; no task attempt was truncated"),
@@ -109,9 +118,13 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
     "quiz_answer_unconfirmed": (False, "503 before any answer was recorded; not a task terminal or truncation"),
     "awaiting_recipient_read": (False, "question_answers.py: a recorded answer is in its living recipient's mailbox (paused or held too), read pending; a delivery fact on the question, never a task terminal"),
     "asker_not_reading": (False, "question_answers.py: no living asker or successor holds the answer, so it goes to named ingress in its room (the asker's live late-answer head, else a fresh head); a delivery fact, never a task terminal"),
+    "late_answer_delivery_unknown": (False, "question_answers.py: a late answer whose dispatch witness ended with its process stays owed with its delivery unknown (owner_quiz.py); a delivery fact on the question, never a task terminal"),
+    "no_publication_target": (False, "owner_quiz.py: a closure note no room can show retires as no_target; a delivery fact on the closed question, never a task terminal"),
     "promotion_not_started": (False, "promotion_intent.py: boot reconciliation of a start_task intent proven never admitted; that separate work never ran (explicit retry), so nothing was truncated and it is never a trial root's code"),
+    "scheduler_duplicate_rejection": (False, "outcomes.py normalize_outcome_axes: a historical rejected_duplicate record; the scheduler refused a duplicate submission before it ran, so no attempt was cut short"),
     "migrating": (False, "gateway/_helpers.py: a write door (create, Cancel, Pause, Presence) answered 503 inside the boot import window of state/current.sqlite (retry); no task attempt was truncated"),
     "boot_changed": (False, "gateway/control.py: a command whose if_boot names an earlier boot.since reached a restarted server; HTTP 409 with accepted=false before anything was queued, never a task terminal"),
+    "reset_interrupted": (False, "gateway/onboarding_host.py and gateway/owner_settings.py: an unfinished Reset refuses this request with HTTP 409; not a task terminal"),
     "budget_pausing_no_extraction": (False, "review_verdict_extraction.py: Light verdict extraction refused while the task's exact budget pause is closing dispatch (#1196); the review row stays undispatched and the attempt is paused, not truncated"),
     "owner_pause": (False, "tools/skill_publish.py: publication tool returns its completed stages after owner Pause interrupts the formatter; the task is retained for Resume, not terminalized or scored"),
     "action_not_found": (False, "gateway/card_decision.py: a press names a control the card does not have now; HTTP 404 on the card ingress, never a task terminal"),
@@ -174,11 +187,17 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
         False,
         "tools/search.py recoverable ambiguous paid-call result returned to the LLM; the root task remains live",
     ),
+    "query_limit": (
+        False,
+        "gateways/search_api.py a web_search query DeepSeek's documented contract refuses, returned to the LLM before "
+        "any reservation; the root task remains live",
+    ),
     # tell_task: both are one-call tool results for the model's next turn, never the root task's terminal reason.
     "argument_invalid": (
         False,
         "tools/control_relay.py tell_task argument refusal (TOOL_ARG_ERROR, published as completed_no_effect before "
-        "any write) returned to the LLM; the root task remains live",
+        "any write), and gateways/search_api.py a web_search query UTF-8 cannot carry (before any reservation), "
+        "returned to the LLM; the root task remains live",
     ),
     "arrival_effect_unknown": (
         False,
@@ -210,6 +229,8 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
     ),
     "task_exception": (False, "agent.py:777 the attempt ran and crashed; an honest failure"),
     "capability_profile_mismatch": (False, "control_delegation.py:81 rejected delegate call"),
+    "target_not_steerable": (False, "tools/control_relay.py tell_task: the routed note was rejected or needs a manual target; the calling tool's TOOL_REPORTED_FAILURE meta, never a task terminal"),
+    "confirmation_timeout": (False, "tools/control_relay.py tell_task: the routing receipt did not confirm the note in time (it may still land); the calling tool's TOOL_REPORTED_FAILURE meta, never a task terminal"),
     "option_index_required": (False, "gateway/task_decision.py quiz-answer HTTP 400 validation; an owner-UI refusal, never a trial rail"),
     "action_invalid": (False, "gateway/task_decision.py rejects an unknown owner decision action (HTTP 400); no task transition"),
     "close_payload_invalid": (False, "gateway/task_decision.py rejects answer fields or a non-quiz target for closure (HTTP 400); no task transition"),
@@ -279,9 +300,38 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
         "gateway/task_decision.py verbatim-comment refusal (400) — refuses instead of truncating",
     ),
     "option_index_invalid": (False, "gateway/task_decision.py ingress refusal (400)"),
+    # #4247 (a question answered with a file, and the bridge's rejoin after an unknown outcome): HTTP replies on the
+    # owner-answer ingress; the asking task keeps waiting or running as it was, so no trial ends with any of them.
+    "attachments_invalid": (False, "gateway/task_decision.py refuses files on anything but a quiz answer (HTTP 400) before anything is recorded; never a task terminal"),
+    "rejoin_invalid": (False, "gateway/task_decision.py refuses a rejoin naming more than its request and question (HTTP 400); a read-only route that writes nothing, never a task terminal"),
+    "request_not_recorded": (False, "gateway/task_decision.py rejoin: this request is not the question's recorded winner (HTTP 404, the record's state attached); read-only, never a task terminal"),
     "quiz_history_write_failed": (
         False,
         "gateway/task_decision.py retryable owner-answer history append refusal (503); never a task terminal or trial truncation",
+    ),
+    # Decision-route and remote-engine doors: each code below is ONE request's refusal
+    # (HTTP 400/404) about an act, a write or a read — never an attempt the runtime stopped.
+    "attachments_invalid": (
+        False,
+        "gateway/task_decision.py: a file attached to a close, a dismiss or a non-quiz decision is refused (400, "
+        "'a file answers a quiz only') before any answer is recorded; the question and the task are untouched",
+    ),
+    "rejoin_invalid": (
+        False,
+        "gateway/task_decision.py: the bundled bridge's Reply rejoin is refused (400) when it names more than its "
+        "request and question, or carries no usable request_id/decision_id; that read writes and delivers nothing",
+    ),
+    "request_not_recorded": (
+        False,
+        "gateway/task_decision.py: the rejoin read answers 404 because this request is not the question's recorded "
+        "answer (state is included when known), never a task terminal; gateway/control.py and "
+        "ouroboros/update_letter.py carry the same spelling for their own 503 request refusals",
+    ),
+    "recipient_confirmation_invalid": (
+        False,
+        "gateway/task_model.py, gateway/settings.py and gateway/task_model_wait.py: a malformed "
+        "`recipient_confirmation` answer is refused with HTTP 400 before the act, the settings write or the "
+        "decision is judged — nothing saved, nothing sent, never a task terminal",
     ),
     "mailbox_write_failed": (
         False,
@@ -345,23 +395,54 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
         "skill_publish_github.py typed ambiguous remote effect; task receipt veto remains separate",
     ),
     "unexpected_publish_error": (False, "tools/skill_publish.py recoverable typed tool failure; never a task terminal"),
+    # #4123 expired-park Close: the 200 that names the PRESERVED result. The
+    # attempt had ended by itself (or this request released an answered root's
+    # late-work pause), so that result or answer STANDS; nothing was cut short.
+    "result_kept": (
+        False,
+        "gateway/task_close.py: an exact Close found the attempt already ended by itself, or released an answered "
+        "root's late-work pause, so that result or answer STANDS; a preserved result, never a truncation",
+    ),
+    # A late-result turn whose shared-execution custody could not be bound to
+    # its durable RUNNING row: the letter was kept and no turn started, so no
+    # execution was cut short.
+    "late_result_source_unavailable": (
+        False,
+        "extension_late_result.py: the late-result turn's shared execution custody could not be bound to its durable "
+        "RUNNING row, so the letter was kept without starting a turn; no execution was truncated",
+    ),
 }
 
 _REASON_CODE_LITERAL = re.compile(r"""reason_code(?:=|["']\s*:\s*)\s*["']([a-z0-9_]+)["']""")
 
 
+def _keyword_reason_names(function: ast.AST) -> set[str]:
+    """Names a function passes as the reason_code keyword."""
+    return {node.value.id for node in ast.walk(function)
+            if isinstance(node, ast.keyword) and node.arg == "reason_code" and isinstance(node.value, ast.Name)}
+
+
+def _payload_reason_names(function: ast.AST, *, outcome_only: bool = False) -> set[str]:
+    """Names a function writes as the "reason_code" entry of a payload it builds; ``outcome_only``: only of a task
+    outcome (a payload that also sets execution_status), the reason an auditor reads off a trial."""
+    names = set()
+    for node in ast.walk(function):
+        if isinstance(node, ast.Dict):
+            entries = {key.value: value for key, value in zip(node.keys, node.values) if isinstance(key, ast.Constant)}
+            if isinstance(entries.get("reason_code"), ast.Name) and (not outcome_only or "execution_status" in entries):
+                names.add(entries["reason_code"].id)
+    return names
+
+
 def _forwarded_reason_arguments(tree: ast.Module) -> dict[str, dict[str, int]]:
-    """Local wrappers may pass a named parameter straight into reason_code."""
+    """Local wrappers may pass a named parameter straight into reason_code, or into a task outcome they build
+    (agent_dispatch._unstarted_terminal)."""
     forwarding = {}
     for function in tree.body:
         if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         parameters = function.args.posonlyargs + function.args.args
-        forwarded = {
-            node.value.id for node in ast.walk(function)
-            if isinstance(node, ast.keyword) and node.arg == "reason_code"
-            and isinstance(node.value, ast.Name)
-        }
+        forwarded = _keyword_reason_names(function) | _payload_reason_names(function, outcome_only=True)
         arguments = {parameter.arg: index for index, parameter in enumerate(parameters)
                      if parameter.arg in forwarded}
         if arguments:
@@ -412,8 +493,16 @@ def _runtime_reason_code_literals() -> dict[str, str]:
         for function in tree.body:
             if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
-            forwarded_names = {node.value.id for node in ast.walk(function)
-                               if isinstance(node, ast.keyword) and node.arg == "reason_code" and isinstance(node.value, ast.Name)}
+            forwarded_names = _keyword_reason_names(function)
+            # A conditional between literal codes bound to a local before it lands in a payload's "reason_code" entry
+            # (question_answers' late answer) is the same producer the line scan reads when written inline.
+            sinks = _payload_reason_names(function)
+            for node in ast.walk(function):
+                if (isinstance(node, ast.Assign) and isinstance(node.value, (ast.IfExp, ast.BoolOp))
+                        and any(isinstance(target, ast.Name) and target.id in sinks for target in node.targets)):
+                    for code in values(node.value):
+                        if code:
+                            found.setdefault(code, f"{path.relative_to(root.parent)}:{node.lineno}")
             for argument, default in zip(function.args.kwonlyargs, function.args.kw_defaults):
                 if argument.arg in forwarded_names:
                     value = constants.get(default.id) if isinstance(default, ast.Name) else default

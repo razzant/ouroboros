@@ -77,6 +77,185 @@ def open_models(ui, slot='main'):
     return page
 
 
+@pytest.mark.parametrize('stock_public', [False, True])
+@pytest.mark.parametrize('surface', ['main', 'agents'])
+def test_model_picker_roundtrips_openrouter_native_model_and_connection(role_ui, monkeypatch, tmp_path, stock_public, surface):
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+    from functools import partial
+
+    import httpx
+    from ouroboros import capability_evidence as ce, net_transport, openrouter_attribution
+    from ouroboros.gateway.models import _api_catalog
+    from ouroboros.llm import LLMClient
+    from ouroboros.llm_routing import _create_fn, resolve_target
+    from ouroboros.pricing import infer_api_key_type, infer_provider_from_model
+    from tests.test_capability_route import _shipped_window_ack
+
+    gateway = 'https://gateway.invalid:443/Tenant'
+    gateway_wire = 'https://gateway.invalid/Tenant'
+    public = 'https://openrouter.ai/api/v1'
+    direct = 'https://api.openai.com/v1'
+    models = {gateway_wire: ['openai::foo', 'claude-native', 'vendor/model'], public: ['vendor/model'], direct: ['foo']}
+    seen = []
+
+    def sink(request):
+        url = str(request.url)
+        if request.method == 'GET' and url.removesuffix('/models') in models:
+            return httpx.Response(200, json={'data': [{'id': ident} for ident in models[url.removesuffix('/models')]]})
+        assert request.method == 'POST' and url.removesuffix('/chat/completions') in models
+        seen.append((url, json.loads(request.content)['model'], request.headers['Authorization']))
+        return httpx.Response(200, json={'object': 'chat.completion', 'choices': []})
+
+    transport = httpx.MockTransport(sink)
+    ui = role_ui
+    settings = ui['settings']
+    settings.update(OUROBOROS_MODEL='openai::before', OPENROUTER_API_KEY='fixture-gateway-key',
+                    OPENAI_API_KEY='fixture-direct-key', OUROBOROS_CONNECTIONS=[
+                        {'kind': 'openrouter', 'name': 'public', 'api_key': 'fixture-public-key'},
+                    ])
+    obsolete = _shipped_window_ack('vendor/model', gateway)
+    assert ce._save(tmp_path, {'owner_acks': {obsolete['route_fp']: obsolete}})
+    if surface == 'agents':
+        settings['OUROBOROS_SUBAGENTS'] = {'enabled': True, 'items': [
+            {'subagent_id': agent, 'recommended_use': 'Inspect the project.',
+             'route': {'kind': 'api_model', 'target_id': value}}
+            for agent, value in [('sample', 'another/model'), ('legacy', 'vendor/model')]
+        ]}
+    monkeypatch.setattr(openrouter_attribution, 'OPENROUTER_BASE_URL', public if stock_public else gateway)
+    with monkeypatch.context() as mocks, ThreadPoolExecutor(max_workers=1) as executor:
+        mocks.setattr(httpx, 'AsyncClient', partial(httpx.AsyncClient, transport=transport))
+        catalog = executor.submit(asyncio.run, _api_catalog(settings, None, None)).result()
+    assert not catalog['errors']
+    builtin = {'vendor/model'} if stock_public else {'vendor/model', 'openrouter::openai::foo', 'openrouter::claude-native'}
+    ui['backend']['catalog_response'] = catalog
+    monkeypatch.setattr(net_transport, 'keepalive_http_client', lambda **_kwargs: httpx.Client(transport=transport))
+    cases = [('openrouter', 'vendor/model', 'vendor/model', public, 'fixture-gateway-key')] if stock_public else [
+        ('openrouter', 'openrouter::openai::foo', 'openai::foo', gateway_wire, 'fixture-gateway-key'),
+        ('openrouter', 'openrouter::claude-native', 'claude-native', gateway_wire, 'fixture-gateway-key'),
+        ('openrouter', 'vendor/model', 'vendor/model', gateway_wire, 'fixture-gateway-key'),
+    ]
+    cases += [
+        ('openrouter@public', 'openrouter@public::vendor/model', 'vendor/model', public, 'fixture-public-key'),
+        ('openai', 'openai::foo', 'foo', direct, 'fixture-direct-key'),
+    ]
+    for lane, setting, ident, base, key in cases:
+        agent = 'legacy' if lane == 'openrouter' and ident == 'vendor/model' else 'sample'
+        if surface == 'agents':
+            row = open_agent(ui, agent, fresh=False) if seen else open_agent(ui, agent)
+            page = ui['page']
+            source = row.locator('[data-subagent-field="route"]')
+            field = row.locator('[data-subagent-field="model"]')
+        else:
+            if agent == 'legacy':
+                settings['OUROBOROS_MODEL'] = 'vendor/model'
+            page = open_models(ui)
+            row = page.locator('[data-model-role="main"]')
+            source = row.locator('[data-model-role-source]')
+            field = row.locator('[data-model-role-model]')
+        if source.input_value() != 'api:' + lane:
+            source.select_option('api:' + lane)
+        elif agent != 'legacy':
+            field.fill('')  # keep the desired suggestion within the editable field's search
+        field.click()
+        popup = page.locator('[role="listbox"]:visible')
+        popup.locator(f'[data-model-value="{ident}"]').click(timeout=5000)
+        assert field.input_value() == ident
+        result = press_editor_save(page)
+        if surface == 'main' and agent == 'legacy':
+            assert result == 'Nothing to save.'
+        else:
+            assert result.startswith('Saved')
+        if surface == 'agents':
+            saved = next(row['route']['target_id'] for row in saved_catalog(ui)['items'] if row['subagent_id'] == agent)
+            open_agent(ui, agent, fresh=False)
+            if ident == 'openai::foo':
+                capture(page, 'agents-native-id-reopened')
+        else:
+            saved = settings['OUROBOROS_MODEL'] if agent == 'legacy' else settings_saves(ui)[-1]['OUROBOROS_MODEL']
+            open_settings(page, 'models')
+            open_settings(page, 'models/role/main')
+        assert saved == setting
+        assert source.input_value() == 'api:' + lane and field.input_value() == ident
+        provider = lane.split('@')[0]
+        target = resolve_target(saved, settings)
+        assert target['provider'] == infer_api_key_type(saved) == infer_provider_from_model(saved) == provider
+        with LLMClient._new_remote_client(target) as sdk:
+            _create_fn(sdk, target)(model=target['resolved_model'], messages=[{'role': 'user', 'content': '2+2?'}])
+        assert seen[-1] == (f'{base}/chat/completions', ident, f'Bearer {key}')
+        if ident == 'vendor/model':
+            route = target['capability_route']
+            window = ce.probe(tmp_path, provider=route['provider'], model=saved, base_url=route['base_url'], allow_fetch=False)
+            if base == gateway_wire:
+                assert (window.window_tokens, window.source) == (200000, ce.SOURCE_OWNER_ACK)
+            else:
+                assert window.source != ce.SOURCE_OWNER_ACK
+    assert len(seen) == len(cases)
+    assert {item['value'] for item in catalog['items']} == builtin | {'openai::foo', 'openrouter@public::vendor/model'}
+    assert ce._read(tmp_path)['owner_acks'][obsolete['route_fp']] == obsolete
+
+
+@pytest.mark.parametrize('saved', ['vendor/model', 'openrouter::vendor/model'])
+@pytest.mark.parametrize('filter_first', [False, True], ids=['direct', 'filtered'])
+def test_main_reselect_keeps_saved_gateway_window_until_source_changes(role_ui, monkeypatch, tmp_path, saved, filter_first):
+    from playwright.sync_api import expect
+    from ouroboros import capability_evidence as ce, openrouter_attribution
+    from ouroboros.gateway.settings import _active_main_route
+    from ouroboros.response_limits import response_limit_preview
+    from tests.test_capability_route import _shipped_window_ack
+
+    ui = role_ui
+    gateway = 'https://gateway.invalid/Tenant'
+    monkeypatch.setattr(openrouter_attribution, 'OPENROUTER_BASE_URL', gateway)
+    ui['settings'].update(OUROBOROS_MODEL=saved, OPENROUTER_API_KEY='fixture-gateway-key', OPENAI_API_KEY='fixture-direct-key',
+                          OUROBOROS_CONNECTIONS=[{'kind': 'openrouter', 'name': 'public',
+                                                  'api_key': 'fixture-public-key'}])
+    ack = _shipped_window_ack(saved, gateway)
+    assert ce._save(tmp_path, {'owner_acks': {ack['route_fp']: ack}})
+    ui['fixture']['catalog']['items'] = [
+        {'provider_id': 'openrouter', 'id': 'vendor/model', 'value': 'vendor/model'},
+        {'provider_id': 'openrouter@public', 'id': 'vendor/model', 'value': 'openrouter@public::vendor/model'},
+    ]
+
+    def preview(query):
+        return response_limit_preview(tmp_path, _active_main_route(ui['settings'], model_override=query['model'][0]),
+                                      settings=ui['settings'], window=0)
+
+    ui['backend']['response_preview'] = preview
+    page = open_models(ui)
+    row = page.locator('[data-model-role="main"]')
+    source = row.locator('[data-model-role-source]')
+    field = row.locator('[data-model-role-model]')
+    window_note = row.locator('[data-model-context-note]')
+    assert field.input_value() == 'vendor/model' and source.input_value() == 'api:openrouter'
+
+    def choose_model():
+        field.click()
+        page.locator('[role="listbox"]:visible [data-model-value="vendor/model"]').click(timeout=5000)
+
+    row.locator('.model-role-details:has([data-model-context-note]) > summary').click()
+    expect(window_note).to_contain_text('Window 200k tokens (your confirmation)')
+    if filter_first:
+        field.fill('vendor/mo')
+    choose_model()
+    outcome = press_editor_save(page)
+    assert ui['settings']['OUROBOROS_MODEL'] == saved
+    assert outcome == 'Nothing to save.' and not settings_saves(ui)
+    expect(window_note).to_contain_text('Window 200k tokens (your confirmation)')
+    assert preview({'model': [saved]})['window_ack'] is True
+    capture(page, f'main-gateway-reselection-{"explicit" if "::" in saved else "bare"}-{filter_first}')
+
+    source.select_option('api:openrouter@public')
+    choose_model()
+    assert press_editor_save(page).startswith('Saved')
+    assert settings_saves(ui)[-1]['OUROBOROS_MODEL'] == 'openrouter@public::vendor/model'
+    assert not preview({'model': ['openrouter@public::vendor/model']})['window_ack']
+    assert ce._read(tmp_path)['owner_acks'] == {ack['route_fp']: ack}
+    field.fill('openai::owner-model')  # Explicit typing is not an OpenRouter catalog selection.
+    assert press_editor_save(page).startswith('Saved')
+    assert settings_saves(ui)[-1]['OUROBOROS_MODEL'] == 'openai::owner-model'
+
+
 def open_agents(ui):
     """Settings › Agents: the list, once its heads are drawn."""
     page = ui["page"]
@@ -102,6 +281,49 @@ def roster_writes(ui):
 def saved_catalog(ui):
     actors = roster_writes(ui)[-1]
     return json.loads(actors) if isinstance(actors, str) else actors
+
+
+@pytest.mark.parametrize('saved', ['vendor/model', 'openrouter::vendor/model', 'openrouter::openai::foo'])
+def test_agent_filtered_reselection_keeps_saved_route(role_ui, saved):
+    ui = role_ui
+    native = saved.removeprefix('openrouter::')
+    api_lane(ui)
+    ui['settings'].update(OUROBOROS_CONNECTIONS=[{'kind': 'openrouter', 'name': 'public', 'api_key': 'fixture-public-key'}],
+                          OUROBOROS_SUBAGENTS={'enabled': True, 'items': [
+                              {'subagent_id': 'sample', 'recommended_use': 'Inspect the project.',
+                               'route': {'kind': 'api_model', 'target_id': saved}}]})
+    ui['fixture']['catalog']['items'] = [
+        {'provider_id': lane, 'id': model, 'value': value}
+        for lane, model, value in [('openrouter', 'vendor/model', 'vendor/model'),
+                                   ('openrouter', 'openai::foo', 'openrouter::openai::foo'),
+                                   ('openrouter@public', native, f'openrouter@public::{native}')]
+    ]
+    row = open_agent(ui, 'sample')
+    page = ui['page']
+    field = row.locator('[data-subagent-field="model"]')
+    source = row.locator('[data-subagent-field="route"]')
+
+    def choose(model):
+        field.fill(model.split('::')[0] if '::' in model else model[:-3])
+        page.locator(f'[role="listbox"]:visible [data-model-value="{model}"]').click(timeout=5000)
+
+    assert field.input_value() == native
+    choose(native)
+    assert source.input_value() == 'api:openrouter' and field.input_value() == native
+    assert press_editor_save(page).startswith('Saved')
+    assert saved_catalog(ui)['items'][0] == {
+        'subagent_id': 'sample', 'recommended_use': 'Inspect the project.',
+        'route': {'kind': 'api_model', 'target_id': saved},
+    }
+    capture(page, f'agent-filtered-reselection-{saved.replace("/", "_").replace(":", "_")}')
+
+    source.select_option('api:openrouter@public')
+    choose(native)
+    assert press_editor_save(page).startswith('Saved')
+    assert saved_catalog(ui)['items'][0]['route']['target_id'] == f'openrouter@public::{native}'
+    field.fill('openai::owner-model')
+    assert press_editor_save(page).startswith('Saved')
+    assert saved_catalog(ui)['items'][0]['route']['target_id'] == 'openai::owner-model'
 
 
 def wait_for_switch(page, agent_id, on):
@@ -166,15 +388,28 @@ def test_subscription_accounts_roundtrip_existing_editors(role_ui, width):
     assert not any("login" in path for path, _ in ui["posts"])
 
 
+def refresh_agent_catalog(ui):
+    """An account change refreshes the open form's own model catalog."""
+    page = ui["page"]
+    profile = ui["fixture"]["status"]["profiles"]["profiles"][0]["profile"]
+    profile["display_name"] = profile.get("display_name", "Personal") + "!"
+    with page.expect_response(lambda response: "/api/model-catalog?source_id=" in response.url):
+        page.evaluate("async () => (await import('/static/modules/claudexor_status_store.js')).claudexorStatus.refresh()")
+
+
 def test_source_switch_and_catalog_refresh_keep_focus_and_draft(role_ui):
     ui = role_ui
     configure_mixed(ui)
     lane = api_lane(ui, 'openai')
+    api_lane(ui, 'openrouter')
     row = open_agent(ui, "native")
     page = ui["page"]
     page.wait_for_function("""() => document.querySelector('[data-subagent-field="route"]')
         ?.querySelector('option[value="subscription:opaque-source"]')""")
-    row.locator('[data-subagent-field="route"]').select_option(lane)
+    query = "/api/model-catalog?source_id=opaque-source&credential_profile_id=personal"
+    assert any(url.endswith(query) for url in ui["reads"])
+    with page.expect_response("**/api/model-catalog?provider_id=openai"):
+        row.locator('[data-subagent-field="route"]').select_option(lane)
     assert row.locator('[data-subagent-field="account"]').count() == 0
     # A source change clears only source-bound fields: the Reviewer mark stays.
     assert row.locator('[data-subagent-field="review_eligible"]').is_checked()
@@ -187,12 +422,12 @@ def test_source_switch_and_catalog_refresh_keep_focus_and_draft(role_ui):
     field.evaluate("e => e.setSelectionRange(3, 3)")
     scroller = settings_page(page, "agents/native")
     before = scroller.evaluate("e => e.scrollTop")
-    page.evaluate("""detail => document.dispatchEvent(new CustomEvent(
-        'settings-model-catalog:updated', {detail}))""", ui["fixture"]["catalog"])
+    refresh_agent_catalog(ui)
     assert page.evaluate("document.activeElement.getAttribute('data-subagent-field') === 'model'")
     assert field.input_value() == "gpt-manual"
     assert field.evaluate("e => e.selectionStart") == 3
     assert scroller.evaluate("e => e.scrollTop") == before
+    assert not any(url.endswith(("/api/model-catalog", "provider_id=openrouter")) for url in ui["reads"])
     capture(page, "role-source-refresh-focus")
 
 
@@ -262,6 +497,7 @@ def test_models_does_not_guess_a_credential_family_when_source_mapping_is_unread
 def test_catalog_failure_recovery_and_empty_read_keep_an_agents_form_nodes_and_draft(role_ui):
     """An agent's page while the model catalogue fails, recovers and reads empty: the form keeps its nodes, the
     caret and the unsaved model; the failure is said on the page, and the page's own Save writes the draft."""
+    from playwright.sync_api import expect
     ui = role_ui
     configure_mixed(ui)
     row = open_agent(ui, "native")
@@ -285,7 +521,11 @@ def test_catalog_failure_recovery_and_empty_read_keep_an_agents_form_nodes_and_d
         (503, {"error": "catalog temporarily offline"}),
     ]:
         response.update(status=status, body=body)
-        page.evaluate("async () => (await import('/static/modules/settings_catalog.js')).refreshModelCatalog()")
+        refresh_agent_catalog(ui)
+        if status == 503:
+            expect(problem).to_contain_text("catalog temporarily offline")
+        else:
+            expect(problem).not_to_contain_text("catalog temporarily offline")
         assert field.evaluate("e => e === window.catalogDraftNode && document.activeElement === e")
         assert field.evaluate("e => [e.selectionStart, e.selectionEnd]") == [4, 9]
         assert field.input_value() == "gpt-owner-unsaved"
@@ -293,11 +533,6 @@ def test_catalog_failure_recovery_and_empty_read_keep_an_agents_form_nodes_and_d
         assert account.evaluate("e => e === window.catalogAccountNode") and account.input_value() == "personal"
         assert ("catalog temporarily offline" in problem.text_content()) is (status == 503)
     capture(page, "catalog-recovery-draft-actor")
-    # Not this page's: the Circles page, mounted with the app, re-reads the catalogue on every broadcast and rejects
-    # a failed read with nothing listed (circles.js readCatalog, from its listener), unhandled. Anything else counts.
-    refused = "The model catalog could not be read."
-    assert not [error for error in ui["errors"].unexpected() if refused not in error], ui["errors"].report()
-    ui["errors"].clear()
     assert press_editor_save(page).startswith("Saved")
     saved = saved_catalog(ui)["items"][0]
     assert saved["route"] == {"kind": "api_model", "target_id": "claudexor::opaque-source=gpt-owner-unsaved",
@@ -330,7 +565,8 @@ def test_catalog_failure_recovery_and_empty_read_keep_real_editor_nodes_and_draf
         (503, {"error": "catalog temporarily offline"}),
     ]:
         response.update(status=status, body=body)
-        page.evaluate("async () => (await import('/static/modules/settings_catalog.js')).refreshModelCatalog()")
+        page.evaluate("""window.dispatchEvent(new CustomEvent('ouro:settings-page-shown',
+            { detail: { path: 'models/role/main' } }))""")
         assert field.evaluate("e => e === window.catalogDraftNode && document.activeElement === e")
         assert field.evaluate("e => [e.selectionStart, e.selectionEnd]") == [4, 9]
         assert field.input_value() == "gpt-owner-unsaved"
@@ -369,3 +605,30 @@ def test_image_generation_has_no_settings_default(role_ui):
     saved = settings_saves(ui)[-1]
     assert saved['OUROBOROS_MODEL_VISION'] == 'owner-vision'
     assert 'OUROBOROS_MODEL_IMAGE' not in saved
+
+
+def test_open_agent_source_menu_gets_subscription_without_losing_focus(role_ui):
+    from playwright.sync_api import expect
+
+    ui, page = role_ui, role_ui["page"]
+    configure_mixed(ui)
+    api_lane(ui, "openai")
+    pending = []
+    page.route("**/api/model-catalog?view=sources", lambda route: pending.append(route))
+    row = open_agent(ui, "direct")
+    button = row.locator("[data-source-picker]")
+    button.click()
+    expect(button).to_be_focused()
+    popup = page.locator(".ui-source-options[role=listbox]")
+    expect(popup).to_be_visible()
+    assert pending
+    option = popup.get_by_role("option", name="Codex (model)", exact=True)
+    expect(option).to_have_count(0)
+    for route in pending:
+        route.fulfill(json={"model_sources": ui["fixture"]["catalog"]["model_sources"], "items": [], "errors": []})
+    expect(option).to_be_visible()
+    expect(button).to_be_focused()
+    option.click()
+    expect(row.locator('[data-subagent-field="route"]')).to_have_value("subscription:opaque-source")
+    expect(button).to_be_focused()
+    assert not ui["posts"]

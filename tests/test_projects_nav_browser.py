@@ -80,7 +80,7 @@ def test_reads_meet_in_either_order_by_request_time_and_a_deleted_room_stays_gon
     ui, page, root, control = pins_ui, pins_ui["page"], pins_ui["root"], pins_ui["control"]
     seed_archive(root)
     refresh(page)
-    find = page.locator('#nav-projects .nav-find-input')
+    find = page.locator('#primary-sidebar .nav-find-input')
     status = page.locator('.nav-find-status')
     find.fill("Recent project")
     expect()(status).to_have_text("1 project found")  # the first complete read settled
@@ -97,7 +97,8 @@ def test_reads_meet_in_either_order_by_request_time_and_a_deleted_room_stays_gon
     stale_route, stale_body = control["held"].pop(0)
     with page.expect_request(is_state):  # the forced read queued behind it starts once it settles, and is held
         stale_route.fulfill(content_type="application/json", body=stale_body)
-    expect()(page.locator('#nav-projects-count')).to_have_text("2")  # the old feed has landed
+    expect()(page.locator('#nav-projects-count')).to_have_count(0)  # Projects has no aggregate unread total
+    expect()(row(page, "newer")).to_have_count(0)  # the renamed room is outside this find, so its row is not painted
     find.fill("Renamed freshly")
     expect()(row(page, "newer").locator('.nav-row-label')).to_have_text("Renamed freshly")
     find.fill("Old project")
@@ -161,7 +162,7 @@ def test_reads_in_one_millisecond_keep_their_request_order(pins_ui):
     ui["client"].post('/api/projects/archive-301/update', json={"name": "Archive renamed before the pin"}).raise_for_status()
     with page.expect_request(is_list):
         changed(control, "archive-301")
-    # Use the real keyboard menu: a frozen wall clock deliberately cannot expire a touch lift's click guard.
+    # Pin by the row's own menu, opened and pressed from the keyboard.
     target = row(page, "archive-000").locator('.nav-project-row')
     target.focus()
     target.press("Shift+F10")
@@ -184,7 +185,7 @@ def test_browse_keeps_the_row_in_view_when_rooms_above_it_come_or_go_and_says_a_
     page, root, control = pins_ui["page"], pins_ui["root"], pins_ui["control"]
     seed_archive(root)
     refresh(page)
-    page.locator('#nav-projects .nav-find-input').fill("no such name")
+    page.locator('#primary-sidebar .nav-find-input').fill("no such name")
     page.locator('#nav-projects-list > .nav-projects-more', has_text="Show all projects").click()
     items = page.locator('#nav-projects-list > .nav-project-item')
     expect()(items).to_have_count(499)
@@ -274,7 +275,7 @@ def test_show_more_reaches_every_room_once_read_and_keeps_its_rows(pins_ui, tmp_
     expect()(page.locator('.nav-project-item')).to_have_count(51)  # the pin and the 50 most recent others
     assert reads_of(reads, "/api/projects", all="1") == []  # the complete list is read only when asked for
     more = page.locator('#nav-projects-list > .nav-projects-more')
-    expect()(more).to_have_text("Show more")
+    expect()(more).to_have_text("Show 50 more")
     page.locator('#primary-sidebar').screenshot(path=str(evidence / f"resting-{ui['tag']}.png"), animations="disabled")
     shown = 51
     while more.count():
@@ -310,10 +311,8 @@ def test_show_more_reaches_every_room_once_read_and_keeps_its_rows(pins_ui, tmp_
     assert abs(page.locator('#nav-projects-list').evaluate("list => list.scrollTop") - before) <= 1
     expect()(page.locator('#nav-projects-list > .nav-project-item')).to_have_count(499)
     page.locator('#primary-sidebar').screenshot(path=str(evidence / f"browse-{ui['tag']}.png"), animations="disabled")
-    # The owner's own collapse ends the browse: the list rests on the pin and the fifty newest again.
-    page.locator('#nav-projects-toggle').click()
-    page.locator('#nav-projects-toggle').click()
-    expect()(page.locator('#nav-projects-list > .nav-project-item')).to_have_count(51)
+    # The approved list stays browsable; there is no collapse step to discard the snapshot.
+    expect()(page.locator('#nav-projects-list > .nav-project-item')).to_have_count(499)
 
 
 def test_find_matches_every_name_in_any_case_or_accent_and_never_claims_a_room_is_missing(pins_ui, tmp_path):
@@ -324,7 +323,7 @@ def test_find_matches_every_name_in_any_case_or_accent_and_never_claims_a_room_i
     page.on("request", lambda request: reads.append(request.url))
     refresh(page)
     expect()(page.locator('.nav-project-item')).to_have_count(51)
-    find = page.locator('#nav-projects .nav-find-input')
+    find = page.locator('#primary-sidebar .nav-find-input')
     note = page.locator('#nav-projects-list > .nav-projects-note')
     # An unreadable list is said as such: never "no match", with a way to try again.
     control["fail_list"] = True
@@ -356,7 +355,8 @@ def test_find_matches_every_name_in_any_case_or_accent_and_never_claims_a_room_i
     find.evaluate("input => input.setSelectionRange(2, 2)")
     control["unread"].add("newer")
     refresh(page)
-    expect()(page.locator('#nav-projects-count')).to_have_text("2")  # the snapshot has landed (a feed fact)
+    expect()(page.locator('#nav-projects-count')).to_have_count(0)  # a hidden room has no Projects total to speak for it
+    expect()(row(page, "newer")).to_have_count(0)  # its mark appears only when this find matches the room
     assert find.evaluate("input => [document.activeElement === input, input.value, input.selectionStart]") == [True, "archive", 2]
     expect()(shown).to_have_count(51)
     # No match: said of the names, with Clear search and Show all projects; a tombstone is never found.
@@ -435,14 +435,17 @@ def test_reference_beyond_both_caps_opens_its_own_room_and_a_superseded_or_faile
     expect()(title).to_have_text(b["name"])
     settle(page)
     assert not reads_of(reads, "/api/chat/history", chat_id=str(a["chat_id"]))
-    # A close or another page while a lookup waits: the late answer opens nothing.
+    # A close or another page while a lookup waits: the late answer opens nothing. B was reached by a jump from the
+    # deep room, so its × returns there, and the deep room's × to Main (DESIGN "Layers and dismissal").
     click_reference(page, a)
     until(page, lambda: len(control["held_lookups"]) == 1)
     page.locator('#project-panel-close').click()
-    expect()(page.locator('#project-panel')).to_be_hidden()
+    expect()(title).to_have_text(deep["name"])
     ui["forward_get"](control["held_lookups"].pop(0))
     page.evaluate("0")
     settle(page)
+    expect()(title).to_have_text(deep["name"])
+    page.locator('#project-panel-close').click()
     expect()(page.locator('#project-panel')).to_be_hidden()
     assert not reads_of(reads, "/api/chat/history", chat_id=str(a["chat_id"]))
     control["hold_lookups"] = False
@@ -550,40 +553,37 @@ def test_an_unread_room_beyond_the_feed_counts_while_a_find_shows_it_and_another
     refresh(page)
     expect()(page.locator('.nav-project-item')).to_have_count(51)
     assert "archive-200" not in shown_ids(page)
-    expect()(count).to_have_text("")
+    expect()(count).to_have_count(0)
     expect()(nav).to_have_attribute("aria-label", "Open navigation")
     with page.expect_response(is_cursors):  # a list that shows an unread room asks after its cursor at once
         find.fill("archive 200")
     expect()(mark).to_have_attribute("data-unread", "")
-    expect()(count).to_have_text(str(revision))
+    expect()(count).to_have_count(0)
     expect()(nav).to_have_attribute("aria-label", "Open navigation · new messages")
-    assert "in Projects" in page.locator('#nav-projects-toggle').get_attribute("title")
+    assert nav.get_attribute("aria-label") == "Open navigation · new messages"
     assert page.locator('#nav-projects-list [data-unread]').count() == 1  # the old room alone
     ui["client"].post('/api/ui/preferences', json={"project_seen_revision": {"archive-200": revision}}).raise_for_status()
     with page.expect_response(is_cursors):
         refresh(page)  # an ordinary state read: Main and the feed show nothing unread, the old room shown here does
     expect()(mark).not_to_have_attribute("data-unread", "")
-    expect()(count).to_have_text("")
+    expect()(count).to_have_count(0)
     expect()(nav).to_have_attribute("aria-label", "Open navigation")
-    assert "in Projects" not in (page.locator('#nav-projects-toggle').get_attribute("title") or "")
+    assert nav.get_attribute("aria-label") == "Open navigation"
     find.fill("")
     expect()(row(page, "archive-200")).to_have_count(0)
-    expect()(count).to_have_text("")
+    expect()(count).to_have_count(0)
     assert not [body for body in posts if "project_seen_revision" in body]
 
 
 def test_an_old_unread_room_no_find_shows_counts_nowhere_and_no_complete_list_is_read_for_it(pins_ui):
-    """The number counts what this sidebar shows: the feed's rooms and those an open find or browse lists, never one a
-    complete list only holds. A find for another old room reads a list that holds an unread room no row shows: the
-    number and ☰ stay as the feed says. While the find is open a registry change reads the list again. A find that
-    shows the room ends by a collapse or by clearing it: the number drops at once, and then neither a registry change
-    nor a reopened socket reads the list for the unread it holds. The next find or browse reads it again, as does a
-    socket reopened while that browse is open. Nothing is acknowledged."""
+    """Only a shown room's mark contributes to navigation's unread dot; Projects has no total. Finding another old
+    room must not leak an unseen room's unread fact. A registry change refreshes an open find, while ending the find
+    stops complete-list reads until the next find or browse. A reconnect respects that same boundary. No room is read."""
     page, root, control = pins_ui["page"], pins_ui["root"], pins_ui["control"]
     seed_archive(root)
     dialogue_store.append(root, "chat", {"ts": "2025-01-03T00:00:00Z", "direction": "out", "chat_id": 40200,
                                          "text": "An old reply this sidebar does not show"})
-    revision = advance_room_revision(root, project_id="archive-200")["visible_revision"]
+    advance_room_revision(root, project_id="archive-200")
     control["shared_cursors"] = True
     reads, posts = [], []
     page.on("request", lambda request: reads.append(request.url))
@@ -598,26 +598,27 @@ def test_an_old_unread_room_no_find_shows_counts_nowhere_and_no_complete_list_is
     find.fill("archive 201")
     expect()(status).to_have_text("1 project found")  # that list is applied, and the number said after it
     expect()(row(page, "archive-201")).to_be_visible()
-    expect()(count).to_have_text("")
+    expect()(count).to_have_count(0)
     expect()(nav).to_have_attribute("aria-label", "Open navigation")
     with page.expect_response(is_list):  # while a find is open, a registry change reads its list again
         changed(control, "archive-201")
     find.fill("archive 200")
     expect()(row(page, "archive-200").locator('.nav-project-row')).to_have_attribute("data-unread", "")
-    expect()(count).to_have_text(str(revision))
+    expect()(count).to_have_count(0)
     expect()(nav).to_have_attribute("aria-label", "Open navigation · new messages")
-    toggle = page.locator('#nav-projects-toggle')
-    toggle.click()  # a collapse ends the find: the number and ☰ say the feed's rooms again, at once
-    expect()(count).to_have_text("")
+    # Clear ends a find; the approved feed stays expanded and has no unread total in either state.
+    page.locator('.nav-find-clear').click()
+    expect()(count).to_have_count(0)
     expect()(nav).to_have_attribute("aria-label", "Open navigation")
-    toggle.click()
+    expect()(page.locator('#nav-projects-toggle')).to_have_count(0)
+    expect()(page.locator('#nav-projects-list > .nav-project-item')).to_have_count(51)
     expect()(find).to_have_value("")
     with page.expect_response(is_list):  # the next find reads the list as it starts
         find.fill("archive 200")
-    expect()(count).to_have_text(str(revision))
+    expect()(count).to_have_count(0)
     find.fill("")  # clearing it ends it the same way
     expect()(row(page, "archive-200")).to_have_count(0)
-    expect()(count).to_have_text("")
+    expect()(count).to_have_count(0)
     expect()(nav).to_have_attribute("aria-label", "Open navigation")
     before = lists()
     with page.expect_response(lambda response: is_state(response.request)):
@@ -626,7 +627,7 @@ def test_an_old_unread_room_no_find_shows_counts_nowhere_and_no_complete_list_is
         reopen(page, control)
     settle(page)
     assert lists() == before, "a list was read again for unread no row shows"
-    expect()(count).to_have_text("")
+    expect()(count).to_have_count(0)
     more = page.locator('#nav-projects-list > .nav-projects-more')
     expect()(more).to_have_text("Show 50 more")
     with page.expect_request(is_list):  # the next browse reads the list as it starts
@@ -635,7 +636,7 @@ def test_an_old_unread_room_no_find_shows_counts_nowhere_and_no_complete_list_is
     with page.expect_request(is_list):  # and a socket reopened while it is open reads it again
         reopen(page, control)
     expect()(row(page, "archive-200")).to_have_count(0)
-    expect()(count).to_have_text("")
+    expect()(count).to_have_count(0)
     assert not [body for body in posts if "project_seen_revision" in body]
 
 
@@ -679,30 +680,35 @@ def test_a_no_match_is_not_repeated_while_its_list_is_read_again(pins_ui):
     expect()(note).to_have_count(0)
 
 
-@pytest.mark.parametrize("press", ["#nav-projects-count", "#nav-projects-toggle"], ids=["header-facts", "toggle"])
+@pytest.mark.parametrize("press", [".nav-find-clear", ".nav-find-input"], ids=["header-facts", "toggle"])
 def test_a_pointer_collapse_of_a_browse_leaves_the_keyboard_on_the_toggle(pins_ui, press):
-    """A deep row has the keyboard when a pointer presses the header. A press need not focus the toggle (WebKit), the
-    number beside it is no control at all, and the row goes with the browse: the toggle takes the keyboard."""
+    """The retired header/collapse has no target. Clear (or the field's Escape) returns from a find to the kept
+    browse and leaves the keyboard on Find, with every browsed room still reachable."""
     page, root, control = pins_ui["page"], pins_ui["root"], pins_ui["control"]
     seed_archive(root)
-    control["unread"].add("newer")  # the header's number has a body to press
+    control["unread"].add("newer")
     refresh(page)
-    expect()(page.locator('#nav-projects-count')).to_have_text("2")
-    page.locator('.nav-find-input').fill("no such name")
+    expect()(page.locator('#nav-projects-count, #nav-projects-toggle')).to_have_count(0)
+    expect()(row(page, "newer").locator('.nav-project-row')).to_have_attribute("data-unread", "")
+    find = page.locator('.nav-find-input')
+    find.fill("no such name")
     page.locator('.nav-projects-more', has_text="Show all projects").click()
     expect()(page.locator('#nav-projects-list > .nav-project-item')).to_have_count(499)
-    row(page, "archive-000").locator('.nav-project-row').focus()
+    find.fill("archive 000")
+    deep = row(page, "archive-000").locator('.nav-project-row')
+    expect()(deep).to_be_visible()
+    deep.focus()
     page.locator(press).click()
-    expect()(page.locator('#nav-projects-list > .nav-project-item:not([hidden])')).to_have_count(1)  # the pin
-    expect()(page.locator('#nav-projects-toggle')).to_be_focused()
+    if press == ".nav-find-input":
+        page.keyboard.press("Escape")
+    expect()(page.locator('#nav-projects-list > .nav-project-item')).to_have_count(499)
+    expect()(find).to_have_value("")
+    expect()(find).to_be_focused()
 
 
 def test_a_collapse_leaves_the_keyboard_on_a_pinned_row_and_takes_it_from_any_other(pins_ui):
-    """A press that moves no focus, as an assistive technology's does: a pinned row stays where it is, with the
-    keyboard; a row or a command that goes with the browse hands it to the toggle first."""
+    """The approved Projects feed has no collapse control: pinned and ordinary rows stay in one keyboard list."""
     page, root = pins_ui["page"], pins_ui["root"]
-    toggle = page.locator('#nav-projects-toggle')
-    press = "button => button.click()"
     seed_archive(root)
     refresh(page)
 
@@ -714,17 +720,15 @@ def test_a_collapse_leaves_the_keyboard_on_a_pinned_row_and_takes_it_from_any_ot
     browse()
     pinned = row(page, "archive-100").locator('.nav-project-row')
     pinned.focus()
-    toggle.evaluate(press)
-    expect()(row(page, "archive-000")).to_have_count(0)
+    expect()(page.locator('#nav-projects-toggle')).to_have_count(0)
     expect()(pinned).to_be_visible()
     expect()(pinned).to_be_focused()
-    toggle.evaluate(press)
+    page.locator('.nav-find-input').fill("")
+    expect()(page.locator('#nav-projects-list > .nav-project-item')).to_have_count(499)
     browse()
     row(page, "archive-000").locator('.nav-project-row').focus()
-    toggle.evaluate(press)
-    expect()(row(page, "archive-000")).to_have_count(0)
-    expect()(toggle).to_be_focused()
-    assert page.evaluate("document.activeElement.id") == "nav-projects-toggle"
+    expect()(row(page, "archive-000")).to_be_visible()
+    assert page.evaluate("document.activeElement.dataset.projectId") == "archive-000"
 
 
 def test_find_field_is_a_row_high_capsule_on_the_rows_columns(pins_ui, tmp_path):
@@ -732,17 +736,18 @@ def test_find_field_is_a_row_high_capsule_on_the_rows_columns(pins_ui, tmp_path)
     evidence = producer_evidence_dir(tmp_path, "project-find", env="OUROBOROS_BROWSER_EVIDENCE_OUT")
     geometry = page.evaluate("""() => {
         const box = (el) => el.getBoundingClientRect();
-        const find = document.querySelector('#nav-projects .nav-projects-find');
+        const find = document.querySelector('#primary-sidebar .nav-projects-find');
         const input = find.querySelector('.nav-find-input');
         const row = document.querySelector('#nav-projects-list .nav-project-row');
         const style = getComputedStyle(find);
         return {
             height: box(find).height, rowHeight: box(row).height, radius: parseFloat(style.borderTopLeftRadius),
             glyphX: box(find.querySelector('.nav-find-glyph')).left,
-            iconX: box(document.querySelector('#nav-projects-toggle .nav-row-icon')).left,
             textX: box(input).left + parseFloat(getComputedStyle(input).paddingLeft),
             labelX: box(row.querySelector('.nav-row-label')).left,
-            above: box(find).top - box(document.querySelector('.nav-projects-header')).bottom,
+            above: box(find).top - box(document.querySelector('.nav-projects-header')).top,
+            leads: document.querySelector('#primary-sidebar .sidebar-head').firstElementChild
+                === document.querySelector('.nav-projects-header'),
             below: box(row).top - box(find).bottom,
             shadow: style.boxShadow, inputBorder: getComputedStyle(input).borderTopWidth,
             fontSize: parseFloat(getComputedStyle(input).fontSize), placeholder: input.placeholder,
@@ -751,29 +756,31 @@ def test_find_field_is_a_row_high_capsule_on_the_rows_columns(pins_ui, tmp_path)
     }""")
     touch = coarse(page)
     assert geometry["height"] == pytest.approx(44 if touch else 32, abs=0.5), geometry
-    assert geometry["height"] == pytest.approx(geometry["rowHeight"], abs=0.5), geometry
+    # The find capsule keeps the compact control height; Project rows now spend their second line on the newest fact.
+    assert geometry["rowHeight"] >= geometry["height"], geometry
     assert geometry["radius"] >= geometry["height"] / 2, geometry  # a capsule, as every one-line control
-    assert geometry["glyphX"] == pytest.approx(geometry["iconX"], abs=1), geometry
-    assert geometry["textX"] == pytest.approx(geometry["labelX"], abs=1), geometry
+    # The magnifier leads on the line where the names of the Projects it finds start (a row's 1px border, then
+    # --space-3); the foot's cards keep their own inset (owner 21.11), so their glyphs are not this field's line.
+    assert geometry["glyphX"] == pytest.approx(geometry["labelX"], abs=1), geometry
+    # The field's words follow its magnifier; Project names have no leading glyph in the approved two-line rows.
+    assert geometry["textX"] == pytest.approx(geometry["glyphX"] + 30, abs=1), geometry
     assert geometry["shadow"] != "none" and geometry["inputBorder"] == "0px", geometry
     assert geometry["fontSize"] >= (16 if touch else 14), geometry
-    assert 0 < geometry["above"] < geometry["below"], geometry
+    assert geometry["above"] >= 0 and geometry["below"] > 0, geometry
+    assert geometry["leads"] is True, "Find a project and + are the column's first row, the card under them (owner 27.11)"
     assert geometry["placeholder"] == "Find a project" and geometry["clearHidden"] is True
-    find = page.locator('#nav-projects .nav-find-input')
+    find = page.locator('#primary-sidebar .nav-find-input')
     find.fill("Recent")
-    expect()(page.locator('#nav-projects .nav-find-clear')).to_be_visible()
+    expect()(page.locator('#primary-sidebar .nav-find-clear')).to_be_visible()
     find.focus()
     page.locator('#primary-sidebar').screenshot(path=str(evidence / f"field-focused-{ui['tag']}.png"), animations="disabled")
-    page.locator('#nav-projects .nav-find-clear').click()
+    page.locator('#primary-sidebar .nav-find-clear').click()
     expect()(find).to_have_value("")
     expect()(find).to_be_focused()
-    expect()(page.locator('#nav-projects .nav-find-clear')).to_be_hidden()
-    # Collapsed, the field hides with the rest and a query ends; reopened, the list is as it rested.
-    find.fill("Recent")
-    page.locator('#nav-projects-toggle').click()
-    expect()(page.locator('#nav-projects .nav-projects-find')).to_be_hidden()
-    page.locator('#nav-projects-toggle').click()
-    expect()(find).to_have_value("")
+    expect()(page.locator('#primary-sidebar .nav-find-clear')).to_be_hidden()
+    # The field is permanent; clearing it returns to the resting feed without a collapse control.
+    assert page.locator('#nav-projects-toggle').count() == 0
+    expect()(page.locator('#primary-sidebar .nav-projects-find')).to_be_visible()
     assert order(page) == ["newer", "older"]
 
 
@@ -855,11 +862,18 @@ def test_show_more_keeps_sorting_and_holds_the_place_and_reads_again_when_an_old
     loaded room beyond the feed that a late message moves among the older rows is placed by the complete list read
     again on the moved revision (Astra), never on a timer."""
     ui, page, root = pins_ui, pins_ui["page"], pins_ui["root"]
+
+    def read_state():
+        # Advancing a quiet fixture's clock must not simulate a lost heartbeat. Exercise a real reconnect below,
+        # where its complete-list response can be awaited independently of the server-side socket acceptance.
+        ui["control"]["sockets"][-1].send(json.dumps({"type": "heartbeat"}))
+        refresh(page)
+
     seed_archive(root)
     spread(root)
     reads = []
     page.on("request", lambda request: reads.append(request.url))
-    refresh(page)
+    read_state()
     items = page.locator('#nav-projects-list > .nav-project-item')
     expect()(items).to_have_count(51)
     page.locator('#nav-projects-list > .nav-projects-more').click()
@@ -871,14 +885,14 @@ def test_show_more_keeps_sorting_and_holds_the_place_and_reads_again_when_an_old
     assert first.startswith("archive-4") and first != "archive-420", (first, shown_ids(page)[:4])
     # A room further down gets a message and goes to the top; the place being read stays.
     say(root, 40420, "News further down", ts=LATER(1))
-    refresh(page)
+    read_state()
     until(page, lambda: shown_ids(page)[1] == "archive-420", rounds=3000)  # behind a complete list being read again
     assert page.evaluate(FIRST_IN_VIEW) == [first, pytest.approx(y, abs=1)]
     # The row holding the place moves itself: the next one keeps the place, the view does not follow it up.
     after = shown_ids(page)[shown_ids(page).index(first) + 1]
     after_y = row(page, after).bounding_box()["y"]
     say(root, 40000 + int(first.split("-")[1]), "News in view", ts=LATER(2))
-    refresh(page)
+    read_state()
     until(page, lambda: shown_ids(page)[1] == first, rounds=3000)
     assert row(page, after).bounding_box()["y"] == pytest.approx(after_y, abs=1)
     assert len(shown_ids(page)) == 101  # every row the browse showed stays
@@ -886,18 +900,26 @@ def test_show_more_keeps_sorting_and_holds_the_place_and_reads_again_when_an_old
     # (as it did for each message above: a moved revision, never progress or a timer).
     lists = len(reads_of(reads, "/api/projects", all="1"))
     say(root, 40410, "A late answer", ts=SPREAD(415.5))
-    refresh(page)
+    read_state()
     until(page, lambda: len(reads_of(reads, "/api/projects", all="1")) > lists)
     until(page, lambda: shown_ids(page).index("archive-416") < shown_ids(page).index("archive-410")
           < shown_ids(page).index("archive-415"), rounds=5000)  # the complete list's answer, however slow
-    lists, sockets = len(reads_of(reads, "/api/projects", all="1")), len(ui["control"]["sockets"])
-    for _ in range(2):  # an unchanged revision reads nothing more (a reopened socket reads once, as it always did)
-        with page.expect_response(lambda response: urlparse(response.url).path == '/api/state'):
-            refresh(page)
-    assert len(reads_of(reads, "/api/projects", all="1")) == lists + len(ui["control"]["sockets"]) - sockets
-    page.locator('#nav-projects-toggle').click()
-    page.locator('#nav-projects-toggle').click()
-    expect()(items).to_have_count(51)
+    lists = len(reads_of(reads, "/api/projects", all="1"))
+    for _ in range(2):  # an unchanged revision reads nothing more on a healthy connection
+        with page.expect_response(is_state) as refreshed:
+            read_state()
+        refreshed.value.finished()
+        page.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
+    assert len(reads_of(reads, "/api/projects", all="1")) == lists
+    # Acceptance of the replacement socket precedes the client's open handler and its list request. Wait for
+    # that request's answer, then require exactly one read, preserving the reconnect assertion on slower engines.
+    sockets = len(ui["control"]["sockets"])
+    with page.expect_response(is_list) as reconnected:
+        reopen(page, ui["control"])
+    reconnected.value.finished()
+    assert len(ui["control"]["sockets"]) == sockets + 1
+    assert len(reads_of(reads, "/api/projects", all="1")) == lists + 1
+    expect()(items).to_have_count(101)
     assert shown_ids(page)[:3] == ["archive-100", first, "archive-420"]
 
 
@@ -917,7 +939,7 @@ def test_keyboard_browse_handoff_finishes_and_never_steals_later_composer_focus(
         refresh(page)
         expect()(page.locator('.nav-project-item')).to_have_count(51)
         control["fail_list"] = True
-        page.locator('.nav-projects-more', has_text="Show more").focus()
+        page.locator('.nav-projects-more', has_text="Show 50 more").focus()
         page.keyboard.press("Enter")
         expect()(page.locator('.nav-projects-more', has_text="Try again")).to_be_focused()
     if ui["width"] < 720:
@@ -939,7 +961,7 @@ def test_a_delayed_browse_read_does_not_reclaim_keyboard_after_owner_moves_it(pi
     refresh(page)
     expect()(page.locator('.nav-project-item')).to_have_count(51)
     control["hold_lists"] = True
-    page.locator('.nav-projects-more', has_text="Show more").focus()
+    page.locator('.nav-projects-more', has_text="Show 50 more").focus()
     page.keyboard.press("Enter")
     until(page, lambda: len(control["held_lists"]) == 1)
     if ui["width"] < 720:
@@ -1009,17 +1031,86 @@ SHOWS = """(el) => {
 }"""
 
 
-@pytest.mark.parametrize("how", ["escape", "clear-button", "clear-command"])
-def test_short_window_clear_and_escape_return_to_the_browse_row_with_visible_focus(pins_ui, how):
-    """Real presses in a short window, where the whole column scrolls. The find begins with the field in view (a
-    click brings it there), so Escape, the field's × and Clear search put the row that was first in view back at its
-    place, and the keyboard stays in the field, which shows; nothing scrolls after that. Escape is pressed after the
-    owner scrolled the column on through the matches, the field gone from view."""
+FIRST_MATCH = """() => {
+    const side = document.getElementById('primary-sidebar'), head = side.querySelector('.sidebar-head').getBoundingClientRect();
+    const first = document.querySelector('#nav-projects-list > .nav-project-item'), r = first.getBoundingClientRect();
+    return {id: first.dataset.navProjectId, top: r.top, bottom: r.bottom, headBottom: head.bottom, height: innerHeight};
+}"""
+
+
+@pytest.mark.parametrize("height", [480, 900])  # the whole column scrolls / the list scrolls
+def test_a_new_find_starts_at_its_first_match_in_view_and_enter_opens_that_one(pins_ui, height):
+    """Starting a find deep in a browse shows its first match where the owner can see it, under the pinned head, in
+    whatever scrolls (a short window scrolls the whole column, a tall one the list), even when the row being read is
+    a match too; Enter then opens the match on screen."""
     ui, page = pins_ui, pins_ui["page"]
-    page.set_viewport_size({"width": ui["width"], "height": 500})
+    page.set_viewport_size({"width": ui["width"], "height": height})
     seed_archive(ui["root"])
     refresh(page)
-    find = page.locator('#nav-projects .nav-find-input')
+    find = page.locator('#primary-sidebar .nav-find-input')
+    find.fill("no such name")
+    page.locator('#nav-projects-list > .nav-projects-more', has_text="Show all projects").click()
+    expect()(page.locator('#nav-projects-list > .nav-project-item')).to_have_count(499)
+    row(page, "archive-250").scroll_into_view_if_needed()  # the owner reads deep in the browse, a future match
+    find.click()
+    page.keyboard.type("archive")
+    expect()(page.locator('#nav-projects-list > .nav-project-item')).to_have_count(51)
+    first = page.evaluate(FIRST_MATCH)
+    assert first["top"] >= first["headBottom"] - 1 and first["bottom"] <= first["height"], first
+    page.evaluate("""() => document.addEventListener('click', (event) => {
+        const item = event.target.closest('.nav-project-item'); if (item) window.__opened = item.dataset.navProjectId;
+    }, {capture: true})""")
+    page.keyboard.press("Enter")
+    assert page.evaluate("window.__opened") == first["id"]
+
+
+def test_escape_with_the_field_scrolled_away_in_a_crowded_column_returns_to_the_browse_row(pins_ui):
+    """In a window so short that the head scrolls away with the list (data-bars-crowd), the owner can keep the
+    keyboard in the field while reading far down: Escape empties it, puts the row first in view back at its place, and
+    gives the keyboard to that row, because the field is out of view there."""
+    ui, page = pins_ui, pins_ui["page"]
+    page.set_viewport_size({"width": ui["width"], "height": 170})
+    seed_archive(ui["root"])
+    refresh(page)
+    find = page.locator('#primary-sidebar .nav-find-input')
+    find.fill("no such name")
+    page.locator('#nav-projects-list > .nav-projects-more', has_text="Show all projects").click()
+    items = page.locator('#nav-projects-list > .nav-project-item')
+    expect()(items).to_have_count(499)
+    sidebar = page.locator('#primary-sidebar')
+    assert sidebar.evaluate("el => el.hasAttribute('data-bars-crowd')"), "the head scrolls with the list here"
+    find.click()
+    row(page, "archive-250").evaluate("el => el.scrollIntoView({block: 'start'})")  # the keyboard stays in the field
+    expect()(find).to_be_focused()
+    assert not find.evaluate(SHOWS), "the unpinned head left the view with the field"
+    saved = page.evaluate(FIRST_IN_VIEW)
+    page.keyboard.type("archive")
+    expect()(items).to_have_count(51)
+    sidebar.evaluate("el => { el.scrollTop += 600; }")  # the owner reads on through the matches
+    assert not find.evaluate(SHOWS)
+    expect()(find).to_be_focused()
+    page.keyboard.press("Escape")
+    expect()(find).to_have_value("")
+    expect()(items).to_have_count(499)
+    current, top = page.evaluate(FIRST_IN_VIEW)
+    assert current == saved[0] and top == pytest.approx(saved[1], abs=1), (saved, current, top)
+    assert not find.evaluate(SHOWS)
+    focused = page.evaluate("document.activeElement?.closest('.nav-project-item')?.dataset.navProjectId || null")
+    assert focused == saved[0], focused
+
+
+@pytest.mark.parametrize("how", ["escape", "clear-button", "clear-command"])
+def test_short_window_clear_and_escape_return_to_the_browse_row_with_visible_focus(pins_ui, how):
+    """Real presses in a short window, where the whole column scrolls (480 px: a desk's zones fit from 500). The find
+    begins with the field in view (a click brings it there), so Escape, the field's × and Clear search put the row
+    that was first in view back at its place, and the keyboard stays in the field, which shows; nothing scrolls after
+    that. Escape is pressed after the owner scrolled the column on through the matches; the field leads the pinned head
+    (owner 27.11), so it stays in view."""
+    ui, page = pins_ui, pins_ui["page"]
+    page.set_viewport_size({"width": ui["width"], "height": 480})
+    seed_archive(ui["root"])
+    refresh(page)
+    find = page.locator('#primary-sidebar .nav-find-input')
     find.fill("no such name")
     page.locator('#nav-projects-list > .nav-projects-more', has_text="Show all projects").click()
     items = page.locator('#nav-projects-list > .nav-project-item')
@@ -1033,10 +1124,10 @@ def test_short_window_clear_and_escape_return_to_the_browse_row_with_visible_foc
     expect()(items).to_have_count(0 if how == "clear-command" else 51)
     if how == "escape":
         sidebar.evaluate("el => { el.scrollTop += 600; }")
-        assert not find.evaluate(SHOWS)
+        assert find.evaluate(SHOWS)  # the column's first row stays pinned while the matches scroll under it
         page.keyboard.press("Escape")
     elif how == "clear-button":
-        page.locator('#nav-projects .nav-find-clear').click()
+        page.locator('#primary-sidebar .nav-find-clear').click()
     else:
         page.locator('#nav-projects-list > .nav-projects-more', has_text="Clear search").click()
     expect()(find).to_have_value("")

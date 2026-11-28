@@ -79,10 +79,19 @@ def _shot(page, evidence, name, locator=None):
     (locator or page).screenshot(path=str(evidence / f"{name}.png"))
 
 
+def _open_installed(page):
+    """Extensions opens as its list on a phone and beside the page last opened on a desk: its Skills row opens the
+    installed skills either way (pressed again beside the list, it keeps that page)."""
+    row = page.locator('#page-skills [data-extensions-open="installed"]')
+    row.wait_for(state="visible", timeout=60_000)
+    row.click()
+
+
 def _skills(page, url, theme, width):
     page.set_viewport_size({"width": width, "height": 1000 if width > 500 else 844})
     page.add_init_script(f"localStorage.setItem('ouroboros.theme', {json.dumps(theme)})")
     page.goto(url + "/#skills", wait_until="domcontentloaded")
+    _open_installed(page)
     page.locator(f'.skills-card[data-skill="{NOTES}"]').wait_for(state="visible", timeout=60_000)
     page.wait_for_function("() => !(document.querySelector('#skills-status')?.textContent || '').includes('Loading')")
 
@@ -244,7 +253,7 @@ def test_required_extensions_in_skills_settings_and_the_worker(direct_server_wit
                 notice.wait_for(state="visible", timeout=30_000)
                 text = notice.inner_text()
                 assert "error_tracker" in text and "It needs your grant for SENTRY_DSN." in text, text
-                assert NOTES not in text and "Ordinary work waits until it runs." in text
+                assert NOTES not in text and "Ordinary work waits until it’s ready." in text
                 card = page.locator(f'.skills-card[data-skill="{NOTES}"]')
                 assert card.locator("[data-required-by-organization]").is_visible()
                 toggle = card.locator(".skills-toggle")
@@ -306,7 +315,7 @@ def test_required_extensions_in_skills_settings_and_the_worker(direct_server_wit
             _skills(page, url, "light", 1400)
             notice = page.locator("[data-skills-org-requirements]")
             notice.wait_for(state="visible", timeout=30_000)
-            assert "Work goes on while it isn’t running." in notice.inner_text()
+            assert "Ordinary work can continue." in notice.inner_text()
             _shot(page, evidence, "managed-warn-skills-light-1400", notice)
             _answered(page, data_dir, calls, _ask(page, url, "Reply briefly."))
             _shot(page, evidence, "managed-warn-chat-light-1400")
@@ -379,6 +388,7 @@ def test_the_loaded_error_tracker_widget_draws_what_each_process_observed(direct
 
 def _tracker_card(page, url):
     page.goto(url + "/#skills", wait_until="domcontentloaded")
+    _open_installed(page)
     card = page.locator('.skills-card[data-skill="error_tracker"]')
     card.wait_for(state="visible", timeout=60_000)
     page.wait_for_function("() => !(document.querySelector('#skills-status')?.textContent || '').includes('Loading')")

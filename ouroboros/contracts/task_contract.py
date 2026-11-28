@@ -9,11 +9,12 @@ interprets whether the objective was met.
 from __future__ import annotations
 
 import copy
-import json
 from collections.abc import Iterable
 from types import MappingProxyType
 from hashlib import sha256
 from typing import Any, Dict, Mapping, Optional, Tuple
+
+from ouroboros.utils import json_dumps_utf8, truncate_within_limit
 
 
 TOOL_NAME_ALIASES = MappingProxyType({
@@ -122,6 +123,8 @@ def normalize_attachment_manifest(value: Any) -> list[Dict[str, Any]]:
     allowed = (
         "ordinal", "status", "reason", "label", "root", "relpath",
         "abs_path", "mime", "is_image", "size", "sha256", "rule",
+        "limit_bytes",  # the transport's cap beside media it never received (``chat_uploads.DELIVERY_FAILURES``)
+        "path_only",  # an inherited file: read by path, never injected as pixels (artifacts.stage_task_attachments)
     )
     for index, item in enumerate(value):
         if not isinstance(item, Mapping):
@@ -143,7 +146,7 @@ def normalize_attachment_manifest(value: Any) -> list[Dict[str, Any]]:
 
 
 def normalize_engine_import_receipts(value: Any, row: Mapping[str, Any]) -> list[Dict[str, Any]]:
-    """Store-bound document import receipts bound to exactly ROW's bytes and semantics.
+    """Recipient-bound document import receipts for exactly ROW's bytes and semantics.
 
     A receipt carries one observed engine import across tasks, including finished or gapped keys
     (``ouroboros.delegate_documents``): the store id, the saved key and exact request,
@@ -154,11 +157,12 @@ def normalize_engine_import_receipts(value: Any, row: Mapping[str, Any]) -> list
     import keeps its ``lifetime: "managed"`` (bound into the key: every replay resends it; any
     other value drops the receipt) and the task that owes its release (``owner_task_id``); a
     holder of the receipt only replays it and owes no release of its own. Ordered newest first,
-    valid receipts select one state per store before the eight-store bound applies.
+    valid receipts select one state per recipient before the eight-receipt bound applies.
+    A present but incomplete remote reference stays present: it is not a legacy receipt.
     """
     content = {"sizeBytes": row.get("size"), "sha256": f"sha256:{row.get('sha256')}"}
     semantics = {"kind": "file", "mime": row.get("mime"), "name": str(row.get("relpath") or "").rsplit("/", 1)[-1]}
-    receipts: Dict[str, Dict[str, Any]] = {}
+    receipts: Dict[tuple, Dict[str, Any]] = {}
     for item in value if isinstance(value, list) else []:
         request = item.get("request") if isinstance(item, Mapping) else None
         state = item.get("state", "ready") if isinstance(item, Mapping) else None
@@ -172,7 +176,15 @@ def normalize_engine_import_receipts(value: Any, row: Mapping[str, Any]) -> list
                 and all(request.get(name) == expected for name, expected in semantics.items())
                 and isinstance(request.get("source", ""), str) and request.get("lifetime", "managed") == "managed"):
             owner = item.get("owner_task_id")
-            receipts.setdefault(item["store_id"], {"store_id": item["store_id"], "import_key": item["import_key"],
+            raw_ref = item.get("engine_ref")
+            raw_ref = raw_ref if isinstance(raw_ref, Mapping) else {}
+            # The remote recipient's wire vocabulary; staging roots are not part of its identity.
+            ref = {name: raw_ref[name] for name in ("kind", "connection", "ssh_host", "engine_home", "store", "principal")
+                   if isinstance(raw_ref.get(name), str) and raw_ref[name]}
+            bound = "engine_ref" in item
+            recipient = (item["store_id"], tuple(ref.items()) if bound else None)
+            receipts.setdefault(recipient, {"store_id": item["store_id"], "import_key": item["import_key"],
+                             **({"engine_ref": ref} if bound else {}),
                              **({"resource_id": item["resource_id"]} if item.get("resource_id") else {}),
                              **({"state": state} if state != "ready" else {}),
                              "request": {name: copy.deepcopy(request[name]) for name in
@@ -768,11 +780,11 @@ def _serialized_chars(value: Any) -> Tuple[str, int]:
     """
     if isinstance(value, str):
         try:
-            return value, len(json.dumps(value, ensure_ascii=False)) - 2
+            return value, len(json_dumps_utf8(value, ensure_ascii=False)) - 2
         except (TypeError, ValueError, RecursionError):
             return value, len(value)
     try:
-        text = json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+        text = json_dumps_utf8(value, ensure_ascii=False, sort_keys=True, default=str)
     except RecursionError:
         return "<authority body too deep to serialize>", 2 ** 31
     except (TypeError, ValueError):
@@ -801,7 +813,6 @@ def bounded_continuation_envelope(
     when it was observed; the durable task_results body stays the SSOT.
     """
     from ouroboros.tool_capabilities import DEFAULT_TOOL_RESULT_LIMIT
-    from ouroboros.utils import truncate_within_limit
 
     limit = DEFAULT_TOOL_RESULT_LIMIT
 
@@ -813,10 +824,7 @@ def bounded_continuation_envelope(
         allowed = limit
         preview = truncate_within_limit(raw, limit=allowed)
         while allowed > 100:
-            try:
-                over = len(json.dumps(preview, ensure_ascii=False)) - 2 - limit
-            except (TypeError, ValueError, RecursionError):
-                break
+            over = _serialized_chars(preview)[1] - limit
             if over <= 0:
                 break
             allowed = max(100, min(allowed - 1, allowed * limit // (limit + over)))
@@ -838,7 +846,7 @@ def bounded_continuation_envelope(
 
     digest_note = digest_semantics
     try:
-        serialized = json.dumps(mapping, ensure_ascii=False, sort_keys=True, default=str)
+        serialized = json_dumps_utf8(mapping, ensure_ascii=False, sort_keys=True, default=str)
     except RecursionError:
         # No identity can be computed over a body too deep to serialize -
         # disclose that instead of presenting a placeholder digest as exact.

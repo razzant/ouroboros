@@ -45,11 +45,11 @@ const RECONNECT_WORDS = {
     go_away: 'The voice service is moving the session',
     transport_lost: 'The voice connection dropped',
 };
-// Feature configuration lives in this skill's own Settings page (its extension settings).
+// The old Settings address leads to the Calls form over Extensions › Skills.
 // Engine keys are the secrets the call skills request (Settings › Accounts and keys), not provider accounts.
 // The spending limit is a Dashboard tab: a Settings path may name it (`dashboard:costs`).
 const KEY = { path: 'accounts' };
-const MODEL = { path: 'skill/live_conversation' };
+const MODEL = { path: 'skill/live_conversation', label: 'Open Calls' };
 const BUDGET = { path: 'dashboard:costs' };
 const SWITCH = MODEL;
 const SPENDING_LIMIT = { words: 'The spending limit is reached', action: 'settings', settings: BUDGET };
@@ -73,7 +73,7 @@ const ENDINGS = {
     missing_credential: NO_KEY,
     credential: NO_KEY,
     missing_credential_google: NO_KEY,
-    calls_disabled: { words: 'Calls are off — turn on Calls (beta) in Settings', action: 'settings', settings: SWITCH },
+    calls_disabled: { words: 'Calls are off — turn on Calls (beta) in Extensions › Skills', action: 'settings', settings: SWITCH },
     authentication: { words: 'The voice service refused the key', action: 'settings', settings: KEY },
     rate_limit: { words: 'The voice service says: “{detail}”', bare: 'The voice service asked to slow down', action: 'retry' },
     provider_closed: { words: 'The voice service closed the call: “{detail}”', bare: 'The voice service closed the call', action: 'retry' },
@@ -86,6 +86,10 @@ const ENDINGS = {
     provider_error: REFUSED,
     backpressure: { words: 'The call fell behind the voice stream', action: 'retry' },
     engine_refused: { words: 'The call could not start: {detail}', bare: 'The call could not start',
+        action: 'settings', settings: MODEL },
+    // The room does not fit the engine's window: a fact. Only the start refusal (its closed state sends
+    // `action: 'settings'`) leaves the numbers in the room's System line; a serving call that could not renew does not.
+    context_capacity: { words: 'This room does not fit the selected voice engine; the room has the numbers', calm: true,
         action: 'settings', settings: MODEL },
     // Admission refusals the server words itself; the table adds only the next step.
     call_model_missing: { action: 'settings', settings: MODEL },
@@ -111,6 +115,8 @@ const ENDINGS = {
     no_live_audio: { sheet: true, words: 'This browser can’t play live audio. Open Ouroboros in a current browser.' },
     no_call_socket: { sheet: true, words: 'This browser can’t open call connections.' },
 };
+const CAPACITY_RENEWAL = { words: 'This room no longer fits the selected voice engine', calm: true, action: 'settings',
+    settings: MODEL };
 const ACTION_LABELS = { retry: 'Try again', settings: 'Open Settings', reveal: 'Go to the call',
     open_browser: 'Open in browser', get_app: 'Get the new app' };
 
@@ -162,13 +168,15 @@ export function callPresentation(view, live = {}) {
 
 function ending(view) {
     const { kind, detail: codeDetail } = reason(view.code);
-    const entry = ENDINGS[kind];
+    const entry = kind === 'context_capacity' && view.action !== 'settings' ? CAPACITY_RENEWAL : ENDINGS[kind];
     const detail = String(view.detail || codeDetail || '').trim();
     const sheet = { mode: 'sheet', light: 'still', voice: '', tone: '', sub: '', small: '', formatted: false, actions: [] };
     const steps = names => names.map(name => name && actionFor(name, entry)).filter(Boolean);
     // An admission refusal is already in the owner's words; this page adds the one next step.
     if (view.words) return { ...sheet, tone: 'error', light: 'error', title: tx(view.words), formatted: true,
         actions: steps([view.action || entry?.action || 'retry']) };
+    // The owner's End with the server's own sentence (a call that never opened has no transcript): that sentence, calm.
+    if (kind === 'finished' && detail) return { ...sheet, title: tx(detail), formatted: true };
     if (!detail && (!view.code || kind === 'finished')) return { ...sheet, title: 'The call ended', sub: 'The room has its transcript' };
     if (!entry?.words) return { ...sheet, title: detail || 'The call ended', formatted: Boolean(detail),
         tone: detail ? 'error' : '', light: detail ? 'error' : 'still', actions: steps([view.action || entry?.action]) };
@@ -185,11 +193,19 @@ function ending(view) {
  * caption after its answer began) leaves no thinking behind it. */
 export function createTalkFacts() {
     const facts = { ownerSpeaking: false, thinking: false, answered: false };
+    let speaking = null;  // the owner item whose words set ownerSpeaking
     return {
         facts,
         caption(msg, heardNow = false) {
+            if (msg.speaker === 'owner' && msg.final && !String(msg.text || '').trim()) {  // a recognition with no words
+                if (msg.item_id === speaking) facts.ownerSpeaking = false;  // its own words ended with none
+                return;  // it asks and answers nothing
+            }
             if (msg.speaker === 'owner') {
-                if (!msg.final && msg.text) Object.assign(facts, { ownerSpeaking: true, thinking: false, answered: false });
+                if (!msg.final && msg.text) {
+                    speaking = msg.item_id;
+                    Object.assign(facts, { ownerSpeaking: true, thinking: false, answered: false });
+                }
                 if (msg.final) Object.assign(facts, { ownerSpeaking: false,
                     thinking: Boolean(String(msg.text || '').trim()) && !facts.answered && !heardNow });
             } else {

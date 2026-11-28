@@ -15,7 +15,9 @@ from ouroboros.dialogue_provenance import presence_root_carrier, presence_root_r
 from ouroboros.tools.control_events import (
     _emit_and_wait_for_routing,
     _promotion_pool_disabled_from_snapshot,
+    _routing_status_root,
 )
+from ouroboros.task_results import new_task_id
 from ouroboros.tool_access_paths import canonical_data_root
 from ouroboros.tools.registry import ToolContext
 from ouroboros.tools.tool_result import ToolResult, completed_local_read, publish_no_effect
@@ -64,14 +66,18 @@ def _attach_origin_from_metadata(ctx: ToolContext, evt: Dict[str, Any]) -> None:
     ref = metadata.get("origin_message_ref")
     if isinstance(ref, dict) and ref:
         evt["source_ref"] = dict(ref)
-        text = metadata.get("origin_message_text")
+        snapshot = metadata.get("origin_message_snapshot") or {}
+        if snapshot:
+            evt["origin_message_snapshot"] = snapshot
+        text = snapshot.get("placeholder_text") or metadata.get("origin_message_text")
         if isinstance(text, str) and text:
             evt["source_text"] = text
     elif metadata.get("origin_suppressed"):
         evt["origin_suppressed"] = True
 
 
-def _attach_drafted_objective(ctx: ToolContext, evt: Dict[str, Any]) -> None:
+def _attach_drafted_objective(ctx: ToolContext, evt: Dict[str, Any], source: Optional[Dict[str, Any]] = None,
+                              *, owner_basis: Optional[Dict[str, Any]] = None, own: bool = False) -> None:
     """Keep the routed objective's author separate from the ingress owner corpus.
 
     A routing run with neither owner-door stamp opens the new root with this drafted
@@ -80,14 +86,213 @@ def _attach_drafted_objective(ctx: ToolContext, evt: Dict[str, Any]) -> None:
     one, and a suppressed stamp is owner input that the door did not log.
 
     The corpus is persisted with the start (its receipt, the queue snapshot, the running
-    record): the one owner-corpus projection (``owner_words.carried_owner_corpus``).
+    record): the one owner-corpus projection (``owner_words.carried_owner_corpus``);
+    ``source``: the held or verified row (``owner_source`` or private ``owner_quote``) selected to open the start.
     """
-    from ouroboros.owner_words import carried_owner_corpus
+    from ouroboros.owner_words import carried_owner_corpus, merged_corpus
 
     evt["objective_author"] = {"kind": "task", "task_id": str(getattr(ctx, "task_id", "") or "")}
     if not (evt.get("source_ref") or evt.get("origin_suppressed")):
         evt["origin_message_absent"] = True
-    evt["owner_corpus"] = carried_owner_corpus(ctx, evt.get("source_text"))
+    words = "" if (evt.get("origin_message_snapshot") or {}).get("placeholder_text") else evt.get("source_text")
+    evt["owner_corpus"] = [] if own else carried_owner_corpus(ctx, words, source=source)  # declared: none of theirs
+    if owner_basis:  # the cited words ride into the new root alone, never back into this run's own corpus
+        if owner_basis["source"] in ("owner_press", "owner_quiz_answer") or (owner_basis.get("reply_to") or {}).get("card_id"):
+            evt["owner_corpus"] = merged_corpus(evt.get("owner_corpus"), [owner_basis])
+        else:
+            evt["owner_corpus"] = [*evt.get("owner_corpus", []), owner_basis]
+
+
+def _selected_source(ctx: ToolContext, handle: str, presence_carrier: Dict[str, Any]) -> tuple[Dict[str, Any], str]:
+    """``(row, refusal)``: the held owner row ``owner_source`` names to open the new work, read before any effect.
+
+    Only a root the owner door stamped (``run_origin``'s ``owner_ingress``) and that acts for no place chooses; the
+    row must be one this run holds and still quotable now (``owner_relay.quote_rows``: a revoked account's or a
+    forwarded row is not). A quote rebuilt from the corpus keeps its words without becoming a source row.
+    Choosing names which of the owner's messages the work answers; it grants nothing new.
+    """
+    from ouroboros.dialogue_provenance import run_origin
+    from ouroboros.owner_relay import quote_rows
+    from ouroboros.task_results import resolve_ctx_lineage
+    from ouroboros.tools.join_ledger import _is_delegated_task
+
+    metadata = getattr(ctx, "task_metadata", None)
+    if presence_carrier or _is_delegated_task(ctx) or not resolve_ctx_lineage(ctx)["is_root_task"] or not run_origin(
+            {"metadata": metadata if isinstance(metadata, dict) else {}})["owner_ingress"]:
+        return {}, ("owner_source belongs to a root your human's message started; this work keeps the source it "
+                    "inherits (a place's work names its destination, a private start its owner_quote).")
+    quotes, error = quote_rows(ctx, [handle])
+    if error:
+        return {}, f"owner_source names no held owner message now ({error})."
+    from ouroboros.dialogue_store import ROW_SHA_KEY
+    from ouroboros.owner_relay import held_owner_messages, owner_row_source
+    from ouroboros.project_dialogue import owner_message_ref_is_valid, resolve_owner_message_source
+    from ouroboros.store import StoreError
+
+    row = quotes[0]["owner_row"]
+    if row.get("_owner_corpus_rebuilt") or row.get("corpus_answer"):
+        return {}, "owner_source is a corpus quote. Choose the original message to open new work from it."
+    ref, _words = owner_row_source(row)
+    if not owner_message_ref_is_valid(ref):
+        return {}, "owner_source has no complete host row identity."
+    if isinstance(held_owner_messages(ctx)[handle].get("carried"), dict) and not row.get(ROW_SHA_KEY):
+        # Older automatic carries did not distinguish a reconstructed quote. Require the exact
+        # existing row, not a weaker search by the quote's display fields.
+        try:
+            original = resolve_owner_message_source(row.get("_owner_source_root") or canonical_data_root(ctx), ref)
+        except StoreError:
+            original = None
+        if original is None:
+            return {}, "owner_source is a carried quote whose original message could not be confirmed."
+    return row, ""
+
+
+def _selected_source_fields(ctx: ToolContext, row: Dict[str, Any]) -> Dict[str, Any]:
+    """The start's source fields from the selected row, by value: its identity and the words its checksum covers
+    (``owner_relay.owner_row_source``), its client id, its files from the root it was read from, its sending
+    surface, each or its absence. The caller's chat, project and workspace stay the call's addressing. The files
+    are a held row's (``inherited``): staging names one it cannot copy and refuses nothing, unlike a turn's own."""
+    from ouroboros.chat_uploads import upload_specs
+    from ouroboros.owner_relay import origin_snapshot, owner_row_source
+    from ouroboros.tool_access import canonical_data_root
+
+    ref, words = owner_row_source(row)
+    surface = row.get("client_surface")
+    snapshot = origin_snapshot(row, canonical_data_root(ctx), include_reply=True)
+    return {"source_ref": ref, "source_text": words, "origin_message_snapshot": snapshot,
+            "client_message_id": ref["client_message_id"],
+            "attachment_uploads": [{**spec, "inherited": True} for spec in upload_specs(
+                row, row.get("_owner_source_root") or canonical_data_root(ctx))],
+            **({"client_surface": dict(surface)} if isinstance(surface, dict) and surface else {})}
+
+
+def _is_turn_message(ctx: ToolContext, own: Any, ref: Dict[str, Any]) -> bool:
+    """Whether the selected row (``ref``) IS the message this turn answers (``own``: its origin ref), by physical row.
+    Only the row key the owner door minted at ingress decides: an older stamp without one proves nothing (the one
+    held row its fields identify is not that key), and equal room, client id, time and words prove nothing either —
+    two rows can share them and carry different files."""
+    key = ref.get("row_sha256")
+    return bool(isinstance(own, dict) and key and own.get("row_sha256") == key)
+
+
+def _origin_file_refs(ctx: ToolContext, ref: Dict[str, Any]) -> list | None:
+    """The file refs of the message this run answers, by value; ``None`` where they cannot be known.
+
+    A snapshot the owner door recorded answers for its row (one without ``attachments`` records no files). Where none
+    was recorded (an older stamp; no writer keeps an empty one) the list is recovered from the one row the origin ref
+    identifies: the row this run holds, else the canonical row that ref picks out uniquely and quotably, never one
+    matched by equal words. With neither, the files are a gap, not an empty list."""
+    metadata = getattr(ctx, "task_metadata", None)
+    snapshot = metadata.get("origin_message_snapshot") if isinstance(metadata, dict) else None
+    if isinstance(snapshot, dict) and snapshot:
+        return snapshot.get("attachments") or []
+    from ouroboros.owner_relay import origin_snapshot, quotable_owner_row
+    from ouroboros.owner_words import _held_origin
+    from ouroboros.project_dialogue import resolve_owner_message_source
+
+    try:
+        held = getattr(ctx, "_held_owner_messages", None)  # built every round: no second read of what it holds
+        row = _held_origin(ref, held) if isinstance(held, dict) and ref.get("row_sha256") else None
+        if row is None:
+            found = resolve_owner_message_source(canonical_data_root(ctx), ref)
+            row = found if found and quotable_owner_row(found, canonical_data_root(ctx)) else None
+        return None if row is None else origin_snapshot(row, canonical_data_root(ctx)).get("attachments") or []
+    except Exception:
+        log.debug("start_task: the files of the origin row could not be resolved", exc_info=True)
+        return None
+
+
+def _source_files(ctx: ToolContext, evt: Dict[str, Any], *, selected: bool) -> tuple[list, bool]:
+    """Settle the start's files before it is sent: ``(this turn's own files the choice displaced, whether its source's
+    file list is unknown)``. ``evt["attachment_uploads"]`` is what the start asks the host to stage.
+
+    Without a selection, separate work answers the message this run answers and receives that message's files: a
+    direct turn's own fresh uploads (``chat_attachment_uploads``, already on the event), else the files its origin
+    row records (``_origin_file_refs``), staged without refusal. A selection replaces the turn's own uploads with
+    the selected row's own complete ordered specs (labels, duplicates and availability included), which are named
+    as not given; selecting the turn's own message keeps its fresh uploads only when the ingress origin ref and
+    the selection carry the same physical row key (``_is_turn_message``). Admission, never this settling, says
+    what was staged."""
+    from ouroboros.owner_relay import source_upload_specs
+
+    metadata = getattr(ctx, "task_metadata", None)
+    metadata = metadata if isinstance(metadata, dict) else {}
+    fresh = [spec for spec in metadata.get("chat_attachment_uploads") or [] if isinstance(spec, dict)]
+    unknown = False
+    if not selected and not fresh and evt.get("source_ref"):
+        refs = _origin_file_refs(ctx, evt["source_ref"])
+        unknown = refs is None
+        evt["attachment_uploads"] = source_upload_specs(ctx, refs or [])
+    if selected and fresh and _is_turn_message(ctx, metadata.get("origin_message_ref"), evt["source_ref"]):
+        evt["attachment_uploads"] = fresh
+        return [], unknown
+    return ([str(spec.get("label") or "attachment") for spec in fresh] if selected else []), unknown
+
+
+def _files_note(ctx: ToolContext, evt: Dict[str, Any], receipt: Dict[str, Any], files: tuple | None) -> str:
+    """The sentences of the start's result about its files (``files``: what ``_source_files`` returned).
+
+    Each file of its source reads as the admission recorded it: the token-matched receipt of a scheduled start
+    (``routing_wait.admitted_files``). With no admission yet nothing is known of staging: a file with a path is
+    pending and one without names its known reason. An unknown file list and the turn's own files a selection
+    displaced each get a sentence of their own; labels are never rewritten."""
+    if files is None:
+        return ""
+    from ouroboros.owner_relay import NOT_GIVEN
+
+    displaced, unknown = files
+    specs = [spec for spec in evt.get("attachment_uploads") or [] if isinstance(spec, dict)]
+    more = 0
+    if specs and str(receipt.get("status") or "") == "scheduled":
+        from ouroboros.routing_wait import complete_admitted_files
+
+        rows = complete_admitted_files(_routing_status_root(ctx), str(evt.get("task_id") or ""), receipt)
+        declared = receipt.get("attachment_declared")  # reporting runs after the effect: it may not raise
+        more = max(0, declared - len(rows)) if type(declared) is int else 0
+        named = [f"{row.get('label') or 'attachment'} (" + ("staged at start" if row.get("status") == "staged" else
+                 f"not staged: {row.get('reason') or 'staging_failed'}") + ")" for row in rows] or [
+                 f"{spec.get('label') or 'attachment'} (no admission outcome recorded)" for spec in specs]
+    else:
+        named = [f"{spec.get('label') or 'attachment'} (" + ("pending with its admission" if spec.get("path") else
+                 f"not staged: {spec.get('unavailable') or 'invalid_path'}") + ")" for spec in specs]
+    return ((f" Its source's files: {'; '.join(named)}" + (f"; {more} more are in the new work's own input manifest"
+                                                           if more else "") + "." if named else "")
+            + (" Its source's file list is unknown (no snapshot of it was recorded and its row cannot be read): no files "
+               "were given." if unknown else "")
+            + (f" This turn's own files are {NOT_GIVEN} ({'; '.join(displaced)}): its source is the selected message."
+               if displaced else ""))
+
+
+def _source_note(ctx: ToolContext, evt: Dict[str, Any], selected: str) -> str:
+    """One sentence for the start's result: which owner message the new work answers (its ``source_ref``), by the
+    handle this run holds for it, else its room and client id, and a short snippet."""
+    from ouroboros.answer_facts import OWNER_CARD_INPUT, OWNER_PRESS
+    from ouroboros.owner_relay import owner_text
+    from ouroboros.owner_words import _held_origin
+    from ouroboros.project_dialogue import opening_input
+
+    ref = evt["source_ref"]
+    held = getattr(ctx, "_held_owner_messages", None) or {}
+    snapshot = evt.get("origin_message_snapshot") or {}
+    address = selected or (snapshot.get("reply") or {}).get("address")
+    if not address:
+        known = _held_origin(ref, held)
+        address = next((handle for handle, row in held.items() if row is known), "")
+    words = "" if snapshot.get("placeholder_text") else evt.get("source_text")
+    row = held.get(address) or _held_origin(ref, held)
+    item = opening_input(row, canonical_data_root(ctx), retained=snapshot.get("input"))
+    pressed = item.get("source") == OWNER_PRESS
+    if item:
+        words = "" if item.get("source") == OWNER_CARD_INPUT else item.get("content")
+    elif row:
+        words = owner_text(row)
+    words = " ".join(str(words or "").split())
+    shown = (f"«{words if len(words) <= 80 else words[:79].rstrip() + '…'}»" if words else
+             "(no words of theirs)" if snapshot.get("placeholder_text") else "(owner words unavailable)")
+    where = address or (
+        f"chat {ref.get('chat_id')} / {ref.get('client_message_id') or ref.get('ts')}")
+    what = "the owner's card press" if pressed else "the owner message"
+    return f" It answers {what} {where} ({'selected' if selected else 'inherited'}): {shown}."
 
 
 def _inherited_project_scope(ctx: ToolContext) -> str:
@@ -213,8 +418,9 @@ def _task_card_title_arg(title: str, verb: str) -> tuple[str, str]:
 
 
 def _start_destination(ctx: ToolContext, carrier: Dict[str, Any], destination: Any,
-                       owner_quote: Any) -> tuple[Dict[str, Any], str]:
-    """``(private start's event fields, refusal)`` of a start's named destination, read before any effect.
+                       owner_quote: Any) -> tuple[Dict[str, Any], Dict[str, Any], str]:
+    """``(private start's event fields, verified Main answer row, refusal)`` of a start's named destination, read
+    before any effect.
 
     A caller holding Presence authority (``carrier``) names where each new work belongs; omitted, unknown
     or contradictory choices refuse and the mind chooses again. Work without one has nothing to choose.
@@ -223,24 +429,89 @@ def _start_destination(ctx: ToolContext, carrier: Dict[str, Any], destination: A
         DESTINATION_OWNER,
         DESTINATION_PLACE,
         ContactRequestInvalid,
-        private_start_fields,
+        private_start_source,
     )
 
     refused = "⚠️ TOOL_ARG_ERROR (start_task): {} Nothing was scheduled."
     if not carrier:
-        return {}, (refused.format("destination and owner_quote apply only to a start from a Presence "
-                                   "conversation or work acting for a place.")
-                    if destination not in (None, "") or owner_quote not in (None, "") else "")
+        return {}, {}, (refused.format("destination and owner_quote apply only to a start from a Presence "
+                                       "conversation or work acting for a place.")
+                        if destination not in (None, "") or owner_quote not in (None, "") else "")
     if destination not in (DESTINATION_PLACE, DESTINATION_OWNER):
-        return {}, refused.format(
+        return {}, {}, refused.format(
             f"destination must be {DESTINATION_PLACE!r} (this place's work) or {DESTINATION_OWNER!r} (the owner's "
             "private work, with owner_quote naming their held answer to a private question).")
     if destination == DESTINATION_PLACE:
-        return {}, refused.format("owner_quote belongs to destination='owner'.") if owner_quote not in (None, "") else ""
+        return {}, {}, (refused.format("owner_quote belongs to destination='owner'.")
+                        if owner_quote not in (None, "") else "")
     try:
-        return private_start_fields(ctx, owner_quote), ""
+        fields, verified = private_start_source(ctx, owner_quote)
+        return fields, verified, ""
     except ContactRequestInvalid as exc:
-        return {}, refused.format(str(exc))
+        return {}, {}, refused.format(str(exc))
+
+
+def own_time_on(ctx: Any) -> bool:
+    """Whether the switch lets declared own work run now: the dispatch hold's own reading (Off or Panic hold it)."""
+    from ouroboros.consciousness_authority import CONSCIOUSNESS_INITIATOR, WORK_KIND_CONSCIOUSNESS
+    from supervisor.consciousness_carriers import autonomous_work_enabled
+
+    own = {"initiator": CONSCIOUSNESS_INITIATOR, "work_kind": WORK_KIND_CONSCIOUSNESS}
+    try:
+        return autonomous_work_enabled({"metadata": own}, canonical_data_root(ctx))
+    except Exception:
+        log.debug("own_time_on: the switch could not be read; it is not on", exc_info=True)
+        return False
+
+
+_MINE_NOTE = (" Started as your own work (consciousness kind, {level} autonomy): it draws on the consciousness "
+              "allowance and own-task cap, and the Off switch stops it.")
+# What a declaration refused by own time, the cap or the allowance may do instead (one sentence for every caller).
+MINE_WAY_FORWARD = ("Do it inside this work; if your human asked for it, it is theirs: cite their words with owner_words "
+                    "(in their own turn, omitting mine is enough).")
+OWN_TIME_WAIT_NOTE = (" It is your own work and own time is off: it is kept and fires only once the consciousness switch "
+                      "is on. If your human asked for it, an update citing their words (owner_words) makes it theirs.")
+
+
+def _declare_own_start(ctx: ToolContext, evt: Dict[str, Any], metadata: Dict[str, Any]) -> None:
+    """Declared own work (``mine``): the consciousness stamp, and nothing of my human's message or its files."""
+    from ouroboros.consciousness_authority import declared_own_origin
+
+    evt.update(declared_own_origin({**metadata, "task_id": str(getattr(ctx, "task_id", "") or "")}),
+               client_message_id="", attachment_uploads=[])
+
+
+def _start_refusal(ctx: ToolContext, mine: Any, *, owner_words: Any, owner_source: Any, destination: Any) -> str:
+    """start_task's published typed refusals, read before any effect; ``""`` when it may proceed: work a linked
+    Ouroboros's letter began starts no separate root (``peer_letters.separate_work_refusal``), and a ``mine``
+    declaration is one and meets its switch."""
+    from ouroboros.peer_letters import separate_work_refusal
+
+    if refusal := separate_work_refusal(getattr(ctx, "task_metadata", None), "start_task's new root"):
+        return publish_no_effect(ctx, ToolResult(status="blocked", code="ACCESS_BLOCKED", text=refusal))
+    if mine is None or mine is False:
+        return ""
+    if mine is not True or str(owner_words or "").strip() or str(owner_source or "").strip() or destination == "owner":
+        return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
+            "⚠️ TOOL_ARG_ERROR (start_task): mine must be true or omitted. Nothing was scheduled." if mine is not True
+            else "⚠️ TOOL_ARG_ERROR (start_task): mine declares the work your own; owner_words, owner_source and "
+                 "destination='owner' make it your human's. Choose one. Nothing was scheduled.")))
+    if not own_time_on(ctx):
+        return publish_no_effect(ctx, ToolResult(status="blocked", code="RESOURCE_CONSTRAINT_BLOCKED", text=(
+            "⚠️ OWN_TIME_OFF (start_task): your own work runs only while your human's consciousness switch is on (and "
+            "no Panic holds); it is not on now. Nothing was staged or queued. " + MINE_WAY_FORWARD)))
+    return ""
+
+
+def _focus_start_note(metadata, private, owner_basis) -> str:
+    from ouroboros.consciousness_authority import is_focus_wake
+
+    if is_focus_wake(metadata) and not private:  # a place turn's start: whose work it is, in one plain sentence
+        return (" Started as your human's work on their pressed choice." if owner_basis and owner_basis["source"] == "owner_press"
+                      else " Started as your human's work on their cited words." if owner_basis else
+                     " Started as your own work (consciousness kind): it draws on the consciousness allowance, and "
+                     "the Off switch stops it.")
+    return ""
 
 
 def _start_task(
@@ -262,6 +533,8 @@ def _start_task(
     owner_quote: str = "",
     owner_words: str = "",
     review_answer: bool = False,
+    owner_source: str = "",
+    mine: Optional[bool] = None,
 ) -> str:
     """Start separate new work; the caller keeps its identity and obligations."""
     from ouroboros.owner_words import cited_owner_basis
@@ -272,10 +545,12 @@ def _start_task(
     goal = str(objective or "").strip()
     if not goal:
         return "⚠️ TOOL_ARG_ERROR (start_task): objective is required"
+    if refused := _start_refusal(ctx, mine, owner_words=owner_words, owner_source=owner_source, destination=destination):
+        return refused
     model_basis, cite_error = cited_owner_basis(ctx, owner_words, call_speech=bool(model))
     owner_basis = model_basis if model_basis and model_basis["source"] != "live_call" else None
     if cite_error and model:
-        cite_error = "The model needs verified owner_words. Nothing was started; cite your human's exact words."
+        cite_error = "The model needs verified owner_words. Cite your human's exact words or the complete label they pressed."
     if cite_error:  # the same typed argument refusal the schedule doors publish: nothing was started
         return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR",
                                                  text=f"⚠️ OWNER_WORDS_UNVERIFIED (start_task): {cite_error}"))
@@ -288,17 +563,22 @@ def _start_task(
         return title_error
     metadata = getattr(ctx, "task_metadata", {})
     presence_carrier = presence_root_carrier(metadata, task_contract=getattr(ctx, "task_contract", None))
-    private, destination_error = _start_destination(ctx, presence_carrier, destination, owner_quote)
+    private, private_row, destination_error = _start_destination(ctx, presence_carrier, destination, owner_quote)
     if destination_error:
         return destination_error
     chosen: Dict[str, Any] = {"destination": destination} if presence_carrier else {}
     if private:
         chosen["owner_quote"] = owner_quote
-    from ouroboros.project_facts import (
-        explicit_project_id_ok,
-        project_id_from_display_name,
-        sanitize_project_id,
-    )
+    selected = owner_source.strip() if isinstance(owner_source, str) else owner_source
+    source_row: Dict[str, Any] = {}
+    if selected not in (None, ""):
+        source_row, source_error = (({}, "owner_source must be one held owner_quote_handle string.")
+                                    if not isinstance(selected, str) else _selected_source(ctx, selected, presence_carrier))
+        if source_error:
+            return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
+                f"⚠️ TOOL_ARG_ERROR (start_task): {source_error} Nothing was scheduled.")))
+        chosen["owner_source"] = selected  # the selector rides the durable intent: an explicit retry names it again
+    from ouroboros.project_facts import explicit_project_id_ok, project_id_from_display_name, sanitize_project_id
 
     display_name = str(project_name or "").strip()
     pid = ""
@@ -326,7 +606,7 @@ def _start_task(
     from ouroboros.tools.control_models import start_choice, refuse
 
     try:
-        model_metadata, model_note = start_choice(ctx, model, model_basis, pid, model_as_typed=model_as_typed)
+        model_metadata, model_note = start_choice(ctx, model, model_basis, pid, model_as_typed=model_as_typed, private=bool(private), mine=bool(mine), owner_basis=owner_basis, presence_carrier=bool(presence_carrier))
     except ValueError as exc:
         return refuse(ctx, str(exc))
     try:
@@ -365,7 +645,7 @@ def _start_task(
                 " (workspace_root named the Ouroboros repository itself; started as an "
                 "ordinary task over it — no separate workspace)"
             )
-    tid = uuid.uuid4().hex[:16]
+    tid = new_task_id()
     routing_token = uuid.uuid4().hex
     disabled_reason = _promotion_pool_disabled_from_snapshot(ctx)
     if disabled_reason:
@@ -429,13 +709,6 @@ def _start_task(
             # focus keeps ordinary workspace admission and its return carrier.
             evt.update({key: "" for key in ("project_id", "project_name", "workspace_root", "workspace", "source")})
             repo_root_note = ""
-        if "presence" in presence_carrier:
-            from ouroboros.presence_context import PRESENCE_FINAL_ROUTE_KEY, handoff_fact
-
-            # ``_finish_swarm_handoff`` holds the first attempt whatever its status; start_task runs
-            # serially. A candidate written before submission: only what the source publishes decides.
-            evt[PRESENCE_FINAL_ROUTE_KEY] = handoff_fact(getattr(ctx, "task_id", ""), tid, held=not isinstance(
-                getattr(ctx, "_swarm_handoff_attempt", None), dict))
     else:
         # The owner's own work related to a place (#2482): an ordinary owner start
         # with its own contract; only the relation the place reads it by rides along.
@@ -446,20 +719,34 @@ def _start_task(
     # stripping, the wake chooses project/workspace like any Main turn (В9').
     from ouroboros.consciousness_authority import consciousness_origin_metadata, is_focus_wake
 
-    if not private:  # a private owner start carries its own owner contract (#2795); a place start, its writer's kind
+    if mine and not private:
+        _declare_own_start(ctx, evt, metadata)
+    elif not private:  # a private owner start carries its own owner contract (#2795); a place start, its writer's kind
         evt.update(consciousness_origin_metadata({**metadata, "task_id": str(getattr(ctx, "task_id", "") or "")},
                                                  started_root=True, owner_basis=owner_basis))
-        _attach_origin_from_metadata(ctx, evt)
-        _attach_client_surface(ctx, evt)
-    _attach_drafted_objective(ctx, evt)
-    if owner_basis:  # the cited words ride into the new root alone, never back into this run's own corpus
-        evt["owner_corpus"] = [*evt.get("owner_corpus", []), owner_basis]
+        if source_row:  # the selected row opens the start in place of the run's own: its identity, files and surface
+            evt.update(_selected_source_fields(ctx, source_row))
+        else:
+            _attach_origin_from_metadata(ctx, evt)
+            _attach_client_surface(ctx, evt)
+        if (pid and not presence_carrier and not is_focus_wake(metadata) and getattr(ctx, "is_direct_chat", False)
+                and (not source_row or _is_turn_message(ctx, metadata.get("origin_message_ref"), evt.get("source_ref") or {}))):
+            from ouroboros.chat_references import TURN_ADDRESS, reply_transport_from_metadata
+
+            if transported := reply_transport_from_metadata(canonical_data_root(ctx), metadata):
+                evt[TURN_ADDRESS] = transported
+    # An ordinary owner-word start settles its source's files; a private start carries its answer's files alone.
+    files = (([], False) if private and evt.get("attachment_uploads")
+             else None if private or presence_carrier or mine else _source_files(ctx, evt, selected=bool(source_row)))
+    _attach_drafted_objective(ctx, evt, private_row or source_row or None, owner_basis=owner_basis, own=bool(mine))
     kind_note = " " + model_note if model_note else ""
-    if is_focus_wake(metadata) and not private:  # a place turn's start: whose work it is, in one plain sentence
-        kind_note += (" Started as your human's work on their cited words." if owner_basis else
-                     " Started as your own work (consciousness kind): it draws on the consciousness allowance, and "
-                     "the Off switch stops it.")
-    mode, confirmation = _emit_and_wait_for_routing(ctx, evt)
+    source_note = (_source_note(ctx, evt, selected if source_row else "") if isinstance(evt.get("source_ref"), dict)
+                   and evt["source_ref"] and not private and not presence_carrier else "")
+    kind_note += source_note
+    kind_note += (_MINE_NOTE.format(level=evt.get("consciousness_autonomy")) if mine
+                  else _focus_start_note(metadata, private, owner_basis))
+    replyable = not private and not presence_carrier and _routing_issuer(ctx)["kind"] == ISSUER_OWNER_TURN
+    mode, confirmation = _emit_and_wait_for_routing(ctx, evt, **({"about_work": tid} if replyable else {}))
     confirmation_status = str(confirmation.get("status") or "unconfirmed")
     reason = str(confirmation.get("reason") or "")
     detail = str(confirmation.get("detail") or "")
@@ -470,7 +757,7 @@ def _start_task(
         scope_note = _effective_scope_note(ctx, effective_pid)
         response = (
             f"OK: task {tid}{scope_note} accepted and durably scheduled ({mode}){repo_root_note}."
-            f"{source_confirmation}{kind_note} "
+            f"{source_confirmation}{kind_note}{_files_note(ctx, evt, confirmation, files)} "
             "The task now runs independently, and follow-up chat can steer it. "
             "Use wait_task/get_task_result if its result "
             "is needed in this conversation."
@@ -478,6 +765,9 @@ def _start_task(
                "and it is not this turn's deferred work." if private else "")
             + (f"\n{effort_note}" if effort_note else "")
         )
+        if replyable:
+            ctx._confirmed_reply_works = {*getattr(ctx, "_confirmed_reply_works", ()), tid}
+            response += f"\nFor a reply confirming this handoff, use finish_task(about_work={tid!r}, …) so Replies address it."
         return _finish_swarm_handoff(ctx, evt, response, status="scheduled")
     if confirmation_status in {"rejected", "needs_manual_target", "not_started"}:
         shown_reason = (
@@ -487,12 +777,10 @@ def _start_task(
             shown_reason = f"{shown_reason}: {detail}" if shown_reason else detail
         response = (
             f"⚠️ PROMOTE_REJECTED: task {tid} was not scheduled"
-            f"{f' ({shown_reason})' if shown_reason else ''}{_cause_words(reason)}. "
+            f"{f' ({shown_reason})' if shown_reason else ''}{_cause_words(reason, mine=bool(mine))}. "
             "Do not report this task as created."
         )
-        return _finish_swarm_handoff(
-            ctx, evt, response, status="rejected", reason=shown_reason or "admission_rejected",
-        )
+        return _finish_swarm_handoff(ctx, evt, response, status="rejected", reason=shown_reason or "admission_rejected")
     root = Path(str(getattr(ctx, "budget_drive_root", "") or ctx.drive_root))
     try:
         append_jsonl(
@@ -518,7 +806,7 @@ def _start_task(
                     + admission_observation(root, observed_at=utc_now_iso()))
     response = (
         f"Not confirmed yet: separate task {tid} is waiting to start. Its complete intent is durable; "
-        f"admission to {_requested_scope_label(display_name, pid)} is pending ({mode}).{observed}{' ' + model_note if model_note else ''} "
+        f"admission to {_requested_scope_label(display_name, pid)} is pending ({mode}).{observed}{' ' + model_note if model_note else ''}{source_note}{_files_note(ctx, evt, confirmation, files)} "
         "A [ROUTING_RECEIPTS] row reports its recorded outcome. "
         f"Use get_task_result({tid}) to reconcile it before an explicit retry."
     )
@@ -533,26 +821,33 @@ def _list_projects(ctx: ToolContext, limit: int = 50, closed: Optional[bool] = N
     """Enumerate the owner's projects (id, name, recency) so the one mind can
     decide whether a main-chat message belongs to an existing project. The registry
     lives on the CANONICAL data root: a forked execution drive never carries
-    ``state/projects.json``, so reading the task's own drive answered "no projects"."""
+    ``state/projects.json``, so reading the task's own drive answered "no projects".
+    The list requires readability (``GET /api/projects``' own check): a registry that
+    cannot be read, or that is lost beside its commit witness, is a typed
+    PROJECTS_ERROR; filter/offset misses in a partial read never prove absence."""
     if type(start) is not int or start < 0:
         return "⚠️ TOOL_ARG_ERROR (list_projects): start must be a nonnegative integer."
     try:
-        from ouroboros.projects_registry import projects_summary
+        from ouroboros.projects_registry import list_sidebar_projects, projects_summary
         limit = max(1, min(int(limit or 50), 200))
-        rows = projects_summary(canonical_data_root(ctx), limit=limit + 1, start=start,
-                                closed=closed, oldest_first=oldest_first)
+        root = canonical_data_root(ctx)
+        sidebar_rows, complete = list_sidebar_projects(root, require_readable=True, with_coverage=True)
+        rows = projects_summary(root, limit=limit + 1, start=start, closed=closed, oldest_first=oldest_first,
+                                sidebar_rows=sidebar_rows)
     except Exception as exc:
         return f"⚠️ PROJECTS_ERROR: {type(exc).__name__}: {exc}"
-    if not rows:
+    if not rows and complete:
         return "No matching projects. move_to_project places this work in a named room."
-    lines = []
+    lines = [] if rows else ["No readable projects match on this page."]
     for p in rows[:limit]:
         pid = str(p.get("id") or "")
         name = str(p.get("name") or pid)
         last = str(p.get("last_active_at") or p.get("created_at") or "")
-        active = " · running" if p.get("has_thread_activity") else ""
         closure = json.dumps(p.get("closed", False), ensure_ascii=False)
-        lines.append(f"- {pid} — {name}{active} · last_active_at={last} · closed={closure}")
+        # No liveness word: the registry's activity flag records that a room ever held work, not that work runs now.
+        lines.append(f"- {pid} — {name} · last_active_at={last} · closed={closure}")
+    if not complete:
+        lines.append("Project registry read is incomplete. Only readable matches are shown.")
     if len(rows) > limit:
         args = [f"start={start + limit}", f"limit={limit}", f"oldest_first={oldest_first!r}"]
         if closed is not None:
@@ -591,14 +886,18 @@ def _close_project(ctx: ToolContext, project_id: str, note: str, reopen: bool = 
     if not changed:
         return f"OK: project {project['id']} is already {state}."
     action = "reopened" if reopen else "closed"
-    text = f"Ouroboros ({task_id}) {action} this project. {note.strip()}"
-    if not reopen:
-        text += " A message from you in this room or a new task will reopen it."
+    from ouroboros.host_notice import phrase
+
+    # The mind's own note is put back as written, never translated; which work did it is the notice's detail.
+    text, said = phrase(f"project_{action}", f"Ouroboros {action} this project." + (" {note}" if note.strip() else ""),
+                        step="" if reopen else "reopen_project", details=f"by task {task_id}",
+                        **({"note": note.strip()} if note.strip() else {}))
     page = "" if reopen else _closing_page(ctx, root, project, note.strip(), notice)
     try:
         delivery = outbox.enqueue_terminal_delivery_outcome(root, {
             "type": "send_message", "chat_id": project["chat_id"],
             "role": "system", "system_type": "project_closure", "text": text, "delivery_id": notice,
+            "progress_meta": said,
         }, event_queue=getattr(ctx, "event_queue", None))
     except Exception:
         log.warning("Project closure committed but room notice failed", exc_info=True)
@@ -625,8 +924,8 @@ def _closing_page(ctx: ToolContext, root: Any, project: Dict[str, Any], note: st
         if author is None:
             return f" No page: a {role} drafts no project's last page."
         newest = chat_chain.format_address(max(entries, key=lambda entry: entry[2])[0])
-        result, covers, _facts, _stamp = publish_covered_page(root, _activated(root), author, room, note, {"to": newest},
-                                                              closes_project=str(project["id"]), closure_delivery=notice)
+        result, covers, _facts, _stamp, _rows = publish_covered_page(
+            root, _activated(root), author, room, note, {"to": newest}, closes_project=str(project["id"]), closure_delivery=notice)
     except _NotActivated:
         return " No page: my memory is not active yet; the closure stands."
     except Exception as exc:  # a store refusal path or an unreadable room never undoes the closure
@@ -637,7 +936,56 @@ def _closing_page(ctx: ToolContext, root: Any, project: Dict[str, Any], note: st
     return f" The closing note is its room's page {result.record['id']}, sealing {covers['count']} open rows."
 
 
-def _cause_words(code: str) -> str:
+def _manage_project_folder(ctx: ToolContext, project_id: str, action: str = "view", path: str = "",
+                           expected: str = "", reason: str = "") -> str:
+    """The mind's hand on a Project's working folder: the view and the one change the owner's menu calls
+    (``project_folder``), on the canonical data root. A change is recorded with this work as its actor."""
+    from ouroboros import project_folder
+    from ouroboros.body_candidate import serving_repo_dir_for
+    from ouroboros.project_facts import explicit_project_id_ok
+
+    meta = getattr(ctx, "task_metadata", {}) or {}
+    lineage = (getattr(ctx, "task_contract", {}) or {}).get("lineage") or {}
+    task_id = str(getattr(ctx, "task_id", "") or "")
+    changing = action in (project_folder.CLEAR, project_folder.CHOOSE)
+    if changing and str(meta.get("delegation_role") or lineage.get("delegation_role") or "") == "subagent":
+        return "⚠️ TOOL_ERROR (manage_project_folder): subagents inherit the parent's project scope; they may view."
+    if not explicit_project_id_ok(project_id) or not (changing or action == "view"):
+        return "⚠️ TOOL_ARG_ERROR (manage_project_folder): supply a filesystem-clean project_id and action view, clear or choose."
+    if changing and not (task_id and isinstance(reason, str) and reason.strip() and isinstance(expected, str) and expected):
+        return ("⚠️ TOOL_ARG_ERROR (manage_project_folder): a change needs the view's expected and a reason; "
+                "read the folder first with action='view'.")
+    root, repo = canonical_data_root(ctx), serving_repo_dir_for(ctx)
+    try:
+        if not changing:
+            outcome = project_folder.view_outcome(root, project_id, repo_dir=repo)
+        else:
+            from ouroboros.tools.project_journal import _project_scope, _scope_authority
+
+            # A place's work changes only its own room's folder, as it writes only that room's journal; it may view any.
+            refusal = _project_scope(ctx, project_id, write=True)[1] if _scope_authority(ctx)[0] == "presence" else ""
+            if refusal:
+                return f"{refusal} (manage_project_folder)"
+            outcome = project_folder.change_folder(root, project_id, action=action, expected=expected, repo_dir=repo,
+                                                   actor=f"ouroboros:{task_id}", path=str(path or ""), note=reason.strip())
+    except Exception as exc:
+        return f"⚠️ PROJECTS_ERROR: {type(exc).__name__}: {exc}"
+    view = outcome.get("view") or {}
+    if outcome["status"] == "changed":
+        folder = view.get("folder") or outcome["receipt"]["new"]["working_dir"]  # the receipt's, when no view was read
+        outcome["effects"] = project_folder.effects(view, action, folder)
+        outcome["note"] = ("Recorded as project_folder_changed with you as the actor. The host tells nobody: "
+                           "say what you changed and why where your human reads.") + (
+            " The change stands, but the folder could not be read after it (view_error): do not repeat it; read it "
+            "again with action='view'." if outcome.get("view_error") else "")
+    elif view:
+        outcome["effects"] = {offered: project_folder.effects(view, offered, str(path or "")) for offered in view["actions"]}
+        outcome["note"] = ("Nothing changed. A change sends view.expected back with a reason." if view["actions"]
+                           else "Nothing changed. This folder is in place; it is not moved from here.")
+    return json.dumps({"ok": outcome["status"] in ("changed", "view"), **outcome}, ensure_ascii=False, default=str)
+
+
+def _cause_words(code: str, *, mine: bool = False) -> str:
     """``": <words>"`` for a refusal code the host cause table explains, else "".
 
     The machine prefix and the code stay exactly where readers parse them; the
@@ -648,6 +996,9 @@ def _cause_words(code: str) -> str:
     from ouroboros.project_dialogue import ROUTING_REFUSAL_CAUSES
 
     phrase = ROUTING_REFUSAL_CAUSES.get(str(code or "").strip(), "")
+    if mine and str(code or "").startswith("consciousness_"):
+        way = MINE_WAY_FORWARD.rstrip(".")  # the caller ends the sentence
+        phrase = f"{phrase}. {way}" if phrase else way
     return f": {phrase}" if phrase else ""
 
 

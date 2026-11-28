@@ -12,6 +12,7 @@ from typing import Any
 
 from ouroboros.artifacts import store_task_artifact_bytes, task_artifact_dir_path, task_id_for_artifacts
 from ouroboros.gateways import image_api
+from ouroboros.llm_attempt import ConnectionUnavailable
 # Subscription imports stay lazy for API-only use; their dependency remains in lazy_only.
 from ouroboros.tools.registry import ToolContext, ToolEntry
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
@@ -145,9 +146,16 @@ def _list_image_models(ctx: ToolContext, model: str = "") -> str:
         for name in doc["models"] if doc else ():
             rows.append(_catalog_entry(source, name, editing=doc["editing"], evidence=doc["evidence"],
                                        parameters=doc["parameters"]))
-    routers = [source for source, kind in sources.items() if kind == "openrouter"]
-    if routers:
-        base_url = image_api.resolve_image_target(f"{routers[0]}::probe")["base_url"]
+    router_groups: dict[str, list[str]] = {}
+    for source, kind in sources.items():
+        if kind == "openrouter":
+            try:
+                base_url = image_api.resolve_image_target(f"{source}::probe")["base_url"]
+                router_groups.setdefault(base_url, []).append(source)
+            except (ValueError, ConnectionUnavailable, image_api.ImageBackendError) as exc:
+                errors.append({"source": source, "code": "IMAGE_CATALOG_UNAVAILABLE",
+                               "detail": f"Image route unavailable ({type(exc).__name__}); support remains unknown."})
+    for base_url, routers in router_groups.items():
         catalog_url = base_url + "/images/models"
         try:
             items = image_api.fetch_image_models(base_url)
@@ -163,8 +171,9 @@ def _list_image_models(ctx: ToolContext, model: str = "") -> str:
                 row["evidence"] = {"source": catalog_url, "observed_at": datetime.now(timezone.utc).isoformat()}
                 rows.append(row)
         except Exception as exc:
-            errors.append({"source": "openrouter", "code": "IMAGE_CATALOG_UNAVAILABLE",
-                           "detail": f"Public image catalog unavailable ({type(exc).__name__}); support remains unknown."})
+            errors.extend({"source": source, "code": "IMAGE_CATALOG_UNAVAILABLE",
+                           "detail": f"Image catalog unavailable ({type(exc).__name__}); support remains unknown."}
+                          for source in routers)
     subscription, subscription_errors = _subscription_catalog()
     rows.extend(subscription)
     errors.extend(subscription_errors)

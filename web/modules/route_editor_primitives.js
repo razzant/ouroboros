@@ -5,9 +5,9 @@
 
 import { accountRows, accountName, accountModelUnsupported } from './claudexor_status_store.js';
 import { formatRelativeAge } from './ui_helpers.js';
-import { API_PROVIDER_LABELS, harnessPresentation } from './harness_presentation.js';
+import { API_PROVIDER_LABELS, META_PART_SEPARATOR, apiRouteParts, harnessPresentation, sourcePresentation } from './harness_presentation.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
-import { fmt, tr } from './i18n.js';
+import { fmt, tr, translateString, tx } from './i18n.js';
 import { modelChooserHtml, updateModelChooserOptions } from './model_chooser.js';
 
 export const ROUTE_KIND_API_MODEL = 'api_model';
@@ -20,37 +20,40 @@ export const DEFAULT_API_PROVIDER = 'openrouter';
 export const EFFORT_CHOICES = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 export const PROCESSING_PREFERENCE_KEY = 'OUROBOROS_PROCESSING_PREFERENCE';
 export const MODEL_PROCESSING_PREFERENCES_KEY = 'OUROBOROS_MODEL_PROCESSING_PREFERENCES';
+export const MODEL_ACCOUNTS_KEY = 'OUROBOROS_MODEL_ACCOUNTS';
+// The tiers a role or the global setting may hold. Main alone may also hold Ultrafast, asked first (an older version
+// cannot read it): its page and its sheet offer it where its route lists it (processing_choice.js).
 export const PROCESSING_CHOICES = ['standard', 'fast', 'economy'];
-/** Fast and Economy send another processing tier, which its own endpoint prices: a catalog's row is not that call's price. */
-export const tierPriced = (preference) => preference === 'fast' || preference === 'economy';
+/** Fast, Ultrafast and Flex (`economy`) send another processing tier, which its own endpoint prices: a catalog's row is not that call's price. */
+export const tierPriced = (preference) => preference === 'fast' || preference === 'economy' || preference === 'ultrafast';
 
 export function processingLabel(value) {
-    return { standard: 'Standard', fast: 'Fast', economy: 'Economy', mixed: 'Mixed', unknown: 'Unknown' }[value] || 'Route default';
+    return { standard: 'Standard', fast: 'Fast', ultrafast: 'Ultrafast', economy: 'Flex', mixed: 'Mixed', unknown: 'Unknown' }[value] || 'Route default';
 }
 
-export function processingIntentLabel(value, inherited = '') {
-    return value ? `${processingLabel(value)} (override)`
-        : inherited ? `${processingLabel(inherited)} (from Models)` : 'Route default (inherited)';
+/** A row's tier as its summary says it. `helper`: an Agents row, whose new helper without a tier of its own takes the
+ *  tier of the work that starts it, the global one otherwise (a review seat on it). */
+export function processingIntentLabel(value, inherited = '', { helper = false } = {}) {
+    if (value) return `${processingLabel(value)} (override)`;
+    const global = inherited ? `${processingLabel(inherited)} (from Models)` : 'Route default (inherited)';
+    return helper ? `The work's tier, else ${global}` : global;
 }
 
-export function processingSelectHtml(attrs, selected, { global = false } = {}) {
+/** `choices`: the tiers to offer as `{ value, label }` (a role's own route decides them, processing_choice.js `tierChoices`). */
+export function processingSelectHtml(attrs, selected, { global = false, helper = false,
+    choices = PROCESSING_CHOICES.map((value) => ({ value, label: processingLabel(value) })) } = {}) {
     return selectHtml(attrs, [{ options: [
-        { value: '', label: global ? 'Keep route defaults' : 'Use global setting' },
-        ...PROCESSING_CHOICES.map((value) => ({ value, label: processingLabel(value) })),
+        { value: '', label: global ? 'Keep route defaults' : helper ? 'The work\'s tier, else the global setting' : 'Use global setting' },
+        ...choices,
     ] }], selected || '');
 }
 
 /** Intent controls never change model/effort or claim the route served this mode. */
-export function processingDetailsHtml(attrs, selected, inherited = '') {
-    return `<details class="model-role-details ui-disclosure" data-processing-details><summary><span>Processing · <span data-processing-summary>${escapeHtml(processingIntentLabel(selected, inherited))}</span></span></summary>
-        <label class="ui-field">Processing ${processingSelectHtml(attrs, selected)}</label>
-        <div class="ui-field-help">Uses the same model and reasoning effort. An explicit native service choice takes precedence.</div></details>`;
-}
-
-export function processingCapabilityNote(preference, capability, transportPreferences) {
-    if (preference && Array.isArray(transportPreferences) && !transportPreferences.includes(preference)) return `${processingLabel(preference)} processing is not advertised by this transport. Ordinary service remains available.`;
-    return preference && Array.isArray(capability?.modes) && !capability.modes.includes(preference)
-        ? `${processingLabel(preference)} is not advertised for this route. Ordinary service may be used; the model and effort stay the same.` : '';
+export function processingDetailsHtml(attrs, selected, inherited = '', { helper = false } = {}) {
+    return `<details class="model-role-details ui-disclosure" data-processing-details><summary><span>Processing · <span data-processing-summary>${escapeHtml(processingIntentLabel(selected, inherited, { helper }))}</span></span></summary>
+        <label class="ui-field">Processing ${processingSelectHtml(attrs, selected, { helper })}</label>
+        <div class="ui-field-help">Uses the same model and reasoning effort. An explicit native service choice takes precedence.${helper
+            ? ' Without one of its own, a new subagent takes the tier of the work that starts it; a review seat takes the global setting.' : ''}</div></details>`;
 }
 
 /** Display only an existing execution receipt, keeping requested and observed separate. */
@@ -66,34 +69,54 @@ export function processingExecutionText(processing) {
 
 export function parseModelSource(value) {
     const raw = String(value || '').trim();
-    const remote = /^claudexor@([a-z0-9][a-z0-9_-]{0,31})::/.exec(raw);
-    if (remote && remote[1] !== 'default') {
-        // A subscription model on a named remote engine (OUROBOROS_ENGINE_CONNECTIONS): where it runs is the source.
-        const target = raw.slice(remote[0].length);
-        const split = target.indexOf('=');
-        return { source: `remote:${remote[1]}:${split < 0 ? target : target.slice(0, split)}`,
-            model: split < 0 ? '' : target.slice(split + 1) };
+    const parts = apiRouteParts(raw);
+    if (parts.kind === 'claudexor' && parts.valid) {
+        const split = parts.model.indexOf('=');
+        // Match provider_models.parse_claudexor_model for the editor's identity, not the stored route spelling.
+        const source = (split < 0 ? parts.model : parts.model.slice(0, split)).trim();
+        const engine = parts.named && parts.connection !== 'default' ? parts.connection : '';
+        return { source: `${engine ? `remote:${engine}` : 'subscription'}:${source}`, model: split < 0 ? '' : parts.model.slice(split + 1).trim() };
     }
-    if (raw.startsWith('claudexor@default::')) return parseModelSource(`claudexor::${raw.slice('claudexor@default::'.length)}`);
-    if (raw.startsWith('claudexor::')) {
-        const target = raw.slice('claudexor::'.length);
-        const split = target.indexOf('=');
-        return { source: `subscription:${split < 0 ? target : target.slice(0, split)}`,
-            model: split < 0 ? '' : target.slice(split + 1) };
-    }
-    const split = raw.indexOf('::');
-    if (split < 0) return { source: 'openrouter', model: raw };
     // A source is a provider kind, or `kind@name` for a key added under Accounts; `kind@default`
     // is the built-in key's long spelling (provider_models.parse_model_route canonicalizes it too).
-    const source = raw.slice(0, split);
-    return { source: source.endsWith('@default') ? source.slice(0, -'@default'.length) : source,
-        model: raw.slice(split + 2) };
+    // A head that names no known kind is NOT a connection: the runtime reads the whole spelling as one opaque
+    // OpenRouter id (the shared grammar apiRouteParts), so `vendor::family/model` is OpenRouter's model and
+    // never a `vendor` key. A known kind stays its own lane; a head the resolver refuses (a malformed key or
+    // engine name) says `valid: false` and keeps its exact spelling through composeModelSource, so the editor never
+    // rewrites a stored route.
+    const { kind, connection: name, named, model, valid, opaque } = parts;
+    const refused = valid ? {} : { valid: false };
+    if (opaque || kind === 'claudexor') return { source: DEFAULT_API_PROVIDER, model: raw, ...refused };
+    return { source: named && !(valid && name === 'default') ? `${kind}@${name}` : kind, model, ...refused };
 }
 
-export function composeModelSource(source, model) {
+/**
+ * A catalog entry's exact identity: the `provider_id` and opaque `id` the catalog states (the wire shape of
+ * `gateway/models._build_model_catalog_entry`), else the legacy value read by the route grammar. The explicit pair
+ * is authoritative: a legacy OpenRouter row can list an opaque id containing `::` bare, where reparsing would name
+ * another connection's model. A subscription's entry names its source, not the engine; the local lane's entry
+ * names the local lane, never a provider.
+ */
+export function catalogEntryIdentity(entry) {
+    const provider = String(entry?.provider_id || '').trim();
+    const id = String(entry?.id || '').trim();
+    if (provider && id) {
+        if (provider === 'claudexor') return { source: `subscription:${String(entry?.source_id || '').trim()}`, model: id };
+        return { source: provider.endsWith('@default') ? provider.slice(0, -'@default'.length) : provider, model: id };
+    }
+    return parseModelSource(typeof entry === 'string' ? entry : String(entry?.value || entry?.id || ''));
+}
+
+export function composeModelSource(source, model, anchor = '') {
     const value = String(model || '').trim();
     if (!value) return '';
-    if (value.includes('::')) return value;
+    const managed = source.startsWith('subscription:') || source.startsWith('remote:');
+    // In a managed source an unknown head can be part of the native id, and so can a known head that the id of the row's
+    // `anchor` carries (its route before the first edit, a pick from its list or a route spelled in full): editing,
+    // emptying or retyping that id never reads its head anew (#3404). Any other known head is an explicit route.
+    const own = parseModelSource(anchor);
+    if (value.includes('::') && (!managed || !(apiRouteParts(value).opaque
+        || (own.source === source && own.model.startsWith(value.slice(0, value.indexOf('::') + 2)))))) return value;
     if (source.startsWith('subscription:')) return `claudexor::${source.slice(13)}=${value}`;
     if (source.startsWith('remote:')) {
         const [, engine, harness] = source.split(':');
@@ -101,6 +124,9 @@ export function composeModelSource(source, model) {
     }
     return source === 'openrouter' ? value : `${source}::${value}`;
 }
+
+/** Explicit file paths in a local-model draft, independent of the browser's OS (the host checks existence). */
+export const isLocalFilesystemSource = (value) => /^(?:[/~]|\\|[a-z]:[/\\]|\.\.?[/\\])/i.test(String(value || '').trim());
 
 // Owner-facing order of the direct API providers. OpenRouter first because an
 // unprefixed model id routes through it; the rest follow the settings order.
@@ -213,9 +239,11 @@ export function configuredApiProviders(settings = {}, providerProfiles = {}) {
  * draft `settings`, by the server's rule (provider_models.proposal_connection, server_runtime._proposal_connection;
  * #2969): the built-in key when it serves or no key of that provider does, else the only named one, else the named
  * key `main` already runs on. Before that choice they keep the shipped spelling, and `choice` lists the keys a Main
- * still on it waits for (Settings' `main_connection_choice`).
+ * still on it waits for (Settings' `main_connection_choice`). The defaults are those of the key a proposal lands on:
+ * `profileOf(kind, name)` names the profile its own choice selects (an OpenAI key on Responses), as
+ * provider_connections.direct_provider_defaults does on the server; '' keeps the kind's own.
  */
-export function connectionDefaults(modelDefaults, profile, settings = {}, providerProfiles = {}, main = '') {
+export function connectionDefaults(modelDefaults, profile, settings = {}, providerProfiles = {}, main = '', profileOf = () => '') {
     const keys = configuredApiProviders(settings, providerProfiles).map(({ id }) => id)
         .filter((id) => connectionParts(id).kind === profile);
     const names = keys.map((id) => connectionParts(id).name);
@@ -227,7 +255,8 @@ export function connectionDefaults(modelDefaults, profile, settings = {}, provid
         const { source, model } = parseModelSource(entry);
         return name && source === profile ? `${profile}@${name}::${model}` : entry;
     }).join(', ');
-    const defaults = modelDefaults[profile] || modelDefaults.openrouter || {};
+    const keyProfile = name === null ? '' : profileOf(profile, name);
+    const defaults = (keyProfile && modelDefaults[keyProfile]) || modelDefaults[profile] || modelDefaults.openrouter || {};
     return { defaults: Object.fromEntries(Object.entries(defaults).map(([slot, value]) => [slot, onKey(value)])),
         choice: name === null && own === profile ? keys : [] };
 }
@@ -284,27 +313,10 @@ export function connectionReferencesText(references, connections = []) {
     return named.length ? `Still naming a key that was removed or turned off, so they cannot send: ${named.join(', ')}` : '';
 }
 
-/** Account binding is supported by agent sessions and subscription model routes, a remote engine's included. */
-export function routeSupportsAccount(route) {
-    const source = parseModelSource(route?.target_id).source;
+/** An account belongs to a session or a managed API route, never to the exact local lane. */
+export function routeSupportsAccount(route, fields = routeModelFields(route)) {
     return route?.kind === ROUTE_KIND_AGENT_SESSION
-        || (['api_model', 'api_chat'].includes(route?.kind)
-            && (source.startsWith('subscription:') || source.startsWith('remote:')));
-}
-
-/**
- * Where a remote session row works (``route.workspace``): a staged copy of the local project (the default, ``''``) or
- * one of the folders its connection declares (``OUROBOROS_ENGINE_CONNECTIONS[].workspaces``), worked in place on that
- * host; a saved folder the connection no longer declares stays selectable and says so (a start then refuses it).
- */
-export function remoteWorkspaceOptions(remoteEngines, engine, saved = '') {
-    const entry = (remoteEngines || []).find((item) => item?.name === engine);
-    const where = entry?.label || engine;
-    const declared = Array.isArray(entry?.workspaces) ? entry.workspaces : [];
-    const options = [{ value: '', label: `A copy of the local project, staged on ${where}` },
-        ...declared.map((folder) => ({ value: folder, label: `${folder} on ${where}, in place` }))];
-    if (saved && !declared.includes(saved)) options.push({ value: saved, label: `${saved} · not declared on ${where}` });
-    return options;
+        || (['api_model', 'api_chat'].includes(route?.kind) && fields.subscription && !fields.local);
 }
 
 /** The value of the unselectable line that says a remote roster is not known (never a pin). */
@@ -335,7 +347,7 @@ export function remoteProfileOptions(remoteEngines, engine, harness, savedPin, {
     if (!roster) {
         options.push({ value: REMOTE_ROSTER_UNKNOWN, disabled: true, label: entry?.accounts_state === 'unread'
             ? `Accounts on ${where} could not be read (${entry.accounts_code || 'engine'})`
-            : `Accounts on ${where}: check it in Accounts › Remote engines` });
+            : `Accounts on ${where}: check it in Settings › Claudexor engines` });
     }
     return options;
 }
@@ -357,9 +369,11 @@ export function routeModelFields(route, modelSources = [], { providerProfiles = 
             provider: '', providerLabel: '' };
     }
     const parsed = parseModelSource(route?.target_id);
-    if (parsed.source.startsWith('remote:')) {  // a subscription model on a named remote engine
+    // The runtime checks the exact suffix before the route head (provider_models.parse_model_route).
+    const local = String(route?.target_id || '').trim().endsWith(' (local)');
+    if (parsed.source.startsWith('remote:')) {  // a target written with a named engine's head
         const [, engine, source] = parsed.source.split(':');
-        return { source, sourceLabel: source, subscription: true, remote: true, engine, model: parsed.model,
+        return { source, sourceLabel: source, subscription: true, remote: true, engine, model: parsed.model, local,
             provider: '', providerLabel: '', harness: '' };
     }
     const subscription = parsed.source.startsWith('subscription:');
@@ -367,20 +381,44 @@ export function routeModelFields(route, modelSources = [], { providerProfiles = 
     const descriptor = modelSources.find((entry) => entry.id === source);
     const provider = subscription ? '' : (parsed.source || DEFAULT_API_PROVIDER);
     return { source, sourceLabel: descriptor?.label || source, subscription,
-        model: parsed.model,
+        model: parsed.model, local,
         provider, providerLabel: provider ? apiProviderLabel(provider, providerProfiles, connections) : '',
         harness: subscription ? String(descriptor?.credentialHarness || '') : '' };
 }
 
-/** The editor composes the stored spelling; the owner never types a `::` prefix. */
-export function routeTargetFromModel(route, model) {
+function catalogTarget(current, source, model, selectionValue, saved) {
+    const { source: pickedSource, model: pickedModel, valid } = parseModelSource(selectionValue);
+    if (valid === false || pickedSource !== source || pickedModel !== model) return current;
+    // Filtering changes the editable draft, not the spelling of the route we loaded.
+    const matches = (value) => {
+        const before = parseModelSource(value);
+        return before.valid !== false && before.source === source && before.model === model;
+    };
+    return matches(saved) ? saved : matches(current) ? current : selectionValue;
+}
+
+/** Catalog input: undefined for typing; null for a stale or unchanged pick, restoring the field's native text. */
+export function routeCatalogPick(event, current, source = parseModelSource(current).source, saved) {
+    const selection = event.detail?.selectionValue;
+    if (!selection) return undefined;
+    const target = catalogTarget(current, source, event.target.value, selection, saved);
+    if (target !== current) return target;
+    event.target.value = parseModelSource(current).model;
+    return null;
+}
+
+/** The editor composes the stored spelling for manual input, including explicitly typed routes. `anchor`: the route
+ *  the row holds (composeModelSource) where its editor keeps one; else the draft itself. */
+export function routeTargetFromModel(route, model, selectionValue, anchor = route?.target_id) {
     if (route?.kind === ROUTE_KIND_AGENT_SESSION) {
         return composeSessionTarget(splitSessionTarget(route.target_id).harness, model);
     }
     const { source, subscription, provider, remote, engine } = routeModelFields(route);
-    if (remote) return composeModelSource(`remote:${engine}:${source}`, model) || `claudexor@${engine}::${source}=`;
+    const modelSource = remote ? `remote:${engine}:${source}` : subscription ? `subscription:${source}` : provider;
+    if (selectionValue) return catalogTarget(route.target_id, modelSource, model, selectionValue);
+    if (remote) return composeModelSource(modelSource, model, anchor) || `claudexor@${engine}::${source}=`;
     if (subscription) {
-        return composeModelSource(`subscription:${source}`, model) || `claudexor::${source}=`;
+        return composeModelSource(`subscription:${source}`, model, anchor) || `claudexor::${source}=`;
     }
     return composeModelSource(provider, model) || emptyApiTarget(provider);
 }
@@ -394,9 +432,6 @@ function emptyApiTarget(provider) {
 export function changeRouteChoice(route, choice, { apiKind = ROUTE_KIND_API_MODEL } = {}) {
     if (encodeRouteChoice({ route }) === choice) return { ...route };
     const decoded = decodeRouteChoice(choice, { apiKind });
-    if (decoded.engine && decoded.kind === ROUTE_KIND_AGENT_SESSION) {
-        return { kind: decoded.kind, target_id: decoded.harness, engine: decoded.engine };
-    }
     if (decoded.engine) return { kind: decoded.kind, target_id: `claudexor@${decoded.engine}::${decoded.source}=` };
     return { kind: decoded.kind, target_id: decoded.harness || (decoded.source
         ? `claudexor::${decoded.source}=` : emptyApiTarget(decoded.provider)) };
@@ -409,14 +444,72 @@ function routeCatalogItems(route, items = []) {
     // A remote engine's route offers that engine's models only, never this computer's same-named source.
     const wanted = fields.remote ? `remote:${fields.engine}:${fields.source}`
         : fields.subscription ? `subscription:${fields.source}` : fields.provider;
-    return items.filter((item) => (!wanted || parseModelSource(item?.value || item?.id || item).source === wanted)
+    // The Local row is a model with no route: `use_local` reaches it, never a spelling a route could store, so a
+    // route's chooser never offers it — whatever its value happens to parse to.
+    return items.filter((item) => !item?.use_local
+        && (!wanted || catalogEntryIdentity(item).source === wanted)
         && (!pin || !item?.credential_profile_id || item.credential_profile_id === pin));
+}
+
+/** Said where a route paid by key has no published price that it pays (docs/DESIGN.md "Onboarding density"). */
+export const PRICE_UNKNOWN = 'Price unknown';
+
+// The conditions a published entry prices a call under (`pricing.price_source`): in the limits line, then under a role.
+// `off_peak_usd` prices text input alone: a call carrying an image stays unknown.
+const PRICE_CONDITIONS = { off_peak_usd: 'text only, off-peak, USD only', usd: 'USD only' };
+const ROLE_CONDITIONS = { off_peak_usd: 'Estimated for text, off-peak · USD only' };
+
+/** What the limits cannot count, in the one line said under them (Dashboard › Costs, and the setup wizard's limits
+ *  step for its draft), from `pricing.spend_coverage`: the names with no known price (`known_spend_gaps`), then
+ *  those counted only under a condition (`partly_counted_spend`); a condition this client does not know is said
+ *  as not counted. '' when neither names any. */
+export function spendGapsWords(gaps, partial = []) {
+    const unknown = (Array.isArray(gaps) ? gaps : []).map((name) => tx(String(name)));
+    const byCondition = new Map();
+    for (const entry of Array.isArray(partial) ? partial : []) {
+        const name = tx(String(entry?.name || ''));
+        const condition = PRICE_CONDITIONS[entry?.condition];
+        if (!condition) unknown.push(name);
+        else byCondition.set(condition, [...(byCondition.get(condition) || []), name]);
+    }
+    const groups = [...byCondition].map(([condition, names]) => `${names.join(', ')} (${tx(condition)})`);
+    return [unknown.length ? fmt('Not counted: {roles} (price unknown).', { roles: unknown.join(', ') }) : '',
+        groups.length ? fmt('Partly counted: {groups}.', { groups: groups.join('; ') }) : ''].filter(Boolean).join(' ');
+}
+
+/** A model's price in a list's or a role line's words: its catalog's published figures (`priceWords`), else the
+ *  condition its published entry prices it under (`ModelCatalogItem.price_condition`: `Estimated for text, off-peak ·
+ *  USD only`, never a figure, since the rate depends on the hour); '' with neither. */
+export function modelPriceWords(item, options = {}) {
+    const condition = ROLE_CONDITIONS[item?.price_condition];
+    return priceWords(item?.price, options) || (condition ? tx(condition) : '');
+}
+
+/** A catalog item as a route that does not pay its stated price sees it: on a Fast or Flex tier (`tiered`) neither
+ *  its figures nor its condition; for a role whose every call carries an image (`media`: Vision), no text-only
+ *  condition. Any other item is returned as it is. */
+export function withoutPrice(item, { tiered = false, media = false } = {}) {
+    if (!item || !(tiered || (media && item.price_condition))) return item;
+    return { ...item, ...(tiered ? { price: null } : {}), price_condition: '' };
 }
 
 // A dollar figure as the catalog states it, to four decimals and in cents at least: $4, $2.50, $0.075.
 function usd(value) {
     const [whole, fraction = ''] = String(Math.round(value * 1e4) / 1e4).split('.');
     return `$${whole}${fraction ? `.${fraction.padEnd(2, '0')}` : ''}`;
+}
+
+/** What writing 1M tokens to the prompt cache costs on the install's cache tier, as the catalog states it
+ *  (`ModelPrice.cache_write`): `Cache write: $16 per 1M tokens.`; '' when it states none, when the figure would print
+ *  as zero, or when `tier` (the settings' `OUROBOROS_PROMPT_CACHE_TTL`) is not the tier the figure is of
+ *  (`ModelPrice.cache_write_ttl`): however late, or from whichever reader, a catalog came, another tier's figure is
+ *  never said. Words only, never a forecast: how much a call writes is not known before it is sent. */
+export function cacheWriteWords(price, tier) {
+    const figure = price?.cache_write;
+    const named = typeof tier === 'string' && tier.trim().toLowerCase();
+    if (!named || price?.cache_write_ttl !== named) return '';
+    if (!Number.isFinite(figure) || figure <= 0 || usd(figure) === '$0') return '';
+    return fmt('Cache write: {price} per 1M tokens.', { price: usd(figure) });
 }
 
 /**
@@ -466,34 +559,42 @@ export function catalogModelOptions(items = []) {
     for (const item of items) {
         const value = String(item?.value || item?.id || item);
         const name = String(item?.name || item?.label || '');
-        if (!values.has(value)) values.set(value, { value, label: value, named: false, live: false, resolved: new Set(), prices: new Set() });
+        if (!values.has(value)) values.set(value, { value, label: value, named: false, live: false, resolved: new Set(),
+            prices: new Set(), selectionValue: item?.selectionValue });
         const current = values.get(value);
         if (name && !current.named) Object.assign(current, { label: name, named: true });
         if (item?.origin !== 'hint') current.live = true;
         const resolved = item?.resolved_model;
         if (typeof resolved === 'string' && resolved && resolved !== value) current.resolved.add(resolved);
-        current.prices.add(priceWords(item?.price));
+        current.prices.add(modelPriceWords(item));
     }
-    return [...values.values()].map(({ value, label, live, resolved, prices }) => {
+    return [...values.values()].map(({ value, label, live, resolved, prices, selectionValue }) => {
         const named = resolved.size === 1 ? `${value} → ${[...resolved][0]}` : label;
         const meta = prices.size === 1 ? [...prices][0] : '';
-        return { value, label: live ? named : `${named} (shipped list)`, ...(meta ? { meta } : {}) };
+        return { value, label: live ? named : `${named} (shipped list)`, ...(meta ? { meta } : {}),
+            ...(selectionValue ? { selectionValue } : {}) };
     });
 }
 
-/** Suggestions carry the model alone; the source select already names the provider. */
+/** Native names shown under the selected source. */
 export function routeModelSuggestions(route, items = []) {
-    return routeCatalogItems(route, items)
-        .map((item) => parseModelSource(String(item?.value || item?.id || item)).model);
+    return routeCatalogItems(route, items).map((item) => catalogEntryIdentity(item).model);
+}
+
+/** A route editor displays the native name; a catalog pick carries the exact binding beside it. */
+export function catalogRouteModelOption(item) {
+    const value = String(item?.value || item?.id || item);
+    const { source, model } = catalogEntryIdentity(item);
+    const parsed = parseModelSource(value);
+    const selectionValue = parsed.valid !== false && parsed.source === source && parsed.model === model
+        ? value : source.startsWith('subscription:') ? `claudexor::${source.slice(13)}=${model}` : `${source}::${model}`;
+    return { ...(typeof item === 'object' ? item : {}), value: model, selectionValue };
 }
 
 /** Catalog suggestions, not an entitlement or context claim for the selected account. */
 export function routeModelInputHtml(attrs, route, items, listId, { placeholder = 'Choose a model', programs = [] } = {}) {
-    const values = catalogModelOptions(routeCatalogItems(route, items).map((item) => {
-        const value = String(item?.value || item?.id || item);
-        return { ...(typeof item === 'object' ? item : {}), value: parseModelSource(value).model };
-    }));
-    return modelChooserHtml(attrs, routeModelFields(route).model, listId, values, { placeholder, programs });
+    const values = routeCatalogItems(route, items).map(catalogRouteModelOption);
+    return modelChooserHtml(attrs, routeModelFields(route).model, listId, catalogModelOptions(values), { placeholder, programs });
 }
 
 /** Catalog repaint owns suggestions and native option labels, never a draft node. */
@@ -557,10 +658,13 @@ export function rosterHandles(rows, inherited = '') {
     ]));
 }
 
+/** The canonical comparison key; the Agents editor supplies the route's effective placement first. */
+export const subagentEngineKey = (row, inherited) => `${row?.route?.kind || ''}\n${subagentHandle(row, inherited)}`;
+
 /** Index of the EARLIER row of the same kind sharing this row's handle, else -1 — a save-time rule; reads stay tolerant. */
-export function sameEngineAs(rows, index, inherited = '') {
-    const key = (row) => `${row?.route?.kind || ''}\n${subagentHandle(row, inherited)}`;
-    return (rows || []).findIndex((row, other) => other < index && key(row) === key(rows[index]));
+export function sameEngineAs(rows, index, inherited = '', accept = () => true) {
+    const key = subagentEngineKey(rows?.[index], inherited);
+    return (rows || []).findIndex((row, other) => other < index && accept(other) && subagentEngineKey(row, inherited) === key);
 }
 
 export function composeSessionTarget(harness, model) {
@@ -596,8 +700,7 @@ export function compoundSessionEffortConflict(target, effort) {
 /** Choice values never contain `::`; the editor composes that spelling itself. */
 export function encodeRouteChoice(row) {
     if (row?.route?.kind === ROUTE_KIND_AGENT_SESSION) {
-        const harness = splitSessionTarget(row.route.target_id).harness;
-        return row.route.engine ? `remote-session:${row.route.engine}:${harness}` : `session:${harness}`;
+        return `session:${splitSessionTarget(row.route.target_id).harness}`;  // a PR-era `route.engine` is no source
     }
     const { source, subscription, provider, remote, engine } = routeModelFields(row?.route);
     if (remote) return `remote:${engine}:${source}`;
@@ -606,10 +709,6 @@ export function encodeRouteChoice(row) {
 
 export function decodeRouteChoice(value, { apiKind = ROUTE_KIND_API_MODEL } = {}) {
     const raw = String(value || '');
-    if (raw.startsWith('remote-session:')) {
-        const [, engine, harness] = raw.split(':');
-        return { kind: ROUTE_KIND_AGENT_SESSION, harness, engine };
-    }
     if (raw.startsWith('remote:')) {
         const [, engine, source] = raw.split(':');
         return { kind: apiKind, source, engine };
@@ -623,21 +722,35 @@ export function decodeRouteChoice(value, { apiKind = ROUTE_KIND_API_MODEL } = {}
         && raw.slice(API_CHOICE_PREFIX.length)) || DEFAULT_API_PROVIDER };
 }
 
-/** The chip text for a route's source: who serves it, in the owner's words (a remote engine by its saved name,
- *  `remoteEngines`, when the caller read them). */
-export function sourceIdentityLabel(route, {
+/** The chip's parts, each named for the interface's i18n: the owner's name (`authored`) is the
+ *  only part a translation must never touch, and interface words (`static`) stay translatable.
+ *  The list head renders each part in its own element, so no separator fuses into a name. A remote engine is named
+ *  by its saved name (`remoteEngines`, when the caller read them). */
+export function sourceIdentityParts(route, {
     modelSources = [], providerProfiles = {}, harnesses = [], connections = [], remoteEngines = [],
 } = {}) {
     const where = (engine) => (remoteEngines || []).find((entry) => entry?.name === engine)?.label || engine;
     if (route?.kind === ROUTE_KIND_AGENT_SESSION) {
         const { harness } = splitSessionTarget(route?.target_id);
         const descriptor = (harnesses || []).find((entry) => entry?.id === harness);
-        return `${route.engine ? `On ${where(route.engine)} · ` : ''}${descriptor?.display_name || harness} · agent`;
+        return [{ kind: 'authored', text: descriptor?.display_name || harness }, { kind: 'static', text: 'agent' }];
     }
     const fields = routeModelFields(route, modelSources, { providerProfiles, connections });
-    if (fields.remote) return `On ${where(fields.engine)} · ${fields.source} · model`;
-    return fields.subscription ? `${fields.sourceLabel || fields.source} · model`
-        : `API · ${fields.providerLabel}`;
+    // The local lane names neither a provider nor a server, whatever the saved head.
+    if (fields.local) return [{ kind: 'static', text: 'Local' }, { kind: 'static', text: 'model' }];
+    // The computer's saved name is the owner's own, so `On <computer>` is one authored part.
+    if (fields.remote) return [{ kind: 'authored', text: `On ${where(fields.engine)}` }, { kind: 'authored', text: fields.source },
+        { kind: 'static', text: 'model' }];
+    return fields.subscription
+        // The source's name is the one visual answer (harness_presentation.sourcePresentation): the record's label
+        // when one is held, else its own known name — the id's spelling alone never picks a brand.
+        ? [{ kind: 'authored', text: sourcePresentation(fields.source, modelSources).label }, { kind: 'static', text: 'model' }]
+        : [{ kind: 'static', text: 'API' }, { kind: 'authored', text: fields.providerLabel }];
+}
+
+/** The chip text for a route's source: who serves it, in the owner's words. */
+export function sourceIdentityLabel(route, options = {}) {
+    return sourceIdentityParts(route, options).map(({ text }) => text).join(META_PART_SEPARATOR);
 }
 
 export function normalizeRouteSpec(route, {
@@ -653,9 +766,8 @@ export function normalizeRouteSpec(route, {
         target_id: String(input.target_id || ''),
         credential_pin: String(input.credential_pin
             || input.credential_profile_id || input.profile_id || ''),
-        // A session's remote engine and declared remote workspace travel with the row, never dropped by an edit.
-        ...(kind === ROUTE_KIND_AGENT_SESSION && input.engine ? { engine: String(input.engine) } : {}),
-        ...(kind === ROUTE_KIND_AGENT_SESSION && input.engine && input.workspace ? { workspace: String(input.workspace) } : {}),
+        // A PR-era row's `engine`/`workspace` is never written back: where an agent runs is its own Computer
+        // (OUROBOROS_SUBAGENT_COMPUTERS), and an older Ouroboros refuses a roster whose row names one.
     };
 }
 
@@ -672,8 +784,6 @@ export function serializeRouteSpec(route, {
     if (routeSupportsAccount(out) && normalized.credential_pin) {
         out[credentialField] = normalized.credential_pin;
     }
-    if (normalized.engine) out.engine = normalized.engine;
-    if (normalized.workspace) out.workspace = normalized.workspace;
     return out;
 }
 
@@ -687,7 +797,8 @@ function undiscoveredLabel(value, known) {
  * a surface that cannot deliver a group omits it instead of renaming it.
  * @param {object} args
  * @param {Array} [args.harnesses] discovered agent harnesses
- * @param {Array} [args.modelSources] discovered subscription model sources
+ * @param {Array} [args.modelSources] subscription model sources offered for selection
+ * @param {Array} [args.sourceDescriptors] held records for presentation, including sources not offered here
  * @param {Array<{id:string,label?:string}>} [args.providers] configuredApiProviders() output
  * @param {Array} [args.connections] apiConnections() output, naming a saved choice that cannot send
  * @param {string} [args.currentChoice] the saved choice, so it survives a read gap
@@ -698,8 +809,8 @@ function undiscoveredLabel(value, known) {
  * @param {object} [args.providerProfiles] setup-contract profiles, for a saved provider's label
  */
 export function routeChoiceGroups({
-    harnesses = [], modelSources = [], providers = [], connections = [], currentChoice = '',
-    catalogKnown = true, accountsKnown = true, includeSessions = true,
+    harnesses = [], modelSources = [], sourceDescriptors = modelSources, providers = [], connections = [], currentChoice = '',
+    catalogKnown = true, sourcesKnown = catalogKnown, accountsKnown = true, includeSessions = true,
     includeSubscriptions = true, providerProfiles = {}, hasConfiguredAccounts = false, remoteEngines = [],
 } = {}) {
     const sessionValues = (harnesses || [])
@@ -718,12 +829,16 @@ export function routeChoiceGroups({
             label: `${harnessPresentation(savedChoice.slice('session:'.length)).label} (agent) · ${catalogKnown ? 'not in discovery' : 'not checked'}`,
         });
     }
+    // A source option is named by the one visual answer (harness_presentation.sourcePresentation): the held record's
+    // label, else, for a saved source no record lists, its own exact mark entry. An opaque id's spelling never picks
+    // a brand and never borrows the API channel word (a session id above is a program's own name, not an opaque id).
+    const sourceName = (id) => sourcePresentation(id, sourceDescriptors).label;
     const modelValues = modelSources.map((source) => ({
-        value: `subscription:${source.id}`, label: `${source.label || source.id} (model)`,
+        value: `subscription:${source.id}`, label: `${sourceName(source.id)} (model)`,
     }));
     if (savedChoice.startsWith('subscription:')
         && !modelValues.some((option) => option.value === savedChoice)) {
-        modelValues.push({ value: savedChoice, label: `${harnessPresentation(savedChoice.slice(13)).label} (model) · not checked` });
+        modelValues.push({ value: savedChoice, label: `${sourceName(savedChoice.slice(13))} (model) · not checked` });
     }
     // One entry per enabled connection that holds its key. A saved choice that
     // cannot send stays selectable and says why, so a save cannot silently
@@ -737,16 +852,16 @@ export function routeChoiceGroups({
             + ` (${unavailableConnectionState(savedApi, connections)})` });
     }
     apiValues.push({ value: '', disabled: true, label: 'Add a key in Accounts for more' });
-    const remoteGroup = remoteChoiceGroup(remoteEngines, savedChoice, { includeSessions, includeSubscriptions });
+    const remoteGroup = includeSubscriptions ? remoteChoiceGroup(remoteEngines, savedChoice) : null;
     return [
         ...(remoteGroup ? [remoteGroup] : []),
         ...(includeSubscriptions ? [{ label: 'Subscriptions · models', options: modelValues.length
             ? modelValues
-            : [{ value: '', disabled: true, label: catalogKnown && accountsKnown
+            : [{ value: '', disabled: true, label: sourcesKnown && accountsKnown
                 ? (hasConfiguredAccounts
                     ? 'No model sources listed: press Read again in Models'
                     : 'No model sources listed: connect one in Accounts')
-                : catalogKnown ? 'No model sources listed; accounts have not been checked'
+                : sourcesKnown ? 'No model sources listed; accounts have not been checked'
                     : 'Model sources not read yet: press Read again in Models' }] }] : []),
         { label: 'API keys', options: apiValues },
         ...(includeSessions ? [sessionValues.length
@@ -762,37 +877,29 @@ export function routeChoiceGroups({
 }
 
 /**
- * "Remote engines": per saved connection (`{name, label, state, sources:[{id,label}], harnesses:[id]}`, the
- * catalog read through an open tunnel), its models and agents as choices that name where they run. An engine
- * not connected keeps a saved choice selectable and says so; availability never rewrites a selection.
+ * "Remote engines": per trusted computer (`{name, label, state, sources:[{id,label}]}`, its engine's catalog read
+ * through an open tunnel), its models as choices that name where they answer; a role is their one home (an agent's
+ * computer is its own Computer, never its route). A computer not connected keeps a saved choice selectable and says
+ * so; availability, or a catalog arriving late, never rewrites a selection.
  */
-function remoteChoiceGroup(remoteEngines, savedChoice, { includeSessions, includeSubscriptions }) {
+function remoteChoiceGroup(remoteEngines, savedChoice) {
     const options = [];
     for (const engine of remoteEngines || []) {
         if (!engine?.name) continue;
         const where = engine.label || engine.name;
-        if (includeSubscriptions) {
-            for (const source of engine.sources || []) {
-                options.push({ value: `remote:${engine.name}:${source.id}`, label: `On ${where} · ${source.label || source.id} (model)` });
-            }
-        }
-        if (includeSessions) {
-            for (const harness of engine.harnesses || []) {
-                options.push({ value: `remote-session:${engine.name}:${harness}`, label: `On ${where} · ${harnessPresentation(harness).label} (agent)` });
-            }
+        for (const source of engine.sources || []) {
+            options.push({ value: `remote:${engine.name}:${source.id}`, label: `On ${where} · ${source.label || source.id} (model)` });
         }
         if (engine.state && engine.state !== 'connected' && !options.some((option) => option.value.includes(`:${engine.name}:`))) {
-            options.push({ value: '', disabled: true, label: `On ${where} · not connected — Check it in Accounts` });
+            options.push({ value: '', disabled: true, label: `On ${where} · not connected — check it in Settings › Claudexor engines` });
         }
     }
-    if ((savedChoice.startsWith('remote:') || savedChoice.startsWith('remote-session:'))
-            && !options.some((option) => option.value === savedChoice)) {
-        // The engine's saved name and the source's own word, as a connected engine's choice reads (and the local
-        // saved fallback above): one engine is never named two ways on one page.
-        const [kind, engine, source] = savedChoice.split(':');
+    if (savedChoice.startsWith('remote:') && !options.some((option) => option.value === savedChoice)) {
+        // The computer's saved name and the source's own word, as a connected computer's choice reads (and the local
+        // saved fallback above): one computer is never named two ways on one page.
+        const [, engine, source] = savedChoice.split(':');
         const where = (remoteEngines || []).find((entry) => entry?.name === engine)?.label || engine;
-        options.push({ value: savedChoice, label: `On ${where} · ${harnessPresentation(source).label}`
-            + ` (${kind === 'remote' ? 'model' : 'agent'}) · not checked` });
+        options.push({ value: savedChoice, label: `On ${where} · ${harnessPresentation(source).label} (model) · not checked` });
     }
     return options.length ? { label: 'Remote engines', options } : null;
 }
@@ -834,7 +941,7 @@ export function accountScopedModelCatalog(harness, pin = '') {
     const error = gaps.map((account) => account.problem?.message || 'Account model list could not be read').join('; ')
         || ((!pin || !accounts.length) && envelope.partial ? 'Some account model lists could not be read' : '');
     return { ...harness, models: (harness.models || []).filter((item) => !pin || item.credential_profile_id === pin),
-        models_error: error };
+        models_error: harness.models_error || error };
 }
 
 export function harnessModelsKnown(harness, catalogKnown = true) {

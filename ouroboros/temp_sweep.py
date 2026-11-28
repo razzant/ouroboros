@@ -16,7 +16,9 @@ from typing import Iterator
 
 # Where the atomic writers place their temp siblings (the data root's own files aside): the
 # temp sweep walks only these, pruning trees with an owner of their own (a child drive goes
-# whole with its drive's GC; checkouts and runtimes are foreign). Never ``observability/``.
+# whole with its drive's GC; checkouts and runtimes are foreign). Never ``observability/``, and
+# never the Project shelves an owner Reset set aside (``projects/.before-reset-*``): they are the
+# owner's record now, no writer of ours works there and nothing automatic removes from them.
 ATOMIC_TEMP_DIRS = ("state", "logs", "memory", "projects", "task_results")
 _ATOMIC_TEMP_PRUNED = (("state", "headless_tasks"), ("state", "review_checkouts"), ("state", "cx"))
 
@@ -43,11 +45,14 @@ def atomic_temp_path(path: pathlib.Path, *, tag: str = "") -> pathlib.Path:
     suffix = f"{'.' + tag if tag else ''}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
     stem = path.name
     room = _NAME_MAX_BYTES - 1 - len(suffix.encode("utf-8"))
-    if len(stem.encode("utf-8")) > room:
+    # POSIX may have returned surrogate-escaped bytes in this basename. Measure
+    # those filesystem bytes, not a strict UTF-8 rendering of the name as prose.
+    name_bytes = stem.encode("utf-8", "surrogateescape")
+    if len(name_bytes) > room:
         import hashlib
 
-        digest = "~" + hashlib.sha256(stem.encode("utf-8")).hexdigest()[:12]
-        keep = stem.encode("utf-8")[:max(0, room - len(digest))].decode("utf-8", "ignore")
+        digest = "~" + hashlib.sha256(name_bytes).hexdigest()[:12]
+        keep = name_bytes[:max(0, room - len(digest))].decode("utf-8", "ignore")
         stem = keep + digest
     return path.with_name(f".{stem}{suffix}")
 
@@ -58,7 +63,8 @@ def _atomic_temp_candidates(root: pathlib.Path) -> Iterator[pathlib.Path]:
     for rel in ATOMIC_TEMP_DIRS:
         for current, dirs, files in os.walk(root / rel):  # never follows a symlinked directory
             here = pathlib.Path(current)
-            dirs[:] = [name for name in dirs if here / name not in pruned]
+            dirs[:] = [name for name in dirs if here / name not in pruned
+                       and not (rel == "projects" and here == root / rel and name.startswith(".before-reset-"))]
             yield from (here / name for name in files if name.startswith(".") and ".tmp." in name)
 
 

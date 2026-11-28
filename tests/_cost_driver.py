@@ -35,7 +35,11 @@ Boundaries (tags in the output):
   compatibility pass; both publication snapshots retain it for its own bounded-work guard;
 - ``B4``/``B4w``: an owner chat frame over ``/ws`` on the cold process, then a second one;
 - ``B3``/``B3w``: ``GET /api/state``, cold then warm;
-- ``R_active``/``R_late`` (+``w``): ``GET /api/chat/history`` of the active and the late-bound room;
+- ``R_active``/``R_late`` (+``w``): ``GET /api/chat/history`` of the active and the late-bound room, on the path
+  production serves it: the room history reader child (#4320), ready before the first (``read_paths`` names the path
+  each read took). The child is started through the product's own spawn as tests/_cost_reader.py, the reader under
+  the meter, and the work each reply cost there is added to the boundary that sent the request (``_ReaderCounts``):
+  the boundary is the read's whole work, the server's share and the child's;
 - ``B5``: ``POST /api/tasks/<root>/cancel`` with ``{"cascade": true}`` on the pending tree;
 - ``P:*`` (B8, the producer and loop boundaries, each on its FIRST pass in this process):
   ``P:metrics_run`` a delegated run's measurement publication with the metrics cursor ABSENT,
@@ -104,8 +108,8 @@ STATEMENT_SAMPLE = 80
 NEEDLES: Dict[str, List[str]] = {}
 # The clocks a measured process meets beside the work it counts: production bounds that the drive's own duration or the
 # stand's age crosses, so they split identical work by elapsed time, never by history (counting is not timing). Each is
-# held, before the server is imported, where the stand's intended state holds at every size: an install just restarted,
-# its supervisor alive. A spec's ``clocks`` replaces any of them in its own unit: the instrument's controls drive the
+# set for the stand's intended state at every size: an install just restarted, its supervisor and workers alive.
+# A spec's ``clocks`` replaces any of them in its own unit: the instrument's controls drive the
 # production values and see the work move.
 CLOCKS: Dict[str, float] = {
     # ``utils``, ``skill_identity`` and ``skill_discovery_reuse`` (a copy made at import) ``_RACY_NS``, 2 s: a file read
@@ -120,6 +124,9 @@ CLOCKS: Dict[str, float] = {
     # pass that outlasts it takes every queued task for live (B7: three evidence tasks wait, 336 VM steps and 16
     # statements each).
     "queue_alive_fresh_sec": math.inf,
+    # B8/B7 observe the live workers at their heartbeat. A finite age past
+    # the orphan grace exercises the genuine stale check on the same stand.
+    "duty_heartbeat_age_sec": 0.0,
     # ``restore_pending_from_snapshot``'s ``max_age_sec``, 900 s: the boot restores the stand's queue only while the
     # fixture's stamp is younger, so a stand restored 15 minutes after its build boots another way (B2, B3, B5, the
     # cancel sweep's first pass).
@@ -164,6 +171,18 @@ def name_owed(where: str, *reports: Any) -> None:
     """Work the reports left unfinished where that is no refusal (outside a counted rest): named as debt."""
     if owed := [line for report in reports for line in refused(report, rest=True)]:
         warnings.warn(f"{where}: owed work left pending {owed}", stacklevel=2)
+
+
+# What the WAL backlog companion answers on a stand whose stores keep a rollback journal (no log to back up).
+NO_WAL_LOG = "a rollback-journal stand keeps no WAL log"
+
+
+def settle_logs(root: pathlib.Path) -> None:
+    """The checkpoint job's pass over the root's WAL logs (``store_checkpoint.run``), as the install's checkpoint child
+    keeps them: the passes measured after it start from no backlog, never from the k-sized writes of earlier passes."""
+    from ouroboros import store_checkpoint
+
+    store_checkpoint.run(root, lambda: False)
 
 
 def schedule_child_job(root: pathlib.Path) -> str:
@@ -214,11 +233,76 @@ class _Tagger:
         tag = headers.get(b"x-cost-boundary", b"").decode() or None
         if tag is None:
             return await self.app(scope, receive, send)
+        from ouroboros.gateway.history_reader import READ_PATH
+
         token = BOUNDARY.set(tag)
+        observed = READ_PATH.set(lambda path: self.result.setdefault("read_paths", {}).setdefault(tag, []).append(path))
         try:
             return await self.app(scope, receive, send)
         finally:
+            READ_PATH.reset(observed)
             BOUNDARY.reset(token)
+
+
+class _ReaderCounts:
+    """The room history reader child, counted: the product's spawn starts tests/_cost_reader.py in the reader's place,
+    importing from this repository (the stand's own repo folder is empty, where an install's child imports from its
+    checkout), and each reply's work there is added to the boundary that sent the request (``merge``)."""
+
+    def __init__(self) -> None:
+        self.sent: Dict[int, str] = {}
+        self.out: pathlib.Path | None = None
+        self.offset = 0
+
+    def install(self, root: pathlib.Path, facts: Dict[str, Any]) -> None:
+        from ouroboros import process_custody, utils
+        from ouroboros.gateway import history_reader
+
+        out = self.out = root.parent / "reader-counts.jsonl"
+        out.write_bytes(b"")
+        spawn, send, module = process_custody.spawn_supervised, history_reader.HistoryReader._send, (
+            "ouroboros." + history_reader.PURPOSE)
+
+        def spawn_counted(argv, **kwargs):
+            if kwargs.get("purpose") == history_reader.PURPOSE:
+                at = argv.index(module)
+                argv = [*argv[:at], "tests._cost_reader", *argv[at + 1:]]
+                kwargs["env"] = {**kwargs["env"], "PYTHONPATH": str(pathlib.Path(__file__).resolve().parents[1]),
+                                 "COST_READER_OUT": str(out), "COST_RACY_NS": str(utils._RACY_NS),
+                                 "COST_EXECUTION_ROOT": str(facts.get("execution_root") or "")}
+            return spawn(argv, **kwargs)
+
+        def sending(reader, request_id, selectors, live):
+            self.sent[request_id] = tag_of()  # the request's boundary: ``_dispatch`` sends from its own context
+            return send(reader, request_id, selectors, live)
+
+        process_custody.spawn_supervised = spawn_counted
+        history_reader.HistoryReader._send = sending
+
+    def merge(self, meter: CostMeter, result: Dict[str, Any]) -> None:
+        """Every reply the child wrote since the last look, added to its request's boundary; the child's own start
+        (its work before READY, paid once per serving generation, no read's) is kept as ``reader_start``, its counts."""
+        if self.out is None or not self.out.exists():
+            return
+        data = self.out.read_bytes()
+        lines, self.offset = data[self.offset:].splitlines(), len(data)
+        for line in map(json.loads, lines):
+            if line["id"] == "start":
+                result["reader_start"] = line["counts"]
+                continue
+            owner = self.sent.pop(line["id"], None)
+            if owner is None:
+                result["errors"].append(f"the history reader answered request {line['id']}, which no boundary sent")
+                continue
+            with meter._lock:
+                for kind in ("counts", "statements", "names"):
+                    getattr(meter, kind)[owner].update(line[kind])
+                for kind in ("callers", "paths"):  # named as the child's, where a failure lists them
+                    getattr(meter, kind)[owner].update({f"{key} <- (reader child)": amount
+                                                        for key, amount in line[kind].items()})
+
+
+READER = _ReaderCounts()
 
 
 def _stub_external_effects(srv: Any, result: Dict[str, Any], meter: CostMeter) -> None:
@@ -320,8 +404,14 @@ def _stub_duty_effects(result: Dict[str, Any]) -> Dict[str, Any]:
     workers._EVENT_Q = ObservedEventQueue()
     claudexor_daemon.read_owned_gateway = no_daemon
     claudexor_daemon.ensure_owned_gateway = no_daemon
-    maintenance.spawn_maintenance_job = lambda data_root, repo_dir, purpose, **_k: (
-        result.setdefault("child_spawns", []).append(tag_of()) or _NoProcess())
+    def spawn_maintenance_job(data_root, repo_dir, purpose, **kw):
+        # The child the product would start, without a process: its own --lane is what its pass runs.
+        args = kw.get("args") or ()
+        result.setdefault("child_spawns", []).append(tag_of())
+        result.setdefault("child_lanes", []).append(args[args.index("--lane") + 1] if "--lane" in args else None)
+        return _NoProcess()
+
+    maintenance.spawn_maintenance_job = spawn_maintenance_job
     maintenance.finish_maintenance_job = lambda *_args, **_kwargs: None
     park, clock = _Park(delegate_collection.BodyRuntime.tick), _Clock()
     delegate_collection.BodyRuntime.tick = park.parked()
@@ -423,6 +513,7 @@ def _request(meter: CostMeter, client: Any, result: Dict[str, Any], tag: str, me
              **kwargs: Any) -> None:
     response = client.request(method, path, headers={"x-cost-boundary": tag}, **kwargs)
     meter.join_spawned(tag, timeout=10.0)
+    READER.merge(meter, result)
     _mark(result, tag)
     result[tag] = _summary(meter, tag)
     result.setdefault("responses", {})[tag] = {"status": response.status_code, "bytes": len(response.content)}
@@ -463,13 +554,14 @@ def _event_ctx(srv: Any) -> Any:
     from ouroboros.utils import append_jsonl
     from supervisor import queue, workers
     from supervisor.message_bus import send_with_budget, try_get_bridge
-    from supervisor.state import load_state, save_state, update_state
+    from supervisor.state import load_state, save_state, update_budget_from_usage, update_state
     from supervisor.worker_chat_lane import handle_chat_direct
 
     return SimpleNamespace(
         DRIVE_ROOT=srv.DATA_DIR, REPO_DIR=srv.REPO_DIR, bridge=try_get_bridge(), WORKERS=workers.WORKERS,
         PENDING=queue.PENDING, RUNNING=queue.RUNNING, send_with_budget=send_with_budget,
         load_state=load_state, save_state=save_state, update_state=update_state,
+        update_budget_from_usage=update_budget_from_usage,
         append_jsonl=append_jsonl, enqueue_task=queue.enqueue_task, persist_queue_snapshot=queue.persist_queue_snapshot,
         sort_pending=queue.sort_pending, consciousness=None, handle_chat_direct=handle_chat_direct,
         request_restart=lambda *_a, **_k: None, kill_workers=lambda *_a, **_k: None,
@@ -748,15 +840,19 @@ def _duty_rows(sm: Any) -> List[Any]:
             for name, latch, runner in legacy]
 
 
-def _one_pass(sm: Any, duty: Any, root: pathlib.Path, stop: threading.Event) -> None:
-    """One pass of a declared duty on this thread, under its latch, with the arguments the tick gives it."""
+def _one_pass(sm: Any, duty: Any, root: pathlib.Path, stop: threading.Event, ctx: Any = None) -> None:
+    """One pass of a declared duty on this thread, under its latch, with the arguments the tick gives it
+    (the display projections: the snapshot the tick takes from the loop's event context ``ctx``)."""
     run, latch = duty.run, duty.latch
     if run is sm._tick_maintenance_child:
         run()
         return
     if not latch.acquire(blocking=False):
         raise RuntimeError(f"{duty.name}: its latch is held")
-    if run is sm._run_terminal_duty:
+    projections = sys.modules.get("ouroboros.display_projections")  # absent from an older measured body
+    if projections is not None and run is projections.project:
+        run(projections.take(ctx), latch)
+    elif run is sm._run_terminal_duty:
         run(root, duty.name, latch, stop)
     elif run is sm._run_periodic_reconcile_sweep:
         run([0.0], stop, latch)
@@ -792,12 +888,18 @@ def _drain(meter: CostMeter, tag: str, sm: Any, root: pathlib.Path, stop: thread
     child reports stays on the pass's tag (``child_reports``), where B7 reads it: a thread does not lose it."""
     from ouroboros import maintenance
 
-    def child_pass() -> None:
+    def child_pass(lanes: List[Any]) -> None:
         done: Dict[str, Any] = {}
 
         def jobs() -> None:
             try:
-                done["report"] = maintenance.run(root, should_stop=lambda: False)
+                report: Dict[str, Any] = {"status": "completed", "jobs": {}}
+                for lane in lanes:  # each new spawn's own lane; a pre-lane body (no --lane) runs every job
+                    part = maintenance.run(root, should_stop=lambda: False, **({"lane": lane} if lane else {}))
+                    if part.get("status") == "failed":
+                        report["status"] = "failed"
+                    report["jobs"].update(part.get("jobs") or {})
+                done["report"] = report
             except Exception as exc:  # what the child process reports for a pass that raised (maintenance.main)
                 done["report"] = {"status": "failed", "jobs": {}, "raised": f"{type(exc).__name__}: {exc}"}
 
@@ -815,8 +917,9 @@ def _drain(meter: CostMeter, tag: str, sm: Any, root: pathlib.Path, stop: thread
             result["errors"].append(f"{tag}: threads still alive: {alive}")
         woke = False
         if len(result.get("child_spawns", ())) > spawned:
+            lanes = [lane for lane in (result.get("child_lanes") or [])[spawned:] if lane] or [None]
             spawned, woke = len(result["child_spawns"]), True
-            tagged(tag, child_pass)
+            tagged(tag, lambda: child_pass(lanes))
         if maintenance.child.owed():
             woke = True
             tagged(tag, sm._tick_maintenance_child)
@@ -844,9 +947,9 @@ def _body_pass(runtime: Any, tick: Callable[..., Any]) -> None:
         concurrent.futures.wait(jobs, timeout=300.0)
 
 
-def _companions(srv: Any, root: pathlib.Path, facts: Dict[str, Any]) -> Dict[str, Callable[[], str]]:
+def _companions(srv: Any, root: pathlib.Path, facts: Dict[str, Any], ctx: Any = None) -> Dict[str, Callable[[], str]]:
     """One addressed input change per duty, after whose arrival the duty has work again (the live set's own six in
-    tests/_live_set.py). Each returns what it changed."""
+    tests/_live_set.py). Each returns what it changed; ``ctx`` is the event context the duties' passes read."""
     from ouroboros import delegate_custody as custody
     from ouroboros import owner_quiz, store
     from ouroboros.cancel_intents import request_cancel
@@ -880,6 +983,18 @@ def _companions(srv: Any, root: pathlib.Path, facts: Dict[str, Any]) -> Dict[str
             txn.put_row(OWED_SET, "late-review-naming-nothing", {"after_end": True})
         return "an owed late-review row that names nothing it can owe"
 
+    def wal_backlog() -> str:
+        """One commit leaves more frames in the current store's log than SQLite's own threshold (the row then goes)."""
+        from ouroboros.store_checkpoint import inline_frames
+
+        if not store.wal_file(store.store_path(root)):
+            return NO_WAL_LOG
+        with store.open_store(root, write=True) as txn:
+            txn.set_meta("cost-contract-backlog", "x" * (4096 * inline_frames()))
+        with store.open_store(root, write=True) as txn:
+            txn.conn.execute("DELETE FROM meta WHERE key='cost-contract-backlog'")
+        return "a log holding more committed frames than SQLite's own threshold"
+
     def child_job() -> str:
         schedule_child_job(root)
         srv_child = __import__("ouroboros.maintenance", fromlist=["child"]).child
@@ -910,11 +1025,30 @@ def _companions(srv: Any, root: pathlib.Path, facts: Dict[str, Any]) -> Dict[str
         request_cancel(root, "cur-cancel-me", reason="cost contract", source="owner", requested_by="owner")
         return "an open cancel intent for a task nobody runs"
 
+    def census_file() -> str:
+        """A census file is on disk (here a torn one, which no facts row reads as a census): the census pass reads the
+        engine again, finds no descriptor and keeps that failed read for a second one. No engine descriptor is laid,
+        so the turns measured after the duties meet the same unprovisioned install."""
+        from ouroboros.subscription_census import CENSUS_FILE
+
+        (root / CENSUS_FILE).parent.mkdir(parents=True, exist_ok=True)
+        (root / CENSUS_FILE).write_text("{}", encoding="utf-8")
+        return "a torn census file and no engine descriptor"
+
+    def usage_event() -> str:
+        from supervisor.events_budget import _handle_llm_usage
+
+        _handle_llm_usage({"type": "llm_usage", "task_id": "cur-owes-projection", "root_task_id": "cur-owes-projection",
+                           "usage": {"prompt_tokens": 1, "cost": 0.01}}, ctx)
+        return "one llm_usage event handled: the compatibility budget projection is marked"
+
     from tests._live_set import companions as live_set_companions
 
     return {"delegated-body": body, "abandoned_usage_reconciliation": late_body, "custody-maintenance": owed_projection,
+            "display-projections": usage_event,
             "reconcile-maintenance": owed_mark, "maintenance-child": child_job, "question_delivery_replay": question,
-            "terminal_delivery_replay": delivery, "cancel_intent_sweep": cancel, **live_set_companions(root)}
+            "terminal_delivery_replay": delivery, "cancel_intent_sweep": cancel, "subscription-census": census_file,
+            "wal_checkpoint_look": wal_backlog, **live_set_companions(root)}
 
 
 def _completion(root: pathlib.Path, who: str, _k: int) -> None:
@@ -965,7 +1099,8 @@ def _measure_duties(meter: CostMeter, srv: Any, result: Dict[str, Any], root: pa
 
     stop = threading.Event()
     k = int(facts.get("k") or 1)
-    companions = _companions(srv, root, facts)
+    ctx = _event_ctx(srv)
+    companions = _companions(srv, root, facts, ctx)
     duties = result.setdefault("duties", {})
     runtime, park, clock = body_runtime(root), stubs["park"], stubs["clock"]
     if runtime is None:
@@ -1028,14 +1163,34 @@ def _measure_duties(meter: CostMeter, srv: Any, result: Dict[str, Any], root: pa
     meter.join_spawned("D:maintenance-child:boot", timeout=180.0)
     passes("delegated-body", lambda: _body_pass(runtime, park.tick), advance_body_clock)
     for duty in _duty_rows(sm):
-        passes(duty.name, lambda duty=duty: _one_pass(sm, duty, root, stop),
+        if duty.name == "wal_checkpoint_look":
+            settle_logs(root)
+        passes(duty.name, lambda duty=duty: _one_pass(sm, duty, root, stop, ctx),
                child.request if duty.name == "maintenance-child" else (lambda: None))
+
+
+@contextlib.contextmanager
+def _duty_heartbeats(root: pathlib.Path, age_sec: float):
+    from unittest.mock import patch
+    from ouroboros import task_status
+
+    observed = heartbeats(root) + age_sec
+    clock = SimpleNamespace(time=lambda: observed, monotonic=time.monotonic, sleep=time.sleep)
+    with patch.object(task_status, "time", clock):
+        yield observed
 
 
 def _measure_contract(meter: CostMeter, srv: Any, client: Any, result: Dict[str, Any], root: pathlib.Path,
                       facts: Dict[str, Any], stubs: Dict[str, Any]) -> None:
     _chat_frame(meter, client, result, "B4", "cost-contract-1")
     _request(meter, client, result, "B3", "GET", "/api/state")
+    from ouroboros.gateway import history_reader
+
+    # The room reads are measured where production serves them, the same path at every size: an inline build also fills
+    # this process's task-lineage memo (projects_registry._TASK_LINEAGE) that B5's room rule then reads from, so a
+    # size whose child lost the readiness race paid B5 fewer reads (Windows, 27.11: 475 vs 482 statements).
+    if not history_reader.reader.ready.wait(READY_TIMEOUT_SEC):
+        result["errors"].append(f"the room history reader never became ready ({history_reader.reader._failure})")
     _request(meter, client, result, "R_active", "GET", f"/api/chat/history?chat_id={facts['active_chat_id']}")
     _request(meter, client, result, "R_late", "GET", f"/api/chat/history?chat_id={facts['late_chat_id']}")
     _chat_frame(meter, client, result, "B4w", "cost-contract-2")
@@ -1044,9 +1199,9 @@ def _measure_contract(meter: CostMeter, srv: Any, client: Any, result: Dict[str,
     _request(meter, client, result, "B5", "POST", f"/api/tasks/{CURRENT['stop_root']}/cancel", json={"cascade": True})
     _boundary(meter, result, "B9", lambda: _addressed_stream(root, result))
     if facts.get("held_runs"):  # a root with the duties' shapes: B8 first, then B7
-        heartbeats(root)
-        _measure_boundaries(meter, srv, result, root, facts)
-        _measure_duties(meter, srv, result, root, facts, stubs)
+        with _duty_heartbeats(root, float(result["clocks"]["duty_heartbeat_age_sec"])):
+            _measure_boundaries(meter, srv, result, root, facts)
+            _measure_duties(meter, srv, result, root, facts, stubs)
     _measure_turns(meter, srv, result, root, facts)  # B10 last: no earlier law's inputs change
 
 
@@ -1067,6 +1222,7 @@ def run(spec: Dict[str, Any]) -> Dict[str, Any]:
 
         force_store_journal()
         _mark(result, "imported")
+        READER.install(root, spec.get("facts", {}))
         _stub_external_effects(srv, result, meter)
         stubs = _stub_duty_effects(result)
         # The install root is resolved once per process, in whichever boundary's thread asks first:

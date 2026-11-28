@@ -27,6 +27,7 @@ import json
 import logging
 import os
 import pathlib
+import re
 import subprocess
 import threading
 import time
@@ -102,6 +103,86 @@ def serving_alias_root(ctx: Any, root: Any) -> Optional[pathlib.Path]:
 
 def _git(cwd: Any, *args: str, check: bool = True) -> subprocess.CompletedProcess:
     return _wt._git(pathlib.Path(cwd), *args, check=check)
+
+
+# Git's own whole plain discovery miss (normal, or at a filesystem boundary), read in a
+# probe-local C locale so a localized build can neither hide the miss nor turn some
+# other failure into "no repository"; a diagnostic that merely starts like it is not it.
+# At a filesystem boundary Git names the first parent it did NOT search (setup.c shortens
+# to the parent and stops on its other device before checking its .git).
+_PROBE_NO_REPO = re.compile(  # die() ends its message with exactly one newline
+    r"fatal: not a git repository (?:\(or any of the parent directories\): \.git"
+    r"|\(or any parent up to mount point (?P<unsearched>[^\n]+)\)\n"
+    r"Stopping at filesystem boundary \(GIT_DISCOVERY_ACROSS_FILESYSTEM not set\)\.)\n")
+_PROBE_LOCALE = {"LC_ALL": "C", "LANG": "C", "LANGUAGE": "C"}
+# Trace targets that config can also enable; "0" in the environment overrides config.
+_TRACE2_TARGETS = ("GIT_TRACE2", "GIT_TRACE2_PERF", "GIT_TRACE2_EVENT")
+# Git for Windows reroutes a child's whole stream per these (git(1) on Windows: a path, "off",
+# and "2>&1" on stderr), so a setting inherited from the owner's shell reads the miss off the
+# captured pipe, into stdout or a named file. Absent, as on every plain install, Git writes the
+# handles it was spawned with: this probe's normal capture environment.
+_REDIRECT_VARS = ("GIT_REDIRECT_STDOUT", "GIT_REDIRECT_STDERR")
+
+
+def _probe_env() -> Dict[str, str]:
+    """This one read's environment: C locale, Git tracing off and Git for Windows' stream
+    redirection off, as review capture does for its listing, so requested trace lines or
+    rerouted streams cannot hide the canonical miss. Every other Git command keeps the
+    owner's tracing and redirection."""
+    quiet = {key: "0" for key in (*os.environ, *_TRACE2_TARGETS) if key.startswith("GIT_TRACE")}
+    env = _wt._host_env(**_PROBE_LOCALE, **quiet)
+    for key in _REDIRECT_VARS:
+        env.pop(key, None)
+    return env
+
+
+def _serving_worktree(serving: Any) -> bool:
+    """Whether the serving checkout is the root of its own Git working tree, by one Git read.
+
+    False only for Git's whole plain discovery miss (nothing on stdout, the canonical stderr) with
+    no ``.git`` where Git searched (``workspace_admission.has_git_metadata``, bounded by a
+    filesystem boundary Git names and by ``GIT_CEILING_DIRECTORIES`` as Git reads it):
+    a wheel/image install, the disclosed in-place contract. Anything else refuses
+    ``CANDIDATE_UNAVAILABLE`` and never provisions (#4277): a folder inside another
+    repository's working tree (no packaging contract proves an in-place install there),
+    a directory Git answers is outside the working tree (``false``), a probe Git failed
+    (its redacted diagnostic; stdout when stderr is empty) or one that could not run (its
+    error class only, never the raw exception).
+    """
+    from ouroboros.workspace_admission import _git_root_probe_failure, has_git_metadata, kept_path
+
+    # Git on macOS reads its cwd as the spelling the volume keeps (getcwd) and compares a
+    # GIT_CEILING_DIRECTORIES entry against that spelling literally, so the confirmation
+    # walks in Git's own frame (``kept_path``): a case-respelled address cannot extend the
+    # metadata search past a configured ceiling, and an entry spelled in another case keeps
+    # not matching, exactly as Git treats it. Elsewhere kept_path is the resolved spelling,
+    # so this changes nothing off macOS.
+    checkout = kept_path(pathlib.Path(serving).resolve(strict=False))
+    refusal = f"no candidate can be prepared and nothing was edited in place: the serving body at {checkout}"
+    try:  # --show-prefix: empty at a working tree's root, the path below it when nested
+        probe = _wt._git(checkout, "rev-parse", "--is-inside-work-tree", "--show-prefix",
+                         check=False, env=_probe_env())
+    except (OSError, subprocess.SubprocessError) as exc:  # the raw exception may name paths
+        raise CandidateRefused("CANDIDATE_UNAVAILABLE", f"{refusal} could not be probed ({type(exc).__name__}).") from exc
+    answer = (probe.stdout or "").split("\n")  # Git's whole answer: its word, its prefix line, then nothing
+    if probe.returncode == 0 and len(answer) == 3 and answer[0] == "true" and answer[2] == "":
+        if not answer[1]:
+            return True
+        raise CandidateRefused(
+            "CANDIDATE_UNAVAILABLE",
+            f"{refusal} is a folder inside another repository's Git working tree, not its root, and "
+            f"no packaging contract proves an in-place install there.")
+    stderr = probe.stderr or ""
+    miss = _PROBE_NO_REPO.fullmatch(stderr) if probe.returncode == 128 and not probe.stdout else None
+    unsearched = pathlib.Path(miss["unsearched"]).resolve(strict=False) if miss and miss["unsearched"] else None
+    if miss and not has_git_metadata(checkout, mount_boundary=unsearched):
+        return False
+    if probe.returncode == 0 and answer[0] == "false":
+        raise CandidateRefused("CANDIDATE_UNAVAILABLE",
+                               f"{refusal} is outside the Git working tree, by Git's own answer.")
+    diagnostic = _git_root_probe_failure(subprocess.CompletedProcess(  # stdout stands in for empty stderr
+        probe.args, probe.returncode, probe.stdout, stderr or probe.stdout or ""))
+    raise CandidateRefused("CANDIDATE_UNAVAILABLE", f"{refusal} could not be confirmed a Git working tree ({diagnostic}).")
 
 
 def _rows(data_dir: Optional[Any] = None, *, op: str = "", strict: bool = False) -> List[Dict[str, Any]]:
@@ -231,7 +312,7 @@ def _event(data_dir: Optional[Any], kind: str, **fields: Any) -> None:
 def _provision(serving: pathlib.Path, owner: str, data_dir: Optional[Any]) -> Dict[str, Any]:
     """A new candidate at the serving HEAD commit: row first, then the admin dir."""
     serving = serving.resolve()
-    if _git(serving, "rev-parse", "--is-inside-work-tree", check=False).returncode != 0:
+    if not _serving_worktree(serving):
         raise CandidateRefused(
             "CANDIDATE_UNAVAILABLE",
             f"the serving body at {serving} is not a Git working tree, so no candidate can be prepared.")
@@ -304,12 +385,18 @@ def _update_row(row: Dict[str, Any], change, data_dir: Optional[Any] = None) -> 
 
 
 def _recorded_terminal(task_id: str, results_root: Any) -> bool:
-    """Positive lifecycle evidence only: an unreadable or missing record is not terminal (a missing one by its typed row)."""
+    """Positive lifecycle evidence only: an unreadable or missing record is not terminal (a missing one by its typed row).
+    A row its writer derived as a stable final (``task_store.stable_finals``) answers from its columns, its body unread:
+    a body damaged later without its columns is not seen here (``live_lineage_processes`` still reads the owner's)."""
     try:
         from ouroboros.task_status import FINAL_STATUSES, load_effective_task_result
-        from ouroboros.task_store import exists
-        root = _wt._data_dir(results_root)  # a recurring GC asking about an owner with no record reads no document
-        record = load_effective_task_result(root, task_id, materialize_artifacts=False) if exists(root, task_id) else {}
+        from ouroboros.task_store import exists, stable_finals
+        root = _wt._data_dir(results_root)
+        if not exists(root, task_id):  # a recurring GC asking about an owner with no record asks no body row
+            return False
+        if stable_finals(root, [task_id]).get(str(task_id)):
+            return True
+        record = load_effective_task_result(root, task_id, materialize_artifacts=False)
         return (record or {}).get("status") in FINAL_STATUSES
     except Exception:
         log.debug("candidate owner status unavailable for %s", task_id, exc_info=True)
@@ -343,6 +430,7 @@ def live_lineage_processes(results_root: Any, task_id: str) -> List[int]:
             _fingerprint_matches, _owned_service_row, _service_group_survives_leader, custody_record_id,
         )
         from ouroboros.task_status import load_effective_task_result
+        from ouroboros.task_store import stated_roots
         from ouroboros import workspace_executor as executor
 
         root = _wt._data_dir(results_root)
@@ -363,6 +451,12 @@ def live_lineage_processes(results_root: Any, task_id: str) -> List[int]:
             return lineage[member] in owners
 
         custody = read_custody(root, every_drive=True)
+        # The root each owner ``ours`` will ask about states in its own body, in one read (what its effective read
+        # answers); ``ours`` reads whole only an owner that states none or is redirected by a retry.
+        named = {str(entry.get("owner_task") or entry.get("task_id") or "") for entry in custody.records
+                 if str(entry.get("root_task_id") or "") not in owners}
+        named.update(str(row.get("owner_task") or "") for row in custody.rows if _owned_service_row(row))
+        lineage.update(stated_roots(root, named - owners))
         active: List[int] = [-1] if custody.blind or not custody.readable else []
         stamped = set()
         for entry in custody.records:
@@ -429,11 +523,24 @@ def _transfer(ctx: Any, row: Dict[str, Any], owner: str, *, via: str) -> Dict[st
             "record. Its work stays with that owner; continue or stop that task first.")
     live = live_lineage_processes(_results_root(ctx), previous)
     if live:
+        # Positive entries are the pids RECORDS are addressed by, not a verified live process;
+        # a -1 is a gap (state unreadable), never a pid. Say each as what it is.
+        pids = sorted({pid for pid in live if pid > 0})
+        parts = []
+        if pids:
+            parts.append("the ownership set still holds records addressed by pid "
+                         + ", ".join(str(pid) for pid in pids)
+                         + " (a record address, not proof of a live process)")
+        if any(pid <= 0 for pid in live):
+            parts.append("at least one holding entry's state could not be read (or the ownership set is unreadable)")
         raise CandidateRefused(
             "CANDIDATE_OWNER_PROCESSES_LIVE",
-            f"candidate {row.get('candidate_id')} belongs to task {previous}, whose processes "
-            f"{live} are still alive (or the ownership set is unreadable). Its work stays with that owner "
-            "until they end.")
+            f"candidate {row.get('candidate_id')} belongs to task {previous}, whose custody has not settled: "
+            + "; ".join(parts)
+            + ". A leader that ended does not close its group's record on its own. Its work stays with that "
+            "owner: while this hold stands, do not clean or write into the candidate's folder — either apply "
+            "the saved patch in a separate candidate if the author decides, or return after the group's "
+            "completion is confirmed.")
 
     def change(entry: Dict[str, Any]) -> None:
         if str(entry.get("task_id") or "") != previous:
@@ -762,7 +869,7 @@ def authoring_seam(ctx: Any, name: str, args: Dict[str, Any]) -> CandidateRefuse
     if not applies or _refusal_before_prepare(ctx) is not None:
         return None
     try:
-        if _git(serving_repo_dir_for(ctx), "rev-parse", "--is-inside-work-tree", check=False).returncode != 0:
+        if not _serving_worktree(serving_repo_dir_for(ctx)):
             return None  # no Git body (wheel/image install): the legacy in-place contract, disclosed in the map
         bound = prepare(ctx)
     except CandidateRefused as exc:
@@ -810,8 +917,18 @@ def process_environment(ctx: Any, work_dir: Any, *, source=None) -> Optional[Dic
         else:
             declare_scratch(env_root, "body-process", owner=json.dumps({
                 "task_id": str((bound or {}).get("task_id") or getattr(ctx, "task_id", "") or ""), "copy": str(candidate)}))
-        return isolated_environment(env_root, candidate,
-                                    source=runtime_environ() if source is None else source)
+        env = isolated_environment(env_root, candidate,
+                                   source=runtime_environ() if source is None else source)
+        if source is None:  # a process on this host; an executor's container runs its own runtime, never a host path
+            from ouroboros.config import DATA_DIR
+            from ouroboros.node_runtime import carry_pinned_node, forward_playwright_node
+
+            # The serving installation's pinned Node as one carried executable, never its store: the candidate's
+            # lookups find it by its record (``claudexor_node_seed.generation_roots``), a nested safe_test keeps it.
+            # An operator's literal driver stays the driver's, unmarked, even when it equals that executable.
+            forward_playwright_node(env)
+            carry_pinned_node(env, str(DATA_DIR))
+        return env
     except Exception as exc:
         log.warning("candidate process environment unavailable", exc_info=True)
         raise CandidateRefused(

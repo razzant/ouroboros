@@ -43,6 +43,7 @@ from pathlib import Path
 import pytest
 
 from tests.settings_browser_helpers import commit_row, open_settings
+from tests.settings_section_helpers import show_card
 from tests.separate_ui_support import (
     CADDY_ENV,
     CERT_SUBJECT,
@@ -413,10 +414,15 @@ def _signed_session(data_dir: Path, age_sec: int) -> str:
 
 
 def _history_notice(page) -> str:
-    """The Main feed's persistent history note ("Some saved history is not loaded ..."), if shown."""
-    return page.evaluate("""() => [...document.querySelectorAll(
-        '#page-chat .chat-history-status, #page-chat .chat-load-older.has-gaps :is(.chat-load-older-note, .chat-history-gap)')]
-        .filter(node => !node.hidden).map(node => node.textContent.trim()).join(' | ')""")
+    """Main's history facts as a person sees them: the edge's gap ("Some saved history is not loaded ...") and the page's
+    notice of a failed history read, each only while rendered (other notices are not history)."""
+    return page.evaluate("""() => {
+        const seen = node => node.getClientRects().length > 0 && !node.closest('[hidden]');
+        const edge = [...document.querySelectorAll('#page-chat .chat-load-older.has-gaps :is(.chat-load-older-note, .chat-history-gap)')];
+        const notices = [...document.querySelectorAll('#toast-stack .toast-words')]
+            .filter(node => /saved history/i.test(node.textContent));
+        return [...edge, ...notices].filter(seen).map(node => node.textContent.trim()).join(' | ');
+    }""")
 
 
 def _send(page, scope: str, text: str) -> str:
@@ -712,7 +718,7 @@ def test_a_settings_row_reports_the_restart_the_core_requires(stack):
             def open_home():
                 page.locator('[data-nav-page="settings"]').click()
                 open_settings(page, "", timeout=30_000)
-                page.locator("#page-settings [data-settings-card]").wait_for(state="visible", timeout=30_000)
+                show_card(page, timeout=30_000)  # beside a page, the card is the pane the list's Ouroboros row opens
 
             open_home()
             wait_until(lambda: "OUROBOROS_SKILLS_REPO_PATH" not in session.api("GET", "/api/settings", None)["json"]
@@ -1005,7 +1011,8 @@ def test_a_fresh_install_is_set_up_without_a_key_through_the_proxy(tmp_path, req
             session.shot("1-setup-provider")
             wizard.locator("#next-btn").click()
             wizard.locator('[data-model-role="main"] [data-model-role-model]').fill("openai-compatible::mock-model")
-            for _step in range(3):
+            # Models to Summary: every step the rail shows after Models (Consciousness only on a root with no state).
+            for _step in range(wizard.locator(".wizard-step").count() - 2):
                 wizard.locator("#next-btn").click()
             wizard.locator(".summary-card").first.wait_for(timeout=30_000)
             session.shot("2-setup-summary")

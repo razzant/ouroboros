@@ -36,7 +36,9 @@ VERSION = 6
 LIST_VERSION = 9
 ORIGIN_VERSION = 10
 CHAT_VERSION = 11
-VERSIONS = (VERSION, LIST_VERSION, ORIGIN_VERSION, CHAT_VERSION)  # each schema step that adds these columns
+WORKSPACE_VERSION = 13
+CUSTODY_START_VERSION = 14
+VERSIONS = (VERSION, LIST_VERSION, ORIGIN_VERSION, CHAT_VERSION, WORKSPACE_VERSION)
 JOB = "hot_facts"
 TASK_COLUMNS = {
     "owner_pause_state": "TEXT", "owner_pause_fence_id": "TEXT", "owner_pause_facts": "TEXT",
@@ -53,13 +55,76 @@ SELECTION_COLUMNS = ("list_stable", "origin", "chat_id")  # selection, discovery
 CUSTODY_COLUMNS = {
     "root_task_id": "TEXT", "billing_group_id": "TEXT", "output_unread": "INTEGER",
     "payload_held": "INTEGER", "facts_derived": "INTEGER", "write_seq": "INTEGER NOT NULL DEFAULT 0",
+    "registration_workspace": "TEXT",
 }
 # An older body's INDEXED BY probes name this predicate on a shared store: a later column keeps its own index.
 OWN_UNDERIVED = {"origin": "tasks_underived_origin", "chat_id": "tasks_underived_chat"}
 TASK_UNDERIVED = " OR ".join(f"{name} IS NULL" for name in (*TASK_COLUMNS, "root_task_id") if name not in OWN_UNDERIVED)
 CUSTODY_UNDERIVED = "facts_derived IS NULL"
+CUSTODY_WORKSPACE_UNDERIVED = "registration_workspace IS NULL"
 REQUEST_SETS = ("custody_open", "custody_refused")
 REQUEST_UNDERIVED = "set_name IN ('custody_open','custody_refused') AND request_root_task_id IS NULL"
+# Include legacy inline and explicit-root facts. Unprojected CAS bodies are read
+# only to resolve potential open uses, not across the closed history.
+_WORKSPACE_SQL = ("CASE WHEN json_valid({body}) THEN COALESCE(json_extract({body}, '$.request_event.registration_workspace'), "
+                  "NULLIF(json_extract({body}, '$.execution_root'), ''), NULLIF(json_extract({body}, '$.request_event.execution_root'), ''), "
+                  "json_extract({body}, '$.request_event.request.execution.workspaceRoot')) END")
+CUSTODY_WORKSPACE = _WORKSPACE_SQL.format(body="facts")
+# A rollback's old writer still updates the index: derive from the enduring STARTED fact, not a new
+# writer column. Zero orders missing/corrupt observations separately; only explicit non-use is NULL.
+CUSTODY_START_ORDER = (
+    "(CASE WHEN json_valid(facts) THEN CASE"
+    " WHEN json_extract(facts,'$.request_event.registration_workspace')='' THEN NULL"
+    " WHEN json_type(facts,'$._invocation_started_ordinal')='integer'"
+    " AND json_extract(facts,'$._invocation_started_ordinal')>0"
+    " THEN json_extract(facts,'$._invocation_started_ordinal') ELSE 0 END ELSE 0 END)"
+)
+CUSTODY_START_INDEX = (f"CREATE INDEX IF NOT EXISTS custody_started_order ON custody_runs({CUSTODY_START_ORDER},run_id)"
+                       f" WHERE {CUSTODY_START_ORDER} IS NOT NULL")
+# A start without that order can share only a registration of its own engine route, in its store or with one of them
+# unknown (``execution_domain.registration_engine``). Its facts give them exactly where they settle them: the route
+# 'o' (owned) or 's:' and its name, '' (unsettled: read for every registration); the store, '' when unknown or unsettled.
+CUSTODY_START_ROUTE = (
+    "(CASE WHEN json_valid(facts) THEN CASE WHEN json_type(facts,'$.kind') IS NOT NULL THEN ''"
+    " WHEN json_type(facts,'$.engine_ref') IS NOT 'object' THEN 'o'"
+    " WHEN json_extract(facts,'$.engine_ref.kind')='peer' THEN 's:peer'"
+    " WHEN json_extract(facts,'$.engine_ref.kind') IS NOT 'work' THEN 'o'"
+    " WHEN COALESCE(json_type(facts,'$.engine_ref.descriptor'),'null')='null' THEN 's:'"
+    " WHEN json_type(facts,'$.engine_ref.descriptor')='text' THEN 's:'||json_extract(facts,'$.engine_ref.descriptor')"
+    " ELSE '' END ELSE '' END)"
+)
+CUSTODY_START_STORE = (
+    "(CASE WHEN json_valid(facts) THEN CASE WHEN json_type(facts,'$.store_identity_unproven')='true' THEN ''"
+    " WHEN json_type(facts,'$.daemon_store_id')='text' AND json_extract(facts,'$.daemon_store_id')<>''"
+    " THEN json_extract(facts,'$.daemon_store_id')"
+    " WHEN COALESCE(json_type(facts,'$.daemon_store_id'),'null') NOT IN ('null','text') THEN ''"
+    " WHEN json_type(facts,'$.kind') IS NULL AND json_extract(facts,'$.engine_ref.kind')='work'"
+    " AND json_type(facts,'$.engine_ref.store')='text' THEN json_extract(facts,'$.engine_ref.store')"
+    " ELSE '' END ELSE '' END)"
+)
+# A route we cannot settle belongs in one conservative bucket, whatever the raw store says. The project
+# key is a quoted id (like the window-member prefix) plus newline and run id: it lets two index ranges
+# jump over the candidate's whole own project before LIMIT. Keep inconsistent/absent project facts outside.
+CUSTODY_UNORDERED_STORE = f"(CASE WHEN {CUSTODY_START_ROUTE}='' THEN '' ELSE {CUSTODY_START_STORE} END)"
+CUSTODY_UNORDERED_KEY = ("(json_quote(CASE WHEN json_valid(facts) THEN CASE WHEN "
+                         "json_type(facts,'$.project_id')='text' AND json_extract(facts,'$.project_id')=project_id "
+                         "THEN project_id ELSE '' END ELSE '' END)||char(10)||COALESCE(run_id,''))")
+CUSTODY_UNORDERED_INDEX = (f"CREATE INDEX IF NOT EXISTS custody_started_unordered ON custody_runs("
+                           f"{CUSTODY_START_ROUTE},{CUSTODY_UNORDERED_STORE},{CUSTODY_UNORDERED_KEY})"
+                           f" WHERE {CUSTODY_START_ORDER}=0")
+# A legacy writer can change or add a possible user behind a saved cursor. Only changes to unordered
+# sources affect this token; a rebuilt store gets a different token on its first such insert.
+CUSTODY_UNORDERED_REVISION = "custody_unordered_revision"
+_old_unordered, _new_unordered = (CUSTODY_START_ORDER.replace("facts", f"{row}.facts") + "=0" for row in ("OLD", "NEW"))
+CUSTODY_UNORDERED_TRIGGERS = tuple(
+    f"CREATE TRIGGER IF NOT EXISTS custody_unordered_{name} AFTER {event} ON custody_runs WHEN {condition} "
+    f"BEGIN INSERT INTO meta(key,value) VALUES ('{CUSTODY_UNORDERED_REVISION}', json_quote(hex(randomblob(16)))) "
+    "ON CONFLICT(key) DO UPDATE SET value=excluded.value; END"
+    for name, event, condition in (
+        ("insert", "INSERT", _new_unordered), ("delete", "DELETE", _old_unordered),
+        ("update", "UPDATE OF facts,project_id,run_id",
+         f"({' OR '.join((_old_unordered, _new_unordered))}) AND (OLD.facts IS NOT NEW.facts "
+         "OR OLD.project_id IS NOT NEW.project_id OR OLD.run_id IS NOT NEW.run_id)")))
 INDEXES = (
     f"CREATE INDEX IF NOT EXISTS tasks_underived_hot ON tasks(task_id) WHERE {TASK_UNDERIVED}",
     "CREATE INDEX IF NOT EXISTS tasks_list_stable ON tasks(list_stable, status, ts, task_id)",
@@ -74,6 +139,8 @@ INDEXES = (
     "CREATE INDEX IF NOT EXISTS custody_unread ON custody_runs(output_unread, run_id)",
     "CREATE INDEX IF NOT EXISTS custody_payload ON custody_runs(payload_held, run_id)",
     f"CREATE INDEX IF NOT EXISTS custody_underived_hot ON custody_runs(run_id) WHERE {CUSTODY_UNDERIVED}",
+    "CREATE INDEX IF NOT EXISTS custody_workspace ON custody_runs(registration_workspace) WHERE registration_workspace<>''",
+    f"CREATE INDEX IF NOT EXISTS custody_workspace_underived ON custody_runs(run_id) WHERE {CUSTODY_WORKSPACE_UNDERIVED}",
     "CREATE INDEX IF NOT EXISTS custody_request_root ON obligations(set_name,request_root_task_id,id) "
     "WHERE set_name IN ('custody_open','custody_refused')",
     f"CREATE INDEX IF NOT EXISTS custody_request_underived ON obligations(set_name,id) WHERE {REQUEST_UNDERIVED}",
@@ -84,6 +151,11 @@ INVALIDATE_CUSTODY = """CREATE TRIGGER IF NOT EXISTS custody_invalidate_hot
 AFTER UPDATE OF facts ON custody_runs WHEN NEW.write_seq=OLD.write_seq
 BEGIN UPDATE custody_runs SET facts_derived=NULL, root_task_id=NULL, billing_group_id=NULL,
 output_unread=NULL, payload_held=NULL, write_seq=OLD.write_seq+1 WHERE run_id=NEW.run_id; END"""
+# Older writers do not write the workspace column. Only a changed address invalidates it.
+INVALIDATE_WORKSPACE = f"""CREATE TRIGGER IF NOT EXISTS custody_invalidate_workspace AFTER UPDATE OF facts ON custody_runs
+WHEN NEW.registration_workspace IS NOT NULL
+ AND json_valid(NEW.facts) AND NEW.registration_workspace<>COALESCE(({_WORKSPACE_SQL.format(body='NEW.facts')}), '')
+BEGIN UPDATE custody_runs SET registration_workspace=NULL WHERE run_id=NEW.run_id; END"""
 INVALIDATE_REQUEST = """CREATE TRIGGER IF NOT EXISTS custody_request_invalidate_hot
 AFTER UPDATE OF facts ON obligations WHEN NEW.set_name IN ('custody_open','custody_refused')
 BEGIN UPDATE obligations SET request_root_task_id=NULL WHERE set_name=NEW.set_name AND id=NEW.id; END"""
@@ -91,12 +163,23 @@ SCHEMA = ";\n".join([
     *(f"ALTER TABLE {table} ADD COLUMN {name} {kind}" for table, columns in
       (("tasks", TASK_COLUMNS), ("custody_runs", CUSTODY_COLUMNS)) for name, kind in columns.items()),
     "ALTER TABLE obligations ADD COLUMN request_root_task_id TEXT",
-    *INDEXES, INVALIDATE_CUSTODY, INVALIDATE_REQUEST,
+    *INDEXES, INVALIDATE_CUSTODY, INVALIDATE_REQUEST, INVALIDATE_WORKSPACE, CUSTODY_START_INDEX,
+    CUSTODY_UNORDERED_INDEX, *CUSTODY_UNORDERED_TRIGGERS,
 ]) + ";\n"
 
 
-def upgrade(txn) -> None:
-    """Schema-only addition inside the existing schema-version publication gate."""
+def upgrade(txn, held: int, target: int) -> None:
+    """Apply hot-fact schema steps inside the store's version publication transaction."""
+    if any(held < version <= target for version in VERSIONS):
+        _upgrade_projections(txn)
+    if held < CUSTODY_START_VERSION <= target:
+        txn.conn.execute(CUSTODY_START_INDEX)  # the existing STARTED fact needs no backfill
+        for sql in (CUSTODY_UNORDERED_INDEX, *CUSTODY_UNORDERED_TRIGGERS):
+            txn.conn.execute(sql)
+
+
+def _upgrade_projections(txn) -> None:
+    """Prepare typed projections and record whether their historical derivation is owed."""
     for table, columns in (("tasks", TASK_COLUMNS), ("custody_runs", CUSTODY_COLUMNS)):
         present = {row["name"] for row in txn.conn.execute(f"PRAGMA table_info({table})")}
         for name, kind in columns.items():
@@ -106,7 +189,7 @@ def upgrade(txn) -> None:
         txn.conn.execute("ALTER TABLE obligations ADD COLUMN request_root_task_id TEXT")
     # Schema 9 extends the underived predicate; replace its schema-6 definition.
     txn.conn.execute("DROP INDEX IF EXISTS tasks_underived_hot")
-    for sql in (*INDEXES, INVALIDATE_CUSTODY, INVALIDATE_REQUEST):
+    for sql in (*INDEXES, INVALIDATE_CUSTODY, INVALIDATE_REQUEST, INVALIDATE_WORKSPACE):
         txn.conn.execute(sql)
     owed = not _settled(txn, {})  # a fresh store has nothing to classify
     txn.set_meta("job:" + JOB, {"state": "pending" if owed else "done", "cursor": None, "done": 0, "total": None})
@@ -117,7 +200,8 @@ def upgrade(txn) -> None:
 _FAMILIES = {
     "tasks": ("tasks", "task_id", ((TASK_UNDERIVED, "tasks_underived_hot"),
                                    *((f"{name} IS NULL", index) for name, index in OWN_UNDERIVED.items())), "write_seq"),
-    "custody_runs": ("custody_runs", "run_id", ((CUSTODY_UNDERIVED, "custody_underived_hot"),), "write_seq"),
+    "custody_runs": ("custody_runs", "run_id", ((CUSTODY_UNDERIVED, "custody_underived_hot"),
+                                               (CUSTODY_WORKSPACE_UNDERIVED, "custody_workspace_underived")), "write_seq"),
     **{name: ("obligations", "id", ((f"{REQUEST_UNDERIVED} AND set_name='{name}'", "custody_request_underived"),),
               "facts") for name in REQUEST_SETS},
 }
@@ -263,10 +347,17 @@ def custody_columns(facts: dict) -> dict:
         isinstance(settled, numeric) and settled == 1 and isinstance(disposed, str) and disposed)
     group = facts.get("billing_group")
     group_id = group.get("billing_group_id") if isinstance(group, dict) else None
+    request = facts.get("request_event") or {}
+    body = request.get("request") if isinstance(request, dict) else None
+    execution = body.get("execution") if isinstance(body, dict) else None
+    captured = request.get("registration_workspace") if isinstance(request, dict) else None
+    workspace = captured if captured is not None else (facts.get("execution_root")
+        or (request.get("execution_root") if isinstance(request, dict) else None)
+        or (execution.get("workspaceRoot") if isinstance(execution, dict) else None))
     return {"root_task_id": facts.get("root_task_id") if isinstance(facts.get("root_task_id"), str) else None,
             "billing_group_id": str(group_id) if group_id is not None else None,
             "output_unread": int(not ordinary or unread), "payload_held": int(not ordinary or payload),
-            "facts_derived": 1}
+            "registration_workspace": workspace if isinstance(workspace, str) else "", "facts_derived": 1}
 
 
 def request_root(facts: dict) -> str:
@@ -278,22 +369,66 @@ def request_columns(facts: dict) -> dict:
     return {"request_root_task_id": request_root(facts)}
 
 
-def tree_requests(txn, tree: str, *, refused: bool = False) -> list:
-    """Tree-local pending/refused requests, preserving each set's insertion order."""
+def tree_requests(txn, tree: str, *also: str, refused: bool = False) -> list:
+    """The named trees' pending/refused requests, preserving each set's insertion order."""
     names = REQUEST_SETS if refused else REQUEST_SETS[:1]
+    trees = dict.fromkeys((tree, *also))
+    # A cascade can name a whole branch of starters whose legacy requests omitted their root.
+    keys = json.dumps(list(trees))
     rows = []
     for name in names:
         if int(txn.meta("schema_version") or VERSION) < VERSION:
-            rows.extend((name, key, facts) for key, facts in txn.set_rows(name).items() if request_root(facts) == tree)
+            rows.extend((name, key, facts) for key, facts in txn.set_rows(name).items() if request_root(facts) in trees)
             continue
         records = txn.conn.execute(
-            "SELECT id,facts FROM obligations WHERE set_name=? AND id IN ("
-            "SELECT id FROM obligations WHERE set_name IN ('custody_open','custody_refused') "
-            "AND set_name=? AND request_root_task_id=? UNION SELECT id FROM obligations "
+            "SELECT id,facts FROM obligations WHERE rowid IN ("
+            "SELECT rowid FROM obligations INDEXED BY custody_request_root "
+            "WHERE set_name IN ('custody_open','custody_refused') AND set_name=? "
+            "AND request_root_task_id IN (SELECT value FROM json_each(?)) "
+            "UNION ALL SELECT rowid FROM obligations "
             f"INDEXED BY custody_request_underived WHERE {REQUEST_UNDERIVED} AND set_name=?) ORDER BY rowid",
-            (name, name, tree, name)).fetchall()
-        rows.extend((name, row["id"], facts) for row in records if request_root(facts := json.loads(row["facts"])) == tree)
+            (name, keys, name)).fetchall()
+        rows.extend((name, row["id"], facts) for row in records if request_root(facts := json.loads(row["facts"])) in trees)
     return rows
+
+
+def _recovered_start_root(row) -> str:
+    """The tree an underived row's body-kept fence addresses, or "" when the row holds none.
+    Mirrors the derived-column predicate: the fence must be closed and its active
+    delegated start must name this task as its own tree or as the saved successor
+    holding it (``holder_task_id``)."""
+    if not (row and row.get("control_valid") and str(row.get("owner_pause_state") or "")
+            in ("requested", "paused")):
+        return ""
+    try:
+        fence = json.loads(row["owner_pause_facts"])
+    except (KeyError, TypeError, ValueError):
+        return ""  # the body was read; a fact row that does not parse names no root
+    start = fence.get("active_delegated_start") if isinstance(fence, dict) else None
+    return row["task_id"] if isinstance(start, dict) and row["task_id"] in (
+        str(start.get("root_task_id") or ""), str(start.get("holder_task_id") or "")) else ""
+
+
+def recovered_owner_pause_roots(root) -> list[str]:
+    """Boot's addresses for closed recovered-writer fences, from the existing active state index."""
+    from ouroboros import store
+
+    with store.open_store(root, write=False) as txn:
+        if int(txn.meta("schema_version") or VERSION) < VERSION:
+            return []  # The writer that stamps recovered activity uses the projected schema.
+        roots = {row[0] for row in txn.conn.execute(
+            "SELECT task_id FROM tasks INDEXED BY tasks_owner_pause WHERE owner_pause_state<>'' "
+            "AND owner_pause_state IN ('requested','paused') AND CASE WHEN json_valid(owner_pause_facts) THEN "
+            "task_id IN (json_extract(owner_pause_facts, '$.active_delegated_start.root_task_id'), "
+            "json_extract(owner_pause_facts, '$.active_delegated_start.holder_task_id')) ELSE 0 END")}
+        # A supported older writer keeps a closed fence in the task body while its derived columns stay
+        # NULL: the indexed underived rows alone pay their body read (the cold_custody_rows pattern).
+        underived = [row[0] for row in txn.conn.execute(
+            f"SELECT task_id FROM tasks INDEXED BY tasks_underived_hot WHERE {TASK_UNDERIVED}")]
+        bodies = _read_rows(txn, underived)
+    roots.update(task_id for task_id, row in bodies.items()
+                 if _recovered_start_root(row) == task_id)
+    return sorted(roots)
 
 
 def _read_rows(txn, ids) -> dict:
@@ -424,8 +559,7 @@ def controls(root, task_id: str) -> dict:
     row = read(root, task_id)
     if row is None:
         return {}
-    return {"status": row["status"], "present": True,
-            "owner_pause": json.loads(row["owner_pause_facts"]),
+    return {"status": row["status"], "present": True, "owner_pause": json.loads(row["owner_pause_facts"]),
             "budget_pause": json.loads(row["budget_pause_facts"])}
 
 
@@ -493,6 +627,24 @@ _COLD_ROWS = ("SELECT task_id, budget_pause_facts FROM tasks INDEXED BY tasks_bu
               "WHERE budget_pause_state<>'' AND budget_pause_state IN ('pausing','paused','resume_granted') "
               "AND control_valid=1 AND CASE WHEN json_valid(budget_pause_facts) THEN "
               "json_extract(budget_pause_facts,'$.external_custody.state') IN ('requested','accepted') ELSE 1 END")
+
+
+def pausing_envelopes(root):
+    """Direct turns whose saved source can precede their first queue snapshot, by the pause index."""
+    from ouroboros import store
+
+    with store.open_store(root, write=False) as txn:
+        if int(txn.meta("schema_version") or VERSION) < VERSION:
+            return {}
+        rows = txn.conn.execute("SELECT task_id,budget_pause_facts FROM tasks INDEXED BY tasks_budget_pause "
+                                "WHERE budget_pause_state<>'' AND budget_pause_state='pausing' AND control_valid=1")
+        saved = {}
+        for task_id, facts in rows:
+            pause = json.loads(facts)
+            task = pause.get("park_task") or {}
+            if pause.get("source_ref") and task.get("id") == task_id and task.get("_is_direct_chat"):
+                saved[task_id] = task
+    return saved
 
 
 def cold_custody_rows(root, task_ids) -> dict:

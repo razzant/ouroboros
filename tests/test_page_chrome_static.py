@@ -60,7 +60,6 @@ def test_server_navigation_and_chat_static_contracts():
     server_source = _read("server.py")
     state_source = _read("ouroboros/gateway/state.py")
     control_source = _read("ouroboros/gateway/control.py")
-    app_source = _read("web/app.js")
     evo_source = _read("web/modules/evolution.js")
     chat_source = _read("web/modules/chat.js")
     css = _read("web/style.css")
@@ -71,7 +70,7 @@ def test_server_navigation_and_chat_static_contracts():
     assert '"evolution_state": evolution_state,' in state_source
     assert '"bg_consciousness_state": snap.get("bg_state") or {},' in _read("ouroboros/gateway/state_publication.py")
     assert 'request.query_params.get("force")' in control_source
-    assert "window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: pageName } }));" in app_source
+    # The page-shown payload on forward navigation and Back is exercised in test_extensions_routes_browser.py.
     # Evolution names Consciousness once, as a pointer to its own tab (its detail is that tab's).
     assert "openDashboardTab?.('consciousness')" in evo_source and "evo-consciousness-detail" not in evo_source
     # A room's bar says consciousness and a running campaign by its chip (DESIGN "Page header"); no More menu repeats them.
@@ -90,13 +89,13 @@ def test_server_navigation_and_chat_static_contracts():
     assert "composerText(text, uploadedAttachments.map(" in composer_source
     assert "attachmentTail(names);" in attachments_source  # every message but the exact /restart command
     assert "list.slice(0, ATTACHMENT_PREVIEW_COUNT)" in attachments_source
-    assert "for (const item of [...pending])" in attachments_source
+    assert "items = pending.slice()" in attachments_source  # a send uploads the files staged when it was submitted
     assert "attachBtn.classList.toggle('uploading', flag)" in attachments_source
     assert "input.readOnly = flag;" in attachments_source
     assert "cleanupUploadedAttachments" in composer_source
     assert "await cleanupUploadedAttachments(e.uploaded || []);" in composer_source
-    assert "await cleanupUploadedAttachments(uploadedAttachments);" in composer_source
-    assert "ws.send(frame, hasAttachments ? { queue: false } : undefined)" in composer_source
+    assert "await cleanupUploadedAttachments(uploadedAttachments.filter(item => !item.reused));" in composer_source
+    assert "ws.send(frame, requireConnection ? { queue: false } : undefined)" in composer_source
     assert "result?.status !== 'sent'" in composer_source
     assert "data-attachment-remove" in attachments_source
     media_source = _read("web/modules/chat_media.js")
@@ -126,3 +125,18 @@ def test_server_navigation_and_chat_static_contracts():
     assert "new CustomEvent('ouro:settings-updated'" in controls and "source: 'settings-row'" in controls
     assert "new CustomEvent('ouro:settings-updated'" not in costs
     assert "source !== 'settings-row' || home !== LIMITS_PAGE" in costs
+
+
+def test_a_page_that_borrows_the_dashboard_shell_keeps_a_bounded_column():
+    """Circles borrows `.dashboard-shell` without the section shell. The section shell bounds the Dashboard's columns;
+    a borrowed shell with no bounded column of its own grows to its content, and the page's body, its only scroller,
+    never scrolls: everything below the first screen is out of reach."""
+    rule = re.search(r"\.dashboard-shell:not\(\.section-shell\)\s*\{([^}]*)\}", _read("web/style.css"))
+    assert rule, "a .dashboard-shell without .section-shell has no rule of its own"
+    for declaration in ("flex: 1", "min-height: 0", "display: flex", "flex-direction: column", "overflow: hidden"):
+        assert declaration in rule.group(1), declaration
+    borrowers = sorted(path.name for path in (ROOT / "web/modules").glob("*.js")
+                       if 'class="dashboard-shell"' in path.read_text(encoding="utf-8"))
+    assert borrowers == ["circles.js"], f"a new page borrows the shell: look at its scroller ({borrowers})"
+    # The Dashboard's own shell is the section shell, which the rule above leaves alone.
+    assert 'class="dashboard-shell section-shell"' in _read("web/modules/dashboard.js")

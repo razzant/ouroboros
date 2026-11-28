@@ -177,8 +177,20 @@ def test_core_catalog_schema_bytes_and_handler_owners_are_stable():
     # Rolled for the one release of words (#3257): escalate's first sentence asks by authority (BIBLE P0),
     # its wait clause names work that cannot go on without the answer, and "with an explanation" leaves
     # the closing sentence; nothing else changed (76a2871b... before).
+    # Rolled for card images: show_card's description says an image takes file (a PNG, JPEG, GIF or WebP the
+    # host copies into the card) or, like audio and video, an inline data: URI; nothing else changed (4da8992f... before).
+    # Rolled for the owner's decision on questions many works share (15.11): escalate's description adds
+    # the asking side (a shared cause framed at its reach, no new card for an applicable answer already
+    # in view, open cards kept consistent with it) and says the rest in fewer words, so its lead still fits
+    # whole beside its bare structure on the direct-OpenAI custom route; nothing else changed (7a1e368b... before).
+    # Rolled again after review: "A card stays answerable, from Main after the task ends too" stands as its own
+    # sentence again, a fact of every card; nothing else changed (c54daa33... before).
+    # forward_to_worker describes the next mailbox check for both initial admission and readmission.
+    # Rolled for a skill's sign-in offered in a conversation (C11, owner vision 27.11): a send_links link may give
+    # `place` (skill-sign-in/<skill>/<service>) instead of `url`, so `url` leaves the item's required keys and the
+    # description says so; every other entry is byte-identical (d2e98c6b... before).
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "4da8992f58a5e0db0c4cf195a08673488961777dafc9801f36ccc18419b462b1"
+        "76678c7f9035089939103aa466eeb653337d1e725c6b91c7a189f83ba11c872a"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)

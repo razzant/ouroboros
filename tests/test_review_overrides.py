@@ -67,11 +67,13 @@ def _evolution_notice(monkeypatch, data_dir, sha):
     sent: list = []
     monkeypatch.setattr("supervisor.queue.DRIVE_ROOT", data_dir)
     monkeypatch.setattr("supervisor.state.load_state", lambda: {"owner_chat_id": 7})
-    monkeypatch.setattr("supervisor.message_bus.send_with_budget", lambda chat, text, **kw: sent.append(text))
+    monkeypatch.setattr("supervisor.message_bus.send_with_budget", lambda chat, text, **kw: sent.append((text, kw)))
     evolution_lifecycle.notify_owner_cycle_outcome({"objective": "Sharpen"}, {"cycle_outcome": "absorbed",
                                                                               "commit_sha": sha})
-    assert len(sent) == 1 and "reviewed" not in sent[0] and "PASS" not in sent[0], sent
-    return sent[0]
+    assert len(sent) == 1, sent
+    (text, kwargs), = sent
+    assert "reviewed" not in text and "PASS" not in text, text  # how the review ended, never a PASS
+    return text, kwargs["progress_meta"]["notice"]
 
 
 def test_each_decision_counts_on_its_work_card_beside_the_event_and_the_counter(tmp_path, monkeypatch):
@@ -190,6 +192,7 @@ def test_a_commit_lands_over_a_decision_only_from_its_call_or_the_attempt_it_con
         note_override_landing(ctx, sha)
         assert sha[:12] in landed_line(ctx.repo_dir, install, base=base, target=sha, running=False)
         assert "landed" not in read_json_dict(ctx.drive_root / COUNTER_REL), "the task drive keeps no landing"
+        assert "count" not in (read_json_dict(install / COUNTER_REL) or {}), "the count stays on the drive that decided"
 
 
 def test_an_open_wave_counts_nothing_yet_and_a_collected_outcome_counts_once(tmp_path, monkeypatch):
@@ -205,7 +208,10 @@ def test_an_open_wave_counts_nothing_yet_and_a_collected_outcome_counts_once(tmp
     assert _fact(ctx.drive_root, "root-1") == {} and _events(ctx) == [] and read_json_dict(ctx.drive_root / COUNTER_REL) is None
     note_override_landing(ctx, "a" * 40)  # Cyber Pro: the same call commits over the open wave
     assert [row["reason"] for row in read_json_dict(ctx.drive_root / COUNTER_REL)["landed"]] == ["review_late_result_pending"]
-    assert landed_outcome(ctx.drive_root, "a" * 40) == "no review verdict when it landed: review late result pending"
+    text, notice = _evolution_notice(monkeypatch, ctx.drive_root, "a" * 40)
+    assert text.endswith("it landed despite a failed review or check, or without a review verdict.")
+    assert notice["details"] == (f"commit {'a' * 12}; review: no review verdict when it landed: "
+                                 "review late result pending; objective: Sharpen")
     ctx._review_override_this_call, ctx._review_reconcile_only = "", True  # later calls collect that wave
     ctx._pending_review_attempt = SimpleNamespace(review_override_reason="review_late_result_pending")
     _decide(ctx, "critical_findings")  # it ended in FAIL
@@ -221,12 +227,32 @@ def test_an_open_wave_counts_nothing_yet_and_a_collected_outcome_counts_once(tmp
     assert _fact(ctx.drive_root, "root-1")["count"] == 3 and len(_events(ctx)) == 3, "a left-over attempt silences nothing"
 
 
+def test_replayed_collection_of_one_review_record_does_not_count_twice(tmp_path):
+    """A late collection identifies its one outcome by the durable review record."""
+    ctx = _make_ctx(tmp_path)
+    ctx.task_id = "root-1"
+    seed_result(ctx.drive_root, "root-1", {"status": "running"})
+    ctx._review_reconcile_only = True
+    ctx._pending_review_attempt = SimpleNamespace(
+        review_override_reason="review_late_result_pending", review_record_id="record-1")
+
+    _decide(ctx, "no_counted_reviewers", "the adviser wave settled")
+    _decide(ctx, "no_counted_reviewers", "the adviser wave settled again")
+
+    assert read_json_dict(ctx.drive_root / COUNTER_REL)["count"] == 1
+    assert len(_events(ctx)) == 1
+
+
 def test_a_continuation_over_a_wave_handed_back_open_goes_over_what_its_record_says_now(tmp_path, monkeypatch):
     """B and C go over the reason the gate kept on the continued attempt, but a wave it handed back still open stands
     at what its review record holds now (REV6 C1): passed since, it is gone over by nothing; failed since, by its FAIL;
     still open, by no verdict; with no readable record, as open as the gate saw it. A landing names the continued
-    attempt's outcome before this call's own check (REV6 A9)."""
+    attempt's outcome before this call's own check (REV6 A9). An attempt the gate kept no reason on is gone over only
+    when its record dispatched no review (a free replay at the spent paid ceiling, a wave that failed before its send):
+    by that refusal or reason, as no verdict. An outcome the call that met it counted keeps its reason on a row rebuilt
+    from the record too, so going on over it adds the continuation and the landing, never a second outcome."""
     from ouroboros.review_overrides import _went_on_over
+    from ouroboros.tools.review_change_custody import recorded_commit_source
 
     ctx = _make_ctx(tmp_path)
     ctx.task_id = "root-1"
@@ -234,7 +260,10 @@ def test_a_continuation_over_a_wave_handed_back_open_goes_over_what_its_record_s
     records = {name: {"verdict": {"aggregate": aggregate, "reason": reason}} for name, aggregate, reason in (
         ("pass", "PASS", "pass"), ("fail", "FAIL", "critical_findings"),
         ("open", "NOT_PERFORMED", "review_late_result_pending"),
-        ("gate", "NOT_PERFORMED", "gate_block:tests_preflight_blocked"))} | {"bare": {}}
+        ("gate", "NOT_PERFORMED", "gate_block:tests_preflight_blocked"),
+        ("undispatched", "NOT_DISPATCHED", "nothing_dispatched"))} | {"bare": {}}
+    records["refused"] = {"verdict": {"aggregate": "NOT_DISPATCHED", "reason": "dispatch_refusal"},
+                          "dispatch_refusal": {"kind": "review_cycles_exhausted", "message": "2 of 2 paid rounds spent"}}
     records["open_fail"] = {"rows": [{"seat_id": "s1"}, {"seat_id": "s2"}, {"seat_id": "adv", "additional": True}],
                             "verdict": {"aggregate": "NOT_PERFORMED", "reason": "review_late_result_pending",
                                         "per_row": {"s1": "FAIL", "s2": "pending", "adv": "PASS"}}}
@@ -258,6 +287,8 @@ def test_a_continuation_over_a_wave_handed_back_open_goes_over_what_its_record_s
             (open_wave, "corrupt", open_wave), (open_wave, "bare", open_wave), (open_wave, "", open_wave),
             ("critical_findings", "pass", "critical_findings"), ("preflight", "pass", "preflight"),
             ("review_quorum", "", "review_quorum"), ("", "fail", ""), ("", "", ""),
+            ("", "refused", "review_cycles_exhausted"), ("", "undispatched", "nothing_dispatched"),
+            ("", "pass", ""), ("", "open", ""), ("", "corrupt", ""), ("", "missing", ""),
             (open_wave, "open_fail", "critical_findings"), (open_wave, "open_adviser_fail", open_wave),
             ("preflight", "fail", "critical_findings"), ("preflight", "open_fail", "critical_findings"),
             ("tests_preflight_blocked", "open", "tests_preflight_blocked"), ("preflight", "corrupt", "preflight")):
@@ -292,6 +323,58 @@ def test_a_continuation_over_a_wave_handed_back_open_goes_over_what_its_record_s
     note_author_continuation(ctx, {"disposition": "accepted", "rationale": WHY})
     fact = _fact(ctx.drive_root, "root-1")
     assert fact["count"] == 2 and fact["continued"]["latest"]["reason"] == "preflight"
+    # The paid rounds were spent: the gate kept no reason and no call counted it, the author's decision does.
+    ctx._author_commit_source, ctx._review_override_this_call = source("", "refused"), ""
+    note_author_continuation(ctx, {"disposition": "accepted", "rationale": WHY})
+    note_override_landing(ctx, "c" * 40)
+    fact = _fact(ctx.drive_root, "root-1")
+    assert (fact["count"], fact["latest"]["reason"], fact["latest"]["record_id"]) == (3, "review_cycles_exhausted", "refused")
+    assert fact["continued"]["latest"]["reason"] == "review_cycles_exhausted" and fact["landed"]["count"] == 2
+    assert landed_outcome(ctx.drive_root, "c" * 40) == "no review verdict: review cycles exhausted"
+    ctx._author_commit_source = source("", "pass")  # a passed record with no kept reason is gone over by nothing
+    note_author_continuation(ctx, {"disposition": "accepted", "rationale": WHY})
+    note_override_landing(ctx, "d" * 40)
+    assert _fact(ctx.drive_root, "root-1") == fact and landed_outcome(ctx.drive_root, "d" * 40) == ""
+    # Free rows the attempt window dropped are rebuilt from their records: the ceiling's replay with no kept reason,
+    # an outcome its own call counted (the budget fence, a wave that failed before its send or sent nothing) with it.
+    fence = "review_wave_budget_insufficient"
+    bound = {"task_id": "root-1", "surface": "commit_gate", "state": "settled", "fingerprints": {"binding": "bytes"}}
+    for name, kind in (("refused", "review_cycles_exhausted"), ("fenced", fence)):
+        records[name] = {**records["refused"], "dispatch_refusal": {"kind": kind, "message": ""}, **bound}
+    records["sent_nothing"] = {**records["undispatched"], **bound}
+    records["crashed"] = {"verdict": {**records["undispatched"]["verdict"], "degraded_reasons": ["gate_block:infra_failure"]}, **bound}
+
+    def rebuilt(record_id):
+        reference = {"review_record_id": record_id, "task_id": "root-1", "tool_name": "commit_reviewed", "attempt": 0,
+                     "repo_key": "repo", "pre_review_fingerprint": "bytes"}
+        return recorded_commit_source(ctx, reference, SimpleNamespace(attempts=[]))
+
+    assert [rebuilt(name).review_override_reason for name in ("refused", "fenced", "sent_nothing", "crashed")] == [
+        "", fence, "review_quorum", "infra_failure"]
+    _decide(ctx, fence, "the wave's budget fence sent no seat")  # counted when met, with no record yet
+    ctx._author_commit_source, ctx._review_override_this_call = rebuilt("fenced"), ""
+    note_author_continuation(ctx, {"disposition": "accepted", "rationale": WHY})
+    note_override_landing(ctx, "e" * 40)
+    after = _fact(ctx.drive_root, "root-1")
+    assert (after["count"], after["latest"]["reason"]) == (fact["count"] + 1, fence), "counted once, by the call that met it"
+    assert after["continued"]["latest"]["reason"] == fence and after["continued"]["count"] == fact["continued"]["count"] + 1
+    assert after["landed"]["count"] == fact["landed"]["count"] + 1
+    assert landed_outcome(ctx.drive_root, "e" * 40) == "no review verdict: review wave budget insufficient"
+    # A free replay is counted by the first continuation over it, which also leaves its decision on the record (the
+    # gate notes it there first). Retried after Git refused and after another outcome took the card's latest place,
+    # the rebuilt row finds it counted: one more continuation, no second outcome.
+    ctx._author_commit_source = rebuilt("refused")
+    records["refused"]["author_decision"] = {"disposition": "accepted", "rationale": WHY}
+    note_author_continuation(ctx, {"disposition": "accepted", "rationale": WHY})
+    first = _fact(ctx.drive_root, "root-1")
+    assert (first["count"], first["latest"]["reason"]) == (after["count"] + 1, "review_cycles_exhausted")
+    _decide(ctx, "critical_findings", "another task of this work met a FAIL")
+    assert rebuilt("refused").review_override_reason == "review_cycles_exhausted"
+    ctx._author_commit_source = rebuilt("refused")
+    note_author_continuation(ctx, {"disposition": "accepted", "rationale": WHY})
+    retried = _fact(ctx.drive_root, "root-1")
+    assert retried["count"] == first["count"] + 1 and retried["latest"]["reason"] == "critical_findings"
+    assert retried["continued"]["count"] == first["continued"]["count"] + 1
 
 
 def test_an_open_wave_never_overwrites_a_reason_its_attempt_keeps(tmp_path, monkeypatch):
@@ -317,6 +400,19 @@ def test_an_open_wave_never_overwrites_a_reason_its_attempt_keeps(tmp_path, monk
     assert kept() == "preflight"
     _decide(ctx, "critical_findings")
     assert kept() == "critical_findings", "a settled outcome replaces it"
+    # A source rebuilt from an evicted outcome's record may carry a number that names another wave now: only the
+    # attempt of that same record takes its reason.
+    from ouroboros.review_overrides import _keep_on_attempt
+    from ouroboros.review_state import update_state
+
+    number = ctx._current_review_attempt_number
+    update_state(ctx.drive_root, lambda state: setattr(state.latest_attempt_for(attempt=number), "review_record_id", "its-own"))
+    row = load_state(ctx.drive_root).latest_attempt_for(attempt=number)
+    _keep_on_attempt(ctx, "review_cycles_exhausted", row=SimpleNamespace(
+        **{name: getattr(row, name) for name in ("repo_key", "task_id", "tool_name", "attempt")}, review_record_id="evicted"))
+    assert kept() == "critical_findings"
+    _keep_on_attempt(ctx, "review_quorum", row=row)
+    assert kept() == "review_quorum"
 
 
 @pytest.mark.parametrize("case", ["warm", "restarted", "successor", "clean", "fixed", "refused"])
@@ -402,7 +498,12 @@ def test_the_author_continuation_lands_over_its_attempts_decision_in_any_context
         assert "continued" not in work and "landed" not in work and card_line(work) == (
             "" if case == "clean" else "Review: FAIL or no verdict 1× (latest: critical findings)")
         assert landed_line(ctx.repo_dir, ctx.drive_root, base=base, target=sha, running=False) == ""
-        assert "no landing over a FAIL or missing verdict is recorded for it." in _evolution_notice(monkeypatch, ctx.drive_root, sha)
+        text, notice = _evolution_notice(monkeypatch, ctx.drive_root, sha)
+        assert text == ("After restart, the running version's history included the evolution commit; "
+                        "it is not on the recent list of commits that landed despite a failed review or check, "
+                        "or without a review verdict.")
+        assert notice == {"code": "evolution_cycle_absorbed", "step": "reply_to_revert",
+                          "details": f"commit {sha[:12]}; objective: Sharpen"}
         return
     said_by = f'rejected — "{WHY}"'
     assert work["continued"]["count"] == 1 and work["continued"]["latest"]["reason"] == "critical_findings", said
@@ -420,8 +521,12 @@ def test_the_author_continuation_lands_over_its_attempts_decision_in_any_context
     named = f"{sha[:12]} (review FAIL: critical findings; author continued: {said_by})"
     assert landed_line(ctx.repo_dir, ctx.drive_root, base=base, target=sha, running=False) == (
         f"Committed {GATE}: {named}; deployment unconfirmed, as no record yet binds a running process to them.")
-    assert (f"now live (restart verified); it landed over a FAIL or no verdict (review FAIL: critical findings; "
-            f"author continued: {said_by}).") in _evolution_notice(monkeypatch, ctx.drive_root, sha)
+    text, notice = _evolution_notice(monkeypatch, ctx.drive_root, sha)
+    assert text == ("After restart, the running version's history included the evolution commit; "
+                    "it landed despite a failed review or check, or without a review verdict.")
+    assert notice == {"code": "evolution_cycle_absorbed", "step": "reply_to_revert",
+                      "details": f"commit {sha[:12]}; review: review FAIL: critical findings; "
+                                 f"author continued: {said_by}; objective: Sharpen"}
 
 
 def test_the_restart_line_names_only_landed_commits_of_its_range_and_says_running_only_when_adopted(tmp_path):
@@ -481,19 +586,37 @@ def test_a_settled_adoption_names_its_landed_commits_running_only_when_adopted(t
     previous = _commit(ctx.repo_dir, "previous")
     candidate = _commit(ctx.repo_dir, "candidate")
     _landed(ctx, (candidate, "critical_findings", "rejected", WHY))
+    adoption_note = f"Adoption note ({outcome})."
     monkeypatch.setattr(body_adoption, "finalize_on_boot", lambda *a, **k: {
-        "outcome": outcome, "note": f"Adoption note ({outcome}).", "adoption_id": "a1", "task_id": "",
+        "outcome": outcome, "note": adoption_note, "adoption_id": "a1", "task_id": "", "sha": candidate,
         "candidate": candidate, "previous": previous, "branch": "ouroboros", "tests": {"tier": "smoke"}})
-    monkeypatch.setattr("supervisor.git_ops_reset._record_checkout_facts", lambda facts: None)
+    checkout_facts = []
+    monkeypatch.setattr("supervisor.git_ops_reset._record_checkout_facts", checkout_facts.append)
+    monkeypatch.setattr("supervisor.git_ops.push_to_remote",
+                        lambda *a, **k: pytest.fail("smoke evidence must not publish"))
     sent: list = []
     monkeypatch.setattr("supervisor.state.load_state", lambda: {"owner_chat_id": 7})
-    monkeypatch.setattr("supervisor.message_bus.send_with_budget", lambda chat, text, **kw: sent.append(text))
+    monkeypatch.setattr("supervisor.message_bus.send_with_budget", lambda chat, text, **kw: sent.append((chat, text, kw)))
     result = body_adoption.settle_on_boot(ctx.drive_root, ctx.repo_dir, supervisor_ready=True)
+    [(chat, text, kw)] = sent
+    # Every settlement has one System row; its Details keep the full outcome, not a green result by implication.
+    assert (chat, kw) == (7, {"role": "system", "system_type": "restart_notice", "progress_meta": {"notice": {
+        "code": f"body_adoption_{outcome}", "details": result["note"]}}})
     named = f'{candidate[:12]} (review FAIL: critical findings; author continued: rejected — "{WHY}")'
     if said is None:
-        assert named not in result["note"] and named not in "".join(sent)
+        assert text == ("A change Ouroboros prepared for its own code was not applied; "
+                        "the running code is unchanged.")
+        assert result["note"] == adoption_note  # no claim that the candidate or its commits are running
     else:
-        assert f"{said} {GATE}: {named}" in result["note"] and f"{said} {GATE}: {named}" in sent[0]
+        assert f"{said} {GATE}: {named}" in result["note"]
+        assert text == ("A change Ouroboros prepared for its own code is now running." if outcome == "adopted"
+                        else "A change Ouroboros prepared for its own code is not confirmed yet.")
+    if outcome == "adopted":
+        assert checkout_facts == [{"current_branch": "ouroboros", "current_sha": candidate}]
+        assert result["publication"] == {"status": "withheld", "branch": "ouroboros", "sha": candidate, "tier": "smoke"}
+        assert "so nothing was pushed." in result["note"]
+    else:
+        assert checkout_facts == [] and "publication" not in result
 
 
 def test_a_failing_join_or_store_never_fails_the_gate_the_commit_or_the_notice(tmp_path, monkeypatch):
@@ -518,6 +641,11 @@ def test_a_failing_join_or_store_never_fails_the_gate_the_commit_or_the_notice(t
     note_override_landing(ctx, "a" * 40)  # Git already succeeded: the landing's failure is logged, never raised
     assert "landed" not in read_json_dict(ctx.drive_root / COUNTER_REL)
     assert _fact(ctx.drive_root, "t1")["landed"]["count"] == 1, "the card counts the landing the counter lost"
+    text, notice = _evolution_notice(monkeypatch, ctx.drive_root, "a" * 40)
+    assert text == ("After restart, the running version's history included the evolution commit; "
+                    "it is not on the recent list of commits that landed despite a failed review or check, "
+                    "or without a review verdict.")
+    assert notice["details"] == f"commit {'a' * 12}; objective: Sharpen"
 
     def no_store(*_args, **_kwargs):
         raise OSError("task store unwritable")
@@ -529,10 +657,19 @@ def test_a_failing_join_or_store_never_fails_the_gate_the_commit_or_the_notice(t
     assert landed_line(ctx.repo_dir, None, base="a", target="b", running=False) == "", "an unreadable counter names nothing"
     (ctx.drive_root / COUNTER_REL).write_text("{not json", encoding="utf-8")
     assert landed_outcome(ctx.drive_root, "a" * 40) is landed_outcome(None, "a" * 40) is None, "unread is not absent"
-    assert "whether it landed over a FAIL or no verdict could not be read." in _evolution_notice(monkeypatch, ctx.drive_root, "a" * 40)
+    text, notice = _evolution_notice(monkeypatch, ctx.drive_root, "a" * 40)
+    assert text == ("After restart, the running version's history included the evolution commit; "
+                    "the recent landing records could not be read to check its review outcome.")
+    assert notice == {"code": "evolution_cycle_absorbed", "step": "reply_to_revert",
+                      "details": f"commit {'a' * 12}; objective: Sharpen"}
     (ctx.drive_root / COUNTER_REL).unlink()
-    assert landed_outcome(ctx.drive_root, "a" * 40) == "", "no counter: nothing recorded, never PASS"
-    assert "no landing over a FAIL or missing verdict is recorded for it." in _evolution_notice(monkeypatch, ctx.drive_root, "a" * 40)
+    assert landed_outcome(ctx.drive_root, "a" * 40) == "", "no counter: no matching row available, never PASS"
+    text, notice = _evolution_notice(monkeypatch, ctx.drive_root, "a" * 40)
+    assert text == ("After restart, the running version's history included the evolution commit; "
+                    "it is not on the recent list of commits that landed despite a failed review or check, "
+                    "or without a review verdict.")
+    assert notice == {"code": "evolution_cycle_absorbed", "step": "reply_to_revert",
+                      "details": f"commit {'a' * 12}; objective: Sharpen"}
 
 
 _TWIN = """
@@ -557,7 +694,8 @@ def _app_lines(facts):
 def test_the_app_line_is_the_python_line_for_every_recorded_part_and_for_none():
     """``card_line`` and ``reviewGateLine`` say the same line for one fact: each part only when recorded (an old field
     with no ``continued`` or ``landed`` shows no zero), the author's reason cut at the same character, a non-ASCII
-    one too, and nothing for an absent or malformed fact."""
+    one too, a skill left on over its review named alone and counted when several, and nothing for an absent or
+    malformed fact."""
     latest = {"at": "2026-11-12T10:00:00+00:00", "reason": "critical_findings", "task_id": "w", "text": "finding"}
     author = {"at": "2026-11-12T10:01:00+00:00", "disposition": "accepted", "rationale": "the lock order is intended",
               "reason": "review_quorum", "record_id": "rec-1"}
@@ -571,6 +709,11 @@ def test_the_app_line_is_the_python_line_for_every_recorded_part_and_for_none():
             "rationale": "why"}}}, {"continued": {"count": 1}}, {"landed": landed},
         None, {}, {"count": 0}, {"count": "3"}, {"count": True}, {"continued": {"count": 0}, "landed": {}}, "fact",
     ]
+    skill = {"skill": "weather", "reason": "review_problems", "door": "turned_on", "at": "2026-11-15T10:00:00+00:00"}
+    facts += [{"skills": {"count": 1, "latest": skill, "seen": ["weather"]}},
+              {"skills": {"count": 1, "latest": {**skill, "reason": "no_review_verdict"}}},
+              {"count": 1, "latest": latest, "skills": {"count": 3, "latest": {**skill, "skill": "calendar"}}},
+              {"skills": {"count": 1}}, {"skills": {"count": 0, "latest": skill}}]
     edges = "\x1c\x85﻿\xa0 \t"  # the cut drops only ASCII space and control space, in both twins (REV6 A3)
     facts += [{"continued": {"count": 1, "latest": {"rationale": "a" * 78 + edge + "b" * 10}}} for edge in edges]
     expected = [
@@ -582,6 +725,9 @@ def test_the_app_line_is_the_python_line_for_every_recorded_part_and_for_none():
         f'Review: author continued 1× over review quorum (latest: accepted — "{chr(0x1f642) * 79}…")',
         "Review: author continued 1× (latest: deferred)", 'Review: author continued 1× (latest: "why")',
         "Review: author continued 1×", "Review: landed over a FAIL or no verdict: 2 commits", *[""] * 7,
+        'Review: skill "weather" left on over review problems', 'Review: skill "weather" left on with no review verdict',
+        'Review: FAIL or no verdict 1× (latest: critical findings) · 3 skills left on over review problems or no verdict '
+        '(latest: "calendar")', 'Review: skill "unknown" left on over review problems or no verdict', "",
         *[f'Review: author continued 1× (latest: "{"a" * 78}{edge}…")' for edge in edges[:4]],
         *['Review: author continued 1× (latest: "' + "a" * 78 + '…")'] * 2,
     ]
@@ -592,14 +738,14 @@ def test_the_app_line_is_the_python_line_for_every_recorded_part_and_for_none():
 
 
 _CARD_ON_LOAD = """
-import { installDom, restoreDom, walkCard } from '%(fixture)s';
+import { installDom, PREVIEW_SCOPE, restoreDom, walkCard } from '%(fixture)s';
 import { createChatInstance } from '%(chat)s';
 let input = ''; for await (const chunk of process.stdin) input += chunk;
 const messages = JSON.parse(input);
 const reads = [];
 const { prior, mount } = installDom(async (url) => ({ ok: true, json: async () => {
     if (String(url).startsWith('/api/tasks/')) reads.push(String(url));
-    return String(url).startsWith('/api/chat/history') ? { messages } : { active_direct_turns: [] };
+    return String(url).startsWith('/api/chat/history') ? { messages, profile_scope: PREVIEW_SCOPE } : { active_direct_turns: [] };
 } }));
 const instance = createChatInstance({ ws: { on() { return () => {}; }, isConnected: () => true, send() {} },
     state: { activePage: 'chat', projectChatIds: new Set(), unreadCount: 0 }, updateUnreadBadge() {},
@@ -676,3 +822,78 @@ def test_a_page_load_shows_a_works_field_from_the_history_endpoint(tmp_path, fin
     assert painted["finished"] == [finished, finished], "the works' cards are in their real phase"
     carried = {(m["task_id"], m["review_overrides"]["count"]) for m in messages if "review_overrides" in m}
     assert carried == {("gate-work", 1)}, "only the work with a decision carries its fact, on its history row"
+
+
+@pytest.mark.parametrize("drive_state", ["retired", "custody_locked", "present"])
+def test_foreign_attempt_stamp_honors_custody_lock_and_never_recreates_retired_drive(tmp_path, monkeypatch, drive_state):
+    """Trigger 3 (#2901): stamping a Continue predecessor's attempt row honors ``task_custody_lock`` + existence check
+    (never under a nested successor review-state lock), never recreates a retired predecessor drive, and never loses
+    the deciding successor's own count, event, counter or ``continued`` decision."""
+    import contextlib
+    import shutil
+
+    from ouroboros import review_ledger as rl, task_custody
+    from ouroboros.review_state import CommitAttemptRecord, load_state, make_repo_key, update_state
+
+    ctx = _make_ctx(tmp_path)
+    canonical = tmp_path / "canonical"
+    pred, succ = "synthetic-pred-p", "synthetic-succ-s"
+    pred_root = canonical / "state" / "headless_tasks" / pred / "data"
+    succ_root = canonical / "state" / "headless_tasks" / succ / "data"
+    for path in (canonical, pred_root, succ_root):
+        path.mkdir(parents=True, exist_ok=True)
+    seed_result(canonical, pred, {"status": "completed", "root_task_id": pred})
+    seed_result(canonical, succ, {"status": "running", "root_task_id": pred})
+    ctx.task_id, ctx.drive_root, ctx.budget_drive_root = succ, succ_root, canonical
+    ctx.task_metadata = {"root_task_id": pred}
+    repo_key = make_repo_key(ctx.repo_dir)
+    record_id = "rl-pred-fail"
+    rl.write_record(canonical, {
+        "record_id": record_id, "surface": "commit_gate", "state": "settled", "task_id": pred, "root_task_id": pred,
+        "ts": "2026-11-20T10:00:00+00:00", "subject": {"root": str(ctx.repo_dir)},
+        "verdict": {"aggregate": "FAIL", "reason": "critical_findings", "per_row": {"s1": "FAIL"}},
+        "rows": [{"seat_id": "s1", "operation_id": "op-1", "status": "responded"}],
+    })
+    source = CommitAttemptRecord(
+        ts="2026-11-20T10:00:00+00:00", commit_message="pred attempt", status="reviewed", phase="review_only",
+        repo_key=repo_key, tool_name="commit_reviewed", task_id=pred, root_task_id=pred, attempt=1, paid=True,
+        review_record_id=record_id, review_override_reason="review_late_result_pending",
+    )
+    update_state(pred_root, lambda state: state.record_attempt(source))
+    ctx._author_commit_source = source
+    ctx._author_commit_source_root = pred_root
+
+    lock_calls = []
+    real_lock = task_custody.task_custody_lock
+
+    @contextlib.contextmanager
+    def observed_lock(root, task_id, *, timeout_sec=5.0):
+        lock_calls.append((root.resolve(strict=False), task_id))
+        assert not (succ_root / "locks" / "advisory_review.lock").exists(), "never under S's review-state lock"
+        if drive_state == "custody_locked":
+            yield False
+            return
+        with real_lock(root, task_id, timeout_sec=timeout_sec) as locked:
+            yield locked
+
+    monkeypatch.setattr(task_custody, "task_custody_lock", observed_lock)
+    if drive_state == "retired":
+        shutil.rmtree(pred_root)
+
+    decision = {"disposition": "accepted", "rationale": WHY}
+    note_author_continuation(ctx, decision)
+
+    assert lock_calls == [(canonical.resolve(strict=False), pred)]
+    fact = _fact(canonical, pred)
+    assert fact["count"] == 1 and fact["latest"]["reason"] == "critical_findings"
+    assert fact["continued"]["count"] == 1 and fact["continued"]["latest"]["disposition"] == "accepted"
+    assert len(_events(ctx)) == 1 and _events(ctx)[0]["block_reason"] == "critical_findings"
+    assert read_json_dict(succ_root / COUNTER_REL)["count"] == 1
+    if drive_state == "retired":
+        assert not pred_root.exists(), "retired predecessor directory must never be recreated"
+    elif drive_state == "custody_locked":
+        kept = load_state(pred_root).attempts[-1]
+        assert kept.review_override_reason == "review_late_result_pending", "skipped while custody lock held"
+    else:
+        kept = load_state(pred_root).attempts[-1]
+        assert kept.review_override_reason == "critical_findings", "stamped when predecessor drive is live and unlocked"

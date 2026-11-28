@@ -98,17 +98,29 @@ def test_onboarding_previews_and_commits_the_visible_owner_draft() -> None:
 
 
 def test_preview_contract_and_task_only_agy_copy_are_explicit() -> None:
+    from ouroboros.gateway.schema import contract_document
+
+    schemas = contract_document()["schemas"]
+    preview = schemas["OnboardingSubagentsPreviewResponse"]
+    preview_fields = {"ok": "boolean", "available_subagents": "object", "diagnostics": "array"}
+    assert set(preview_fields) <= set(preview["required"])
+    assert {key: preview["properties"][key]["type"] for key in preview_fields} == preview_fields
+    assert preview["properties"]["diagnostics"]["items"]["type"] == "object"
+
     types = _read(MODULES / "api_types.js")
     step = _read(MODULES / "onboarding_agents_step.js")
-    assert "@typedef {Object} OnboardingSubagentsPreviewResponse" in types
-    assert "@property {boolean} ok" in types
-    assert "@property {AvailableSubagentsSetting} available_subagents" in types
-    assert "@property {Object[]} diagnostics" in types
-    assert "{ harness: 'agy' }" in step
+    harnesses = _read(MODULES / "harness_accounts.js")
+    # The bootstrap families (agy included, task-only) live in the one shared list; the wizard
+    # compiles its families from it and lets familyLabel resolve each product name.
+    assert "export const BOOTSTRAP_HARNESSES = ['codex', 'claude', 'cursor', 'agy'];" in harnesses
+    assert "AGENT_FAMILIES = BOOTSTRAP_HARNESSES.map((harness) => ({ harness }))" in step
     assert "familyLabel(family.harness" in step
     assert "{ harness: 'agy', label:" not in step
     assert "@typedef {Object} SubagentLastDelegation" in types
-    assert "@property {SubagentLastDelegation=} subagent_last_delegation" in types
+    status = schemas["ClaudexorStatusResponse"]
+    assert status["properties"]["subagent_last_delegation"]["type"] == "object"
+    assert "subagent_last_delegation" not in status.get("required", ())
+    assert "snapshot?.subagent_last_delegation" in _read(MODULES / "subagent_status_primitives.js")
 
 
 def test_generated_preview_is_background_and_whole_draft_clean_gated() -> None:
@@ -121,7 +133,7 @@ def test_generated_preview_is_background_and_whole_draft_clean_gated() -> None:
 
 def test_status_refresh_and_active_task_copy_keep_the_frozen_semantics() -> None:
     editor = _read(MODULES / "subagents_settings.js")
-    assert "await boundedStatusRefresh(store);" in editor
+    assert "await boundedStatusRefresh(store, { includeModels: false });" in editor
 
 
 def test_effort_choice_mirrors_track_the_python_scale() -> None:
@@ -171,7 +183,9 @@ def test_the_per_row_switch_is_a_draft_in_setup_and_one_roster_write_in_settings
     # Keep the separate one-writer and stylesheet boundaries here.
     assert "saveSettings" not in editor and "fetch(" not in editor and "/api/settings" not in editor
     assert "await writeEntry(KEY, id, change," in editor
-    assert "checker: ({ body }) => saveCheckerSettings({ [KEY]:" in editor
+    assert "checker: (input) => saveAgentSettings(input, edit)" in editor
+    adapter = _read(MODULES / "agent_computer_field.js")
+    assert "export function saveAgentSettings(" in adapter and "return saveCheckerSettings(settings," in adapter
     assert editor.count("writeEntry(") == 1, "every roster write of Settings takes the one path"
     for shell in ("settings.css", "onboarding.css"):
         sheet = _read(ROOT / "web" / shell)

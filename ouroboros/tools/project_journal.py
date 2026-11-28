@@ -30,6 +30,7 @@ from ouroboros.project_facts import (
     project_workpad_path,
     sanitize_project_id,
 )
+from ouroboros.memory_texts import edit_properties
 from ouroboros.project_naming import CONTINUE_TITLE_PREFIX
 from ouroboros.task_carrier import inline_execution
 from ouroboros.tools.registry import ToolContext, ToolEntry
@@ -38,7 +39,6 @@ from ouroboros.utils import (
     append_jsonl,
     jsonl_generation_signature,
     utc_now_iso,
-    write_text_atomic,
 )
 
 log = logging.getLogger(__name__)
@@ -48,8 +48,8 @@ _JOURNAL_KINDS = ("start", "checkpoint", "blocked", "done", "note")
 # rows (historical automatic reflections and host rows, otherwise unreachable: generic
 # file tools refuse the project store).
 _READ_SOURCES = {"journal": project_journal_path, "reflections": project_reflections_path}
+_JOURNAL_LEAVES = frozenset(reader("x").name.casefold() for reader in _READ_SOURCES.values())
 _MAX_TEXT_CHARS = 4000
-_WORKPAD_MAX_BYTES = 256 * 1024
 
 
 def _actor_facts(ctx: ToolContext) -> tuple[Dict[str, Any], Dict[str, Any], bool, str, str]:
@@ -113,40 +113,95 @@ def may_publish_focus(ctx: ToolContext) -> bool:
     return _scope_authority(ctx)[0] == "root" or _bound_continue_root(ctx)
 
 
-def _resolve_project_id(ctx: ToolContext, explicit: Any, *, write: bool = False) -> tuple[str, str]:
+def _project_scope(ctx: ToolContext, explicit: Any, *, write: bool = False, journal: bool = True) -> tuple[str, str, str]:
+    """``(project id, refusal, its code)``: the project this actor may read (``write``: write), or the refusal and
+    the code it is published with (``TOOL_ARG_ERROR`` for a malformed scope, ``ACCESS_BLOCKED`` for a project
+    this actor may not use), so a caller never re-reads the kind from the text."""
+    malformed = "TOOL_ARG_ERROR", "⚠️ TOOL_ARG_ERROR: "
     own_value = placed_project_id(ctx)
     if own_value not in (None, "") and not isinstance(own_value, str):
-        return "", "⚠️ TOOL_ARG_ERROR: current project scope is malformed"
+        return "", malformed[1] + "current project scope is malformed", malformed[0]
     if explicit not in (None, "") and not isinstance(explicit, str):
-        return "", "⚠️ TOOL_ARG_ERROR: project_id is malformed"
+        return "", malformed[1] + "project_id is malformed", malformed[0]
     own_raw = str(own_value or "").strip()
     requested_raw = str(explicit or "").strip()
     own = sanitize_project_id(own_raw) if own_raw else ""
     if requested_raw and not explicit_project_id_ok(requested_raw):
-        return "", "⚠️ TOOL_ARG_ERROR: project_id is malformed"
+        return "", malformed[1] + "project_id is malformed", malformed[0]
     requested = sanitize_project_id(requested_raw) if requested_raw else ""
-    authority, _metadata = _scope_authority(ctx)
     if requested_raw and not requested:
-        return "", "⚠️ TOOL_ARG_ERROR: project_id is malformed"
+        return "", malformed[1] + "project_id is malformed", malformed[0]
     if own_raw and not own:
-        return "", "⚠️ TOOL_ARG_ERROR: current project scope is malformed"
-    # A root reads every project; so does a place turn (owner 06.11, 4=A: it may read project journals and tell
-    # the task that leads its thread), read-only. A child reads only its own; writes stay with the current project.
-    reads_any = authority == "root" or (authority == "presence" and not write)
+        return "", malformed[1] + "current project scope is malformed", malformed[0]
+    if journal and not write:
+        from ouroboros.tool_access_roots import scoped_read_actor
+
+        reads_any = scoped_read_actor(ctx) in {"root", "place"}
+    else:  # The workpad and project writes keep their existing authority.
+        authority, _metadata = _scope_authority(ctx)
+        reads_any = authority == "root" or (authority == "presence" and not write)
     if own and requested and requested != own:
         if write:
-            return "", "⚠️ TOOL_FORBIDDEN: foreign project writes are refused; write only the current project"
+            return "", "⚠️ TOOL_FORBIDDEN: foreign project writes are refused; write only the current project", "ACCESS_BLOCKED"
         if not reads_any:
-            return "", "⚠️ TOOL_FORBIDDEN: this actor may read only its current project"
-        return requested, ""
+            return "", "⚠️ TOOL_FORBIDDEN: this actor may read only its current project", "ACCESS_BLOCKED"
+        return requested, "", ""
     if requested and not own and not reads_any:
-        return "", "⚠️ TOOL_FORBIDDEN: restricted actors may not access a foreign project"
-    return own or requested, ""
+        return "", "⚠️ TOOL_FORBIDDEN: restricted actors may not access a foreign project", "ACCESS_BLOCKED"
+    return own or requested, "", ""
+
+
+def _resolve_project_id(ctx: ToolContext, explicit: Any, *, write: bool = False, journal: bool = True) -> tuple[str, str]:
+    """``(project id, refusal text)``: ``_project_scope`` without the refusal's code."""
+    pid, refusal, _code = _project_scope(ctx, explicit, write=write, journal=journal)
+    return pid, refusal
 
 
 def _authorized_project_id(ctx: ToolContext, explicit: Any) -> str:
     """Compatibility resolver for the current scope (read semantics)."""
     return _resolve_project_id(ctx, explicit, write=False)[0]
+
+
+def journal_resource_read_refusal(ctx: ToolContext, target: pathlib.Path, *, data_roots=None) -> str:
+    """Apply the typed reader's decision to either journal at its resolved store address.
+
+    The store address is derived exactly as the producer writes it (one source for the
+    prefix and leaf names), and the comparison with the addressed object uses one
+    filesystem-identity rule, so a parent folder spelled differently (an alias, a
+    case difference) still locates the same journal, while a physically separate
+    copy outside the store never matches. An identity that cannot be observed is
+    neither a match nor a confirmed difference: the remaining candidates are still
+    compared, and only when no candidate matched while at least one comparison
+    stayed unobservable does the guard refuse rather than decide. Bounded to the
+    one addressed object; no tree walks."""
+    if target.name.casefold() not in _JOURNAL_LEAVES:
+        return ""
+    from ouroboros.config import DATA_DIR
+    from ouroboros.confined_files import same_store_object
+    from ouroboros.project_facts import addressed_store_project_candidates
+    from ouroboros.tools.core_secret_paths import runtime_data_roots
+
+    roots = runtime_data_roots(ctx) if data_roots is None else data_roots
+    unobservable = False
+    for project in addressed_store_project_candidates(target):
+        for data_root in roots:
+            for reader in _READ_SOURCES.values():
+                source = data_root / reader(project).relative_to(DATA_DIR)
+                try:
+                    same = same_store_object(target, source, strict=True)
+                except OSError:  # an unobservable comparison is not a mismatch; a later candidate may still match
+                    unobservable = True
+                    continue
+                if not same:
+                    continue
+                try:
+                    return _project_scope(ctx, project, write=False)[1]
+                except (OSError, ValueError, RuntimeError):
+                    return "⚠️ TOOL_FORBIDDEN: this actor's project scope could not be resolved"
+    if unobservable:
+        return ("⚠️ TOOL_FORBIDDEN: this journal-shaped object's store identity could not be "
+                "observed, so this actor's project scope cannot be applied to it")
+    return ""
 
 
 def _journal_write(ctx: ToolContext, kind: str, text: str, project_id: str = "") -> str:
@@ -310,19 +365,28 @@ def record_project_last_result(project_id: str, task_id: str, drive_root: Any) -
 
 
 def record_task_finalization(
-    project_id: str, task: dict, *, objective: str, kind: str, exec_status: str,
+    project_id: str, task: dict, *, kind: str, exec_status: str,
     drive_root: Any = None,
 ) -> None:
     """One seam for a project root's durable "letters home" at finalization:
     the task-finished milestone, the off-registry work-location row (Q8), the
     registry last-result pointer, and — for the swarm ROOT (no parent) — the
     ephemeral tree-ledger coordination mirror (see
-    mirror_tree_coordination_to_journal). Fail-soft per row."""
+    mirror_tree_coordination_to_journal). Fail-soft per row.
+
+    The milestone names the execution status, the work's presentation name (its
+    title, else the request's first line, as its card shows it) and the task's
+    exact readers, never the assignment text: the task result keeps that whole
+    with the outcome, and an owner-typed start also stands in the room."""
     tid = str(task.get("id") or "")
     try:
-        append_journal_milestone(
-            project_id, kind, f"Task finished ({exec_status}): {objective}", task_id=tid,
-        )
+        from ouroboros.projects_registry import task_presentation_name
+
+        name = task_presentation_name(task, {"objective": task.get("text")}, fallback="")
+        reader = (f" Result: get_task_result(task_id='{tid}'); assignment: "
+                  f"get_task_result(task_id='{tid}', authority_fields=['objective'])." if tid else "")
+        append_journal_milestone(project_id, kind, f"Task finished ({exec_status}){': ' + name if name else ''}.{reader}",
+                                 task_id=tid)
     except Exception:
         log.debug("project journal task-done entry failed", exc_info=True)
     is_root = not str(task.get("parent_task_id") or "").strip() and str(
@@ -524,40 +588,59 @@ def _journal_read(
     return f"## Project journal ({pid})\n\n" + "\n".join(lines)
 
 
+def _workpad_page(ctx: ToolContext, project_id: Any = "") -> Tuple[str, Optional[bytes], str]:
+    """``(project id, the page's exact bytes or None when it has none, refusal)``: one byte capture of the page,
+    under its workpad scope, never translated or stripped."""
+    pid, scope_error = _resolve_project_id(ctx, project_id, journal=False)
+    if scope_error:
+        return "", None, scope_error + " (workpad_read)"
+    if not pid:
+        return "", None, "⚠️ TOOL_ARG_ERROR (workpad_read): no project scope."
+    path = project_workpad_path(pid)
+    try:
+        return pid, (path.read_bytes() if path.is_file() else None), ""
+    except OSError as exc:
+        return pid, None, f"⚠️ TOOL_ERROR (workpad_read): {exc}"
+
+
+def _empty_workpad(pid: str) -> str:
+    return f"(workpad for project {pid} is empty)"
+
+
 @completed_local_read
 def _workpad_read(ctx: ToolContext, project_id: str = "") -> str:
-    pid, scope_error = _resolve_project_id(ctx, project_id, write=False)
-    if scope_error:
-        return scope_error + " (workpad_read)"
-    if not pid:
-        return "⚠️ TOOL_ARG_ERROR (workpad_read): no project scope."
-    path = project_workpad_path(pid)
-    if not path.is_file():
-        return f"(workpad for project {pid} is empty)"
+    pid, raw, refusal = _workpad_page(ctx, project_id)
+    if refusal:
+        return refusal
+    if raw is None:
+        return _empty_workpad(pid) + " workpad_write creates it; there is no revision yet."
     try:
-        return path.read_text(encoding="utf-8")
-    except OSError as exc:
-        return f"⚠️ TOOL_ERROR (workpad_read): {exc}"
+        page = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return f"⚠️ TOOL_ERROR (workpad_read): the page is not UTF-8 ({exc.reason})"
+    return (f"revision={hashlib.sha256(raw).hexdigest()} (project {pid}'s workpad, {len(page)} chars; the page "
+            "follows exactly)\n\n" + page)
 
 
-def _workpad_write(ctx: ToolContext, content: str, project_id: str = "") -> str:
-    pid, scope_error = _resolve_project_id(ctx, project_id, write=True)
-    if scope_error:
-        return scope_error + " (workpad_write)"
-    if not pid:
-        return "⚠️ TOOL_ARG_ERROR (workpad_write): no project scope."
-    body = str(content or "")
-    if len(body.encode("utf-8", errors="ignore")) > _WORKPAD_MAX_BYTES:
-        return ("⚠️ TOOL_ARG_ERROR (workpad_write): workpad exceeds 256KB — keep it a "
-                "working page; move durable facts to knowledge_write and history to journal_write.")
-    path = project_workpad_path(pid)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        # Replace, never truncate in place: a failed write leaves the previous page whole.
-        write_text_atomic(path, body)
-    except OSError as exc:
-        return f"⚠️ TOOL_ERROR (workpad_write): {exc}"
-    return f"OK: workpad[{pid}] written ({len(body)} chars)."
+def _workpad_write(ctx: ToolContext, content: Optional[str] = None, project_id: str = "", mode: str = "overwrite",
+                   expected_revision: Optional[str] = None, old_str: Optional[str] = None,
+                   new_str: Optional[str] = None, edits: Optional[list] = None, version: Optional[str] = None,
+                   reason: Optional[str] = "") -> str:
+    """Write the project's page through the plain-text editor (``memory_texts``): overwrite, edit or revert, its
+    history row first beside the page."""
+    from ouroboros.memory_texts import workpad_source, write_text
+    from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
+
+    pid, scope_error, code = _project_scope(ctx, project_id, write=True)
+    if scope_error or not pid:
+        return _publish_tool_result(ctx, ToolResult(
+            status="blocked" if code == "ACCESS_BLOCKED" else "error", code=code or "TOOL_ARG_ERROR",
+            text=(scope_error or "⚠️ TOOL_ARG_ERROR (workpad_write): no project scope.") + (
+                " (workpad_write)" if scope_error else "")))
+    metadata = getattr(ctx, "task_metadata", {}) or {}
+    return write_text(ctx, workpad_source(pid), content=content, mode=mode, expected_revision=expected_revision,
+                      old_str=old_str, new_str=new_str, edits=edits, version=version, reason=reason,
+                      source_type=str((metadata if isinstance(metadata, dict) else {}).get("delegation_role") or "task"))
 
 
 _FOCUS_SOURCE_REFUSAL_PREFIXES = (
@@ -565,7 +648,7 @@ _FOCUS_SOURCE_REFUSAL_PREFIXES = (
 )
 # A focus points at ONE bounded page of an existing reader; a retained answer is
 # a cognitive artifact, not a mirror of the store. Larger answers are refused
-# with the repair (narrow the page), never clipped.
+# with the repair the reader has (a narrower page; the workpad has none), never clipped.
 _FOCUS_SOURCE_MAX_BYTES = 256 * 1024
 
 
@@ -597,8 +680,9 @@ def _read_focus_source(ctx: ToolContext, source: Dict[str, Any]) -> Tuple[Option
         if reader == "journal_read":
             text = _journal_read(ctx, project_id=str(args.get("project_id") or ""),
                                  offset=int(args.get("offset") or 0), snapshot=str(args.get("snapshot") or ""))
-        elif reader == "workpad_read":
-            text = _workpad_read(ctx, project_id=str(args.get("project_id") or ""))
+        elif reader == "workpad_read":  # the page's own bytes, as captured: not the read's revision line
+            pid, raw, refusal = _workpad_page(ctx, str(args.get("project_id") or ""))
+            text = refusal or (_empty_workpad(pid) if raw is None else raw.decode("utf-8"))
         elif reader == "recent_tasks":
             from ouroboros.tools.recent_tasks import _handle_recent_tasks
             text = _handle_recent_tasks(ctx, offset=int(args.get("offset") or 0), snapshot=str(args.get("snapshot") or ""))
@@ -643,7 +727,9 @@ def _read_focus_source(ctx: ToolContext, source: Dict[str, Any]) -> Tuple[Option
             return "", f"{reader} refused: {code or 'typed error'}"
     if len(body.encode("utf-8")) > _FOCUS_SOURCE_MAX_BYTES:
         return "", (f"{reader} answered {len(body.encode('utf-8'))} bytes, above the {_FOCUS_SOURCE_MAX_BYTES}-byte "
-                    "focus source bound; point the focus at a narrower page (offset/snapshot) or a smaller reader")
+                    "focus source bound; " + ("the workpad has no narrower page: name another reader, or fold the page "
+                                              "with workpad_write first" if reader == "workpad_read" else
+                                              "point the focus at a narrower page (offset/snapshot) or a smaller reader"))
     return body, ""
 
 
@@ -653,12 +739,17 @@ def _retain_focus_source(canonical: pathlib.Path, task_id: str, source: Dict[str
     The handle is the native ``task_source`` ref minus its ``read`` block: peers
     resolve it through ``get_task_result(include_focus_source=True)`` against the
     same canonical root the durable task result lives on, not through the
-    author's own (possibly forked) ``artifact_store``.
+    author's own (possibly forked) ``artifact_store``. The catalogue directory and
+    the name prefix are the reader's own canonical definitions
+    (``task_finalization``), so this writer and the cross-focus reader admit the
+    same placement and cannot drift apart.
     """
     from ouroboros.artifacts import store_actor_source_bytes
+    from ouroboros.task_finalization import FOCUS_SOURCE_CATEGORY_DIR, FOCUS_SOURCE_NAME_PREFIX
 
-    ref = store_actor_source_bytes(canonical, task_id, category="context_checkpoints",
-                                   source_id=f"focus_source_{source.get('reader')}",
+    ref = store_actor_source_bytes(canonical, task_id,
+                                   category=pathlib.PurePosixPath(FOCUS_SOURCE_CATEGORY_DIR).name,
+                                   source_id=f"{FOCUS_SOURCE_NAME_PREFIX}{source.get('reader')}",
                                    data=body.encode("utf-8"), extension="md")
     return {key: ref[key] for key in ("kind", "root", "path", "size", "sha256")}
 
@@ -1002,7 +1093,9 @@ def get_tools() -> List[ToolEntry]:
             "workpad_read",
             {
                 "name": "workpad_read",
-                "description": "Read the current project's free-form workpad page.",
+                "description": ("Read the current project's free-form workpad page exactly, after its revision "
+                                "line (expected_revision for workpad_write). Its earlier versions: "
+                                "memory_read(source='workpad')."),
                 "parameters": {"type": "object", "properties": dict(common)},
             },
             lambda ctx, project_id="": _workpad_read(ctx, project_id),
@@ -1013,20 +1106,32 @@ def get_tools() -> List[ToolEntry]:
             {
                 "name": "workpad_write",
                 "description": (
-                    "Overwrite the current project's workpad page (<=256KB). A working "
-                    "page for plans/links/state — durable facts belong in knowledge_write, "
-                    "history in journal_write."
+                    "Write the current project's workpad, a working page for plans, links and state (durable facts "
+                    "belong in knowledge_write, history in journal_write). Change parts with mode='edit': "
+                    "edits=[{old_str, new_str}, ...] (or one old_str with content), each old_str exact text found "
+                    "once in the revision I read, all or none; mode='overwrite' (default) replaces the whole page "
+                    "with content; mode='revert' puts back version=<revision>. expected_revision (shown under the "
+                    "resident page and by workpad_read) is required for edit and revert; an overwrite without it "
+                    "still lands, and replacing a version this task did not write answers with a warning. A stale "
+                    "revision writes nothing and returns what changed since. reason is kept in the page's history. "
+                    "The receipt states the page's size (it enters every request of its project whole), what it "
+                    "replaced and the calls that read it (memory_read(source='workpad:<project id>', version=...)) "
+                    "and put it back."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "content": {"type": "string"},
+                        **edit_properties(
+                            "page", "The current revision (under the resident page, workpad_read's, a receipt's "
+                            "or refusal's); empty creates a missing page only."),
                         **common,
                     },
-                    "required": ["content"],
+                    "required": [],
                 },
             },
-            lambda ctx, content, project_id="": _workpad_write(ctx, content, project_id),
+            lambda ctx, content=None, project_id="", mode="overwrite", expected_revision=None, old_str=None,
+            new_str=None, edits=None, version=None, reason="": _workpad_write(
+                ctx, content, project_id, mode, expected_revision, old_str, new_str, edits, version, reason),
             timeout_sec=15,
         ),
     ]

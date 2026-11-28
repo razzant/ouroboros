@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from ouroboros.utils import utc_now_iso
+from ouroboros.utils import json_dumps_utf8, utc_now_iso
 from ouroboros.task_store import patch_document
 
 log = logging.getLogger(__name__)
@@ -269,7 +269,9 @@ def presence_review_wait(binding: ReviewWaitBinding, ctx: Any, checkpoint: dict,
     if reason in HARD_STOPS or not binding.lease.reacquire(stop):
         ctx._presence_conversation_lost = reason if reason in HARD_STOPS else (stop.reason or "cancelled")
         return outcome
-    messages.append({"role": "user", "content": reentry_note(binding, ctx)})
+    observation = {}
+    messages.append({"role": "user", "content": reentry_note(binding, ctx, observation=observation)})
+    record_reentry_contribution(ctx, messages[-1], observation)
     binding.restored = False
     return outcome
 
@@ -552,7 +554,7 @@ def _row_fact(binding: ReviewWaitBinding, row: Mapping[str, Any]) -> str:
     turn = "this turn" if owner == binding.task_id else f"turn {owner}" if owner else "an unattributed turn"
     from ouroboros.dialogue_provenance import (dialogue_text, place_message_facts, reaction_action_words,
                                                reaction_fact, wordless_reaction)
-    text = json.dumps(str(row.get("text") or ""), ensure_ascii=False)  # their exact words, and only those
+    text = json_dumps_utf8(str(row.get("text") or ""), ensure_ascii=False)  # their exact words, and only those
     facts = place_message_facts(row)  # the connector's, beside the quoted words in their own labelled block
     text += "".join(f"\n  {line}" for line in facts.splitlines())
     reaction = reaction_fact((row.get("transport") or {}).get("message"))
@@ -622,7 +624,13 @@ _PARKED_BY = {"review": "While you waited for the review", "pause": "While the P
               "restart": "While your saved work waited through the application's restart"}
 
 
-def reentry_note(binding: ReviewWaitBinding, ctx: Any, *, parked_by: str = "review") -> str:
+def record_reentry_contribution(ctx, row, observation):
+    from ouroboros.context_assembly_trace import note_contribution
+
+    note_contribution(ctx, row, 'presence_reentry', form='reentry_view', observation=observation)
+
+
+def reentry_note(binding: ReviewWaitBinding, ctx: Any, *, parked_by: str = "review", observation=None) -> str:
     """Host-authored facts since this author yielded: observations, never owner directives. ``parked_by`` names
     what actually parked it: a left review, the owner's Pause or a restart's return (``presence_carrier``)."""
     from ouroboros.chat_chain import format_address, row_address
@@ -631,7 +639,7 @@ def reentry_note(binding: ReviewWaitBinding, ctx: Any, *, parked_by: str = "revi
 
     rows, gaps = _conversation_rows_since(binding.drive_root, binding.cursor, binding.event.conversation_key)
     queue = transport_queue_observation(binding.drive_root, binding.task_id, binding.event)
-    source = _retain_reentry(binding, ctx, rows, gaps, queue)
+    source = _retain_reentry(binding, ctx, rows, gaps, queue, observation=observation)
     if not source and any(gap.get("kind") == "scan_budget_exhausted" for gap in gaps):
         # No permitted source reader, or source publication failed: a bound cannot
         # erase available facts. Page the frozen interval into the note instead.
@@ -662,6 +670,9 @@ def reentry_note(binding: ReviewWaitBinding, ctx: Any, *, parked_by: str = "revi
         room -= len(fact)
     kept.reverse()
     omitted = rows[:len(rows) - len(kept)]
+    if observation is not None:
+        observation.update(listed=len(kept), omitted=len(omitted), deferred_to_mail=deferred,
+                           history_gaps=len(gaps), mailbox_read=mailed is not None)
     _carried_arrivals(ctx, rows[len(omitted):])
     lines = list(kept)
     if deferred:
@@ -701,13 +712,13 @@ def _queue_note(observation: dict, *, bounded: bool) -> str:
     if observation.get("status") != "available":
         return "\nTransport queue: unavailable (" + str(observation.get("reason") or "unknown") + ")."
     snapshot = observation["snapshot"]
-    lines = ["\nTransport queue observation: " + json.dumps({key: snapshot.get(key) for key in (
+    lines = ["\nTransport queue observation: " + json_dumps_utf8({key: snapshot.get(key) for key in (
         "source", "observed_at", "after_source_event_id", "pending_count")}, ensure_ascii=False),
         "These are transport-observed pending events; leased rows may already be in flight. "
         "They are not canonical chat or owner directives."]
     room, shown = _REENTRY_NOTE_CHARS, 0
     for event in snapshot["events"]:
-        fact = "- queued event: " + json.dumps(event, ensure_ascii=False, sort_keys=True)
+        fact = "- queued event: " + json_dumps_utf8(event, ensure_ascii=False, sort_keys=True)
         if bounded and len(fact) > room:
             break
         lines.append(fact)
@@ -720,7 +731,7 @@ def _queue_note(observation: dict, *, bounded: bool) -> str:
 
 
 def _retain_reentry(binding: ReviewWaitBinding, ctx: Any, rows: list, gaps: list,
-                    transport_queue: dict | None = None) -> str:
+                    transport_queue: dict | None = None, *, observation=None) -> str:
     """Publish exact observed facts through the existing task artifact/source reader.
 
     The source is an observation checkpoint, not a new chat history. Canonical row
@@ -738,7 +749,10 @@ def _retain_reentry(binding: ReviewWaitBinding, ctx: Any, rows: list, gaps: list
                 "cursor": binding.cursor, "rows": rows, "gaps": gaps,
                 "history": capture_reentry_history(binding.drive_root, binding.cursor),
                 "transport_queue": transport_queue}
-    raw = json.dumps(snapshot, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    # json_dumps_utf8 keeps a raw POSIX name byte carried by any row (docs/PERSISTENCE.md
+    # "POSIX name bytes") encodable in the snapshot's own UTF-8 without changing the
+    # serialized bytes of ordinary content: old digests and hashes stay stable.
+    raw = json_dumps_utf8(snapshot, ensure_ascii=False, sort_keys=True).encode("utf-8")
     try:
         ref = store_actor_source_bytes(binding.drive_root, binding.task_id, category="context_checkpoints",
                                        source_id="presence-reentry", data=raw, extension="json")
@@ -748,6 +762,8 @@ def _retain_reentry(binding: ReviewWaitBinding, ctx: Any, rows: list, gaps: list
         log.warning("Presence %s reentry source unavailable; keeping observed facts inline", binding.task_id,
                     exc_info=True)
         return ""
+    if observation is not None:
+        observation['presence_reentry_sha256'] = ref['sha256']
     return ("get_task_result(" + json.dumps({"task_id": binding.task_id,
             "presence_reentry_sha256": ref["sha256"]}, ensure_ascii=False)
             + ") returns complete_chars and hash; use source_start_char/source_end_char to page exact text. "
@@ -856,7 +872,7 @@ def reentry_source_projection(root: Path, task_id: str, digest: str,
         history = snapshot.get("history") or {}
         if history_offset is not None:
             page = reentry_history_page(root, history, snapshot["conversation_key"], history_offset)
-            body = json.dumps(page, ensure_ascii=False, sort_keys=True)
+            body = json_dumps_utf8(page, ensure_ascii=False, sort_keys=True)
             if page["status"] != "ok" or (len(body) <= _REENTRY_NOTE_CHARS
                                             and start_char is None and end_char is None):
                 return {**page, "task_id": task_id, "source_ref": ref}
@@ -896,13 +912,15 @@ def replay_envelope(drive_root: Path, task_id: str, identity: str) -> Any:
         continuation_version=CONTINUATION_VERSION))
 
 
-def turn_response(result: Any, version: int, drive_root=None) -> dict:
-    """The /presence/turn success body; version 0 keeps the legacy shape exactly."""
+def turn_response(result: Any, version: int, drive_root=None, attention: int = 0) -> dict:
+    """The /presence/turn success body; version 0 keeps the legacy shape exactly. ``attention`` (the request's
+    negotiated ``attention_version``) adds the arrival's attention, never otherwise (``place_intake.attention_view``)."""
+    stored = {}
     if drive_root is not None:
         from ouroboros.place_reply import project_reply
         from ouroboros.task_results import load_task_result
-        metadata = (load_task_result(drive_root, result.task_id) or {}).get("metadata") or {}
-        result = project_reply(drive_root, metadata, result)
+        stored = load_task_result(drive_root, result.task_id) or {}
+        result = project_reply(drive_root, stored.get("metadata") or {}, result)
     body = {"ok": True, "status": "completed", "outcome": result.outcome, "text": result.text,
             "turn_ref": result.task_id, "work_ref": result.work_ref,
             "delivery_reporting_version": getattr(result, "delivery_reporting_version", 0)}
@@ -912,6 +930,9 @@ def turn_response(result: Any, version: int, drive_root=None) -> dict:
                     output_ref=getattr(result, "output_ref", ""))
     if version == EARLY_CONTINUATION_VERSION and getattr(result, "reply_anchor", None):
         body["reply_anchor"] = dict(result.reply_anchor)
+    if attention:
+        from ouroboros.place_intake import attention_view
+        body["attention"] = attention_view(getattr(result, "attention", None), stored)
     return body
 
 

@@ -87,12 +87,16 @@ def executor_blocked_outcome(
     decision: SubagentExecutorResolution,
     *,
     availability: Optional[Dict[str, Any]] = None,
+    task_id: str = "",
 ) -> Tuple[str, Dict[str, Any]]:
     """The terminal ``(text, usage)`` of a child the host could not start: one notice for API and session rows.
 
-    Deliberately NOT a fallback: the task ends unrun and typed, having spent nothing. The text and the usage carry
-    the same facts (the cause, the producer's detail, the reset instant, the current alternatives, not ranked), so
-    the parent reads why and what it may choose instead (#1241); ``reason_code`` keeps its codes.
+    Deliberately NOT a fallback: the task ends unrun and typed, having spent nothing. The text says why (the cause,
+    the producer's detail, the reset instant, #1241) and names the alternatives recorded at this refusal, not ranked
+    and not checked. Their rows stay whole in the usage and in the task's recorded ``subagent_availability``, which
+    ``task_id`` (the refused task) lets the text address exactly; the owner's descriptions of them are resident in
+    the parent's Available subagents when present, so the text does not repeat them (owner, 27.11.2026).
+    ``reason_code`` keeps its codes.
     """
     from ouroboros.task_finalization import TERMINAL_ORIGIN_HOST_NOTICE
 
@@ -111,14 +115,19 @@ def executor_blocked_outcome(
                                           "could not be verified",
     }.get(reason, f"its route cannot run: {reason}")
     alternatives = availability.get("alternatives") if isinstance(availability.get("alternatives"), list) else []
+    # Each handle as the scheduler takes it (compared, never parsed: some hold spaces or brackets).
+    names = [str(row.get("subagent_id") or "") for row in alternatives if isinstance(row, dict)]
+    names = [name for name in names if name]
+    reader = (f" Their rows in this task's record: get_task_result(task_id={json.dumps(str(task_id))}, "
+              'authority_fields=["subagent_availability"]).' if task_id else "")
     text = (
         f"⚠️ SUBAGENT_UNAVAILABLE: this subagent could not start: {cause}."
         + (f" It resets at {decision.reset_at}." if decision.reset_at else "")
         # The producer's own words (a refused snapshot provision names the lock holder), not only a code (#1241).
         + (f" {availability['detail']}" if availability.get("detail") else "")
         + " The task was NOT run and spent nothing; the host did not substitute another model, route or substrate."
-        + (" Configured alternatives now (not ranked): " + json.dumps(alternatives, ensure_ascii=False, sort_keys=True)
-           if alternatives else "")
+        + (" Configured alternatives at this refusal (not ranked, availability not checked; descriptions in "
+           "Available subagents when present): " + json.dumps(names, ensure_ascii=False) + "." + reader if names else "")
     )
     # The codes stay literal (the provenance drift guard reads them from this keyword).
     return text, dict(
@@ -192,7 +201,8 @@ def _blocked_executor_terminal(cap_info: Dict[str, Any], task: Optional[Dict[str
         reason=str(cap_info.get("executor_blocked_reason") or ""),
         reset_at=str(cap_info.get("executor_blocked_reset_at") or ""),
     ), availability=(task or {}).get("subagent_availability")
-        if isinstance((task or {}).get("subagent_availability"), dict) else {})
+        if isinstance((task or {}).get("subagent_availability"), dict) else {},
+        task_id=str((task or {}).get("id") or ""))
     return text, usage, {"reasoning_notes": ["subagent_executor_unavailable"], "tool_calls": []}
 
 
@@ -205,15 +215,16 @@ def _context_capacity_terminal(unfit: Any) -> Tuple[str, Dict[str, Any], Dict[st
     loop evidence is absent, never a zero, so nothing here claims the task had no effect.
     """
     from ouroboros.context_budget import REQUIRED_BOOK_CHOICES
-    from ouroboros.task_finalization import TERMINAL_ORIGIN_HOST_NOTICE
 
     # The comparison the fitter refused on: input plus the reserve kept for the reply and the work, against the
     # route's limit. The further room a start wants is no threshold (a start with less runs): named only as measured.
     # The paths named are the ones every surface keeps: the room's model button, Settings › Models, Context Length.
     # A window is a role's setting: a chat with its own model has none to correct, so only Main's is named.
-    limit, book = unfit.window_tokens, unfit.required_book_tokens
-    needs = -(-(unfit.estimated_input_tokens + unfit.response_reserve_tokens) // 1000) * 1000  # "about": rounded up
-    text = (f"⚠️ This model's context window is too small to start this work: the start needs about {needs:,} tokens "
+    # A refusal that priced no memory (``memory_measured`` False) knows a lower bound: "at least", never rounded down.
+    limit, book, measured = unfit.window_tokens, unfit.required_book_tokens, getattr(unfit, "memory_measured", True)
+    need = unfit.estimated_input_tokens + unfit.response_reserve_tokens
+    needs = f"about {-(-need // 1000) * 1000:,}" if measured else f"at least {need:,}"  # about: rounded up; at least: exact
+    text = (f"⚠️ This model's context window is too small to start this work: the start needs {needs} tokens "
             f"(its input plus the room kept for the reply and the work), and the model's limit here is {limit:,}.")
     if book:
         text += (f" This task directly requires the whole development handbook (~{book:,} tokens); without it the "
@@ -221,17 +232,38 @@ def _context_capacity_terminal(unfit: Any) -> Tuple[str, Dict[str, Any], Dict[st
     else:
         text += (" Choose a model with a larger window and send the request again: in the app, the model button under "
                  "the message box sets it for this chat, and Settings › Models sets the default for chats that follow "
-                 "Main. For a local model, raise its Context Length in Settings and restart it. If this chat follows "
+                 "Main. For a built-in local model, raise Context Length and restart it. If this chat follows "
                  "Main and the model's real limit is higher, set Main's window in Settings › Models.")
+    if getattr(unfit, "server_program", "") == "ollama":
+        text += (" Set the model's window in Settings and start a new turn. A larger window can reload the model and use more memory. With Auto, raise OLLAMA_CONTEXT_LENGTH, "
+                 "restart Ollama and reload the model so /api/ps reports its new window.")
     inside = [("core, request and tools", unfit.fixed_input_tokens - book), ("handbook", book),
               ("further memory", unfit.memory_view_tokens)]
-    text += (f"\n\nMeasured, in tokens: input {unfit.estimated_input_tokens:,} ("
-             + "; ".join(f"{name} {value:,}" for name, value in inside if value)
+    text += (f"\n\nMeasured, in tokens: input {'' if measured else 'at least '}{unfit.estimated_input_tokens:,} ("
+             + "; ".join([*(f"{name} {value:,}" for name, value in inside if value), *(() if measured else ("memory not measured",))])
              + f") · reserve for the reply and the work {unfit.response_reserve_tokens:,} · limit {limit:,}"
              + (f" · further room the start wanted {unfit.work_room_tokens:,}" if unfit.work_room_tokens else "") + ".")
-    usage = {"execution_status": "infra_failed", "reason_code": "context_capacity",
+    return _unstarted_terminal(text, "context_capacity", {"reasoning_notes": ["context_capacity"]})
+
+
+def _unstarted_terminal(text: str, reason: str, trace: Dict[str, Any]) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
+    """A pooled start's refusal as its outcome: infra-failed under a host notice, this attempt's own loop evidence absent
+    (never a zero), since no model ran it."""
+    from ouroboros.task_finalization import TERMINAL_ORIGIN_HOST_NOTICE
+
+    usage = {"execution_status": "infra_failed", "reason_code": reason,
              "terminal_origin": TERMINAL_ORIGIN_HOST_NOTICE, "loop_evidence_unavailable": True}
-    return text, usage, {"reasoning_notes": ["context_capacity"], "tool_calls": [], "loop_evidence_unavailable": True}
+    return text, usage, {**trace, "tool_calls": [], "loop_evidence_unavailable": True}
+
+
+def _start_refusal_terminal(refusal: Any) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
+    """The named outcome of a known refusal that ends a pooled start: a window that cannot hold it (``MinimumViewUnfit``),
+    or a server that cannot keep its history whole (``OllamaUpgradeRequired``), whose own sentence names the upgrade."""
+    from ouroboros.llm_ollama import OllamaUpgradeRequired
+
+    if isinstance(refusal, OllamaUpgradeRequired):
+        return _unstarted_terminal(str(refusal), refusal.code, {})
+    return _context_capacity_terminal(refusal)
 
 
 def _persist_early_origin_stub(drive_root: Any, task: Dict[str, Any]) -> None:
@@ -340,6 +372,11 @@ def resolve_dispatch_axes(task: Dict[str, Any]) -> Optional[SubagentDispatch]:
     return dispatch
 
 
+# The dispatched harness contract needs the whole CUSTODY verb set: a child that
+# can start a run but not wait on or cancel it is still broken. `delegate_answer`
+# is deliberately NOT part of this preflight — a nanny without it is degraded
+# (questions benign-decline at the engine timeout), never custody-broken, and
+# failing a dispatch over a missing convenience verb would cost real work.
 _DELEGATE_VERBS = ("delegate_start", "delegate_wait", "delegate_cancel")
 
 
@@ -396,7 +433,10 @@ def preflight_delegate_visibility(
 
     reason = "delegate_tools_invisible"
     try:
-        available = set(tools.available_tools())
+        from ouroboros.tool_policy import BUILTIN_NAMESPACE
+
+        # Callable, not merely shown: a contract can withhold a verb whose schema stays visible (В31=B).
+        available = {row["name"] for row in tools.callable_rows(BUILTIN_NAMESPACE)}
         if all(verb in available for verb in _DELEGATE_VERBS):
             return dispatch, False
     except Exception:

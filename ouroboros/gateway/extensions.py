@@ -28,6 +28,7 @@ from ouroboros.gateway.extension_receipts import extension_process_receipt, exte
 from ouroboros.skill_lifecycle_queue import queue_snapshot
 from ouroboros.skill_review_history import review_history_detail as _skill_review_history_detail_sync
 from ouroboros.skill_loader import (
+    collision_row_id,
     discover_skills,
     find_skill,
     grant_status_for_skill,
@@ -208,14 +209,38 @@ async def api_skill_daemons(_request: Request) -> JSONResponse:
         return json_exception(exc)
 
 
+def _skill_mcp_card_facts(skills: list) -> Any:
+    """``skill -> [declared server facts]`` (``skill_mcp.card_facts``); reads nothing without a declaring skill.
+    Bound servers are re-derived in memory first (``MCPManager.rebind``), so an edited, unreviewed or switched-off
+    skill reads as unavailable here exactly as its next call would; nothing durable is written or listed."""
+    if not any(skill.manifest.mcp_servers for skill in skills):
+        return lambda _skill: []
+    from ouroboros.config import load_settings
+    from ouroboros.mcp_client import get_manager
+    from ouroboros.skill_mcp import card_facts
+
+    settings, manager = load_settings(), get_manager()
+    manager.rebind()
+    rows = {row["id"]: row for row in manager.status_payload()["servers"] if row.get("id")}
+    return lambda skill: card_facts(skill, settings, rows) if skill.manifest.mcp_servers else []
+
+
 def _build_extensions_index(drive_root, repo_path):
     """Threaded, request-scope-free body for ``GET /api/extensions``."""
+    from ouroboros.extension_liveness import retained_companions_for_directory
     from ouroboros.extension_loader import extension_name_prefix, runtime_state_for_loaded_skill
 
     live_snapshot = snapshot()
-    from ouroboros.skill_source_catalog import listing_install_fields, listing_snapshots
+    from ouroboros.skill_source_catalog import (
+        add_search_names,
+        listing_install_fields,
+        listing_snapshots,
+        live_widget_titles,
+    )
 
     source_snapshots = listing_snapshots(drive_root)  # cached catalogs only, never a fetch
+    widget_titles = live_widget_titles()  # one registry read: each row binds its own folder's headers
+    local_walk: dict = {}  # each connected folder's packages are enumerated once for the whole listing
     # Scan data plane plus optional external checkout; bootstrap copies native refs.
     skills = discover_skills(drive_root, repo_path=repo_path)
     unique_skills = [
@@ -312,6 +337,8 @@ def _build_extensions_index(drive_root, repo_path):
         if unique_skills
         else False
     )
+    # Request-invariant too: one settings read and one in-memory MCP status for every skill declaring servers.
+    mcp_facts = _skill_mcp_card_facts(skills)
 
     for s in skills:
         payload_root = ""
@@ -338,10 +365,22 @@ def _build_extensions_index(drive_root, repo_path):
             # broken/collision rows, whose loader hash never existed.
             "content_hash": str(getattr(s, "content_hash", "") or ""),
             "payload_root": payload_root,
+            # The manifest the loader parsed; "" when it could not (a placeholder row: its permissions and grants are
+            # not that folder's declarations). Independent of the payload hash, which can fail on another file.
+            "manifest_file": str(getattr(s, "manifest_file", "") or ""),
             "installed_at": _path_installed_at(s.skill_dir),
             **({"deployment": requirements[s.name]} if s.name in requirements else {}),
             **({"trust": trust} if trust is not None else {}),
         }
+        runtime = runtime_states.get(s.name, {})
+        # The inventory resolves every directory, even when a broken or colliding manifest has no runtime state.
+        # A collision row never owns that name-keyed state (the live same-name occupant does), so it resolves
+        # only its own directory: one occupant's pending exit never lands on its twin's card.
+        retained = (runtime.get("retained_companions")
+                    if runtime and not getattr(s, "identity_collision", False)
+                    else retained_companions_for_directory(s.name, str(s.skill_dir)))
+        if retained:
+            entry["retained_companions"] = retained
         if bool(getattr(s, "identity_collision", False)):
             stale = True
             gate = skill_review_gate(s.review.status, stale=stale, findings=s.review.findings)
@@ -349,6 +388,7 @@ def _build_extensions_index(drive_root, repo_path):
             # (no-action conflict card) instead of first-wins joining one of
             # several same-name occupants (scope-review reproduction).
             entry["identity_collision"] = True
+            entry["collision_row_id"] = collision_row_id(s.skill_dir)
             entry.update({
                 "review_status": s.review.status,
                 "review_stale": stale,
@@ -372,23 +412,26 @@ def _build_extensions_index(drive_root, repo_path):
                 "grants": {},
                 "install": None,
                 "category": [],
+                "catalog_id": None,
                 "removal": "",
             })
             catalog.append(entry)
             continue
 
-        health = read_extension_health(drive_root, s.name) if s.manifest.is_extension() else None
+        # While another folder's publication holds the name, its kept record speaks for that folder, not this row.
+        health = (read_extension_health(drive_root, s.name)
+                  if s.manifest.is_extension() and not runtime.get("foreign_publication") else None)
         entry.update({
             **_review_fields(
                 s, github_token_configured=_gh_token_configured,
             ),
-            **listing_install_fields(drive_root, s, source_snapshots),
+            **listing_install_fields(drive_root, s, source_snapshots, live=widget_titles, local_walk=local_walk),
             "conflict": skill_conflict_status(s, skills),
-            "load_error": runtime_states.get(s.name, {}).get("load_error", s.load_error),
-            "desired_live": runtime_states.get(s.name, {}).get("desired_live", False),
-            "live_loaded": runtime_states.get(s.name, {}).get("live_loaded", False),
-            "live_reason": runtime_states.get(s.name, {}).get("reason", "not_extension"),
-            **extension_process_receipt(runtime_states.get(s.name)),
+            "load_error": runtime.get("load_error", s.load_error),
+            "desired_live": runtime.get("desired_live", False),
+            "live_loaded": runtime.get("live_loaded", False),
+            "live_reason": runtime.get("reason", "not_extension"),
+            **extension_process_receipt(runtime),
             "health_regressed": bool((health or {}).get("regressed")),
             "last_known_good": (health or {}).get("last_known_good"),
             "health_observations": (health or {}).get("observations", {}),
@@ -404,10 +447,11 @@ def _build_extensions_index(drive_root, repo_path):
             # above (same function, same drive_root and skill): one settings
             # read per skill, not two.
             "grants": (
-                runtime_states[s.name]["grant_status"]
-                if s.name in runtime_states
+                runtime["grant_status"]
+                if runtime
                 else grant_status_for_skill(drive_root, s)
             ),
+            "mcp_servers": mcp_facts(s),
         })
         # Durable OuroborosHub publication receipt (state-plane, survives bucket
         # moves). Collision rows above deliberately never read state, so these
@@ -427,6 +471,8 @@ def _build_extensions_index(drive_root, repo_path):
             if prov:
                 if prov.get("installed_at"):
                     entry["installed_at"] = str(prov.get("installed_at") or "")
+                # The registry's name for people, recorded at install: a search name only, never its identity.
+                add_search_names(entry, prov.get("display_name"))
                 entry["provenance"] = {
                     "slug": prov.get("slug", ""),
                     "version": prov.get("version", ""),
@@ -708,7 +754,9 @@ async def api_skill_toggle(request: Request) -> JSONResponse:
         "review_status": payload.get("review_status"), "review_stale": payload.get("review_stale"),
         "review_gate": payload.get("review_gate"), "executable_review": payload.get("executable_review"),
         "grants": payload.get("grants", {}), "extension_action": payload.get("extension_action"),
-        "extension_reason": payload.get("extension_reason"), **extension_process_receipt(payload),
+        "extension_reason": payload.get("extension_reason"), "load_error": payload.get("load_error"),
+        **({"retained_companions": payload["retained_companions"]} if payload.get("retained_companions") else {}),
+        **extension_process_receipt(payload),
     })
 
 
@@ -744,7 +792,9 @@ async def _run_owner_skill_action(request: Request, skill_name: str, action: str
             items=_grant_items_from_body(body) if action == "grant" else None,
             payload_root=str(body.get("payload_root") or ""), repo_path=get_skills_repo_path(),
             _owner_actor="owner_ui", _progress=handle,
-            _enable_after_grant=action == "grant" and body.get("enable_after_grant") is True)
+            _enable_after_grant=action == "grant" and body.get("enable_after_grant") is True,
+            settings_digest=str(body.get("settings_digest") or ""),
+            confirm_other_servers=body.get("confirm_other_servers") is True)
 
     def after(payload):
         if not payload.get("error"):
@@ -866,6 +916,30 @@ async def api_skill_grants(request: Request) -> JSONResponse:
     return JSONResponse(payload, status_code=int(payload.get("status_code") or 200))
 
 
+async def api_skill_mcp_connect(request: Request) -> JSONResponse:
+    """GET: the passive Connect tools preview. POST: its one confirm through the shared skill action owner."""
+    from ouroboros.gateway.schema import validate_ingress
+    from ouroboros.gateway.skill_mcp_contracts import SkillMcpConnectRequest
+    from ouroboros.skill_lifecycle_actions import preview_connect_mcp
+
+    skill_name = str(request.path_params.get("skill") or "").strip()
+    if not skill_name:  # the route's own typed refusal (its published 400 body), before any lane or job
+        return JSONResponse({"ok": False, "saved": False, "code": "missing_skill", "error": "missing skill name"},
+                            status_code=400)
+    if request.method == "GET":
+        ctx = _ApiReviewCtx(_request_drive_root(request), _request_repo_dir(request))
+        payload = await asyncio.to_thread(preview_connect_mcp, ctx, skill_name, _owner_actor="owner_ui")
+        return JSONResponse(payload, status_code=int(payload.pop("status_code", 0) or 200),
+                            headers={"Cache-Control": "no-store"})
+    body = await request_json_or(request, None)
+    if errors := validate_ingress(body, SkillMcpConnectRequest):
+        return JSONResponse({"ok": False, "saved": False, "code": "bad_request", "error": errors[0]}, status_code=400)
+    payload = await _run_owner_skill_action(request, skill_name, "connect_mcp", body)
+    if payload.get("error") and "saved" not in payload:
+        payload["saved"] = False  # early lifecycle refusals precede the settings writer
+    return JSONResponse(payload, status_code=int(payload.pop("status_code", 0) or 200))
+
+
 async def api_skill_reconcile(request: Request) -> JSONResponse:
     """Re-run the load gate, including after grants from older frozen launchers."""
     from ouroboros.config import get_skills_repo_path, load_settings
@@ -885,6 +959,15 @@ async def api_skill_reconcile(request: Request) -> JSONResponse:
         request, skill_name, state.get("action"), state.get("reason"),
     )
     return JSONResponse(extension_reconcile_receipt(skill_name, state))
+
+
+def skill_setup_routes() -> list:
+    """One installed skill's setup after its review: access grants, its declared tools' connection, its live state."""
+    from starlette.routing import Route
+
+    return [Route("/api/skills/{skill}/grants", endpoint=api_skill_grants, methods=["POST"]),
+            Route("/api/skills/{skill}/mcp-connect", endpoint=api_skill_mcp_connect, methods=["GET", "POST"]),
+            Route("/api/skills/{skill}/reconcile", endpoint=api_skill_reconcile, methods=["POST"])]
 
 
 async def api_skill_delete(request: Request) -> JSONResponse:
@@ -911,4 +994,5 @@ __all__ = [
     "api_skill_review",
     "api_skill_grants",
     "api_skill_reconcile",
+    "skill_setup_routes",
 ]

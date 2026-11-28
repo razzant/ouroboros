@@ -23,6 +23,7 @@ log = logging.getLogger(__name__)
 
 from pathlib import Path
 from ouroboros.config import runtime_setting
+from ouroboros.dialogue_recall import WORDS_DESCRIPTION
 
 
 def _evolution_restart_block_reason(ctx: ToolContext) -> str:
@@ -58,6 +59,30 @@ def _evolution_restart_block_reason(ctx: ToolContext) -> str:
     return "commit_reviewed must create a local reviewed commit before evolution restart"
 
 
+def _child_candidate_receipt(ctx: ToolContext, refused: Exception, resume: str) -> str:
+    """An acting subagent's ordinary call is answered with where it already works, not refused.
+
+    Only Cyber Pro offers this tool to an acting child (a read-only child never reaches it). The parent
+    prepares and integrates the candidate; the child's folder is the copy its parent selected, so there is
+    nothing to prepare. ``resume=`` names another candidate and stays refused.
+    """
+    from ouroboros.contracts.task_constraint import normalize_task_constraint
+
+    if getattr(refused, "code", "") != "CANDIDATE_NOT_APPLICABLE" or str(resume or "").strip():
+        return ""
+    constraint = normalize_task_constraint(getattr(ctx, "task_constraint", None))
+    if getattr(constraint, "mode", "") != "acting_subagent":
+        return ""  # the managed-update resolver shares the code and keeps its refusal
+    from ouroboros.tools.tool_resolution import active_repo_dir_for
+
+    try:
+        where = str(active_repo_dir_for(ctx))
+    except ValueError as exc:
+        where = f"its folder is unavailable ({exc})"
+    return ("OK: no separate body candidate is prepared for a subagent: you work in the workspace or copy your "
+            f"parent selected ({where}); the parent owns candidate preparation and integration.")
+
+
 def _prepare_self_change(ctx: ToolContext, resume: str = "", in_place: bool = False) -> str:
     """Prepare (or deliberately resume) this task's body candidate before authoring or testing."""
     from ouroboros import body_candidate
@@ -80,6 +105,8 @@ def _prepare_self_change(ctx: ToolContext, resume: str = "", in_place: bool = Fa
     try:
         bound = body_candidate.prepare(ctx, resume=str(resume or "").strip())
     except body_candidate.CandidateRefused as exc:
+        if child_receipt := _child_candidate_receipt(ctx, exc, resume):
+            return _publish_tool_result(ctx, ToolResult(status="ok", code="OK", text=child_receipt))
         return _publish_tool_result(ctx, ToolResult(
             status="blocked", code=exc.code, text=f"⚠️ {exc.code}: {exc.text}"))
     from ouroboros.tools.plan_ask import planning_roots
@@ -234,7 +261,8 @@ def self_change_tool_entries() -> list:
                 "Idempotent. resume deliberately continues ONE exact retained candidate (its id, owner task or "
                 "branch) whose previous owner has ended. The receipt, like the first automatic bind, names other open "
                 "candidates with the paths they have changed, read at that moment. in_place is Cyber Pro's explicit "
-                "decision to edit the serving checkout directly instead."),
+                "decision to edit the serving checkout directly instead. An ordinary call from a child is answered with the "
+                "workspace or copy its parent selected, whose candidate the parent prepares or resumes."),
             "parameters": {"type": "object", "properties": {
                 "resume": {"type": "string", "description": "Exact retained candidate to continue; omit for this task's own."},
                 "in_place": {"type": "boolean", "description": "Cyber Pro only: author the serving checkout directly."},
@@ -307,6 +335,10 @@ def _request_deep_self_review(ctx: ToolContext, reason: str, reviewer: str = "")
     # episode or a delegated session), not a model key alone.
     from ouroboros.deep_self_review import deep_review_route, deep_review_unavailable_text
     from ouroboros.consciousness_authority import consciousness_origin_metadata
+    from ouroboros.peer_letters import separate_work_refusal
+
+    if refusal := separate_work_refusal(getattr(ctx, "task_metadata", None), "a deep self-review"):
+        return publish_no_effect(ctx, ToolResult(status="blocked", code="ACCESS_BLOCKED", text=refusal))
     reviewer = str(reviewer or "").strip()
     if reviewer:
         from ouroboros.tools.arg_feedback import argument_refusal
@@ -330,12 +362,45 @@ def _request_deep_self_review(ctx: ToolContext, reason: str, reviewer: str = "")
             "It will be queued and executed asynchronously.")
 
 
+# The schema beside its handler: _chat_history reads exactly these argument names, so one place owns them.
+CHAT_HISTORY_SCHEMA = {
+    "name": "chat_history",
+    "description": "Retrieve live and archived chat messages. Supports exact provenance/date filters, substring search or words, and pagination.",
+    "parameters": {"type": "object", "properties": {
+        "count": {"type": "integer", "default": 100, "description": "How many rows to return. With words, the first of the requested order; otherwise the latest."},
+        "offset": {"type": "integer", "default": 0, "description": "How many rows to skip in that order. Without words, skip that many from the latest."},
+        "search": {"type": "string", "default": "", "description": "Text filter"},
+        "provider": {"type": "string", "default": "", "description": "Exact transport provider"},
+        "account_id": {"type": "string", "default": "", "description": "Exact transport account ID"},
+        "conversation_id": {"type": "string", "default": "", "description": "Exact transport conversation ID"},
+        "thread_id": {"type": "string", "default": "", "description": "Exact transport thread ID"},
+        "actor_id": {"type": "string", "default": "", "description": "Exact platform actor ID"},
+        "date_from": {"type": "string", "default": "", "description": "Inclusive ISO-8601 lower timestamp bound"},
+        "date_to": {"type": "string", "default": "", "description": "Inclusive ISO-8601 upper timestamp bound"},
+        "snapshot": {"type": "string", "default": "", "description": "Opaque snapshot returned by the first page; reuse it with offset to refuse shifted/mixed pages"},
+        "words": {"type": "array", "items": {"type": "string"}, "description": WORDS_DESCRIPTION},
+        "room_id": {"type": "string", "description": "With words: one room's chat id (1 is Main)."},
+        "voice": {"type": "string", "enum": ["owner"], "description": "With words: only rows of my human's own words, a card they answered included."},
+        "order": {"type": "string", "enum": ["newest", "oldest"], "description": "With words: newest (default) or oldest first by recorded time; oldest puts an original before its later restatements."},
+    }, "required": [], "additionalProperties": False},
+}
+
+
 @completed_local_read
 def _chat_history(
     ctx: ToolContext, count: int = 100, offset: int = 0, search: str = "",
-    snapshot: str = "", **filters: str,
+    snapshot: str = "", words: list | None = None, room_id: str = "", voice: str = "", order: str = "",
+    **filters: str,
 ) -> str:
+    from ouroboros import dialogue_recall
     from ouroboros.memory import Memory
+    from ouroboros.tools.arg_feedback import argument_refusal
+
+    try:  # words, room_id, voice and order: the words reader (``dialogue_recall``); without them, the legacy one
+        query, room = dialogue_recall.check_arguments(words, search=search, room_id=room_id, voice=voice, order=order,
+                                                      filters=filters)
+    except ValueError as exc:
+        return argument_refusal(ctx, "TOOL_ARG_ERROR (chat_history)", [str(exc)], effect="Nothing was read.")
     metadata = getattr(ctx, "task_metadata", {}) if isinstance(
         getattr(ctx, "task_metadata", {}), dict
     ) else {}
@@ -348,6 +413,9 @@ def _chat_history(
     # Full project awareness (v6.32.0): the one mind's active recall spans every
     # thread (main + projects). The project-task working FOCUS is applied to the
     # passive default context only, never to this deliberate recall tool.
+    if query is not None:
+        return dialogue_recall.words_history(mem, query, room=room, voice=voice, order=order, count=count,
+                                             offset=offset, snapshot=snapshot, filters=filters)
     return mem.chat_history(
         count=count, offset=offset, search=search, snapshot=snapshot, **filters,
     )
@@ -519,7 +587,7 @@ def _main_notice_refusal(ctx: ToolContext, chat_id: object, *, asked_main: bool 
 
 
 def _send_user_message(ctx: ToolContext, text: str, reason: str = "", destination: str = "current",
-                       reply_to_relay: str | None = None, request_id: str = "") -> str:
+                       reply_to_relay: str | None = None, request_id: str = "", about_work: str = "") -> str:
     """Send a separate owner reply without completing the ongoing task.
 
     ``destination="main"`` addresses the owner's main chat from an owner-visible
@@ -584,20 +652,45 @@ def _send_user_message(ctx: ToolContext, text: str, reason: str = "", destinatio
 
     relay = {}
     reply_meta = {}
+    work = str(about_work or "").strip()
+    if work:
+        if reply_to_relay is not None or not _confirmed_handoff(ctx, work) or owner_contact_refusal(ctx, chat_id):
+            return publish_no_effect(ctx, ToolResult(status="blocked", code="ACCESS_BLOCKED", text=(
+                "WORK_REPLY_TARGET_UNVERIFIED: choose a task this owner turn just started or told. Nothing was sent.")))
+        reply_meta["about_work_task_id"] = work
     if reply_to_relay is not None:
+        from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID, is_a2a_chat_id
         from ouroboros.owner_relay import select_return
         from ouroboros.chat_references import resolve_reply
+        from ouroboros.task_results import resolve_ctx_lineage
         from ouroboros.tool_access import canonical_data_root
         relay, error = select_return(ctx, reply_to_relay)
         error = error or owner_contact_refusal(ctx, chat_id)
-        if relay and relay["source"]["chat_id"] != chat_id:
+        if not error and relay.get("work_reply"):
+            source_chat = relay["source"].get("chat_id")
+            if (isinstance(chat_id, bool) or str(chat_id) == str(HIDDEN_CHAT_ID)
+                    or not resolve_ctx_lineage(ctx).get("is_root_task")
+                    or type(source_chat) is not int or source_chat <= 0 or is_a2a_chat_id(source_chat)):
+                error = "RELAY_RETURN_UNRESOLVED: only an owner-visible root task may answer a direct owner Reply in its source room. Nothing was sent."
+        elif relay and relay["source"]["chat_id"] != chat_id:
             error = error or _main_notice_refusal(ctx, chat_id)
         if error:
             return publish_no_effect(ctx, ToolResult(status="blocked", code="ACCESS_BLOCKED", text=error, meta={"reason_code": "RELAY_RETURN_UNRESOLVED"}))
         chat_id, system_type = relay["source"]["chat_id"], "relay_reply"
         source_root = relay.get("_owner_source_roots", {}).get(relay["source"]["address"]) or canonical_data_root(ctx)
-        reply_meta = {"reply_to": resolve_reply(source_root, relay["source"]["address"]),
-                      "reply_to_relay": relay["relay_id"]}
+        try:
+            resolved = resolve_reply(source_root, relay["source"]["address"]) if source_root is not None else {}
+        except Exception:
+            if relay.get("work_reply"):
+                resolved = {}
+            else:
+                raise
+        if relay.get("work_reply") and (not isinstance(resolved, dict) or not resolved
+                                        or resolved.get("unresolved") or resolved.get("chat_id") != chat_id):
+            return publish_no_effect(ctx, ToolResult(status="blocked", code="ACCESS_BLOCKED", text=(
+                f"RELAY_RETURN_UNRESOLVED: originating message {relay['source']['address']} is unavailable in room {chat_id}. Nothing was sent."
+            ), meta={"reason_code": "RELAY_RETURN_UNRESOLVED"}))
+        reply_meta = {"reply_to": resolved, "reply_to_relay": relay["relay_id"]}
     from ouroboros.tools.owner_delivery import deliver_owner_event, publish_delivery_receipt, stamp_lineage
     from ouroboros.utils import append_jsonl
     event = stamp_lineage(ctx, {
@@ -613,14 +706,20 @@ def _send_user_message(ctx: ToolContext, text: str, reason: str = "", destinatio
     if relay:
         # A relay's answer is owed before the queue sees it (the terminal outbox, as Presence Main contact is):
         # a send that fails after enqueue is retried under this id, and the open return retires only once owed.
+        # My human's Reply to a work is owed one answer: its id is the accepted relay's alone, so a Continue or retry
+        # still holding it meets the first answer as registered (words, author, source row) and sends nothing new.
         from supervisor.terminal_delivery import register_pending_delivery
         from ouroboros.tool_access import canonical_data_root
 
-        event["delivery_id"] = f"relay-return:{relay['relay_id']}:{getattr(ctx, 'task_id', '') or ''}"
-        if not register_pending_delivery(canonical_data_root(ctx), event):
+        once = relay.get("work_reply") is True
+        event["delivery_id"] = f"relay-return:{relay['relay_id']}" + ("" if once else f":{getattr(ctx, 'task_id', '') or ''}")
+        standing = _first_answer_witness(ctx, event) if once else {}
+        if not register_pending_delivery(canonical_data_root(ctx), event, **({"standing": standing} if once else {})):
             return publish_no_effect(ctx, ToolResult(status="unavailable", code="CAPABILITY_UNAVAILABLE", text=(
                 f"⚠️ RELAY_RETURN_NOT_OWED: the answer to relay {relay['relay_id']} could not be recorded for delivery. "
                 "Nothing was sent and the relay stays open; retry the same words."), meta={"reason_code": "RELAY_RETURN_NOT_OWED"}))
+        if standing.get("state"):
+            return _relay_answered(ctx, relay, event["delivery_id"], standing["state"])
     mode = deliver_owner_event(ctx, event)
     append_jsonl(ctx.drive_logs() / "events.jsonl", {
         "ts": utc_now_iso(),
@@ -632,26 +731,238 @@ def _send_user_message(ctx: ToolContext, text: str, reason: str = "", destinatio
         "text_preview": text[:200],
     })
     if relay:
-        ctx._open_relays.pop(relay["relay_id"], None)
-        from ouroboros.owner_relay import persist_held_state
-        persist_held_state(ctx)
-        return (f"OK: answer to relay {relay['relay_id']} owed to {relay['source'].get('label') or 'its source room'} "
-                f"(delivery {event['delivery_id']}); the outbox retries it until sent.")
+        return _relay_answered(ctx, relay, event["delivery_id"])
     if target == "main":
         return "OK: notice accepted for delivery to the main chat." if mode == "live" else "OK: notice queued for delivery to the main chat."
     return publish_delivery_receipt(ctx, event, mode, "message")
 
 
-def _update_identity(ctx: ToolContext, content: str, expected_revision: str | None = None) -> str:
-    """Update identity manifest (who you are, who you want to become)."""
-    if not content or not isinstance(content, str) or len(content.strip()) < 50:
-        return (
-            _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=("⚠️ REJECTED: content is empty or too short "
-            f"(got {type(content).__name__}, len={len(content) if isinstance(content, str) else 'N/A'}). "
-            "Identity must be a substantial text (50+ chars). "
-            "This likely means the tool call was malformed — check your arguments.")))
-        )
-    from ouroboros.memory import Memory
+_FIRST_ANSWER_WITNESS_LIMIT = 50
+
+
+def _is_first_answer_row(row: object, *, chat_id: int, delivery_id: str, relay_id: str,
+                         reply_address: str, reply_sha256: str = "") -> bool:
+    """Whether one saved chat row is the genuine ``relay_reply`` answer to this Reply in its source room."""
+    if not isinstance(row, dict):
+        return False
+    row_chat = row.get("chat_id")
+    if (type(row_chat) is not int or row_chat != chat_id
+            or row.get("direction") != "out" or row.get("role") == "system"
+            or row.get("type") != "relay_reply" or row.get("is_progress")
+            or row.get("client_message_id") != delivery_id
+            or row.get("reply_to_relay") != relay_id):
+        return False
+    row_delivery = row.get("delivery_id")
+    if row_delivery not in (None, "", delivery_id):
+        return False
+    reply = row.get("reply_to")
+    if not isinstance(reply, dict) or reply.get("unresolved") or reply.get("address") != reply_address:
+        return False
+    reply_chat = reply.get("chat_id")
+    if reply_chat is not None and (type(reply_chat) is not int or reply_chat != chat_id):
+        return False
+    row_sha = reply.get("row_sha256")
+    if reply_sha256 and row_sha not in (None, "", reply_sha256):
+        return False
+    return True
+
+
+def _first_answer_witness(ctx: ToolContext, event: dict) -> dict:
+    """``register_pending_delivery``'s ``standing`` for my human's Reply to a work. Its answer is saved in history under
+    its own name, the delivery id (``row_client_message_id``), so one indexed read (``rows_by_client_id``) still finds
+    a genuine ``relay_reply`` for this Reply in its source room after the outbox's bounded registry forgot it:
+    ``recorded`` True on a verified row, False only on an empty read over complete gap-free chat history from the
+    originating Reply onward, None on any doubt (unreadable, incomplete, truncated or non-matching rows under that id in
+    the room). A row in history is the answer kept there, never a transport receipt."""
+    from ouroboros import chat_chain, dialogue_store
+    from ouroboros.tool_access import canonical_data_root
+
+    meta = event.get("progress_meta") if isinstance(event.get("progress_meta"), dict) else {}
+    did = meta["row_client_message_id"] = str(event.get("delivery_id") or "")
+    chat_id = event.get("chat_id")
+    relay_id = str(meta.get("reply_to_relay") or "")
+    reply_to = meta.get("reply_to") if isinstance(meta.get("reply_to"), dict) else {}
+    reply_address = str(reply_to.get("address") or "")
+    reply_sha256 = str(reply_to.get("row_sha256") or "")
+    if (not did or type(chat_id) is not int or chat_id <= 0
+            or not relay_id or not reply_address or reply_to.get("unresolved")):
+        return {"recorded": None}
+    root = canonical_data_root(ctx)
+    try:
+        coverage = None
+        try:
+            source_row, resolution = chat_chain.resolve_row(root, reply_address)
+            source_seq = resolution.get("seq") if source_row is not None and isinstance(resolution, dict) else None
+            lower = source_seq + 1 if type(source_seq) is int and source_seq >= 0 else 0
+            coverage = dialogue_store.range_coverage(root, "chat", lower=lower)
+        except Exception:
+            log.warning("History coverage unreadable for %s: negative witness will stay unknown", did, exc_info=True)
+        rows = dialogue_store.rows_by_client_id(root, did, chat_id=chat_id, limit=_FIRST_ANSWER_WITNESS_LIMIT)
+        if any(_is_first_answer_row(
+            getattr(entry, "row", None), chat_id=chat_id, delivery_id=did,
+            relay_id=relay_id, reply_address=reply_address, reply_sha256=reply_sha256,
+        ) for entry in rows):
+            return {"recorded": True}
+        if rows or not isinstance(coverage, dict) or not coverage.get("imported") or coverage.get("gaps"):
+            log.warning("History witness for %s is inconclusive (rows=%d, coverage=%s); standing is unknown",
+                        did, len(rows), coverage)
+            return {"recorded": None}
+        return {"recorded": False}
+    except Exception:
+        log.warning("History unreadable for %s: its first answer's standing is unknown", did, exc_info=True)
+        return {"recorded": None}
+
+
+def _relay_answered(ctx: ToolContext, relay: dict, delivery_id: str, earlier: str = "") -> str:
+    """Retire an open return whose answer is owed: these words, or with ``earlier`` the outbox standing of a first
+    answer already registered under this id (or only in history: ``recorded``), these words unsent and that answer
+    answering the Reply's own owner row (``discharge_reply_row``). ``unknown`` (forgotten there, history inconclusive
+    or unreadable) sends nothing and keeps the relay open. Meta names the id and its state."""
+    if earlier == "unknown":
+        return publish_no_effect(ctx, ToolResult(status="unavailable", code="CAPABILITY_UNAVAILABLE", text=(
+            f"⚠️ RELAY_RETURN_UNKNOWN: whether relay {relay['relay_id']} already has its answer cannot be read now (the "
+            f"outbox no longer holds {delivery_id} and history is inconclusive or unreadable). Nothing was sent and the relay stays "
+            "open; retry later."), meta={"reason_code": "RELAY_RETURN_UNKNOWN", "delivery_id": delivery_id}))
+    from ouroboros.loop_messages import discharge_reply_row
+    from ouroboros.owner_relay import persist_held_state
+
+    ctx._open_relays.pop(relay["relay_id"], None)
+    if earlier:
+        discharge_reply_row(ctx, relay)
+    persist_held_state(ctx)
+    rid, said = relay["relay_id"], {"owed": "owed: the outbox retries it until sent",
+                                    "exhausted": "not confirmed as sent; a copy is saved",
+                                    "recorded": "in history; its transport receipt is no longer kept"}.get(earlier, earlier)
+    text = (f"OK: relay {rid} already has its first answer (delivery {delivery_id}, {said}); "
+            "these words were not sent and the relay is closed." if earlier else
+            f"OK: answer to relay {rid} owed to {relay['source'].get('label') or 'its source room'} "
+            f"(delivery {delivery_id}); the outbox retries it until sent.")
+    return _publish_tool_result(ctx, ToolResult(status="ok", code="OK", text=text, meta={
+        "delivery_id": delivery_id, "delivery_state": earlier or "owed", **({"answered_earlier": True} if earlier else {})}))
+
+
+def open_work_reply_ids(tools: object) -> tuple[str, ...]:
+    """In-memory open ``work_reply`` IDs of this owner-visible root when ``send_user_message`` is schema-permitted."""
+    ctx = getattr(tools, "_ctx", None)
+    relays = getattr(ctx, "_open_relays", None)
+    if not isinstance(relays, dict) or not any(isinstance(r, dict) and r.get("work_reply") is True for r in relays.values()):
+        return ()
+    from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID, is_a2a_chat_id
+    from ouroboros.task_results import resolve_ctx_lineage
+
+    chat_id = getattr(ctx, "current_chat_id", None)
+    if (chat_id is None or chat_id == "" or isinstance(chat_id, bool)
+            or str(chat_id) == str(HIDDEN_CHAT_ID) or owner_contact_refusal(ctx, chat_id)
+            or not resolve_ctx_lineage(ctx).get("is_root_task")
+            or not hasattr(tools, "get_schema_by_name")
+            or tools.get_schema_by_name("send_user_message") is None):
+        return ()
+    ids: list[str] = []
+    for rid, relay in relays.items():
+        if not (isinstance(rid, str) and rid and rid == rid.strip()
+                and isinstance(relay, dict) and relay.get("relay_id") == rid and relay.get("work_reply") is True):
+            continue
+        source = relay.get("source") if isinstance(relay.get("source"), dict) else {}
+        source_chat, address = source.get("chat_id"), source.get("address")
+        if (type(source_chat) is int and source_chat > 0 and not is_a2a_chat_id(source_chat)
+                and isinstance(address, str) and address.strip() and address == address.strip()):
+            ids.append(rid)
+    return tuple(ids)
+
+
+def forced_work_reply_prompt_clause(tools: object) -> str:
+    """Forced-prompt instruction for answering eligible open ``work_reply`` relays, or ``""`` when none apply."""
+    work_replies = open_work_reply_ids(tools)
+    if not work_replies:
+        return ""
+    return (
+        " Open owner Reply relay(s) " + ", ".join(repr(rid) for rid in work_replies)
+        + ': to answer any under its originating message in its source room, return the JSON object form '
+        '(no tool call) with "relay_replies":{"<relay_id>":"<answer to that Reply>"} while keeping '
+        "this task's own result in answer/answer_sha256."
+    )
+
+
+def extract_forced_work_replies(body: str) -> tuple[dict[str, str], list[dict]] | None:
+    """Purely extract ``relay_replies`` from a forced JSON-text completion body without executing anything."""
+    from ouroboros.loop_delivery import _parse_delivery_control_body
+
+    parsed, duplicate_proto, embedded = _parse_delivery_control_body(body if isinstance(body, str) else "")
+    if duplicate_proto or embedded or not isinstance(parsed, dict) or "relay_replies" not in parsed:
+        return None
+    pending: dict[str, str] = {}
+    rejected: list[dict] = []
+    raw_map = parsed.get("relay_replies")
+    if "relay_replies" in getattr(parsed, "duplicate_keys", set()):
+        rejected.append({"relay_id": "", "status": "error", "code": "DUPLICATE_RELAY_REPLIES_KEY"})
+    elif raw_map is not None and not isinstance(raw_map, dict):
+        rejected.append({"relay_id": "", "status": "error", "code": "INVALID_RELAY_REPLIES"})
+    elif isinstance(raw_map, dict):
+        dup_keys = set(getattr(raw_map, "duplicate_keys", set()))
+        for rid in sorted(dup_keys):
+            rejected.append({"relay_id": str(rid), "status": "error", "code": "DUPLICATE_RELAY_ID"})
+        for rid, text in raw_map.items():
+            if rid in dup_keys:
+                continue
+            if not isinstance(rid, str) or not rid.strip() or rid != rid.strip():
+                rejected.append({"relay_id": rid if isinstance(rid, str) else "", "status": "error", "code": "INVALID_RELAY_ID"})
+            elif not isinstance(text, str) or not text.strip():
+                rejected.append({"relay_id": rid, "status": "error", "code": "EMPTY_RELAY_ANSWER"})
+            else:
+                pending[rid] = text
+    return (pending, rejected) if (pending or rejected) else None
+
+
+def commit_forced_work_replies(tools: object, llm_trace: dict) -> None:
+    """Dispatch staged forced ``work_reply`` returns through ``tools.execute_result('send_user_message', ...)``."""
+    from collections.abc import Mapping
+    from ouroboros.model_wait import ModelWaitInterrupted
+    from ouroboros.owner_pause import OwnerPauseRefused
+    from ouroboros.usage_accounting import UsageAccountingError
+
+    ctx = getattr(tools, "_ctx", None)
+    pending = getattr(ctx, "_forced_work_replies_pending", None) if ctx is not None else None
+    if ctx is not None:
+        ctx._forced_work_replies_pending = None
+    if not pending:
+        return
+    relay_replies, rejected = pending
+    outcomes: list[dict] = [dict(item) for item in (rejected or ()) if isinstance(item, dict)]
+    for rid, answer in (relay_replies or {}).items():
+        relays = getattr(ctx, "_open_relays", None)
+        relay = relays.get(rid) if isinstance(relays, dict) else None
+        if not (isinstance(relay, dict) and relay.get("relay_id") == rid and relay.get("work_reply") is True):
+            outcomes.append({"relay_id": rid, "status": "blocked", "code": "ACCESS_BLOCKED", "reason_code": "RELAY_RETURN_UNRESOLVED"})
+            continue
+        if not hasattr(tools, "execute_result"):
+            outcomes.append({"relay_id": rid, "status": "unavailable", "code": "CAPABILITY_UNAVAILABLE"})
+            continue
+        try:
+            res = tools.execute_result("send_user_message", {
+                "text": answer, "reply_to_relay": rid, "reason": "forced_final_work_reply",
+            })
+        except (OwnerPauseRefused, ModelWaitInterrupted, UsageAccountingError):
+            raise
+        except Exception as exc:
+            log.warning("Forced work_reply dispatch failed for %s", rid, exc_info=True)
+            outcomes.append({"relay_id": rid, "status": "unknown", "error": type(exc).__name__})
+            continue
+        meta = res.meta if isinstance(res.meta, Mapping) else {}
+        entry: dict[str, object] = {"relay_id": rid, "status": res.status, "code": res.code}
+        if meta.get("reason_code"):
+            entry["reason_code"] = meta["reason_code"]
+        if res.status == "ok":  # the id the send registered and its outbox standing (``_relay_answered``)
+            entry.update({key: meta[key] for key in ("delivery_id", "delivery_state", "answered_earlier") if key in meta})
+        outcomes.append(entry)
+    if outcomes:
+        llm_trace["forced_work_replies"] = outcomes
+
+
+def _update_identity(ctx: ToolContext, content: str | None = None, expected_revision: str | None = None,
+                     mode: str = "overwrite", old_str: str | None = None, new_str: str | None = None,
+                     edits: list | None = None, version: str | None = None, reason: str | None = "") -> str:
+    """Revise the identity manifest (who I am, who I want to become): overwrite, edit or revert (``memory_texts``)."""
+    from ouroboros.memory_texts import Deferred, identity_source, write_text
     from ouroboros.tool_access import canonical_data_root
     from ouroboros.tool_access_reads import canonical_runtime_reader
 
@@ -659,86 +970,56 @@ def _update_identity(ctx: ToolContext, content: str, expected_revision: str | No
     # am speaking in, so a project room or an external conversation revises the
     # same continuous file. The root follows the same precedence as
     # _chat_history, so a forked execution drive still writes the identity the
-    # canonical root reads back.
-    mem = Memory(drive_root=canonical_data_root(ctx))
+    # canonical root reads back; it is resolved after the arguments parse.
+    def located():
+        root = canonical_data_root(ctx)
+        return identity_source(root, "Canonical identity reader:\n" + canonical_runtime_reader(
+            ctx, root, "memory/identity.md"))
 
-    from ouroboros.knowledge import focus_signature
-    from ouroboros.memory_publication import publish_memory_file, publication_refusal
-
-    publication = publish_memory_file(
-        mem.identity_path(), expected_revision, lambda _old: content,
-        journal=mem.identity_journal_path(), author=focus_signature(ctx),
-        source_type=str((getattr(ctx, "task_metadata", {}) or {}).get("delegation_role") or "task"))
-    reader = "\nCanonical identity reader:\n" + canonical_runtime_reader(ctx, canonical_data_root(ctx), "memory/identity.md")
-    if not publication.ok:
-        return _publish_tool_result(ctx, ToolResult(status="blocked", code="RESOURCE_CONSTRAINT_BLOCKED",
-            text=publication_refusal(publication, "canonical memory/identity.md") + reader))
-    old_content = publication.old_content
-    result = f"OK: identity updated ({len(content)} chars); revision={publication.revision}"
-    old_len = len(old_content)
-    if old_len >= 400 and len(content) < old_len * 0.5:
-        result += (
-            f"\n⚠️ SELF_OVERWRITE_NOTICE: this replaced a {old_len}-char identity with "
-            f"{len(content)} chars (>50% shrink). Identity is intentionally mutable (Bible P4), "
-            "but full rewrites should be rare and reflect genuine self-creation — not a trivial turn. "
-            "Read before writing (P12) and prefer evolving over replacing wholesale."
-        )
-    return result + reader
+    return write_text(ctx, Deferred("identity", "identity", True, located), content=content, mode=mode,
+                      expected_revision=expected_revision,
+                      old_str=old_str, new_str=new_str, edits=edits, version=version, reason=reason,
+                      source_type=str((getattr(ctx, "task_metadata", {}) or {}).get("delegation_role") or "task"))
 
 
-def _update_world(ctx: ToolContext, content: str, expected_revision: str | None = None) -> str:
-    """Publish my map of my world; the host's measured block is kept or restored."""
-    if not isinstance(content, str) or not content.strip():
-        return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
-            "⚠️ REJECTED: content is empty. Read memory/WORLD.md, revise the map and send the whole file.")))
+def _world_notices(mode: str, content: str, publication) -> list[str]:
+    """Facts an update_world receipt adds: the host's block (``world_profiler.publication_notices``), the map's size."""
     from ouroboros.context_budget import WORLD_SECTION_BUDGET_CHARS
-    from ouroboros.memory import Memory
+    from ouroboros.world_profiler import publication_notices
+
+    lines = publication_notices(mode, content, publication.old_content, publication.content)
+    size = len(publication.content)
+    if size > WORLD_SECTION_BUDGET_CHARS:
+        lines.append(f"⚠️ WORLD_SIZE_NOTICE: the map is {size} chars, above the {WORLD_SECTION_BUDGET_CHARS}-char "
+                     "context budget. It still loads whole; move detail to knowledge_write and keep the map compact.")
+    return lines
+
+
+def _update_world(ctx: ToolContext, content: str | None = None, expected_revision: str | None = None,
+                  mode: str = "overwrite", old_str: str | None = None, new_str: str | None = None,
+                  edits: list | None = None, version: str | None = None, reason: str | None = "") -> str:
+    """Publish my map of my world; the host's measured block is kept or restored (``memory_texts``)."""
+    from ouroboros.memory_texts import Deferred, world_source, write_text
     from ouroboros.tool_access import canonical_data_root
-    from ouroboros.world_profiler import measured_block_was_edited, with_measured_block
 
     # One map, every room and every drive (P1): like identity, the canonical root
     # is the one the context reads back, so a forked child drive or Light mode
-    # keeps what it learned instead of writing a copy that dies with the task.
-    canonical = canonical_data_root(ctx)
-    mem = Memory(drive_root=canonical)
-
-    from ouroboros.knowledge import focus_signature
-    from ouroboros.memory_publication import publish_memory_file, publication_refusal
-
-    publication = publish_memory_file(
-        mem.world_path(), expected_revision,
-        lambda old: with_measured_block(content, old, str(getattr(ctx, "repo_dir", "") or ""), str(canonical)),
-        journal=mem.world_journal_path(), author=focus_signature(ctx),
-        source_type=str((getattr(ctx, "task_metadata", {}) or {}).get("delegation_role") or "task"))
-    if not publication.ok:
-        return _publish_tool_result(ctx, ToolResult(status="blocked", code="RESOURCE_CONSTRAINT_BLOCKED",
-            text=publication_refusal(publication, "memory/WORLD.md")
-            + f" The map lives at {mem.world_path()}; a forked drive holds only a copy of it."))
-    # A forked drive's copy (what a child's read_file opens) mirrors what it just published,
-    # so its next read carries the revision the canonical file now has.
-    fork_copy = Memory(drive_root=Path(getattr(ctx, "drive_root"))).world_path()
-    if fork_copy.resolve(strict=False) != mem.world_path().resolve(strict=False) and fork_copy.exists():
-        try:
-            from ouroboros.utils import write_bytes_atomic
-
-            write_bytes_atomic(fork_copy, publication.content.encode("utf-8"))
-        except OSError:
-            # The map already landed canonically; a stale copy only costs the next read a refusal.
-            log.debug("world map fork copy not mirrored", exc_info=True)
-    size = len(publication.content)
-    result = f"OK: world map updated ({size} chars); revision={publication.revision}"
-    if measured_block_was_edited(content, publication.old_content):
-        result += "\nThe measured block is the host's: your edits inside it were not applied; it refreshes at startup."
-    if size > WORLD_SECTION_BUDGET_CHARS:
-        result += (
-            f"\n⚠️ WORLD_SIZE_NOTICE: the map is {size} chars, above the {WORLD_SECTION_BUDGET_CHARS}-char "
-            "context budget. It still loads whole; move detail to knowledge_write and keep the map compact."
-        )
-    return result
+    # keeps what it learned instead of writing a copy that dies with the task; the
+    # forked drive's copy (what a child's read_file opens) follows each publication.
+    source = Deferred("world", "world map", True, lambda: world_source(
+        canonical_data_root(ctx), str(getattr(ctx, "repo_dir", "") or ""), getattr(ctx, "drive_root", None)))
+    return write_text(ctx, source, content=content, mode=mode, expected_revision=expected_revision, old_str=old_str,
+                      new_str=new_str, edits=edits, version=version, reason=reason, notices=_world_notices,
+                      source_type=str((getattr(ctx, "task_metadata", {}) or {}).get("delegation_role") or "task"))
 
 
 def _toggle_evolution(ctx: ToolContext, enabled: bool, objective: str = "") -> str:
     """Toggle evolution mode on/off via supervisor event."""
+    from ouroboros.peer_letters import separate_work_refusal
+
+    if bool(enabled) and (refusal := separate_work_refusal(getattr(ctx, "task_metadata", None),
+                                                           "an evolution campaign")):
+        return publish_no_effect(ctx, ToolResult(status="blocked", code="ACCESS_BLOCKED", text=refusal))
     if bool(enabled):
         # Reflect the light-mode hard block in the tool's own result so the agent
         # is not told "ON" while the supervisor silently refuses it.
@@ -811,6 +1092,7 @@ def _consciousness_status_facts(ctx: ToolContext) -> str:
         _iso,
         panic_blocks_wake,
     )
+    from ouroboros.consciousness_clock import WAKE_TARGET_STATE_KEY
     from supervisor.state import control_value
     from supervisor.state_initialization import authority_reason
 
@@ -835,7 +1117,8 @@ def _consciousness_status_facts(ctx: ToolContext) -> str:
     facts = {"source": str(path), "observed_at": utc_now_iso()}
     fields = (("enabled", "bg_consciousness_enabled"), ("stopped_by", STOP_SOURCE_KEY),  # owner, panic or agent_tool
               ("stored_next_wake_at", NEXT_WAKE_STATE_KEY), ("last_wake_ended_at", LAST_WAKE_STATE_KEY),
-              ("chosen_interval_sec", INTERVAL_STATE_KEY), ("last_skip", LAST_SKIP_STATE_KEY))
+              ("chosen_interval_sec", INTERVAL_STATE_KEY), ("last_skip", LAST_SKIP_STATE_KEY),
+              ("named_wake_time", WAKE_TARGET_STATE_KEY))
     if stored is None:
         facts.update(read_gap=gap, not_read=[name for name, _key in fields])
     else:
@@ -865,46 +1148,60 @@ def _consciousness_status_facts(ctx: ToolContext) -> str:
         "an allowance_exhausted last_skip MIN after that skip and after boot instead of at its reset.",
         "last_skip is the newest skipped wake with the allowance window it met (null is unknown). Not in this "
         "read (held in the supervisor's memory): other wake outcomes and errors, failure backoff, the current "
-        "allowance window and a live wake task."]
+        "allowance window and a live wake task.",
+        "named_wake_time is the time set_next_wakeup(at) stored, with when and the appointment standing then: it "
+        "shortens a delay only while ahead, and the settlement of a wake-up appointed after it was stored removes it "
+        "once that wake-up ends at or after it."]
     return json.dumps(facts, ensure_ascii=False, indent=2)
 
 
-def _set_next_wakeup(ctx: ToolContext, seconds: int) -> str:
-    """Choose the interval before the next consciousness wake-up.
+def _set_next_wakeup(ctx: ToolContext, seconds: int | None = None, at: str | None = None) -> str:
+    """Set the consciousness clock's two facts: ``seconds``, the interval from a wake-up's end to the next (clamped
+    into the owner's ``OUROBOROS_BG_WAKEUP_MIN``/``MAX`` and persisted as ``consciousness_next_interval_sec``), and
+    ``at``, a named time (``consciousness_clock``): at least one, stored in one state write or not at all.
 
-    The requested seconds are clamped into the owner's configured bounds
-    (``OUROBOROS_BG_WAKEUP_MIN``/``MAX``) and persisted on the runtime state as
-    ``consciousness_next_interval_sec``, where the alarm clock reads the choice
-    when it schedules the next wake. Any turn may call it (a wake-up picks its
-    own rhythm; a Main turn may adjust it); with consciousness off the choice is
-    stored, not refused, and applies once it is enabled. The alarm clock
-    (``consciousness.py``) reads the value when the wake-up ends.
+    Any turn may call it (a wake-up picks its own rhythm; a Main turn may adjust it); with consciousness off both are
+    stored, not refused. The alarm clock (``consciousness.py``) reads them when a wake-up ends, so a wake-up already
+    pending keeps its time: with consciousness on, a named time at or before it is refused. The receipt names only
+    what the write set, so a Main turn is not promised a wake it did not move (astra scope, round 7), and a backup
+    copy that failed beside a written primary, where the choice stands.
     """
-    from ouroboros.config import get_bg_wakeup_max_sec, get_bg_wakeup_min_sec
-    from supervisor.state import StateUnavailable, update_state
+    import time
 
-    try:
-        requested = int(seconds)
-    except (TypeError, ValueError):
-        return f"⚠️ TOOL_ARG_ERROR (set_next_wakeup): invalid seconds={seconds!r}"
+    from ouroboros import consciousness_clock
+    from ouroboros.config import get_bg_wakeup_max_sec, get_bg_wakeup_min_sec
+    from supervisor.state import StateUnavailable
+
+    def refused(text: str) -> str:
+        return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=text))
+
+    at = None if isinstance(at, str) and not at.strip() else at  # an empty optional string names no time
+    if seconds is None and at is None:
+        return refused("⚠️ TOOL_ARG_ERROR (set_next_wakeup): give seconds (the interval), at (a named time) or both; "
+                       "nothing was stored.")
+    requested = target = None
+    if seconds is not None:
+        try:
+            requested = int(seconds)
+        except (TypeError, ValueError):
+            return f"⚠️ TOOL_ARG_ERROR (set_next_wakeup): invalid seconds={seconds!r}"
+    now = time.time()
+    if at is not None:
+        target, why = consciousness_clock.named_time(at, now=now)
+        if target is None:
+            return refused(f"⚠️ TOOL_ARG_ERROR (set_next_wakeup): {why}. Nothing was stored.")
     low, high = get_bg_wakeup_min_sec(), get_bg_wakeup_max_sec()
-    interval = max(low, min(high, requested))
+    interval = None if requested is None else max(low, min(high, requested))
     try:
-        state = update_state(lambda st: st.__setitem__("consciousness_next_interval_sec", interval))
+        seen = consciousness_clock.store_choice(interval=interval, at=str(at or "").strip(), target=target, now=now)
+    except consciousness_clock.PendingWakeKeepsItsTime as held:
+        return refused(consciousness_clock.pending_refusal(str(at).strip(), held.appointment_at, held.next_attempt))
     except StateUnavailable as exc:
         return _publish_tool_result(ctx, ToolResult(status="unavailable", code="CAPABILITY_UNAVAILABLE", text=(
-            f"⚠️ CAPABILITY_UNAVAILABLE: the interval was not stored: runtime state is unavailable ({exc.reason}).")))
+            f"⚠️ CAPABILITY_UNAVAILABLE: nothing was stored: runtime state is unavailable ({exc.reason}).")))
     clamp_note = f" (requested {requested} s, clamped into {low}-{high} s)" if interval != requested else ""
-    from supervisor.state import control_value
-
-    known, enabled = control_value(state, "bg_consciousness_enabled")
-    if not (known and enabled):
-        return (f"OK: consciousness is {'off' if known else 'unknown (runtime state is recovering)'}; the next "
-                f"wake-up interval of {interval} s{clamp_note} is stored for when it is enabled.")
-    # The interval is finish-relative: the alarm reads it when a wake-up ends. Said plainly,
-    # so a Main turn is not promised a wake it did not move (astra scope, round 7).
-    return (f"OK: the wake-up interval is now {interval} s{clamp_note}; it applies from the end of the "
-            "next wake-up (a wake-up already pending keeps its time; a wake-up calling this sets its own next one).")
+    return consciousness_clock.choice_receipt(seen, interval=interval, clamp_note=clamp_note, at=str(at or "").strip(),
+                                              target=target, low=low, high=high, now=now) + seen.get("unsaved", "")
 
 
 def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: str = "",
@@ -933,10 +1230,10 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
     requested_effort = str(effort or "").strip().lower()
     if requested_effort and requested_effort not in EFFORT_SCALE:
         return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(f"⚠️ Unknown effort: {effort}. Valid: {', '.join(EFFORT_SCALE)}")))
-    from ouroboros.tools.control_models import cited_switch, refuse
+    from ouroboros.tools.control_models import cited_switch, refuse, tactical_switch_refusal
 
-    if scope not in {"work", "room", "main"} or (project_id and scope != "room"):
-        return refuse(ctx, "scope must be work, room or main; project_id belongs to room only.")
+    if scope not in {"work", "room", "new", "main"} or (project_id and scope != "room"):
+        return refuse(ctx, "scope must be work, room, new or main; project_id belongs to room only.")
     if (owner_words or scope != "work") and primary:
         return refuse(ctx, "primary return/wait acts on this work; omit owner_words, scope and project_id.")
     if owner_words or scope != "work":
@@ -953,15 +1250,28 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
 
     from ouroboros import route_choice
     if requested_primary:
-        from ouroboros.owner_model import primary_action
-
+        from ouroboros.owner_model import primary_action, primary_target
+        t_model, t_local, t_role = primary_target(ctx)
+        if refusal := tactical_switch_refusal(ctx, t_model, t_local, role=t_role):
+            return refuse(ctx, refusal)
         changes.append(primary_action(ctx, requested_primary))
+        ctx._switch_role = None  # a return names its own role (``active_role_override``)
     elif model:
-        if model not in available:
-            return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(f"⚠️ Unknown model: {model}. Available: {', '.join(available)}")))
+        from ouroboros.model_slots import local_lane_label
+
+        # Main's or Light's local route as `resolve_model` prints it (`X (local)`) names that role's own lane: an
+        # empty Light on the local runtime shares Main's id, so only the label tells the two apart. A bare id is
+        # read as before.
+        printed = {local_lane_label(*route): route for route in map(route_choice.following_route, ("light", "main"))
+                   if route[1]}
+        if model not in available and model not in printed:
+            offered = [*available, *(label for label in printed if label not in available)]  # every name it takes
+            return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(f"⚠️ Unknown model: {model}. Available: {', '.join(offered)}")))
 
         use_local = False
-        if model == runtime_setting("OUROBOROS_MODEL") and runtime_setting("USE_LOCAL_MAIN", "").lower() in ("true", "1"):
+        if model in printed:
+            model, use_local = printed[model]
+        elif model == runtime_setting("OUROBOROS_MODEL") and runtime_setting("USE_LOCAL_MAIN", "").lower() in ("true", "1"):
             use_local = True
         elif model == runtime_setting("OUROBOROS_MODEL_LIGHT") and runtime_setting("USE_LOCAL_LIGHT", "").lower() in ("true", "1"):
             use_local = True
@@ -970,11 +1280,18 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
             if model in get_fallback_models() and runtime_setting("USE_LOCAL_FALLBACK", "").lower() in ("true", "1"):
                 use_local = True
 
+        if refusal := tactical_switch_refusal(ctx, model, use_local):
+            return refuse(ctx, refusal)
         ctx.active_model_override = model
         ctx.active_use_local_override = use_local
         ctx.route_wait_on_primary, ctx.active_role_override = False, None  # an explicit route ends a declared wait
         ctx._lead_return_from = None  # it also cancels the requested return's held fallback fact
         ctx.route_choice = route_choice.explicit("switch_model")  # the mind's own route: Settings no longer move it
+        # On a server engine its sends carry the role this switch was judged in (``tactical_switch_refusal``: the
+        # primary's), never a held fallback's: the next rebind takes it (``loop_routes``); no return is requested.
+        from ouroboros.provider_models import claudexor_engine
+        judged = str(route.get("role") or "") if isinstance(route, dict) else ""
+        ctx._switch_role = judged if judged and not use_local and claudexor_engine(model) else None
         changes.append(f"model={model}{' (local)' if use_local else ''}")
 
     effort_note = ""
@@ -990,6 +1307,8 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
         return (f"Current available models: {', '.join(available)}. Pass model and/or effort to switch, "
                 "or primary='return'/'wait' to go back to this turn's primary route.")
 
+    if (requested_primary or model) and ctx.active_model_override != getattr(ctx, "active_model", None):
+        ctx._pending_handover_reason = "mind_switch"
     return f"OK: switching to {', '.join(changes)} on next round." + (f" {effort_note}" if effort_note else "")
 
 
@@ -1044,19 +1363,42 @@ def _effort_switch(ctx: ToolContext, requested: str) -> tuple[str, str]:
                 "delegated — schedule_subagent(effort=…).")
 
 
+def _confirmed_handoff(ctx: ToolContext | None, work: str) -> bool:
+    from ouroboros.tools.control_routing import ISSUER_OWNER_TURN, _routing_issuer
+
+    return (work in getattr(ctx, "_confirmed_reply_works", ())
+            and _routing_issuer(ctx)["kind"] == ISSUER_OWNER_TURN)
+
+
+def _spoke_live_to_my_human(ctx: ToolContext | None) -> bool:
+    """A root with no place binding whose live text message of this run reached a conversation its human reads:
+    the reply mark (``owner_delivery._retain_dialogue``), set only for a live ``send_message`` frame that lands there
+    by the supervisor's rule (``lands_with_my_human``; zero included, reset per turn). A text stored in the hidden
+    task record, whose reader is the caller, sets no mark. A place-bound root keeps its own case (a turn answering its
+    place) and the base's behaviour otherwise."""
+    from ouroboros.dialogue_provenance import presence_caller_binding
+    from ouroboros.task_results import resolve_ctx_lineage
+
+    return (getattr(ctx, "_owner_reply_revision", None) is not None and resolve_ctx_lineage(ctx)["is_root_task"]
+            and presence_caller_binding(ctx) is None)
+
+
 def _finish_task(ctx: ToolContext, action: str, answer: str | None = None,
                  answer_sha256: str | None = None, rationale: str = "",
                  acceptance_subject: dict | None = None, pending_review: str | None = None,
                  silent: bool = False, swarm_comparison: str | None = None, summary: str = "",
-                 fold_read: bool = False) -> str:
-    """Stage an author act; a self-started run (an own-clock or focused wake, a schedule-born root
-    without a Presence binding) may choose silence and may leave a gist for its human.
-    A task that answers its own retained place conversation (its reply carrier: a promoted or
-    scheduled place root) may choose silence too; inherited binding authority alone names no speaker."""
+                 fold_read: bool = False, about_work: str = "") -> str:
+    """Stage an author act; a finish that owes no one words may choose silence: a self-started run (an
+    own-clock or focused wake, a schedule-born root without a Presence binding), which may leave a gist
+    for its human, a task that answers its place conversation or a program's note, a letter's own root, whose
+    final is otherwise offered to the linked Ouroboros that wrote it, or a root with no place binding whose
+    live text message of this run already reached a conversation its human reads, not the hidden task record
+    (``_spoke_live_to_my_human``), and whose contract owes no answer; inherited binding authority alone names
+    no speaker."""
     request, error = completion_request(ctx, {
         "action": action, "answer": answer, "answer_sha256": answer_sha256, "rationale": rationale,
         "acceptance_subject": acceptance_subject, "pending_review": pending_review, "silent": silent,
-        "swarm_comparison": swarm_comparison, "summary": summary, "fold_read": fold_read,
+        "swarm_comparison": swarm_comparison, "summary": summary, "fold_read": fold_read, "about_work": about_work,
     })
     if error:
         return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR",
@@ -1072,7 +1414,7 @@ def completion_request(ctx: ToolContext | None, arguments: object) -> tuple[dict
     resolution is pure"). The argument names are the handler's own signature."""
     from ouroboros.consciousness_authority import is_focus_wake, is_own_clock_wake
     from ouroboros.dialogue_provenance import presence_caller_binding
-    from ouroboros.place_reply import reply_carrier
+    from ouroboros.place_reply import carrier_now
     from ouroboros.task_results import resolve_ctx_lineage
 
     if not isinstance(arguments, dict) or "action" not in arguments or set(arguments) - _FINISH_TASK_ARGUMENTS:
@@ -1105,10 +1447,29 @@ def completion_request(ctx: ToolContext | None, arguments: object) -> tuple[dict
     # the fold it would stand for goes with it.
     ignored = ([*(["summary"] if summary else []), *(["fold_read"] if fold_read else [])]
                if summary and not (self_started or resolve_ctx_lineage(ctx)["is_root_task"]) else [])
-    if silent and not self_started and not reply_carrier(metadata):
-        return None, ("silent is available only on a self-started run: "
-                      "a consciousness wake's own turn, or a schedule-born root without a Presence binding; "
-                      "silent also on a task answering its own place conversation")
+    from ouroboros.peer_letters import is_letter_root
+
+    # A retained legacy binding resolves too; a letter's own root may keep its final from its sender (peer_letters).
+    if silent and not (self_started or carrier_now(ctx, metadata) or getattr(ctx, "_admission_author", None)
+                       or is_letter_root(metadata, str(getattr(ctx, "task_id", "") or ""))):
+        if not _spoke_live_to_my_human(ctx):
+            return None, ("silent needs a finish that owes no one words: a self-started run (a consciousness wake's "
+                          "own turn, or a schedule-born root without a Presence binding), a task answering its own place "
+                          "conversation, a program's note or the root of a letter from a linked Ouroboros, or a root "
+                          "without a place binding after its live text message of this run reached a conversation its "
+                          "human reads (send_user_message, accepted live, not queued; the hidden task record does not "
+                          "count)")
+        from ouroboros.contracts.task_contract import answer_protocol_active, review_answer_required
+
+        if review_answer_required(ctx) or answer_protocol_active(ctx):
+            return None, ("answer_owed_to_contract: this task's contract requires its final answer (a review of the "
+                          "answer or an answer protocol), so it finishes visibly: give the answer in finish_task")
+    work = arguments.get("about_work")
+    if work is not None and not isinstance(work, str):
+        return None, "about_work must name a confirmed task"
+    work = (work or "").strip()
+    if work and (action != "finish" or silent or not _confirmed_handoff(ctx, work)):
+        return None, "about_work requires a visible finish and an exact task this owner turn confirmed starting or telling"
     if silent and answer is None and not selector:
         answer = ""  # silence needs no words; complete bytes given anyway stay an internal result
     return checked_completion_request(ctx, {
@@ -1117,7 +1478,18 @@ def completion_request(ctx: ToolContext | None, arguments: object) -> tuple[dict
         "pending_review": arguments.get("pending_review"), "wake_silent": bool(silent) or None,
         "wake_summary": (not ignored and summary) or None, "fold_read": True if fold_read and not ignored else None,
         "swarm_comparison": arguments.get("swarm_comparison"), "ignored": ignored or None,
+        "about_work_task_id": work or None,
     }, allow_empty=bool(silent))
+
+
+def staged_request_identity(ctx: ToolContext | None, tool: object, arguments: object) -> tuple:
+    """What staging compares (``_stage_checked_completion``), read for one recorded completion call.
+
+    A ``finish_task`` call is the normalized request it stages, so two spellings of one choice (an omitted or an
+    empty unused field, a named default) are one identity, as they were to the staging that admitted both. Another
+    command, or arguments this contract refuses, has no reader here: it is identical only to the same call."""
+    request = completion_request(ctx, arguments)[0] if tool == "finish_task" else None
+    return (tool, None, arguments) if request is None else (tool, request, None)
 
 
 def stage_completion_request(ctx: ToolContext, request: dict, *, source: str = "finish_task",

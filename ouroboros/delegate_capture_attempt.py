@@ -41,6 +41,7 @@ def failure_retry(exc):
 
 
 def output_owed(entry):
+    """The final output still owes work. Earlier-answer debt lives in the published output itself."""
     return (not entry.output_source or not entry.output_complete
             or entry.output_terminal_sha != entry.terminal_source.get("sha256"))
 
@@ -91,13 +92,18 @@ def collection_due(entry, *, generation=GENERATION, recapture=False):
             or (attempt.get("retry") == "transient" and attempt.get("generation") != generation))
 
 
-def record_attempt(root, entry, *, generation=GENERATION, retry="", errors=(), output=None):
+def record_attempt(root, entry, *, generation=GENERATION, retry="", errors=(), output=None, fact_snapshot=None):
     from ouroboros import delegate_custody as custody
 
     outcome = {"inputs": inputs(entry), "generation": generation, "retry": retry, "errors": list(errors)}
     output = entry.collection_attempt.get("output") if output is None else output
     if output:
         outcome["output"] = output
+    # An unrelated follow-up capture can update this receipt without discarding the snapshot of the same observation.
+    for snapshot in (fact_snapshot, entry.collection_attempt.get("fact_snapshot")):
+        if isinstance(snapshot, dict) and snapshot.get("terminal_sha") == outcome["inputs"]["terminal_sha"]:
+            outcome["fact_snapshot"] = snapshot
+            break
     if entry.collection_attempt == outcome:
         return True
     return custody.emit(root, custody.COLLECTION_ATTEMPTED,

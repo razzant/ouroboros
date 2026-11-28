@@ -194,7 +194,7 @@ _REPLACE_RETRY_MAX_DELAY_SEC = 0.1
 
 def replace_atomic(
     src: pathlib.Path | str, dst: pathlib.Path | str, *,
-    precondition: Callable[[], bool] | None = None,
+    precondition: Callable[[], bool] | None = None, publication=None,
 ) -> bool:
     """``os.replace`` with a bounded retry on Windows sharing violations.
 
@@ -214,7 +214,10 @@ def replace_atomic(
         if precondition is not None and not precondition():
             return False
         try:
-            os.replace(src, dst)
+            if publication is None:
+                os.replace(src, dst)
+            else:
+                publication(os.replace, src, dst)  # a refused rename sleeps outside the tree's handoff
             return True
         except PermissionError:
             if attempt == _REPLACE_RETRY_ATTEMPTS - 1:
@@ -241,7 +244,8 @@ def read_text_across_replace(path: pathlib.Path | str, *, encoding: str = "utf-8
             delay = min(delay * 2, _REPLACE_RETRY_MAX_DELAY_SEC)
 
 
-def _atomic_overwrite(path: pathlib.Path, write_temp: Callable[[pathlib.Path], None]) -> None:
+def _atomic_overwrite(path: pathlib.Path, write_temp: Callable[[pathlib.Path], None], *,
+                      publication=None, attest: bool = False) -> Optional[os.stat_result]:
     """Run ``write_temp`` against a sibling file, then atomically replace ``path``.
 
     A crash (SIGKILL / power loss) between the temp create and the replace leaves the
@@ -259,9 +263,7 @@ def _atomic_overwrite(path: pathlib.Path, write_temp: Callable[[pathlib.Path], N
     THROUGH a symlink could escape the caller's allowed root — so the write always lands
     inside ``path``'s directory rather than wherever a link points.
 
-    Being that SSOT is also why the pytest live-data guard sits here rather than on each
-    writer: every full-file overwrite in the tree replaces through this seam, so the next
-    writer added is guarded by construction instead of by remembering (RES-14b)."""
+    The pytest live-data guard here covers every caller (RES-14b)."""
     path = pathlib.Path(path)
     assert_test_data_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -276,7 +278,12 @@ def _atomic_overwrite(path: pathlib.Path, write_temp: Callable[[pathlib.Path], N
         if existing_mode is not None:
             with contextlib.suppress(OSError):
                 os.chmod(tmp, existing_mode)
-        replace_atomic(tmp, path)
+        staged = None
+        if attest:
+            with contextlib.suppress(OSError):
+                staged = tmp.lstat()
+        replace_atomic(tmp, path, **({"publication": publication} if publication else {}))
+        return staged
     except Exception:
         with contextlib.suppress(OSError):
             tmp.unlink()
@@ -300,12 +307,14 @@ def _write_fd_fully(fd: int, data: bytes, target: pathlib.Path) -> None:
         view = view[written:]
 
 
-def write_bytes_atomic(path: pathlib.Path, content: bytes, *, fsync: bool = False) -> None:
+def write_bytes_atomic(path: pathlib.Path, content: bytes, *, fsync: bool = False,
+                       attest: bool = False) -> Optional[os.stat_result]:
     """Atomically overwrite ``path`` with exact bytes.
 
     A crash leaves the complete old or new file; ``fsync`` is opt-in, so power-loss
     durability is not promised, and appends are a separate non-atomic contract.
-    Byte-exact: no newline translation on any platform.
+    No newline translation. With `attest`, return the staging stat if available.
+    Device, inode, size and mtime survive publication; rename can change ctime.
     """
 
     def _write(tmp: pathlib.Path) -> None:
@@ -320,7 +329,39 @@ def write_bytes_atomic(path: pathlib.Path, content: bytes, *, fsync: bool = Fals
         finally:
             os.close(fd)
 
-    _atomic_overwrite(path, _write)
+    return _atomic_overwrite(path, _write, attest=attest)
+
+
+def write_owner_only_bytes(path: pathlib.Path, content: bytes, *, landing: str = "") -> None:
+    """Atomically and durably replace ``path`` with exact bytes only the current user may read or write.
+
+    The sibling temporary is created exclusively at 0600, and on Windows its DACL is protected to its
+    owner (``platform_layer.restrict_to_owner``), before any byte lands: no window shows the content
+    under a wider mode, and an existing file's mode is never carried over (unlike ``write_bytes_atomic``).
+    ``landing`` names that temporary ``.<name>.tmp.<landing>`` for a caller that must find exactly it after a
+    stop between its creation and the replace (``peer_links``); without it the name is unique per call."""
+    from ouroboros import platform_layer
+    path = pathlib.Path(path)
+    assert_test_data_path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if landing and not all(ch.isalnum() or ch in "-_" for ch in landing):
+        raise ValueError("landing must be letters, digits, '-' or '_'")
+    tmp = path.with_name(f".{path.name}.tmp.{landing}" if landing else
+                         f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    try:
+        try:
+            if platform_layer.IS_WINDOWS:
+                platform_layer.restrict_to_owner(str(tmp))
+            _write_fd_fully(fd, content, tmp)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        replace_atomic(tmp, path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
 
 
 # What fsync of a folder's descriptor may answer where the filesystem cannot sync a folder at all (some
@@ -354,9 +395,33 @@ def write_text_atomic(path: pathlib.Path, content: str, *, fsync: bool = False) 
     write_bytes_atomic(pathlib.Path(path), content.encode("utf-8"), fsync=fsync)
 
 
+_POSIX_SURROGATE_RE = _re.compile(r"[\udc80-\udcff]")
+
+
+def json_dumps_utf8(value: Any, **kwargs: Any) -> str:
+    """Keep POSIX name bytes in structured JSON, not in its UTF-8 carrier.
+
+    Escape after serialization so a literal backslash sequence remains distinct.
+    Leave valid Unicode and the encoder's formatting intact. Other lone surrogates
+    still fail at a strict UTF-8 boundary; this is not a prose encoder.
+    """
+    text = json.dumps(value, **kwargs)
+    return text if text.isascii() else _POSIX_SURROGATE_RE.sub(lambda match: f"\\u{ord(match[0]):04x}", text)
+
+
+def path_for_prose(path: str) -> str:
+    """Use an exact JSON string literal for POSIX byte names in UTF-8 prose.
+
+    Reserve the opening quote for that literal, so a real name cannot mimic it.
+    Ordinary paths keep their spelling; filesystem lookups use the original value.
+    """
+    return json_dumps_utf8(path, ensure_ascii=False) if path.startswith('"') or _POSIX_SURROGATE_RE.search(path) else path
+
+
 def machine_json(payload: Any) -> str:
-    """The one compact text of machine JSON state (files and the current store's task bodies)."""
-    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    """The one compact text of machine JSON: state files, the current store's task bodies and every row
+    ``append_jsonl`` writes (a row keeps each value; only the separators' spaces are not written)."""
+    return json_dumps_utf8(payload, ensure_ascii=False, separators=(",", ":"))
 
 
 def atomic_write_json(path: pathlib.Path, payload: Any, *, trailing_newline: bool = False,
@@ -393,10 +458,16 @@ _JSON_SNAPSHOTS: Dict[str, tuple] = {}
 _RACY_NS = 2_000_000_000
 
 
+def change_stamp_ns(st: Any, *, windows: bool = os.name == "nt") -> int:
+    """``st_ctime_ns`` as every stat call reports it. On Windows CPython 3.12+ ``os.fstat`` gives the
+    change time there and ``os.stat``/``lstat``/``scandir`` the creation time (``st_birthtime_ns``)."""
+    return getattr(st, "st_birthtime_ns", st.st_ctime_ns) if windows else st.st_ctime_ns
+
+
 def file_identity(st: Any) -> tuple:
     """What every write changes: a rename-replace is a new inode, an in-place write a new change
-    time (``st_ctime_ns``, which no ``utime`` sets back on POSIX; Windows reports creation time)."""
-    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    time (which no ``utime`` sets back on POSIX; Windows reports creation time)."""
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, change_stamp_ns(st))
 
 
 def json_snapshot(path: pathlib.Path, *, strict: bool = False) -> Optional[Dict[str, Any]]:
@@ -472,6 +543,7 @@ def update_json_locked(
     strict_existing_dict: bool = False,
     reject_existing_empty_dict: bool = False,
     after_write: Any = None,
+    publication: Any = None,
 ) -> Dict[str, Any]:
     """Locked read-modify-write of a durable JSON dict file.
 
@@ -507,7 +579,12 @@ def update_json_locked(
         updated = mutator(current)
         if updated is None:
             return current
-        atomic_write_json(path, updated)
+        if publication is None:
+            atomic_write_json(path, updated)
+        else:
+            # The full payload and the writer lock are ready before ordering the one public rename.
+            data = machine_json(updated).encode("utf-8")
+            _atomic_overwrite(path, lambda tmp: tmp.write_bytes(data), publication=publication)
         if after_write is not None:
             after_write(updated)  # still under the writer lock; a crash leaves extra debt
         return updated
@@ -581,8 +658,7 @@ def append_jsonl(
         raise TypeError(f"append_jsonl: path must be pathlib.Path, got {type(path).__name__}")
     assert_test_data_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    line = json.dumps(obj, ensure_ascii=False)
-    data = (line + "\n").encode("utf-8")
+    data = (machine_json(obj) + "\n").encode("utf-8")
 
     write_retries = 3
     retry_sleep_base_sec = 0.01
@@ -1322,7 +1398,20 @@ def sanitize_task_for_event(
 
         return sanitized
     except Exception:
-        return task
+        return dict(task) if isinstance(task, dict) else task  # a copy: the start record rebinds fields of the task
+
+
+def count_routing_lists(event_task: Dict[str, Any]) -> Dict[str, Any]:
+    """The event copy of a task whose start record already holds its routing lists whole (``agent``): each list
+    of a decision turn's routing facts (``server_routing_context._decision_turn_metadata``: Main's manifest, a
+    Project room's manifest, this chat's live roots) becomes its length ``<name>_len``; every other fact stays."""
+    metadata = event_task.get("metadata") if isinstance(event_task, dict) else None
+    counted = {}
+    for key in ("main_routing_manifest", "project_routing_manifest", "current_chat"):
+        if isinstance(metadata, dict) and isinstance(metadata.get(key), dict):
+            counted[key] = {(f"{name}_len" if isinstance(value, list) else name):
+                            (len(value) if isinstance(value, list) else value) for name, value in metadata[key].items()}
+    return {**event_task, "metadata": {**metadata, **counted}} if counted else event_task
 
 
 _SECRET_KEYS = frozenset([
@@ -1344,6 +1433,7 @@ _SECRET_PATTERNS = _re.compile(
     r'|gsk_[A-Za-z0-9]{30,}'      # Groq API key
     r'|sk-[A-Za-z0-9]{40,}'       # OpenAI API key
     r'|(?:(?<=bot)|\b)[0-9]{8,}:[A-Za-z0-9_\-]{20,}\b'  # Telegram bot token (digits:secret; matches the /bot<id>:<secret>/ URL form — no \b exists between 'bot' and a digit)
+    r'|' + (OUROBOROS_INVITE_PATTERN := r'\bouroboros-invite:[12]:[A-Za-z0-9_\-]{16,}')  # shared with secret_masking
 )
 _SECRET_URL_CREDENTIAL_RE = _re.compile(
     r'(?i)\b(?:postgres|postgresql|mysql|mariadb|mongodb(?:\+srv)?|redis)://[^/\s:@]+:[^/\s@]+@'
@@ -1373,6 +1463,8 @@ CREDENTIAL_HEADER_NAMES = frozenset({
     "anthropic-api-key",
     "openai-api-key",
     "cookie",
+    "x-ouroboros-link",  # a linked Ouroboros's key, ``<link_id>.<secret>`` (peer_links)
+    "x-ouroboros-invite",  # a one-time invitation token (peer_links)
 })
 
 
@@ -1387,23 +1479,45 @@ def is_credential_header_name(key: Any) -> bool:
     return normalized in CREDENTIAL_HEADER_NAMES or is_secret_key_name(normalized)
 
 
-def sanitize_tool_result_for_log(result: str) -> str:
-    """Redact potential secrets before a public or durable projection."""
-    if not isinstance(result, str) or len(result) < 20:
+def sanitize_tool_result_for_log(result: str, *, walk=None, strict: bool = False) -> str:
+    """Redact potential secrets before a public or durable projection. ``walk`` — an internal
+    ``secret_masking.MaskWalk`` — keeps the selected Settings values' occurrences in view while these same rules and the
+    same projection run; None is the established behaviour, byte for byte.
+
+    ``strict`` is the durable diagnostic caller's own choice, not a mode of the rules: a projection that errors or does
+    not answer with a text raises ``secret_masking.MaskingFailed`` (which carries a fixed sentence, never the text or
+    its cause) instead of returning what the last completed step produced, and the short-text cutoff below does not
+    apply — a mask that cannot complete withholds rather than passes anything on. With no ``walk`` and no failure this
+    is the same rule sequence, byte for byte."""
+    if not isinstance(result, str):
+        if strict:
+            from ouroboros.secret_masking import MaskingFailed
+
+            raise MaskingFailed("the conventional redactor was handed a non-text")
         return result
-    redacted = _SECRET_PATTERNS.sub("***REDACTED***", result)
-    redacted = _SECRET_URL_CREDENTIAL_RE.sub(
-        lambda match: match.group(0).split("://", 1)[0] + "://***REDACTED***@",
-        redacted,
-    )
+    if not strict and len(result) < 20:
+        return result
+    from ouroboros.secret_masking import MaskingFailed
+
+    replace = walk.substitute if walk is not None else (lambda pattern, repl, text: pattern.sub(repl, text))
+    redacted = replace(_SECRET_PATTERNS, "***REDACTED***", result)
+    redacted = replace(_SECRET_URL_CREDENTIAL_RE,
+                       lambda match: match.group(0).split("://", 1)[0] + "://***REDACTED***@", redacted)
     try:
         from ouroboros.observability import redact_projection
 
-        projected = redact_projection(redacted).value
+        projected = redact_projection(redacted, walk=walk).value
+    except MaskingFailed:
+        raise  # a walk's refusal is never a licence to show or store the text it could not mask
+    except Exception:
+        if walk is not None or strict:
+            raise MaskingFailed("the conventional redactor did not complete") from None
+        log.debug("Failed to run observability redactor for tool result", exc_info=True)
+    else:
         if isinstance(projected, str):
             return projected
-    except Exception:
-        log.debug("Failed to run observability redactor for tool result", exc_info=True)
+        if strict:
+            raise MaskingFailed("the conventional redactor did not answer with a text")
     return redacted
 
 

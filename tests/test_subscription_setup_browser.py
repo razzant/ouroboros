@@ -18,9 +18,74 @@ from tests.test_onboarding_complete_endpoint import (
 )
 from tests.ui_chat_viewport_smoke import wait_drawer_closed
 from tests.ui_console_errors import PageErrors
+from tests._wizard_walk import past_quick_steps, rail_shows_its_steps, step_order, walk
 
 pytestmark = [pytest.mark.ui_browser]
 WEB = Path(__file__).resolve().parents[1] / "web"
+# What ouroboros.server_web stamps on the core's builtin index: the proven data profile's saved-preview scope
+# (web/modules/chat_preview.js). These synthetic documents stand in for that page, so they name the same fact
+# before the app's scripts run; a document without it is no profile proof and opens on the canonical history.
+PREVIEW_SCOPE = "0123456789abcdef"
+PREVIEW_META = f'<meta name="ouroboros-chat-preview-scope" content="{PREVIEW_SCOPE}">'
+# The serving socket's first frame (ouroboros/gateway/ws.py `_register`): it proves the same profile. A page whose
+# document names a scope drops every frame until this proof arrives (web/modules/ws.js), and reads only history pages
+# that carry the same `profile_scope` (web/modules/api_client.js `chatHistory`).
+PROFILE_FRAME = json.dumps({"type": "connection_profile", "profile_scope": PREVIEW_SCOPE})
+
+
+def passive_status(status):
+    """The host's `GET /api/claudexor/status?view=quota` envelope (gateway/claudexor_passive.py) for a full answer."""
+    reads = status.get("reads") or {}
+    accounts, quota = reads.get("accounts", "ok"), reads.get("quota", "ok")
+    body = {"view": "quota", "profiles": status.get("profiles") or {}, "quota": status.get("quota") or [],
+            "quota_absences": status.get("quota_absences") or [], "unified_accounts": accounts == "ok",
+            "reads": {"catalog": "not_read", "accounts": accounts, "quota": quota},
+            "read_errors": {facet: {"code": (status.get("facets") or {}).get(facet, {}).get("error")}
+                            for facet in ("accounts", "quota") if reads.get(facet, "ok") != "ok"
+                            and (status.get("facets") or {}).get(facet, {}).get("error")},
+            "timings_ms": {}}
+    body.update({key: status[key] for key in ("resources", "availability_scope") if key in status})
+    return body
+
+
+def status_answer(route, status):
+    """Fulfill a Claudexor status route like the host: full, or the passive `?view=quota` envelope."""
+    passive = parse_qs(urlparse(route.request.url).query).get("view") == ["quota"]
+    route.fulfill(json=passive_status(status) if passive else status)
+
+
+def scoped_catalog_answer(url, catalog, harnesses):
+    """Serve the models and account evidence belonging to the requested source."""
+    query = parse_qs(urlparse(url).query)
+    pin = query.get("credential_profile_id", [""])[0]
+    if query.get("view") == ["sources"]:
+        return {"items": [], "errors": [], "model_sources": catalog.get("model_sources", [])}
+    if harness := query.get("harness_id"):
+        source = next((row for row in harnesses if row["id"] == harness[0]), {"id": harness[0], "models": []})
+        native = copy.deepcopy(source)
+        if pin:
+            native["models"] = [item for item in native.get("models", []) if item.get("credential_profile_id") == pin]
+            if native.get("model_catalog"):
+                native["model_catalog"]["accounts"] = [a for a in native["model_catalog"]["accounts"] if a["credentialProfileId"] == pin]
+                native["model_catalog"]["partial"] = any(a.get("catalog") is None for a in native["model_catalog"]["accounts"])
+        return {"items": [], "model_sources": [], "errors": [], "session_catalog": native, "partial": bool(native.get("model_catalog", {}).get("partial"))}
+    if source := query.get("source_id"):
+        source_id = source[0]
+        accounts = [{**env, "accounts": [a for a in env["accounts"] if not pin or a.get("credentialProfileId") == pin]}
+                    for env in catalog.get("account_catalogs", []) if env["source"] == source_id]
+        if pin:
+            for env in accounts:
+                env["partial"] = any(a.get("catalog") is None for a in env["accounts"])
+        return {**catalog, "model_sources": [s for s in catalog.get("model_sources", []) if s["id"] == source_id],
+                "items": [item for item in catalog.get("items", [])
+                          if (item.get("source_id") == source_id or item.get("value", "").startswith(f"claudexor::{source_id}="))
+                          and (not pin or item.get("credential_profile_id") == pin)],
+                "account_catalogs": accounts, "partial": any(env.get("partial") for env in accounts),
+                "errors": [error for error in catalog.get("errors", []) if not pin or error.get("credential_profile_id", pin) == pin]}
+    if provider := query.get("provider_id"):
+        return {**catalog, "model_sources": [], "account_catalogs": [], "items": [item for item in catalog.get("items", [])
+                if item.get("value", "").startswith(provider[0] + "::") or provider == ["openrouter"] and "::" not in item.get("value", "")]}
+    return catalog
 
 
 @pytest.fixture
@@ -44,7 +109,13 @@ def subscription_ui():
         "OUROBOROS_SUBAGENTS": fixture["preview"]["available_subagents"],
         "OUROBOROS_RUNTIME_MODE": "advanced",
         "OUROBOROS_CONTEXT_MODE": "max",
-        "_meta": {"setup_contract": bootstrap["contract"]},
+        # Main's binding as the real document carries it (defaults for the keys the preview leaves out), each with
+        # the token a write of Main stands on: a Main write is refused without all four (model_roles.js, model_catalog_store.js).
+        "USE_LOCAL_MAIN": False,
+        "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {},
+        "_meta": {"setup_contract": bootstrap["contract"],
+                  "tokens": {key: f"fixture-{key.lower()}" for key in (
+                      "OUROBOROS_MODEL", "USE_LOCAL_MAIN", "OUROBOROS_MODEL_ACCOUNTS", "OUROBOROS_MODEL_PROCESSING_PREFERENCES")}},
     }
 
     class Handler(SimpleHTTPRequestHandler):
@@ -87,6 +158,14 @@ def subscription_ui():
                 self.end_headers()
                 self.wfile.write(response.content)
                 return
+            if self.path.split("?", 1)[0] in ("/", "/index.html"):
+                document = (WEB / "index.html").read_text(encoding="utf-8").replace(
+                    "<head>", "<head>" + PREVIEW_META, 1)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(document.encode())
+                return
             # The wizard loads the core's builtin tree from /onboarding/static, the SPA from /static.
             self.path = self.path.removeprefix("/onboarding").removeprefix("/static")
             super().do_GET()
@@ -96,7 +175,8 @@ def subscription_ui():
         path = urlparse(request.url).path
         reads.append(request.url)
         body = {}
-        if request.method == "POST":
+        draft_catalog = path == "/api/onboarding/model-catalog"  # the wizard's catalog read: a POST answered below, as a GET's
+        if request.method == "POST" and not draft_catalog:
             payload = request.post_data_json or {}
             posts.append((path, payload))
             if path == "/api/onboarding/subagents/preview":
@@ -151,8 +231,12 @@ def subscription_ui():
                 # options, the Agents roster), in the gateway's owner transaction.
                 settings.update(payload.get("settings") or {})
                 body = {"ok": True}
+        elif path == "/api/claudexor/maintenance/harnesses":
+            body = {"harnesses": []}  # the running engine's answer with no program of its own; a test serves its rows
         elif path == "/api/claudexor/status":
             body = fixture["status"]
+            if parse_qs(urlparse(request.url).query).get("view") == ["quota"]:
+                body = passive_status(body)
         elif path == "/api/settings":
             query = parse_qs(urlparse(request.url).query)
             if query.get("response_limit_preview") == ["1"] and backend.get("response_preview"):
@@ -169,23 +253,35 @@ def subscription_ui():
         elif path == "/api/review-pool":
             body = backend.get("review_pool", {"pool": [], "excluded": [], "last_executions": {},
                                                "row_costs": {}, "config_error": "", "migration": None})
-        elif path == "/api/model-catalog":
-            body = copy.deepcopy(backend.get("catalog_response", fixture["catalog"]))
+        elif path == "/api/model-catalog" or draft_catalog:
+            # The wizard reads the catalog of its draft's access (POST); Settings reads the saved one (GET). A fresh
+            # install has no engine rows before an account is connected, so a draft with none lists none of the
+            # fixture's subscription models (a provisioned engine would still answer its rows).
+            unconnected = draft_catalog and not fixture["status"]["profiles"]["profiles"]
+            body = copy.deepcopy(backend.get("catalog_response", {"items": [], "model_sources": [], "errors": []}
+                                             if unconnected else fixture["catalog"]))
             if backend.get("catalog_status"):
                 route.fulfill(status=backend["catalog_status"], content_type="application/json", body=json.dumps(body))
                 return
-            profile = parse_qs(urlparse(request.url).query).get("credential_profile_id", [""])[0]
-            if profile == "work":
-                body["items"][0].update(credential_profile_id="work", max_context_window=500000)
+            body = scoped_catalog_answer(request.url, body, fixture["status"]["harnesses"])
         elif path == "/api/onboarding":
             route.fulfill(status=204)
             return
+        elif path == "/api/ui/i18n":
+            # The normal fresh-install envelope (gateway/ui_i18n.py::memory_payload), not the default {}.
+            body = {"language": "", "chosen": False, "english": True, "revision": 0, "profile": None,
+                    "plural_select": None, "plural_categories": None, "entries": {}, "languages": [],
+                    "stats": {"entries": 0, "generated": 0, "owner": 0, "imported": 0,
+                              "stale": None, "pending": 0, "refused": 0}, "updated_at": "", "memory_error": "",
+                    "generator": {"state": "idle", "error": "", "updated_at": "", "applied": 0, "language": "", "in_flight": 0}}
         elif path == "/api/state":
             body = {"supervisor_ready": True, "active_chat_activities": [], "projects": []}
         elif path == "/api/projects":
             body = {"projects": []}
         elif path == "/api/chat/history":
-            body = {"messages": [], "progress": []}
+            # A whole, empty room: the newest page with nothing older (web/modules/chat_history.js `land`).
+            body = {"profile_scope": PREVIEW_SCOPE, "messages": [], "progress": [], "has_more": False,
+                    "page_cursor": "recent"}
         elif path == "/api/health":
             body = {"ok": True, "version": "fixture"}
         route.fulfill(content_type="application/json", body=json.dumps(body))
@@ -298,13 +394,16 @@ def test_codex_quick_setup_computes_skipped_steps_and_finishes_once(subscription
     page = ui["page"]
     page.goto(ui["url"] + "/onboarding")
     page.wait_for_selector('#quick-start-btn:not([hidden])')
-    assert page.locator('.wizard-step').count() == 5
+    assert rail_shows_its_steps(page)
     capture(page, "accounts-connected")
     page.click('#quick-start-btn')
+    past_quick_steps(page)  # Review & start passes Consciousness and Skills where offered, then Summary
     page.wait_for_selector('.summary-card')
     assert "gpt-test" in page.locator('.summary-card').inner_text()
+    page.locator('[data-summary-assignments] > summary').press('Enter')
     reviewers = page.locator('.summary-kv').filter(has=page.get_by_text('Reviewers', exact=True))
     assert "codex=gpt-test" in reviewers.inner_text()
+    page.get_by_text('English, the source text; no language chosen yet.', exact=True).wait_for()
     capture(page, "summary-quick")
     page.click('#next-btn')
     page.wait_for_url(ui["url"] + "/")
@@ -327,13 +426,114 @@ def test_codex_quick_setup_computes_skipped_steps_and_finishes_once(subscription
     assert onboarding.calls['supervisor'] == 1
 
 
+@pytest.mark.parametrize("source, filename, expected_source, artifact", [
+    (r"W:\fixture\direct.gguf", "quant/previous.gguf", r"W:\fixture\direct.gguf", "direct.gguf"),
+    ("fixture-labs/Local-GGUF", "quant/repository.gguf", "fixture-labs/Local-GGUF / quant/repository.gguf", "repository.gguf"),
+], ids=["direct-Windows-file", "repository-file"])
+def test_summary_local_artifact_and_late_review_pool_preserve_the_draft(subscription_ui, source, filename, expected_source, artifact):
+    from playwright.sync_api import expect
+
+    ui = subscription_ui
+    page = ui["page"]
+    legacy = "https://legacy.example.invalid/v1"
+    ui["bootstrap"]["initialState"].update(
+        localSource=source, localFilename=filename, localRoutingMode="all", legacyCompatibleBaseUrl=legacy,
+        openaiKey=ui["bootstrap"]["secretPlaceholder"], compatibleBaseUrl="https://dedicated.example.invalid/v1",
+    )
+    page.route("**/*", lambda route: route.fallback() if route.request.url.startswith(ui["url"] + "/") else route.abort())
+    page.goto(ui["url"] + "/onboarding")
+    page.wait_for_selector("#quick-start-btn:not([hidden])")
+    walk(page, "accounts", "budget")
+    preview_path = "**/api/onboarding/subagents/preview"
+    held = []
+    page.route(preview_path, lambda route: held.append(route))
+    with page.expect_request(preview_path):
+        page.click("#next-btn")
+    page.wait_for_selector(".summary-card")
+    summary = page.locator(".summary-card")
+
+    def row(label):
+        return summary.locator(".summary-kv").filter(has=page.get_by_text(label, exact=True)).locator("span")
+
+    expect(row("Local source")).to_have_text(expected_source)
+    expect(row("Main model")).to_have_text(f"Local · {artifact}")
+    assert row("OpenAI").inner_text().startswith(f"configured for the legacy address {legacy}")
+    assert "dedicated.example" not in row("OpenAI").inner_text()
+    details = summary.locator("[data-summary-assignments]")
+    caption = details.locator(":scope > summary")
+    warning = page.locator("[data-review-pool-warning]")
+    expect(warning).to_be_hidden()
+    assert not details.evaluate("node => node.open")
+    page.locator("#ui-language-select").select_option("__other__")
+    language = page.locator("#ui-language-other")
+    language.fill("pt-BR")
+    language.press("Home")
+    original = language.element_handle()
+    caret = language.evaluate("node => node.selectionStart")
+
+    def preview(*, packet, target):
+        reply = copy.deepcopy(ui["fixture"]["preview"])
+        reply["available_subagents"] = {"enabled": True, "items": [{
+            "subagent_id": "fixture-reviewer", "review_eligible": True, "delivery": "packet" if packet else "native",
+            "route": {"kind": "api_model", "target_id": target}, "recommended_use": "Fixture review.",
+        }]}
+        assert held
+        for route in held:
+            route.fulfill(json=reply)
+        held.clear()
+
+    preview(packet=True, target="openai::fixture-packet")
+    expect(warning).to_be_visible()
+    expect(warning).to_contain_text("Every reviewer is a Packet row")
+    assert details.evaluate("node => node.open")
+    assert original.evaluate("node => node === document.activeElement && node.isConnected")
+    assert language.input_value() == "pt-BR" and language.evaluate("node => node.selectionStart") == caret
+    expect(row("Safety Supervisor")).to_contain_text(f"Uses Light · Local · {artifact}")
+    expect(row("Vision")).to_contain_text(f"Uses Main · Local · {artifact}")
+    capture(page, f"summary-{artifact}-warning")
+
+    # New ordinary status evidence asks for another preview while Summary remains mounted.
+    def new_status(label):
+        harness = ui["fixture"]["status"]["harnesses"][0]
+        harness["models_error"] = label
+        with page.expect_request(preview_path):
+            page.evaluate("async () => (await import('/onboarding/static/modules/claudexor_status_store.js')).claudexorStatus.refresh()")
+
+    caption.press("Enter")
+    assert not details.evaluate("node => node.open")
+    new_status("Fixture catalog changed")
+    preview(packet=True, target="openai::fixture-fresh-packet")
+    expect(row("Reviewers")).to_contain_text("fixture-fresh-packet", use_inner_text=False)
+    assert not details.evaluate("node => node.open")
+    expect(caption).to_be_focused()
+    caption.press("Enter")
+    assert details.evaluate("node => node.open")
+    new_status("")
+    preview(packet=False, target="openai::fixture-reader")
+    expect(warning).to_be_hidden()
+    expect(row("Reviewers")).to_contain_text("fixture-reader")
+    assert details.evaluate("node => node.open")
+    expect(caption).to_be_focused()
+    capture(page, f"summary-{artifact}-fresh-pool")
+
+    language.press("Enter")  # Stage, do not save yet.
+    assert not any(path == "/api/ui/i18n/language" for path, _ in ui["posts"])
+    page.locator("#next-btn").press("Enter")
+    page.wait_for_url(ui["url"] + "/")
+    (writes,) = [body for path, body in ui["posts"] if path == "/api/onboarding/complete"]
+    assert (writes["LOCAL_MODEL_SOURCE"], writes["LOCAL_MODEL_FILENAME"]) == (source, filename)
+    assert [path for path, _ in ui["posts"] if path not in {"/api/onboarding/subagents/preview"}] == [
+        "/api/onboarding/complete", "/api/ui/i18n/language",
+    ]
+
+
 @pytest.mark.parametrize("credential_harness, expected", [("codex", True), ("claude", False)])
 def test_quick_start_requires_a_model_source_for_the_connected_harness(subscription_ui, credential_harness, expected):
     ui, page = subscription_ui, subscription_ui["page"]
     ui["fixture"]["catalog"]["model_sources"] = [
         {"id": "opaque-source", "label": "Managed models", "credentialHarness": credential_harness},
     ]
-    with page.expect_response("**/api/model-catalog"):
+    with page.expect_response("**/api/model-catalog?view=sources"):
         page.goto(ui["url"] + "/onboarding")
     page.wait_for_function(
         "expected => document.querySelector('#quick-start-btn').hidden !== expected", arg=expected)
@@ -348,6 +548,7 @@ def test_model_roles_pin_context_fallback_and_manual_draft_survive_preview(subsc
 
     ui = subscription_ui
     page = ui["page"]
+    ui['bootstrap']['initialState'].update(processingPreference='standard', modelProcessingPreferences={'light': 'fast'})
     def catalog(source, profile=None, **_kw):
         profile = profile or "personal"
         row = ui["fixture"]["catalog"]["items"][0]
@@ -425,6 +626,13 @@ def test_model_roles_pin_context_fallback_and_manual_draft_survive_preview(subsc
     assert page.locator('[data-reviewers-note]').inner_text().startswith('Reviewers: 1 — the rows marked Reviewer')
     capture(page, "review-editable")
     page.click('#next-btn')
+    if "consciousness" in step_order(page):
+        page.wait_for_selector('[data-consciousness-step]')
+        capture(page, "consciousness-subscription")
+        page.click('#next-btn')
+    if "skills" in step_order(page):
+        page.wait_for_selector('[data-starter-skills="step"]')
+        page.click('#next-btn')
     page.wait_for_selector('[data-collapse="api-budget"]')
     assert not page.locator('[data-collapse="api-budget"]').evaluate('(el) => el.open')
     capture(page, "budget-subscription")
@@ -432,12 +640,17 @@ def test_model_roles_pin_context_fallback_and_manual_draft_survive_preview(subsc
     page.wait_for_selector('.summary-card')
     page.wait_for_function("() => !document.querySelector('.wizard-error').textContent")
     summary = page.locator('.summary-card')
+    assert 'Codex · owner-model · Account: personal' in summary.inner_text(), "Main among the choices: source, model, pinned account"
+    assert '1,000,000 tokens, set by you' not in summary.inner_text(), "the whole assignments wait behind their disclosure"
+    summary.locator('[data-summary-assignments] > summary').click()
     assert '1,000,000 tokens, set by you' in summary.inner_text()
+    safety = summary.locator('.summary-kv').filter(has=page.get_by_text('Safety Supervisor', exact=True))
+    assert 'Uses Light · Codex · gpt-test · Account: work · Processing: Fast' in safety.inner_text()
     vision = summary.locator('.summary-kv').filter(has=page.get_by_text('Vision', exact=True))
     assert 'Uses Main' in vision.inner_text()
     assert 'Account: work' in vision.inner_text()
     reviewers = summary.locator('.summary-kv').filter(has=page.get_by_text('Reviewers', exact=True))
-    assert 'codex=gpt-test · Effort: high' in reviewers.inner_text()
+    assert 'codex=gpt-test · Computer: This computer · Auto rotation · Effort: high' in reviewers.inner_text()
     capture(page, "summary-manual")
     page.click('#next-btn')
     page.wait_for_url(ui["url"] + "/")
@@ -449,6 +662,7 @@ def test_model_roles_pin_context_fallback_and_manual_draft_survive_preview(subsc
     assert body['OUROBOROS_MODEL_ACCOUNTS']['vision'] == 'work'
     assert body['OUROBOROS_MODEL_ACCOUNTS']['fallback'] == ['', 'work']
     assert body['OUROBOROS_MODEL_CONTEXT_WINDOWS']['main'] == 1000000
+    assert body['OUROBOROS_MODEL_PROCESSING_PREFERENCES']['light'] == 'fast'
     assert body['OUROBOROS_MODEL_FALLBACKS'] == 'openai::second, claudexor::codex=first'
     (row,) = body['OUROBOROS_SUBAGENTS']['items']
     assert (row['subagent_id'], row['review_eligible'], row['effort']) == ('codex', True, 'high')
@@ -468,7 +682,7 @@ def test_settings_accounts_and_model_roles_use_the_same_compact_components(subsc
     main = role.locator('[data-model-role="main"]')
     main.locator('[data-model-role-model]').wait_for(state='visible')
     main.locator('[data-model-role-account]').select_option('work')
-    controls = main.locator('.model-role-controls input, .model-role-controls select')
+    controls = main.locator('.model-role-controls input, .model-role-controls select:not([data-model-role-source]), .model-role-controls [data-source-picker]')
     shapes = controls.evaluate_all("""(els) => els.filter((el) => !el.hidden && el.getClientRects().length).map((el) => ({
         font: getComputedStyle(el).fontSize, height: Math.round(el.getBoundingClientRect().height) }))""")
     assert len(shapes) >= 3, shapes  # source, model and account at least
@@ -503,8 +717,7 @@ def test_cursor_only_does_not_claim_model_access_and_api_only_finishes(subscript
     page.click('#next-btn')
     page.wait_for_selector('#main-model')
     assert page.locator('#main-model').input_value()
-    for _ in range(3):
-        page.click('#next-btn')
+    walk(page, 'models', 'summary')
     page.wait_for_selector('.summary-card')
     assert 'no API key' not in page.locator('.summary-card').inner_text()
     page.click('#next-btn')
@@ -555,7 +768,7 @@ def test_an_agent_only_subscription_reads_what_it_runs_and_retry_stays_wherever_
     page.wait_for_function("() => document.querySelector('#onboarding-access-note').textContent.includes('Raw model service unavailable')")
     assert retry.is_visible() and reason.inner_text().startswith('Claude Code can run agents;')
     ui['backend'].pop('catalog_status'), ui['backend'].pop('catalog_response')
-    with page.expect_response('**/api/model-catalog'):
+    with page.expect_response('**/api/onboarding/model-catalog'):
         retry.click()
     page.wait_for_function("() => document.querySelector('#onboarding-access-retry').hidden")
     # A key is another way to Main: Continue opens, and the button is the catalog's manual refresh again.
@@ -593,37 +806,33 @@ def test_failed_preview_allows_manual_main_and_visible_reviewer_recovery_before_
     main.locator('[data-model-role-source]').select_option('subscription:codex')
     main.locator('[data-model-role-model]').fill('owner-main')
     main.locator('[data-model-role-account]').select_option('personal')
-    for _ in range(3):
-        page.click('#next-btn')
+    walk(page, 'models', 'summary')
     page.wait_for_selector('.summary-card')
     page.wait_for_selector('#skip-presets-btn:not([hidden])')
+    assert page.locator('#skip-presets-btn').text_content().strip() == 'Skip agent defaults'
     page.click('#skip-presets-btn')
-    page.wait_for_function("() => document.querySelector('.wizard-inline-note')?.textContent.includes('Reviewers were assigned to Main')")
+    page.wait_for_function("() => document.querySelector('[data-recovery-note]')?.textContent.includes('Skipping kept the assigned reviewers if there was a saved list')")
     assert not any(path == '/api/onboarding/complete' for path, _ in ui['posts']), 'Recovery is a preview, not a write'
     assert not onboarding.settings_path.exists()
     reviewers = page.locator('.summary-kv').filter(has=page.get_by_text('Reviewers', exact=True))
-    assert 'claudexor::codex=owner-main · Account: personal' in reviewers.inner_text()
+    assert 'claudexor::codex=owner-main · Computer: This computer · Account: personal' in reviewers.inner_text()
     capture(page, 'manual-main-reviewer-recovery')
     if edit_after_recovery == 'main':
-        for _ in range(3):
-            page.click('#back-btn')
+        walk(page, 'summary', 'models')
         page.locator('[data-model-role="main"] [data-model-role-model]').fill('new-main')
-        for _ in range(3):
-            page.click('#next-btn')
+        walk(page, 'models', 'summary')
         page.wait_for_selector('#skip-presets-btn:not([hidden])')
         assert page.locator('#next-btn').is_enabled()
-        assert 'Main changed; reviewers keep the assignments shown above' in page.locator('.wizard-inline-note').inner_text()
+        assert 'Main changed; reviewers keep the assignments shown above' in page.locator('[data-recovery-note]').inner_text()
         assert 'owner-main' in reviewers.inner_text() and 'new-main' not in reviewers.inner_text()
     elif edit_after_recovery:
         # The reviewers are rows of the Models step's catalog: edit one there.
-        for _ in range(3):
-            page.click('#back-btn')
+        walk(page, 'summary', 'models')
         page.locator('[data-collapse="subagents"] > summary').click()
         first = page.locator('[data-subagent-row]').filter(has=page.locator('[data-subagent-field="review_eligible"]:checked')).first
         assert first.count() == 1
         first.locator('[data-subagent-field="model"]').fill('owner-deep')
-        for _ in range(3):
-            page.click('#next-btn')
+        walk(page, 'models', 'summary')
         page.wait_for_function("() => !document.querySelector('.wizard-error').textContent")
         assert 'claudexor::codex=owner-deep' in reviewers.inner_text()
     page.click('#next-btn')
@@ -638,7 +847,7 @@ def test_failed_preview_allows_manual_main_and_visible_reviewer_recovery_before_
     assert marked == [row for row in bodies[0]['OUROBOROS_SUBAGENTS']['items'] if row.get('review_eligible') is True]
     assert 'OUROBOROS_REVIEWER_SLOTS' not in saved
     assert onboarding.calls['supervisor'] == 1
-    assert marked, 'Use Main kept the reviewers: none were dropped'
+    assert marked, 'Skip agent defaults kept the reviewers: none were dropped'
     for index, row in enumerate(marked):
         expected = 'owner-deep' if edit_after_recovery is True and index == 0 else 'owner-main'
         assert row['route'] == {'kind': 'api_model', 'target_id': f'claudexor::codex={expected}',
@@ -648,7 +857,7 @@ def test_failed_preview_allows_manual_main_and_visible_reviewer_recovery_before_
 def test_failed_main_reviewer_recovery_does_not_latch_finish(subscription_ui):
     # A refused recovery preview must leave the wizard on its ordinary path:
     # the packaged setup window has no reload, so the owner needs both the
-    # normal Finish and a working Use Main retry after the backend refuses once.
+    # normal Finish and a working Skip agent defaults retry after the backend refuses once.
     ui, page = subscription_ui, subscription_ui['page']
     ui['backend'].update(preview_error='Agent model discovery unavailable.',
                          recovery_error='A Main account pin requires a managed model source.')
@@ -658,19 +867,18 @@ def test_failed_main_reviewer_recovery_does_not_latch_finish(subscription_ui):
     main = page.locator('[data-model-role="main"]')
     main.locator('[data-model-role-source]').select_option('subscription:codex')
     main.locator('[data-model-role-model]').fill('owner-main')
-    for _ in range(3):
-        page.click('#next-btn')
+    walk(page, 'models', 'summary')
     page.wait_for_selector('#skip-presets-btn:not([hidden])')
     page.click('#skip-presets-btn')
     page.wait_for_function("() => document.querySelector('.wizard-error').textContent.includes('managed model source')")
     page.wait_for_selector('#skip-presets-btn:not([hidden])')
     page.click('#next-btn')
     page.wait_for_function("() => document.querySelector('.wizard-error').textContent")
-    assert 'Use Main for reviewers to prepare' not in page.locator('.wizard-error').inner_text()
+    assert 'Skip agent defaults to prepare' not in page.locator('.wizard-error').inner_text()
     assert not any(path == '/api/onboarding/complete' for path, _ in ui['posts'])
     ui['backend'].pop('recovery_error')
     page.click('#skip-presets-btn')
-    page.wait_for_function("() => document.querySelector('.wizard-inline-note')?.textContent.includes('Reviewers were assigned to Main')")
+    page.wait_for_function("() => document.querySelector('[data-recovery-note]')?.textContent.includes('Skipping kept the assigned reviewers if there was a saved list')")
     page.click('#next-btn')
     page.wait_for_url(ui['url'] + '/')
     bodies = [body for path, body in ui['posts'] if path == '/api/onboarding/complete']
@@ -735,7 +943,7 @@ def test_late_catalog_does_not_restore_access_after_the_account_disconnects(subs
     ui, page = subscription_ui, subscription_ui['page']
     ui['backend']['preview_error'] = 'Agent inventory unavailable.'
     held = []
-    page.route('**/api/model-catalog', lambda route: held.append(route))
+    page.route('**/api/model-catalog?view=sources', lambda route: held.append(route))
     page.goto(ui['url'] + '/onboarding')
     page.wait_for_function("() => document.querySelector('#onboarding-access-note').textContent.includes('Checking model sources')")
     assert held
@@ -744,7 +952,7 @@ def test_late_catalog_does_not_restore_access_after_the_account_disconnects(subs
     page.wait_for_function("() => !document.querySelector('[data-agent-family=codex]').textContent.includes('Signed in')")
     for route in held:
         route.fulfill(content_type='application/json', body=json.dumps(ui['fixture']['catalog']))
-    page.unroute('**/api/model-catalog')
+    page.unroute('**/api/model-catalog?view=sources')
     assert page.locator('#next-btn').is_disabled()
     assert page.locator('#quick-start-btn').is_hidden()
 
@@ -774,8 +982,7 @@ def test_fresh_zai_setup_proposes_the_image_capable_vision_the_owner_may_change(
         page.click('#back-btn')
         page.click('#next-btn')
         assert vision.input_value() == owner_vision.rpartition('::')[2]   # the source picker holds "zai"
-    for _ in range(3):
-        page.click('#next-btn')
+    walk(page, 'models', 'summary')
     page.wait_for_selector('.summary-card')
     capture(page, f'zai-summary-{plan or "default"}-{"owner" if owner_vision is not None else "default"}')
     page.click('#next-btn')
@@ -844,8 +1051,7 @@ def test_local_main_with_zai_defaults_only_untouched_vision(subscription_ui, mon
     page.click('#next-btn')
     capture(page, f'local-zai-models-{scenario}')
     assert vision.input_value() == expected_vision.rpartition('::')[2]
-    for _ in range(3):
-        page.click('#next-btn')
+    walk(page, 'models', 'summary')
     page.wait_for_selector('.summary-card')
     capture(page, f'local-zai-summary-{scenario}')
     page.click('#next-btn')
@@ -922,7 +1128,11 @@ def test_review_shortcut_reconciles_local_vision_before_preview(
     page.locator('[data-local-mode="all"]').click()
     capture(page, f'shortcut-local-accounts-{choice}')
     page.click('#quick-start-btn')
+    past_quick_steps(page)  # Review & start passes Consciousness and Skills where offered, then Summary
     page.wait_for_selector('.summary-card')
+    main = page.locator('.summary-kv').filter(has=page.get_by_text('Main model', exact=True))
+    assert 'Local · local-test.gguf' in main.inner_text()
+    page.locator('[data-summary-assignments] > summary').press('Enter')
     summary = page.locator('.summary-kv').filter(has=page.get_by_text('Vision', exact=True)).inner_text()
     capture(page, f'shortcut-summary-{choice}')
     page.click('#next-btn')

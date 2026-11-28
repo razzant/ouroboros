@@ -19,7 +19,7 @@ from ouroboros.config import (
     SAVED_CHOICE_SETTINGS,
     SETTINGS_DEFAULTS as _SETTINGS_DEFAULTS,
     apply_settings_to_env as _apply_settings_to_env,
-    coerce_settings_raw, load_settings, resolve_port_file,
+    coerce_settings_raw, resolve_port_file,
 )
 from ouroboros.config import ENDPOINT_AUTHORED_SETTINGS as _ENDPOINT_AUTHORED_SETTINGS
 from ouroboros.config import ENDPOINT_WRITTEN_SETTINGS as _ENDPOINT_WRITTEN_SETTINGS, ENDPOINT_WRITERS as _ENDPOINT_WRITERS
@@ -32,24 +32,25 @@ from ouroboros.gateway.owner_settings import (
     SettingsPreconditionFailed, settings_write_refusal,
     OWNER_SETTING_WRITERS, fields_on_saved_document,
     settings_receipt, merged_changes, settings_read_view, settings_in_place_of, setting_tokens, settings_unset_keys,
-    settings_roster_error,
+    connection_revisions, settings_roster_error, persisted_settings,
     _CONTEXT_MODE_KEYS,
     _owner_audit,
     _owner_read_settings_raw,
-    _owner_settings_document,
     _owner_update_settings,
     _owner_write_settings,
     settings_document_mutation,
     owner_write_guard,
     post_commit_failure_response,
-    record_settings_change,
+    record_context_mode_change, record_settings_change,
     settings_document_digest,
     unsaved_error,
 )
 from ouroboros.onboarding_wizard import render_onboarding_html
 from ouroboros.platform_layer import is_container_env
-from ouroboros.provider_connections import connection_references, connections_meta, normalize_connections
-from ouroboros.remote_placement import remote_settings_error
+from ouroboros.provider_connections import (
+    canonical_builtin_consent, connection_references, connections_meta, normalize_connections, seed_new_api_surfaces,
+)
+from ouroboros.remote_placement import PLACEMENT_KEYS, carry_legacy_computers, placement_save_error
 from ouroboros.provider_models import CONNECTIONS_KEY, normalize_builtin_choices
 from ouroboros.gateway.secret_rows import (
     ConnectionSecretIdentityAmbiguous, MCPSecretIdentityAmbiguous, mask_connections, rehydrate_connections,
@@ -265,6 +266,7 @@ def _merge_settings_payload(current: Dict[str, Any], body: Dict[str, Any]) -> Di
         if key in SECRET_SETTING_KEYS and looks_masked_settings_secret(key, body[key]):
             continue
         merged[key] = body[key]
+    canonical_builtin_consent(merged, body)
     if "OUROBOROS_CONTEXT_MODE" in body and "OUROBOROS_CONTEXT_MODE" not in skipped:
         from ouroboros.config import normalize_context_mode
         merged["OUROBOROS_CONTEXT_MODE"] = normalize_context_mode(body["OUROBOROS_CONTEXT_MODE"])
@@ -353,12 +355,25 @@ async def _run_settings_writer(fn: Any, context: Any, body: Any) -> JSONResponse
     landed is genuinely unknown then, so neither ``true`` nor ``false`` would
     be honest. Later writers keep getting ``settings_busy`` meanwhile.
     """
+    from ouroboros import remote_recipients
     from ouroboros.config import get_settings_document_lock_timeout_sec
+    from ouroboros.gateway.onboarding_host import _reset_interrupted_response
+
+    if (refusal := _reset_interrupted_response(context, settings_write=True)) is not None:
+        return refusal
 
     bound_sec = get_settings_document_lock_timeout_sec()
+    field = remote_recipients.CONFIRMATION_FIELD  # the owner's answer about a server engine, beside any writer door
+    try:
+        answer = remote_recipients.normalize_answer(body.get(field) if isinstance(body, dict) else None)
+    except ValueError as exc:
+        return unsaved_error(str(exc), 400, code="recipient_confirmation_invalid")
+    if isinstance(body, dict) and field in body:  # never a setting: the door's own body does not carry it
+        body = {key: value for key, value in body.items() if key != field}
     # The body runs in its own task so a timeout of the WAIT can be told apart from a
     # TimeoutError raised BY the body (asyncio.TimeoutError is the builtin on 3.11+).
-    episode = asyncio.ensure_future(asyncio.to_thread(fn, context, body))
+    with remote_recipients.owner_answer(answer):  # the task copies it: the writer's thread judges with it
+        episode = asyncio.ensure_future(asyncio.to_thread(fn, context, body))
     try:
         return await asyncio.wait_for(asyncio.shield(episode), timeout=2 * bound_sec)
     except SettingsDocumentBusy as exc:
@@ -509,14 +524,20 @@ def _unrecognised_review_models(models: Any) -> list:
     catalog is reported loudly: a truncated slot value (e.g. ``-5``) otherwise looks
     valid on save and only surfaces later as three waves of ``400 <id> is not a valid
     model ID``, which destroys the review quorum. Nothing is rejected or rewritten —
-    the fetch may be unavailable, so this is a WARNING, never a save gate."""
+    the fetch may be unavailable, so this is a WARNING, never a save gate.
+
+    Only an id the public catalog speaks for is judged: a named connection's, and the built-in
+    connection's while it sends to the public API. A gateway there may serve ids the catalog omits."""
     try:
         from ouroboros.llm import LLMClient
+        from ouroboros.openrouter_attribution import is_public_openrouter_api, openrouter_connection_base_url
         from ouroboros.provider_models import parse_model_route
 
         candidates = [str(m or "").strip() for m in (models or []) if str(m or "").strip()]
+        routes = {m: parse_model_route(m) for m in candidates}
         # The catalog lists native ids; ``openrouter[@name]::`` spells the same model on a key.
-        openrouter = {m: parse_model_route(m).model for m in candidates if parse_model_route(m).kind == "openrouter"}
+        openrouter = {m: route.model for m, route in routes.items() if route.kind == "openrouter"
+                      and is_public_openrouter_api(openrouter_connection_base_url(route.connection))}
         if not openrouter:
             return []
         LLMClient.openrouter_context_length(next(iter(openrouter.values())), allow_fetch=True)
@@ -635,13 +656,15 @@ def review_pool_payload(snapshot: Optional[Dict[str, Any]] = None) -> Dict[str, 
     from ouroboros.review_pool_receipts import document_as_read
     from ouroboros.reviewer_slot_config import public_slot_executions, review_pool_slots, review_pool_state, reviewer_slot_last_executions
     from ouroboros.server_maintenance import review_pool_migration_payload
-    from ouroboros.settings_integrity import runtime_environ
+    from ouroboros.settings_integrity import SettingsDocumentUnknown, runtime_catalog_settings
 
-    env = dict(runtime_environ() if snapshot is None else snapshot)
-    # The receipt is judged against the settings DOCUMENT, not the process projection the pool
-    # runs from: the projection carries only the live settings keys, so a lane value a refused
-    # migration kept in the document is absent from it and the current receipt would read as
-    # history (VD3-06). The retained lanes never return to the runtime configuration here.
+    try:
+        env, unknown = dict(runtime_catalog_settings() if snapshot is None else snapshot), ""
+    except SettingsDocumentUnknown as exc:  # the pool is unknown, never the defaults' empty or factory one
+        env, unknown = {}, f"{SUBAGENTS_SETTING} is unknown: {exc}"
+    # The receipt is judged against the settings DOCUMENT as the read seam leaves it, not the settings the pool
+    # runs from: those merge the environment, which decides only whether its own catalog runs in place of the
+    # minted rows (VD3-06). The retained lanes never return to the runtime configuration here.
     settings_document = env if snapshot is not None else document_as_read(_config.SETTINGS_PATH, env)
     raw = str(env.get(SUBAGENTS_SETTING) or "")
     document = _catalog_document(raw)
@@ -656,8 +679,8 @@ def review_pool_payload(snapshot: Optional[Dict[str, Any]] = None) -> Dict[str, 
     }
     state = review_pool_state(raw)
     try:
-        if state.get("state") == "error":
-            raise ValueError(str(state.get("error") or "the review pool could not be read"))
+        if unknown or state.get("state") == "error":
+            raise ValueError(unknown or str(state.get("error") or "the review pool could not be read"))
         # The catalog's pool rows: an empty pool's Main seat is no catalog row (Settings says it).
         slots = [slot for slot in review_pool_slots(env) if slot.subagent_id]
         handles = roster_handles(parse_configured_subagents(raw), env) if items else {}
@@ -690,6 +713,7 @@ async def api_owner_context_mode(request: Request) -> JSONResponse:
 def _api_owner_context_mode_sync(request: Request, body: Any) -> JSONResponse:
     from ouroboros import config as _config
     from ouroboros.composer_cognition import main_cognition, request_project_id, update_project_cognition
+    from ouroboros.utils import utc_now_iso
 
     if not isinstance(body, dict):
         return unsaved_error("JSON body must be an object.", 400)
@@ -729,12 +753,32 @@ def _api_owner_context_mode_sync(request: Request, body: Any) -> JSONResponse:
             os.environ["OUROBOROS_CONTEXT_MODE"] = next_mode
             os.environ["OUROBOROS_CONTEXT_MODE_AUTO_LOW"] = "false"
             cognition = main_cognition()
-    _owner_audit(
-        request,
-        "context_mode",
-        {"project_id": project_id, "context_mode": next_mode, "previous_context_mode": previous_mode},
-    )
+        committed_at = utc_now_iso()  # the receipt is dated by its commit, inside the lock, not by its later send
+    record_context_mode_change(request, project_id, next_mode, previous_mode, cognition["context_mode"], at=committed_at)
     return JSONResponse({"ok": True, "project_id": project_id, "context_mode": next_mode, "cognition": cognition, **receipt})
+
+
+def _capability_ack_base_url(provider: str, model: str, body: dict, *, output: bool) -> str:
+    """If no OpenRouter URL is named, resolve the connection's current dispatch endpoint."""
+    base_url = str(body.get("base_url") or "").strip()
+    if provider.strip().lower() != "openrouter":
+        return base_url
+    from ouroboros.openrouter_attribution import normalized_openrouter_api_base, openrouter_capability_base_url
+
+    if not base_url:
+        from ouroboros.llm_attempt import ConnectionUnavailable
+        from ouroboros.llm_routing import resolve_target
+
+        try:
+            target = resolve_target(model)
+        except ConnectionUnavailable as exc:
+            raise ValueError("OpenRouter connection is unavailable; refresh the selected route") from exc
+        if target.get("provider") != "openrouter":
+            raise ValueError("OpenRouter acknowledgement must name an OpenRouter model")
+        base_url = target["capability_route"]["dispatch_base_url"]
+    if not normalized_openrouter_api_base(base_url):
+        raise ValueError("OpenRouter acknowledgement requires a valid API endpoint")
+    return base_url if output else openrouter_capability_base_url(base_url)
 
 
 async def api_acknowledge_capability(request: Request) -> JSONResponse:
@@ -753,8 +797,9 @@ async def api_acknowledge_capability(request: Request) -> JSONResponse:
     if "max_output_tokens" in (body or {}):
         from ouroboros.response_limits import record_response_ack
         try:
+            base_url = _capability_ack_base_url(provider, model, body, output=True)
             record = await asyncio.to_thread(record_response_ack, request_drive_root(request),
-                provider=provider, model=model, base_url=str(body.get("base_url") or ""),
+                provider=provider, model=model, base_url=base_url,
                 options=body.get("options"), max_output_tokens=body["max_output_tokens"],
                 expected_route_fp=str(body.get("route_fp") or ""))
             _owner_audit(request, "response_cap_ack", record)
@@ -771,14 +816,14 @@ async def api_acknowledge_capability(request: Request) -> JSONResponse:
         return json_error("'window_tokens' must be a non-negative integer", 400)
     try:
         from ouroboros.capability_evidence import record_owner_ack, revoke_owner_ack, route_fingerprint
-        route = dict(provider=provider, model=model, base_url=str(body.get("base_url") or ""),
+        route = dict(provider=provider, model=model, base_url=_capability_ack_base_url(provider, model, body, output=False),
                      headers=body.get("headers") if isinstance(body.get("headers"), dict) else None,
                      options=body.get("options") if isinstance(body.get("options"), dict) else None)
         fp = route_fingerprint(**route)
         if body.get("route_fp") and body["route_fp"] != fp:
-            raise ValueError("Capability acknowledgement route fingerprint mismatch")
+            raise ValueError("Capability acknowledgement route changed; refresh it")
         if window_tokens == 0:
-            removed = await asyncio.to_thread(revoke_owner_ack, request_drive_root(request), fp)
+            removed = await asyncio.to_thread(revoke_owner_ack, request_drive_root(request), fp, **route)
             record = {"route_fp": fp, "window_tokens": 0, "removed": removed}
         else:
             record = await asyncio.to_thread(record_owner_ack, request_drive_root(request), **route,
@@ -825,9 +870,12 @@ async def api_settings_get(request: Request) -> JSONResponse:
         model = str(request.query_params.get("model") or settings.get("OUROBOROS_MODEL") or "")
         route = _active_main_route(settings, model_override=model,
             use_local_override=request.query_params.get("local") == "true")
-        return JSONResponse(await asyncio.to_thread(response_limit_preview, request_drive_root(request), route,
-            account=request.query_params.get("account", ""), settings=settings,
-            role=request.query_params.get("role", "main"), window=window))
+        try:
+            return JSONResponse(await asyncio.to_thread(response_limit_preview, request_drive_root(request), route,
+                account=request.query_params.get("account", ""), settings=settings,
+                role=request.query_params.get("role", "main"), window=window))
+        except ValueError as exc:
+            return json_error(str(exc), 400)
     safe = {k: v for k, v in settings.items()}
     for key in SECRET_SETTING_KEYS:
         if safe.get(key):
@@ -892,12 +940,13 @@ async def api_settings_get(request: Request) -> JSONResponse:
         ),
         "automatic": automatic_catalog(document),
     }
-    meta["connections"] = connections_meta(settings, document)
+    meta["connections"] = connection_revisions(connections_meta(settings, document), document)  # each with its revision
     meta["main_connection_choice"] = main_connection_choice(settings, document)  # Main waits for the owner's pick
     try:  # what the limits cannot count, said under them on Dashboard › Costs
-        from ouroboros.pricing import known_spend_gaps
+        from ouroboros.pricing import spend_coverage
         # No valid catalog is no helper: the runtime refuses an invalid one whole.
-        meta["known_spend_gaps"] = known_spend_gaps(settings, meta["available_subagents"]["candidate"] or {})
+        meta["known_spend_gaps"], meta["partly_counted_spend"] = spend_coverage(
+            settings, meta["available_subagents"]["candidate"] or {})
     except Exception:
         log.warning("Could not build the known-spend gaps; Costs says nothing of them", exc_info=True)
     safe["_meta"] = meta
@@ -919,6 +968,9 @@ async def api_onboarding(request: Request) -> Response:
     that ``/onboarding`` and ``/api/onboarding/bootstrap`` serve, so this body shows
     the consciousness control as the state does too."""
     from ouroboros.gateway import onboarding_host
+
+    if (refusal := onboarding_host._reset_interrupted_response(request)) is not None:
+        return refusal
 
     settings, bootstrap = onboarding_host._live_setup(request)
     if has_startup_ready_provider(settings):
@@ -1024,46 +1076,52 @@ def _api_settings_post_sync(request: Request, body: Any) -> JSONResponse:
         return _api_settings_post_locked(request, body)
 
 
-def _network_settings_error(request: Request, current: dict, old_settings: dict) -> JSONResponse | None:
-    """Validate the existing save-time bind/password contract before persistence."""
+_NETWORK_FIELDS = ("OUROBOROS_SERVER_HOST", "OUROBOROS_NETWORK_PASSWORD")
+
+
+def _network_settings_error(request: Request, current: dict, old_settings: dict, *,
+                            document: dict, proposed: dict) -> JSONResponse | None:
+    """Validate changes to the saved bind and password, including the password of the running listener. The address
+    rule judges only a bind this save newly writes to the document (``proposed``); a bind in effect from the operator's
+    environment, such as the launch address an Undo of the saved one leaves, is not written and stays theirs."""
     try:
         from ouroboros.server_auth import is_loopback_host
         from ouroboros.config import get_runtime_mode
         from ouroboros.runtime_mode_policy import runtime_mode_at_least
 
-        desired_host = str(current.get("OUROBOROS_SERVER_HOST") or "").strip()
-        desired_password = str(current.get("OUROBOROS_NETWORK_PASSWORD") or "").strip()
+        host_key, password_key = _NETWORK_FIELDS
+
+        def has_password(values: dict) -> bool:
+            return bool(str(values.get(password_key) or "").strip())
+
         trust_unauth = (_trust_nonlocal_bind_without_password_enabled()
                         or runtime_mode_at_least(get_runtime_mode(), "cyber_pro"))
         allowed_saved_hosts = {"", "127.0.0.1", "localhost", "::1", "[::1]", "0.0.0.0", "::", "[::]"}
-        if desired_host and desired_host not in allowed_saved_hosts:
-            return unsaved_error(
-                "Server Bind Host in Settings supports localhost or wildcard "
-                "binds only (127.0.0.1 or 0.0.0.0). Specific LAN IP binds "
-                "are manual/env-only so the desktop launcher can keep using "
-                "a reliable loopback health check.",
-                400,
-            )
-        if desired_host and not is_loopback_host(desired_host) and not desired_password and not trust_unauth:
-            return unsaved_error(
-                "Setting a non-localhost Server Bind Host through the web UI "
-                "requires a Network Password in the same save. For manual "
-                "trusted-lab/Docker setups, stop Ouroboros and edit "
-                "settings.json or environment variables directly.",
-                400,
-            )
-        current_effective_host = (
-            str(_current_bind_host(request) or "").strip()
-            or str(os.environ.get("OUROBOROS_SERVER_HOST") or "").strip()
-        )
-        old_password = str(old_settings.get("OUROBOROS_NETWORK_PASSWORD") or "").strip()
-        if (
-            current_effective_host
-            and not is_loopback_host(current_effective_host)
-            and old_password
-            and not desired_password
-            and not trust_unauth
-        ):
+        # A launch password can protect the running process without protecting a newly saved bind on a later boot.
+        for before, after, written in ((document, proposed, True), (old_settings, current, False)):
+            host = str(after.get(host_key) or "").strip()
+            host_changed = host != str(before.get(host_key) or "").strip()
+            if written and host_changed and host not in allowed_saved_hosts:
+                return unsaved_error(
+                    "Server Bind Host in Settings supports localhost or wildcard "
+                    "binds only (127.0.0.1 or 0.0.0.0). Specific LAN IP binds "
+                    "are manual/env-only so the desktop launcher can keep using "
+                    "a reliable loopback health check.",
+                    400,
+                )
+            if (not trust_unauth and host and not is_loopback_host(host) and not has_password(after)
+                    and (host_changed or has_password(before))):
+                return unsaved_error(
+                    "Setting a non-localhost Server Bind Host through the web UI "
+                    "requires a Network Password in the same save. For manual "
+                    "trusted-lab/Docker setups, stop Ouroboros and edit "
+                    "settings.json or environment variables directly.",
+                    400,
+                )
+        current_effective_host = (str(_current_bind_host(request) or "").strip()
+                                  or str(os.environ.get("OUROBOROS_SERVER_HOST") or "").strip())
+        if (current_effective_host and not is_loopback_host(current_effective_host)
+                and has_password(old_settings) and not has_password(current) and not trust_unauth):
             return unsaved_error(
                 "Cannot clear Network Password while the running server is "
                 "still bound to a non-localhost interface. First save a "
@@ -1194,25 +1252,20 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         body, effort_error = _effort_range_tiers(body)
         if effort_error:
             return unsaved_error(effort_error, 400)
-        # The catalog is judged as THIS save produces it: twins, then the review pool.
+        old_settings, document = settings_read_view(strict=True)
+        # The catalog is normalized here; its review pool is judged now, its twins beside the placements below.
         subagents_key = "OUROBOROS_SUBAGENTS"
         catalog_saved = subagents_key in body and body.get(subagents_key) not in (None, "")
         if catalog_saved:
-            from ouroboros.configured_subagents import (
-                normalize_configured_subagents,
-            )
+            from ouroboros.configured_subagents import normalize_configured_subagents
+            carry_legacy_computers(body, old_settings, keep_clear=True)  # this save's strict read: a PR-era row's route.engine moves beside the roster
             try:
                 _subagents, canonical_subagents = normalize_configured_subagents(
                     body.get(subagents_key)
                 )
             except ValueError as exc:
                 return unsaved_error(str(exc), 400)
-            stored_for_rules = load_settings()
-            # Twins are refused only when THIS save changes the roster.
-            twin_error = settings_roster_error(canonical_subagents, stored_for_rules, body)
-            if twin_error:
-                return unsaved_error(twin_error, 400)
-            pool_error = review_pool_save_judgement(canonical_subagents, stored_for_rules, allow_empty=allow_empty_pool)
+            pool_error = review_pool_save_judgement(canonical_subagents, old_settings, allow_empty=allow_empty_pool)
             if pool_error:
                 return unsaved_error(pool_error, 400, code="empty_review_pool")
             body[subagents_key] = canonical_subagents
@@ -1225,15 +1278,11 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
                 return unsaved_error(budget_error, 400)
             if budget_value is not None:
                 parsed_budget[budget_key] = budget_value
-        if parsed_budget:
-            body.update(parsed_budget)
-        old_settings = load_settings()
+        body.update(parsed_budget)
         from ouroboros.config import get_runtime_mode, normalize_runtime_mode as _norm_runtime_mode
 
-        raw_old_settings = _owner_read_settings_raw()
-        pending_runtime_mode = _norm_runtime_mode(
-            raw_old_settings.get("OUROBOROS_RUNTIME_MODE", old_settings.get("OUROBOROS_RUNTIME_MODE"))
-        )
+        mode_key = "OUROBOROS_RUNTIME_MODE"
+        pending_runtime_mode = _norm_runtime_mode(document.get(mode_key, old_settings.get(mode_key)))
         current_runtime_mode = get_runtime_mode()
         old_effective_settings = dict(old_settings)
         old_effective_settings["OUROBOROS_RUNTIME_MODE"] = current_runtime_mode
@@ -1249,8 +1298,13 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
                 return unsaved_error(str(exc), 409, code=exc.code)
             except ValueError as exc:
                 return unsaved_error(str(exc), 400, code="MCP_CONFIG_ERROR")
-        if (remote_error := remote_settings_error(body, old_settings))[0]:  # engine rows and the Remote switch
+        if (remote_error := placement_save_error(body, old_settings))[0]:  # computer rows and placements
             return unsaved_error(remote_error[0], 400, code=remote_error[1])
+        # Compare this roster, or the saved one if the new default/dedicated assignment changes where it would run.
+        judged_roster = (canonical_subagents if catalog_saved else old_settings.get(subagents_key)
+                         if any(key in body for key in PLACEMENT_KEYS) else "")
+        if judged_roster and (twin_error := settings_roster_error(judged_roster, old_settings, body)):
+            return unsaved_error(twin_error, 400)
         if CONNECTIONS_KEY in body:
             rows, connections_error = normalize_connections(body.get(CONNECTIONS_KEY))
             if connections_error:
@@ -1261,18 +1315,17 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
                 return unsaved_error(str(exc), 409, code=exc.code)
         current = _merge_settings_payload(old_effective_settings, body)
         if unset:
-            without = settings_in_place_of({k: v for k, v in _owner_settings_document().items() if k not in unset})
+            without = settings_in_place_of({k: v for k, v in document.items() if k not in unset})
             current.update({key: without[key] for key in unset})
         from ouroboros.runtime_mode_policy import runtime_mode_at_least
-
         requested_runtime_mode = _norm_runtime_mode(current.get("OUROBOROS_RUNTIME_MODE"))
         runtime_authored = "OUROBOROS_RUNTIME_MODE" in body and runtime_mode_at_least(current_runtime_mode, "cyber_pro")
         runtime_changed = runtime_authored and requested_runtime_mode != pending_runtime_mode
         if runtime_authored:
             pending_runtime_mode = requested_runtime_mode
-        choice_error = normalize_builtin_choices(current)
-        if choice_error:
+        if choice_error := normalize_builtin_choices(current):
             return unsaved_error(choice_error, 400)
+        seed_new_api_surfaces(current, old_effective_settings)  # a key new to this install starts on Responses
         # Generic settings saves operate on the current boot baseline. A pending
         # next-boot mode written by /api/owner/runtime-mode is preserved on disk
         # below, but never hot-applied to this process/env.
@@ -1281,10 +1334,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         current["OUROBOROS_SKILLS_REPO_PATH"] = str(
             current.get("OUROBOROS_SKILLS_REPO_PATH") or ""
         ).strip()
-        network_error = _network_settings_error(request, current, old_settings)
-        if network_error is not None:
-            return network_error
-        document, shown = _owner_settings_document(), apply_runtime_provider_defaults(dict(old_effective_settings))[0]
+        shown = apply_runtime_provider_defaults(dict(old_effective_settings))[0]
         unauthored = (repropose_unedited_slots(current, document, body, shown)
                       | repropose_unedited_catalog(current, document, body, shown))
         current, provider_defaults_changed, provider_default_keys = apply_runtime_provider_defaults(current)
@@ -1296,9 +1346,13 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         # A catalog save retires the former review lanes: the pool replaces them.
         if catalog_saved:
             current.pop(REVIEW_LANES_KEY, None)
-        # Typed as every reader types them: a float field resent as "20" is no change from 20.0.
+        # Typed as every reader types them: a float field resent as "20" is no change from 20.0. A saved choice's zero
+        # is a value of its own, never the blank that says "not chosen".
         typed = coerce_settings_raw(current)
-        all_changed = [k for k in current if str(typed.get(k, "") or "") != str(old_effective_settings.get(k, "") or "")]
+        def said(values, key):
+            value = values.get(key)
+            return "" if value is None else str(value if key in SAVED_CHOICE_SETTINGS else value or "")
+        all_changed = [k for k in current if said(typed, k) != said(old_effective_settings, k)]
         if catalog_saved and str(old_effective_settings.get(REVIEW_LANES_KEY) or "").strip():
             all_changed.append(REVIEW_LANES_KEY)
         if runtime_changed:
@@ -1315,8 +1369,14 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         # Linearizing properly would need a settings-generation handshake —
         # machinery a warning string does not justify.
         started_before_save = _has_started_agent_tasks()
-        settings_to_save = {key: value for key, value in current.items() if key not in unauthored}
-        settings_to_save["OUROBOROS_RUNTIME_MODE"] = pending_runtime_mode
+        restart_settings = {key: value for key, value in current.items() if key not in unauthored}
+        restart_settings[mode_key] = pending_runtime_mode
+        settings_to_save = persisted_settings(restart_settings, document, body, unset, _NETWORK_FIELDS)
+        if mode_key not in document and not runtime_authored:
+            settings_to_save.pop(mode_key, None)  # Inherited at launch, not an explicit choice for the next boot.
+        network_error = _network_settings_error(request, current, old_settings, document=document, proposed=settings_to_save)
+        if network_error is not None:
+            return network_error
         # Only an explicit Cyber context choice authors the pair; an unrelated save
         # preserves omission and cannot change a running task's captured settings.
         authored_keys = tuple(key for key in ("OUROBOROS_SAFETY_MODE",) if key in all_changed)
@@ -1330,6 +1390,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         record_settings_change(request, changes)
         from ouroboros.gateway.safety_settings import audit_safety_change
         audit_safety_change(request, old_effective_settings, current)
+        carry_legacy_computers(current, old_settings)
         boundary.at("environment projection")
         _apply_settings_to_env(current)
         boundary.at("supervisor start")
@@ -1353,9 +1414,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
             get_bridge().configure_from_settings(current)
         except Exception:
             pass
-        network_warning = _network_exposure_warning(current)
-        if network_warning:
-            warnings.append(network_warning)
+        warnings.extend(filter(None, [_network_exposure_warning(current)]))
         _repo_slug = current.get("GITHUB_REPO", "")
         _gh_token = current.get("GITHUB_TOKEN", "")
         if _gh_token and any(k in all_changed for k in ("GITHUB_REPO", "GITHUB_TOKEN")):
@@ -1402,7 +1461,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
             resp["agent_task_running"] = True
         if not all_changed:
             resp["no_changes"] = True
-        restart_state = _build_restart_state(settings_to_save)
+        restart_state = _build_restart_state(restart_settings)
         resp["restart_state"] = restart_state
         if restart_state["restart_required"]:
             resp["restart_required"] = True

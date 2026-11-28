@@ -70,24 +70,30 @@ export const TASK_CAUSE_PHRASES = {
     deep_self_review_unavailable: "The deep self-review could not run",
     deep_self_review_error: "The deep self-review stopped on an error",
     // A helper the host could not start (agent_dispatch.executor_blocked_outcome): it never ran and spent nothing.
-    subagent_executor_unavailable: "This helper could not start because its route was unavailable; it spent nothing",
-    delegate_tools_invisible: "This helper could not start because the tools that run its session are hidden from it; it spent nothing",
-    delegate_visibility_unverified: "This helper could not start because its tools could not be checked; it spent nothing",
+    subagent_executor_unavailable: "This subagent could not start because its route was unavailable; it spent nothing",
+    delegate_tools_invisible: "This subagent could not start because the tools that run its session are hidden from it; it spent nothing",
+    delegate_visibility_unverified: "This subagent could not start because its tools could not be checked; it spent nothing",
     // #869: the provider-death rail's terminal words (twin of project_dialogue.TASK_CAUSE_PHRASES).
     provider_unavailable: "The task could not get a usable model answer, so it could not finish",
     accounting_wait_expired: "Accounting access did not recover within this turn’s wait window",
     delivery_control_degraded: "Ouroboros's final delivery instruction could not be applied, so the answer stands as delivered.",
-    authoring_handover_incomplete: "The replacement model stopped before resuming tool work.",
-    // A helper set to run as a coding session that finished without a succeeded run of it (subagent_bootstrap).
-    configured_actor_incomplete: "This helper was set to run as a coding session, and no such run succeeded; its answer came without one.",
-    configured_actor_unknown: "This helper was set to run as a coding session; whether that run succeeded is unknown.",
+    authoring_handover_incomplete: "The saved result records an incomplete model handover.",
+    // A helper set to run as a coding session: keys picked by configuredActorCauseKey, not reason codes.
+    configured_actor_first_undetermined: "First coding attempt: outcome unknown.",
+    configured_actor_first_failed: "First coding attempt failed.",
+    configured_actor_first_cancelled: "First coding attempt cancelled.",
+    configured_actor_first_interrupted: "First coding attempt interrupted.",
+    configured_actor_first_succeeded: "First coding session finished.",
+    configured_actor_first_succeeded_source_unverified: "First coding session ended; brief coverage unverified.",
+    configured_actor_first_refused: "First coding attempt: start refused.",
+    configured_actor_not_started: "First coding attempt did not start.",
     delegated_custody_unreconciled: "Some delegated work was never reconciled.",
     // The one non-reason-code key: the task-result FIELD terminal_plan_review_open, a standing limitation.
     terminal_plan_review_open: "The plan review was still open when this answer was delivered",
     child_results_deferred: "Some sub-task results were deferred instead of being folded into this answer",
     tool_failure: "A tool this task used failed and nothing recovered it",
     receipt_absent: "No recorded check or result review examined this result after its last change; this does not establish whether other checks ran.",
-    verification_red_unreconciled: "A check of this result failed and no later run of the same check passed.",
+    verification_red_unreconciled: "A check did not pass and no later run recorded as the same check passed; this record does not say whether other checks passed after it.",
     children_undecided: "Some finished sub-task results carry no recorded decision on how this answer used them.",
     expected_output_ungrounded: "A retired check recorded no tool calls or structured answer; it does not assess the written result.",
     residual_tool_errors_without_review: "Tool errors remain in the record.",
@@ -101,6 +107,7 @@ export const TASK_CAUSE_PHRASES = {
     reaper_wedged_worker_alive: "The task timed out and its worker could not be confirmed stopped",
     workers_unavailable: "The worker pool was unavailable, so the task was not scheduled",
     worker_pool_unavailable: "No worker was available to run the task",
+    evolution_disabled_in_light_mode: "Evolution is disabled in light runtime mode",
     worker_crash_signal: "The worker process running the task crashed",
     worker_crash_retry_exhausted: "The worker process running the task kept crashing until its retries ran out",
     worker_crash_owner_wait: "The worker process died while the task was waiting; completed actions were not retried",
@@ -110,6 +117,7 @@ export const TASK_CAUSE_PHRASES = {
     // Recovery finalized a dead attempt from its registered answer; the Done card's delivery
     // disposition keys (the row's typed terminal_delivery), rendered by terminalDeliveryClause.
     finalization_incomplete: "The answer was authored, but the task's finalization did not complete, so its review evidence, artifacts and cost accounting are incomplete.",
+    finalization_incomplete_delivered: "The answer was delivered. The task stopped before its review evidence, artifacts and cost accounting were stored.",
     terminal_delivery_exhausted: "Sending the final answer was not confirmed after the delivery attempts ran out",
     terminal_delivery_unknown: "Delivery of the final answer could not be confirmed because the delivery registry could not be read; the result is in task details.",
     // Presentation only; no producer stamps this as a reason code.
@@ -122,6 +130,57 @@ export const TASK_CAUSE_PHRASES = {
 // a red check no later run passed, finished children without a decision. Twin: outcomes.DETAIL_ONLY_WARNINGS.
 export const DETAIL_ONLY_WARNINGS = ['receipt_absent', 'verification_red_unreconciled', 'children_undecided'];
 export const UNSTARTED_REASONS = new Set(['subagent_executor_unavailable', 'delegate_tools_invisible', 'delegate_visibility_unverified']);
+
+// Twin of working_checkpoint.delivered_answer_cause: the model's own final answer, proven delivered before its
+// task's finalization was cut, reads Done with this cause; '' for every other record.
+export function deliveredAnswerCause(record, reason = 'finalization_incomplete') {
+    return reason === 'finalization_incomplete' && record?.reason_code === reason && record.terminal_origin === 'model_final'
+        && record.finalization_recovery?.answer === 'delivered' ? 'finalization_incomplete_delivered' : '';
+}
+
+// Twin of tool_error_words.first_attempt_cause_key: the sentence key the stored actor_first_terminal PROVES about the
+// FIRST coding attempt, else ''. The typed witness is the single source — no producer status×reason matrix is
+// re-derived here (a duplicated list reads every new producer fact as unknown). Closed vocabularies match with
+// includes(), never a property lookup, so an inherited key ('constructor') is no state; strict types, never coerced.
+// Witnesses: an initial_execution.state out of FIRST_ATTEMPT_STATES with its own run id (a refused start:
+// 'failed_definite' without one; a settled success whose work-order coverage was never confirmed carries
+// 'succeeded_source_unverified' and proves only the ending), or a typed zero-run receipt — the decision-as-status spelling,
+// or a validated historical 'complete' receipt that still proves no physical start while the fact stays unknown.
+const FIRST_ATTEMPT_STATES = ['failed', 'cancelled', 'interrupted', 'succeeded', 'succeeded_source_unverified'];
+export function firstAttemptCauseKey(execution) {
+    const fact = execution?.actor_first_terminal;
+    if (!fact || typeof fact !== 'object' || !['incomplete', 'unknown'].includes(fact.status) || typeof fact.reason !== 'string') return '';
+    if (fact.zero_run === true) {
+        if (fact.zero_run_decision === fact.status && fact.reason === `configured_actor_zero_run_${fact.status}`) return 'configured_actor_not_started';
+        return fact.status === 'unknown' && fact.zero_run_decision === 'complete' && fact.reason === 'historical_zero_run_complete'
+            ? 'configured_actor_not_started' : '';
+    }
+    const initial = fact.initial_execution;
+    if (!initial || typeof initial !== 'object') return '';
+    const { state, run_id: runId } = initial;
+    if (FIRST_ATTEMPT_STATES.includes(state)) {
+        return typeof runId === 'string' && runId.trim() !== '' ? `configured_actor_first_${state}` : '';
+    }
+    const noRun = runId === undefined || runId === null || (typeof runId === 'string' && runId.trim() === '');
+    return state === 'failed_definite' && noRun ? 'configured_actor_first_refused' : '';
+}
+
+// Twin of tool_error_words.configured_actor_cause_key: the reason codes stay as recorded; the words come from the
+// proven first-attempt fact only when the fact's own status matches the code, else the conservative sentence.
+export function configuredActorCauseKey(reason, execution) {
+    if (typeof reason !== 'string') return '';
+    if (reason !== 'configured_actor_incomplete' && reason !== 'configured_actor_unknown') return reason;
+    const fact = execution?.actor_first_terminal;
+    const undetermined = 'configured_actor_first_undetermined';
+    if (!fact || typeof fact !== 'object' || fact.status !== reason.slice('configured_actor_'.length)) return undetermined;
+    return firstAttemptCauseKey(execution) || undetermined;
+}
+
+// Twin of tool_error_words.first_attempt_clause_key: the proven key to state BESIDE a different primary reason.
+export function firstAttemptClauseKey(reason, execution) {
+    return typeof reason !== 'string' || reason === 'configured_actor_incomplete' || reason === 'configured_actor_unknown'
+        ? '' : firstAttemptCauseKey(execution);
+}
 
 export function taskReasonPhrase(code) {
     const raw = String(code || '');
@@ -151,7 +210,7 @@ const TOOL_NOUNS = {
     github_write: 'A GitHub write',
     send_user_message: 'A message send',
     place_reply: 'A reply',
-    schedule_subagent: 'A helper start',
+    schedule_subagent: 'A subagent start',
     commit_reviewed: 'A commit',
     vcs_commit_reviewed: 'A commit',
     skill_exec: 'A skill run',
@@ -169,13 +228,64 @@ export function heldCallPhrase(tool, status) {
         : fmt('{noun} was not run: the Safety Supervisor could not read it', { noun });
 }
 
-/** The headline of a finished step that did not succeed: held by Safety (never "failed"), a command's exit, or a
- *  failed step. */
+// What ended a call before it returned, by the word its row names (tools.jsonl ``control_reason``, written by
+// ``tool_call_log.host_settlement``); any other word reads "Interrupted".
+const INTERRUPTED_BY = {
+    pause: 'Interrupted by Pause', stop: 'Interrupted by Stop', wrap_up: 'Interrupted by Wrap up',
+    time_limit: 'Interrupted: time limit', spend_limit: 'Interrupted: spend limit',
+    task_ended: 'Interrupted: the task ended', call_end: 'Interrupted: the call ended', other: 'Interrupted',
+};
+const CONTROL_KIND = {
+    owner_pause: 'pause', pausing: 'pause', owner_pause_before_review_launch: 'pause', cancelled: 'stop',
+    owner_stopped_direct_chat_turn: 'stop', finalize_requested: 'wrap_up', deadline: 'time_limit',
+    execution_deadline: 'time_limit', absolute_ceiling: 'time_limit', spend_limit_global: 'spend_limit',
+    spend_limit_root: 'spend_limit', task_ended: 'task_ended', "the call's end": 'call_end',  // live_tool_lane.CALL_END
+};
+const interruptedBy = (reason) => {
+    const kind = Object.hasOwn(CONTROL_KIND, reason) ? CONTROL_KIND[reason] : 'other';
+    return tr(`task.interrupted.${kind}`, INTERRUPTED_BY[kind]);
+};
+
+// A call the host refused a further step (``extension_dispatch``: ``tool_result_meta.refused_step``), by the reason the
+// host gave (``extension_plugin_api._STOP_WORDS``). The host attests its refusal, never that the extension started
+// nothing more; what ran before stays the extension's report.
+const REFUSED_STEP = {
+    cancelled: 'A further step was refused by Stop',
+    task_cancelled: 'A further step was refused: the task had already ended as cancelled',
+    operation_already_returned: 'A further step was refused: the call had already returned',
+    stop_unreadable: "A further step was refused: the task's Stop could not be read", other: 'A further step was refused',
+};
+
+/** The headline of a call the host refused a further step, or '' for any other call. */
+export function refusedStepPhrase(evt = {}) {
+    if (evt.tool_result_meta?.refused_step !== true) return '';
+    const reason = String(evt.tool_result_meta.control_reason || '');
+    const kind = Object.hasOwn(REFUSED_STEP, reason) ? reason : 'other';
+    return `${tr(`task.refused_step.${kind}`, REFUSED_STEP[kind])}${evt.tool ? ` · ${evt.tool}` : ''}`;
+}
+
+/** A non-error completion refused further work by Stop reads neutral (DESIGN §4 "Status marks").
+ *  A failed call keeps its error; an unread Stop or other refusal alone stays a warning. */
+export function refusedByStop(evt = {}) {
+    return evt.status === 'blocked' && evt.tool_result_meta?.refused_step === true
+        && ['cancelled', 'task_cancelled'].includes(evt.tool_result_meta.control_reason);
+}
+
+/** These two producer buckets are handled refusals; neither increments the call-error count. */
+export function handledRefusalHeadline(evt) {
+    if (evt.is_error) return '';
+    if (evt.status === 'git_error') return tr('task.tools.git_refused', 'Git refused the operation');
+    if (evt.status === 'review_blocked') return tr('task.tools.review_blocked', 'Review blocked the operation');
+    return '';
+}
+
+/** The headline of a finished step that did not succeed. */
 export function failedStepHeadline(evt = {}) {
-    const exitCode = Number(evt.exit_code);
-    return heldCallPhrase(evt.tool, evt.status) || (evt.status === 'non_zero_exit'
-        ? `A command returned ${Number.isFinite(exitCode) ? `exit code ${exitCode}` : 'a non-zero exit code'}`
-        : `One of the steps failed${evt.tool ? ` · ${evt.tool}` : ''}`);
+    const tool = evt.tool ? ` · ${evt.tool}` : '';
+    if (evt.status === 'interrupted') return `${interruptedBy(evt.control_reason)}${tool}`;
+    return (evt.status === 'blocked' && refusedStepPhrase(evt)) || handledRefusalHeadline(evt) || heldCallPhrase(evt.tool, evt.status) || (evt.status === 'non_zero_exit'
+        ? `A command returned ${Number.isInteger(evt.exit_code) ? `exit code ${evt.exit_code}` : 'a non-zero exit code'}`
+        : `One of the steps failed${tool}`);
 }
 
 // The first error of both lists a view names (unresolved first), how many more, and whether a capped list is named
@@ -238,3 +348,10 @@ export function reasonCodesNote(codes = []) {
     return codes.length ? fmt(codes.length === 1 ? 'Recorded reason: {code}' : 'Recorded reasons: {code}', { code: codes.join(', ') }) : '';
 }
 
+/** A refused send's two counts as its producer worded them (`size_refusal.counts_text`): the host's estimate of the
+ *  bytes it sent beside what that send's own answer gave, the sentence the next request reads too; '' for any other row. */
+export function refusedSendWords(evt = {}) {
+    if (!['llm_api_error', 'llm_round_error', 'local_context_overflow', 'remote_context_overflow'].includes(evt.type || evt.event)) return '';
+    const text = evt.refused_send?.text;
+    return typeof text === 'string' ? text.trim() : '';
+}

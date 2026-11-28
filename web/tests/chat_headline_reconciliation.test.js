@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
-import { installDom, restoreDom, walkCard } from './chat_dom_fixture.js';
+import { installDom, PREVIEW_SCOPE, restoreDom, walkCard } from './chat_dom_fixture.js';
 
 const taskId = 'headline-reconciliation';
 const at = second => `2026-10-25T12:00:${String(second).padStart(2, '0')}Z`;
@@ -16,7 +16,7 @@ const cause = 'Only some of the plan reviewers answered; the work went on with t
 const warned = { task_id: taskId, chat_id: 2, role: 'system', is_progress: false, system_type: 'task_summary',
     text: 'Done with warnings.', ts: at(40), outcome_final: true, outcome_phase: 'warn', reason_code: 'plan_review_advisory',
     outcome_axes: { execution: { status: 'degraded', reason_code: 'plan_review_advisory', plan_review: 'unanswered' } } };
-const history = (messages, next = null) => ({ messages, page_cursor: 'recent', next_cursor: next,
+const history = (messages, next = null) => ({ profile_scope: PREVIEW_SCOPE, messages, page_cursor: 'recent', next_cursor: next,
     has_more: Boolean(next), window: { complete: !next, truncated_by: next ? ['quota'] : [] } });
 
 function fixture(t) {
@@ -133,6 +133,61 @@ test('a terminal cause keeps the collapsed line while saved newer narration name
     assert.equal(f.title(), newer.text);
     assert.equal(f.activity(), cause, 'saved narration is not the cause');
     assert.equal(f.card().dataset.finished, '1');
+});
+
+// A saved ending can reach the page before the narration it followed: the card is then built from the ending
+// alone (no work, so no name) and the late live narration is its first row of work. Either way round, the
+// name comes from that narration and the collapsed line names the held cause, never the narration again.
+for (const order of ['saved ending first', 'live narration first']) test(`a held cause shows once narration names the closed card: ${order}`, async t => {
+    const f = fixture(t);
+    const ending = { ...warned, history_id: 'chat:40', history_position: { source: 'chat', offset: 40 } };
+    if (order === 'saved ending first') {
+        await f.read([ending]);
+        f.emit(older);
+    } else {
+        f.emit(older);
+        await f.read([ending]);
+    }
+    assert.equal(f.card().dataset.finished, '1');
+    assert.equal(f.card().querySelector('[data-live-phase]').dataset.phase, 'warn');
+    assert.equal(f.title(), older.text);
+    assert.equal(f.activity(), cause, 'the collapsed line is the held cause in both arrival orders');
+});
+
+test('a server incident on a collapsed Project card needs no task title or narration on reload', async t => {
+    const f = fixture(t);
+    const incident = "The model provider reported a server timeout. The request's outcome and cost are unconfirmed.";
+    const summary = { ...warned, status: 'failed', task_terminal_status: 'failed', task_attempt: 1,
+        outcome_phase: 'error', reason_code: 'provider_unavailable',
+        outcome_axes: { lifecycle: { status: 'failed' }, execution: { status: 'infra_failed', reason_code: 'provider_unavailable' } },
+        completion_notice: { phase: 'error', provider_incident: incident },
+        history_id: 'chat:40', history_position: { source: 'chat', offset: 40 } };
+    await f.read([summary]);
+    const card = f.card();
+    assert.equal(card.dataset.expanded, '0');
+    assert.equal(card.querySelector('[data-live-phase]').textContent, 'Failed');
+    assert.equal(f.title(), '');
+    assert.equal(f.activity(), incident);
+    const notes = card.querySelector('[data-live-count]').textContent;
+    await f.read([summary, { ...summary, history_id: 'chat:41', ts: at(41) }]);
+    assert.equal(f.card(), card);
+    assert.equal(card.querySelector('[data-live-count]').textContent, notes);
+    assert.equal(f.activity(), incident);
+    f.log({ type: 'task_started', task_attempt: 2, ts: at(42) });
+    const resumed = narration(43, 'Checking the new attempt', { task_attempt: 2 });
+    await f.read([summary, resumed]);
+    assert.equal(f.card(), card);
+    assert.equal(f.title(), resumed.text);
+    assert.equal(f.activity(), '', 'a prior attempt cannot restore the server incident');
+    assert.equal(card.dataset.finished, '0');
+});
+
+test('other untitled terminal outcomes keep their existing compact presentation', async t => {
+    const f = fixture(t);
+    await f.read([{ ...warned, history_id: 'chat:40' }]);
+    assert.equal(f.title(), '');
+    assert.equal(f.activity(), '');
+    assert.equal(f.card().querySelector('[data-live-phase]').dataset.phase, 'warn');
 });
 
 // Promoted from the independent review's probe: equal words are not equal ownership.

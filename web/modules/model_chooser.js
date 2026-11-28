@@ -1,7 +1,8 @@
 // Editable suggestions shared by the product's model editors. The input is
 // the draft authority; catalogs enrich its list and never assign a value.
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
-import { bindPopoverPosition } from './ui_interactions.js';
+import { bindOptionPress, bindPopoverPosition } from './ui_interactions.js';
+import { bindScrollFade, revealPastFade } from './scroll_fade.js';
 import { bindModelProgramFooter } from './model_program.js';
 
 const choosers = new WeakMap();
@@ -11,7 +12,8 @@ export function modelOptions(items = []) {
     const seen = new Set();
     return items.map((item) => typeof item === 'string' ? { value: item, label: item }
         : { value: String(item.value ?? item.id ?? ''), label: String(item.label || item.name || item.value || item.id || ''),
-            ...(item.custom ? {custom: true} : {}), ...(item.meta ? {meta: String(item.meta)} : {}) })
+            ...(item.custom ? {custom: true} : {}), ...(item.meta ? {meta: String(item.meta)} : {}),
+            ...(item.selectionValue ? {selectionValue: String(item.selectionValue)} : {}) })
         .filter((item) => !seen.has(item.value) && seen.add(item.value));
 }
 
@@ -21,16 +23,19 @@ export function matchingModelOptions(items, query) {
         || value.toLocaleLowerCase().includes(search) || label.toLocaleLowerCase().includes(search)));
 }
 
+function optionLabel({ value, label, meta }) {
+    return meta ? `<span class="ui-model-option-name">${escapeHtml(label || value)}</span> <span class="ui-model-option-meta" data-i18n-skip>${escapeHtml(meta)}</span>`
+        : escapeHtml(label || value);
+}
+
 function optionsHtml(items, listId) {
-    return modelOptions(items).map(({ value, label, custom, meta }, index) =>
-        `<div class="ui-model-option${meta ? ' ui-model-option-priced' : ''}" role="option" id="${escapeHtml(listId)}-${index}"
-            data-model-value="${escapeHtml(value)}"${custom ? ' data-model-custom-option' : ''} aria-selected="false">${meta
-            ? `<span class="ui-model-option-name">${escapeHtml(label || value)}</span> <span class="ui-model-option-meta" data-i18n-skip>${escapeHtml(meta)}</span>`
-            : escapeHtml(label || value)}</div>`).join('');
+    return modelOptions(items).map((item, index) =>
+        `<div class="ui-model-option${item.meta ? ' ui-model-option-priced' : ''}" role="option" id="${escapeHtml(listId)}-${index}"
+            data-model-value="${escapeHtml(item.value)}"${item.selectionValue ? ` data-model-selection-value="${escapeHtml(item.selectionValue)}"` : ''}${item.custom ? ' data-model-custom-option' : ''} aria-selected="false">${optionLabel(item)}</div>`).join('');
 }
 
 export function modelChooserHtml(attrs, value, listId, items = [], { placeholder = 'Choose a model', labelUnlisted = true, programs = [] } = {}) {
-    const options = `<div id="${escapeHtml(listId)}" role="listbox">${optionsHtml(items, listId)}</div>`;
+    const options = `<div id="${escapeHtml(listId)}" class="scroll-fade-y" role="listbox">${optionsHtml(items, listId)}</div>`;
     const footer = '<div class="ui-model-footer" data-model-footer role="group" aria-label="Supplying program" aria-live="polite" aria-atomic="true" hidden></div>';
     const popup = `<div class="ui-popup ui-model-options" data-model-popup hidden>${options}${footer}</div>`;
     return `<span class="ui-model-chooser"><input class="ui-control" type="text" ${attrs}
@@ -45,6 +50,7 @@ function readOptions(list) {
     return [...list.querySelectorAll('[data-model-value]')].map((node) => ({
         value: node.dataset.modelValue, label: (node.querySelector('.ui-model-option-name') || node).textContent,
         custom: node.hasAttribute('data-model-custom-option'), meta: node.querySelector('.ui-model-option-meta')?.textContent || '',
+        selectionValue: node.dataset.modelSelectionValue,
     }));
 }
 
@@ -63,11 +69,14 @@ export function bindModelChooser(input) {
     const footer = owner.querySelector('[data-model-footer]');
     list.setAttribute('aria-label', input.getAttribute('aria-label') || 'Models');
     let items = readOptions(list);
+    const rowNodes = new Map([...list.querySelectorAll('[data-model-value]')].map((node, i) =>
+        [node.dataset.modelValue, { node, item: items[i] }]));
+    let nextOption = rowNodes.size;
     let visible = [];
     let active = -1;
     let composing = false;
     let opened = false;
-    let position = null;
+    let position = null, unbindPress = null;
     let restoringFocus = false;
     const programs = bindModelProgramFooter(input, footer, (restoreFocus) => {
         if (opened && restoreFocus) focusInput();
@@ -75,6 +84,8 @@ export function bindModelChooser(input) {
     });
     programs.update(JSON.parse(input.dataset.modelPrograms || '[]'));
     const disposers = [];
+    // The listbox is the popup's one scroller (the popup shell clips, never scrolls); the cue follows its options.
+    disposers.push(bindScrollFade(list));
     const listen = (target, type, listener) => {
         target.addEventListener(type, listener);
         disposers.push(() => target.removeEventListener(type, listener));
@@ -86,7 +97,8 @@ export function bindModelChooser(input) {
             node.setAttribute('aria-selected', String(ordinal === active));
             if (ordinal === active) {
                 input.setAttribute('aria-activedescendant', node.id);
-                node.scrollIntoView({ block: 'nearest' });
+                if (list.getBoundingClientRect && node.getBoundingClientRect) revealPastFade(list, node);
+                else node.scrollIntoView({ block: 'nearest' });
             }
         });
         if (active < 0) input.removeAttribute('aria-activedescendant');
@@ -101,8 +113,40 @@ export function bindModelChooser(input) {
         customLabel();
         const selected = visible[active]?.value;
         visible = matchingModelOptions(items, input.value);
-        list.innerHTML = optionsHtml(visible, list.id)
-            || (owner.querySelector('[data-model-custom]') ? '<div class="ui-model-empty">Custom ID · Not in this list</div>' : '<div class="ui-model-empty">No matching suggestions. You can keep this model ID.</div>');
+        // Catalogs can answer between pointerdown and click. Patch surviving options by model value,
+        // keeping the pressed node and the ID referenced by the keyboard even if siblings are inserted.
+        const removed = new Set(rowNodes.keys());
+        if (visible.length) list.querySelector('.ui-model-empty')?.remove();
+        for (const [index, item] of visible.entries()) {
+            removed.delete(item.value);
+            let record = rowNodes.get(item.value);
+            if (!record) {
+                const node = doc.createElement('div');
+                node.id = `${list.id}-${nextOption++}`;
+                node.dataset.modelValue = item.value;
+                node.setAttribute('role', 'option');
+                record = { node };
+                rowNodes.set(item.value, record);
+            }
+            const { node } = record;
+            if (!record.item || record.item.label !== item.label || record.item.meta !== item.meta) {
+                node.className = item.meta ? 'ui-model-option ui-model-option-priced' : 'ui-model-option';
+                node.innerHTML = optionLabel(item);
+            }
+            record.item = item;
+            if (list.children[index] !== node) list.insertBefore(node, list.children[index] || null);
+        }
+        for (const value of removed) {
+            rowNodes.get(value).node.remove();
+            rowNodes.delete(value);
+        }
+        if (!visible.length && !list.querySelector('.ui-model-empty')) {
+            const empty = doc.createElement('div');
+            empty.className = 'ui-model-empty';
+            empty.textContent = owner.querySelector('[data-model-custom]') ? 'Custom ID · Not in this list'
+                : 'No matching suggestions. You can keep this model ID.';
+            list.appendChild(empty);
+        }
         highlight(selected === undefined ? -1 : visible.findIndex((item) => item.value === selected));
         position?.reposition();
     }
@@ -115,6 +159,7 @@ export function bindModelChooser(input) {
         input.removeAttribute('aria-activedescendant');
         active = -1;
         position?.destroy(); position = null;
+        unbindPress?.(); unbindPress = null;
         if (popup.parentElement !== owner) owner.appendChild(popup);
         doc.removeEventListener('pointerdown', outside);
         doc.defaultView.removeEventListener('blur', close);
@@ -129,10 +174,14 @@ export function bindModelChooser(input) {
         if (popup.parentElement !== portal) portal.appendChild(popup);
         input.setAttribute('aria-expanded', 'true');
         render();
-        if (!position) position = bindPopoverPosition(popup, { anchor: input });
+        if (!position) position = bindPopoverPosition(popup, { anchor: input, field: input.closest('.ui-field') || input });
         doc.addEventListener('pointerdown', outside);
         doc.defaultView.addEventListener('blur', close);
-        if (!wasOpen) programs.open();
+        if (!wasOpen) {
+            unbindPress = bindOptionPress(list, '[data-model-value]', option => choose(option.dataset.modelValue));
+            programs.open();
+            input.dispatchEvent(new Event('model-chooser:opened', { bubbles: true }));
+        }
     }
 
     function outside(event) {
@@ -160,8 +209,11 @@ export function bindModelChooser(input) {
 
     function choose(value) {
         input.value = value;
-        // Existing domain input handlers retain serialization and source pins.
-        input.dispatchEvent(new doc.defaultView.Event('input', { bubbles: true }));
+        // An editor can keep a picked route distinct from the editable text it displays.
+        const selectionValue = rowNodes.get(value)?.item?.selectionValue;
+        input.dispatchEvent(selectionValue
+            ? new doc.defaultView.CustomEvent('input', { bubbles: true, detail: { selectionValue } })
+            : new doc.defaultView.Event('input', { bubbles: true }));
         input.dispatchEvent(new doc.defaultView.Event('change', { bubbles: true }));
         close();
         focusInput();
@@ -210,10 +262,6 @@ export function bindModelChooser(input) {
             else if (event.shiftKey) { event.preventDefault(); focusInput(); }
             else tabPastPopup(event);
         }
-    });
-    listen(list, 'click', (event) => {
-        const option = event.target.closest('[data-model-value]');
-        if (option && list.contains(option)) choose(option.dataset.modelValue);
     });
     choosers.set(input, { footer, update(next, producers) {
         if (producers !== undefined) {

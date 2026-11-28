@@ -243,7 +243,7 @@ def test_default_addopts_carry_the_durations_report():
 
 
 def _ci_pytest_suite_commands(job: str) -> list[tuple[str, str]]:
-    """The `(markexpr, trailing_flags)` of ONE ci.yml job's full-suite pytest runs.
+    """The `(lane, trailing_args)` of ONE ci.yml job's full-suite pytest runs.
 
     Scoped to a single job on purpose. The gate's claim is "each CI job runs this
     split", and a whole-file substring search cannot see the difference between
@@ -256,43 +256,46 @@ def _ci_pytest_suite_commands(job: str) -> list[tuple[str, str]]:
         re.MULTILINE | re.DOTALL,
     )
     assert block, f"ci.yml has no `{job}:` job"
+    # A pass that spells its own `-m` over `tests/` would be a second copy of the split.
+    assert not re.findall(r'run: python (?:scripts/ci_retry\.py .*? -- python )?(?:-m pytest|scripts/run_tests\.py) '
+                          r'tests/ -m "', block.group(1)), f"{job} spells a pass's markexpr itself"
     # `tests/` only — the per-file guard steps run one file and are not the split.
-    # Each pass runs under the owned runner, which forwards its pytest arguments unchanged,
+    # Each pass runs under the owned runner, whose `--lane-pass` expands the gate's constants,
     # behind scripts/ci_retry.py (one retry per failed test, FLAKY recorded).
-    return re.findall(r'run: python (?:scripts/ci_retry\.py .*? -- python )?(?:-m pytest|scripts/run_tests\.py) '
-                      r'tests/ -m "([^"]+)"(.*)', block.group(1))
+    return re.findall(r'run: python scripts/ci_retry\.py .*? -- python scripts/run_tests\.py '
+                      r'--lane-pass (\S+) tests/ (.*)', block.group(1))
 
 
 @pytest.mark.parametrize("job", ["quick-test", "full-test-runs"])
 def test_each_ci_job_runs_the_same_split_the_gate_runs(job, monkeypatch):
     """The gate's whole promise is "what CI will do, before you push". Both jobs
-    must carry BOTH passes with the gate's own markexprs and the gate's own
-    parallel flag vector — checked per job, because a search of the whole
-    workflow file stays green while either job alone drifts, and it never
-    compared `PARALLEL_PASS_FLAGS` against any CI command at all."""
+    must carry BOTH passes, each the gate's own markexpr and flag vector — checked
+    per job, because a search of the whole workflow file stays green while either
+    job alone drifts. CI names the pass (`run_tests.py --lane-pass`); the runner
+    expands it from the gate's constants, compared here with the gate's own argv."""
+    import importlib.util
+
     from ouroboros import preflight_runner as pr
 
     monkeypatch.delenv("OUROBOROS_PREFLIGHT_SERIAL", raising=False)
     commands = _ci_pytest_suite_commands(job)
-    assert len(commands) == 2, f"{job} runs {len(commands)} full-suite passes, expected 2"
-    (ci_parallel_markexpr, ci_parallel_tail), (ci_serial_markexpr, ci_serial_tail) = commands
+    assert [lane for lane, _tail in commands] == ["parallel", "exclusive"], f"{job} runs {commands!r}"
+    spec = importlib.util.spec_from_file_location("run_tests_script", REPO_ROOT / "scripts" / "run_tests.py")
+    run_tests = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(run_tests)
 
     gate_parallel, gate_serial = pr._preflight_pass_specs()
-    assert ci_parallel_markexpr == gate_parallel.args[2], f"{job} parallel markexpr drifted from the gate"
-    assert ci_serial_markexpr == gate_serial.args[2], f"{job} serial markexpr drifted from the gate"
-
-    # The exact flag VECTOR, contiguous and in order: `--dist loadscope` without
+    # The exact `-m` and flag VECTOR, contiguous and in order: `--dist loadscope` without
     # `--max-worker-restart=0` is a different gate, and so is the same set in an
     # order that separates a flag from its value.
-    assert " ".join(pr.PARALLEL_PASS_FLAGS) in ci_parallel_tail, (
-        f"{job}'s parallel pass no longer runs PARALLEL_PASS_FLAGS verbatim: {ci_parallel_tail!r}"
-    )
-    # ...and the serial pass carries the gate's serial flags and none of the xdist ones.
-    assert " ".join(pr.SERIAL_PASS_FLAGS) in ci_serial_tail, (
-        f"{job}'s serial pass no longer runs SERIAL_PASS_FLAGS verbatim: {ci_serial_tail!r}"
-    )
+    assert run_tests.lane_pass_args("parallel") == gate_parallel.args[1:3 + len(pr.PARALLEL_PASS_FLAGS)]
+    assert run_tests.lane_pass_args("exclusive") == gate_serial.args[1:3 + len(pr.SERIAL_PASS_FLAGS)]
+    # ...and the serial pass carries none of the xdist ones, neither expanded nor added by the step.
     for flag in set(pr.PARALLEL_PASS_FLAGS) - set(pr.SERIAL_PASS_FLAGS):
-        assert flag not in ci_serial_tail.split(), f"{job}'s serial pass carries {flag}"
+        assert flag not in run_tests.lane_pass_args("exclusive")
+    for _lane, tail in commands:
+        assert not set(tail.split()) & set(pr.PARALLEL_PASS_FLAGS + pr.SERIAL_PASS_FLAGS), (
+            f"{job} adds a pass flag beside --lane-pass: {tail!r}")
 
 
 def test_explicit_pytest_args_stay_single_pass():
@@ -992,7 +995,7 @@ def _pin_preflight_root(monkeypatch, temp_root):
     """Pin only the gate's scratch root; its evidence and lane logs keep their own directories."""
     from ouroboros import preflight_runner
 
-    monkeypatch.setattr(preflight_runner, "gate_root", lambda: temp_root)
+    monkeypatch.setattr(preflight_runner, "gate_root", lambda **_kwargs: temp_root)
 
 
 @pytest.fixture
@@ -1164,6 +1167,144 @@ def test_plugins_are_verified_before_the_candidate_tree_exists(tmp_path, two_pas
     assert not any(args[:2] == ["worktree", "add"] for args in git_calls), (
         "the candidate tree was materialised before the interpreter was verified"
     )
+
+
+def test_the_gate_waits_out_critical_memory_pressure_on_the_tasks_progress_line(tmp_path, two_pass_env, stub_passes,
+                                                                               monkeypatch, capsys):
+    """A gate is a new heavy test launch: while the kernel confirms critical pressure it starts nothing, says so on
+    the task's progress line (the owner's view of the running tool: what waits, that Stop ends it, no CLI key or
+    reading date) and with each reading's date on its stderr, and starts its passes at the
+    first reading that is not critical; ``result.json`` keeps the wait beside the admission (owner choice,
+    2026-11-14). The wait spends none of the lanes' budget: a wait longer than the whole budget still runs both
+    passes. The task's Stop and deadline end its worker as before: the wait holds no lock or ledger row."""
+    from types import SimpleNamespace
+
+    from ouroboros import config, host_memory, preflight_runner as pr, test_parallelism as budget
+
+    monkeypatch.delenv(budget.NESTED_WORKERS_ENV)  # a task's gate, not a test's child
+    monkeypatch.setattr(budget, "_ledger_dir", lambda: tmp_path / "slots")
+    monkeypatch.setattr(budget, "_process_table", lambda: ([], ""))
+    monkeypatch.setattr(config, "TEST_PROCESS_SAMPLE_SEC", 0.6)  # five critical readings: a wait past the budget
+    verdicts = [True] * 5 + [False, False]  # the admission, the wait's readings, the admission that starts
+    monkeypatch.setattr(budget, "physical_memory", lambda: host_memory.MemorySnapshot(2 ** 40, 2 ** 40, verdicts.pop(0)))
+    events = stub_passes([(0, ""), (0, "")])
+    repo = _make_repo(tmp_path, {"tests/test_plain.py": "def test_ok():\n    assert True\n"})
+    canonical = tmp_path / "canonical"
+    canonical.mkdir()
+    ctx = SimpleNamespace(repo_dir=repo, drive_root=tmp_path / "drive", task_id="task-w",
+                          task_metadata={"budget_drive_root": str(canonical)},
+                          emit_progress_fn=lambda text: events.append(("progress", text)))
+    began = time.monotonic()
+    assert pr.run_hermetic_pytest(repo, timeout=2, ctx=ctx) is None
+    assert time.monotonic() - began > 2, "the wait outlasted the gate's whole budget"
+    assert [event[0] for event in events] == ["progress", "progress", "pass", "pass"] and not verdicts
+    assert events[2][2] > 1.5, "the first pass got the budget the wait did not spend"
+    waiting, cleared = events[0][1], events[1][1]
+    # The owner's words, checked as words (no constant of the code under test): the action they have, never a CLI
+    # key or a reading's raw UTC date, which stay on stderr and in result.json below.
+    raw_date = re.search(r"\d{4}-\d\d-\d\dT\d\d:\d\d", waiting + cleared)
+    assert "Ctrl-C" not in waiting and not raw_date, (waiting, cleared)
+    assert waiting.startswith("Tests preflight waiting for memory: "), waiting
+    assert waiting.endswith("Stop ends the wait"), waiting
+    assert cleared == "Tests preflight starting: memory recovered", cleared
+    record = json.loads((pathlib.Path(ctx._preflight_test_evidence) / "result.json").read_text(encoding="utf-8"))
+    since, until, ended = record["workers"]["memory_wait"]
+    stderr = capsys.readouterr().err
+    assert f"PREFLIGHT_MEMORY_WAIT waiting to start: the kernel reports critical memory pressure (read {since})" \
+        in stderr
+    assert (f"PREFLIGHT_MEMORY_WAIT memory pressure no longer critical (read {until}); starting after waiting since "
+            f"{since}") in stderr
+    assert ended == "not_critical"
+    assert record["workers"]["workers"] == 2 and not list((tmp_path / "slots").glob("*.json"))
+
+
+@pytest.mark.parametrize("control", ["carrier_stop", "stop_now", "unknown", "pooled"])
+def test_a_turns_control_ends_its_wait_for_memory_before_anything_starts(tmp_path, two_pass_env, stub_passes,
+                                                                         monkeypatch, control):
+    """Opus, panel on PR3479: an in-process (inline) turn's stop kills no process, so a gate held by critical pressure
+    outlived it. The wait reads the turn's controls (``shell_process.turn_control_reader``: Stop now, and the
+    finalize control ``TaskModelWait.control_reason`` reads). Here a real carrier's ``terminate`` (teardown, Update)
+    arms that control through ``arm_inline_stop``: the gate returns a blocking verdict before any worktree, ledger
+    row or pass exists and leaves the control unread for the loop's own drain. An unreadable Stop projection is
+    unknown and stops nothing; a pooled worker reads no control (its Stop is the kill): both start once a reading
+    is not critical."""
+    import threading
+    from types import SimpleNamespace
+
+    from ouroboros import config, host_memory, preflight_runner as pr, test_parallelism as budget
+    from ouroboros.model_wait import TaskModelWait
+    from ouroboros.owner_mailbox import KIND_FINALIZE_NOW, drain_owner_entries
+    from ouroboros.tools.registry import ToolContext
+    from supervisor import inline_carrier, queue
+    from supervisor.active_activity import get_direct_activity_registry
+    from supervisor.owner_stop import REASON_OWNER_STOPPED_DIRECT_TURN
+    from supervisor.task_reaper import request_finalization_grace
+
+    task_id, data = "inline-stop", tmp_path / "drive"
+    (data / "state").mkdir(parents=True)
+    monkeypatch.setattr(queue, "DRIVE_ROOT", data)
+    monkeypatch.delenv(budget.NESTED_WORKERS_ENV)  # a task's gate, not a test's child
+    monkeypatch.setattr(budget, "_ledger_dir", lambda: tmp_path / "slots")
+    monkeypatch.setattr(budget, "_process_table", lambda: ([], ""))
+    monkeypatch.setattr(config, "TEST_PROCESS_SAMPLE_SEC", 0.05)
+    readings, third = [], threading.Event()
+    holds = control in ("carrier_stop", "stop_now")
+
+    def physical_memory():  # a control arrives at the third reading; pressure clears only where nothing may stop it
+        readings.append(time.monotonic())
+        if len(readings) == 3:
+            if control == "stop_now":
+                (data / "state" / "cancel_intents.json").write_text(json.dumps(
+                    {"intents": {task_id: {"stop_policy": "immediate", "request_id": "r1"}}}), encoding="utf-8")
+            elif control == "unknown":
+                (data / "state" / "cancel_intents.json").write_text("{damaged", encoding="utf-8")
+            elif control == "pooled":  # the same finalize control a pooled Wrap up writes
+                request_finalization_grace(data, task_id, REASON_OWNER_STOPPED_DIRECT_TURN, chat_id=0, stamp=0,
+                                           quiet=True)
+            third.set()
+            if control == "carrier_stop":
+                time.sleep(0.5)  # the carrier's terminate arms the control from the stopping thread meanwhile
+        if len(readings) > 200:
+            pytest.fail("the control did not end the wait")
+        return host_memory.MemorySnapshot(2 ** 40, 2 ** 40, holds or len(readings) < 6)
+
+    monkeypatch.setattr(budget, "physical_memory", physical_memory)
+    events = stub_passes([(0, ""), (0, "")])
+    repo = _make_repo(tmp_path, {"tests/test_plain.py": "def test_ok():\n    assert True\n"})
+    ctx = ToolContext(repo_dir=repo, drive_root=data, task_id=task_id)
+    ctx.model_wait_context = TaskModelWait(task={"id": task_id}, drive_root=data, event_queue=None,
+                                           worker_slot_held=control == "pooled")
+    ctx.model_wait_context.tool_context = ctx
+    ctx.emit_progress_fn = lambda text: events.append(("progress", text))
+    actor = SimpleNamespace(_busy=True, _accepting_owner_messages=True, _current_task_id=task_id, _current_chat_id=0,
+                            _current_task_metadata={}, _current_task_text="commit", _task_started_ts=1000.0,
+                            _last_activity_ts=1000.0, _owner_message_admission_lock=threading.Lock())
+    get_direct_activity_registry().register(task_id, chat_id=0, actor=actor)  # as start_inline_turn registers it
+    verdicts = []
+    carrier = inline_carrier.InlineCarrier(lambda: verdicts.append(pr.run_hermetic_pytest(repo, timeout=30, ctx=ctx)),
+                                           name=f"inline_degraded-{task_id}",
+                                           on_stop=lambda: inline_carrier.arm_inline_stop(task_id))
+    try:
+        carrier.start()
+        assert third.wait(30)
+        if control == "carrier_stop":
+            carrier.terminate()  # the pool's teardown or a managed Update stopping the executor's thread
+        carrier.join(60)
+        assert not carrier.is_alive()
+    finally:
+        get_direct_activity_registry().unregister(task_id)
+    [verdict] = verdicts
+    worktrees = subprocess.run(["git", "-C", str(repo), "worktree", "list"], capture_output=True, text=True).stdout
+    assert len(worktrees.splitlines()) == 1 and not list((tmp_path / "slots").glob("*.json"))
+    finalize = drain_owner_entries(data, task_id, set(), kinds={KIND_FINALIZE_NOW})
+    assert len(finalize) == (1 if control in ("carrier_stop", "pooled") else 0), "a control is read, never drained"
+    if not holds:
+        assert verdict is None and [event[0] for event in events] == ["progress", "progress", "pass", "pass"]
+        return
+    assert verdict.startswith("⚠️ PRE_PUSH_TEST_ERROR: a stop of this work ended the wait for memory (read ")
+    assert verdict.endswith("; nothing started; no tests ran") and len(readings) <= 4
+    assert [event[0] for event in events] == ["progress"] and ctx._preflight_tests_passed is False
+    assert ctx._preflight_test_proof is None
 
 
 def test_the_legacy_single_pass_does_not_require_the_parallel_plugins(tmp_path, two_pass_env, stub_passes, monkeypatch):

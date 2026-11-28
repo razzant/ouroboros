@@ -230,6 +230,7 @@ def test_pending_recovery_reuses_held_original_request_without_history_scan(tmp_
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
     record = {"invocation_id": "inv-recover", "task_id": "task", "route": "codex", "project_id": "",
         "project_owned": False, "idempotency_key": "key", "selected_subagent_id": "worker",
+        "daemon_store_id": "fixture-store",  # receipt-bound; the test varies history/row identity
         "request": {"model": "original-model", "credentialProfileId": "original-account", "effort": "",
                     "access": "readonly"}, "processing": {"requested": "economy", "submitted": None}}
     monkeypatch.setattr(custody, "_CUSTODY", {})
@@ -239,6 +240,7 @@ def test_pending_recovery_reuses_held_original_request_without_history_scan(tmp_
     monkeypatch.setattr(custody, "_iter_rows", _no_history_scan)
 
     class Gateway:
+        store_identity = "fixture-store"
         def start_run(self, body, *, idempotency_key):
             assert body == record["request"] and idempotency_key == "inv-recover"
             if refused:
@@ -250,7 +252,8 @@ def test_pending_recovery_reuses_held_original_request_without_history_scan(tmp_
 
     custody._recover_pending_invocation(tmp_path, Gateway(), record)
     row = subagent_last_delegation(tmp_path)
-    assert row["outcome"] == ("not_started" if refused else "succeeded")
+    # A refusal answering the replay's POST proves no non-admission (#3138): the attempt is unknown, never "not started".
+    assert row["outcome"] == ("unknown" if refused else "succeeded")
     assert row["requested_profile"] == "original-account"
     assert row["identity"]["effort"] == "" and row["identity"]["processing_preference"] == "economy"
     assert row["applied_profile"] == ""
@@ -370,7 +373,7 @@ def test_no_first_call_sample_without_the_rows_own_paid_first_answer(root, monke
 
 def test_first_call_samples_are_bounded_per_row_and_follow_its_price_class(tmp_path, monkeypatch):
     """The projection keeps a row's newest 20 samples of its recorded price class, so its size has a bound
-    (26 rows x 20 samples). A late observation of an older run neither erases nor displaces them. A row moved
+    (MAX_CONFIGURED_SUBAGENTS rows x 20 samples). A late observation of an older run neither erases nor displaces them. A row moved
     to another model or processing tier starts over: the other tier's price per token is not this one's.
     A row that leaves the projection takes its samples."""
     from ouroboros.configured_subagents import MAX_CONFIGURED_SUBAGENTS

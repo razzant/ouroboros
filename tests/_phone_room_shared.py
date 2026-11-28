@@ -15,6 +15,9 @@ def history(texts, *, after: str = 'after:recent', start: int = 0) -> dict:
                           'history_id': f'chat:{start + i}',
                           'history_position': {'source': 'chat:fixture', 'offset': start + i}}
                          for i, text in enumerate(texts)],
+            # The profile the fixture document proves (tests/test_subscription_setup_browser.py PREVIEW_SCOPE): a
+            # scoped document reads only its own profile's history (web/modules/api_client.js chatHistory).
+            'profile_scope': '0123456789abcdef',
             'page_cursor': 'page:recent', 'next_cursor': None, 'after_cursor': after, 'has_more': False,
             'window': {'complete': True, 'truncated_by': []},
             'coverage': {'v': 1, 'view': 'phone', 'upper': {'chat': 100},
@@ -42,16 +45,23 @@ def facts(name: str, value: dict) -> None:
     print(name, json.dumps(value, sort_keys=True))
 
 
-# The visual viewport the page reads (app.js updateVvh, layout.js pinchMagnified): `__viewport(h, emit)` moves its
-# height, with or without the resize event an engine may never send; `__pinch()` magnifies it.
+# The visual viewport the page reads (keyboard_viewport.js, layout.js pinchMagnified): `__viewport(h, emit)` moves its
+# height, with or without the resize event an engine may never send; `__pinch()` magnifies it, `__pinch(false)` ends that.
 VIEWPORT = """(() => {
-    let height = innerHeight, pinched = false;
+    let height = innerHeight, pinched = false, reads = 0;
     const viewport = new EventTarget();
-    Object.defineProperties(viewport, {height: {get: () => height}, scale: {get: () => pinched ? 2 : 1},
+    Object.defineProperties(viewport, {height: {get: () => { reads++; return height; }}, scale: {get: () => pinched ? 2 : 1},
         width: {get: () => document.documentElement.clientWidth / (pinched ? 2 : 1)}});
     Object.defineProperty(window, 'visualViewport', {configurable: true, value: viewport});
     window.__viewport = (h, emit = true) => { height = h; if (emit) viewport.dispatchEvent(new Event('resize')); };
-    window.__pinch = () => { pinched = true; viewport.dispatchEvent(new Event('resize')); };
+    // adjustResize moves the layout and visual heights together, with or without an event.
+    window.__layoutViewport = (h, emit = true) => {
+        Object.defineProperty(window, 'innerHeight', {configurable: true, value: h});
+        window.__viewport(h, false);
+        if (emit) window.dispatchEvent(new Event('resize'));
+    };
+    window.__viewportReads = () => reads;
+    window.__pinch = (on = true) => { pinched = on; viewport.dispatchEvent(new Event('resize')); };
 })()"""
 
 
@@ -59,7 +69,7 @@ def telegram_sdk(*, version: str = '9.1', fullscreen: str = 'grant', insets: dic
                  content: dict | None = None, late_ms: int | None = None, init_data: str = 'phone-fixture') -> str:
     """A Telegram WebApp stand-in installed before the page's scripts (``late_ms``: that much later, as an async tag
     loads). ``fullscreen``: ``grant`` enters it, ``refuse`` reports UNSUPPORTED, ``absent`` has no method; the test
-    reads ``__tg.calls`` and drives ``__tg.exit()``, ``__tg.insets(safe, content)``."""
+    reads ``__tg.calls`` and drives ``__tg.exit()``, ``__tg.enter()``, ``__tg.insets(safe, content)``."""
     config = json.dumps({'version': version, 'fullscreen': fullscreen, 'late': late_ms, 'initData': init_data,
                          'safe': {'top': 0, 'bottom': 0, 'left': 0, 'right': 0, **(insets or {})},
                          'content': {'top': 0, 'bottom': 0, 'left': 0, 'right': 0, **(content or {})}})
@@ -88,6 +98,7 @@ def telegram_sdk(*, version: str = '9.1', fullscreen: str = 'grant', insets: dic
     };
     window.__tg = {calls, listeners, app,
         exit() { app.isFullscreen = false; listeners.get('fullscreenChanged')?.(); },
+        enter() { app.isFullscreen = true; listeners.get('fullscreenChanged')?.(); },
         insets(safe, content) { Object.assign(app.safeAreaInset, safe || {}); Object.assign(app.contentSafeAreaInset, content || {});
             listeners.get('safeAreaChanged')?.(); listeners.get('contentSafeAreaChanged')?.(); }};
     // When the SDK appeared and when the page first said its fullscreen state: the order is the test's fact.

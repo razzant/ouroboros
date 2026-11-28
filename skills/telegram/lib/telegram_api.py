@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 import html as html_lib
+import json
 import mimetypes
 import os
 import pathlib
 import re
 import stat
+from contextlib import nullcontext
 from typing import Any, BinaryIO, Dict, Optional
 
 import httpx
@@ -30,6 +33,26 @@ _MAX_TELEGRAM_DOWNLOAD_BYTES = 10 * 1024 * 1024
 # Outgoing document transport is independent of this integration's inbound cap.
 _MAX_TELEGRAM_UPLOAD_BYTES = 50 * 1024 * 1024
 _NOT_MODIFIED_PREFIX = "bad request: message is not modified"
+# A failure before any request byte could reach Telegram: connecting, a proxy's refused tunnel, a pool wait.
+_UNSENT_FAILURES = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ProxyError)
+
+
+def _too_large(limit: int) -> str:
+    """This bridge's own cap keeps its words; another limit (the group relay's) names its size."""
+    if limit == _MAX_TELEGRAM_DOWNLOAD_BYTES:
+        return "Telegram file exceeds the 10 MiB download limit."
+    return f"Telegram file exceeds the {max(1, limit // (1024 * 1024))} MiB download limit."
+
+# The requests that create or change a message in the owner's chat. Inside an outbound operation
+# (lib/telegram_outbox.py, which sets OUTBOUND_JOURNAL around one mirrored event) each is one journaled part.
+JOURNALED_METHODS = frozenset({"sendMessage", "sendPhoto", "sendVideo", "sendDocument", "sendAudio", "editMessageText"})
+OUTBOUND_JOURNAL: contextvars.ContextVar = contextvars.ContextVar("telegram_outbound_journal", default=None)
+
+
+def replacing_request():
+    """Scope the handler's fallback to the refused request it replaces, including every new chunk."""
+    journal = OUTBOUND_JOURNAL.get()
+    return journal.replacement() if journal is not None and not journal.probing else nullcontext()
 
 
 def _u16len(value: str) -> int:
@@ -51,7 +74,8 @@ def _take_u16_prefix(value: str, budget: int) -> tuple[str, str]:
 
 
 class TelegramRequestRejected(RuntimeError):
-    """Telegram returned an explicit negative API response."""
+    """Telegram returned an explicit negative API response; ``retry_after`` is its flood-control wait (429).
+    ``missing_reply``: Telegram refused a strict native anchor because that message is gone."""
 
     def __init__(
         self,
@@ -59,18 +83,53 @@ class TelegramRequestRejected(RuntimeError):
         *,
         status_code: int = 0,
         plain_retry_safe: bool = False,
+        retry_after: int = 0,
+        missing_reply: bool = False,
     ) -> None:
         super().__init__(message)
         self.status_code = int(status_code or 0)
         self.plain_retry_safe = bool(plain_retry_safe)
+        self.retry_after = max(0, int(retry_after or 0))
+        self.missing_reply = bool(missing_reply)
 
     @property
     def transient(self) -> bool:
         return self.status_code == 429 or self.status_code >= 500
 
+    @property
+    def unsent(self) -> bool:
+        """A 4xx answer created no message; a 5xx may follow a message Telegram already created."""
+        return 0 < self.status_code < 500
+
 
 class TelegramTransportError(RuntimeError):
-    """Telegram could not return a trustworthy API response yet."""
+    """Telegram could not return a trustworthy API response yet.
+
+    ``unsent`` is True only for a failure before any request byte could reach Telegram (connecting, a
+    proxy's refused tunnel, a pool wait); a broken or slow answer, a reset or an unreadable body may follow
+    a message Telegram already created, so it stays False: such a request is never sent again as new.
+    """
+
+    def __init__(self, message: str, *, unsent: bool = False, cause: str = "") -> None:
+        super().__init__(message)
+        self.unsent = bool(unsent)
+        self.cause = str(cause or "")  # the transport's own failure class, for status and logs
+
+
+class TelegramDownloadTooLarge(RuntimeError):
+    """A download stopped at this integration's inbound cap: the file is larger than it accepts."""
+
+
+class TelegramFileReadTimeout(RuntimeError):
+    """A read timeout of the HTTP GET for an already resolved file path."""
+
+
+class TelegramFileRefused(RuntimeError):
+    """The file server answered without the file (``status_code``, e.g. 404 once a getFile path expired)."""
+
+    def __init__(self, status_code: int) -> None:
+        super().__init__(f"Telegram file download returned HTTP {status_code}")
+        self.status_code = int(status_code)
 
 
 class TelegramTokenMissing(ValueError):
@@ -86,17 +145,27 @@ class TelegramBindingChanged(RuntimeError):
     token's client. Broad fallbacks re-raise it instead of trying another form of the same request.
     """
 
-    def __init__(self, accepted: int = 0) -> None:
+    def __init__(self, accepted: int = 0, *, unsent: bool = True) -> None:
         super().__init__("The Telegram bot token changed; this operation stopped before its next request.")
         self.accepted = int(accepted)
+        self.unsent = bool(unsent)  # False: the request in flight at the change may have been delivered
 
 
-# Shared degraded-transport pacing contract for the poller and notifier loops:
+# Shared degraded-transport pacing contract for the poller, notifier and outbox loops:
 # the first retry waits TELEGRAM_RETRY_INITIAL_SEC and each further consecutive
 # failure doubles the wait monotonically up to TELEGRAM_RETRY_MAX_SEC; any
 # successful API round resets the wait to the initial value.
 TELEGRAM_RETRY_INITIAL_SEC = 5
 TELEGRAM_RETRY_MAX_SEC = 60
+
+
+def _retry_after(payload: Dict[str, Any]) -> int:
+    """Telegram's flood-control wait in whole seconds (``parameters.retry_after``); 0 when absent."""
+    parameters = payload.get("parameters")
+    try:
+        return max(0, int(parameters.get("retry_after") or 0)) if isinstance(parameters, dict) else 0
+    except (TypeError, ValueError):
+        return 0
 
 
 def next_telegram_retry_delay(current: float) -> float:
@@ -590,19 +659,20 @@ def _telegram_html_to_plain(value: str) -> str:
     return html_lib.unescape(re.sub(r"<[^>]+>", "", value))
 
 
-def message_chunks(text: str, parse_mode: str = "HTML") -> list[str]:
+def message_chunks(text: str, parse_mode: str = "HTML", *, limit: int = _TELEGRAM_TEXT_LIMIT) -> list[str]:
     """The Telegram messages ``send_message`` sends for ``text``, blank parts dropped."""
     source = str(text or "")
     if parse_mode != "HTML":
-        return [chunk for chunk in _chunk_raw_text(source) if chunk.strip()]
-    return [chunk for chunk in markdown_to_telegram_chunks(source) if _telegram_html_to_plain(chunk).strip()]
+        return [chunk for chunk in _chunk_raw_text(source, limit) if chunk.strip()]
+    return [chunk for chunk in markdown_to_telegram_chunks(source, limit) if _telegram_html_to_plain(chunk).strip()]
 
 
 class TelegramClient:
     def __init__(self, token: str, *, trust_env: bool = False, proxy: Optional[str] = None,
-                 on_message=None, reply_to_message_id: int = 0,
+                 on_message=None, reply_to_message_id: int = 0, strict_reply: bool = False,
+                 reply_fallback_id: int = 0, on_reply_changed=None,
                  api_base_url: Optional[str] = None, files_dir: Optional[str] = None, binding=None,
-                 generation: Optional[int] = None):
+                 generation: Optional[int] = None, origin_label: str = ""):
         # A client of the bridge's accepted token (lib/telegram_token.py) is one identity: the token and
         # generation of ONE snapshot (the caller's, which also chose its bot-specific references, or taken
         # here). A binding that moved on since makes it refuse its next request, never switch tokens.
@@ -618,7 +688,12 @@ class TelegramClient:
         # One observer per mirrored host row, called for EVERY confirmed part,
         # including media and edits. A later chunk failure cannot erase earlier ids.
         self.on_message = on_message
+        self.origin_label = str(origin_label or "")
         self.reply_to_message_id = int(reply_to_message_id)
+        # An exact Reply's turn: Telegram must keep the anchor (or refuse); its journal keeps the one
+        # fallback and tells ``on_reply_changed`` when it is taken (lib/telegram_outbox.py).
+        self.strict_reply, self.reply_fallback_id = bool(strict_reply), int(reply_fallback_id or 0)
+        self.on_reply_changed = on_reply_changed
         if not self.token:
             raise TelegramTokenMissing("TELEGRAM_BOT_TOKEN is missing")
         # An explicit proxy replaces ambient proxies for these calls only. With the default
@@ -637,35 +712,55 @@ class TelegramClient:
         if self._binding is not None and not self._binding.current(self.generation):
             raise TelegramBindingChanged(self.accepted)
 
+    def origin_prefix(self, parse_mode: str = "") -> str:
+        """The source label's own line; a name is literal text, never Markdown/HTML supplied by a task."""
+        if not self.origin_label:
+            return ""
+        return (f"<i>{html_lib.escape(self.origin_label)}</i>" if parse_mode == "HTML" else self.origin_label) + "\n"
+
+    @property
+    def text_limit(self) -> int:
+        return _TELEGRAM_TEXT_LIMIT - _u16len(self.origin_prefix("HTML"))
+
+    async def media_caption(self, chat_id: int, caption: str) -> str:
+        """Reserve the origin in Telegram's 1024-unit caption; spill full text once before a format fallback."""
+        if self.origin_label and _u16len(self.origin_prefix("HTML") + markdown_to_telegram_html(caption)) > 1024:
+            await self.send_message(chat_id, caption)
+            return ""
+        return caption
+
     def _failed(self, failure: Exception) -> Exception:
         """What a failed request raises: its own failure while this client's token is in force. Once the binding
         moved on, any failure (a refusal, a broken transport, an unreadable answer) belongs to the replaced token,
         so it ends as the typed change with the parts Telegram accepted, never as a failure of the token now in force."""
         if self._binding is not None and not self._binding.current(self.generation):
-            return TelegramBindingChanged(self.accepted)
+            return TelegramBindingChanged(self.accepted, unsent=bool(getattr(failure, "unsent", False)))
         return failure
 
     async def call(self, method: str, *, data: Optional[dict] = None, files: Optional[dict] = None, timeout: int = 30) -> Dict[str, Any]:
+        """One Bot API request; inside an outbound operation a message request is that operation's next part."""
+        journal = OUTBOUND_JOURNAL.get()
+        if journal is not None and method in JOURNALED_METHODS:
+            return await journal.call(self, method, data=data, files=files, timeout=timeout)
+        return await self.request(method, data=data, files=files, timeout=timeout)
+
+    async def request(self, method: str, *, data: Optional[dict] = None, files: Optional[dict] = None,
+                      timeout: int = 30) -> Dict[str, Any]:
+        """The request itself, never journaled: what ``call`` and an operation's part send."""
         self.check_binding()
         method_text = str(method or "")
         safe_method = method_text if re.fullmatch(r"[A-Za-z][A-Za-z0-9]{0,63}", method_text) else "request"
+        if self.origin_label and method_text in {"sendMessage", "editMessageText", "sendPhoto", "sendVideo", "sendDocument", "sendAudio"}:
+            data = dict(data or {})
+            mode = str(data.get("parse_mode") or "")
+            prefix = self.origin_prefix(mode)
+            field = "text" if method_text in {"sendMessage", "editMessageText"} else "caption"
+            body = str(data.get(field) or "")
+            data[field] = prefix.rstrip() if not body else prefix + body
         if self.reply_to_message_id and method_text in {"sendMessage", "sendPhoto", "sendVideo", "sendDocument", "sendAudio"}:
             data = {**(data or {}), "reply_to_message_id": self.reply_to_message_id,
-                    "allow_sending_without_reply": True}
-        try:
-            # trust_env trades ambient-proxy/SSL_CERT isolation for a proxy-routed install's
-            # only egress; decided once by the caller via net_transport.env_proxies_configured.
-            async with httpx.AsyncClient(
-                timeout=timeout, trust_env=self.trust_env, proxy=self.proxy, follow_redirects=False,
-            ) as client:
-                self.check_binding()  # entering the transport may yield: the request itself starts only here
-                response = await client.post(f"{self.api_base}/{method_text}", data=data, files=files)
-        except httpx.TimeoutException:
-            raise self._failed(TelegramTransportError(f"Telegram API timed out during {safe_method}.")) from None
-        except httpx.HTTPError as exc:
-            raise self._failed(TelegramTransportError(
-                f"Telegram API transport failed during {safe_method} ({type(exc).__name__})."
-            )) from None
+                    "allow_sending_without_reply": not self.strict_reply}
+        response = await self._post(method_text, safe_method, data, files, timeout)
         try:
             payload = response.json()
         except ValueError:
@@ -681,6 +776,8 @@ class TelegramClient:
         except (TypeError, ValueError):
             api_status = response.status_code
         description = str(payload.get("description") or "").strip()
+        missing_reply = api_status == 400 and description.casefold() in {
+            "bad request: message to be replied not found", "bad request: reply message not found"}
         if safe_method == "editMessageText" and description.casefold().startswith(_NOT_MODIFIED_PREFIX):
             self._observe_message(data, data)
             # Preserve the one benign signal callers rely on without forwarding
@@ -693,17 +790,55 @@ class TelegramClient:
             raise self._failed(TelegramRequestRejected(
                 f"Telegram API {safe_method} returned HTTP {response.status_code}.",
                 status_code=response.status_code,
-                plain_retry_safe=(safe_method == "sendMessage" and response.status_code == 400),
+                plain_retry_safe=(safe_method == "sendMessage" and response.status_code == 400 and not missing_reply),
+                retry_after=_retry_after(payload), missing_reply=missing_reply,
             ))
         if not payload.get("ok"):
             raise self._failed(TelegramRequestRejected(
                 f"Telegram API rejected {safe_method}.",
                 status_code=api_status,
-                plain_retry_safe=(safe_method == "sendMessage" and api_status == 400),
+                plain_retry_safe=(safe_method == "sendMessage" and api_status == 400 and not missing_reply),
+                retry_after=_retry_after(payload), missing_reply=missing_reply,
             ))
         self.accepted += 1
         self._observe_message(data, payload.get("result"))
         return payload
+
+    async def _post(self, method_text: str, safe_method: str, data, files, timeout) -> httpx.Response:
+        """The one HTTP exchange of a Bot API request; a transport failure raises typed (``unsent`` only when no
+        byte could have reached Telegram), a failure after a token change as the change."""
+        try:
+            # trust_env trades ambient-proxy/SSL_CERT isolation for a proxy-routed install's
+            # only egress; decided once by the caller via net_transport.env_proxies_configured.
+            async with httpx.AsyncClient(
+                timeout=timeout, trust_env=self.trust_env, proxy=self.proxy, follow_redirects=False,
+            ) as client:
+                self.check_binding()  # entering the transport may yield: the request itself starts only here
+                return await client.post(f"{self.api_base}/{method_text}", data=data, files=files)
+        except httpx.TimeoutException as exc:
+            raise self._failed(TelegramTransportError(f"Telegram API timed out during {safe_method}.",
+                                                      unsent=isinstance(exc, _UNSENT_FAILURES),
+                                                      cause=type(exc).__name__)) from None
+        except httpx.HTTPError as exc:
+            raise self._failed(TelegramTransportError(
+                f"Telegram API transport failed during {safe_method} ({type(exc).__name__}).",
+                unsent=isinstance(exc, _UNSENT_FAILURES), cause=type(exc).__name__,
+            )) from None
+
+    async def raw_request(self, method: str, *, data: Optional[dict] = None, files: Optional[dict] = None,
+                          timeout: int = 30) -> tuple[int, Optional[Dict[str, Any]]]:
+        """One request as Telegram answered it: its HTTP status and JSON object (None when the body is none), for
+        the group relay (lib/telegram_group_feed.py), which passes provider answers on. No label, no anchor, no
+        journal; failures raise as in ``request``."""
+        self.check_binding()
+        method_text = str(method or "")
+        safe_method = method_text if re.fullmatch(r"[A-Za-z][A-Za-z0-9]{0,63}", method_text) else "request"
+        response = await self._post(method_text, safe_method, data, files or None, timeout)
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = None
+        return response.status_code, payload if isinstance(payload, dict) else None
 
     def _observe_message(self, data, result) -> None:
         """Only a returned Message (or an unchanged edit) proves its Telegram id."""
@@ -714,7 +849,10 @@ class TelegramClient:
         if chat_id is not None and message_id:
             self.on_message(int(chat_id), int(message_id))
 
-    async def _download_bytes(self, file_path: str) -> bytes:
+    async def _download_bytes(self, file_path: str, limit: Optional[int] = None) -> bytes:
+        """A getFile path's bytes, at most ``limit`` (this bridge's own cap unless the group relay names the
+        connector's): over HTTP, else from a --local server's store."""
+        limit = _MAX_TELEGRAM_DOWNLOAD_BYTES if limit is None else int(limit)
         self.check_binding()
         try:
             async with httpx.AsyncClient(
@@ -722,19 +860,25 @@ class TelegramClient:
             ) as client:
                 self.check_binding()
                 async with client.stream("GET", f"{self.file_base}/{file_path}") as response:
-                    if response.status_code >= 400:
-                        raise RuntimeError(f"Telegram file download returned HTTP {response.status_code}")
+                    if response.status_code != 200:
+                        raise TelegramFileRefused(response.status_code)
                     try:
                         announced = int(response.headers.get("content-length", ""))
                     except (TypeError, ValueError):
-                        announced = 0
-                    if announced > _MAX_TELEGRAM_DOWNLOAD_BYTES:
-                        raise RuntimeError("Telegram file exceeds the 10 MiB download limit.")
+                        announced = None
+                    if announced is not None and announced > limit:
+                        raise TelegramDownloadTooLarge(_too_large(limit))
                     content = bytearray()
                     async for chunk in response.aiter_bytes():
-                        if len(content) + len(chunk) > _MAX_TELEGRAM_DOWNLOAD_BYTES:
-                            raise RuntimeError("Telegram file exceeds the 10 MiB download limit.")
+                        if len(content) + len(chunk) > limit:
+                            raise TelegramDownloadTooLarge(_too_large(limit))
                         content.extend(chunk)
+                    # HTTPX checks wire framing; this also checks the assembled identity body.
+                    if (announced is not None and response.headers.get("content-encoding", "identity").lower()
+                            == "identity" and len(content) != announced):
+                        raise RuntimeError("Telegram file download length does not match HTTP Content-Length.")
+        except httpx.ReadTimeout:
+            raise self._failed(TelegramFileReadTimeout("Telegram file download timed out.")) from None
         except httpx.TimeoutException:
             raise self._failed(RuntimeError("Telegram file download timed out.")) from None
         except httpx.HTTPError as exc:
@@ -750,11 +894,12 @@ class TelegramClient:
             if not self.files_dir:
                 raise
             # Off the shared event loop: the store may be a slow or network disk.
-            content = await asyncio.to_thread(self._read_file_from_disk, file_path, exc)
+            content = await asyncio.to_thread(self._read_file_from_disk, file_path, exc, limit)
         return bytes(content)
 
-    def _read_file_from_disk(self, file_path: str, cause: Exception) -> bytes:
-        """Read a file of a --local server from its store (tdlib/telegram-bot-api#26).
+    def _read_file_from_disk(self, file_path: str, cause: Exception, limit: Optional[int] = None) -> bytes:
+        """Read a file of a --local server from its store (tdlib/telegram-bot-api#26), at most ``limit`` bytes
+        (the owner's own files: this bridge's cap; a group's for the relay: the connector's).
 
         Absolute paths are taken as the server names them, others are joined under the
         store. Lexical confinement runs first, a pure comparison, so a UNC path is refused
@@ -772,6 +917,7 @@ class TelegramClient:
         resolved = candidate.resolve()
         if not resolved.is_relative_to(store):
             raise cause from None
+        limit = _MAX_TELEGRAM_DOWNLOAD_BYTES if limit is None else int(limit)
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
         try:
             handle = os.fdopen(os.open(resolved, flags), "rb")
@@ -780,13 +926,19 @@ class TelegramClient:
         with handle:
             if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
                 raise cause from None
-            data = handle.read(_MAX_TELEGRAM_DOWNLOAD_BYTES + 1)
-        if len(data) > _MAX_TELEGRAM_DOWNLOAD_BYTES:
-            raise RuntimeError("Telegram file exceeds the 10 MiB download limit.") from cause
+            data = handle.read(limit + 1)
+        if len(data) > limit:
+            raise TelegramDownloadTooLarge(_too_large(limit)) from cause
         return data
 
-    async def get_updates(self, offset: int) -> list[dict]:
-        payload = await self.call("getUpdates", data={"timeout": 20, "offset": offset}, timeout=25)
+    async def get_updates(self, offset: int, allowed_updates: Optional[list[str]] = None, *,
+                          poll_timeout: int = 20) -> list[dict]:
+        """``allowed_updates`` replaces Telegram's remembered selection (only while groups are on,
+        lib/telegram_group_feed.py); None leaves it as it is."""
+        data: dict[str, Any] = {"timeout": poll_timeout, "offset": offset}
+        if allowed_updates is not None:
+            data["allowed_updates"] = json.dumps(list(allowed_updates))
+        payload = await self.call("getUpdates", data=data, timeout=25)
         return list(payload.get("result") or [])
 
     async def send_message(self, chat_id: int, text: str, parse_mode: str = "HTML", *,
@@ -803,7 +955,7 @@ class TelegramClient:
         """
         muted = {"disable_notification": True} if disable_notification else {}
         last_message_id = 0
-        for formatted in message_chunks(text, parse_mode):
+        for formatted in message_chunks(text, parse_mode, limit=self.text_limit):
             data = {"chat_id": str(chat_id), "text": formatted, **muted}
             if parse_mode:
                 data["parse_mode"] = parse_mode
@@ -812,11 +964,12 @@ class TelegramClient:
             except TelegramRequestRejected as exc:
                 if parse_mode != "HTML" or not exc.plain_retry_safe:
                     raise
-                payload = await self.call(
-                    "sendMessage",
-                    data={"chat_id": str(chat_id), "text": _telegram_html_to_plain(formatted), **muted},
-                    timeout=20,
-                )
+                with replacing_request():
+                    payload = await self.call(
+                        "sendMessage",
+                        data={"chat_id": str(chat_id), "text": _telegram_html_to_plain(formatted), **muted},
+                        timeout=20,
+                    )
             try:
                 last_message_id = int((payload.get("result") or {}).get("message_id") or 0)
             except (TypeError, ValueError):
@@ -871,8 +1024,8 @@ class TelegramClient:
         data = {"chat_id": str(chat_id)}
         if formatted:
             data["caption"] = formatted
-            if parse_mode:
-                data["parse_mode"] = parse_mode
+        if parse_mode and (formatted or self.origin_label):  # a label alone is still HTML
+            data["parse_mode"] = parse_mode
         await self.call("sendDocument", data=data, files=files, timeout=60)
 
     async def send_audio(
@@ -892,8 +1045,8 @@ class TelegramClient:
         data = {"chat_id": str(chat_id)}
         if formatted:
             data["caption"] = formatted
-            if parse_mode:
-                data["parse_mode"] = parse_mode
+        if parse_mode and (formatted or self.origin_label):  # a label alone is still HTML
+            data["parse_mode"] = parse_mode
         await self.call("sendAudio", data=data, files=files, timeout=60)
 
     async def send_message_with_inline_keyboard(
@@ -924,21 +1077,29 @@ class TelegramClient:
         await self.call("answerCallbackQuery", data=data, timeout=10)
 
     async def download_photo(self, file_id: str) -> tuple[str, str]:
-        payload = await self.call("getFile", data={"file_id": file_id}, timeout=20)
-        file_path = str((payload.get("result") or {}).get("file_path") or "").strip()
-        if not file_path:
-            raise RuntimeError("Telegram file path is missing")
-        content = await self._download_bytes(file_path)
+        file_path, content = await self._get_file_bytes(file_id)
         mime = mimetypes.guess_type(file_path)[0] or "image/jpeg"
         return base64.b64encode(content).decode("ascii"), mime
 
     async def download_file(self, file_id: str) -> bytes:
         """Download an arbitrary file from Telegram servers and return its raw bytes."""
+        _, content = await self._get_file_bytes(file_id)
+        return content
+
+    async def _get_file_bytes(self, file_id: str) -> tuple[str, bytes]:
         payload = await self.call("getFile", data={"file_id": file_id}, timeout=20)
-        file_path = str((payload.get("result") or {}).get("file_path") or "").strip()
+        result = payload.get("result") or {}
+        file_path = str(result.get("file_path") or "").strip()
         if not file_path:
             raise RuntimeError("Telegram file path is missing")
-        return await self._download_bytes(file_path)
+        size = result.get("file_size")
+        known_size = type(size) is int and size >= 0
+        if known_size and size > _MAX_TELEGRAM_DOWNLOAD_BYTES:
+            raise TelegramDownloadTooLarge("Telegram file exceeds the 10 MiB download limit.")
+        content = await self._download_bytes(file_path)
+        if known_size and len(content) != size:
+            raise RuntimeError("Telegram file download length does not match getFile.")
+        return file_path, content
 
     async def edit_message_text_with_inline_keyboard(
         self, chat_id: int, message_id: int, text: str, keyboard: list[list[dict]], parse_mode: str = "HTML"
@@ -999,12 +1160,12 @@ _MENU_TEXTS_EN = {
         "• `/status` — Request live system status (if allowed)\n"
         "• `/panic` — Emergency stop for the bound owner, in every mode\n"
         "• `/help` — Show this friendly usage guide\n\n"
-        "Modes description (changed in Web UI → Settings → Telegram):\n"
+        "In Ouroboros, open the Telegram skill's settings to choose a command mode.\n"
         "• **strict** — allow only `/menu`, `/help`, `/language` and owner `/panic`\n"
         "• **safe_commands** — allow status monitoring\n"
         "• **full_access** — allow status + background loop start/stop"
     ),
-    "slash_blocked_strict": "⛔ Slash commands are not allowed in strict mode. Use `/menu` to see available options, or change mode in Settings → Telegram.",
+    "slash_blocked_strict": "⛔ Slash commands are not allowed in strict mode. Use `/menu` to see available options, or change the mode in the Telegram skill's settings.",
     "slash_blocked_mode": "⛔ This command is not allowed in the current mode. Use `/menu` to see available options.",
     "not_authorized": "Not authorized",
     "updating_status": "Updating status metrics...",
@@ -1012,7 +1173,7 @@ _MENU_TEXTS_EN = {
     "restricted_safe": "⛔ Restricted in safe mode",
     "unknown_command": "Unknown command",
     "use_miniapp": "Use the Mini App.",
-    "update_failed": "Could not deliver that Telegram update to Ouroboros.",
+    "update_failed": "Could not confirm that Ouroboros received that Telegram update.",
     "reply_not_linked": "Sent, but not linked to the earlier work: a message from before this bridge update can't be matched safely.",
     "metrics_budget_status": "• **Budget Status:**\n  Spent: `${spent_usd}`\n  Limit: `${total_budget}`\n  Remaining: `${rem}`\n\n• **System Environment:**\n  Branch: `{branch}`\n  BG Thoughts: `{bg_status}`",
     "file_too_large_notice": "{filename} is saved in Ouroboros. This file exceeds the Telegram upload limit and cannot be mirrored here.",
@@ -1043,6 +1204,12 @@ _MENU_TEXTS_EN = {
     "cmd_panic": "Emergency stop",
     "panic_earlier": "An earlier Panic message was not executed again. Its previous outcome is unknown.",
     "panic_unconfirmed": "Panic was not confirmed and will not be retried. Check Ouroboros on the host computer.",
+    "finish_on_computer": "{label}: finish this on the computer running Ouroboros (Extensions › Skills › {skill}). "
+                          "The sign-in returns to that computer, so a phone that cannot reach it cannot finish it.",
+    "connected": "✅ Connected. What you write here goes to Ouroboros; /panic stops it completely.",
+    "pairing_waits": "This bot waits for its owner's link from Ouroboros setup. Open that link (scan its QR code) "
+                     "and press Start. Without the link, the owner can enter this chat's ID, {chat_id}, in Ouroboros: "
+                     "Extensions › Telegram › Telegram Chat ID.",
 }
 # Every line the bridge composes is English source here and translated by the install's
 # memory under the one interface language (lib/telegram_i18n.py); the skill ships no

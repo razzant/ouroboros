@@ -23,6 +23,7 @@ export class NodeStub {
                 return enabled;
             },
             add: (name) => this.classList.toggle(name, true),
+            remove: (...names) => names.forEach((name) => this.classList.toggle(name, false)),
         };
     }
     get id() { return this.attrs.id || ''; }
@@ -41,8 +42,18 @@ export class NodeStub {
     }
     getAttribute(key) { return this.attrs[key] ?? null; }
     hasAttribute(key) { return key in this.attrs; }
+    toggleAttribute(key, force) {
+        const on = force ?? !this.hasAttribute(key);
+        if (on) this.setAttribute(key, ''); else this.removeAttribute(key);
+        return on;
+    }
     removeAttribute(key) { delete this.attrs[key]; }
+    toggleAttribute(key, force = !this.hasAttribute(key)) {
+        if (force) this.setAttribute(key, this.getAttribute(key) ?? ''); else this.removeAttribute(key);
+        return Boolean(force);
+    }
     get firstElementChild() { return this.children.find((child) => child.nodeType !== 3); }
+    get childNodes() { return this.children; }  // moving a popup's contents uses the existing append/remove path
     get firstChild() { return this.children[0] || null; }
     get lastChild() { return this.children.at(-1) || null; }
     get nextElementSibling() { return this.parentElement?.children[this.parentElement.children.indexOf(this) + 1]; }
@@ -66,7 +77,10 @@ export class NodeStub {
                 node.setAttribute(attr[1], value);
             }
             stack.at(-1).appendChild(node);
-            if (!['input', 'br', 'hr', 'img', 'meta', 'link', 'wbr'].includes(tag)) stack.push(node);
+            // SVG icon elements honor `/>`; ordinary non-void HTML elements ignore the slash.
+            const closesSvg = token.endsWith('/>') && (tag === 'svg' ||
+                stack.at(-1).closest('svg, foreignObject, desc, title')?.tagName === 'svg');
+            if (!closesSvg && !['input', 'br', 'hr', 'img', 'meta', 'link', 'wbr'].includes(tag)) stack.push(node);
         }
     }
     appendChild(node) { node.remove(); node.parentElement = this; this.children.push(node); return node; }
@@ -77,6 +91,12 @@ export class NodeStub {
         return node;
     }
     append(...nodes) { nodes.forEach((node) => this.appendChild(node)); }
+    prepend(...nodes) { nodes.forEach((node, at) => this.insertBefore(node, this.children[at] || null)); }
+    replaceChildren(...nodes) {
+        this.children.forEach((child) => { child.parentElement = null; });
+        this.children = [];
+        this.append(...nodes);
+    }
     after(node) { this.parentElement.insertBefore(node, this.nextElementSibling); }
     remove() {
         if (this.parentElement) this.parentElement.children.splice(this.parentElement.children.indexOf(this), 1);
@@ -103,7 +123,12 @@ export class NodeStub {
         if (!this.events.has(type)) this.events.set(type, []);
         this.events.get(type).push(fn);
     }
-    async fire(type, event = {}) { for (const fn of this.events.get(type) || []) await fn({ currentTarget: this, ...event }); }
+    // As in a browser, a listener removed while its event is dispatched (a repaint disposing its controls) is not called.
+    async fire(type, event = {}) {
+        for (const fn of this.events.get(type) || []) {
+            if (this.events.get(type)?.includes(fn)) await fn({ currentTarget: this, ...event });
+        }
+    }
     dispatchEvent(event) { for (const fn of this.events.get(event.type) || []) fn(event); }
     removeEventListener(type, fn) { this.events.set(type, (this.events.get(type) || []).filter((listener) => listener !== fn)); }
 }

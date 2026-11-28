@@ -42,7 +42,13 @@ from ouroboros.effort_evidence import validated_effort_resolution, validated_pro
 from ouroboros.gateways import claudexor_metadata as metadata
 from ouroboros.gateways.claudexor_identity import validated_catalog_match
 from ouroboros.gateways.claudexor_maintenance import ClaudexorMaintenanceGateway
-from ouroboros.gateways.claudexor_observation import ClaudexorObservationGateway, tag_absent_run_read
+from ouroboros.gateways.claudexor_observation import (
+    ClaudexorObservationGateway,
+    note_problem_provenance,
+    pre_admission_continuation_snapshot,
+    tag_absent_run_read,
+    tag_pre_admission_continuation_rejection,
+)
 from ouroboros.gateways.claudexor_threads import ClaudexorThreadGateway
 from ouroboros.gateways.claudexor_uploads import ClaudexorUploadGateway
 from ouroboros.observability import timed_phase
@@ -566,14 +572,15 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
         # refusal that happened to carry one, an `idempotency_conflict` say, was announced
         # as a spent subscription window and retried on a timer. So a reset key is read
         # only inside a window code, and there only the pool's own `resetsAt` says whether
-        # it is a timer at all. At engine 3.14.0 the daemon serializes no `resetsAt` into a
-        # pool ControlProblem context (the dated producer is the run-detail RunFailure, and
-        # `cooldown_until` lives in a quota snapshot), so this seam yields the plain class.
+        # it is a timer at all. Since engine 6.3.0 the catalog GET projects the pool's own
+        # problem, so a dated pool refusal there arrives as the window class; every GET
+        # caller catches the base class, and an undated one still yields the plain class.
         error = (_window_exhausted_refusal(code, message, context.get("resetsAt"),
                                           status_code=response.status_code)
                 or ClaudexorUnavailable(code, message, status_code=response.status_code,
                                         required_actions=required_actions))
         error.problem = body if isinstance(body, dict) else {"code": code, "message": message}
+        note_problem_provenance(response, body, error)
         error.retry_after = response.headers.get("Retry-After", "")
         if method == "GET" and response.status_code == 503 and code in DAEMON_BUSY_CODES:
             error.observation_timeout, error.observation_reason, error.observation_answered = True, code, True
@@ -662,12 +669,12 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
     # waiting, billing and explicit acknowledgement. The engine owns account
     # choice; this client preserves the caller's Auto/pin request verbatim.
 
-    def list_model_sources(self, *, view: Optional[str] = None) -> Dict[str, Any]:
+    def list_model_sources(self, *, view: Optional[str] = None, timeout_sec: Optional[float] = None) -> Dict[str, Any]:
         """Return the engine's opaque source ids and credential-harness bindings."""
         path = "/v2/model-sources"
         if view is not None:
             path += "?" + urlencode({"view": view})
-        return _model_object(self._request("GET", path))
+        return _model_object(self._request("GET", path, **({"timeout_sec": timeout_sec} if timeout_sec is not None else {})))
 
     def list_source_models(self, source: str,
                            credential_profile_id: Optional[str] = None, *,
@@ -861,16 +868,6 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
         snapshots = self.quota_state().get("snapshots")
         return [row for row in (snapshots or []) if isinstance(row, dict)]
 
-    def quota_absences(self) -> List[Dict[str, Any]]:
-        """Profiles whose quota could NOT be read (a 429/failed refresh, no login).
-
-        Legacy compatibility projection of the same one-epoch quota envelope.
-        An absence is typed evidence that quota could not be read for a profile;
-        route health treats that state as unknown and therefore fail-open.
-        """
-        absences = self.quota_state().get("absences")
-        return [row for row in (absences or []) if isinstance(row, dict)]
-
     def register_project(self, root: str) -> str:
         """Register a run root and return its project id (idempotent per root).
 
@@ -881,19 +878,8 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
         return self.project_registration(root)[0]
 
     def project_registration(self, root: str) -> Tuple[str, Optional[bool]]:
-        """One keyed ``POST /v2/projects``: ``(project_id, created)``. ``created`` is the
-        engine's own answer whether THIS request registered the root, ``None`` when the
-        answer carries no such field (an engine that predates it): presence decides."""
-        body = self._request(
-            "POST", "/v2/projects",
-            json_body={"root": str(root)},
-            headers={"Idempotency-Key": uuid.uuid4().hex},
-        )
-        project_id = str((body or {}).get("id") or "") if isinstance(body, dict) else ""
-        if not project_id:
-            raise ClaudexorUnavailable("malformed_response", "project registration returned no id")
-        created = body.get("created")
-        return project_id, created if isinstance(created, bool) else None
+        answer = self.project_registration_receipt(root)
+        return answer["id"], answer["created"]
 
     def remove_project(self, project_id: str) -> Dict[str, Any]:
         """Retire a project registration. Non-destructive: artifacts are retained."""
@@ -928,7 +914,7 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
             return state
         refusal = ClaudexorUnavailable(
             "trust_full_access_required", "Full access is disabled for this scope; its existing choice was preserved. "
-            "Lower this call with access=workspace_write or select Working files on the actor row.",
+            "Lower this call with access=workspace_write or select Workspace write on the actor row.",
             status_code=403,
         )
         # An unrecognized source keeps the list: only the two named values skip it.
@@ -966,11 +952,21 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
 
             return start_review_thread_turn(self, request["_thread_id"], request,
                                             idempotency_key=str(idempotency_key))
-        body = self._request(
-            "POST", "/v2/runs",
-            json_body=dict(request),
-            headers={"Idempotency-Key": str(idempotency_key or "") or uuid.uuid4().hex, **metadata.STORE_IDENTITY},
-        )
+        wire_key, sent_body = str(idempotency_key or "") or uuid.uuid4().hex, dict(request)
+        before_gen, before_store = pre_admission_continuation_snapshot(self, sent_body)
+        try:
+            body = self._request(
+                "POST", "/v2/runs", json_body=sent_body,
+                headers={"Idempotency-Key": wire_key, **metadata.STORE_IDENTITY},
+            )
+        except ClaudexorUnavailable as error:  # a start refused on a limit asks the subscription census for a read
+            if before_gen is not None:
+                tag_pre_admission_continuation_rejection(
+                    self, error, request=sent_body, idempotency_key=wire_key,
+                    before_generation=before_gen, before_store=before_store)
+            from ouroboros.subscription_census import note_limit_failure
+            note_limit_failure(error.code, getattr(error, "problem", None))
+            raise
         if not isinstance(body, dict):
             raise ClaudexorUnavailable("malformed_response", "run start returned no handle")
         return body
@@ -984,8 +980,8 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
         return self._client.stream("GET", f"/v2/runs/{run_id}/events", headers={"Last-Event-ID": str(int(after_seq))}, timeout=httpx.Timeout(timeout_sec, connect=min(_CONNECT_TIMEOUT_SEC, timeout_sec)))
 
     @timed_phase("custody_daemon_request", within="release_task_runs")
-    def get_run_artifact(self, run_id: str, path: str) -> bytes:
-        """GET /v2/runs/:id/artifacts/<path> — the FULL artifact body, raw bytes.
+    def get_run_artifact(self, run_id: str, path: str, *, timeout_sec: Optional[float] = None) -> bytes:
+        """GET /v2/runs/:id/artifacts/<path> — the FULL artifact body, raw bytes (``timeout_sec``: ``_request_timeout``).
 
         The run detail's ``primaryOutput.text`` is a bounded 256 KiB PREVIEW
         (control-api ``PRIMARY_OUTPUT_PREVIEW_BYTES``) with ``bytes``/``truncated``
@@ -998,7 +994,7 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
         """
         try:
             response = self._client.request(
-                "GET", f"/v2/runs/{quote(str(run_id), safe='')}/artifacts/{quote(str(path), safe='/')}")
+                "GET", f"/v2/runs/{quote(str(run_id), safe='')}/artifacts/{quote(str(path), safe='/')}", **_request_timeout(timeout_sec))
         except httpx.HTTPError as exc:
             raise ClaudexorUnavailable(
                 "daemon_unreachable",
@@ -1009,8 +1005,8 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
         return response.content
 
     @timed_phase("custody_daemon_request", within="release_task_runs")
-    def stream_run_artifact(self, run_id: str, path: str, sink: Any,
-                            *, expected: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def stream_run_artifact(self, run_id: str, path: str, sink: Any, *,
+                            expected: Dict[str, Any] | None = None, timeout_sec: float | None = None) -> Dict[str, Any]:
         """Stream exact run bytes into a caller-owned temporary file.
 
         The caller publishes only after this read verifies the manifest identity.
@@ -1022,6 +1018,7 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
         try:
             with self._client.stream(
                 "GET", f"/v2/runs/{quote(str(run_id), safe='')}/artifacts/{quote(str(path), safe='/')}",
+                **_request_timeout(timeout_sec),
             ) as response:
                 if response.status_code >= 400:
                     response.read()
@@ -1399,7 +1396,8 @@ def pending_interactions(detail: Dict[str, Any], *, strict: bool = False) -> Lis
                     or not row["questions"]):
                 raise ValueError("malformed pendingInteractions row")
             if any(row.get(key) is not None and not isinstance(row[key], str) for key in (
-                    "runId", "attemptId", "harnessId", "sourceTool", "requestedAt", "timeoutAt", "delivery")):
+                    "runId", "attemptId", "harnessId", "sourceTool", "requestedAt", "timeoutAt", "delivery",
+                    "deliveryState")):
                 raise ValueError("malformed pendingInteractions identity, timestamp or delivery")
             for question in row["questions"]:
                 if (not isinstance(question, dict) or not isinstance(question.get("id"), str)
@@ -1442,6 +1440,8 @@ def pending_interactions(detail: Dict[str, Any], *, strict: bool = False) -> Lis
             "requested_at": str(row.get("requestedAt") or ""),
             "timeout_at": str(row.get("timeoutAt") or "") or None,
             "delivery": "blocking" if row.get("delivery") is None else row["delivery"] if isinstance(row["delivery"], str) and row["delivery"] else "malformed",
+            **({"delivery_state": row["deliveryState"]}
+               if isinstance(row.get("deliveryState"), str) and row["deliveryState"] else {}),
             "questions": questions,
         })
     return out

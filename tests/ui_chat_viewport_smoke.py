@@ -128,7 +128,10 @@ def wait_drawer_closed(page, timeout=None):
 def _emit_ws_frame(page, frame):
     page.evaluate(
         """frame => {
-            const socket = window.__testSockets?.[0];
+            // The page's current socket: after a reconnect the first one is retired and its frames are dropped
+            // (ws.js onmessage, #4149), as are the frames of a socket that is not the page's own.
+            const sockets = window.__testSockets || [];
+            const socket = [...sockets].reverse().find((each) => each.readyState === WebSocket.OPEN) || sockets[0];
             if (!socket) throw new Error('test socket not captured');
             socket.dispatchEvent(new MessageEvent('message', {data: JSON.stringify(frame)}));
         }""",
@@ -161,6 +164,12 @@ def run_chat_viewport_smoke(
 
     def emit_frame(page, frame):
         evidence.checkpoint("emit_ws_frame", frame=frame)
+        if page.evaluate("() => document.hidden"):
+            # A hidden room pauses its socket view. Its return reads the server's durable row, as a real arrival does.
+            from ouroboros import dialogue_store
+            dialogue_store.append(data_dir, "progress", {
+                **frame, "type": "send_message", "direction": "out",
+            })
         _emit_ws_frame(page, frame)
 
     def card_top(page, task_id):
@@ -618,6 +627,7 @@ def run_chat_viewport_smoke(
                         document.dispatchEvent(new Event('visibilitychange'));
                     }"""
                 )
+                page.locator('.chat-live-card[data-task-id="vp-hidden-pinned"]').wait_for(state="attached")
                 page.evaluate(_SETTLE_RESTORE_FRAMES)
                 state = jump_state(page)
                 assert state["remaining"] <= 6 and state["dotHidden"], state
@@ -670,6 +680,7 @@ def run_chat_viewport_smoke(
                         document.dispatchEvent(new Event('visibilitychange'));
                     }"""
                 )
+                page.locator('.chat-live-card[data-task-id="vp-hidden-reader"]').wait_for(state="attached")
                 page.evaluate(_SETTLE_RESTORE_FRAMES)
                 restored_top = page.locator("#chat-messages").evaluate("node => node.scrollTop")
                 assert abs(restored_top - hidden_top) <= 2
@@ -1270,6 +1281,9 @@ def run_chat_viewport_smoke(
                 }
                 history_hits = []
 
+                # The answer names the data profile this document proves, as the host's does (api_client.js).
+                scope = page.evaluate("document.querySelector('meta[name=\"ouroboros-chat-preview-scope\"]')?.content || ''")
+
                 def serve_history(route):
                     history_hits.append(True)
                     route.fulfill(
@@ -1277,7 +1291,7 @@ def run_chat_viewport_smoke(
                         content_type="application/json",
                         body=json.dumps({"messages": [{
                             **terminal_detail, "role": "system", "system_type": "task_summary",
-                        }], "window": {}}),
+                        }], "window": {}, "profile_scope": scope}),
                     )
 
                 page.route("**/api/chat/history*", serve_history)

@@ -34,13 +34,19 @@ from ouroboros.skill_token import SkillToken
 # 2.3: additive union of memory reading and realtime/conversation registration.
 # 2.4: settings state (value/missing/unknown) and a settings refresh of a declared companion; every declared
 #      2.x minimum negotiates them, a field-less legacy payload is refused them.
-PLUGIN_API_VERSION = "2.4"
+# 2.5: no method changes; a connector's tool declarations may name exact target groups (``touches``,
+#      tool_effects.py). A payload using them declares at least 2.5, so an older host refuses it before import.
+# 2.6: the running tool call's Stop (``get_stop_state``), read-only in both execution modes; a field-less legacy
+#      payload is refused it. A payload relying on it declares 2.6, so an older host refuses it before import.
+# 2.7: no method changes; a place-bound finish is a record wherever its connector declares a message door (owner 21.11,
+#      1A). A connector that stops following work for finals declares 2.7, so an older host refuses it before import.
+PLUGIN_API_VERSION = "2.7"
 # The generation an extension WITHOUT the manifest field binds against —
 # "absent ≡ 1.3 by construction" (owner-ratified §6.1-Δ; deliberately NOT 1.4).
 LEGACY_PLUGIN_API_GENERATION = "1.3"
 
 
-# Core settings keys require explicit content-hash-bound owner grants.
+# Core settings keys require grants for the exact payload digest; editing files does not issue a new grant.
 FORBIDDEN_SKILL_SETTINGS: frozenset[str] = frozenset({
     "OPENROUTER_API_KEY", "OPENAI_API_KEY", "OPENAI_COMPATIBLE_API_KEY",
     "CLOUDRU_FOUNDATION_MODELS_API_KEY", "GIGACHAT_CREDENTIALS", "GIGACHAT_PASSWORD",
@@ -88,7 +94,7 @@ MATRIX_CAPABILITIES: frozenset[str] = frozenset({
 # (the complement of MATRIX_CAPABILITIES over the PluginAPI surface).
 ALWAYS_AVAILABLE_CAPABILITIES: frozenset[str] = frozenset({
     "log", "get_settings", "get_state_dir", "skill_job_dir",
-    "get_skill_token", "get_runtime_info", "read_memory", "get_settings_state",
+    "get_skill_token", "get_runtime_info", "read_memory", "get_settings_state", "get_stop_state",
 })
 
 # Capabilities a short-lived OUT_OF_PROCESS child cannot use directly: a persistent
@@ -208,6 +214,9 @@ def plugin_api_surface_fingerprint() -> str:
 # change without a version bump) refuses negotiation until the version is
 # bumped and the new fingerprint recorded here.
 PLUGIN_API_SURFACE_FINGERPRINTS: Dict[str, str] = {
+    "2.7": "6c8caf340396e1e1f091a54a401c846c19635cc45156c8d20a91712f667996cc",
+    "2.6": "0f47e50817ed993991d5cf163af8bbc4de737d454fdb8f09eb962ed6bf2cf8fa",
+    "2.5": "b1539cbdb03a6b4d05111f645c94f9de32c3113b36be68d21fd6cc8d809a5a52",
     "2.4": "c472950639f4467a21f4407d9416871e8f744f27392f1a8d5f711ade39579d7c",
     "2.3": "bd1062f96b99607b4651ba319e74f9620a5bae08ad1aa0d5dcb106d8ad542d12",
     "2.2": "46ee2d134ca3c3957adef9366b326b97a84abaae757e8e9d18030a7838329506",
@@ -550,10 +559,34 @@ class PluginAPI(Protocol):
         """Strict form of ``get_settings`` (2.4): ``{"status", "values", "missing"}``.
 
         ``status`` is ``ok`` (``values`` holds the non-empty readable keys, ``missing`` the empty or absent
-        ones), ``unknown`` (the saved settings document exists but cannot be read; neither list says
-        anything) or ``access_closed`` (unloading, or no ``read_settings``). Keys the skill may not read
-        appear in neither list. With nothing readable asked (``[]``) no settings are read and only the access
+        ones; a value the host withholds, as ``get_settings`` and the environment do, is absent: a Telegram bot
+        token another local reader holds), ``unknown`` (the saved settings document exists but cannot be read;
+        neither list says anything) or ``access_closed`` (unloading, or no ``read_settings``). Keys the skill may
+        not read appear in neither list. With nothing readable asked (``[]``) no settings are read and only the access
         answers (``ok`` or ``access_closed``): cheap enough to check before each outbound request.
+        """
+        ...
+
+    def get_stop_state(self) -> Dict[str, Any]:
+        """Whether the tool call running in this context may start a further action (2.6): a host read with no
+        argument, permission or grant. The host names the call and its task; the extension never does.
+
+        Ask as the last step before each new independent action of a call, after its preparation (the first one
+        included: the next request of a message sent in parts, the next key chord). The answer is exactly
+        ``{"status", "reason", "note"}``, all strings, and only ``status == "continue"`` lets the action start
+        (``reason`` ``no_task``: a call made for no task, which no Stop governs). ``stop`` names why:
+        ``cancelled`` (an immediate Stop of this task, or an immediate cascade over a task above it),
+        ``task_cancelled`` (the task already ended cancelled; no cause is claimed), ``operation_already_returned``
+        (this call has returned and a context copied from it asked later) or ``stop_unreadable`` (Stop could not
+        be read; unknown is never "no Stop"). ``unbound`` (``reason`` ``unbound``): no call of this skill is bound
+        where it asks; it permits nothing either. In process the binding is the call's context (its thread, its async
+        task and contexts copied from them), so a thread started without it, a route, a WebSocket handler or a
+        companion is unbound; out of process a tool call's child binds that one call for all its threads until
+        it returns. Graceful Stop (Wrap up), Pause, deadlines and the call's own end are not read.
+        The first ``stop`` holds for the rest of the call. The host preserves any independent error or timeout,
+        annotating it with the refusal; only a non-error completion is typed as a refusal. A returned report
+        stays the extension's data. On anything but ``continue`` start nothing more, return what ran with its
+        receipts, never resume the rest. Stop after this read does not reach an action that is already starting.
         """
         ...
 

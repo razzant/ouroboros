@@ -30,7 +30,7 @@ log = logging.getLogger("ouroboros.delegate_custody")
 
 def _mark_root_cost(drive_root: Any, custody: Any) -> None:
     """A custody transition this process made (a run started or settled): the root's live cost
-    figure is read again at the next supervisor flush (RV_MAIN M7). In a worker the memo is idle."""
+    figure is read again by the next display-projection pass (RV_MAIN M7). In a worker the memo is idle."""
     from ouroboros.cost_projection import LIVE_ROOT_COSTS
 
     LIVE_ROOT_COSTS.mark(drive_root, getattr(custody, "root_task_id", "") or getattr(custody, "task_id", ""))
@@ -66,15 +66,14 @@ def run_tree_id(custody: RunCustody) -> str:
 
 
 def tree_open_runs(drive_root: Any, task_id: str) -> List[RunCustody]:
-    """The open runs a cascade Stop of ``task_id`` reaches (``stop_tree_runs``): the task's own and, when it is a
-    tree's root, every run of that tree, which the work projection counts as that root's live members."""
-    target = str(task_id or "")
-    return [custody for custody in open_runs(drive_root)
-            if target and target in {run_tree_id(custody), str(custody.task_id or "")}]
+    """The bound runs selected by the same subtree read that admits and completes a cascade Stop."""
+    from ouroboros.delegate_custody_current import cascade_open_runs
+
+    return cascade_open_runs(drive_root, task_id)
 
 
 def stop_tree_runs(drive_root: Any, task_id: str, *,
-                   gateway_factory: Optional[Callable[[], Any]] = None) -> List[Dict[str, Any]]:
+                   gateway_factory: Optional[Callable[[], Any]] = None, owner_stop=None) -> List[Dict[str, Any]]:
     """Cancel the open runs a cascade Stop of ``task_id`` reaches (``tree_open_runs``), behind the owner's verdict.
 
     A run outlives every owner terminal that was not a verdict (``_reconcile_one``'s inverted floor), so
@@ -88,7 +87,7 @@ def stop_tree_runs(drive_root: Any, task_id: str, *,
     if not runs:
         return []
     return _reconcile_each(drive_root, runs, gateway_factory or attach_only_gateway,
-                           deliberate_terminal=STATUS_CANCELLED)
+                           deliberate_terminal=STATUS_CANCELLED, owner_stop=owner_stop, attach_remote=False)
 
 
 def pending_invocations(drive_root: Any,
@@ -194,6 +193,7 @@ def reconcile_task_runs(drive_root: Any, task_id: str, *,
     if not mine:
         return []
     from ouroboros.delegate_custody_current import open_held_runs, task_snapshot
+    from ouroboros.execution_domain import registration_engine
 
     view = task_snapshot(drive_root, mine)  # one read; pending starts remain the admitted sweep's duty
     if run_ids is not None:
@@ -204,15 +204,15 @@ def reconcile_task_runs(drive_root: Any, task_id: str, *,
     # Also the registration retry lane for the task's OWN settled-but-owned
     # runs in retire-eligible projects (a one-shot process may never see a
     # sweep tick); deferred registrations stay with the periodic sweep. A
-    # project with ANY unsettled run is live; unsettled runs are held rows.
+    # registration with ANY unsettled run on its engine is live; unsettled runs are held rows.
     owned = [r for r in view["runs"].values() if r.project_owned and r.project_id and r.settled]
-    live = ({r.project_id for r in open_held_runs(drive_root).values() if r.project_id and r.run_id and not r.settled}
-            if owned else set())
-    owed = [r for r in owned if r.project_id not in live]
+    live = ({(registration_engine(r), r.project_id) for r in open_held_runs(drive_root).values()
+             if r.project_id and r.run_id and not r.settled} if owned else set())
+    owed = [r for r in owned if (registration_engine(r), r.project_id) not in live]
     if not held and not owed:
         return named  # pending invocations alone open no transport: the sweep or their panel owns them
     return [*named, *_reconcile_each(drive_root, held, gateway_factory or attach_only_gateway,
-                                     deliberate_terminal=deliberate_terminal)]
+                                     deliberate_terminal=deliberate_terminal, attach_remote=False)]
 
 
 def reconcile_orphaned_runs(
@@ -225,6 +225,7 @@ def reconcile_orphaned_runs(
     replay_pending: Optional[Callable[[], bool]] = None,
     observe_pending: Optional[Callable[[], bool]] = None,
     remote_engines: bool = True,
+    attach_remote: bool | Callable[[], bool] = True,
 ) -> List[Dict[str, Any]]:
     """Settle or cancel every open run whose owning task is no longer running.
 
@@ -277,7 +278,7 @@ def reconcile_orphaned_runs(
 
         protected.update(pair for pair in saved_handles(drive_root) if pair[0] in recoverable_task_ids)
     from ouroboros.execution_domain import is_remote_ref, recorded_ref
-    from ouroboros.remote_stops import lookup_due, owed
+    from ouroboros.remote_stops import lookup_due, maintained, owed
 
     orphans = [c for c in candidates if (c.task_id and c.task_id not in live_or_reserved
                and (c.task_id, c.run_id, c.invocation_id) not in protected
@@ -297,6 +298,7 @@ def reconcile_orphaned_runs(
     # re-POSTed (``remote_stops.resolve_owed_start``).
     stray = [record for record in unbound if owed(record) or (
         record["task_id"] and not _custody().review_owned_source(record.get("source"))
+        and not maintained(record)  # a Settings probe's start is watched below, never closed: it may still be sending
         and record["task_id"] not in live_or_reserved
         and (record["task_id"], "", record["invocation_id"]) not in protected and paced(record))]
     # The rest have an owner holding their retry token (live, reserved or protected, a paused
@@ -307,7 +309,41 @@ def reconcile_orphaned_runs(
                if observe_pending is not None else [])
     return _reconcile_each(drive_root, orphans, gateway_factory or attach_only_gateway, pending=stray,
                            live_task_ids=live_or_reserved, recoverable_handles=protected, replay_pending=replay_pending,
-                           watched=watched, observe_pending=observe_pending, remote_engines=remote_engines)
+                           watched=watched, observe_pending=observe_pending, remote_engines=remote_engines,
+                           attach_remote=attach_remote)
+
+
+def observe_review_pending_starts(drive_root: Any) -> List[Dict[str, Any]]:
+    """Read the accepted work behind this profile's REVIEW-owned pending starts and bind each once (#3294).
+
+    The one Reset case the orphan sweep deliberately leaves alone (#1006): a review start whose POST the
+    engine may have accepted and whose START_REQUESTED row outlived its worker. The sweep leaves review
+    starts to their panel, and a panel is a RECOVERED seat's own rejoin
+    (``review_session_custody.rejoin_recorded_review``); the Reset's profile-work check runs once this
+    generation's own stops are confirmed, so no seat ever recovers and the start would stay pending
+    forever — holding the Reset as ``delegated_starts_unknown`` with nobody left to resolve it. This pass
+    is that resolution and only that: the SAME noncreating read the panel itself and the sweep's watched
+    lane use (``_observe_pending_invocation`` → ``delegate_accepted.recover``), grouped per engine,
+    attach-only. Nothing is POSTed, replayed, cancelled or settled here; no run, registration or pending
+    row of any other surface is touched (``_reconcile_engine`` with no runs, no pending and no
+    registrations: the watched observe lane alone). A miss, an unreachable engine, a foreign store, a
+    typed refusal or an unreadable request writes nothing: the start stays pending and the Reset stays
+    interrupted. A positively bound run is stopped by the caller's normal owner Stop (``stop_tree_runs``:
+    the one verdict that speaks for a review panel's run), never here.
+    """
+    records = [record for record in pending_invocations(drive_root)
+               if _custody().review_owned_source(record.get("source"))]
+    if not records:
+        return []
+    from ouroboros.execution_domain import engine_factory, engine_groups
+
+    outcomes: List[Dict[str, Any]] = []
+    for ref, (bound,) in engine_groups(records):
+        outcomes.extend(_reconcile_engine(
+            drive_root, [], engine_factory(ref, attach_only_gateway, attach=False), None, [],
+            deliberate_terminal="", live_task_ids=None, recoverable_handles=(),
+            replay_pending=None, watched=bound, observe_pending=lambda: True))
+    return outcomes
 
 
 def _reconcile_each(drive_root: Any, runs: List[RunCustody],
@@ -316,8 +352,8 @@ def _reconcile_each(drive_root: Any, runs: List[RunCustody],
                     deliberate_terminal: str = "", live_task_ids=None, recoverable_handles=(),
                     replay_pending: Optional[Callable[[], bool]] = None,
                     watched: Optional[List[Dict[str, Any]]] = None,
-                    observe_pending: Optional[Callable[[], bool]] = None,
-                    remote_engines: bool = True) -> List[Dict[str, Any]]:
+                    observe_pending: Optional[Callable[[], bool]] = None, owner_stop=None,
+                    remote_engines: bool = True, attach_remote: bool | Callable[[], bool] = True) -> List[Dict[str, Any]]:
     """One settle-or-cancel pass, one transport per engine. Shared by every reconcile surface.
 
     ``gateway_factory`` has NO default: the caller names whether this pass may ensure
@@ -342,37 +378,46 @@ def _reconcile_each(drive_root: Any, runs: List[RunCustody],
     # Registration duty is real work only for a retire-ELIGIBLE project:
     # a deferred one must not spin the daemon up.
     from ouroboros.delegate_continuation import still_continuable
-    from ouroboros.delegate_custody_current import held_runs
-    from ouroboros.execution_domain import engine_factory, engine_groups, is_remote_ref
+    from ouroboros.delegate_custody_current import held_runs, owed_registrations
+    from ouroboros.execution_domain import engine_factory, engine_groups, is_remote_ref, registration_engine
 
-    # Owned registrations and unsettled runs are HELD rows: one indexed read.
+    # Owned registrations and unsettled runs are HELD rows: one indexed read. A registration is a
+    # project id on one engine: the same id on another engine is another registration.
     snapshot = list(held_runs(drive_root).values())
+    owed_rows = owed_registrations(drive_root)  # creations no run row owns, retired like an owned one
+    owed_keys = {(registration_engine(row), str(row.get("project_id") or "")) for row in owed_rows}
     # Only a still-owned registration can be retired, so only its rows are asked
     # (each ask reads task results); one continuable row keeps the whole project.
-    owned = {row.project_id for row in snapshot if row.project_owned and row.project_id}
+    owned = {(registration_engine(row), row.project_id) for row in snapshot if row.project_owned and row.project_id} | owed_keys
     unsettled_projects: set = set()
     for row in snapshot:
-        if (row.project_id in owned and row.project_id not in unsettled_projects and row.run_id
+        key = (registration_engine(row), row.project_id)
+        if (key in owned and key not in unsettled_projects and row.run_id
                 and (not row.settled or still_continuable(
                     drive_root, row, live_task_ids, recoverable_handles=recoverable_handles))):
-            unsettled_projects.add(row.project_id)
-    from ouroboros.remote_workspace import copy_due, owns_remote_copy
+            unsettled_projects.add(key)
+    from ouroboros.remote_workspace import copy_due, owns_remote_copy, room_owed
 
-    registrations = [row for row in snapshot
-                     if (row.project_owned and row.project_id and row.project_id not in unsettled_projects)
-                     # a remote run's host folder whose retention has ended and removal is due: its engine's pass
-                     or (owns_remote_copy(row) and not copy_due(drive_root, row, live_task_ids=live_task_ids,
-                                                                 recoverable_handles=recoverable_handles))]
+    registrations = [*(row for row in snapshot
+                       if (row.project_owned and row.project_id
+                           and (registration_engine(row), row.project_id) not in unsettled_projects)
+                       # a remote run's host folder whose retention has ended and removal is due: its engine's pass
+                       or (owns_remote_copy(row) and not copy_due(drive_root, row, live_task_ids=live_task_ids,
+                                                                   recoverable_handles=recoverable_handles))
+                       # or whose files it left there only for want of room here may come now: the durable sweep alone
+                       or (pending is not None and room_owed(drive_root, row))),
+                     *(row for row in owed_rows
+                       if (registration_engine(row), str(row.get("project_id") or "")) not in unsettled_projects)]
     outcomes: List[Dict[str, Any]] = []
     for ref, (bound_runs, bound_pending, bound_registrations, bound_watched) in engine_groups(
             runs, pending or [], registrations, watched or []):
         if not remote_engines and is_remote_ref(ref):
             continue  # the periodic sweep reaches it, off the loop (``reconcile_orphaned_runs``)
         outcomes.extend(_reconcile_engine(
-            drive_root, bound_runs, engine_factory(ref, gateway_factory), bound_pending if pending is not None else None,
+            drive_root, bound_runs, engine_factory(ref, gateway_factory, attach=attach_remote), bound_pending if pending is not None else None,
             bound_registrations, deliberate_terminal=deliberate_terminal, live_task_ids=live_task_ids,
             recoverable_handles=recoverable_handles, replay_pending=replay_pending, watched=bound_watched,
-            observe_pending=observe_pending))
+            observe_pending=observe_pending, owner_stop=owner_stop, attach_remote=attach_remote))
     return outcomes
 
 
@@ -380,7 +425,8 @@ def _reconcile_engine(drive_root: Any, runs: List[RunCustody], gateway_factory: 
                       pending: Optional[List[Dict[str, Any]]], registrations: List[RunCustody], *,
                       deliberate_terminal: str, live_task_ids, recoverable_handles,
                       replay_pending: Optional[Callable[[], bool]], watched=(),
-                      observe_pending: Optional[Callable[[], bool]] = None) -> List[Dict[str, Any]]:
+                      observe_pending: Optional[Callable[[], bool]] = None, owner_stop=None,
+                      attach_remote: bool | Callable[[], bool] = True) -> List[Dict[str, Any]]:
     """``_reconcile_each``'s pass over one engine: its runs, pending invocations and registrations."""
     from ouroboros.remote_stops import lookup_due, owed, resolve_owed_start, resolve_unsent_start, unsent
 
@@ -406,6 +452,12 @@ def _reconcile_engine(drive_root: Any, runs: List[RunCustody], gateway_factory: 
         return closed + retained  # no transport is opened for rows this pass may not read or replay
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
+    from ouroboros.execution_domain import is_remote_ref, recorded_ref
+
+    intents = {}
+    for row in runs:
+        if is_remote_ref(recorded_ref(row)) and _verdict_cancels_run(drive_root, row, deliberate_terminal):
+            intents[row.run_id] = note_remote_stop_intent(row)
     gateway = None
     outcomes: List[Dict[str, Any]] = [*closed, *retained]
     settlement_pending = any(not row.settled for row in runs)
@@ -413,11 +465,12 @@ def _reconcile_engine(drive_root: Any, runs: List[RunCustody], gateway_factory: 
         try:
             gateway = gateway_factory()
             gateway.handshake()
-        except ClaudexorUnavailable:
-            # The body collects retained sources independently. A transport gap
-            # proves nothing about execution; control custody stays open.
+        except ClaudexorUnavailable as exc:
+            # No cancellation receipt: the open run and its last confirmed deadline stand.
             log.debug("delegated-run reconciliation: transport unavailable", exc_info=True)
-            return [*closed, *retained]
+            return [*closed, *retained, *({"run_id": row.run_id, "task_id": row.task_id,
+                    "action": "cancel_pending", "reason": exc.code, "stop_intent": intents[row.run_id]}
+                    for row in runs if row.run_id in intents)]
         if getattr(gateway, "stages_workspace", False):
             # A remote engine's start facts (its phases, the body it POSTed, a replay's handoff) live in this pass's
             # custody root (``remote_engines``): its reads and replays look there, never in another root.
@@ -426,6 +479,7 @@ def _reconcile_engine(drive_root: Any, runs: List[RunCustody], gateway_factory: 
             outcomes.append(_custody()._reconcile_one(
                 drive_root, gateway, custody,
                 deliberate_terminal=deliberate_terminal,
+                **({"owner_stop": owner_stop} if owner_stop else {}),
             ))
         for record in owed_starts:
             outcomes.extend(resolve_owed_start(drive_root, gateway, record, deliberate_terminal=deliberate_terminal))
@@ -455,7 +509,7 @@ def _reconcile_engine(drive_root: Any, runs: List[RunCustody], gateway_factory: 
         from ouroboros.remote_workspace import owns_remote_copy, retire_settled_copies
 
         copies = [row for row in registrations if owns_remote_copy(row)]
-        if copies:
+        if copies and (attach_remote() if callable(attach_remote) else attach_remote):
             outcomes.extend(retire_settled_copies(drive_root, copies, live_task_ids=live_task_ids,
                                                   recoverable_handles=recoverable_handles))
     finally:
@@ -513,8 +567,10 @@ def _recover_pending_invocation(drive_root: Any, gateway: Any,
     re-POSTed under the invocation's own wire key: the engine returns the ORIGINAL handle when
     the first POST was accepted, and starts fresh only when the daemon truly never saw it. Keys
     live per engine store, so the re-POST goes only to the store the start was submitted to
-    (``replay_store_unproven``, unchanged: a lookup miss neither widens nor replaces it). A
-    definite 4xx retires the invocation and its registration; an unknown outcome stays pending.
+    (``replay_store_unproven(require_identity=True)``: even a legacy or identity-less row needs that
+    receipt for an automatic replay; a lookup miss neither widens nor replaces it). No answer
+    to the replay retires anything, a 4xx included: with a read admitted the work it may hold is
+    read again and bound; otherwise the invocation and its registration stay pending, unknown.
 
     A REVIEW surface's own pending invocation is retained untouched: its panel
     rejoins it through ``review_session_custody``, and a delegation-domain
@@ -527,7 +583,12 @@ def _recover_pending_invocation(drive_root: Any, gateway: Any,
     if _custody().review_owned_source(record.get("source")):
         return _retain_panel_invocation(drive_root, record)
     from ouroboros.delegate_pending import request_body
-    body = request_body(drive_root, record)
+    from ouroboros.evidence_packs import EvidenceUnavailable
+    try:
+        body = request_body(drive_root, record, raise_unavailable=True)
+    except EvidenceUnavailable:  # stored, but where cannot be learned now: retained for a later pass, recorded never
+        return {"invocation_id": invocation_id, "task_id": task_id,
+                "action": "invocation_retained", "reason": "evidence_unavailable"}
     if not isinstance(body, dict) or not body:
         result = {"invocation_id": invocation_id, "task_id": task_id,
                   "action": "invocation_retained", "reason": "invocation_request_unrecorded"}
@@ -536,8 +597,9 @@ def _recover_pending_invocation(drive_root: Any, gateway: Any,
     record = {**record, "request": body}
     from types import SimpleNamespace
 
-    from ouroboros.delegate_accepted import NO_REPLAY, bind_started, recover
+    from ouroboros.delegate_accepted import NO_REPLAY, accepted_after_refusal, bind_started, recover
     from ouroboros.delegate_pending import replay_store_unproven
+    from ouroboros.delegate_resume import checked_start, LOOKUP_ONLY
     from ouroboros.owner_pause import OwnerPauseRefused, run_operation
 
     held, looked = recover(drive_root, gateway, record) if may_read else (None, {"reason": "", "lookup": "not_read"})
@@ -547,13 +609,32 @@ def _recover_pending_invocation(drive_root: Any, gateway: Any,
         return _custody()._reconcile_one(drive_root, gateway, held, deliberate_terminal=deliberate_terminal)
     if looked["reason"] in NO_REPLAY:
         return looked
+    if record.get("resume_decisions"):
+        return {**looked, "task_id": task_id, "invocation_id": invocation_id,
+                "action": "invocation_retained", "reason": LOOKUP_ONLY}
     if not may_replay:  # a read alone is admitted: nothing is sent
         return {"invocation_id": invocation_id, "task_id": task_id, "action": "invocation_retained",
                 "reason": "replay_not_admitted", "lookup": looked["lookup"]}
-    if unproven := replay_store_unproven(record, getattr(gateway, "store_identity", "")):  # the pass's handshake
+    if getattr(gateway, "stages_workspace", False):
+        # A remote start is never sent again under its key (``RemoteEngineGateway.start_run``): its body would carry
+        # another deadline. One whose POST never left is closed; any other stays looked for by its task group.
+        from ouroboros.remote_stops import resolve_unsent_start, unsent
+
+        if unsent(record):
+            return resolve_unsent_start(drive_root, record, basis="no record that its POST was about to leave this "
+                                        "computer")
+        return {"invocation_id": invocation_id, "task_id": task_id, "action": "invocation_retained",
+                "reason": "remote_start_not_replayed", "lookup": looked["lookup"]}
+    if unproven := replay_store_unproven(record, getattr(gateway, "store_identity", ""), require_identity=True):
         # No row per pass: the pending request row stays the durable fact while that store is not served.
         return {"invocation_id": invocation_id, "task_id": task_id, "action": "invocation_retained",
                 "reason": "invocation_store_unproven", "detail": unproven, "lookup": looked["lookup"]}
+    from ouroboros.delegate_registration_policy import registration_held
+
+    with registration_held(drive_root, gateway, record) as refusal:
+        if refusal:
+            return {"invocation_id": invocation_id, "task_id": task_id, "action": "invocation_retained",
+                    "lookup": looked["lookup"], **refusal}
     request = dict(body)
 
     def submit():
@@ -568,23 +649,31 @@ def _recover_pending_invocation(drive_root: Any, gateway: Any,
         # then join outside the launch lock just like ordinary delegation.
         handle = run_operation(SimpleNamespace(drive_root=drive_root, task_id=task_id,
             root_task_id=record.get("root_task_id") or task_id),
-            submit)
+            checked_start(drive_root, task_id, invocation_id, submit))
     except OwnerPauseRefused as exc:
         return {"invocation_id": invocation_id, "task_id": task_id,
                 "action": "invocation_retained", "reason": str(exc)}
     except ClaudexorUnavailable as exc:
+        # No answer to the replay proves its POSTs created nothing: with a read admitted, the work they may have
+        # accepted is bound for this pass's settlement (``accepted_after_refusal``); otherwise all stays pending.
+        held, read = accepted_after_refusal(drive_root, gateway, invocation_id, exc) if may_read else (None, {})
+        if held is not None:
+            if read["action"] == "accepted_start_bound":
+                _custody().emit(drive_root, _custody().RECONCILED, read)
+            return _custody()._reconcile_one(drive_root, gateway, held, deliberate_terminal=deliberate_terminal)
         status = int(getattr(exc, "status_code", 0) or 0)
-        if 400 <= status < 500:
-            retired = _retire_recovered_registration(gateway, record)
+        if 400 <= status < 500:  # recorded as this attempt's answer, never as a definite refusal: nothing is retired
             _custody().emit(drive_root, _custody().START_FAILED, {
                 "run_id": "", "task_id": task_id, "project_id": record["project_id"],
-                "project_retired": retired, "reason": f"recovery_refused_{exc.code}",
-                "invocation_id": invocation_id, "definite": True,
+                "project_retired": False, "reason": f"recovery_refused_{exc.code}",
+                "invocation_id": invocation_id, "definite": False,
+                "project_retention_reason": "start_outcome_unknown_run_may_exist",
                 **session_request_facts(record["request"], selected_subagent_id=record.get("selected_subagent_id", ""),
-                    task_id=task_id, route=record.get("route", ""), processing=record.get("processing") or {}),
+                    task_id=task_id, route=record.get("route", ""), processing=record.get("processing") or {},
+                    row_processing=record.get("row_processing")),
             })
-            result = {"invocation_id": invocation_id, "task_id": task_id,
-                      "action": "invocation_retired"}
+            result = {"invocation_id": invocation_id, "task_id": task_id, "action": "invocation_retained",
+                      "reason": "start_refusal_unproven", "lookup": read.get("lookup", "not_read")}
         else:
             result = {"invocation_id": invocation_id, "task_id": task_id,
                       "action": "recovery_unreachable"}
@@ -600,7 +689,7 @@ def _recover_pending_invocation(drive_root: Any, gateway: Any,
         return result
     custody, shape = recovered_custody(drive_root, gateway, record, run_id, _custody().admitted_store_id(handle))
     # The owner may have returned since this pass listed it: a read can already hold the command by its job id.
-    bound = bind_started(drive_root, custody, shape=shape, exclusive=True)
+    bound = bind_started(drive_root, custody, shape=shape, exclusive=True, observed_state=str(handle.get("state") or ""))
     if bound.custody is None or not bound.durable:
         return {"invocation_id": invocation_id, "task_id": task_id, "action": "invocation_retained",
                 "reason": "accepted_start_unbound", "lookup": looked["lookup"]}
@@ -625,34 +714,38 @@ def recovered_custody(drive_root: Any, gateway: Any, record: Dict[str, Any], run
     execution = body.get("execution") if isinstance(body.get("execution"), dict) else {}
     scope = body.get("scope") if isinstance(body.get("scope"), dict) else {}
     from ouroboros.delegate_plan import plan_facts
-    from ouroboros.execution_domain import engine_key, is_bound_ref, recorded_ref
+    from ouroboros.execution_domain import engine_key, is_bound_ref, is_peer_ref, recorded_ref
 
     # The engine this invocation was bound to before its POST (this pass reached it there): the recovered row
     # keeps it, with the store that engine proved, as a fresh start's row does; else a later pass would ask the
-    # owned engine about a work or remote run and take its 404 for the run's absence.
+    # owned engine about a work, remote or peer run and take its 404 for the run's absence.
     bound = recorded_ref(record)
+    peer = is_peer_ref(bound)
     engine = dict(bound) if is_bound_ref(bound) else {}
     if engine and not engine.get("store"):
         proven = getattr(gateway, "engine_ref", None)
         if is_bound_ref(proven) and engine_key(proven)[0] == engine_key(engine)[0] and proven.get("store"):
             engine["store"] = str(proven["store"])
+    access = str(body.get("access") or ("readonly" if peer else ""))
+    delegated = True if peer else bool(execution.get("delegated"))
     custody = _custody().RunCustody(
         engine_ref=engine,
         run_id=run_id, task_id=task_id, daemon_store_id=str(daemon_store_id or ""),
         window_started_at=str(record.get("requested_at") or ""),
         max_seconds=int(record.get("max_seconds") or body.get("maxSeconds") or 0),
         **plan_facts(record),
-        route_id=str(record["route"] or body.get("primaryHarness") or ""),
+        route_id=str(record["route"] or ("peer" if peer else body.get("primaryHarness") or "")),
         model=str(body.get("model") or ""),
         profile_id=str(body.get("credentialProfileId") or ""),
         effort=body.get("effort"),
         processing_preference=(record.get("processing") or {}).get("requested"),
+        row_processing=record.get("row_processing"),
         project_id=record["project_id"], project_owned=bool(record["project_owned"]),
         project_persistent=_record_persistent(record),
         root_task_id=str(record.get("root_task_id") or ""),
         parent_task_id=str(record.get("parent_task_id") or ""),
-        category=str(record.get("category") or "subagent"),
-        source=str(record.get("source") or "delegated_subagent"),
+        category=str(record.get("category") or ("peer" if peer else "subagent")),
+        source=str(record.get("source") or ("peer_letter" if peer else "delegated_subagent")),
         **{key: str(record.get(key) or "") for key in REVIEW_ATTRIBUTION_KEYS},
         # The sweep runs against the canonical root; a recovered run's ledger row
         # belongs there like every other (P34R.1).
@@ -683,38 +776,23 @@ def recovered_custody(drive_root: Any, gateway: Any, record: Dict[str, Any], run
         resource_ref=record.get("resource_ref") if isinstance(record.get("resource_ref"), dict) else {},
         # The GRANTED shape on the recovered OBJECT too, not only the row (gate
         # fix 8c): the memo must answer the same lookups the replay does.
-        access=str(body.get("access") or ""),
+        access=access,
         mode=str(body.get("mode") or ""),
         isolation=str(execution.get("isolation") or ""),
-        delegated=bool(execution.get("delegated")))
+        delegated=delegated)
     return custody, {
         # The stored invocation is the single source of a recovered run's facts — the same
         # doctrine the explicit retry path follows.
-        "effort": str(body.get("effort") or ""), "access": str(body.get("access") or ""),
+        "effort": str(body.get("effort") or ""), "access": access,
         "mode": str(body.get("mode") or ""), "isolation": str(execution.get("isolation") or ""),
-        "delegated": bool(execution.get("delegated")), "root": str(scope.get("root") or ""),
+        "delegated": delegated, "root": str(scope.get("root") or ""),
         "recovered_from_pending_invocation": True,
         "max_seconds": custody.max_seconds,
     }
 
 
-def _retire_recovered_registration(gateway: Any, record: Dict[str, Any]) -> bool:
-    """Discharge the registration an ORIGINAL attempt owned, when its invocation dies."""
-    if _record_persistent(record) or not (record.get("project_owned") and record.get("project_id")):
-        return False
-    try:
-        gateway.remove_project(record["project_id"])
-        return True
-    except Exception as exc:
-        if _custody().daemon_says_absent(exc):
-            return True
-        log.warning("Failed to retire project %s of a dead invocation",
-                    record["project_id"], exc_info=True)
-        return False
-
-
 def _owner_terminal_is_deliberate(drive_root: Any, task_id: str, *,
-                                  review_owned: bool = False) -> bool:
+                                  cancellation_only: bool = False) -> bool:
     """Whether the run's owning task ended ON PURPOSE (owner answer B1-A, the floor
     INVERTED: cancel only behind a verdict).
 
@@ -730,12 +808,10 @@ def _owner_terminal_is_deliberate(drive_root: Any, task_id: str, *,
     but its own end, a later verdict and the owner's Stop (a run of an unbounded task is
     sent no invented window; ARCHITECTURE, custody).
 
-    ``review_owned`` raises that floor to the ONE verdict that also speaks for a
-    review panel's run: an explicit cancellation. Task association does not confer
-    lifecycle authority, so a reviewed task that merely finished — completed,
-    degraded, best-effort or failed — is not a verdict about its own reviewer, and
-    killing the live panel on it is exactly the incident behind issue #1006. The panel's own bounds (its slot window and the run's ``maxSeconds``,
-    where the task gives it any) stay the reviewer's limit.
+    Only recorded cancellation speaks for a panel-owned run (#1006) or a lookup-only
+    start that may have surfaced after its owner finished. The reviewer's slot window
+    and the run's own ``maxSeconds`` still apply. A current interruption of a bound
+    ordinary run comes from the killing caller, never from this historical read.
     """
     from ouroboros.outcomes import (
         EXECUTION_BEST_EFFORT,
@@ -754,7 +830,7 @@ def _owner_terminal_is_deliberate(drive_root: Any, task_id: str, *,
     if not isinstance(result, dict) or str(result.get("status") or "") not in _TRULY_TERMINAL_STATUSES:
         return False
     execution = str((normalize_outcome_axes(result).get("execution") or {}).get("status") or "")
-    if review_owned:
+    if cancellation_only:
         return execution == EXECUTION_CANCELLED
     return execution in {EXECUTION_OK, EXECUTION_DEGRADED, EXECUTION_BEST_EFFORT,
                          EXECUTION_FAILED, EXECUTION_CANCELLED}
@@ -780,11 +856,47 @@ def _reconcile_collection(drive_root: Any, gateway: Any, custody: RunCustody, *,
     return result
 
 
+def _remote_stop_facts(cancelled: Dict[str, Any]) -> Dict[str, Any]:
+    """A remote Stop's facts beside its outcome, none for another run: what this Mac kept of the stop, the engine's
+    yes (a boolean true alone) and the state its read-back found; only ``outcome`` ``confirmed`` proves an end."""
+    return {"stop_intent": cancelled["stop_intent"], "cancel_accepted": cancelled.get("accepted") is True,
+            "state": str(cancelled.get("state") or "")} if cancelled.get("stop_intent") else {}
+
+
+def _verdict_cancels_run(drive_root: Any, custody: RunCustody, deliberate_terminal: str) -> bool:
+    from ouroboros.remote_stops import owed
+    from ouroboros.task_results import STATUS_CANCELLED, STATUS_INTERRUPTED
+
+    if custody.settled:
+        return False
+    recovered = getattr(custody, "resume_start_state", None) is not None
+    claimed = (deliberate_terminal == STATUS_CANCELLED if custody.review_owned else
+               deliberate_terminal in (STATUS_INTERRUPTED, STATUS_CANCELLED) if recovered else bool(deliberate_terminal))
+    return claimed or owed(custody) or _owner_terminal_is_deliberate(
+        drive_root, custody.task_id, cancellation_only=recovered or custody.review_owned)
+
+
+def note_remote_stop_intent(custody: Any) -> str:
+    from ouroboros import remote_deadline
+    from ouroboros.execution_domain import is_remote_ref, recorded_ref
+
+    ref = recorded_ref(custody)
+    if getattr(custody, "settled", False) or not is_remote_ref(ref):
+        return ""
+    try:
+        return remote_deadline.note_stop_requested(custody.run_id, engine_ref=ref)
+    except Exception as exc:
+        log.warning("Remote Stop intent could not be recorded for %s", custody.run_id, exc_info=True)
+        return f"unrecorded:{type(exc).__name__}"
+
+
 @timed_phase("custody_run", within="release_task_runs")
 def _reconcile_one(drive_root: Any, gateway: Any, custody: RunCustody, *,
-                   deliberate_terminal: str = "") -> Dict[str, Any]:
+                   deliberate_terminal: str = "", owner_stop=None) -> Dict[str, Any]:
+    from ouroboros.delegate_resume import observe_bound_state, recovered_cancel_detail
+    from ouroboros.execution_domain import is_peer_ref, recorded_ref
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
-    from ouroboros.task_results import STATUS_CANCELLED
+    from ouroboros.task_results import STATUS_CANCELLED, STATUS_INTERRUPTED
 
     review_owned = custody.review_owned
     # The caller's claimed verdict speaks for a review panel's run only when it is
@@ -792,21 +904,46 @@ def _reconcile_one(drive_root: Any, gateway: Any, custody: RunCustody, *,
     # boundaries pass here (supervisor/cancel_publication.py and
     # supervisor/task_lifecycle.py); every other host bound — deadline, reap, an
     # ordinary finished task — is not a verdict about the reviewer (issue #1006).
-    claimed_verdict_cancels = (
-        str(deliberate_terminal or "") == STATUS_CANCELLED if review_owned
-        else bool(deliberate_terminal)
-    )
+    recovered = getattr(custody, "resume_start_state", None) is not None
+    if review_owned:
+        claimed_verdict_cancels = deliberate_terminal == STATUS_CANCELLED
+    elif recovered:
+        # This interruption names an already bound run. An earlier finish cannot speak for a later discovery.
+        claimed_verdict_cancels = deliberate_terminal in (STATUS_INTERRUPTED, STATUS_CANCELLED)
+    else:
+        claimed_verdict_cancels = bool(deliberate_terminal)
     from ouroboros.remote_stops import PANIC_STOP_UNCONFIRMED
 
     # Emergency Stop's durable intent for a remote run (``remote_stops``) is a verdict.
     panic_intent = (custody.containment_fault or {}).get("reason") == PANIC_STOP_UNCONFIRMED
     claimed_verdict_cancels = claimed_verdict_cancels or panic_intent
+    if recovered and (claimed_verdict_cancels or _owner_terminal_is_deliberate(
+            drive_root, custody.task_id, cancellation_only=True)):
+        c = _custody()
+        cancelled = c.cancel_and_verify(drive_root, gateway, custody, "owner_task_gone", owner_stop=owner_stop)
+        if cancelled.get("terminal_detail") is not None:
+            return _reconcile_collection(drive_root, gateway, custody)  # cancel already retained the exact terminal
+        action = ("absent" if cancelled["state"] == "absent" else
+                  "cancelled" if cancelled["outcome"] == c.CANCEL_CONFIRMED else "cancel_pending")
+        result = {"run_id": custody.run_id, "task_id": custody.task_id, "outcome": cancelled["outcome"],
+                  "action": action, **_remote_stop_facts(cancelled), **c.output_disposition(custody)}
+        c.emit(drive_root, c.RECONCILED, result)
+        return result
     try:
         detail = gateway.get_run(custody.run_id)
     except ClaudexorUnavailable as exc:
         if _custody().daemon_says_absent(exc, gateway=gateway, run=custody):
             _custody().close_absent_run(drive_root, gateway, custody, "reconcile_absent", absence=exc)
             result = {"run_id": custody.run_id, "task_id": custody.task_id, "action": "absent"}
+        elif (getattr(exc, "code", "") == "peer_link_unavailable" and is_peer_ref(recorded_ref(custody))
+              and not recovered and (claimed_verdict_cancels or _owner_terminal_is_deliberate(
+                  drive_root, custody.task_id, cancellation_only=review_owned))):
+            # A linked Ouroboros's letter whose place is Paused here: its content waits, its Stop does not
+            # (``cancel_and_verify`` reads it back for that Stop alone, ``delegate_resume.stop_read_run``). A
+            # lookup-only start was answered above: only a recorded cancellation stops it, never a Pause here.
+            cancelled = _custody().cancel_and_verify(drive_root, gateway, custody, "owner_task_gone")
+            result = {"run_id": custody.run_id, "task_id": custody.task_id, "action": "cancelled",
+                      "outcome": cancelled["outcome"], **_custody().output_disposition(custody)}
         else:
             _custody().record_containment_fault(drive_root, custody, "reconcile_unreadable", f"{exc.code}: {exc}")
             result = {"run_id": custody.run_id, "task_id": custody.task_id, "action": "unreadable"}
@@ -817,6 +954,10 @@ def _reconcile_one(drive_root: Any, gateway: Any, custody: RunCustody, *,
         # surfaces via undisposed_patches(); capture happens at disposition.
         _custody().emit(drive_root, _custody().RECONCILED, result)
         return result
+    if (_custody().names_another_run(detail, custody.run_id)
+            or recovered and not recovered_cancel_detail(gateway, custody, detail)
+            or observe_bound_state(drive_root, custody, _custody().summary_of(detail).get("state")) is False):
+        return {"run_id": custody.run_id, "task_id": custody.task_id, "action": "unreadable"}
     if _custody().is_terminal(detail):
         if review_owned:
             settled = _custody().settle_run(drive_root, gateway, custody, detail)
@@ -826,9 +967,8 @@ def _reconcile_one(drive_root: Any, gateway: Any, custody: RunCustody, *,
                       "action": "settle_attempted", **settled, **_custody().output_disposition(custody)}
         else:
             return _reconcile_collection(drive_root, gateway, custody, detail=detail)
-    elif not (claimed_verdict_cancels
-              or _owner_terminal_is_deliberate(drive_root, custody.task_id,
-                                               review_owned=review_owned)):
+    elif recovered or not (claimed_verdict_cancels or _owner_terminal_is_deliberate(
+            drive_root, custody.task_id, cancellation_only=review_owned)):
         # The inverted floor (B1-A): a live run outlives every owner terminal that
         # was not a verdict. Two ways to know the verdict, and the caller's is
         # first because a kill boundary audits custody BEFORE it writes its own
@@ -850,7 +990,8 @@ def _reconcile_one(drive_root: Any, gateway: Any, custody: RunCustody, *,
             _custody().record_containment_fault(drive_root, custody, PANIC_STOP_UNCONFIRMED,
                                                 f"Emergency Stop's stop is still unconfirmed: {cancelled['outcome']}")
         result = {"run_id": custody.run_id, "task_id": custody.task_id, "action": "cancelled",
-                  "outcome": cancelled["outcome"], **_custody().output_disposition(custody)}
+                  "outcome": cancelled["outcome"], **_remote_stop_facts(cancelled),
+                  **_custody().output_disposition(custody)}
         # settle_run retained a verified terminal read-back. Bulk capture stays
         # with the body or native review owner, including on Stop and Restart.
         # An accepted cancel or absence supplies no terminal execution evidence.

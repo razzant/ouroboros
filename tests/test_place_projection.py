@@ -53,6 +53,8 @@ def test_both_declaration_branches_supply_sanitized_icon_and_service_label(tmp_p
         "text": "Connector on" if live else "Off in Skills", "tone": "ok" if live else "warn"}
     assert row["revision"] == place.revision > 0
     assert row["facts"] == staged.contributions[0]["facts"]
+    # Installed but not on: a save refuses its declared signal until it is (core kinds are never held).
+    assert row.get("unpublished_signals") == (None if live else ["signal.words"])
     assert ("source" in row) is live and ("source" in offer) is live
     if live:
         assert row["source"]["url"] == "/api/extensions/connector/status"
@@ -68,11 +70,14 @@ def test_loader_readiness_and_unavailable_connector_keep_choices(tmp_path, conne
     skill.enabled = True
     assert projection.place_view(tmp_path, place)["readiness"] == {"text": "Review required", "tone": "warn"}
     monkeypatch.setattr(skill.review, "gate_for", lambda _hash: {"executable_review": True})
-    assert projection.place_view(tmp_path, place)["readiness"] == {"text": "Connector not running", "tone": "warn"}
+    held = projection.place_view(tmp_path, place)
+    assert held["readiness"] == {"text": "Connector not running", "tone": "warn"}
+    assert held["unpublished_signals"] == ["signal.words"]
     monkeypatch.setattr("ouroboros.skill_loader.discover_skills", lambda _root: [])
     row = projection.place_view(tmp_path, place)
     assert row["readiness"] == {"text": "Connector unavailable", "tone": "warn"}
     assert row["icon"] == {} and row["label"] == "GitHub" and row["wakes"]
+    assert "unpublished_signals" not in row, "nothing declared is offered: the saved choice stays, removable"
 
 
 def test_http_and_tool_connect_are_silent_and_instances_are_distinct(client, tmp_path):
@@ -95,6 +100,167 @@ def test_http_and_tool_connect_are_silent_and_instances_are_distinct(client, tmp
     assert len(client.get("/api/places").json()["places"]) == 2
     assert client.post("/api/places", json={"connector": "connector", "label": None}).status_code == 400
     assert client.post("/api/places", json={"connector": "connector", "account_id": None}).status_code == 400
+
+
+def test_reading_imported_places_and_their_sheet_never_materializes_or_finishes_the_import(tmp_path, monkeypatch):
+    from tests._place_wake_import import legacy_wake_install, wake_declaration
+    published = legacy_wake_install(tmp_path, monkeypatch)
+    monkeypatch.setattr("ouroboros.skill_loader.discover_skills", lambda _root: [])
+    app = Starlette(routes=places_routes())
+    app.state.drive_root = tmp_path
+    path = places.places_path(tmp_path)
+    with TestClient(app) as owner:
+        fresh, = owner.get("/api/places").json()["places"]
+        assert fresh["wake_review"] == "pending" and not path.exists()
+        assert owner.get(f"/api/places/{fresh['place_id']}/rooms").status_code == 200
+        ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path)
+        assert json.loads(_configure_presence(ctx, "inspect", fresh["place_id"]))["place"]["wake_review"] == "pending"
+        assert not path.exists()
+        persisted, = places.load_places(tmp_path)
+        published.append(wake_declaration("direct_message"))
+        before = path.read_bytes()
+        assert "wake_review" not in json.loads(before)["places"][persisted.place_id]
+        row, = owner.get("/api/places").json()["places"]
+        assert row["wake_review"] == "pending" and row["wake_suggestions"] == ["direct_message"]
+        assert row["revision"] == fresh["revision"] == persisted.revision and path.read_bytes() == before
+
+
+def test_a_preview_reads_one_behavior_profile_for_its_several_legacy_bindings(tmp_path, monkeypatch):
+    from ouroboros import skill_loader
+    from tests._place_wake_import import legacy_wake_install
+
+    legacy_wake_install(tmp_path, monkeypatch, ids=("a" * 32, "b" * 32))
+    read, seen = skill_loader.find_skill, []
+
+    def find(root, name):
+        seen.append(name)
+        return read(root, name)
+
+    monkeypatch.setattr(skill_loader, "find_skill", find)
+    for _ in range(2):
+        first, second = places.place_records(tmp_path, persist_import=False).places.values()
+        assert first.notes == second.notes and first.conversation_id != second.conversation_id
+    assert seen == ["mind", "mind"]  # shared within one preview, not across previews
+    assert not places.places_path(tmp_path).exists()
+
+
+def test_a_finished_import_keeps_every_declared_kind_visible_and_removable(tmp_path, monkeypatch):
+    """A finished legacy import offers each contribution's kinds even after removal, with one manifest label."""
+    from tests._place_wake_import import admit_live, legacy_wake_install, wake_declaration
+    foreign = {**wake_declaration("any_message", "signal.foreign"), "id": "other", "destination": "vendor:Other",
+               "facts": ["any_message", {"id": "signal.foreign", "label": "Other item"}]}
+    rows = [foreign, wake_declaration("mention"),
+            {**wake_declaration("direct_message", "signal.inbox"), "id": "inbox",
+             "facts": ["direct_message", {"id": "signal.inbox", "label": "Inbox item"}]},
+            {**wake_declaration(), "id": "secondary-inbox",
+             "facts": [{"id": "signal.inbox", "label": "Secondary inbox item"}]}]
+    published = legacy_wake_install(tmp_path, monkeypatch, published=[foreign])
+    monkeypatch.setattr("ouroboros.skill_loader.discover_skills", lambda _root: [])
+    place, = places.load_places(tmp_path)
+    assert [w.fact for w in place.wakes] == ["legacy_addressed"]
+    published[:] = rows
+    admitted = admit_live(tmp_path, place)  # the first live event finishes the import
+    assert [w.fact for w in admitted.place.wakes] == [
+        "legacy_addressed", "mention", "direct_message", "signal.inbox"]
+    app = Starlette(routes=places_routes())
+    app.state.drive_root = tmp_path
+    with TestClient(app) as owner:
+        view = owner.get("/api/places").json()
+        row, = view["places"]
+        assert "wake_review" not in row
+        assert row["facts"] == [*places.WAKE_FACTS, {"id": "signal.inbox", "label": "Inbox item"}]
+        assert row["labels"] == places.declared_fact_labels(place) == {"signal.inbox": "Inbox item"}
+        assert {r["destination"]: r["connected"] for r in view["connectors"]} == {
+            "vendor:Other": False, "vendor:Slack": True}
+        assert row["destination"] == "vendor:Slack" and row["wake_suggestions"] == ["mention", "direct_message", "signal.inbox"]
+        path = f"/api/places/{place.place_id}"
+        kept = [w["fact"] for w in row["wakes"] if w["fact"] not in {"signal.inbox", "mention"}]
+        saved = owner.post(path, json={"wakes": kept, "expected_revision": row["revision"]})
+        assert saved.status_code == 200, "removing a saved kind is never an added undeclared signal"
+        assert [w["fact"] for w in saved.json()["place"]["wakes"]] == kept
+        without_legacy = [fact for fact in kept if fact != "legacy_addressed"]
+        resp = owner.post(path, json={"wakes": without_legacy,
+                                      "expected_revision": saved.json()["place"]["revision"]})
+        assert resp.status_code == 200, "the migration's own kind stays removable after the explicit review"
+        reread, = owner.get("/api/places").json()["places"]
+        assert [w["fact"] for w in reread["wakes"]] == without_legacy
+        assert reread["facts"] == row["facts"] and reread["labels"] == row["labels"]
+        again = owner.post(path, json={"wakes": [*without_legacy, "mention", "signal.inbox"],
+                                       "expected_revision": reread["revision"]})
+        assert again.status_code == 200
+        assert again.json()["place"]["wakes"] == [*reread["wakes"], {"fact": "mention", "author": "owner"},
+                                                  {"fact": "signal.inbox", "author": "owner"}]
+
+
+@pytest.mark.parametrize("store", ["original-v1", "restored-v1"])
+def test_old_ambiguous_choice_can_be_kept_from_the_sheet_or_changed_by_the_tool(tmp_path, monkeypatch, store):
+    from tests._place_wake_import import admit_live, legacy_wake_install, old_load_places, wake_declaration
+    published = legacy_wake_install(tmp_path, monkeypatch, ids=("a" * 32, "b" * 32))
+    monkeypatch.setattr("ouroboros.skill_loader.discover_skills", lambda _root: [])
+    first, second = places.load_places(tmp_path)
+    old_load_places(tmp_path, [places.place_summary(p) for p in (first, second)])
+    if store == "original-v1":
+        path = places.places_path(tmp_path)
+        historical = json.loads(path.read_bytes())
+        historical.pop("place_choices", None)
+        path.write_text(json.dumps(historical), encoding="utf-8")
+    published.append(wake_declaration("direct_message"))
+    app = Starlette(routes=places_routes())
+    app.state.drive_root = tmp_path
+    with TestClient(app) as owner:
+        before = places.places_path(tmp_path).read_bytes()
+        rows = owner.get("/api/places").json()["places"]
+        assert [row["wake_review"] for row in rows] == ["ambiguous", "ambiguous"]
+        assert places.places_path(tmp_path).read_bytes() == before
+        saved = owner.post(f"/api/places/{first.place_id}", json={"wakes": ["legacy_addressed"],
+                                                                 "expected_revision": first.revision}).json()["place"]
+        assert saved["revision"] > first.revision and saved["wakes"] == rows[0]["wakes"]
+        assert "wake_review" not in saved
+        ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path)
+        saved = json.loads(_configure_presence(ctx, "add_wake", second.place_id, fact="mention"))["place"]
+        assert saved["wakes"][-1] == {"fact": "mention", "author": "ouroboros"} and "wake_review" not in saved
+        published[:] = [wake_declaration("any_message")]
+        for place in (first, second):
+            assert "any_message" not in [item.fact for item in admit_live(tmp_path, place).place.wakes]
+        assert all("wake_review" not in row for row in owner.get("/api/places").json()["places"])
+
+
+def test_an_old_place_holds_only_the_signals_its_installed_connector_has_not_published(tmp_path, monkeypatch):
+    """Review 23.11: a connector installed but not on still declares its suggestions, yet a save adds a new signal
+    only from a published declaration (``places.declared_fact_labels``), so adding the whole list was a certain
+    refusal. The projection names the held signals; a core suggestion, the saved choice and its removal still save,
+    and once the connector is on nothing is held and the signal saves."""
+    from tests._place_wake_import import legacy_wake_install, wake_declaration
+    published = legacy_wake_install(tmp_path, monkeypatch)
+    monkeypatch.setattr("ouroboros.skill_loader.discover_skills", lambda _root: [])
+    inbox = {**wake_declaration("direct_message", "signal.inbox"),
+             "facts": ["direct_message", {"id": "signal.inbox", "label": "Inbox item"}]}
+    declarations = projection.place_declarations
+    # The row place_declarations gives an installed, reviewed connector that is not running: validated, unpublished.
+    monkeypatch.setattr(projection, "place_declarations",
+                        lambda _root: [{**inbox, "readiness": {"text": "Connector not running", "tone": "warn"}}])
+    app = Starlette(routes=places_routes())
+    app.state.drive_root = tmp_path
+    with TestClient(app) as owner:
+        row, = owner.get("/api/places").json()["places"]
+        assert row["wake_review"] == "pending" and row["wake_suggestions"] == ["direct_message", "signal.inbox"]
+        assert row["unpublished_signals"] == ["signal.inbox"]
+        path = f"/api/places/{row['place_id']}"
+        whole = owner.post(path, json={"wakes": ["legacy_addressed", "direct_message", "signal.inbox"]})
+        assert whole.status_code == 400 and whole.json()["code"] == "place_wake_undeclared"
+        core = owner.post(path, json={"wakes": ["legacy_addressed", "direct_message"]})
+        assert core.status_code == 200, "a core suggestion saves while the connector is off"
+        saved = core.json()["place"]
+        assert saved["unpublished_signals"] == ["signal.inbox"] and "wake_review" not in saved
+        kept = owner.post(path, json={"wakes": ["direct_message"], "expected_revision": saved["revision"]})
+        assert kept.status_code == 200, "the saved choice stays removable"
+        published.append(inbox)  # the connector is on: its declaration is published
+        monkeypatch.setattr(projection, "place_declarations", declarations)
+        row, = owner.get("/api/places").json()["places"]
+        assert "unpublished_signals" not in row
+        added = owner.post(path, json={"wakes": ["direct_message", "signal.inbox"], "expected_revision": row["revision"]})
+        assert added.status_code == 200, added.text
+        assert [wake["fact"] for wake in added.json()["place"]["wakes"]] == ["direct_message", "signal.inbox"]
 
 
 def test_a_label_that_already_names_its_connector_is_not_prefixed_again(tmp_path, connector):
@@ -201,10 +367,11 @@ def test_places_endpoint_keeps_full_connector_projection(client, connector, monk
 
 
 @pytest.mark.parametrize("switch", [False, True, None, "panic"])
-def test_a_place_says_it_only_hears_while_consciousness_is_off(tmp_path, monkeypatch, switch):
+def test_a_place_says_why_it_is_quiet_while_consciousness_is_off(tmp_path, monkeypatch, switch):
     """Owner 06.11: Off left every place that was not Paused only hearing for 28 hours while each surface, the mind's
-    configure_presence included, read «active». The place's own view now says so; the switch is read once a list, and
-    a switch this read cannot know (state recovering or unreadable) is no claim, though intake stays closed on it."""
+    configure_presence included, read «active». The place's own view now says why it is quiet, by one cause (owner
+    15.11, 5A: the switch off, Panic); the switch is read once a list, a brief view reads none, and a switch this read
+    cannot know (state recovering or unreadable) is no claim, though intake stays closed on it."""
     from ouroboros.consciousness_view import place_views
     from supervisor.state import StateRead
     for state in ("active", "silent", "paused"):
@@ -219,19 +386,18 @@ def test_a_place_says_it_only_hears_while_consciousness_is_off(tmp_path, monkeyp
     monkeypatch.setattr("supervisor.state.read_state", read_state)
     monkeypatch.setattr("ouroboros.consciousness.panic_blocks_wake", lambda root: checks.append(root) or switch == "panic")
     monkeypatch.setattr(projection, "place_declarations", lambda _root: [])
-    monkeypatch.setattr(projection, "place_activity", lambda _root, _place: {"unanswered": 0, "last_activity_at": ""})
     hearing = {"active", "silent"} if switch in (False, "panic") else set()
+    cause = "panic" if switch == "panic" else "off"
     listed = projection.places_view(tmp_path)["places"]
     brief = place_views(tmp_path, {})
-    assert len(checks) == 2, "one switch read for each list, never one per place"
-    for rows in (listed, brief):
-        assert {row["place_id"] for row in rows if row.get("only_hears") is True} == hearing
-        assert all("only_hears" not in row for row in rows if row["place_id"] not in hearing), "absent, never False"
+    assert len(checks) == 1, "one switch read for the list, never one per place, none for a brief view"
+    assert {row["place_id"]: row["quiet"]["cause"] for row in listed if "quiet" in row} == dict.fromkeys(hearing, cause)
+    assert all("quiet" not in row for row in brief), "a brief view says no quiet cause"
     # A single view (a write's answer, the mind's inspect) reads the switch itself; nothing is stored.
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path)
     inspected = json.loads(_configure_presence(ctx, "inspect", "active"))["place"]
-    assert ("only_hears" in inspected) is bool(hearing)
-    assert "only_hears" not in json.loads(places.places_path(tmp_path).read_text(encoding="utf-8"))["places"]["active"]
+    assert ("quiet" in inspected) is bool(hearing)
+    assert "quiet" not in json.loads(places.places_path(tmp_path).read_text(encoding="utf-8"))["places"]["active"]
 
 
 def test_brief_view_reads_one_index_pass_and_keeps_words_when_the_store_is_busy(tmp_path, monkeypatch):
@@ -240,11 +406,14 @@ def test_brief_view_reads_one_index_pass_and_keeps_words_when_the_store_is_busy(
     place = places.connect_place(tmp_path, connector="bridge", provider="chat", label="Inbox")
     places.edit_place(tmp_path, place.place_id, "add_note", author="owner", text="Answer politely.")
     place = places.get_place(tmp_path, place.place_id)  # the stored record carries the note
-    monkeypatch.setattr(place_projection, "place_activity",
-                        lambda root, p: pytest.fail("the brief view must not read activity"))
+    from ouroboros.place_arrivals import place_facts as read_facts
     rooms = [{"room_chat_id": 7, "unanswered_count": 2, "last_at": "2027-01-01T00:00:00Z"},
              {"room_chat_id": 8, "unanswered_count": None, "last_at": ""}]
-    monkeypatch.setattr(places, "place_room_index", lambda root, place_id: rooms)
+
+    def brief_facts(root, rows, full=True):
+        assert full is False, "the brief view must not read activity"
+        return {p.place_id: {"rooms": rooms} for p in rows}
+    monkeypatch.setattr("ouroboros.place_arrivals.place_facts", brief_facts)
     view = place_projection.place_view(tmp_path, place, allowance={}, brief=True)
     assert view["label"] == "Inbox" and view["notes"][0]["text"] == "Answer politely."
     assert view["unanswered"] is None, "an unknown room count makes the total unknown, never a smaller number"
@@ -252,12 +421,23 @@ def test_brief_view_reads_one_index_pass_and_keeps_words_when_the_store_is_busy(
     rooms[1]["unanswered_count"] = 1
     assert place_projection.place_view(tmp_path, place, allowance={}, brief=True)["unanswered"] == 3
 
-    def busy(root, place_id):
-        raise RuntimeError("store busy")
-    monkeypatch.setattr(places, "place_room_index", busy)
+    from contextlib import contextmanager
+    from ouroboros import dialogue_store
+    from ouroboros.store import StoreBusy
+    dialogue_store.ensure(tmp_path)  # a dialogue store that is busy, not one that holds nothing
+
+    @contextmanager
+    def busy(*_args, **_kwargs):
+        raise StoreBusy("store busy")
+        yield  # pragma: no cover
+    monkeypatch.setattr("ouroboros.place_arrivals.place_facts", read_facts)
+    monkeypatch.setattr(dialogue_store, "transaction", busy)
     view = place_projection.place_view(tmp_path, place, allowance={}, brief=True)
     assert view["label"] == "Inbox" and view["notes"][0]["text"] == "Answer politely."
     assert view["rooms"] is None and view["unanswered"] is None and view["last_activity_at"] == ""
+    # The owner's full view raises with its store, as before: an unreadable list is no answer there.
+    with pytest.raises(StoreBusy):
+        place_projection.place_view(tmp_path, place, allowance={}, declarations=[])
 
 
 @pytest.mark.parametrize("mode", ["off", "light", "full"])
@@ -280,22 +460,22 @@ def test_owner_views_keep_manifest_labels_safety_and_accounts_without_identity(c
     assert revoked["owner_accounts"] == []
 
 
-@pytest.mark.parametrize("place_model,circle_model,consciousness_model,value,layer", [
-    ("place/model", "circle/model", "consciousness/model", "place/model", "place"),
-    ("", "circle/model", "consciousness/model", "circle/model", "circle"),
-    ("", "", "consciousness/model", "consciousness/model", "consciousness"),
-    ("", "", "", "main/model", "consciousness"),
-    ("place/model", None, "", "place/model", "place"),
-    ("", None, "consciousness/model", "consciousness/model", "consciousness"),
-    ("main", "circle/model", "consciousness/model", "main/model", "place"),
-    ("", "light", "consciousness/model", "light/model", "circle"),
+@pytest.mark.parametrize("place_model,circle_model,consciousness_model,value,layer,local", [
+    ("place/model", "circle/model", "consciousness/model", "place/model", "place", False),
+    ("", "circle/model", "consciousness/model", "circle/model", "circle", False),
+    ("", "", "consciousness/model", "consciousness/model", "consciousness", False),
+    ("", "", "", "main/model", "consciousness", False),
+    ("place/model", None, "", "place/model", "place", False),
+    ("", None, "consciousness/model", "consciousness/model", "consciousness", False),
+    ("main", "circle/model", "consciousness/model", "main/model", "place", False),
+    ("", "light", "consciousness/model", "light/model", "circle", True),  # the alias runs on Light's own box
 ])
 def test_model_route_is_shared_by_brief_full_and_inspect(tmp_path, monkeypatch, place_model, circle_model,
-                                                       consciousness_model, value, layer):
+                                                       consciousness_model, value, layer, local):
     monkeypatch.setattr("ouroboros.route_choice.runtime_setting", lambda key, default="": {
-        "OUROBOROS_MODEL_CONSCIOUSNESS": consciousness_model}.get(key, default))
+        "OUROBOROS_MODEL_CONSCIOUSNESS": consciousness_model, "OUROBOROS_MODEL_LIGHT": "light/model",
+        "USE_LOCAL_LIGHT": "true"}.get(key, default))
     monkeypatch.setattr("ouroboros.model_slots._main_model", lambda: "main/model")
-    monkeypatch.setattr("ouroboros.config.get_light_model", lambda: "light/model")
     monkeypatch.setattr(projection, "place_declarations", lambda _root: [])
     place = places.connect_place(tmp_path, connector="bridge", provider="chat")
     place = places.edit_place(tmp_path, place.place_id, "set_model", author="owner", model=place_model)
@@ -308,6 +488,104 @@ def test_model_route_is_shared_by_brief_full_and_inspect(tmp_path, monkeypatch, 
     full = projection.place_view(tmp_path, place)
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path)
     inspected = json.loads(_configure_presence(ctx, "inspect", place.place_id))["place"]
-    assert brief["model_route"] == full["model_route"] == inspected["model_route"] == {"value": value, "layer": layer}
+    assert brief["model_route"] == full["model_route"] == inspected["model_route"] == {
+        "value": value, "layer": layer, "local": local}
     assert full["model"] == place_model
     assert places.places_path(tmp_path).read_bytes() == before  # a projection never freezes the inherited choice
+
+
+def test_owner_bot_place_does_not_inherit_separate_bot_green_readiness_when_bridge_is_off(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from ouroboros import telegram_owner_bot as owner_bot
+    from ouroboros.extension_contributions import stage_contributions
+    from ouroboros.skill_loader import load_skill
+
+    folder = tmp_path / "skills" / "native" / "telegram-bot"
+    (folder / "ui").mkdir(parents=True)
+    (folder / "plugin.py").write_text("def register(api): pass\n", encoding="utf-8")
+    (folder / "skill.json").write_text(json.dumps({
+        "name": "telegram-bot", "type": "extension", "entry": "plugin.py", "permissions": ["presence"],
+        "icon": "ui/icon.svg",
+        "contributes": [{
+            **PLACE, "label": "Telegram", "destination": "vendor:telegram",
+            "wakes": ["mention", "signal.words"],
+            "facts": [{"id": "mention", "label": "Mentions you"},
+                      {"id": "signal.words", "label": "Words you chose appear"}],
+            "source": {"route": "status", "refresh_s": 15}, "settings": "connection",
+        }],
+        "tools": [{"name": "send", "effect": "message", "target": ["to", "cc", "bcc"]}],
+    }), encoding="utf-8")
+    (folder / "ui/icon.svg").write_text(SVG, encoding="utf-8")
+    skill = load_skill(folder, tmp_path)
+    api = SimpleNamespace(_staged=SimpleNamespace())
+    stage_contributions(api, skill, skill.content_hash)
+    staged = api._staged
+    expected_icon = icon_spec("ui/icon.svg", SVG)
+
+    monkeypatch.setattr("ouroboros.skill_loader.discover_skills", lambda _root: [skill])
+    monkeypatch.setattr("ouroboros.extension_registry_state.live_contribution_projection", lambda: staged.contributions)
+    monkeypatch.setattr(owner_bot, "_live_status_route", lambda: True)
+    monkeypatch.setattr(owner_bot, "official_connector", lambda _root: True)
+    monkeypatch.setattr(owner_bot, "owner_bridge_bot_id", lambda _root: "")  # personal telegram bridge off
+
+    circle = places.create_circle(tmp_path, name="Family", text="Be brief.", author="owner")
+    owner_place = places.connect_place(
+        tmp_path, connector="telegram-bot", provider="telegram", contribution_id="owner_bot",
+        account_id="101", conversation_id="-100101", label="Family group", scope="conversation",
+        first={"note": "Keep family chat private.", "description": "Family chat", "circle_id": circle["circle_id"]},
+        author="owner",
+    )
+    separate_place = places.connect_place(
+        tmp_path, connector="telegram-bot", provider="telegram", contribution_id="place",
+        account_id="202", conversation_id="-100202", label="Ops group", scope="conversation",
+        author="owner",
+    )
+    allowance = {"spend_by_cause": [{"cause": f"place:{owner_place.place_id}", "usd": 1.25}]}
+
+    # 1. Separate bot connector is live ("Connector on"), personal bridge is off -> owner_bot place must NOT look green,
+    # must NOT probe separate bot status, and must keep icon, notes, circle/group, spend and Signals.
+    view = projection.place_view(tmp_path, owner_place, allowance=allowance)
+    assert view["readiness"] == {"text": "Connector unavailable", "tone": "warn"}
+    assert "source" not in view
+    assert view["icon"] == expected_icon
+    assert view["label"] == "Family group"
+    assert view["notes"][0]["text"] == "Keep family chat private."
+    assert view["circle"]["circle_id"] == circle["circle_id"]
+    assert view["description"]["text"] == "Family chat"
+    assert view["spent_24h_usd"] == 1.25
+    assert view["wake_suggestions"] == ["mention", "signal.words"]
+    assert view["facts"] == staged.contributions[0]["facts"]
+    assert view["labels"] == {"mention": "Mentions you", "signal.words": "Words you chose appear"}
+    assert "unpublished_signals" not in view
+    assert view["settings"] == "connection"
+
+    # Separate bot's own group stays green and keeps its own status URL.
+    sep_view = projection.place_view(tmp_path, separate_place, allowance=allowance)
+    assert sep_view["readiness"] == {"text": "Connector on", "tone": "ok"}
+    assert sep_view["source"]["url"] == "/api/extensions/telegram-bot/status"
+
+    # 2. When telegram-bot itself is Off in Skills (non-ok readiness), owner_bot keeps that truthful warn readiness.
+    monkeypatch.setattr("ouroboros.extension_registry_state.live_contribution_projection", lambda: [])
+    skill.enabled = False
+    off_view = projection.place_view(tmp_path, owner_place, allowance=allowance)
+    assert off_view["readiness"] == {"text": "Off in Skills", "tone": "warn"}
+    assert "source" not in off_view
+    assert off_view["icon"] == expected_icon
+    assert off_view["notes"][0]["text"] == "Keep family chat private."
+    assert off_view["circle"]["circle_id"] == circle["circle_id"]
+    assert off_view["spent_24h_usd"] == 1.25
+    assert off_view["unpublished_signals"] == ["signal.words"]
+
+    # 3. When personal bridge is back on and owner_bot is projected, direct match restores owner_bot_status and readiness.
+    skill.enabled = True
+    monkeypatch.setattr("ouroboros.extension_registry_state.live_contribution_projection", lambda: staged.contributions)
+    monkeypatch.setattr(owner_bot, "owner_bridge_bot_id", lambda _root: "101")
+    monkeypatch.setattr("ouroboros.extension_companion.is_server_process", lambda: True)
+    monkeypatch.setattr(owner_bot, "current_bridge", lambda: None)
+    stopped_view = projection.place_view(tmp_path, owner_place, allowance=allowance)
+    assert stopped_view["readiness"] == {"text": "Bridge not running", "tone": "warn"}
+    assert stopped_view["source"]["url"] == "/api/extensions/telegram-bot/owner_bot_status"
+    monkeypatch.setattr(owner_bot, "current_bridge", lambda: object())
+    live_view = projection.place_view(tmp_path, owner_place, allowance=allowance)
+    assert live_view["readiness"] == {"text": "Connector on", "tone": "ok"}
+    assert live_view["source"]["url"] == "/api/extensions/telegram-bot/owner_bot_status"

@@ -354,6 +354,66 @@ def test_session_row_runs_through_the_session_executor_with_the_report_contract(
         assert (executor._logical_deadline_monotonic is None) == (expected is None)
 
 
+@pytest.mark.parametrize("gap", [False, True])
+def test_deep_report_offers_the_saved_a_or_its_gap_without_promoting_a(review_repo, review_drive, monkeypatch, gap):
+    import re
+
+    from ouroboros import review_execution
+    from ouroboros.tools.query_data import _query_data
+    from ouroboros.tools.tool_context import ToolContext
+
+    earlier = "Ранний отчёт — не ответ 🙂\n" * 5000
+
+    class _Pair(_FakeSessionExecutor):
+        def execute(self):
+            attempt = super().execute()
+            attempt.message["earlier_assistant_output"] = ({"unavailable": "artifact_unavailable"} if gap else {"text": earlier})
+            return attempt
+
+    monkeypatch.setattr(review_execution, "_review_route_executor", _Pair)
+    monkeypatch.setattr(deep_self_review, "_session_route_reason", lambda row: "")
+    text, _ = run_deep_self_review(review_repo, review_drive, object(), lambda _m: None,
+                                   task_id="dsr-pair", slot=_session_row())
+    assert text.endswith(_REPORT) and earlier[:100] not in text
+    if gap:
+        assert "Earlier report unavailable (artifact_unavailable)" in text
+    else:
+        match = re.search(r"sha256='([a-f0-9]{64})', select='(message\.earlier_assistant_output\.text)', max_bytes=(\d+)", text)
+        assert match, text
+        ctx = ToolContext(repo_dir=review_repo, drive_root=review_drive, task_id="dsr-pair")
+        answer = json.loads(_query_data(ctx, op="blob", sha256=match[1], select=match[2], max_bytes=int(match[3])))
+        assert answer["data"] == earlier
+
+
+def test_a_report_never_served_whole_fails_and_keeps_its_saved_a_addressable(review_repo, review_drive, monkeypatch):
+    import re
+
+    from ouroboros import review_execution
+    from ouroboros.tools.query_data import _query_data
+    from ouroboros.tools.tool_context import ToolContext
+
+    earlier = {"text": "Ранний отчёт — не ответ.", "official_final_unavailable": "http_413: over the artifact limit",
+               "official_final_retry": "changed_input"}
+
+    class _Unreadable(_FakeSessionExecutor):
+        def execute(self):
+            return ReviewAttemptResult(message={"content": "", "session_transcript": "", "earlier_assistant_output": earlier,
+                                                "delegated_run_id": "run-1", "verdict_method": "report"},
+                                       usage={"provider": "claudexor", "resolved_model": "gpt-5.6-sol"}, raw_text="")
+
+    monkeypatch.setattr(review_execution, "_review_route_executor", _Unreadable)
+    monkeypatch.setattr(deep_self_review, "_session_route_reason", lambda row: "")
+    text, usage = run_deep_self_review(review_repo, review_drive, object(), lambda _m: None,
+                                       task_id="dsr-unreadable", slot=_session_row())
+    assert usage["execution_status"] == "infra_failed" and "could not be read whole" in text
+    assert earlier["text"] not in text and "empty response" not in text
+    match = re.search(r"sha256='([a-f0-9]{64})', select='(message\.earlier_assistant_output\.text)', max_bytes=(\d+)", text)
+    assert match, text
+    ctx = ToolContext(repo_dir=review_repo, drive_root=review_drive, task_id="dsr-unreadable")
+    assert json.loads(_query_data(ctx, op="blob", sha256=match[1], select=match[2], max_bytes=int(match[3])))["data"] == (
+        earlier["text"])
+
+
 def test_retrieving_failure_is_typed_and_recorded_never_a_report(review_repo, review_drive, monkeypatch):
     import ouroboros.review_execution as review_execution
 
@@ -364,8 +424,11 @@ def test_retrieving_failure_is_typed_and_recorded_never_a_report(review_repo, re
     monkeypatch.setattr(review_execution, "_review_route_executor", _Refusing)
     monkeypatch.setattr(deep_self_review, "_session_route_reason", lambda row: "")
     text, usage = run_deep_self_review(review_repo, review_drive, object(), lambda _m: None, slot=_session_row())
-    assert text.startswith("❌ Deep self-review failed: ReviewRouteUnavailable: delegated review route unavailable")
+    assert text.startswith("Deep self-review failed: ReviewRouteUnavailable: delegated review route unavailable")
     assert usage["execution_status"] == "infra_failed" and usage["reason_code"] == "deep_self_review_error"
+    # The host ends it: its row is a System notice whose details keep the executor's refusal (DESIGN principle 7).
+    assert usage["terminal_origin"] == "host_notice"
+    assert "delegated review route unavailable" in usage["host_notice_row"]["notice"]["details"]
     # The typed failure usage carries the memory fact and the executor's failure
     # custody — the same usage the «Выполняется как» error row was recorded from.
     assert usage["deep_review_memory"]["total"] == 6 and usage["delegated_run_started"] is False
@@ -403,7 +466,7 @@ def test_memory_fact_precedes_every_runs_as_record_and_rides_the_returned_usage(
     for executor_cls, status, prefix in (
         (_FakeSessionExecutor, "responded", "<!-- deep-review provenance"),
         (_Empty, "error", "⚠️ Model returned an empty response"),
-        (_Boom, "error", "❌ Deep self-review failed: RuntimeError: socket reset"),
+        (_Boom, "error", "Deep self-review failed: RuntimeError: socket reset"),
     ):
         recorded.clear()
         monkeypatch.setattr(review_execution, "_review_route_executor", executor_cls)
@@ -470,12 +533,14 @@ def test_unavailable_row_never_runs_and_returns_typed_usage(review_repo, review_
         monkeypatch.delenv(key, raising=False)
     llm = mock.Mock()
     text, usage = run_deep_self_review(review_repo, review_drive, llm, lambda _m: None, slot=_row())
-    assert text.startswith("❌ Deep self-review unavailable: no OpenRouter or direct OpenAI credentials for openai/fake-deep")
-    assert usage == {"execution_status": "infra_failed", "reason_code": "deep_self_review_unavailable"}
+    assert text.startswith("Deep self-review is unavailable: no OpenRouter or direct OpenAI credentials for openai/fake-deep")
+    assert (usage["execution_status"], usage["reason_code"]) == ("infra_failed", "deep_self_review_unavailable")
+    assert usage["terminal_origin"] == "host_notice" and usage["host_notice_row"]["notice"]["step"] == "choose_reviewer"
+    assert "no OpenRouter or direct OpenAI credentials" in usage["host_notice_row"]["notice"]["details"]
     assert not llm.chat.called
     env.setenv("OUROBOROS_MODEL", "openai/main-model")
     text, usage = run_deep_self_review(review_repo, review_drive, llm, lambda _m: None)
-    assert text.startswith("❌ Deep self-review unavailable: no OpenRouter or direct OpenAI credentials for openai/main-model")
+    assert text.startswith("Deep self-review is unavailable: no OpenRouter or direct OpenAI credentials for openai/main-model")
     assert usage["reason_code"] == "deep_self_review_unavailable" and not llm.chat.called
 
 
@@ -830,8 +895,8 @@ def test_budget_exhaustion_propagates_out_of_the_review(review_repo, review_driv
 
     monkeypatch.setattr(review_execution, "_review_route_executor", _Boom)
     text, usage = run_deep_self_review(review_repo, review_drive, object(), lambda _m: None, slot=_session_row())
-    assert text.startswith("❌ Deep self-review failed: RuntimeError: socket reset")
-    assert usage["reason_code"] == "deep_self_review_error"
+    assert text.startswith("Deep self-review failed: RuntimeError: socket reset")
+    assert usage["reason_code"] == "deep_self_review_error" and usage["terminal_origin"] == "host_notice"
 
 
 def test_slot_override_with_an_empty_target_or_unknown_kind_is_refused_typed(review_repo, review_drive, monkeypatch):
@@ -847,8 +912,8 @@ def test_slot_override_with_an_empty_target_or_unknown_kind_is_refused_typed(rev
         reason, identity = deep_review_route(row)
         assert fragment in reason and identity is None, (row, reason)
         text, usage = run_deep_self_review(review_repo, review_drive, llm, lambda _m: None, slot=row)
-        assert text.startswith("❌ Deep self-review unavailable: ") and fragment in text
-        assert usage["reason_code"] == "deep_self_review_unavailable"
+        assert text.startswith("Deep self-review is unavailable: ") and fragment in text
+        assert usage["reason_code"] == "deep_self_review_unavailable" and fragment in usage["host_notice_row"]["notice"]["details"]
     assert not llm.chat.called
 
 

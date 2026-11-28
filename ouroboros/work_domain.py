@@ -85,6 +85,13 @@ def _confirmed(result: subprocess.CompletedProcess, what: str) -> subprocess.Com
 # --- which domain a path belongs to ---------------------------------------------------------------------------
 
 def _domain() -> Any:
+    from ouroboros import deployment_policy
+
+    # Unmanaged (or a policy without ``execution``): no domain, without importing the execution-domain graph
+    # into every process that asks (a staging writer, a helper). An unusable policy raises here as it does there.
+    policy = deployment_policy.current()
+    if policy is None or policy.execution is None:
+        return None
     from ouroboros import execution_domain
 
     return execution_domain.current()
@@ -184,14 +191,22 @@ def staging_path(*parts: str) -> str:
 # --- one process in the work container, under the executor's custody ------------------------------------------
 
 def _stdin_source(stdin: Any) -> Tuple[Any, Optional[BinaryIO]]:
-    """``(Popen stdin, file this call owns)``: bytes ride an unlinked temporary file (never a pipe the wait could
-    deadlock on), a readable file goes as it is, nothing is an empty stream."""
+    """``(Popen stdin, file this call owns)``: bytes ride an unlinked temporary file, never a pipe the wait writes
+    into: once macOS's system-wide pipe memory (16 MB) is spent it calls a small pipe writable while a write into it
+    blocks, so a command answering each line it reads (``git hash-object --stdin-paths``, ``check-ignore --stdin``)
+    waits on its unread answers while the wait waits on its input, past any timeout. A readable file goes as it is,
+    nothing is an empty stream."""
     if stdin is None or stdin is subprocess.DEVNULL:
         return subprocess.DEVNULL, None
     if isinstance(stdin, (bytes, bytearray, str)):
         owned = tempfile.TemporaryFile()
-        owned.write(stdin.encode("utf-8") if isinstance(stdin, str) else bytes(stdin))
-        owned.seek(0)
+        try:
+            owned.write(stdin.encode("utf-8") if isinstance(stdin, str) else bytes(stdin))
+            owned.seek(0)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                owned.close()
+            raise
         return owned, owned
     return stdin, None
 
@@ -255,10 +270,23 @@ def run_in_work(argv: Sequence[Any], *, cwd: Any = None, env: Optional[Dict[str,
     try:
         try:
             out, err = communicate_or_stop(proc, timeout_sec, stop, end)
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
             end()
-            with contextlib.suppress(Exception):
-                proc.wait(timeout=5)
+            try:  # what arrived before the kill, as subprocess.run reads it; a descendant may still hold a pipe
+                exc.output, exc.stderr = proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired as late:
+                exc.output = late.output if late.output is not None else exc.output
+                exc.stderr = late.stderr if late.stderr is not None else exc.stderr
+            except Exception:
+                log.debug("No output read after a work-domain deadline", exc_info=True)
+            if not settled:
+                # The same CompletedProcess every other writer of this error carries; the command's own exit is
+                # unknown (None), never the host's kill and never an invented zero.
+                observed = subprocess.CompletedProcess(words, None, exc.output, exc.stderr)
+                observed.backend_settled, observed.timed_out = False, True
+                raise WorkDomainUnsettled("the work domain timed out without the container confirming its process "
+                                          "group ended; its effect may have happened, and its executor record is "
+                                          "kept for settlement", observed) from exc
             raise
     finally:
         retire_tracked(proc)
@@ -334,13 +362,23 @@ def _work_location(cmd: Sequence[Any], cwd: Any, env: Optional[Dict[str, str]]) 
 
 
 def run(cmd: Sequence[Any], **kwargs: Any) -> subprocess.CompletedProcess:
-    """``subprocess.run`` for a command that may act on a work folder: unchanged (the very same call) unless its
-    folder is the work domain's (``_work_location``); then it runs there (``run_in_work``) with its own options —
-    ``input``/``stdin``, captured or streamed output, ``text``/``encoding``/``errors``, ``timeout`` and ``check`` —
+    """``subprocess.run`` for a command that may act on a work folder: unchanged (the very same call, ``input`` bytes
+    read from a file as in the work domain, ``_stdin_source``, or from the stdlib's pipe when no temporary file can be
+    made) unless its folder is the work domain's (``_work_location``); then it runs there (``run_in_work``) with its
+    own options — ``input``/``stdin``, captured or streamed output, ``text``/``encoding``/``errors``, ``timeout`` and
+    ``check`` —
     and only Git's and the locale's variables crossing (``_forwarded``). Absolute work paths in its arguments take
     the container's spelling; any other argument is the command's own to read there."""
     where = _work_location(cmd, kwargs.get("cwd"), kwargs.get("env"))
     if not where:
+        if isinstance(kwargs.get("input"), (bytes, bytearray)) and kwargs.get("stdin") is None:
+            try:
+                source, owned = _stdin_source(kwargs["input"])
+            except OSError:
+                log.debug("No temporary file for a command's input; it rides the stdlib's pipe", exc_info=True)
+            else:
+                with owned:
+                    return subprocess.run(cmd, **{**kwargs, "input": None, "stdin": source})
         return subprocess.run(cmd, **kwargs)
     capture = kwargs.pop("capture_output", False)
     stdout = subprocess.PIPE if capture else kwargs.pop("stdout", None)
@@ -473,16 +511,20 @@ def remove_empty_dir(path: Any) -> None:
     _effect("remove", str(path), ["rmdir", "--", container_path(path)])
 
 
-def make_dir(path: Any) -> None:
-    """One new work folder AS the work domain (``mkdir`` without ``-p``: an existing entry is an ``OSError``)."""
-    _effect("make", str(path), ["mkdir", "--", container_path(path)])
+def make_dir(path: Any, *, mode: Optional[int] = None) -> None:
+    """One new work folder AS the work domain; optional exact mode applies only on creation.
+
+    ``mkdir`` without ``-p``: an existing entry is an ``OSError``; no existing directory is chmodded."""
+    _effect("make", str(path), ["mkdir", *(["-m", format(mode & 0o7777, "o")] if mode is not None else []),
+                              "--", container_path(path)])
 
 
-def make_dirs(path: Any) -> None:
-    """``Path.mkdir(parents=True, exist_ok=True)``; a work folder's ``mkdir -p`` AS the work domain."""
+def make_dirs(path: Any, *, mode: Optional[int] = None) -> None:
+    """``Path.mkdir(parents=True, exist_ok=True)``; work uses ``mkdir -p`` there, with mode only for a new leaf."""
     if not work_spelling(path):
-        return pathlib.Path(path).mkdir(parents=True, exist_ok=True)
-    _effect("make", str(path), ["mkdir", "-p", "--", container_path(path)])
+        return pathlib.Path(path).mkdir(mode=mode if mode is not None else 0o777, parents=True, exist_ok=True)
+    _effect("make", str(path), ["mkdir", "-p", *(["-m", format(mode & 0o7777, "o")] if mode is not None else []),
+                              "--", container_path(path)])
 
 
 def private_dir(beside: Any, prefix: str) -> pathlib.Path:
@@ -714,10 +756,10 @@ def lstat(path: Any) -> os.stat_result:
         return _final_lstat(directory, name)
 
 
-def read_bytes(path: Any, *, limit: Optional[int] = None) -> bytes:
+def read_bytes(path: Any, *, limit: Optional[int] = None, strict: bool = False) -> bytes:
     """A file's bytes. Any other path reads as before (``store.read_file_bytes``). A work file is opened through
-    the confined descent (regular files only, checked before and after the open); a link on its path, or a
-    permission only the work domain holds, makes it the work domain's own read (``read_in_work``)."""
+    the confined descent (regular files only, checked before and after the open). Unless ``strict`` is set, a
+    link on its path or a permission only the work domain holds makes it the work domain's own read."""
     spelling = work_spelling(path)
     if not spelling:
         from ouroboros import store
@@ -738,7 +780,7 @@ def read_bytes(path: Any, *, limit: Optional[int] = None) -> bytes:
                     raise OSError(errno.ELOOP, "replaced while opened", spelling)
                 return handle.read() if limit is None else handle.read(limit)
     except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.EACCES, errno.EPERM, errno.ENOTDIR):
+        if not strict and exc.errno in (errno.ELOOP, errno.EACCES, errno.EPERM, errno.ENOTDIR):
             return read_in_work(spelling, limit=limit)
         raise
 

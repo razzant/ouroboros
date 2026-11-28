@@ -49,18 +49,33 @@ def test_presence_speaker_and_disabled_tool_keep_authority(tmp_path):
     assert schemas == []
 
 
-def test_nano_materializes_permitted_completion_only_on_hold(tmp_path):
+def test_nano_starts_with_its_completion_schema_and_the_door_changes_nothing(tmp_path):
     from ouroboros.tool_policy import initial_tool_schemas
     registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
     registry._ctx.messages = []
     schemas = initial_tool_schemas(registry, context_mode='nano')
-    assert not any(row['function']['name'] == 'finish_task' for row in schemas)
+    assert any(row['function']['name'] == 'finish_task' for row in schemas)  # resident from the first request
     original = copy.deepcopy(schemas)
     assert completion_schema(registry, schemas) == 'finish_task'
-    assert schemas[:-1] == original and schemas[-1]['function']['name'] == 'finish_task'
-    assert registry._ctx.messages[-1]['role'] == 'user'
-    completion_schema(registry, schemas)
-    assert len(schemas) == len(original) + 1
+    assert schemas == original and registry._ctx.messages == []  # no materialization, no prefix-change notice
+
+
+def test_a_pre_upgrade_presence_registry_starts_with_its_own_completion_door(tmp_path):
+    """A running pre-upgrade Presence registry finishes through ``presence_finish``; it is resident from
+    the first Nano request, so the first hold loads nothing and the schema prefix a local server caches never
+    changes."""
+    from ouroboros.tool_policy import initial_tool_schemas
+    from tests.presence_legacy_helpers import legacy_registry
+
+    registry = legacy_registry(repo_dir=tmp_path, drive_root=tmp_path)
+    registry._ctx.task_contract = {'capability_ceiling': presence_ceiling_payload(_admission().capability_ceiling)}
+    registry._ctx.task_metadata = {'presence': {'binding_id': 'a' * 32}}
+    registry._ctx.messages = []
+    schemas = initial_tool_schemas(registry, context_mode='nano')
+    assert [row['function']['name'] for row in schemas] == ['presence_finish']
+    original = copy.deepcopy(schemas)
+    assert completion_schema(registry, schemas) == 'presence_finish'
+    assert schemas == original and registry._ctx.messages == []  # no "The schema prefix changed" notice
 
 
 def test_cold_restore_discards_old_repair_budget_and_retains_exact_selected_sources(tmp_path):
@@ -103,6 +118,33 @@ def test_authored_stop_money_check_uses_real_cap_not_planning_margin(monkeypatch
     # A route that needs paid admission: the fresh wallet at zero owns its stop.
     monkeypatch.setattr('ouroboros.loop_budget._wrapup_global_remaining', lambda: 0)
     assert authored_completion_budget_exhausted(ctx, 10, None) is True
+
+
+def test_authored_stop_uses_the_amended_cap_from_the_same_snapshot(monkeypatch):
+    """#4267 area C: a work raised from $10 to $15 mid-run must not complete as a money
+    failure at $11 — the fresh snapshot's own limit is the cap the fence admits against,
+    the start-cached number is only the fallback when the observation reports no limit."""
+    import ouroboros.loop as loop
+    from ouroboros.loop_budget import authored_completion_budget_exhausted
+    monkeypatch.setattr('ouroboros.loop_budget._wrapup_global_remaining', lambda: 10)
+    ctx = SimpleNamespace(active_use_local=False, active_model=PAID, accumulated_usage={'cost': 11.0})
+    ceiling = SimpleNamespace(root_cap_usd=10.0, ceiling_usd=7.0)  # cached at loop start
+    monkeypatch.setattr(loop, '_loop_tree_accounting',
+                        lambda **kw: {'settled_usd': 11.0, 'accounted_usd': 11.0, 'root_limit_usd': 15.0})
+    assert authored_completion_budget_exhausted(ctx, 10, ceiling) is False  # $4 of the raised cap left
+    monkeypatch.setattr(loop, '_loop_tree_accounting',
+                        lambda **kw: {'settled_usd': 15.0, 'accounted_usd': 15.0, 'root_limit_usd': 15.0})
+    assert authored_completion_budget_exhausted(ctx, 10, ceiling) is True  # the raised total reached
+    # No limit in the observation: the cached cap stays the only known bound.
+    monkeypatch.setattr(loop, '_loop_tree_accounting', lambda **kw: {'settled_usd': 11.0})
+    assert authored_completion_budget_exhausted(ctx, 10, ceiling) is True
+    # A cap first recorded after loop start is seen through the same snapshot.
+    monkeypatch.setattr(loop, '_loop_tree_accounting',
+                        lambda **kw: {'settled_usd': 4.0, 'root_limit_usd': 5.0})
+    assert authored_completion_budget_exhausted(ctx, 10, SimpleNamespace(root_cap_usd=None)) is False
+    monkeypatch.setattr(loop, '_loop_tree_accounting',
+                        lambda **kw: {'settled_usd': 5.0, 'root_limit_usd': 5.0})
+    assert authored_completion_budget_exhausted(ctx, 10, SimpleNamespace(root_cap_usd=None)) is True
 
 
 PAID, SUBSCRIPTION = 'openai/gpt-5.2', 'claudexor::codex=gpt-6-astra'

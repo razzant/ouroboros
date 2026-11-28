@@ -51,6 +51,7 @@ import pathlib
 import subprocess
 from typing import Any, Optional, Sequence, Tuple
 
+
 log = logging.getLogger(__name__)
 
 # A managed resolution stages the whole two-parent merge tree by contract: the
@@ -127,17 +128,17 @@ def density_probe_before_size_refusal(ctx: Any, model: str, sample: str, *, surf
     return outcome
 
 
-def triad_fit_note(touched_paths: Sequence[str]) -> str:
-    """What a packet says in place of the full snapshots it dropped to fit the strictest reviewer."""
+def triad_fit_note() -> str:
+    """What a packet says in place of the full snapshots it dropped to fit the strictest reviewer; the touched paths
+    are the packet's own "Changed files" list, not repeated here."""
     return ("TRIAD FIT NOTE: Full post-change snapshots were omitted because they duplicate the complete staged diff "
-            "and would exceed the strictest configured reviewer's input limit. Every touched path is listed below; "
-            "all added/deleted lines remain in the staged diff.\n\n"
-            + ("\n".join(f"- {path}" for path in touched_paths) or "(no paths reported)"))
+            "and would exceed the strictest configured reviewer's input limit. Every touched path is listed under "
+            "\"Changed files\"; all added/deleted lines remain in the staged diff.")
 
 
 def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
                      diff_text: str, changed: str, target_repo, ctx=None,
-                     subject=None, slots: Optional[list] = None, compact_diff=None) -> tuple:
+                     subject=None, slots: Optional[list] = None, compact_diff=None, calibrated=None) -> tuple:
     """The api pack's guaranteed-fit ladder (P3 one-pass): drop only evidence
     duplicated by the complete staged diff — full snapshots first, then unchanged
     diff context. Each api slot's limit uses its REAL window from Capability
@@ -180,30 +181,33 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
         ))
 
     estimate_tokens = _rv.estimate_tokens
-    slot_limits = {key: _slot_input_limit(index) for index, key in enumerate(keys)}
-    input_limit = _rv._quorum_input_token_limit(keys, slot_limits)
+    # ``calibrated``: the input limit a first pass of this ladder already measured (its fallback rendering's retry
+    # buys no second cold-density probe for the same route).
+    slot_limits = None if calibrated is not None else {key: _slot_input_limit(index) for index, key in enumerate(keys)}
+    input_limit = calibrated if calibrated is not None else _rv._quorum_input_token_limit(keys, slot_limits)
     prompt, stable_prefix_len = assemble(current_files_section, diff_text)
     if input_limit and estimate_tokens(prompt) > input_limit and getattr(assemble, "compact_optional_evidence", None):
         assemble.compact_optional_evidence()
         prompt, stable_prefix_len = assemble(current_files_section, diff_text)
-    if input_limit and estimate_tokens(prompt) > input_limit:
+    if input_limit and estimate_tokens(prompt) > input_limit and calibrated is None:
         # Cold-start density rung: every api slot the full prompt overflows and
         # whose route has no fresh witness gets ONE bounded probe on a slice of
         # this very prompt; a recorded witness re-sizes the slots once, then
         # the ladder below runs unchanged on the recalibrated limit.
+        from ouroboros.remote_recipients import seated_review
         from ouroboros.tools.review_helpers import DENSITY_PROBE_SAMPLE_CHARS
-
         # EVERY overflowing slot is probed (a list, not a short-circuit): the
         # quorum cap is the quorum-th largest slot cap, so one witness alone
         # leaves the other cold slots — and the shared prompt — where they were.
         prompt_tokens = estimate_tokens(prompt)
-        outcomes = [
-            density_probe_before_size_refusal(
-                ctx, m, prompt[:DENSITY_PROBE_SAMPLE_CHARS], surface="triad_review",
-                window_binding=bindings[index],
-            )
-            for index, m in enumerate(api_models) if prompt_tokens > slot_limits[keys[index]]
-        ]
+        outcomes = []
+        for index, m in enumerate(api_models):
+            if prompt_tokens > slot_limits[keys[index]]:
+                seat = slots[index] if slots else None  # the probe is this seat's own send, admitted by its row
+                with seated_review(seat):
+                    outcomes.append(density_probe_before_size_refusal(
+                        ctx, m, prompt[:DENSITY_PROBE_SAMPLE_CHARS], surface="triad_review",
+                        window_binding={**bindings[index], **({"model_role": seat.model_role} if seat else {})}))
         from ouroboros.review_records import apply_review_model_override
         from ouroboros.model_wait import current_model_wait
         waiter = current_model_wait()
@@ -217,8 +221,7 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
             slot_limits = {key: _slot_input_limit(index) for index, key in enumerate(keys)}
             input_limit = _rv._quorum_input_token_limit(keys, slot_limits)
     if input_limit and estimate_tokens(prompt) > input_limit:
-        touched_paths = [line.strip() for line in changed.splitlines() if line.strip()]
-        fit_note = triad_fit_note(touched_paths)
+        fit_note = triad_fit_note()
         prompt, stable_prefix_len = assemble(fit_note, diff_text)
         if input_limit and estimate_tokens(prompt) > input_limit:
             from ouroboros.tools.review_binary_context import StagedDiffUnavailable
@@ -237,6 +240,11 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
             if compact.strip():
                 prompt, stable_prefix_len = assemble(fit_note, compact)
     prompt_tokens = estimate_tokens(prompt)
+    if input_limit and prompt_tokens > input_limit and getattr(assemble, "fallback", None):
+        assemble.fallback()  # the governance selection that fit before (``GovernanceContext.fallback``), once
+        assemble.fallback = None
+        return fit_triad_prompt(api_models, assemble, current_files_section, diff_text, changed, target_repo, ctx=ctx,
+                                subject=subject, slots=slots, compact_diff=compact_diff, calibrated=input_limit)
     if not input_limit or prompt_tokens > input_limit:
         # The split imperative is structurally impossible for a managed
         # resolution — its terminal REPLACES the clause (never appends the
@@ -374,9 +382,6 @@ disclosing a residual are remedies too.
 
 {json_contract}
 
-If an open obligation record below already names an `obligation_id` for this root cause,
-reuse that exact `obligation_id`. Do NOT invent a new id when the same root cause persists.
-
 ## Anti pattern-lock guard
 
 Run the shared semantic-breadth guard before returning:
@@ -387,7 +392,7 @@ Run the shared semantic-breadth guard before returning:
 - Output ONLY a valid JSON array.  No markdown fences, no text outside the JSON.
 
 The governance documents this change activates follow below, then its evidence.
-Navigation maps identify sources not delivered to this tool-free packet row;
+Navigation maps index sources and ranges, not rule text. This row has no tools;
 state uncertainty where the supplied evidence cannot establish a rule.
 """
 
@@ -413,6 +418,9 @@ PACKET_TEMPLATE_DYNAMIC = """\
 """
 
 
+CHANGED_FILES_ARE_HEADINGS = "Every touched path is a `###` heading under \"Current touched files\" above."
+
+
 def assemble_packet_prompt(*, layer: str, checklist_section: str, governance: Any, goal_section: str,
                            scope_section: str, files_section: str, diff_text: str, changed_files: str,
                            rebuttal_section: str = "", review_history_section: str = "",
@@ -424,6 +432,9 @@ def assemble_packet_prompt(*, layer: str, checklist_section: str, governance: An
     from ouroboros.triad_review import REVIEW_JSON_ARRAY_CONTRACT
 
     stable_inline = str(getattr(governance, "stable_inline", "") or "")
+    paths = [path.strip() for path in changed_files.splitlines() if path.strip()]
+    if paths and all(f"\n### {path}\n" in f"\n{files_section}" for path in paths):  # each already a file heading
+        changed_files = CHANGED_FILES_ARE_HEADINGS
     tail = "\n\n".join(part for part in (str(getattr(governance, "selected_inline", "") or ""),
                                           str(getattr(governance, "navigation", "") or "")) if part.strip())
     stable = PACKET_TEMPLATE_STABLE.format(
@@ -475,7 +486,7 @@ def change_brief_words(layer: str, *, packet: bool = True, retrieving: bool = Tr
         layer=layer, checklist_section="⟨checklist⟩", governance=governance, goal_section="⟨goal⟩", scope_section="⟨scope⟩",
         files_section="⟨files⟩", diff_text="⟨diff⟩", changed_files="⟨paths⟩", rebuttal_section="⟨rebuttal⟩",
         review_history_section="⟨history⟩", task_evidence_section="⟨evidence⟩")
-    packet_words = [prompt, *packet_head_material(layer), triad_fit_note(["⟨path⟩"]), triad_fit_note([]),
+    packet_words = [prompt, *packet_head_material(layer), triad_fit_note(), CHANGED_FILES_ARE_HEADINGS,
                     pack_omission_note(["⟨path⟩"]), pack_exclusion_note(["⟨path⟩"], ["⟨path⟩"]),
                     *evidence_material(("packet",))]
     return every, packet_words, [*retrieving_material(layer), *evidence_material(("session", "native")),
@@ -652,7 +663,7 @@ def prepare_retrieving_seats(ctx: Any, row_plan: dict, models: list, row_routes:
                 commit_message=commit_message, intent=intent, parts=parts, delegated=delegated,
                 model=models[i], slot_id=str(row_plan["slot_ids"][i]),
                 session_profile=str(row_plan["session_profiles"][i] or ""), use_local=row_plan["use_local"][i],
-                drive_root=getattr(ctx, "drive_root", None),
+                drive_root=getattr(ctx, "budget_drive_root", None) or getattr(ctx, "drive_root", None),
                 task_id=str(getattr(ctx, "task_id", "") or "") or "commit_review",
                 source_root=source_root_for(ctx, task_evidence), review_words=review_words)
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -708,7 +719,7 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
     from ouroboros.tools.review_brief_coupling import BriefIntent
     from ouroboros.tools.review_helpers import (
         build_goal_section, build_rebuttal_section, build_scope_section, goal_with_author_questions,
-        review_history_with_obligations, review_subject_pulse,
+        review_history_brief, review_subject_pulse,
     )
     from ouroboros.tools.review_multi_model import TRIAD_USER_TURN, triad_api_messages
     from ouroboros.review_records import ReviewSlot
@@ -735,8 +746,8 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
     rebuttal_section = build_rebuttal_section(review_rebuttal)
     review_history = review_dispute_history(review_history, drive_root=drive_root, repo_root=frozen_subject.spec.root,
                                             task_id=task_id)
-    history_section = review_history_with_obligations(review_history, drive_root=drive_root,
-                                                      repo_root=frozen_subject.spec.root, task_id=task_id)
+    history_section = review_history_brief(review_history, drive_root=drive_root,
+                                           repo_root=frozen_subject.spec.root, task_id=task_id)
     model, slot_id = str(_field("model") or ""), str(_field("slot_id") or "")
     route = _field("route", None)
     delegated = str(getattr(route, "value", route) or "") == "agent_session"
@@ -764,7 +775,9 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
 
     words = frozen_subject.review_words
 
-    touched_paths = [path for _status, path in frozen_subject.name_status] if frozen_subject.name_status else [
+    # A managed resolution reviews its delta and its conflict anchors, as the gate does (``touched_paths``).
+    touched_paths = frozen_subject.managed.touched_paths() if frozen_subject.managed is not None else [
+        path for _status, path in frozen_subject.name_status] if frozen_subject.name_status else [
         p.strip() for p in str(_rv.run_cmd(["git", "diff", "--cached", "--name-only"], cwd=review_root) or "").splitlines() if p.strip()]
     slot = ReviewSlot(slot_id=slot_id, model=model, session_profile=str(_field("session_profile") or ""),
                       use_local=_field("use_local", None))
@@ -798,6 +811,12 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
     if words_section:
         _assemble.compact_optional_evidence = _compact_words
 
+    def _fallback():  # the older selection, with the words compaction undone: they may fit beside it whole
+        nonlocal governance, words_section
+        governance, words_section = governance.fallback, full_words
+    full_words = words_section
+    _assemble.fallback = _fallback if getattr(governance, "fallback", None) else None
+
     prompt, stable_len, fit_error = fit_triad_prompt(
         [model], _assemble, files_section, frozen_subject.diff_text, changed, str(review_root), ctx=None,
         subject=managed, slots=[slot],
@@ -822,8 +841,8 @@ def commit_gate_paid_seats(prepared, exited) -> list:
     reserved) and is not priced. Each seat carries the exact chars of the send its
     substrate opens with (the packet's message pair; a native episode's first send:
     instructions, its OWN two-part brief and tool schemas — later rounds reserve
-    themselves) and that send's output reservation, so the wave is priced the way
-    ``reserve_attempt`` prices it, the exact route's known response maximum included."""
+    themselves), that send's output reservation (the route's known maximum), locality
+    and tier (``usage_admission.review_seat_envelope``): priced as ``reserve_attempt`` will."""
     from ouroboros.review_execution import ReviewRouteKind
     from ouroboros.review_native_episode import native_first_send_chars
     from ouroboros.reviewer_window import reviewer_window_binding
@@ -833,6 +852,7 @@ def commit_gate_paid_seats(prepared, exited) -> list:
     )
     from ouroboros.triad_review import REVIEW_TWO_PART_OBJECT_CONTRACT
     from ouroboros.review_evidence import commit_review_evidence_section
+    from ouroboros.usage_admission import review_seat_envelope
 
     if exited or not prepared:
         return []
@@ -841,7 +861,8 @@ def commit_gate_paid_seats(prepared, exited) -> list:
     routes = list(prepared.get("routes") or row_plan.get("routes") or [])
     slot_ids = list(row_plan.get("slot_ids") or [])
     tasks, policies = list(row_plan.get("session_tasks") or []), list(row_plan.get("session_policies") or [])
-    profiles, local = list(row_plan.get("session_profiles") or []), list(row_plan.get("use_local") or [])
+    profiles, local, tiers = (list(row_plan.get(key) or [])
+                              for key in ("session_profiles", "use_local", "processing_preferences"))
     seats, packet_chars = [], None
     for index, model in enumerate(models):
         route = routes[index] if index < len(routes) else "api_chat"
@@ -868,7 +889,9 @@ def commit_gate_paid_seats(prepared, exited) -> list:
         binding = reviewer_window_binding({"slot_id": slot_id, "session_profile": profiles[index] if index < len(profiles) else "",
                                            "use_local": local[index] if index < len(local) else None})
         seats.append({"surface": "multi_model_review", "slot_id": slot_id, "model": str(model or ""), "prompt_chars": chars,
-                      "max_completion_tokens": review_output_allowance(str(model or ""), **binding)})
+                      "max_completion_tokens": review_output_allowance(str(model or ""), **binding),
+                      **review_seat_envelope(slot_id, str(model or ""), use_local=local[index] if index < len(local) else None,
+                                             processing_preference=tiers[index] if index < len(tiers) else None)})
     return seats
 
 
@@ -885,95 +908,96 @@ def admit_commit_gate_wave(ctx, seats) -> str | None:
     if not seats:
         return None
     from ouroboros.review_substrate import review_usage_category
-    from ouroboros.tools.review_helpers import review_wave_binding_fence, review_wave_budget_gate
+    from ouroboros.tools import review_helpers as rh
 
     # Each seat is priced under the usage scope its substrate will SEND under
     # (surface category + slot), so its bound reads the seat's own observed
     # cache split — never the caller's warm transcript split.
-    admission = review_wave_budget_gate(
+    admission = rh.review_wave_budget_gate(
         ctx, surface="commit_gate",
         models=[seat["model"] for seat in seats],
         prompt_chars=[seat["prompt_chars"] for seat in seats],
         max_completion_tokens=[seat["max_completion_tokens"] for seat in seats],
         categories=[review_usage_category(seat["surface"]) for seat in seats],
         slot_ids=[seat["slot_id"] for seat in seats],
+        processing_preferences=[seat.get("processing_preference", "") for seat in seats],
+        use_local=[seat.get("use_local") for seat in seats],
         extra={"seats": [f"{seat['surface']}:{seat['slot_id']}" for seat in seats]},
     )
     if admission is None:
         return None
-    usd = lambda value: "unknown" if value is None else f"${float(value):.6f}"  # noqa: E731
-    from ouroboros.cost_projection import uncounted_money_text  # each uncounted part by its ledger name (P8)
+    if (authority := rh.review_wave_authority_clause(admission)) is not None:
+        return ("⚠️ REVIEW_BLOCKED: Review wave declined before dispatch ($0 spent). "
+                f"Refused because {authority[0]}; no budget exhaustion was claimed. "
+                f"No reviewer seat of the wave was dispatched: {authority[1]}, then retry this review.")
+    from ouroboros._usage_money import known_room
+    from ouroboros.cost_projection import uncounted_money_text, usd_text
+
+    def usd(value):
+        return "unknown" if value is None else usd_text(float(value), decimals=6)
+
     _beside = lambda facts, prefix="": f" ({text}; not counted)" if (text := uncounted_money_text(facts, decimals=6, prefix=prefix)) else ""  # noqa: E731,E501
     bounds = list(admission.get("slot_bounds") or []) + [None] * len(seats)
     wave, remaining = admission.get("estimated_wave_usd"), admission.get("remaining_usd")
     limit, known = admission.get("limit_usd"), admission.get("known_usd")
-    root_remaining = None if limit is None or known is None else max(0.0, float(limit) - float(known))
-    if admission.get("binding_axis") == "global":
-        # The refusal names the fence that binds and the knob that moves it — never
-        # a per-task fence the wave would have fit.
-        fence = (
-            f"the global budget TOTAL_BUDGET {usd(admission.get('global_limit_usd'))}: "
-            f"known spend={usd(admission.get('global_known_usd'))} across every task{_beside(admission, 'global_')}, "
-            f"remaining={usd(remaining)}; the per-task budget fence "
-            f"{usd(limit)} alone would leave {usd(root_remaining)}"
-        )
+    root_remaining = None if limit is None or known is None else max(0.0, float(known_room(limit, known)))
+    axes = list(admission.get("binding_axes") or ([admission["binding_axis"]] if admission.get("binding_axis") else []))
+    global_rem = admission.get("global_remaining_usd")
+    global_fence = (f"the global budget TOTAL_BUDGET {usd(admission.get('global_limit_usd'))}: "
+                    f"known spend={usd(admission.get('global_known_usd'))} across every task{_beside(admission, 'global_')}, "
+                    f"remaining={usd(global_rem if 'global' in axes and len(axes) > 1 else remaining)}")
+    work_fence = (f"the {rh.review_wave_work_fence(admission, usd(limit))}: known spend={usd(known)}{_beside(admission)}, "
+                  f"remaining={usd(root_remaining if len(axes) > 1 else remaining)}")
+    if "global" in axes and any(axis in {"root", "group"} for axis in axes):
+        fence = " and ".join(global_fence if axis == "global" else work_fence for axis in axes if axis in {"global", "root", "group"})
+    elif "global" in axes:
+        fence = f"{global_fence}; the per-task budget fence {usd(limit)} alone would leave {usd(root_remaining)}"
+    elif global_rem is None or float(global_rem) > 1e-9:
+        fence = f"{work_fence}; the global budget {usd(admission.get('global_limit_usd'))} alone would leave {usd(global_rem)}"
     else:
-        label = "whole-work billing-group budget fence" if admission.get("binding_axis") == "group" else "per-task budget fence"
-        fence = (
-            f"the {label} {usd(limit)}: known spend={usd(known)}{_beside(admission)}, "
-            f"remaining={usd(remaining)}; the global budget "
-            f"{usd(admission.get('global_limit_usd'))} alone would leave {usd(admission.get('global_remaining_usd'))}"
-        )
-    remedy = review_wave_binding_fence(admission)[1]
+        fence = work_fence
+    remedy = rh.review_wave_binding_fence(admission)[1]
     return (
-        "⚠️ REVIEW_BLOCKED: commit-gate review wave declined before dispatch ($0 spent). "
+        "⚠️ REVIEW_BLOCKED: Review wave declined before dispatch ($0 spent). "
         f"Known spend has reached {fence}. The wave's reservation upper bound would have been {usd(wave)} ("
         + "; ".join(f"{s['surface']}:{s['slot_id']} {s['model']} {usd(bounds[i])}" for i, s in enumerate(seats))
-        + f"). No reviewer seat of the wave was dispatched: {remedy}, then retry the same commit."
+        + f"). No reviewer seat of the wave was dispatched: {remedy}, then retry this review."
     )
 
 
-def managed_update_wave_estimate(remaining_usd: float) -> dict:
-    """Disclosure of ONE commit-gate wave for the managed-update resolver: the
-    supervisor event to record. Money admission is the known-spend rule the
-    caller checked first (#1487), so this estimate never refuses. The pool is
-    the one wave's paid seats — every api-route row of the panel (packet or
-    native, both parts of the brief ride one seat) — priced at the packs' own
-    worst-case caps (the shared 920K-token input SSOT per API row, the review
-    output reserve) with the shared reservation math; agent-session rows ride
-    subscriptions and are counted, not priced. An estimator error is recorded
-    inside the event, never a zero; this function is called explicitly, so a
-    broken import propagates to the caller."""
-    from ouroboros.review_execution import ReviewRouteKind
+def managed_update_wave_inputs() -> dict:
+    """One resolver commit-review wave, at the packs' worst-case input and output caps."""
+    from ouroboros.review_substrate import review_usage_category
     from ouroboros.reviewer_slot_config import review_pool_slots
     from ouroboros.tools.review_helpers import REVIEW_PROMPT_TOKEN_BUDGET
     from ouroboros.tools.review_multi_model import _review_output_budget
+    from ouroboros.usage_admission import review_slot_wave_fields
+
+    return {**review_slot_wave_fields(review_pool_slots()), "root_task_id": "managed-update-admission",
+            "categories": review_usage_category("multi_model_review"), "prompt_chars": REVIEW_PROMPT_TOKEN_BUDGET * 4,
+            "max_completion_tokens": _review_output_budget()}
+
+
+def managed_update_wave_estimate(remaining_usd: float) -> dict:
+    """Disclose the priced subtotal and unpriced API seats beside the known room. Only known spend gates Update."""
     from ouroboros.usage_admission import review_wave_admission
 
-    rows = review_pool_slots()
-    # A ReviewSlot's transport is its own ``route`` — the test ``commit_gate_paid_seats`` applies.
-    delegated = [str(getattr(row.route, "value", row.route) or "") == ReviewRouteKind.AGENT_SESSION.value
-                 for row in rows]
-    models = [row.model for row, session in zip(rows, delegated) if not session and row.model]
+    wave = managed_update_wave_inputs()
     event: dict = {"type": "managed_update_wave_estimate", "estimated_wave_usd": None,
                    "exceeds_known_remaining": False, "unpriced_slots": 0,
-                   "session_slots": sum(delegated), "remaining_usd": float(remaining_usd)}
-    if not models:
+                   "session_slots": wave["session_slots"], "remaining_usd": float(remaining_usd)}
+    if not wave["models"]:
         return event
     try:
-        estimate = review_wave_admission(
-            root_task_id="managed-update-admission", models=models,
-            prompt_chars=int(REVIEW_PROMPT_TOKEN_BUDGET) * 4,
-            max_completion_tokens=int(_review_output_budget()),
-            remaining_usd_override=float(remaining_usd))
+        estimate = review_wave_admission(**wave, remaining_usd_override=float(remaining_usd))
     except Exception as exc:
         log.debug("assisted admission wave estimate failed", exc_info=True)
         return {"type": "managed_update_wave_estimate_failed", "remaining_usd": float(remaining_usd),
                 "error": f"{type(exc).__name__}: {exc}"}
     total = estimate.get("estimated_wave_usd")
-    event["unpriced_slots"] = int(estimate.get("unpriced_slots") or 0) + (len(models) if total is None else 0)
+    event["unpriced_slots"] = len(wave["models"]) if total is None else int(estimate.get("unpriced_slots") or 0)
     if total is not None:
-        event["estimated_wave_usd"] = round(float(total), 6)
+        event["estimated_wave_usd"] = total
         event["exceeds_known_remaining"] = float(total) > float(remaining_usd) + 1e-9
     return event
 

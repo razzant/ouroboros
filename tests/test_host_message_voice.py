@@ -37,6 +37,7 @@ EXCEPTIONS = {
     ("ouroboros/tools/control_runtime.py", "_send_user_message", "envelope"): (1, "The model authors this nonterminal reply; proactive_message is not a System voice."),
     ("ouroboros/presence_owner_contact.py", "send_main_message", "envelope"): (1, "The model authors the private Main report; the host source signature attributes it without changing its voice."),
     ("ouroboros/owner_relay.py", "publish_relay", "call"): (1, "One relay row, drawn as a note card: the teller's own note and summary under the owner's host-held quoted words; no host-authored text."),
+    ("ouroboros/peer_replies.py", "_send_claimed.attempt", "call"): (1, "One wire POST of the letter's model-authored words to the linked Ouroboros (PeerGateway.send_message, kind='message'); the receiving side delivers them into its place conversation under its own provenance, never a local chat row."),
 }
 
 
@@ -165,8 +166,9 @@ HOST_ROW_CLASSES = {
     "body_adoption": ("card_row", 1),  # the authorizing task's settled adoption; a task-unbound one stays restart_notice
     "budget_notice": ("runtime_state", 1),
     "cancel_receipt": ("owner_act_receipt", 2),
-    "command_reply": ("owner_act_receipt", 2),
+    "command_reply": ("owner_act_receipt", 3),  # bridge slash commands, startup /restart, post-Panic start (panic_choice._run_launcher_start)
     "consciousness_notice": ("runtime_state", 1),
+    "context_mode_changed": ("owner_act_receipt", 1),  # a room's context mode switched: old → new in that room
     "deep_self_review_queued": ("owner_act_receipt", 1),
     "deep_self_review_unavailable": ("not_started", 2),
     "evolution_cleanup": ("card_row", 1),  # what a cycle's cleanup moved; alone only on a page without its card
@@ -174,7 +176,7 @@ HOST_ROW_CLASSES = {
     "evolution_notice": ("runtime_state", 7),  # lifecycle x4, toggle, light-mode queue drop, /evolve off report; the failure, repeat and reserve stops are gone (owner, 2026-11-02)
     "finalization_notice": ("card_row", 2),
     "historical_retirement_notice": ("runtime_state", 1),  # old reviewer sessions and minted registrations, once
-    "host_progress": ("card_row", 1),
+    "host_progress": ("card_row", 2),  # a task's own host progress: merge receipts + the body's delegated-run feed (delegate_feed.publisher)
     "initialization_notice": ("not_started", 1),
     "low_start_notice": ("runtime_state", 1),  # once per Low episode of memory-lowered starts (owner A, 07.11; was 1B)
     "managed_update_notice": ("runtime_state", 2),
@@ -184,7 +186,7 @@ HOST_ROW_CLASSES = {
     "project_closure": ("runtime_state", 1),  # the mind's reversible project decision, in its room
     "project_handoff": ("main_lifecycle", 1),
     "project_started": ("main_lifecycle", 1),
-    "promotion_notice": ("runtime_state", 4),
+    "promotion_notice": ("runtime_state", 5),  # refusals (deployment-held body, stale claim, moved branch), failure, success
     "reminder": ("signed_words", 1),
     "restart_notice": ("runtime_state", 8),  # includes the saved-for-Restart input acknowledgement
     "rollback_notice": ("runtime_state", 1),
@@ -194,6 +196,7 @@ HOST_ROW_CLASSES = {
     "settings_changed": ("runtime_state", 1),  # a saved change the app did not declare (owner, 2026-11-03)
     "skill_lifecycle": ("card_row", 2),
     "skill_lifecycle_pointer": ("owner_act_receipt", 1),
+    "sign_in_connected": ("owner_act_receipt", 1),  # a sign-in the owner finished, said once where it was offered
     "safety_notice": ("signed_words", 1),  # the Supervisor's own row when a re-issue goes ahead over an owner-marked flag
     "skill_notice": ("signed_words", 1),
     "skill_repair": ("owner_act_receipt", 1),  # the owner's Repair; marketplace auto-repair is retired

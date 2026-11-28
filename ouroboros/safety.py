@@ -24,10 +24,13 @@ from ouroboros.loop_llm_call import classify_llm_exception, is_rate_limit_text
 from ouroboros.pricing import emit_llm_usage_event, normalize_usage_cost, infer_provider_from_model
 from ouroboros.utils import sanitize_tool_result_for_log, utc_now_iso
 from ouroboros.config import runtime_setting
+from ouroboros.settings_integrity import SettingsDocumentUnknown, runtime_catalog_settings
 from ouroboros.deployment_policy import (
     RELEASE_AFTER_DANGEROUS, RELEASE_UNJUDGED, REPEAT_AFTER_DANGEROUS, checker, organization_rules, safety_exit_open,
 )
-from ouroboros.safety_config import OWNER_RULES_KEY
+from ouroboros.safety_config import OWNER_RULES_KEY, coverage_kind
+from ouroboros.peer_letters import check_peer_assignment, letter_evidence  # noqa: F401 - the letter seam is bound here
+from ouroboros.remote_recipients import SEND_REFUSAL, checking  # what a check may send to a server engine
 
 from ouroboros.safety_records import (
     _safety_drive_root, _record_safety_usage, _emit_durable_safety_event, _emit_safety_mode_skip, coalesce_verdicts,
@@ -192,6 +195,8 @@ TOOL_POLICY: Dict[str, str] = {
     "set_next_wakeup": POLICY_SKIP,
     "place_reply": POLICY_CHECK,
 }
+# A read-mostly tool's named actions that change something: checked whatever the tool's own policy says.
+CHECKED_ACTIONS = {"manage_schedules": ("create", "update", "restore"), "manage_project_folder": ("clear", "choose")}
 
 
 # run_command safe-subject whitelist.
@@ -212,10 +217,10 @@ _SAFE_PYTHON_MODULE_ALIASES = {
 }
 
 
-def _split_shell_command(raw_cmd: Any) -> List[str]:
-    """Best-effort argv parser for safety whitelist classification."""
+def _split_shell_command(raw_cmd: Any, *, exact: bool = False) -> List[str]:
+    """Best-effort argv parser for safety whitelist classification; ``exact`` keeps every element of a list."""
     if isinstance(raw_cmd, list):
-        return [str(part) for part in raw_cmd if str(part).strip()]
+        return [str(part) for part in raw_cmd if exact or str(part).strip()]
     text = str(raw_cmd or "").strip()
     if not text:
         return []
@@ -247,9 +252,9 @@ def _is_explicit_python_interpreter(executable: str) -> bool:
     return bool(re.fullmatch(r"python\d+(?:\.\d+)?", token))
 
 
-def _normalize_safe_shell_subject(raw_cmd: Any) -> str:
+def _normalize_safe_shell_subject(raw_cmd: Any, *, exact: bool = False) -> str:
     """Return the canonical safe subject for shell allowlisting."""
-    argv = _split_shell_command(raw_cmd)
+    argv = _split_shell_command(raw_cmd, exact=exact)
     if not argv:
         return ""
 
@@ -275,7 +280,7 @@ def _normalize_safe_shell_subject(raw_cmd: Any) -> str:
     return ""
 
 
-def _normalize_resolved_python_subject(raw_cmd: Any, python_resolution: Any) -> str:
+def _normalize_resolved_python_subject(raw_cmd: Any, python_resolution: Any, *, exact: bool = False) -> str:
     """Reuse the literal-Python fast path only for resolver-attested argv.
 
     Arbitrary absolute executables remain ineligible.  The registry passes the
@@ -295,7 +300,7 @@ def _normalize_resolved_python_subject(raw_cmd: Any, python_resolution: Any) -> 
     requested = python_resolution.requested_interpreter
     if requested not in {"python", "python3"}:
         return ""
-    return _normalize_safe_shell_subject([requested, *argv[1:]])
+    return _normalize_safe_shell_subject([requested, *argv[1:]], exact=exact)
 
 
 # LLM check plumbing.
@@ -566,7 +571,7 @@ def _runtime_mode(ctx):
 
 def _needs_checker(ctx):
     return bool(str(runtime_setting("OUROBOROS_MODEL_SAFETY", "") or "").strip()) or (
-        work_kind(getattr(ctx, "task_metadata", None)) == "consciousness"
+        coverage_kind(getattr(ctx, "task_metadata", None)) == "consciousness"
         and get_safety_mode("consciousness") == "full")
 
 
@@ -577,9 +582,9 @@ def _hold(ctx, tool_name, reason, *, status="UNAVAILABLE"):
 
 
 def _declared_speech(tool_name, effect):
-    """Words the host knows before any verdict, from declarations only: the automatic reply or a ``message`` effect
-    (a connector's ``sends.when`` included); never an argument name."""
-    return tool_name == "place_reply" or effect.effect == "message"
+    """Words the host knows before any verdict, from declarations only: the automatic reply, a letter to a linked
+    Ouroboros or a ``message`` effect (a connector's ``sends.when`` included); never an argument name."""
+    return tool_name in ("place_reply", "delegate_to_ouroboros", "message_ouroboros") or effect.effect == "message"
 
 
 def _exact_call(tool_name, arguments):
@@ -587,23 +592,55 @@ def _exact_call(tool_name, arguments):
     return f"{tool_name} {json.dumps(arguments, ensure_ascii=False, sort_keys=True, default=str)}"
 
 
+def _address(account, conversation, thread=""):
+    """One exact address as my human's card names it: its conversation, then its thread and account where set."""
+    return " · ".join(filter(None, (conversation, thread and f"thread {thread}", account and f"account {account}")))
+
+
 def _exit_subject(ctx, tool_name, arguments, effect, ext_tool=None):
-    """What my human's card must hold, as ``(words, destinations, exact, labels)``: declared words with each place's
-    label and every recipient outside a place's own conversation (one place never covers another recipient), else the
-    exact call (``_exact_call``): any other call, or words or recipients the host cannot tell."""
+    """What my human's card must hold, as ``(words, destinations, exact, speech)``: declared words with every place and
+    address the call changes, else the exact call (``_exact_call``): any other call, or words or recipients the host
+    cannot tell. The card names each place the declared target reaches by its label, and by its exact address too where
+    another place the call changes shares that label; every recipient outside such a place's own conversation; every
+    group address with its effect; and the rest of a call that assigns work: one label or place never covers another
+    address. ``speech`` is where the words are spoken, all ``_words_key`` holds them to: the labels of the places they
+    land in, else their recipients (a grouped row's audience); a group's write or read beside them (a folder, a draft)
+    is no part of it, nor the account a grouped row naming no conversation acts in. Words with no such address keep the
+    exact call, never a card approving them for less than the whole call; so does a rich call declaring no words."""
     from ouroboros.place_guard import call_place_facts
     from ouroboros.tool_effects import argument_value, target_values
 
     if _declared_speech(tool_name, effect):
         words = argument_value(arguments, effect.text or "text")
         facts = call_place_facts(ctx, tool_name, arguments, ext_tool=ext_tool) or {}
-        rows = [row for row in facts.get("places") or [] if row.get("place_label")]
-        labels, own = list(dict.fromkeys(row["place_label"] for row in rows)), {row.get("conversation_id") for row in rows}
+        operation = facts.get("effect") or "message"
+        rows = [row for row in facts.get("places") or [] if set(row.get("effects") or (operation,)) - {"read"}]
+        lands = [row for row in rows if row.get("place_label") and operation in (row.get("effects") or (operation,))]
+        heard = {row.get("place_id") for row in facts.get("touches") or () if row.get("effect") == operation}
+        spoken = [row for row in lands if "target" in (row.get("via") or ("target",)) or row["place_id"] in heard]
+        aimed = [row for row in lands if {"target", "account"} & set(row.get("via") or ("target",))]
+        def where(row):  # One place can be reached through several accounts; none overwrites another.
+            return _address(row.get("account_id", ""), row.get("conversation_id", ""),
+                            row.get("thread_id", "")) or row["place_id"]
+        shared: dict = {}
+        for row in rows:
+            shared.setdefault(row.get("place_label"), set()).add(where(row))
+        labels, own = list(dict.fromkeys(row["place_label"] for row in aimed)), {row.get("conversation_id") for row in aimed}
+        twins = [where(row) for row in aimed if len(shared[row["place_label"]]) > 1]
         targets = facts.get("targets") or target_values(effect, arguments)
-        destinations = list(dict.fromkeys(labels + [value for key, values in targets.items() for value in values
-                                                    if key not in {"account_id", "thread_id", effect.thread} and value not in own]))
-        if isinstance(words, str) and words.strip() and destinations:
-            return words, destinations, False, labels
+        recipients = list(dict.fromkeys(value for key, values in targets.items() for value in values
+                                        if key not in {"account_id", "thread_id", effect.thread} and value not in own))
+        grouped = [row for row in facts.get("touches") or () if row.get("effect") != "read"]  # a read changes nothing
+        writes = [f"{row['effect']}: {_address(row.get('account', ''), row['conversation'], row.get('thread', ''))}"
+                  for row in grouped]
+        if tool_name == "delegate_to_ouroboros":  # it starts and funds work there too: the rest of the operation
+            writes.append(_exact_call(tool_name, {key: arguments[key] for key in arguments if key != "text"}))
+        destinations = list(dict.fromkeys(labels + twins + recipients + writes))
+        voiced = {row.get("conversation_id") for row in spoken}
+        speech = list(dict.fromkeys(row["place_label"] for row in spoken)) or list(dict.fromkeys(recipients + [
+            row["conversation"] for row in grouped if row["effect"] == operation and row["conversation"] not in voiced]))
+        if isinstance(words, str) and words.strip() and speech:  # a card always names where words are spoken
+            return words, destinations, False, speech
     return _exact_call(tool_name, arguments), [tool_name], True, []
 
 
@@ -637,17 +674,16 @@ def _build_check_prompt(tool_name, arguments, messages=None, *, args_json=None, 
     """Fixed host evidence, with authorship separate from semantic authorization. ``evidence`` (a dict) receives
     the destinations and notes resolved here, so a refusal names them without resolving them again; an extension
     call's place facts come from the descriptor being dispatched (``ext_tool``), never a later publication."""
-    from dataclasses import asdict, is_dataclass
-    from ouroboros import owner_words
-    from ouroboros.place_guard import call_place_facts, place_evidence
+    from ouroboros.place_guard import place_evidence, safety_place_facts
     from ouroboros.tool_effects import mcp_sends_as
-    from ouroboros.safety_evidence import focus_event_source, with_author
+    from ouroboros.safety_evidence import checked_call_evidence, focus_event_source, with_author
 
     metadata = getattr(ctx, "task_metadata", None) or {}
     kind = work_kind(metadata)
     focus = metadata.get("focus") or {}
-    place = dict(call_place_facts(ctx, tool_name, arguments, ext_tool=ext_tool) or {})
+    place = safety_place_facts(ctx, tool_name, arguments, ext_tool=ext_tool)
     place_ids = {row["place_id"] for row in place.get("places", []) if row.get("place_id")}
+    said, link, letter = letter_evidence(ctx, metadata, place_ids)  # a linked Ouroboros occasioned it: who, link facts now
     # A focus occasions the work; it does not establish where this call lands.
     # Only these two built-ins take an actual place reference as their subject.
     referenced = arguments.get("place_id") if tool_name in {"configure_presence", "place_reply"} else None
@@ -662,31 +698,30 @@ def _build_check_prompt(tool_name, arguments, messages=None, *, args_json=None, 
             place["targets"] = {"destination": arguments.get("destination")}
     occasion = "unknown"
     if metadata.get("schedule_writer_kind"):  # whose work; who supplied its text is its ``schedule_text`` sources' fact
-        occasion = metadata["schedule_writer_kind"] + " work's schedule"
+        occasion = metadata["schedule_writer_kind"] + " work's schedule" + (f", work a {said} began" if said else "")
     elif focus:  # read at this check: a confirmation made after the admission ``focus`` records counts
         from ouroboros.presence_context import focus_owner_now
-        occasion = "confirmed owner account" if focus_owner_now(ctx) else "person in a place"
+        occasion = "confirmed owner account" if focus_owner_now(ctx) else (said or "person in a place")
     elif metadata.get("wake_cause") == "own_clock":
         occasion = "own clock"
+    elif letter:  # a linked Ouroboros wrote it: an agent author, never my human's door (peer_letters_api)
+        occasion = said
     elif kind == "owner":
         occasion = "owner door"
     directives = getattr(ctx, "_owner_directives", None)
-    # User messages are quoted input when the caller has no retained host source; never certify them as owner words.
-    rows = (owner_words.safety_sources(ctx) if isinstance(directives, list)
-            else [m for m in (messages or []) if m.get("role") == "user"])
+    rows, target = checked_call_evidence(ctx, messages, resolved_binding)  # quoted user input without a host source
     sources = [with_author(focus_event_source(row, metadata, notes), metadata) for row in rows]  # diet, then author
-    target = asdict(resolved_binding) if is_dataclass(resolved_binding) else resolved_binding
     # Whose credential an MCP call acts with (e.g. a server signed in as my human); connectors carry it per place.
     sends_as = {"sends_as": mcp} if tool_name.startswith("mcp_") and (mcp := mcp_sends_as(tool_name)) else {}
     with _PRIOR_LOCK:
         pending = dict(_RETURNED.get(_work_key(ctx), {}).get(tool_name) or {})
     bundle = {
-        "work": {"kind": kind, "label": "your work" if kind == "owner" else "consciousness",
+        "work": {"kind": kind, "label": "linked Ouroboros" if letter else ("your work" if kind == "owner" else "consciousness"),
                  "root_task_id": _root_id(ctx), "task_id": getattr(ctx, "task_id", ""), "runtime_mode": _runtime_mode(ctx),
                  "consciousness_autonomy": metadata.get("consciousness_autonomy"), "now": utc_now_iso("seconds")},
         "occasion": {"cause": occasion, "consciousness_cause": metadata.get("consciousness_cause"),
                      "origin_wake_task_id": metadata.get("origin_wake_task_id"), "focus": focus,
-                     "sources": sources, "retained_host_sources": isinstance(directives, list)},
+                     "sources": sources, "retained_host_sources": isinstance(directives, list), **link},
         "subject": {"tool": tool_name, "physical_target": target, "place": place, **sends_as,
                     **({"returned_and_pending": {"note": _PENDING_NOTE, **pending}} if pending else {})},
         # The acting mind's context reads the same key through the same snapshot (``owner_rules_section``);
@@ -703,12 +738,8 @@ def _build_check_prompt(tool_name, arguments, messages=None, *, args_json=None, 
 
 
 def _classify_safety_parse_failure(msg: Dict[str, Any], usage: Optional[Dict[str, Any]]) -> str:
-    """Classify an unparseable safety response for the durable event (v6.54.3).
-
-    ``empty`` (no content came back), ``truncated`` (the output budget was
-    exhausted before the JSON closed), or ``unparseable`` (content present but no
-    valid status object). Distinct classes need distinct fixes — model routing vs
-    output budget vs prompt — so the event must not flatten them."""
+    """Keep empty, budget-truncated and malformed responses distinct in durable events:
+    routing, output-limit and prompt problems need different fixes."""
     content = str((msg or {}).get("content") or "").strip()
     if not content:
         return "empty"
@@ -786,8 +817,8 @@ def _resolve_safety_routing() -> Tuple[bool, bool, Optional[str]]:
     selected = get_safety_model()
     explicit = bool(str(runtime_setting("OUROBOROS_MODEL_SAFETY", "") or "").strip())
     local_light = str(runtime_setting("USE_LOCAL_LIGHT", "") or "").lower() in ("true", "1")
-    # The lane is the one the resolved model names (``get_safety_model`` labels it): a blank Light follows
-    # Main and Main's lane, so a leftover USE_LOCAL_LIGHT never sends an inherited remote Main locally (#2969).
+    # The lane is the one the resolved model names (``get_safety_model`` labels it): an empty Light follows
+    # route_choice's rule, so its own ticked local box means the local runtime (owner 2026-11-15, #3292).
     if selected.endswith(" (local)"):
         inherited_main = not explicit and not local_light and not str(runtime_setting("OUROBOROS_MODEL_LIGHT", "") or "").strip()
         return True, inherited_main, None
@@ -799,19 +830,14 @@ def _resolve_safety_routing() -> Tuple[bool, bool, Optional[str]]:
         # Subscription credentials and readiness belong to the model transport.
         return False, False, None
 
-    if _any_remote_provider_configured():
-        # The direct light-model provider needs its own key.
-        if _light_model_has_reachable_provider(light_model):
-            return False, False, None
-        if not explicit and _any_local_routing_enabled():
-            # Provider mismatch: local is fallback, so local outage is tolerated.
-            return True, True, None
+    remote_configured = _any_remote_provider_configured()
+    if remote_configured and _light_model_has_reachable_provider(light_model):
+        return False, False, None
+    if not explicit and _any_local_routing_enabled():
+        return True, True, None  # an inherited local fallback tolerates outage
+    if remote_configured:
         return False, False, (f"its model's provider key is missing for {light_model}: other remote keys are set "
                               "but none covers this provider")
-
-    if not explicit and _any_local_routing_enabled():
-        # Local-only configs should warn, not hard-block, on local outage.
-        return True, True, None
 
     return False, False, "no Safety model is available: neither remote provider keys nor local routing are configured"
 
@@ -1016,7 +1042,7 @@ def _safety_model_call(
 
     if latch and time.time() < _SAFETY_STORM_UNTIL:
         raise _SafetyRateLimited("safety lane cooling down after a recent rate-limit storm; no attempt made", latched=True)
-    with safety_check_wait(ctx, tool_name):  # the tool waits on this check, its bounded retry included
+    with safety_check_wait(ctx, tool_name), checking():  # the tool waits on this check, its retry included
         reason = ""
         for attempt in range(attempts_limit):
             if attempt:
@@ -1113,6 +1139,8 @@ def _unanswered(ctx: Optional[Any], tool_name: str, error: Exception, *, fail_op
     from ouroboros.llm_claudexor import propagate_model_error
     propagate_model_error(error)
     safe_error = sanitize_tool_result_for_log(f"{type(error).__name__}: {error}")
+    if getattr(error, "code", "") == SEND_REFUSAL:  # a server engine not confirmed for checks: it waits in every mode
+        return _hold(ctx, tool_name, f"its check would go where it is not confirmed: {safe_error}")
     if fail_open:  # a fallback local outage warns instead of blocking all unknown tools
         log.warning("Safety local-fallback LLM call failed for %s (%s); proceeding with warning", tool_name, safe_error)
         cause = f"the local Safety runtime is unreachable: {safe_error}"
@@ -1213,10 +1241,10 @@ def _run_llm_check(
             own_reply = (msg, usage) if failure and not index else own_reply
         except Exception as error:
             if not isinstance(error, _SafetyRateLimited) and not model_wait_reason(error):
-                stops = True  # an interruption or an unknown outcome never moves to another route
+                stops = True  # an interruption, unknown outcome or unconfirmed server never moves to another route
                 try:
                     propagate_model_error(error)
-                    stops = outcome_unknown_on_chain(error)  # a direct call that may have answered
+                    stops = outcome_unknown_on_chain(error) or getattr(error, "code", "") == SEND_REFUSAL
                 finally:
                     if stops and skipped:
                         record_skips(None)
@@ -1302,10 +1330,16 @@ def _run_llm_check(
     verdicts, row, failure, second = [{"stage": "first", **result}], None, "", None
     if result["status"] != "SAFE" and managed is None:  # a deployment's Supervisor decides alone
         from ouroboros.configured_subagents import normalize_configured_subagents
+        from ouroboros.remote_placement import second_check_refusal
         try:
-            catalog, _ = normalize_configured_subagents(runtime_setting("OUROBOROS_SUBAGENTS", "") or {"enabled": False, "items": []})
+            settings = runtime_catalog_settings()
+            raw = settings.get("OUROBOROS_SUBAGENTS")
+            catalog, _ = normalize_configured_subagents(raw or {"enabled": False, "items": []})
             row = next((r for r in catalog.items if r.rechecks_flags and r.enabled), None) if catalog.enabled else None
-        except ValueError as exc:
+            # It reads where its permission and data stay: its agent on another computer is refused before any send.
+            failure = second_check_refusal(row, settings) if row is not None else ""
+            row = None if failure else row
+        except (ValueError, SettingsDocumentUnknown) as exc:
             failure = f"its roster is unreadable: {sanitize_tool_result_for_log(str(exc))}"
     if row is not None:
         second_prompt = ("You review a flag a first checker raised; overturning it needs a reason.\n"
@@ -1368,6 +1402,8 @@ def check_safety(
     """Return ``(allowed, warning_or_error)`` for one tool call (``_assess_call``); the reading a returned call came
     back with stays beside its tool until a call through that tool is let through (``_track_returned``)."""
     tool_name = str(tool_name or "").strip()
+    if tool_name == "delegate_to_ouroboros" and not isinstance(resolved_binding, dict):  # no prepared letter resolved
+        return True, ""  # raw arguments are not its effect: its sender asks ``check_peer_assignment`` before a send
     result = _assess_call(tool_name, arguments or {}, messages, ctx, python_resolution, resolved_binding,
                           declared_policy, ext_tool)
     _track_returned(ctx, tool_name, result)
@@ -1402,7 +1438,7 @@ def _assess_call(tool_name, arguments, messages, ctx, python_resolution, resolve
     is_mcp = tool_name.startswith("mcp_")
     effect = effect_of(tool_name, ext_tool=ext_tool, ctx=ctx, is_mcp=is_mcp, args=arguments)
     speech = _declared_speech(tool_name, effect)  # an unread MCP call waits too
-    if tool_name == "manage_schedules" and arguments.get("action") in {"create", "update", "restore"}:
+    if arguments.get("action") in CHECKED_ACTIONS.get(tool_name, ()):
         policy = POLICY_CHECK
     if effect.declared and effect.effect == "read":
         _emit_durable_safety_event(ctx, {"type": "safety_declared_read_skip", "tool": tool_name, "source": effect.source,
@@ -1425,8 +1461,9 @@ def _assess_call(tool_name, arguments, messages, ctx, python_resolution, resolve
             # — force the full LLM review for string checks (no safe-subject bypass).
             check = arguments.get("check")
             raw_cmd = check if isinstance(check, (list, tuple)) else None
-        if _normalize_safe_shell_subject(raw_cmd) or _normalize_resolved_python_subject(
-            raw_cmd, python_resolution
+        exact = tool_name == "start_service"  # its child gets every element, so the reading drops none
+        if _normalize_safe_shell_subject(raw_cmd, exact=exact) or _normalize_resolved_python_subject(
+            raw_cmd, python_resolution, exact=exact
         ):
             # Whitelist-safe subject: FULL mode allows it without any LLM call,
             # so non-full modes wave nothing through here — no skip-audit event
@@ -1436,7 +1473,7 @@ def _assess_call(tool_name, arguments, messages, ctx, python_resolution, resolve
     # Preserve the selected assessment coverage independently of resource
     # admission. Cyber changes the authority of an assessment, never its verdict.
     # Non-full modes retain their existing disclosed skips: an unchecked call meets no flag, wait or card.
-    safety_mode = get_safety_mode(work_kind(getattr(ctx, "task_metadata", None)))
+    safety_mode = get_safety_mode(coverage_kind(getattr(ctx, "task_metadata", None)))
     if safety_mode != "full":
         skip_llm = safety_mode == "off" or (safety_mode == "light" and policy == POLICY_CHECK_CONDITIONAL)
         if skip_llm:
@@ -1444,7 +1481,8 @@ def _assess_call(tool_name, arguments, messages, ctx, python_resolution, resolve
             return True, ""
 
     cyber = mode_has_unrestricted_agency(_runtime_mode(ctx))
-    digest = _subject_digest(tool_name, arguments)
+    from ouroboros.safety_evidence import call_subject
+    digest = _subject_digest(tool_name, call_subject(tool_name, arguments, resolved_binding))
     with _PRIOR_LOCK:
         key = _work_key(ctx)
         rows = _PRIOR_VERDICTS.get(key, {})

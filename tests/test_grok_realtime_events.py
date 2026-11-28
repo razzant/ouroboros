@@ -73,12 +73,71 @@ def test_assistant_caption_appends_deltas_and_replaces_full_transcripts(provider
 
 
 def test_owner_full_transcript_keeps_replacement_and_final_status(providers):
+    # in_progress is the October (R6) shape; an omitted status is the 28.11.2026 wire. Only an explicit other status
+    # keeps the owner's words open.
     adapter, _ = make(providers, "grok")
-    for status in ("in_progress", "completed"):
+    for status in ("in_progress", "completed", "absent"):
         caption, = adapter.convert({"type": "conversation.item.input_audio_transcription.completed",
-            "item_id": "owner", "transcript": "Owner words", "status": status})
+            "item_id": "owner", "transcript": "Owner words", **({} if status == "absent" else {"status": status})})
         assert caption.data["replace"] and caption.data["text"] == "Owner words"
-        assert caption.data["final"] is (status == "completed")
+        assert caption.data["final"] is (status != "in_progress")
+        assert adapter.input_pending is (status == "in_progress")
+
+
+# One owner utterance as xAI sent it on 28.11.2026 (invented test words), decoded raw fields of lines 497, 905, 981,
+# 982 and 984 of call-fit-20261125/proof/runs/D1-grok-fresh/evidence/eda4916dcfada412-conversation-wire.jsonl.
+RECORDED_OWNER_WORDS = ("Запомни, пожалуйста, во вторник в 19:15 у меня встреча в библиотеке, "
+                        "и я возьму с собой красный зонт.")
+RECORDED_OWNER_UTTERANCE = [
+    {"type": "input_audio_buffer.speech_started", "event_id": "e49efe14-770a-4218-bb55-5f64a5186f2b",
+     "item_id": "01552dfc-9a70-420c-8bf8-5d66f328b234", "audio_start_ms": 8480},
+    {"type": "input_audio_buffer.speech_stopped", "event_id": "9c002381-6457-4f7e-84a7-dc3fc1e5a0fd",
+     "item_id": "01552dfc-9a70-420c-8bf8-5d66f328b234", "audio_end_ms": 16280},
+    {"type": "input_audio_buffer.committed", "event_id": "d51c186d-9731-4263-97a6-d806a3ccdf54",
+     "previous_item_id": "e5a845b3-a552-4c23-8ed1-4e8b197772d2", "item_id": "01552dfc-9a70-420c-8bf8-5d66f328b234"},
+    {"type": "conversation.item.added", "event_id": "a88e16e8-905a-4b0c-bbfe-b9c80c11c232",
+     "previous_item_id": "e5a845b3-a552-4c23-8ed1-4e8b197772d2",
+     "item": {"type": "message", "id": "01552dfc-9a70-420c-8bf8-5d66f328b234", "status": "completed", "role": "user",
+              "content": [{"type": "input_audio", "transcript": RECORDED_OWNER_WORDS}]}},
+    {"type": "conversation.item.input_audio_transcription.completed", "event_id": "0dde9086-b468-4a52-95bc-3f7490811bf7",
+     "item_id": "01552dfc-9a70-420c-8bf8-5d66f328b234", "transcript": RECORDED_OWNER_WORDS, "content_index": 0},
+]
+
+
+def test_recorded_owner_transcript_without_status_closes_words_and_allows_renewal(providers, host_world):
+    """28.11.2026: an owner transcript with no status is final, so the owner's words close, a requested renewal can
+    switch once the answer ends, and the room keeps the whole words, not a teardown partial."""
+    from skills.live_conversation.driver import _Call
+
+    async def run():
+        adapter, _ = make(providers, 'grok')
+        host = host_world.host
+        call = _Call(host)
+        call.session = call.last_session = adapter
+        call.writer = asyncio.create_task(call.save_rows())
+        try:
+            await adapter.open()
+            await adapter.receive()
+            captions = []
+            for event in RECORDED_OWNER_UTTERANCE:
+                for converted in adapter.convert(event):
+                    if converted.kind == 'caption':
+                        captions.append(converted.data)
+                        await call.caption(converted.data)
+            assert captions == [{'speaker': 'owner', 'item_id': '01552dfc-9a70-420c-8bf8-5d66f328b234',
+                                 'text': RECORDED_OWNER_WORDS, 'final': True, 'replace': True}]
+            assert not adapter.input_pending and not call.input_open
+            assert not adapter.renewal_ready, "xAI's VAD answer is still owed"
+            # Synthetic answer receipt: the recorded answer carried a tool call, which has its own gate.
+            adapter.convert({'type': 'response.created', 'response': {'id': 'answer'}})
+            adapter.convert({'type': 'response.done', 'response': {'id': 'answer', 'status': 'completed'}})
+            assert adapter.renewal_ready
+            await adapter.close()
+            await call.finalize()
+            assert host.captioned[('owner', '01552dfc-9a70-420c-8bf8-5d66f328b234')]['text'] == RECORDED_OWNER_WORDS
+        finally:
+            await adapter.close()
+    asyncio.run(run())
 
 
 def test_grok_renewal_waits_for_vad_answer_and_late_transcripts(providers):
@@ -114,6 +173,30 @@ def test_grok_renewal_waits_for_vad_answer_and_late_transcripts(providers):
         finally:
             await adapter.close()
         assert not call.quiet()
+    asyncio.run(run())
+
+
+def test_grok_failed_recognition_closes_its_words_with_an_empty_final(providers):
+    """#3633: a failed transcript closes its item with an empty final caption, wherever newer words stand; its
+    provisional words, if any, stay for teardown's salvage, as before."""
+    async def run():
+        adapter, _ = make(providers, 'grok')
+        try:
+            await adapter.open()
+            await adapter.receive()
+            for item in ('partial', 'silent'):
+                adapter.convert({'type': 'input_audio_buffer.speech_started', 'item_id': item})
+            adapter.convert({'type': 'conversation.item.input_audio_transcription.completed', 'item_id': 'partial',
+                             'transcript': 'What time', 'status': 'in_progress'})
+            closed = [adapter.convert({'type': 'conversation.item.input_audio_transcription.failed', 'item_id': item})
+                      for item in ('partial', 'silent')]
+            assert [[(event.kind, event.data) for event in events] for events in closed] == [
+                [('caption', {'speaker': 'owner', 'item_id': item, 'text': '', 'final': True})]
+                for item in ('partial', 'silent')]
+            assert [(event.data['item_id'], event.data['text'], event.data.get('incomplete'))
+                    for event in adapter.final_captions()] == [('partial', 'What time', True)]
+        finally:
+            await adapter.close()
     asyncio.run(run())
 
 
@@ -246,3 +329,175 @@ def test_an_old_cancelled_receipt_cannot_release_the_next_unanswered_vad_turn(pr
                 await asyncio.gather(reader, return_exceptions=True)
             await native.close()
     asyncio.run(scenario())
+
+
+# Recorded on 28.11.2026 (probes/languages, grok-voice-3.0): the hint is echoed under audio.input.transcription as sent,
+# a null hint comes back as an empty transcription, top-level dialect keys are added, and a refusal names no client id.
+REFUSED = {"type": "error", "event_id": "931bc84b-2994-4fec-b4dc-6bef2f921914", "error": {
+    "type": "invalid_request_error", "code": "invalid_request_error",
+    "message": "session.update keys not applied: session.language_hint: must be a string"}}
+
+
+def hint_wire(answer=None, echoed_hint="as sent"):
+    from tests.test_grok_openai_protocol import Wire
+
+    class Recorded(Wire):
+        def put(self, event):
+            if event.get("type") == "session.updated":
+                event = __import__("copy").deepcopy(event)
+                transcription = event["session"].get("audio", {}).get("input", {}).get("transcription")
+                if transcription is not None:
+                    hint = transcription.get("language_hint") if echoed_hint == "as sent" else echoed_hint
+                    event["session"]["audio"]["input"]["transcription"] = {"language_hint": hint} if hint else {}
+                    event["session"]["input_audio_transcription"] = {"model": "grok-stt"}
+                    if hint:
+                        event["session"]["language_hint"] = hint
+            super().put(event)
+
+        async def send(self, raw):
+            import json
+            event = json.loads(raw)
+            transcription = event.get("session", {}).get("audio", {}).get("input", {}).get("transcription")
+            if answer is not None and transcription is not None and set(event["session"]) == {"audio"}:
+                self.put(answer)  # recorded refusal: the error, then a trailing session.updated (grok-G1 852-853)
+            await super().send(raw)
+    return Recorded("grok")
+
+
+async def grok_opened(providers, wire, languages=()):
+    from ouroboros.contracts.live_conversation import LiveOptions
+    adapter, wire = make(providers, "grok", LiveOptions(languages=languages), wire=wire)
+    await adapter.open()
+    assert (await adapter.receive())[0].kind == "ready"
+    return adapter
+
+
+@pytest.mark.parametrize("languages,setup,hint,taken", [
+    (("ru-RU",), None, "ru-RU", ("ru-RU",)),
+    (("ru-RU", "en-US"), "ru-RU", None, ()),  # several: the hint is cleared and the engine detects each utterance
+    ((), "de-DE", None, ()),
+])
+def test_grok_languages_change_in_place_judged_by_the_echo_check(providers, languages, setup, hint, taken):
+    async def run():
+        wire = hint_wire()
+        adapter = await grok_opened(providers, wire, (setup,) if setup else ())
+        try:
+            first = wire.sent[0]["session"]["audio"]["input"]
+            assert first.get("transcription") == ({"language_hint": setup} if setup else None)
+            instructions = adapter.instructions
+            update = asyncio.create_task(adapter.update_languages(languages))
+            await asyncio.sleep(0.01)
+            change = wire.sent[-1]
+            assert change == {"type": "session.update",
+                              "session": {"audio": {"input": {"transcription": {"language_hint": hint}}}}}
+            assert not adapter.renewal_ready and not update.done()
+            await adapter.send(ContextUpdate(({"role": "user", "content": "Room words."},)))
+            assert wire.sent[-1] is change, "nothing crosses the update before its echo"
+            await adapter.receive()  # the echo
+            assert await update == taken
+            await drain(adapter, wire)
+            assert [event["type"] for event in wire.sent[-2:]] == ["conversation.item.create", "response.create"]
+            assert adapter.instructions == instructions
+        finally:
+            await adapter.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("answer", ["refused", "other hint echoed", "hint dropped"])
+def test_grok_refused_or_disagreeing_language_update_keeps_the_call_and_claims_nothing(providers, answer):
+    async def run():
+        wire = hint_wire(REFUSED if answer == "refused" else None,
+                         echoed_hint={"other hint echoed": "en-US", "hint dropped": None}.get(answer, "as sent"))
+        adapter = await grok_opened(providers, wire)
+        try:
+            update = asyncio.create_task(adapter.update_languages(("ru-RU",)))
+            await asyncio.sleep(0.01)
+            events = await adapter.receive()
+            if answer == "refused":  # the error keeps the gate closed until the trailing echo
+                assert not update.done() and adapter.session_update is not None
+                events += await adapter.receive()
+            assert not any(event.kind == "closed" for event in events) and not wire.closed
+            assert await asyncio.wait_for(update, 1) is None
+            assert adapter.renewal_ready and adapter.session_update is None
+        finally:
+            await adapter.close()
+    asyncio.run(run())
+
+
+def test_grok_error_while_no_language_update_is_in_flight_stays_fatal(providers):
+    from ouroboros.contracts.realtime import RealtimeSetupError
+
+    async def run():
+        wire = hint_wire()
+        adapter = await grok_opened(providers, wire)
+        try:
+            wire.put(REFUSED)
+            with pytest.raises(RealtimeSetupError):
+                await adapter.receive()
+        finally:
+            await adapter.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("direction", ["input", "output"])
+def test_grok_language_echo_needs_positive_evidence_and_audio_echoes_stay_exact(providers, direction):
+    """A live hint is confirmed only by the transcription object carrying it, automatic detection only by the cleared
+    object (xAI echoes a null hint as {}); an echo with no audio or no session confirms nothing. Every other audio
+    sub-object keeps #4386's exact comparison: a null leaf xAI might add to a format still refuses."""
+    module = providers["grok"].module
+    hint_echoed = module.hint_echoed
+    with_input = lambda transcription: {"audio": {"input": {"transcription": transcription}}}
+    assert hint_echoed("ru-RU", with_input({"language_hint": "ru-RU"}))
+    for echoed in ({}, {"language_hint": "en-US"}, {"language_hint": None}):
+        assert not hint_echoed("ru-RU", with_input(echoed))
+    assert hint_echoed(None, with_input({})) and hint_echoed(None, with_input({"language_hint": None}))
+    assert not hint_echoed(None, with_input({"language_hint": "ru-RU"}))
+    for sparse in ({"voice": "eve"}, {"audio": {"output": {}}}, None, {}):
+        assert not hint_echoed("ru-RU", sparse) and not hint_echoed(None, sparse)
+    pcm = {"type": "audio/pcm", "rate": 24000}
+    assert not module.audio_echoed({direction: {"format": pcm}}, {direction: {"format": {**pcm, "channels": None}}},
+                                   module.ABSENT, module.ABSENT)
+    assert module.audio_echoed({direction: {"format": pcm}}, {direction: {"format": dict(pcm)}}, module.ABSENT, module.ABSENT)
+
+
+def test_grok_sparse_live_echo_does_not_confirm_a_hint(providers):
+    async def run():
+        wire = hint_wire()
+        adapter = await grok_opened(providers, wire)
+        downstream = wire.put
+        wire.put = lambda event: downstream({"type": "session.updated", "session": {"voice": "eve"}}
+                                            if event.get("type") == "session.updated" else event)
+        try:
+            update = asyncio.create_task(adapter.update_languages(("de-DE",)))
+            await asyncio.sleep(0.01)
+            await adapter.receive()
+            assert await asyncio.wait_for(update, 1) is None and adapter.renewal_ready
+        finally:
+            await adapter.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("queued", ["tools", "system row"])
+def test_grok_refusal_trailing_echo_is_not_taken_for_a_queued_update(providers, queued):
+    """xAI refuses with an error AND a trailing session.updated 1 ms later (grok-G1 events 852-853). An update queued
+    behind the refused one must wait for that trailing echo, then get and pass its own echo check."""
+    async def run():
+        wire = hint_wire(REFUSED)
+        adapter = await grok_opened(providers, wire)
+        try:
+            update = asyncio.create_task(adapter.update_languages(("ru-RU",)))
+            await asyncio.sleep(0.01)
+            tools = ({"type": "function", "function": {"name": "read_file", "description": "Read a file.",
+                                                        "parameters": {"type": "object", "properties": {}}}},)
+            row = {"role": "system", "content": "Synthetic host addition."}
+            await adapter.send(ToolOutputs((), tools) if queued == "tools" else ContextUpdate((row,), respond=False))
+            updates = lambda: [e for e in wire.sent if e["type"] == "session.update"]
+            count = len(updates())
+            await drain(adapter, wire)
+            assert await asyncio.wait_for(update, 1) is None and not wire.closed
+            assert len(updates()) == count + 1, "the queued update went out after the trailing echo"
+            assert ("tools" if queued == "tools" else "instructions") in updates()[-1]["session"]
+            assert adapter.session_update is None and adapter.renewal_ready
+        finally:
+            await adapter.close()
+    asyncio.run(run())

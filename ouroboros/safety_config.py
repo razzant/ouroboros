@@ -22,16 +22,13 @@ def safety_configuration(settings: dict) -> tuple:
 def _resolved_safety_configuration(values: dict) -> tuple:
     from ouroboros.configured_subagents import parse_configured_subagents
     from ouroboros.deployment_policy import checker
-    from ouroboros.settings_defaults import SETTINGS_DEFAULTS
     from ouroboros.settings_scales import normalize_safety_mode
     from ouroboros.model_slots import (model_role_option, MODEL_ACCOUNTS_KEY,
                                      MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY)
-    slot = "safety" if str(values.get("OUROBOROS_MODEL_SAFETY") or "").strip() else "light"
-    if slot == "light" and not str(values.get("OUROBOROS_MODEL_LIGHT") or "").strip():
-        slot = "main"
-    model = str(values.get({"safety": "OUROBOROS_MODEL_SAFETY", "light": "OUROBOROS_MODEL_LIGHT",
-                           "main": "OUROBOROS_MODEL"}[slot]) or SETTINGS_DEFAULTS["OUROBOROS_MODEL"]).strip()
-    local = model.endswith(" (local)") or str(values.get(f"USE_LOCAL_{slot.upper()}") or "").lower() in {"true", "1", "yes", "on"}
+    from ouroboros.route_choice import following_route
+
+    model, local = following_route("safety", read=values.get)  # the checker's route as the runtime resolves it
+    local = local or model.endswith(" (local)")
     model = model.removesuffix(" (local)")
     options = tuple(model_role_option(key, "safety", settings=values)
                     for key in (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY))
@@ -119,7 +116,13 @@ def _migrate_consciousness_safety(raw: dict, *, lock_held: bool) -> dict:
 
     cfg._guard_live_settings_write()
     migrated = {**raw, key: normalize_safety_mode(raw.get("OUROBOROS_SAFETY_MODE", "full"))}
-    write_text_atomic(cfg.SETTINGS_PATH, cfg.serialize_settings(migrated))
+    try:
+        with cfg._settings_integrity.settings_publication_boundary(cfg.DATA_DIR):
+            write_text_atomic(cfg.SETTINGS_PATH, cfg.serialize_settings(migrated))
+    except cfg._settings_integrity.SettingsPublicationRefused:
+        # A proven unfinished Reset or an unproved profile: persist nothing and take no
+        # post-save action (no event); the upgrade retries on the next locked load.
+        return migrated
     append_jsonl(cfg.DATA_DIR / "logs" / "events.jsonl", {
         "type": "safety_settings_migration", "actor": "migration", "ts": utc_now_iso(),
         "key": key, "value": migrated[key],
@@ -138,6 +141,17 @@ def get_safety_mode(kind: str = "owner") -> str:
     key = "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE" if kind == "consciousness" else "OUROBOROS_SAFETY_MODE"
     default_val = str(cfg.SETTINGS_DEFAULTS[key])
     return cfg.normalize_safety_mode(cfg.runtime_setting(key, default_val) or default_val)
+
+
+def coverage_kind(metadata) -> str:
+    """Which coverage setting a call meets: work a linked Ouroboros's letter began (the host-stamped
+    ``peer_letter`` of its root and helpers, ``gateway/peer_letters_api``) meets my own life's, like the work a
+    place begins, though it stays ordinary queued work; everything else follows ``work_kind``."""
+    from ouroboros.consciousness_authority import work_kind
+
+    if isinstance(metadata, dict) and isinstance(metadata.get("peer_letter"), dict):
+        return "consciousness"
+    return work_kind(metadata)
 
 
 OWNER_RULES_KEY = "OUROBOROS_SAFETY_OWNER_RULES"

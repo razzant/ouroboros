@@ -10,6 +10,9 @@ behaviour: commands keep their local or task-scoped executor and every Claudexor
                   "skill_state_root": "<persistent work folder for skills' own runtime state>",
                   "staging_root": "<work folder for private copies, staged inputs, scratch, skill copies>"}
 
+The service host must be POSIX: a Windows one refuses the section first (``WINDOWS_HOST_REFUSAL``), since none of
+its paths can be the one the work sees and which domain a path belongs to (``work_domain``) is read POSIX-wise.
+
 ``executor`` is the installation-pinned ``workspace_executor`` backend (``managed_executor_ref``): foreground
 commands, scripts, checks and services run there whatever a task or its environment names, and so do the processes
 the service attaches to its own streams, stdio MCP servers, skill scripts and dependency builds
@@ -61,12 +64,21 @@ import uuid
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
+from ouroboros.platform_layer import IS_WINDOWS
 from ouroboros.workspace_executor_paths import ExecutorRef, map_host_path, normalize_executor_ref
 
 log = logging.getLogger(__name__)
 
 POLICY_FIELD = "execution"
+# A container path is POSIX, so on a Windows service host no folder the service names is the one the work sees, and
+# ``work_domain`` would read every file below a mapping as the service's own: the section could only fail open there.
+WINDOWS_HOST_REFUSAL = ("execution needs a POSIX service host: on Windows a host path is never the path the work "
+                        "container sees, so the service would act on work files itself; run the service on Linux (for "
+                        "example in WSL2 or a Linux container), or remove execution and extensions.trusted, which needs "
+                        "it")
 WORK_ENGINE = "work"
+PEER_ENGINE = "peer"  # my human's linked Ouroboros (gateways/peer.py): a letter, not a Claudexor run
+REMOTE_ENGINE = "remote"  # a named computer's engine over SSH (``remote_engines``); read here without importing it
 _DOCKER_TIMEOUT_SEC = 10.0  # one Docker CLI call: the transport's bound, never a judgment
 _LOCK = threading.Lock()
 _MEASURED: Dict[str, str] = {}  # container name -> id this server generation measured (Panic runs in this process)
@@ -134,7 +146,10 @@ def _outside_service(text: Any, where: str, roots: Optional[List[Tuple[str, str]
 
 
 def parse_execution(value: Any) -> ExecutionDomain:
-    """The ``execution`` section, strictly; ``ValueError`` names the first problem (the policy wraps it)."""
+    """The ``execution`` section, strictly; ``ValueError`` names the first problem (the policy wraps it). A Windows
+    service host refuses any section before reading it (``WINDOWS_HOST_REFUSAL``)."""
+    if IS_WINDOWS:
+        raise ValueError(WINDOWS_HOST_REFUSAL)
     section = _fields(value, "execution", ("executor", "engine", "dedicated_containers", "skill_state_root",
                                            "staging_root"))
     raw = _fields(section.get("executor"), "execution.executor", ("type", "container_name", "network", "path_mappings"))
@@ -212,15 +227,17 @@ def is_work_ref(ref: Any) -> bool:
     return isinstance(ref, dict) and ref.get("kind") == WORK_ENGINE
 
 
-def is_remote_ref(ref: Any) -> bool:
-    from ouroboros.remote_engines import REMOTE_ENGINE
+def is_peer_ref(ref: Any) -> bool:
+    return isinstance(ref, dict) and ref.get("kind") == PEER_ENGINE
 
+
+def is_remote_ref(ref: Any) -> bool:
     return isinstance(ref, dict) and ref.get("kind") == REMOTE_ENGINE and bool(ref.get("connection"))
 
 
 def is_bound_ref(ref: Any) -> bool:
-    """A record bound to an engine other than the owned one (a work engine or a named remote one)."""
-    return is_work_ref(ref) or is_remote_ref(ref)
+    """A record bound to an engine other than the owned one (a work engine, a named remote one or a linked peer)."""
+    return is_work_ref(ref) or is_remote_ref(ref) or is_peer_ref(ref)
 
 
 def recorded_ref(record: Any) -> dict:
@@ -235,6 +252,9 @@ def recorded_ref(record: Any) -> dict:
 def same_engine(gateway: Any, record: Any) -> bool:
     """Whether ``gateway`` reaches the engine ``record`` is bound to, so its answer (404 included) speaks for it."""
     ref, held = recorded_ref(record), getattr(gateway, "engine_ref", None)
+    if is_peer_ref(ref):
+        return (is_peer_ref(held) and held.get("link_id") == ref.get("link_id")
+                and held.get("place_id") == ref.get("place_id"))
     if not is_bound_ref(ref):
         return not is_bound_ref(held)
     return (engine_key(held) is not None and engine_key(held)[0] == engine_key(ref)[0]
@@ -243,17 +263,40 @@ def same_engine(gateway: Any, record: Any) -> bool:
 
 def engine_key(record: Any) -> Optional[Tuple[str, str]]:
     """A bound engine's identity as ``record`` names it (a work engine's descriptor, or a remote engine's connection
-    WITH its recorded SSH address and engine home, and its store); ``None`` for the owned engine. A connection
-    re-pointed at another address or home is another engine even when it proves the same store."""
+    WITH its recorded SSH address, engine home and SSH principal (``remote_ssh``), and its store; a peer's place and
+    link); ``None`` for the owned engine. A connection re-pointed at another address or home, or reaching another
+    computer or login, is another engine even when it proves the same store."""
     ref = recorded_ref(record)
+    if is_peer_ref(ref):
+        return ("peer", f"{ref.get('place_id')}\0{ref.get('link_id')}")
     if is_work_ref(ref):
         return str(ref.get("descriptor") or ""), str(ref.get("store") or "")
     if is_remote_ref(ref):
         import json
 
-        place = json.dumps([str(ref["connection"]), str(ref.get("ssh_host") or ""), str(ref.get("engine_home") or "")])
+        place = json.dumps([str(ref["connection"]), str(ref.get("ssh_host") or ""), str(ref.get("engine_home") or ""),
+                            str(ref.get("principal") or "")])
         return f"remote:{place}", str(ref.get("store") or "")
     return None
+
+
+def registration_engine(record: Any) -> tuple:
+    """Engine route and store for a registry duty. An unbound owned-engine row has (None, '').
+
+    A START that says its store is unproven (``store_identity_unproven``) keeps its route with an unknown store:
+    the store its reference names is the handshake's, never proof of where its POST lands. An older record
+    without that fact keeps the store it saved (``daemon_store_id``, else its reference's)."""
+    key = engine_key(record)
+    if isinstance(record, dict) and record.get("store_identity_unproven") is True:
+        return (key[0] if key else None, "")
+    store = record.get("daemon_store_id") if isinstance(record, dict) else getattr(record, "daemon_store_id", "")
+    return (key[0] if key else None, str(store or (key[1] if key else "")))
+
+
+def may_share_registration(left: Any, right: Any) -> bool:
+    """A missing store can hold a removal. Only equal registration_engine keys discharge duties."""
+    a, b = registration_engine(left), registration_engine(right)
+    return a[0] == b[0] and (a[1] == b[1] or not a[1] or not b[1])
 
 
 def engine_groups(*collections: Iterable[Any]) -> List[Tuple[dict, List[List[Any]]]]:
@@ -335,15 +378,6 @@ def work_gateway(ref: dict, *, timeout_sec: Optional[float] = None) -> Any:
     return gateway
 
 
-def bound_gateway(ref: dict, *, timeout_sec: Optional[float] = None) -> Any:
-    """The gateway of the bound engine ``ref`` names: the deployment's work engine or a named remote engine."""
-    if is_remote_ref(ref):
-        from ouroboros import remote_engines
-
-        return remote_engines.bound_gateway(ref, timeout_sec=timeout_sec)
-    return work_gateway(ref, timeout_sec=timeout_sec)
-
-
 def native_gateway(engine: str = "", **owned_kwargs: Any) -> Any:
     """The engine a NEW native run and its route checks use: a route's named remote engine, else the domain's work
     engine, else the owned engine."""
@@ -365,15 +399,35 @@ def native_gateway(engine: str = "", **owned_kwargs: Any) -> Any:
     return work_gateway({"kind": WORK_ENGINE, "descriptor": domain.engine_descriptor})
 
 
-def run_gateway(record: Any, default: Callable[[], Any], *, timeout_sec: Optional[float] = None) -> Any:
+def bound_gateway(ref: Any, *, timeout_sec: Optional[float] = None, attach: bool = True) -> Any:
+    """The one resolver of a recorded engine kind: ``work`` -> its work engine (``work_gateway``), ``remote`` -> the
+    named computer's engine over SSH (``remote_engines.bound_gateway``), ``peer`` -> the linked Ouroboros's server
+    (``gateways.peer.peer_gateway``), ``None`` for the owned engine, which each caller's own ``default()`` answers.
+    ``run_gateway``, ``engine_factory`` and ``EngineClients`` resolve through it, so a bound record's wait, cancel,
+    answer, supervision and collection reach its own engine, after a restart too, and never the owned Claudexor
+    engine."""
+    if is_peer_ref(ref):
+        from ouroboros.gateways.peer import peer_gateway
+
+        return peer_gateway(ref, timeout_sec=timeout_sec)
+    if is_remote_ref(ref):
+        from ouroboros import remote_engines
+
+        return remote_engines.bound_gateway(ref, timeout_sec=timeout_sec, attach=attach)
+    if is_work_ref(ref):
+        return work_gateway(ref, timeout_sec=timeout_sec)
+    return None
+
+
+def run_gateway(record: Any, default: Callable[[], Any], *, timeout_sec: Optional[float] = None, attach: bool = True) -> Any:
     """The gateway of the engine ``record`` is bound to: ``default()`` for the owned engine (the caller's own
-    discovery, unchanged), else the recorded work engine, its handshake bounded by ``timeout_sec``. Every path that
-    gives a task its remote run again passes here: a stop Emergency Stop owes that run is carried out and proven
-    first (``remote_stops.discharged``), or the run is refused."""
+    discovery, unchanged), else the recorded work, remote or peer engine, its handshake bounded by ``timeout_sec``.
+    Every path that gives a task its remote run again passes here: a stop Emergency Stop owes that run is carried
+    out and proven first (``remote_stops.discharged``), or the run is refused."""
     ref = recorded_ref(record)
     if not is_bound_ref(ref):
         return default()
-    gateway = bound_gateway(ref, timeout_sec=timeout_sec)
+    gateway = bound_gateway(ref, timeout_sec=timeout_sec, attach=False) if not attach else bound_gateway(ref, timeout_sec=timeout_sec)
     if is_remote_ref(ref):
         from ouroboros.remote_stops import discharged
 
@@ -381,8 +435,11 @@ def run_gateway(record: Any, default: Callable[[], Any], *, timeout_sec: Optiona
     return gateway
 
 
-def engine_factory(ref: dict, default: Callable[[], Any]) -> Callable[[], Any]:
-    return (lambda: bound_gateway(ref)) if is_bound_ref(ref) else default
+def engine_factory(ref: dict, default: Callable[[], Any], *, attach: bool | Callable[[], bool] = True) -> Callable[[], Any]:
+    if not is_bound_ref(ref):
+        return default
+    return lambda: (bound_gateway(ref) if (attach() if callable(attach) else attach)
+                    else bound_gateway(ref, attach=False))
 
 
 class _Unreachable:
@@ -410,8 +467,8 @@ class EngineClients:
     ``review_thread_retention``): ``owned()`` for the owned engine, and one reused client per bound work engine,
     opened outside the caller's lock on first need, dropped after a transport fault, closed with its owner."""
 
-    def __init__(self, owned: Optional[Callable[[], Any]] = None) -> None:
-        self._owned = owned
+    def __init__(self, owned: Optional[Callable[[], Any]] = None, *, attach: bool = True) -> None:
+        self._owned, self._attach = owned, attach
         self._lock = threading.Lock()
         self._clients: Dict[Tuple[str, str], Any] = {}
 
@@ -420,11 +477,13 @@ class EngineClients:
             return self._clients.get(engine_key(record))
 
     def get(self, record: Any) -> Any:
-        """The client of the work engine ``record`` is bound to (``work_gateway``'s refusals raise)."""
+        """The client of the work, remote or peer engine ``record`` is bound to (``bound_gateway``'s refusals raise;
+        an unbound record reaches ``work_gateway``, which refuses it)."""
         client = self.held(record)
         if client is not None:
             return client
-        client = bound_gateway(recorded_ref(record))
+        ref = recorded_ref(record)
+        client = (bound_gateway(ref) if self._attach else bound_gateway(ref, attach=False)) or work_gateway(ref)
         with self._lock:
             kept = self._clients.setdefault(engine_key(record), client)
         if kept is not client:
@@ -432,8 +491,8 @@ class EngineClients:
         return kept
 
     def reach(self, record: Any) -> Any:
-        """``record``'s own engine: ``owned()`` when unbound, else its work engine's client, or a stand-in raising the
-        typed cause while that engine cannot be reached (what it holds waits for a later pass)."""
+        """``record``'s own engine: ``owned()`` when unbound, else its work, remote or peer engine's client, or a
+        stand-in raising the typed cause while that engine cannot be reached (what it holds waits for a later pass)."""
         if not is_bound_ref(recorded_ref(record)):
             return self._owned() if self._owned is not None else None
         try:
@@ -463,7 +522,8 @@ class EngineClients:
         return bool(gone)
 
 
-def start_engine(drive: Any, retry_token: str = "", continuation_token: str = "", route: Any = None) -> Tuple[dict, Any]:
+def start_engine(drive: Any, retry_token: str = "", continuation_token: str = "", route: Any = None,
+                 *, placement: Any = None) -> Tuple[dict, Any]:
     """``(custody facts, gateway)`` of one delegate start: a retry replays the engine its pending invocation recorded,
     a continuation its predecessor's, a fresh start ``native_gateway`` (the remote engine ``route`` names, if any).
     The facts ride the pending invocation before the POST and the STARTED row (``{}`` for the owned engine, so those
@@ -492,6 +552,14 @@ def start_engine(drive: Any, retry_token: str = "", continuation_token: str = ""
     else:
         engine = str(getattr(route, "engine", "") or "")
         gateway = native_gateway(engine=engine) if engine else native_gateway()
+        if placement is not None:
+            from ouroboros.delegate_start_claims import check_computer_gateway
+
+            try:
+                check_computer_gateway(gateway, placement)
+            except BaseException:
+                gateway.close()
+                raise
         if getattr(route, "workspace", "") and is_remote_ref(getattr(gateway, "engine_ref", None)):
             gateway.engine_ref = {**gateway.engine_ref, "workspace": str(route.workspace)}  # ``remote_workspace``
     ref = getattr(gateway, "engine_ref", None)

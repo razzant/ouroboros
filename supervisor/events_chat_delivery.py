@@ -37,7 +37,7 @@ log = logging.getLogger(__name__)
 # episode it had just opened was withdrawn before the worker could ever drain it.
 from supervisor.log_addressing import bound_project_chat_id as _bound_project_chat_id
 from supervisor.message_bus import notification_chat_route
-from ouroboros.subagent_messages import delegated_activity_meta, executor_observation_meta, subagent_message_meta
+from ouroboros.subagent_messages import delegated_activity_meta, executor_observation_meta, show_requested_executor_route, subagent_message_meta
 
 
 HOST_NARRATION = "host_narration"
@@ -342,7 +342,8 @@ def bundled_rows(evt: Dict[str, Any]) -> tuple:
         row = {**answer, "text": text, "log_text": text, "role": "system", "system_type": "custody_notice"}
         if row_id:
             row.update(delivery_id=row_id, progress_meta={
-                **{key: value for key, value in meta.items() if key not in ("task_phase", "task_terminal_status")},
+                # The answer's own host notice (its step, its raw details) is not this row's: each row says its own.
+                **{key: value for key, value in meta.items() if key not in ("task_phase", "task_terminal_status", "notice")},
                 "card_row": "timeline", "card_row_id": row_id, **marks})
         for key in ("terminal_host_notice", "terminal_origin", "_finalization_timing",
                     "terminal_projection_token"):
@@ -550,6 +551,9 @@ def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
             activity = delegated_activity_meta(progress_meta.pop("delegated_activity"), task_id=task_id)
             if activity:
                 progress_meta["delegated_activity"] = activity
+        if progress_meta and "requested_executor_route" in progress_meta:
+            progress_meta = dict(progress_meta)
+            show_requested_executor_route(progress_meta)
         meta = progress_meta or {}
         bound_chat = _bound_project_chat_id(
             ctx, task_id,
@@ -557,10 +561,12 @@ def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
             meta.get("root_task_id") or evt.get("root_task_id"),
         )
         system_type = str(evt.get("system_type") or "")
+        from ouroboros.agent_task_pipeline import LOCAL_FINAL_ADDRESS
         from ouroboros.project_dialogue import ROOM_FIXED_ROW_TYPES
 
         # Project lifecycle rows and a root's Main notice pin Main; others keep lineage routing.
         chat_id = int(evt["chat_id"]) if system_type in ROOM_FIXED_ROW_TYPES else bound_chat or int(evt["chat_id"])
+        local_only = not is_progress and (evt.get("address") or pending.get("address")) == LOCAL_FINAL_ADDRESS
         if delivery_id:
             progress_meta = dict(progress_meta or {})
             progress_meta["delivery_id"] = delivery_id
@@ -577,6 +583,7 @@ def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
                 # S3 (Q4): a typed system receipt keeps its role/type end to end.
                 role=str(evt.get("role") or ""),
                 system_type=system_type,
+                **({"local_only": True} if local_only else {}),
                 **({"require_write": True} if delivery_id else {}),
                 **({"replay_delivery_id": delivery_id}
                    if delivery_id and evt.get("_delivery_replay") and not publication_token else {}),
@@ -601,8 +608,10 @@ def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
                             "routed_chat_id": chat_id} if bound_chat == chat_id or chat_id != int(evt["chat_id"]) else None}
             if isinstance(evt.get("presence_delivery"), dict):  # its conversation's own delivery, for the receipt
                 emitted["presence_delivery"] = evt["presence_delivery"]
+            if isinstance(evt.get("terminal_record"), str):  # a host notice's record: what recovery keeps as the result
+                emitted["terminal_record"] = evt["terminal_record"]
             _DELIVERED_MESSAGE_IDS.append((memory_id, {k: v for k, v in emitted.items()
-                                                       if k not in ("text", "presence_delivery")}))
+                                                       if k not in ("text", "presence_delivery", "terminal_record")}))
             # Retain the physical-send fact before slower capture/ack. A failed registry
             # write is covered by the existing bounded in-process dedupe until replay.
             _defer_delivery(ctx, {**evt, "emitted": emitted, "transport_failed": False})
@@ -853,13 +862,28 @@ def _handle_send_quiz_state(evt: Dict[str, Any], ctx: Any) -> None:
                      client_message_id=f"quiz_closed:{tid}:{qid}", drive_root=ctx.DRIVE_ROOT,
                      require_write=True)
             mark_quiz_history_written(ctx.DRIVE_ROOT, tid, qid)
-        if block.get("closed_actor") == "owner" and not (block.get("delivery") or {}).get("mailbox_at"):
+        delivery = block.get("delivery") or {}
+        if block.get("closed_actor") == "owner" and not delivery.get("mailbox_at"):
             from ouroboros.gateway.task_decision import _mail_holder
-            from ouroboros.owner_mailbox import KIND_QUIZ_CLOSED, write_owner_message
+            from ouroboros.owner_mailbox import KIND_QUIZ_CLOSED, mailbox_reader_live, write_owner_message
             from supervisor.queue import _task_drive_for_task
 
-            task, _refusal = _mail_holder(tid)  # a paused author learns it when it continues
-            if task is not None:
+            drive, ended = None, []
+            pin = [str(delivery.get(key) or "") for key in ("recipient_task_id", "recipient_drive", "logical_id")]
+            if all(pin):
+                # The winning close pinned its reader: that task and store, whatever a retry finds, and no one else.
+                # Under its mail lock a whole row or acknowledgement there settles a repeat; otherwise it is written
+                # only while its canonical and own rows both read live, and a proven end writes it nowhere.
+                reader, drive, msg_id = pin[0], pathlib.Path(pin[1]), pin[2]
+
+                def admit() -> bool:
+                    live = mailbox_reader_live(ctx.DRIVE_ROOT, drive, reader)
+                    ended.append(live is False)
+                    return live is True
+                repeat = {"once": True, "admit": admit}
+            elif (task := _mail_holder(tid)[0]) is not None:  # a paused author learns it when it continues
+                reader, drive, msg_id, repeat = tid, _task_drive_for_task(task, tid), f"quiz_closed:{qid}", {}
+            if drive is not None:
                 frame = (f"[Owner question closed without answer] quiz {qid} — "
                          f"closed {block['closed_at']}. Reason: {block['closed_reason']}\n"
                          "This closes the question; no option was chosen and no approval was given.")
@@ -871,12 +895,19 @@ def _handle_send_quiz_state(evt: Dict[str, Any], ctx: Any) -> None:
                     # The existing typed snapshot: readers keep the host frame apart from the owner's act.
                     secret = {"quiz_delivery": {"task_id": tid, "quiz_id": qid, "canonical_root": str(ctx.DRIVE_ROOT),
                                                 "answer_snapshot": dict(block)}}
-                if not write_owner_message(_task_drive_for_task(task, tid), frame, tid,
-                                           msg_id=f"quiz_closed:{qid}", kind=KIND_QUIZ_CLOSED, **secret):
+                if write_owner_message(drive, frame, reader, msg_id=msg_id, kind=KIND_QUIZ_CLOSED, **repeat, **secret):
+                    mark_quiz_history_written(ctx.DRIVE_ROOT, tid, qid, receipt="mailbox_at")
+                elif not any(ended):  # busy, unconfirmed or not known: owed, and retried only at this same address
                     record_quiz_delivery_failure(ctx.DRIVE_ROOT, tid, qid, "mailbox_write_failed")
                     return
-                mark_quiz_history_written(ctx.DRIVE_ROOT, tid, qid, receipt="mailbox_at")
         if chat_id is None:
+            if reason == "publication_address_unknown":  # the import's verdict may owe its note nowhere
+                from ouroboros import obligations
+                from ouroboros.startup_migrations import retire_closures_owed_nowhere
+
+                key = f"question:{tid}:{qid}"
+                if verdict := obligations.members(ctx.DRIVE_ROOT, "unknowns").get(key):
+                    retire_closures_owed_nowhere(ctx.DRIVE_ROOT, {key: verdict})  # after the letter stage above
             return
         block = mark_discharged(ctx.DRIVE_ROOT, tid, qid) or block
         ctx.bridge.send_quiz_state(quiz_id=qid, task_id=tid, state="closed", chat_id=chat_id,

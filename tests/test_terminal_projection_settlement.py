@@ -117,6 +117,40 @@ class TestOwedBeforeEffects:
 
 
 class TestSettlementClosesTheUnit:
+    @pytest.mark.parametrize("terminal_origin,cause,provider_words", [
+        ("host_salvage", "server_is_overloaded", "reported overload"),
+        ("host_notice", "server_error", "returned a server error"),
+        ("host_notice", "", "returned a server error"),
+    ])
+    def test_main_mirror_names_both_causes_only_for_a_typed_provider_incident(
+        self, project_root, terminal_origin, cause, provider_words,
+    ):
+        root, task = project_root.root, project_root.task
+        phrase = (f"The provider for test-model {provider_words}. "
+                  "The last alternative was not sent because the request did not fit its context window.")
+        notice = f"⚠️ {phrase}\nEstimated 284,792 tokens; assumed window 220,000 total."
+        partial = "KNOWN INTERMEDIATE MODEL TEXT"
+        write_task_result(root, "root-1", "failed", root_task_id="root-1", project_id=task["project_id"],
+                          chat_id=task["chat_id"], reason_code="provider_unavailable", terminal_origin=terminal_origin,
+                          terminal_provider_notice=notice, terminal_provider_cause=cause,
+                          result=partial if terminal_origin == "host_salvage" else notice,
+                          outcome_axes={"execution": {"status": "infra_failed", "reason_code": "provider_unavailable"}})
+        assert settle_terminal_projection(root, "root-1", task=task) == SETTLEMENT_SETTLED
+        (mirror,) = project_root.queued
+        assert task["chat_id"] != 1 and mirror["chat_id"] == 1
+        assert mirror["system_type"] == "project_completion_summary" and mirror["role"] == "system"
+        meta = mirror["progress_meta"]
+        assert meta["status"] == "failed" and meta["project_id"] == task["project_id"]
+        assert "completion_answer" not in meta
+        (stored_card,) = _project_rows(root, "root-1")
+        assert stored_card["completion_notice"].get("provider_incident") == (phrase if cause else None)
+        for view in (mirror["text"], meta["completion_reason"], meta["completion_notice"]["cause"],
+                     meta["completion_notice"]["detail"], stored_card["completion_notice"]["detail"]):
+            assert (phrase in view) is bool(cause)
+            assert "284,792" not in view and "220,000" not in view
+        excerpt = f"Preserved intermediate output (not a final answer): {partial}"
+        assert meta["completion_notice"]["salvage"] == (excerpt if terminal_origin == "host_salvage" else "")
+
     def test_the_post_task_callback_runs_both_halves_exactly_once(self, project_root):
         _store(project_root.root, phase="running")
         stored = load_task_result(project_root.root, "root-1")
@@ -524,6 +558,53 @@ def test_main_uses_current_canonical_result_after_project_append(project_root, m
     assert settle_terminal_projection(project_root.root, 'root-1', task=project_root.task,
                                       event={'result': 'stale event answer'}) == SETTLEMENT_SETTLED
     assert project_root.queued[0]['progress_meta']['completion_answer'] == 'fresh canonical answer'
+
+
+def test_new_debt_during_project_append_holds_main_without_rereading_per_consumer(project_root, monkeypatch):
+    from unittest.mock import Mock
+
+    from ouroboros import project_dialogue
+    from supervisor import terminal_delivery
+
+    root, task = project_root.root, project_root.task
+    tid = task["id"]
+    _store(root, chat_id=task["chat_id"], terminal_origin="model_final", result="Current answer", task_attempt=1)
+    pending = terminal_delivery.build_completed_result_event(root, task, tid, {"result": "A different answer"})
+    append = project_dialogue.append_canonical_task_summary
+
+    def append_and_owe(drive, row):
+        wrote = append(drive, row)
+        assert terminal_delivery.register_pending_delivery(drive, pending)
+        return wrote
+
+    monkeypatch.setattr(project_dialogue, "append_canonical_task_summary", append_and_owe)
+    reads = Mock(wraps=terminal_delivery.terminal_answer_receipts)
+    monkeypatch.setattr(terminal_delivery, "terminal_answer_receipts", reads)
+    waits = {}
+    assert settle_terminal_projection(root, tid, task=task, waits=waits) == SETTLEMENT_DEFERRED
+    assert waits == {"on": "terminal_delivery"} and reads.call_count == 2  # one on each side of the append
+    assert len(_project_rows(root, tid)) == 1 and project_root.queued == []
+    assert terminal_delivery.register_delivery(root, pending["delivery_id"], emitted=pending)
+    reads.reset_mock()
+    assert settle_terminal_projection(root, tid, task=task) == SETTLEMENT_SETTLED
+    reads.assert_called_once_with(root, tid)
+    [mirror] = project_root.queued
+    assert mirror["progress_meta"]["completion_answer"] == "Current answer"
+
+
+def test_project_publication_needs_stored_adoption_evidence_even_with_a_richer_task_input(project_root):
+    root, task = project_root.root, project_root.task
+    tid, child = task["id"], str(root / "child-drive")
+    adoption = {"headless_child_drive_root": child,
+                "child_ref_promotion": {"schema_version": 1, "status": "complete"}}
+    _store(root, chat_id=task["chat_id"], child_drive_root=child)
+    waits = {}
+    assert settle_terminal_projection(root, tid, task={**task, **adoption}, waits=waits) == SETTLEMENT_DEFERRED
+    assert waits == {"on": "child_files"}
+    assert not _project_rows(root, tid) and not project_root.queued
+    write_task_result(root, tid, STATUS_COMPLETED, **adoption)
+    assert settle_terminal_projection(root, tid, task=task) == SETTLEMENT_SETTLED
+    assert len(_project_rows(root, tid)) == len(project_root.queued) == 1
 
 
 def test_main_address_and_retry_claim_are_durable_before_live_queue(project_root, monkeypatch):

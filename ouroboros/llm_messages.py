@@ -17,26 +17,37 @@ import copy
 from typing import Any, Dict, List
 
 from ouroboros.anthropic_native_custody import custody_private_key, scrub_native_custody
+from ouroboros.context_budget import ROW_ONLY_HOST_KEYS
 from ouroboros.llm_attempt import _VALID_CACHE_TTLS
 from ouroboros.provider_models import normalize_model_identity
+from ouroboros.review_history_view import REVIEW_CONTEXT_INDEX_KEY, REVIEW_HISTORY_MESSAGE_KEY
 from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
-from ouroboros.review_history_view import REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY
 
 # The Main context builder's declaration on its leading system message: how many leading
 # text blocks are byte-stable across conversations (governance and books; with a memory
-# view, identity and my sealed story too: two). A provider that reads a cache only inside
+# view, resident memory too). A provider that reads a cache only inside
 # the leading system group keeps only those blocks there, each as its own system item
 # (``split_leading_system_prefix``). Host-only metadata: popped from every send copy.
 STABLE_PREFIX_BLOCKS_KEY = "_stable_prefix_blocks"
+# The same declaration one grain finer, on resident memory's own block: its ``chars`` leading characters
+# (the head, with the newlines that join the story) hold nothing of the story, so works whose stories were
+# cut differently still agree on them; ``story_whole`` says this work's story was not cut at all
+# (``memory_view.story_is_whole``). Host-only, like the count.
+SHARED_HEAD_KEY = "_shared_head"
+# A reply's display projection, ``{"text", "reasoning"}``, where its history bytes hold both
+# (``llm_local.stamp_display``, the one reader of a local server's reasoning grammar). Progress and salvage read it;
+# no send carries it.
+DISPLAY_KEY = "_display"
 
 # One send-copy policy. These are host custody/presentation fields, never model
 # content. Strings (including JSON tool results/arguments) remain byte-identical.
 HOST_ONLY_MESSAGE_KEYS = frozenset({
     "_host_context_kind", "_host_text_sha256", TOOL_RESULT_RECORD_KEY,
-    REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY, STABLE_PREFIX_BLOCKS_KEY,
+    REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY, STABLE_PREFIX_BLOCKS_KEY, SHARED_HEAD_KEY,
     "cache_control", "_context_capsule", "_evicted_image", "_caption", "_source_path", "_source_sha256",
     "_review_image_id", "_original_image_url", "acceptance_observation", "_acceptance_observation", "review_feedback",
     "_capture_source", "_canonical", "_requested_look", "_tool_answer", "_call_frame_source", "_call_frame_digest",
+    DISPLAY_KEY,
 })
 DELIVERY_MESSAGE_KEYS = frozenset({"_call_frame_source", "_call_frame_digest"})
 
@@ -49,13 +60,20 @@ def project_wire_messages(messages, *, delivery_marks=False):
     Opaque strings and unknown provider fields are never interpreted or rewritten.
     """
     hidden = HOST_ONLY_MESSAGE_KEYS - (DELIVERY_MESSAGE_KEYS if delivery_marks else frozenset())
-    def project(value):
+
+    def project(value, parent=None):
         if isinstance(value, dict):
-            return {key: project(child) for key, child in value.items() if key not in hidden}
+            return {key: copy.deepcopy(child) if parent == "function" and key == "arguments" else project(child, key)
+                    for key, child in value.items() if key not in hidden}
         if isinstance(value, (list, tuple)):
             return [project(child) for child in value]
         return value
-    return project(messages)
+    projected = project(messages)
+    for message in projected:
+        if isinstance(message, dict):
+            for key in ROW_ONLY_HOST_KEYS:  # row metadata; same-named native fields stay opaque
+                message.pop(key, None)
+    return projected
 
 
 def own_lane_image_marker(lane: str, caption: str = "") -> str:
@@ -235,11 +253,22 @@ class _MessageShapingMixin:
         """Use a spare Anthropic breakpoint for Main's complete starting context.
 
         A rolling history entry cannot preserve the unmarked system tail after
-        compaction. Keep the declared governance/story endpoints and the rolling
+        compaction. Keep the declared governance/memory endpoints and the rolling
         one; C takes priority over the finalizer's optional tools-only endpoint.
         No spare slot (e.g. a full separate handbook) means no change. Unsealed
         prompts stay unchanged: caching their previously uncached C would buy a
         write rather than merely split an already-cached prefix.
+
+        Where C takes the slot and resident memory's block declares its shared head
+        (``SHARED_HEAD_KEY``), that block is sent as two text blocks, head then story,
+        whose texts concatenate to its bytes. It keeps its one breakpoint: at the end
+        of the head when the story was narrowed for this work (another work usually
+        repeats the head and seldom the narrowed story), at its own end when the
+        story is whole (a head entry another work wrote is still read from there,
+        one position back). The narrowed place has a price: a request whose C moved
+        under the same narrowed story, and a work whose story was narrowed to the
+        very bytes of another's, read to the head and write that story again.
+        Nothing is added: never a fifth breakpoint.
 
         Called only by direct/OR Anthropic builders on their fresh payload, before
         TTL finalization. The original transcript and native replay receipts are
@@ -269,6 +298,14 @@ class _MessageShapingMixin:
                 or len(cls._payload_cache_breakpoints(payload)) >= cls._MAX_CACHE_BREAKPOINTS):
             return
         blocks[-1]["cache_control"] = {"type": "ephemeral"}
+        memory, sent = content[-2], blocks[-2] if len(blocks) > 1 else None
+        shared = memory.get(SHARED_HEAD_KEY)
+        at = shared.get("chars") if isinstance(shared, dict) else None
+        if (isinstance(at, int) and isinstance(sent, dict) and isinstance(sent.get("cache_control"), dict)
+                and sent.get("text") == memory["text"] and 0 < at < len(memory["text"])):
+            parts = [{"type": "text", "text": memory["text"][:at]}, {"type": "text", "text": memory["text"][at:]}]
+            parts[bool(shared.get("story_whole"))]["cache_control"] = sent["cache_control"]
+            blocks[-2:-1] = parts
 
     @classmethod
     def _copy_messages_with_cache_policy(
@@ -283,7 +320,7 @@ class _MessageShapingMixin:
         cleaned = scrub_native_custody(messages)
         sealed = allow_message_cache_control and any(isinstance(m.get("cache_control"), dict) for m in cleaned)
         for msg in cleaned:
-            for key in ("acceptance_observation", "_acceptance_observation", "review_feedback",
+            for key in ("acceptance_observation", "_acceptance_observation", "review_feedback", DISPLAY_KEY,
                         STABLE_PREFIX_BLOCKS_KEY, TOOL_RESULT_RECORD_KEY, REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY,
                         "_review_image_id"):
                 msg.pop(key, None)
@@ -618,3 +655,23 @@ class _MessageShapingMixin:
         if cls._model_family(from_model) == cls._model_family(to_model):
             return prepared
         return cls._strip_openrouter_roundtrip_metadata(prepared)
+
+
+def shown_content(message: Dict[str, Any]) -> Any:
+    """A row's content as a reader outside its own route sees it (a source view, a renewed view's prose). An
+    assistant's history bytes that also hold its lane's reasoning show the lane's display text (``DISPLAY_KEY``, even
+    empty); its blocks show without those a route switch drops (``_strip_openrouter_roundtrip_metadata``: reasoning
+    blocks, a stray signature) and without a thought part (``thought`` true: display reasoning, as
+    ``extract_display_reasoning`` reads it), the others, an untyped part included, in their order. Any other content
+    stands as it is. The row, the exact source its replay and restore read, is never changed."""
+    content = message.get("content")
+    if message.get("role") != "assistant":
+        return content
+    display = message.get(DISPLAY_KEY)
+    if isinstance(display, dict):
+        return display["text"] if isinstance(display.get("text"), str) else ""
+    if not isinstance(content, list):
+        return content
+    projected = _MessageShapingMixin._strip_openrouter_roundtrip_metadata([{"role": "assistant", "content": content}])
+    blocks = projected[0]["content"]
+    return [block for block in blocks if not (isinstance(block, dict) and block.get("thought") is True)]

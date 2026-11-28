@@ -42,7 +42,6 @@
     --accent-18: rgba(201, 53, 69, 0.18);
     --accent-22: rgba(201, 53, 69, 0.22);
     --accent-25: rgba(201, 53, 69, 0.25);
-    --accent-35: rgba(201, 53, 69, 0.35);
     --accent-45: rgba(201, 53, 69, 0.45);
     --accent-55: rgba(201, 53, 69, 0.55);
     /* Project identity (vivid fuchsia): a converted task card, its sidebar marker,
@@ -110,14 +109,13 @@
     --diagram-tertiary: #151617;
     --ui-modal-bg: rgba(var(--modal-rgb), 0.98);
     /* Status triples: fg/bg/border named together, never derived
-       (docs/DESIGN.md "Status and chips"). The fg tints are readable at 12px on the dark room, where a status body
+       (docs/DESIGN.md "Status and chips"); success has no border, as nothing paints its edge. The fg tints are readable at 12px on the dark room, where a status body
        is a neutral veil carrying the hue's ink (a dark tint of green, amber or red goes olive or brown); inside the
        dark Ouroboros voice the body is that voice's opaque capsule step and the red ink its readable word (the
        material, after the light block). The red ink is a step lighter than the crimson word; the saturated
        --green/--amber/--red stay for dots, tracks and other large indicators. */
     --status-ok-fg: #83e499;
     --status-ok-bg: rgba(255, 255, 255, 0.08);
-    --status-ok-border: rgba(255, 255, 255, 0.1);
     --status-warn-fg: #f7cb58;
     --status-warn-bg: rgba(255, 255, 255, 0.08);
     --status-warn-border: rgba(255, 255, 255, 0.1);
@@ -158,6 +156,7 @@
     --control-h: 34px;
     --control-h-sm: 28px;
     --control-h-float: 30px;
+    --page-header-row-h: calc(var(--control-h-float) + 36px);  /* the desktop shell's measured band: style.css */
     --control-pad-x: var(--space-4);
     --control-pad-y: 0px;
     --control-radius: var(--pill-radius);
@@ -174,6 +173,9 @@
     /* The one veil under every layer: dialogs, the Project panel, the file dialog and the reader, the feed under a row
        lifted by a long press. */
     --scrim: rgba(0, 0, 0, 0.45);
+    /* The veil's one softening: faint enough that the room behind an open layer, Main
+       beside a Project, still reads; glass on a floating object is --glass. */
+    --scrim-filter: blur(2px);
     --radius-object: 18px;
     --radius-inner: 12px;
     --radius-sheet: 24px;
@@ -198,6 +200,25 @@
     --surface-tray: rgba(var(--neutral-rgb), 0.045);
     --surface-side: #0f0f11;
     --glass: blur(18px);
+    /* The one edge of everything that scrolls (DESIGN "One edge"): its length, its curve (smoothstep, from opaque to
+       clear, flat at both ends so neither end draws a line) and a room edge's two blur steps, in both themes. */
+    --edge-length: 32px;
+    /* The curve's shape, once: its alpha at each tenth of an end (smoothstep). --edge-curve and the scrollers' masks
+       read these, so a new shape here changes every edge. */
+    --edge-a1: .028;
+    --edge-a2: .104;
+    --edge-a3: .216;
+    --edge-a4: .352;
+    --edge-a5: .5;
+    --edge-a6: .648;
+    --edge-a7: .784;
+    --edge-a8: .896;
+    --edge-a9: .972;
+    --edge-curve: #000, rgb(0 0 0 / var(--edge-a9)) 10%, rgb(0 0 0 / var(--edge-a8)) 20%, rgb(0 0 0 / var(--edge-a7)) 30%, rgb(0 0 0 / var(--edge-a6)) 40%,
+        rgb(0 0 0 / var(--edge-a5)) 50%, rgb(0 0 0 / var(--edge-a4)) 60%, rgb(0 0 0 / var(--edge-a3)) 70%, rgb(0 0 0 / var(--edge-a2)) 80%, rgb(0 0 0 / var(--edge-a1)) 90%,
+        transparent;
+    --edge-blur-soft: blur(4px);
+    --edge-blur-deep: blur(11.3px);  /* over the soft step it compounds to 12 px: sqrt(4² + 11.3²) */
     --voice-owner: #103e7f;
     --voice-ouroboros: #76162b;
     --voice-ouroboros-card: #76162b;
@@ -221,9 +242,6 @@
     /* The crimson tone without its fill, for a chosen control that has no body (Read aloud while it speaks, the
        Official mark): on dark that is the crimson word, since the tone's own ink is white. */
     --tone-crimson-word: var(--accent-light);
-    /* The chosen place's left mark: on the solid crimson it is the fill's white ink (the accent would vanish into
-       the fill). */
-    --place-mark: var(--tone-crimson-ink);
     --tone-green: rgba(255, 255, 255, 0.16);
     --tone-green-hover: rgba(255, 255, 255, 0.2);
     --tone-red: rgba(255, 255, 255, 0.09);
@@ -261,6 +279,15 @@
     --widget-fault-status-max-width: min(240px, 35vw);
     /* App shell: persistent desktop sidebar + optional project detail pane. */
     --sidebar-width: 280px;
+    /* The narrowest sidebar column (panel_widths.js stops its handle here and raises a narrower stored width):
+       Ouroboros's card with its name and mark inside, the search row with New project, and the Projects list hold
+       whole down to it (the sections and foot live in the external rail beside the column). CSS px, so it follows
+       the Interface size, which zooms the window. */
+    --sidebar-min-width: 270px;
+    /* The widest sidebar column (style.css adds --nav-rail-extra for the docked box; panel_widths.js reads this). */
+    --sidebar-max-width: 560px;
+    /* A docked room holds the fully folded composer, a question count and Latest's reserved end on one line. */
+    --room-min-width: 320px;
     --project-panel-width: clamp(340px, 36vw, 440px);
     /* One hover fill for an item in a popup menu or a picker list. Six menus
        used five different fills (0.04 / 0.06 / 0.08 / an accent tint / an
@@ -274,6 +301,11 @@
     --space-3: 12px;
     --space-4: 16px;
     --space-5: 24px;
+    /* The check box (DESIGN "Controls and editable choices"): one glyph size and its one shape (round; 4px here makes
+       every box square at once). */
+    --checkbox-size: 16px;
+    --checkbox-radius: 50%;
+    --checkbox-gap: var(--space-2);  /* box to its words: the focus ring keeps air on both sides */
     /* Smallest result measure before a neighbouring action wraps below it. */
     --result-copy-min-width: 12rem;
     /* Bounded scroll region for the Updates restore list (DESIGN section 5:
@@ -416,16 +448,16 @@
     --voice-ouroboros-note-hover: var(--voice-ouroboros);
     --relay-ledge-1: #faebec;  /* the accent at 10 % over white */
     --relay-ledge-2: #f7e3e5;  /* the accent at 14 % over white */
-    /* The crimson tone is the accent ladder's; its hover stops at 14 % so the ink keeps 4.5:1 on it. */
-    --tone-crimson: var(--accent-10);
-    --tone-crimson-hover: var(--accent-14);
-    /* One step deeper than the accent text, so a tonal capsule keeps 4.5:1 on a voice-tinted backing too. */
-    --tone-crimson-ink: #b52b3b;
-    /* One pale crimson for both strengths: on white a tint is already quiet. */
-    --tone-crimson-soft: var(--tone-crimson);
-    --tone-crimson-soft-ink: var(--tone-crimson-ink);
-    --tone-crimson-word: var(--tone-crimson-ink);
-    --place-mark: var(--accent);
+    /* Where you are (the sidebar's chosen place) and the primary action are the solid crimson under white ink, as on
+       dark (owner 13.11, 1A); its hover and press deepen, so the white keeps 4.5:1. */
+    --tone-crimson: #d32d43;
+    --tone-crimson-hover: #c32a3f;
+    --tone-crimson-ink: #ffffff;
+    /* Every other choice is the pale tint with crimson ink, one step deeper than the accent text, so it keeps 4.5:1
+       on a voice-tinted backing too. */
+    --tone-crimson-soft: #f6dde1;
+    --tone-crimson-soft-ink: #b52b3b;
+    --tone-crimson-word: #b52b3b;
     --tone-green: rgba(34, 197, 94, 0.14);
     --tone-green-hover: rgba(34, 197, 94, 0.22);
     --tone-red: rgba(239, 68, 68, 0.10);
@@ -434,7 +466,7 @@
     --tone-amber-hover: rgba(245, 158, 11, 0.26);
     --tone-quiet-hover: rgba(28, 33, 51, 0.06);
     --press: brightness(0.95);
-    --press-solid: var(--press);
+    --press-solid: brightness(0.92);
     /* The light theme's own values of tokens the dark seed in :root sets differently (hues, status triples, the
        System voice, the owner's quote tint, the Project's tints). */
     --user-bubble-from: rgba(80, 120, 190, 0.14);
@@ -451,7 +483,6 @@
     --status-error-border: rgba(239, 68, 68, 0.30);
     --green-dim: rgba(34, 197, 94, 0.15);
     --status-ok-bg: var(--green-dim);
-    --status-ok-border: rgba(34, 197, 94, 0.28);
     --status-warn-word: initial;
     --status-error-word: initial;
     --project-08: rgba(232, 121, 249, 0.08);
@@ -465,7 +496,7 @@
     --tone-chosen-answer: var(--tone-green);
     --tone-chosen-answer-ink: var(--status-ok-fg);
     --tone-chosen-answer-detail: var(--text-meta);
-    --tone-chosen-answer-shadow: none;
+    --tone-chosen-answer-shadow: 0 0 transparent;  /* flat, yet a shadow layer: a quote's ring can join it */
     --chosen-answer-cue-display: none;
     --tone-recommended: var(--status-ok-fg);
     --tone-recorded-answer: var(--text-meta);
@@ -639,9 +670,11 @@
 /* A control inside a row is the small capsule: the row height, a tighter inset, the meta text size. */
 .btn-sm { --control-h: var(--control-h-sm); --control-pad-x: var(--space-3); --button-font-size: var(--type-meta); }
 
-/* Tabs (DESIGN.md design bible): a tab is a neutral capsule with the secondary ink; the chosen tab (a place) takes the
-   crimson tone and stays standing; a press deepens the colour, nothing changes height. The strip that scrolls them is
-   the page's (style.css .app-tab-strip). */
+/* Tabs: the pages of a place, where they are few and fit whole in the header. Navigation has no body (bible, principle
+   4): a tab is its word in the meta ink; the chosen tab is the soft crimson with its ink, as the chosen row of a
+   place's list is (owner 13.11: a selection is always red, roles differ by the shade of red, never a grey or black
+   plate). The solid crimson stays the place's (the sidebar's chosen row) and the primary action's. One weight for
+   every tab, so choosing one moves no neighbour. The strip that holds them is the page's (style.css .app-tab-strip). */
 .app-tab {
     --control-pad-x: var(--pill-padding-x);
     flex: 0 0 auto;
@@ -649,20 +682,20 @@
     box-sizing: border-box;
     height: var(--control-h);
     border: 1px solid transparent;
-    background: var(--surface-capsule);
-    color: var(--text-secondary);
-    box-shadow: var(--elev-rest);
+    background: transparent;
+    color: var(--text-meta);
+    box-shadow: none;
     border-radius: var(--control-radius);
-    padding: var(--control-pad-y) var(--control-pad-x);
+    padding: var(--control-pad-y) var(--space-3);
     font: inherit;
     font-size: var(--button-font-size);
     font-weight: 600;
     cursor: pointer;
     transition: var(--motion-tone);
 }
-.app-tab:hover { background: var(--surface-capsule-hover); box-shadow: var(--elev-rest); color: var(--text-primary); }
+.app-tab:hover { background: var(--tone-quiet-hover); color: var(--text-primary); }
 .app-tab.active,
-.app-tab.is-active { background: var(--tone-crimson); color: var(--tone-crimson-ink); box-shadow: var(--elev-rest); --press: var(--press-solid); }
+.app-tab.is-active { background: var(--tone-crimson-soft); color: var(--tone-crimson-soft-ink); box-shadow: none; }
 .app-tab:not(:disabled):active { filter: var(--press); }
 .app-tab:disabled { box-shadow: none; }
 .app-tab:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
@@ -744,8 +777,12 @@
 .ui-segment:focus-visible { z-index: 1; outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
 
 /* The strip (.ui-segment-group; page_header.js renderSegmentedField draws it, owner 11.11): the options of one choice
-   in one track, each as wide as its word and only the chosen one filled. Nothing slides, is measured or is written
-   inline: a track wider than its row wraps onto another line inside its own body and an option alone wider than its
+   in one track, each as wide as its word and only the chosen one filled. The fill travels (owner 12.11): one shared
+   binder (segment_fill.js, bound to every strip at boot) lays a .ui-segment-fill behind the options, measures the
+   chosen one and writes its box on the track as --segment-fill-x/-y/-w/-h; along one line it slides there on
+   --motion-fade with --ease-sheet, to another line of a wrapped track (or on first paint, a resize, reduced motion) it
+   is put in place. A track nobody bound fills its chosen option itself, as before. The layout is never measured or
+   written: a track wider than its row wraps onto another line inside its own body and an option alone wider than its
    line breaks its words, so a strip never scrolls sideways. The track is the control's height and its options that
    height less the inset, their corners concentric with its own. Under a finger the track is the touch minimum: an
    option's reach ends at the track's edge, and the lines of a wrapped track lie further apart than two reaches. */
@@ -769,6 +806,37 @@
 @media (pointer: coarse) {
     .ui-segment-group { --control-h: calc(var(--touch-target-min) - 2 * var(--segment-inset)); }
 }
+/* The fill under a bound strip's chosen option: the option's own soft crimson and corners, behind the words, never
+   pressed or read. While it is bound the chosen option is clear and keeps its ink, so the fill shows through it. */
+/* segment_fill.js writes the chosen option's box onto the group (--segment-fill-x/-y/-w/-h); until it has, the fill
+   is an empty box at the corner. */
+.ui-segment-group[data-segment-fill] {
+    --segment-fill-x: 0;
+    --segment-fill-y: 0;
+    --segment-fill-w: 0;
+    --segment-fill-h: 0;
+    position: relative;
+    isolation: isolate;
+}
+.ui-segment-fill {
+    position: absolute;
+    z-index: -1;
+    left: var(--segment-fill-x);
+    top: var(--segment-fill-y);
+    width: var(--segment-fill-w);
+    height: var(--segment-fill-h);
+    box-sizing: border-box;
+    border-radius: var(--control-radius);
+    background: var(--tone-crimson-soft);
+    pointer-events: none;
+}
+.ui-segment-group[data-segment-fill="travel"] > .ui-segment-fill {
+    transition: left var(--motion-fade) var(--ease-sheet), width var(--motion-fade) var(--ease-sheet);
+}
+.ui-segment-group[data-segment-fill] > .ui-segment:is(.active, [aria-checked="true"]) { background: transparent; color: var(--tone-crimson-soft-ink); }
+@media (prefers-reduced-motion: reduce) {
+    .ui-segment-group[data-segment-fill] > .ui-segment-fill { transition: none; }
+}
 
 /* An object on the room (DESIGN.md design bible): one flat fill on the rest shadow with the object radius, no edge
    (the transparent 1px border only keeps the box's size). Inside an object a group or row is a tray
@@ -779,6 +847,12 @@
     border-radius: var(--radius-object);
     box-shadow: var(--elev-rest);
     padding: var(--card-pad);
+}
+/* A card that holds one row and nothing else is that row: no tray inside the object, the card's own insets. */
+.ui-card > .ui-row:only-child {
+    padding: 0;
+    border: 0;
+    background: transparent;
 }
 /* On a phone a card keeps 18 px at its sides, so a three-way choice fits its row instead of wrapping two and one
    (owner, board of 06.11: 24 px on a desk, 18 px on a phone). */
@@ -822,11 +896,192 @@ html[data-layout="stack"] { --card-pad: var(--space-4) 18px; }
     font-size: var(--button-font-size) !important;
 }
 
-/* ---- The shared parts (DESIGN.md principles 6 and 7; the 06.11 convergence) -------------------------------------
-   Five decisions each have one owner here and screens compose them: the result of an action (.ui-action-row +
-   .ui-result, ui_primitives.js setResult / errorWords), main vs Details (details.ui-disclosure), a row of one fact
-   (.ui-row), the length of a list (.ui-list-more), and the one primary action of a place (the [data-primary] slot).
-   The contract of each part is its comment here and its home test (web/tests/ui_primitives.test.js). */
+/* ---- The register of parts (DESIGN.md principle 8) ------------------------------------------------------------------
+   The one list of the parts this sheet holds: each entry names a part's classes (or the attribute that marks it),
+   then its job, variants and states, and what a page may not do with it. Screens compose the parts and lay them out
+   in their own containers; a look two screens need changes once, in its part, every consumer named, frames under CHECKLISTS 11(i);
+   a part no entry covers is added here with its recipe. The home test (web/tests/ui_primitives.test.js) reads this
+   list both ways: what an entry names is selected in this sheet, and every class this sheet selects, and every part
+   it draws by an attribute alone, is named by an entry, each part by one entry.
+   - .btn .btn-default .btn-primary .btn-ghost .btn-danger .btn-save .btn-float .btn-sm — a command, a capsule on the
+     rest shadow: neutral, the crimson primary, ghost (no body), danger, save; float is glass over moving content and
+     .btn-sm the small capsule in a row. Hover and press change its colour, never its height; focus wears the ring;
+     disabled lies flat; one held with its reason stands in a .ui-hint-host. A page sizes it only by a --control-*
+     token on a scope (the lock above) and adds no tone or outline.
+   - .app-tab .app-tab-pill .active .is-active — a view of one page, in the page's own strip: the chosen tab is the
+     soft crimson, its count a neutral pill. A section's pages are never tabs.
+   - .scroll-fade-y .scroll-fade-x [data-fold-clipped] .scroll-fade-focus-frame .is-quiet-focus — transparent edges,
+     each end --edge-curve over its depth (the one edge: a room's edge and a painted fade read that curve too).
+     scroll_fade.js marks live edges; a preview or a folded answer marks its clipped body, not its door. The focus
+     frame puts the ring outside the mask; quiet focus omits the fade's ring.
+   - .filter-chip — a quiet filter with no body; chosen (.active), the soft crimson.
+   - .ui-segment-group .ui-segment .ui-segment-fill — one choice among a few short words (page_header.js
+     renderSegmentedField; a lone .ui-segment stands as a capsule); the soft crimson travels to the chosen word
+     (segment_fill.js). It wraps and never scrolls sideways; a page never measures or writes its layout.
+   - .theme-choice-group .theme-choice .theme-choice-label .theme-status — Appearance's three choices (theme.js), one
+     control in the app and in setup.
+   - .ui-card — an object on the room: one fill on the rest shadow; a group or row inside it is a tray, fills never
+     stack. A page adds no edge, gradient or material of its own.
+   - .ui-field .ui-field-inline .ui-field-help .ui-control .ui-control-readonly .ui-readonly-body .ui-control-code — a field:
+     label, control and help; focus wears the field's ring; invalid (aria-invalid), disabled, read-only (a whole, selectable
+     value: the box keeps its border and fill, the value's body inside scrolls and fades). A page class on a field is a
+     layout hook, never a second box.
+   - .ui-source-field .ui-source-picker .ui-source-backing .ui-source-options — a model source: a live menu standing
+     in for a hidden native select.
+   - .ui-model-chooser .ui-model-options .ui-model-option .ui-model-option-name .ui-model-option-meta
+     .ui-model-option-priced .ui-model-empty — the editable model chooser (model_chooser.js): its suggestions never
+     become an allowlist.
+   - .ui-checkbox .is-checked — tick any: a choice its form's own Save applies, every check box in the product, one
+     drawn glyph (--checkbox-size, --checkbox-radius, its tick a mask in the crimson ink) on a real input; a drawn box that is not an
+     input (a task list's mark, a share part's own) wears the class too, .is-checked or aria-checked its state.
+   - .ui-radio — pick one: the same glyph, always a circle, a dot when chosen. No page sizes, recolours or reshapes
+     either.
+   - .ui-switch .ui-switch-track .ui-switch-thumb .is-locked — a change that acts at once: a label around an input
+     with role="switch", then its track and thumb. Green when on; locked or disabled, it loses its colour, never its
+     size; a write in flight is disabled and aria-busy, in its value's colour, dimmed. A page never draws a switch of
+     its own or repaints the track and thumb.
+   - .ui-action-row .ui-result .ui-result-details — the result of an action: its trigger, then a reserved meta line
+     that ui_primitives.js setResult writes (errorWords words a failure, the raw text behind Details). An
+     acknowledgement ends by itself; a warning or a failure stays until the next result or an edit in its subject. A
+     page never hides the reserved line or words a result by hand.
+   - .ui-disclosure — main vs Details, on a details element: a quiet summary with one caret. A page draws no marker
+     of its own.
+   - .ui-row .ui-row-title .ui-row-meta .ui-row-actions — one fact as a tray in its object: a title clamped to two
+     lines, one meta line, the actions at the end, under the words when the row itself is narrow. The caller gives the
+     words; a page never re-lays it by the viewport.
+   - .ui-list-more — a list's one length control, "Show all (N)": a quiet small capsule at the list's start.
+   - .ui-section-actions .app-page-actions [data-primary] — with an action row and a dialog's foot, the slots of a
+     place's one primary action: the first [data-primary] in a slot is crimson, a second neutral, so two crimsons in
+     one place cannot be expressed.
+   - .section-place .section-shell .section-rail .section-pane .section-lead .section-lead-col .section-lead-page
+     .section-lead-rail .section-list .section-group .section-group-title .section-rows .section-row .section-row-glyph
+     .section-row-words .section-row-title .section-row-answer .section-row-end — a place's own pages (Settings,
+     Dashboard): one list whose layout the place's box decides (one column below 40rem, from it the rail beside the
+     page, where the chosen row is the soft crimson). A page never measures or re-lays it.
+   - .ui-chip .status-badge .mcp-server-status — a status chip, .ui-chip[data-tone]: the tone's full triple, for the
+     chip is the status; it lies flat, since a shadow says pressable. The two older names keep their own geometry.
+   - .ui-status .settings-inline-status .wizard-runtime-status — a status sentence, .ui-status[data-tone]: a dot and
+     words in the tone's ink, never a fill.
+   - .ui-popup .ui-popup-body .danger .files-context-item-danger — the floating sheet of a menu, a listbox or a popover: one backed
+     material on the float shadow, placed by ui_interactions.js and mounted outside clipping. A role chooses its
+     layout, never its paint; a menu's row keeps only its domain's meaning (danger).
+   - .ui-modal-backdrop .ui-modal .ui-modal-head .ui-modal-body .ui-modal-actions — the shared dialog
+     (confirm_dialog.js and the dialogs drawn on these classes): one veil, one backed box clear of the bars, a head, a
+     scrolling body and a foot that is a primary slot. A dialog's own class sets its width and its body (the secret
+     form keeps its opaque reading backing); a page never repaints the veil or the box.
+   - .ui-hint .ui-hint-body .ui-hint-line .ui-hint-rule .ui-hint-fact .ui-hint-word .ui-hint-action .ui-hint-host — what a control
+     says about itself (ui_hint.js), above it and out of the flow, so showing, rewording or hiding it moves nothing.
+   - .ui-hit-area — a small control's reach under a finger, out to the touch minimum: the shared control families have
+     it by selector, and a page's own small control adds this class.
+   - .ui-chrome-group .ui-chrome-control — controls floating over scrolling content (Main's header): one box, baseline
+     and pill corner; the group is invisible and moves no control.
+   - .status-mark — what a work or a room is doing (status_mark.js creates and paints it): its shape says what the
+     work does, its hue whether the owner has a move. A surface changes its marks' ink only through --mark-ink, and
+     its ok dot's only through --mark-ok (a settled question's recorded answer).
+   - .muted — quiet words in the meta ink.
+   - textarea[placeholder] — a multiline field while it shows its example (a .ui-control or a page's own field): it
+     has nothing to scroll sideways at any Interface size; with words a wrapping field wraps, a code field scrolls.
+   - svg[data-glyph="fluent"] — a glyph of the Fluent set (page_icons.js fillIcon, the shell's SHELL_ICONS): filled
+     with the text colour and never stroked wherever it sits, so a selector that strokes hand-drawn icons never
+     outlines it.
+   - .ouro-ui .keyboard-open .chat-bubble .assistant .user .chat-live-card .settings-voice .md-code-block
+     .app-page-header .app-page-title-block .app-page-title-row .app-page-lead .shell-back .settings-gauge — context,
+     not parts: their owners' classes that recipes here read (the product documents' root, a phone keyboard's state,
+     the voices' materials, a code block's hover, the page header a section list lays out, Back, the Settings gauge). */
+
+/* Content disappears into its backing, not under a new one. The limit leaves an opaque middle even in a short box;
+   scroll_fade.js reads these same geometry tokens to bring keyboard focus out from under the painted edge. */
+:where(.scroll-fade-y, .scroll-fade-x, [data-fold-clipped]) {
+    --scroll-fade-limit: 0.333333;
+    --scroll-fade-focus-outline: initial;
+    --scroll-fade-focus-mask: none;
+}
+/* Each end is --edge-curve laid over its depth (--scroll-fade-top / -bottom, -start / -end): the same eleven stops. */
+:where(.scroll-fade-y, [data-fold-clipped]) {
+    --scroll-fade-edge: var(--edge-length);
+    --scroll-fade-top-clear: 0px;
+    --scroll-fade-inset: 0px;
+    --scroll-fade-top: 0px;
+    --scroll-fade-bottom: 0px;
+    --scroll-fade-y-depth: min(var(--scroll-fade-edge), max(0px, (100% - var(--scroll-fade-inset)) * var(--scroll-fade-limit)));
+    --scroll-fade-y-image: linear-gradient(to bottom, transparent var(--scroll-fade-inset),
+        rgb(0 0 0 / var(--edge-a1)) calc(var(--scroll-fade-inset) + var(--scroll-fade-top) * .1), rgb(0 0 0 / var(--edge-a2)) calc(var(--scroll-fade-inset) + var(--scroll-fade-top) * .2),
+        rgb(0 0 0 / var(--edge-a3)) calc(var(--scroll-fade-inset) + var(--scroll-fade-top) * .3), rgb(0 0 0 / var(--edge-a4)) calc(var(--scroll-fade-inset) + var(--scroll-fade-top) * .4),
+        rgb(0 0 0 / var(--edge-a5)) calc(var(--scroll-fade-inset) + var(--scroll-fade-top) * .5), rgb(0 0 0 / var(--edge-a6)) calc(var(--scroll-fade-inset) + var(--scroll-fade-top) * .6),
+        rgb(0 0 0 / var(--edge-a7)) calc(var(--scroll-fade-inset) + var(--scroll-fade-top) * .7), rgb(0 0 0 / var(--edge-a8)) calc(var(--scroll-fade-inset) + var(--scroll-fade-top) * .8),
+        rgb(0 0 0 / var(--edge-a9)) calc(var(--scroll-fade-inset) + var(--scroll-fade-top) * .9), #000 calc(var(--scroll-fade-inset) + var(--scroll-fade-top)),
+        #000 calc(100% - var(--scroll-fade-bottom)),
+        rgb(0 0 0 / var(--edge-a9)) calc(100% - var(--scroll-fade-bottom) * .9), rgb(0 0 0 / var(--edge-a8)) calc(100% - var(--scroll-fade-bottom) * .8),
+        rgb(0 0 0 / var(--edge-a7)) calc(100% - var(--scroll-fade-bottom) * .7), rgb(0 0 0 / var(--edge-a6)) calc(100% - var(--scroll-fade-bottom) * .6),
+        rgb(0 0 0 / var(--edge-a5)) calc(100% - var(--scroll-fade-bottom) * .5), rgb(0 0 0 / var(--edge-a4)) calc(100% - var(--scroll-fade-bottom) * .4),
+        rgb(0 0 0 / var(--edge-a3)) calc(100% - var(--scroll-fade-bottom) * .3), rgb(0 0 0 / var(--edge-a2)) calc(100% - var(--scroll-fade-bottom) * .2),
+        rgb(0 0 0 / var(--edge-a1)) calc(100% - var(--scroll-fade-bottom) * .1), transparent 100%);
+}
+:where(.scroll-fade-y[data-scroll-above]) {
+    --scroll-fade-inset: min(100%, var(--scroll-fade-top-clear));
+    --scroll-fade-top: var(--scroll-fade-y-depth);
+}
+:where(.scroll-fade-y[data-scroll-below], [data-fold-clipped]) { --scroll-fade-bottom: var(--scroll-fade-y-depth); }
+:where(.scroll-fade-y:is([data-scroll-above], [data-scroll-below]), [data-fold-clipped]) {
+    -webkit-mask-image: var(--scroll-fade-y-image);
+    mask-image: var(--scroll-fade-y-image);
+}
+:where(.scroll-fade-x) {
+    --scroll-fade-inline-edge: var(--space-4);
+    --scroll-fade-x-depth: min(var(--scroll-fade-inline-edge), 100% * var(--scroll-fade-limit));
+    --scroll-fade-inline-to: right;
+    --scroll-fade-start: 0px;
+    --scroll-fade-end: 0px;
+    --scroll-fade-x-image: linear-gradient(to var(--scroll-fade-inline-to), transparent 0,
+        rgb(0 0 0 / var(--edge-a1)) calc(var(--scroll-fade-start) * .1), rgb(0 0 0 / var(--edge-a2)) calc(var(--scroll-fade-start) * .2),
+        rgb(0 0 0 / var(--edge-a3)) calc(var(--scroll-fade-start) * .3), rgb(0 0 0 / var(--edge-a4)) calc(var(--scroll-fade-start) * .4),
+        rgb(0 0 0 / var(--edge-a5)) calc(var(--scroll-fade-start) * .5), rgb(0 0 0 / var(--edge-a6)) calc(var(--scroll-fade-start) * .6),
+        rgb(0 0 0 / var(--edge-a7)) calc(var(--scroll-fade-start) * .7), rgb(0 0 0 / var(--edge-a8)) calc(var(--scroll-fade-start) * .8),
+        rgb(0 0 0 / var(--edge-a9)) calc(var(--scroll-fade-start) * .9), #000 var(--scroll-fade-start),
+        #000 calc(100% - var(--scroll-fade-end)),
+        rgb(0 0 0 / var(--edge-a9)) calc(100% - var(--scroll-fade-end) * .9), rgb(0 0 0 / var(--edge-a8)) calc(100% - var(--scroll-fade-end) * .8),
+        rgb(0 0 0 / var(--edge-a7)) calc(100% - var(--scroll-fade-end) * .7), rgb(0 0 0 / var(--edge-a6)) calc(100% - var(--scroll-fade-end) * .6),
+        rgb(0 0 0 / var(--edge-a5)) calc(100% - var(--scroll-fade-end) * .5), rgb(0 0 0 / var(--edge-a4)) calc(100% - var(--scroll-fade-end) * .4),
+        rgb(0 0 0 / var(--edge-a3)) calc(100% - var(--scroll-fade-end) * .3), rgb(0 0 0 / var(--edge-a2)) calc(100% - var(--scroll-fade-end) * .2),
+        rgb(0 0 0 / var(--edge-a1)) calc(100% - var(--scroll-fade-end) * .1), transparent 100%);
+}
+:where(.scroll-fade-x[data-scroll-rtl]) { --scroll-fade-inline-to: left; }
+:where(.scroll-fade-x[data-scroll-start]) { --scroll-fade-start: var(--scroll-fade-x-depth); }
+:where(.scroll-fade-x[data-scroll-end]) { --scroll-fade-end: var(--scroll-fade-x-depth); }
+:where(.scroll-fade-x:is([data-scroll-start], [data-scroll-end])) {
+    -webkit-mask-image: var(--scroll-fade-x-image);
+    mask-image: var(--scroll-fade-x-image);
+}
+/* Intersect only when both axes have a live edge. Older WebKit draws the bottom layer over the empty backdrop. */
+:where(.scroll-fade-x:is([data-scroll-start], [data-scroll-end]).scroll-fade-y:is([data-scroll-above], [data-scroll-below])) {
+    -webkit-mask-image: var(--scroll-fade-x-image), var(--scroll-fade-y-image);
+    mask-image: var(--scroll-fade-x-image), var(--scroll-fade-y-image);
+    -webkit-mask-composite: source-in, source-over;
+    mask-composite: intersect;
+}
+/* A focused keyboard stop shows its whole ring, outside it where its mask would clip it (not its descendants': they
+   reveal past the edge). A landing point (tabindex="-1": a page or sheet focused so its keys scroll it) keeps its cue
+   and its own ring or none; a stop whose ring is inset names its fade as --scroll-fade-focus-mask; where the ring has
+   its own frame, the scrollport keeps fading its content throughout and quiet focus omits the frame's ring too. */
+:where(:is(.scroll-fade-y, .scroll-fade-x):focus-visible:not(.is-quiet-focus, [tabindex="-1"])) {
+    outline: var(--scroll-fade-focus-outline, 2px solid var(--focus-accent-border));
+    outline-offset: 2px;
+    -webkit-mask-image: var(--scroll-fade-focus-mask);
+    mask-image: var(--scroll-fade-focus-mask);
+}
+@supports selector(:has(*)) {
+    .scroll-fade-focus-frame {
+        --scroll-fade-focus-offset: 2px;
+    }
+    .scroll-fade-focus-frame > .scroll-fade-y { --scroll-fade-focus-outline: none; }
+    .scroll-fade-focus-frame > .scroll-fade-y:is([data-scroll-above], [data-scroll-below]) {
+        --scroll-fade-focus-mask: var(--scroll-fade-y-image);
+    }
+    .scroll-fade-focus-frame:has(> .scroll-fade-y:focus-visible:not(.is-quiet-focus)) {
+        outline: 2px solid var(--focus-accent-border);
+        outline-offset: var(--scroll-fade-focus-offset);
+    }
+}
 
 /* The action row: the trigger, then its result as the next sibling, 8px apart. The result keeps one meta line of
    height from the start (reserved, never display: none), so a late word never moves the control or its neighbours;
@@ -964,26 +1219,213 @@ details.ui-disclosure > :not(summary) { margin-top: var(--space-2); }
    count come from the caller. */
 .ui-list-more { align-self: flex-start; justify-self: start; margin-top: var(--space-2); }
 
+/* === The section list: a place's own pages (Settings, Dashboard) ====================================================
+   A place that has pages draws one list of them, and the place's box decides the layout. The place element is
+   `.section-place` (the container `sectionplace`); in it, `.section-shell[data-section-view]` holds the list's column
+   `.section-rail` and the page's column `.section-pane`, and the header's lead `.section-lead` follows the same
+   columns. Narrower than 40rem one column shows the list ("home", or "auto" until a page is chosen) or the page
+   ("page"); from 40rem an open page stands
+   beside the list, which becomes the rail: `--section-rail-w` wide, a property both the shell's grid and the header's
+   lead read, so each column has its name in the band over it. The list is `.section-list` > `.section-group` (an
+   optional `.section-group-title`) > `.section-rows` (a card of rows on a phone) > `.section-row`: a glyph, the page's
+   name over its current answer (`-glyph`, `-words`, `-title`, `-answer`), and an end (`-end`: a status mark, a chevron
+   in one column, a ↗ where the row leaves for another place, `[data-section-out]`). The chosen row is
+   `[aria-current="page"]` (links) or `[aria-selected="true"]` (a tablist). */
+.section-place {
+    container: sectionplace / inline-size;
+    /* 240 px at the owner's 733 px box (a 493 px pane), 272 at 842 (a 570 px pane: a row's own box passes 28rem there,
+       so it holds its control beside its words again; at 566 it was one pixel short), 348 from 918. An unregistered
+       property: `100cqi` is resolved where it is used (the shell's grid, the header's lead), and both stand in this
+       box, so both read the same width. */
+    --section-rail-w: clamp(240px, calc(100cqi - 570px), 348px);
+    /* The rail's inner end: one step tighter while the rail is compact (narrower than 300 px, a box under 866 px), so
+       a row's words keep at least 170 px at 240. What stands in the lead over the rail reads it to stay as wide as the
+       rail's column. */
+    --section-rail-start: var(--page-header-padding-x);
+    --section-rail-end: var(--space-3);
+}
+@container sectionplace (max-width: 865.98px) {
+    .section-shell, .app-page-header { --section-rail-start: var(--space-3); --section-rail-end: var(--space-1); }
+}
+.section-shell {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    overflow: hidden;
+}
+.section-rail {
+    min-width: 0;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: var(--space-3) var(--page-header-padding-x) 56px;
+}
+html[data-layout="stack"] .section-rail { padding-inline: 12px; }
+.section-pane { display: grid; min-width: 0; min-height: 0; }
+.section-shell[data-section-view="page"] > .section-rail,
+.section-shell:is([data-section-view="home"], [data-section-view="auto"]) > .section-pane { display: none; }
+
+/* The header's lead: the shell's own columns. Over the list stands what the place puts there (Settings: its search
+   field), over a page `(‹) <page>` in the header's one title style. One column: the list's part over the list, Back
+   and the name over a page. Two panes: the list's part as wide as the rail's column, the name at the page's inset. */
+.section-lead {
+    flex: 1 1 auto;
+    display: grid;
+    grid-template-columns: minmax(0, 720px);
+    align-items: center;
+    min-width: 0;
+}
+.section-lead-col { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
+.section-lead-page > .shell-back[hidden] { display: none; }
+.section-place:is([data-section-view="home"], [data-section-view="auto"]) .section-lead-page,
+.section-place[data-section-view="page"] .section-lead-rail { display: none; }
+
+.section-list { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
+.section-group { display: flex; flex-direction: column; gap: var(--space-2); }
+.section-group-title {
+    margin: 0;
+    padding: 0 var(--space-1);
+    color: var(--text-meta);
+    font-size: var(--type-meta);
+    font-weight: 600;
+    line-height: var(--line-meta);
+}
+.section-rows { --card-pad: var(--space-2); display: flex; flex-direction: column; gap: 2px; }
+.section-row {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    column-gap: var(--space-3);
+    width: 100%;
+    min-height: 56px;
+    padding: var(--space-2) var(--space-3);
+    border: 0;
+    border-radius: var(--radius-inner);
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: start;
+    cursor: pointer;
+    transition: var(--motion-tone);
+}
+@media (hover: hover) { .section-row:hover { background: var(--tone-quiet-hover); } }
+.section-row:active { filter: var(--press); }
+.section-row:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
+/* The glyph stands bare at every width (a tile under it is another system's list item): 20 px in a one-column list,
+   where the rows are a finger tall, 18 px in the rail. */
+.section-row-glyph {
+    display: grid;
+    place-items: center;
+    width: 24px;
+    height: 24px;
+    color: var(--text-secondary);
+}
+.section-row-glyph > svg:not(.settings-gauge) { width: 20px; height: 20px; }
+.section-row-words { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.section-row-title { color: var(--text-primary); font-size: var(--type-body); font-weight: 600; line-height: var(--line-title); }
+.section-row-answer { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); overflow-wrap: anywhere; }
+.section-row-answer:empty { display: none; }
+.section-row-end { display: flex; align-items: center; gap: var(--space-2); color: var(--text-disabled); }
+
+/* Two panes: the list is the rail beside the page, and navigation rows have no body (bible, principle 4): no card
+   around a group, the group's name in the meta style, each row the app sidebar's row: a solid 18 px glyph with no
+   tile, the name over its current answer (one line that ellipsizes), a ↗ only where the row leaves for another place.
+   The rail draws no scrollbar (between the panes a bar reads as a rule line); its scroll-edge fade says that more
+   waits. */
+@container sectionplace (min-width: 40rem) {
+    /* The chosen page of a place is the soft crimson with its ink (owner 13.11: a selection is always red; roles differ by
+       the shade, never a grey or black plate). The solid crimson marks the place itself (the sidebar's chosen row) and the
+       primary action; the soft crimson marks everything else that is chosen: the open page of a place, a tab, an option,
+       a segment, a filter. A list that stands alone (one column: a phone, a narrow window) marks no row: there is no page beside it
+       to be the chosen one. */
+    .section-shell:is([data-section-view="page"], [data-section-view="auto"]) .section-row:is([aria-current="page"], [aria-selected="true"]) { background: var(--tone-crimson-soft); color: var(--tone-crimson-soft-ink); box-shadow: none; }
+    .section-shell:is([data-section-view="page"], [data-section-view="auto"]) .section-row:is([aria-current="page"], [aria-selected="true"]) :is(.section-row-title, .section-row-answer, .section-row-end, .section-row-glyph) { color: var(--tone-crimson-soft-ink); }
+
+    /* An automatic page yields to its list below this query, without waiting for JavaScript to hear the resize. */
+    .section-shell[data-section-view="auto"] > .section-pane { display: grid; }
+    .section-place[data-section-view="auto"] .section-lead-page { display: flex; }
+    .section-shell:is([data-section-view="page"], [data-section-view="auto"]) { grid-template-columns: var(--section-rail-w) minmax(0, 1fr); }
+    .section-shell:is([data-section-view="page"], [data-section-view="auto"]) > .section-rail {
+        display: block;
+        padding-inline: var(--section-rail-start) var(--section-rail-end);
+        scrollbar-width: none;
+    }
+    .section-shell:is([data-section-view="page"], [data-section-view="auto"]) > .section-rail::-webkit-scrollbar { display: none; }
+    .section-place:is([data-section-view="page"], [data-section-view="auto"]) .section-lead {
+        grid-template-columns: calc(var(--section-rail-w) - var(--section-rail-start) - var(--section-rail-end)) minmax(0, 1fr);
+        column-gap: calc(var(--section-rail-end) + var(--space-4));
+        margin-inline-start: calc(var(--section-rail-start) - var(--page-header-padding-x));
+    }
+    .section-place:is([data-section-view="page"], [data-section-view="auto"]) .section-lead-rail { display: flex; }
+    /* One band even while a drawer-width window holds two panes: the 44px places control and its gap take room
+       from the rail's lead, keeping the page's name over its cards. The section name remains for readers. */
+    html[data-layout="stack"] .section-place > .app-page-header { grid-template-areas: "leading lead lead"; }
+    html[data-layout="stack"] .section-place > .app-page-header > .app-page-title-block { display: contents; }
+    html[data-layout="stack"] .section-place > .app-page-header .app-page-title-row { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+    html[data-layout="stack"] .section-place > .app-page-header .app-page-lead { grid-area: lead; min-height: var(--touch-target-min); }
+    html[data-layout="stack"] .section-place:is([data-section-view="page"], [data-section-view="auto"]) .section-lead {
+        grid-template-columns: calc(var(--section-rail-w) - var(--section-rail-end) - var(--space-3) - 44px - var(--space-2)) minmax(0, 1fr);
+        margin-inline-start: 0;
+    }
+    .section-shell:is([data-section-view="page"], [data-section-view="auto"]) > .section-rail .section-list { gap: var(--space-4); }
+    .section-shell:is([data-section-view="page"], [data-section-view="auto"]) > .section-rail .section-group { gap: var(--space-1); }
+    .section-shell:is([data-section-view="page"], [data-section-view="auto"]) > .section-rail .section-group-title { padding-inline: var(--space-2); }
+    .section-shell:is([data-section-view="page"], [data-section-view="auto"]) > .section-rail .section-rows {
+        --card-pad: 0px;
+        gap: 2px;
+        padding: 0;
+        border-radius: 0;
+        background: none;
+        box-shadow: none;
+    }
+    /* A row is as tall with its answer as without it (the name's line, the answer's line, their 2px and the 5px
+       insets), so rows do not move as answers arrive. */
+    .section-shell:is([data-section-view="page"], [data-section-view="auto"]) .section-row {
+        column-gap: 0;
+        min-height: calc(var(--type-body) * var(--line-title) + 2px + var(--type-meta) * var(--line-meta) + 10px);
+        padding: 5px var(--space-2);
+        border-radius: var(--radius-inner);
+    }
+    .section-shell:is([data-section-view="page"], [data-section-view="auto"]) .section-row-glyph {
+        width: 18px;
+        height: 18px;
+        margin-inline-end: 10px;
+        border-radius: 0;
+        background: transparent;
+        color: var(--text-secondary);
+    }
+    .section-shell:is([data-section-view="page"], [data-section-view="auto"]) .section-row-glyph > svg { width: 18px; height: 18px; }
+    .section-shell:is([data-section-view="page"], [data-section-view="auto"]) .section-row:is([aria-current="page"], [aria-selected="true"], :hover) .section-row-glyph { color: inherit; }
+    .section-shell:is([data-section-view="page"], [data-section-view="auto"]) .section-row-title { overflow-wrap: normal; word-break: normal; }
+    .section-shell:is([data-section-view="page"], [data-section-view="auto"]) .section-row-answer { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    .section-shell:is([data-section-view="page"], [data-section-view="auto"]) .section-row-end { gap: var(--space-1); }
+    .section-shell:is([data-section-view="page"], [data-section-view="auto"]) .section-row[data-section-out] .section-row-end,
+    .section-shell:is([data-section-view="page"], [data-section-view="auto"]) .section-row-end:has(> .status-mark:not([hidden])) { margin-inline-start: var(--space-1); }
+    .section-shell:is([data-section-view="page"], [data-section-view="auto"]) .section-row:not([data-section-out]) .section-row-end > svg { display: none; }
+}
+
 /* The primary slot (DESIGN principle 4: the crimson is the one primary action of a place). The containers that have
    one — the page header's actions, a section's actions, an action row, a dialog's foot — paint their [data-primary]
    control crimson; a second [data-primary] in the same slot is neutral, so two crimsons in one place cannot be
    expressed. Any other crimson there is a page-level choice the review sees. */
 .ui-section-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-width: 0; }
-:is(.app-page-actions, .ui-section-actions, .ui-action-row, .marketplace-modal-actions, .ui-dialog-foot) > [data-primary] {
+:is(.app-page-actions, .ui-section-actions, .ui-action-row, .ui-modal-actions) > [data-primary] {
     background: var(--tone-crimson);
     color: var(--tone-crimson-ink);
     box-shadow: var(--elev-rest);
     --press: var(--press-solid);
 }
-:is(.app-page-actions, .ui-section-actions, .ui-action-row, .marketplace-modal-actions, .ui-dialog-foot) > [data-primary]:not(:disabled):hover {
+:is(.app-page-actions, .ui-section-actions, .ui-action-row, .ui-modal-actions) > [data-primary]:not(:disabled):hover {
     background: var(--tone-crimson-hover);
 }
-:is(.app-page-actions, .ui-section-actions, .ui-action-row, .marketplace-modal-actions, .ui-dialog-foot) > [data-primary] ~ [data-primary] {
+:is(.app-page-actions, .ui-section-actions, .ui-action-row, .ui-modal-actions) > [data-primary] ~ [data-primary] {
     background: var(--surface-capsule);
     color: var(--text-primary);
     --press: brightness(1.12);
 }
-:is(.app-page-actions, .ui-section-actions, .ui-action-row, .marketplace-modal-actions, .ui-dialog-foot) > [data-primary] ~ [data-primary]:not(:disabled):hover {
+:is(.app-page-actions, .ui-section-actions, .ui-action-row, .ui-modal-actions) > [data-primary] ~ [data-primary]:not(:disabled):hover {
     background: var(--surface-capsule-hover);
 }
 
@@ -1101,6 +1543,17 @@ details.ui-disclosure > :not(summary) { margin-top: var(--space-2); }
     line-height: var(--line-meta);
 }
 .ui-field-inline { flex-direction: row; align-items: center; flex-wrap: wrap; }
+.recipient-engine, .recipient-checker { min-inline-size: 0; overflow-wrap: anywhere; }
+/* A box or radio and its words: the words wrap beside the box, which sits on their first line (--checkbox-line). */
+label.ui-field-inline:has(> :is(input.ui-radio, input.ui-checkbox)) {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    column-gap: var(--checkbox-gap);
+    align-items: start;
+    overflow-wrap: anywhere;
+    --checkbox-line: 1lh;
+}
+label.ui-field-inline > :not(input) { grid-column: 2; }  /* placed only where the label is that grid */
 .ui-field-help { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .ui-control {
     box-sizing: border-box;
@@ -1127,7 +1580,7 @@ details.ui-disclosure > :not(summary) { margin-top: var(--space-2); }
 /* WebKit (the packaged desktop shell) computes `overflow: visible` on a native
    select, so a long selected option paints past the control and turns the page
    scroller into a horizontal one; the clip keeps it inside the control's box. */
-select.ui-control {
+select.ui-control, .ui-source-picker {
     -webkit-appearance: none;
     appearance: none;
     overflow: hidden;
@@ -1137,12 +1590,60 @@ select.ui-control {
     background-repeat: no-repeat;
     background-position: right var(--space-3) center;
 }
-textarea.ui-control { resize: vertical; }
-/* A read-only multiline value (renderSafeField's output): whole and wrapped in the field's box, selectable, in the value's
-   ink; only a very long one scrolls inside, and its focus reaches that by keyboard. */
-.ui-control-readonly {
+.ui-source-picker { text-align: start; white-space: nowrap; cursor: pointer; }
+.ui-source-field { position: relative; }
+select.ui-source-backing {
+    position: absolute;
+    inset-inline-start: 0;
+    top: 0;
+    width: 1px;
+    max-width: 1px;
+    height: 1px;
+    padding: 0;
+    border: 0;
+    clip-path: inset(50%);
+    /* The menu button stands in for it: no pointer, no tab stop, nothing to see (opacity says so to layout gates). */
+    opacity: 0;
+    pointer-events: none;
+}
+.ui-source-options { width: var(--ui-popup-anchor-width); padding: var(--space-1); }
+.ui-source-options [role="group"]::before {
     display: block;
+    content: attr(aria-label);
+    padding: var(--space-2) var(--space-3) var(--space-1);
+    color: var(--text-meta);
+    font-size: var(--type-meta);
+    font-weight: 600;
+}
+.ui-source-options [data-active] { outline: 2px solid var(--focus-accent-border); outline-offset: -2px; }
+.ui-source-options [aria-disabled="true"] { color: var(--text-disabled); cursor: default; }
+@media (pointer: coarse) {
+    .ui-source-options [role="option"] { min-height: 44px; align-content: center; }
+}
+textarea.ui-control { resize: vertical; }
+/* An empty multiline field has nothing to scroll sideways. WebKit lays a textarea's placeholder out zoom times as wide as
+   the field, so at an Interface size above 100 % (the window's page zoom) an empty field with a placeholder drew a
+   sideways bar under it. With words in it the placeholder is gone: a wrapping field wraps, a code field scrolls. */
+textarea[placeholder]:where(:placeholder-shown) { overflow-x: hidden; }
+/* A read-only multiline value (renderSafeField's output): the field's box keeps its border, fill and ring whole at every
+   scroll state; the value's own body inside is the scrollport the shared fade masks, so a waiting edge fades text only.
+   Selectable, in the value's ink; only a very long one scrolls, and its focus reaches that by keyboard. */
+.ui-control-readonly {
+    display: flex;
+    flex-direction: column;
     max-height: 18em;
+    overflow: hidden;
+    cursor: text;
+}
+.ui-readonly-body {
+    display: block;
+    min-height: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
     overflow-y: auto;
     overflow-wrap: anywhere;
     white-space: pre-wrap;
@@ -1150,17 +1651,103 @@ textarea.ui-control { resize: vertical; }
     user-select: text;
     cursor: text;
 }
-.ui-checkbox {
+/* The one standard ring, flush inside the body; where :has() exists it frames the whole field, on keyboard focus only.
+   The ring owns the focus, so the scrollport names its fade and keeps fading text at a waiting edge while focused —
+   the same inset-ring-plus-kept-fade as the reader's body, never a cleared mask. */
+.ui-readonly-body:focus-visible {
+    outline: 2px solid var(--focus-accent-border);
+    outline-offset: -2px;
+    --scroll-fade-focus-mask: var(--scroll-fade-y-image);
+}
+@supports selector(:has(*)) {
+    .ui-readonly-body:focus-visible { outline: none; }
+    .ui-control-readonly:has(> .ui-readonly-body:focus-visible) {
+        border-color: var(--focus-accent-border);
+        box-shadow: 0 0 0 3px var(--focus-accent-ring);
+    }
+}
+.ui-checkbox, .ui-radio {
     box-sizing: border-box;
-    width: 14px;
-    height: 14px;
-    min-width: 14px;
-    margin: 0;
+    -webkit-appearance: none;
+    appearance: none;
+    display: inline-block;
+    width: var(--checkbox-size);
+    height: var(--checkbox-size);
+    min-width: var(--checkbox-size);
+    margin: max(0px, calc((var(--checkbox-line) - var(--checkbox-size)) / 2)) 0 0;
     padding: 0;
     flex: 0 0 auto;
-    accent-color: var(--accent);
+    vertical-align: middle;
+    border: 1.5px solid var(--text-secondary);
+    border-radius: var(--checkbox-radius);
+    background: transparent center / 100% 100% no-repeat;
+    color: transparent;
+    font-size: 0;
+    cursor: pointer;
+    position: relative;
 }
-.ui-checkbox:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
+/* The mark: the crimson ink cut by a tick, shown when ticked; it never mirrors in a right-to-left interface. */
+.ui-checkbox::before {
+    content: "";
+    position: absolute;
+    inset: -1.5px;
+    visibility: hidden;
+    background: var(--tone-crimson-ink);
+    -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4.5 8.3 7 10.8l4.6-5.3' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / 100% 100% no-repeat;
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4.5 8.3 7 10.8l4.6-5.3' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / 100% 100% no-repeat;
+}
+.ui-radio { border-radius: 50%; }
+.ui-checkbox:is(:checked, [aria-checked="true"], .is-checked), [aria-checked="true"] > .ui-checkbox {
+    border-color: var(--accent);
+    background-color: var(--accent);
+}
+:is(.ui-checkbox:is(:checked, [aria-checked="true"], .is-checked), [aria-checked="true"] > .ui-checkbox):not(:indeterminate)::before {
+    visibility: visible;
+}
+/* On a dark voice's own material the accent fill alone is too close to it: a ticked box keeps the voice's ink edge
+   (with the app's own palette only; forced colours have their own recipe below). */
+@media (forced-colors: none) {
+    :root:not([data-theme="light"]) :is(.chat-bubble.assistant, .chat-live-card, .settings-voice)
+        :is(.ui-checkbox:is(:checked, [aria-checked="true"], .is-checked), [aria-checked="true"] > .ui-checkbox) {
+        border-color: var(--text-primary);
+    }
+}
+.ui-checkbox:is(:indeterminate, [aria-checked="mixed"]) {
+    border-color: var(--accent);
+    background-color: var(--accent);
+    background-image: linear-gradient(var(--tone-crimson-ink), var(--tone-crimson-ink));
+    background-size: 50% 2px;
+}
+.ui-radio:checked { border-color: var(--accent); background-image: radial-gradient(var(--accent) 0 34%, transparent 40%); }
+:is(.ui-checkbox, .ui-radio):disabled { opacity: var(--control-disabled-opacity); cursor: not-allowed; }
+:is(.ui-checkbox, .ui-radio):focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
+/* Under a finger the glyph keeps its size and the target is allocated, never borrowed from a neighbour: a label
+   holding a box or radio is the touch minimum tall (the whole label is the input's), and a box that is a control on
+   its own (a share part's button) keeps the touch minimum around it as margin its reach fills. */
+@media (pointer: coarse) {
+    label:has(> :is(input.ui-checkbox, input.ui-radio)) { min-height: var(--touch-target-min); align-content: center; }
+    button.ui-checkbox { margin: calc((var(--touch-target-min) - var(--checkbox-size)) / 2); }
+    button.ui-checkbox::after {
+        content: "";
+        position: absolute;
+        inset: calc((var(--checkbox-size) - var(--touch-target-min)) / 2 - 1.5px);  /* from inside the 1.5px edge */
+    }
+}
+/* Forced colours: an input is the system's own box; a drawn mark that is not an input (a share part's, a task's) is
+   painted in the system's colours, its edge in the text colour, a ticked one filled with the highlight and its tick
+   in the highlight's text, so both states show on any palette. */
+@media (forced-colors: active) {
+    input:is(.ui-checkbox, .ui-radio) { -webkit-appearance: auto; appearance: auto; }
+    input.ui-checkbox::before { content: none; }
+    .ui-checkbox:not(input) { forced-color-adjust: none; border-color: CanvasText; background-color: Canvas; }
+    .ui-checkbox:not(input):is([aria-checked="true"], [aria-checked="mixed"], .is-checked),
+    [aria-checked="true"] > .ui-checkbox:not(input) {
+        border-color: Highlight;
+        background-color: Highlight;
+    }
+    .ui-checkbox:not(input)[aria-checked="mixed"] { background-image: linear-gradient(HighlightText, HighlightText); }
+    .ui-checkbox:not(input)::before { background: HighlightText; }
+}
 /* The switch: a label holding a checkbox with role="switch" and aria-checked, then its track and thumb, for a change
    that acts at once (a .ui-checkbox belongs to a form with its own Save). Green when on. One that cannot be used now
    (disabled, or .is-locked) loses its colour, never its size; one whose write is in flight is disabled with
@@ -1195,7 +1782,7 @@ textarea.ui-control { resize: vertical; }
     border-radius: 50%;
     background: var(--switch-thumb);
     box-shadow: var(--elev-rest);
-    transition: transform 140ms ease;
+    transition: transform var(--motion-fade) var(--ease-sheet);  /* the system's curve; its fade time, the nearest token to a short travel */
 }
 .ui-switch input:checked + .ui-switch-track { background: var(--green); }
 .ui-switch input:checked + .ui-switch-track .ui-switch-thumb { transform: translateX(18px); }
@@ -1214,13 +1801,19 @@ textarea.ui-control { resize: vertical; }
     .ui-control { font-size: var(--type-section); }
 }
 @media (prefers-reduced-motion: reduce) {
-    .btn, .ui-control { transition: none; }
+    .btn, .ui-control, .ui-switch-thumb { transition: none; }
 }
 
 /* Measured popup placement and its floating material are shared; menu/listbox interaction stays separate. The paint
    belongs to the popup itself, so a menu, a dialog and a listbox are one backed sheet on
    the float shadow: a role below chooses layout, never paint. The screen's top inset (--inset-top, Telegram's band in
    fullscreen) is never a popup's: registered as a length, so bindPopoverPosition (ui_interactions.js) reads it resolved. */
+/* The line a box sits on, resolved where its words are (a label, a task's item) so the box can read it. */
+@property --checkbox-line {
+    syntax: '<length>';
+    inherits: true;
+    initial-value: 0px;
+}
 @property --ui-popup-inset-top {
     syntax: '<length>';
     inherits: false;
@@ -1247,6 +1840,21 @@ textarea.ui-control { resize: vertical; }
     box-shadow: var(--elev-float);
     -webkit-backdrop-filter: var(--glass);
     backdrop-filter: var(--glass);
+}
+/* Only the content scrolls and fades; the material, corners and shadow belong to its shell. Whatever its role, a shell
+   holding the body stacks it in one column and clips, so the body gets what the shell's bounded height leaves; a hidden
+   or closed popup stays hidden (below). A shell with its rows directly in it (a page with this sheet and no host
+   script, the author kit's) scrolls them itself. The body, a menu's too, is one grid column, which keeps its rows inside
+   its own scrollbar: WebKit runs a block or flex body's rows under it when the shell's width is capped. */
+.ui-popup:has(> .ui-popup-body) { display: flex; flex-direction: column; overflow: hidden; }
+.ui-popup-body {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
 }
 .ui-model-chooser { display: block; min-width: 0; }
 .ui-model-chooser > .ui-control { width: 100%; }
@@ -1335,6 +1943,74 @@ textarea.ui-control { resize: vertical; }
     .ui-popup:not([hidden]) { animation: none; }
 }
 
+/* ---- The shared dialog (confirm_dialog.js and every dialog drawn on these classes) ---------------------------------
+   One veil and one box. The backdrop is the theme's --scrim over the whole window (U020), and it scrolls a dialog
+   taller than the window. The box stands in the window's middle, clear of the bars (U024), on the popups' backed
+   material and the float shadow, so no words bleed through (DESIGN principle 2); one taller than the window starts at
+   its top and scrolls (the auto margins centre only while there is room). While a phone's keyboard is up the window
+   keeps its height under it, so a dialog stands at the top instead, its foot above the keyboard (M12). Inside: a head
+   (a long title wraps; Close never leaves the dialog), the body that scrolls, and the foot, whose [data-primary] is the
+   dialog's one primary action (the primary slot above). A dialog's own class sets its width and what its body holds;
+   the veil, the box and its material are this part's. */
+.ui-modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 90;
+    display: flex;
+    justify-content: center;
+    align-items: flex-start;
+    overflow-y: auto;
+    padding: calc(4vh + var(--inset-top)) 16px 4vh;
+    background: var(--scrim);
+}
+.ui-modal {
+    width: 100%;
+    max-width: 900px;
+    max-height: calc(var(--vvh) - 8vh - var(--inset-top));
+    min-height: 0;
+    margin-block: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 16px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-object);
+    background: var(--popup-float);
+    box-shadow: var(--elev-float);
+    -webkit-backdrop-filter: var(--glass);
+    backdrop-filter: var(--glass);
+}
+body.keyboard-open .ui-modal { margin-block: 0 auto; }
+.ui-modal-head {
+    display: flex;
+    flex-shrink: 0;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+}
+.ui-modal-head > h3 { min-width: 0; overflow-wrap: anywhere; }
+.ui-modal-head > button { flex: 0 0 auto; }
+.ui-modal-body {
+    min-height: 0;
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    overflow-y: auto;
+}
+.ui-modal-body > * { flex-shrink: 0; }
+.ui-modal-actions {
+    display: flex;
+    flex-shrink: 0;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 8px;
+}
+/* Hidden or closed, the dialog takes no room and catches no press, in an author frame too, which loads this sheet
+   alone (the product's own sheet hides [hidden] for every element). */
+.ui-modal-backdrop[hidden], .ui-modal[hidden], .ui-modal-head[hidden], .ui-modal-body[hidden],
+.ui-modal-actions[hidden], dialog.ui-modal:not([open]) { display: none; }
+
 /* ---- The one hint (DESIGN "Hints", ui_hint.js) ---------------------------------------------------------------------
    What a control says about itself, on the popups' floating material: it stands above its control and over the page,
    out of the flow, so showing it, changing its words or hiding it moves nothing. A line of meaning in the meta ink (the
@@ -1347,7 +2023,7 @@ textarea.ui-control { resize: vertical; }
     box-sizing: border-box;
     width: max-content;
     max-width: min(28rem, calc(100vw - 4 * var(--space-2)));
-    max-width: min(28rem, 100cqi);
+    max-width: min(28rem, 100cqi, var(--ui-hint-span, 28rem));  /* --ui-hint-span: a boundary's room (ui_hint.js) */
     max-height: var(--ui-hint-room, none);
     padding: var(--space-2) var(--space-3);
     border: 1px solid transparent;
@@ -1367,7 +2043,10 @@ textarea.ui-control { resize: vertical; }
 }
 .ui-hint[hidden], .ui-hint [hidden] { display: none; }
 .ui-hint[data-side="below"] { bottom: auto; top: calc(100% + var(--space-2)); }
-.ui-hint[data-cramped="true"] { overflow-y: auto; overscroll-behavior: contain; }
+/* Only the words scroll and fade; the material, the frame and the shadow belong to the shell (ui_hint.js). */
+.ui-hint-body { display: block; }
+.ui-hint[data-cramped="true"] { display: flex; flex-direction: column; }
+.ui-hint[data-cramped="true"] > .ui-hint-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 .ui-hint-line, .ui-hint-rule { margin: 0; }
 .ui-hint-word { margin-inline-end: var(--space-2); color: var(--text-primary); font-weight: 600; }
 .ui-hint-rule, .ui-hint-fact { margin-top: 2px; }
@@ -1385,6 +2064,11 @@ textarea.ui-control { resize: vertical; }
 }
 .ui-hint-action:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; border-radius: var(--radius-inner); }
 .ui-hint:not([hidden]) { animation: ui-hint-in var(--motion-fade) var(--ease-sheet); }
+/* A button that says why it is held: its host places the hint; held (aria-disabled), it still takes the mouse, the
+   finger and the keyboard that show the hint, and reads as unavailable like a disabled button. */
+.ui-hint-host { position: relative; display: inline-flex; }
+.ui-hint-host > .btn[aria-disabled="true"] { cursor: not-allowed; opacity: var(--control-disabled-opacity); box-shadow: none; filter: none; }
+.ui-hint-host > .btn-default[aria-disabled="true"]:hover { background: var(--surface-capsule); }
 @keyframes ui-hint-in { from { opacity: 0; transform: translateY(3px); } }
 @media (prefers-reduced-motion: reduce) {
     .ui-hint:not([hidden]) { animation: none; }
@@ -1520,3 +2204,7 @@ textarea.ui-control { resize: vertical; }
 @media (prefers-reduced-motion: reduce) {
     .status-mark[data-shape="moving"] > i { animation: none; }
 }
+/* Fluent glyphs (page_icons.js fillIcon) are filled 20x20 geometry: a selector that strokes the hand-drawn Lucide
+   svgs must never outline them, so they stay filled with the text colour and unstroked wherever they sit. */
+svg[data-glyph="fluent"],
+svg[data-glyph="fluent"] path { fill: currentColor; stroke: none; }

@@ -145,7 +145,10 @@ def record_process(
     """Append a custody record for an already-spawned process.
 
     A launch with its own ``scope_marker`` (a service) also records it and the leader's census
-    birth (``scope_birth``): the identity its owned stop ends by, wherever the leader went."""
+    birth (``scope_birth``): the identity its owned stop ends by, wherever the leader went. A kept
+    launch (``launch_custody._kept_row``) also records its leader's validated kernel birth
+    (``kernel_birth``, ``""`` when unreadable: unknown), the one identity a later worker kill or
+    Panic proves it by (``launch_custody._kept_leaders``)."""
     if scope not in _VALID_SCOPES:
         raise ValueError(f"process custody scope must be one of {_VALID_SCOPES}, got {scope!r}")
     from ouroboros.install_identity import require_owned_root
@@ -169,12 +172,23 @@ def record_process(
         from ouroboros.process_census import birth_text
 
         entry.update(scope_marker=str(scope_marker), scope_birth=birth_text(pid))
+    from ouroboros.launch_custody import _kept_row
+
+    if _kept_row(entry):
+        from ouroboros.process_identity import process_kernel_birth
+
+        entry["kernel_birth"] = process_kernel_birth(pid) or ""
     if not append_jsonl(ledger_path(drive_root), entry):
         raise OSError("process custody record could not be written")
     from ouroboros.owned_shutdown import record_ledgered_process
 
-    # The ledger stays the reaper's custody; the installation's ownership set names the row too.
+    # The ledger stays the reaper's custody; the installation's ownership set names the row too. A kept launch
+    # outlives its worker, and only the set hands it to the stops that end it then: unnamed there, it is no kept
+    # service (``spawn_supervised`` ends it with its own handle before anything is promised).
     if not record_ledgered_process(drive_root, entry):
+        if _kept_row(entry):
+            raise OSError("this kept service could not enter the installation's ownership set, so nothing would "
+                          "stop it once its worker exits")
         log.warning("process %s (%s) is ledgered but not in the ownership set", pid, purpose)
     return entry
 
@@ -239,9 +253,12 @@ def spawn_supervised(
             proc.wait(timeout=5)
         except Exception:
             pass
-        if proc.poll() is not None:
+        ended = proc.poll() is not None
+        if ended:
             confirmed()
-        raise RuntimeError("spawned process could not enter durable custody") from exc
+        # The caller's report names why and whether its own handle ended the process.
+        raise RuntimeError(f"spawned process could not enter durable custody: {exc}"
+                           + ("" if ended else "; its end is not confirmed")) from exc
     confirmed()
     return proc
 
@@ -395,13 +412,19 @@ def record_not_ours(drive_root: Any, entry: Dict[str, Any], evidence: Dict[str, 
     }, lock_timeout_sec=lock_timeout_sec)
 
 
+# Rows a measured launch stop may end by their own marker: services and a memory-gated foreground command.
+# Deliberately not the retention set of ``launch_custody._KEPT_PURPOSES``: a foreground command's row is
+# its own record's, retired with the command.
+_LAUNCH_PURPOSES = ("service:", "workspace_service:", "foreground_command:")
+
+
 def _service_group_survives_leader(entry: Dict[str, Any]) -> bool:
     """Keep dead/unknown-leader evidence; a measured foreign leader refutes the group."""
     purpose = str(entry.get("purpose") or "")
     scope = str(entry.get("scope") or "")
     pgid = int(entry.get("pgid") or 0)
     return bool(
-        (purpose.startswith(("service:", "workspace_service:")) or purpose == "maintenance")
+        (purpose.startswith(_LAUNCH_PURPOSES) or purpose == "maintenance")
         and scope in {"task", "session"}
         and pgid > 0
         and not (pgid == int(entry.get("pid") or 0) and measured_identity_mismatch(entry))
@@ -713,14 +736,23 @@ def start_parent_lifeline(*, poll_sec: float = 5.0, label: str = "", stop_socket
 
 
 def live_kept_service_pids(drive_root: pathlib.Path) -> "set[int]":
-    """PIDs of still-alive, deliberately-kept (session-scope) services.
+    """PIDs of still-alive, deliberately-kept (session-scope) services a worker kill spares.
 
-    Used by the cancel/hard-timeout worker kill to spare ``service_teardown=keep``
-    services that are direct children of the worker: tree-killing the worker
-    would otherwise destroy services a verifier still needs, even though the
-    keep contract says they outlive the task. Only live, fingerprint-matching
-    session-scoped service entries are returned.
+    Used by the cancel/hard-timeout and idle-retirement worker kills to spare
+    ``keep_alive`` / ``service_teardown=keep`` services that are children of the
+    worker: tree-killing the worker would otherwise destroy services a verifier or
+    the owner still needs, even though the keep contract says they outlive the task.
+    This drive's own ledger keeps its rule (``_ledger_kept_pids``); a kept launch the
+    ownership set names that this rule leaves out (a forked task's) is spared by its
+    leader's recorded kernel birth (``launch_custody.kept_service_spare``). Never stop authority.
     """
+    from ouroboros.launch_custody import kept_service_spare
+
+    return kept_service_spare(drive_root).pids
+
+
+def _ledger_kept_pids(drive_root: pathlib.Path) -> "set[int]":
+    """The live, fingerprint-matching session-scoped service rows of ``drive_root``'s own ledger."""
     pids: set[int] = set()
     try:
         for entry in _read_ledger(pathlib.Path(drive_root)):
@@ -807,7 +839,7 @@ def _owned_service_row(entry: Dict[str, Any]) -> bool:
     leader's own signal authority (``process_scope._unmeasured_leaders``), never its marker's reach."""
     from ouroboros.process_census import is_launch_marker
 
-    return (not IS_WINDOWS and str(entry.get("purpose") or "").startswith(("service:", "workspace_service:"))
+    return (not IS_WINDOWS and str(entry.get("purpose") or "").startswith(_LAUNCH_PURPOSES)
             and is_launch_marker(str(entry.get("scope_marker") or "")))
 
 
@@ -866,7 +898,7 @@ def end_service_rows(drive_root: Any, entries: List[Dict[str, Any]], *, retained
 
 def _launch_row_of(entry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """The launch row an ownership-set stop target names: its ledger row, or the row of a local executor record's marker."""
-    if entry.get("kind") == "service":
+    if entry.get("kind") in ("service", "foreground"):
         from ouroboros import workspace_executor as executor
 
         path = pathlib.Path(entry["record_path"])
@@ -875,6 +907,38 @@ def _launch_row_of(entry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                 and executor._valid_process_record(path, record, check_identity=False) else None)
     row = entry.get("ledger_entry")
     return row if entry.get("kind") == "supervised" and isinstance(row, dict) and _owned_service_row(row) else None
+
+
+def record_launch_purpose(record: Dict[str, Any]) -> str:
+    """The ledger purpose of a durable executor record's launch row: a service keeps ``workspace_service:``, a
+    memory-gated foreground command ``foreground_command:`` (``_LAUNCH_PURPOSES``)."""
+    kind = "foreground_command" if record.get("record_type") == "foreground" else "workspace_service"
+    return f"{kind}:{record.get('name') or record.get('id')}"
+
+
+def record_birth_matches(record: Dict[str, Any]) -> bool:
+    """A launch record's leader is still the process it recorded: pid and birth (``canonical_birth`` on both sides).
+    Service records and memory-gated command records alike: the command was registered as its gate shim and has
+    exec'd its argv since, so its command hash no longer names it; a birth survives an exec and is not reused."""
+    from ouroboros.process_census import birth_text, canonical_birth
+
+    return canonical_birth(birth_text(int(record.get("host_pid") or 0))) == canonical_birth(record.get("host_birth"))
+
+
+def settle_foreground_records(drive_root: Any, *, wait: bool) -> List[Dict[str, Any]]:
+    """Kill the durable foreground records (``workspace_executor.kill_all_foreground``). A memory-gated command's
+    record keeps its launch identity (marker + birth): one measured pass ends everything that marker reaches, the
+    leaf's members even after the leader died, like a service's. Panic's no-census settle (``wait=False``) keeps
+    the identity-checked kill."""
+    from ouroboros import workspace_executor as executor
+    from ouroboros.process_scope import end_held_processes
+
+    records = executor._owned_process_records(drive_root, "foreground", launches=wait)
+    marked = [(path, record) for path, record in records if wait and executor._recorded_launch(record)]
+    together = end_held_processes([], others=executor._record_targets(marked), others_spared=spared_daemon_roots(drive_root),
+                                  graceful=False) if marked else {}
+    return [executor._settle_durable_record(path, record, wait=wait, ended=together.get(str(path)))
+            for path, record in records]
 
 
 def launch_stop_pass(root: Any, entries: List[Dict[str, Any]], retained: Any) -> Optional[Dict[str, Any]]:
@@ -1207,7 +1271,7 @@ def quiesce_custodied_services(
     blockers: List[str] = []
     for entry in entries:
         purpose = str(entry.get("purpose") or "")
-        is_service = purpose.startswith(("service:", "workspace_service:")) or purpose == "maintenance"
+        is_service = purpose.startswith(_LAUNCH_PURPOSES) or purpose == "maintenance"
         in_scope = is_service and str(entry.get("scope") or "") in {"task", "session"}
         if in_scope and _owned_service_row(entry):
             targets.append(entry)  # whatever its leader pid names now: its own reach is read below

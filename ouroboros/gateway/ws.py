@@ -6,21 +6,38 @@ import asyncio
 import collections
 import functools
 import inspect
+import itertools
 import json
 import logging
 import pathlib
+import re
 import threading
+import time
 from typing import Any
 
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from ouroboros import chat_uploads
+from ouroboros.asgi_beat import ASGI_BEAT
 from ouroboros.config import DATA_DIR
 from ouroboros.gateway._helpers import run_sync_to_completion, settle_to_completion
 from ouroboros.gateway.completion_gist import short_gist_frame
-from ouroboros.utils import utc_now_iso
+from ouroboros.process_logging import RecordHandoff
+from ouroboros.utils import json_dumps_utf8, utc_now_iso
 
 log = logging.getLogger(__name__)
+# The socket lifecycle lines this module logs on the ASGI loop (connect, disconnect, send failure, receive
+# errors) leave it through ONE ordered, bounded handoff: a slow log sink never holds a heartbeat, a receive
+# or Panic. Lines keep their creation time; an ordinary exit waits for them inside the stop's deadline,
+# a kill or Panic loses the few the writer has not reached.
+_LIFECYCLE_LOG = RecordHandoff("ws-lifecycle-log")
+
+# The close code of the browser's silence watchdog (``web/modules/ws.js``): an application code
+# (RFC 6455 4000-4999) whose reason carries only the fields below, each a bounded integer.
+WATCHDOG_CLOSE_CODE = 4408
+_WATCHDOG_REASON_FIELDS = {"silent_ms": re.compile(r"[0-9]{1,10}"), "tick_gap_ms": re.compile(r"[0-9]{1,10}"),
+                           "hidden": re.compile(r"[01]")}
+_SERIALS = itertools.count(1)
 
 
 class _Connection:
@@ -32,23 +49,44 @@ class _Connection:
     leaves the registry; its receive loop ends on its own) and its diagnostic row is written
     off the loop. Replies to the socket's own frames (notices, ``panic_accepted``) are sent by
     its receive loop directly, as before.
+
+    For its one disconnect line (``_close_facts``) it keeps, in memory only: an ephemeral
+    ``serial`` (this process's count), when it opened, when its writer last completed a send and
+    of which kind (``heartbeat`` or ``other``), since when a send is being awaited, the largest
+    ASGI loop lateness it lived through (``note_loop_lateness``) and a ``cause`` only the server
+    knows (its own close, a write error: the first one named stays).
     """
 
-    __slots__ = ("ws", "outbox", "writer")
+    __slots__ = ("ws", "outbox", "writer", "profile_scope", "serial", "opened", "sent", "sent_kind", "sending",
+                 "beat_late_max", "cause")
 
-    def __init__(self, ws: Any) -> None:
+    def __init__(self, ws: Any, profile_scope: str = "") -> None:
         self.ws = ws
         self.outbox: asyncio.Queue = asyncio.Queue()
         self.writer = asyncio.get_running_loop().create_task(self._write(), name="ws-writer")
+        # The serving generation's ONE frozen data-profile scope (ServedUI.apply at admission,
+        # via ServedUI.serving_profile_scope); "" when no generation was applied. Live chat
+        # admission compares a frame's claim against it (#3294).
+        self.profile_scope = profile_scope
+        self.serial, self.opened = next(_SERIALS), time.monotonic()
+        self.sent: float | None = None
+        self.sent_kind = ""
+        self.sending: float | None = None
+        self.beat_late_max = 0.0
+        self.cause = ""
 
     async def _write(self) -> None:
         while True:
             data, msg_type = await self.outbox.get()
+            self.sending = time.monotonic()
             try:
                 await self.ws.send_text(data)
             except Exception as exc:
+                self.sending = None
                 _retire(self, msg_type, exc)
                 return
+            self.sent, self.sending = time.monotonic(), None
+            self.sent_kind = "heartbeat" if msg_type == "heartbeat" else "other"
 
 
 _ws_clients: list[_Connection] = []
@@ -125,28 +163,77 @@ def _accept_with_attachments(bridge: Any, payload: str, send_kwargs: dict, attac
     bridge.ui_send(payload, **send_kwargs)
 
 
+class _RoomWordLapsed(RuntimeError):
+    """The core no longer confirms the room a Send again stood on: nothing of it was saved or handed over. Its notice
+    names it by ``reason_code`` (the typed fact a page acts on, never the notice's words)."""
+
+    reason_code = "ordinary_room_unconfirmed"
+
+
+def _accept_on_room_word(accept, chat_id: int, named: Any, claimed: str, serving: str) -> None:
+    """Accept a Send again of a copy the page showed on the core's word that this room is one of its profile's
+    ordinary rooms (``ChatInbound.ordinary_room``) only while that word still holds.
+
+    It runs in the ordered acceptance, off the loop, before anything is measured, saved or handed over: the frame names
+    this room, its page's ``profile_scope`` is this connection's own proven one, and ``room_archive.ordinary_room``
+    still counts the room in the data root the canonical writer uses (``message_bus.DATA_DIR``). Otherwise
+    ``_RoomWordLapsed`` answers the sender and nothing is written. Only such a frame comes here, ordinary frames never
+    do. Panic and commands never wait for it; the chat frames after it on the same socket settle behind it in their
+    order, as behind any acceptance.
+    """
+    from ouroboros.room_archive import ordinary_room
+    from supervisor import message_bus
+
+    root = message_bus.DATA_DIR
+    if not (serving and claimed == serving and type(named) is int and named == chat_id
+            and root is not None and ordinary_room(root, chat_id)):
+        raise _RoomWordLapsed(f"room {chat_id} is not confirmed as one of this profile's ordinary rooms")
+    accept()
+
+
 def has_ws_clients() -> bool:
     with _ws_lock:
         return bool(_ws_clients)
 
 
-async def close_all_ws(*, code: int = 1012, reason: str = "Server restarting") -> None:
-    """Close every connected browser websocket best-effort."""
+def note_loop_lateness(late_sec: float) -> None:
+    """On the loop, at every heartbeat (``server_runtime.ws_heartbeat_loop``): each open connection keeps the
+    largest ASGI loop lateness it lived through, so a gap survives until its disconnect line reports it."""
     with _ws_lock:
-        clients = [connection.ws for connection in _ws_clients]
-    for ws in clients:
+        connections = list(_ws_clients)
+    for connection in connections:
+        connection.beat_late_max = max(connection.beat_late_max, late_sec)
+
+
+async def close_all_ws(*, code: int = 1012, reason: str = "Server restarting") -> None:
+    """Close every connected browser websocket best-effort; each disconnect line names the server's close."""
+    with _ws_lock:
+        connections = list(_ws_clients)
+    for connection in connections:
+        connection.cause = f"server_close:{code}"
         try:
-            await ws.close(code=code, reason=reason)
+            await connection.ws.close(code=code, reason=reason)
         except Exception:
             pass
 
 
-def _register(ws: Any) -> _Connection:
-    """Open the socket's writer (on the loop) and list the connection for broadcasts."""
-    connection = _Connection(ws)
+def _register(ws: Any, profile_scope: str = "") -> _Connection:
+    """Queue the connection's own scope before listing it for broadcasts, without awaiting a send."""
+    connection = _Connection(ws, profile_scope)
+    if profile_scope:
+        frame = json.dumps({"type": "connection_profile", "profile_scope": profile_scope})
+        connection.outbox.put_nowait((frame, "connection_profile"))
     with _ws_lock:
         _ws_clients.append(connection)
     return connection
+
+
+def _profile_scope_mismatch(serving_scope: str, claimed: str) -> bool:
+    """True only on POSITIVE proof that a frame's page belongs to another data profile: the serving
+    connection's scope and the frame's claim are both proven (non-empty) and differ. An unproven
+    serving connection, or a frame that carries no claim (a legacy page), is no proof and admits;
+    Panic and the product controls never pass through this check at all (#3294)."""
+    return bool(serving_scope) and bool(claimed) and claimed != serving_scope
 
 
 def _unregister(connection: _Connection) -> int:
@@ -163,18 +250,25 @@ def _retire(connection: _Connection, msg_type: str, exc: BaseException) -> None:
 
     The ``broadcast_partial_failure`` row keeps its shape (one dead client per failed writer);
     it used to be appended synchronously inside the broadcast, a file lock and a write on the
-    event loop. The default executor takes it now; a full executor only delays the row."""
-    log.info("WebSocket send failed for msg type=%s; dropping client (%s)", msg_type, type(exc).__name__)
+    event loop. The default executor takes it now; a full executor only delays the row. The
+    connection's disconnect line, written when its receive loop ends, names the write error, unless
+    the server's own close was named first (a send failing after it does not replace it). The dead
+    client leaves the registry before its line is logged, so the line's count is the new one."""
+    if not connection.cause:
+        connection.cause = f"write_error:{type(exc).__name__[:64]}"
     with _ws_lock:
         total_clients = len(_ws_clients)
         if connection in _ws_clients:
             _ws_clients.remove(connection)
+        remaining = len(_ws_clients)
+    _LIFECYCLE_LOG.log(log, logging.INFO, "WebSocket send failed for msg type=%s; dropped client %d (%s) (total: %d)",
+                       msg_type, connection.serial, type(exc).__name__, remaining)
     row = {"ts": utc_now_iso(), "type": "broadcast_partial_failure", "msg_type": msg_type,
            "dead_clients": 1, "total_clients": total_clients}
     try:
         asyncio.get_running_loop().run_in_executor(None, _record_failure, pathlib.Path(DATA_DIR), row)
     except Exception:
-        log.debug("Failed to hand off broadcast_partial_failure", exc_info=True)
+        _LIFECYCLE_LOG.log(log, logging.DEBUG, "Failed to hand off broadcast_partial_failure", exc_info=True)
 
 
 def _record_failure(data_dir: pathlib.Path, row: dict) -> None:
@@ -187,7 +281,7 @@ def _record_failure(data_dir: pathlib.Path, row: dict) -> None:
 
 
 def _encode(msg: dict) -> str:
-    return json.dumps(short_gist_frame(msg), ensure_ascii=False, default=str)
+    return json_dumps_utf8(short_gist_frame(msg), ensure_ascii=False, default=str)
 
 
 def _queue_frame(msg: dict) -> bool:
@@ -246,6 +340,11 @@ def broadcast_ws_sync(msg: dict) -> bool:
             _flush_scheduled = False
         return False
     return True
+
+
+def notify_extension_health_changed() -> None:
+    """Ask Skills to reread server health or a newly unconfirmed companion stop."""
+    broadcast_ws_sync({"type": "extension_health_changed"})
 
 
 async def _dispatch_extension_message(
@@ -377,16 +476,18 @@ async def _dispatch_extension_message(
     return True
 
 
-def _initialization_notice(client_message_id: str = "", chat_id: int = 1, *, reason: str = "") -> str:
+def _initialization_notice(client_message_id: str = "", chat_id: int = 1, *, reason: str = "",
+                           reason_code: str = "") -> str:
     """The refusal of this socket's frame; it names that frame so only its Sending settles.
-    ``reason`` says in plain words why the message was not saved (no bridge yet: the store is
-    still migrating, or the start failed); a refused acceptance keeps the generic sentence."""
+    ``reason`` says why the frame was not accepted, without exposing internal errors; ``reason_code``, given only for
+    a refusal a page must tell apart (``_RoomWordLapsed``, ``message_ingress.ModelChoiceChanged``), is that typed cause."""
     return json.dumps({
         "type": "chat", "chat_id": chat_id,
         "role": "system", "system_type": "initialization_notice",
         "content": reason or "⚠️ System is still initializing. Please wait a moment and try again.",
         "ts": utc_now_iso(),
         **({"client_message_id": client_message_id} if client_message_id else {}),
+        **({"reason_code": reason_code} if reason_code else {}),
     })
 
 
@@ -414,26 +515,85 @@ async def _accept_chat_after(websocket: WebSocket, previous: asyncio.Task | None
     try:
         await run_sync_to_completion(accept)
     except Exception as exc:
+        from ouroboros.chat_references import ReplyExcerptNotAuthored, ReplyExcerptUnavailable
         from ouroboros.store import StoreBusy
+        from supervisor.message_ingress import ClientMessageIdConflict, ModelChoiceChanged
 
         busy = isinstance(exc, StoreBusy) or isinstance(exc.__cause__, StoreBusy)
         reason = "⚠️ Your message was not saved: the dialogue store is busy. Please send it again." if busy else ""
+        code = ""
+        if isinstance(exc, ReplyExcerptUnavailable):
+            reason = "The quoted message is unavailable. Retry or clear the quote."
+        elif isinstance(exc, ReplyExcerptNotAuthored):
+            reason = "This message has no text you can quote. Clear the quote or select another passage."
+        elif isinstance(exc, ClientMessageIdConflict):
+            reason = "This send already belongs to a different message. Send these words as a new message."
+        elif isinstance(exc, ModelChoiceChanged):
+            reason, code = str(exc), exc.reason_code
+        elif isinstance(exc, _RoomWordLapsed):
+            reason = ("⚠️ Your message was not saved: Ouroboros could not confirm this room just now. "
+                      "This tab keeps it.")
+            code = exc.reason_code
         try:
-            await websocket.send_text(_initialization_notice(client_message_id, chat_id, reason=reason))
+            await websocket.send_text(_initialization_notice(client_message_id, chat_id, reason=reason,
+                                                             reason_code=code))
         except Exception:
-            log.debug("WebSocket closed before its chat failure notice", exc_info=True)
+            _LIFECYCLE_LOG.log(log, logging.DEBUG, "WebSocket closed before its chat failure notice", exc_info=True)
+
+
+def watchdog_reason_fields(reason: Any) -> list[str]:
+    """The fields the browser's watchdog puts in its close reason (``silent_ms=<n> tick_gap_ms=<n> hidden=<0|1>``),
+    parsed strictly: only those keys, each once, with a bounded integer (``hidden``: 0 or 1). Anything else in the
+    reason is dropped, never echoed; the reason itself is at most 123 bytes (RFC 6455)."""
+    fields: dict[str, str] = {}
+    for token in str(reason or "").split():
+        key, sep, value = token.partition("=")
+        pattern = _WATCHDOG_REASON_FIELDS.get(key)
+        if sep and pattern is not None and key not in fields and pattern.fullmatch(value):
+            fields[key] = value
+    return [f"{key}={fields[key]}" for key in _WATCHDOG_REASON_FIELDS if key in fields]
+
+
+def _close_facts(connection: _Connection, code: int | None, reason: Any) -> str:
+    """One disconnect's facts, in a bounded line: the ASGI close code as received (no code at all is ``unknown``;
+    1005 and 1006 stay what they are, never read as an initiator), the watchdog's own fields when the code is
+    ours, and what the connection kept: age, last completed send and its kind, the age of a send still awaited,
+    the outbox depth, the largest loop lateness it lived through (a beat overdue right now included) and a cause
+    only the server knows."""
+    now = time.monotonic()
+    facts = [f"conn={connection.serial}", f"code={'unknown' if code is None else code}"]
+    if code == WATCHDOG_CLOSE_CODE:
+        facts += watchdog_reason_fields(reason)
+    facts += [f"age={now - connection.opened:.1f}s",
+              f"last_send={connection.sent_kind}:{now - connection.sent:.1f}s" if connection.sent is not None
+              else "last_send=none",
+              f"in_flight={now - connection.sending:.1f}s" if connection.sending is not None else "in_flight=none",
+              f"outbox={connection.outbox.qsize()}",
+              f"beat_late_max={max(connection.beat_late_max, ASGI_BEAT.overdue(now)):.1f}s"]
+    if connection.cause:
+        facts.append(f"cause={connection.cause}")
+    return " ".join(facts)
 
 
 async def ws_endpoint(websocket: WebSocket) -> None:
     await websocket.accept()
-    connection = _register(websocket)
+    # This connection's data-profile scope is the serving generation's ONE scope, frozen at
+    # admission (ServedUI.apply, after the data root is admitted) and read here from memory:
+    # no disk I/O and no awaited read before the receive loop, so Panic and the control path
+    # never wait behind it. "" only on an app that never applied a generation: no proof,
+    # admission stays as it was (#3294).
+    served_ui = getattr(getattr(websocket.app, "state", None), "served_ui", None)
+    profile_scope = served_ui.serving_profile_scope() if served_ui is not None else ""
+    connection = _register(websocket, profile_scope)
     with _ws_lock:
         total = len(_ws_clients)
-    log.info("WebSocket client connected (total: %d)", total)
+    _LIFECYCLE_LOG.log(log, logging.INFO, "WebSocket client connected (total: %d) conn=%d", total, connection.serial)
     # Tail of this socket's chat acceptances: each waits for the one before it,
     # so its chat frames settle in receive order while the loop keeps receiving.
     accepting: asyncio.Task | None = None
     controls: set[asyncio.Task] = set()
+    close_code: int | None = None  # the ASGI disconnect's code; None: the loop ended without one
+    close_reason = ""
     try:
         while True:
             data = await websocket.receive_text()
@@ -494,9 +654,22 @@ async def ws_endpoint(websocket: WebSocket) -> None:
                                 "level": "warning", "message": "Panic emergency owner is unavailable."}}))
                         continue  # Never enter ordered chat acceptance or ordinary command admission.
                     if msg_type == "chat":
+                        # Live admission is bound to this serving connection's confirmed profile:
+                        # a frame whose page proves a DIFFERENT profile is not saved here (#3294).
+                        # Panic above and the command controls below never pass through this gate.
+                        claimed_scope = str(msg.get("profile_scope") or "")
+                        if _profile_scope_mismatch(connection.profile_scope, claimed_scope):
+                            await websocket.send_text(_initialization_notice(
+                                str(msg.get("client_message_id") or ""), thread_id,
+                                reason="⚠️ This page was opened under a different data profile; the message "
+                                       "was not saved. Reload the page to continue."))
+                            continue
                         client_surface = normalize_client_surface(msg.get("client_surface"))
                         task_metadata: dict[str, Any] = {
                             "reply_to": msg.get("reply_to", ""),
+                            **({"reply_excerpt": msg["reply_excerpt"]} if "reply_excerpt" in msg else {}),
+                            # Sent as new work: only the condition its acceptance compares, never a model.
+                            **({"new_work_token": msg["new_work"]} if msg.get("new_work") else {}),
                         }
                         # Attachment inspection belongs to the ordered acceptance
                         # worker, so this socket can receive Panic during disk I/O.
@@ -550,19 +723,24 @@ async def ws_endpoint(websocket: WebSocket) -> None:
                         accept = (functools.partial(_accept_with_attachments, bridge, payload, send_kwargs,
                                                     msg["attachments"]) if msg.get("attachments")
                                   else functools.partial(bridge.ui_send, payload, **send_kwargs))
+                        if msg.get("ordinary_room") is not None:  # a Send again on the core's word: asked again first
+                            accept = functools.partial(_accept_on_room_word, accept, thread_id,
+                                                       msg.get("ordinary_room"), claimed_scope,
+                                                       connection.profile_scope)
                         accepting = asyncio.create_task(_accept_chat_after(
                             websocket, accepting, accept, send_kwargs["client_message_id"], thread_id))
                     else:
                         bridge.ui_send(payload, **send_kwargs)
                 except Exception:
                     await websocket.send_text(_initialization_notice(str(msg.get("client_message_id") or ""), thread_id))
-    except WebSocketDisconnect:
-        pass
+    except WebSocketDisconnect as exc:
+        close_code, close_reason = (exc.code if type(exc.code) is int else None), exc.reason
     except Exception as exc:
-        log.warning("WebSocket error: %s", exc)
+        _LIFECYCLE_LOG.log(log, logging.WARNING, "WebSocket error: %s", exc)
     finally:
         total = _unregister(connection)
-        log.info("WebSocket client disconnected (total: %d)", total)
+        _LIFECYCLE_LOG.log(log, logging.INFO, "WebSocket client disconnected (total: %d) %s", total,
+                           _close_facts(connection, close_code, close_reason))
         if accepting is not None:
             # Received chat frames keep custody through disconnect or cancellation:
             # the socket task returns only after each settled row → queue → echo.
@@ -572,10 +750,14 @@ async def ws_endpoint(websocket: WebSocket) -> None:
 
 
 __all__ = [
+    "WATCHDOG_CLOSE_CODE",
     "broadcast_ws",
     "broadcast_ws_sync",
     "close_all_ws",
     "has_ws_clients",
+    "note_loop_lateness",
+    "notify_extension_health_changed",
     "set_event_loop",
+    "watchdog_reason_fields",
     "ws_endpoint",
 ]

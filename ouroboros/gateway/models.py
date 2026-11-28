@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
-from typing import Awaitable, Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextvars import copy_context
+from typing import TYPE_CHECKING, Awaitable, Callable
 
 import httpx
 from starlette.requests import Request
@@ -20,10 +23,12 @@ from starlette.responses import JSONResponse
 from ouroboros.config import load_settings
 from ouroboros.llm_pricing import openrouter_catalog_price
 from ouroboros.net_transport import ExtraCaBundleError, extra_ca_bundle, verify_kwargs
-from ouroboros.gateway._helpers import json_error, json_exception
+from ouroboros.gateway._helpers import json_error, json_exception, run_sync_to_completion
 from ouroboros.observability import redact_projection
+from ouroboros.openrouter_attribution import is_public_openrouter_api, normalized_openrouter_api_base
 from ouroboros.provider_connections import (
-    connection_configured, connection_display, connection_routes, connection_rows, find_row,
+    connection_configured, connection_display, connection_routes, connection_rows, direct_provider_defaults, find_row,
+    seed_new_api_surfaces,
 )
 from ouroboros.provider_models import (
     ACTIVE_MODEL_SETTING_KEYS,
@@ -38,8 +43,12 @@ from ouroboros.provider_models import (
     connection_id,
     parse_model_route,
 )
+from ouroboros.settings_integrity import skill_settings
 
 log = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+    from ouroboros.gateway.management_contracts import ModelCatalogApiSource
 
 _CATALOG_HTTP_TIMEOUT_SEC = 20.0
 
@@ -60,11 +69,15 @@ def _provider_label_from_model_id(model_id: str) -> str:
     }.get(prefix, prefix.title() if prefix else "Other")
 
 
-def _tagged_model_value(provider_id: str, model_id: str) -> str:
-    model_value = str(model_id or "").strip()
-    if provider_id == "openrouter":
-        return model_value
-    return f"{provider_id}::{model_value}"
+def _api_model_value(provider_id: str, native: str, *, qualify_openrouter: bool = False) -> str:
+    """Persist a known pair, not a user-entered route. Keep unambiguous OpenRouter slugs bare."""
+    if not native:
+        return ""
+    if provider_id == "openrouter" and not (qualify_openrouter and "/" not in native):
+        route = parse_model_route(native)
+        if route.kind == "openrouter" and route.valid and not route.connection and route.model == native:
+            return native
+    return f"{provider_id}::{native}"
 
 
 def _build_model_catalog_entry(
@@ -73,6 +86,7 @@ def _build_model_catalog_entry(
     model_id: str,
     display_name: str,
     source: str | None = None,
+    *, qualify_openrouter: bool = False,
 ) -> dict[str, str]:
     raw_id = str(model_id or "").strip()
     name = str(display_name or "").strip() or raw_id
@@ -83,19 +97,22 @@ def _build_model_catalog_entry(
         "source": source_label,
         "id": raw_id,
         "name": name,
-        "value": _tagged_model_value(provider_id, raw_id),
+        "value": _api_model_value(provider_id, raw_id, qualify_openrouter=qualify_openrouter),
         "label": f"{source_label} · {name}",
     }
 
 
 async def _fetch_openrouter_model_catalog(
     client: httpx.AsyncClient,
-    api_key: str,
+    api_key: str, base_url: str,
+    cache_ttl: str = "",
 ) -> list[dict]:
-    response = await client.get(
-        "https://openrouter.ai/api/v1/models",
-        headers={"Authorization": f"Bearer {api_key}"},
-    )
+    base = normalized_openrouter_api_base(base_url)
+    if not base:
+        raise ValueError("OpenRouter catalog requires an absolute API base without user info, query or fragment")
+    public = is_public_openrouter_api(base_url)
+    response = await client.get(base + "models",
+                                headers={"Authorization": f"Bearer {api_key}"}, follow_redirects=False)
     response.raise_for_status()
     data = response.json()
     raw_models = data.get("data", []) or []
@@ -103,16 +120,21 @@ async def _fetch_openrouter_model_catalog(
     models: list[dict] = []
     for item in raw_models:
         model_id = str(item.get("id", "") or "").strip()
-        if not model_id or "/" not in model_id:
+        if not model_id or (public and "/" not in model_id):
             continue
         entry = _build_model_catalog_entry(
             "openrouter",
-            _provider_label_from_model_id(model_id),
+            _provider_label_from_model_id(model_id) if "/" in model_id else "OpenRouter",
             model_id,
-            str(item.get("name", "") or "").strip() or model_id.split("/", 1)[1],
+            str(item.get("name", "") or "").strip() or model_id.partition("/")[2] or model_id,
             source="OpenRouter",
+            qualify_openrouter=not public,
         )
-        price = openrouter_catalog_price(item)  # only this source's rows: a direct key's same id stays unpriced
+        price = openrouter_catalog_price(item, cache_ttl)  # only this source's rows: a direct key's same id stays unpriced
+        # The provider's published window, for display beside the price: sizing reads its own evidence.
+        window = item.get("context_length")
+        if type(window) is int and window > 0:
+            entry["context_window"] = window
         models.append(entry if price is None else {**entry, "price": price})
     return models
 
@@ -126,14 +148,18 @@ async def _fetch_openai_compatible_model_catalog(
     *,
     record_image_input: bool = False,
 ) -> list[dict[str, str]]:
+    from ouroboros.opencode_go import compatible_models_url, go_client_headers
+
     api_root = str(base_url or "").rstrip("/")
     if not api_root:
         return []
 
-    headers = {"Authorization": f"Bearer {api_key}"} if str(api_key or "").strip() else None
+    headers = go_client_headers(provider_id, base_url)
+    if str(api_key or "").strip():
+        headers["Authorization"] = f"Bearer {api_key}"
     response = await client.get(
-        f"{api_root}/models",
-        headers=headers,
+        compatible_models_url(provider_id, base_url),
+        headers=headers or None,
     )
     response.raise_for_status()
     data = response.json()
@@ -143,7 +169,7 @@ async def _fetch_openai_compatible_model_catalog(
         from ouroboros.vision_routing import record_catalog_image_input
 
         await asyncio.to_thread(record_catalog_image_input, provider_id, api_root, raw_models,
-                                source=f"the {provider_label} /models catalog", api_key=api_key if headers else "")
+                                source=f"the {provider_label} /models catalog", api_key=api_key if "Authorization" in headers else "")
 
     models: list[dict[str, str]] = []
     for item in raw_models:
@@ -158,6 +184,11 @@ async def _fetch_openai_compatible_model_catalog(
                 str(item.get("name", "") or "").strip() or model_id,
             )
         )
+    if provider_id == "deepseek":  # what its published entry prices only under a condition, never a figure
+        from ouroboros.pricing_catalog import price_condition
+
+        conditions = await asyncio.to_thread(lambda: [price_condition(entry["id"]) for entry in models])
+        models = [{**entry, "price_condition": said} if said else entry for entry, said in zip(models, conditions)]
     return models
 
 
@@ -249,11 +280,11 @@ _CATALOG_LABELS = {"openai": "OpenAI", "minimax": "MiniMax", "deepseek": "DeepSe
                    "openai-compatible": "OpenAI Compatible", "cloudru": "Cloud.ru"}
 
 
-def _connection_loader(kind: str, target: dict, record_image_input: bool):
-    """The live ``/models`` read of one connection, from its resolved target (key and endpoint)."""
+def _connection_loader(kind: str, target: dict, record_image_input: bool, cache_ttl: str = ""):
+    """Read ``/models`` using one resolved key and endpoint."""
     key, base = str(target.get("api_key") or "").strip(), str(target.get("base_url") or "")
     if kind == "openrouter":
-        return lambda client: _fetch_openrouter_model_catalog(client, key)
+        return lambda client: _fetch_openrouter_model_catalog(client, key, base, cache_ttl)
     if kind == "anthropic":
         return lambda client: _fetch_anthropic_model_catalog(client, key, record_image_input=record_image_input)
     if kind == "gigachat":
@@ -261,22 +292,23 @@ def _connection_loader(kind: str, target: dict, record_image_input: bool):
         # client and uses the gigachat library directly (auth via key or basic).
         return lambda _client: _fetch_gigachat_model_catalog(
             key, target["scope"], base, target["verify_ssl_certs"], target["user"], target["password"])
-    # MiniMax, DeepSeek, Z.ai, Cloud.ru and every compatible server serve an
-    # OpenAI-compatible GET /models on the connection's own endpoint.
+    # These routes share the OpenAI list shape.
     record = {"record_image_input": True} if record_image_input and kind in {"deepseek", "openai-compatible"} else {}
     return lambda client: _fetch_openai_compatible_model_catalog(client, kind, _CATALOG_LABELS[kind], key, base, **record)
 
 
-def _labelled_loader(loader, kind: str, name: str, display: str):
+def _labelled_loader(loader, source: ModelCatalogApiSource, *, named: bool):
     """Items of a named connection carry its route spelling and label, so the same model
-    on two keys stays two entries; built-in items keep their values."""
+    on two keys stays two entries; built-in items keep their values (all: ``transport``)."""
     async def load(client):
         items = await loader(client)
-        if not name:
+        if "processing_transport" in source:  # Compatibility for clients that only know item rows.
+            items = [{**item, "processing_transport": source["processing_transport"]} for item in items]
+        if not named:
             return items
-        source = connection_id(kind, name)
-        return [{**item, "provider_id": source, "provider": source, "provider_label": display, "source": display,
-                 "value": f"{source}::{item['id']}", "label": f"{display} · {item['name']}"} for item in items]
+        source_id, display = source["id"], source["label"]
+        return [{**item, "provider_id": source_id, "provider": source_id, "provider_label": display, "source": display,
+                 "value": _api_model_value(source_id, item["id"]), "label": f"{display} · {item['name']}"} for item in items]
     return load
 
 
@@ -284,23 +316,34 @@ def _provider_specs(
     settings: dict,
     *,
     record_image_input: bool = False,
-) -> list[tuple[str, Callable[[httpx.AsyncClient], Awaitable[list[dict[str, str]]]]]]:
-    """One catalog read per connection that can serve (built-in and named), keyed by its source id."""
-    from ouroboros.llm_attempt import ConnectionUnavailable
+    provider_id: str | None = None,
+) -> list[tuple[ModelCatalogApiSource, Callable[[httpx.AsyncClient], Awaitable[list[dict]]]]]:
+    """One loader per configured connection, with the resolved host transport alongside, not inside its read."""
+    from ouroboros.llm_attempt import ConnectionUnavailable, processing_transport_modes
     from ouroboros.llm_routing import resolve_target
 
     rows = connection_rows(settings.get(CONNECTIONS_KEY))
+    from ouroboros.settings_scales import resolve_prompt_cache_ttl
+
+    cache_ttl = resolve_prompt_cache_ttl(settings.get("OUROBOROS_PROMPT_CACHE_TTL") or "")  # the tier a row's cache-write figure is of
     specs = []
     for route in connection_routes(rows):
         kind, name = route.kind, route.connection
+        source = connection_id(kind, name)
+        if provider_id is not None and provider_id != source:
+            continue
         try:
-            target = resolve_target(f"{connection_id(kind, name)}::catalog", settings)
+            target = resolve_target(f"{source}::catalog", settings)
         except ConnectionUnavailable:
             continue
         # A compatible endpoint lists its models with or without a key (the legacy base too).
         if target.get("base_url") if kind == "openai-compatible" else connection_configured(route, settings.get, rows):
-            specs.append((connection_id(kind, name), _labelled_loader(
-                _connection_loader(kind, target, record_image_input), kind, name, connection_display(kind, name, rows))))
+            modes = processing_transport_modes(target)
+            descriptor: ModelCatalogApiSource = {"id": source, "label": connection_display(kind, name, rows)}
+            if modes is not None:
+                descriptor["processing_transport"] = list(modes)
+            specs.append((descriptor, _labelled_loader(_connection_loader(kind, target, record_image_input, cache_ttl),
+                                                  descriptor, named=bool(name))))
     return specs
 
 
@@ -316,11 +359,13 @@ def _local_model_entry(settings: dict) -> dict | None:
     name = (filename or source).replace("\\", "/").rstrip("/").rsplit("/", 1)[-1] or source
     window = settings.get("LOCAL_MODEL_CONTEXT_LENGTH")
     known = {"context_window": window} if type(window) is int and window > 0 else {}
-    return {**_build_model_catalog_entry("local", "Local", name, name), "use_local": True, **known}
+    from ouroboros.llm_attempt import processing_transport_modes
+    return {**_build_model_catalog_entry("local", "Local", name, name), "use_local": True,
+            "processing_transport": list(processing_transport_modes({"provider": "local"})), **known}
 
 
 def _catalog_error_stage(exc: Exception) -> str:
-    if isinstance(exc, httpx.TimeoutException):
+    if isinstance(exc, (httpx.TimeoutException, asyncio.TimeoutError)):
         return "timeout"
     if isinstance(exc, httpx.ConnectError):
         return "connect"
@@ -337,11 +382,12 @@ async def _load_provider(
     client: httpx.AsyncClient,
     provider_id: str,
     loader: Callable[[httpx.AsyncClient], Awaitable[list[dict[str, str]]]],
-) -> tuple[str, list[dict[str, str]], str, str, int]:
+) -> tuple[list[dict[str, str]], dict | None]:
+    """One connection's rows, or its error row for the catalog's ``errors``."""
     started = time.perf_counter()
     log.info("model_catalog provider=%s stage=start", provider_id)
     try:
-        items = await loader(client)
+        items = await asyncio.wait_for(loader(client), timeout=_CATALOG_HTTP_TIMEOUT_SEC)
         duration_ms = int((time.perf_counter() - started) * 1000)
         log.info(
             "model_catalog provider=%s stage=success duration_ms=%s item_count=%s",
@@ -349,18 +395,19 @@ async def _load_provider(
             duration_ms,
             len(items),
         )
-        return provider_id, items, "", "", duration_ms
+        return items, None
     except Exception as exc:
         duration_ms = int((time.perf_counter() - started) * 1000)
         stage = _catalog_error_stage(exc)
+        message = str(exc) or (f"Catalog read exceeded {_CATALOG_HTTP_TIMEOUT_SEC:g}s" if stage == "timeout" else type(exc).__name__)
         log.warning(
             "model_catalog provider=%s stage=%s duration_ms=%s error=%s",
             provider_id,
             stage,
             duration_ms,
-            exc,
+            message,
         )
-        return provider_id, [], str(exc), stage, duration_ms
+        return [], {"provider_id": provider_id, "error": message, "stage": stage, "duration_ms": duration_ms}
 
 
 def account_catalog_supported(operations: list[dict], path: str) -> bool:
@@ -384,7 +431,158 @@ def account_catalog_models(envelope: dict):
                     yield account, catalog, model
 
 
-def _subscription_model_catalog(source_id: str = "", profile_id: str = "") -> dict:
+# The latest catalog observation of a selected profile. A save may compare it and the
+# current engine store without fetching provider models or generating a request.
+_profile_lock = threading.Lock()
+_profile_reads: dict[str, tuple[int, dict]] = {}
+
+
+def _remember_profiles(source: str, pin: str, catalog: dict, store: str, revision: int, started: int):
+    rows = [catalog]
+    if "accounts" in catalog:
+        rows = [row["catalog"] for row in catalog.get("accounts") or [] if isinstance(row, dict)
+                and isinstance(row.get("catalog"), dict)
+                and row["catalog"].get("credentialProfileId") == row.get("credentialProfileId")]
+    identities = {row["credentialProfileId"]: (store, row["accountFingerprint"], revision) for row in rows
+                  if store and row.get("source") == source and isinstance(row.get("credentialProfileId"), str)
+                  and isinstance(row.get("accountFingerprint"), str) and row["accountFingerprint"]}
+    with _profile_lock:
+        full_read, profiles = _profile_reads.get(source, (0, {}))
+        if started < full_read:
+            return
+        if pin:
+            if started >= profiles.get(pin, (0, None))[0]:
+                profiles[pin] = started, identities.get(pin)
+        else:
+            # A slower full listing replaces only observations that preceded it.
+            profiles = {**{key: (started, identity) for key, identity in identities.items()},
+                        **{key: read for key, read in profiles.items() if read[0] > started}}
+            full_read = started
+        _profile_reads[source] = full_read, profiles
+
+
+def observed_profile(source: str, pin: str) -> tuple | None:
+    from ouroboros.claudexor_daemon import read_owned_gateway
+    from ouroboros.gateway.claudexor_accounts import account_read_revision
+
+    try:
+        with read_owned_gateway(timeout_sec=2) as gateway:
+            store = gateway.store_identity
+    except Exception:
+        return None
+    with _profile_lock:
+        _, observed = _profile_reads.get(source, (0, {}))[1].get(pin, (0, None))
+        if observed and store and observed[0] == store and observed[2] == account_read_revision():
+            return observed[:2]
+    return None
+
+
+def _one_subscription_catalog(gateway, source: dict, account_view: bool, profile_id: str, *,
+                              observe: Callable[[dict], None]) -> dict:
+    identifier = source["id"]
+    result = {"items": [], "errors": []}
+    if account_view:
+        result.update(account_catalogs=[], partial=False)
+    catalog = gateway.list_source_models(identifier, credential_profile_id=profile_id or None,
+                                         **({"view": "accounts"} if account_view else {}))
+    observe(catalog if catalog.get("source") == identifier else {})
+    if account_view:
+        result["account_catalogs"].append(catalog)
+        result["partial"] = catalog.get("partial", False)
+        for account in catalog.get("accounts", []):
+            # A readable account carrying a problem (spent window, cooldown) is account state,
+            # already on its items and account_catalogs; only a missing catalog is a read failure.
+            if account.get("catalog") is None:
+                problem = account.get("problem") or {}
+                result["errors"].append({"provider_id": "claudexor", "source_id": identifier,
+                    "credential_profile_id": account.get("credentialProfileId"),
+                    "code": problem.get("code", "catalog_unavailable"),
+                    "error": problem.get("message", "This account catalog could not be read."),
+                    "availability": account.get("availability"), "problem": account.get("problem")})
+        records = account_catalog_models(catalog)
+    else:
+        records = ((None, catalog, model) for model in catalog.get("models", []))
+    for account, catalog, model in records:
+        model_id = str(model.get("id") or "")
+        if not model_id:
+            continue
+        entry = _build_model_catalog_entry("claudexor", str(source.get("label") or identifier),
+            model_id, str(model.get("label") or model_id), source="Claudexor")
+        entry.update({
+            "source_id": identifier,
+            **({"sourceProgram": catalog.get("sourceProgram")} if not account_view else {}),
+            "value": f"claudexor::{identifier}={model_id}",
+            "credential_profile_id": catalog.get("credentialProfileId"),
+            "account_fingerprint": catalog.get("accountFingerprint"),
+            "context_window": model.get("contextWindow"),
+            "max_context_window": model.get("maxContextWindow"),
+            "max_output_tokens": model.get("maxOutputTokens"),
+            "is_default": model.get("isDefault", False),
+            "supported_options": model.get("supportedOptions", []),
+            "reasoning_efforts": model.get("reasoningEfforts", []),
+            "default_reasoning_effort": model.get("defaultReasoningEffort"),
+            "input_modalities": model.get("inputModalities", []),
+            "provenance": catalog.get("provenance"),
+            "observed_at": catalog.get("observedAt"),
+        })
+        if account is not None:
+            entry.update(availability=account.get("availability"), problem=account.get("problem"),
+                         processing=model.get("processing"))
+        elif "processing" in model:  # Older catalogs also report per-model tiers, without account proof.
+            entry["processing"] = model["processing"]
+        result["items"].append(entry)
+    return result
+
+
+def _join_subscription_catalogs(discovery: dict, parts) -> dict:
+    result = {**discovery, "items": [], "errors": list(discovery["errors"])}
+    if "account_catalogs" in discovery:
+        result["account_catalogs"] = []
+    for part in parts:
+        result["items"].extend(part["items"])
+        result["errors"].extend(part["errors"])
+        if "account_catalogs" in result:
+            result["account_catalogs"].extend(part.get("account_catalogs", []))
+        if part.get("partial"):
+            result["partial"] = True
+    return result
+
+
+def _subscription_timeout(source=None):
+    error = {"provider_id": "claudexor", "stage": "timeout", "error": "Subscription catalogs did not answer in time."}
+    if source is not None:
+        error["source_id"] = source
+    return {"items": [], "errors": [error], "partial": True}
+
+
+class _SubscriptionBatch:
+    """A response samples finished sources at one deadline. The worker owns the gateway
+    until its last read finishes, including reads that outlive the HTTP response."""
+
+    def __init__(self):
+        self.deadline = time.monotonic() + _CATALOG_HTTP_TIMEOUT_SEC
+        self.started = Future()
+
+    def read(self, discovery, sources, read):
+        # Discovery itself may have outlived the batch. Do not start new catalog calls for it.
+        if not sources:
+            return discovery
+        if time.monotonic() >= self.deadline:
+            return _join_subscription_catalogs(discovery, (_subscription_timeout(s["id"]) for s in sources))
+        with ThreadPoolExecutor(max_workers=len(sources)) as pool:
+            jobs = {source["id"]: pool.submit(copy_context().run, read, source) for source in sources}
+            self.started.set_result((discovery, jobs))
+        return self.snapshot()
+
+    def snapshot(self):
+        if not self.started.done():
+            return {"model_sources": [], **_subscription_timeout()}
+        discovery, jobs = self.started.result()
+        return _join_subscription_catalogs(discovery, (
+            job.result() if job.done() else _subscription_timeout(source) for source, job in jobs.items()))
+
+
+def _subscription_model_catalog(source_id: str = "", profile_id: str = "", batch: _SubscriptionBatch | None = None, *, sources_only: bool = False) -> dict:
     """Read raw transport catalogs from the owned engine, never CLI model inventory.
 
     Account-view engines enumerate every enabled account, retaining independent
@@ -393,8 +591,18 @@ def _subscription_model_catalog(source_id: str = "", profile_id: str = "") -> di
     """
     from ouroboros.claudexor_daemon import read_owned_gateway, owned_daemon_provisioned
 
+    from ouroboros.gateway.claudexor_accounts import account_read_revision
+
+    revision, started = account_read_revision(), time.monotonic_ns()
     result = {"items": [], "errors": [], "model_sources": []}
+    def forget_missing_sources(available):
+        with _profile_lock:
+            missing = ({source_id} if source_id else set(_profile_reads)) - available
+        for source in missing:
+            _remember_profiles(source, profile_id, {}, "", revision, started)
+
     if not source_id and not owned_daemon_provisioned():
+        forget_missing_sources(set())
         return result
     try:
         with read_owned_gateway() as gateway:
@@ -404,70 +612,39 @@ def _subscription_model_catalog(source_id: str = "", profile_id: str = "") -> di
                 operations = []  # Discovery compatibility never invents new query support.
             account_view = account_catalog_supported(operations, "/v2/model-sources/:id/models")
             source_view = account_catalog_supported(operations, "/v2/model-sources")
+            if isinstance(store := getattr(gateway, "store_identity", ""), str) and store.strip():
+                result["store_id"] = store.strip()  # this handshake's store, for this endpoint generation only
             sources = gateway.list_model_sources(**({"view": "accounts"} if source_view else {})).get("sources", [])
+            result["model_sources"] = sources
+            if sources_only:
+                return result
             if account_view:
                 result.update(account_catalogs=[], partial=False)
-            result["model_sources"] = sources
-            for source in sources:
-                identifier = str(source.get("id") or "")
-                if source_id and identifier != source_id:
-                    continue
+            forget_missing_sources({row.get("id") for row in sources})
+
+            def read(source):
+                identifier = source["id"]
                 try:
-                    catalog = gateway.list_source_models(identifier, credential_profile_id=profile_id or None,
-                        **({"view": "accounts"} if account_view else {}))
+                    return _one_subscription_catalog(
+                        gateway, source, account_view, profile_id,
+                        observe=lambda catalog: _remember_profiles(
+                            identifier, profile_id, catalog, result.get("store_id", ""), revision, started),
+                    )
                 except Exception as exc:
-                    result["errors"].append({"provider_id": "claudexor", "source_id": identifier,
-                        "code": str(getattr(exc, "code", "catalog_unavailable")), "error": str(exc)})
-                    if account_view:
-                        result["partial"] = True
-                    continue
-                if account_view:
-                    result["account_catalogs"].append(catalog)
-                    result["partial"] = result["partial"] or catalog.get("partial", False)
-                    for account in catalog.get("accounts", []):
-                        # A readable account carrying a problem (spent window, cooldown) is account state,
-                        # already on its items and account_catalogs; only a missing catalog is a read failure.
-                        if account.get("catalog") is None:
-                            problem = account.get("problem") or {}
-                            result["errors"].append({"provider_id": "claudexor", "source_id": identifier,
-                                "credential_profile_id": account.get("credentialProfileId"),
-                                "code": problem.get("code", "catalog_unavailable"),
-                                "error": problem.get("message", "This account catalog could not be read."),
-                                "availability": account.get("availability"), "problem": account.get("problem")})
-                    records = account_catalog_models(catalog)
-                else:
-                    records = ((None, catalog, model) for model in catalog.get("models", []))
-                for account, catalog, model in records:
-                    model_id = str(model.get("id") or "")
-                    if not model_id:
-                        continue
-                    entry = _build_model_catalog_entry("claudexor", str(source.get("label") or identifier),
-                        model_id, str(model.get("label") or model_id), source="Claudexor")
-                    entry.update({
-                        "source_id": identifier,
-                        **({"sourceProgram": catalog.get("sourceProgram")} if not account_view else {}),
-                        "value": f"claudexor::{identifier}={model_id}",
-                        "credential_profile_id": catalog.get("credentialProfileId"),
-                        "account_fingerprint": catalog.get("accountFingerprint"),
-                        "context_window": model.get("contextWindow"),
-                        "max_context_window": model.get("maxContextWindow"),
-                        "max_output_tokens": model.get("maxOutputTokens"),
-                        "is_default": model.get("isDefault", False),
-                        "supported_options": model.get("supportedOptions", []),
-                        "reasoning_efforts": model.get("reasoningEfforts", []),
-                        "default_reasoning_effort": model.get("defaultReasoningEffort"),
-                        "input_modalities": model.get("inputModalities", []),
-                        "provenance": catalog.get("provenance"),
-                        "observed_at": catalog.get("observedAt"),
-                    })
-                    if account is not None:
-                        entry.update(availability=account.get("availability"), problem=account.get("problem"),
-                                     processing=model.get("processing"))
-                    result["items"].append(entry)
-            if source_id and not any(str(source.get("id") or "") == source_id for source in sources):
+                    _remember_profiles(identifier, profile_id, {}, "", revision, started)
+                    return {"items": [], "partial": account_view, "errors": [{
+                        "provider_id": "claudexor", "source_id": source["id"],
+                        "code": str(getattr(exc, "code", "catalog_unavailable")), "error": str(exc)}]}
+
+            if batch is not None:
+                return batch.read(result, sources, read)
+            selected = [s for s in sources if s.get("id") == source_id] if source_id else sources
+            if source_id and not selected:
                 result["errors"].append({"provider_id": "claudexor", "source_id": source_id,
                     "code": "model_source_unavailable", "error": "This engine does not provide the selected model transport."})
+            return _join_subscription_catalogs(result, map(read, selected))
     except Exception as exc:
+        forget_missing_sources(set())
         result["errors"].append({"provider_id": "claudexor", "source_id": source_id,
             "code": str(getattr(exc, "code", "catalog_unavailable")), "error": str(exc)})
     return result
@@ -475,18 +652,108 @@ def _subscription_model_catalog(source_id: str = "", profile_id: str = "") -> di
 
 async def api_model_catalog(_request: Request) -> JSONResponse:
     query = _request.query_params if _request is not None else {}
+    if "processing_model" in query:  # one route's tiers (``pricing.route_processing``), never the catalogs
+        if "source_id" in query or "credential_profile_id" in query:
+            return json_error("processing_model takes no source_id or credential_profile_id", 400)
+        if any(key in query for key in ("view", "provider_id", "harness_id")):
+            return json_error("processing_model takes no view, provider_id or harness_id", 400)
+        from ouroboros.pricing import route_processing
+
+        return JSONResponse(await asyncio.to_thread(route_processing, str(query["processing_model"]), load_settings))
     source_id = str(query.get("source_id") or "").strip()
     profile_id = str(query.get("credential_profile_id") or "").strip()
+    if query.get("view") == "sources":
+        if source_id or profile_id or "provider_id" in query or "harness_id" in query:
+            return json_error("view=sources cannot be combined with a source, profile or provider selector", 400)
+        return JSONResponse(await asyncio.to_thread(_subscription_model_catalog, sources_only=True))
+    if "provider_id" in query:
+        provider_id = query["provider_id"].strip()
+        if not provider_id or source_id or profile_id or "harness_id" in query:
+            return json_error("provider_id must name one connection without a subscription selector", 400)
+        return JSONResponse(await catalog_payload(load_settings(), provider_id=provider_id))
+    if "harness_id" in query:
+        from ouroboros.gateway.claudexor_accounts import session_model_catalog
+
+        harness_id = query["harness_id"].strip()
+        if not harness_id or source_id:
+            return json_error("harness_id must name one agent session without a subscription source", 400)
+        return JSONResponse(await asyncio.to_thread(session_model_catalog, harness_id, profile_id))
     if profile_id and not source_id:
-        return json_error("credential_profile_id requires source_id", 400)
-    subscription = await asyncio.to_thread(_subscription_model_catalog, source_id, profile_id)
+        return json_error("credential_profile_id requires source_id or harness_id", 400)
     if source_id:
-        return JSONResponse(subscription)
-    settings = load_settings()
-    items = list(subscription["items"])
-    errors = list(subscription["errors"])
+        return JSONResponse(await asyncio.to_thread(_subscription_model_catalog, source_id, profile_id))
+    return JSONResponse(await catalog_payload(load_settings()))
+
+
+async def draft_catalog(saved: dict, draft: dict, typed: set, *, provider_id: str | None = None) -> dict:
+    """The catalog of an unsaved settings draft (the setup wizard's): ``catalog_payload`` over ``draft``, recording
+    no capability evidence. A connection whose kept secret the draft would send somewhere it was not saved for is
+    not asked: its reason is its error row (``_saved_secret_moved``; ``typed`` is what the draft's author typed)."""
+    return await catalog_payload(draft, provider_id=provider_id, refused=lambda source_id: _saved_secret_moved(
+        source_id, *_kept_binding(source_id, saved, draft), typed))
+
+
+def _kept_binding(source_id: str, saved: dict, draft: dict) -> tuple[dict, dict]:
+    """The saved and draft settings ``_saved_secret_moved`` compares for one connection of a draft, prepared as
+    Provider Test prepares them: the kept key's binding is its own saved row or pair, whatever serves today. A saved
+    row counts as switched on (a draft may only switch it on), and the built-in compatible connection is read as
+    the one pair the draft reaches, so the other pair's saved address is never taken for this key's."""
+    from ouroboros.llm_routing import resolve_target
+
+    route = parse_model_route(f"{source_id}::")
+    own = (route.kind, route.connection or BUILTIN_CONNECTION)
+    saved = {**saved, CONNECTIONS_KEY: [{**row, "enabled": True} if (row.get("kind"), row.get("name")) == own else row
+                                        for row in connection_rows(saved.get(CONNECTIONS_KEY))]}
+    if own != ("openai-compatible", BUILTIN_CONNECTION):
+        return saved, draft
+
+    def reached(settings: dict) -> tuple:
+        try:
+            target = resolve_target(f"{source_id}::probe", settings)
+        except Exception:
+            return ()
+        return str(target.get("api_key") or ""), str(target.get("base_url") or "")
+
+    pairs = [(_pair_test_settings(saved, {}, key), _pair_test_settings(draft, {}, key)) for key in _COMPATIBLE_PAIRS]
+    return next((pair for pair in pairs if reached(pair[1]) and reached(pair[1]) == reached(draft)), (saved, draft))
+
+
+async def catalog_payload(settings: dict, *, provider_id: str | None = None,
+                          refused: Callable[[str], str] | None = None) -> dict:
+    """Read independent inventories together. A selected API connection needs no subscription read.
+    A draft names refused connections and records no capability evidence."""
+    if provider_id is not None:
+        return await _api_catalog(settings, provider_id, refused)
+    # A whole-list client has one response budget. Slow subscription discovery must not consume
+    # the API connections' time before they even start, or discard their already returned models.
+    async def subscriptions():
+        batch = _SubscriptionBatch()
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(_subscription_model_catalog, "", "", batch), _CATALOG_HTTP_TIMEOUT_SEC)
+        except asyncio.TimeoutError:
+            return batch.snapshot()
+    engine, api = await asyncio.gather(subscriptions(), _api_catalog(settings, None, refused))
+    items = sorted(engine["items"] + api["items"], key=lambda item: (item.get("provider", "").lower(), item.get("name", "").lower()))
+    return {**engine, "items": items, "errors": engine["errors"] + api["errors"], "api_sources": api["api_sources"]}
+
+
+async def _api_catalog(settings, provider_id, refused):
+    result = {"items": [], "errors": [], "model_sources": [], "api_sources": []}
+    if provider_id == "local":
+        return {**result, "items": list(filter(None, [_local_model_entry(settings)]))}
+    items = result["items"]
+    errors = result["errors"]
     kept_at: dict[str, int] = {}
-    specs = _provider_specs(settings, record_image_input=True)
+    configured = _provider_specs(settings, record_image_input=refused is None, provider_id=provider_id)
+    if provider_id is not None and not configured:
+        return {**result, "errors": [{"provider_id": provider_id, "stage": "configuration",
+                                      "error": "This connection has no configured model catalog."}]}
+    specs = []
+    for source, loader in configured:
+        if refused and (reason := refused(source["id"])):
+            errors.append({"provider_id": source["id"], "error": reason, "stage": "kept_key", "duration_ms": 0})
+        else:
+            specs.append((source, loader))
 
     timeout = httpx.Timeout(_CATALOG_HTTP_TIMEOUT_SEC)
     try:
@@ -494,42 +761,36 @@ async def api_model_catalog(_request: Request) -> JSONResponse:
     except ExtraCaBundleError as exc:
         # A misconfigured trust bundle is a fact for the owner to read, not a bare 500:
         # keep the engine catalog, name the setting, skip the API providers this turn.
-        errors.append({"provider_id": "extra_ca_bundle", "error": str(exc), "stage": "trust", "duration_ms": 0})
+        errors.append({"provider_id": provider_id or "extra_ca_bundle", "error": str(exc), "stage": "trust", "duration_ms": 0})
         results = []
     else:
         async with httpx.AsyncClient(timeout=timeout, **verify) as client:
             results = await asyncio.gather(*[
-                _load_provider(client, provider_id, loader)
-                for provider_id, loader in specs
+                _load_provider(client, source["id"], loader)
+                for source, loader in specs
             ])
 
-    for provider_id, provider_items, error, stage, duration_ms in results:
+    for provider_items, error in results:
         if error:
-            errors.append({
-                "provider_id": provider_id,
-                "error": error,
-                "stage": stage,
-                "duration_ms": duration_ms,
-            })
+            errors.append(error)
             continue
         for item in provider_items:
             value = str(item.get("value", "") or "")
             if value in kept_at:
                 kept = items[kept_at[value]]
-                if "price" in kept and kept["price"] != item.get("price"):  # records disagree: no one price to show
-                    items[kept_at[value]] = {key: field for key, field in kept.items() if key != "price"}
+                # Records that disagree on a price or its condition show none of either.
+                if any(key in kept and kept[key] != item.get(key) for key in ("price", "price_condition")):
+                    items[kept_at[value]] = {key: field for key, field in kept.items()
+                                             if key not in ("price", "price_condition")}
                 continue
             if value:
                 kept_at[value] = len(items)
                 items.append(item)
 
-    items.extend(filter(None, [_local_model_entry(settings)]))
+    if provider_id is None:
+        items.extend(filter(None, [_local_model_entry(settings)]))
     items.sort(key=lambda item: (item.get("provider", "").lower(), item.get("name", "").lower()))
-    return JSONResponse({
-        **subscription,
-        "items": items,
-        "errors": errors,
-    })
+    return {**result, "items": items, "errors": errors, "api_sources": [source for source, _ in specs]}
 
 
 async def api_local_model_start(request: Request) -> JSONResponse:
@@ -614,13 +875,15 @@ async def api_local_model_test(request: Request) -> JSONResponse:
         mgr = get_manager()
         if not mgr.is_running:
             return json_error("Local model server is not running", 400)
-        result = mgr.test_tool_calling()
+        # Queueing and the owned probe must not hold the control loop or leave with the HTTP waiter.
+        result = await run_sync_to_completion(mgr.test_tool_calling)
         return JSONResponse(result)
     except Exception as e:
         return json_exception(e)
 
 
-_DEDICATED_KEY, _DEDICATED_URL = (PROVIDER_KINDS["openai-compatible"].flat_key(field) for field in ("api_key", "base_url"))
+_DEDICATED_KEY, _DEDICATED_URL, _COMPATIBLE_CONSENT = (
+    PROVIDER_KINDS["openai-compatible"].flat_key(field) for field in ("api_key", "base_url", "continue_unconfirmed"))
 # The built-in compatible connection's two pairs, key setting → address setting (``compatible_endpoint``).
 # Discovery and Test name the pair a draft reaches, since both may be saved, even for one address: a kept
 # key is read from the named pair and never guessed from an address.
@@ -629,7 +892,7 @@ _COMPATIBLE_PAIRS = {_DEDICATED_KEY: _DEDICATED_URL,
 
 
 async def api_openai_compatible_models(request: Request) -> JSONResponse:
-    """Proxy GET {baseUrl}/models so the onboarding wizard avoids browser CORS limits."""
+    """Proxy the connection's model list so the onboarding wizard avoids browser CORS limits."""
     try:
         body = await request.json()
         base_url = str(body.get("baseUrl", "") or "").strip()
@@ -646,7 +909,7 @@ async def api_openai_compatible_models(request: Request) -> JSONResponse:
         from ouroboros.secret_masking import looks_masked_settings_secret
         if looks_masked_settings_secret(key_setting or _DEDICATED_KEY, api_key):
             from ouroboros.gateway.secret_rows import rehydrate_connections
-            settings = dict(load_settings())
+            settings = skill_settings(load_settings)  # saved values as setup reads them, never our old mirrors
             if name:
                 draft = {"kind": "openai-compatible", "name": name, "api_key": api_key}
                 api_key = rehydrate_connections([draft], settings.get(CONNECTIONS_KEY))[0]["api_key"]
@@ -694,14 +957,16 @@ def _provider_test_model(provider_id: str, settings: dict, connection: str = "")
               for route in map(parse_model_route, str(settings.get(key, "") or "").split(","))
               if route.kind == provider_id and route.valid and route.model.strip()]
     own = [route for route in routes if route.connection == connection]
-    shared = [] if provider_id == "openai-compatible" else routes
+    # Another key's route only where it proposes the same profile as the key under test: an OpenAI key on
+    # Chat Completions never borrows a model its peer runs on Responses (``direct_provider_defaults``).
+    profile = direct_provider_defaults(provider_id, settings, connection)
+    shared = [] if provider_id == "openai-compatible" else [
+        route for route in routes if direct_provider_defaults(provider_id, settings, route.connection) == profile]
     native = next((route.model.strip() for route in own or shared), "")
     if not native:
-        default = (OPENROUTER_DEFAULTS if provider_id == "openrouter" else DIRECT_PROVIDER_DEFAULTS.get(provider_id) or {})
+        default = OPENROUTER_DEFAULTS if provider_id == "openrouter" else profile  # its connection's own profile
         native = parse_model_route(str(default.get("main") or "").strip()).model.strip()
-    if not native or (provider_id == "openrouter" and not connection):
-        return native
-    return f"{connection_id(provider_id, connection)}::{native}"
+    return _api_model_value(connection_id(provider_id, connection), native)
 
 
 def _discover_provider_test_model(source_id: str, settings: dict) -> str:
@@ -709,8 +974,13 @@ def _discover_provider_test_model(source_id: str, settings: dict) -> str:
     if parse_model_route(f"{source_id}::").kind != "openai-compatible":
         return ""
 
+    from ouroboros.llm_probe import _target_is_configured
+    from ouroboros.llm_routing import resolve_target
+    if not _target_is_configured(resolve_target(f"{source_id}::catalog", settings=settings)):
+        return ""
+
     async def load_first() -> str:
-        loader = dict(_provider_specs(settings)).get(source_id)
+        loader = next((loader for source, loader in _provider_specs(settings) if source["id"] == source_id), None)
         if loader is None:
             return ""
         async with httpx.AsyncClient(timeout=httpx.Timeout(_CATALOG_HTTP_TIMEOUT_SEC), **verify_kwargs()) as client:
@@ -729,6 +999,7 @@ def _provider_test_log(provider_id: str, model: str, result: dict, duration_ms: 
         "status_code": result.get("status_code"),
         "exception_type": str(result.get("exception_type") or ""),
         "duration_ms": duration_ms,
+        **{key: result[key] for key in ("requested", "applied") if key in result},  # the tool test's forms
     }).value
     logger = log.info if facts.get("ok") else log.warning
     logger("provider_test result=%s", facts)
@@ -736,6 +1007,8 @@ def _provider_test_log(provider_id: str, model: str, result: dict, duration_ms: 
 
 def _run_provider_test_with_settings(provider_id: str, settings: dict, connection: str = "") -> dict:
     """Run selection, optional discovery, client construction and one send."""
+    from typing import get_args, get_type_hints
+    from ouroboros.gateway.contracts import ProviderTestResponse
     from ouroboros.llm import LLMClient
     from ouroboros.llm_probe import controlled_probe_error
 
@@ -761,6 +1034,11 @@ def _run_provider_test_with_settings(provider_id: str, settings: dict, connectio
     public = {"ok": bool(result.get("ok"))}
     if not public["ok"]:
         public["error"] = str(result.get("error") or "Model request failed")
+    if result.get("caution"):  # the request went to a server that named no program: said whatever the outcome
+        public["caution"] = str(result["caution"])
+    withheld = get_args(get_args(get_type_hints(ProviderTestResponse, include_extras=True)["code"])[0])
+    if not public["ok"] and result.get("code") in withheld:  # what kept a compatible send back
+        public["code"] = result["code"]
     return public
 
 
@@ -769,13 +1047,15 @@ def _run_provider_test(provider_id: str, overrides: dict[str, str], connection: 
 
     Test is the owner's explicit request, so a switched-off connection is tested too.
     A named connection's draft fields override its saved row (a row not saved yet is
-    tested from the draft alone); an unchanged secret's placeholder keeps the saved one,
+    tested from the draft alone, on the OpenAI API its save would seed:
+    ``provider_connections.seed_new_api_surfaces``); an unchanged secret's placeholder keeps the saved one,
     on the built-in connection too. ``key_setting`` names the built-in compatible pair
     under test (``_pair_test_settings``). A kept secret reaches only its saved endpoint
     (``_saved_secret_moved``): before discovery and the probe, so nothing is sent."""
     from ouroboros.secret_masking import looks_masked_settings_secret
 
-    settings = dict(load_settings())
+    settings = skill_settings(load_settings)  # bootstrap's and Finish's read: operator variables, never our mirrors
+    before = dict(settings)  # the read a save of this draft would start from
     saved_rows = connection_rows(settings.get(CONNECTIONS_KEY))
     under_test = (provider_id, connection or BUILTIN_CONNECTION)
     rows = [row for row in saved_rows if (row.get("kind"), row.get("name")) != under_test]
@@ -798,10 +1078,12 @@ def _run_provider_test(provider_id: str, overrides: dict[str, str], connection: 
         else:
             settings = _builtin_test_settings(provider_id, settings, draft)
         read = lambda field: settings.get(PROVIDER_KINDS[provider_id].flat_key(field))  # noqa: E731
-    problem = next((field for field in ("region", "plan") if choice_error(provider_id, field, read(field))), "")
+    problem = next((field for field in ("region", "plan", "api_surface") if choice_error(provider_id, field, read(field))), "")
     if problem:
-        return {"error": {"region": "unknown MiniMax region", "plan": "unknown Z.ai plan"}[problem], "_http_status": 400}
+        return {"error": {"region": "unknown MiniMax region", "plan": "unknown Z.ai plan",
+                          "api_surface": "unknown OpenAI API"}[problem], "_http_status": 400}
     settings[CONNECTIONS_KEY] = rows
+    seed_new_api_surfaces(settings, before)  # a draft not saved yet is tested on the API its save would store
     # A named pair is as ready as the runtime reads it: a legacy address without its key sends nothing.
     if key_setting and not compatible_endpoint_configured(lambda key: str(settings.get(key) or "").strip()):
         return {"ok": False, "error": "Provider is not configured"}
@@ -811,7 +1093,7 @@ def _run_provider_test(provider_id: str, overrides: dict[str, str], connection: 
 
 
 # Kinds whose endpoint the owner types; the others' endpoints are the vendor's own
-# (a MiniMax region or Z.ai plan picks among its closed set, ``choice_error``).
+# (a MiniMax region, Z.ai plan or OpenAI API picks among its closed set, ``choice_error``).
 _ADDRESSED_KINDS = frozenset(kind for kind, spec in PROVIDER_KINDS.items() if spec.flat_key("base_url"))
 
 
@@ -819,8 +1101,9 @@ def _endpoint_identity(base_url: object) -> tuple:
     """Where requests built on a base URL go. The OpenAI SDK and httpx (the GigaChat library)
     append each path after one enforced trailing slash and catalog reads strip it, so one
     trailing slash, case, a default port and dot segments change nothing. They append after
-    a query too, and a catalog path lands inside a fragment, so a URL with either is the
-    same endpoint only when spelled the same."""
+    a query too (the private compatible client composes before it, ``net_transport.openai_client_class``),
+    and a catalog path lands inside a fragment, so a URL with either is the same endpoint only when
+    spelled the same."""
     text = str(base_url or "").strip()
     try:
         url = httpx.URL(text)
@@ -880,7 +1163,8 @@ def _pair_test_settings(settings: dict, overrides: dict[str, str], key_setting: 
     draft reaches (``compatible_endpoint``), with no historical fallback and no key from the other pair."""
     pair = (key_setting, _COMPATIBLE_PAIRS[key_setting])
     other = [key for item in _COMPATIBLE_PAIRS.items() if item != pair for key in item]
-    return {**settings, **{key: value for key, value in overrides.items() if key in pair}, **dict.fromkeys(other, "")}
+    carried = (*pair, _COMPATIBLE_CONSENT)  # the key's consent belongs to either pair
+    return {**settings, **{key: value for key, value in overrides.items() if key in carried}, **dict.fromkeys(other, "")}
 
 
 def _builtin_test_settings(provider_id: str, settings: dict, overrides: dict[str, str]) -> dict:
@@ -891,7 +1175,8 @@ def _builtin_test_settings(provider_id: str, settings: dict, overrides: dict[str
         # Clear on the dedicated card must not silently restore the corresponding
         # legacy value for this request-local probe.
         legacy_fallbacks = COMPATIBLE_LEGACY_PAIR
-        if not any(str(settings.get(key, "") or "").strip() for key in legacy_fallbacks):
+        if legacy_fallbacks.keys() & overrides.keys() and not any(
+                str(settings.get(key, "") or "").strip() for key in legacy_fallbacks):
             # A legacy install has no dedicated compatible pair yet. Preserve the
             # saved half the owner did not edit while the other half is a draft.
             for dedicated_key, legacy_key in legacy_fallbacks.items():

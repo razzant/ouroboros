@@ -119,6 +119,146 @@ def _root_ctx(tmp_path):
     return _drain(ctx, tmp_path)
 
 
+@pytest.mark.parametrize(("reader", "kind"), [
+    ("ouroboros.launch_custody.unsettled_rows", "process_custody_unreadable"),
+    ("ouroboros.owner_pause.tree_model_requests", "attempt_custody_unreadable"),
+    ("ouroboros.delegate_custody_current.tree_task_ids", "tree_census_unreadable"),
+])
+def test_selected_child_waits_for_unattributed_custody(tmp_path, monkeypatch, reader, kind):
+    from ouroboros import delegate_custody as custody
+    from supervisor import tree_census
+    from tests._owner_pause_ended_helpers import _pending, _resume
+
+    tree = _held_tree(tmp_path, monkeypatch)
+    _pending(tmp_path, "child-run", "lost")
+    choice, = _resume("mind", selected="child-run")["acceptable_unknown"]
+
+    def unreadable(*args, **kwargs):
+        raise TimeoutError()
+
+    with monkeypatch.context() as fault:
+        tree_census.forget(tmp_path)
+        fault.setattr(reader, unreadable)
+        refusal = _resume("mind", [choice], selected="child-run")
+        assert not refusal["ok"] and not refusal.get("acceptable_unknown")
+        assert any(b["kind"] == kind for b in refusal["blockers"])
+        assert not custody.invocation_record(tmp_path, "lost").get("resume_decisions")
+        assert not any(row.get("_budget_pause_resume") for row in tree.workers.PENDING)
+    assert _resume("mind", [choice], selected="child-run")["ok"]
+
+
+def test_selected_child_can_pass_a_known_sibling_but_not_an_unattributed_launch(tmp_path, monkeypatch):
+    from ouroboros import delegate_custody as custody
+    from ouroboros import launch_custody
+    from tests._owner_pause_ended_helpers import _pending, _resume
+
+    _held_tree(tmp_path, monkeypatch)
+    _pending(tmp_path, "child-run", "lost")
+    choice, = _resume("mind", selected="child-run")["acceptable_unknown"]
+    sibling = {"pid": 7, "owner_task": "child-new"}
+    view = launch_custody.LaunchCustody(True, [sibling], {}, set(), "", b"", [])
+    monkeypatch.setattr(launch_custody, "unsettled_selection", lambda _root, rows, _view: [(r, "unknown") for r in rows])
+    monkeypatch.setattr(launch_custody, "read_custody", lambda *_a, **_kw: view)
+    # The sibling's legacy model attempt names its member, even if its consumer cannot be read.
+    attempt = {"state": "unresolved", "task_id": "child-new", "local_answer_consumer_id": ["damaged"]}
+    monkeypatch.setattr("ouroboros.owner_pause.tree_model_requests", lambda *_a: [attempt])
+    with monkeypatch.context() as partial:
+        partial.setattr(launch_custody, "read_custody", lambda *_a, **_kw: view._replace(blind="unattributed launch"))
+        assert not _resume("mind", [choice], selected="child-run")["ok"]
+        assert not custody.invocation_record(tmp_path, "lost").get("resume_decisions")
+    assert _resume("mind", [choice], selected="child-run")["ok"]
+    assert _read(tmp_path, "child-new")["current_stop"]["state"] == "held"
+
+
+@pytest.mark.parametrize("first", ["activity", "answer"])
+def test_first_child_start_choice_during_parent_answer_publication(tmp_path, monkeypatch, first):
+    from ouroboros import delegate_accepted, delegate_custody, delegate_resume, utils
+    from ouroboros.task_finalization import OWED_REGISTERED, register_final_answer_owed
+    from supervisor import terminal_delivery
+    from tests._delegated_transport_shared import Engine
+    from tests._owner_pause_ended_helpers import REQUEST, _fence, _pending, _resume
+
+    _held_tree(tmp_path, monkeypatch)
+    _pending(tmp_path, "child-run", "lost")
+    choice, = _resume("owner", selected="child-run")["acceptable_unknown"]
+    ctx, limit = _loop_ctx(tmp_path, "root-1")
+    ctx._selected_answer_context = delegate_resume.selected_answer_context(limit)
+    publish = delegate_resume.answer_publication(ctx)
+    assert _resume("owner", [choice], selected="child-run")["ok"]
+    engine = Engine(tmp_path)
+    job = engine.accept("lost", REQUEST)
+    record = dict(delegate_custody.invocation_record(tmp_path, "lost"), invocation_id="lost")
+    path, replace = terminal_delivery._registry_path(tmp_path), utils.replace_atomic
+
+    def discover():
+        with engine.gateway() as gateway:
+            delegate_accepted.recover(tmp_path, gateway, record)
+
+    def at_rename(src, dst, **kwargs):
+        if dst == path and first == "activity":
+            discover()
+        written = replace(src, dst, **kwargs)
+        if dst == path and first == "answer":
+            discover()
+        return written
+
+    monkeypatch.setattr(utils, "replace_atomic", at_rename)
+    task = {"id": "root-1", "root_task_id": "root-1"}
+    answer = {"type": "send_message", "task_id": "root-1", "chat_id": 2, "text": "Ready before the choice."}
+    if first == "activity":
+        with pytest.raises(delegate_resume.AnswerHeld):
+            register_final_answer_owed(task, answer, env_drive_root=tmp_path, publication=publish)
+        assert not terminal_delivery.pending_deliveries(tmp_path, strict=True)
+    else:
+        assert register_final_answer_owed(task, answer, env_drive_root=tmp_path, publication=publish) == OWED_REGISTERED
+        [owed] = terminal_delivery.pending_deliveries(tmp_path, strict=True)
+        assert owed["text"] == answer["text"]
+    assert _fence(tmp_path)["active_delegated_start"]["run_id"] == engine.commands[job]["run"]
+    assert not engine.creates and not engine.cancels
+
+
+def test_parent_selects_a_lost_child_start_from_its_own_addressed_refusal(tmp_path, monkeypatch):
+    from ouroboros import delegate_custody as custody
+    from ouroboros.owner_mailbox import deliver_task_message, drain_owner_entries
+    from ouroboros.tools import join_ledger
+    from supervisor.events_budget import _handle_budget_resume_child
+    from tests._owner_pause_ended_helpers import REASON, _pending
+
+    tree = _held_tree(tmp_path, monkeypatch)
+    _pending(tmp_path, "child-run", "lost")
+    parent = _root_ctx(tmp_path)
+    private = tmp_path / "parent-drive"
+    parent.drive_root = private
+    tree.workers.RUNNING[parent.task_id]["task"]["child_drive_root"] = str(private)
+    events = []
+    parent.event_queue = SimpleNamespace(put_nowait=events.append)
+    monkeypatch.setattr(join_ledger, "_record_child_decision_beacon", lambda *_: None)
+    bridge = _bridge(tree, [])
+
+    def request(choices=None):
+        reply = join_ledger._resume_child_task(parent, "child-run", reason=REASON, accept_unknown=choices)
+        assert "Resume requested" in reply
+        _handle_budget_resume_child(events.pop(), bridge)
+
+    request()
+    message, = drain_owner_entries(private, parent.task_id, set(), parent.task_attempt)
+    transcript = []
+    deliver_task_message(message, parent.task_id, None, transcript.append)
+    assert message["text"] in transcript[0]
+    outcome = json.loads(message["text"])
+    assert message["provenance"] == "system" and outcome["requested_by"] == parent.task_id
+    assert outcome["task_id"] == "child-run" and not outcome["ok"]
+    choice, = outcome["acceptable_unknown"]
+    with monkeypatch.context() as changed:
+        changed.setattr("ouroboros.launch_custody.unsettled_rows", lambda *_a, **_kw: [({"owner_task": "child-run"}, "live")])
+        request([choice])
+        assert not custody.invocation_record(tmp_path, "lost").get("resume_decisions")
+    request([choice])
+    assert [row["id"] for row in tree.workers.PENDING if row.get("_budget_pause_resume")] == ["child-run"]
+    decision = custody.invocation_record(tmp_path, "lost")["resume_decisions"]["child-run"]
+    assert (decision["by"]["task_id"], decision["choice_id"]) == (parent.task_id, choice)
+
+
 def test_root_only_resume_shows_each_retained_child_held_with_its_request_door(tmp_path, monkeypatch):
     from ouroboros import budget_pause
     from ouroboros.tools.control_task_results import _get_task_result, _wait_for_task, _wait_for_tasks
@@ -404,6 +544,126 @@ def test_a_root_money_pause_cycle_shows_each_held_child_again_and_its_selection_
     assert _source_sha(tmp_path, parked) == parked["source_ref"]["sha256"]
 
 
+HELPERS = ("helper-a", "helper-b")
+
+
+def _worker(tree, wid):
+    tree.workers.WORKERS[wid] = affirm_ready(SimpleNamespace(
+        wid=wid, busy_task_id=None, reaping=False, in_q=SimpleNamespace(put=lambda t: tree.sent.append(dict(t)))))
+
+
+def _app_stop_tree(tmp_path, monkeypatch):
+    """The root and two helpers were really dispatched (the launch claim stamps each ``admitted_dispatch``) and
+    saved work when the application stopped: the next boot holds each under its own saved-work hold (real kill,
+    snapshot and restore). The owner resumes the root alone, it waits for both helpers and sleeps cold."""
+    from ouroboros import budget_pause, model_sleep, working_checkpoint
+    from ouroboros.task_results import STATUS_SCHEDULED, write_task_result
+    from supervisor.events_budget import HOLD_SAVED_WORK, budget_hold_fact, install_exact_budget_pause
+    from tests._budget_pause_exact_helpers import _fast_hold, _mock_pause_observation
+    from tests.test_restart_retention import _pool_events, _queued
+    from tests.test_restart_saved_work import _stop_and_boot
+
+    queue, state, workers = _install_queue(tmp_path, monkeypatch)
+    _pool_events(workers, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda *a, **k: 5.0)
+    monkeypatch.setenv("OUROBOROS_MAX_WORKERS", "3")
+    tree = SimpleNamespace(queue=queue, workers=workers, sent=[], sup=SimpleNamespace(
+        DRIVE_ROOT=tmp_path, RUNNING=workers.RUNNING, PENDING=workers.PENDING, WORKERS=workers.WORKERS,
+        sort_pending=queue.sort_pending, persist_queue_snapshot=queue.persist_queue_snapshot, bridge=None))
+    for wid, task_id in enumerate(("root-1", *HELPERS)):
+        lineage = {"root_task_id": "root-1", **({"parent_task_id": "root-1", "delegation_role": "subagent"}
+                                                 if wid else {})}
+        write_task_result(tmp_path, task_id, STATUS_SCHEDULED, chat_id=0, **lineage)
+        workers.PENDING.append(_queued(task_id, **lineage))
+        _worker(tree, wid)
+    workers.assign_tasks()
+    assert sorted(row["id"] for row in tree.sent) == ["helper-a", "helper-b", "root-1"]
+    for task_id, meta in workers.RUNNING.items():
+        assert meta["task"]["admitted_dispatch"] == "possible", task_id
+        working_checkpoint.save_round(_loop_ctx(tmp_path, task_id, attempt=meta["attempt"])[1], "pre_effect")
+    workers.WORKERS.clear()  # the processes end with the application
+    assert _stop_and_boot(queue, workers) == 3
+    held = {row["id"]: row for row in workers.PENDING}
+    assert {task_id: (budget_hold_fact(row)["reason"], budget_hold_fact(row)["door"], row["admitted_dispatch"])
+            for task_id, row in held.items()} == {
+        task_id: (HOLD_SAVED_WORK, "app_stop", "possible") for task_id in ("root-1", *HELPERS)}
+    assert queue.resume_budget_paused_task("root-1")["ok"]
+    _worker(tree, 0)
+    workers.assign_tasks()
+    assert tree.sent[-1]["id"] == "root-1", "a root's Resume selects no helper"
+    ctx, limit = _loop_ctx(tmp_path, "root-1", attempt=workers.RUNNING["root-1"]["attempt"])
+    ctx._loop_mailbox_seen_ids, selected = set(), model_sleep.selectors(ctx, tasks=list(HELPERS))
+    shown = model_sleep.request_sleep(ctx, selected, "cold")
+    assert shown["reason"] == "dependency_held", shown
+    model_sleep.hold_notice(ctx, shown["held"])
+    _deliver(ctx, json.dumps(shown))
+    assert model_sleep.request_sleep(ctx, selected, "cold")["reason"] == "sleep_armed"
+    _fast_hold(monkeypatch, budget_pause)
+    _mock_pause_observation(monkeypatch, budget_pause, [])
+    with pytest.raises(budget_pause.BudgetPauseRequested) as slept:
+        budget_pause.enter_cold_sleep(limit)
+    budget_pause.end_dispatch_fence("root-1")
+    install_exact_budget_pause(tree.sup, "root-1", budget_pause.exact_pause_marker(slept.value.pause)["checkpoint"])
+    workers.WORKERS[0].busy_task_id = None
+    assert queue.persist_queue_snapshot(reason="root-sleeps")
+    return tree
+
+
+def test_helpers_held_since_an_app_stop_let_the_owner_pause_of_their_sleeping_root_settle_and_resume(
+        tmp_path, monkeypatch):
+    """The owner pauses the tree of a sleeping root whose two helpers an earlier application stop holds for an
+    explicit Resume. Their own holds keep them undispatched, so the Pause settles and the owner's Resume reaches
+    the root; its grant is consumed, it is shown each helper held, and its own ``resume_child_task`` selects one
+    through the supervisor; the other stays held, and its own selection refuses once its saved source no longer
+    verifies, the root running on. Reproduces 13 Nov 2026: the census read each held helper's
+    admitted launch claim as dispatchable work, the root's Resume refused ``owner_pause_effects_unsettled`` and a
+    helper's own Resume ``selection_owner_held``."""
+    from ouroboros import budget_pause, owner_pause
+    from ouroboros.tools import control, join_ledger
+    from ouroboros.tools.control_task_results import _wait_for_tasks
+    from supervisor.events_budget import HOLD_SAVED_WORK, _handle_budget_resume_child, budget_hold_fact
+    from supervisor.owner_pause_control import request_owner_pause
+
+    tree = _app_stop_tree(tmp_path, monkeypatch)
+    assert request_owner_pause("root-1", request_id="tree-pause")["ok"]
+    settled = owner_pause.read_fence(tmp_path, "root-1")["state"]
+    resumed = tree.queue.resume_budget_paused_task("root-1")
+    assert (settled, resumed["ok"]) == ("paused", True), (settled, resumed)
+    tree.workers.assign_tasks()
+    assert tree.sent[-1]["id"] == "root-1", "the root alone runs again"
+    meta = tree.workers.RUNNING["root-1"]
+    ctx, limit = _loop_ctx(tmp_path, "root-1", attempt=meta["attempt"])
+    _consume(monkeypatch, ctx, limit, meta["task"]["_budget_pause_resume"])
+    assert budget_pause.budget_pause_row(tmp_path, "root-1")["grant"]["consumed_at"]
+
+    root = _root_ctx(tmp_path)
+    waited = json.loads(_wait_for_tasks(root, list(HELPERS), timeout_sec=0))
+    assert waited["early_return"]["reason"] == "dependency_held", waited
+    assert {row["task_id"]: row["door"] for row in waited["early_return"]["held"]} == {
+        task_id: "resume_child_task" for task_id in HELPERS}
+    events, outcomes = [], []
+    monkeypatch.setattr(control, "_emit_control_event", lambda _ctx, evt: events.append(evt) or "live")
+    monkeypatch.setattr(join_ledger, "_record_child_decision_beacon", lambda *_a, **_k: None)
+    join_ledger._resume_child_task(root, "helper-a", reason="still needed")
+    _handle_budget_resume_child(events[0], _bridge(tree, outcomes))
+    assert outcomes[-1]["ok"] is True, outcomes[-1]
+    _worker(tree, 1)
+    tree.workers.assign_tasks()
+    assert [row["id"] for row in tree.sent[-2:]] == ["root-1", "helper-a"], "the same id, never its sibling"
+    assert tree.sent[-1]["_working_recovery"]["source_ref"], "it continues its saved work"
+    [sibling] = [row for row in tree.workers.PENDING if row["id"] == "helper-b"]
+    assert budget_hold_fact(sibling)["reason"] == HOLD_SAVED_WORK, "its sibling stays held"
+    # The child's own selection still proves its source; that refusal never reaches the root (#3347).
+    sibling["_working_recovery"]["source_ref"] = {**sibling["_working_recovery"]["source_ref"], "sha256": "0" * 64}
+    join_ledger._resume_child_task(root, "helper-b", reason="still needed")
+    _handle_budget_resume_child(events[-1], _bridge(tree, outcomes))
+    _worker(tree, 2)
+    tree.workers.assign_tasks()
+    assert (outcomes[-1]["ok"], outcomes[-1]["error"]) == (False, "dispatch_outcome_unknown"), outcomes[-1]
+    assert [row.get("id") for row in tree.sent].count("helper-b") == 1 and {"root-1", "helper-a"} == set(
+        tree.workers.RUNNING), "an unproven saved source never dispatches; the running root is untouched"
+
+
 def _continued(tree, tmp_path):
     """The first episode ends on a technical interruption while its helpers stay held, and the owner's Continue
     runs the next episode of the same work: a new root that names its predecessor (``owner_continue``)."""
@@ -462,7 +722,7 @@ def test_a_cold_sleep_names_on_the_owner_line_only_the_held_helper_it_chose(tmp_
         ("child-new", "awaiting_selection"), ("child-run", "awaiting_selection")]
     held = [(tail["code"], tail["ids"], tail["state"], tail["text"]) for tail in work["tails"] if tail["kind"] == "helper"]
     if chosen.get("tasks"):  # this episode is neither the helper's root nor its parent: no releaser is named
-        assert held == [("awaited_helpers_paused", ["child-run"], "held", "1 helper it waits for is paused")], held
+        assert held == [("awaited_helpers_paused", ["child-run"], "held", "1 subagent it waits for is paused")], held
     else:  # never inferred from every paused member of the work
         assert held == [], work["tails"]
 
@@ -502,7 +762,7 @@ def test_a_warm_sleep_of_the_root_names_its_held_child_and_that_ouroboros_resume
     [work] = [work for work in state_fields(tmp_path)["works"] if work["episode"]["task_id"] == "root-1"]
     assert (work["activity"], work["because"][0]["code"], work["turn"]) == ("waiting", "sleeping", [])
     assert [(tail["code"], tail["ids"], tail["text"]) for tail in work["tails"] if tail["kind"] == "helper"] == [
-        ("awaited_helpers_mind", ["child-run"], "1 helper it waits for is paused until Ouroboros resumes it")]
+        ("awaited_helpers_mind", ["child-run"], "1 subagent it waits for is paused until Ouroboros resumes it")]
 
 
 def test_an_unreadable_root_resume_basis_is_said_waited_on_once_and_its_recovery_is_shown_again(tmp_path, monkeypatch):

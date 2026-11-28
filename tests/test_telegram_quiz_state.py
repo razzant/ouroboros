@@ -124,6 +124,18 @@ def test_web_answer_in_the_owners_own_words_settles_the_card_verbatim(card):
     assert edit[2].endswith("\nAnswered: 1. sqlite — " + "x" * 200 + "…")
 
 
+def test_a_plain_preview_keeps_its_whole_budget_and_says_the_cut():
+    """#4255: in a plain preview the ellipsis is extra, so a cut never costs a unit of text."""
+    telegram_quiz = _load_plugin().telegram_quiz
+    assert telegram_quiz._echo("x" * 200) == "x" * 200  # the budget itself is shown whole
+    assert telegram_quiz._echo("x" * 201) == "x" * 200 + "…"  # one unit over is still a cut
+    smileys = "🙂" * 100  # two UTF-16 units each
+    assert telegram_quiz._echo(smileys) == smileys
+    assert telegram_quiz._echo(smileys + "🙂") == smileys + "…"  # a cut never splits a pair
+    # A total-width caller keeps paying for its marker out of the units it was given.
+    assert telegram_quiz._clip_u16("x" * 300, 10) == "x" * 9 + "…"
+
+
 def test_closed_wait_drops_the_waiting_line_and_keeps_the_card_answerable(card):
     card.send(wait_for_answer=True)
     assert _WAITING_LINE in Client.instances[0].panels[0][1]
@@ -547,6 +559,25 @@ def test_facts_that_outrun_the_cards_creation_keep_the_winner_and_the_delivery(c
     assert _all_edits() == [(42, 555, f"{_BASE}\nAnswered: 2. postgres", [])]
     assert card.record()["answered_index"] == 1
     assert card.api.logs == []
+
+
+@pytest.mark.parametrize("state,fields,tail", [
+    ("answered", {"answered_index": 1, "comment": "with backups", "question_delivery": _owed("awaiting_recipient_read")},
+     f"\nAnswered: 2. postgres — with backups\n{_SAVED}"),
+    ("closed", {"closed_reason": "Plan changed."}, "\nQuestion closed.\nPlan changed."),
+], ids=["answered", "closed"])
+def test_a_card_sent_again_for_a_settled_question_keeps_that_state_and_shows_it(card, state, fields, tail):
+    """The same question published again as open (or its card's handler repeated by the outbox) sends
+    the card again: that never takes back what the host settled, and the new card gets the same edit."""
+    card.send()
+    (settled,) = card.apply(state, **fields)
+    assert settled == (42, 555, _BASE + tail, [])
+    Client.instances.clear()
+    card.send()
+    assert _all_edits() == [settled]
+    record = card.record()
+    assert {key: record.get(key) for key in ("state", *fields)} == {"state": state, **fields}
+    assert card.apply("expired_terminal") == []  # nothing older reopens it
 
 
 def test_host_answer_and_its_read_reach_the_card_through_the_real_producers(card, tmp_path, monkeypatch):

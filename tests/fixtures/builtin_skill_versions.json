@@ -1,0 +1,54 @@
+{
+ "beautiful_context": {
+  "content_hash": "f4bc02caff4748c6d8ace6410fff6b1abfc6cd73c2bf6d6e2aa161b5dc9993aa",
+  "version": "1.0.0"
+ },
+ "browser_speech": {
+  "content_hash": "5fdd6d664940f7112a3c9c4a063fd065cf7524e2252d9098c8593edcebf55ab2",
+  "version": "1.0.0"
+ },
+ "device_voice": {
+  "content_hash": "23820cbd92b42f0e1b8f67d5a3f645c140b9f0e19ab58447b5037363618b788c",
+  "version": "1.0.0"
+ },
+ "gemini_live": {
+  "content_hash": "6aa132dd71065fb165897ab315d61081ffe85d785d48fa2a561be509afe2a9ae",
+  "version": "0.1.23"
+ },
+ "grok_realtime": {
+  "content_hash": "223d3aec54418c939163bb7022b75c1d4e4ec40dc9556c07b4109709acae789c",
+  "version": "0.1.19"
+ },
+ "live_conversation": {
+  "content_hash": "d58e74eee02505cdf37f88ab86ffe56576e9b4c21770524199acd8a1c81ab66f",
+  "version": "0.1.44"
+ },
+ "openai_realtime": {
+  "content_hash": "4e9df60df72526c1666cbc930556fdb444afb35345d022349335a290a39d7520",
+  "version": "0.1.14"
+ },
+ "telegram": {
+  "content_hash": "a85cd530d81808668f31d666a4b7d766a97a61a31b9173f4607a4f7e35c18494",
+  "version": "1.6.1"
+ },
+ "templates": {
+  "content_hash": "618fdf09134e2700d1a7fd2aefe51dde4d23e0c1ec30db7824852bbcb2016f62",
+  "version": "1.0.0"
+ },
+ "ui_design": {
+  "content_hash": "5bb2e094d1293811bc1e93b21be5a376e7bd3e332d672c71a120e8c8bea6d858",
+  "version": "2.0.10"
+ },
+ "ui_look": {
+  "content_hash": "d9e04bb65a16bf47f7386ca233f88f3662804bddabb3309028b021987dacdbf8",
+  "version": "0.1.0"
+ },
+ "unix_computer_use": {
+  "content_hash": "3b1150d54ce54d1bf179b8ff2c93b4d68bd95300a61fd0dd52480585004c1fb3",
+  "version": "0.9.2"
+ },
+ "windows_computer_use": {
+  "content_hash": "466993c905fd8d40f2984f2df16c07ea22961746c32b5de7c168a3a02cd16fd0",
+  "version": "0.1.1"
+ }
+}

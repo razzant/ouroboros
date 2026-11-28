@@ -12,7 +12,7 @@ import pathlib
 import re
 import sys
 import time
-from typing import Any, Optional, Sequence  # noqa: F401
+from typing import Any, Callable, Optional, Sequence  # noqa: F401
 
 from ouroboros.context_mode_compat import (
     VALID_CONTEXT_MODES, normalize_and_persist_context_mode_compat, normalize_context_mode, owner_declared_low,
@@ -41,7 +41,7 @@ from ouroboros.settings_defaults import (
 )
 from ouroboros.settings_scales import (
     EFFORT_SCALE, EFFORT_RANGE_KEYS, EFFORT_FORMAT_KEY, normalize_effort_document, OPTIONAL_BOUND_LEGACY, UNLIMITED,  # noqa: F401
-    PROMPT_CACHE_TTL_SCALE, defaults_for_settings_document, optional_bound_value, OWNER_CAP_KEY, document_optional_value, owner_cap_document,  # noqa: F401
+    PROMPT_CACHE_TTL_SCALE, defaults_for_settings_document, optional_bound_value, OPTIONAL_VALUE_KEYS, document_optional_value, unchosen_saved_document,  # noqa: F401
     REVIEW_POOL_DEFAULT_EFFORT,  # noqa: F401
     VALID_RUNTIME_MODES, VALID_SUBAGENTS_MODES, normalize_subagents_mode,  # noqa: F401
     VALID_SAFETY_MODES,  # noqa: F401
@@ -461,12 +461,16 @@ def _guard_context_mode_lowering(settings: dict, *, allow_context_lowering: bool
 
 
 def prepare_settings_for_persist(settings: dict, *, authored_keys: Sequence[str] = (),
-        allow_context_lowering: bool = False, allow_safety_lowering: bool = False) -> dict:
+        allow_context_lowering: bool = False, allow_safety_lowering: bool = False,
+        judge: Optional[Callable[[dict], None]] = None, unset: Sequence[str] = ()) -> dict:
     """Normalize settings writes under existing ratchets. Only the actual writer names authored_keys; a defaults
     merge preserves absent disk-owned intent, forwarded environment choices (an absent ``SAVED_CHOICE_SETTINGS``
-    key stays absent) and install-time provenance. A deployment policy judges the write first, before any effect."""
-    stored = _settings_integrity.read_settings_json_verified(SETTINGS_PATH)
-    settings = _deployment_policy.prepare_write(settings, lambda: normalize_settings_raw(stored) if isinstance(stored, dict) else {})
+    key stays absent) and install-time provenance. An unreadable pre-image refuses, as does deployment policy,
+    before any write or receipt. ``judge``, a writer's last precondition, refuses the prepared document before
+    the rooms' cognition is kept; ``unset``, the keys the writer removes afterwards, are absent where what a server
+    engine would receive is judged."""
+    stored = _settings_integrity.read_settings_json_strict(SETTINGS_PATH)
+    settings = _deployment_policy.prepare_write(settings, lambda: normalize_settings_raw(stored) if stored is not None else {})
     from ouroboros.review_pool_receipts import persist_write_receipts
     persist_write_receipts(DATA_DIR, settings, SETTINGS_PATH)  # the review-pool receipts THIS write owes, before the pre-image goes
     authored = set(authored_keys or ())
@@ -480,6 +484,9 @@ def prepare_settings_for_persist(settings: dict, *, authored_keys: Sequence[str]
         and str(v) == str(SETTINGS_DEFAULTS.get(k, "")))}
     _guard_context_mode_lowering(prepared, allow_context_lowering=allow_context_lowering)
     _guard_safety_mode_lowering(prepared, allow_safety_lowering=allow_safety_lowering)
+    from ouroboros import remote_recipients  # what goes to a server engine needs the owner's answer on this write
+    remote_recipients.judge_settings_write(stored if isinstance(stored, dict) else None, prepared, unset=unset, authority=(
+        allow_safety_lowering or runtime_mode_at_least(get_runtime_mode(), "cyber_pro")))  # the checker guard's own
     _guard_safety_configuration(prepared, owner_write=allow_safety_lowering)
     if runtime_mode_at_least(get_runtime_mode(), "cyber_pro") and prepared.get("OUROBOROS_CONTEXT_MODE") == "low":
         # Cyber may author Low. Keep that explicit choice distinct from retired auto-Low.
@@ -487,9 +494,13 @@ def prepare_settings_for_persist(settings: dict, *, authored_keys: Sequence[str]
     for key in (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY):
         if key in prepared:
             prepared[key] = normalize_model_role_options(key, prepared[key])[1]
-    from ouroboros.composer_cognition import preserve_project_cognition
-    preserve_project_cognition(prepared, SETTINGS_PATH)
-    return strip_masked_secrets(prepared, known_setting_keys=SETTINGS_DEFAULTS)
+    from ouroboros import composer_cognition, remote_placement
+    remote_placement.carry_legacy_computers(prepared, stored if isinstance(stored, dict) else None)  # beside the roster
+    prepared = strip_masked_secrets(prepared, known_setting_keys=SETTINGS_DEFAULTS)
+    if judge is not None:  # it refuses before the effects below: rooms' cognition, the upgrades a locked read saves
+        judge(prepared)
+    composer_cognition.preserve_project_cognition(prepared, SETTINGS_PATH)
+    return prepared
 
 
 def _guard_safety_mode_lowering(settings: dict, *, allow_safety_lowering: bool = False) -> None:
@@ -636,20 +647,27 @@ def _release_settings_lock(fd: Optional[int]) -> None:
         pass
 
 
-def _coerce_setting_value(key: str, value):
+# Closed choices a read normalizes so all consumers see the enum: a text outside the set reads the key's default.
+_CLOSED_CHOICES = {
+    "OUROBOROS_RUNTIME_MODE": normalize_runtime_mode, "OUROBOROS_UPDATE_CHANNEL": normalize_update_channel,
+    "OUROBOROS_SUBAGENTS_MODE": normalize_subagents_mode, "OUROBOROS_CONTEXT_MODE": normalize_context_mode,
+}
+_NO_VALUE = object()  # the fallback ``settings_of_document`` passes to tell a text read as written from a typo
+
+
+def _coerce_setting_value(key: str, value, *, fallback: Any = None):
+    """``value`` typed as ``key``'s default declares. A text that names no value of that type (a number, list or
+    closed choice that does not parse; an effort tier its range does not know) reads the key's own fallback, or
+    ``fallback`` when given. An optional bound or cap reads a typo as its finite value by design, never refused."""
     default = SETTINGS_DEFAULTS.get(key)
     if key in (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY):
         return normalize_model_role_options(key, value)[1]
-    # Normalize runtime mode on read so all consumers see the closed enum.
-    if key == "OUROBOROS_RUNTIME_MODE":
-        return normalize_runtime_mode(value)
-    if key == "OUROBOROS_UPDATE_CHANNEL":
-        return normalize_update_channel(value)
-    if key == "OUROBOROS_SUBAGENTS_MODE":
-        return normalize_subagents_mode(value)
-    if key == "OUROBOROS_CONTEXT_MODE":
-        return normalize_context_mode(value)
-    if key in OPTIONAL_BOUND_LEGACY or key == OWNER_CAP_KEY:  # a positive int, else "unlimited" or blank; a typo is finite
+    if key == "OUROBOROS_SUBAGENT_COMPUTERS" and isinstance(value, dict):
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    if key in _CLOSED_CHOICES:
+        choice = _CLOSED_CHOICES[key](value)
+        return choice if fallback is None or choice == str(value or "").strip().lower() else fallback
+    if key in OPTIONAL_VALUE_KEYS:  # a number, else "unlimited" or blank; a typo is finite
         return document_optional_value(key, value)
     # Trim so whitespace-only config is not treated as a configured skills repo.
     if key == "OUROBOROS_SKILLS_REPO_PATH":
@@ -659,8 +677,10 @@ def _coerce_setting_value(key: str, value):
             try:
                 value = json.loads(value)
             except (TypeError, ValueError):
-                return []
-        return [dict(item) for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+                value = None
+        if not isinstance(value, list):
+            return [] if fallback is None else fallback
+        return [dict(item) for item in value if isinstance(item, dict)]
     if isinstance(default, bool):
         if isinstance(value, bool):
             return value
@@ -670,7 +690,9 @@ def _coerce_setting_value(key: str, value):
         try:
             return max(60, cast(value)) if key in {"OUROBOROS_BG_WAKEUP_MIN", "OUROBOROS_BG_WAKEUP_MAX"} else cast(value)
         except (TypeError, ValueError):
-            return default
+            return default if fallback is None else fallback
+    if fallback is not None and key in EFFORT_RANGE_KEYS and str(value or "").strip().lower() not in EFFORT_SCALE:
+        return fallback  # its range reads an unknown tier as the default (``settings_scales.effort_range``)
     return str(value or "")
 
 
@@ -739,7 +761,7 @@ def normalize_settings_raw(raw: dict) -> dict:
     (``retired_key_sets_seen`` -> ``server_maintenance._startup_retired_settings_notice``)."""
     from ouroboros.retention import LEGACY_RETENTION_KEYS, pick_legacy_retention_seed
 
-    loaded = normalize_consciousness_safety(coerce_settings_raw(owner_cap_document(raw)))  # the cap's legacy 10 reads blank
+    loaded = normalize_consciousness_safety(coerce_settings_raw(unchosen_saved_document(raw)))  # a saved shipped 10 or 3 reads blank
     # Prefer a CUSTOMIZED legacy retention value so a rename never orphans it; an
     # all-defaults file collapses to the unified default.
     if "OUROBOROS_GC_RETENTION_DAYS" not in loaded:
@@ -801,11 +823,12 @@ def load_settings(*, migrate: bool = False, strict: bool = False) -> dict:
         _release_settings_lock(fd)
 
 
-def load_settings_lock_held(*, _settings_lock_held: bool = True, strict: bool = False) -> dict:
+def load_settings_lock_held(*, _settings_lock_held: bool = True, strict: bool = False,
+                            persist_upgrades: bool = True) -> dict:
     """The same read, for a caller that ALREADY holds the (not re-entrant) settings lock: a write
-    precondition needs the effective settings as of NOW. Only under that lock (a writer, or a
-    ``load_settings(migrate=True)`` that acquired it) are the raw compatibility upgrades persisted: the
-    raw mapping plus the normalized pair, never a defaults-merged document; a lock-free read writes nothing."""
+    precondition needs the effective settings as of NOW. Locked reads may persist the raw mapping plus
+    the normalized pair, never a defaults-merged document. Pass ``persist_upgrades=False`` to judge an
+    uncommitted write: read without releasing or re-acquiring the lock, but persist nothing."""
     try:
         reader = _settings_integrity.read_settings_json_strict if strict else _settings_integrity.read_settings_json_verified
         raw = reader(SETTINGS_PATH, behind_writer=not _settings_lock_held)
@@ -816,21 +839,25 @@ def load_settings_lock_held(*, _settings_lock_held: bool = True, strict: bool = 
             raise _settings_integrity.SettingsDocumentUnknown("settings document could not be read")
         raw = None
     if isinstance(raw, dict):
-        raw = _migrate_consciousness_safety(raw, lock_held=_settings_lock_held)
+        may_persist = _settings_lock_held and persist_upgrades
+        raw = _migrate_consciousness_safety(raw, lock_held=may_persist)
         raw = normalize_and_persist_context_mode_compat(
             raw,
             settings_path=SETTINGS_PATH,
-            lock_held=_settings_lock_held,
+            lock_held=may_persist,
             guard_live_write=_guard_live_settings_write,
         )
     # An existing (even unreadable) document keeps the optional bounds it ran under.
     return settings_of_document(raw, present=raw is not None or SETTINGS_PATH.exists())
 
 
-def settings_of_document(raw: Any, *, present: bool = True) -> dict:
+def settings_of_document(raw: Any, *, present: bool = True, sources_out: Optional[dict] = None) -> dict:
     """The loader's read of one document, pure: defaults, its normalized keys, the environment the read
     binds (``settings_integrity.read_environ``) where it leaves a key to it, proposals, the deployment policy
-    last. ``load_settings`` reads the saved document; a write's policy step, the one it would save."""
+    last. ``load_settings`` reads the saved document; a write's policy step, the one it would save.
+    ``sources_out`` (given) receives each key the read took from that environment with a text naming a value of its
+    type (no fallback stood in: ``_coerce_setting_value``), mapped to the value it read, normalized and before the
+    deployment policy's overlay, which is a constraint on the operator's choice and never the choice itself."""
     from ouroboros.review_pool_migration import apply_at_read_seam, environment_overridable_keys
     from ouroboros.server_runtime import SAVED_MODEL_ROLE_KEYS, authored_model_slots, propose_unauthored_model_slots
     loaded = normalize_settings_raw(raw) if isinstance(raw, dict) else {}
@@ -846,6 +873,8 @@ def settings_of_document(raw: Any, *, present: bool = True) -> dict:
             continue  # this tree's own projection of a proposal is no choice; a saved slot or choice (blank too) is the owner's
         if key == "OUROBOROS_RETURN_REASONING" and raw_env == "":
             settings[key] = ""
+            if sources_out is not None:
+                sources_out[key] = None  # an operator's blank: no reasoning
             continue
         if raw_env == "" and key not in OPTIONAL_BOUND_LEGACY:
             continue
@@ -853,11 +882,15 @@ def settings_of_document(raw: Any, *, present: bool = True) -> dict:
             continue
         settings[key] = _coerce_setting_value(key, raw_env)
         env_authored.add(key)
+        if sources_out is not None and _coerce_setting_value(key, raw_env, fallback=_NO_VALUE) is not _NO_VALUE:
+            sources_out[key] = None  # its normalized value follows, read before the policy's overlay
     settings.update(normalize_effort_document({EFFORT_FORMAT_KEY: loaded.get(EFFORT_FORMAT_KEY),
         **{key: settings[key] for key in EFFORT_RANGE_KEYS if key in loaded or key in env_authored}}))
     # Unauthored slots and the never-configured catalog follow the configured access.
     propose_unauthored_model_slots(settings, authored_model_slots(loaded) | env_authored)
     apply_at_read_seam(settings, merged=True)
+    if sources_out is not None:
+        sources_out.update({key: settings.get(key) for key in sources_out})
     return _deployment_policy.effective_settings(settings)
 
 
@@ -869,12 +902,11 @@ def save_settings(
 ) -> None:
     """Persist a view; only an owner writer's authored_keys authors a first saved-choice key.
 
-    Existing SAVED_CHOICE_SETTINGS survive; changed values alone are not authorship.
-    Elevation after initialization is refused (``allow_elevation`` then inert); production calls
+    Existing SAVED_CHOICE_SETTINGS survive; changed values alone are not authorship. Elevation
+    after initialization is refused (``allow_elevation`` then inert); production calls
     ``initialize_runtime_mode_baseline`` before agent code. Outside Cyber Pro, context lowering
-    needs the owner path; the retired auto-Low flag stays false.
-    ``onboarding_safety_default`` allows only a fresh install (no settings file) to choose
-    ``OUROBOROS_SAFETY_MODE="light"``."""
+    needs the owner path; the retired auto-Low flag stays false. ``onboarding_safety_default``
+    allows only a fresh install (no settings file) to choose ``OUROBOROS_SAFETY_MODE="light"``."""
     _guard_live_settings_write()
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     fd = _acquire_settings_lock()
@@ -927,10 +959,11 @@ def save_settings(
                 f"{baseline_mode!r} -> {new_mode!r}.{hint}"
             )
         from ouroboros.utils import write_text_atomic
-        try:
-            write_text_atomic(SETTINGS_PATH, serialize_settings(settings))
-        except OSError:  # a filesystem that cannot rename a sibling: write in place, same bytes
-            SETTINGS_PATH.write_bytes(serialize_settings(settings).encode("utf-8"))
+        with _settings_integrity.settings_publication_boundary(DATA_DIR):
+            try:
+                write_text_atomic(SETTINGS_PATH, serialize_settings(settings))
+            except OSError:  # a filesystem that cannot rename a sibling: write in place, same bytes
+                SETTINGS_PATH.write_bytes(serialize_settings(settings).encode("utf-8"))
     finally:
         _release_settings_lock(fd)
 
@@ -955,6 +988,17 @@ def get_mcp_tool_timeout_sec() -> int:
     return parsed if parsed > 0 else int(SETTINGS_DEFAULTS["MCP_TOOL_TIMEOUT_SEC"])
 
 
+def setting_env_text(key: str, value) -> Optional[str]:
+    """How ``apply_settings_to_env`` writes one settings value into an environment; ``None`` removes the key."""
+    if value == "" and key in {"OUROBOROS_RETURN_REASONING", "OUROBOROS_MODEL_FALLBACKS"}:
+        return ""  # a blank that means something (no reasoning, no fallback chain) stays present
+    if value is None or value == "":
+        return None
+    if key in (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY):
+        return normalize_model_role_options(key, value)[1]
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")) if isinstance(value, (dict, list)) else str(value)
+
+
 def apply_settings_to_env(settings: dict, *, environ=None) -> None:
     """Push settings into environment variables for supervisor modules."""
     with _settings_integrity.SETTINGS_ENV_LOCK:
@@ -968,24 +1012,19 @@ def apply_settings_to_env(settings: dict, *, environ=None) -> None:
         unauthored = {k for k in _DISK_AUTHORED_SETTINGS if not _settings_file_value(k, "")}
         before = dict(environ)
         for k in env_keys:
-            val = settings.get(k)
             if k in unauthored and not owner_declared_low(
                     environ.get(k) if k == "OUROBOROS_CONTEXT_MODE_AUTO_LOW" else ""):
                 continue
-            if k in {"OUROBOROS_RETURN_REASONING", "OUROBOROS_MODEL_FALLBACKS"} and val == "":
-                environ[k] = ""  # a blank that means something (no reasoning, no fallback chain) stays present
-                continue
-            if val is None or val == "":
+            text = setting_env_text(k, settings.get(k))
+            if text is None:
                 environ.pop(k, None)
             else:
-                if k in (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY):
-                    val = normalize_model_role_options(k, val)[1]
-                elif isinstance(val, (dict, list)):
-                    val = json.dumps(val, ensure_ascii=False, separators=(",", ":"))
-                environ[k] = str(val)
-        _settings_integrity.note_proposal_projection(environ, before)
+                environ[k] = text
         if not environ.get("OUROBOROS_TASK_REVIEW_MODE"):
             environ["OUROBOROS_TASK_REVIEW_MODE"] = str(SETTINGS_DEFAULTS["OUROBOROS_TASK_REVIEW_MODE"])
+        # The note must see this tree's own injected default: labelled here, it drops with the mirror at a Reset;
+        # unlabelled it would ride the drop as if the operator had supplied it.
+        _settings_integrity.note_proposal_projection(environ, before, settings)
 
 
 # PID lock: platform_layer uses OS-released locks on Unix and Windows.

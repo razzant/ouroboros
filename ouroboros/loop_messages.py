@@ -5,10 +5,11 @@ Extracted from loop.py (v7 L-B split); loop.py re-exports every name."""
 
 from __future__ import annotations
 
-from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, bound_host_row
-from ouroboros.context_view_facts import CONTEXT_FACTS_NAME
+from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, bound_host_row
+from ouroboros.context_view_facts import CONTEXT_FACTS_NAME, FRESH_FACTS_KEY
 from ouroboros.config import runtime_setting
 
+import copy
 import hashlib
 import logging
 from contextlib import nullcontext
@@ -153,7 +154,47 @@ def _append_or_merge_user_content(
         prefix = prior_text.rstrip() + "\n\n---\n\n" if prior_text else ""
         merged = (([{"type": "text", "text": prefix}] if prefix else []) + list(content)
                   if isinstance(content, list) else prefix + str(content or ""))
-    messages[-1] = {**messages[-1], "content": merged}
+    from ouroboros.context_assembly_trace import move_contributions
+
+    prior_row = messages[-1]
+    messages[-1] = {**prior_row, "content": merged}
+    move_contributions(slot, prior_row, messages[-1])
+
+
+def _append_reply_context(messages, target, owner_ctx, *, root=None, owner_row=None):
+    from ouroboros.chat_uploads import attachment_reply_context
+    from ouroboros.context_budget import REPLY_CITATION_KIND, REPLY_SOURCE_SHA_KEY, host_row_intact
+    from ouroboros.dialogue_provenance import excerpt_citation, program_reply_text
+
+    if program := program_reply_text(target, root=root, owner_row=owner_row, room=getattr(owner_ctx, "current_chat_id", None)):
+        messages.append(bound_host_row(REPLY_CITATION_KIND, program))
+    elif not (citation := excerpt_citation(target)):
+        if source := attachment_reply_context(target):
+            messages.append(bound_host_row(REPLY_CITATION_KIND, source))
+    else:
+        from ouroboros.owner_words import attachments_line
+
+        # The full source is a host row of its own, bound to its exact text (address, author, words and files). A later
+        # citation of the same source adds only its own selection while a row bound to that same text is still exactly as
+        # produced; with no such proof (a file known later, a read that now succeeds) the source is shown whole again.
+        source = bound_host_row(REPLY_CITATION_KIND, "\n".join(part for part in (
+            f"[Full source from {target.get('author') or 'author not recorded'} at {target['address']}]",
+            target["text"] or "(source unavailable)", attachments_line(target.get("attachments"))) if part))
+        if not any(row.get(HOST_CONTEXT_KIND_KEY) == REPLY_CITATION_KIND
+                   and row.get(HOST_TEXT_SHA_KEY) == source[HOST_TEXT_SHA_KEY] and host_row_intact(row) for row in messages):
+            messages.append(source)
+        _loop()._append_or_merge_user_message(messages, citation, slot=owner_ctx, kind=REPLY_CITATION_KIND)
+        messages[-1][REPLY_SOURCE_SHA_KEY] = source[HOST_TEXT_SHA_KEY]
+
+
+def _append_addressed_reply_context(messages, owner_ctx, drive_root, reference, *, owner_row=None):
+    """Cite the addressed row for direct input and program notes in the same room store."""
+    from ouroboros.owner_words import reply_target
+
+    root = getattr(owner_ctx, "budget_drive_root", None) or drive_root
+    target = (owner_row or {}).get("_owner_reply_target") or reply_target(root, reference)
+    _append_reply_context(messages, target, owner_ctx, root=root, owner_row=owner_row)
+    return target
 
 
 def _owner_marked_content(content: Any) -> Any:
@@ -179,6 +220,7 @@ def _record_owner_directive(
     reply_to: Optional[Dict[str, str]] = None,
     carried: bool = False,
     words: Any = None,
+    attachments: Any = None,
 ) -> None:
     """Retain the task-local owner corpus across transcript compaction.
 
@@ -199,7 +241,7 @@ def _record_owner_directive(
     """
     if ctx is None:
         return
-    if isinstance(content, str) and not content.strip():
+    if isinstance(content, str) and not content.strip() and not attachments:
         return
     if content in (None, [], {}):
         return
@@ -209,12 +251,25 @@ def _record_owner_directive(
         setattr(ctx, "_owner_directives", directives)
     stable_id = str(msg_id or "").strip()
     client, room = (str((origin or {}).get(key) or "") for key in ("client_message_id", "chat_id"))  # unique per room
-    for known in directives:  # a client id is one message unless both rows name different rooms (``dialogue_store``)
+    digest = (origin or {}).get("row_sha256")
+    from ouroboros.safety_evidence import trusted_mail_kind
+    direct_kind = trusted_mail_kind((origin or {}).get("mail_kind"), source=source) if not carried else ""
+    for known in directives:
+        if isinstance(known, dict) and (digest or known.get("row_sha256")):
+            if digest != known.get("row_sha256"):
+                continue
+            if not carried:
+                known.pop("carried", None)
+                if direct_kind and known.get("source") == "owner_mailbox":
+                    known["mail_kind"] = direct_kind
+            return
         if isinstance(known, dict) and ((stable_id and str(known.get("msg_id") or "") == stable_id) or (
                 client and str(known.get("client_message_id") or "") == client
                 and room in ("", str(known.get("chat_id") or room)))):
             if not carried:
                 known.pop("carried", None)
+                if direct_kind and known.get("source") == "owner_mailbox":
+                    known["mail_kind"] = direct_kind
             return
     try:
         frozen_content = json.loads(json.dumps(content, ensure_ascii=False, default=str))
@@ -224,42 +279,115 @@ def _record_owner_directive(
            **({"words": words} if words is not None and words != frozen_content else {})}
     if stable_id:
         row["msg_id"] = stable_id
-    row.update({key: str(value) for key, value in (origin or {}).items() if value})
+    for key, value in (origin or {}).items():
+        if key == "mail_kind":
+            if trusted := trusted_mail_kind(value, source=row["source"]):
+                row["mail_kind"] = trusted
+        elif key == "delivered":  # what a delivered copy verified (``verified_delivery``), kept whole; a non-record is dropped
+            if isinstance(value, dict) and value:
+                row[key] = dict(value)
+        elif value:
+            row[key] = str(value)
     if reply_to:
         row["reply_to"] = dict(reply_to)
+    if attachments:
+        from ouroboros.chat_uploads import stored_refs
+        row["attachments"] = stored_refs(attachments)
     if carried:
         row["carried"] = True
     directives.append(row)
 
 
+def append_addressed_task_message(messages, ctx, entry, task_id, event_queue, *,
+                                  place_owner_words=False, recovered=False):
+    """Project task-message provenance into the transcript and its review premises.
+
+    Plan and acceptance share the principal's corpus. A host frame or descendant
+    escalation is not a directive; a parent's relay remains the sibling's words,
+    not the parent's. Independent roots and peers are context outside the corpus:
+    owner_source_sha256, post-drain growth and acceptance do not gain owner words.
+    The renderer keeps typed sender/relay attribution, including in live events.
+    """
+    from ouroboros.context_budget import OWNER_WORDS_KIND
+    from ouroboros.owner_mailbox import CONTEXT_ONLY_TASK_PROVENANCES, deliver_task_message
+
+    provenance = str(entry.get("provenance") or "ancestor_task")
+    principal = provenance not in CONTEXT_ONLY_TASK_PROVENANCES
+    if principal:
+        _loop()._record_owner_directive(
+            ctx, content=entry.get("text") or "", msg_id=str(entry.get("msg_id") or ""),
+            source="relayed_peer_message" if provenance == "peer_via_ancestor" else "principal_task_message",
+            origin={"source_task_id": str(entry.get("source_task_id") or ""),
+                    "relayed_from_task_id": str(entry.get("relayed_from_task_id") or "")},
+        )
+    words = OWNER_WORDS_KIND if principal or place_owner_words else ""  # owned words do not fold as context
+    history = "[Previous-attempt mailbox history; not a new delivery]\n" if recovered else ""
+    deliver_task_message(entry, task_id, event_queue,
+                         lambda text: _loop()._append_or_merge_user_message(messages, history + text, slot=ctx, kind=words))
+    from ouroboros.context_assembly_trace import note_contribution  # the row this delivery reached, live or recovered
+
+    arrival = entry.get("place_arrival") if isinstance(entry.get("place_arrival"), dict) else {}
+    note_contribution(ctx, messages[-1], "place_arrival" if provenance == "place_event" else "task_mail",
+                      source=arrival.get("source_event_id") or entry.get("msg_id"), form="containing_row")
+
+
+def restore_acknowledged_task_mail(ctx, drive_root, messages, seen):
+    """A from-start retry rebuilds its own held maps and ordinary same-tree input once, not as a new delivery."""
+    from ouroboros.owner_mailbox import (
+        KIND_TASK_MESSAGE, PROVENANCE_PEER_TASK, acknowledged_task_message_ids, drain_owner_entries,
+    )
+
+    attempt = getattr(ctx, "task_attempt", None)
+    if type(attempt) is not int or attempt <= 1:
+        return
+    from ouroboros.owner_relay import held_owner_messages
+    held = held_owner_messages(ctx, defer_persist=True)  # own maps before any writer, without opening a write here; built maps stay
+    # This start restored no saved transcript: a row its record holds as having reached this work is told once more when
+    # its carriage is read again, judged by this attempt's built input under its held receipt (``owner_relay.inject_carried``).
+    ctx._untold_carried = {address: True for address, row in held.items()
+                           if isinstance(row, dict) and isinstance(row.get("carried"), dict)
+                           and not row["carried"].get("went_to") and not row["carried"].get("work_reply")}
+    acked = acknowledged_task_message_ids(drive_root, ctx.task_id, attempt_key=attempt)
+    if not acked:
+        return
+    for entry in drain_owner_entries(drive_root, ctx.task_id, include_acknowledged=True, kinds={KIND_TASK_MESSAGE}):
+        mid = entry["msg_id"]
+        if (mid in acked and mid not in seen and entry.get("source_task_id") and not entry.get("reply_to")
+                and entry["provenance"] in {"ancestor_task", PROVENANCE_PEER_TASK, "peer_via_ancestor"}):
+            append_addressed_task_message(messages, ctx, entry, ctx.task_id, None, recovered=True)
+            seen.add(mid)  # suppress receipts' duplicate views; the durable ACK already exists
+
+
 def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> None:
     """Capture the run's first user turn before system notices are added.
 
-    A task-authored objective copies its retained owner corpus, not the draft.
-    Other runs record the first user row, labelled only by what the host knows:
-    ``initial_user`` when the owner door stamped this run (``run_origin``'s
-    ``owner_ingress``), ``initial_text`` otherwise — a Presence event, a wake, a
-    schedule, a follow-up, a child's work order or an unmarked context; a first turn
-    the host composed for my human's press of a control (``objective_author`` kind
-    ``ui_control``) is ``initial_text`` although the press stamped the run. A
-    schedule's text (its own schedule's, and its tree's by value) follows on every
-    path as ``schedule_text``: provenance, outside the owner sources, owed nothing.
-    The bytes of an owner row do not change, so ``owner_source_sha256`` stays what it
-    was; the label is read by the models that judge the corpus (acceptance, safety,
-    the post-task synthesis), never branched on by the host.
+    Drafted and continued work seed the retained owner corpus. Ordinary stamped first
+    turns are ``initial_user`` (``run_origin``'s ``owner_ingress``). Unstamped turns
+    and host-composed ``ui_control`` turns use ``initial_text``. An agent-note opening stays outside this corpus. A late quiz or
+    living-card press without words is ``owner_press``. A living form with words is
+    ``owner_mailbox``. An unavailable living submission or an unresolved late quiz answer
+    is ``owner_card_input``. A private Presence quiz with words uses ``owner_quiz_answer``. Confirmed place
+    words and schedule text ride as ``place_confirmed`` and ``schedule_text`` outside
+    the owner sources. The host uses the source for owner-input counting and to keep
+    word verification to records of words. Models read the label beside the input when
+    judging acceptance, Safety or the work's result.
     """
     existing = getattr(ctx, "_owner_directives", None)
     if isinstance(existing, list) and existing:
         return
+    if getattr(ctx, "_admission_author", None):
+        return  # the note is visible in the dialogue, not an opening owner input
     metadata = getattr(ctx, "task_metadata", None)
     metadata = metadata if isinstance(metadata, dict) else {}
+    from ouroboros.answer_facts import answer_source, card_input
     from ouroboros.dialogue_provenance import run_origin
     from ouroboros.owner_quiz import late_answer_ref, late_answer_owner_text
-    from ouroboros.owner_continue import ROW_IDS
+    from ouroboros.owner_continue import ROW_IDS, verified_delivery
     from ouroboros.owner_words import (
-        OWNER_SOURCES, PLACE_CONFIRMED, SCHEDULE_ITEM_IDS, SCHEDULE_TEXT, answered_card_reply, place_confirmed_words,
-        place_row_facts, reply_target, scheduled_text_items, task_schedule_items,
+        OWNER_SOURCES, PLACE_CONFIRMED, SCHEDULE_ITEM_IDS, SCHEDULE_TEXT, answered_card_reply,
+        place_confirmed_words, reply_target, scheduled_text_items, task_schedule_items,
     )
+    from ouroboros.presence_message_facts import place_row_facts
 
     def schedule_text() -> None:  # the schedule this run fired from, then what its tree carried (a helper's field)
         for item in (*scheduled_text_items(metadata, getattr(ctx, "task_contract", None)), *task_schedule_items({"metadata": metadata})):
@@ -270,21 +398,31 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> No
     if answered.get("presence_contact"):
         # The named owner ingress carries the host-bound answer snapshot: its human words are authority, the card
         # rides beside them; the source-work link in the model's frame and the external request are context.
-        _loop()._record_owner_directive(ctx, source="owner_quiz_answer", content=late_answer_owner_text(answered),
+        _loop()._record_owner_directive(ctx, source=answer_source(answered), content=late_answer_owner_text(answered),
                                       origin={"source_task_id": late["task_id"], "quiz_id": late["quiz_id"], "ts": answered.get("answered_at")},
-                                      reply_to=answered_card_reply(answered, late["task_id"]))
+                                      reply_to=answered_card_reply(answered, late["task_id"]), attachments=answered.get("attachments"))
         return
     author = metadata.get("objective_author")
     # A task-drafted objective, or the host's Continue work order (its facts are
     # the host's; the owner's exact words ride ``owner_corpus``).
     if isinstance(author, dict) and author.get("kind") in {"task", "continuation"}:
-        for row in metadata.get("owner_corpus") or []:  # the owner's rows, and confirmed place words and a schedule's text as provenance (owed nothing)
+        from ouroboros.safety_evidence import trusted_mail_kind
+        for index, row in enumerate(metadata.get("owner_corpus") or []):
             if isinstance(row, dict) and (row.get("source") in OWNER_SOURCES or row.get("source") in {PLACE_CONFIRMED, SCHEDULE_TEXT}):
+                # Continue seeded its original in slot zero, with the address on the task.
+                if index == 0 and row.get("source") == "origin_message" and not row.get("carried"):
+                    from ouroboros.owner_words import _opening, _opening_identity
+                    if _opening(row, metadata.get("origin_message_ref") or {}, first=True):
+                        row = {**row, **_opening_identity(ctx, read=True)}
+                mail_kind = trusted_mail_kind(row.get("mail_kind"), source=row.get("source"))
                 _loop()._record_owner_directive(
                     ctx, source=str(row["source"]), content=row.get("content"), words=row.get("words"),
                     msg_id=str(row.get("msg_id") or ""),
-                    origin={key: row[key] for key in (*ROW_IDS[1:], *SCHEDULE_ITEM_IDS, "ts", "received") if row.get(key)},
+                    origin={**{key: row[key] for key in (*ROW_IDS[1:], *SCHEDULE_ITEM_IDS, "ts", "received", "basis", "cited") if row.get(key)},
+                            **({"mail_kind": mail_kind} if mail_kind else {}),
+                            **({"delivered": delivered} if (delivered := verified_delivery(row)) else {})},
                     reply_to=row.get("reply_to") if isinstance(row.get("reply_to"), dict) else None, carried=True,
+                    attachments=row.get("attachments"),
                 )
         schedule_text()
         return  # The task-drafted objective is never an owner directive.
@@ -303,12 +441,31 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> No
             # The door's stamp names who started the run; a control's prompt is the host's words even then.
             composed = isinstance(author, dict) and author.get("kind") == "ui_control"
             stamped = run_origin({"metadata": metadata})["owner_ingress"] and not composed
-            target = reply_target(getattr(ctx, "drive_root", None), metadata.get("reply_reference")) if stamped else {}
-            # A late answer's head: my human's words with the card they answered, never the host's frame.
-            late_words = late_answer_owner_text(answered) if answered and stamped else ""
-            card = answered_card_reply(answered, late["task_id"]) if late_words else {}
+            root = getattr(ctx, "budget_drive_root", None) or getattr(ctx, "drive_root", None)
+            target = reply_target(root, metadata.get("reply_reference")) if stamped else {}
+            # A late answer's head: my human's words with the card they answered, never the host's frame; a press
+            # without words is their act, kept under the door's own message id and time.
+            if stamped and (submitted := card_input(metadata, root, "initial_user")):
+                from ouroboros.safety_evidence import opening_card_mail_kind
+                door = metadata.get("origin_message_ref") or {}
+                opening_kind = opening_card_mail_kind(submitted)
+                _loop()._record_owner_directive(ctx, source=submitted["source"], content=submitted["content"],
+                        reply_to=submitted.get("reply_to"), origin={**{key: door.get(key) for key in ("chat_id", "client_message_id", "ts", "row_sha256")},
+                                                                   **{key: submitted.get(key) for key in ("source_task_id", "quiz_id")},
+                                                                   **({"mail_kind": opening_kind} if opening_kind else {})},
+                        attachments=submitted.get("attachments"))  # a late answer's Reply files, words or none
+                break
+            snapshot = (metadata.get("origin_message_snapshot") or {}) if stamped else {}
+            content = message.get("content")
+            if snapshot.get("placeholder_text"):
+                content = ""
+            elif snapshot.get("attachments") and isinstance(metadata.get("origin_message_text"), str):
+                content = metadata["origin_message_text"]
             _loop()._record_owner_directive(ctx, source="initial_user" if stamped else "initial_text",
-                                            content=late_words or message.get("content"), reply_to=card or target or None)
+                                            content=content,
+                                            origin=({"row_sha256": metadata["origin_message_ref"]["row_sha256"]}
+                                                    if stamped and (metadata.get("origin_message_ref") or {}).get("row_sha256") else None),
+                                            attachments=snapshot.get("attachments"), reply_to=target or None)
             break
     schedule_text()
 
@@ -320,12 +477,17 @@ def owner_source_sha256(ctx: Any) -> str:
                                      separators=(",", ":"), default=str).encode("utf-8")).hexdigest()
 
 
-def owner_input_revision(ctx: Any) -> int:
-    """How many of the owner's own rows were delivered to this run (never ``initial_text``, peers or carried words)."""
+def _owner_rows(ctx: Any) -> List[Dict[str, Any]]:
+    """The owner's own rows delivered to this run, in arrival order (never ``initial_text``, peers or carried words)."""
     from ouroboros.owner_words import OWNER_SOURCES
 
-    return sum(isinstance(row, dict) and row.get("source") in OWNER_SOURCES and not row.get("carried")
-               for row in getattr(ctx, "_owner_directives", None) or [])
+    return [row for row in getattr(ctx, "_owner_directives", None) or []
+            if isinstance(row, dict) and row.get("source") in OWNER_SOURCES and not row.get("carried")]
+
+
+def owner_input_revision(ctx: Any) -> int:
+    """How many of the owner's own rows were delivered to this run (``_owner_rows``)."""
+    return len(_owner_rows(ctx))
 
 
 OWNER_REPLY_OWED_REFUSAL = "owner_reply_owed: your human wrote after your last live message; answer before finishing silently"
@@ -336,8 +498,43 @@ def owner_reply_owed(ctx: Any) -> bool:
 
     A failed or deferred send discharges nothing; queue admission is not a read receipt, and
     whether a sent line answered completely remains the author's judgment, not the host's.
+    A direct Reply to this work (``work_reply``) is discharged only by its own answer: one
+    answer does not close another work-reply relay's debt, and an ordinary message closes none;
+    a first answer already kept discharges its own row by address (``discharge_reply_row``).
     """
-    return owner_input_revision(ctx) > int(getattr(ctx, "_owner_reply_revision", None) or 0)
+    if any(relay.get("work_reply") is True for relay in (getattr(ctx, "_open_relays", None) or {}).values()):
+        return True
+    answered = set(getattr(ctx, "_answered_reply_rows", None) or ())
+    return any(str(row.get("msg_id") or "") not in answered
+               for row in _owner_rows(ctx)[int(getattr(ctx, "_owner_reply_revision", None) or 0):])
+
+
+def discharge_reply_row(ctx: Any, relay: Dict[str, Any]) -> None:
+    """A first answer that the outbox or history already holds for my human's Reply to this work answers that Reply's
+    own row (``control_runtime._relay_answered``), in whatever order a run restored from before those sends meets them:
+    its one direct source (``relay.source.address``, the row ``_first_answer_witness`` checks, never another quote)
+    joins this turn's ``_answered_reply_rows``, so another unanswered owner row still holds a silent finish."""
+    source = relay.get("source") if isinstance(relay.get("source"), dict) else {}
+    if address := str(source.get("address") or ""):  # a list, as the checkpoint keeps it (``owner_wait``)
+        ctx._answered_reply_rows = sorted({*(getattr(ctx, "_answered_reply_rows", None) or ()), address})
+
+
+def work_reply_finish_hold(tools: Any, messages: List[Dict[str, Any]], content: str) -> bool:
+    """Hold a regular finish while my human's direct Reply to this work is open and the work can answer it in its
+    source room (``open_work_reply_ids``). Its local result is no answer to a question it was not keyed to: the host
+    names the one way, ``send_user_message(reply_to_relay=...)``, and sends no words. The attempted final stands in
+    the transcript before the notice. A stop is never held here; a forced rail cannot wait, its keyed words ride
+    its one call (``commit_forced_work_replies``)."""
+    from ouroboros.tools.control_runtime import open_work_reply_ids
+
+    if not (ids := open_work_reply_ids(tools)):
+        return False
+    if content.strip():
+        messages.append({"role": "assistant", "content": content})
+    _append_or_merge_user_message(messages, (
+        "[SYSTEM NOTICE] Completion held: work_reply_open: your human's Reply to this work has no answer in its source "
+        "room yet. Answer each with send_user_message(reply_to_relay=<id>), then finish: " + ", ".join(map(repr, ids))))
+    return True
 
 
 def queue_inspection_unknown(ctx: Any, exc: BaseException) -> Dict[str, Any]:
@@ -387,12 +584,16 @@ def owner_authority_kinds(entries: List[Dict[str, Any]]) -> List[str]:
 
     Context-only task mail (a host system frame, a descendant's escalation, an
     independent task) wakes the mind but is not the owner's input — the same
-    provenance boundary the ordinary drain uses for the owner corpus.
+    provenance boundary the ordinary drain uses for the owner corpus. Passive
+    carriage (``owner_mailbox.passive_mail``: a row another work answers) neither
+    wakes nor enters the corpus, so it never holds acceptance or the seal open.
     """
-    from ouroboros.owner_mailbox import CONTEXT_ONLY_TASK_PROVENANCES, KIND_OWNER_TEXT, KIND_TASK_MESSAGE
+    from ouroboros.owner_mailbox import CONTEXT_ONLY_TASK_PROVENANCES, KIND_OWNER_TEXT, KIND_TASK_MESSAGE, passive_mail
 
     kinds: List[str] = []
     for entry in entries:
+        if passive_mail(entry):
+            continue
         kind, provenance = str(entry.get("kind") or KIND_OWNER_TEXT), str(entry.get("provenance") or "ancestor_task")
         if kind != KIND_TASK_MESSAGE or provenance not in CONTEXT_ONLY_TASK_PROVENANCES:
             kinds.append(f"{kind}:{provenance}" if kind == KIND_TASK_MESSAGE else kind)
@@ -566,9 +767,12 @@ def acceptance_observation_prompt(ctx: Any, observation: Dict[str, Any]) -> str:
 
 def prepare_acceptance_observation(ctx: Any, trace: dict, incoming: Any, messages: list) -> None:
     """Capture the owner-source facts every round; while delivery control asks Main to select a
-    completion, append them when they changed (earlier rows stay for prefix caching)."""
+    completion, or one-shot facts returned its answer (it may still select one), append them when they
+    changed (earlier rows stay for prefix caching)."""
+    from ouroboros.delivery_facts import noted
+
     observed = capture_acceptance_observation(ctx, trace, incoming)
-    if not getattr(ctx, "_delivery_control_required", False):
+    if not getattr(ctx, "_delivery_control_required", False) and not noted(getattr(ctx, "_delivery_candidate", None)):
         return
     note = acceptance_observation_prompt(ctx, observed)
     if not note:
@@ -579,14 +783,12 @@ def prepare_acceptance_observation(ctx: Any, trace: dict, incoming: Any, message
     messages.append({"role": "user", "content": note, "acceptance_observation": True})
 
 
-def _latch_final_answer_marker(llm_trace: Dict[str, Any], content: str | None,
-                               current_tool_calls: list | None = None) -> None:
+def _latch_final_answer_marker(llm_trace: Dict[str, Any], content: str | None) -> None:
     """Anytime capture of an explicit FINAL ANSWER marker; marker-only, never mined prose. The
     tool-call count stamp keeps the stale-answer invariant: later grounding invalidates this
     fallback unless the model emits a newer marker."""
     from ouroboros.outcomes import FINAL_ANSWER_MARKER, extract_final_answer
 
-    del current_tool_calls
     text = content or ""
     answer = extract_final_answer(text)
     if not answer:
@@ -598,7 +800,7 @@ def _latch_final_answer_marker(llm_trace: Dict[str, Any], content: str | None,
     llm_trace["best_valid_final_answer_tools"] = len(llm_trace.get("tool_calls") or [])
 
 
-def _visible_round_text(content: Any) -> str:
+def _visible_round_text(content: Any, *, strip: bool = True) -> str:
     """The round's visible assistant text as a plain string. ``content`` may be
     a string OR a list of typed blocks; collect the ``text`` of every block
     EXCEPT reasoning ones (Anthropic ``thinking``/``redacted_thinking``,
@@ -607,14 +809,13 @@ def _visible_round_text(content: Any) -> str:
     ``type``, so key on the ABSENCE of a reasoning marker (not ``type ==
     'text'``) to avoid dropping real answer text; a non-empty block list never
     stringifies to a raw repr, and a thinking-only list correctly reads as 'no
-    visible text' (narration falls back to readable reasoning)."""
-    if isinstance(content, str):
-        return content.strip()
+    visible text' (narration falls back to readable reasoning). Salvage can keep
+    the exact whitespace."""
     if isinstance(content, list):  # reasoning/thinking blocks are display reasoning, not visible answer text
-        return "".join(b["text"] for b in content if isinstance(b, dict) and isinstance(b.get("text"), str)
-                       and str(b.get("type") or "") not in ("thinking", "reasoning", "redacted_thinking")
-                       and b.get("thought") is not True).strip()
-    return ""
+        content = "".join(b["text"] for b in content if isinstance(b, dict) and isinstance(b.get("text"), str)
+                          and str(b.get("type") or "") not in ("thinking", "reasoning", "redacted_thinking")
+                          and b.get("thought") is not True)
+    return (content.strip() if strip else content) if isinstance(content, str) else ""
 
 
 def _emit_round_progress(content: Any, msg: Dict[str, Any], emit_progress, llm_trace: Dict[str, Any]) -> None:
@@ -628,6 +829,10 @@ def _emit_round_progress(content: Any, msg: Dict[str, Any], emit_progress, llm_t
     also carries ``reasoning=True``: it is the model's thinking, shown whole in the
     card's details, while only visible text may name the card or its collapsed line.
     """
+    from ouroboros.llm_messages import DISPLAY_KEY
+
+    if isinstance(display := msg.get(DISPLAY_KEY), dict):  # the lane's projection: history bytes hold more
+        content, msg = display.get("text") or "", {**msg, "reasoning": display.get("reasoning") or ""}
     visible_text = _visible_round_text(content)
     if visible_text:
         safe_text = sanitize_tool_result_for_log(visible_text)
@@ -637,6 +842,24 @@ def _emit_round_progress(content: Any, msg: Dict[str, Any], emit_progress, llm_t
         display_reasoning = LLMClient.extract_display_reasoning(msg)
         if display_reasoning:
             emit_progress(sanitize_tool_result_for_log(display_reasoning), narration=True, reasoning=True)
+
+
+def _handle_text_response(
+    content: Optional[str],
+    llm_trace: Dict[str, Any],
+    accumulated_usage: Dict[str, Any],
+) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
+    """Handle LLM response without tool calls (final response).
+
+    The answer is delivered as written; only its trace note, which feeds the stored
+    trace summary, is redacted like the round narration (``_emit_round_progress``)."""
+    content = content or ""
+    if content.strip():
+        llm_trace["reasoning_notes"].append(sanitize_tool_result_for_log(content).strip())
+        from ouroboros.task_finalization import TERMINAL_ORIGIN_MODEL_FINAL
+
+        accumulated_usage["terminal_origin"] = TERMINAL_ORIGIN_MODEL_FINAL
+    return content, accumulated_usage, llm_trace
 
 
 # ---------------------------------------------------------------------------
@@ -674,7 +897,8 @@ def context_facts_line(ctx: Any, *, money: Optional[Dict[str, Any]] = None, meas
                        focus_fact: str = "", subagents_fact: Optional[str] = None, now: Optional[float] = None) -> str:
     """Round facts, no advice (owner decisions 5A, 11 Oct 1A).
     ``_remember_main_fit`` supplies distinct window/target room, largest residents and own cost; tariffs stay cached.
-    ``money`` is the round's wallet/tree/ceiling/quota observation, each bound named.
+    ``money`` is the round's wallet/tree/ceiling observation, each bound named, and ``quota`` the subscription
+    census part when it changed (``subscription_census.quota_part``).
     Time and nanny burn keep their owners/anchors; tool counts are observed results.
     ``measured=False`` reports unmeasured input rather than stale numbers.
     ``now`` is the row's sample instant, shared with the focus line's age; None samples the clock.
@@ -696,11 +920,12 @@ def context_facts_line(ctx: Any, *, money: Optional[Dict[str, Any]] = None, meas
     from ouroboros.context_anchor import refused_input
     refused = refused_input(usage, getattr(ctx, "context_fit_plan", None)) if measured else None
     from ouroboros.lead_fact import model_fact_words
-    parts = [_round_fact(ctx, tool_ctx), f"mode {ctx.active_context_mode}", model_fact_words(tool_ctx, ctx.active_model)]
+    from ouroboros.context_view_facts import largest_parts, largest_parts_text, memory_facts, mode_words, window_fact
+    mode = mode_words(getattr(ctx, "context_fit_plan", None), ctx.active_context_mode)  # Low for the window, by name
+    parts = [_round_fact(ctx, tool_ctx), f"mode {mode}", model_fact_words(tool_ctx, ctx.active_model)]
     notes = [note for note in (f"largest accepted input {int(accepted):,}" if accepted else "",
                                f"refused at ~{int(refused):,}" if refused else "") if note]
     largest = f" ({'; '.join(notes)})" if notes else ""
-    from ouroboros.context_view_facts import memory_facts, window_fact
     source = window_fact(getattr(ctx, "context_fit_plan", None), usage.get("_context_response_reserve_tokens")) if measured else ""
     parts.append((source or ("window unknown" if capacity is None else f"window {int(capacity):,}")) + largest)
     parts.extend(filter(None, [memory_facts(getattr(ctx, "context_fit_plan", None), ctx.active_context_mode, ctx.messages)]))
@@ -728,9 +953,7 @@ def context_facts_line(ctx: Any, *, money: Optional[Dict[str, Any]] = None, meas
             excess = int(estimate) + floor - int(target) - book
             parts.append((f"over target {excess:,}" if excess > 0 else f"target room {-excess:,}")
                          + (f" (reply floor {floor:,})" if floor != int(reserve or 0) else ""))
-    components = _context_components(ctx, measured=measured)
-    if components:
-        parts.append("largest " + ", ".join(f"{label} ~{tokens:,}" for label, tokens in components))
+    parts.append("largest by kind " + largest_parts_text(largest_parts(ctx, measured=measured)))
     from ouroboros.context_compaction import _capsule_metadata
     # The mind's own folds stay countable to it (17.10.2026: after 42 folds it told the owner it never folded).
     parts.append(f"own notes in view {sum(1 for row in ctx.messages if (_capsule_metadata(row)[1] or {}).get('authorship') == 'actor')}")
@@ -750,6 +973,9 @@ def context_facts_line(ctx: Any, *, money: Optional[Dict[str, Any]] = None, meas
         except Exception:
             log.debug("time/nanny facts unavailable for the facts line", exc_info=True)
             parts.append("time and nanny facts unavailable")
+    if waited := float(usage.get("_slot_waited_sec") or 0.0):  # ``loop_transport.SLOT_WAITED_KEY``: the install's limit, no provider's
+        parts.append(f"waited {f'{waited / 60.0:.1f} min' if waited >= 60 else f'{max(1, round(waited))} s'} so far in line "
+                     "under this install's Requests at once per model limit")
     parts.append(_tool_results_fact(usage))
     parts.extend(filter(None, [focus_fact, reasoning_retirement_fact(usage, ctx.round_idx), superseded_host_fact(ctx.messages)]))
     mode_fact = subagents_fact_line() if subagents_fact is None else subagents_fact
@@ -860,46 +1086,21 @@ def _tool_results_fact(usage: Dict[str, Any]) -> str:
     return f"observed tool results {calls} ({errors} errored)"
 
 
-def _context_components(ctx: Any, *, measured: bool) -> list:
-    """Largest blocks, complete units and schemas, on the same calibrated basis."""
-    from ouroboros.context_compaction import context_units
-    from ouroboros.context_fit import estimate_context_prompt_tokens
-    from ouroboros.context_view_facts import block_label
-
-    density = float(ctx.accumulated_usage.get("_context_measurement_density") or 1.0) if measured else 1.0
-    units = context_units(ctx.messages, scope="dialogue", measurement_density=density)
-    covered = {i for unit in units for i in range(unit.start, unit.end + 1)}
-    sizes = [(unit.unit_id, unit.context_size_tokens) for unit in units]
-    for i, message in enumerate(ctx.messages):
-        if i in covered:
-            continue
-        content = message.get("content")
-        chunks = [{**message, "content": [block]} for block in content] if message.get("role") == "system" and isinstance(content, list) else [message]
-        for j, chunk in enumerate(chunks):
-            block = chunk.get("content")
-            label = block_label(message, i, block[0] if isinstance(block, list) and block else block, ctx.context_fit_plan)
-            sizes.append((label, int(estimate_context_prompt_tokens([chunk]) * density)))
-    sizes.append(("tool schemas", int(estimate_context_prompt_tokens([], ctx.tool_schemas) * density)))
-    return sorted(sizes, key=lambda item: item[1], reverse=True)[:3]
-
-
 def cached_tariff_text(model: str, provider: str, prompt: Optional[int], *, unknown: str = "tariff unknown") -> str:
     """Quote fresh exact-model endpoint rates when they agree; never invent one. ``unknown`` words their absence: [ROUTE FACTS] says it, the round facts pass ""."""
     try:
-        from ouroboros.pricing import get_pricing
+        from ouroboros.pricing import get_pricing, pricing_at_prompt
         from ouroboros.provider_models import normalize_model_identity
 
-        model, provider = normalize_model_identity(str(model or "")), str(provider or "")
+        provider = str(provider or "")
+        model = str(model or "") if provider == "openrouter" else normalize_model_identity(str(model or ""))
         catalog = get_pricing(provider=provider, model=model if provider == "openrouter" else "", allow_live_fetch=False)
         rows = list(catalog.values()) if provider == "openrouter" else [catalog[model]] if model in catalog else []
         quoted = []
         for row in rows:
-            rates = row
             if getattr(row, "tiers", ()) and prompt is None:
                 return unknown and "tariff unknown (input tier unmeasured)"
-            for threshold, tier in getattr(row, "tiers", ()):
-                if int(prompt or 0) >= threshold:
-                    rates = tier
+            rates = pricing_at_prompt(row, prompt or 0)
             if len(rates) != 4 or rates[0] is None or rates[3] is None:
                 return unknown
             quoted.append(tuple(rates))
@@ -966,6 +1167,22 @@ def _own_focus_fact(ctx: Any, now: float) -> Tuple[str, str]:
     return focus_fingerprint(focus), focus_line(ctx.messages, focus_fingerprint(focus), written, view)
 
 
+def _unsent_facts_row(messages: List[Dict[str, Any]], usage: Dict[str, Any], round_idx: Any) -> Optional[int]:
+    """Where this round's newest facts row stands while no candidate has carried it (``FRESH_FACTS_KEY``: written with
+    the row; ``loop_model_call._presend_context_fit`` clears it at each candidate's admission and at every end of a call
+    but a refusal before dispatch): the last facts row in view, exactly as written. None otherwise: a row a send may
+    have carried, an earlier round's and any words of another author stay where they are."""
+    from ouroboros.context_budget import host_row_intact
+
+    fresh = usage.get(FRESH_FACTS_KEY)
+    if not fresh or usage.get("_context_facts_round") != round_idx:
+        return None
+    at = max((i for i, row in enumerate(messages) if row.get(HOST_CONTEXT_KIND_KEY) == CONTEXT_FACTS_NAME), default=None)
+    row = messages[at] if at is not None else {}
+    return at if (row.get("role") == "user" and host_row_intact(row) and row.get(HOST_TEXT_SHA_KEY) == fresh
+                  and row.get("content") == usage.get("_context_facts_line")) else None
+
+
 @timed_section("context_facts")
 def append_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None) -> bool:
     """Append facts for this round's current route and working view, before dispatch.
@@ -974,26 +1191,41 @@ def append_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None) ->
     sample instant. A fallback, owner switch or recovery rewrite gets fresh facts
     rather than inheriting another route's window and tariff. Sent history is never
     rewritten; the producer-labelled standalone rows let refusal recovery address
-    obsolete snapshots. The caller remeasures including this line before sending.
+    obsolete snapshots. A row of this round no candidate carried never left the process
+    (``_unsent_facts_row``): fresh facts, told against the view as sent, take its place
+    whenever its own facts no longer hold (its quota part included, by the census's own
+    reading), never as a superseded copy a refusal pass or a map pays for again (#3649).
+    The caller remeasures including this line before sending.
     """
     from ouroboros.context_compaction import context_reclaim_transcript_sha256
+    from ouroboros.context_view_facts import append_refused_sends
+    from ouroboros.subscription_census import quota_part
     from ouroboros.transcript_prefix import reasoning_retirement_fact
 
     usage = ctx.accumulated_usage
+    refused_added = append_refused_sends(usage, ctx.messages)
     plan = ctx.context_fit_plan
     now = time.time()  # the row's one sample instant: its clock segment and its focus line's age
-    focus_identity, focus_fact = _own_focus_fact(ctx, now)
+    pending = _unsent_facts_row(ctx.messages, usage, ctx.round_idx)
+    sent = copy.copy(ctx)  # the view as sent: what a new row tells is told against it
+    sent.messages = [row for i, row in enumerate(ctx.messages) if i != pending]
+    focus_identity, focus_fact = _own_focus_fact(sent, now)
     subagents_fact = subagents_fact_line()
+    quota, quota_term = quota_part(sent)  # the census file alone, change-only against the latest part in view
     source = [{k: v for k, v in m.items() if k != "cache_control"} for m in ctx.messages if m.get(HOST_CONTEXT_KIND_KEY) != CONTEXT_FACTS_NAME]
     source.append({"role": "system", "content": json.dumps(ctx.tool_schemas, ensure_ascii=False, sort_keys=True)})
     key = (ctx.round_idx, ctx.active_model, ctx.active_context_mode, ctx.active_effort,
            str(getattr(plan, "route_fp", "")), str(getattr(plan, "status", "")),
            bool(getattr(plan, "stale", False)), int(getattr(plan, "window_tokens", 0) or 0),
-           context_reclaim_transcript_sha256(source), focus_identity, subagents_fact, reasoning_retirement_fact(usage, ctx.round_idx))
+           context_reclaim_transcript_sha256(source), focus_identity, subagents_fact, reasoning_retirement_fact(usage, ctx.round_idx),
+           quota_term)
     visible = any(m.get(HOST_CONTEXT_KIND_KEY) == CONTEXT_FACTS_NAME and m.get("content") == usage.get("_context_facts_line")
                   for m in ctx.messages)
-    if tuple(usage.get("_context_facts_key") or ()) == key and visible:
-        return False
+    due = quota if pending is None else quota_part(ctx)[0]  # an unsent row's part is current when nothing more is due
+    if tuple(usage.get("_context_facts_key") or ()) == key and visible and due is None:  # a due quota part is sent
+        return refused_added
+    if pending is not None:
+        del ctx.messages[pending]  # before the measure and the superseded count this line states
     measured = False
     if plan is not None:
         try:
@@ -1013,9 +1245,12 @@ def append_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None) ->
                 refresh=True, max_age_sec=_loop()._TREE_ACCOUNTING_MAX_STALE_SEC))
         money = {"wallet": observed["wallet"], "tree": observed["tree"],
                  "cost_ceiling": getattr(tool_ctx, "_cost_ceiling", None)}
+    if quota is not None:
+        money = {**money, "quota": quota}
     line = context_facts_line(ctx, money=money, measured=measured, focus_fact=focus_fact, subagents_fact=subagents_fact,
                               now=now)
-    ctx.messages.append(bound_host_row(CONTEXT_FACTS_NAME, line))
+    ctx.messages.append(row := bound_host_row(CONTEXT_FACTS_NAME, line))
+    usage[FRESH_FACTS_KEY] = row[HOST_TEXT_SHA_KEY]  # new: no candidate has carried it yet
     usage["_context_facts_round"] = ctx.round_idx
     usage["_context_facts_key"] = key
     usage["_context_facts_line"] = line

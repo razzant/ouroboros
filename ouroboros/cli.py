@@ -18,6 +18,8 @@ import urllib.request
 from collections import OrderedDict
 from typing import Any, Dict, Iterable, Iterator, List, Optional
 
+from ouroboros.utils import json_dumps_utf8
+
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
@@ -41,6 +43,17 @@ class ConnectionCLIError(CLIError):
 
 class StreamInterruptedCLIError(ConnectionCLIError):
     """An answered event stream that broke off: a read timeout, reset or truncated response."""
+
+
+def _read_http_error(exc: urllib.error.HTTPError, base_url: str) -> str:
+    try:
+        return exc.read().decode("utf-8", errors="replace")
+    except (http.client.HTTPException, TimeoutError, ConnectionError, OSError) as read_exc:
+        err = StreamInterruptedCLIError(
+            f"HTTP {exc.code} response from Ouroboros server at {base_url} was interrupted: {read_exc}"
+        )
+        err.status_code = exc.code  # type: ignore[attr-defined]
+        raise err from read_exc
 
 
 class OuroborosHTTPClient:
@@ -71,17 +84,28 @@ class OuroborosHTTPClient:
             with urllib.request.urlopen(req, timeout=self.timeout if timeout is None else timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as exc:
-            raw = exc.read().decode("utf-8", errors="replace")
+            raw = _read_http_error(exc, self.base_url)
+            payload = None
             try:
-                payload = json.loads(raw)
-                message = payload.get("error") or raw
+                parsed = json.loads(raw)
+                payload = parsed if isinstance(parsed, dict) else None
+                message = (parsed.get("error") if isinstance(parsed, dict) else None) or raw
             except Exception:
                 message = raw or str(exc)
-            raise CLIError(f"HTTP {exc.code}: {message}") from exc
+            err = CLIError(f"HTTP {exc.code}: {message}")
+            err.status_code = exc.code  # type: ignore[attr-defined]
+            err.payload = payload  # type: ignore[attr-defined]
+            raise err from exc
         except urllib.error.URLError as exc:
+            if isinstance(exc.reason, (http.client.HTTPException, TimeoutError, ConnectionResetError, BrokenPipeError)):
+                raise StreamInterruptedCLIError(
+                    f"response from Ouroboros server at {self.base_url} was interrupted: {exc.reason}"
+                ) from exc
             raise ConnectionCLIError(f"cannot reach Ouroboros server at {self.base_url}: {exc}") from exc
-        except TimeoutError as exc:
-            raise ConnectionCLIError(f"request to Ouroboros server timed out at {self.base_url}") from exc
+        except (http.client.HTTPException, TimeoutError, ConnectionError, OSError) as exc:
+            raise StreamInterruptedCLIError(
+                f"response from Ouroboros server at {self.base_url} was interrupted: {exc}"
+            ) from exc
         if not raw.strip():
             return {}
         try:
@@ -89,19 +113,30 @@ class OuroborosHTTPClient:
         except json.JSONDecodeError:
             return raw
 
-    def get_bytes(self, path: str) -> bytes:
-        req = urllib.request.Request(self.base_url + path, headers={"Accept": "application/octet-stream"})
+    def get_bytes(self, path: str, *, verify_only: Optional[dict] = None) -> bytes:
+        req = urllib.request.Request(self.base_url + path, method="HEAD" if verify_only else "GET",
+                                     headers={"Accept": "application/octet-stream"})
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                if verify_only:
+                    if (resp.headers.get("x-ouroboros-artifact-sha256") != verify_only["sha256"]
+                            or resp.headers.get("Content-Length") != str(verify_only["size"])):
+                        raise PatchCLIError(f"{path} does not match its recorded capture identity")
+                    return b""
                 return resp.read()
         except urllib.error.HTTPError as exc:
-            raw = exc.read().decode("utf-8", errors="replace")
+            raw = _read_http_error(exc, self.base_url)
+            payload = None
             try:
-                payload = json.loads(raw)
-                message = payload.get("error") or raw
+                parsed = json.loads(raw)
+                payload = parsed if isinstance(parsed, dict) else None
+                message = (parsed.get("error") if isinstance(parsed, dict) else None) or raw
             except Exception:
                 message = raw or str(exc)
-            raise CLIError(f"HTTP {exc.code}: {message}") from exc
+            err = CLIError(f"HTTP {exc.code}: {message}")
+            err.status_code = exc.code  # type: ignore[attr-defined]
+            err.payload = payload  # type: ignore[attr-defined]
+            raise err from exc
         except urllib.error.URLError as exc:
             raise ConnectionCLIError(f"cannot download from Ouroboros server at {self.base_url}: {exc}") from exc
 
@@ -116,7 +151,7 @@ class OuroborosHTTPClient:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 yield from _parse_sse_lines(resp)
         except urllib.error.HTTPError as exc:
-            raw = exc.read().decode("utf-8", errors="replace")
+            raw = _read_http_error(exc, self.base_url)
             raise CLIError(f"HTTP {exc.code}: {raw}") from exc
         except urllib.error.URLError as exc:
             raise ConnectionCLIError(f"cannot stream from Ouroboros server at {self.base_url}: {exc}") from exc
@@ -127,6 +162,7 @@ class OuroborosHTTPClient:
 
 def _server_command(args: argparse.Namespace) -> int:
     old_argv = sys.argv[:]
+    reexec_argv: list[str] = []
     try:
         import json
         import __main__
@@ -146,18 +182,33 @@ def _server_command(args: argparse.Namespace) -> int:
             reexec_argv = ["-m", "ouroboros.cli", *old_argv[1:]]
         os.environ["OUROBOROS_SERVER_REEXEC_ARGV_JSON"] = json.dumps(reexec_argv)
     except Exception:
-        pass
+        reexec_argv = []
     if args.host:
         os.environ["OUROBOROS_SERVER_HOST"] = args.host
     if args.port:
         os.environ["OUROBOROS_SERVER_PORT"] = str(args.port)
     import server
+    from ouroboros.launch_roots import same_location
+    from ouroboros.server_entrypoint import CliResetReplay, cli_reset_scope
 
-    try:
-        sys.argv = [old_argv[0]]
-        return server.executable_main()
-    finally:
-        sys.argv = old_argv
+    script = pathlib.Path(__file__).resolve().parents[1] / "server.py"
+    loaded = getattr(server, "__file__", "")
+    replay = None
+    if (reexec_argv[:2] == ["-m", "ouroboros.cli"] and loaded
+            and script.is_file() and same_location(script, loaded)):
+        host = (args.host or "").strip()
+        tail = [str(script)]
+        if host:
+            tail.append(f"--host={host}")
+        if args.port:
+            tail.append(f"--port={args.port}")
+        replay = CliResetReplay(tuple(reexec_argv), tuple(tail), host)
+    with cli_reset_scope(replay):
+        try:
+            sys.argv = [old_argv[0]]
+            return server.executable_main()
+        finally:
+            sys.argv = old_argv
 
 
 def _status_command(args: argparse.Namespace) -> int:
@@ -261,7 +312,7 @@ def _run_command(args: argparse.Namespace) -> int:
         raise CLIError(f"task creation did not return task_id: {created}")
     if args.detach:
         if args.jsonl:
-            print(json.dumps({"type": "task_created", "task_id": task_id, "data": created}, ensure_ascii=False))
+            print(json_dumps_utf8({"type": "task_created", "task_id": task_id, "data": created}, ensure_ascii=False))
         else:
             print(task_id)
         return 0
@@ -269,7 +320,7 @@ def _run_command(args: argparse.Namespace) -> int:
     wait_timeout = _deadline_wait_timeout(timeout)
     if args.no_stream:
         if args.jsonl:
-            print(json.dumps({"type": "task_created", "task_id": task_id, "data": created}, ensure_ascii=False))
+            print(json_dumps_utf8({"type": "task_created", "task_id": task_id, "data": created}, ensure_ascii=False))
         result = _wait_task(client, task_id, timeout_sec=wait_timeout)
     else:
         _watch_task(client, task_id, jsonl=args.jsonl, quiet=args.quiet, timeout_sec=wait_timeout)
@@ -282,18 +333,21 @@ def _run_command(args: argparse.Namespace) -> int:
         notice = terminal_notice_text(result)
         if notice:
             print(provider_terminal_body("", notice), file=sys.stderr)
+    patch_bytes = None
     if args.patch_out:
-        patch = _patch_from_result(client, task_id, result, strict=True)
-        pathlib.Path(args.patch_out).expanduser().write_text(patch, encoding="utf-8")
+        patch_bytes = _patch_bytes_from_result(client, task_id, result, strict=True)
+        pathlib.Path(args.patch_out).expanduser().write_bytes(patch_bytes)
     if args.result_json_out:
         pathlib.Path(args.result_json_out).expanduser().write_text(
-            json.dumps(result, ensure_ascii=False, indent=2) + "\n",
+            json_dumps_utf8(result, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
     if args.jsonl:
-        print(json.dumps({"type": "final", "task_id": task_id, "result": result}, ensure_ascii=False))
+        print(json_dumps_utf8({"type": "final", "task_id": task_id, "result": result}, ensure_ascii=False))
     elif args.patch:
-        patch = _patch_from_result(client, task_id, result, strict=True)
+        if patch_bytes is None:
+            patch_bytes = _patch_bytes_from_result(client, task_id, result, strict=True)
+        patch = patch_bytes.decode("utf-8", errors="replace")
         print(patch, end="" if patch.endswith("\n") else "\n")
     else:
         print(str(result.get("result") or ""))
@@ -324,11 +378,64 @@ def _tasks_watch_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def _note_flags(tokens: List[str]) -> tuple[List[str], List[str]]:
+    """Pull exact ``--from-agent`` flags out of the words before ``--``.
+
+    ``argparse.REMAINDER`` keeps a flag placed after the text as a word; parsing it here means an
+    option-order mistake names the agent instead of becoming the owner's words. The separator
+    and words after it never enter this scan.
+    """
+    labels: List[str] = []
+    rest: List[str] = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "--from-agent":
+            index += 1
+            if index >= len(tokens) or tokens[index] == "--from-agent" or tokens[index].startswith("--from-agent="):
+                raise CLIError("--from-agent needs a label (flags go before the text, then --)")
+            labels.append(tokens[index])
+        elif token.startswith("--from-agent="):
+            labels.append(token.split("=", 1)[1])
+        else:
+            rest.append(token)
+        index += 1
+    return labels, rest
+
+
 def _chat_send_command(args: argparse.Namespace) -> int:
-    text = " ".join(args.text).strip()
-    if not text:
+    words = list(args.text)
+    if "--" in words:
+        split = words.index("--")
+        head, tail = words[:split], words[split + 1:]
+    else:
+        head, tail = words, []
+    labels, head = _note_flags(head)
+    labels = (args.from_agent or []) + labels
+    if len(labels) > 1:
+        raise CLIError("--from-agent given twice; name the agent once, before the text")
+    if not labels:
+        # The owner's own words, exactly as the ordinary 7.x line sent them: a `--` the text already
+        # contains is not a separator here and stays in it.
+        text = " ".join(args.text).strip()
+        if not text:
+            raise CLIError("chat send requires text")
+        _print_json(_client(args).request("POST", "/api/command", {"cmd": text}))
+        return 0
+    label = labels[0]
+    if not label.strip():
+        raise CLIError("--from-agent needs a non-empty label")
+    # An agent's note: literal text (each word's own whitespace kept, no strip), never retried as a
+    # command, so a host that refuses it can never record it as the owner's words.
+    text = " ".join(head + tail)
+    if not text.strip():
         raise CLIError("chat send requires text")
-    _print_json(_client(args).request("POST", "/api/command", {"cmd": text}))
+    data = _client(args).request("POST", "/api/command", {"text": text, "author": {"kind": "agent", "label": label}})
+    if not (isinstance(data, dict) and data.get("accepted") is True and data.get("row_address")
+            and isinstance(data.get("author"), dict) and data["author"].get("kind") == "agent"):
+        raise CLIError("this Ouroboros did not acknowledge the agent note (it may predate agent notes); "
+                       "acceptance is unconfirmed and it was not resent as the owner's words")
+    _print_json(data)
     return 0
 
 
@@ -341,6 +448,21 @@ def _chat_history_command(args: argparse.Namespace) -> int:
     return 0
 
 
+_RECALL_OPTIONS = ("room_id", "voice", "order", "date_from", "date_to", "count", "offset", "snapshot")
+# A search of every room reads the whole conversation until its word index is built: a transport bound long
+# enough that the server's read decides, never the client's default wait.
+RECALL_WAIT_SEC = 600
+
+
+def _recall_command(args: argparse.Namespace) -> int:
+    """``GET /api/recall`` on the server this command finds as ``chat send`` does; it never starts one."""
+    pairs = [("row", args.row)] if args.row is not None else [("words", item) for item in args.words]
+    pairs += [(name, str(getattr(args, name))) for name in _RECALL_OPTIONS if getattr(args, name) not in (None, "")]
+    query = urllib.parse.urlencode(pairs, quote_via=urllib.parse.quote)
+    _print_json(_client(args).request("GET", f"/api/recall?{query}", timeout=RECALL_WAIT_SEC))
+    return 0
+
+
 def _logs_tail_command(args: argparse.Namespace) -> int:
     query = f"?limit={int(args.limit)}"
     if args.task_id:
@@ -350,7 +472,7 @@ def _logs_tail_command(args: argparse.Namespace) -> int:
         _print_json(data)
     else:
         for entry in data.get("entries", []):
-            print(json.dumps(entry, ensure_ascii=False))
+            print(json_dumps_utf8(entry, ensure_ascii=False))
     return 0
 
 
@@ -364,7 +486,7 @@ def _log_row_identity(entry: Dict[str, Any]) -> tuple:
     stable hash of the row with the positional fields stripped."""
     payload = {key: value for key, value in entry.items() if key not in ("_line", "_source_root")}
     digest = hashlib.sha256(
-        json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+        json_dumps_utf8(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
     ).hexdigest()
     return (str(entry.get("_source_root") or ""), str(entry.get("ts") or ""), digest)
 
@@ -380,7 +502,7 @@ def _logs_follow_command(args: argparse.Namespace) -> int:
             if marker in seen:
                 continue
             seen.add(marker)
-            print(json.dumps(entry, ensure_ascii=False), flush=True)
+            print(json_dumps_utf8(entry, ensure_ascii=False), flush=True)
         time.sleep(max(0.5, float(args.interval)))
 
 
@@ -613,7 +735,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     chat = subparsers.add_parser("chat", help="send chat messages and read history")
     chat_sub = chat.add_subparsers(dest="chat_command", required=True)
-    chat_send = chat_sub.add_parser("send")
+    chat_send = chat_sub.add_parser("send", allow_abbrev=False)
+    chat_send.add_argument(
+        "--from-agent", action="append", metavar="LABEL",
+        help="leave the text as a note from this agent (not your own words); flags go before the text, then --")
     chat_send.add_argument("text", nargs=argparse.REMAINDER)
     chat_send.set_defaults(func=_chat_send_command)
     chat_history = chat_sub.add_parser("history")
@@ -622,6 +747,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="conversation rows to fetch (server-capped; omitted, zero or negative = the server's default window)",
     )
     chat_history.set_defaults(func=_chat_history_command)
+
+    recall = subparsers.add_parser(
+        "recall", help="find dialogue rows by words or reopen one row (no model turn)",
+        description="Find dialogue rows by words, or reopen one row, without a model turn. A search across rooms "
+                    "uses the word index when available. Broad searches can take several seconds. A very common word "
+                    "or an unusable index, including one still building, can require a full scan lasting a minute or "
+                    "more. Give --room-id to search one room.")
+    form = recall.add_mutually_exclusive_group(required=True)
+    form.add_argument("--words", action="append", help="word prefixes that must all occur in one field of one row "
+                      "(quote a part for an exact word or phrase); repeat for alternatives")
+    form.add_argument("--row", help="reopen one row by the address a search printed")
+    recall.add_argument("--room-id", dest="room_id", help="one room's chat id (1 is Main); default every room")
+    recall.add_argument("--voice", choices=["owner"], help="only the owner's rows (a card they answered included)")
+    recall.add_argument("--order", choices=["newest", "oldest"], help="direction of time (default newest)")
+    recall.add_argument("--date-from", dest="date_from", help="ISO-8601 lower bound")
+    recall.add_argument("--date-to", dest="date_to", help="ISO-8601 upper bound")
+    recall.add_argument("--count", type=int, help="rows per page (server default 20, at most 100)")
+    recall.add_argument("--offset", type=int, help="continue a page")
+    recall.add_argument("--snapshot", help="the snapshot a page printed, to continue the same capture")
+    recall.set_defaults(func=_recall_command)
 
     logs = subparsers.add_parser("logs", help="read runtime logs")
     logs_sub = logs.add_subparsers(dest="logs_command", required=True)
@@ -668,6 +813,9 @@ def build_parser() -> argparse.ArgumentParser:
     _add_marketplace_parser(subparsers)
     _add_local_model_parser(subparsers)
     _add_mcp_parser(subparsers)
+    from ouroboros.cli_peer import add_link_parser
+
+    add_link_parser(subparsers)
     return parser
 
 
@@ -925,7 +1073,7 @@ def _watch_task(
                 duplicate = bool(identity) and identity in seen
                 if not duplicate:
                     if jsonl:
-                        print(json.dumps(event, ensure_ascii=False), flush=True)
+                        print(json_dumps_utf8(event, ensure_ascii=False), flush=True)
                     elif not quiet:
                         rendered = _render_event_for_stderr(event)
                         if rendered:
@@ -1019,14 +1167,62 @@ def _render_event_for_stderr(event: Dict[str, Any]) -> str:
 
 
 def _patch_from_result(
+    client: OuroborosHTTPClient, task_id: str, result: Dict[str, Any], *, strict: bool,
+) -> str:
+    return _patch_bytes_from_result(client, task_id, result, strict=strict).decode("utf-8", errors="replace")
+
+
+def _patch_bytes_from_result(
     client: OuroborosHTTPClient,
     task_id: str,
     result: Dict[str, Any],
     *,
     strict: bool,
-) -> str:
+) -> bytes:
     bundle = result.get("artifact_bundle") if isinstance(result.get("artifact_bundle"), dict) else {}
     artifact_status = str(bundle.get("status") or result.get("artifact_status") or "").lower()
+    def artifact_url(row):
+        name = row.get("name") or pathlib.Path(str(row.get("path") or "")).name
+        if not name:
+            name = "workspace_patch.json" if row.get("kind") == "workspace_patch_manifest" else "workspace.patch"
+        selector = "?" + urllib.parse.urlencode({"relpath": row["relpath"]}) if row.get("relpath") else ""
+        capture_id = result["task_id"] if result.get("retry_lineage") else task_id
+        return f"/api/tasks/{urllib.parse.quote(capture_id)}/artifacts/{urllib.parse.quote(name)}{selector}"
+
+    if "workspace_capture" in result:
+        from ouroboros.workspace_capture_result import checked_bytes, checked_capture, fault_text, legacy_patch_bytes
+
+        raw, manifest = b"", {}
+
+        def verify(row, is_patch):
+            nonlocal raw
+            if is_patch:
+                raw = checked_bytes(client.get_bytes(artifact_url(row)), row)
+            else:
+                client.get_bytes(artifact_url(row), verify_only=row)
+
+        try:
+            if "legacy_patch_size" in result["workspace_capture"]:
+                raw = legacy_patch_bytes(result, lambda row: client.get_bytes(artifact_url(row)), manifest)
+                if strict and not raw:
+                    raise PatchCLIError("workspace patch artifact is empty")
+                return raw
+            checked_capture(result, lambda row: client.get_bytes(artifact_url(row)), verify, manifest)
+        except (CLIError, ValueError, KeyError, TypeError, OSError) as exc:
+            raise PatchCLIError(f"workspace capture unavailable: {exc}") from exc
+        finally:
+            for row in manifest.get("other_artifact_faults", ()):
+                print(f"warning: artifact bundle {artifact_status}: {fault_text(row)}", file=sys.stderr)
+        if raw:
+            return raw
+        if strict:
+            if manifest["status"] == "ready_no_changes":
+                raise PatchCLIError("workspace patch artifact has no changes")
+            raise PatchCLIError("This result is delivered as complete files rather than a Git patch; inspect workspace_patch.json.")
+        return b""
+    if result.get("native_capture_pending") or any(
+            row.get("kind") == "workspace_capture_history" for row in result.get("artifacts") or [] if isinstance(row, dict)):
+        raise PatchCLIError("current workspace capture cannot be verified")
     if artifact_status == "failed":
         raise PatchCLIError(str(result.get("artifact_error") or "workspace patch artifact failed"))
     if artifact_status == "missing":
@@ -1034,7 +1230,7 @@ def _patch_from_result(
     if artifact_status == "ready_no_changes":
         if strict:
             raise PatchCLIError("workspace patch artifact has no changes")
-        return ""
+        return b""
     if artifact_status in {"pending", "finalizing"}:
         raise PatchCLIError(f"workspace patch artifact is not finalized (artifact_status={artifact_status})")
     artifacts = [artifact for artifact in result.get("artifacts") or [] if isinstance(artifact, dict)]
@@ -1043,7 +1239,7 @@ def _patch_from_result(
         patch_artifact = next((
             artifact
             for artifact in artifacts
-            if artifact.get("kind") != "workspace_capture_history"
+            if artifact.get("kind") != "workspace_capture_history" and "/" not in str(artifact.get("relpath") or "")
             and str(artifact.get("name") or pathlib.Path(str(artifact.get("path") or "")).name) == "workspace.patch"
         ), None)
     if patch_artifact is not None:
@@ -1052,24 +1248,25 @@ def _patch_from_result(
             raise PatchCLIError("workspace patch artifact is missing")
         if patch_status == "failed":
             raise PatchCLIError("workspace patch artifact failed")
-        name = str(patch_artifact.get("name") or pathlib.Path(str(patch_artifact.get("path") or "")).name or "workspace.patch")
-        selector = "?" + urllib.parse.urlencode({"relpath": patch_artifact["relpath"]}) if "/" in str(patch_artifact.get("relpath", "")) else ""
-        raw = client.get_bytes(f"/api/tasks/{urllib.parse.quote(task_id)}/artifacts/{urllib.parse.quote(name)}{selector}")
+        raw = client.get_bytes(artifact_url(patch_artifact))
+        if patch_artifact.get("sha256"):
+            from ouroboros.workspace_capture_result import checked_bytes
+            try:
+                checked_bytes(raw, patch_artifact)
+            except ValueError as exc:
+                raise PatchCLIError(str(exc)) from exc
         if strict and not raw:
             raise PatchCLIError("workspace patch artifact is empty")
-        return raw.decode("utf-8", errors="replace")
+        return raw
     if strict:
         manifest_artifact = next((item for item in artifacts if item.get("kind") == "workspace_patch_manifest"), None)
         if manifest_artifact is not None:
-            name = str(manifest_artifact.get("name") or "workspace_patch.json")
-            selector = "?" + urllib.parse.urlencode({"relpath": manifest_artifact["relpath"]}) if "/" in str(manifest_artifact.get("relpath", "")) else ""
-            manifest = json.loads(client.get_bytes(
-                f"/api/tasks/{urllib.parse.quote(task_id)}/artifacts/{urllib.parse.quote(name)}{selector}"))
+            manifest = json.loads(client.get_bytes(artifact_url(manifest_artifact)))
             if manifest.get("capture_kind") in {"directory_direct", "engine_directory"} or manifest.get("file_outputs"):
                 raise PatchCLIError(
-                    f"This result is delivered as complete files rather than a Git patch; inspect {name} and its file references.")
+                    "This result is delivered as complete files. Inspect workspace_patch.json and its file references.")
         raise PatchCLIError("workspace patch artifact is missing")
-    return ""
+    return b""
 
 
 def _await_cost_finality(
@@ -1150,7 +1347,7 @@ def _is_terminal_success(result: Dict[str, Any]) -> bool:
 
 
 def _print_json(data: Any) -> None:
-    print(json.dumps(data, ensure_ascii=False, indent=2))
+    print(json_dumps_utf8(data, ensure_ascii=False, indent=2))
 
 
 def main(argv: list[str] | None = None) -> int:

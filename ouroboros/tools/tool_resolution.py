@@ -14,6 +14,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from ouroboros.process_interpreters import record_interpreter_resolution, resolve_process_python
+from ouroboros.shell_parse import VERIFY_RUN_KINDS, verify_run_kind
 
 from ouroboros.tools.tool_result import ToolResult
 
@@ -215,7 +216,35 @@ def inferred_file_root(ctx: Any, name: str, root: str | None, paths: list[str]) 
     return next(iter(selected), "active_workspace"), ""
 
 
+def _share_edit_batch_path(name: str, args: Dict[str, Any]) -> str:
+    """edit_batch's top-level ``path`` (outside its schema; the handler lists it) becomes the path of
+    each edit without a ``path`` key and leaves the call, before root inference, binding or any guard reads
+    the call, so every reader sees only per-edit targets. Returns the dispatch note."""
+    if name != "edit_batch" or "path" not in args:
+        return ""
+    shared, edits = args.pop("path"), args.get("edits")
+    if not isinstance(shared, str) or not shared.strip() or not isinstance(edits, list):
+        return f"path={shared!r} ignored: edit_batch takes each edit's path"
+    filled = [isinstance(item, dict) and "path" not in item for item in edits]  # a present path, even empty, stays
+    args["edits"] = [{**item, "path": shared} if fill else item for item, fill in zip(edits, filled)]
+    return (f"path={shared!r} named the {sum(filled)} edit(s) that had no path" if any(filled)
+            else f"path={shared!r} ignored: every edit names its own path")
+
+
 def _normalize_dispatch_path_args_result(
+    ctx: Any,
+    name: str,
+    args: Dict[str, Any],
+) -> _DispatchPathNormalization:
+    """Dispatch path normalization (below) after edit_batch's shared path is given to its edits."""
+    shared_note = _share_edit_batch_path(name, args)
+    result = _normalize_dispatch_paths(ctx, name, args)
+    if not shared_note or result.required_root:
+        return result
+    return _DispatchPathNormalization(text="\n\n".join(part for part in (result.text, shared_note) if part))
+
+
+def _normalize_dispatch_paths(
     ctx: Any,
     name: str,
     args: Dict[str, Any],
@@ -399,18 +428,14 @@ _SKILL_LIFECYCLE_TARGET_TOOLS = frozenset({
 
 
 _PROCESS_TARGET_TOOLS = frozenset({"run_command", "run_script", "start_service"})
-
-
-_VERIFY_RUN_KINDS = frozenset({
-    "visible_verifier",
-    "explicit_command",
-    "explicit_metric",
-})
+_VERIFY_RUN_KINDS = frozenset(VERIFY_RUN_KINDS)  # Re-exported by registry.
 
 
 def _target_binding_operation(name: str, args: dict[str, Any]) -> str | None:
     if name == "review_change" and str(args.get("subject") or "").strip() == "result":
         return None  # a result review reads this task's own result, never a workspace target
+    if name == "set_task_cost_cap":
+        return "work_cap"  # one work and the decision the call stands on, not a path
     operation = _TARGET_BINDING_OPERATIONS.get(name)
     if operation is not None:
         return operation
@@ -418,7 +443,7 @@ def _target_binding_operation(name: str, args: dict[str, Any]) -> str | None:
         return "review"
     if name in _PROCESS_TARGET_TOOLS:
         return "service" if name == "start_service" else "shell"
-    if name == "verify_and_record" and str(args.get("contract_kind") or "") in _VERIFY_RUN_KINDS:
+    if name == "verify_and_record" and verify_run_kind(args):
         return "shell"
     # CONDITIONAL, never a static map entry (R1 item 1): delegate_start becomes
     # target-bound only when it explicitly selects an exact skill payload; a
@@ -479,7 +504,7 @@ def _normalize_tool_call_args(entry: "ToolEntry", args: dict[str, Any]) -> None:
         args.pop("root")
 
 
-def _prepare_public_builtin_args(entry: "ToolEntry", args: dict[str, Any]) -> str:
+def _prepare_public_builtin_args(entry: "ToolEntry", args: dict[str, Any], *, ctx: Any) -> str:
     """Normalize and validate only the model-visible builtin argument surface.
 
     This runs after capability/lineage availability checks but before path
@@ -490,11 +515,12 @@ def _prepare_public_builtin_args(entry: "ToolEntry", args: dict[str, Any]) -> st
 
     _normalize_tool_call_args(entry, args)
     public_params = set(_entry_public_params(entry))
-    # A handler may name a bounded set of execution-only legacy parameters.  They
-    # remain absent from its model-visible schema and are therefore usable only by
-    # callers replaying the former wire shape through this real registry path.  The
-    # handler still owns deterministic migration/refusal; this generic seam neither
-    # chooses a route nor special-cases a tool name.
+    # A handler may name a bounded set of execution-only parameters outside its
+    # model-visible schema: a former wire shape, or another spelling with exactly one
+    # meaning.  They stay absent from the schema, so only callers that send them
+    # reach the handler, through this real registry path.  The handler still owns
+    # the deterministic translation, named in its result, or a refusal naming the
+    # ready call; this legacy-parameter step neither chooses a route nor special-cases a tool name.
     hidden_legacy = {
         str(name)
         for name in (getattr(entry.handler, "_hidden_legacy_params", ()) or ())
@@ -514,6 +540,10 @@ def _prepare_public_builtin_args(entry: "ToolEntry", args: dict[str, Any]) -> st
         inspect.signature(entry.handler).bind(object(), **args)
     except TypeError:
         return _format_tool_arg_error(entry)
+    if entry.name == "verify_and_record":
+        from ouroboros.tools.verify import verify_command_argument_error
+
+        return verify_command_argument_error(ctx, args)
     return ""
 
 
@@ -523,6 +553,10 @@ def _build_builtin_target_binding(ctx: Any, name: str, args: dict[str, Any]) -> 
     operation = _target_binding_operation(name, args)
     if operation is None:
         return None
+    if operation == "work_cap":
+        from ouroboros.tools.control_mind import prepare_task_cost_cap
+
+        return prepare_task_cost_cap(ctx, args)
     if name in _SKILL_LIFECYCLE_TARGET_TOOLS:
         return _registry().build_resolved_resource_binding(
             ctx,
@@ -614,7 +648,8 @@ def _build_builtin_target_binding(ctx: Any, name: str, args: dict[str, Any]) -> 
 
 
 def _binding_items(binding: Any) -> tuple[Any, ...]:
-    if binding is None:
+    """The resource targets a binding reaches; a decision subject (a dict: ``prepare_task_cost_cap``) reaches none."""
+    if binding is None or isinstance(binding, dict):
         return ()
     return binding if isinstance(binding, tuple) else (binding,)
 
@@ -743,7 +778,17 @@ _VCS_READ_ROOTS = (" vcs_read itself takes root='active_workspace' or 'system_re
                    "result's patch_read/manifest_read, or vcs_read(action='diff', base=<baseline_id>, head=<result_commit>).")
 
 
+class BindingRefused(Exception):
+    """A binder's own typed refusal of the call (``control_mind.prepare_task_cost_cap``), answered as it is."""
+
+    def __init__(self, result: ToolResult):
+        super().__init__(result.text)
+        self.result = result
+
+
 def _binding_error_text(name: str, root: str, exc: Exception) -> str | ToolResult:
+    if isinstance(exc, BindingRefused):
+        return exc.result
     detail = str(exc)
     if detail.startswith("SKILL_REDIRECT_BLOCKED:"):
         return f"⚠️ {detail}"
@@ -818,13 +863,24 @@ def _resolve_python_predispatch(
     runtime_mode: str,
     effective_constraint: Any,
     resolved_binding: Any = None,
+    targets_system_repo: bool = False,
 ) -> tuple[Dict[str, Any], Any, str | ToolResult | None]:
     """Resolve an exact python/python3 request ONCE, before the shell guard.
 
     Every downstream guard and the handler therefore see byte-identical
     argv; launchers must not select an interpreter after this boundary.
     Python never EXECUTES a candidate; node probes post-gates instead.
+
+    start_service's ``cmd`` shape is judged here, on the original list that
+    resolution would stringify. Dispatch's admission refusals precede this
+    call; its Light start_service refusal follows it, so that launch is left
+    to it.
     """
+    if name == "start_service" and not (runtime_mode == "light" and targets_system_repo):
+        from ouroboros.tools.services import start_service_command_refusal
+
+        if refusal := start_service_command_refusal(args.get("cmd")):
+            return args, None, refusal
     args, python_resolution = resolve_process_python(
         registry._ctx,
         name,

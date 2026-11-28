@@ -2,6 +2,7 @@
 // their callers; each binding has an explicit, synchronous lifetime.
 
 import { leaveAsPicture, motionMs } from './motion.js';
+import { bindScrollFade } from './scroll_fade.js';
 
 // A closed menu's picture shrinks a little toward where it grew from as it fades (ui.css ui-popup-in, reversed).
 const POPUP_LEAVES = [{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'scale(0.96)' }];
@@ -30,12 +31,21 @@ export function bindDialogFocus(dialog, {
     initialFocus,
     returnFocus = dialog.ownerDocument.activeElement,
     onEscape,
+    bodyRegion = '',
     preventScroll = false,
 } = {}) {
     const doc = dialog.ownerDocument;
     let disposed = false;
     const originalTabIndex = dialog.getAttribute('tabindex');
     if (originalTabIndex === null) dialog.tabIndex = -1;
+    // The dialog's one scrolling body (every shared dialog mounts it) fades where its words wait past an edge.
+    // The body keeps its own tabindex/role; the cue is decoration on the actual content, never the head or actions.
+    const body = dialog.querySelector?.('.ui-modal-body');
+    let disposeBodyFade = () => {};
+    if (body) {
+        body.classList.add('scroll-fade-y');
+        disposeBodyFade = bindScrollFade(body, { region: bodyRegion });
+    }
     const onKey = (event) => {
         if (disposed || !dialog.isConnected || event.defaultPrevented || event.isComposing
             || !dialog.contains(event.target)) return;
@@ -64,6 +74,7 @@ export function bindDialogFocus(dialog, {
         if (disposed) return;
         disposed = true;
         dialog.removeEventListener('keydown', onKey);
+        disposeBodyFade();
         const ownedFocus = dialog.contains(doc.activeElement) || doc.activeElement === doc.body;
         if (originalTabIndex === null) dialog.removeAttribute('tabindex');
         const target = typeof returnFocus === 'function' ? returnFocus() : returnFocus;
@@ -102,9 +113,10 @@ export function bindEnterSubmit(field, button, submit = () => { if (!button.disa
  * overflow and bounded sizing, and portals outside any clipping ancestor.
  * point uses client coordinates; otherwise align to the anchor (start/end).
  * Scroll follows the anchor unless its owner supplies onAnchorScroll to close.
+ * `field` protects the whole labelled field, bounds the popup to its scrollers, and scrolls it into room if needed.
  * No focus, keyboard, ARIA, DOM reparenting or action dispatch is installed.
  */
-export function bindPopoverPosition(popup, { anchor, point, align = 'start', onAnchorScroll } = {}) {
+export function bindPopoverPosition(popup, { anchor, field, point, align = 'start', onAnchorScroll } = {}) {
     const doc = popup.ownerDocument;
     const win = doc.defaultView;
     let disposed = false;
@@ -114,11 +126,25 @@ export function bindPopoverPosition(popup, { anchor, point, align = 'start', onA
         const margin = 8;
         // Below the screen's top inset (ui.css --ui-popup-inset-top; 0 where unregistered or none).
         const inset = parseFloat(win.getComputedStyle?.(popup)?.getPropertyValue?.('--ui-popup-inset-top')) || 0;
-        const leftEdge = (viewport?.offsetLeft || 0) + margin;
-        const topEdge = (viewport?.offsetTop || 0) + inset + margin;
-        const width = Math.max(0, (viewport?.width || win.innerWidth) - margin * 2);
-        const height = Math.max(0, (viewport?.height || win.innerHeight) - inset - margin * 2);
-        const target = anchor?.getBoundingClientRect();
+        let leftEdge = (viewport?.offsetLeft || 0) + margin;
+        let topEdge = (viewport?.offsetTop || 0) + inset + margin;
+        let rightEdge = (viewport?.offsetLeft || 0) + (viewport?.width || win.innerWidth) - margin;
+        let bottomEdge = (viewport?.offsetTop || 0) + (viewport?.height || win.innerHeight) - margin;
+        let scroller = null;
+        for (let parent = field?.parentElement; parent && parent !== doc.body; parent = parent.parentElement) {
+            if (!/(auto|scroll)/.test(win.getComputedStyle(parent).overflowY)) continue;
+            const bounds = parent.getBoundingClientRect();
+            leftEdge = Math.max(leftEdge, bounds.left + (parent.clientLeft || 0) + margin);
+            rightEdge = Math.min(rightEdge, bounds.left + (parent.clientLeft || 0)
+                + (parent.clientWidth ?? bounds.right - bounds.left) - margin);
+            topEdge = Math.max(topEdge, bounds.top + (parent.clientTop || 0) + margin);
+            bottomEdge = Math.min(bottomEdge, bounds.top + (parent.clientTop || 0) + parent.clientHeight - margin);
+            if (!scroller && parent.scrollHeight > parent.clientHeight) scroller = parent;
+        }
+        const width = Math.max(0, rightEdge - leftEdge);
+        const height = Math.max(0, bottomEdge - topEdge);
+        let target = anchor?.getBoundingClientRect();
+        let protectedBox = field?.getBoundingClientRect() || target;
         popup.style.setProperty('--ui-popup-max-width', `${width}px`);
         popup.style.setProperty('--ui-popup-max-height', `${height}px`);
         popup.style.setProperty('--ui-popup-anchor-width', `${target?.width || 0}px`);
@@ -127,14 +153,31 @@ export function bindPopoverPosition(popup, { anchor, point, align = 'start', onA
         let rect = size();
         let below = true;
         if (target && !point) {
-            const spaceBelow = Math.min(height, Math.max(0, topEdge + height - target.bottom - 4));
-            const spaceAbove = Math.min(height, Math.max(0, target.top - 4 - topEdge));
+            // Measured from the whole pixel the popup will stand on next to its anchor (its top below it, its foot above it;
+            // the top is placed rounded, below): one that fills the space ends on the edge with a whole-pixel height, and
+            // nothing at its far end moves when its anchor moves by a fraction of a pixel.
+            const spaces = () => [Math.min(height, Math.max(0, bottomEdge - Math.round(protectedBox.bottom + 4))),
+                Math.min(height, Math.max(0, Math.round(protectedBox.top - 4) - topEdge))];
+            let [spaceBelow, spaceAbove] = spaces();
+            if (scroller && rect.height > Math.max(spaceBelow, spaceAbove)) {
+                // Move only the field's scroller, toward the side needing the least movement that can fit it.
+                const wanted = Math.min(rect.height, Math.max(0, height - protectedBox.height - 8));
+                const down = Math.min(wanted - spaceBelow, scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop);
+                const up = Math.min(wanted - spaceAbove, scroller.scrollTop);
+                const canBelow = spaceBelow + down >= wanted, canAbove = spaceAbove + up >= wanted;
+                const useBelow = canBelow && (!canAbove || down <= up)
+                    || !canAbove && spaceBelow + down >= spaceAbove + up;
+                scroller.scrollTop += useBelow ? Math.max(0, down) : -Math.max(0, up);
+                target = anchor.getBoundingClientRect();
+                protectedBox = field.getBoundingClientRect();
+                [spaceBelow, spaceAbove] = spaces();
+            }
             below = rect.height <= spaceBelow || spaceBelow >= spaceAbove;
             popup.style.setProperty('--ui-popup-max-height', `${below ? spaceBelow : spaceAbove}px`);
             rect = size();
         }
         const x = point?.x ?? (target ? (align === 'end' ? target.right - rect.width : target.left) : leftEdge);
-        const y = point?.y ?? (target ? (below ? target.bottom + 4 : target.top - rect.height - 4) : topEdge);
+        const y = point?.y ?? (target ? (below ? protectedBox.bottom + 4 : protectedBox.top - rect.height - 4) : topEdge);
         const left = Math.max(leftEdge, Math.min(x, leftEdge + width - rect.width));
         const top = Math.max(topEdge, Math.min(y, topEdge + height - rect.height));
         popup.style.setProperty('--ui-popup-left', `${Math.round(left)}px`);
@@ -167,6 +210,57 @@ export function bindPopoverPosition(popup, { anchor, point, align = 'start', onA
     };
 }
 
+/** Separate a popup's scrollport from its painted, focus/ARIA-owning shell. Reopening a menu keeps its rows. */
+export function popupScrollBody(popup) {
+    const first = popup.firstElementChild;
+    if (first?.classList.contains('ui-popup-body')) return first;
+    const body = popup.ownerDocument.createElement('div');
+    body.className = 'ui-popup-body scroll-fade-y';
+    body.append(...popup.childNodes);
+    popup.append(body);
+    return body;
+}
+
+/** Commit the exact option pressed in a live list whose rows can move before release.
+ * Bind while the list is open. A pointer cancellation leaves scrolling native; an accessibility click addresses its own row. */
+export function bindOptionPress(list, selector, choose) {
+    let press = null;
+    function releasedRow(x, y) {
+        if (!press?.row || !list.contains(press.row)) return null;
+        const atStart = x >= press.bounds.left && x <= press.bounds.right && y >= press.bounds.top && y <= press.bounds.bottom;
+        const stationary = x === press.x && y === press.y;
+        return stationary || atStart || press.row.contains(list.ownerDocument.elementFromPoint(x, y)) ? press.row : null;
+    }
+    function pick(row) {
+        if (row && list.contains(row) && row.getAttribute('aria-disabled') !== 'true') choose(row);
+    }
+    const listeners = [
+        ['pointerdown', event => {
+            const row = event.target.closest(selector);
+            press = { row, bounds: row?.getBoundingClientRect(), x: event.clientX, y: event.clientY };
+            if (row) row.setPointerCapture(event.pointerId);
+        }],
+        ['pointerup', event => {
+            if (press) press.row = releasedRow(event.clientX, event.clientY);
+        }],
+        ['pointercancel', () => { press = { row: null }; }],
+        ['touchend', event => {
+            if (event.touches.length || !press?.row) return;
+            const touch = event.changedTouches[0], row = releasedRow(touch.clientX, touch.clientY);
+            // The browser's compatibility click can target the row or control now under the finger.
+            event.preventDefault(); press = null;
+            pick(row);
+        }, { passive: false }],
+        ['click', event => {
+            const row = event.detail && press ? press.row : event.target.closest(selector);
+            press = null;
+            pick(row);
+        }],
+    ];
+    for (const [type, listener, options] of listeners) list.addEventListener(type, listener, options);
+    return () => { for (const [type, listener] of listeners) list.removeEventListener(type, listener); };
+}
+
 /**
  * Bind an already mounted menu using the popup geometry above. Adapted from
  * Project row actions; close() notifies once, destroy() only cleans up.
@@ -176,6 +270,7 @@ export function bindPopoverPosition(popup, { anchor, point, align = 'start', onA
  */
 export function bindMenu(menu, { anchor, point, onClose, align = 'end', initialFocus = true } = {}) {
     const doc = menu.ownerDocument;
+    const disposeFade = bindScrollFade(popupScrollBody(menu));
     let disposed = false;
     const items = () => Array.from(menu.querySelectorAll('[role^="menuitem"]')).filter(available);
     const cleanup = () => {
@@ -184,6 +279,7 @@ export function bindMenu(menu, { anchor, point, onClose, align = 'end', initialF
         menu.removeEventListener('keydown', onKey);
         doc.defaultView.removeEventListener('blur', onBlur);
         position.destroy();
+        disposeFade();
     };
     function close({ restoreFocus = false, reason = 'action', focusTarget = anchor } = {}) {
         if (disposed) return;

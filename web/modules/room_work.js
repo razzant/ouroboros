@@ -17,24 +17,28 @@
 import { fetchTaskDetail, fetchTaskDetailStrict } from './api_client.js';
 import { bindContentButton, confirmAndSendRestart } from './chat_activity.js';
 import { openConfirmDialog } from './confirm_dialog.js';
-import { createStartFailure, startFailureCause } from './host_starting_status.js';
+import { createStartFailure, startFailureCause, startingStatus } from './host_starting_status.js';
 import { compareHistoryPosition } from './chat_history_replay.js';
 import { createHistoryReveal } from './chat_history_reveal.js';
+import { readBand } from './project_read_state.js';
 import { fmt, tr } from './i18n.js';
-import { questionPresentation } from './question_presentation.js';
+import { questionPresentation, questionWords } from './question_presentation.js';
 import { taskCancelPending } from './log_events.js';
 import { desiredLiveCardPhase, replayTerminalPhase } from './task_phase_chip.js';
 import { createStatusMark, markView, paintStatusMark } from './status_mark.js';
-import { closeTaskControlMenu, createTaskResumeButton, requestStop, taskControlBusy } from './task_control_menu.js';
+import { closeTaskControlMenu, createTaskCloseButton, createTaskResumeButton, requestStop, taskControlBusy } from './task_control_menu.js';
 import {
-    OUTCOME_TONES, amberNote, clock, openWorkControls, resumeAttemptWords, workControls, workMenuActions, workQuestion,
-    workRowView,
+    OUTCOME_TONES, amberNote, behindWords, clock, openWorkControls, resumeAttemptWords, workCloseOffer, workControls,
+    workMenuActions, workMenuTargetGuard, workMenuTargets, workQuestion, workRowView,
 } from './work_status.js';
 import { showToast } from './toast.js';
 import { errorWords } from './ui_primitives.js';
 import { motionMs, reducedMotion } from './motion.js';
 import { roomCoversMain } from './layout.js';
 import { closingLine } from './settled_card.js';
+import { bindScrollFade } from './scroll_fade.js';
+import { closeModelSheet } from './model_sheet.js';
+import { createRemoteSessions } from './remote_sessions.js';
 
 // The closed list rises back as it fades (room_work.css rw-unfold, reversed).
 const SHADE_FOLDS = [{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'translateY(-6px)' }];
@@ -45,7 +49,8 @@ const clean = (value) => String(value ?? '').replace(/\s+/g, ' ').trim();
 const listOf = (value) => (Array.isArray(value) ? value : []);
 const clip = (text, max) => (text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text);
 let sequence = 0;
-// A status sentence's own dot speaks only at rest (Online beside its green dot) and for a failed start (its red dot).
+// A status sentence's own dot speaks only at rest (Online beside its green dot) and for a failed start (its red dot),
+// each only where the owner's move does not stand: the owner's move comes first (DESIGN "One mark per place").
 const AT_REST = Object.freeze({ shape: 'dot', hue: 'ok' }), START_FAILED = Object.freeze({ shape: 'dot', hue: 'failed' });
 
 /** The latest represented root card: the newest unfinished one, else the newest of all. */
@@ -75,6 +80,8 @@ export function workCard(work, records) {
     return null;
 }
 
+const menuActionKey = (controls, cancelPending) => JSON.stringify([...workMenuTargets(controls, { cancelPending })]);
+
 /**
  * Mount the status control and its list for one chat instance. The caller passes its own owners by their
  * names; `update()` repaints on the next frame after any of them changed.
@@ -100,12 +107,50 @@ export function hangUnderCapsules(bar, anchor) {
     anchor.style.setProperty('--rw-top', px(capsule.bottom - edge.top));
 }
 
+// What a press on an unloaded row found out about where its message is (DESIGN "Room work status").
+function whereText(row) {
+    const ended = row.settled || Boolean(row.view.outcome);
+    return { loading: tr('room_work.lookup.loading', 'Loading its message…'),
+        absent: ended ? tr('room_work.lookup.absent_ended', 'No message saved in this chat.') : tr('room_work.lookup.absent', 'No message yet.'),
+        moved: tr('room_work.lookup.moved', 'This work is in another room.'),
+        unknown: tr('room_work.lookup.unknown', 'Its message could not be checked.') }[row.lookup] || '';
+}
+
+/** A row's details, label and words per line (DESIGN "Room work status"). */
+export function rowDetailLines(row) {
+    const lines = [];
+    if (row.settled && !row.latest) lines.push(row.outcomeKnown
+        ? [tr('room_work.detail.finished', 'Finished'),
+            tr('room_work.detail.finished_text', 'Its recorded outcome is shown above. This row stays until the list closes.')]
+        : [tr('room_work.detail.activity', 'Activity'),
+            tr('room_work.detail.ended_text', 'No longer listed as active; its outcome is not known here. This row stays until the list closes.')]);
+    const where = whereText(row);
+    if (where) lines.push([tr('room_work.detail.where', 'Where'), where]);
+    const uncontrolled = !row.confirmed && !row.canMenu && !row.resume && !row.settled && !row.latest;
+    if (uncontrolled) lines.push([tr('room_work.detail.why', 'Why no controls'),
+        tr('room_work.detail.why_text', 'The latest update did not confirm this work, so nothing here can be paused or stopped.')]);
+    // The work's latest refused Resume, or its own refused start, in the door's words (its line keeps the date).
+    const attempt = row.confirmed ? resumeAttemptWords(row.work?.last_resume) : '';
+    if (attempt) lines.push([row.work.last_resume.by?.actor === 'host' ? tr('room_work.detail.last_start', 'Last start')
+        : tr('room_work.detail.last_resume', 'Last Resume'), attempt]);
+    // The work a queued one stands behind now: its id and the lane (its line names it); never on an ended row.
+    const behind = row.confirmed && !row.settled ? behindWords(row.work) : '';
+    if (behind) lines.push([tr('room_work.detail.behind', 'Behind'), behind]);
+    const what = row.kind === 'pending' ? tr('room_work.what.pending', 'Your message, being sent')
+        : row.kind === 'question' ? tr('room_work.what.question', 'A question that waits for you')
+        : row.kind === 'direct' ? (row.cmid ? tr('room_work.what.reply', 'A reply to your message')
+            : tr('room_work.what.turn', 'A turn in this chat'))
+            : tr('room_work.what.task', 'A task');
+    lines.push([tr('room_work.detail.what', 'What'), what]);
+    return lines;
+}
+
 export function createRoomWork({
     page, asPanel = false, ws = null, statusBadge, messagesDiv, reading, stateSnapshots = null, revealQuestion = null,
     works = () => null, liveCardRecords: records = new Map(),
     pendingSubmissions: pending = new Map(), pendingSuggestedNames: names = new Map(),
     cancelRunFromCard = null, refreshHeaderControlState = async () => {},
-    captureVisibleTimelineAnchor = () => null, restoreVisibleTimelineAnchor = () => false, hostReady = () => true,
+    captureVisibleTimelineAnchor = () => null, restoreVisibleTimelineAnchor = () => false, hostReady = () => true, hostBoot = () => null,
     historyPager = null, showLatest = null,
 } = {}) {
     if (!page || !statusBadge || !messagesDiv) return null;
@@ -143,6 +188,9 @@ export function createRoomWork({
     // One bar per room: the Project panel bar, or Main's header. The status follows the room's own title in the
     // bar's title row, so a changing word takes the title's room and never moves a neighbour.
     const bar = panel?.querySelector?.('.project-panel-bar') || (asPanel ? null : page.querySelector('.chat-page-header'));
+    // A room mounted without a bar (a bare instance in a panel of its own) has no frosted edge, so its first row's reserve
+    // is the measured one alone (style.css --chat-top-reserve).
+    if (!bar) page.style?.setProperty?.('--edge-reach', '0px');
     trigger.append(statusBadge, mark, waitNote, caret);
     const titleRow = bar?.querySelector('.app-page-title-row');
     if (titleRow) titleRow.appendChild(trigger);
@@ -168,7 +216,10 @@ export function createRoomWork({
     const extras = element('div', 'rw-extras');
     // A failed start heads the list: the same state the capsule says, with Restart beside it (host_starting_status.js).
     const failure = createStartFailure(doc, { restart: () => confirmAndSendRestart({ openConfirmDialog, ws }) });
-    surface.append(...[head, failure.el, list, note, extras].filter(Boolean));
+    const scroll = element('div', 'rw-shade-body scroll-fade-y');
+    scroll.tabIndex = -1;  // where a pointer open lands: the inner scrollport, never a control
+    scroll.append(...[head, failure.el, list, note, extras].filter(Boolean));
+    surface.append(scroll);
     // A zero-height anchor under the bar: the list follows the bar's real height at every width. Main's
     // header floats over the transcript, so its anchor is the header's own last child at its bottom edge.
     const shadeAnchor = element('div', 'rw-shade-anchor');
@@ -224,6 +275,10 @@ export function createRoomWork({
     const detailNames = new Map();
     const detailReads = new Set();
     const disposers = [];
+    disposers.push(bindScrollFade(scroll));
+    // Helper sessions on another computer: their cards' facts and the outage line under this room's bar.
+    const remote = createRemoteSessions({ page, records, latest: () => stateSnapshots?.latest?.() });
+    disposers.push(() => remote.destroy());
     const listen = (target, type, fn, options) => {
         if (!target?.addEventListener) return;
         target.addEventListener(type, fn, options);
@@ -266,7 +321,7 @@ export function createRoomWork({
         if (item.kind === 'question') {
             // The question's own words name its row; a row that carries none (Main's own question) keeps a plain name.
             // Its opening words, plain and bounded: the card it leads to holds the whole question.
-            const words = clip(clean(item.said?.question).replace(/\*\*|__|`/g, ''), REPLY_CHARS);
+            const words = questionWords(item.said?.question, REPLY_CHARS);
             return words ? { text: words, full: words, source: 'question' }
                 : named(tr('room_work.name.question', 'Question'), 'neutral');
         }
@@ -423,40 +478,6 @@ export function createRoomWork({
         return out;
     }
 
-    // What a press on an unloaded row found out about where its message is (DESIGN "Room work status").
-    function whereText(row) {
-        const ended = row.settled || Boolean(row.view.outcome);
-        return { loading: tr('room_work.lookup.loading', 'Loading its message…'),
-            absent: ended ? tr('room_work.lookup.absent_ended', 'No message saved in this chat.') : tr('room_work.lookup.absent', 'No message yet.'),
-            moved: tr('room_work.lookup.moved', 'This work is in another room.'),
-            unknown: tr('room_work.lookup.unknown', 'Its message could not be checked.') }[row.lookup] || '';
-    }
-
-    function describe(row) {
-        const lines = [];
-        if (row.settled && !row.latest) lines.push(row.outcomeKnown
-            ? [tr('room_work.detail.finished', 'Finished'),
-                tr('room_work.detail.finished_text', 'Its recorded outcome is shown above. This row stays until the list closes.')]
-            : [tr('room_work.detail.activity', 'Activity'),
-                tr('room_work.detail.ended_text', 'No longer listed as active; its outcome is not known here. This row stays until the list closes.')]);
-        const where = whereText(row);
-        if (where) lines.push([tr('room_work.detail.where', 'Where'), where]);
-        const uncontrolled = !row.confirmed && !row.canMenu && !row.resume && !row.settled && !row.latest;
-        if (uncontrolled) lines.push([tr('room_work.detail.why', 'Why no controls'),
-            tr('room_work.detail.why_text', 'The latest update did not confirm this work, so nothing here can be paused or stopped.')]);
-        // The work's latest refused Resume, or its own refused start, in the door's words (its line keeps the date).
-        const attempt = row.confirmed ? resumeAttemptWords(row.work?.last_resume) : '';
-        if (attempt) lines.push([row.work.last_resume.by?.actor === 'host' ? tr('room_work.detail.last_start', 'Last start')
-            : tr('room_work.detail.last_resume', 'Last Resume'), attempt]);
-        const what = row.kind === 'pending' ? tr('room_work.what.pending', 'Your message, being sent')
-            : row.kind === 'question' ? tr('room_work.what.question', 'A question that waits for you')
-            : row.kind === 'direct' ? (row.cmid ? tr('room_work.what.reply', 'A reply to your message')
-                : tr('room_work.what.turn', 'A turn in this chat'))
-                : tr('room_work.what.task', 'A task');
-        lines.push([tr('room_work.detail.what', 'What'), what]);
-        return lines;
-    }
-
     // ---- rows
     function viewFor(row) {
         let view = views.get(row.key);
@@ -466,6 +487,7 @@ export function createRoomWork({
         // main: the row's one primary target, the way to its card or (no card loaded) its details
         const main = element('div', 'rw-main');
         const nameEl = element('span', 'rw-name');
+        nameEl.id = `${uid}-name-${(detailSequence + 1)}`;
         const state = element('span', 'rw-state');
         const mark = createStatusMark(doc);
         const word = element('span', 'rw-word');
@@ -580,7 +602,7 @@ export function createRoomWork({
         view.where.hidden = !detailable;
         view.detail.hidden = !isOpen;
         if (isOpen) {
-            const lines = describe(row);
+            const lines = rowDetailLines(row);
             const key = lines.map((line) => line.join('\u0000')).join('\u0001');
             if (view.detailKey !== key) {
                 view.detailKey = key;
@@ -595,7 +617,10 @@ export function createRoomWork({
         // A new episode (or a new attempt of it) never inherits a menu opened for the previous one.
         const episode = `${row.episode}|${row.attempt ?? ''}`;
         if (view.episode !== undefined && view.episode !== episode
-            && view.more?.getAttribute('aria-expanded') === 'true') closeTaskControlMenu();
+            && view.more?.getAttribute('aria-expanded') === 'true') {
+            menuIntent += 1;
+            closeTaskControlMenu();
+        }
         view.episode = episode;
         reconcileActions(view, row);
     }
@@ -628,6 +653,24 @@ export function createRoomWork({
         }
         // Resume stands only where the work's own Resume control names its exact target.
         const wantResume = row.settled ? '' : row.resume;
+        // Close stands only where the work's own Close names this row's exact episode, found among all its controls
+        // (a Stop for the same task may come first): a helper's Close sits on that helper's own card and Activity row.
+        const closeNow = (current) => (currentControls(current) ? workCloseOffer(workOf(current.id), current.episode) : '');
+        const wantClose = row.settled ? '' : closeNow(row);
+        if (view.close && (view.close.offer !== wantClose || view.close.targetId !== row.episode)) {
+            keepFocus(view.close); view.close.remove(); view.close = null;
+        }
+        if (wantClose && !view.close) {
+            const button = createTaskCloseButton(row.episode, { onSettled: refresh, nameId: view.nameEl.id,
+                tokenNow: () => (closeNow(view.row) === wantClose && view.row.episode === row.episode ? wantClose : ''),
+            });
+            button.offer = wantClose;
+            button.targetId = row.episode;
+            // The same neutral capsule as Resume beside it: closing a tail is not urgent.
+            button.classList.add('rw-action', 'rw-pill', 'rw-pill-resume');
+            view.close = button;
+            view.verb.append(button);
+        }
         if (view.resume && view.resumeTarget !== wantResume) {
             keepFocus(view.resume);
             view.resume.remove();
@@ -648,10 +691,10 @@ export function createRoomWork({
         }
         // The ⋯ is the one door to every other action: the work's own controls, each aimed at its exact target.
         const wantMore = row.canMenu && !row.settled;
-        const actionKey = wantMore ? workMenuActions(row.controls, {
-            cancelPending: Boolean(records.get(row.episode)?.cancelPendingPolicy),
-        }).join(',') : '';
-        // A row may keep its menu door while the actions behind it change (Working → Paused).
+        const actionKey = wantMore ? menuActionKey(row.controls,
+            Boolean(records.get(row.episode)?.cancelPendingPolicy)) : '';
+        // A row may keep its menu door while the actions behind it change (Working → Paused),
+        // or while an action's target changes under the same label (e.g. an earlier root's Pause).
         // Withdraw the old portal immediately, not just its ability to dispatch stale actions.
         if (view.actionKey !== actionKey && view.more?.getAttribute('aria-expanded') === 'true') {
             menuIntent += 1;
@@ -671,20 +714,22 @@ export function createRoomWork({
             view.more = button;
             view.moreSlot.append(button);
         } else if (!wantMore && view.more) {
-            if (view.more.getAttribute('aria-expanded') === 'true') closeTaskControlMenu();
+            if (view.more.getAttribute('aria-expanded') === 'true') {
+                menuIntent += 1;
+                closeTaskControlMenu();
+            }
             keepFocus(view.more, view.main.tabIndex >= 0 ? view.main : null);
             view.more.remove();
             view.more = null;
         }
         if (view.more) view.more.dataset.id = row.episode;  // Pause reads its exact target here, never the nearest card
         view.more?.setAttribute('aria-label', fmt('Task actions: {name}', { name: full }));
-        view.el.dataset.verb = view.question ? 'question' : view.resume ? 'resume' : '';
+        view.el.dataset.verb = view.question ? 'question' : (view.resume || view.close) ? 'resume' : '';
     }
 
     // The work's current controls, only while the list is shown over a live connection and the projection still
     // lists the same episode (and attempt): a press re-checks them before any effect.
-    function currentControls(row) {
-        const work = row ? workOf(row.id) : null;
+    function currentControls(row, work = row ? workOf(row.id) : null) {
         const current = open && !destroyed && !page.hidden && page.isConnected && connected() && hostReady()
             && work && String(work.episode?.task_id || work.work_id) === row.episode
             && (works()?.attempts?.get?.(row.episode) ?? null) === row.attempt;
@@ -710,15 +755,22 @@ export function createRoomWork({
             if (intent !== menuIntent || !anchor.isConnected || !currentControls(row)) return;
             cancelPending = taskCancelPending(stored);
         }
+        const openedWork = workOf(row.id);
+        const opened = currentControls(row, openedWork);
+        if (!opened) return;
+        const stillOffered = workMenuTargetGuard(opened, { cancelPending });
         const canAct = (action) => {
             const current = currentControls(row);
             if (intent !== menuIntent || !anchor.isConnected || !current || taskControlBusy(row.episode)) return false;
-            return workMenuActions(current, {
+            return stillOffered(action, current, {
                 cancelPending: cancelPending || Boolean(records.get(row.episode)?.cancelPendingPolicy),
-            }).includes(action);
+            });
         };
         const stopOne = (target, action) => (loaded(target) ? cancelRunFromCard(loaded(target), action) : requestStop(target, action));
-        openWorkControls(anchor, workOf(row.id), { cancelPending, canAct, stopOne, afterAction: () => refresh() });
+        if (openWorkControls(anchor, openedWork, { cancelPending, canAct, stopOne, afterAction: () => refresh() })) {
+            const view = views.get(row.key);
+            if (view) view.actionKey = menuActionKey(opened, Boolean(records.get(row.episode)?.cancelPendingPolicy));
+        }
     }
 
     // ---- paint
@@ -729,6 +781,7 @@ export function createRoomWork({
             : tr('room_work.scope.main', 'Work in this chat');
         if (surface.getAttribute('aria-label') !== label) surface.setAttribute('aria-label', label);
         rows = arrange(collect()).map((row) => Object.assign(row, { lookup: lookupOf(row) }));
+        placeChip();
         paintTrigger();
         paintNote();
         if (!open) return;
@@ -773,31 +826,85 @@ export function createRoomWork({
     // name still cut there makes the consciousness chip show its brain alone (its name keeps the whole state); a desk's
     // panel beside Main keeps the chip's word and the name ellipsizes.
     // Panic never yields.
+    // In Telegram's shared row (style.css) Main's title also goes whole or not at all, as Ouroboros's card in the sidebar
+    // names it: it wins while it fits whole beside the status's mark; a "Main Chat" that would still be cut gives the
+    // capsule to the room's state, whose word may then come back, whole.
     let fittedWord = null, fittedWidth = null, fitNeeded = false;
+    // Whether a box that ellipsizes its line cuts it, to the fraction of a pixel: an ellipsis shows for any overflow,
+    // while scrollWidth rounds a word a fraction too wide down to its box (a "Sendi…" measured as fitting on a 393 pt
+    // phone). The box's whole width is read by letting it take that width for a moment (room_work.css .rw-measure-whole),
+    // in the same task, so nothing paints between.
+    function cuts(box) {
+        if (!box) return false;
+        if (box.scrollWidth > box.clientWidth + 1) return true;
+        if (!box.getClientRects?.().length) return false;
+        const given = box.getBoundingClientRect().width;
+        box.classList.add('rw-measure-whole');
+        const whole = box.getBoundingClientRect().width;
+        box.classList.remove('rw-measure-whole');
+        return whole > given + 0.01;
+    }
     function fitWord() {
         if (destroyed) return;
         delete trigger.dataset.word;
         delete trigger.dataset.step;
-        const chip = name && bar.querySelector('.cx-chip');
+        if (titleRow) delete titleRow.dataset.title;
+        const chip = name && [...bar.querySelectorAll('.cx-chip')].find((node) => !extras.contains(node));
         if (chip) delete chip.dataset.fit;
-        const remote = bar?.querySelector('.rx-capsule');  // Remote's word yields first, its glyph and mark stay
-        if (remote) delete remote.dataset.fit;
-        const cut = () => statusBadge.scrollWidth > statusBadge.clientWidth + 1;
-        if (remote && cut()) remote.dataset.fit = 'mark';
+        const cut = () => cuts(statusBadge);
         if (statusBadge.dataset.step && cut()) trigger.dataset.step = 'off';
         if (cut()) trigger.dataset.word = 'off';
-        if (chip && roomCoversMain({ root: doc.documentElement }) && name.scrollWidth > name.clientWidth + 1) {
+        const mainTitle = !name && inSharedRow() && titleRow?.querySelector('.app-page-title');
+        if (mainTitle && cuts(mainTitle)) {
+            titleRow.dataset.title = 'off';
+            delete trigger.dataset.word;
+            if (cut()) trigger.dataset.word = 'off';
+        }
+        if (chip && roomCoversMain({ root: doc.documentElement }) && cuts(name)) {
             chip.dataset.fit = 'mark';
         }
         fittedWidth = titleRow?.clientWidth;
     }
 
+    // In Telegram's shared row (style.css "Telegram's shared row") the bar keeps the room's name and Panic beside
+    // Telegram's own controls, and the consciousness chip becomes a row of the commands that close the work list, before
+    // Restart and the budget, as those two leave a narrow bar (page_header.js). One node: it returns to the bar's end group
+    // when the row is the page's own again or the room leaves the screen.
+    function inSharedRow() {
+        const root = doc.documentElement;
+        return root?.dataset?.telegramFullscreen === 'active' && root.dataset.layout === 'stack';
+    }
+    function chipHome() {
+        return [...(bar?.children || [])].find((node) => node.classList?.contains('app-page-actions')
+            || node.classList?.contains('app-page-trailing')) || null;
+    }
+    function placeChip() {
+        if (destroyed || !bar) return;
+        const listed = inSharedRow() && !page.hidden && page.isConnected;
+        const chip = listed ? [...bar.querySelectorAll('.cx-chip')].find((node) => !extras.contains(node))
+            : extras.querySelector('.cx-chip');
+        if (!chip) return;
+        if (listed) {
+            if (chip.parentNode !== extras) { delete chip.dataset.fit; extras.prepend(chip); }
+        } else {
+            const home = chipHome();
+            if (home && chip.parentNode !== home) home.prepend(chip);
+        }
+        // While the chip is a row of the list, the room's capsule is the drawn way to its sheet and names that sheet too,
+        // so a return from a page the sheet opened (page_places.js follows aria-controls) lands on the capsule, not on the
+        // folded row or the sheet's empty anchor.
+        const controls = listed ? `${uid}-surface ${chip.getAttribute('aria-controls') || ''}`.trim() : `${uid}-surface`;
+        if (trigger.getAttribute('aria-controls') !== controls) trigger.setAttribute('aria-controls', controls);
+    }
+
     function paintTrigger() {
         const text = [clean(statusBadge.textContent), clean(statusBadge.dataset.step)].filter(Boolean).join(' · ');
         // A Project's list always has its head, the room's whole name, so its title opens it even with no work; a failed
-        // start always has its line and Restart, and a socket the server answers around always has its sentence.
+        // start always has its line and Restart, a start its sentence of what runs, and a socket the server answers
+        // around its sentence.
         const failed = startFailureCause({ badge: statusBadge, ready: hostReady(), latest: stateSnapshots?.latest?.() }) !== null;
-        const listed = Boolean(head) || failed || serverAnswers() || rows.length > 0 || extras.children.length > 0;
+        const starting = connected() && !hostReady();
+        const listed = Boolean(head) || failed || starting || serverAnswers() || rows.length > 0 || extras.children.length > 0;
         // Word, tone, mark and what waits for the owner come together from the chat's producer
         // (work_status.roomStatusView via setStatus); the control paints them and never ranks row tones or reads a
         // class name for a second opinion. Before the producer's first answer the room is not online yet: an unknown
@@ -814,7 +921,7 @@ export function createRoomWork({
         // its own ink: Working with a question elsewhere stays Working. A pause by the owner or by Ouroboros is not the
         // owner's move. The room at rest says Online beside its green dot.
         const owner = statusBadge.dataset.owner === '1';
-        const reshaped = paintStatusMark(mark, tone === 'failed' ? START_FAILED
+        const reshaped = paintStatusMark(mark, tone === 'failed' && !owner ? START_FAILED
             : tone === 'online' && !owner ? AT_REST : markView({ mark: statusBadge.dataset.mark, owner }));
         // The owner's move said in words too, where the word does not already say it.
         const said = amberNote(statusBadge.dataset.amber || '');
@@ -833,7 +940,7 @@ export function createRoomWork({
         const message = !connected() ? (serverAnswers()
             ? tr('room_work.note.server_answers', 'The server answers, but live updates cannot connect. Retrying automatically. If you use a proxy, check WebSocket forwarding and the server log.')
             : tr('room_work.note.reconnecting', 'Reconnecting — showing the last known state.'))
-            : cause !== null ? '' : !hostReady() ? tr('room_work.note.starting', 'Ouroboros is starting…')
+            : cause !== null ? '' : !hostReady() ? (startingStatus(hostBoot()).detail || tr('room_work.note.starting', 'Ouroboros is starting…'))
                 : Array.isArray(latest?.works) && latest.works_complete === false
                     ? tr('room_work.note.partial', 'Not all current work could be confirmed; this list may be incomplete.')
                     // A Project's list that opened on its name alone says so in Activity's words.
@@ -860,6 +967,22 @@ export function createRoomWork({
         });
     }
 
+    function firstControl() {
+        const enabled = (node) => Boolean(node) && !node.hidden && !node.disabled;
+        const restart = !failure.el.hidden ? failure.el.querySelector('.btn') : null;
+        if (enabled(restart)) return restart;
+        for (const row of list.children) {
+            if (row.hidden) continue;
+            const main = row.querySelector('.rw-main');
+            if (enabled(main) && main.tabIndex === 0 && main.getAttribute('role') === 'button') return main;
+            const action = [...row.querySelectorAll('.rw-action')].find(enabled);
+            if (action) return action;
+            const more = row.querySelector('.rw-more');
+            if (enabled(more)) return more;
+        }
+        return [...extras.children].find((node) => enabled(node) && (node.tagName === 'BUTTON' || node.tabIndex >= 0)) || null;
+    }
+
     function openSurface(viaKeyboard = false) {
         if (open || destroyed || trigger.disabled || trigger.hidden) return;
         open = true;
@@ -869,9 +992,10 @@ export function createRoomWork({
         surface.hidden = false;
         openHost?.setAttribute('data-rw-open', '');
         render();
-        // A pointer open lands on the (ring-less) list; a keyboard open enters its first real control.
-        const first = viaKeyboard ? list.querySelector('.rw-main[tabindex="0"], .rw-action, .rw-more') : null;
-        (first || surface).focus?.({ preventScroll: true });
+        // A pointer open lands on the (ring-less) inner scrollport so PageDown scrolls it at once;
+        // a keyboard open enters the first enabled control.
+        const first = viaKeyboard ? firstControl() : null;
+        (first || scroll).focus?.({ preventScroll: true });
     }
 
     function close({ restoreFocus = true } = {}) {
@@ -908,10 +1032,10 @@ export function createRoomWork({
 
     function scrollToNode(node) {
         reading.cancel();
-        // Main's measured reserve includes its error note; Project's in-flow bars already clear the feed.
-        const reserve = asPanel
-            ? Math.max(0, (bar?.getBoundingClientRect().bottom || 0) - messagesDiv.getBoundingClientRect().top)
-            : parseFloat(page.style?.getPropertyValue?.('--chat-header-reserve')) || 0;
+        // A row lands below the bar and its frosted edge (readBand), in Main below its error note too (the measured
+        // reserve); a Project's in-flow status bar already clears the feed.
+        const clear = readBand(messagesDiv, bar, null).top - messagesDiv.getBoundingClientRect().top;
+        const reserve = asPanel ? clear : Math.max(clear, parseFloat(page.style?.getPropertyValue?.('--chat-header-reserve')) || 0);
         messagesDiv.scrollTop += node.getBoundingClientRect().top - messagesDiv.getBoundingClientRect().top - reserve;
         reading.stick = false;
         reading.scroll();
@@ -925,8 +1049,9 @@ export function createRoomWork({
         arrive(row, target, departure());
     }
 
-    const departure = () => (history ? history.departure(captureVisibleTimelineAnchor())
-        : { anchor: captureVisibleTimelineAnchor() });
+    const captureReturnAnchor = () => captureVisibleTimelineAnchor(null, { inPlace: false });
+    const departure = () => (history ? history.departure(captureReturnAnchor())
+        : { anchor: captureReturnAnchor(), present: reading?.stick === true && reading.nearBottom?.() === true });
 
     function arrive(row, target, place) {
         close({ restoreFocus: false });
@@ -967,11 +1092,15 @@ export function createRoomWork({
     // Goes to the exact waited question and focuses the question itself, never its answer field.
     async function viewQuestion(row) {
         const intent = ++navigationIntent;
-        const anchor = captureVisibleTimelineAnchor();
+        const place = departure();
         close({ restoreFocus: false });
         // The task that asked (a Continue or a helper), never the work's first root.
         const shown = await revealQuestion?.(row.question.taskId || row.id, row.question.quizId, { focus: 'question' });
-        if (shown && !destroyed && intent === navigationIntent && !page.hidden && page.isConnected) showBack(anchor);
+        // Its Back returns to the passage, or to the present the reader followed; it never reads a let-go page
+        // again (DESIGN "Room work status"): only a work's own Back revisits one.
+        if (shown && !destroyed && intent === navigationIntent && !page.hidden && page.isConnected) {
+            showBack(place.anchor, place.present ? { present: true } : null);
+        }
     }
 
     function showBack(anchor, place = null) {
@@ -1028,8 +1157,10 @@ export function createRoomWork({
     // ---- wiring
     listen(globalThis.window, 'ouro:language-changed', schedule);
     // Whether a cut Project name takes the chip's word depends on the layout and the input (fitWord), so a switch fits
-    // again.
-    if (name) listen(globalThis.window, 'ouro:layout-changed', () => { fitNeeded = true; schedule(); });
+    // again; Telegram's shared row comes and goes with the layout and with Telegram's fullscreen (host_telegram.js), and
+    // the consciousness chip's place and Main's title follow it.
+    listen(globalThis.window, 'ouro:layout-changed', () => { fitNeeded = true; schedule(); });
+    listen(globalThis.window, 'ouro:host-chrome', () => { fitNeeded = true; schedule(); });
     // A click with detail 0 is Enter or Space on the focused control: a keyboard open lands in the list.
     listen(trigger, 'click', (event) => { if (open) close(); else openSurface(event?.detail === 0); });
     listen(trigger, 'keydown', (event) => {
@@ -1129,6 +1260,7 @@ export function createRoomWork({
         const away = Boolean(page.hidden) || !page.isConnected;
         if (away) { navigationIntent += 1; close({ restoreFocus: false }); showBack(null); }
         trigger.hidden = away;
+        placeChip();
         if (!away) fitWord();
     }) : null;
     watcher?.observe(page, { attributes: true, attributeFilter: ['hidden'] });
@@ -1153,16 +1285,18 @@ export function createRoomWork({
 
     render();
     return {
-        update: schedule,
+        update() { schedule(); remote.update(); },
         extras,
         close: () => close({ restoreFocus: false }),
-        // The room leaves the screen: the list closes and the saved passage no longer applies.
+        // The room leaves the screen: the list closes, a Model sheet its composer or a card opened closes, and the saved
+        // passage no longer applies.
         leave() {
             navigationIntent += 1;
             // Main stays mounted behind a Project. Cancel the shared reading claim too, so an
             // outstanding canonical question read cannot scroll or focus that obscured room.
             reading.cancel();
             close({ restoreFocus: false });
+            closeModelSheet({ within: page });
             showBack(null);
         },
         isOpen: () => open,
@@ -1181,8 +1315,11 @@ export function createRoomWork({
             sizer?.disconnect();
             for (const dispose of disposers.splice(0)) dispose();
             openHost?.removeAttribute('data-rw-open');
-            // The badge returns where the product put it; this module's nodes go.
+            // The badge returns where the product put it, and the consciousness chip to its bar (a Project's bar outlives
+            // its rooms); this module's nodes go.
             if (badgeParent?.isConnected) badgeParent.insertBefore(statusBadge, badgeNext?.parentNode === badgeParent ? badgeNext : null);
+            const listedChip = extras.querySelector('.cx-chip');
+            if (listedChip) chipHome()?.prepend(listedChip);
             trigger.remove();
             (shadeAnchor || surface).remove();
             back.remove();

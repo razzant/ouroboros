@@ -33,7 +33,8 @@ def complete_history(page, transport):
     def respond(route):
         chat_id = int(parse_qs(urlparse(route.request.url).query).get("chat_id", ["1"])[0])
         rows = transport.history.get(chat_id, [])
-        route.fulfill(json={"messages": rows, "progress": [], "has_more": False, "page_cursor": "proof",
+        route.fulfill(json={"profile_scope": rw.setup_browser.PREVIEW_SCOPE,  # the profile this document proves
+                            "messages": rows, "progress": [], "has_more": False, "page_cursor": "proof",
             "coverage": {"v": 1, "view": "proof", "upper": {"chat": len(rows), "progress": 0}, "spans": {
                 "chat": {"from": 0, "to": len(rows), "chain": "proof", "gaps": []},
                 "progress": {"from": 0, "to": 0, "chain": "empty", "gaps": []}}}})
@@ -330,9 +331,22 @@ def test_shared_controls_material_and_real_actions(room_ui, theme, width):
         page.locator('[data-mobile-nav-toggle]').first.click()
     update = page.locator('#update-pill')
     update.wait_for()
+    # The glyph the rail draws for the capsule's state (its words are its name, read but not drawn).
+    drawn = """el=>{const g=el.querySelector('.update-pill-glyph'),s=g.querySelector('svg').getBoundingClientRect(),
+        p=el.getBoundingClientRect(),w=el.querySelector('.update-pill-words').getBoundingClientRect();
+        return {says:g.dataset.says,color:getComputedStyle(g).color,ink:getComputedStyle(el).color,w:s.width,h:s.height,
+            inside:s.left>=p.left&&s.right<=p.right&&s.top>=p.top&&s.bottom<=p.bottom,words:w.width*w.height};}"""
+    # An update on offer is the neutral capsule (owner 22.11: not the crimson) holding the arrow up in the success ink,
+    # the word Update its name (owner 21.11).
+    update.hover()
+    offer, glyph = paint(update), update.evaluate(drawn)
+    assert update.text_content() == 'Update' and offer["bg"] == offer["hover"], offer
+    assert glyph["says"] == 'offer' and glyph["color"] == offer["ok"] and glyph["inside"], glyph
+    assert glyph["w"] == glyph["h"] == 16 and glyph["words"] <= 1, ('a drawn glyph, its words unseen', glyph)
+    results["update-offer"] = {**offer, "glyph": glyph}
+    # The shared button states and the pill's palette: neutral, the owner's amber (local changes) and the failure's red,
+    # whose glyph takes the tone's ink. A confirmed success has no capsule (owner 1B), so no green tone is drawn for it.
     results["update"] = button_states(page, update)
-    # The pill's palette: neutral, the owner's amber (local changes) and the failure's red. A confirmed success has no
-    # capsule (owner 1B), so no green tone is drawn for it.
     for tone, token in [('neutral', '--surface-capsule'), ('warn', '--tone-amber'), ('error', '--tone-red')]:
         update.evaluate('(el,tone)=>el.dataset.tone=tone', tone)
         update.hover()
@@ -340,6 +354,9 @@ def test_shared_controls_material_and_real_actions(room_ui, theme, width):
         expected = update.evaluate("""(el,token)=>{const p=el.appendChild(document.createElement('i'));
             p.style.backgroundColor=`var(${token}-hover)`;const v=getComputedStyle(p).backgroundColor;p.remove();return v;}""", token)
         assert value["bg"] == expected, (tone, value, expected)
+        if tone != 'neutral':
+            toned = update.evaluate(drawn)
+            assert toned["color"] == toned["ink"] != offer["ok"], (tone, toned)
         results["update-" + tone] = value
     update.evaluate("el=>{el.dataset.tone='neutral';el.classList.add('has-local');}")
     results["update-local"] = paint(update)
@@ -360,14 +377,16 @@ def test_shared_controls_material_and_real_actions(room_ui, theme, width):
         assert update.get_attribute('data-tone') == tone
         assert 'has-local' not in (update.get_attribute('class') or '')
         assert page.locator('.update-notice-close').is_visible() == bool(outcome), 'only a concluded outcome offers its close'
+        glyph = update.evaluate(drawn)
+        assert glyph["says"] == ('outcome' if outcome else 'stage') and glyph["inside"] and glyph["w"] == 16, glyph
         borderless(paint(update))
-        results['controller-' + (outcome or 'checking')] = paint(update)
+        results['controller-' + (outcome or 'checking')] = {**paint(update), "glyph": glyph}
     rw.capture(page, prefix + "-update")
     update_status['update_progress'] = {'operation_id': 'material-proof', 'active': False, 'stage': 'checking',
         'outcome': 'applied', 'concluded_by': 'boot', 'current_generation': True}
     transport.send({'type': 'update_progress_changed'})
     # A confirmed success wears nothing and never masks the newer version this fixture announces ...
-    page.wait_for_function("document.querySelector('#update-pill')?.textContent==='Update available'")
+    page.wait_for_function("document.querySelector('#update-pill')?.textContent==='Update'")
     assert update.get_attribute('data-tone') is None
     assert page.locator('.update-notice-close').count() == 1 and not page.locator('.update-notice-close').is_visible()
     # ... and with nothing newer to announce there is no capsule at all.

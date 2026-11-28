@@ -11,7 +11,7 @@
 #     matrix, cycle ceiling, lazy/dynamic classification and the literal-copy
 #     baseline, pinned as data. Baseline = current reality; tightening any of
 #     it is a separate owner decision (plan §7.1 discipline).
-#   - docs/DOMAIN_MAP.md is generated from this manifest (same --write).
+#   - `python scripts/check_domains.py --map` renders this manifest on stdout.
 #
 # Derivation of the assignment:
 #   - domain vocabulary and the original 411-module assignment parsed from the
@@ -37,6 +37,9 @@
 
 # Canonical working-view metadata/projections belong to D03. Plan author-source
 # retention belongs to the D06 review stack and reaches D05's source store lazily.
+
+# The pin's Node is prepared single-flight by D11's boot owner (server_boot.request_pinned_node);
+# its acting consumers ask it lazily: D07 attach, D14 skills/companions, D06 gate Node lane.
 
 [meta]
 reference_tree = "ouroboros_v7_wip @ 9f691656e7e756c483f72ef549418c0e7a1b8054 (frozen)"
@@ -64,6 +67,37 @@ D18 = "Launcher, packaging, platform & shared substrate"
 D19 = "Frozen contracts (ABI)"
 D20 = "Presence"
 
+[references]
+# HUMAN section: the manuals that own each domain and non-Python surface, for the
+# `module_map` lookup (a seat with tools); `scripts/check_domains.py`
+# requires a row per domain and existing files. `--write` leaves it untouched.
+D01 = ["docs/architecture/06-1-loop-tools-and-safety.md"]
+D02 = ["docs/architecture/06-2-model-calls-and-budget.md", "docs/MODEL_SEND_OBSERVABILITY.md", "docs/IMAGE_GENERATION.md"]
+D03 = ["docs/architecture/06-1-loop-tools-and-safety.md", "docs/architecture/06-5-planning-memory-and-skills.md"]
+D04 = ["docs/architecture/06-1-loop-tools-and-safety.md"]
+D05 = ["docs/architecture/06-1-loop-tools-and-safety.md", "docs/architecture/06-5-planning-memory-and-skills.md", "docs/code-navigation.md"]
+D06 = ["docs/architecture/06-4-self-change-and-review.md", "docs/CHECKLISTS.md"]
+D07 = ["docs/architecture/06-3-delegation-and-subagents.md", "docs/DELEGATED_ADMISSION.md", "docs/PASSIVE_QUOTA_READ.md"]
+D08 = ["docs/architecture/05-supervisor-loop.md"]
+D09 = ["docs/architecture/09-shutdown-and-process-cleanup.md", "docs/architecture/05-supervisor-loop.md"]
+D10 = ["docs/architecture/08-git-branching-ci-and-build.md", "docs/architecture/06-4-self-change-and-review.md"]
+D11 = ["docs/architecture/04-server-api-endpoints.md", "docs/architecture/03-web-ui-pages-and-buttons.md", "docs/CLIENT_CONTRACT.md"]
+D12 = ["docs/architecture/07-configuration.md"]
+D13 = ["docs/architecture/06-1-loop-tools-and-safety.md", "docs/architecture/10-key-invariants.md"]
+D14 = ["docs/architecture/13-external-skills-layer.md", "docs/CREATING_SKILLS.md", "docs/WIDGET_HOST_PROTOCOL.md"]
+D15 = ["docs/architecture/06-5-planning-memory-and-skills.md", "docs/architecture/06-1-loop-tools-and-safety.md", "docs/PERSISTENCE.md"]
+D16 = ["docs/architecture/06-2-model-calls-and-budget.md", "docs/USAGE_STORE.md", "docs/MODEL_SEND_OBSERVABILITY.md"]
+D17 = ["docs/architecture/06-5-planning-memory-and-skills.md", "docs/architecture/06-1-loop-tools-and-safety.md", "docs/PERSISTENCE.md"]
+D18 = ["docs/architecture/01-high-level-architecture.md", "docs/architecture/02-startup-onboarding-flow.md", "docs/DEPLOYMENT.md"]
+D19 = ["docs/architecture/11-frozen-contracts-v1.md", "docs/CLIENT_CONTRACT.md"]
+D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
+"web/" = ["docs/architecture/03-web-ui-pages-and-buttons.md", "docs/DESIGN.md", "docs/CLIENT_CONTRACT.md"]
+"prompts/" = ["docs/development/02-naming-and-boundaries.md", "docs/development/04-core-governance-artifacts.md"]
+"skills/" = ["docs/architecture/13-external-skills-layer.md", "docs/CREATING_SKILLS.md"]
+"android/" = ["docs/architecture/01-high-level-architecture.md", "docs/ANDROID_INSTALL.md", "docs/ANDROID_RECOVERY.md"]
+"scripts/" = ["docs/architecture/08-git-branching-ci-and-build.md", "docs/development/14-build-and-ci.md"]
+"devtools/" = ["docs/architecture/01-high-level-architecture.md"]
+
 [modules]
 "ouroboros/_usage_settlement.py" = "D16"
 "ouroboros/call_peers.py" = "D11"
@@ -82,6 +116,7 @@ D20 = "Presence"
 "ouroboros/live_tool_lane.py" = "D01"
 "ouroboros/live_context_view.py" = "D01"
 "ouroboros/live_usage.py" = "D16"
+"ouroboros/llm_helper_window.py" = "D02"
 "ouroboros/presence_call.py" = "D20"
 "ouroboros/presence_events.py" = "D20"
 "ouroboros/pricing_catalog.py" = "D02"
@@ -97,18 +132,31 @@ D20 = "Presence"
 "ouroboros/place_intake.py" = "D20"
 "ouroboros/place_projection.py" = "D20"
 "ouroboros/gateway/places_api.py" = "D11"
+"ouroboros/gateway/peer_contracts.py" = "D11"
+"ouroboros/gateway/peer_letters_api.py" = "D11"
+"ouroboros/peer_door.py" = "D11"
+"ouroboros/peer_channel.py" = "D20"
+"ouroboros/peer_channel_queue.py" = "D20"
 "ouroboros/gateway/host_service_places.py" = "D11"
 "ouroboros/places_migration.py" = "D20"
+"ouroboros/telegram_owner_bot.py" = "D20"
+"ouroboros/gateway/host_telegram_feed.py" = "D11"
 "ouroboros/panic_source.py" = "D18"
 "ouroboros/platform_peer.py" = "D18"
 "ouroboros/route_choice.py" = "D12"
-"ouroboros/remote_placement.py" = "D12"  # the owner's Remote switch: where Main and new agents run
+"ouroboros/remote_placement.py" = "D12"  # which computer a new agent session runs on: request, agent, room, Settings
+"ouroboros/remote_recipients.py" = "D12"  # what goes to a server engine: preview, the owner's confirmation, send check
 "ouroboros/schedule_continuation.py" = "D01"
+"ouroboros/api_continuation.py" = "D01"
 "ouroboros/chat_references.py" = "D11"
 "ouroboros/gateway/reference_contracts.py" = "D19"
+"ouroboros/owner_held_state.py" = "D01"
 "ouroboros/owner_relay.py" = "D01"
 "ouroboros/question_answers.py" = "D11"
 "ouroboros/room_reader.py" = "D11"
+"ouroboros/work_reply.py" = "D11"
+"ouroboros/server_window.py" = "D03"
+"ouroboros/size_refusal.py" = "D03"
 "ouroboros/tools/control_relay.py" = "D05"
 "ouroboros/tools/control_ui_translation.py" = "D05"
 "ouroboros/tools/mcp_sign_in.py" = "D05"
@@ -128,6 +176,8 @@ D20 = "Presence"
 "ouroboros/swarm_wait_facts.py" = "D07"
 "launcher.py" = "D18"
 "ouroboros/budget_pause.py" = "D01"
+"ouroboros/window_learning.py" = "D03"
+"ouroboros/parked_deadline.py" = "D01"
 "ouroboros/work_stop.py" = "D01"
 "ouroboros/installation_stop.py" = "D08"
 "ouroboros/external_runs.py" = "D01"
@@ -147,6 +197,7 @@ D20 = "Presence"
 "ouroboros/launcher_tray.py" = "D18"
 "ouroboros/launcher_tray_macos.py" = "D18"
 "ouroboros/launcher_background.py" = "D18"
+"ouroboros/launcher_context_report.py" = "D18"
 "ouroboros/launcher_appearance.py" = "D18"
 "ouroboros/launcher_readiness.py" = "D18"
 "ouroboros/launcher_window_chrome.py" = "D18"
@@ -185,13 +236,20 @@ D20 = "Presence"
 "ouroboros/local_custody_repair.py" = "D09"
 "ouroboros/custody_owed.py" = "D09"  # local custody writes a process knows but could not yet land
 "ouroboros/physical_attempt_context.py" = "D16"
+"ouroboros/capability_breakage.py" = "D04"
 "ouroboros/capability_evidence.py" = "D03"
 "ouroboros/density_probe.py" = "D03"
 "ouroboros/response_limits.py" = "D03"
 "ouroboros/claudexor_daemon.py" = "D07"
 "ouroboros/remote_engines.py" = "D07"  # named remote Claudexor engines: attach-only SSH tunnel, gateway, binding
+"ouroboros/remote_fact_mirror.py" = "D07"  # a remote run's fact files: one return allowance per read, snapshots the run readers open
 "ouroboros/remote_stops.py" = "D07"  # Emergency Stop's owed remote stops, unknown starts and the re-adoption gate
 "ouroboros/remote_workspace.py" = "D07"  # what crosses to a remote engine's host for one run, and what comes back
+"ouroboros/remote_returns.py" = "D07"  # ignored outputs and large evidence coming home before a host copy may go
+"ouroboros/remote_collector.py" = "D07"  # the host-side plan for listing and collecting a staged copy
+"ouroboros/remote_deadline.py" = "D07"  # a remote session's engine-held deadline (run-deadline/1) and its renewal
+"ouroboros/remote_identity.py" = "D07"  # which installation started remote work
+"ouroboros/remote_ssh.py" = "D07"  # the one OpenSSH session a remote tunnel holds and the principal it proves
 "ouroboros/claudexor_exit_facts.py" = "D07"
 "ouroboros/claudexor_runtime.py" = "D07"
 "ouroboros/claudexor_runtime_retention.py" = "D07"
@@ -200,13 +258,16 @@ D20 = "Presence"
 "ouroboros/claudexor_startup_failure.py" = "D07"
 "ouroboros/claudexor_restart.py" = "D07"  # the owner's Restart Claudexor: what it ends, then the attested stop and start
 "ouroboros/cli.py" = "D18"
+"ouroboros/cli_peer.py" = "D18"
 "ouroboros/client_surface.py" = "D11"
 "ouroboros/code_import_candidates.py" = "D05"
 "ouroboros/code_intelligence.py" = "D05"
 "ouroboros/code_intelligence_architecture.py" = "D05"
+"ouroboros/code_intelligence_module_map.py" = "D05"
 "ouroboros/code_navigation.py" = "D05"
 "ouroboros/code_occurrences.py" = "D05"
 "ouroboros/code_search_rg.py" = "D05"
+"ouroboros/code_shape_facts.py" = "D05"  # the diff pulse's code-shape facts, read lazily by review.py (D06)
 "ouroboros/colab_bootstrap.py" = "D12"
 "ouroboros/commit_admission.py" = "D06"
 "ouroboros/config.py" = "D12"
@@ -223,10 +284,15 @@ D20 = "Presence"
 "ouroboros/configured_subagents.py" = "D07"
 "ouroboros/consciousness.py" = "D15"
 "ouroboros/consciousness_view.py" = "D15"
+"ouroboros/consciousness_hold.py" = "D15"
 "ouroboros/consciousness_allowance.py" = "D15"
 "ouroboros/consciousness_authority.py" = "D15"
 "ouroboros/consciousness_wake.py" = "D15"
+"ouroboros/consciousness_standing.py" = "D15"  # what stands in every wake: answerable cards, works that ended without success, the own clock
 "ouroboros/consciousness_transitions.py" = "D15"
+"ouroboros/consciousness_clock.py" = "D15"
+"ouroboros/own_time_seed.py" = "D15"  # the note claiming wake a fresh install's first accepted Start seeds once; an older install's one-time fact in Main
+"ouroboros/chat_annotations.py" = "D17"
 "ouroboros/chat_chain.py" = "D15"
 "ouroboros/chronicle_store.py" = "D15"
 "ouroboros/chronicle_quotes.py" = "D15"
@@ -240,18 +306,24 @@ D20 = "Presence"
 "ouroboros/knowledge.py" = "D15"
 "ouroboros/knowledge_edits.py" = "D15"  # the exact edit compiler of one note's text (pure): anchored pairs and exact text items
 "ouroboros/knowledge_versions.py" = "D15"  # one note's history read from its shelf journal: versions, outline, listing, changes since
+"ouroboros/return_facts.py" = "D15"  # facts at my human's word: what happened since that focus last heard my human
+"ouroboros/held_notes.py" = "D15"  # captured global note heads selected by exact, recorded claims
 "ouroboros/knowledge_rows.py" = "D15"  # how a history row stores a version's text (by change against a hash-named base, or whole) and its one verified reader
 "ouroboros/text_change.py" = "D15"  # the exact two-way change between two note versions (pure)
 "ouroboros/memory_publication.py" = "D15"
+"ouroboros/memory_texts.py" = "D15"  # one editor of identity, the world map and a project's workpad (overwrite, edit, revert) and their version reads
 "ouroboros/markdown_source.py" = "D18"
 "ouroboros/reference_books.py" = "D18"
 "ouroboros/context.py" = "D03"
 "ouroboros/context_input_selection.py" = "D03"
 "ouroboros/context_runtime_facts.py" = "D03"
+"ouroboros/context_first_hour.py" = "D03"  # the Runtime setup facts: how this install began, the first exchange
 "ouroboros/context_budget.py" = "D03"
 "ouroboros/context_compaction.py" = "D03"
+"ouroboros/arrival_notes.py" = "D03"  # the working-view notes in view, named when the owner's words or press arrive
 "ouroboros/context_source_view.py" = "D03"
 "ouroboros/context_fit.py" = "D03"
+"ouroboros/context_start_bound.py" = "D03"  # the lower bound of a start, refused before the memory capture
 "ouroboros/context_anchor.py" = "D03"  # this conversation's own size anchor and accepted-input floor
 "ouroboros/context_window.py" = "D03"  # typed route/account limits, acceptance and refusal observations
 "ouroboros/context_view_facts.py" = "D03"  # named window and largest selected view elements
@@ -262,16 +334,21 @@ D20 = "Presence"
 "ouroboros/context_mode_compat.py" = "D03"
 "ouroboros/memory_view.py" = "D03"  # the acting mind's resident memory view: roles, capture, story and live part
 "ouroboros/memory_room_activity.py" = "D03"  # captured room liveness, without page coverage
+"ouroboros/memory_reading.py" = "D03"  # what an actor was shown whole or read, and what its acts count as read
+"ouroboros/memory_coverage.py" = "D03"  # a delegated writer covers only what it was shown whole or read
 "ouroboros/memory_waiting.py" = "D03"  # waiting measures and their closure acts
 "ouroboros/memory_floor.py" = "D03"  # the memory view's physical floor: what a window shows only by address
 "ouroboros/chronicle_lead.py" = "D03"  # captured memory forms and their provenance
 "ouroboros/memory_forms.py" = "D03"  # captured memory forms and their provenance
 "ouroboros/memory_form_facts.py" = "D03"  # captured memory forms and their provenance
+"ouroboros/memory_fold_receipt.py" = "D03"  # what a fold returns to its writer
 "ouroboros/memory_view_work.py" = "D03"  # captured memory forms and their provenance
 "ouroboros/memory_view_conversation_forms.py" = "D03"  # captured memory forms and their provenance
 "ouroboros/memory_view_events.py" = "D03"  # ordinary place event facts and their catalogue readers
 "ouroboros/memory_view_legacy.py" = "D03"  # how my story names a retold old record: what its address holds
 "ouroboros/memory_view_account.py" = "D03"  # common-view account rendering and retained source addresses
+"ouroboros/memory_view_marks.py" = "D03"  # the marks a view keeps: capture by role, their lines and late reviews
+"ouroboros/memory_view_parts.py" = "D03"  # what the view's renderers share without importing one another
 "ouroboros/memory_view_conversations.py" = "D03"  # my other conversations: their groups, words whole, task lines
 "ouroboros/contracts/__init__.py" = "D19"
 "ouroboros/contracts/chat_id_policy.py" = "D19"
@@ -308,13 +385,16 @@ D20 = "Presence"
 "ouroboros/delegate_reply.py" = "D07"
 "ouroboros/delegate_output.py" = "D07"
 "ouroboros/delegate_accepted.py" = "D07"
+"ouroboros/delegate_resume.py" = "D07"
 "ouroboros/delegate_pending.py" = "D07"
 "ouroboros/delegate_progress.py" = "D07"
 "ouroboros/delegate_recovery.py" = "D07"
 "ouroboros/delegate_recovery_holders.py" = "D07"
 "ouroboros/delegate_supervision_state.py" = "D07"
 "ouroboros/delegate_bootstrap_identity.py" = "D07"
+"ouroboros/delegate_git_range.py" = "D07"
 "ouroboros/delegate_readonly_inputs.py" = "D07"
+"ouroboros/helper_receipt.py" = "D07"  # one receipt of what reached a helper, for every kind (owner item 50)
 "ouroboros/delegate_documents.py" = "D07"
 "ouroboros/delegate_shared.py" = "D07"
 "ouroboros/delegate_source_coverage.py" = "D07"
@@ -327,6 +407,8 @@ D20 = "Presence"
 "ouroboros/depth_evidence.py" = "D07"
 "ouroboros/dialogue_evidence.py" = "D06"
 "ouroboros/dialogue_provenance.py" = "D15"
+"ouroboros/dialogue_words.py" = "D15"  # the one tokenization rule and word predicate over dialogue fields
+"ouroboros/dialogue_recall.py" = "D15"  # chat_history(words=…): the words reader over the conversation
 "ouroboros/effort_evidence.py" = "D07"
 "ouroboros/event_bus.py" = "D14"
 "ouroboros/event_token_totals.py" = "D16"
@@ -346,6 +428,7 @@ D20 = "Presence"
 "ouroboros/extension_registry_state.py" = "D14"
 "ouroboros/extension_surface_names.py" = "D14"
 "ouroboros/extension_process_runner.py" = "D14"
+"ouroboros/extension_late_result.py" = "D14"
 "ouroboros/extension_route_stream.py" = "D14"
 "ouroboros/extension_reconcile_queue.py" = "D14"
 "ouroboros/extension_ui_validation.py" = "D14"
@@ -364,7 +447,9 @@ D20 = "Presence"
 "ouroboros/gateway/client_contracts.py" = "D11"
 "ouroboros/gateway/contracts.py" = "D11"
 "ouroboros/gateway/management_contracts.py" = "D11"
+"ouroboros/gateway/engine_connection_contracts.py" = "D11"
 "ouroboros/gateway/control.py" = "D11"
+"ouroboros/gateway/agent_note.py" = "D11"  # the command door's agent-note variant: a program's words, never the owner's
 "ouroboros/gateway/update_progress.py" = "D11"
 "ouroboros/gateway/cost_breakdown.py" = "D11"
 "ouroboros/gateway/cost_period.py" = "D11"
@@ -374,15 +459,25 @@ D20 = "Presence"
 "ouroboros/gateway/extension_receipts.py" = "D11"
 "ouroboros/gateway/files.py" = "D11"
 "ouroboros/gateway/history.py" = "D11"
+"ouroboros/gateway/history_live.py" = "D11"
+"ouroboros/gateway/history_reader.py" = "D11"
+"ouroboros/gateway/history_response.py" = "D11"
+"ouroboros/gateway/chat_search.py" = "D11"
+"ouroboros/gateway/chat_archive.py" = "D11"  # GET /api/chat/archive over room_archive: read-only, no read credit
 "ouroboros/gateway/place_history.py" = "D11"
 "ouroboros/gateway/history_paging.py" = "D11"
+"ouroboros/gateway/history_attribution.py" = "D11"
 "ouroboros/gateway/history_chronology.py" = "D11"
 "ouroboros/gateway/history_contracts.py" = "D11"
 "ouroboros/gateway/host_service.py" = "D11"
+"ouroboros/gateway/host_late_result.py" = "D11"
 "ouroboros/gateway/host_notify.py" = "D11"
 "ouroboros/gateway/logs.py" = "D11"
 "ouroboros/gateway/marketplace.py" = "D11"
 "ouroboros/gateway/mcp.py" = "D11"
+"ouroboros/gateway/sign_in.py" = "D11"
+"ouroboros/gateway/sign_in_contracts.py" = "D11"
+"ouroboros/gateway/host_sign_in.py" = "D11"
 "ouroboros/gateway/mcp_import_contracts.py" = "D11"
 "ouroboros/gateway/models.py" = "D11"
 "ouroboros/gateway/onboarding.py" = "D11"
@@ -392,6 +487,7 @@ D20 = "Presence"
 "ouroboros/gateway/desktop_autostart.py" = "D11"
 "ouroboros/gateway/projects.py" = "D11"
 "ouroboros/gateway/router.py" = "D11"
+"ouroboros/gateway/recall.py" = "D11"  # GET /api/recall: the neighbour door over the words reader
 "ouroboros/gateway/schema.py" = "D11"
 "ouroboros/gateway/schedules.py" = "D11"
 "ouroboros/gateway/secret_rows.py" = "D11"
@@ -401,6 +497,7 @@ D20 = "Presence"
 "ouroboros/gateway/skill_my_skills.py" = "D11"
 "ouroboros/gateway/skill_publish.py" = "D11"
 "ouroboros/gateway/skill_source_contracts.py" = "D11"
+"ouroboros/gateway/skill_mcp_contracts.py" = "D11"
 "ouroboros/gateway/skill_sources.py" = "D11"
 "ouroboros/gateway/state.py" = "D11"
 "ouroboros/gateway/state_publication.py" = "D11"  # the /api/state display publication: one producer per revision
@@ -412,6 +509,7 @@ D20 = "Presence"
 "ouroboros/gateway/work_projection.py" = "D11"  # server observations for the work projection
 "ouroboros/gateway/completion_gist.py" = "D11"  # completion openings at the browser boundary
 "ouroboros/gateway/work_contracts.py" = "D11"
+"ouroboros/gateway/project_folder_contracts.py" = "D11"
 "ouroboros/gateway/task_events.py" = "D11"
 "ouroboros/gateway/task_reviews.py" = "D11"
 "ouroboros/gateway/task_archive.py" = "D11"
@@ -420,6 +518,7 @@ D20 = "Presence"
 "ouroboros/gateway/task_pause.py" = "D11"
 "ouroboros/gateway/task_continue.py" = "D11"
 "ouroboros/gateway/task_owner_keep.py" = "D11"
+"ouroboros/gateway/task_close.py" = "D11"
 "ouroboros/gateway/tasks.py" = "D11"
 "ouroboros/gateway/ui_preferences.py" = "D11"
 "ouroboros/gateway/ui_holds.py" = "D11"  # a page's found holds named as System rows
@@ -430,10 +529,12 @@ D20 = "Presence"
 "ouroboros/gateway/ws.py" = "D11"
 "ouroboros/gateways/__init__.py" = "D07"
 "ouroboros/gateways/claudexor.py" = "D07"
+"ouroboros/gateways/peer.py" = "D07"
 "ouroboros/gateways/claudexor_identity.py" = "D07"
 "ouroboros/gateways/claudexor_metadata.py" = "D07"
 "ouroboros/gateways/claudexor_images.py" = "D07"
 "ouroboros/gateways/image_api.py" = "D02"
+"ouroboros/gateways/search_api.py" = "D02"
 "ouroboros/gateways/claudexor_maintenance.py" = "D07"
 "ouroboros/gateways/claudexor_uploads.py" = "D07"
 "ouroboros/harness_maintenance.py" = "D07"
@@ -452,6 +553,7 @@ D20 = "Presence"
 "ouroboros/history_retention.py" = "D17"
 "ouroboros/i18n_memory.py" = "D12"
 "ouroboros/workspace_patch_capture.py" = "D17"
+"ouroboros/workspace_capture_result.py" = "D17"
 "ouroboros/workspace_file_outputs.py" = "D17"
 "ouroboros/improvement_backlog.py" = "D15"
 "ouroboros/launcher_bootstrap.py" = "D18"
@@ -465,6 +567,10 @@ D20 = "Presence"
 "ouroboros/llm_fallback.py" = "D02"
 "ouroboros/llm_gigachat.py" = "D02"
 "ouroboros/llm_local.py" = "D02"
+"ouroboros/llm_ollama.py" = "D02"
+"ouroboros/llm_ollama_wire.py" = "D02"
+"ouroboros/llm_ollama_policy.py" = "D02"
+"ouroboros/llm_ollama_guard.py" = "D02"
 "ouroboros/llm_messages.py" = "D02"
 "ouroboros/reasoning_artifacts.py" = "D02"
 "ouroboros/llm_openai_compatible.py" = "D02"
@@ -481,6 +587,7 @@ D20 = "Presence"
 "ouroboros/loop_budget.py" = "D01"
 "ouroboros/loop_delivery.py" = "D01"
 "ouroboros/delivery_seal.py" = "D01"
+"ouroboros/delivery_facts.py" = "D01"
 "ouroboros/loop_forced_finalization.py" = "D01"
 "ouroboros/loop_messages.py" = "D01"
 "ouroboros/loop_model_call.py" = "D01"
@@ -504,11 +611,16 @@ D20 = "Presence"
 "ouroboros/marketplace/install_specs.py" = "D14"
 "ouroboros/marketplace/isolated_deps.py" = "D14"
 "ouroboros/marketplace/provenance.py" = "D14"
+"ouroboros/mcp_discovery.py" = "D05"  # the manager-owned configuration/listing worker
 "ouroboros/mcp_client.py" = "D05"
 "ouroboros/mcp_catalog.py" = "D05"
 "ouroboros/mcp_schema.py" = "D05"
 "ouroboros/mcp_headers.py" = "D05"
 "ouroboros/mcp_oauth.py" = "D05"
+"ouroboros/oauth_engine.py" = "D05"  # the provider-neutral OAuth client remote MCP sign-ins run on
+"ouroboros/service_sign_in.py" = "D05"  # skills' sign-ins to the services they declare, on the same engine
+"ouroboros/service_sign_in_declaration.py" = "D05"
+"ouroboros/sign_in_offers.py" = "D05"  # where a skill's sign-in was offered in a conversation, and its "connected" row
 "ouroboros/mcp_import.py" = "D05"
 "ouroboros/mcp_result_images.py" = "D05"
 "ouroboros/mcp_task_session.py" = "D05"
@@ -516,10 +628,14 @@ D20 = "Presence"
 "ouroboros/memory.py" = "D15"
 "ouroboros/merge_receipts.py" = "D10"
 "ouroboros/memory_inventory.py" = "D15"  # open rows and the one folded rule of old memory, shared by the view and the writers
+"ouroboros/memory_members.py" = "D15"  # memory_read(members=true): what stands under a room or record, by recorded relation
 "ouroboros/memory_fallback.py" = "D15"  # signed acting drafts only with consciousness off
 "ouroboros/memory_sealing.py" = "D15"  # separately attributed terminal links
 "ouroboros/memory_nomination_receipts.py" = "D15"
 "ouroboros/model_concurrency.py" = "D02"
+"ouroboros/context_attempt_reader.py" = "D16"
+"ouroboros/context_report_archive.py" = "D16"
+"ouroboros/context_assembly_trace.py" = "D16"
 "ouroboros/model_send_seal.py" = "D16"
 "ouroboros/mutation_attribution.py" = "D01"
 "ouroboros/nanny_pacing.py" = "D07"
@@ -534,6 +650,9 @@ D20 = "Presence"
 "ouroboros/onboarding_wizard.py" = "D12"
 "ouroboros/openai_chat_custom.py" = "D02"
 "ouroboros/openai_chat_dispatch.py" = "D02"
+"ouroboros/openai_responses.py" = "D02"
+"ouroboros/opencode_go.py" = "D02"
+"ouroboros/openai_responses_custody.py" = "D02"
 "ouroboros/openrouter_attribution.py" = "D02"
 "ouroboros/outcome_receipt_store.py" = "D01"
 "ouroboros/outcomes.py" = "D01"
@@ -542,6 +661,7 @@ D20 = "Presence"
 "ouroboros/owner_model.py" = "D01"
 "ouroboros/owner_source.py" = "D09"
 "ouroboros/owner_quiz.py" = "D09"  # F6 sync (#Q-2b): owner quiz cards, structural expiry with the authoring task
+"ouroboros/answer_facts.py" = "D09"  # an answered card as models read it: a press is the owner's act
 "ouroboros/owner_mailbox.py" = "D01"
 "ouroboros/peer_roster.py" = "D01"  # the worker-side roster note beside the mailbox that renders its messages
 "ouroboros/live_works.py" = "D01"
@@ -550,11 +670,13 @@ D20 = "Presence"
 "ouroboros/owner_words.py" = "D17"  # my human's words for a work: one set, by value, verbatim and dated
 "ouroboros/packaged_cli.py" = "D18"
 "ouroboros/packaged_cli_install.py" = "D18"
+"ouroboros/git_selection.py" = "D18"  # which Git the launcher and packaged CLI hand to their processes
 "ouroboros/force_remove.py" = "D18"  # the permission-granting recursive removal every retirer of a copied tree shares
 "ouroboros/unindexed.py" = "D18"  # the .noindex names new generated copies are born under, shared by their makers
 "ouroboros/platform_layer.py" = "D18"
 "ouroboros/platform_win32_abi.py" = "D18"
 "ouroboros/platform_darwin_abi.py" = "D18"  # macOS kernel birth and waitable child status
+"ouroboros/platform_file_rename.py" = "D18"  # native exclusive publication and atomic name exchange
 "ouroboros/platform_process_target.py" = "D18"  # held native process/group witnesses, re-exported by the platform layer
 "ouroboros/host_memory.py" = "D18"  # physical memory within the own cgroup's limits; test admission and the overload stop read it
 "ouroboros/post_task_checkpoint.py" = "D01"
@@ -563,6 +685,9 @@ D20 = "Presence"
 "ouroboros/preflight_node.py" = "D06"
 "ouroboros/preflight_probe.py" = "D06"  # the gate's plugin in the candidate run and the admission beside it
 "ouroboros/preflight_inventory.py" = "D06"  # a gate run's expected/executed test ids; compact durable records
+"ouroboros/preflight_case_facts.py" = "D06"  # side-effect-free facts about a pytest case, shared with CI
+"ouroboros/preflight_diagnosis.py" = "D06"  # formatting of hermetic gate blockers
+"ouroboros/preflight_reading.py" = "D06"  # serving-generation reader of local pre-commit evidence
 "ouroboros/preflight_qualification.py" = "D06"  # exact-commit adoption evidence; publication stays full-only
 "ouroboros/preflight_receipts.py" = "D06"  # unsigned full/selected gate receipts and reviewer execution evidence
 "ouroboros/preflight_runner.py" = "D06"
@@ -587,6 +712,7 @@ D20 = "Presence"
 "ouroboros/presence_carrier.py" = "D20"  # a Host turn's body in a conversation-lane carrier
 "ouroboros/presence_executions.py" = "D20"  # the Host's live Presence turns and their frame waiters
 "ouroboros/pricing.py" = "D02"
+"ouroboros/command_memory.py" = "D09"
 "ouroboros/process_census.py" = "D09"
 "ouroboros/process_containment.py" = "D09"
 "ouroboros/process_lifeline.py" = "D09"  # POSIX owner-death guardian of a test run's process tree
@@ -602,6 +728,7 @@ D20 = "Presence"
 "ouroboros/room_membership.py" = "D17"
 "ouroboros/room_appearances.py" = "D17"  # the dialogue store's derived appearance index: writer facts and catch-up job
 "ouroboros/room_messages.py" = "D17"  # each room's newest-message time: writer facts, binding and history job
+"ouroboros/room_archive.py" = "D17"  # while Main's history refuses for the registry: the rows positive evidence places, read-only
 "ouroboros/project_completion_facts.py" = "D17"
 "ouroboros/project_handoff.py" = "D17"
 "ouroboros/project_facts.py" = "D15"
@@ -611,7 +738,9 @@ D20 = "Presence"
 "ouroboros/project_naming.py" = "D17"
 "ouroboros/project_sources.py" = "D17"
 "ouroboros/projects_registry.py" = "D17"
+"ouroboros/project_registry_recovery.py" = "D17"  # the registry's latest qualified local copy and its writer protocol
 "ouroboros/project_closure.py" = "D17"  # reversible closure, separate from routing lifecycle
+"ouroboros/project_folder.py" = "D17"  # one room's working folder: the view and the change its menu and the mind share
 "ouroboros/promotion_source.py" = "D08"
 "ouroboros/protected_artifacts.py" = "D04"
 "ouroboros/provider_connections.py" = "D02"
@@ -692,6 +821,7 @@ D20 = "Presence"
 "ouroboros/server_control.py" = "D09"
 "ouroboros/server_entrypoint.py" = "D11"
 "ouroboros/server_runtime.py" = "D11"
+"ouroboros/asgi_beat.py" = "D11"
 "ouroboros/server_web.py" = "D11"
 "ouroboros/settings_integrity.py" = "D12"
 "ouroboros/review_run_isolation.py" = "D12"
@@ -701,9 +831,11 @@ D20 = "Presence"
 "ouroboros/skill_dependencies.py" = "D14"
 "ouroboros/skill_acceptance.py" = "D14"
 "ouroboros/skill_builtin.py" = "D14"
+"ouroboros/skill_grant_follow.py" = "D14"
 "ouroboros/skill_identity.py" = "D14"
 "ouroboros/skill_install_record.py" = "D14"
 "ouroboros/skill_lifecycle_actions.py" = "D14"
+"ouroboros/skill_mcp.py" = "D14"
 "ouroboros/secret_requests.py" = "D14"  # a skill's declared secret fields, their readers and the form outcome
 "ouroboros/skill_conflicts.py" = "D14"
 "ouroboros/skill_lifecycle_queue.py" = "D14"
@@ -733,6 +865,7 @@ D20 = "Presence"
 "ouroboros/skill_source_install.py" = "D14"
 "ouroboros/skill_sources.py" = "D14"
 "ouroboros/skill_starter.py" = "D14"
+"ouroboros/onboarding_connections.py" = "D14"  # a built-in skill's setup card: its check, its keys at Finish, its one post
 "ouroboros/skill_review_history.py" = "D14"
 "ouroboros/skill_review_runner.py" = "D14"
 "ouroboros/skill_review_status.py" = "D14"
@@ -764,6 +897,7 @@ D20 = "Presence"
 "ouroboros/subagent_inspection.py" = "D07"
 "ouroboros/claudexor_observations.py" = "D07"
 "ouroboros/engine_facts.py" = "D07"
+"ouroboros/subscription_census.py" = "D07"  # the engine's subscription verdicts counted per family, one dated file
 "ouroboros/subscription_install_presets.py" = "D12"
 "ouroboros/synthesis_cost_text.py" = "D01"
 "ouroboros/task_continuation.py" = "D06"
@@ -772,6 +906,7 @@ D20 = "Presence"
 "ouroboros/task_activity_facts.py" = "D01"
 "ouroboros/store.py" = "D17"
 "ouroboros/store_capture.py" = "D17"
+"ouroboros/store_checkpoint.py" = "D17"  # the WAL's kept size, its inline-checkpoint ceiling and the checkpoint job
 "ouroboros/store_empty.py" = "D17"
 "ouroboros/store_journal.py" = "D17"
 "ouroboros/store_hot_facts.py" = "D17"
@@ -780,7 +915,9 @@ D20 = "Presence"
 "ouroboros/install_identity.py" = "D17"
 "ouroboros/store_import.py" = "D17"
 "ouroboros/maintenance_jobs.py" = "D17"
+"ouroboros/dialogue_history_evidence.py" = "D17"  # saved-history and first-use evidence
 "ouroboros/dialogue_store.py" = "D17"
+"ouroboros/dialogue_word_index.py" = "D17"  # disposable word postings inside the dialogue store and their job
 "ouroboros/dialogue_retry.py" = "D17"
 "ouroboros/dialogue_import.py" = "D17"
 "ouroboros/dialogue_positions.py" = "D17"
@@ -790,6 +927,7 @@ D20 = "Presence"
 "ouroboros/task_store.py" = "D17"
 "ouroboros/task_reads.py" = "D17"
 "ouroboros/pause_notices.py" = "D17"
+"ouroboros/payload_release_state.py" = "D17"  # task artifact identities and receipts after an owner release
 "ouroboros/task_status.py" = "D17"
 "ouroboros/task_custody.py" = "D17"
 "ouroboros/terminal_projection.py" = "D17"
@@ -809,6 +947,9 @@ D20 = "Presence"
 "ouroboros/tools/__init__.py" = "D04"
 "ouroboros/tools/arg_feedback.py" = "D04"
 "ouroboros/tools/browser.py" = "D05"
+"ouroboros/tools/browser_download.py" = "D05"
+"ouroboros/browser_output.py" = "D05"
+"ouroboros/tools/browser_session.py" = "D05"
 "ouroboros/tools/chronicle.py" = "D15"
 "ouroboros/tools/preflight_review.py" = "D06"
 "ouroboros/tools/commit_gate.py" = "D10"
@@ -827,12 +968,14 @@ D20 = "Presence"
 "ouroboros/tools/control_delegation.py" = "D07"
 "ouroboros/tools/core.py" = "D05"
 "ouroboros/tools/core_artifacts.py" = "D05"
+"ouroboros/link_actions.py" = "D05"  # the send_links action shape: a web address or a sign-in place
 "ouroboros/tools/cards.py" = "D05"
 "ouroboros/card_store.py" = "D05"
 "ouroboros/tools/secret_hitl.py" = "D05"
 "ouroboros/tools/core_file_tools.py" = "D05"
 "ouroboros/tools/core_secret_paths.py" = "D05"
 "ouroboros/tools/delegate.py" = "D07"
+"ouroboros/tools/peer_delegate.py" = "D07"
 "ouroboros/tools/delegate_terminal_evidence.py" = "D07"
 "ouroboros/tools/delegate_integration.py" = "D07"
 "ouroboros/tools/delegate_payload_patch.py" = "D07"
@@ -875,6 +1018,7 @@ D20 = "Presence"
 "ouroboros/tools/plan_review_runtime.py" = "D06"
 "ouroboros/tools/plan_spec.py" = "D06"
 "ouroboros/tools/presence.py" = "D20"
+"ouroboros/tools/peer_letter.py" = "D20"
 "ouroboros/tools/project_journal.py" = "D17"
 "ouroboros/tools/query_code.py" = "D05"
 "ouroboros/tools/query_data.py" = "D05"
@@ -914,6 +1058,7 @@ D20 = "Presence"
 "ouroboros/tools/scope_review_contract.py" = "D06"
 "ouroboros/tools/scope_window.py" = "D06"
 "ouroboros/tools/search.py" = "D05"
+"ouroboros/tools/service_stop.py" = "D05"
 "ouroboros/tools/services.py" = "D05"
 "ouroboros/tools/kept_service_outputs.py" = "D05"  # a kept service's declared outputs for a stop that is not its task's
 "ouroboros/tools/shell.py" = "D05"
@@ -940,6 +1085,7 @@ D20 = "Presence"
 "ouroboros/triad_review.py" = "D06"
 "ouroboros/ui_language.py" = "D12"
 "ouroboros/ui_translation.py" = "D12"
+"ouroboros/host_notice.py" = "D12"
 "ouroboros/update_channels.py" = "D12"
 "ouroboros/update_letter.py" = "D12"
 "ouroboros/update_qualification.py" = "D12"
@@ -954,6 +1100,7 @@ D20 = "Presence"
 "ouroboros/usage_store.py" = "D16"
 "ouroboros/storage.py" = "D16"  # Dashboard Storage: the complete count of every owned place behind gateway/storage.py
 "ouroboros/storage_deleted.py" = "D16"  # Dashboard Storage: the folders deleted Projects left behind, as one count saw them
+"ouroboros/payload_release.py" = "D16"  # Dashboard Storage: the mind's proposals of a finished task's heavy files, released only by the owner's exact choice
 "ouroboros/storage_free_view.py" = "D16"  # Temporary space pool and paged item views over the held plan
 "ouroboros/storage_free.py" = "D16"  # Dashboard Storage: the owner's free-space preview and run over the existing retirers
 "ouroboros/storage_removers.py" = "D16"  # Dashboard Storage: each place's removers and how their last pass ended
@@ -961,7 +1108,7 @@ D20 = "Presence"
 "ouroboros/jsonl_tail.py" = "D18"
 "ouroboros/temp_sweep.py" = "D18"
 "ouroboros/utils.py" = "D18"
-"ouroboros/text_sentences.py" = "D18"  # one sentence boundary for memory and UI openings
+"ouroboros/text_sentences.py" = "D18"  # sentence boundaries: memory and UI openings, connections-map lines
 "ouroboros/shared_values.py" = "D18"  # one $shared token helper: queue documents, the observability CAS and the dialogue journal store a repeated element once
 "ouroboros/verified_download.py" = "D18"
 "ouroboros/version.py" = "D10"
@@ -978,16 +1125,20 @@ D20 = "Presence"
 "ouroboros/workspace_patch_rules.py" = "D17"
 "ouroboros/workspace_preflight.py" = "D17"
 "ouroboros/session_scratch.py" = "D17"
+"ouroboros/session_scratch_allocation.py" = "D17"
 "ouroboros/world_profiler.py" = "D15"
 "server.py" = "D11"
 "ouroboros/server_liveness.py" = "D11"
 "ouroboros/server_boot.py" = "D11"
 "ouroboros/server_maintenance.py" = "D11"
+"ouroboros/display_projections.py" = "D11"  # the supervisor's display and diagnostic projections, written off its loop by one host duty
 "ouroboros/maintenance.py" = "D11"
 "ouroboros/maintenance_retirement.py" = "D11"
+"ouroboros/saved_state_retirement.py" = "D11"  # the maintenance child's retirement of saved states for exact return
 "ouroboros/record_compression.py" = "D11"  # the maintenance child's job compressing finished records in place
 "ouroboros/terminal_cost_reconciliation.py" = "D11"
 "ouroboros/server_owner_routing.py" = "D11"
+"ouroboros/recovery_turn_facts.py" = "D11"  # the Fault boot recovery turn's facts and words
 "ouroboros/server_process.py" = "D11"
 "ouroboros/server_restart.py" = "D11"
 "ouroboros/server_routing_context.py" = "D11"
@@ -1000,6 +1151,7 @@ D20 = "Presence"
 "supervisor/cancel_publication.py" = "D09"
 "supervisor/cognitive_operations.py" = "D08"
 "supervisor/ended_work_helpers.py" = "D09"
+"supervisor/expired_park_close.py" = "D09"
 "supervisor/events.py" = "D08"
 "supervisor/event_taxonomy.py" = "D08"
 "supervisor/event_observation.py" = "D08"
@@ -1025,6 +1177,7 @@ D20 = "Presence"
 "supervisor/git_ops_updates.py" = "D10"
 "supervisor/log_addressing.py" = "D08"
 "supervisor/message_bus.py" = "D08"
+"supervisor/message_origin.py" = "D08"
 "supervisor/message_ingress.py" = "D08"
 "supervisor/owner_stop.py" = "D09"
 "supervisor/queue.py" = "D08"
@@ -1034,6 +1187,7 @@ D20 = "Presence"
 "supervisor/restart_retention.py" = "D08"
 "supervisor/owner_pause_control.py" = "D08"
 "supervisor/owner_pause_resume.py" = "D08"
+"supervisor/panic_choice.py" = "D08"  # the owner's Turn on after Panic that lets a wake return work that Panic stopped
 "supervisor/work_stop_migration.py" = "D08"
 "supervisor/continuation_admission.py" = "D08"
 "supervisor/tree_census.py" = "D08"  # one tree's writer census, its inputs read once per change of its rows
@@ -1056,6 +1210,7 @@ D20 = "Presence"
 "supervisor/schedule_time.py" = "D08"
 "supervisor/state.py" = "D08"
 "supervisor/state_initialization.py" = "D08"
+"supervisor/first_meeting.py" = "D08"  # setup's Start opens one host-started root, at most once a state
 "supervisor/steering.py" = "D09"
 "supervisor/subagent_task_truth.py" = "D08"
 "supervisor/task_admission.py" = "D08"
@@ -1088,6 +1243,7 @@ D20 = "Presence"
 # F6 rolling-upstream sync (b9f7597f..8d13373b) — new upstream leaves, placed by
 # their campaign families (same evidence discipline as the base map).
 "ouroboros/delegate_registration_policy.py" = "D07"
+"ouroboros/delegate_workspace_hold.py" = "D07"
 "ouroboros/gateway/endpoint_index.py" = "D11"
 "ouroboros/gateway/routing_decision.py" = "D11"
 "ouroboros/gateway/task_decision.py" = "D11"
@@ -1113,13 +1269,17 @@ D20 = "Presence"
 "ouroboros/conversation_lease.py" = "D20"
 "ouroboros/place_guard.py" = "D13"
 "ouroboros/places.py" = "D20"
+"ouroboros/peer_letters.py" = "D20"
+"ouroboros/peer_links.py" = "D20"
+"ouroboros/peer_replies.py" = "D20"
+"ouroboros/place_words_history.py" = "D20"  # the words a place change removed, kept first
 "ouroboros/own_sends.py" = "D20"  # provider identities of my posts as an account: never my human's words
 "ouroboros/tool_effects.py" = "D04"
 "ouroboros/icon_geometry.py" = "D14"
 
 [classification]
-# Module placements needing owner review are listed here and starred in
-# docs/DOMAIN_MAP.md. Accepted assignments remain in [modules]; an undecided
+# Module placements needing owner review are listed here and starred by
+# `check_domains.py --map`. Accepted assignments remain in [modules]; an undecided
 # placement belongs on this list rather than being silently accepted.
 proposed = []
 
@@ -1164,6 +1324,7 @@ allowed = [
   "D03->D17",
   "D03->D18",
   "D03->D19",
+  "D04->D01",
   "D04->D05",
   "D04->D13",
   "D04->D17",
@@ -1306,6 +1467,7 @@ allowed = [
   "D17->D06",
   "D17->D07",
   "D17->D08",
+  "D17->D09",
   "D17->D11",
   "D17->D12",
   "D17->D15",
@@ -1349,11 +1511,11 @@ lazy_only = [
   "D03->D14",
   "D03->D16",
   "D03->D20",
-  "D04->D01",
   "D04->D02",
   "D04->D03",
   "D04->D06",
   "D04->D07",
+  "D04->D08",
   "D04->D09",
   "D04->D10",
   "D04->D12",
@@ -1369,6 +1531,7 @@ lazy_only = [
   "D06->D03",
   "D06->D05",
   "D06->D08",
+  "D06->D11",
   "D06->D14",
   "D06->D15",
   "D07->D03",
@@ -1399,10 +1562,11 @@ lazy_only = [
   "D10->D11",
   "D10->D14",
   "D10->D15",
+  "D12->D01",
   "D12->D05",
   "D12->D06",
-  "D12->D09",
   "D12->D10",
+  "D12->D14",
   "D12->D15",
   "D12->D16",
   "D12->D17",
@@ -1438,7 +1602,7 @@ lazy_only = [
   "D16->D11",
   "D16->D15",
   "D17->D02",
-  "D17->D09",
+  "D17->D03",
   "D17->D13",
   "D17->D14",
   "D17->D20",

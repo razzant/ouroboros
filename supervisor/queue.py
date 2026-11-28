@@ -10,7 +10,6 @@ import os
 import pathlib
 import queue as _stdqueue  # noqa: F401 — re-exported for the test suite's reap-queue isolation
 import time  # noqa: F401 -- facade name tests read (queue.time)
-import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 from supervisor.loop_load import MeasuredRLock
@@ -36,6 +35,7 @@ from ouroboros.config import (
 from ouroboros.consciousness_authority import apply_consciousness_authority, is_consciousness_origin
 from ouroboros.contracts.task_contract import attach_task_contract, build_task_contract, normalize_allowed_resources  # noqa: F401
 from ouroboros.schedule_contract import RESERVED_TEMPLATE_FIELDS, schedule_slug  # noqa: F401
+from ouroboros.host_notice import with_notice
 from ouroboros.outcomes import terminal_outcome_axes
 from ouroboros.utils import atomic_write_json, read_json_dict, utc_now_iso  # noqa: F401
 from supervisor.evolution_lifecycle import (  # noqa: F401 -- public queue API and lazy scheduler dependencies
@@ -76,7 +76,7 @@ SCHEDULED_TASKS_FILE = pathlib.Path("state") / "scheduled_tasks.json"
 # OWNER_PID names that process: a child forked after ``init`` inherits INITIALIZED, not the pid.
 INITIALIZED = False
 OWNER_PID: Optional[int] = None
-QUEUE_PUBLICATION = None  # (path, encoded documents, snapshot generation, generation per document) of the last successful publication.
+QUEUE_PUBLICATION = None  # (path, encoded documents, snapshot generation) of the last successful publication.
 
 
 def owns_live_queue(drive_root: Any) -> bool:
@@ -134,8 +134,8 @@ QUEUE_SEQ_COUNTER_REF: Dict[str, int] = {"value": 0}
 ACCEPTANCE_FENCES: Dict[str, Dict[str, Any]] = {}
 ADMISSION_RESERVATIONS: Dict[str, str] = {}
 # This generation's returning stop (planned or owner Restart) that copied PENDING for its
-# returns, under Q (``name_queue_returns``). The off-loop schedule duty reads it under Q
-# before its final enqueue: an admission after that copy would boot held for Resume.
+# returns, under Q (``name_queue_returns``). The off-loop schedule duty reads it under Q before its final
+# enqueue: an admission after that copy would boot held (a planned stop's late step names only what came before it).
 # Those doors always exit; the next generation's ``init_queue_refs`` starts open.
 RETURNS_NAMED: Dict[str, str] = {}
 
@@ -254,6 +254,16 @@ def _reads_subagents_settings(task: Dict[str, Any]) -> bool:
     return not (task.get("parent_task_id") or metadata.get("parent_task_id")) and "subagents_mode" not in metadata
 
 
+def _reads_main_chat(task: Dict[str, Any]) -> bool:
+    """A root still owed its model or tier stamp may read them from the Main chat's settings
+    (``route_choice.capture_lead``): its admission reads the settings before Q for it too."""
+    from ouroboros.route_choice import LEAD_KEY, PROCESSING_KEY
+
+    metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
+    return (not (task.get("parent_task_id") or metadata.get("parent_task_id"))
+            and not (LEAD_KEY in metadata and PROCESSING_KEY in metadata))
+
+
 @contextlib.contextmanager
 def prepared_root_billing(task: Dict[str, Any], *, resolved: Any = _UNRESOLVED):
     """Resolve what a root's admission reads BEFORE the caller takes ``_queue_lock``: its billing (the money
@@ -265,7 +275,8 @@ def prepared_root_billing(task: Dict[str, Any], *, resolved: Any = _UNRESOLVED):
     from ouroboros.config import load_settings
 
     billing = prepare_root_billing(task) if resolved is _UNRESOLVED else resolved
-    prepared = {"billing": billing, "settings": load_settings() if _reads_subagents_settings(task) else None}
+    prepared = {"billing": billing,
+                "settings": load_settings() if _reads_subagents_settings(task) or _reads_main_chat(task) else None}
     token = _PREPARED_ROOT_BILLING.set((str(task.get("id") or "").strip(), prepared))
     try:
         yield
@@ -303,10 +314,12 @@ def enqueue_task(
             t["_consciousness_continuation"] = True
     prepared = _PREPARED_ROOT_BILLING.get()  # a caller holding Q read these off the lock (``prepared_root_billing``)
     prepared = prepared[1] if prepared is not None and prepared[0] == str(t.get("id") or "").strip() else None
-    subagents_settings = None
-    if not restoring_snapshot and _reads_subagents_settings(t):
+    subagents_settings = lead_settings = None
+    if not restoring_snapshot and (_reads_subagents_settings(t) or _reads_main_chat(t)):
         from ouroboros.config import load_settings
-        subagents_settings = prepared["settings"] if prepared is not None and prepared["settings"] else load_settings()
+        lead_settings = prepared["settings"] if prepared is not None and prepared["settings"] else load_settings()
+        if _reads_subagents_settings(t):
+            subagents_settings = lead_settings
     attach_task_contract(apply_consciousness_authority(t))
     from ouroboros.tool_access_roots import freeze_tool_profile
     freeze_tool_profile(t)
@@ -450,6 +463,7 @@ def enqueue_task(
 
                 bindings_snapshot = _load_bindings(DRIVE_ROOT, strict=True)["bindings"]
                 binding = pending_placement(DRIVE_ROOT, t, bindings_snapshot=bindings_snapshot)
+                t.pop("_placement_folder", None)  # a saved lane projection is dropped: the chooser decides it again
                 if binding:
                     if not refresh_pending_placement(DRIVE_ROOT, t, binding=binding):
                         raise ProjectAdmissionError(lookup, "The moved work could not be readmitted.")
@@ -496,7 +510,7 @@ def enqueue_task(
                         from ouroboros.settings_integrity import record_subagents_admission
                         record_subagents_admission(t, DRIVE_ROOT, settings=subagents_settings, project=project)
                     if not restoring_snapshot:
-                        capture_lead(t, DRIVE_ROOT, project=project, admitted=True)
+                        capture_lead(t, DRIVE_ROOT, project=project, admitted=True, settings=lead_settings)
                     PENDING.append(t)
         except (OSError, ValueError, TypeError, RuntimeError) as exc:
             from supervisor.schedule_occurrence import contention
@@ -559,7 +573,7 @@ def ensure_control_task_result(task_id: str) -> Dict[str, Any]:
             "type", "chat_id", "metadata", "task_contract", "root_task_id", "parent_task_id",
             "delegation_role", "project_id", "workspace_root", "workspace_mode", "memory_mode",
             "drive_root", "child_drive_root", "budget_drive_root", "queued_at", "admitted_dispatch", "_admission_owner_token",
-            "origin_message_text", "origin_message_ref", "objective", "title", "suggested_name",
+            "origin_message_text", "origin_message_ref", "admission_author", "objective", "title", "suggested_name",
             "original_task_id", "timeout_retry_from", "deadline_at", "execution_timeout_sec", "root_cost_ceiling_usd",
             "billing_group", "task_constraint", "objective_author", "owner_corpus", "task_group_id", "task_group",
             "reasoning_effort",
@@ -801,13 +815,16 @@ def queue_deep_self_review_task(reason: str, model: str = "", force: bool = Fals
 
         try:
             system_review_row(reviewer)
-        except ReviewChangeArgumentError as exc:
-            send_with_budget(int(target_chat_id), f"Deep self-review could not be queued: {exc}.",
-                             **answers, role="system", system_type="deep_self_review_unavailable")
+        except ReviewChangeArgumentError as exc:  # the row's cause is the notice's detail (DESIGN principle 7)
+            send_with_budget(int(target_chat_id), "Deep self-review could not be queued for this reviewer row.", role="system",
+                             **with_notice(answers, "deep_self_review_unavailable", step="choose_reviewer", details=exc),
+                             system_type="deep_self_review_unavailable")
             return None
     if (not force) and queue_has_task_type("deep_self_review"):
         return None
-    tid = uuid.uuid4().hex[:8]
+    from ouroboros.task_results import new_task_id
+
+    tid = new_task_id()
     admitted = enqueue_with_admission_receipt({
         "id": tid,
         "type": "deep_self_review",
@@ -824,17 +841,16 @@ def queue_deep_self_review_task(reason: str, model: str = "", force: bool = Fals
         # Restart restores a disabled worker pool and nothing else: a billing,
         # lookup or fence refusal keeps its own reason without that advice.
         restart = admitted["_admission_blocked"] == "worker_pool_unavailable"
-        hint = f" {detail}." if detail else " Use /restart to restore the worker pool." if restart else ""
-        send_with_budget(
-            int(target_chat_id),
-            f"Deep self-review could not be queued: {reason}.{hint}",
-            **answers, role="system", system_type="deep_self_review_unavailable",
-        )
+        send_with_budget(int(target_chat_id), "Deep self-review could not be queued.", **with_notice(
+            answers, "deep_self_review_not_admitted", step="restart" if restart and not detail else "",
+            details=f"{reason}{': ' + detail if detail else ''}"), role="system", system_type="deep_self_review_unavailable")
         return None
     persist_queue_snapshot(reason="deep_self_review_enqueued")
     # Typed SYSTEM row: an acknowledgement is never a task's answer, and the bench
     # trajectory reader takes the last UNTYPED outbound row as one.
-    send_with_budget(int(target_chat_id), f"🔎 Deep self-review queued: {tid} ({reason}; reviewer: {reviewer or 'Main'})", **answers, role="system", system_type="deep_self_review_queued")
+    send_with_budget(int(target_chat_id), f"Deep self-review is queued; reviewer: {reviewer or 'Main'}.", role="system", system_type="deep_self_review_queued",
+                     **with_notice(answers, "deep_self_review_queued", details=f"task {tid}; requested as {reason}",  # its origin: a detail
+                                   template="Deep self-review is queued; reviewer: {reviewer}.", values={"reviewer": reviewer or "Main"}))
     return tid
 
 
@@ -907,8 +923,22 @@ def get_evolution_status_snapshot(*, budget_projection: Optional[Dict[str, Any]]
         status = "running"
         detail = "Evolution task is running now."
     elif isinstance(queued_task, dict):
-        status = "queued"
-        detail = "Evolution task is queued."
+        from ouroboros.store_hot_facts import snapshot
+        from ouroboros.work_stop import current_stop, queue_control
+
+        status, detail = "queued", "Evolution task is queued."
+        # Only a possible money stop needs the census's addressed control read here.
+        if current_stop(queued_task, {"budget": BUDGET_ROOT_FENCES}).get("cause") == "money":
+            task_id = str(queued_task.get("id") or "")
+            root = queued_task.get("budget_drive_root") or DRIVE_ROOT
+            with snapshot(((root, task_id), (root, queued_task.get("root_task_id") or task_id))):
+                control = queue_control(root, queued_task, BUDGET_ROOT_FENCES)
+            view = control["view"]
+            if control["phase"] == "unknown":
+                status, detail = "state_unknown", "The queued cycle's pause state is unavailable."
+            elif control["phase"] == "budget_paused" and view["stop"].get("cause") == "money" and view["resumable"]:
+                status = "budget_stopped"
+                detail = "This cycle paused at the spending limit. Resume the task in Activity to continue."
     elif not accounting_available:
         status = "accounting_unavailable"
         detail = "Cost accounting is unavailable; evolution dispatch is paused without changing the campaign."

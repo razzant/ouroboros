@@ -4,6 +4,9 @@ Ordinary foci can address canonical runtime data independently of their executio
 drive. Only children inherit ancestor workspaces, through exact parent links.
 Dispatch still enforces task and Presence restrictions; writes never consult
 this projection.
+
+In every mode, settings included, absolute or omitted-root paths reach the original;
+relative paths keep execution-drive bytes.
 """
 from __future__ import annotations
 
@@ -20,8 +23,11 @@ def _access():
 def canonical_runtime_reader(ctx: Any, canonical_root: pathlib.Path, rel: str) -> str:
     """Address canonical bytes through existing READ aliases; dispatch owns admission.
 
-    Relative runtime paths keep execution-drive bytes. This recipe predicts no
-    permission, existence or freshness and reads no file to construct its address.
+    Relative runtime paths keep execution-drive bytes (fork-relative reads stay local).
+    This recipe predicts no permission, existence or freshness and reads no file to
+    construct its address. Identity reads name their physical source and byte revision
+    (``core_file_tools._stamp_read_view``), and they and ``update_identity`` answers
+    end with this reader.
     """
     source = (canonical_root / rel).resolve(strict=False)
     if ctx is None:
@@ -143,12 +149,13 @@ def readonly_start_folder(value: Any) -> str:
 def admit_child_start_folder(ctx: Any, value: Any, params: dict) -> str:
     """Select an existing parent READ binding; the folder grants no authority."""
     if str(params.get("write_surface") or "").strip().lower() == "genesis":
-        raise ValueError("workspace_root cannot select a starting folder for genesis, which creates its own empty project")
+        raise ValueError("workspace_root cannot select a starting folder for genesis, which creates its own empty project; "
+                         "omit workspace_root")
     folder = readonly_start_folder(value)
     write_root = str(params.get("write_root") or "").strip()
     if (str(params.get("write_surface") or "").strip().lower() == "external_workspace" and write_root
             and pathlib.Path(write_root).expanduser().resolve(strict=False) != pathlib.Path(folder)):
-        raise ValueError("workspace_root and write_root name different folders; select one acting workspace")
+        raise ValueError("workspace_root and write_root name different folders; omit one of them or pass the same folder")
     from ouroboros.tools.tool_resolution import _root_containing_absolute_path
 
     root = _root_containing_absolute_path(ctx, "read_file", folder)

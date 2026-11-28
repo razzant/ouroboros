@@ -57,13 +57,15 @@ def _observe_context(page, rows: list) -> list:
     page.route(re.compile(r"/api/state(\?.*)?$"), handle)
     return rows
 EFFORT = "#page-chat .chat-effort-range"
+# ↓ latest is absolutely positioned in the reserved end pad on desktop and above the line on phones.
+# Measure the line's in-flow controls without it; the arrow also stays when a strip opens alone.
 ROW = """() => {
     const row = document.querySelector('#page-chat .chat-toolbar-row');
     const rect = (node) => node.getBoundingClientRect();
     const shown = (node) => Boolean(node) && getComputedStyle(node).display !== 'none';
     const ctx = row.querySelector('.chat-context-mode');
     const eff = row.querySelector('.chat-effort-range');
-    const kids = [...row.children].filter(shown);
+    const kids = [...row.children].filter((kid) => shown(kid) && !kid.matches('.chat-scroll-bottom-btn'));
     const tops = kids.map((kid) => rect(kid).top);
     const segs = [...ctx.querySelectorAll('.chat-seg')];
     const active = document.activeElement;
@@ -121,7 +123,7 @@ FRAMES = """async ({ sel, frames }) => {
         return word.width > 0 && word.left >= Math.max(s.left, b.left) - 0.5 && word.right <= Math.min(s.right, b.right) + 0.5;
     };
     const sample = () => {
-        const tops = [...row.children].filter(shown).map((kid) => kid.getBoundingClientRect().top);
+        const tops = [...row.children].filter((kid) => shown(kid) && !kid.matches('.chat-scroll-bottom-btn')).map((kid) => kid.getBoundingClientRect().top);
         return { spread: Math.max(...tops) - Math.min(...tops), height: row.getBoundingClientRect().height, width: el.getBoundingClientRect().width,
                  whole: whole(), compact: row.dataset.ownerCompact || '' };
     };
@@ -165,7 +167,11 @@ FRAMES = """async ({ sel, frames }) => {
 SETTLED = """sel => {
     const el = document.querySelector(sel);
     const value = el.querySelector('.chat-capsule-value');
-    return { width: el.getBoundingClientRect().width, clipped: value.scrollWidth > value.clientWidth + 1,
+    // A capsule the row folded to its glyph draws no value by design (style.css: kept in the button as its name).
+    // The sheet folds per capsule: the Model capsule keeps its words and an open capsule shows its value.
+    const folded = el.closest('.chat-toolbar-row')?.dataset.ownerGlyphs === 'true'
+        && !el.matches('.chat-model-mode') && el.dataset.open !== 'true';
+    return { width: el.getBoundingClientRect().width, clipped: value.scrollWidth > value.clientWidth + 1, folded,
              held: el.style.getPropertyValue('--capsule-value-width') + el.style.getPropertyValue('--capsule-body-width') };
 }"""
 # A translated install (the house idiom: the gateway's /api/ui/i18n answer, stubbed): the overlay
@@ -236,7 +242,8 @@ CAPPED = """() => {
     const r = row.getBoundingClientRect();
     const box = (node) => { const b = node.getBoundingClientRect(); return [b.left, b.right]; };
     const content = [r.left + parseFloat(rs.paddingLeft), r.right - parseFloat(rs.paddingRight)];
-    const kids = [...row.children].filter((kid) => getComputedStyle(kid).display !== 'none' && kid.getBoundingClientRect().width > 0);
+    const kids = [...row.children].filter((kid) => getComputedStyle(kid).display !== 'none' && kid.getBoundingClientRect().width > 0
+        && !kid.matches('.chat-scroll-bottom-btn'));
     return {
         contained: kids.every((kid) => { const [l, rr] = box(kid); return l >= content[0] - 1 && rr <= content[1] + 1; }),
         capsules: [...row.querySelectorAll('.chat-capsule')].map((el) => {
@@ -512,7 +519,7 @@ def test_closed_names_reduced_motion_and_a_resize_that_refits(direct_server_with
             page.wait_for_function("""sel => !document.querySelector(sel).style.getPropertyValue('--capsule-body-width')""", arg=EFFORT)
             named_width = page.evaluate("""() => {
                 const row = document.querySelector('#page-chat .chat-toolbar-row'), css = getComputedStyle(row);
-                const kids = [...row.children].filter(n => getComputedStyle(n).display !== 'none');
+                const kids = [...row.children].filter(n => getComputedStyle(n).display !== 'none' && !n.matches('.chat-scroll-bottom-btn'));
                 return Math.ceil(kids.reduce((sum, n) => sum + n.getBoundingClientRect().width, 0)
                     + parseFloat(css.columnGap) * (kids.length - 1) + parseFloat(css.paddingLeft) + parseFloat(css.paddingRight));
             }""")
@@ -563,7 +570,7 @@ def test_opening_and_closing_never_wrap_the_row_on_any_frame(direct_server_with_
                 ends = (run["closed"]["width"], run["opening"][-1]["width"])
                 peak = max(frame["width"] for frame in run["opening"] + run["closing"])
                 assert peak <= max(ends) + 1, (key, peak, ends)
-                assert run["open"] == "false" and not run["settled"]["clipped"] and run["settled"]["held"] == "", (key, run["settled"])
+                assert run["open"] == "false" and (run["settled"]["folded"] or not run["settled"]["clipped"]) and run["settled"]["held"] == "", (key, run["settled"])
                 assert abs(run["settled"]["width"] - run["closed"]["width"]) <= 0.5, (key, run["settled"], run["closed"])
                 if run["fit"] == "inline":  # it still animates: frames between the two widths, both ways
                     assert _between(run["opening"], ends) >= 3 and _between(run["closing"], ends) >= 3, key
@@ -922,7 +929,8 @@ MORPH_FRAMES = """async ({ sel, times }) => {
     const el = document.querySelector(sel);
     const head = el.querySelector('.chat-capsule-head');
     const rect = (node) => { const r = node.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, width: r.width }; };
-    const shownKids = () => [...row.children].filter((kid) => kid !== el && getComputedStyle(kid).display !== 'none');
+    const shownKids = () => [...row.children].filter((kid) => kid !== el && getComputedStyle(kid).display !== 'none'
+        && !kid.matches('.chat-scroll-bottom-btn'));
     const before = { capsule: rect(el), head: rect(head), kids: shownKids().map(rect), height: row.getBoundingClientRect().height };
     head.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }));
     const animations = [el, ...row.children].flatMap((node) => node.getAnimations({ subtree: true }))
@@ -1011,7 +1019,8 @@ CTX_FACTS = """() => {
     const fact = hint.querySelector('.ui-hint-fact');
     const box = (node) => { const r = node.getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; };
     const style = getComputedStyle(el);
-    const kids = [...row.children].filter((kid) => getComputedStyle(kid).display !== 'none' && kid.getBoundingClientRect().width > 0);
+    const kids = [...row.children].filter((kid) => getComputedStyle(kid).display !== 'none' && kid.getBoundingClientRect().width > 0
+        && !kid.matches('.chat-scroll-bottom-btn'));
     const tops = kids.map((kid) => kid.getBoundingClientRect().top);
     const probe = document.createElement('span');
     document.body.append(probe);
@@ -1040,6 +1049,8 @@ CTX_SCENES = [
     # follows the scene above: none runs now, the newest seen request was Low
     ("last-low", [], "Low", ["low"], True, "Context: Low last, Max chosen"),
 ]
+
+LOW_NOW_MEMORY_FACT_PREFIX = "Low nowLow for now, not Max: the whole books do not fit beside the history. Request at "
 
 
 @pytest.mark.parametrize("engine,width,height,mobile", [("webkit", 1100, 750, False), ("chromium", 1100, 750, False),
@@ -1098,7 +1109,7 @@ def test_context_says_the_observed_mode_and_keeps_the_saved_one_as_a_dot(direct_
                         seen[f"{name}-open-{theme}"] = opened = page.evaluate(CTX_FACTS)
                         _shot(page, tmp_path, f"context-synthetic-{name}-open-{engine}-{theme}-{width}")
                         assert opened["hintShown"] and opened["factShown"], opened
-                        assert opened["factWords"].startswith("Low nowThe history does not fit the Max window. Request at "), opened
+                        assert opened["factWords"].startswith(LOW_NOW_MEMORY_FACT_PREFIX), opened
                         left, top, right, bottom = opened["hintBox"]
                         assert left >= 0 and top >= 0 and right <= width and bottom <= height, opened
                         assert page.locator(f'{CONTEXT} .chat-seg[data-mode="max"]').get_attribute("aria-checked") == "true"
@@ -1217,10 +1228,102 @@ def test_a_project_rooms_context_reads_only_its_own_root_works(direct_server_wit
                 page.wait_for_timeout(450)
                 seen[f"project-open-{width}"] = opened = facts(ctx)
                 _shot(page, tmp_path, f"context-synthetic-project-open-webkit-dark-{width}")
-                assert opened["fact"].startswith("Low nowThe history does not fit the Max window. Request at "), seen
+                assert opened["fact"].startswith(LOW_NOW_MEMORY_FACT_PREFIX), seen
                 page.keyboard.press("Escape")
                 page.wait_for_function(f"() => document.querySelector('{ctx}').dataset.open === 'false'")
                 page.evaluate("() => document.activeElement?.blur()")
         finally:
             _record(tmp_path, "context-synthetic-project-webkit", seen)
+            browser.close()
+
+
+# What the capsule says for a work the window took from the owner's Max (Low, temporarily, for the window, owner
+# 21.11.2026; the row is one of 17-22 Nov that named it Max with chapter maps), and for Low's missed target where Low
+# is chosen (owner 15.11.2026, 3A), at the owner's two desk widths of the transcript and on a phone.
+WORDS = """() => {
+    const el = document.querySelector('#page-chat .chat-context-mode');
+    const hint = el.querySelector('.ui-hint');
+    const box = hint.hidden ? null : hint.getBoundingClientRect();
+    return { word: el.querySelector('.chat-capsule-value').textContent,
+        label: el.querySelector('.chat-capsule-head').getAttribute('aria-label') || '',
+        text: hint.querySelector('.ui-hint-text').textContent, fact: hint.querySelector('.ui-hint-fact-text').textContent,
+        box: box && [box.left, box.top, box.right, box.bottom], viewport: [innerWidth, innerHeight],
+        docScroll: document.documentElement.scrollWidth > innerWidth + 1 };
+}"""
+
+
+def _maps(cause: str) -> dict:
+    row = _sent("max", work="synthetic-work-m", at="2026-01-05T10:10:00+00:00")
+    row["context_attempt"].update(applied="max", books="maps", profile="task_local_low", cause=cause)
+    return row
+
+
+def _low_missed() -> dict:
+    row = _sent("low", preferred="low", work="synthetic-work-l", at="2026-01-05T10:12:00+00:00")
+    row["context_attempt"].update(books="maps", target_missed=True, no_memory_tokens=532_173)
+    return row
+
+
+def _sized(page, transcript: int | None) -> None:
+    """A desk viewport sized until the transcript is as wide as asked (``test_card_model_browser._open``)."""
+    for _ in range(4 if transcript else 0):
+        page.wait_for_timeout(200)
+        now = page.evaluate("() => document.querySelector('#chat-messages').clientWidth")
+        if now == transcript:
+            break
+        size = page.viewport_size
+        page.set_viewport_size({"width": size["width"] + transcript - now, "height": size["height"]})
+
+
+@pytest.mark.parametrize("engine", ["webkit", "chromium"])
+@pytest.mark.parametrize("tag,transcript,mobile", [("desk581", 581, False), ("desk282", 282, False), ("phone390", None, True)])
+def test_context_names_chapter_maps_and_lows_missed_target_at_every_width(direct_server_with_data, engine, tag, transcript,  # noqa: F811
+                                                                        mobile, tmp_path):
+    pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
+    from playwright.sync_api import sync_playwright
+
+    url = direct_server_with_data["url"]
+    width, height = (390, 844) if mobile else (1100, 800)
+    with sync_playwright() as pw:
+        browser, page = _launch(pw, engine, viewport={"width": width, "height": height}, is_mobile=mobile, has_touch=mobile)
+        seen = {}
+        try:
+            rows = _observe_context(page, [])
+            _open_chat(page, url, width=width, height=height, theme="dark")
+            _sized(page, transcript)
+            head = f"{CONTEXT} .chat-capsule-head"
+            rows[:] = [_maps("memory")]
+            page.wait_for_function(f"() => document.querySelector('{CONTEXT} .chat-capsule-head').getAttribute('aria-label')"
+                                   " === 'Context: Low now, Max chosen'", timeout=15_000)
+            page.locator(head).click()
+            page.wait_for_function(f"() => document.querySelector('{CONTEXT}').dataset.open === 'true'")
+            page.wait_for_timeout(450)
+            seen["maps"] = facts = page.evaluate(WORDS)
+            _shot(page, tmp_path, f"context-maps-{engine}-{tag}")
+            assert facts["word"] == "Low" and facts["fact"].startswith("Low for now, not Max: the whole books do not fit beside the history."), facts
+            left, top, right, bottom = facts["box"]
+            assert left >= 0 and top >= 0 and right <= facts["viewport"][0] and bottom <= facts["viewport"][1] and not facts["docScroll"], facts
+            page.keyboard.press("Escape")
+            page.wait_for_function(f"() => document.querySelector('{CONTEXT}').dataset.open === 'false'")
+            # Low chosen in this room, whose newest owner-Low start missed the target: the screen says it before the next.
+            page.locator(head).click()
+            page.wait_for_function(f"() => document.querySelector('{CONTEXT}').dataset.open === 'true'")
+            page.locator(f'{CONTEXT} .chat-seg[data-mode="low"]').click()
+            page.wait_for_function(f"() => document.querySelector('{CONTEXT}').dataset.contextMode === 'low'", timeout=15_000)
+            rows[:] = [_low_missed()]
+            page.wait_for_function(f"() => document.querySelector('{CONTEXT} .chat-capsule-value').textContent === 'Low'", timeout=15_000)
+            if page.evaluate(f"() => document.querySelector('{CONTEXT}').dataset.open") != "true":
+                page.locator(head).click()
+                page.wait_for_function(f"() => document.querySelector('{CONTEXT}').dataset.open === 'true'")
+            page.wait_for_function(f"() => document.querySelector('{CONTEXT} .ui-hint-text').textContent.startsWith('Low’s 250K')",
+                                   timeout=15_000)
+            page.wait_for_timeout(450)
+            seen["low"] = facts = page.evaluate(WORDS)
+            _shot(page, tmp_path, f"context-low-missed-{engine}-{tag}")
+            assert facts["text"] == ("Low’s 250K target was not met at the last start here: without memory it already needed "
+                                     "about 532K; memory keeps its shortest tellings."), facts
+            left, top, right, bottom = facts["box"]
+            assert left >= 0 and top >= 0 and right <= facts["viewport"][0] and bottom <= facts["viewport"][1] and not facts["docScroll"], facts
+        finally:
+            _record(tmp_path, f"context-maps-low-{engine}-{tag}", seen)
             browser.close()

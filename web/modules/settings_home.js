@@ -10,22 +10,27 @@
  * owner here (`needRows`), in its voice; search matches the words on screen and the words they replaced
  * (`searchSettings`), and its last line hands the words to Ouroboros as an unsent draft in Main. */
 
-import { apiClient, fetchJson } from './api_client.js';
+import { apiClient, fetchJson, withinRequestLifetime } from './api_client.js';
 import { confirmAndSendRestart, headerBudgetPresentation } from './chat_activity.js';
 import { routeSource, shortName } from './chat_model_routes.js';
-import { accountName, accountRows, claudexorStatus, familyLabel, READ_OK } from './claudexor_status_store.js';
+import { accountName, accountRows, claudexorStatus, facetReadState, familyLabel, READ_OK, STATUS_READ_LIFETIME_MS } from './claudexor_status_store.js';
+import { computersFromSettings } from './computers.js';
 import { openConfirmDialog } from './confirm_dialog.js';
-import { normalizeConsciousness, parseRoster } from './consciousness_api.js';
+import { PLACES_CHANGED_EVENT, normalizeConsciousness, parseRoster } from './consciousness_api.js';
 import { headlineView } from './consciousness_dashboard.js';
 import { consciousnessMark } from './consciousness_words.js';
+import { getContributions } from './contributions.js';
 import { refreshActionKind, verificationBadge } from './harness_accounts.js';
-import { harnessPresentation } from './harness_presentation.js';
-import { bootPhase, startingStatus, supervisorReady } from './host_starting_status.js';
-import { fmt, translateString } from './i18n.js';
+import { sourcePresentation } from './harness_presentation.js';
+import { START_FAILED_LEAD, bootPhase, createHostStart, startingStatus, supervisorReady } from './host_starting_status.js';
+import { fmt, tr, translateString } from './i18n.js';
+import { configuredServerCount, mcpNeedsSignIn, mcpServerOn, mcpStatusSeen, refreshStatus } from './mcp_settings.js';
+import { modelCatalog, watchModelCatalog } from './model_catalog_store.js';
+import { ownSourceMark } from './model_source_mark.js';
 import { readNotifyPrefs } from './notifications.js';
-import { PAGE_ICONS, SHELL_ICONS, controlIcon, strokeIcon } from './page_icons.js';
+import { PAGE_ICONS, SHELL_ICONS, controlIcon, fluentIcon } from './page_icons.js';
 import { readSkills, skillForms } from './settings_extension_forms.js';
-import { isDoorId, settingsPageFor } from './settings_pages.js';
+import { extensionsPageOf, isDoorId, settingsDoorName, settingsPageFor } from './settings_pages.js';
 import { policyValueLabel } from './settings_policy.js';
 import { HAND_WRITTEN, HOME_ROWS, ROWS, SEARCH_DOORS } from './settings_rows.js';
 import { getSpeech } from './speech_providers.js';
@@ -50,25 +55,29 @@ export function settingsTitle(path) {
 const NOT_CHECKED = 'Not checked';
 const truthy = (value) => value === true || /^(true|1|yes|on)$/i.test(String(value ?? '').trim());
 const count = (n, one, many) => fmt(n === 1 ? one : many, { n });
-const ACCESS_LEVELS = ['light', 'advanced', 'pro', 'cyber_pro'];
 
 /** An account that needs sign-in again: enabled, and its login was checked and did not pass (harness_accounts.js). */
 const needsSignIn = (row) => row.enabled !== false && verificationBadge(row).tone === 'error';
 const serverName = (server) => String(server?.name || server?.label || server?.id || server?.slug || '');
-const toolNeedsSignIn = (server) => server?.enabled !== false && Boolean(server?.sign_in)
-    && (server.sign_in.state !== 'signed_in' || server.sign_in.reason === 'insufficient_scope');
 
 /**
  * What waits for the owner here, one row each: `{ kind, id, text, note, owner, action, open | run }`. `facts` holds what
  * was read (`undefined`: not read yet, nothing is said; `null`: the read failed): `accounts` `{ read, rows, kind }`
  * from the shared accounts store, `tools` the tool servers' status, `settings` the settings document. An account row
- * stands only over an accounts facet that was really read; a facet that was not is a neutral row with its Check
- * (`kind: 'wake'` when only starting the agent daemon can read it, which the row then says). The list never says that
- * nothing waits.
+ * stands only over an accounts facet that was really read. The list never says that nothing waits, and never what
+ * was not read: that is the answer of the row it concerns.
  */
 export function needRows(facts = {}) {
     const rows = [];
-    const { accounts, tools, settings } = facts;
+    const { accounts, tools, settings, state } = facts;
+    // A failed start is the card's first line, its cause beside it (the room's list says the same, with Restart).
+    const start = supervisorReady(state) === false ? startingStatus(bootPhase(state)) : null;
+    if (start?.kind === 'failed') {
+        rows.push({ kind: 'start', id: 'start', owner: true, action: 'Restart', run: 'restart',
+            text: tr('room_work.failed.lead', START_FAILED_LEAD), note: start.detail });
+    }
+    // Only what needs the owner stands here: a fact that was not read, or whose read failed, is said by the row it
+    // concerns (its answer on the home or its page), never as a line of the card with a Check.
     if (accounts?.read === READ_OK) {
         const byHarness = new Map();
         for (const row of accounts.rows.filter(needsSignIn)) byHarness.set(row.harness, [...(byHarness.get(row.harness) || []), row]);
@@ -78,17 +87,12 @@ export function needRows(facts = {}) {
                 text: list.length === 1 ? fmt('{label} account {name} needs sign-in again', { label, name: accountName(list[0]) })
                     : fmt('{n} {label} accounts need sign-in again', { n: list.length, label }) });
         }
-    } else if (accounts) {
-        rows.push({ kind: 'unread', id: 'accounts', owner: false, action: 'Check', run: 'accounts', text: fmt('Accounts not checked'),
-            note: accounts.kind === 'wake' ? fmt('Check starts the agent daemon.') : '' });
     }
-    if (tools === null) rows.push({ kind: 'unread', id: 'tools', owner: false, action: 'Check', run: 'tools', text: fmt('Tool servers not checked') });
-    for (const server of (tools?.servers || []).filter(toolNeedsSignIn)) {
+    for (const server of (tools?.enabled === false ? [] : tools?.servers || []).filter(mcpNeedsSignIn)) {
         rows.push({ kind: 'tool-sign-in', id: String(server.id ?? serverName(server)), owner: true, action: 'Open',
             open: `tools/${encodeURIComponent(String(server.id ?? serverName(server)))}`,
-            text: fmt('Tool server {name} needs sign-in', { name: serverName(server) }) });
+            text: fmt('MCP server {name} needs sign-in', { name: serverName(server) }) });
     }
-    if (settings === null) rows.push({ kind: 'unread', id: 'settings', owner: false, action: 'Check', run: 'settings', text: fmt('Saved settings not checked') });
     const restart = settings?._meta?.restart_state;
     if (restart?.restart_required || restart?.restart_source_unknown_keys?.length) {
         const named = (restart.restart_keys || []).map((key) => ROWS.find((row) => row.keys.includes(key))?.name).filter(Boolean);
@@ -105,12 +109,15 @@ export function needRows(facts = {}) {
     return rows;
 }
 
-/** Ouroboros's state for its card: `{ text, tone }`, from the socket and the last state snapshot. */
-export function beingState({ connected = true, state = null } = {}) {
+/** Ouroboros's state for its card: `{ text, tone }`, from the socket and what the page's state bodies stated, as the
+ * header's own reducer keeps it (`createHostStart`, host_starting_status.js): `ready`, and the boot phases. */
+export function beingState({ connected = true, ready = false, boot = null } = {}) {
     if (!connected) return { text: fmt('Reconnecting…'), tone: 'muted' };
-    if (supervisorReady(state) === false) {
-        const starting = startingStatus(bootPhase(state));
-        return { text: starting.text, tone: starting.kind === 'failed' ? 'danger' : 'muted' };
+    // Only a body that said ready ends Starting…: none read yet, or one forgotten at a disconnect, is no Online.
+    if (ready !== true) {  // the card has the room the bar lacks: the word with its step
+        const starting = startingStatus(boot);
+        return starting.kind === 'failed' ? { text: starting.text, tone: 'danger' }
+            : { text: [starting.text, starting.step].filter(Boolean).join(' · '), tone: 'muted' };
     }
     return { text: fmt('Online'), tone: 'ok' };
 }
@@ -134,27 +141,43 @@ function accountsWords(accounts, settings) {
     // A document that does not list the connections says nothing about keys: no count is printed for it.
     const keys = Array.isArray(settings?._meta?.connections) ? settings._meta.connections.filter((row) => row?.configured).length : null;
     const keyWords = keys === null ? '' : count(keys, '{n} API key', '{n} API keys');
-    if (!accounts && keys === null) return undefined;
-    const read = accounts?.read === READ_OK;
-    const known = read ? count(accounts.rows.length, '{n} account', '{n} accounts') : fmt('Accounts not checked');
+    // A count of accounts comes only from a roster that was really read and holds accounts; a store that was not
+    // read (or a daemon that merely runs) prints no count, and the row says its API keys alone.
+    const read = accounts?.read === READ_OK && accounts.rows.length > 0;
+    if (!read && keys === null) return undefined;
+    const known = read ? count(accounts.rows.length, '{n} account', '{n} accounts') : '';
     // An account that needs sign-in again is the owner's move, as its line of the card says.
     return { text: [known, keyWords].filter(Boolean).join(', '), owner: read && accounts.rows.some(needsSignIn) };
 }
 
 function toolsWords(tools) {
-    if (tools.enabled === false) return fmt('Tool servers off');
+    if (tools.enabled === false) return fmt('MCP servers off');
     const servers = Array.isArray(tools.servers) ? tools.servers : [];
-    if (!servers.length) return fmt('No tool servers');
-    // A server whose configuration could not be loaded is listed without its runtime facts: it is not on.
-    const on = servers.filter((server) => server?.enabled === true && Object.hasOwn(server, 'tool_count')).length;
-    return { text: fmt(servers.length === 1 ? '{on} of {n} server on' : '{on} of {n} servers on', { on, n: servers.length }),
-        owner: servers.some(toolNeedsSignIn) };
+    if (!servers.length) return fmt('No MCP servers');
+    const on = servers.filter(mcpServerOn).length;
+    const n = configuredServerCount(servers);
+    return { text: fmt(n === 1 ? '{on} of {n} MCP server on' : '{on} of {n} MCP servers on', { on, n }),
+        owner: servers.some(mcpNeedsSignIn) };
+}
+
+/** Extensions' one door: its skills and its MCP servers, with independent read outcomes; sign-in is the owner's move. */
+function extensionsWords(skills, tools) {
+    const parts = [];
+    if (skills !== undefined) parts.push(Array.isArray(skills?.skills) ? count(skills.skills.length, '{n} skill', '{n} skills') : fmt(NOT_CHECKED));
+    const servers = tools ? toolsWords(tools) : tools === null ? fmt('MCP status unavailable') : undefined;
+    if (servers !== undefined) parts.push(typeof servers === 'string' ? servers : servers.text);
+    if (!parts.length) return undefined;
+    return { text: parts.join(' · '), owner: Boolean(servers?.owner) };
 }
 
 function updateWords(update) {
     const verdict = updateVerdict(update);
     const words = { unchecked: NOT_CHECKED, check_failed: 'Could not check', unmanaged: 'Managed updates unavailable' }[verdict.state];
-    return { text: words ? fmt(words) : String(verdict.headline || '').replace(/\.$/, ''), owner: ['available', 'available_unsafe'].includes(verdict.state) };
+    const waits = ['available', 'available_unsafe'].includes(verdict.state);
+    // An update that waits says what it brings (`163 new changes`, `7.10.2 → 7.11.0`): the row's name says Updates and
+    // its mark that it waits, so a list's one line keeps the number whole.
+    const headline = String(verdict.headline || '').replace(/\.$/, '');
+    return { text: words ? fmt(words) : waits ? headline.replace(/^Update available:\s*/, '') : headline, owner: waits };
 }
 
 const START_WORDS = { on: 'Starts at sign-in', off: 'Starts by hand', other_copy: 'Another copy starts at sign-in', disabled_by_os: 'Start at sign-in is off in the system' };
@@ -170,7 +193,9 @@ function computerWords(autostart, settings) {
 /**
  * The current answer of every home row, keyed by what the row opens: `{ text, owner }`, `owner` when the next move
  * is the owner's (a stop by the spending limit, a held consciousness, an update that waits, a sign-in). A row whose fact is not
- * read yet has no entry and keeps what it shows; one whose read failed says "Not checked".
+ * read yet has no entry and keeps what it shows; one whose read failed says "Not checked". The Accounts row counts only
+ * what was read: over an accounts roster that was not read, or whose read failed, it says its API keys alone, and it
+ * has no entry when the settings document does not list them either.
  */
 // Main's answer on the home: its model, or what keeps it from sending (a key choice it waits for, a key that cannot
 // send), in the owner's colour.
@@ -194,7 +219,12 @@ export function homeAnswers(facts = {}) {
     say('agents', settings, agentsWords);
     say('dashboard:consciousness', state, (s) => {
         const snapshot = normalizeConsciousness(s.bg_consciousness_state || {}, { enabled: s.bg_consciousness_enabled });
-        return { text: headlineView(snapshot).text, owner: consciousnessMark(snapshot).hue === 'owner' };
+        // Its position by meaning (owner 15.11, 5A); the host's line while the next move is the owner's.
+        const headline = headlineView(snapshot);
+        const owner = consciousnessMark(snapshot).hue === 'owner';
+        // A row holds one line: the position's short words when a linked Ouroboros makes the whole longer.
+        const position = snapshot.positionShort ? tr(snapshot.positionShort, snapshot.positionShort) : headline.position;
+        return { text: owner || !position ? headline.text : position, owner };
     });
     say('dashboard:evolution', state, (s) => fmt(s.evolution_enabled === true ? 'On' : s.evolution_enabled === false ? 'Off' : 'State unknown'));
     say('page:circles', places, (p) => (Array.isArray(p.places) ? count(p.places.length, '{n} place', '{n} places') : fmt(NOT_CHECKED)));
@@ -202,12 +232,17 @@ export function homeAnswers(facts = {}) {
     say('permissions', settings, accessWords);
     say('dashboard:costs', state, (s) => {
         const budget = headerBudgetPresentation(s);
-        return { text: budget.state === 'available' ? String(budget.label).replace(' / ', ' of ') : budget.label, owner: budget.attention === true };
+        return { text: budget.label, owner: budget.attention === true };
     });
     const accountsAnswer = accountsWords(accounts, settings);
     if (accountsAnswer !== undefined) out.accounts = accountsAnswer;
-    say('tools', tools, toolsWords);
-    say('page:skills', skills, (s) => (Array.isArray(s.skills) ? fmt('{n} installed', { n: s.skills.length }) : fmt(NOT_CHECKED)));
+    // This Mac's built-in engine and the server engines saved beside it; their state is the page's own read.
+    say('engines', settings, (s) => {
+        const n = computersFromSettings(s)?.engines.length || 0;
+        return n ? count(n, 'This computer and {n} server engine', 'This computer and {n} server engines') : fmt('This computer');
+    });
+    const extensions = extensionsWords(skills, tools);
+    if (extensions !== undefined) out['page:skills'] = extensions;
     say('appearance', device.theme, (theme) => (['system', 'light', 'dark'].includes(theme) ? fmt({ system: 'System', light: 'Light', dark: 'Dark' }[theme]) : undefined));
     say('notifications', device.notify, (prefs) => fmt(!prefs.enabled ? 'Off on this device' : prefs.sound ? 'On, with sound' : 'On, silent'));
     say('voice', device.dictation, (engine) => (engine ? fmt('Dictation: {engine}', { engine }) : fmt('Dictation not chosen')));
@@ -227,16 +262,19 @@ const fold = (text) => String(text ?? '').normalize('NFKC').toLocaleLowerCase().
 export function searchEntries({ rows = ROWS, handWritten = HAND_WRITTEN, home = HOME_ROWS, doors = SEARCH_DOORS, forms = skillForms(), title = settingsTitle } = {}) {
     const entries = [...home, ...doors].map((row) => ({ id: row.id, name: row.name, where: '', to: row.to, row: '', glyph: row.glyph,
         words: [row.name, ...(row.aliases || [])] }));
+    // A row of a page of Extensions (MCP servers, Skill sources) says where it lives now and is a door there.
+    const extensions = { installed: 'Skills', tools: 'MCP servers', sources: 'Sources' };
     for (const row of [...rows, ...handWritten]) {
-        const where = title(row.page);
-        entries.push({ id: row.id, name: row.name || row.id, where, to: row.page, row: row.id,
-            glyph: home.find((door) => door.to === String(row.page).split('/')[0])?.glyph || 'settings',
+        const first = extensionsPageOf(row.page);
+        const where = first ? `Extensions › ${row.page === first ? extensions[first] : `${extensions[first]} › ${title(row.page)}`}` : title(row.page);
+        entries.push({ id: row.id, name: row.name || row.id, where, to: first ? `skills:${row.page}` : row.page, row: row.id,
+            glyph: first ? (first === 'tools' ? 'plug' : 'skills') : home.find((door) => door.to === String(row.page).split('/')[0])?.glyph || 'settings',
             words: [row.name, row.meta, ...(row.aliases || []), ...(row.keys || []), row.id, where] });
     }
     for (const form of forms) {
         for (const section of form.sections) {
             entries.push({ id: `skill:${form.skill}:${section.section_id || section.key || ''}`, name: String(section.title || form.name),
-                where: form.name, to: `skill/${encodeURIComponent(form.skill)}`, row: '', glyph: 'skills',
+                where: `Extensions › ${form.name}`, to: `skills:skill/${encodeURIComponent(form.skill)}`, row: '', glyph: 'skills',
                 words: [section.title, form.name, form.skill] });
         }
     }
@@ -267,20 +305,28 @@ export async function askOuroboros(words, { showPage, doc = globalThis.document 
 
 /* ---- Drawing ----------------------------------------------------------------------------------------------- */
 
-const OUT_ICON = strokeIcon('<path d="M7 17 17 7"/><path d="M7 7h10v10"/>', 14);
-const IN_ICON = strokeIcon('<path d="m9 18 6-6-6-6"/>', 14);
-// Glyphs the product's set (page_icons.js) does not carry, as Lucide draws them.
+const OUT_ICON = fluentIcon('arrow-up-right', 14, 'regular');
+const IN_ICON = fluentIcon('chevron-right', 14, 'regular');
+// Glyphs the product's set (page_icons.js) does not carry: Fluent Filled (a row names a place or a thing).
+// Models' cube is the door's own neutral: a source with a mark of its own wears that instead (liveGlyphs, never a
+// sparkle); Costs and Permissions wear a plain mark, the row's words say the value.
+// Agents wears the network of one and its helpers (the owner's choice of 27.10 for subagents), Updates the arrow up.
 const GLYPHS = Object.fromEntries(Object.entries({
-    key: '<path d="m15.5 7.5 2.3 2.3a1 1 0 0 0 1.4 0l2.1-2.1a1 1 0 0 0 0-1.4L19 4"/><path d="m21 2-9.6 9.6"/><circle cx="7.5" cy="15.5" r="5.5"/>',
-    rules: '<path d="m3 17 2 2 4-4"/><path d="m3 7 2 2 4-4"/><path d="M13 6h8"/><path d="M13 12h8"/><path d="M13 18h8"/>',
-    growth: '<path d="M16 7h6v6"/><path d="m22 7-8.5 8.5-5-5L2 17"/>',
-    sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>',
-    moon: '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>',
-    bell: '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>',
-    refresh: '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
-    drive: '<path d="M22 12H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><path d="M6 16h.01"/><path d="M10 16h.01"/>',
-    monitor: '<rect width="20" height="14" x="2" y="3" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/>',
-}).map(([name, body]) => [name, strokeIcon(body, 18)]));
+    key: 'key',
+    rules: 'text-bullet-list-square',
+    growth: 'branch-fork',
+    sun: 'dark-theme',
+    moon: 'dark-theme',
+    bell: 'alert',
+    refresh: 'arrow-circle-up',
+    agents: 'organization',
+    activity: 'timeline',
+    drive: 'hard-drive',
+    monitor: 'desktop',
+    cube: 'cube',
+    wallet: 'wallet',
+    shield: 'shield-checkmark',
+}).map(([name, fluent]) => [name, fluentIcon(fluent, 18)]));
 const glyphHtml = (name) => GLYPHS[name] || PAGE_ICONS[name] || controlIcon(name, 18);
 // The chosen dictation engine's name ('' when none is chosen), from the page's speech hub as it stands.
 function dictationWord() {
@@ -290,51 +336,47 @@ function dictationWord() {
     } catch { return undefined; }
 }
 
-/** A level as ascending bars, `lit` of `steps` (Access); a share as an arc of a ring (Costs). */
-function barsHtml(lit, steps = 4) {
-    const [width, gap] = [3.2, 2.2];
-    const start = (24 - (steps * width + (steps - 1) * gap)) / 2;
-    const bars = Array.from({ length: steps }, (_, i) => {
-        const height = 6 + (12 / (steps - 1)) * i;
-        return `<rect class="${i < lit ? 'settings-gauge-lit' : 'settings-gauge-rail'}" x="${(start + i * (width + gap)).toFixed(2)}" y="${(20 - height).toFixed(2)}" width="${width}" height="${height.toFixed(2)}" rx="1.6"/>`;
-    }).join('');
-    return `<svg class="settings-gauge" width="22" height="22" viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true">${bars}</svg>`;
-}
-function ringHtml(share) {
-    const circumference = 2 * Math.PI * 9;
-    const arc = (portion, name) => `<circle class="${name}" cx="12" cy="12" r="9" stroke-dasharray="${(portion * (300 / 360) * circumference).toFixed(2)} ${circumference.toFixed(2)}" transform="rotate(120 12 12)"/>`;
-    return `<svg class="settings-gauge" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" aria-hidden="true">${arc(1, 'settings-gauge-rail')}${share > 0 ? arc(Math.max(0.03, Math.min(1, share)), 'settings-gauge-lit') : ''}</svg>`;
-}
-const markHtml = (presentation) => `<svg width="18" height="18" viewBox="${presentation.viewBox}" fill="currentColor" aria-hidden="true"><path d="${presentation.path}"/></svg>`;
+const markHtml = ({ viewBox, body }) => `<svg width="18" height="18" viewBox="${viewBox}" fill="currentColor" aria-hidden="true">${body}</svg>`;
 
-/** The glyphs that say a fact: Main's source, the Access level, the share of the budget spent, the theme. */
-function liveGlyphs({ settings, state, device = {} } = {}) {
+/** The mark of the source Main's route goes through — the one answer every surface draws of a source: a
+ *  subscription's program (harness_presentation.sourcePresentation over the catalogue already held, else the
+ *  source's own exact mark entry), an API key's provider (ownSourceMark). '' when the source has no mark of its own
+ *  (an empty or local route, an unknown id, a record that names no program): the door's neutral cube then stands.
+ *  The opaque source id is never itself evidence of a harness, and nothing is read here. */
+function mainSourceMark({ value, local, modelSources }) {
+    if (local || !String(value || '').trim()) return '';
+    const source = routeSource({ model: value, use_local: false });
+    const own = source.startsWith('subscription:')
+        ? ownSourceMark({ lane: 'subscription', harness: sourcePresentation(source.slice('subscription:'.length), modelSources).harnessId })
+        : ownSourceMark({ kind: source.split('@')[0] });
+    return own ? markHtml(own) : '';
+}
+
+/** The glyphs that say a fact: Main's source (its own mark — program or provider — else the cube) and the theme. */
+function liveGlyphs({ settings, device = {}, modelSources = [] } = {}) {
     const out = {};
     if (settings) {
-        const source = routeSource({ model: String(settings.OUROBOROS_MODEL || ''), use_local: truthy(settings.USE_LOCAL_MAIN) });
-        // A subscription's harness, a remote engine's (`remote:<engine>:<source>`) included.
-        const harness = source.startsWith('subscription:') ? source.slice('subscription:'.length)
-            : source.startsWith('remote:') ? source.split(':')[2] : '';
-        const brand = harness ? harnessPresentation(harness) : null;
-        out.models = brand && !brand.generic ? markHtml(brand) : glyphHtml('sparkle');
-        const access = settings._meta?.policy_state?.access;
-        out.permissions = barsHtml(ACCESS_LEVELS.indexOf(String(access?.current_process || access?.effective || '')) + 1);
+        out.models = mainSourceMark({ value: String(settings.OUROBOROS_MODEL || ''), local: truthy(settings.USE_LOCAL_MAIN),
+            modelSources }) || glyphHtml('cube');
     }
-    if (state) out['dashboard:costs'] = ringHtml(headerBudgetPresentation(state).fillPct / 100);
     if (device.theme) out.appearance = glyphHtml(device.theme === 'light' ? 'sun' : 'moon');
     return out;
 }
 
 function doorHtml({ to, name, glyph, answer = '', result = '' }) {
-    return `<button type="button" class="settings-door" data-settings-open="${escapeHtml(to)}"${result ? ` data-settings-result="${escapeHtml(result)}"` : ''}>`
-        + `<span class="settings-door-glyph" aria-hidden="true" data-settings-glyph>${glyphHtml(glyph)}</span>`
-        + `<span class="settings-door-words"><span class="settings-door-title">${escapeHtml(name)}</span>`
-        + `<span class="settings-door-answer" data-settings-answer${result ? '' : ' data-i18n-fmt="settings.answer"'}>${escapeHtml(answer)}</span></span>`
-        + `<span class="settings-door-end" aria-hidden="true">${result ? '' : statusMarkHtml('settings-door-mark')}${isDoorId(to) ? OUT_ICON : IN_ICON}</span></button>`;
+    const outside = isDoorId(to);
+    let label = outside ? settingsDoorName(name, to) : '';
+    // An Extensions result's second line is its destination. Let both visible lines name the button.
+    if (result && to.startsWith('skills:')) label = answer ? '' : `${name}, Extensions`;
+    return `<button type="button" class="settings-door section-row" data-settings-open="${escapeHtml(to)}"${outside ? ' data-section-out' : ''}${label ? ` aria-label="${escapeHtml(label)}"` : ''}${result ? ` data-settings-result="${escapeHtml(result)}"` : ''}>`
+        + `<span class="settings-door-glyph section-row-glyph" aria-hidden="true" data-settings-glyph>${glyphHtml(glyph)}</span>`
+        + `<span class="settings-door-words section-row-words"><span class="settings-door-title section-row-title">${escapeHtml(name)}</span> `
+        + `<span class="settings-door-answer section-row-answer" data-settings-answer${result ? '' : ' data-i18n-fmt="settings.answer"'}>${escapeHtml(answer)}</span></span>`
+        + `<span class="settings-door-end section-row-end" aria-hidden="true">${result ? '' : statusMarkHtml('settings-door-mark')}${outside ? OUT_ICON : IN_ICON}</span></button>`;
 }
 
-const groupHtml = (title, body) => `<section class="settings-group">${title ? `<h3 class="settings-group-title">${escapeHtml(title)}</h3>` : ''}`
-    + `<div class="ui-card settings-door-list">${body}</div></section>`;
+const groupHtml = (title, body) => `<section class="settings-group section-group">${title ? `<h3 class="settings-group-title section-group-title">${escapeHtml(title)}</h3>` : ''}`
+    + `<div class="ui-card settings-door-list section-rows">${body}</div></section>`;
 
 export function homeGroupsHtml(rows = HOME_ROWS) {
     return [...new Set(rows.map((row) => row.group))]
@@ -344,9 +386,9 @@ export function homeGroupsHtml(rows = HOME_ROWS) {
 /** Search results as rows, then the line that asks Ouroboros with the words. */
 export function resultsHtml(query, found) {
     const hits = found.map((entry) => doorHtml({ to: entry.to, name: entry.name, glyph: entry.glyph, answer: entry.where, result: entry.id })).join('');
-    const ask = `<button type="button" class="settings-door" data-settings-ask><span class="settings-door-glyph" aria-hidden="true">${glyphHtml('chat')}</span>`
-        + `<span class="settings-door-words"><span class="settings-door-title" data-i18n-fmt="settings.ask">${escapeHtml(fmt('Ask Ouroboros: “{words}”', { words: query.trim() }))}</span>`
-        + `<span class="settings-door-answer">The words wait in Main as a draft you send.</span></span><span class="settings-door-end" aria-hidden="true">${OUT_ICON}</span></button>`;
+    const ask = `<button type="button" class="settings-door section-row" data-settings-ask data-section-out><span class="settings-door-glyph section-row-glyph" aria-hidden="true">${glyphHtml('chat')}</span>`
+        + `<span class="settings-door-words section-row-words"><span class="settings-door-title section-row-title" data-i18n-fmt="settings.ask">${escapeHtml(fmt('Ask Ouroboros: “{words}”', { words: query.trim() }))}</span>`
+        + `<span class="settings-door-answer section-row-answer">The words wait in Main as a draft you send.</span></span><span class="settings-door-end section-row-end" aria-hidden="true">${OUT_ICON}</span></button>`;
     return `${hits ? groupHtml('Settings', hits) : '<p class="settings-search-empty">No setting has these words.</p>'}${groupHtml('', ask)}`;
 }
 
@@ -359,12 +401,19 @@ function needRowHtml(row) {
         + `<div class="ui-row-actions"><button type="button" class="btn btn-default btn-sm" data-need-action aria-describedby="${words}">${escapeHtml(row.action)}</button></div></div>`;
 }
 
+// The facts the mounted home last read (its updates and storage reads among them), so another list of the same pages
+// (the Dashboard's, dashboard.js) can say the same answers without a read of its own.
+let seenFacts = null;
+/** What the Settings home has read so far (`{}` before it is mounted); never starts a read. */
+export const homeFactsSeen = () => seenFacts || {};
+
 /**
  * Draw the home into `root` and take its presses. `open(path, { row, opener })` opens a row's page or door; `ctx`
  * is the shell's (`ws`, `showPage`, `readSettings`, `stateSnapshots`). Answers `{ mark(path), search(words), refresh(),
- * dispose() }`: `mark` names the row whose page is shown beside the home; `search` puts words into the search field and
- * shows their results, until the first press on them (words the owner typed stay); `refresh` reads the facts again
- * and repaints.
+ * hide(), stateApplied(data), dispose() }`: `mark` names the row whose page is shown beside the home; `search` puts words
+ * into the search field and shows their results, until the first press on them (words the owner typed stay);
+ * `refresh(names)` says the home is on screen, reads those sources (all of them when it comes on screen) and repaints;
+ * `hide` says it is not; `stateApplied` takes each snapshot the page's sequencer applied.
  */
 export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatus, ask = openConfirmDialog } = {}) {
     root.innerHTML = `<div class="settings-column settings-home-column">
@@ -375,30 +424,68 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
                     <button type="button" class="settings-being-count" data-being-count aria-expanded="false" hidden></button></span></div>
             <div class="settings-needs" data-being-needs hidden></div>
         </section>
+        <div class="ui-card settings-door-list section-rows settings-overview" data-settings-overview hidden>
+            <button type="button" class="settings-door section-row" data-settings-open="" data-settings-overview-row>
+                <span class="settings-door-glyph section-row-glyph settings-overview-glyph" aria-hidden="true"></span>
+                <span class="settings-door-words section-row-words"><span class="settings-door-title section-row-title" data-i18n-skip>Ouroboros</span>
+                    <span class="settings-door-answer section-row-answer" data-overview-answer></span></span>
+                <span class="settings-door-end section-row-end" aria-hidden="true"></span></button>
+        </div>
         <label class="settings-search">${SHELL_ICONS.search}<input type="search" id="settings-search" placeholder="Search settings" autocomplete="off" spellcheck="false" aria-label="Search settings"></label>
-        <div class="settings-home-list" data-settings-list>${homeGroupsHtml()}</div>
+        <div class="settings-home-list section-list" data-settings-list>${homeGroupsHtml()}</div>
     </div>`;
     const find = (selector) => root.querySelector(selector);
+    // The card and the search field keep their own references: the shell may move them (the field into the header,
+    // the card into the Ouroboros pane that two panes show), and they work wherever they stand.
+    const cardEl = find('[data-settings-card]');
     const [needsEl, listEl, searchEl, countEl] = [find('[data-being-needs]'), find('[data-settings-list]'), find('#settings-search'), find('[data-being-count]')];
+    const [stateEl, sepEl, overviewAnswer] = [find('[data-being-state]'), find('.settings-being-sep'), find('[data-overview-answer]')];
+    // The catalogue a model sheet already holds (no read of the home's own): its descriptors brand the source they
+    // name, and a descriptor that arrives later refreshes that one glyph.
+    const heldModelSources = () => {
+        const sources = modelCatalog.catalog()?.model_sources;
+        return Array.isArray(sources) ? sources : [];
+    };
     const facts = { device: {} };
+    facts.modelSources = heldModelSources();
+    seenFacts = facts;
     let current = '';
     let needs = [];
     let shownQuery = '';
     let handed = '';  // the words `search` put into the field, until the owner types there
-    let serial = 0;
     let busy = '';
     let needsHtml = '';
+    let hidden = true;          // off screen until the shell shows it (`refresh`); off screen it starts no read
+    const flights = new Map();  // a source -> its read in flight: `{ controller, again }`
 
-    function paintCard() {
-        const being = beingState({ connected: ctx.ws?.isConnected?.() !== false, state: facts.state });
-        const stateEl = find('[data-being-state]');
-        stateEl.textContent = being.text;
-        stateEl.dataset.tone = being.tone;
-        needs = needRows(facts);
+    // The card's readiness, by the header's own reducer: a body that states nothing (or a failed read) keeps what the
+    // last one said. The socket's close forgets it, and so does a reconnect, as the header's does (chat.js): a poll
+    // read while the socket was down may be the server's from before a restart, so only a body read after the
+    // reconnect proves readiness again; the socket's first open keeps what the page's boot read stated. Bodies are the
+    // page's sequencer's newest, which a reconnect retires; the home's own copy (`facts.state`) answers rows, never
+    // readiness, where there is a sequencer. Every applied body repaints (`watch`), so a text is written only when it
+    // changes.
+    const hostStart = createHostStart();
+    const put = (el, text) => { if (el.textContent !== text) el.textContent = text; };
+    // `read: false` paints without taking a body: the close and a reconnect, which forget, take none, so whichever
+    // handler runs first (app.js's retires the sequencer), a body from before the reconnect is never read back.
+    function paintCard({ read = true } = {}) {
+        const body = !read ? null : ctx.stateSnapshots ? ctx.stateSnapshots.latest?.() : facts.state;
+        if (body) hostStart.read(body);
+        const being = beingState({ connected: ctx.ws?.isConnected?.() !== false, ready: hostStart.ready(),
+            boot: hostStart.status().bootPhase });
+        put(stateEl, being.text);
+        if (stateEl.dataset.tone !== being.tone) stateEl.dataset.tone = being.tone;
+        // The start's row reads the readiness the word reads, never the home's copy, so the two never disagree: a
+        // failure forgotten at a close drops its Restart with the word, and a body that states nothing keeps both.
+        needs = needRows({ ...facts, state: { supervisor_ready: hostStart.ready(), boot: hostStart.status().bootPhase } });
         const waiting = needs.filter((row) => row.owner).length;
-        countEl.textContent = waiting ? count(waiting, 'One thing needs you', '{n} things need you') : '';
+        put(countEl, waiting ? count(waiting, 'One thing needs you', '{n} things need you') : '');
+        // The list's own Ouroboros row (two panes from the first showing, settings.js): its state, and how many
+        // things need the owner when any do.
+        if (overviewAnswer) put(overviewAnswer, waiting ? `${being.text} · ${countEl.textContent}` : being.text);
         countEl.hidden = !waiting;
-        find('.settings-being-sep').hidden = !waiting;
+        sepEl.hidden = !waiting;
         const html = needs.map(needRowHtml).join('') + (needs.length > 2
             ? `<button type="button" class="btn btn-ghost btn-sm settings-needs-more" data-needs-more>${escapeHtml(fmt('Show all {n}', { n: needs.length }))}</button>` : '');
         if (needsHtml !== html) needsEl.innerHTML = needsHtml = html;
@@ -412,6 +499,19 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
         });
     }
 
+    const paintRowMark = (row, glyphs) => {
+        const mark = glyphs[row.dataset.settingsOpen];
+        const glyph = mark && row.querySelector('[data-settings-glyph]');
+        if (!glyph || glyph.dataset.glyph === mark) return;
+        glyph.dataset.glyph = mark;
+        glyph.innerHTML = mark;
+    };
+    // Only the rows' glyph slots, for a fact that changed without any row's answer: a descriptor adopted late.
+    function paintMarks() {
+        if (shownQuery) return;
+        const glyphs = liveGlyphs(facts);
+        listEl.querySelectorAll('[data-settings-open]').forEach((row) => paintRowMark(row, glyphs));
+    }
     function paintRows() {
         if (shownQuery) return;
         const answers = homeAnswers(facts);
@@ -424,11 +524,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
                 if (words.textContent !== answer.text) words.textContent = answer.text;
                 paintStatusMark(row.querySelector('.settings-door-mark'), answer.owner ? { shape: 'dot', hue: 'owner' } : {});
             }
-            const glyph = row.querySelector('[data-settings-glyph]');
-            if (glyphs[to] && glyph.dataset.glyph !== glyphs[to]) {
-                glyph.dataset.glyph = glyphs[to];
-                glyph.innerHTML = glyphs[to];
-            }
+            paintRowMark(row, glyphs);
             if (to === current) row.setAttribute('aria-current', 'page'); else row.removeAttribute('aria-current');
         });
     }
@@ -444,52 +540,88 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
     }
     const paint = () => { paintCard(); paintList(); };
 
-    // The accounts store as it stands: this subscriber is never a visible surface, so it arms no poll.
-    // A client that never read it reads it once on Check; a read that found the daemon unasked makes Check its start.
+    // The accounts store as it stands: this subscriber is never a visible surface, so it arms no poll and asks it nothing.
+    // Until a page has read the accounts there, the home's own passive roster says them (`roster`), so the Accounts row
+    // and the card say the same beside every page.
+    const storeRead = () => store.reads?.accounts === READ_OK;
     const readAccounts = (view = { reads: store.reads, snapshot: store.snapshot, everSettled: store.everSettled }) => {
-        facts.accounts = { read: view.reads?.accounts, snapshot: view.snapshot, rows: accountRows(view.snapshot),
-            kind: view.everSettled ? refreshActionKind(view.snapshot) : 'refresh' };
+        const own = view.reads?.accounts !== READ_OK && facts.roster;
+        facts.accounts = own ? { read: facetReadState(facts.roster, 'accounts'), snapshot: facts.roster, rows: accountRows(facts.roster), kind: 'refresh' }
+            : { read: view.reads?.accounts, snapshot: view.snapshot, rows: accountRows(view.snapshot),
+                kind: view.everSettled ? refreshActionKind(view.snapshot) : 'refresh' };
     };
     const READS = {
         settings: () => ctx.readSettings(),
-        tools: () => fetchJson('/api/mcp/status', { cache: 'no-store' }),
-        skills: () => readSkills(),
-        places: () => fetchJson('/api/places', { cache: 'no-store' }),
-        update: () => apiClient.updateStatus(),
-        storage: () => fetchJson('/api/storage', { cache: 'no-store' }),
-        autostart: () => apiClient.desktopAutostart(),
-    };
-    async function read(name, run) {
-        try { facts[name] = (await READS[name]()) ?? null; } catch { facts[name] = null; }
-        if (run === serial) paint();
-    }
-    async function readState(run) {
-        const snapshots = ctx.stateSnapshots;
-        if (!snapshots?.latest?.() && snapshots?.gate) {
-            const request = await snapshots.gate(false);
+        tools: () => refreshStatus({ join: true }),
+        skills: (signal) => readSkills({ signal }),
+        places: (signal) => fetchJson('/api/places', { cache: 'no-store', signal }),
+        update: (signal) => apiClient.updateStatus({ signal }),
+        storage: (signal) => fetchJson('/api/storage', { cache: 'no-store', signal }),
+        autostart: (signal) => apiClient.desktopAutostart({ signal }),
+        // The roster and the windows the engine last observed, as Costs reads them: it starts and refreshes nothing.
+        // It ends within the status reads' lifetime, so a request that never answers frees the next roster read.
+        roster: async (signal) => (storeRead() ? facts.roster : withinRequestLifetime((transport) => fetchJson(
+            '/api/claudexor/status?view=quota', { cache: 'no-store', signal: transport }), { signal, lifetimeMs: STATUS_READ_LIFETIME_MS })),
+        // The app's state snapshot, through the page's one sequencer: a read in flight is waited for, not doubled, and
+        // its order keeps an older body from replacing a newer one.
+        state: async () => {
+            const snapshots = ctx.stateSnapshots;
+            const request = await snapshots?.gate?.(false);
             if (request) await readStateSnapshot(snapshots, request);
-        }
-        facts.state = snapshots?.latest?.() ?? null;
-        if (run === serial) paint();
+            return snapshots?.latest?.();
+        },
+    };
+    // One read of a source at a time: asked again while it runs, it runs once more after it. Its answer is painted
+    // unless its own request was dropped (the list left the screen, or is gone).
+    function read(name) {
+        // The shared MCP reader publishes the current answer, including failure, in request order to both sections.
+        if (name === 'tools') return READS.tools();
+        const flight = flights.get(name);
+        if (flight) { flight.again = true; return flight.done; }
+        const mine = { controller: new AbortController(), again: false };
+        flights.set(name, mine);
+        mine.done = (async () => {
+            let fact;
+            try { fact = (await READS[name](mine.controller.signal)) ?? null; } catch { fact = null; }
+            if (flights.get(name) === mine) flights.delete(name);
+            if (mine.controller.signal.aborted) return;
+            facts[name] = fact;
+            if (name === 'roster') readAccounts();
+            paint();
+            if (mine.again) await read(name);
+        })();
+        return mine.done;
     }
-    function refresh() {
-        const run = ++serial;
-        const storage = globalThis.localStorage;
-        facts.device = { theme: globalThis.window?.ouroTheme?.choice, notify: readNotifyPrefs(storage), dictation: dictationWord() };
+    const readDevice = () => {
+        facts.device = { theme: globalThis.window?.ouroTheme?.choice, notify: readNotifyPrefs(globalThis.localStorage), dictation: dictationWord() };
+    };
+    // The list on screen reads `names` (every source when it comes on screen) and repaints what the window knows.
+    function refresh(names = Object.keys(READS)) {
+        hidden = false;
+        readDevice();
         facts.state = ctx.stateSnapshots?.latest?.() || facts.state;
+        facts.tools = mcpStatusSeen();  // the shared read may have settled while this list was put away
+        facts.modelSources = heldModelSources();
         readAccounts();
         paint();
-        void readState(run);
-        return Promise.all(Object.keys(READS).map((name) => read(name, run)));
+        return Promise.all(names.map(read));
     }
+    // Off screen: home-owned reads release their connections; the shared MCP read can still serve the other section.
+    function hide() {
+        hidden = true;
+        flights.forEach((flight) => flight.controller.abort());
+        flights.clear();
+    }
+    // A page left, a save, a change the shell announces: while the list is on screen, the sources they concern.
+    const renew = (names) => { if (!hidden && root.getClientRects?.().length) void refresh([...new Set(names)]); };
+    const rowAt = (where) => HOME_ROWS.find((row) => row.to === String(where || '').split('/')[0]);
 
     async function runNeed(row) {
         busy = `${row.kind}:${row.id}`;
         paintCard();
         try {
             if (row.run === 'restart') await confirmAndSendRestart({ openConfirmDialog: ask, ws: ctx.ws });
-            else if (row.run === 'accounts') await (facts.accounts?.kind === 'wake' ? store.wake() : store.refresh());
-            else if (row.run) await read(row.run, serial);
+            else if (row.run) await read(row.run);
         } finally {
             busy = '';
             paint();
@@ -497,6 +629,8 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
     }
 
     const onClick = (event) => {
+        // The card takes its own presses (it may stand outside the home); the home's handler leaves them to it.
+        if (event.currentTarget === root && cardEl?.contains?.(event.target)) return;
         const hit = (selector) => event.target.closest?.(selector);
         if (hit('[data-being-count], [data-needs-more]')) {
             const all = needsEl.dataset.all !== '1';
@@ -528,16 +662,67 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
         spend();
     };
     const onType = () => { handed = ''; paintList(); };
-    // A setting saved while the home is on screen may start or end a wait for a restart: the document is read again.
-    const onSaved = () => { if (root.getClientRects?.().length) void read('settings', serial); };
+    // A setting saved while the home is on screen may start or end a wait for a restart: the document is read again,
+    // with the other sources of its page's row (an entry's write names its row, not its page).
+    const onSaved = (event) => {
+        const { page, row } = event.detail || {};
+        renew(['settings', ...(rowAt(page ?? [...ROWS, ...HAND_WRITTEN].find((each) => each.id === row)?.page)?.reads || [])]);
+    };
+    // Where the owner is in Settings. A door leaves Settings before its destination is shown, so its source is not
+    // read from here; the destination owns its own read.
+    let at = '';
+    const onWhere = (event) => {
+        if (event.detail?.place && event.detail.place !== 'settings') return;  // a page of Extensions, not of Settings
+        const where = String(event.detail?.path || '').split('/')[0];
+        const left = where === at ? null : rowAt(at);
+        at = where;
+        if (left) renew(left.reads);
+    };
+    const onPlaces = () => renew(['places']);
+    const onTools = (event) => {
+        if (hidden || !root.getClientRects?.().length) return;
+        facts.tools = event.detail;
+        paint();
+    };
+    // A choice of this device made on a page beside the list (the theme's strip, a notification switch) is the list's
+    // answer at once. Their own modules store it from the document's handlers (theme.js, notifications.js); the window
+    // hears the same press after the document, so the choice is stored by then.
+    const DEVICE_CONTROLS = '[data-theme-control], [data-notify-pref]';
+    const onDevice = (event) => {
+        if (!event.target?.closest?.(DEVICE_CONTROLS)) return;
+        readDevice();
+        paintRows();
+    };
     const offStore = store.subscribe((view) => { readAccounts(view); paintCard(); paintRows(); }, { visible: () => false });
+    const offCatalog = watchModelCatalog((catalog) => {
+        facts.modelSources = Array.isArray(catalog?.model_sources) ? catalog.model_sources : [];
+        if (!hidden) paintMarks();
+    });
+    // A skill's lifecycle and an update's status, as the shell hears them. The socket's state is the card's first word:
+    // its open and close repaint the card, reading nothing (a reconnect's read is settings.js's); the close and a
+    // reconnect (on the page's own socket, which never hears a room's `resumed` return) forget the readiness the bodies
+    // stated; each change of the page's newest state body, whoever read it, repaints it again.
+    const forget = () => { hostStart.forget(); paintCard({ read: false }); };
+    const offs = [getContributions().onLifecycle(() => renew(['skills'])),
+        ...['update_status_ready', 'update_progress_changed'].map((type) => ctx.ws?.on?.(type, () => renew(['update']))),
+        ctx.ws?.on?.('open', (event) => (event?.previouslyConnected ? forget() : paintCard())),
+        ctx.ws?.on?.('close', forget),
+        ctx.stateSnapshots?.watch?.(() => paintCard())];
     root.addEventListener('click', onClick);
+    cardEl?.addEventListener('click', onClick);
     searchEl.addEventListener('input', onType);
     globalThis.window?.addEventListener?.('ouro:settings-updated', onSaved);
+    globalThis.window?.addEventListener?.(PLACES_CHANGED_EVENT, onPlaces);
+    globalThis.window?.addEventListener?.('ouro:mcp-status-updated', onTools);
+    globalThis.window?.addEventListener?.('ouro:settings-page-shown', onWhere);
+    const DEVICE_EVENTS = ['click', 'keydown', 'change'];
+    DEVICE_EVENTS.forEach((type) => globalThis.window?.addEventListener?.(type, onDevice));
     paint();
     return {
-        mark(path) {
-            current = String(path || '').split('/')[0];
+        // The row of the page that is open: of the open levels (top first), the first whose page the list has a row for.
+        mark(paths) {
+            const heads = [paths].flat().map((path) => String(path || '').split('/')[0]);
+            current = heads.find((head) => HOME_ROWS.some((row) => row.to === head)) ?? heads[0] ?? '';
             paintRows();
         },
         search(words) {
@@ -546,12 +731,27 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
             searchEl.parentElement?.scrollIntoView?.({ block: 'start' });
         },
         refresh,
+        hide,
+        // The page's newest state snapshot (app.js applies every one; the sequencer's `latest()` then holds it): the
+        // card's readiness reads it at once, and on screen the card's start says what runs now.
+        stateApplied(data) {
+            facts.state = data;
+            if (data) hostStart.read(data);
+            if (!hidden) paintCard({ read: false });
+        },
         dispose() {
-            serial += 1;
+            hide();
             offStore();
+            offCatalog();
+            offs.forEach((off) => off?.());
             root.removeEventListener('click', onClick);
+            cardEl?.removeEventListener('click', onClick);
             searchEl.removeEventListener('input', onType);
             globalThis.window?.removeEventListener?.('ouro:settings-updated', onSaved);
+            globalThis.window?.removeEventListener?.(PLACES_CHANGED_EVENT, onPlaces);
+            globalThis.window?.removeEventListener?.('ouro:mcp-status-updated', onTools);
+            globalThis.window?.removeEventListener?.('ouro:settings-page-shown', onWhere);
+            DEVICE_EVENTS.forEach((type) => globalThis.window?.removeEventListener?.(type, onDevice));
         },
     };
 }

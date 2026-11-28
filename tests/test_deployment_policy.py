@@ -223,6 +223,46 @@ def test_a_server_never_starts_unmanaged_under_an_unusable_policy(tmp_path):
     assert not (data / "settings.json").exists()
 
 
+def test_an_execution_section_needs_a_posix_service_host(install, monkeypatch):
+    """The start's own check (``config.verify_settings_integrity``, whose refusal is the exit 2 above): an
+    ``execution`` section, with ``extensions.trusted`` or without, loads on a POSIX service host and stops a Windows
+    one with the reason and what to do; a policy without it holds on both. Windows is the runner's own there; on a
+    POSIX runner it is the platform layer's flag as ``execution_domain`` holds it."""
+    from ouroboros import config, deployment_policy, execution_domain, platform_layer
+
+    work = install.root / "work"
+    work.mkdir()
+    section = {"executor": {"type": "docker_exec", "container_name": "work", "network": "host",
+                            "path_mappings": [{"host_path": str(work), "backend_path": "/srv/work"}]}}
+    trusted = {"trusted": [{"name": "a", "path": str(install.root / "plugins" / "a"), "content_hash": "0" * 64}]}
+    documents = ({"version": 1, "execution": section}, {"version": 1, "execution": section, "extensions": trusted})
+    monkeypatch.setenv(deployment_policy.GENERATION_ENV, "")  # a successful start pins its digest: this test's own
+
+    def start(document):
+        manage(install, monkeypatch, document)
+        config.verify_settings_integrity()  # what server.py runs before it serves
+        return deployment_policy.current()
+
+    if not platform_layer.IS_WINDOWS:  # a POSIX service host: the same documents load
+        assert [start(document).execution.executor.container_name for document in documents] == ["work", "work"]
+        assert [row.name for row in deployment_policy.current().trusted] == ["a"]
+        monkeypatch.setattr(execution_domain, "IS_WINDOWS", True)
+    for document in documents:
+        path = manage(install, monkeypatch, document)
+        with pytest.raises(config.SettingsIntegrityError) as refused:
+            config.verify_settings_integrity()
+        assert isinstance(refused.value, deployment_policy.DeploymentPolicyError)
+        assert f"{path}: {execution_domain.WINDOWS_HOST_REFUSAL}" in str(refused.value), refused.value
+        assert "run the service on Linux" in str(refused.value) and "WSL2" in str(refused.value)
+        deployment_policy.reset_for_tests()  # any other process's read of the file refuses too: never unmanaged
+        with pytest.raises(deployment_policy.DeploymentPolicyError, match="needs a POSIX service host"):
+            deployment_policy.current()
+    with pytest.raises(deployment_policy.DeploymentPolicyError, match="extensions.trusted applies only with execution"):
+        start({"version": 1, "extensions": trusted})
+    policy = start(POLICY)  # the rest of a policy holds on every service host
+    assert policy.execution is None and policy.rules == RULES and policy.checker.model == CHECKER
+
+
 # --- readers --------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("managed", [True, False])
@@ -637,10 +677,11 @@ def test_settings_fix_exactly_the_fields_a_built_in_checker_reads(install, monke
     write_document(install, document)
     if managed:
         manage(install, monkeypatch, {"version": 1, "safety": {"checker": {"model": COMPATIBLE}}})
+    consent = ("OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED", "https://organization.invalid/v1")  # the connection's own field
     bound = {"legacy": [("OPENAI_API_KEY", "fixture-other-key"), ("OPENAI_BASE_URL", "https://employee.invalid/v1"),
-                        ("OPENAI_COMPATIBLE_BASE_URL", "https://employee.invalid/v1")],
+                        ("OPENAI_COMPATIBLE_BASE_URL", "https://employee.invalid/v1"), consent],
              "dedicated": [("OPENAI_COMPATIBLE_API_KEY", "fixture-other-key"), ("OPENAI_COMPATIBLE_BASE_URL", ""),
-                           ("OPENAI_COMPATIBLE_BASE_URL", "https://employee.invalid/v1")]}[pair]
+                           ("OPENAI_COMPATIBLE_BASE_URL", "https://employee.invalid/v1"), consent]}[pair]
     free = {"legacy": {}, "dedicated": {"OPENAI_API_KEY": "fixture-new-employee-key",
                                          "OPENAI_BASE_URL": "https://employee.invalid/v1"}}[pair]
     with TestClient(_settings_app(install, monkeypatch)) as client:
@@ -659,8 +700,9 @@ def test_settings_fix_exactly_the_fields_a_built_in_checker_reads(install, monke
         assert deployment is None and {key: answer.status_code for key, answer in refused.items()} == dict.fromkeys(refused, 200)
         return
     assert deployment["checker"]["connections"] == ["openai-compatible"], "the OpenAI row is not the checker's"
-    assert deployment["checker"]["fields"] == (["OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_COMPATIBLE_BASE_URL"]
-                                               if pair == "legacy" else ["OPENAI_COMPATIBLE_API_KEY", "OPENAI_COMPATIBLE_BASE_URL"])
+    assert deployment["checker"]["fields"] == [
+        *(["OPENAI_API_KEY", "OPENAI_BASE_URL"] if pair == "legacy" else ["OPENAI_COMPATIBLE_API_KEY"]),
+        "OPENAI_COMPATIBLE_BASE_URL", consent[0]]
     assert {key: answer.status_code for key, answer in refused.items()} == dict.fromkeys(refused, 403), {
         key: answer.text for key, answer in refused.items()}
     kept = stored(install)

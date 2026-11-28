@@ -7,6 +7,8 @@ import json
 import logging
 import pathlib
 import re
+import secrets
+from functools import partial
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from ouroboros.cost_projection import COST_ALIAS_PAIRS, COST_OPENNESS_FIELDS, normalize_task_result_cost_planes
@@ -212,6 +214,13 @@ def lifecycle_named(axes: Any, status: str) -> Any:
     return {**axes, "lifecycle": {**lifecycle, "status": status}}
 
 
+def observed_cancel_axes(axes: Any, **observations: str) -> dict:
+    """Add observations to the execution axis, every other axis stays; a cancel stating its own cause passes status and reason_code."""
+    axes = axes if isinstance(axes, dict) else {}
+    execution = axes.get("execution")
+    return {**axes, "execution": {**(execution if isinstance(execution, dict) else {}), **observations}}
+
+
 def is_reconciled_presence_placeholder(row: Dict[str, Any]) -> bool:
     """The orphan reconciler's failed mark on a lost presence turn: no terminal of its own ever ran."""
     meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
@@ -229,7 +238,7 @@ def reopen_reconciled_presence_placeholder(drive_root: Any, task_id: str) -> boo
     projection = ("canonical_terminal_projection", "canonical_terminal_projection_ready",
                   "canonical_terminal_projection_origin", "terminal_time")
     cleared = {"reason_code", "outcome_axes", "artifact_status", "artifact_bundle", "result",
-               "status_reconciled_from", *projection}
+               "status_reconciled_from", "read_spans", *projection}  # a re-run records its own reading
 
     def _reopen(existing: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if not is_reconciled_presence_placeholder(existing):
@@ -239,7 +248,7 @@ def reopen_reconciled_presence_placeholder(drive_root: Any, task_id: str) -> boo
                 if key in existing}
         reopened.append(utc_now_iso())
         return stamp_task_result_schema({
-            **{key: value for key, value in existing.items() if key not in cleared},
+            **{key: value for key, value in existing.items() if key not in cleared}, "read_spans": _empty_reading(),
             "status": STATUS_RUNNING, "ts": reopened[0], "updated_at": reopened[0],
             "superseded_placeholder": {**mark, "result": str(existing.get("result") or "")[-500:]},
         })
@@ -248,11 +257,22 @@ def reopen_reconciled_presence_placeholder(drive_root: Any, task_id: str) -> boo
     return bool(reopened)
 
 
+def _empty_reading() -> Dict[str, Any]:
+    from ouroboros.memory_reading import NOTHING  # a reopened work records its own reading
+
+    return dict(NOTHING)
+
+
 def validate_task_id(task_id: Any) -> str:
     text = str(task_id or "").strip()
     if not _TASK_ID_RE.fullmatch(text):
         raise ValueError("task_id must match [A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
     return text
+
+
+def new_task_id() -> str:
+    """Mint a fresh ordinary task id as 16 lowercase hex digits."""
+    return secrets.token_hex(8)
 
 
 def task_results_dir(drive_root: Any, *, create: bool = True) -> pathlib.Path:
@@ -347,6 +367,22 @@ def _refuse_occupied(drive_root: Any, task_id: str, *, write: bool) -> None:
         raise ValueError(f"task result authority is unreadable or invalid: task:{task_id}")
 
 
+def set_aside(drive_root: Any) -> Dict[str, str]:
+    """Every identity ``_refuse_occupied`` refuses, with the import's reason: occupied and without a row (a
+    refused file can stand beside an older row, which a strict read still serves). What a pass over many
+    members asks once instead of meeting that refusal on each: no restart changes such an identity, and
+    only an admissible file at a later import re-opens it."""
+    from ouroboros import store
+    from ouroboros.store_import import OCCUPIED
+
+    with store.open_store(drive_root, write=False) as txn:
+        occupied = txn.meta(OCCUPIED) or {}
+        rows = {record["task_id"] for record in txn.conn.execute(
+            "SELECT task_id FROM tasks WHERE task_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(sorted(occupied)),))} if occupied else set()
+    return {task_id: str(reason) for task_id, reason in occupied.items() if reason and task_id not in rows}
+
+
 def _admit_stored(data: Dict[str, Any], task_id: str, *, strict: bool, noun: str) -> None:
     """A stored row was admitted when it entered the store; the strict reader still refuses an
     identity or status it cannot bind (the file-era message, so callers keep their wording)."""
@@ -389,6 +425,42 @@ def load_task_results(drive_root: Any, task_ids: List[str]) -> Dict[str, Any]:
     return results
 
 
+def load_working_note_results(drive_root: Any, task_ids: List[str]) -> Dict[str, Any]:
+    """Strict current working-note pointers in ``load_task_results``' entry shapes.
+
+    The source remains the canonical task body. No task cards, handoff rows, normalization
+    or notes-source reads are needed to name its pointer in the resident memory view. Unlike
+    the full reader, a row without a body or with an undecodable one is refused on its own
+    entry: no other task's pointer is lost with it.
+    """
+    from ouroboros.task_store import working_note_documents
+
+    if not task_ids:
+        return {}
+    valid: Dict[str, str] = {}
+    for task_id in task_ids:
+        try:
+            valid[task_id] = validate_task_id(task_id)
+        except ValueError:
+            valid[task_id] = ""
+    try:
+        documents = working_note_documents(drive_root, (tid for tid in valid.values() if tid))
+    except Exception as exc:
+        return {"_unavailable": exc}
+    results: Dict[str, Any] = {}
+    for task_id, tid in valid.items():
+        if tid not in documents:
+            continue
+        data = documents[tid]
+        try:
+            _admit_stored(data, tid, strict=True, noun="task result authority")
+        except Exception as exc:
+            results[task_id] = {"_refused": exc}
+        else:
+            results[task_id] = data
+    return results
+
+
 def list_task_results(
     drive_root: Any,
     *,
@@ -417,6 +489,7 @@ def write_task_result(
     _last_word: Optional[Callable[[Any, Dict[str, Any], Dict[str, Any]], Optional[Dict[str, Any]]]] = None,
     strict_existing_dict: bool = False,
     create_only: bool = False,
+    _publication: Any = None,
     _terminal_observed: bool = False,
     _cancel_observed: bool = False,
     _terminal_time_source: Optional[Dict[str, Any]] = None,
@@ -454,8 +527,9 @@ def write_task_result(
         # (what an earlier round prepared is kept, not read again).
         if "mail" not in prepared and (status in _TRULY_TERMINAL_STATUSES or "mail" in needs):
             prepared["mail"] = (capture_unread_mail(results_drive_root, task_id), capture_owner_mail(results_drive_root, task_id))
-        return patch_document(results_drive_root, task_id, lambda existing: _merge(existing, prepared),
-                              last_word=_judged if _last_word else None)
+        write = partial(_publication, patch_document, wait=True) if _publication else patch_document
+        return write(results_drive_root, task_id, lambda existing: _merge(existing, prepared),
+                     last_word=_judged if _last_word else None)
 
     def _judged(txn: Any, current: Dict[str, Any], document: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         judged = _last_word(txn, current, document)
@@ -550,6 +624,12 @@ def write_task_result(
         if projected_fields["unread_mailbox"] is None:
             projected_fields.pop("unread_mailbox")
         projected_fields = preserve_terminal_attempt(existing, projected_fields)
+        if "read_spans" not in projected_fields and (not existing or task_attempt_witness(existing) != task_attempt_witness(
+                {**existing, **projected_fields}) or transition.get("terminal") and "read_spans" not in existing):
+            # A work under the reading rule starts, and each new attempt restarts, with an empty stamp: one that never
+            # writes its own finish counts nothing. A row stored before the rule is never rewritten (``memory_reading``).
+            from ouroboros.memory_reading import NOTHING
+            projected_fields["read_spans"] = dict(NOTHING)
         if ((existing.get("wake_summary") or existing.get("suggested_name")) and not projected_fields.get("wake_summary")
                 and (transition.get("terminal") or task_attempt_witness(existing)
                      != task_attempt_witness({**existing, **projected_fields}))):
@@ -559,9 +639,12 @@ def write_task_result(
             if title or existing.get("wake_summary"):
                 projected_fields.update(wake_summary=None, fold_read=None,
                                         suggested_name=title or existing.get("title") or None)
+        if "suggested_name" in projected_fields and "model_coined_name" not in projected_fields:
+            if existing.get("model_coined_name") and projected_fields["suggested_name"] != existing.get("model_coined_name"):
+                projected_fields["model_coined_name"] = None
         now = utc_now_iso()
         # The clock belongs to whoever performs this transition: the executor ending its attempt, or
-        # (``_cancel_observed``) the supervisor carrying out a requested cancel. No field can claim either.
+        # (``_cancel_observed``) the supervisor performing a live cancellation. No field can claim either.
         projected_fields.update(terminal_time_patch(existing, projected_fields, status=projected_status,
             task_id=task_id, observed_at=now if (_terminal_observed or _cancel_observed) else None,
             replica=_terminal_time_source, source="executor_terminal" if _terminal_observed else SUPERVISOR_CANCEL))

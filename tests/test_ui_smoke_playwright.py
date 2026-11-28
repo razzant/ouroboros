@@ -20,6 +20,7 @@ from tests.candidate_checkout import (
 )
 from ouroboros.test_environment import isolated_environment, owned_process_temp
 from ouroboros.test_evidence import diagnostic_directory, keep_startup_log
+from tests.settings_section_helpers import open_extensions
 from tests.fixtures_mock_llm import MockLLMServer
 from tests.ui_chat_viewport_smoke import (
     _CAPTURE_TEST_SOCKET, _OBSERVE_STATE_READS, _emit_ws_frame, _wait_socket_open_quiescent,
@@ -163,7 +164,7 @@ def _run_core_ui_assertions(url: str) -> None:
 
 @pytest.mark.ui_browser
 def test_ui_projects_sidebar_unread_and_keyboard_menu(direct_server_with_data):
-    """Projects stays compact, paint-ACKs unread, and exposes a real keyboard menu."""
+    """Projects marks unread on its row, paint-ACKs it, and keeps its keyboard menu and Find usable."""
     pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
     from playwright.sync_api import Error as PlaywrightError
     from playwright.sync_api import sync_playwright
@@ -186,15 +187,19 @@ def test_ui_projects_sidebar_unread_and_keyboard_menu(direct_server_with_data):
                 add = page.locator("#nav-projects-add")
                 assert add.is_visible()
                 assert add.get_attribute("aria-label") == "New project"
-                assert page.locator("#nav-projects-count").inner_text() == "1"
+                assert page.locator("#nav-projects-count, #nav-projects-toggle, .nav-projects-facts").count() == 0
                 assert row.get_attribute("data-unread") == ""
+                assert row.locator('.status-mark').get_attribute('data-hue') == 'unread'
+                assert row.get_attribute('aria-label').endswith(' · new messages')
 
                 row.click()
                 page.wait_for_selector('#project-panel:not([hidden])', timeout=30_000)
                 page.wait_for_function(
-                    "() => document.querySelector('#nav-projects-count')?.textContent === ''",
+                    "() => !document.querySelector('.nav-project-row[data-project-id=\"alpha\"]')?.hasAttribute('data-unread')",
                     timeout=30_000,
                 )
+                assert row.locator('.status-mark').get_attribute('data-hue') != 'unread'
+                assert not row.get_attribute('aria-label').endswith(' · new messages')
                 page.click("#project-panel-close")
 
                 kebab = page.locator('.nav-project-kebab[aria-label="Actions for Alpha project"]')
@@ -212,11 +217,16 @@ def test_ui_projects_sidebar_unread_and_keyboard_menu(direct_server_with_data):
                 assert menu.count() == 0
                 assert page.locator(':focus').get_attribute("aria-label") == "Actions for Alpha project"
 
-                toggle = page.locator("#nav-projects-toggle")
-                toggle.focus()
-                toggle.press("Space")
-                assert toggle.get_attribute("aria-expanded") == "false"
-                assert page.locator("#nav-projects-list").is_hidden()
+                find = page.locator('.nav-find-input')
+                find.fill('no such project')
+                page.wait_for_function("() => !document.querySelector('.nav-project-row[data-project-id=\"alpha\"]')")
+                page.locator('#nav-projects-list').get_by_role('button', name='Clear search', exact=True).wait_for(state='visible')
+                find.press('Escape')
+                row.wait_for(state='visible')
+                assert find.input_value() == '' and find.evaluate('el => el === document.activeElement')
+                assert page.locator('#nav-projects-list .nav-project-row').count() == 1
+                find.press('ArrowDown')
+                assert row.evaluate('el => el === document.activeElement')
                 assert add.is_visible()
             finally:
                 browser.close()
@@ -274,7 +284,7 @@ def _run_docker_ui_assertions(url: str) -> None:
 
 
 @pytest.fixture()
-def direct_server_with_data(tmp_path, ui_candidate_checkout):
+def direct_server_with_data(tmp_path, ui_candidate_checkout, request):
     # The session's copy (tests/conftest.py) in this case's custody; its sentinels prove each boot's origin.
     with case_checkout(pathlib.Path(REPO_ROOT), ui_candidate_checkout) as candidate, MockLLMServer() as llm:
         checkout = candidate.path
@@ -294,6 +304,8 @@ def direct_server_with_data(tmp_path, ui_candidate_checkout):
             OUROBOROS_STARTER_SKILLS='["builtin/telegram"]', OUROBOROS_STARTER_SKILLS_TURN_ON=False,
         )
         (data_dir / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+        if seed_before_boot := getattr(request, "param", None):
+            seed_before_boot(data_dir)  # e.g. a witnessed old install, before the first registry writer
         env = isolated_environment(tmp_path, checkout, process_temp=owned_process_temp())
         env.update({
             "OUROBOROS_SERVER_HOST": "127.0.0.1",
@@ -372,6 +384,18 @@ def direct_server_with_data(tmp_path, ui_candidate_checkout):
             }
         finally:
             stop_server()
+
+
+def settle_first_launch(server) -> None:
+    """Let the fixture's brand-new data folder complete its first launch before any page opens.
+
+    A brand-new data root's first server generation serves an isolated, in-memory data-profile scope (#4149); the
+    state it initializes and witnesses is proven from the next generation on, and a page open across that first
+    restart reloads once with the profile-change reason. A case about what a page keeps across a restart starts from
+    the ordinary second launch instead: one restart here, before the page opens, so the restart the case exercises
+    keeps the scope.
+    """
+    server["restart_server"]()
 
 
 @pytest.fixture()
@@ -910,10 +934,10 @@ def test_ui_smoke_phase3_declarative_widgets_and_settings(direct_server_with_dat
                 page.set_viewport_size({"width": 1440, "height": 1000})
                 page.wait_for_timeout(100)
 
-                # The skill's form stands on its own Settings page, titled by its one section.
+                # The skill's form stands on its own page in Extensions, titled by its one section.
                 page.wait_for_function("() => Boolean(window.__ouroSettings)")
                 assert page.evaluate("() => window.__ouroSettings.open('skill/phase3_widget_smoke')") is not False
-                page.locator('#page-settings .settings-page-title').filter(has_text="Phase 3 settings").wait_for(
+                page.locator('#page-skills [data-extensions-lead-name]').filter(has_text="Phase 3 settings").wait_for(
                     state="visible", timeout=30_000)
                 section = page.locator('.settings-extension-section')
                 section.wait_for(state="visible", timeout=30_000)
@@ -1210,6 +1234,7 @@ def test_ui_smoke_chat_chronology_reconnect_and_plain_answer_marker(direct_serve
     from playwright.sync_api import Error as PlaywrightError
     from playwright.sync_api import sync_playwright
 
+    settle_first_launch(direct_server_with_data)  # the restart below is an ordinary one, not a new folder's first
     url = direct_server_with_data["url"]
     data_dir = direct_server_with_data["data_dir"]
     evidence_dir = pathlib.Path(
@@ -2439,6 +2464,26 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
         )
         assert len(rendered_ids) == 11, rendered_ids
         facts = page.evaluate(mobile_geometry)
+        compact = [facts["cardFacts"][0]]
+        # A finished helper belongs to its finished parent's Details (owner 09.11 A). Walk all ten depths,
+        # measuring each compact identity BEFORE opening its parent to reach the next; no hidden depth is omitted.
+        for depth in range(1, 11):
+            pid = "layout-root" if depth == 1 else f"layout-child-{depth - 1:02}"
+            cid = f"layout-child-{depth:02}"
+            child = page.locator(f'.chat-live-card[data-task-id="{cid}"]')
+            if not child.is_visible():
+                page.locator(f'.chat-live-card[data-task-id="{pid}"] > [data-live-summary-button] [data-live-disclosure]').click()
+            child.wait_for(state="visible")
+            page.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
+            if depth == 1:
+                # Measure its compact identity before Details also names the role among its facts.
+                assert page.get_by_text(long_role, exact=True).count() == 1
+            current = page.evaluate(mobile_geometry)
+            compact.append(next(card for card in current["cardFacts"] if card["id"] == cid))
+        facts["cardFacts"] = compact
+        # Opening the tree can add WebKit's scrollbar: compare both widths in the same settled layout.
+        for key in ("messageWidth", "rootWidth", "deepestWidth"):
+            facts[key] = current[key]
         assert facts["rootWidth"] >= facts["messageWidth"] * 0.95, facts
         assert facts["rootWidth"] - facts["deepestWidth"] <= 40, facts
         # Narrow regime: the side controls share the chip row, the title takes its own
@@ -2459,7 +2504,6 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
         # #623: a collapsed child keeps its identity row: title beside chip and controls, whole if short, wrapped
         # if long (child-01). The summary is reading content, no button (#1998): the title holds the whole role
         # as its text, however much shows.
-        assert page.get_by_text(long_role, exact=True).count() == 1
         for card in facts["cardFacts"]:
             if card["collapsedChild"]:
                 assert 0 < card["titleClient"] and card["titleScroll"] <= card["titleClient"] + 1 and (
@@ -2495,7 +2539,7 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
         assert expanded["titleWidth"] >= min(expanded["titleScrollWidth"], 150) - 1, expanded
         assert long_url in expanded["text"], expanded
 
-    def assert_jump_geometry(page, scope_selector, *, require_overflow=True):
+    def assert_jump_geometry(page, scope_selector, *, require_overflow=True, placement="line"):
         page.evaluate(
             """({scopeSelector, requireOverflow}) => {
                 const messages = document.querySelector(scopeSelector).querySelector('.chat-messages, #chat-messages');
@@ -2506,7 +2550,7 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
         )
         page.wait_for_timeout(250)
         facts = page.evaluate(
-            """({scopeSelector, forceVisible}) => {
+            """({scopeSelector, forceVisible, placement}) => {
                 const scope = document.querySelector(scopeSelector);
                 const messages = scope.querySelector('.chat-messages, #chat-messages');
                 const button = scope.querySelector('.chat-scroll-bottom-btn');
@@ -2525,9 +2569,13 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
                     remaining: messages.scrollHeight - messages.scrollTop - messages.clientHeight,
                     visible: button.classList.contains('visible'),
                     width: b.width, height: b.height,
-                    endInset: w.right - b.right,
-                    gap: w.top - b.bottom,
+                    endInset: (placement === 'phone' ? w : t).right - b.right,
+                    gap: (placement === 'phone' ? w : t).top - b.bottom,
+                    lineCentre: t.bottom - 16 - (b.top + b.height / 2),
                     toolbarOverlap: overlap(b, t),
+                    controlOverlap: Math.max(0, ...Array.from(toolbar.children)
+                        .filter(node => node !== button && getComputedStyle(node).visibility !== 'hidden')
+                        .map(node => overlap(b, node.getBoundingClientRect()))),
                     previewOverlap: preview ? overlap(b, preview.getBoundingClientRect()) : 0,
                     boxShadow: getComputedStyle(button).boxShadow,
                 };
@@ -2535,15 +2583,20 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
                 else button.style.removeProperty('transition');
                 return facts;
             }""",
-            {"scopeSelector": scope_selector, "forceVisible": not require_overflow},
+            {"scopeSelector": scope_selector, "forceVisible": not require_overflow, "placement": placement},
         )
         assert facts["visible"], facts
         if require_overflow:
             assert facts["remaining"] > 48, facts
-        assert abs(facts["width"] - 32) <= 1 and abs(facts["height"] - 32) <= 1, facts
-        # ↓ latest stands at the composer's end, never over the middle of the column.
-        assert abs(facts["endInset"] - 8) <= 1 and abs(facts["gap"] - 8) <= 1, facts
-        assert facts["toolbarOverlap"] == 0 and facts["previewOverlap"] == 0, facts
+        # Approved shell (79fac1cf4): chrome-sized at the line's end, above it on a phone or narrow panel.
+        size = 44 if placement == "phone" else 30
+        assert abs(facts["width"] - size) <= 1 and abs(facts["height"] - size) <= 1, facts
+        assert abs(facts["endInset"] - 8) <= 1, facts
+        if placement == "line":
+            assert abs(facts["lineCentre"]) <= 1 and facts["toolbarOverlap"] == size * size, facts
+        else:
+            assert abs(facts["gap"] - 8) <= 1 and facts["toolbarOverlap"] == 0, facts
+        assert facts["controlOverlap"] == 0 and facts["previewOverlap"] == 0, facts
         assert facts["boxShadow"] != "none", facts
         return facts
 
@@ -2565,7 +2618,7 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
                 mobile = mobile_context.new_page()
                 mobile.goto(url, wait_until="domcontentloaded", timeout=30_000)
                 assert_mobile_geometry(mobile)
-                assert_jump_geometry(mobile, "#page-chat")
+                assert_jump_geometry(mobile, "#page-chat", placement="phone")
                 mobile.screenshot(
                     path=str(diagnostic_directory(data_dir.parent, "ui-smoke", publish=True) / f"live-card-depth-10-{browser_engine}.png"),
                     full_page=True,
@@ -2586,10 +2639,18 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
                     "cards => cards.map(card => card.dataset.taskId)"
                 )
                 assert len(rendered_ids) == 11, rendered_ids
-                wide_facts = wide.evaluate(
-                    """() => {
+                wide_facts = []
+                for cid, parent in [('layout-root', None), ('layout-child-01', 'layout-root'),
+                                    ('layout-child-02', 'layout-child-01')]:
+                    card = wide.locator(f'.chat-live-card[data-task-id="{cid}"]')
+                    if parent and not card.is_visible():
+                        wide.locator(f'.chat-live-card[data-task-id="{parent}"] > [data-live-summary-button] [data-live-disclosure]').click()
+                    card.wait_for(state="visible")
+                    wide.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
+                    wide_facts.extend(wide.evaluate(
+                    """id => {
                         const slot = """ + _ROW_SLOT + """;
-                        const ids = ['layout-root', 'layout-child-01', 'layout-child-02'];
+                        const ids = [id];
                         return ids.map((id) => {
                             const card = document.querySelector(`#page-chat .chat-live-card[data-task-id="${id}"]`);
                             const summary = card.querySelector(':scope > .chat-live-summary-button .chat-live-summary');
@@ -2611,8 +2672,8 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
                                 scroll: card.scrollWidth,
                             };
                         });
-                    }"""
-                )
+                    }""", cid
+                    ))
                 assert wide_facts[1]["left"] - wide_facts[0]["left"] >= 30, wide_facts
                 assert wide_facts[2]["left"] - wide_facts[1]["left"] >= 30, wide_facts
                 assert all(card["scroll"] <= card["client"] + 1 for card in wide_facts), wide_facts
@@ -2625,8 +2686,8 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
                 assert abs(deep["mainTop"] - deep["sideTop"]) <= 1, wide_facts
 
                 # The 620-700px column (laptop with the project panel open): the root
-                # card takes up to 620px there.
-                wide.set_viewport_size({"width": 1004, "height": 750})
+                # card takes up to 620px there. The window is that column plus the sidebar with its outside rail.
+                wide.set_viewport_size({"width": 1040, "height": 750})
                 wide.wait_for_timeout(250)
                 owner_facts = wide.evaluate(
                     """() => {
@@ -2670,6 +2731,10 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
                 for key in ("x", "y", "width", "height"):
                     assert abs(before_hover[key] - after_hover[key]) <= 1, (before_hover, after_hover)
                 jump.focus()
+                # Keyboard focus owns the ring; WebKit on macOS reaches buttons with Option-Tab.
+                wide.keyboard.press("Alt+Shift+Tab" if browser_engine == "webkit" else "Shift+Tab")
+                wide.keyboard.press("Alt+Tab" if browser_engine == "webkit" else "Tab")
+                assert jump.evaluate("node => node === document.activeElement && node.matches(':focus-visible')")
                 focus = jump.evaluate(
                     "node => ({style: getComputedStyle(node).outlineStyle, "
                     "width: parseFloat(getComputedStyle(node).outlineWidth)})"
@@ -2739,7 +2804,7 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
                 assert abs(panel_facts["mainTop"] - panel_facts["sideTop"]) <= 2, panel_facts
                 assert panel_facts["titleTop"] >= max(panel_facts["mainBottom"], panel_facts["sideBottom"]) - 1, panel_facts
                 assert_jump_geometry(
-                    wide, "#panel-pchat-layout-project", require_overflow=False
+                    wide, "#panel-pchat-layout-project", require_overflow=False, placement="panel"
                 )
                 wide.screenshot(
                     path=str(diagnostic_directory(data_dir.parent, "ui-smoke", publish=True) / f"live-card-project-panel-{browser_engine}.png"),
@@ -2800,8 +2865,7 @@ def test_ui_smoke_v639_skip_review_button(direct_server_with_data):
             try:
                 page = browser.new_page(viewport={"width": 1280, "height": 900})
                 page.goto(url, wait_until="domcontentloaded", timeout=30_000)
-                page.click('[data-nav-page="skills"]')
-                page.wait_for_selector("#page-skills", timeout=30_000)
+                open_extensions(page, timeout=30_000)
                 page.wait_for_selector('.skills-card[data-skill="owntool"]', timeout=30_000)
                 listing = {row["name"]: row for row in page.request.get(f"{url}/api/extensions").json()["skills"]}
                 own = page.locator('.skills-card[data-skill="owntool"]').first
@@ -3101,8 +3165,9 @@ def test_ui_smoke_superseded_input_dialog_resolves_object_result(direct_server_w
 def _open_login_provider(page, url):
     """Mount the provider that owns login; keep unrelated discovery inside the test."""
     from tests.settings_browser_helpers import open_settings
+    from tests.test_subscription_setup_browser import status_answer
 
-    page.route("**/api/claudexor/status*", lambda route: route.fulfill(json={
+    page.route("**/api/claudexor/status*", lambda route: status_answer(route, {
         "daemon": {"state": "running"}, "harnesses": [{"id": "codex", "display_name": "Codex"}],
         "profiles": {"profiles": []}, "quota": [],
         "reads": {"catalog": "ok", "accounts": "ok", "quota": "ok"},
@@ -3186,8 +3251,8 @@ def test_ui_smoke_login_recovery_reconcile_detach_and_retry_are_explicit(direct_
                                 await new Promise((r) => setTimeout(r, 20));
                             }
                         };
-                        const p1 = m.startLogin('codex', 'race-a');
-                        const p2 = m.startLogin('codex', 'race-a');
+                        const p1 = m.startLogin('codex', 'race-a', { add: true });
+                        const p2 = m.startLogin('codex', 'race-a', { add: true });
                         await Promise.all([p1, p2]);
                         loginHost()?.querySelector('[data-login-dismiss]')?.click();
                         (await wait('[data-login-reconcile]'))?.click();
@@ -3238,7 +3303,7 @@ def test_ui_smoke_login_recovery_reconcile_detach_and_retry_are_explicit(direct_
                             document.querySelector('[data-family-login="codex"]')
                             || document.getElementById('harness-login-card');
                         const m = await import('/static/modules/harness_accounts.js');
-                        await m.startLogin('codex', 'race-a');
+                        await m.startLogin('codex', 'race-a', { add: true });
                         loginHost()?.querySelector('[data-login-reconcile]')?.click();
                         for (let i = 0; i < 100
                             && !loginHost()?.querySelector('[data-login-retry]'); i++)
@@ -3305,12 +3370,12 @@ def test_ui_smoke_dismiss_overlapping_start_cannot_drop_a_live_job(direct_server
                             || document.getElementById('harness-login-card');
                         if (!loginHost()) return { error: 'NO-HOST' };
                         const m = await import('/static/modules/harness_accounts.js');
-                        await m.startLogin('codex', 'ov-a');
+                        await m.startLogin('codex', 'ov-a', { add: true });
                         loginHost()?.querySelector('[data-login-dismiss]')?.click();
-                        await m.startLogin('codex', 'ov-b');
+                        await m.startLogin('codex', 'ov-b', { add: true });
                         await new Promise((r) => setTimeout(r, 600));
                         const cardAfterQueuedStart = (loginHost()?.innerHTML || '').length > 0;
-                        await m.startLogin('codex', 'ov-c');
+                        await m.startLogin('codex', 'ov-c', { add: true });
                         return {
                             cardAfterQueuedStart,
                             finalHasCard: (loginHost()?.innerHTML || '').length > 0,
@@ -3412,7 +3477,7 @@ def test_ui_smoke_stale_get_cannot_overwrite_login_terminal_faces(
                             document.querySelector('[data-family-login="codex"]')
                             || document.getElementById('harness-login-card');
                         const m = await import('/static/modules/harness_accounts.js');
-                        await m.startLogin('codex', 'stale-' + face);
+                        await m.startLogin('codex', 'stale-' + face, { add: true });
                         await new Promise((r) => setTimeout(r, 3200));
                         loginHost()?.querySelector('[data-login-dismiss]')?.click();
                         await new Promise((r) => setTimeout(r, 100));
@@ -3470,7 +3535,10 @@ def test_ui_smoke_window_pagehide_detaches_login_without_lifecycle_http(direct_s
                         const button = {getAttribute: () => 'claude',
                             addEventListener: (_t, fn) => { connect = fn; }};
                         const host = {innerHTML: '', querySelector: () => null};
-                        const list = {innerHTML: '', querySelectorAll: () => [button]};
+                        // The family list stands in for the element the wizard renders: it holds no focus,
+                        // and only its Connect selector reaches the one button this test presses.
+                        const list = {innerHTML: '', contains: () => false, querySelector: () => null,
+                            querySelectorAll: (selector) => selector === '[data-agent-connect]' ? [button] : []};
                         const other = document.createElement('div');
                         const doc = {defaultView: window, getElementById: (id) =>
                             id === 'agents-login-host' ? host
@@ -3575,7 +3643,7 @@ def test_ui_smoke_dismiss_overlapping_settle_never_freezes_the_card(direct_serve
                             document.querySelector('[data-family-login="codex"]')
                             || document.getElementById('harness-login-card');
                         const m = await import('/static/modules/harness_accounts.js');
-                        await m.startLogin('codex', 'os-a');
+                        await m.startLogin('codex', 'os-a', { add: true });
                         loginHost()?.querySelector('[data-login-dismiss]')?.click();
                         await new Promise((r) => setTimeout(r, 5200));
                         const host = loginHost();

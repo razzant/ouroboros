@@ -1,6 +1,6 @@
 """Task browser targets and Ouroboros control-request policy.
 
-Playwright lifecycle and operations remain in tools.browser. This owner composes
+Playwright lifecycle and operations remain in tools.browser(_session). This owner composes
 existing resource authority, concrete origins and live service identity.
 
 Owner control is admitted from the actual HTTP requests a page makes and three-valued
@@ -195,7 +195,7 @@ def browser_request_block_reason(
     if any(predicate(request) for predicate in (
         _is_context_mode_owner_post, _is_effort_range_owner_post,
         _is_safety_mode_owner_post, _is_owner_skill_attest_post, _is_owner_settings_self_elevation_post,
-        _is_model_wait_owner_post, _is_model_owner_post,
+        _is_model_wait_owner_post, _is_model_owner_post, _is_remote_engine_owner_post,
     )) and runtime_service_kind(request.url, ctx):
         return "BROWSER_OWNER_CONTROL_BLOCKED: this operation belongs to the owner"
     return ""
@@ -283,7 +283,7 @@ def _is_model_owner_post(request: Any) -> bool:
 
     path = urllib.parse.unquote(urllib.parse.unquote(urlparse(str(request.url or "")).path)).rstrip("/")
     parts = path.split("/")
-    return str(request.method or "").upper() == "POST" and (path == "/api/owner/chat-model" or (
+    return str(request.method or "").upper() == "POST" and (path in {"/api/owner/chat-model", "/api/owner/chat-processing"} or (
         len(parts) == 5 and parts[1:3] == ["api", "tasks"] and bool(parts[3]) and parts[4] == "model"))
 
 
@@ -325,8 +325,35 @@ def _is_safety_mode_owner_post(request: Any) -> bool:
     return method == "POST" and path in {"/api/owner/safety-mode", "/api/owner/safety-model", "/api/owner/safety-rules"}
 
 
+def _is_remote_engine_owner_post(request: Any) -> bool:
+    """The remote settings and custody operations that need the owner's press."""
+    import urllib.parse
+
+    try:
+        if str(request.method or "").upper() != "POST":
+            return False
+        path = urllib.parse.unquote(urllib.parse.unquote(urlparse(str(request.url or "")).path)).rstrip("/")
+    except (AttributeError, TypeError, ValueError):
+        return False
+    parts = path.split("/")
+    return len(parts) == 5 and bool(parts[3]) and (
+        (parts[1:3] == ["api", "engine-connections"] and parts[4] in {"install", "test-session", "disconnect"})
+        or (parts[1:3] == ["api", "remote-sessions"] and parts[4] in {"permission", "release-copy"})
+    )
+
+
+def _has_recipient_answer(body: dict) -> bool:
+    from ouroboros.remote_recipients import CONFIRMATION_FIELD, normalize_answer
+
+    try:
+        answer = normalize_answer(body.get(CONFIRMATION_FIELD))
+    except ValueError:
+        return True
+    return bool(answer and not answer["preview"])
+
+
 def _is_model_wait_owner_post(request: Any) -> bool:
-    """Keeping a waiting role's model is an owner settings write, not a one-off switch."""
+    """Keeping a waiting role's model or confirming a remote recipient is an owner act."""
     import json
     import urllib.parse
 
@@ -338,7 +365,7 @@ def _is_model_wait_owner_post(request: Any) -> bool:
             return True
         body = json.loads(text or "{}")
         return (isinstance(body, dict) and str(body.get("decision_id", "")).startswith("model_wait:")
-                and body.get("persist_role") is True)
+                and (body.get("persist_role") is True or _has_recipient_answer(body)))
     except (AttributeError, TypeError, ValueError):
         return False
 
@@ -361,11 +388,14 @@ def _is_owner_skill_attest_post(request: Any) -> bool:
 
 def _is_owner_settings_self_elevation_post(request: Any) -> bool:
     """An actual browser POST /api/settings carrying an owner-only setting."""
+    import urllib.parse
+
     try:
         if str(request.method or "").upper() != "POST":
             return False
         parsed = urlparse(str(request.url or ""))
-        if parsed.path.rstrip("/") != "/api/settings":
+        path = urllib.parse.unquote(urllib.parse.unquote(parsed.path)).rstrip("/")
+        if path != "/api/settings":
             return False
     except Exception:
         return False
@@ -377,6 +407,14 @@ def _is_owner_settings_self_elevation_post(request: Any) -> bool:
     import json
     try:
         proposed = json.loads(text or "{}")
+        if not isinstance(proposed, dict):
+            return True
+        from ouroboros.remote_engines import ENGINE_CONNECTIONS_KEY, TRUST_KEY
+        from ouroboros.remote_placement import COMPUTERS_KEY, NEW_SESSIONS_KEY
+
+        if ({ENGINE_CONNECTIONS_KEY, TRUST_KEY, COMPUTERS_KEY, NEW_SESSIONS_KEY} & proposed.keys()
+                or _has_recipient_answer(proposed)):
+            return True
         current = config.load_settings()
         candidate = {**current, **proposed}
         document = config._settings_integrity.read_settings_json_verified(config.SETTINGS_PATH) or {}

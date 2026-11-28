@@ -35,31 +35,36 @@ if [ ! -f "python-standalone/bin/python3" ]; then
     echo "Run first: bash scripts/download_python_standalone.sh"
     exit 1
 fi
+# A python-standalone left from an earlier pin would ship again: check it before installing anything.
+python-standalone/bin/python3 scripts/check_python_build.py
 
-# Bundle the official notarized Node.js runtime so node-runtime skills work in
-# the packaged app (Homebrew node is code-signing-killed by macOS). The signing
-# pass below re-signs node-standalone/bin/node under the hardened runtime.
-if [ ! -f "node-standalone/bin/node" ]; then
-    echo "--- Downloading bundled Node.js runtime ---"
-    bash scripts/download_node_standalone.sh
-fi
+# Bundle the official notarized Node.js runtime the Claudexor pin names, so node-runtime skills work in
+# the packaged app (Homebrew node is code-signing-killed by macOS). Always re-verified: a reused tree's
+# node-standalone/ is never trusted. The signing pass below re-signs it under the hardened runtime.
+echo "--- Verifying and staging the pinned Node.js runtime ---"
+bash scripts/download_node_standalone.sh
+export PLAYWRIGHT_NODEJS_PATH="$PWD/node-standalone/bin/node"
 
 if [ ! -f "ripgrep-standalone/bin/rg" ]; then
     echo "--- Downloading bundled ripgrep runtime ---"
     bash scripts/download_ripgrep_standalone.sh
 fi
 
+# The pinned Git the app runs only where the Mac has no working Git; always re-verified and proven here.
+# The signing pass below signs its Mach-O files like every other one in the bundle.
+echo "--- Verifying and staging the pinned Git ---"
+python-standalone/bin/python3 scripts/download_git_standalone.py
+
 echo "--- Verifying bundled Betterleaks runtime ---"
 python-standalone/bin/python3 -m ouroboros.betterleaks_runtime install \
     --build-output betterleaks-standalone
 
-echo "--- Installing launcher dependencies ---"
+echo "--- Exporting launcher dependencies ---"
 BUILD_REQUIREMENTS="$(mktemp "${TMPDIR:-/tmp}/ouroboros-build-requirements.XXXXXX")"
 DESKTOP_REQUIREMENTS="$(mktemp "${TMPDIR:-/tmp}/ouroboros-desktop-requirements.XXXXXX")"
 trap 'rm -f "$BUILD_REQUIREMENTS" "$DESKTOP_REQUIREMENTS"' EXIT
 uv export --locked --no-dev --extra browser --extra desktop --extra build \
     --no-emit-project --no-hashes --no-annotate --output-file "$BUILD_REQUIREMENTS"
-uv pip install --python python3 -q -r "$BUILD_REQUIREMENTS"
 
 echo "--- Installing agent dependencies into python-standalone ---"
 uv pip install --python python-standalone/bin/python3 -q -r requirements-runtime.lock
@@ -157,6 +162,13 @@ python3 scripts/build_repo_bundle.py --source-branch "$MANAGED_SOURCE_BRANCH"
 
 rm -rf build dist
 
+# PyInstaller freezes the launcher with a venv of the interpreter the app ships, as build_linux.sh
+# does, so the frozen launcher and the embedded server run one pinned Python.
+BUILD_VENV="build/macos-pyinstaller-venv"
+python-standalone/bin/python3 -m venv "$BUILD_VENV"
+BUILD_PYTHON="$BUILD_VENV/bin/python"
+uv pip install --python "$BUILD_PYTHON" -q -r "$BUILD_REQUIREMENTS"
+
 # Compile before Ouroboros.spec prunes the standalone headers. Both the ABI and
 # library must come from the interpreter this entry will host, not build Python.
 echo "--- Compiling the macOS source-launcher entry ---"
@@ -173,11 +185,15 @@ xcrun clang -std=c11 -Wall -Wextra -Werror -mmacosx-version-min=12.0 \
     -Wl,-rpath,@executable_path/../Frameworks/python-standalone/lib -o build/macos/ouroboros-shell
 
 echo "--- Running PyInstaller ---"
-python3 -m PyInstaller Ouroboros.spec --clean --noconfirm
+"$BUILD_PYTHON" -m PyInstaller Ouroboros.spec --clean --noconfirm
+python-standalone/bin/python3 scripts/download_git_standalone.py --check "$APP_PATH/Contents/Frameworks/git-standalone"
+# The Git source archive (GPLv2) the release publishes beside the DMG: the pinned bytes or a failed build.
+GIT_SOURCES_PREVIOUS_TAG="$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || true)"
+python-standalone/bin/python3 scripts/download_git_standalone.py --sources dist --previous-tag="$GIT_SOURCES_PREVIOUS_TAG"
 
 echo "--- Installing the macOS source-launcher entry ---"
 cp build/macos/ouroboros-shell "$APP_PATH/Contents/MacOS/ouroboros-shell"
-# The standalone executable may be static (3.10.22). Use its explicitly bundled
+# The standalone executable may be statically linked. Use its explicitly bundled
 # library, matching the headers and stdlib, not an incidental top-level dependency.
 test -f "$APP_PATH/Contents/Frameworks/python-standalone/lib/$SHELL_PY_LIB"
 
@@ -187,6 +203,9 @@ mkdir -p "$CLI_BIN_DIR"
 cp packaging/cli/ouroboros "$CLI_BIN_DIR/ouroboros"
 cp packaging/cli/install-ouroboros-cli "$CLI_BIN_DIR/install-ouroboros-cli"
 chmod +x "$CLI_BIN_DIR/ouroboros" "$CLI_BIN_DIR/install-ouroboros-cli"
+
+echo "--- Giving every bundled Playwright driver the pinned Node (before signing) ---"
+python-standalone/bin/python3 scripts/download_node_standalone.py --replace-playwright "$APP_PATH"
 
 # WA6 (macOS codesign integrity): precompile + seal .pyc instead of deleting them.
 # A signed+notarized .app must not write __pycache__/*.pyc into its own bundle at
@@ -285,6 +304,8 @@ if [ "$SIGN_MODE" != "0" ]; then
     codesign -dvv "$APP_PATH"
     codesign --verify --strict --deep "$APP_PATH"
     echo "Signature OK"
+    echo "--- Verifying signed bundled Git ---"
+    python-standalone/bin/python3 scripts/download_git_standalone.py --check "$APP_PATH/Contents/Frameworks/git-standalone"
 else
     echo ""
     echo "=== Skipping signing (OUROBOROS_SIGN=0) ==="

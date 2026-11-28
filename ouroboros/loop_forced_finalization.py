@@ -4,12 +4,14 @@ forced services and owner-directive drain, the one forced model call, stale and
 fallback candidates and the forced final answer.
 
 A forced rail makes one model call on the task's own messages and tool schemas,
-executes no tool and buys no repair call: a sole ``finish_task`` call is the
-request its serialized text would be, resolved purely, and a provider length cut
-after a whole request is disclosed beside it, not refused; a reply asking for any
-other tool is a preamble and falls back to the retained or host text. A second
-call answers only owner directives that arrived during the first. A configured
-API child's standing timeout repeat (#1886) buys no forced call at all.
+executes no general tool and buys no repair call: a sole ``finish_task`` call or
+its JSON-text request (which may carry exact open ``work_reply`` returns: they go out
+even when it selects a retained answer a late Reply made stale, never past a refused
+request, a preamble or Stop) is resolved purely, and a provider length cut after a
+whole request is disclosed beside it, not refused; a reply asking for any other tool
+is a preamble and falls back to the retained or host text. A second call answers
+only owner directives that arrived during the first. A configured API child's
+standing timeout repeat (#1886) buys no forced call at all.
 
 Every rail records through ``_record_forced_finalization``; a rail runs no result
 review (its outcome says what ended the task). A task's direct children and their
@@ -19,27 +21,31 @@ Extracted from loop.py (v7 L-B split); loop.py re-exports every name."""
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 import pathlib
 import queue
-import time
 
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
+from ouroboros.deadline_utils import owner_deadline_exhausted
 from ouroboros.finalization_timing import finalization_child_scope
 from ouroboros._usage_wait import receiver_abandonable
 from ouroboros.loop_llm_call import (
-    TIMEOUT_REPEAT_KEY, forced_response_cut, forced_response_is_incomplete, forced_response_parts, timeout_repeat_blocked,
+    CODEX_CONTENT_POLICY_DENIED, CODEX_CONTENT_POLICY_DISPLAY, TIMEOUT_REPEAT_KEY, forced_response_cut,
+    forced_response_is_incomplete,
+    forced_response_parts, timeout_repeat_blocked,
 )
+from ouroboros.loop_nudges import accept_handover_selection, accept_preserved_handover_stop
 from ouroboros.model_wait import ModelWaitInterrupted
 from ouroboros.outcomes import REASON_DELIVERY_CONTROL_DEGRADED, REASON_OWNER_REQUESTED_FINALIZATION
 from ouroboros.task_finalization import (
-    TERMINAL_ORIGIN_HOST_NOTICE, TERMINAL_ORIGIN_HOST_SALVAGE, TERMINAL_ORIGIN_MODEL_FINAL, set_terminal_host_notice,
-    set_terminal_plan_review_open,
+    TERMINAL_ORIGIN_HOST_NOTICE, TERMINAL_ORIGIN_HOST_SALVAGE, TERMINAL_ORIGIN_MODEL_FINAL, schedule_report_ctx,
+    set_terminal_host_notice, set_terminal_plan_review_open,
 )
 from ouroboros.tools.join_ledger import _child_disposition_state, _load_direct_child_results  # noqa: F401 -- loop re-exports both
+from ouroboros.tools.join_ledger import _child_result_sha256
 from ouroboros.tools.registry import ToolRegistry
 from ouroboros.usage_accounting import BillingAuthorityUnavailable, BudgetExceeded, ControlAuthorityUnavailable, PhysicalAttemptPreconditionFailed
+from ouroboros.utils import json_dumps_utf8
 
 if TYPE_CHECKING:  # annotation-only names; lazy under future annotations, never imported at runtime
     from ouroboros.loop_delivery import DeliveryCandidate
@@ -91,8 +97,6 @@ def _project_child_result_dispositions(
     """Expose a compact exact-hash projection for the outcome reducers."""
 
     try:
-        from ouroboros.tools.join_ledger import _child_result_sha256
-
         from ouroboros.task_status import FINAL_STATUSES
 
         current, undecided = [], []
@@ -139,20 +143,19 @@ def _record_forced_finalization(
     # Every rail returns this candidate's bytes. A wake's quiet selection stays
     # internal here too (the pipeline publishes only the host's outcome notice);
     # an ordinary replacement or the host's own fallback text is speech.
+    tools = getattr(ctx, "tools", None)  # the task's facts live on its tool context, never on the round limits
+    tools_ctx = getattr(tools, "_ctx", None)
+    if getattr(tools_ctx, "_owner_message_sent", False):  # as the accepting exit: a run that spoke is never quiet
+        ctx.accumulated_usage["owner_message_sent"] = True
     if getattr(candidate, "quiet", False):
         ctx.accumulated_usage.update(wake_silent=True, terminal_origin=TERMINAL_ORIGIN_MODEL_FINAL)
+    elif schedule_report_ctx(tools_ctx):
+        ctx.accumulated_usage["wake_silent"] = True  # an older schedule's report is a record before selection too
     else:
         ctx.accumulated_usage.pop("wake_silent", None)
     binding = dict(candidate.acceptance_binding or {}) if candidate is not None else {}
-    tools = getattr(ctx, "tools", None)
-    current_fingerprint = str(
-        getattr(getattr(tools, "_ctx", None), "_delivery_evidence_fingerprint", "")
-        or ""
-    )
-    current_revision = int(
-        getattr(getattr(tools, "_ctx", None), "_delivery_evidence_revision", 0)
-        or 0
-    )
+    current_fingerprint = str(getattr(tools_ctx, "_delivery_evidence_fingerprint", "") or "")
+    current_revision = int(getattr(tools_ctx, "_delivery_evidence_revision", 0) or 0)
     llm_trace["forced_finalization"] = {
         "reason_code": reason_code,
         "source": source,
@@ -282,8 +285,6 @@ def _forced_orphan_note(ctx: _RoundLimitContext, *, include_terminal: bool = Tru
             claim = claimed.get(tid) if not _loop()._child_disposition_state(c) else None
             if claim is not None:
                 disposition, row_sha = claim
-                from ouroboros.tools.join_ledger import _child_result_sha256
-
                 if _child_result_sha256(c) != row_sha:
                     detail = (
                         f"{disposition} recorded for an EARLIER result hash; the current "
@@ -381,8 +382,6 @@ def _undispositioned_children(ctx: _RoundLimitContext) -> list[Dict[str, Any]]:
 def _undecided_children_listing(undecided: list[Dict[str, Any]]) -> str:
     """Bounded ``id [status] sha256`` listing shared by the absorption
     reminder and the forced-finalization prompt."""
-
-    from ouroboros.tools.join_ledger import _child_result_sha256
 
     return "; ".join(
         f"{c.get('task_id') or c.get('id') or '?'} [{c.get('status') or 'unknown'}] "
@@ -498,15 +497,71 @@ def _forced_state_facts(ctx: _RoundLimitContext, llm_trace: Dict[str, Any]) -> s
         return ""
 
 
+def _plan_for_acting_route(plan: Any, ctx: _RoundLimitContext) -> bool:
+    """Whether Main's plan names the forced call's acting role, model and locality.
+    A local route's plan names provider ``local``, as ``gateway.settings._active_main_route`` resolves it."""
+    from ouroboros.model_slots import acting_model_role
+    from ouroboros.provider_models import provider_for_model
+
+    model = str(getattr(ctx, "active_model", "") or "")
+    local = bool(getattr(ctx, "active_use_local", False)) or provider_for_model(model) == "local"
+    owner = getattr(getattr(ctx, "tools", None), "_ctx", None)
+    role = acting_model_role(owner, model_role=getattr(ctx, "model_role", ""))
+    return (plan is not None and str(getattr(plan, "model", "") or "") == model
+            and (str(getattr(plan, "provider", "") or "") == "local") == local
+            and (not role or getattr(plan, "model_role", "") == role))
+
+
+def _bind_forced_route(ctx: _RoundLimitContext) -> bool:
+    """Fit the acting route before a forced candidate is priced or sent. A cold restore may have fitted a pending
+    route for the next ordinary round, with another model, role, locality or effort; forced preparation does not
+    consume that choice. On rebind failure, another route's plan stays unmeasured; a matching route still measures
+    the acting effort (``_forced_physical_context``). True when fitted or made plain here; ordinary work that follows
+    a priced candidate never sent refits its own round's route from the loop's plan (``loop_routes.bind_round_route``)."""
+    from ouroboros.context_fit import effort_lengthens_request
+    from ouroboros.loop_routes import ordinary_view
+
+    tools = getattr(ctx, "tools", None)
+    tools_ctx = getattr(tools, "_ctx", None)
+    plan = getattr(tools_ctx, "context_fit_plan", None)
+    if restored := getattr(plan, "first_contact_normal", None) is not None:  # Wrap up before a hint's first send
+        plan = ordinary_view(plan, tools_ctx, ctx.messages)  # is priced and sent plain: no gate here checks its scope
+    if plan is None or (_plan_for_acting_route(plan, ctx) and not effort_lengthens_request(
+            getattr(plan, "provider", ""), getattr(plan, "start_reasoning_effort", ""), ctx.active_effort)):
+        return restored
+    try:
+        from ouroboros.model_slots import acting_model_role, task_model_binding
+        from ouroboros.owner_wait import _conversation_account
+
+        waiter = getattr(tools_ctx, "model_wait_context", None)
+        role, account = task_model_binding({"model_role": acting_model_role(tools_ctx, model_role=getattr(ctx, "model_role", "")),
+            "task_metadata": getattr(tools_ctx, "task_metadata", {})},
+            context_fit_plan=plan, overrides=getattr(waiter, "overrides", None))
+        _loop()._rebind_context_fit_plan(
+            plan, tools, ctx.messages, model=ctx.active_model, use_local=ctx.active_use_local,
+            tool_schemas=list(getattr(ctx, "tool_schemas", None) or []), model_role=role, credential_profile_id=account,
+            model_route=_conversation_account(tools_ctx, ctx.messages, role, account), route_is_preference=True,
+            **({"load_window_binding": binding} if (binding := getattr(tools_ctx, "_restored_native_load_window", None)) else {}),
+            start_mode=getattr(tools_ctx, "active_context_mode", None), reasoning_effort=ctx.active_effort)
+    except Exception:
+        log.debug("Forced rail kept the restored plan of another route", exc_info=True)
+        return restored
+    return True
+
+
 @finalization_child_scope()
 def _prepare_forced_prompt(
     ctx: _RoundLimitContext, prompt: str, llm_trace: Dict[str, Any],
 ) -> str:
+    _bind_forced_route(ctx)
     _loop()._drain_forced_owner_directives(ctx, llm_trace)
     _loop()._finalize_forced_services(ctx, llm_trace)
     tools_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
     # The typed facts sit BEFORE the owner-source observation so that one-shot block
     # stays the tail of the message (the prompt-cache prefix rule).
+    from ouroboros.context_view_facts import append_refused_sends
+
+    append_refused_sends(ctx.accumulated_usage, ctx.messages)  # price the same host rows the final send keeps
     head = prompt + _loop()._forced_delegation_note(tools_ctx, llm_trace) + _forced_state_facts(ctx, llm_trace)
     presence = _presence_forced_contract(ctx, tools_ctx)
     return head + presence + _forced_subject_prompt(ctx, llm_trace, presence_armed=bool(presence))
@@ -531,6 +586,8 @@ def _deliver_forced_late_results(ctx: _RoundLimitContext, llm_trace: Dict[str, A
 def _presence_forced_armed(tools_ctx: Any) -> bool:  # the host ceiling AND the Presence metadata
     contract = getattr(tools_ctx, "task_contract", None)
     metadata = getattr(tools_ctx, "task_metadata", None)
+    if schedule_report_ctx(tools_ctx):
+        return False  # a legacy schedule's report is a record, not a new forced Presence declaration
     return (isinstance(contract, dict) and isinstance(contract.get("capability_ceiling"), dict)
             and isinstance(metadata, dict) and isinstance(metadata.get("presence"), dict))
 
@@ -550,7 +607,8 @@ def _presence_forced_contract(ctx: _RoundLimitContext, tools_ctx: Any) -> str:
         return ""
     tools_ctx._presence_forced_declaration = {"status": "missing", "reason": "no presence_finish declaration"}
     tools_ctx._presence_forced_pending = None
-    from ouroboros.presence_context import ROUTELESS, UNKNOWN, final_route, presence_send_facts
+    from ouroboros.place_reply import final_followed, final_is_speech
+    from ouroboros.presence_context import presence_send_facts
     from ouroboros.tool_access import canonical_data_root
 
     try:
@@ -558,24 +616,20 @@ def _presence_forced_contract(ctx: _RoundLimitContext, tools_ctx: Any) -> str:
         sent = presence_send_facts(canonical_data_root(tools_ctx), ctx.task_id, tools_ctx.task_metadata["presence"])
     except Exception:
         sent = "unknown (receipts unreadable)"
-    try:  # the same reader as the context and the send receipts; reading adds no model round
-        route, why = final_route(canonical_data_root(tools_ctx), tools_ctx.task_metadata, ctx.task_id)
-    except Exception:
-        route, why = UNKNOWN, "its route could not be read now"
     handoff = getattr(tools_ctx, "_swarm_handoff_attempt", None)
     scheduled = isinstance(handoff, dict) and str(handoff.get("status") or "") == "scheduled"
     return (
         "\n\n[PRESENCE_DELIVERY]\n"
-        + ((f"This task came from a Presence conversation, but no connector reads its final there ({why}). "
-            "Your answer is its internal record for the owner and review; what you declare here is recorded, not "
-            "sent by itself, and people receive only what a connector tool sends. Return ")
-           if route == ROUTELESS else
-           (f"This task came from a Presence conversation; whether a connector reads its final there is not "
-            f"settled ({why}). Your answer is its internal record for the owner and review; if one does, the "
-            "people there receive only what you declare. Return ")
-           if route == UNKNOWN else
-           "This task answers a Presence conversation. Your answer is its internal record for the "
-           "owner and review; the people in the conversation receive only what you declare. Return ")
+        + ("This task answers a Presence conversation. Your answer is its internal record for the "
+           "owner and review; the people in the conversation receive only what you declare. Return "
+           if final_followed(tools_ctx.task_metadata) else  # the same fact as the context and the send receipts
+           "This task came from a Presence conversation. Your answer is its internal record for the owner and review; "
+           "if a connector follows this work, the people in the conversation receive only what you declare, "
+           "otherwise only what a connector tool sends. Return "
+           if final_is_speech(tools_ctx.task_metadata) else
+           "This task came from a Presence conversation, but no connector reads its final there. Your answer is "
+           "its internal record for the owner and review; what you declare here is recorded, not sent by itself, "
+           "and people receive only what a connector tool sends. Return ")
         + "exactly one JSON object and no other text: "
         '{"action":"finish","answer":"<complete internal record>",'
         '"presence_finish":{"outcome":"message","message":"<new text for the conversation>"}}'
@@ -638,6 +692,7 @@ def _forced_subject_prompt(ctx: _RoundLimitContext, llm_trace: Dict[str, Any], *
     """Capture the source before pricing/sending, never after a reply arrives. An armed [PRESENCE_DELIVERY]
     (``_presence_forced_contract``) is that call's whole completion contract: no generic one follows it."""
     from ouroboros.loop_messages import capture_acceptance_observation, acceptance_observation_prompt
+    from ouroboros.tools.control_runtime import forced_work_reply_prompt_clause
 
     tools_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
     if tools_ctx is None:
@@ -652,7 +707,8 @@ def _forced_subject_prompt(ctx: _RoundLimitContext, llm_trace: Dict[str, Any], *
     return "\n\n" + (rendered + "\n" if rendered else "") + (
         "No tool runs at this boundary. Give the complete answer as prose, or one completion request alone: "
         "a finish_task call or the same request as one JSON object (" + selector + "answer carries complete "
-        "bytes; stop also requires rationale naming unfinished work). A reply asking for any other tool is a preamble.")
+        "bytes; stop also requires rationale naming unfinished work)." + forced_work_reply_prompt_clause(ctx.tools)
+        + " A reply asking for any other tool is a preamble.")
 
 
 def _finalize_forced_services(
@@ -699,7 +755,7 @@ def _service_finalization_projection(
 
 def _service_finalization_text(llm_trace: Dict[str, Any], *, drive_root: Any = None, task_id: str = "") -> str:
     shown = _service_finalization_projection(llm_trace, drive_root=drive_root, task_id=task_id)
-    return json.dumps(shown, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str) if shown else ""
+    return json_dumps_utf8(shown, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str) if shown else ""
 
 
 def _disclose_service_finalization(ctx: _RoundLimitContext, llm_trace: Dict[str, Any]) -> None:
@@ -712,7 +768,7 @@ def _disclose_service_finalization(ctx: _RoundLimitContext, llm_trace: Dict[str,
     projection = _loop()._service_finalization_evidence(llm_trace)
     if not projection:
         return
-    payload = json.dumps(projection, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    payload = json_dumps_utf8(projection, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
     fingerprint = hashlib.sha256(payload.encode("utf-8")).hexdigest()
     if ctx.forced_service_evidence_fingerprint == fingerprint:
         return
@@ -774,6 +830,14 @@ def _drain_forced_owner_directives(
         seen,
         owner_ctx=tools._ctx, defer_content_ack=True,
     )
+    from supervisor.owner_stop import REASON_OWNER_STOPPED_DIRECT_TURN
+
+    reason = str(controls.get("finalize_now") or "").splitlines()
+    if reason and reason[0].strip() == REASON_OWNER_STOPPED_DIRECT_TURN:
+        ctx._forced_direct_stop_now = True
+        for target_trace in (llm_trace, getattr(ctx, "llm_trace", None)):
+            if isinstance(target_trace, dict):
+                target_trace["_forced_direct_stop_now"] = True
     directives = getattr(tools._ctx, "_owner_directives", None)
     after = len(directives) if isinstance(directives, list) else 0
     if after <= before:
@@ -798,13 +862,13 @@ def _forced_physical_context(ctx: _RoundLimitContext, messages: List[Dict[str, A
     The transport finalizer sizes a rendered Nano's reply from the bound context, so the
     priced lookahead and the send it admits are measured ONCE and share the allowance
     (their clock-free identity still matches). None without a Main plan for the acting
-    model: the send then goes out under the caller's ceiling, as before. A local task's
+    route (``_plan_for_acting_route``): the send then goes out under the caller's ceiling, as before. A local task's
     lookahead builds a remote candidate (disclosed): the equality promise is remote-only.
     """
     tools_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
     plan = getattr(tools_ctx, "context_fit_plan", None)
     from ouroboros.transcript_prefix import forget_attempt_prefix, rewrite_epoch, with_attempt_prefix
-    if plan is None or str(ctx.active_model or "") != str(getattr(plan, "model", "") or ""):
+    if not _plan_for_acting_route(plan, ctx):
         return forget_attempt_prefix(ctx)
     from ouroboros.context_anchor import main_input_anchor
     from ouroboros.context_fit import measure_main_fit
@@ -820,7 +884,7 @@ def _forced_physical_context(ctx: _RoundLimitContext, messages: List[Dict[str, A
         rendered_mode=mode, round_id=round_id, reasoning_effort=ctx.active_effort,
         anchor=anchor, accepted_input_tokens=accepted)
     _remember_main_fit(ctx, disposition)
-    return with_attempt_prefix(_physical_context_for_fit(disposition), ctx.accumulated_usage, ctx, messages)
+    return with_attempt_prefix(_physical_context_for_fit(disposition, plan), ctx.accumulated_usage, ctx, messages)
 
 
 @receiver_abandonable()
@@ -828,29 +892,24 @@ def _call_forced_model_once(
     ctx: _RoundLimitContext, *, initial_messages: Any = None, admitted_request: Any = None,
     admission: Optional[Dict[str, Any]] = None,
 ) -> str:
-    from ouroboros.model_slots import task_model_binding
-    from ouroboros.model_wait import current_model_wait
+    from ouroboros.context_view_facts import append_refused_sends
     from ouroboros.subagent_bootstrap import is_configured_api_child
 
     if admitted_request is None and _loop()._retire_main_reasoning(ctx):
         from ouroboros.transcript_prefix import append_reasoning_retirement_fact
         append_reasoning_retirement_fact(ctx.accumulated_usage, getattr(ctx, "round_idx", None), ctx.messages)
+    if admitted_request is None and initial_messages is None:
+        append_refused_sends(ctx.accumulated_usage, ctx.messages)
     owner_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
-    # The admitted send reuses the lookahead's one measurement (``task_pacing.prepared_wrapup_candidate``);
-    # a direct, drift or owner-refresh send measures its own final input afresh.
+    if getattr(owner_ctx, "_late_report_ref", ""):  # machine consideration grants no alternate forced send
+        return ""
     physical = getattr(owner_ctx, "_forced_physical_context", None) if admitted_request is not None else None
     if owner_ctx is not None:
         owner_ctx._forced_physical_context = None
     if physical is None:
         physical = _forced_physical_context(ctx, initial_messages if initial_messages is not None else ctx.messages)
-    waiter = current_model_wait()
-    role, account = task_model_binding({"model_role": getattr(ctx, "model_role", ""),
-        "task_metadata": getattr(owner_ctx, "task_metadata", {})},
-        context_fit_plan=getattr(owner_ctx, "context_fit_plan", None),
-        overrides=waiter.overrides if waiter else None)
     response_meta: Dict[str, Any] = {}
     from ouroboros.send_clock import main_clock_policy
-
     from ouroboros import task_pacing
 
     content = lambda request: (getattr(request, "candidate_clock_free_sha256", None)  # noqa: E731
@@ -880,6 +939,7 @@ def _call_forced_model_once(
 
     # The forced call owns the same write-ahead allowance as an ordinary round.
     # Named residual: reads refused-image memory, never recovers a first refusal.
+    previous_call = ctx.accumulated_usage.get("_last_llm_call_meta")
     with model_call_scope(ctx):
         final_msg, _final_cost = _loop().call_llm_with_retry(
             ctx.llm,
@@ -904,24 +964,30 @@ def _call_forced_model_once(
             initial_messages=initial_messages,
             physical_context=physical,
             candidate_predicate=candidate_predicate if admitted_request is not None else None,
-            model_role=role,
-            model_account_override=account,
-            # A forced final belongs to the loop invocation that is finishing, so it
-            # continues that same active turn instead of opening a new one.
-            model_turn_state=getattr(owner_ctx, "model_turn_state", None),
+            **task_pacing.wrapup_model_options(ctx),
             send_clock_policy=main_clock_policy(
                 getattr(owner_ctx, "task_metadata", {}), task_type=str(getattr(ctx, "task_type", "") or "")),
             configured_api_child=is_configured_api_child(owner_ctx),  # a forced call is still that actor's call
         )
+    from ouroboros.loop_transport import emit_route_notice
+    emit_route_notice(ctx.accumulated_usage, getattr(ctx, "emit_progress", None))  # its route's words, as a round's
     # The reply's calls as data for the one completion request this rail may read; none executes and
     # ``tool_call_count`` stays the provider's actual count.
     response_meta["reply_calls"] = [dict(name=str(f.get("name") or ""), arguments=f.get("arguments")) for f in (
         (call.get("function") or {}) for call in (final_msg or {}).get("tool_calls") or [] if isinstance(call, dict))]
     ctx.accumulated_usage["_forced_response_meta"] = response_meta
+    if final_msg is not None:  # its own send's receipt now; only a reply the rail keeps publishes it
+        from ouroboros.context_window import start_answer
+        response_meta["start_answer"] = start_answer(ctx.accumulated_usage, _loop().last_physical_attempt_capture(), ctx.round_idx)
     if owner_ctx is not None and final_msg is not None:  # an answered forced final, outside the round observer
+        from ouroboros.primary_route_observation import own_call_record
+        call = own_call_record(ctx.accumulated_usage, True, previous_call, None)
+        response_meta["author_model"] = call.get("model") or ctx.active_model
         from ouroboros.transcript_prefix import count_accepted_send
         count_accepted_send(owner_ctx, ctx.messages, getattr(ctx, "tool_schemas", None),
                             round_idx=ctx.round_idx, usage=ctx.accumulated_usage)
+        from ouroboros.own_time_seed import spend_offer  # its own physical request spends a one-time fact, as a round's
+        spend_offer(owner_ctx, _loop().last_physical_attempt_capture())
     return str((final_msg or {}).get("content") or "").strip()
 
 
@@ -935,6 +1001,8 @@ def _publish_model_forced_candidate(
 ) -> Optional[DeliveryCandidate]:
     """Publish forced model text, retaining an unchanged current answer's binding."""
 
+    from ouroboros.delivery_facts import noted, show_replaced_answer
+
     tools = getattr(ctx, "tools", None)
     if tools is None:
         return None
@@ -944,6 +1012,8 @@ def _publish_model_forced_candidate(
             ctx, llm_trace, current, control=f"forced_preserve:{reason_code}",
             reason_code=degraded_reason or reason_code,
         )
+    prior = getattr(tools._ctx, "_delivery_candidate", None)  # an answer one-shot facts returned is shown, not lost
+    was_noted = noted(prior)
     candidate = _loop()._replace_delivery_candidate(
         tools,
         ctx,
@@ -958,6 +1028,8 @@ def _publish_model_forced_candidate(
     candidate.degraded_reason = degraded_reason or reason_code
     _loop()._publish_delivery_candidate(tools, candidate, llm_trace)
     ctx.delivery_candidate = candidate
+    if getattr(ctx, "emit_progress", None) is not None:
+        show_replaced_answer(prior, was_noted, candidate, ctx.emit_progress, llm_trace)
     return candidate
 
 
@@ -1029,16 +1101,19 @@ def _forced_fallback_result(
     candidate_reason: str = "",
     provider_terminal: bool = False,
     host_words: Optional[bool] = None,
+    provider_notice: str = "",
+    fresh: bool = False,
 ) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
     """Compose fallback. ``host_words`` is the caller's fact about ``fallback_text`` on the
     provider-death rail: the host's own notice (``host_notice``) or retained model bytes
-    (``host_salvage``); ``None`` keeps the rail's previous provenance.
+    (``host_salvage``); ``None`` keeps the rail's previous provenance. ``fresh``: this rail's own new reply.
 
     Every no-call exit is admitted here, so a rail stamps its own reason before calling:
     while Stop now holds an inline Presence turn (``presence_stop_now``), any rail ends on
     the hard stop's terminal instead, its retained answer kept on the row and never sent.
     The hard stop and Wrap up compose here under the owner's own reason, not read again."""
     tool_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
+    from ouroboros.loop_completion_schema import RECOVERED_REVISION_NOTICE, ends_before_revision
     from supervisor.owner_stop import presence_stop_now
 
     _close_forced_intake(ctx)  # a rail ending without its call reads nothing new either
@@ -1054,12 +1129,10 @@ def _forced_fallback_result(
     # Every rail that DISCLOSES types the fact: a host-notice fallback used to state
     # the open review in prose while nothing typed carried it.
     set_terminal_plan_review_open(ctx.accumulated_usage, plan_suffix)
-    set_terminal_host_notice(ctx.accumulated_usage, suffix)
+    set_terminal_host_notice(ctx.accumulated_usage, suffix, provider_notice)
     live_candidate = _loop()._live_delivery_candidate(ctx)
-    fallback_is_retained_model_text = (
-        isinstance(live_candidate, _loop().DeliveryCandidate)
-        and fallback_text == live_candidate.full_text
-    )
+    fresh = fresh and getattr(tool_ctx, "_restored_owner_revision", None) is not None  # a recovery episode's reply only
+    fallback_is_retained_model_text = not fresh and live_candidate is not None and fallback_text == live_candidate.full_text
     candidate = _loop()._current_delivery_candidate(ctx, llm_trace)
     if candidate is not None:
         composed = (
@@ -1067,41 +1140,37 @@ def _forced_fallback_result(
             candidate.full_text
         )
         ctx.accumulated_usage["terminal_origin"] = TERMINAL_ORIGIN_MODEL_FINAL
-        if composed != candidate.full_text:
+        replaced = composed != candidate.full_text
+        if replaced:
             candidate = _publish_model_forced_candidate(
                 ctx, llm_trace, composed, reason_code,
                 degraded_reason=candidate_reason,
             )
-            ctx.accumulated_usage["_best_effort_extracted"] = True
-            _loop()._record_forced_finalization(
+        else:
+            _loop()._degrade_retained_delivery_candidate(
                 ctx,
                 llm_trace,
-                reason_code=reason_code,
-                source=(
-                    f"{retained_source}_with_host_suffix"
-                    if retained_source else "retained_candidate_with_host_suffix"
-                ),
-                candidate=candidate,
+                candidate,
+                control=retained_control or f"forced_preserve:{reason_code}",
+                reason_code=candidate_reason or reason_code,
             )
-            return composed, ctx.accumulated_usage, llm_trace
-        _loop()._degrade_retained_delivery_candidate(
-            ctx,
-            llm_trace,
-            candidate,
-            control=retained_control or f"forced_preserve:{reason_code}",
-            reason_code=candidate_reason or reason_code,
-        )
         ctx.accumulated_usage["_best_effort_extracted"] = True
         _loop()._record_forced_finalization(
             ctx,
             llm_trace,
             reason_code=reason_code,
-            source=retained_source or "retained_candidate",
+            source=(retained_source or "retained_candidate") + ("_with_host_suffix" if replaced else ""),
             candidate=candidate,
         )
-        return candidate.full_text, ctx.accumulated_usage, llm_trace
+        if not replaced:
+            accept_preserved_handover_stop(tool_ctx, llm_trace)
+        return (composed if replaced else candidate.full_text), ctx.accumulated_usage, llm_trace
 
-    if fallback_is_retained_model_text and live_candidate is not None:
+    if not fresh and ends_before_revision(tool_ctx, live_candidate, reason_code, ctx.deadline_ts):
+        draft = (getattr(tool_ctx, "_recovered_tool_draft", None)
+                 if reason_code in {"deadline_local", "finalization_grace"} else None)
+        fallback_text, fallback_is_retained_model_text, host_words = draft or RECOVERED_REVISION_NOTICE, False, not draft
+    elif fallback_is_retained_model_text and live_candidate is not None:
         candidate = _publish_stale_forced_candidate(
             ctx,
             llm_trace,
@@ -1127,9 +1196,8 @@ def _forced_fallback_result(
 
     # Model bytes stay exact; a host notice quoting a provider sanitized that quote where
     # it was composed (``loop_transport``).
-    composed = fallback_text
     candidate = _publish_model_forced_candidate(
-        ctx, llm_trace, composed, reason_code,
+        ctx, llm_trace, fallback_text, reason_code,
     )
     if fallback_is_retained_model_text:
         ctx.accumulated_usage["_best_effort_extracted"] = True
@@ -1143,15 +1211,13 @@ def _forced_fallback_result(
         source=source,
         candidate=candidate,
     )
-    return composed, ctx.accumulated_usage, llm_trace
+    return fallback_text, ctx.accumulated_usage, llm_trace
 
 
 def _resolve_forced_delivery_control(
-    tools_ctx: Any,
-    extracted: str,
-    *, ctx: Optional[_RoundLimitContext] = None, llm_trace: Optional[Dict[str, Any]] = None,
-    native_call: Optional[Dict[str, Any]] = None, foreign_calls: bool = False,
-    response_meta: Optional[Dict[str, Any]] = None,
+    tools_ctx: Any, extracted: str, *, ctx: Optional[_RoundLimitContext] = None,
+    llm_trace: Optional[Dict[str, Any]] = None, native_call: Optional[Dict[str, Any]] = None,
+    foreign_calls: bool = False, response_meta: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, str, bool, bool]:
     """Resolve forced control; returns text, degradation, retained, replaced. ``native_call`` is the reply's
     adopted ``finish_task`` call: its arguments, never the reply's text, are read as the request its text form
@@ -1159,15 +1225,24 @@ def _resolve_forced_delivery_control(
     Refused with no answer retained, it leaves the reply's own plain words, never a request in them.
     A request in the text is judged on the reply first, as ``forced_completion_call`` judges a native one: beside
     native calls (``foreign_calls``) or in a response not complete apart from it (``response_meta``) it is not
-    adopted. A request that is not adopted or rejected consumes nothing (latch, subject, binding, stop, silence)."""
+    adopted. A request that is not adopted or rejected consumes nothing (latch, subject, binding, stop, silence).
+    ``relay_replies`` naming an offered relay (its id or its source row) is a request too: without its action it is
+    refused, never prose; any other ``relay_replies`` field is the author's data."""
     from ouroboros.loop_delivery import _parse_delivery_control_body, apply_delivery_subject_decision
+    from ouroboros.tools.control_runtime import extract_forced_work_replies, open_work_reply_ids
+
+    tools = getattr(ctx, "tools", None)  # ``forced_work_reply_prompt_clause`` offers these returns
+    relays = getattr(getattr(tools, "_ctx", None), "_open_relays", None) or {}
+    offered = {link for rid in open_work_reply_ids(tools) for link in (rid, relays[rid]["source"]["address"])}
 
     def requested(text: str) -> bool:
         parsed, _, _ = _parse_delivery_control_body(text)
-        return isinstance(parsed, dict) and "action" in parsed
+        returns = parsed.get("relay_replies") if isinstance(parsed, dict) else None
+        return isinstance(parsed, dict) and ("action" in parsed or isinstance(returns, dict) and bool(offered & set(returns)))
 
     if tools_ctx is not None:
         tools_ctx._forced_completion = None
+        tools_ctx._forced_work_replies_pending = None
     arguments = (native_call or {}).get("arguments")
     body = extracted if native_call is None else (arguments if isinstance(arguments, str) else "")
     if tools_ctx is None or not (body or native_call is not None):
@@ -1192,14 +1267,10 @@ def _resolve_forced_delivery_control(
             body, candidate, armed=armed, messages=getattr(ctx, "messages", None),
             held_sha256=getattr(tools_ctx, "_completion_held_sha256", ""))
         return resolved, REASON_DELIVERY_CONTROL_DEGRADED if degraded else "", retained, False
-    resolved, retained, degraded, consumed, replaced = (
-        _loop()._resolve_forced_delivery_control_body(
-            body, candidate, armed=armed,
-            envelope_keys=("presence_finish",) if presence_armed else (),
-            messages=getattr(ctx, "messages", None), held_sha256=getattr(tools_ctx, "_completion_held_sha256", ""),
-            tool_ctx=tools_ctx, native=native_call is not None,
-        )
-    )
+    envelope = ("presence_finish",) if presence_armed else (("relay_replies",) if native_call is None and requested(body) else ())
+    resolved, retained, degraded, consumed, replaced = _loop()._resolve_forced_delivery_control_body(
+        body, candidate, armed=armed, envelope_keys=envelope, messages=getattr(ctx, "messages", None),
+        held_sha256=getattr(tools_ctx, "_completion_held_sha256", ""), tool_ctx=tools_ctx, native=native_call is not None)
     if native_call is not None and degraded and not kept and extracted and not requested(extracted):
         resolved = _loop()._resolve_forced_delivery_control_body(extracted, None, armed=armed)[0]
     consumed = consumed and not degraded  # a rejected control leaves the latch and every binding as they were
@@ -1228,19 +1299,15 @@ def _resolve_forced_delivery_control(
                 degraded = True
                 if ctx is not None and llm_trace is not None and isinstance(candidate, _loop().DeliveryCandidate):
                     candidate.acceptance_binding = _loop()._forced_unaccepted_binding(
-                        ctx.tools, candidate, REASON_DELIVERY_CONTROL_DEGRADED,
-                    )
+                        ctx.tools, candidate, REASON_DELIVERY_CONTROL_DEGRADED)
     request = (tools_ctx._forced_completion or {}).get("request")
+    if selected and not presence_armed and native_call is None and isinstance(request, dict):
+        tools_ctx._forced_work_replies_pending = extract_forced_work_replies(body)
     if selected and llm_trace is not None and isinstance(request, dict) and request.get("action") == "stop":
         # The author's stop travels with its selected bytes, as its silence does (a refused subject degrades the binding).
         llm_trace["task_completion"] = {"action": "stop", "rationale": request["rationale"],
             "answer_sha256": hashlib.sha256(resolved.encode("utf-8")).hexdigest(), "source": "forced_completion"}
-    return (
-        resolved,
-        REASON_DELIVERY_CONTROL_DEGRADED if degraded else "",
-        retained,
-        replaced,
-    )
+    return resolved, REASON_DELIVERY_CONTROL_DEGRADED if degraded else "", retained, replaced
 
 
 def _send_admitted_forced_candidate(
@@ -1313,6 +1380,7 @@ def _forced_final_answer(
     llm_trace = live_trace if isinstance(live_trace, dict) else {}
     _close_forced_intake(ctx)
     reprice = False
+    tools_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
     if not _prompt_prepared:
         prompt = _loop()._prepare_forced_prompt(ctx, prompt, llm_trace)
     else:  # its lookahead drained before this rail was committed: what landed since joins the one call, priced
@@ -1322,9 +1390,14 @@ def _forced_final_answer(
         _loop()._drain_forced_owner_directives(ctx, llm_trace)
         reprice = transcript_growth_signature(ctx.messages) != grown
         if reprice:
-            tools_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
             prompt += _forced_subject_prompt(ctx, llm_trace, presence_armed=_presence_forced_armed(tools_ctx))
-    if ctx.deadline_ts is not None and time.time() >= float(ctx.deadline_ts):
+    if bool(llm_trace.get("_forced_direct_stop_now") or getattr(ctx, "_forced_direct_stop_now", False)):
+        if tools_ctx is not None:
+            tools_ctx._forced_work_replies_pending = None
+        from ouroboros.loop_round_limits import _handle_direct_turn_hard_stop
+        return _handle_direct_turn_hard_stop(ctx)
+    if owner_deadline_exhausted(deadline_ts=ctx.deadline_ts) or (
+        reason_code == "finalization_grace" and getattr(tools_ctx, "_recovered_tool_draft", None)):
         ctx.accumulated_usage.update(execution_status="failed", reason_code=reason_code)
         return _loop()._forced_fallback_result(
             ctx, llm_trace, fallback_text, reason_code,
@@ -1335,7 +1408,6 @@ def _forced_final_answer(
     from ouroboros.loop_output_exhaustion import no_recap, finish
     if no_recap(ctx.accumulated_usage):
         return finish(ctx, reason=reason_code)
-    tools_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
     _loop()._retire_main_reasoning(ctx)
     if _admitted_request is None:  # an admitted candidate was priced with them (``loop_budget``)
         _deliver_forced_late_results(ctx, llm_trace)
@@ -1405,27 +1477,24 @@ def _forced_final_answer(
         ctx.accumulated_usage["execution_status"] = "failed"
         ctx.accumulated_usage["reason_code"] = reason_code
         late = _loop()._drain_forced_owner_directives(ctx, llm_trace)
-        unknown = str(ctx.accumulated_usage.get("_last_llm_error_kind") or "") == "provider_outcome_unknown"
+        failure_kind = str(ctx.accumulated_usage.get("_last_llm_error_kind") or "")
+        unknown = failure_kind == "provider_outcome_unknown"
         # Stop now outranks a late directive; a carried row is no directive: the forced final stands, no fallback.
-        if (stop_now := presence_stop_now(tools_ctx)) or not late or (
-                late == "carried" and (single_semantic_turn or attempt == 1 or unknown)):
+        if (stop_now := presence_stop_now(tools_ctx) or bool(
+                llm_trace.get("_forced_direct_stop_now") or getattr(ctx, "_forced_direct_stop_now", False))) or not late or (
+                late == "carried" and (single_semantic_turn or attempt == 1 or unknown
+                                        or failure_kind == CODEX_CONTENT_POLICY_DENIED)):
             break
         if unknown:
             return _loop()._forced_fallback_result(
                 ctx, llm_trace,
                 "⚠️ Provider outcome unknown; directive retained. Resume the task without a blind resend.",
-                reason_code,
-                source="provider_outcome_unknown_no_resend", host_words=True,
-            )
+                reason_code, source="provider_outcome_unknown_no_resend", host_words=True)
         if single_semantic_turn or attempt == 1:
             return _loop()._forced_fallback_result(
-                ctx,
-                llm_trace,
-                "⚠️ Another directive arrived. Resume the task for a current answer.",
-                reason_code,
-                source="late_owner_directive_requires_resume",
-                provider_terminal=provider_terminal, host_words=True,
-            )
+                ctx, llm_trace, "⚠️ Another directive arrived. Resume the task for a current answer.",
+                reason_code, source="late_owner_directive_requires_resume",
+                provider_terminal=provider_terminal, host_words=True)
         _loop()._finalize_forced_services(ctx, llm_trace)
         _loop()._append_or_merge_user_message(
             ctx.messages,
@@ -1439,7 +1508,9 @@ def _forced_final_answer(
     # Control resolution runs BEFORE the incomplete branch: a retained candidate
     # recovered from a control body must not be discarded as a truncated draft,
     # and a stale-evidence retention keeps its own reason (#447/issue-449).
+    from ouroboros.context_window import publish_start_outcome
     from ouroboros.loop_delivery import carry_forced_selection, forced_completion_call, record_forced_completion
+    from ouroboros.tools.control_runtime import commit_forced_work_replies
 
     # An adopted native completion request (a reply complete apart from that one call and a provider length
     # cut) is not a tool request, and its serialized text form reads the response the same way; the actual
@@ -1450,8 +1521,7 @@ def _forced_final_answer(
     worded = native is None and bool(extracted)
     extracted, control_degraded, retained, replaced = _resolve_forced_delivery_control(
         tools_ctx, extracted, ctx=ctx, llm_trace=llm_trace, native_call=native, foreign_calls=foreign,
-        response_meta=response_meta,
-    )
+        response_meta=response_meta)
     serialized = not foreign and isinstance(getattr(tools_ctx, "_forced_completion", None), dict)
     request = record_forced_completion(llm_trace, tools_ctx, response_meta, native=native, unadopted=unadopted)
     # Plain words beside a refused sole request (nothing retained) are a draft, as beside an unadopted call.
@@ -1462,25 +1532,24 @@ def _forced_final_answer(
     # A reply that still asks for a tool is a preamble on every rail, replace
     # control or not; other incompleteness may still be resolved by a replace.
     preamble = incomplete and (bool(response_meta.get("tool_call_count")) or current is not None or not replaced)
-    if stop_now:  # kept on the row, never sent: this answer, unless a preamble or stale selection answers nothing
-        if (extracted or silent) and not preamble and not (retained and current is None):
-            carry_forced_selection(tools_ctx, request, _publish_model_forced_candidate(
-                ctx, llm_trace, extracted, reason_code, degraded_reason=control_degraded))
-        from ouroboros.loop_round_limits import _handle_direct_turn_hard_stop
-        return _handle_direct_turn_hard_stop(ctx)
-    if retained and current is None:
+    stale_selection = retained and current is None
+    usable = (extracted or silent) and not preamble  # a late Reply stales the retained answer, never words keyed to it
+    keep_reply = usable and not stale_selection
+    if (usable and not stop_now and isinstance(request, dict) and ctx.tools is not None
+            and getattr(tools_ctx, "_forced_work_replies_pending", None)):
+        commit_forced_work_replies(ctx.tools, llm_trace)
+    elif tools_ctx is not None:
+        tools_ctx._forced_work_replies_pending = None
+    if not stop_now and stale_selection:
         return _loop()._forced_fallback_result(
             ctx, llm_trace, extracted, reason_code,
-            source="model_control_retained", candidate_reason=control_degraded,
-            provider_terminal=provider_terminal,
-        )
-    if preamble:
+            source="model_control_retained", candidate_reason=control_degraded, provider_terminal=provider_terminal)
+    if not stop_now and preamble:
         return _loop()._forced_fallback_result(
             ctx, llm_trace, extracted or fallback_text, reason_code,
-            source="forced_model_incomplete", candidate_reason=control_degraded,
-            provider_terminal=provider_terminal, host_words=None if extracted else fallback_host_words,
-        )
-    if extracted or silent:
+            source="forced_model_incomplete", candidate_reason=control_degraded, fresh=bool(extracted),
+            provider_terminal=provider_terminal, host_words=None if extracted else fallback_host_words)
+    if keep_reply and not stop_now:
         ctx.accumulated_usage["_best_effort_extracted"] = True
         plan_suffix = (
             _loop()._plan_gate_disclosure(tools_ctx, llm_trace, forced_reason=reason_code)
@@ -1491,43 +1560,41 @@ def _forced_final_answer(
         set_terminal_host_notice(ctx.accumulated_usage, plan_suffix, _loop()._forced_orphan_note(ctx), (
             f"The provider cut this reply at its output limit ({cut}) after its completion request; anything "
             "the model meant to add after that request is not here.") if cut else "")
-        full_text = extracted
         ctx.accumulated_usage["terminal_origin"] = TERMINAL_ORIGIN_MODEL_FINAL
         if isinstance(getattr(tools_ctx, "_presence_forced_pending", None), dict):
             tools_ctx._presence_forced_declaration = tools_ctx._presence_forced_pending
+    if keep_reply:
+        # Stop can keep the same validated choice on the row, but does not send it.
         candidate = _publish_model_forced_candidate(
-            ctx, llm_trace, full_text, reason_code,
-            degraded_reason=control_degraded,
-        )
+            ctx, llm_trace, extracted, reason_code, degraded_reason=control_degraded)
         carry_forced_selection(tools_ctx, request, candidate)
-        if control_degraded and candidate is not None:
+        if candidate is not None and (author := response_meta.get("author_model")) and (
+                request or not (retained or incomplete or control_degraded)):
+            from ouroboros.loop_model_call import observe_authoring_response
+            observe_authoring_response(tools_ctx, author, forced=True)
+            accept_handover_selection(tools_ctx, llm_trace, request or {}, forced_model=author)
+            publish_start_outcome(None if stop_now else response_meta.get("start_answer"))  # this call's reply, accepted
+    if stop_now:
+        from ouroboros.loop_round_limits import _handle_direct_turn_hard_stop
+        return _handle_direct_turn_hard_stop(ctx)
+    if keep_reply:
+        if control_degraded and request is None and candidate is not None:
             llm_trace.setdefault("reasoning_notes", []).append(
-                "Forced finalization received an invalid delivery-control object; "
-                "preserved the retained complete answer."
-            )
-        _loop()._record_forced_finalization(
-            ctx,
-            llm_trace,
-            reason_code=reason_code,
-            source="model",
-            candidate=candidate,
-        )
+                "Forced finalization received an invalid delivery-control object; preserved the retained complete answer.")
+        _loop()._record_forced_finalization(ctx, llm_trace, reason_code=reason_code, source="model", candidate=candidate)
         if isinstance(request, dict):  # this accepting exit publishes the author's sentence and comparison
             if request.get("wake_summary"):
                 ctx.accumulated_usage["wake_summary"] = request["wake_summary"]
                 if request.get("fold_read") is True:
                     ctx.accumulated_usage["fold_read"] = True
+            # The confirmed reply target rides the forced terminal exactly as the ordinary one
+            # (loop_delivery's _completion_selected transfer): a deadline/budget wrap-up that
+            # accepted finish_task(about_work=…) must not lose the addressee of its answer.
+            if request.get("about_work_task_id"):
+                ctx.accumulated_usage["about_work_task_id"] = request["about_work_task_id"]
             from ouroboros.swarm_receipt import retain_comparison
             retain_comparison(tools_ctx)
-        return (
-            candidate.full_text if candidate is not None else full_text,
-            ctx.accumulated_usage,
-            llm_trace,
-        )
+        return candidate.full_text if candidate is not None else extracted, ctx.accumulated_usage, llm_trace
     return _loop()._forced_fallback_result(
-        ctx,
-        llm_trace,
-        fallback_text,
-        reason_code,
-        provider_terminal=provider_terminal, host_words=fallback_host_words,
-    )
+        ctx, llm_trace, fallback_text, reason_code, provider_terminal=provider_terminal, host_words=fallback_host_words,
+        provider_notice=CODEX_CONTENT_POLICY_DISPLAY if failure_kind == CODEX_CONTENT_POLICY_DENIED else "")

@@ -1,19 +1,20 @@
-import { formatUsd, number } from './storage_format.js';
-import { apiFetch } from './api_client.js';
+import { formatLimitUsd, formatUsd, number } from './storage_format.js';
+import { apiFetch, withinRequestLifetime } from './api_client.js';
 import { escapeHtmlAttr } from './ui_primitives.js';
-import { bindSettingRows, readSettings, settingsRow } from './settings_controls.js';
+import { bindSettingRows, paintWithRow, readSettings, settingsRow, settingsSnapshot } from './settings_controls.js';
 import { rowsOf } from './settings_rows.js';
 import { statusMarkHtml } from './status_mark.js';
 import { API_PROVIDER_LABELS, harnessPresentation } from './harness_presentation.js';
 import { readConsciousness, readConsciousnessFromState } from './consciousness_api.js';
-import { allowanceHold, allowanceText } from './consciousness_words.js';
+import { allowanceHold, allowanceText, heldWake, modelRouteWords, wakeResumeRoomWords } from './consciousness_words.js';
 import { openTaskReference, taskReferenceHtml } from './task_reference.js';
 import { mountCostPeriod } from './cost_period.js';
-import { READ_OK, accountRows, facetReadState } from './claudexor_status_store.js';
+import { mountCostProjectDays } from './cost_project_days.js';
+import { mountCostsWidgets } from './costs_widgets.js';
+import { READ_OK, STATUS_READ_LIFETIME_MS, accountRows, facetReadState } from './claudexor_status_store.js';
 import { humanizeResetAt, quotaSummary } from './harness_accounts.js';
-import { controlIcon } from './page_icons.js';
-import { fmt, translateString } from './i18n.js';
-import { parseModelSource } from './route_editor_primitives.js';
+import { controlIcon, fluentIcon } from './page_icons.js';
+import { spendGapsWords } from './route_editor_primitives.js';
 
 // The limits card is rows of settings_rows.js (their home is this tab), drawn and written by settings_controls.js: each
 // saves itself and says what happened. The consciousness allowance has its one editor here (owner, 10 Nov 2026: moved
@@ -55,6 +56,12 @@ function optionalFiniteNumber(value) {
     const number = Number(value);
     return Number.isFinite(number) ? number : null;
 }
+
+/** A limit card's "… left" line in the limit's money (`formatLimitUsd`), its first letter raised. */
+const leftLine = (remaining, limit) => {
+    const money = formatLimitUsd(remaining, limit, 'left');
+    return `${money.charAt(0).toUpperCase()}${money.slice(1)} left`;
+};
 
 /** One breakdown cell in the task card's words: `Cost pending` while a call of it is still open and nothing is
  *  priced, `Cost not priced` once its calls settled without a price (subscription work among them: no price will
@@ -112,10 +119,13 @@ export function costDashboardPresentation(data) {
     const openCause = openRows !== null && openRows > 0 ? ` (${number(Math.trunc(openRows))} open)` : '';
     return {
         state: 'available',
-        figure: limit > 0 ? `${formatUsd(known)} of ${formatUsd(limit)}` : formatUsd(known),
-        left: reached ? 'Limit reached: new paid work is refused' : limit > 0 ? `${formatUsd(remaining)} left` : 'No limit set',
-        // The producer's words for the unresolved upper bound (cost_projection.uncounted_money_text): a worst case.
-        open: unresolved > 0 ? `up to ${formatUsd(unresolved)} for calls without a known price` : '',
+        // The card says the spend of its limit in the limit's money, what is left, and in one
+        // quiet line what the number leaves out, in the words of the limits card's own line ("Not counted: …").
+        spent: formatLimitUsd(known, limit),
+        of: limit > 0 ? `of ${formatLimitUsd(limit, limit, 'limit')}` : '',
+        left: reached ? 'Limit reached: new paid work is refused' : limit > 0 ? leftLine(remaining, limit) : 'No limit set',
+        // The unresolved upper bound (cost_projection.uncounted_money_text): a worst case, not spending.
+        open: unresolved > 0 ? `Not counted: up to ${formatLimitUsd(unresolved, limit)} in calls without a known price` : '',
         reached,
         share: limit > 0 ? Math.min(100, Math.max(0, (known / limit) * 100)) : null,
         facts: [
@@ -144,23 +154,29 @@ export function roomTimeText(iso, { now = Date.now(), timeZone } = {}) {
 }
 
 const NEW_STARTS = 'new wake-ups, replies in places and its own tasks';
+const STOP_NOW = 'Stop now on its card ends it and frees the clock for its next check.';
+
+function resumeWords(snapshot) {
+    const room = wakeResumeRoomWords(snapshot);
+    return room ? `${room}; raising the limit alone resumes nothing.`
+        : 'No spending estimate is available for Resume. Raising the limit alone resumes nothing.';
+}
 
 /** The consciousness allowance under its field, from the consciousness snapshot (consciousness_api.js): the spend line
- *  is the clock's own window (`allowanceText`, the Shade's and the Dashboard's words), never a sum of the tables;
- *  `detail` what it leaves out (pending calls, calls without a price); `lines` at most three: the window (its limit
- *  reached, with a conditional time when room returns), a held wake (its proven cause, with its card's door) and the
+ *  is the clock's own window (`allowanceText`, the Shade's and the Dashboard's words), never a sum of the tables, and
+ *  says what it leaves out; `lines` at most three: the window (its limit reached, with a conditional time when room
+ *  returns), a held wake (its proven cause, with its card's door) and the
  *  model its wake-ups think with when the host could read it, each its fact (`text`, in the line's tone) and what
  *  follows from it (`note`, quieter). Off, a $0 limit and an unreadable ledger say so instead. No time is guessed: a
  *  withheld or stale forecast says so. */
 export function allowancePresentation(snapshot, { now = Date.now(), timeZone } = {}) {
-    if (!snapshot) return { spend: 'What it spent in the last 24 hours could not be read.', detail: '', lines: [] };
+    const meter = allowanceMeter(snapshot);
+    if (!snapshot) return { spend: 'What it spent in the last 24 hours could not be read.', lines: [], meter };
     const spend = allowanceText(snapshot) || 'What it spent in the last 24 hours is unknown.';
-    const detail = [snapshot.allowanceOpenRows > 0 ? 'pending' : '',
-        snapshot.unknownUnmetered > 0 ? `${number(snapshot.unknownUnmetered)} without a price` : ''].filter(Boolean).join(' · ');
     const lines = [];
     if (snapshot.enabled === false) {
         lines.push({ text: 'Consciousness is off: it starts nothing that counts here until it is started again.', tone: 'muted' });
-        return { spend, detail, lines };
+        return { spend, lines, meter };
     }
     const exhausted = snapshot.allowanceStatus ? snapshot.allowanceStatus === 'exhausted' : snapshot.status === 'allowance_exhausted';
     if (snapshot.dailyUsd === 0) {
@@ -174,25 +190,58 @@ export function allowancePresentation(snapshot, { now = Date.now(), timeZone } =
     }
     const wake = snapshot.liveWakeTaskId;
     if (allowanceHold(snapshot)) {
+        // Its ceiling is where the wake stopped, which an earlier Resume may have moved; the room estimate's absence
+        // (an older host, or a pause still settling) does not make it what the wake had left when it started.
         const facts = [snapshot.holdCeilingUsd !== null ? formatUsd(snapshot.holdCeilingUsd) : '',
             snapshot.holdCause === 'allowance_and_cap' ? 'the per-task cap too' : ''].filter(Boolean);
-        lines.push({ wake, tone: 'warn', text: `The consciousness wake-up is paused at the allowance it had left when it started`
-            + `${facts.length ? ` (${facts.join(', ')})` : ''}.`,
-        note: 'Resume keeps that limit, so it pauses again while its known spend is at it; room returning or a higher '
-            + 'limit does not raise it. Stop now on its card ends it and frees the clock for its next check.' });
+        lines.push({ wake, tone: 'warn', text: `The consciousness wake-up is paused at its allowance${facts.length ? ` (${facts.join(', ')})` : ''}.`,
+            note: `${resumeWords(snapshot)} ${STOP_NOW}` });
     } else if (snapshot.liveWakeHeld && snapshot.holdCause === 'per_task_cap') {
         lines.push({ wake, tone: 'muted', text: 'The consciousness wake-up is paused at the per-task cost cap it started with; its card shows why.' });
     } else if (snapshot.liveWakeHeld && snapshot.holdCause === 'launch_ceiling') {
         lines.push({ wake, tone: 'muted', text: 'The consciousness wake-up is paused at the spending limit it started with; its card shows why.' });
+    } else if (snapshot.liveWakeHeld && snapshot.holdCause === 'per_task_fence') {
+        lines.push({ wake, tone: 'muted', text: 'The consciousness wake-up is paused at a spending limit of its own work; its card shows which.' });
     } else if (snapshot.liveWakeHeld && snapshot.holdCause === 'owner') {
         lines.push({ wake, tone: 'muted', text: 'The consciousness wake-up is on an explicit pause; its card shows who paused it and how to continue.' });
     }
-    const route = snapshot.modelRoute;
-    if (route) {  // the words of the Consciousness tab's row and the Models page: "Main model", "Local model"
-        const name = route.local ? 'Local model' : parseModelSource(route.value).model || route.value;
-        lines.push({ tone: 'muted', text: `Thinks with ${name}${route.layer === 'main' ? ' (Main model)' : ''}.` });
+    const model = modelRouteWords(snapshot.modelRoute);  // the words of the Consciousness tab's Model row
+    if (model) lines.push({ tone: 'muted', text: `Model: ${model}.` });
+    return { spend, lines, meter };
+}
+
+/** The Total budget card's line about its own wake held by that budget (its proven cause, consciousness_hold.hold_cause),
+ *  with its card's door, or null: raising the budget alone does not resume a paused wake, so the line says what does.
+ *  One neutral sentence, true whatever the budget holds now: the meter above it says what is left, and whether Resume
+ *  can continue it is said by the block and Main's card, from one state body. Read-only: Resume and Stop now stay on
+ *  its card and its block (consciousness_held_wake.js). */
+export function totalBudgetHoldLine(snapshot) {
+    const wake = snapshot ? heldWake(snapshot) : '';
+    return wake && snapshot.holdCause === 'total_budget' ? { wake, tone: 'warn',
+        text: 'The consciousness wake-up stopped when the total budget was spent.',
+        note: 'Raising Total budget alone does not resume it; Resume or Stop now on its card.' } : null;
+}
+
+/** The consciousness limit as a meter: its spend of the 24-hour limit in the limit's money, the share, what is left,
+ *  and what the number leaves out. Empty where the snapshot does not say; the sentence of allowancePresentation then says why. */
+export function allowanceMeter(snapshot) {
+    const spent = snapshot?.spentUsd;
+    const limit = snapshot?.dailyUsd;
+    if (spent === null || spent === undefined || limit === null || limit === undefined) {
+        return { spent: '', of: '', share: null, left: '', reached: false, note: '' };
     }
-    return { spend, detail, lines };
+    const exhausted = snapshot.allowanceStatus ? snapshot.allowanceStatus === 'exhausted' : snapshot.status === 'allowance_exhausted';
+    const reached = limit > 0 && (exhausted || spent >= limit);
+    const out = [snapshot.unknownUnmetered > 0 ? `${number(snapshot.unknownUnmetered)} calls without a known price` : '',
+        snapshot.allowanceOpenRows > 0 ? 'calls in progress' : ''].filter(Boolean).join(' and ');
+    return {
+        spent: formatLimitUsd(spent, limit),
+        of: `of ${formatLimitUsd(limit, limit, 'limit')}`,
+        share: limit > 0 ? Math.min(100, Math.max(0, (spent / limit) * 100)) : null,
+        left: limit === 0 ? 'May not spend' : reached ? 'Limit reached' : leftLine(Math.max(0, limit - spent), limit),
+        reached,
+        note: out ? `Not counted: ${out}` : '',
+    };
 }
 
 // What the allowance counts, in this card's own note: the shared note of the setup contract speaks of the total budget
@@ -201,8 +250,8 @@ const ALLOWANCE_NOTE = 'Known spend of its wake-ups, its replies in places and t
     + 'confirmed and estimated prices count, calls without a price add nothing to it, and calls still open may add more. '
     + `When it is reached, ${NEW_STARTS} wait until older spending leaves the 24 hours. A wake-up may spend at most `
     + 'what was left of this limit when it started (and no more than the per-task cap); there it pauses. A higher limit '
-    + 'does not raise what it was given and Resume keeps it, so a wake-up whose known spend is still at it pauses again. '
-    + 'Stop now on its card ends it, and the clock\'s next check starts a new wake-up if there is room. At $0 '
+    + 'alone neither raises what it was given nor resumes it; what Resume on its card would do is said beside the paused '
+    + 'wake-up. Stop now on its card ends it, and the clock\'s next check starts a new wake-up if there is room. At $0 '
     + 'consciousness may not spend.';
 
 /** The Subscriptions block's doors, from the passive quota read (`GET /api/claudexor/status?view=quota`: the roster and
@@ -253,35 +302,50 @@ const tableCardHtml = ([id, title, column, , note]) => `<section class="ui-card 
         <button type="button" class="btn btn-ghost btn-sm ui-list-more" data-costs-more hidden></button>
     </section>`;
 
-export function initCosts({ state, mount, openDashboardTab = null, openSettings = null }) {
+export function initCosts({ state, mount, openDashboardTab = null, openSettings = null, ws = null }) {
     // The tab's one root and scroller (style.css "The Dashboard tab body"): the known spend of the limit leads, the
     // budget it is set against follows as the tab's action row, then where the money went.
     const page = document.createElement('div');
     page.id = 'page-costs';
     page.className = 'dashboard-body scroll-fade-y';  // the page binds every .scroll-fade-y scroller once (app.js)
     page.innerHTML = `
-        <section class="ui-card" aria-label="Known spend">
-            <div class="dashboard-hero">
-                <p class="dashboard-hero-kicker">Known spend</p>
-                <p class="dashboard-hero-figure" id="cost-known-limit">Loading…</p>
-                <div class="costs-spend-bar" id="cost-spend-bar" hidden><i></i></div>
-                <p class="dashboard-hero-meta ui-status" id="cost-left"></p>
-                <div class="dashboard-hero-actions"><button type="button" class="btn btn-default btn-sm" id="btn-refresh-costs">Refresh</button></div>
+        <div class="costs-meters">
+        <section class="ui-card costs-meter" aria-labelledby="costs-meter-total">
+            <div class="costs-meter-head">
+                <h3 class="costs-meter-title" id="costs-meter-total">Total budget</h3>
+                <button type="button" class="costs-meter-action" id="btn-refresh-costs" aria-label="Refresh" title="Refresh">${fluentIcon('arrow-clockwise', 18, 'regular')}</button>
             </div>
+            <div class="costs-meter-line">
+                <p class="costs-meter-figure" id="cost-known-limit"><b id="cost-spent">Loading…</b><span id="cost-of"></span></p>
+                <p class="costs-meter-left ui-status" id="cost-left"></p>
+            </div>
+            <div class="costs-spend-bar" id="cost-spend-bar" hidden><i></i></div>
+            <p class="costs-meter-note" id="cost-open" hidden></p>
             <details class="ui-disclosure costs-details" id="cost-details" hidden>
                 <summary>Details</summary>
                 <dl class="dashboard-facts" id="cost-facts"></dl>
                 <p class="costs-copy">The unresolved upper bound is calls in flight, or ended without a price, at their reserved ceiling: a worst case, not spending.</p>
             </details>
+            <div class="costs-allowance-state" id="cost-total-state" aria-live="polite"></div>
         </section>
+        <section class="ui-card costs-meter" aria-labelledby="costs-meter-consciousness">
+            <div class="costs-meter-head">
+                <h3 class="costs-meter-title" id="costs-meter-consciousness">Consciousness, last 24 hours</h3>
+                <button type="button" class="costs-meter-action" data-costs-consciousness aria-label="Open Consciousness" title="Open Consciousness">${controlIcon('chevron', 18)}</button>
+            </div>
+            <div class="costs-meter-line">
+                <p class="costs-meter-figure"><b id="costs-allowance-spent">Reading…</b><span id="costs-allowance-of"></span></p>
+                <p class="costs-meter-left ui-status" id="costs-allowance-left"></p>
+            </div>
+            <div class="costs-spend-bar" id="costs-allowance-bar" hidden><i></i></div>
+            <p class="costs-meter-note" id="costs-allowance-spend" hidden></p>
+            <div class="costs-allowance-state" id="costs-allowance-state" aria-live="polite"></div>
+        </section>
+        </div>
         <section class="ui-card costs-budget" aria-labelledby="costs-budget-title">
             <h3 class="dashboard-card-title" id="costs-budget-title">Budget limits</h3>
             <div class="costs-limits dashboard-settings">${limitRows(false)}</div>
             <p class="ui-field-help costs-gaps" id="costs-gaps" hidden></p>
-            <div class="costs-allowance">
-                <p class="ui-field-help costs-allowance-spend" id="costs-allowance-spend">Reading…</p>
-            </div>
-            <div class="costs-allowance-state" id="costs-allowance-state" aria-live="polite"></div>
             <details class="ui-disclosure">
                 <summary>How the total and per-task limits count</summary>
                 <p class="costs-copy" id="costs-budget-help" role="note">${BUDGET_NOTE_FALLBACK}</p>
@@ -300,20 +364,37 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
             <p class="dashboard-settings-lead">Quotas of your accounts. They are not dollars, and no limit above counts them.</p>
             <div data-costs-subscriptions><p class="dashboard-settings-lead">Reading…</p></div>
         </section>
+        <div class="costs-widgets" data-costs-widgets></div>
+        <div id="costs-rooms"></div>
         <div id="costs-period"></div>
         <div class="costs-tables">${TABLES.map(tableCardHtml).join('')}</div>
     `;
     mount.appendChild(page);
     const periodCard = mountCostPeriod(page.querySelector('#costs-period'));  // its own read: the period governs that card alone
+    const roomsCard = mountCostProjectDays(page.querySelector('#costs-rooms'));  // its own read: one room, day by day
+    // The widgets their authors place on Costs (the Quotas widget's bars, history and pace), each the board's own frame.
+    const placed = mountCostsWidgets(page.querySelector('[data-costs-widgets]'), { ws });
     const budgetCard = page.querySelector('.costs-budget');
     // The rows are drawn once and never redrawn: a refresh of the tab repaints the spend, the tables and the allowance's
     // facts around them, and `limits.paint()` only writes a fresh value into a field the owner is not in.
     const limits = bindSettingRows(budgetCard);
     const expanded = new Set();
     let lastBreakdown = null;
-    let allowanceRead = 0;
     let allowanceExpiry = null;
-    let subscriptionsRead = 0;
+    // The sheets decide whether the page is drawn: one column's list holds it undrawn, also while its arrow keys select the
+    // row, until a press opens the page. Every read of the page starts here, at its ingress, and only while it is drawn.
+    const pageDrawn = () => page.getClientRects().length > 0;
+    // What the page has out, one read of each kind. A newer read of its kind and the page's leaving end it: its transport is
+    // aborted and its answer dropped.
+    const reads = new Map();
+    function startRead(kind) {
+        if (!pageDrawn()) return null;
+        reads.get(kind)?.abort();
+        const control = new AbortController();
+        reads.set(kind, control);
+        return { signal: control.signal, current: () => reads.get(kind) === control,
+            end() { if (reads.get(kind) === control) reads.delete(kind); } };
+    }
 
     function renderBreakdownTable(tableId, data, emptyLabel = 'No data') {
         const table = page.querySelector('#' + tableId);
@@ -361,9 +442,12 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         const facts = page.querySelector('#cost-facts');
         const left = page.querySelector('#cost-left');
         const available = view.state === 'available';
-        page.querySelector('#cost-known-limit').textContent = available ? view.figure
-            : view.state === 'loading' ? 'Loading…' : 'Unavailable';
-        left.textContent = available ? [view.left, view.open].filter(Boolean).join(' · ') : '';
+        const open = page.querySelector('#cost-open');
+        page.querySelector('#cost-spent').textContent = available ? view.spent : view.state === 'loading' ? 'Loading…' : 'Unavailable';
+        page.querySelector('#cost-of').textContent = available ? view.of : '';
+        left.textContent = available ? view.left : '';
+        open.textContent = available ? view.open : '';
+        open.hidden = !(available && view.open);
         if (available && view.reached) left.dataset.tone = 'warn'; else delete left.dataset.tone;
         bar.hidden = !available || view.share === null;
         bar.dataset.reached = available && view.reached ? '1' : '0';
@@ -379,93 +463,150 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         clearTimeout(allowanceExpiry);
         const wait = Date.parse(String(snapshot?.allowanceRoomAfter || '')) - Date.now();
         if (wait > 0 && wait < 2 ** 31 - 1000) {
-            allowanceExpiry = setTimeout(() => { if (page.isConnected !== false) loadAllowance(); }, wait + 1000);
+            allowanceExpiry = setTimeout(loadAllowance, wait + 1000);
             allowanceExpiry?.unref?.();  // a test runner's clock is never kept alive by it
         }
         const view = allowancePresentation(snapshot);
-        const door = '<button type="button" class="consciousness-inline-link ui-hit-area" data-costs-consciousness>Consciousness ›</button>';
-        // Each separator keeps to the word before it (a no-break space), so a wrapped line never starts with one.
-        page.querySelector('#costs-allowance-spend').innerHTML = `${escapeHtmlAttr(view.spend)}`
-            + `${view.detail ? `\u00a0· <span class="cost-cell-note">${escapeHtmlAttr(view.detail)}</span>` : ''}\u00a0· ${door}`;
-        page.querySelector('#costs-allowance-state').innerHTML = view.lines.map((line) => `<p class="ui-status costs-allowance-line" `
-            + `data-tone="${line.tone}">${escapeHtmlAttr(line.text)}`
+        const meter = view.meter;
+        // The meter card of the 24 hours: the figure, its bar, what is left, what it leaves out.
+        page.querySelector('#costs-allowance-spent').textContent = meter.spent || 'Unknown';
+        page.querySelector('#costs-allowance-of').textContent = meter.of;
+        const bar = page.querySelector('#costs-allowance-bar');
+        bar.hidden = meter.share === null;
+        bar.dataset.reached = meter.reached ? '1' : '0';
+        bar.setAttribute('style', `--spend-share: ${meter.share !== null ? meter.share.toFixed(1) : 0}%`);
+        const left = page.querySelector('#costs-allowance-left');
+        left.textContent = meter.left;
+        if (meter.reached) left.dataset.tone = 'warn'; else delete left.dataset.tone;
+        const note = page.querySelector('#costs-allowance-spend');
+        note.textContent = meter.spent ? meter.note : view.spend;  // unreadable or unknown: the sentence that says so
+        note.hidden = !note.textContent;
+        const lineHtml = (line) => `<p class="ui-status costs-allowance-line" data-tone="${line.tone}">${escapeHtmlAttr(line.text)}`
             + `${line.note ? ` <span class="costs-allowance-note">${escapeHtmlAttr(line.note)}</span>` : ''}`
-            + `${line.wake ? ` ${taskReferenceHtml(line.wake)}` : ''}</p>`).join('');
+            + `${line.wake ? ` ${taskReferenceHtml(line.wake)}` : ''}</p>`;
+        page.querySelector('#costs-allowance-state').innerHTML = view.lines.map(lineHtml).join('');
+        // Its own wake held by the total budget is said under that budget's card, from this same snapshot. Its words are
+        // one sentence, so the same wake said again keeps the line and its door (a reader's focus stays on it).
+        const total = totalBudgetHoldLine(snapshot);
+        const totalState = page.querySelector('#cost-total-state');
+        const said = totalState.querySelector('[data-open-task]')?.getAttribute('data-open-task') || '';
+        if ((total?.wake || '') !== said) totalState.innerHTML = total ? lineHtml(total) : '';
     }
 
     async function loadAllowance() {
-        const read = ++allowanceRead;
+        const read = startRead('allowance');
+        if (!read) return;
         let snapshot = null;
-        try { snapshot = await readConsciousness(); } catch {
-            try { snapshot = await readConsciousnessFromState(); } catch { snapshot = null; }
+        try { snapshot = await readConsciousness({ signal: read.signal }); } catch {
+            try { snapshot = await readConsciousnessFromState({ signal: read.signal }); } catch { snapshot = null; }
         }
-        if (read === allowanceRead) renderAllowance(snapshot);
+        if (read.current()) renderAllowance(snapshot);
+        read.end();
     }
 
     async function loadCosts() {
-        renderLead({ state: 'loading' });
+        const read = startRead('totals');
+        if (!read) return;
+        if (!lastBreakdown) renderLead({ state: 'loading' });
         try {
-            const resp = await apiFetch('/api/cost-breakdown');
+            const resp = await apiFetch('/api/cost-breakdown', { signal: read.signal });
             const d = await resp.json();
             const presentation = costDashboardPresentation(d);
             if (!resp.ok || presentation.state !== 'available') throw new Error('accounting unavailable');
+            if (!read.current()) return;  // a later read or the page's leaving owns the card
             lastBreakdown = d;
             renderLead(presentation);
             renderTables(d);
         } catch {
+            if (!read.current()) return;
             lastBreakdown = null;
             renderLead({ state: 'unavailable' });
             renderTables(null, 'Unavailable');
-        }
+        } finally { read.end(); }
     }
 
-    // Read when the tab is shown and on Refresh, never on a save elsewhere: no answer of it changes with a setting.
+    // Read on show and Refresh, never on a settings save. A read and its body expire together. Refresh or leaving
+    // Costs cancels quietly; an expiry of the current read is a read failure, never an engine that stopped.
     async function loadSubscriptions() {
-        const read = ++subscriptionsRead;
+        const read = startRead('subscriptions');
+        if (!read) return;
         let payload = null;
         let transportError = '';
         try {
-            const resp = await apiFetch('/api/claudexor/status?view=quota', { cache: 'no-store' });
-            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-            payload = await resp.json();
+            payload = await withinRequestLifetime(async (signal) => {
+                const resp = await apiFetch('/api/claudexor/status?view=quota', { cache: 'no-store', signal });
+                if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+                return resp.json();
+            }, { signal: read.signal, lifetimeMs: STATUS_READ_LIFETIME_MS });
         } catch (error) { transportError = String(error?.message || error || 'unreachable'); }
-        if (read !== subscriptionsRead) return;
-        page.querySelector('[data-costs-subscriptions]').innerHTML = subscriptionDoors(payload, { transportError }).map(subscriptionDoorHtml).join('');
+        if (!read.current()) return;
+        read.end();
+        const host = page.querySelector('[data-costs-subscriptions]');
+        const focused = host.contains(document.activeElement) ? document.activeElement : null;
+        const kept = new Map([...host.children].map((row) => [row.dataset.costsAccount, row]));
+        const desired = document.createElement('div');
+        desired.innerHTML = subscriptionDoors(payload, { transportError }).map(subscriptionDoorHtml).join('');
+        for (const [index, next] of [...desired.children].entries()) {
+            const row = kept.get(next.dataset.costsAccount) || next;
+            kept.delete(next.dataset.costsAccount);
+            if (row !== next && row.innerHTML !== next.innerHTML) row.replaceChildren(...next.children);
+            if (host.children[index] !== row) host.insertBefore(row, host.children[index] || null);
+        }
+        for (const row of kept.values()) row.remove();
+        if (focused) (host.contains(focused) ? focused : host.querySelector('[data-costs-account="accounts"]'))?.focus({ preventScroll: true });
     }
 
-    // What the limits cannot count, one line under them (pricing.known_spend_gaps). The words are composed here,
-    // so the overlay leaves them alone and a language change says them again.
-    let spendGaps = [];
+    // What the limits cannot count, one line under them (pricing.spend_coverage), and the note of how the limits count are
+    // words of the settings document the rows hold (`settingsSnapshot`: the newest accepted read or a landed write), painted
+    // whenever the rows are (`paintWithRow`, which must not throw), never from a read of this page's own that another
+    // overtook: rows and notes cannot stand on two documents, and nothing is asked for them. The gap words are composed
+    // (spendGapsWords), so the overlay leaves them alone and a language change says them again; the note is plain text the
+    // overlay translates, written when it changes.
+    let paintedNote = '';
     function paintGaps() {
         const line = page.querySelector('#costs-gaps');
         if (!line) return;
-        line.textContent = spendGaps.length ? fmt('Not counted: {roles} (price unknown).',
-            { roles: spendGaps.map((name) => translateString(name)).join(', ') }) : '';
-        line.hidden = !spendGaps.length;
-        if (spendGaps.length) line.dataset.i18nFmt = 'spend gaps'; else delete line.dataset.i18nFmt;
+        const settings = settingsSnapshot();
+        const gaps = Array.isArray(settings?._meta?.known_spend_gaps) ? settings._meta.known_spend_gaps.map(String) : [];
+        const partly = Array.isArray(settings?._meta?.partly_counted_spend) ? settings._meta.partly_counted_spend : [];
+        line.textContent = spendGapsWords(gaps, partly);
+        line.hidden = !line.textContent;
+        if (line.textContent) line.dataset.i18nFmt = 'spend gaps'; else delete line.dataset.i18nFmt;
     }
+    function paintLimitNotes() {
+        paintGaps();
+        const settings = settingsSnapshot();
+        const fields = settings?._meta?.setup_contract?.budgetFields;
+        const note = (Array.isArray(fields) ? fields : []).map((field) => String(field?.note || '').trim()).find(Boolean) || '';
+        const noteEl = page.querySelector('#costs-budget-help');
+        if (noteEl && note && note !== paintedNote) { noteEl.textContent = note; paintedNote = note; }
+    }
+    // The budget limits' own row is where the notes stand (LIMIT_NOTES): they follow it.
+    const offNotes = paintWithRow('TOTAL_BUDGET', paintLimitNotes);
+    paintLimitNotes();  // a document another page read before this one was drawn
 
     async function loadLimits() {
+        const read = startRead('limits');
+        if (!read) return;
         try {
-            const settings = await readSettings();
-            const fields = settings?._meta?.setup_contract?.budgetFields || [];
-            const note = fields.map((field) => String(field.note || '').trim()).find(Boolean) || '';
-            const noteEl = page.querySelector('#costs-budget-help');
-            if (noteEl && note) noteEl.textContent = note;
-            spendGaps = Array.isArray(settings?._meta?.known_spend_gaps) ? settings._meta.known_spend_gaps.map(String) : [];
-            paintGaps();
+            await readSettings({ signal: read.signal });  // an accepted read paints the rows and the notes; an ended or overtaken read rejects
         } catch { /* the rows keep the last values they read */ }
-        limits.paint();
+        if (read.current()) limits.paint();
+        read.end();
     }
 
-    page.querySelector('#btn-refresh-costs').addEventListener('click', () => { loadCosts(); loadAllowance(); loadSubscriptions(); periodCard.reload(); });
+    // The period card reads through the same gate; `ifIdle` leaves a read it has out alone.
+    const loadPeriod = (options) => { if (pageDrawn()) { periodCard.reload(options); roomsCard.reload(options); } };
+    page.querySelector('#btn-refresh-costs').addEventListener('click', () => {
+        loadCosts(); loadAllowance(); loadSubscriptions(); loadPeriod(); if (pageDrawn()) placed.refresh();
+    });
     // Each door opens its Settings page, which leads back here.
     page.querySelector('.costs-subscriptions').addEventListener('click', (event) => {
         const path = event.target.closest?.('[data-costs-account]')?.dataset.costsAccount;
-        if (path !== undefined) void openSettings?.(path, { back: { label: 'Costs', go: () => openDashboardTab?.('costs') } });
+        if (path !== undefined) void openSettings?.(path);
     });
     // The allowance's doors: a held wake's card in Main, and the Consciousness tab.
-    budgetCard.addEventListener('click', (event) => {
+    page.querySelector('.costs-meters').addEventListener('click', (event) => {
         if (openTaskReference(event)) return;
         if (event.target.closest?.('[data-costs-consciousness]')) void openDashboardTab?.('consciousness');
     });
@@ -484,18 +625,62 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         loadAllowance();
     }
 
-    // A result the owner saw ends when the tab or the Dashboard is left.
-    window.addEventListener('ouro:dashboard-subtab-shown', (event) => {
-        if (event.detail?.tab !== 'costs') limits.leave();
-        else if (state.activePage === 'dashboard') { refreshCostsPanel(); loadSubscriptions(); periodCard.reload(); }  // the period is read when the tab is looked at
+    // A return to the Dashboard is told twice in one transition (commitPage: its page, then the tab its `enter` restores, as
+    // a deep link or "Back to Dashboard › Costs" does): the second tells the visit that began with the first nothing new,
+    // and only until that transition ends.
+    let returned = false;
+    // A result the owner saw ends when the tab or the Dashboard is left, or when its page is hidden under the Dashboard's
+    // list (one column's Back): what the page has out ends, quietly, and what it painted stays.
+    const leaveCosts = () => {
+        limits.leave();
+        const out = [...reads.values()];
+        reads.clear();
+        out.forEach((control) => control.abort());
+        periodCard.leave();
+        roomsCard.leave();
+        placed.leave();
+        returned = false;
+    };
+    // A showing: the page is drawn anew (opened, its tab chosen, the window widened, the Dashboard returned to), so it reads
+    // each of its facts, none of which is out already. What the last showing painted stays until the new answers come. The
+    // period is read when the tab is looked at.
+    function showing(byPage = false) {
+        if (!byPage && returned) { returned = false; return; }
+        returned = byPage && pageDrawn();
+        if (returned) queueMicrotask(() => { returned = false; });
+        for (const [kind, load] of [['totals', loadCosts], ['limits', loadLimits], ['allowance', loadAllowance], ['subscriptions', loadSubscriptions]]) {
+            if (!reads.has(kind)) load();
+        }
+        loadPeriod({ ifIdle: true });
+        if (pageDrawn()) placed.show();
+    }
+    const listeners = [];
+    const listen = (type, handler) => { window.addEventListener(type, handler); listeners.push([type, handler]); };
+    listen('ouro:dashboard-subtab-hidden', (event) => { if (event.detail?.tab === 'costs') leaveCosts(); });
+    listen('ouro:dashboard-subtab-shown', (event) => {
+        if (event.detail?.tab !== 'costs') leaveCosts();
+        else if (state.activePage === 'dashboard') showing();
     });
-    window.addEventListener('ouro:page-shown', (event) => { if (event.detail?.page !== 'dashboard') limits.leave(); });
-    window.addEventListener('ouro:language-changed', paintGaps);
-    window.addEventListener('ouro:settings-updated', (event) => {
+    listen('ouro:page-shown', (event) => {
+        if (event.detail?.page !== 'dashboard') { leaveCosts(); return; }
+        // A two-pane return has no subtab event, and is a new visit all the same (the Dashboard's own page event, which
+        // runs first, has chosen list or page): one column's list holds Costs undrawn, and reads nothing.
+        if (state.dashboardActiveSubtab === 'costs') showing(true);
+    });
+    // A reconnect reads the limits again, as the page's own read and only while it is drawn (`startRead`): the Dashboard asks
+    // nothing for Costs. A read still out was asked on the connection that dropped and may never answer or answer for the
+    // time before it; the new one replaces it (`startRead` ends it), so the visible limits are read once after every reconnect.
+    const offReconnect = ws?.on?.('open', (event) => {
+        if (event?.previouslyConnected && state.activePage === 'dashboard' && !document.hidden) loadLimits();
+    });
+    listen('ouro:language-changed', () => { paintGaps(); roomsCard.repaint(); });
+    listen('ouro:settings-updated', (event) => {
         const { source, page: home, row } = event.detail || {};
         if (source !== 'settings-row' || home !== LIMITS_PAGE) { refreshCostsPanel(); return; }
-        // One of this card's own rows was saved: read again only what that limit moves.
+        // One of this card's own rows was saved: read again only what that limit moves. The total budget moves its own
+        // wake's line too (a raise resumes nothing, so the line stays while the wake waits, read afresh).
         if (row === 'TOTAL_BUDGET') loadCosts();
-        if (row === ALLOWANCE_KEY) loadAllowance();
+        if (row === 'TOTAL_BUDGET' || row === ALLOWANCE_KEY) loadAllowance();
     });
+    return { destroy() { offReconnect?.(); offNotes(); listeners.forEach(([type, handler]) => window.removeEventListener(type, handler)); clearTimeout(allowanceExpiry); leaveCosts(); placed.destroy(); } };
 }

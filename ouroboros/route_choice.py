@@ -14,7 +14,10 @@ unset; this process tree's own mirrored values never do, so a key the owner clea
 back from a reused worker's environment), memoised behind the document's stat and the operator
 variables. A document that exists but cannot be read makes credential keys unavailable; nothing
 answers from stale env. A process with no saved document (an operator-run one) has nothing to
-resurrect and keeps reading its environment as every other key. Every other setting keeps the
+resurrect and keeps reading its environment as every other key. An absent key is not an empty one:
+only a key the document holds answers for itself. A live owner choice for a role replaces its
+configured route (``model_slots.route_binding``), and a deployment policy's managed key is read last,
+as the policy lets it (``settings_integrity.runtime_setting``). Every other setting keeps the
 task's entry snapshot (context mode, effort, review settings, the subagent catalog, access).
 
 Choice. ``following(role)``: the acting route is the role's current binding, re-read at every new
@@ -26,11 +29,30 @@ adopted fallback, the room's chat model) stays until the mind returns to its pri
 (``classify_legacy``: a disclosed migration policy, never reconstructed intent).
 
 Lead. Admission records a room's choice once in ``metadata.lead`` (``capture_lead``),
-including a recorded follow of Main. Continue, Resume and placement keep it; a separately
-started root reads its own destination. A carried model uses role ``lead``: Auto account,
-the model's own window and default processing. Place and circle models use the same carrier
-and derived role for place turns. Other Presence turns, delegated and autonomous work,
-role-named tasks and call turns keep their own routing. Failures use the ordinary chain walk.
+including a recorded follow of Main. The owner's work in the Main chat takes that chat's own
+saved choice the same way; a schedule born there keeps following Main. Continue, Resume and
+placement keep it; a separately started root reads its own destination. A carried model uses
+role ``lead``: Auto account, the model's own window and default processing. Place and circle
+models use the same carrier and derived role for place turns. Other Presence turns, delegated
+and autonomous work, role-named tasks and call turns keep their own routing. Failures use the
+ordinary chain walk.
+
+Processing. A room's own tier is stamped by the same admission into ``metadata.processing``
+(``{"source": "room", "tier": ...}``; a room without one records the decided Default,
+``{"source": "default"}``), and the owner's card act writes ``source: "owner"`` or, for Default,
+the decided Default. The carrier rides beside the lead, independent of it (a model act never
+changes it, a tier act never moves the route); Continue and Resume keep it as stored. Absent (work
+admitted before tiers), the work keeps the default resolution (``model_slots``) and its Continue
+records the decided Default; a separately started root, a promoted one too, reads its destination
+anew. A carrier binds the root's own calls only: a helper captures its tier when it starts.
+A tier its owner confirmed for one destination (the Main chat's Ultrafast) also carries that destination
+(``route``: ``[model, use_local, account]``) and answers only for a call bound to it (``task_processing``):
+on a fallback, another model or profile given to the work or a moved Main, and for every helper, the default
+resolution stands. A named profile is its name, never the account signed in to it: a call bound to it asks the
+tier from the work's first one and after a new sign-in there, and that carrier is the work's own, by value, so
+what the chat chooses later reaches only work admitted after it and a Continue keeps its copy. Auto carries the
+source's pool. API work additionally carries a random revision of the saved connection, compared with the send's
+own connection; a replacement or an unproven identity does not take the old tier.
 """
 
 from __future__ import annotations
@@ -39,7 +61,7 @@ import copy
 import json
 import os
 import threading
-from typing import Any, Mapping, Optional, Tuple
+from typing import Any, Callable, Mapping, Optional, Tuple
 
 from ouroboros import provider_models
 from ouroboros.model_slots import (
@@ -50,11 +72,15 @@ from ouroboros.settings_defaults import SETTINGS_DEFAULTS, settings_env_keys
 from ouroboros.settings_integrity import PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV, runtime_setting
 
 #: Why an acting route is the task's own: the record names the chooser, never a model string.
-OWNER_LEAD_SOURCES = ("room", "owner", "owner_words")
+CITED_LEAD_SOURCES = ("owner_words", "owner_press")
+OWNER_LEAD_SOURCES = ("room", "owner", *CITED_LEAD_SOURCES)
 LEAD_SOURCES = (*OWNER_LEAD_SOURCES, "mind", "place", "circle")
 ROUTE_SOURCES = ("task_argument", "configured_row", "switch_model", "wait_card", "fallback", "presence", *LEAD_SOURCES)
 LEAD_KEY = "lead"  # host-minted primary, including a recorded follow
 LEAD_ROLE = "lead"  # no settings slot or role options
+PROCESSING_KEY = "processing"  # host-minted processing tier of a root: its room's at admission, or the owner's
+PROCESSING_SOURCES = ("room", "owner")
+DEFAULT_PROCESSING = {"source": "default"}  # a decided Default: no tier of its own, the default resolution
 ROLE_LABELS = {"main": "Main", "light": "Light", "safety": "Supervisor", "vision": "Vision",
                "consciousness": "Consciousness", "deep_review": "Deep self-review", "websearch": "Web search", LEAD_ROLE: "This work's model"}
 
@@ -63,7 +89,9 @@ ROUTE_SETTING_KEYS: frozenset = frozenset({
     *MODEL_ROLE_SETTINGS.values(), *(key for key in SETTINGS_DEFAULTS if key.startswith("USE_LOCAL_")),
     MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY, PROCESSING_PREFERENCE_KEY,
     "OUROBOROS_OR_PROVIDER", "OUROBOROS_WEBSEARCH_BACKEND", "OUROBOROS_ENGINE_CONNECTIONS", *ROUTE_CREDENTIAL_SETTING_KEYS,
-    "OUROBOROS_REMOTE_EXECUTION",  # the Remote switch: where Main and new helpers run (remote_placement)
+    # Where a new agent session runs: read as the document is now, so a choice reaches the next start (remote_placement).
+    "OUROBOROS_SUBAGENT_COMPUTERS", "OUROBOROS_NEW_SESSIONS_COMPUTER", "OUROBOROS_ENGINE_TRUST",
+    "OUROBOROS_MAIN_CHAT_MODEL", "OUROBOROS_ENGINE_SCOPES",  # remote recipients and consent for the next send
 })
 _EXPORTED_ROUTE_KEYS = frozenset(settings_env_keys()) & ROUTE_SETTING_KEYS
 # The operator variables a read lets stand in, and the projection records that tell them from our echo.
@@ -216,53 +244,73 @@ def follows(choice: Any) -> str:
     return str(choice.get("role") or "main") if isinstance(choice, dict) and choice.get("kind") == "following" else ""
 
 
-def model_role_slot_override(task_metadata: Mapping) -> Optional[Tuple[str, bool]]:
+def box_checked(value: Any, *, typed: bool = False) -> bool:
+    """A local box. A settings document is read by the loader's own spellings (``config.py``: ``true``/``1``/
+    ``yes``/``on``), so a raw document answers as the runtime will after its load. The live settings arrive
+    ``typed`` and are read as the Safety routing reads them (``true``/``1``), so the two never name different
+    lanes for one value."""
+    return str(value or "").strip().lower() in (("true", "1") if typed else ("true", "1", "yes", "on"))
+
+
+def _runtime(key: str) -> Any:
+    return runtime_setting(key, "")
+
+
+def model_role_slot_override(task_metadata: Mapping, read: Callable[[str], Any] = _runtime) -> Optional[Tuple[str, bool]]:
     """The ``(model, use_local)`` pinned by a task's ``metadata.model_role``; ``None`` = Main.
 
-    A consciousness wake-up carries ``model_role="consciousness"`` (owner decision
-    В25=B): when the consciousness model slot is set, the turn runs on that model
-    with that slot's local flag; an empty slot means Main — the same model, the
-    same prefix, the same prompt cache. Roles without a single-model slot (Main
-    itself, the fallback chain) and unknown roles resolve to Main here; their
-    effort and account binding still follow the role (``_initial_effort_for``,
-    ``task_model_binding``).
+    The one rule of a role's slot, for the runtime (``read`` = the live settings) and for a settings document
+    (``read`` = its ``get``: what Dashboard › Costs and the Safety snapshot ask). A slot naming its model runs it
+    on its own local box. An empty slot is Main's route (the same model, prefix and prompt cache), and only its
+    own box, checked under a cloud Main, decides otherwise: Main's model on the local runtime (owner, В25=B for
+    Consciousness; 2026-11-15 for Light, one rule for every Light call, the Safety Supervisor's included: its
+    empty slot is Light's route). An unchecked box is the row's resting
+    state and the shipped default ("Uses Main." on the Models page), so it never takes the role off a local Main
+    (owner, 12.11, #3272); a local call never sends the model name (``llm.py``). Roles without a single-model
+    slot (Main itself, the fallback chain) and unknown roles resolve to Main here; their effort and account
+    binding still follow the role (``_initial_effort_for``, ``task_model_binding``).
     """
     metadata = task_metadata if isinstance(task_metadata, Mapping) else {}
     role = str(metadata.get("model_role") or "").strip().lower()
     key = MODEL_ROLE_SETTINGS.get(role)
     if not key or role in ("main", "fallback"):
         return None
-    model = str(runtime_setting(key, "") or "").strip()
-    use_local = str(runtime_setting(f"USE_LOCAL_{role.upper()}", "") or "").strip().lower() in ("true", "1")
+    if role == "safety" and not str(read(key) or "").strip():
+        role, key = "light", MODEL_ROLE_SETTINGS["light"]  # the Supervisor has no box: an empty slot checks on Light's route
+    model = str(read(key) or "").strip()
+    box = f"USE_LOCAL_{role.upper()}"  # Vision, the Supervisor's own slot and the helper roles have none
+    use_local = box in SETTINGS_DEFAULTS and box_checked(read(box), typed=read is _runtime)
     if not model:
-        # An empty model slot means Main's route. Only the role's own local box, checked under a cloud
-        # Main, decides otherwise (В25=B): Main's model on the local runtime. An unchecked box is the row's
-        # resting state and the shipped default ("Uses Main." on the Models page), so it never takes the
-        # role off a local Main (owner, 12.11, #3272); a local call never sends the model name (``llm.py``).
-        main_local = str(runtime_setting("USE_LOCAL_MAIN", "") or "").strip().lower() in ("true", "1")
-        main_model = str(runtime_setting("OUROBOROS_MODEL", "") or "").strip()
-        if not use_local or main_local or not main_model:
+        if not use_local or box_checked(read("USE_LOCAL_MAIN"), typed=read is _runtime):
             return None
-        return main_model, True
+        return _main_of(read), True
     return model, use_local
 
 
-def following_route(role: str, llm: Any = None) -> Tuple[str, bool]:
+def _main_of(read: Callable[[str], Any]) -> str:
+    """Main's model as ``read`` holds it; a blank Main runs the shipped one, as ``model_slots._main_model``
+    answers for the live settings."""
+    if read is _runtime:
+        from ouroboros.model_slots import _main_model
+
+        return _main_model()
+    return str(read("OUROBOROS_MODEL") or "").strip() or str(SETTINGS_DEFAULTS["OUROBOROS_MODEL"])
+
+
+def following_route(role: str, llm: Any = None, read: Callable[[str], Any] = _runtime) -> Tuple[str, bool]:
     """The binding a following route uses NOW: the role's own slot (an empty one is Main's model, local when its
-    own box is checked under a cloud Main), else Main and its local flag where Main runs now (the Remote switch,
-    ``remote_placement.effective_main``); ``llm`` is the loop's client if any."""
-    slot = model_role_slot_override({"model_role": role})
+    own box is checked under a cloud Main), else Main and its local flag; ``llm`` is the loop's client if any,
+    ``read`` the settings asked (the live ones, or a document's ``get``). Main runs where its route says: a remote
+    Main is its explicit ``claudexor@<name>::…`` source, never a placement (``remote_placement``)."""
+    slot = model_role_slot_override({"model_role": role}, read)
     if slot is not None:
         return slot
-    from ouroboros.model_slots import _main_model
-    from ouroboros.remote_placement import effective_main
-
-    model = str(llm.default_model() if llm is not None else _main_model())
-    return effective_main(model, str(runtime_setting("USE_LOCAL_MAIN", "") or "").strip().lower() in ("true", "1"))
+    model = str(llm.default_model() if llm is not None else _main_of(read))
+    return model, box_checked(read("USE_LOCAL_MAIN"), typed=read is _runtime)
 
 
 def _local_flag(key: str) -> bool:
-    return str(runtime_setting(key, "") or "").strip().lower() in ("true", "1")
+    return box_checked(runtime_setting(key, ""), typed=True)
 
 
 def configured_references() -> dict:
@@ -283,9 +331,77 @@ def lead_snapshot(value: Any) -> Optional[dict]:
             or not isinstance(value.get("use_local"), bool)):
         return None
     carrier = {"source": source, "model": value["model"].strip(), "use_local": value["use_local"]}
-    if source == "owner_words" and isinstance(value.get("cited"), str) and value["cited"]:
+    if source in CITED_LEAD_SOURCES and isinstance(value.get("cited"), str) and value["cited"]:
         carrier["cited"] = value["cited"]
+    if source == "room" and value.get("copied") is True:
+        carrier["copied"] = True  # the Main chat's model as the room took it at registration: nobody chose it there
     return carrier
+
+
+def processing_snapshot(value: Any) -> Optional[dict]:
+    """Validate the host's processing carrier: ``{"source", "tier"}`` with a real tier, or the decided Default
+    (``{"source": "default"}``); anything else is None, which reads as Default too. A tier confirmed for one
+    destination keeps it (``route``: ``[model, use_local, account]``); one naming a route it cannot state is None."""
+    from ouroboros.model_slots import normalize_call_tier
+
+    if not isinstance(value, Mapping):
+        return None
+    if value.get("source") == "default":
+        return dict(DEFAULT_PROCESSING)
+    if value.get("source") not in PROCESSING_SOURCES:
+        return None
+    try:
+        tier = normalize_call_tier(value.get("tier"))
+    except ValueError:
+        return None
+    if not tier:
+        return None
+    carrier = {"source": value["source"], "tier": tier}
+    if "route" in value:
+        route = value["route"]
+        if not (isinstance(route, (list, tuple)) and len(route) == 3 and isinstance(route[0], str) and route[0]
+                and isinstance(route[1], bool) and isinstance(route[2], str)):
+            return None
+        carrier["route"] = list(route)
+        if "connection" in value:
+            from ouroboros.provider_connections import connection_account_matches
+
+            if not connection_account_matches(value["connection"], *route[:2]):
+                return None
+            carrier["connection"] = value["connection"]
+    elif "connection" in value:
+        return None
+    return carrier
+
+
+def task_processing(metadata: Any, route: Any = None) -> str:
+    """A root's carried tier, or ``""`` (the default resolution); a delegated child never reads one.
+
+    A tier confirmed for one destination (the carrier's ``route``: the Main chat's Ultrafast) answers only for a
+    call bound to that destination. ``route`` is the call's own ``(model, use_local, account)`` as its send binds
+    it (``model_slots.route_binding``), or a callable giving it, read only for such a carrier. A call bound to any
+    other destination, and a reader that names none (a helper taking the work's tier), reads the default
+    resolution.
+
+    Work carries its answer from admission. Auto is a pool; a named profile is compared by name alone. API needs
+    the recorded connection's identity too (older carriers without a revision cannot prove it). The actual client
+    checks it on the exact resolved target before building the payload."""
+    if not isinstance(metadata, Mapping) or str(metadata.get("delegation_role") or "").lower() == "subagent":
+        return ""
+    carrier = processing_snapshot(metadata.get(PROCESSING_KEY))
+    if not carrier:
+        return ""
+    if "route" in carrier:
+        acting = route() if callable(route) else route
+        if acting is None or list(acting) != carrier["route"]:
+            return ""
+        from ouroboros.provider_connections import api_connection_for_model, live_connection_account
+
+        model, local = carrier["route"][:2]
+        if api_connection_for_model(model, local):
+            if not carrier.get("connection") or carrier["connection"] != live_connection_account(model):
+                return ""
+    return carrier.get("tier", "")
 
 
 def task_lead(metadata: Any) -> Optional[dict]:
@@ -297,43 +413,156 @@ def task_lead(metadata: Any) -> Optional[dict]:
 
 
 def capture_lead(task: dict, drive_root: Any, *, project: Mapping | None = None,
-                 admitted: bool = False) -> None:
+                 admitted: bool = False, settings: Mapping | None = None) -> None:
     """Stamp new owner roots once, from the canonical room, never an execution copy.
 
-    Queue admission supplies its committed registry row under Q (``admitted=True``, None for Main),
-    so this stamp performs no IO under Q. Conversation admission reads the canonical root.
-    An existing carrier wins, including a recorded follow. Unreadable rooms leave no
-    carrier and follow Main with a warning, so a later door can still stamp the choice.
-    A programming error never masquerades as an unreadable room.
+    Queue admission supplies its committed registry row under Q (``admitted=True``, None for Main)
+    and the settings it read before Q (``settings``: the Main chat's choice is read from them), so
+    this stamp performs no IO under Q. Conversation admission reads the canonical root and the
+    settings document before Q (``worker_chat_lane._stamp_admitted_choice``; the carrier's first
+    step only where that stamped nothing). An existing carrier wins, including a recorded follow.
+    Unreadable rooms leave no carrier and follow Main with a warning, so a later door can still
+    stamp the choice. A programming error never masquerades as an unreadable room.
+
+    Without a room, the owner's work takes the Main chat's own saved model and tier; a schedule
+    born there records its follow of Main as before, whatever the chat chose.
+
+    The tier is captured on its own: a root that arrives with its own model (a ``start_task`` model,
+    the owner's words) still takes its room's tier, and a root without a room tier records the
+    decided Default, so a continuation or a retry never reads a later room tier.
     """
-    from ouroboros.composer_cognition import project_model_choice, read_model_choice
+    from ouroboros.composer_cognition import (
+        MAIN_REFERENCE, main_chat_choice, project_model_choice, project_processing_choice, read_room,
+    )
+    from ouroboros.extension_late_result import restricted_return
     from ouroboros.settings_integrity import _actor_scope, SettingsIntegrityError
 
     given = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
     canonical_root, actor = _actor_scope(task, drive_root)
-    if (LEAD_KEY in given or task.get("model") or str(task.get("model_role") or "").lower() in MODEL_ROLE_SETTINGS
+    # A root speaking for a place outside a schedule is autonomous: it takes no Main-chat model or tier, yet it is
+    # stamped with the recipient it starts on while that place's consent stands there, as a scheduled one is
+    # (``started_recipient(place=True)``), so a later settings change leaves it its own route. A Presence turn is
+    # stamped where it is admitted (``presence_context``); a role-named wake by its own start (``consciousness``).
+    place_root = bool(actor.get("presence") and not actor.get("scheduled") and not task.get("_presence_turn"))
+    if (restricted_return(task)
+            or str(task.get("model_role") or "").lower() in MODEL_ROLE_SETTINGS
             or str(given.get("model_role") or "").lower() in MODEL_ROLE_SETTINGS
-            or actor.get("parent_task_id") or actor.get("autonomous")
+            or actor.get("parent_task_id") or (actor.get("autonomous") and not place_root)
             or str(task.get("delegation_role") or given.get("delegation_role") or "").lower() == "subagent"
-            or (task.get("actor_id") == "consciousness" and not actor.get("scheduled"))):
+            or (task.get("actor_id") == "consciousness" and not actor.get("scheduled") and not place_root)):
+        return
+    lead = not place_root and not (LEAD_KEY in given or task.get("model"))
+    # The tier is the first admission's: a resumed or retried step keeps what it carries and never reads the room's
+    # current tier (#2547's rule for the basis), so work admitted before tiers keeps the default resolution.
+    try:
+        first = int(task.get("_attempt") or 1) <= 1
+    except (TypeError, ValueError):
+        first = True
+    from ouroboros.remote_recipients import STARTED_KEY
+    tier = not place_root and PROCESSING_KEY not in given and first
+    stamp = STARTED_KEY not in given and first
+    if not (lead or tier or stamp):
         return
     metadata = task.setdefault("metadata", {})
     if not isinstance(metadata, dict):
         return
     project_id = str(task.get("project_id") or metadata.get("project_id") or "")
+    copied, bound = False, {}
     try:
-        if admitted:
-            choice = project_model_choice(project) if project is not None else {"kind": "main"}
+        room = project if admitted else read_room(canonical_root, project_id)
+        if room is not None:
+            choice, own = project_model_choice(room), project_processing_choice(room)
+            copied = room.get("model_choice_copied") is True
+        elif actor.get("scheduled") or place_root:
+            choice, own = dict(MAIN_REFERENCE), ""
         else:
-            choice = read_model_choice(canonical_root, project_id)
+            saved = main_chat_choice(settings)
+            choice, own = saved["model_choice"], saved["processing_choice"]
+            bound = _processing_destination(saved)  # what Ultrafast was confirmed for
     except (OSError, ValueError, SettingsIntegrityError):
         import logging
 
         logging.getLogger(__name__).warning("Room model choice unreadable for %s; admitted on Main",
                                             project_id or "Main", exc_info=True)
         return
-    metadata[LEAD_KEY] = ({"source": "room", "model": choice["model"], "use_local": choice["use_local"]}
-                          if choice["kind"] == "model" else {"source": "main"})
+    if lead:
+        metadata[LEAD_KEY] = ({"source": "room", "model": choice["model"], "use_local": choice["use_local"],
+                               **({"copied": True} if copied else {})}  # a copy is the room's, never called a choice
+                              if choice["kind"] == "model" else {"source": "main"})
+    if tier:
+        # The room's own tier, once: a later change of the room reaches only work admitted after it.
+        metadata[PROCESSING_KEY] = ({"source": "room", "tier": own, **bound}
+                                    if own else dict(DEFAULT_PROCESSING))
+    if stamp:
+        _stamp_started_recipient(task, room, project_id, actor, choice, settings)
+
+
+def _stamp_started_recipient(task: dict, room: Mapping | None, project_id: str, actor: Mapping,
+                             choice: Mapping, settings: Mapping | None) -> None:
+    from ouroboros.consciousness_authority import WORK_KIND_CONSCIOUSNESS, is_consciousness_origin
+    from ouroboros.remote_recipients import MAIN_CHAT_SCOPE, STARTED_KEY, started_recipient
+
+    tid = str(task.get("id") or task.get("task_id") or "").strip()
+    if not tid or (project_id and (not isinstance(room, Mapping)
+            or (room.get("project_id") or room.get("id") or project_id) != project_id
+            or room.get("lifecycle") not in (None, "active"))):
+        return
+    metadata = task["metadata"]
+    carrier = lead_snapshot(metadata.get(LEAD_KEY))
+    named = carrier and carrier["source"] != "main"
+    if named:
+        model, local = carrier["model"], carrier["use_local"]
+    elif task.get("model"):
+        model, local = str(task["model"]), bool(task.get("use_local_model"))
+    else:
+        model, local = following_route("main", read=settings.get if settings is not None else _runtime)
+    # A place root carries no lead: whether its room follows Main is that room's own choice.
+    room_follows = bool(project_id and not task.get("model")
+                        and (carrier["source"] == "main" if carrier else choice.get("kind") != "model"))
+    stamp_room = room if project_id and not room_follows else None
+    place = bool(actor.get("presence"))
+    scope = "main"
+    # A place's work with no model of its own runs on Main's route (``bind_task_route``) whoever started it: only Main's
+    # consent can have stood for it there, never consciousness' alone.
+    if not project_id and (named or task.get("model") or not place) and (
+            is_consciousness_origin(metadata) or metadata.get("work_kind") == WORK_KIND_CONSCIOUSNESS):
+        scope = "consciousness"
+    elif not (project_id or place or actor.get("scheduled")) and (named or task.get("model")):
+        # New Send keeps what its acceptance assigned; the chat may already show a later pick. A root started with
+        # a named model outside that path needs the chat's currently saved choice, not authority from an old pick.
+        chosen_here = (model, local) == (choice.get("model"), choice.get("use_local"))
+        admitted_here = bool(named and carrier["source"] == "room" and task.get("_is_direct_chat")
+                             and actor.get("chat_id") in (1, "1"))
+        if actor.get("chat_id") in (None, "", 1, "1") and (chosen_here or admitted_here):
+            scope = MAIN_CHAT_SCOPE
+    try:
+        if stamped := started_recipient(model, local, scope=scope, settings=settings, room=stamp_room,
+                                        task_id=tid, project_id=project_id, place=place):
+            metadata[STARTED_KEY] = stamped
+    except Exception:
+        import logging
+
+        logging.getLogger(__name__).warning("Remote start stamp unreadable for %s", project_id or "Main", exc_info=True)
+
+
+def _processing_destination(saved: Mapping) -> dict:
+    return {key: saved[f"processing_{key}"] for key in ("route", "connection")
+            if saved.get(f"processing_{key}") is not None}
+
+
+def new_work_carriers(assigned: Any) -> dict:
+    """The lead and tier a message accepted as new work starts on, as its turn's carriers: what its acceptance
+    assigned from the room's saved choice (``message_ingress.new_work_choice``), so ``capture_lead`` adds nothing
+    and a later change of the room reaches only work admitted after it. ``{}`` for anything else."""
+    choice = assigned.get("model_choice") if isinstance(assigned, Mapping) else None
+    if not isinstance(choice, Mapping):
+        return {}
+    lead = lead_snapshot({"source": "room", **choice}) if choice.get("kind") == "model" else {"source": "main"}
+    if lead is None:
+        return {}
+    tier = processing_snapshot({"source": "room", "tier": assigned.get("processing_choice"),
+                                **_processing_destination(assigned)})
+    return {LEAD_KEY: lead, PROCESSING_KEY: tier or dict(DEFAULT_PROCESSING)}
 
 
 def _metadata(ctx: Any) -> dict:
@@ -389,12 +618,20 @@ def _dispatch_source(metadata: Mapping) -> str:
     return "configured_row" if kind == "api_model" else "task_argument"
 
 
-def bind_task_route(ctx: Any, task_metadata: Mapping, *, presence: bool) -> None:
+def bind_task_route(ctx: Any, task_metadata: Mapping, *, presence: bool, admission_author: Any = None) -> None:
     """At dispatch, the model a task carries binds its route: a configured row, a Presence turn, a lane child,
     a nanny of a parent that chose its own route, owner work its admitted lead. A nanny of a
     following parent and a role-named task carry none and open on that role's current binding instead
     (``open_route``). Idempotent: an amended resolution rebinds."""
     ctx.task_model_override = ctx.task_use_local_override = ctx.task_route_source = None
+    if report_ref := (admission_author or {}).get("late_report_ref"):
+        ctx._late_report_ref = report_ref
+        ctx._late_result_route = dict(task_metadata.get("_late_result_route") or {})
+    if route := getattr(ctx, "_late_result_route", None):
+        ctx.task_model_override, ctx.task_use_local_override = route["model"], route["use_local"]
+        ctx.task_route_source = "task_argument"
+        ctx.exact_model_route = True
+        return
     delegated = str(task_metadata.get("delegation_role") or "").lower() == "subagent"
     cognitive, kind = _cognition(task_metadata)
     if not delegated:
@@ -455,22 +692,10 @@ def following_moved(ctx: Any) -> bool:
 
 
 def note_settings_change(ctx: Any, previous: str, current: str, role: str) -> None:
-    """One route-facts notice to the mind: its following route moved with Settings, or with the Remote switch when
-    only the engine of the same subscription model changed (``remote_placement``)."""
-    from ouroboros.model_slots import _configured_engine
-    from ouroboros.remote_placement import placement_engine
-
+    """One route-facts notice to the mind: its following route changed in Settings."""
     label = ROLE_LABELS.get(role, role)
-    engines = [provider_models.claudexor_engine(route) for route in (previous, current)]
-    try:
-        moved = (engines[0] != engines[1] and engines[1] == placement_engine() and not _configured_engine(role, None)
-                 and provider_models.parse_claudexor_model(previous) == provider_models.parse_claudexor_model(current))
-    except ValueError:
-        moved = False
-    place = f"the remote engine {engines[1]} (its own Auto account)" if engines[1] else "this computer"
-    change = f"moved with my human's Remote switch to {place}" if moved else "changed in Settings"
     ctx._route_facts_pending = (
-        f"[ROUTE FACTS] {label} {change}: {previous} → {current}. This task follows {label}, so this "
+        f"[ROUTE FACTS] {label} changed in Settings: {previous} → {current}. This task follows {label}, so this "
         f"call and the next ones run on {current}; the transcript carries over. A route you choose with "
         'switch_model stays yours until switch_model(primary="return").')
 

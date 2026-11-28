@@ -1,4 +1,4 @@
-"""One tree's writer census, its durable facts read once per change of the tree's own rows.
+"""One tree's writer census, its durable facts read once per change of the tree's own rows (only the rows that moved).
 
 The settle pass, Pause and Resume (``conflicting_writers``) and the display and
 roster readers (``model_handoffs``) all ask the same store the same question about one tree. They share
@@ -24,14 +24,16 @@ import threading
 from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Tuple
 
 from ouroboros.utils import machine_json
-from ouroboros.work_stop import pause_marker
+from ouroboros.work_stop import held_for_release, pause_marker
 
 log = logging.getLogger(__name__)
 
 # What a census reads from a member's document; a held row keeps these, never the body it was decoded from.
-MEMBER_FIELDS = ("launch_handoffs", "merge_receipts", "retired_model_consumers", "review_operations")
+MEMBER_FIELDS = ("launch_handoffs", "merge_receipts", "retired_model_consumers", "review_operations",
+                 "accepted_predecessor_starts")  # ``delegate_resume.CARRIED``: a Continue's accepted start
 # What a census reads from an observed run.
-RUN_FIELDS = ("run_id", "invocation_id", "review_owned", "state", "stop_outcome", "source", "independent_review")
+RUN_FIELDS = ("run_id", "invocation_id", "review_owned", "state", "stop_outcome", "source", "independent_review",
+              "ordinary_start", "resume_decisions")
 # A physical memory bound, never a judgment: an evicted tree is read again by whoever asks next.
 MEMO_TREES = 256
 
@@ -40,7 +42,7 @@ _MEMO: "collections.OrderedDict[Tuple[str, str], _Facts]" = collections.OrderedD
 
 
 class Revision(NamedTuple):
-    members: tuple  # the tree's rows and their sequences, the tree's custody tasks, its requests
+    members: tuple  # the tree's rows and their signatures, the tree's custody tasks, its requests
     runs: Dict[str, tuple]  # per asked id: its runs' sequences and its open requests
 
 
@@ -96,9 +98,11 @@ def read_revision(root: pathlib.Path, tree: str, asked: Iterable[str] = ()) -> O
     with task_store.open_store(root, write=False) as txn:
         if int(txn.meta("schema_version") or VERSION) < VERSION:
             return None
-        rows = sorted((row["task_id"], row["write_seq"]) for row in txn.conn.execute(
-            "SELECT task_id,write_seq FROM tasks WHERE root_task_id=? UNION ALL "
-            "SELECT task_id,write_seq FROM tasks INDEXED BY tasks_underived_root WHERE root_task_id IS NULL", (tree,)))
+        # Each row by its store signature (``task_store.signature``): a row deleted and written again restarts
+        # its sequence, and a writer that stamps the time (``write_task_result``) moves the signature.
+        rows = sorted((row["task_id"], (row["write_seq"], row["updated_at"])) for row in txn.conn.execute(
+            "SELECT task_id,write_seq,updated_at FROM tasks WHERE root_task_id=? UNION ALL SELECT task_id,write_seq,"
+            "updated_at FROM tasks INDEXED BY tasks_underived_root WHERE root_task_id IS NULL", (tree,)))
         where, params = _selected(txn, _TREE, _LEGACY_TREE, (tree, tree))
         custody = sorted({row["task_id"] for row in txn.conn.execute(
             f"SELECT DISTINCT task_id FROM custody_runs WHERE {where}", params)})
@@ -126,25 +130,33 @@ def _digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
 
 
-def _read_facts(root: pathlib.Path, tree: str, linked: Iterable[str], key: Any) -> _Facts:
-    """Each source answers on its own: a failed body census still leaves custody and queue members observed."""
+def _read_facts(root: pathlib.Path, tree: str, linked: Iterable[str], key: Any,
+                held: Optional[_Facts] = None) -> _Facts:
+    """Each source answers on its own: a failed body census still leaves custody and queue members observed.
+    ``held`` (this tree's previous clean census) offers each row it read with the store signature of the revision
+    it was read after; ``tree_member_results`` keeps the rows whose signature still stands when it reads the members,
+    so one member's write decodes that member alone, not the whole tree again."""
     from ouroboros.delegate_custody_current import tree_task_ids
     from ouroboros.owner_pause import tree_member_results
 
     links = frozenset(map(str, linked))
     facts = _Facts(key, links)
+    known: Dict[str, tuple] = {}
+    if held is not None and key is not None:  # a held census was always read under a revision
+        signed = dict(held.key[0])
+        known = {task_id: (signed[task_id], row) for task_id, row in held.rows.items() if task_id in signed}
     try:
         # A member whose result has been collected can still own a remote start.
         facts.tree_ids = list(tree_task_ids(root, tree))  # the store answers or raises
     except Exception as exc:
-        facts.tree_error = str(exc)[:200]
+        facts.tree_error = str(exc)[:200] or type(exc).__name__
     try:
-        census = tree_member_results(root, tree, linked={*links, *facts.tree_ids})
+        census = tree_member_results(root, tree, linked={*links, *facts.tree_ids}, known=known)
         facts.rows = {task_id: {name: row[name] for name in MEMBER_FIELDS if name in row}
                       for task_id, row in census.members.items()}
         facts.unresolved = dict(census.unresolved)
     except Exception as exc:
-        facts.census_error = str(exc)[:200]
+        facts.census_error = str(exc)[:200] or type(exc).__name__
     return facts
 
 
@@ -167,7 +179,7 @@ def writer_facts(custody_root: Any, tree: str, *, linked: Optional[Iterable[str]
     if (held is not None and revision is not None and held.key == revision.members
             and (asked is None or not held.unresolved or asked == held.links)):
         return WriterFacts(root, held, revision)
-    facts = _read_facts(root, tree, asked or (), revision.members if revision is not None else None)
+    facts = _read_facts(root, tree, asked or (), revision.members if revision is not None else None, held)
     if revision is not None and not facts.tree_error and not facts.census_error:
         with _LOCK:
             _MEMO[key] = facts
@@ -194,8 +206,9 @@ def member_result_loader(custody_root: Any, tree: str) -> Any:
 
 
 # The ONE explicit purpose that may leave an independent review out of the
-# writer census: the owner's Continue. Every other consumer (Pause, Resume,
-# money, sleep, restart) keeps the whole observation.
+# writer census: the owner's Continue. Every other consumer (Pause, money,
+# sleep, restart) keeps the whole observation; an exact Resume reads it whole
+# and leaves the same reviews out of its own wait (``budget_resume``).
 CONTINUE_PURPOSE = "owner_continue"
 
 
@@ -211,8 +224,9 @@ def conflicting_writers(q: Any, predecessor: str, *, drive_root: Any = None, own
     the census could tie to no tree (``tree_member_results``), never a writer,
     and only once every link source answered: until then such a row holds too.
     ``owner_pause_fence_id`` is the owner Pause's own census: a queued admitted
-    dispatch that only that exact accepted Pause's latch holds is not running
-    work (its earlier effects are still observed below). Continue never passes
+    dispatch that only that exact accepted Pause's latch holds, or a member its own
+    stop holds for a Resume (``held_for_release``), is not running work (its
+    earlier effects are still observed below). Continue never passes
     it: that row would dispatch again once the Pause is resumed. Callers pass the
     root's closed fence they just read; while its queue latch is not projected
     (``latch_pending``, or a park that could not read it) that durable fence alone
@@ -268,7 +282,7 @@ def conflicting_writers(q: Any, predecessor: str, *, drive_root: Any = None, own
         tid = str(task.get("id") or "")
         if str(task.get("root_task_id") or tid) == predecessor:
             members.add(tid)
-            if owner_latched and queued_admitted_dispatch(task):
+            if owner_latched and (queued_admitted_dispatch(task) or held_for_release(task)):
                 continue
             if budget_pause_fact(task, fences) is None or (task.get("admitted_dispatch") == "possible"
                                                    and not pause_marker(task)):
@@ -277,8 +291,9 @@ def conflicting_writers(q: Any, predecessor: str, *, drive_root: Any = None, own
     try:
         from ouroboros.owner_pause import tree_model_requests
         attempts = tree_model_requests(custody_root, predecessor)  # read once for both uses
-    except Exception:
-        attempts, links_known = None, False  # model_handoffs below reads again and names the unreadable custody
+    except Exception as exc:
+        attempts, links_known = [], False
+        blockers.append({"kind": "attempt_custody_unreadable", "detail": str(exc)[:200] or type(exc).__name__})
     # The tree's durable facts come from the one memo; what depends on the moment is derived below.
     facts = writer_facts(custody_root, predecessor, linked={
         *members, *(str(attempt.get("task_id") or "") for attempt in attempts or ())})
@@ -293,7 +308,10 @@ def conflicting_writers(q: Any, predecessor: str, *, drive_root: Any = None, own
         for task_id, row in facts.rows.items():
             members.add(task_id)
             # A blocker carries its claim outward: the held row stays this census's own.
-            blockers.extend(retained_tool_custody(custody_root, task_id, copy.deepcopy(row)))
+            try:
+                blockers.extend(retained_tool_custody(custody_root, task_id, copy.deepcopy(row)))
+            except Exception as exc:
+                blockers.append({"kind": "member_record_unreadable", "task_id": task_id, "detail": str(exc)[:200]})
         for task_id, fact in facts.unresolved.items():
             if fact["linked"] or not links_known:  # its runs and processes are still observed by id below
                 members.add(task_id)
@@ -303,7 +321,10 @@ def conflicting_writers(q: Any, predecessor: str, *, drive_root: Any = None, own
     except Exception as exc:
         blockers.append({"kind": "tree_census_unreadable", "detail": str(exc)[:200]})
     for member in sorted(members):
-        observed = facts.observed(member)
+        try:
+            observed = facts.observed(member)
+        except Exception:
+            observed = {}  # this member's custody read failed
         if observed.get("custody_read") != "ok":
             blockers.append({"kind": "custody_unreadable", "task_id": member})
         else:
@@ -312,24 +333,55 @@ def conflicting_writers(q: Any, predecessor: str, *, drive_root: Any = None, own
                              "invocation_id": str(run.get("invocation_id") or ""),
                              # The owner Pause's consumers read it; Continue's hold does not.
                              "review_owned": bool(run.get("review_owned")),
+                             **{k: run[k] for k in ("ordinary_start", "resume_decisions") if run.get(k)},
                              # The observer's own facts (#1721): running, or a start/stop outcome unknown.
                              **{key: str(run.get(key) or "") for key in ("state", "stop_outcome", "source")}}
                             for run in observed.get("runs") or [] if isinstance(run, dict)
                             and not (for_continue and run.get("independent_review") is True))
+    if carried := (facts.rows.get(predecessor) or {}).get("accepted_predecessor_starts"):
+        # The exact earlier-episode start this root accepted is its custody too, never its tree's members or processes.
+        from ouroboros.delegate_resume import carried_start_writers
+        blockers.extend(carried_start_writers(custody_root, carried, unbound=for_continue))
     try:
         from ouroboros.launch_custody import unsettled_rows
         from ouroboros.tool_custody import task_process_blockers
         blockers.extend(task_process_blockers(custody_root, members))
-        for row, state in unsettled_rows(custody_root, members):
+        process_gaps = []
+        for row, state in unsettled_rows(custody_root, members, gaps=process_gaps):
             pid = int(row.get("pid") or 0)
             blockers.append({"kind": "owned_process", "task_id": row.get("owner_task"), "pid": pid}
                             if state == "live" else
-                            {"kind": "process_custody_unreadable", "detail": f"launch of process {pid} unobserved"})
+                            {"kind": "process_custody_unreadable", "task_id": row.get("owner_task"),
+                             "detail": f"launch of process {pid} unobserved"})
+        blockers.extend({"kind": "process_custody_unreadable", "detail": gap} for gap in process_gaps)
     except Exception as exc:
         blockers.append({"kind": "process_custody_unreadable", "detail": str(exc)[:200]})
     blockers.extend(model_handoffs(custody_root, predecessor, member_results=facts.rows,
                                    for_continue=for_continue, attempts=attempts))
     return blockers
+
+
+def _model_handoff(attempt, member_results, for_continue):
+    from ouroboros.local_custody_repair import ended_unbound_model_request, receiver_reason, retired_unbound_send
+
+    if attempt.get("state") not in {"dispatched", "unresolved"}:
+        return None
+    consumer = attempt.get("local_answer_consumer_id")
+    retirements = member_results.get(str(attempt.get("task_id") or ""), {}).get("retired_model_consumers") or {}
+    retired = retirements.get(consumer) if consumer else None
+    if (isinstance(retired, dict) and retired.get("retired_at")
+            and type(attempt.get("local_answer_task_attempt")) is int
+            and retired.get("task_attempt") == attempt["local_answer_task_attempt"]):
+        return None
+    if ended_unbound_model_request(attempt) or retired_unbound_send(attempt, retirements):
+        return None
+    # Only the review substrate's per-slot attribution proves a read-only send.
+    # The owner Pause shows it finishing; Continue does not wait for its reader.
+    review_owned = bool(attempt.get("review_slot_id") or attempt.get("review_skill"))
+    if for_continue and review_owned:
+        return None
+    return {"kind": "model_handoff", "attempt_id": attempt.get("attempt_id"), "task_id": attempt.get("task_id"),
+            "review_owned": review_owned, "reason": receiver_reason(attempt)}
 
 
 def model_handoffs(custody_root, predecessor, *, member_results=None, for_continue=False, attempts=None):
@@ -338,7 +390,6 @@ def model_handoffs(custody_root, predecessor, *, member_results=None, for_contin
     none reads no member; one with some reads them from the census's memo (``tree_census``)."""
     blockers = []
     try:
-        from ouroboros.local_custody_repair import ended_unbound_model_request, receiver_reason
         from ouroboros.owner_pause import tree_model_requests
         if attempts is None:  # the root's open attempts only (the store's open-set index)
             attempts = tree_model_requests(custody_root, predecessor)
@@ -348,28 +399,12 @@ def model_handoffs(custody_root, predecessor, *, member_results=None, for_contin
                 raise ValueError(facts.census_error)
             member_results = facts.rows
         for attempt in attempts:
-            if attempt.get("state") in {"dispatched", "unresolved"}:
-                consumer = attempt.get("local_answer_consumer_id")
-                retired = (member_results.get(str(attempt.get("task_id") or ""), {})
-                           .get("retired_model_consumers") or {}).get(consumer) if consumer else None
-                if (isinstance(retired, dict) and retired.get("retired_at")
-                        and type(attempt.get("local_answer_task_attempt")) is int
-                        and retired.get("task_attempt") == attempt["local_answer_task_attempt"]):
-                    continue
-                if ended_unbound_model_request(attempt):
-                    continue
-                # A reviewer's own send (its slot/skill attribution) is review
-                # custody: the owner Pause's readers list it as still finishing.
-                review_owned = bool(attempt.get("review_slot_id") or attempt.get("review_skill"))
-                # Only the review substrate's per-slot scope binds that attribution,
-                # and every send there reads the candidate without writing it, whatever
-                # ``source`` its route stamps (llm.anthropic, web_search.*, extraction).
-                # A review ``source`` without it has no current producer and holds.
-                if for_continue and review_owned:
-                    continue
-                blockers.append({"kind": "model_handoff", "attempt_id": attempt.get("attempt_id"),
-                                 "task_id": attempt.get("task_id"), "review_owned": review_owned,
-                                 "reason": receiver_reason(attempt)})
+            try:
+                if blocker := _model_handoff(attempt, member_results, for_continue):
+                    blockers.append(blocker)
+            except Exception as exc:
+                blockers.append({"kind": "attempt_custody_unreadable", "task_id": attempt.get("task_id"),
+                                 "detail": str(exc)[:200]})
     except Exception as exc:
         blockers.append({"kind": "attempt_custody_unreadable", "detail": str(exc)[:200]})
     return blockers
