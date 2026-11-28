@@ -246,6 +246,8 @@ def _answer_locators(drive_root: Any, row: Any) -> Dict[str, Any]:
     complete as an observation, never proof that the whole output was collected. A row
     that recorded none of them adds no key, so its stored receipt stays byte-identical.
     """
+    from ouroboros.delegate_output import recorded_engine_locator, staged_output_address
+
     facts: Dict[str, Any] = {}
     if row.terminal_source:
         facts["terminal_observation"] = {
@@ -256,11 +258,9 @@ def _answer_locators(drive_root: Any, row: Any) -> Dict[str, Any]:
                 "task_id": str(row.task_id),
                 "delegated_output_sha256": str(row.terminal_source.get("sha256") or "")}},
         }
-    if row.engine_locator:
-        facts["engine_locator"] = dict(row.engine_locator)
+    if locator := recorded_engine_locator(row):
+        facts["engine_locator"] = dict(locator)
     if row.output_source and row.output_artifact:
-        from ouroboros.delegate_output import staged_output_address
-
         address = staged_output_address(drive_root, row)
         facts["staged_output"] = {
             **dict(row.output_source), "complete": bool(row.output_complete),

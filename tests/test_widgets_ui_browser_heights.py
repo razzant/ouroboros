@@ -3412,6 +3412,22 @@ GEOMETRY = """() => {
 }"""
 
 
+def _board_at_rest(page, rounds: int = 3, wait_ms: int = 250) -> dict:
+    """The board's geometry once it has laid its cards out and none moved or resized for `rounds` looks `wait_ms` apart
+    (fail with the last two samples after 20). A frame reports its content height after the board gives its card a width, and the board
+    places the cards again on the frame after one grows, so a look at a fixed time can come before the board's first
+    plan or between a card's growth and its new place (the Linux WebKit runner read both after 400 ms)."""
+    previous, last, same = None, None, 0
+    for _ in range(20):
+        current = page.evaluate(GEOMETRY)
+        same = same + 1 if current == last and current["layout"] else 0
+        previous, last = last, current
+        if same >= rounds:
+            return current
+        page.wait_for_timeout(wait_ms)
+    raise AssertionError(("board did not settle", previous, last))
+
+
 @pytest.mark.parametrize("engine", ("chromium", "webkit"))
 def test_board_views_at_three_sizes_in_both_themes(direct_server_with_data, engine):
     pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
@@ -3446,8 +3462,7 @@ def test_board_views_at_three_sizes_in_both_themes(direct_server_with_data, engi
                         page.evaluate("(theme) => window.ouroTheme?.set?.(theme)", theme)
                         page.reload(wait_until="domcontentloaded", timeout=30_000)
                         open_widgets(page, click=False)
-                        page.wait_for_timeout(400)
-                        geometry = page.evaluate(GEOMETRY)
+                        geometry = _board_at_rest(page)
                         label = f"{engine}-{name}-{width}x{height}-{theme}"
                         report[label] = geometry
                         page.screenshot(path=str(shots / f"{label}.png"))

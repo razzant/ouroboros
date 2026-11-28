@@ -9,11 +9,11 @@ import { apiRouteParts } from './harness_presentation.js';
 const labels = new Map();
 
 /** The added key a stored route names (`kind@name`, read by the shared route grammar apiRouteParts), or '' for a
- *  built-in key, a local-lane route, a name the resolver refuses and every opaque route. */
+ *  built-in key, a local lane, a remote engine, a name the resolver refuses and every opaque route. */
 export function routeConnectionId(route = '') {
     const value = String(route || '').trim();
     const { kind, connection, named, valid } = value.endsWith(' (local)') ? {} : apiRouteParts(value);
-    return named && valid && connection !== 'default' ? `${kind}@${connection}` : '';
+    return named && valid && kind !== 'claudexor' && connection !== 'default' ? `${kind}@${connection}` : '';
 }
 
 /** Adopt one settings read's connection list (`_meta.connections`); an absent list changes nothing. */

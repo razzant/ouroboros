@@ -16,6 +16,7 @@ from ouroboros.cost_projection import CostPresentation
 from ouroboros.gateway.work_contracts import (  # the owner's model and tier choices live with the routes they name
     ChatModelChoice, ChatModelRoute, MainBindingConditions, MainChatChoice, OwnerChatModelRequest, OwnerChatModelResponse,
     OwnerChatProcessingRequest, OwnerChatProcessingResponse,
+    RecipientChecker, RecipientConfirmation, RecipientEngine, RecipientRoute, RecipientsPreview,  # server engines
 )
 
 try:  # Python 3.11+
@@ -40,6 +41,21 @@ class SetupStep(TypedDict):
     railCopy: str
     copy: str
     footer: str
+
+
+class OnboardingSubagentsPreviewResponse(TypedDict):
+    """Read-only canonical actor draft returned to Settings/onboarding."""
+
+    ok: bool
+    model_settings: Dict[str, Any]  # the model setting keys the draft would save
+    available_subagents: Dict[str, Any]
+    computers: NotRequired[Dict[str, Any]]  # comparison only: {new_sessions: str, agents: {subagent_id: str}}
+    processing_preference: NotRequired[str]  # the roster's inherited preference
+    assignments_if_unchanged: NotRequired[Dict[str, str]]  # only where this preview read the saved roster itself
+    known_spend_gaps: List[str]  # what the draft's limits cannot count, as GET /api/settings names it after a save
+    partly_counted_spend: List[Dict[str, str]]  # what they count only under a price condition, the same way: {name, condition}, as SettingsMeta
+    source: str
+    diagnostics: list[Dict[str, Any]]
 
 
 class SetupProviderField(TypedDict):
@@ -197,9 +213,10 @@ class OnboardingBootstrapResponse(TypedDict):
 
 
 class SettingsSaveRequest(TypedDict, total=False):
-    """Open partial settings document; the two control fields are never stored."""
+    """Open partial settings; control fields, including the owner's consent to send to an engine, are never stored."""
     if_unchanged: Dict[str, str]
     unset: List[str]
+    recipient_confirmation: RecipientConfirmation
 
 
 class SettingsChange(TypedDict, total=False):
@@ -309,6 +326,7 @@ class SettingsWriteRefusal(TypedDict):
     saved: Optional[bool]
     code: NotRequired[str]
     post_commit_failed: NotRequired[str]
+    recipients: NotRequired[RecipientsPreview]  # 409 remote_recipient_unconfirmed / remote_recipient_preview
 
 
 class AuthLoginRequest(TypedDict):
@@ -415,8 +433,11 @@ class OwnerSafetyRulesResponse(SettingsReceipt):
 
 
 class OwnerSafetyModelRequest(TypedDict):
+    """An Agents form may include its computer map with the roster; both keys need read tokens."""
+
     settings: Dict[str, Any]
     if_unchanged: NotRequired[Dict[str, str]]
+    recipient_confirmation: NotRequired[RecipientConfirmation]
 
 
 class OwnerSafetyModelResponse(SettingsReceipt):
@@ -980,7 +1001,8 @@ __all__ = [
     "AuthLoginRequest", "AuthLoginResponse",
     "ContractBody", "ContractHttpEntry", "ContractWsEntry", "ContractWs", "GatewayContractResponse",
     "MainBindingConditions", "MainChatChoice",
-    "OwnerRuntimeModeRequest", "OwnerContextModeRequest", "OwnerEffortRangeRequest", "OwnerSubagentsModeRequest", "OwnerChatModelRequest", "ChatModelChoice", "ChatModelRoute", "OwnerChatModelResponse", "OwnerChatProcessingRequest", "OwnerChatProcessingResponse", "OwnerSafetyModeRequest", "OwnerSafetyRulesRequest", "OwnerSafetyRulesResponse", "OwnerSafetyModelRequest", "OwnerSafetyModelResponse", "OwnerEnabledRequest",
+    "OwnerRuntimeModeRequest", "OwnerContextModeRequest", "OwnerEffortRangeRequest", "OwnerSubagentsModeRequest", "OwnerChatModelRequest", "ChatModelChoice", "ChatModelRoute", "OwnerChatModelResponse",
+    "RecipientChecker", "RecipientConfirmation", "RecipientEngine", "RecipientRoute", "RecipientsPreview", "OwnerChatProcessingRequest", "OwnerChatProcessingResponse", "OwnerSafetyModeRequest", "OwnerSafetyRulesRequest", "OwnerSafetyRulesResponse", "OwnerSafetyModelRequest", "OwnerSafetyModelResponse", "OwnerEnabledRequest",
     "RecentWake", "RecentWakeCheck", "RecentWakesView",
     "PlaceConnectRequest", "PlaceIcon", "PlaceReadiness", "PlaceModelRoute", "PlaceSummary", "PlaceDisconnectRequest",
     "PlaceOwnerAccountRequest", "PlaceUpdateRequest", "PlaceCircleChoice", "PlaceDescription",

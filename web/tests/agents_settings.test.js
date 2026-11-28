@@ -8,7 +8,7 @@ import { APP_SETTINGS_ORIGIN } from '../modules/api_client.js';
 import { forgetSettingRows, readSettings } from '../modules/settings_controls.js';
 import { settingsPageFor } from '../modules/settings_pages.js';
 import { HAND_WRITTEN, ROWS, rowById, rowsOf } from '../modules/settings_rows.js';
-import { agentName, rosterResult } from '../modules/subagents_settings.js';
+import { agentName, parseAvailableSubagentsSetting, rosterResult } from '../modules/subagents_settings.js';
 import { createAgentModelCatalog } from '../modules/agent_model_catalog.js';
 import { modelCatalog } from '../modules/model_catalog_store.js';
 import { claudexorStatus } from '../modules/claudexor_status_store.js';
@@ -716,6 +716,129 @@ test('a list that changed elsewhere is refused, repainted, and nothing is retrie
     assert.equal(page.server.posts.length, 1);
     assert.equal(stale.result(), 'The list changed elsewhere. This is how it stands now.');
     assert.deepEqual(stale.heads(), ['reviewer']);
+});
+
+// `openai::opaque` is a fictitious Codex id whose head names a provider: editing it never reads that head as a route (#3404).
+for (const [model, stored = `claudexor::codex=${model}`] of [
+    ['a::b'], ['openai::opaque'], ['openai::padded', 'claudexor:: codex =  openai::padded'],
+]) for (const keepLocal of [true, false]) {
+    test(`Agents Save ${keepLocal ? 'omits the detached pin for the exact local marker' : 'keeps the pin when the marker is removed before Save'} (${model})`, async (t) => {
+        const target = `claudexor::codex=${model}`, pin = 'mac-pin';
+        const pinned = { kind: 'api_model', target_id: target, credential_profile_id: pin };
+        const page = await open(t, 'agents/scout', { items: [api('scout', stored, { review_eligible: true, route: { ...pinned, target_id: stored } })] });
+        const field = (name) => page.container.querySelector(`[data-subagent-field="${name}"]`);
+        const typeModel = async (value) => {
+            const input = field('model');
+            input.value = value;
+            await input.fire('input', { target: input });
+        };
+        const expectPin = () => assert.equal(field('account')?.querySelector(`option[value="${pin}"]`)?.hasAttribute('selected'), true);
+        expectPin();
+        await typeModel(`${model} (local)`);
+        assert.equal(field('account'), null);
+        if (!keepLocal) {
+            await typeModel(`${model} (LOCAL)`);  // only the exact lowercase suffix selects the local lane
+            expectPin();
+            // This edit keeps its input, so the ordinary input listener also opens the chooser.
+            const input = field('model'), doc = page.env.document;
+            const rect = () => ({ left: 16, top: 120, right: 256, bottom: 152, width: 240, height: 32 });
+            input.getBoundingClientRect = rect;
+            input.closest('.ui-field').getBoundingClientRect = rect;
+            const popup = doc.getElementById(input.getAttribute('aria-controls')).closest('[data-model-popup]');
+            Object.assign(popup, { offsetWidth: 240, offsetHeight: 120, style: { setProperty() {} } });
+            Object.assign(doc.defaultView, { innerWidth: 800, innerHeight: 600 });
+            await typeModel(model);
+            expectPin();
+            await typeModel('');  // emptied, then the id again: still the subscription's own, its pin kept
+            await typeModel(model);
+            expectPin();
+        }
+        await settle();
+        assert.equal(page.server.posts.length, 0, 'editing the draft makes no write');
+        await page.container.querySelector('[data-editor-save]').fire('click');
+        await settle();
+        assert.equal(page.server.posts.length, 1);
+        assert.equal(page.server.generic.length, 0);
+        const parsed = parseAvailableSubagentsSetting(page.server.posts[0].body.settings[KEY]);
+        assert.equal(parsed.error, '');
+        const expected = keepLocal ? { kind: 'api_model', target_id: `${target} (local)` } : pinned;
+        assert.deepEqual(parsed.setting.items[0].route, expected);
+        assert.deepEqual(page.server.agent('scout').route, expected);
+    });
+}
+
+// #3404: `openai::opaque` is a fictitious Codex id picked anew from its list (the saved id is `a::b`). The pick is what the
+// row holds: a redraw, an emptied field or retyping never reads its head as a route; a full route pasted over it is one.
+for (const pasted of [false, true]) {
+    test(`Agents Save ${pasted ? 'reads a full route pasted over a picked id as that route' : 'keeps a picked id whose head names a provider through a redraw, an emptied field and retyping'}`, async (t) => {
+        const pin = 'mac-pin', pinned = (model) => ({ kind: 'api_model', target_id: `claudexor::codex=${model}`, credential_profile_id: pin });
+        const page = await open(t, 'agents/scout', { items: [api('scout', 'claudexor::codex=a::b', { review_eligible: true, route: pinned('a::b') })] });
+        const field = (name) => page.container.querySelector(`[data-subagent-field="${name}"]`);
+        const doc = page.env.document, rect = () => ({ left: 16, top: 120, right: 256, bottom: 152, width: 240, height: 32 });
+        const typeModel = async (value, event = {}) => {
+            // An input that keeps the row drawn opens the chooser too: it gets the room a browser would give it.
+            const input = field('model');
+            input.getBoundingClientRect = rect;
+            input.closest('.ui-field').getBoundingClientRect = rect;
+            Object.assign(doc.getElementById(input.getAttribute('aria-controls')).closest('[data-model-popup]'),
+                { offsetWidth: 240, offsetHeight: 120, style: { setProperty() {} } });
+            Object.assign(doc.defaultView, { innerWidth: 800, innerHeight: 600 });
+            input.value = value;
+            await input.fire('input', { target: input, ...event });
+        };
+        await typeModel('openai::opaque', { detail: { selectionValue: 'claudexor::codex=openai::opaque' } });
+        if (pasted) await typeModel('anthropic::claude-fixture', { inputType: 'insertFromPaste' });
+        else {
+            await typeModel('openai::opaque (local)');  // the local lane draws the row again, without its account
+            assert.equal(field('account'), null);
+            for (const text of ['', 'openai:', 'openai::', 'openai::opaque']) await typeModel(text);
+        }
+        assert.equal(field('account')?.querySelector(`option[value="${pin}"]`)?.hasAttribute('selected') === true, !pasted);
+        await page.container.querySelector('[data-editor-save]').fire('click');
+        await settle();
+        assert.equal(page.server.posts.length, 1);
+        assert.deepEqual(page.server.agent('scout').route,
+            pasted ? { kind: 'api_model', target_id: 'anthropic::claude-fixture' } : pinned('openai::opaque'));
+    });
+}
+
+test('Save guards the roster and Engine together and retains both drafts on a conflict', async (t) => {
+    const computers = 'OUROBOROS_SUBAGENT_COMPUTERS';
+    const page = await open(t, 'agents/reviewer');
+    const field = (name) => page.container.querySelector(`[data-subagent-field="${name}"]`);
+    page.server.plain.OUROBOROS_ENGINE_CONNECTIONS = JSON.stringify([{ name: 'vps', label: 'Build box', trusted: true }]);
+    page.server.plain.OUROBOROS_ENGINE_TRUST = JSON.stringify({ vps: { store: 'store-vps', principal: 'SHA256:fixture-host-key/1000' } });
+    page.server.plain[computers] = '{"other":"local"}';
+    page.server.meta.tokens = { [KEY]: 'roster@0', [computers]: 'computers@0' };
+    await page.shown();
+    field('recommended_use').value = 'Keep this description';
+    await field('recommended_use').fire('input', { target: field('recommended_use') });
+    field('computer').value = 'vps';
+    await field('computer').fire('change', { target: field('computer') });
+    const save = async () => { await page.container.querySelector('[data-editor-save]').fire('click'); await settle(); };
+    page.server.answers.push(() => {
+        page.server.plain[computers] = '{"other":"lab"}';
+        page.server.meta.tokens[computers] = 'computers@1';
+        return response({ saved: false, code: 'settings_changed_elsewhere' }, 409);
+    });
+    await save();
+    assert.equal(page.server.posts.length, 1, 'no separate computer write or silent retry');
+    const first = page.server.posts[0].body;
+    assert.deepEqual(first.if_unchanged, { [KEY]: 'roster@0', [computers]: 'computers@0' });
+    assert.deepEqual(first.settings[computers], { other: 'local', reviewer: 'vps' });
+    assert.equal(page.server.agent('reviewer').recommended_use, 'reviewer notes');
+    assert.equal(field('computer').value ?? field('computer').querySelector('option[selected]')?.getAttribute('value'), 'vps');
+    assert.equal(words(field('recommended_use')), 'Keep this description');
+    page.server.answers.push((body) => {
+        assert.deepEqual(body.if_unchanged, { [KEY]: 'roster@0', [computers]: 'computers@1' });
+        assert.deepEqual(body.settings[computers], { other: 'lab', reviewer: 'vps' });
+        page.server.plain[computers] = JSON.stringify(body.settings[computers]);
+        return page.server.accept(body);
+    });
+    await save();
+    assert.equal(page.server.posts.length, 2, 'only the explicit retry');
+    assert.equal(page.server.generic.length, 0);
+    assert.equal(page.server.agent('reviewer').recommended_use, 'Keep this description');
 });
 
 test('an agent\'s page: a switch never publishes its unsaved form, and Save writes the form into its own entry only', async (t) => {

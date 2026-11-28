@@ -653,7 +653,8 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
     api_models = [models[i] for i in api_indices]
     from ouroboros.review_records import ReviewSlot
     api_slots = [ReviewSlot(slot_id=row_plan["slot_ids"][i], model=models[i],
-                           session_profile=row_plan["session_profiles"][i], use_local=row_plan["use_local"][i])
+                           session_profile=row_plan["session_profiles"][i], use_local=row_plan["use_local"][i],
+                           subagent_id=str((row_plan.get("subagent_ids") or [""] * len(models))[i]))
                  for i in api_indices]
 
     # Which governance documents this packet carries in full, and which arrive as

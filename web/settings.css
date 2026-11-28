@@ -111,6 +111,7 @@ html[data-layout="stack"] #page-settings .settings-lead-col { gap: var(--space-2
 /* A title stands as tall as a card's small action, so a card with one and a card without start alike. */
 .settings-card-title { display: flex; align-items: center; min-width: 0; min-height: var(--control-h-sm); margin: 0; color: var(--text-primary); font-size: var(--type-section); font-weight: 600; line-height: var(--line-title); }
 .settings-card-lead { margin: 0; color: var(--text-meta); font-size: var(--type-body); line-height: var(--line-body); }
+.settings-card-lead code { overflow-wrap: anywhere; }
 .settings-card-title + .settings-card-lead { margin-top: calc(-1 * var(--space-2)); }
 .settings-rows { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
 .settings-rows > .ui-row + .ui-row { margin-top: 0; }
@@ -1611,6 +1612,12 @@ textarea.ui-control.settings-rules-text {
 .accounts-key-consent[hidden] { display: none; }
 .accounts-key .ui-action-row > .ui-result:empty { display: none; }
 .accounts-key .settings-card-note code { overflow-wrap: anywhere; }
+/* Computers (settings_engine_connections.js): what a session there receives, said as a list before the trust; the
+   reachability line with its Check. */
+.computer-receives { margin: 0; padding-inline-start: 1.2em; }
+.computer-receives > li + li { margin-top: 2px; }
+.computer-reach { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); }
+.settings-page-lead > .computer-mark-glyph { display: inline-flex; vertical-align: -2px; margin-inline-end: 4px; color: var(--text-secondary); }
 
 /* A provider's page. The engine's line with its two presses stands under the lead; then the glance, the program's
    row in a card of its own, and the accounts. The family itself is no object here: its two cards are. */

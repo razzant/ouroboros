@@ -508,9 +508,9 @@ function mountList(container, { ctx = {} }) {
     win?.addEventListener?.('ouro:settings-page-shown', onShown);
     win?.addEventListener?.('ouro:settings-updated', onSaved);
     win?.addEventListener?.('ouro:page-shown', onPage);
-    paintProviders();
+    paintProviders();  // the settings are read when the list is shown, as the shell says it is
     const mine = list = {
-        // What a key's page did, said where the key stands (or stood): the head of a key just added takes the caret.
+        // What a key's page did, said where it stands (or stood): the head just added takes the caret.
         say(note, { added = '', other = false, warning = '' } = {}) {
             reveal = added;
             setResult(find(other ? '[data-other-result]' : '[data-entry-result]'),
