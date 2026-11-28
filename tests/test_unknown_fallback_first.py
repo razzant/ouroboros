@@ -692,3 +692,62 @@ def test_the_salvage_decision_belongs_to_the_acting_route(data_root, tmp_path, m
     assert [model for model, _messages in llm.sent] == [PRIMARY, "fb/one"] + ([] if primary_refused else [PRIMARY])
     if not primary_refused:
         assert "answer from " + PRIMARY in text
+
+
+# -- A send the host withheld (no key) speaks only for its own route ---------------------------
+
+
+class _KeylessRoutes(_RouteLLM):
+    """``keyless`` models refuse before any physical attempt, as the transport does for a route with no key."""
+
+    def __init__(self, root, keyless, **scripts):
+        super().__init__(root, **scripts)
+        self.keyless, self.refused = set(keyless), []
+
+    def chat(self, **kwargs):
+        from ouroboros.credential_refusal import CredentialMissing
+
+        if kwargs["model"] in self.keyless:
+            self.refused.append(kwargs["model"])
+            raise CredentialMissing("openrouter", "", kwargs["model"])
+        return super().chat(**kwargs)
+
+
+def _api_errors(logs):
+    rows = [json.loads(line) for line in (logs / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+    return [(row["model"], row["error_kind"]) for row in rows if row.get("type") == "llm_api_error"]
+
+
+NO_KEY = "This request could not get an API key for OpenRouter, so {} was not asked."
+
+
+def test_a_fallback_without_its_key_never_ends_the_turn_in_place_of_the_primary(data_root, tmp_path, monkeypatch):
+    """A never-chosen OpenRouter fallback on an install without its key (Carbon r1): its refusal is an unsent
+    alternative (``loop_transport.fallback_trial_evidence``), so the turn ends on the primary's received refusal and
+    names the alternative that was not sent, never "could not get an API key" as the turn's whole reason."""
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "fb/one")
+    llm = _KeylessRoutes(data_root, {"fb/one"}, **{PRIMARY: [lambda: _model_refusal("model_capability_refused")]})
+    text, usage, _trace, _registry = _run(tmp_path, llm, direct=True)
+    assert [model for model, _messages in llm.sent] == [PRIMARY] and llm.refused == ["fb/one"]
+    assert _api_errors(tmp_path) == [(PRIMARY, "bad_request"), ("fb/one", "provider_policy_refusal")]
+    assert usage["_last_llm_error_kind"] == "bad_request"
+    assert text.split("\n") == ["⚠️ A model request ended with a rejected request. Any files written so far are preserved.",
+                                f"Alternative fb/one was not sent: {NO_KEY.format('fb/one')} Check the connection in "
+                                "Settings › Accounts and keys, or choose another model."]
+
+
+@pytest.mark.parametrize("fallbacks", ["", "fb/one"], ids=["alone", "after_a_failed_fallback"])
+def test_a_primary_without_its_key_takes_no_second_send(data_root, tmp_path, monkeypatch, fallbacks):
+    """The primary had no key: the salvage summary was one more send on that same route, refused again (Carbon r1).
+    Its refusal is said once; alone it is the turn's reason, after a fallback that was asked the received refusal is."""
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", fallbacks)
+    llm = _KeylessRoutes(data_root, {PRIMARY}, **{"fb/one": [lambda: _model_refusal("invalid_request")]})
+    notes = []
+    text, usage, _trace, _registry = _run(tmp_path, llm, direct=True, notes=notes)
+    assert llm.refused == [PRIMARY] and [model for model, _messages in llm.sent] == (["fb/one"] if fallbacks else [])
+    assert _api_errors(tmp_path) == [(PRIMARY, "provider_policy_refusal")] + ([("fb/one", "bad_request")] if fallbacks else [])
+    assert any(NO_KEY.format(PRIMARY) in note for note in notes)  # the owner reads why the primary was not asked
+    if fallbacks:
+        assert text.startswith("⚠️ The model provider returned no usable response.") and "rejected as invalid" in text
+    else:
+        assert text.startswith("⚠️ " + NO_KEY.format(PRIMARY)) and usage["_last_llm_route_withheld"].startswith(NO_KEY.format(PRIMARY))

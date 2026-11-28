@@ -1034,7 +1034,8 @@ def test_a_fresh_install_is_set_up_without_a_key_through_the_proxy(tmp_path, req
             page.fill("#chat-input", "first words after a keyless setup")
             page.click("#chat-send")
             refused = lambda: [r for r in core.jsonl("logs/events.jsonl") if r.get("type") == "llm_api_error"  # noqa: E731
-                               and "Missing credentials" in str(r.get("error"))]
+                               and ("Missing credentials" in str(r.get("error"))  # the SDK's words, before the route's own
+                                    or "could not get an API key" in str(r.get("error")))]  # credential_refusal
             reply = wait_until(lambda: refused() or page.evaluate(_OK_REPLY, "#chat-messages"), 90,
                                "neither a reply nor a provider error")
             session.shot("3-first-chat")

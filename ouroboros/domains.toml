@@ -363,6 +363,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/contracts/tool_context.py" = "D19"
 "ouroboros/coop_checkpoint.py" = "D17"
 "ouroboros/cost_projection.py" = "D16"
+"ouroboros/credential_refusal.py" = "D02"
 "ouroboros/deadline_utils.py" = "D01"
 "ouroboros/deep_self_review.py" = "D06"
 "ouroboros/delegate_activity.py" = "D07"
