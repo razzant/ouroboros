@@ -161,7 +161,8 @@ def dry_launcher(tmp_path, monkeypatch):
     repo.mkdir()
     def admit(path, **kwargs):
         path.parent.mkdir(parents=True)
-        return {"source": {"head": "seed-sha"}, "harness": kwargs["harness"], "extra": kwargs["extra"]}
+        return {"source": {"head": "seed-sha"}, "seed_gate": {"ok": True},
+                "harness": kwargs["harness"], "extra": kwargs["extra"]}
     def clone(command, **_kwargs):
         assert command[:4] == ["git", "clone", "--quiet", "--no-hardlinks"]
         shutil.copytree(command[-2], command[-1])
@@ -624,6 +625,7 @@ def test_image_preparation_obeys_disk_reserve_and_settles_its_process(tmp_path, 
 
 def test_paid_runner_uses_immutable_image_and_scrubs_ambient_alternate_keys(dry_launcher, monkeypatch):
     out, argv = dry_launcher
+    monkeypatch.setattr(launcher, "repo_root_from_devtools", lambda: pathlib.Path(argv[3]).resolve())
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-selected-key")
     monkeypatch.setenv("LLM_API_KEY", "test-unrelated-llm-key")
     monkeypatch.setenv("MODEL_API_KEY", "test-unrelated-model-key")
@@ -661,6 +663,50 @@ def test_paid_runner_uses_immutable_image_and_scrubs_ambient_alternate_keys(dry_
     assert launcher.main([*paid_argv, "--campaign-file", str(out.parent / "campaign.json")]) == 0
     assert (out / "bench" / "configs" / launcher.SECRET_NAME).read_text(encoding="utf-8") == "{}"
     assert "test-selected-key" not in (out / "run_manifest.json").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("source", ["separate", "dirty", "nonpublic"])
+def test_paid_meter_refuses_unbound_key_before_preparation_or_secret_read(dry_launcher, monkeypatch, source):
+    from ouroboros import openrouter_attribution as endpoint
+
+    out, argv = dry_launcher
+    selected_seed = pathlib.Path(argv[3]).resolve()
+    if source != "separate":
+        monkeypatch.setattr(launcher, "repo_root_from_devtools", lambda: selected_seed)
+    if source == "dirty":
+        admit = launcher.admit_benchmark_run
+
+        def admit_dirty(*args, **kwargs):
+            assert not kwargs["require_clean"]  # The generic provenance escape is not billing authority.
+            return {**admit(*args, **kwargs), "seed_gate": {"ok": False}}
+
+        monkeypatch.setattr(launcher, "admit_benchmark_run", admit_dirty)
+    elif source == "nonpublic":
+        monkeypatch.setattr(endpoint, "OPENROUTER_BASE_URL", "https://gateway.invalid/v1")
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("unbound credentials must not reach image preparation, metering, or dispatch")
+
+    for name in ("image_exists", "build_image", "image_identity", "key_headroom", "key_usage", "supervise_run"):
+        monkeypatch.setattr(launcher, name, forbidden)
+    env_get = os.environ.get
+
+    def get_env(key, default=None):
+        assert key != "COWORK_INERT_KEY_SLOT", "the credential slot was read before route admission"
+        return env_get(key, default)
+
+    monkeypatch.setattr(os.environ, "get", get_env)
+    paid_argv = [item for item in argv if item != "--dry-run"]
+    assert launcher.main([*paid_argv, "--campaign-file", str(out.parent / "campaign.json"),
+                          "--api-key-env", "COWORK_INERT_KEY_SLOT", "--allow-dirty-seed", "--build-image"]) == 2
+    manifest = json.loads((out / "run_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["extra"]["outcome"] == "refused"
+    assert manifest["extra"]["refusal"] == {"stage": "credential", "reason": (
+        "campaign metering requires the built-in public OpenRouter key" if source == "nonpublic" else
+        "paid metering requires running the launcher from the clean seed checkout"
+    )}
+    assert "credential" not in manifest["harness"]
+    assert not (out / "bench").exists()
 
 
 def test_meter_http_read_requests_uncached_data_with_remaining_timeout(monkeypatch):
@@ -905,13 +951,13 @@ def test_public_meter_requires_matching_credential_slot_even_with_env_alias(monk
     args = SimpleNamespace(model='openrouter::fixture', credential_setting='OPENROUTER_API_KEY',
                            api_key_env='OPERATOR_KEY_ALIAS')
     monkeypatch.setattr(endpoint, 'OPENROUTER_BASE_URL', 'https://openrouter.ai:443/api/v1/')
-    assert launcher._public_meter_owns_credential(args, {}, 'synthetic')
+    assert launcher._public_meter_owns_credential(args, {})
     assert manifests.public_openrouter_billing_endpoint() == 'https://openrouter.ai:443/api/v1'
     args.credential_setting = 'OPENAI_API_KEY'
-    assert not launcher._public_meter_owns_credential(args, {}, 'synthetic')
+    assert not launcher._public_meter_owns_credential(args, {})
     args.credential_setting = 'OPENROUTER_API_KEY'
     monkeypatch.setattr(endpoint, 'OPENROUTER_BASE_URL', 'https://openrouter.ai/other/v1')
-    assert not launcher._public_meter_owns_credential(args, {}, 'synthetic')
+    assert not launcher._public_meter_owns_credential(args, {})
     monkeypatch.setattr(manifests, 'open_without_redirects', lambda *a, **kw: pytest.fail('unexpected send'))
     with pytest.raises(manifests.OpenRouterBillingUnavailable):
         manifests.openrouter_key_remaining('synthetic')

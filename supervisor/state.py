@@ -16,7 +16,6 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ouroboros.config import DATA_DIR
 from ouroboros.contracts.schema_versions import SCHEMA_VERSION_KEY
-from ouroboros.openrouter_attribution import PUBLIC_OPENROUTER_BASE_URL, is_public_openrouter_api, openrouter_base_url
 from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
 from ouroboros.utils import append_jsonl, assert_test_data_path, utc_now_iso, write_bytes_atomic  # noqa: F401 -- assert_test_data_path re-exported: the guard moved to the utils leaf so append_jsonl shares it; state.assert_test_data_path callers keep working
 
@@ -795,6 +794,9 @@ def check_openrouter_ground_truth(api_key: Optional[str] = None) -> Optional[Dic
     try:
         import httpx
         from ouroboros.net_transport import verify_kwargs
+        from ouroboros.openrouter_attribution import (
+            PUBLIC_OPENROUTER_BASE_URL, is_public_openrouter_api, openrouter_base_url,
+        )
 
         if not is_public_openrouter_api(openrouter_base_url()):  # as configured, before any key is read
             return None
@@ -853,6 +855,8 @@ class _OpenRouterDiagnostic:
                 and not (self.stop_requested and self.stop_requested()))
 
     def start(self, st: Dict[str, Any]) -> None:
+        from ouroboros.openrouter_attribution import is_public_openrouter_api, openrouter_base_url
+
         eligible = is_public_openrouter_api(openrouter_base_url())  # a gateway: no key read, no thread
         api_key = os.environ.get("OPENROUTER_API_KEY", "").strip() if eligible else ""
         if not api_key or not self.current() or not self.latch.acquire(blocking=False):

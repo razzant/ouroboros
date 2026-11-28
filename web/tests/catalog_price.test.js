@@ -567,15 +567,18 @@ async function maximumScene(limit, ceiling) {
     doc.body.append(host);
     Object.defineProperty(host, 'innerHTML', { set(html) { host.replaceChildren(); appendHtml(host, html); }, get: () => '' });
     const original = [apiClient.responseLimitPreview, apiClient.ownerCapabilityAck];
-    const scene = { acked: [], limit, ceiling, release: null };
+    const scene = { acked: [], payloads: [], limit, ceiling, release: null,
+        endpoint: 'https://openrouter.ai/api/v1' };
     scene.hold = () => { scene.pending = new Promise(resolve => { scene.release = resolve; }); };
     scene.hold();
     apiClient.responseLimitPreview = async () => {
         await scene.pending;
-        return { route: { model: OPUS.value, base_url: 'https://openrouter.ai/api/v1' }, window_ack: false,
+        return { route: { provider: 'openrouter', model: OPUS.value, base_url: scene.endpoint }, window_ack: false,
             response_limit: scene.limit, response_ceiling: scene.ceiling, window: { tokens: 400000, source: 'provider_metadata' } };
     };
-    apiClient.ownerCapabilityAck = async ({ route_fp, max_output_tokens }) => {
+    apiClient.ownerCapabilityAck = async (payload) => {
+        const { route_fp, max_output_tokens } = payload;
+        scene.payloads.push(payload);
         scene.acked.push(max_output_tokens);
         const ack = { route_fp, max_output_tokens, source: 'owner_ack' };
         scene.ceiling = ack;
@@ -596,6 +599,33 @@ async function maximumScene(limit, ceiling) {
     scene.settle = () => new Promise(resolve => setImmediate(resolve));
     scene.close = () => { editor.destroy(); [apiClient.responseLimitPreview, apiClient.ownerCapabilityAck] = original; };
     return scene;
+}
+
+for (const draft of ['', '8123', '0']) {
+    test(`an Apply after a second window changes the endpoint does not send stale ${draft || 'clear'}`, async () => {
+        const saved = { route_fp: 'endpoint-A', max_output_tokens: 3000, source: 'owner_ack' };
+        const scene = await maximumScene(saved, saved);
+        try {
+            scene.endpoint = 'https://router.invalid/TeamA/v1';
+            scene.release();
+            await scene.settle();
+            assert.equal(scene.field.value, '3000');
+            scene.type(draft);
+            scene.endpoint = 'https://router.invalid/teama/v1';
+            scene.limit = scene.ceiling = { ...saved, route_fp: 'endpoint-B', max_output_tokens: 7000 };
+            scene.apply();
+            await scene.settle();
+            assert.deepEqual(scene.payloads, []);
+            assert.equal(scene.field.value, '7000');
+            assert.match(scene.note(), /Route changed.*7,000 tokens.*router\.invalid\/teama\/v1/);
+            scene.type('');
+            scene.apply();
+            await scene.settle();
+            assert.deepEqual(scene.acked, [0]);
+            assert.equal(scene.payloads[0].route_fp, 'endpoint-B');
+            assert.equal(Object.hasOwn(scene.payloads[0], 'base_url'), false, 'POST re-resolves the connection');
+        } finally { scene.close(); }
+    });
 }
 
 test('an early Apply on an untouched blank keeps a saved maximum and shows it', async () => {

@@ -749,26 +749,26 @@ def _api_owner_context_mode_sync(request: Request, body: Any) -> JSONResponse:
 
 
 def _capability_ack_base_url(provider: str, model: str, body: dict, *, output: bool) -> str:
-    """For an omitted OpenRouter URL, bind the same endpoint as the selected connection.
-
-    An explicit public URL is the reader's public identity (``openrouter_capability_base_url``),
-    so a window ack reaches the route it names; any other endpoint is kept exactly as written."""
+    """If no OpenRouter URL is named, resolve the connection's current dispatch endpoint."""
     base_url = str(body.get("base_url") or "").strip()
     if provider.strip().lower() != "openrouter":
         return base_url
-    if base_url:
-        from ouroboros.openrouter_attribution import openrouter_capability_base_url
-        return base_url if output else openrouter_capability_base_url(base_url)
-    from ouroboros.llm_attempt import ConnectionUnavailable
-    from ouroboros.llm_routing import resolve_target
+    from ouroboros.openrouter_attribution import normalized_openrouter_api_base, openrouter_capability_base_url
 
-    try:
-        target = resolve_target(model)
-    except ConnectionUnavailable as exc:
-        raise ValueError("OpenRouter connection is unavailable; refresh the selected route") from exc
-    if target.get("provider") != "openrouter":
-        raise ValueError("OpenRouter acknowledgement must name an OpenRouter model")
-    return target["capability_route"]["dispatch_base_url" if output else "base_url"]
+    if not base_url:
+        from ouroboros.llm_attempt import ConnectionUnavailable
+        from ouroboros.llm_routing import resolve_target
+
+        try:
+            target = resolve_target(model)
+        except ConnectionUnavailable as exc:
+            raise ValueError("OpenRouter connection is unavailable; refresh the selected route") from exc
+        if target.get("provider") != "openrouter":
+            raise ValueError("OpenRouter acknowledgement must name an OpenRouter model")
+        base_url = target["capability_route"]["dispatch_base_url"]
+    if not normalized_openrouter_api_base(base_url):
+        raise ValueError("OpenRouter acknowledgement requires a valid API endpoint")
+    return base_url if output else openrouter_capability_base_url(base_url)
 
 
 async def api_acknowledge_capability(request: Request) -> JSONResponse:
@@ -813,7 +813,8 @@ async def api_acknowledge_capability(request: Request) -> JSONResponse:
         if body.get("route_fp") and body["route_fp"] != fp:
             raise ValueError("Capability acknowledgement route fingerprint mismatch")
         if window_tokens == 0:
-            removed = await asyncio.to_thread(revoke_owner_ack, request_drive_root(request), fp)
+            removed = await asyncio.to_thread(revoke_owner_ack, request_drive_root(request), fp,
+                                              provider=provider, base_url=route["base_url"])
             record = {"route_fp": fp, "window_tokens": 0, "removed": removed}
         else:
             record = await asyncio.to_thread(record_owner_ack, request_drive_root(request), **route,
@@ -860,9 +861,12 @@ async def api_settings_get(request: Request) -> JSONResponse:
         model = str(request.query_params.get("model") or settings.get("OUROBOROS_MODEL") or "")
         route = _active_main_route(settings, model_override=model,
             use_local_override=request.query_params.get("local") == "true")
-        return JSONResponse(await asyncio.to_thread(response_limit_preview, request_drive_root(request), route,
-            account=request.query_params.get("account", ""), settings=settings,
-            role=request.query_params.get("role", "main"), window=window))
+        try:
+            return JSONResponse(await asyncio.to_thread(response_limit_preview, request_drive_root(request), route,
+                account=request.query_params.get("account", ""), settings=settings,
+                role=request.query_params.get("role", "main"), window=window))
+        except ValueError as exc:
+            return json_error(str(exc), 400)
     safe = {k: v for k, v in settings.items()}
     for key in SECRET_SETTING_KEYS:
         if safe.get(key):

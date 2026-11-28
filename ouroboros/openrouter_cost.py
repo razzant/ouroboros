@@ -10,10 +10,10 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
 
 from ouroboros._usage_response import consumed_cost_value, provider_cost_value
 from ouroboros.observability import call_manifest_path, persist_call, read_blob_ref, read_call_payload, write_blob
+from ouroboros.openrouter_attribution import normalized_openrouter_api_base
 from ouroboros.utils import utc_now_iso
 
 _IDENTITY = ("attempt_id", "provider", "generation_id", "endpoint", "credential_sha256")
@@ -24,15 +24,8 @@ def binding_for_target(target: dict) -> dict | None:
     if target.get("provider") != "openrouter":
         return None
     key = str(target.get("api_key") or "")
-    try:
-        url = urlsplit(str(target.get("base_url") or ""))
-        if (url.scheme not in {"https", "http"} or not url.hostname
-                or url.username is not None or url.password is not None or url.query or url.fragment):
-            return None  # A credential-bearing URL must never become ledger metadata.
-        endpoint = urlunsplit((url.scheme, url.netloc.lower(), url.path.rstrip("/"), "", ""))
-    except ValueError:
-        return None
-    if not key:
+    endpoint = normalized_openrouter_api_base(str(target.get("base_url") or ""))
+    if not key or not endpoint:
         return None
     return {"endpoint": endpoint, "credential_sha256": hashlib.sha256(key.encode("utf-8")).hexdigest()}
 
@@ -171,18 +164,22 @@ def fetch_generation_receipt(root, row: dict, target: dict) -> dict:
     binding = generation_binding(row)
     if binding is None:
         return {"status": "binding_unavailable"}
+    # Older bindings stripped every trailing slash, including for source variants on the public host.
+    # The old spelling cannot prove a new GET's path. Already-retained evidence keeps its own row binding.
+    if not binding["endpoint"].endswith("/"):
+        return {"status": "legacy_endpoint_unverified"}
     current = binding_for_target(target)
     if current is None:
         return {"status": "credential_unavailable"}
     if current != {key: binding[key] for key in ("endpoint", "credential_sha256")}:
         return {"status": "credential_mismatch"}
-    import requests
-    from ouroboros.net_transport import requests_verify_kwargs
+    import httpx
+    from ouroboros.net_transport import verify_kwargs
 
     try:
-        response = requests.get(binding["endpoint"] + "/generation", params={"id": binding["generation_id"]},
-                                headers={"Authorization": f"Bearer {target['api_key']}"},
-                                timeout=(5, 15), allow_redirects=False, **requests_verify_kwargs())
+        response = httpx.get(binding["endpoint"] + "generation", params={"id": binding["generation_id"]},
+                             headers={"Authorization": f"Bearer {target['api_key']}"},
+                             timeout=httpx.Timeout(15.0, connect=5.0), follow_redirects=False, **verify_kwargs())
         try:
             try:
                 payload = response.json()
@@ -196,6 +193,6 @@ def fetch_generation_receipt(root, row: dict, target: dict) -> dict:
             except Exception:
                 pass  # The retained response remains evidence even if socket cleanup fails.
         return receipt
-    except requests.RequestException as exc:
+    except httpx.RequestError as exc:
         # Exception messages may contain a URL/secret. Preserve only the class.
         return retain_generation_receipt(root, row, {"error_type": type(exc).__name__}, status_code=0)

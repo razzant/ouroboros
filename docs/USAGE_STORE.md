@@ -472,13 +472,13 @@ least one selected attempt could not complete the requested action.
 New sends bind the original endpoint and credential SHA-256, then the first
 observed generation ID as soon as headers or body expose it, so a later stream
 failure does not lose the price lookup identity; contradictory IDs record a conflict.
-Ordinary generation makes no `GET /generation`; `--fetch` does, at the recorded
-endpoint (public or not), only when the settings/route resolver supplies that exact
-endpoint/fingerprint, without rotating keys. Missing legacy bindings cannot be
-guessed from a peer, model, timestamp or arbitrary request ID. Source variants edit
-the built-in endpoint (`openrouter_attribution.OPENROUTER_BASE_URL`; named
-connections stay public). A chat-only server is an `openai-compatible` connection,
-which binds no OpenRouter receipt.
+Ordinary generation makes no `GET /generation`; `--fetch` requires the recorded
+SDK API base (repeated separators kept) and exact key fingerprint. Legacy bindings
+stripped all trailing slashes, even on canonical-looking public records. They do
+not establish a new GET's path (`legacy_endpoint_unverified`); an already-retained
+price still applies only at its exact original binding. Missing bindings are not
+guessed. The built-in base is source-editable; named connections stay public.
+`openai-compatible` connections bind no OpenRouter receipt.
 
 Received prices, zero included, outrank absent token counters and error shape.
 A price is what the reply consumed, whichever wallet paid

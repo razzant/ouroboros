@@ -372,6 +372,11 @@ def response_limit_preview(drive_root, route: dict, *, account="", settings=None
 
     model = route["model"]
     provider, base_url, _key = _dispatch_route(route)
+    if provider == "openrouter":
+        from ouroboros.openrouter_attribution import normalized_openrouter_api_base
+
+        if not normalized_openrouter_api_base(base_url):
+            raise ValueError("The selected OpenRouter connection has no valid API endpoint")
     options = ce.model_account_options(model, credential_profile_id=account, settings=settings) if provider == "claudexor" else {}
     data = ce._read(drive_root)
     observed = None

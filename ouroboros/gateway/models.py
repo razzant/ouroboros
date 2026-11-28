@@ -25,6 +25,7 @@ from ouroboros.llm_pricing import openrouter_catalog_price
 from ouroboros.net_transport import ExtraCaBundleError, extra_ca_bundle, verify_kwargs
 from ouroboros.gateway._helpers import json_error, json_exception, run_sync_to_completion
 from ouroboros.observability import redact_projection
+from ouroboros.openrouter_attribution import is_public_openrouter_api, normalized_openrouter_api_base
 from ouroboros.provider_connections import (
     connection_configured, connection_display, connection_routes, connection_rows, direct_provider_defaults, find_row,
     seed_new_api_surfaces,
@@ -101,7 +102,11 @@ async def _fetch_openrouter_model_catalog(
     api_key: str, base_url: str,
     cache_ttl: str = "",
 ) -> list[dict]:
-    response = await client.get(base_url.rstrip("/") + "/models",
+    base = normalized_openrouter_api_base(base_url)
+    if not base:
+        raise ValueError("OpenRouter catalog requires an absolute API base without user info, query or fragment")
+    public = is_public_openrouter_api(base_url)
+    response = await client.get(base + "models",
                                 headers={"Authorization": f"Bearer {api_key}"}, follow_redirects=False)
     response.raise_for_status()
     data = response.json()
@@ -110,13 +115,13 @@ async def _fetch_openrouter_model_catalog(
     models: list[dict] = []
     for item in raw_models:
         model_id = str(item.get("id", "") or "").strip()
-        if not model_id or "/" not in model_id:
+        if not model_id or (public and "/" not in model_id):
             continue
         entry = _build_model_catalog_entry(
             "openrouter",
-            _provider_label_from_model_id(model_id),
+            _provider_label_from_model_id(model_id) if "/" in model_id else "OpenRouter",
             model_id,
-            str(item.get("name", "") or "").strip() or model_id.split("/", 1)[1],
+            str(item.get("name", "") or "").strip() or model_id.partition("/")[2] or model_id,
             source="OpenRouter",
         )
         price = openrouter_catalog_price(item, cache_ttl)  # only this source's rows: a direct key's same id stays unpriced

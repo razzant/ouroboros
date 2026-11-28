@@ -672,11 +672,11 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         const identity = JSON.stringify([model, row.local, row.account, row.context]);
         const draft = field.value;
         const edited = responseEdits.has(field);
-        const read = responseSaved.has(field);
+        const shownBefore = responseSaved.get(field);
         // Apply confirms a number the field shows, typed or read, and clears only a saved number the
         // owner was shown and deliberately emptied. An unread or untouched blank writes nothing: it waits for the read.
-        const write = apply && (draft !== '' || (edited && read && responseSaved.get(field) !== ''));
-        if (!read) note.textContent = 'Reading…';
+        const write = apply && (draft !== '' || (edited && Boolean(shownBefore?.value)));
+        if (!shownBefore) note.textContent = 'Reading…';
         const sequence = row.responseSequence = (row.responseSequence || 0) + 1;
         if (apply) row.responseApplying = sequence;
         const current = () => !destroyed && sequence === row.responseSequence && node.isConnected
@@ -695,26 +695,36 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             // The owner's saved number, apart from the effective maximum (smaller metadata may govern the send).
             let ceiling = data.response_ceiling || (['owner_ack', 'legacy_owner_ceiling'].includes(evidence.source)
                 ? evidence : { max_output_tokens: 0, source: 'none' });
-            if (write) {
-                const result = await apiClient.ownerCapabilityAck({ ...data.route, route_fp: evidence.route_fp, max_output_tokens: value });
+            const { provider, model: routeModel, base_url, options } = data.route;
+            const liveEndpoint = provider === 'openrouter';
+            const moved = shownBefore && shownBefore.fp !== evidence.route_fp;
+            const needsRead = liveEndpoint && (!shownBefore || !evidence.route_fp);
+            if (write && !moved && !needsRead) {
+                // OpenRouter Apply targets the connection as it stands at POST, but only at the previewed fingerprint.
+                // An explicitly named URL would instead edit that old route even if the connection had since moved.
+                const result = await apiClient.ownerCapabilityAck({ provider, model: routeModel, options,
+                    ...(!liveEndpoint && { base_url }), route_fp: evidence.route_fp, max_output_tokens: value });
                 if (!current()) return;
                 if (!result.ok) throw new Error(result.error || 'Max output tokens could not be saved');
                 evidence = ceiling = result.ack;
                 saved = true;
             }
             const shown = String(ceiling.max_output_tokens || '');
-            responseSaved.set(field, shown);
-            // Edits can precede the deferred toggle which starts this read.
-            if (!write && !responseEdits.has(field) && field.value === draft) field.value = shown;
+            responseSaved.set(field, { value: shown, fp: evidence.route_fp });
+            // A draft for the former route cannot become a draft for the new one. Same-route reads leave edits alone.
+            if (moved) { field.value = shown; responseEdits.delete(field); }
+            else if (!saved && !responseEdits.has(field) && field.value === draft) field.value = shown;
             field.setAttribute('aria-invalid', 'false');
             const words = (count) => `${count.toLocaleString('en-US')} tokens`;
             const source = evidence.source === 'owner_ack' ? 'your maximum'
                 : evidence.source === 'legacy_owner_ceiling' ? 'previous cap kept; confirm for this server' : 'model metadata';
             const kept = ceiling.source === 'legacy_owner_ceiling' && evidence.source !== 'legacy_owner_ceiling'
                 ? ` Previous cap ${words(ceiling.max_output_tokens)} kept; confirm for this server.` : '';
-            const endpoint = data.route.base_url ? new URL(data.route.base_url) : null;
-            const server = endpoint ? ` Server: ${endpoint.host}${endpoint.pathname.replace(/\/$/, '')}.` : '';
-            note.textContent = `${evidence.max_output_tokens && !evidence.stale ? `${words(evidence.max_output_tokens)} · ${source}` : 'Auto: max output tokens unknown'}.${kept}${server} Context window is separate.${data.route.provider === 'claudexor' ? ' Planning allowance only; the native engine controls its response.' : ''}`;
+            const endpoint = base_url ? new URL(base_url) : null;
+            const server = endpoint ? ` Server: ${endpoint.host}${endpoint.pathname}.` : '';
+            const changedRoute = moved ? 'Route changed. Check the new maximum before applying. ' :
+                write && needsRead ? 'Check this server before applying. ' : '';
+            note.textContent = `${changedRoute}${evidence.max_output_tokens && !evidence.stale ? `${words(evidence.max_output_tokens)} · ${source}` : 'Auto: max output tokens unknown'}.${kept}${server} Context window is separate.${provider === 'claudexor' ? ' Planning allowance only; the native engine controls its response.' : ''}`;
         } catch (error) {
             if (current()) note.textContent = responseSaved.has(field) ? error.message : `Could not be read. ${error.message}`;
         } finally {

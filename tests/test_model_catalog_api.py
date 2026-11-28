@@ -492,6 +492,38 @@ def _openrouter_items(records):
     return asyncio.run(model_catalog_api._fetch_openrouter_model_catalog(Client(), "or-key", "https://openrouter.ai/api/v1"))
 
 
+@pytest.mark.parametrize("base, path, public", [
+    ("https://OPENROUTER.ai:443/api/v1/", b"/api/v1/models", True),
+    ("https://gateway.example/Tenant", b"/Tenant/models", False),
+    ("https://gateway.example/Tenant/", b"/Tenant/models", False),
+    ("https://gateway.example/Tenant//", b"/Tenant//models", False),
+    ("https://gateway.example/Tenant%2fA/", b"/Tenant%2fA/models", False),
+    ("https://gateway.example", b"/models", False),
+])
+def test_openrouter_catalog_uses_sdk_path_and_keeps_gateway_native_ids(base, path, public):
+    import httpx
+    from openai import OpenAI
+
+    seen = []
+
+    def handle(request):
+        seen.append((request.url, request.headers["Authorization"]))
+        return httpx.Response(200, json={"object": "list", "data": [{"id": "vendor/model"}, {"id": "native-id"}]})
+
+    async def catalog():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            return await model_catalog_api._fetch_openrouter_model_catalog(client, "synthetic-key", base)
+
+    with OpenAI(api_key="synthetic-key", base_url=base,
+                http_client=httpx.Client(transport=httpx.MockTransport(handle))) as sdk:
+        sdk.models.list()
+    items = asyncio.run(catalog())
+    assert seen[0] == seen[1] and seen[1][0].raw_path == path
+    assert [item["value"] for item in items] == (["vendor/model"] if public else ["vendor/model", "native-id"])
+    if not public:
+        assert items[-1]["label"] == "OpenRouter · native-id"
+
+
 @pytest.mark.parametrize("pricing, expected", [
     ({"prompt": "0.000004", "completion": "0.00002"}, {"input": 4.0, "output": 20.0}),
     ({"prompt": "0.000000075", "completion": "0.0000003", "request": "0"}, {"input": 0.075, "output": 0.3}),

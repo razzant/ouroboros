@@ -59,7 +59,7 @@ class ResponseLimit(TypedDict):
 
 class ResponseCeiling(TypedDict):
     """``response_limits.saved_response_ceiling``: the number the owner saved for this route, apart from the
-    effective ``ResponseLimit`` (a smaller current metadata maximum still governs the send)."""
+    effective ``ResponseLimit`` (a smaller fresh metadata maximum governs under a legacy shared ceiling)."""
 
     max_output_tokens: int  # 0 = none saved, or an explicit Auto when source is owner_ack
     source: str  # owner_ack, legacy_owner_ceiling (an older shared number to confirm or clear), or none
@@ -97,8 +97,9 @@ class ResponseLimitAckResponse(TypedDict):
 class CapabilityAckRequest(TypedDict):
     """``POST /api/owner/capability-ack``: the owner vouches for one exact route. With
     ``max_output_tokens`` present it records that route's maximum response (0 removes it);
-    otherwise ``window_tokens`` records its context window (0 removes it). ``route_fp``,
-    when sent, must equal the fingerprint the preview showed, or the request is refused (400).
+    otherwise ``window_tokens`` records its context window (0 removes its matching acknowledgement).
+    With no OpenRouter ``base_url``, ``route_fp`` must match the connection's current endpoint
+    when supplied, or the request is refused (400). An explicit URL names that endpoint directly.
     It writes acknowledgement evidence, never settings; repeating it overwrites the same record."""
 
     provider: str

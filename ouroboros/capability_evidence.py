@@ -224,21 +224,29 @@ def _canonical_options(options: Optional[Dict[str, Any]]) -> Tuple[Tuple[str, st
 
 
 def _fingerprint_endpoint(base_url: Any, provider: Any) -> str:
-    """An endpoint as route identity: scheme and host without case. An OpenRouter gateway keeps its path's case,
-    which can name a different gateway on one host; every other provider keeps its shipped lower-cased key."""
-    text = str(base_url or "").strip().rstrip("/")
-    if str(provider or "").strip().lower() != "openrouter":
-        return text.lower()
-    scheme, sep, rest = text.partition("://") if "://" in text else ("", "", text)
-    host = re.match(r"[^/?#]*", rest).group(0)
-    return f"{scheme.lower()}{sep}{host.lower()}{rest[len(host):]}"
+    """OpenRouter uses the SDK's API namespace; others keep their shipped key."""
+    text = str(base_url or "").strip()
+    if not text or str(provider or "").strip().lower() != "openrouter":
+        return text.rstrip("/").lower()
+    from ouroboros.openrouter_attribution import INVALID_OPENROUTER_API_BASE, normalized_openrouter_api_base
+
+    endpoint = normalized_openrouter_api_base(text)
+    # Remove only the SDK's final separator from the hash to keep existing single-separator keys.
+    return endpoint.removesuffix("/") if endpoint else INVALID_OPENROUTER_API_BASE
 
 
 def _ack_names_endpoint(ack: Any, provider: Any, base_url: Any) -> bool:
     """Whether a window confirmation was written for this endpoint (its record keeps the URL it named).
 
     An older OpenRouter key folded path case, so a record under this key may name another gateway: no proof here."""
-    stored = ((ack or {}).get("route") or {}).get("base_url") if isinstance(ack, dict) else None
+    route = ack.get("route") if isinstance(ack, dict) else None
+    stored = route.get("base_url") if isinstance(route, dict) else None
+    if str(provider or "").strip().lower() == "openrouter":
+        from ouroboros.openrouter_attribution import INVALID_OPENROUTER_API_BASE, openrouter_capability_base_url
+
+        endpoint = openrouter_capability_base_url(base_url) if base_url else ""
+        saved = openrouter_capability_base_url(stored) if stored else stored
+        return isinstance(stored, str) and endpoint != INVALID_OPENROUTER_API_BASE and saved == endpoint
     return stored is None or _fingerprint_endpoint(stored, provider) == _fingerprint_endpoint(base_url, provider)
 
 
@@ -855,12 +863,13 @@ def list_owner_acks(drive_root: Any) -> List[Dict[str, Any]]:
     return [{**row, "retired": retired_owner_ack(row)} for row in _read(drive_root).get("owner_acks", {}).values()]
 
 
-def revoke_owner_ack(drive_root: Any, route_fp: str) -> bool:
-    """Remove one acknowledgement; a busy or unwritable store raises, never reporting a removal."""
+def revoke_owner_ack(drive_root: Any, route_fp: str, *, provider: str = "", base_url: str = "") -> bool:
+    """Remove one acknowledgement; the OpenRouter route body must match even at an old shared key."""
     with _store_transaction(drive_root):
         data = _load(drive_root)
-        if route_fp in data.get("owner_acks", {}):
-            del data["owner_acks"][route_fp]
+        acks = data.get("owner_acks", {})
+        if route_fp in acks and (not provider or _ack_names_endpoint(acks[route_fp], provider, base_url)):
+            del acks[route_fp]
             if not _save(drive_root, data):
                 raise OSError("Could not persist the capability acknowledgement removal")
             return True

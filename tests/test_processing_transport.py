@@ -268,7 +268,7 @@ def test_ultrafast_receipt_uses_only_this_responses_or_router_reply(transport, m
     if provider == "openai":
         assert binding["api_surface"] == "responses" and binding["endpoint"] == "https://api.openai.com/v1"
     else:
-        assert binding["endpoint"] == "https://openrouter.ai/api/v1"
+        assert binding["endpoint"] == "https://openrouter.ai/api/v1/"  # SDK base used to append a resource
 
 
 @pytest.mark.parametrize(("provider", "base", "surface", "expected"), [

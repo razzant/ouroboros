@@ -136,6 +136,21 @@ def test_prompt_tier_starts_strictly_above_its_threshold(monkeypatch):
     assert "$2.00/M in" in cached_tariff_text("x/model", "openrouter", 100_001)
 
 
+def test_round_tariff_reads_public_named_connection_but_not_relocated_builtin(monkeypatch):
+    import time
+
+    from ouroboros import openrouter_attribution, pricing
+    from ouroboros.loop_messages import cached_tariff_text
+
+    monkeypatch.setattr(openrouter_attribution, "OPENROUTER_BASE_URL", "https://gateway.example/Tenant//")
+    key = ("openrouter", "vendor/model")
+    monkeypatch.setattr(pricing, "_cached_pricing", {key: {"bound-tag": (1.0, 0.1, None, 3.0)}})
+    monkeypatch.setattr(pricing, "_pricing_fetched_at", {key: time.time()})
+    monkeypatch.setattr(pricing, "_fetch_live_rows", lambda *args: pytest.fail("display must not fetch"))
+    assert cached_tariff_text("openrouter::vendor/model", "openrouter", 100) == "tariff unknown"
+    assert "$1.00/M in" in cached_tariff_text("openrouter@public::vendor/model", "openrouter", 100)
+
+
 def test_openrouter_catalog_accepts_arbitrary_model_family():
     response = MagicMock()
     response.raise_for_status.return_value = None

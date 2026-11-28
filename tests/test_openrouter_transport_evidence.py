@@ -160,7 +160,7 @@ def test_generation_is_bound_before_stream_finishes_once(isolated, monkeypatch, 
             assert row["state"] == "dispatched"
             binding = row["provider_receipt_binding"]
             assert binding["generation_id"] == "gen-fixture"
-            assert binding["endpoint"] == "https://provider.invalid/v1"
+            assert binding["endpoint"] == "https://provider.invalid/v1/"  # SDK base used to append a resource
             assert binding["credential_sha256"] == hashlib.sha256(b"fixture-key").hexdigest()
             assert "fixture-key" not in json.dumps(row)
 
