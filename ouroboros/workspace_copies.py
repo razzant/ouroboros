@@ -107,48 +107,93 @@ def admitted_copy_metadata(write_root: str, data_dir: Any = None) -> dict:
     raise ValueError("provisioned isolated child has no task-owned registry binding")
 
 
-# Records folder -> (its stat identity, the source repositories and Git directories its records name, resolved).
-_COPY_SOURCES: dict = {}
+# Records folder -> (its stat identity, the data root's folds, the drive layouts its records' sources lie in).
+_HELD_LAYOUTS: dict = {}
 
 
-def copy_sources(data_dir: Any = None) -> frozenset[Path] | None:
-    """The source folders the private copies' records name (``repo_dir``, ``git_dir``, ``target_root``), resolved, or
-    ``None`` when the records folder cannot be listed: unknown, never empty. Read again only when that folder changes
-    (a record written, replaced or removed moves its identity), so a pass over many drives costs one ``stat`` each. A
-    record that cannot be read names nothing here: its copy is kept, reported, and no remover reads its source."""
-    from ouroboros import private_copy_read
-    from ouroboros.subagent_worktrees import _records_dir
+def _folds(path: Any) -> set:
+    """``path``'s folder parts case-folded, as resolved and as its volume keeps it (``workspace_admission.kept_path``):
+    the geometry admission compares folders by (``folders_overlap``)."""
+    from ouroboros.workspace_admission import kept_path
+
+    resolved = Path(path).resolve(strict=False)
+    return {tuple(part.casefold() for part in form.parts) for form in (resolved, kept_path(resolved))}
+
+
+def _layout(folds: set, root: set) -> str:
+    """The data root's child drive layout a path (its ``_folds``) lies in, case-folded: ``task_drives/<id>``, or
+    ``state/headless_tasks/<id>/data`` for anything under ``state/headless_tasks/<id>``, the whole folder settlement
+    removes with that drive; else ``""``."""
+    for form in folds:
+        for prefix in root:
+            rest = form[len(prefix):] if form[:len(prefix)] == prefix else ()
+            if len(rest) >= 2 and rest[0] == "task_drives":
+                return f"task_drives/{rest[1]}"
+            if len(rest) >= 3 and rest[:2] == ("state", "headless_tasks"):
+                return f"state/headless_tasks/{rest[2]}/data"
+    return ""
+
+
+def held_layouts(data_dir: Any = None, *, fresh: bool = True) -> tuple | None:
+    """``(the data root's folds, the drive layouts a private copy's source lies in)`` (``_layout`` of a record's
+    ``repo_dir``, ``git_dir`` or ``target_root``), or ``None`` while that is unknown: the records folder cannot be
+    listed, a legacy registry awaits its import, or a record cannot be read now. Read again only when the records
+    folder's identity moves (a record or its lock file written, replaced or removed, the folder's mode changed); an
+    unknown answer is never kept. ``fresh=False`` reuses the last complete reading as it is (a retirement's last check,
+    under the queue lock, right after its first gate read). A record corrupt for good names nothing: its copy is already
+    kept and reported, and no remover reads it. A delegated row whose checkout and pins are both released depends on no
+    drive. A work-domain path is never resolved by the service (``work_domain.settle``) and never lies in its data
+    root."""
+    from ouroboros import private_copy_read, work_domain
+    from ouroboros.subagent_worktrees import _data_dir, _legacy_registry_path, _parse_record, _records_dir
 
     folder = _records_dir(data_dir)
+    cached = _HELD_LAYOUTS.get(str(folder))
+    if cached and not fresh:
+        return cached[1:]
     try:
         st = folder.stat()
     except FileNotFoundError:
-        return frozenset()
+        return None if _legacy_registry_path(data_dir).is_file() else (_folds(_data_dir(data_dir)), frozenset())
     except OSError:
         return None
-    identity = (st.st_ino, st.st_mtime_ns, st.st_size)
-    if (cached := _COPY_SOURCES.get(str(folder))) and cached[0] == identity:
-        return cached[1]
+    identity = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, st.st_mode)
+    if cached and cached[0] == identity:
+        return cached[1:]
     read = private_copy_read.read_records(data_dir)
-    if read.unlistable:
+    if read.unlistable or read.import_pending:
         return None
-    sources = frozenset(Path(str(value)).resolve(strict=False) for row in read.rows
-                        for value in (row.get("repo_dir"), row.get("git_dir"), row.get("target_root")) if value)
-    _COPY_SOURCES[str(folder)] = (identity, sources)
-    return sources
+    rows = list(read.rows)
+    for name in sorted(read.unreadable):  # once more: a record unreadable now is unknown, one corrupt for good is not
+        try:
+            row = _parse_record(folder / name)
+        except ValueError:
+            continue
+        except OSError:
+            return None
+        if row is not None:
+            rows.append(row)
+    root = _folds(_data_dir(data_dir))
+    paths = {str(value) for row in rows if not (row.get("checkout_released") and row.get("pins_released"))
+             for value in (row.get("repo_dir"), row.get("git_dir"), row.get("target_root")) if value}
+    layouts = frozenset(filter(None, (_layout(_folds(path), root) for path in paths if not work_domain.is_work(path))))
+    _HELD_LAYOUTS[str(folder)] = (identity, root, layouts)
+    return root, layouts
 
 
-def copy_source_hold(data_dir: Any, drive: Any) -> str:
-    """``copy_source_in_use`` while a private copy's source lies in ``drive`` (a worktree child copied a repository in
-    this work's task drive), ``copy_records_unreadable`` when the copy records cannot be listed, else ``""``. A
-    worktree copy's checkout is linked into its source's Git directory: a drive deleted under a live copy would leave
-    it a copy no retention pass, Free group or discard can judge again (PERSISTENCE ``state/private_copies``), so the
-    drive outlives every copy of it and goes on the first pass after the last one retires."""
-    sources = copy_sources(data_dir)
-    if sources is None:
+def copy_source_hold(data_dir: Any, drive: Any, *, fresh: bool = True) -> str:
+    """``copy_source_in_use`` while a private copy's source lies in the drive layout ``drive`` (a worktree child copied
+    a repository in this work's task drive, ``held_layouts``), ``copy_records_unreadable`` while that is unknown, else
+    ``""``. A worktree copy's checkout is linked into its source's Git directory: a drive deleted under a live copy
+    would leave it a copy no retention pass, Free group or discard can judge again (PERSISTENCE
+    ``state/private_copies``), so the drive outlives every copy of it and goes on its next eligible settlement turn
+    after the last one retires."""
+    held = held_layouts(data_dir, fresh=fresh)
+    if held is None:
         return "copy_records_unreadable"
-    root = Path(drive).resolve(strict=False)
-    return "copy_source_in_use" if any(source.is_relative_to(root) for source in sources) else ""
+    root, layouts = held
+    key = _layout(_folds(drive), root)
+    return "copy_source_in_use" if key and key in layouts else ""
 
 
 def copy_apply_refusal(ctx: Any, target: Path, touched: list[str]) -> str:

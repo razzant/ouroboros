@@ -73,6 +73,7 @@ def test_a_folderless_roots_task_drive_copy_reaches_a_worktree_child_and_takes_i
     child's copy lives (a worktree entry, a ``subagent/<child>`` branch) and leave when it is retired. The child's
     patch returns into the task drive copy under the root's own write rights. The finished root's drive is held while
     the copy lives (its checkout is linked into the drive's repository) and goes once the copy is retired."""
+    from ouroboros.headless import prune_task_drives
     from ouroboros.review_state_custody import source_loan_probe
     from ouroboros.task_custody import settle_child_drive
     from ouroboros.task_results import write_task_result
@@ -97,31 +98,68 @@ def test_a_folderless_roots_task_drive_copy_reaches_a_worktree_child_and_takes_i
     held = settle_child_drive(data, "parent", drive, live=lambda _task: False)
     assert held == {"status": "retained", "reason": "copy_source_in_use", "published": 0} and source.is_dir()
     assert source_loan_probe(data)(drive) == "copy_source_in_use"  # the Storage preview offers it as held, too
+    rested, rest = {}, {}
+    kept = prune_task_drives(data, retention_days=0, live=lambda _task: False, rested=rested, rest=rest)
+    assert not kept["pruned"] and drive.is_dir() and "parent" not in rested and rest == {}  # asked again next pass
     assert git(folder, "status", "--porcelain") == b" M a.txt\n"  # the copy's Git link still reads
     assert trees.remove_worktree(task_id="child") and not folder.exists()
     assert git(source, *branches) == b""
     assert str(folder.resolve()).encode() not in git(source, "worktree", "list", "--porcelain")
     assert source_loan_probe(data)(drive) == ""
-    assert settle_child_drive(data, "parent", drive, live=lambda _task: False)["status"] == "removed" and not drive.exists()
+    gone = prune_task_drives(data, retention_days=0, live=lambda _task: False, rested=rested, rest=rest)
+    assert [row["task_id"] for row in gone["pruned"]] == ["parent"] and not drive.exists()
 
 
-def test_a_drive_is_held_only_for_a_copy_whose_source_lies_in_it_and_unknown_records_hold(case, monkeypatch):
-    """The hold names a copy's source in THIS drive: another task's drive, the canonical root and a drive no copy came
-    from stay free; a records folder that cannot be listed holds every drive (unknown, never absent)."""
-    from ouroboros import private_copy_read, workspace_copies
+def test_a_drive_is_held_while_any_copy_names_a_source_in_it_and_unknown_records_hold(case, monkeypatch):
+    """The hold names a copy's source in THIS drive, by any record that still depends on it: a grandchild made from the
+    child's copy keeps it through its Git directory after the child retired; a spelling of another case is the same
+    folder; a delegated row whose checkout and pins are both released holds nothing. Another task's drive, a prepared
+    layout of the same id, the canonical root and the drives folder stay free. A record that cannot be read now, a
+    legacy registry awaiting its import and an unlistable folder hold every drive (unknown, never absent) and are never
+    remembered; a record corrupt for good names nothing."""
+    from ouroboros import private_copy_read, subagent_worktrees, workspace_copies
+    from ouroboros.utils import atomic_write_json
     from ouroboros.review_state_custody import source_lending_hold
 
     _, _, data, _ = case
-    source = seeded_repository(data / "task_drives" / "parent" / "candidate", {"a.txt": b"base\n"})
-    admit(case, "child", "parent", source)
-    assert source_lending_hold(data, data / "task_drives" / "parent") == "copy_source_in_use"
+    drive = data / "task_drives" / "parent"
+    source = seeded_repository(drive / "candidate", {"a.txt": b"base\n"})
+    child, _task = admit(case, "child", "parent", source)
+    admit(case, "grand", "child", child)
+    assert trees.remove_worktree(task_id="child") and source_lending_hold(data, drive) == "copy_source_in_use"
     for free in (data / "task_drives" / "other", data / "state" / "headless_tasks" / "parent" / "data"):
         assert workspace_copies.copy_source_hold(data, free) == "" == source_lending_hold(data, free), free
     for never_lent in (data, data / "task_drives"):  # a folder holding drives is no drive: the lending gate skips it
         assert source_lending_hold(data, never_lent) == "", never_lent
-    workspace_copies._COPY_SOURCES.clear()
-    monkeypatch.setattr(private_copy_read, "read_records", lambda _data: private_copy_read.RecordsRead(unlistable=True))
-    assert workspace_copies.copy_source_hold(data, data / "task_drives" / "other") == "copy_records_unreadable"
+    assert trees.remove_worktree(task_id="grand") and source_lending_hold(data, drive) == ""
+    records = data / "state" / "private_copies"
+
+    def record(name, **row):  # written as the copy primitive writes a record: replaced whole, never edited in place
+        atomic_write_json(records / f"{name}-000000000000.json", {"path": f"/copies/{name}", **row})
+
+    other = data / "task_drives" / "other"
+    record("cased", repo_dir=str(other).upper(), git_dir=str(other / "repo" / ".git").upper())
+    assert source_lending_hold(data, other) == "copy_source_in_use"  # one folder, whatever case a record spelled
+    (records / "cased-000000000000.json").unlink()
+    released = {"kind": "delegated_exec", "target_root": str(other), "git_dir": str(other / ".git")}
+    record("released", **released, checkout_released=True, pins_released=True)
+    assert source_lending_hold(data, other) == ""
+    record("released", **released, checkout_released=True)  # its pins still reach the drive's repository
+    assert source_lending_hold(data, other) == "copy_source_in_use"
+    (records / "released-000000000000.json").unlink()
+    (records / "torn-000000000000.json").write_text("{", "utf-8")
+    assert workspace_copies.copy_source_hold(data, other) == ""  # corrupt for good: kept and reported by its owner
+    real = subagent_worktrees._parse_record
+    monkeypatch.setattr(subagent_worktrees, "_parse_record", lambda file: (
+        (_ for _ in ()).throw(PermissionError(file)) if file.name.startswith("torn") else real(file)))
+    workspace_copies._HELD_LAYOUTS.clear()
+    assert workspace_copies.copy_source_hold(data, other) == "copy_records_unreadable"
+    monkeypatch.setattr(subagent_worktrees, "_parse_record", real)
+    assert workspace_copies.copy_source_hold(data, other) == ""  # the unknown answer was not remembered
+    for unknown in (private_copy_read.RecordsRead(unlistable=True), private_copy_read.RecordsRead(import_pending=True)):
+        workspace_copies._HELD_LAYOUTS.clear()
+        monkeypatch.setattr(private_copy_read, "read_records", lambda _data, read=unknown: read)
+        assert workspace_copies.copy_source_hold(data, other) == "copy_records_unreadable", unknown
 
 
 @pytest.mark.parametrize("mode", ["light", "advanced", "cyber_pro"])

@@ -148,7 +148,7 @@ export const CAUSES = {
     custody_busy: 'result publication is busy', mailbox_busy: 'the mailbox is busy', store_busy: 'the task store is busy',
     review_custody_active: 'the review still has an active run', seat_checking: 'a reviewer still uses this copy',
     review_environment_held: 'a retained review copy still needs this environment',
-    copy_source_in_use: 'a subagent’s copy made from it still exists', copy_records_unreadable: 'the subagent copy records could not be read',
+    copy_source_in_use: 'a subagent’s copy or its kept Git refs still need it', copy_records_unreadable: 'the subagent copy records could not be read',
     operation_live: 'a review operation is still running', task_not_terminal: 'the task is not finished',
     review_state_unreadable: 'the review state could not be read', marker_unreadable: 'the copy ownership record could not be read',
     raw_evidence_uncustodied: 'raw evidence is not saved yet', artifact_source_missing: 'the source of a saved artifact could not be found',

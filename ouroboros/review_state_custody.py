@@ -957,18 +957,19 @@ def source_lending_hold(canonical_root: Any, drive: Any, *, forget: bool = False
     duties it named is still owed (``record_explicit_selection``), ``copy_source_in_use`` while a private copy's source
     repository lies in it (``workspace_copies.copy_source_hold``: the copy's checkout is linked there), else ``""``.
     Each check of a drive nobody selected from costs one indexed lookup (two for a retirement that moves it: its first
-    gate and Phase B) and a ``stat`` of the copy records folder, the canonical root none. Under the owner's custody lock
-    (retirement's Phase B) ``forget`` deletes a loan whose duties were all discharged before the move may proceed;
-    without that lock a loan is only read. Phase B's read and deletion run under the queue lock and never wait for the
-    store: a busy store, for either, raises ``StoreBusy``; another refusal holds as ``review_state_unreadable``: the
-    drive stays for the next pass, which reads and deletes again."""
+    gate and Phase B) and a ``stat`` of the copy records folder (Phase B, under the queue lock, reuses the reading its
+    first gate made), the canonical root none. Under the owner's custody lock (retirement's Phase B) ``forget`` deletes
+    a loan whose duties were all discharged before the move may proceed; without that lock a loan is only read. Phase
+    B's read and deletion run under the queue lock and never wait for the store: a busy store, for either, raises
+    ``StoreBusy``; another refusal holds as ``review_state_unreadable``: the drive stays for the next pass, which reads
+    and deletes again."""
     from ouroboros import store
     from ouroboros.workspace_copies import copy_source_hold
 
     key = source_drive_key(canonical_root, drive)[0]
     if not key:
         return ""
-    if copied := copy_source_hold(canonical_root, drive):
+    if copied := copy_source_hold(canonical_root, drive, fresh=not forget):  # Phase B reuses the first gate's reading
         return copied
     nonblocking = store.acquisition_budget(0) if forget else contextlib.nullcontext()
     try:
