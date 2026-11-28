@@ -110,7 +110,8 @@ def largest_parts(view, *, measured):
     a kind that spans several. The single part is a unit's id (else its block or kind), said once: beside its kind when
     it is that kind's only part, else as a last pair labelled ``LARGEST_SINGLE`` (pairs, the size terminal's stored form
     that a same-task checkpoint carries across versions). Many small rows of one kind read as the one part they are, so
-    a resident kind that only grows is visible (BIBLE P1): facts, no advice (owner 09.10 5A)."""
+    a resident kind that only grows is visible (BIBLE P1): facts, no advice (owner 09.10 5A). The review decisions say
+    their records and current/earlier split from the parts' typed meta (``review_resident_rows.decisions_split``)."""
     from ouroboros.context_compaction import context_units
     from ouroboros.context_measurement import estimate_context_prompt_tokens, tool_schema_tokens
 
@@ -140,7 +141,11 @@ def largest_parts(view, *, measured):
     top = sorted(kinds.items(), key=lambda item: item[1][0], reverse=True)[:3]
     own_kind, name, _rows, tokens = max(parts, key=lambda part: part[3])
     alone = kinds[own_kind][2] == 1 and own_kind in dict(top)  # the largest part is a named kind's only part
-    named = [[kind + (f" ×{len(rows)}" if len(rows) > 1 else "") + (f" ({name})" if alone and kind == own_kind != name else ""),
+    from ouroboros.review_resident_rows import decisions_split  # the review parts' typed counts, never their text
+
+    split = decisions_split(messages) if "review decisions" in dict(top) else ""
+    named = [[kind + (f" ×{len(rows)}" if len(rows) > 1 else "") + (f" ({split})" if split and kind == "review decisions"
+              else "") + (f" ({name})" if alone and kind == own_kind != name else ""),
               total] for kind, (total, rows, _parts) in top]
     return named if alone else [*named, [LARGEST_SINGLE + name, tokens]]
 

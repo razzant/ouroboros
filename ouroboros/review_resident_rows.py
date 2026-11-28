@@ -367,6 +367,18 @@ def shown_by(part: dict, older: Sequence[dict]) -> bool:
             and (union["unavailable"] or not part["unavailable"]))
 
 
+def part_standing(view: Mapping[str, Any]) -> dict:
+    """A part's typed counts for its meta (the facts row reads these, never the text): its decisions by standing, and
+    the author groups it holds."""
+    counts = {"current": 0, "historical": 0, "open": 0, "groups": 0}
+    for row in view.get("decision_rows") or []:
+        if isinstance(row, Mapping):
+            key = "groups" if row.get("decision_kind") == "actor_history_group" else row.get("history_role")
+            if key in counts:
+                counts[key] += 1
+    return counts
+
+
 def standing_checkout_rows(messages: Sequence[dict]) -> list[int]:
     """Positions of the whole-checkout change rows from before parts that still stand (none superseded yet)."""
     obsolete = set(obsolete_review_index_positions(messages))
@@ -407,3 +419,27 @@ def obsolete_review_index_positions(messages: Sequence[dict]) -> tuple[int, ...]
     obsolete += [index for identity, index in latest.items()
                  if _whole_checkout(identity) and _covered(messages, index, latest)]
     return tuple(sorted(obsolete))
+
+
+def decisions_split(messages: Sequence[dict]) -> str:
+    """The facts row's split of the resident review decisions, typed from the standing change parts' meta, no text
+    read: ``records R; current X, earlier Y`` (open and author groups when there are any), and the whole-checkout rows
+    from before parts still standing, which carry no counts. "" when no standing part carries them."""
+    obsolete = set(obsolete_review_index_positions(messages))
+    totals, records, untyped = {"current": 0, "historical": 0, "open": 0, "groups": 0}, 0, 0
+    for index, row in enumerate(messages):
+        identity = _review_index_identity(row)
+        if identity is None or identity[0] != "commit" or index in obsolete:
+            continue
+        counts = row[REVIEW_CONTEXT_INDEX_KEY].get("standing")
+        if isinstance(counts, Mapping):
+            records += identity[1].startswith("record:")
+            for key in totals:
+                totals[key] += counts[key] if type(counts.get(key)) is int else 0
+        elif _whole_checkout(identity):
+            untyped += 1
+    if not records and not totals["groups"]:
+        return ""
+    text = f"records {records}; current {totals['current']}, earlier {totals['historical']}"
+    text += (f", open {totals['open']}" if totals["open"] else "") + (f", author groups {totals['groups']}" if totals["groups"] else "")
+    return text + (f"; {untyped} earlier whole-checkout row{'s' if untyped > 1 else ''} uncounted" if untyped else "")

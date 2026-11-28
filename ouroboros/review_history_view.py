@@ -37,7 +37,8 @@ from ouroboros.review_resident_rows import (BODY_KIND, REVIEW_CONTEXT_INDEX_KEY,
                                             _binding, _bytes, _display_view, _foreign_group, _immutable_ref,
                                             _note_bindings, _resident_view, _review_index_identity, _row_facts,
                                             _sha, _whole_checkout, change_parts, content_identity,
-                                            obsolete_review_index_positions, shown_by, standing_checkout_rows)
+                                            obsolete_review_index_positions, part_standing, shown_by,
+                                            standing_checkout_rows)
 from ouroboros.store import StoreError
 
 _DEFAULT_SELECTION = object()
@@ -575,7 +576,8 @@ def _index_message(mandatory: dict, family: str, repo: str = "", *, task_id: str
                  "rule": RECORD_RULE if record else CONTRIBUTION_RULE,
                  **({"review_record": record} if record else {"part": "task accounts"})}
         meta = {"family": family, "contribution": "record" if record else "accounts",
-                **({"record": record} if record else {}), **({"display": 1} if displayed else {})}
+                **({"record": record} if record else {}), **({"display": 1} if displayed else {}),
+                "standing": part_standing(current)}
     elif displayed:
         facts, meta = {"family": family, "current": shown, "rule": DISPLAY_RULE}, {
             "family": family, "checkout": repo, "display": 1}
