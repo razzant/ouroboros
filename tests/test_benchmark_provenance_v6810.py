@@ -213,6 +213,12 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
         False,
         "llm_claudexor.py check_control sends a model-operation cancel request; the POST proves neither operation terminality nor the root task's outcome",
     ),
+    "owner_panic": (
+        False,
+        "remote_stops.py Emergency Stop's best-effort cancel of a remote engine's model operation carries it as that "
+        "engine control's reasonCode; the POST proves neither operation terminality nor any task's outcome, and no "
+        "task terminal or trial records it",
+    ),
     "model_wait_decision_failed": (
         False,
         "gateway/task_model_wait.py owner-action ingress refusal (503); it does not terminalize the waiting task",
@@ -302,6 +308,30 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
     "quiz_history_write_failed": (
         False,
         "gateway/task_decision.py retryable owner-answer history append refusal (503); never a task terminal or trial truncation",
+    ),
+    # Decision-route and remote-engine doors: each code below is ONE request's refusal
+    # (HTTP 400/404) about an act, a write or a read — never an attempt the runtime stopped.
+    "attachments_invalid": (
+        False,
+        "gateway/task_decision.py: a file attached to a close, a dismiss or a non-quiz decision is refused (400, "
+        "'a file answers a quiz only') before any answer is recorded; the question and the task are untouched",
+    ),
+    "rejoin_invalid": (
+        False,
+        "gateway/task_decision.py: the bundled bridge's Reply rejoin is refused (400) when it names more than its "
+        "request and question, or carries no usable request_id/decision_id; that read writes and delivers nothing",
+    ),
+    "request_not_recorded": (
+        False,
+        "gateway/task_decision.py: the rejoin read answers 404 because this request is not the question's recorded "
+        "answer (state is included when known), never a task terminal; gateway/control.py and "
+        "ouroboros/update_letter.py carry the same spelling for their own 503 request refusals",
+    ),
+    "recipient_confirmation_invalid": (
+        False,
+        "gateway/task_model.py, gateway/settings.py and gateway/task_model_wait.py: a malformed "
+        "`recipient_confirmation` answer is refused with HTTP 400 before the act, the settings write or the "
+        "decision is judged — nothing saved, nothing sent, never a task terminal",
     ),
     "mailbox_write_failed": (
         False,

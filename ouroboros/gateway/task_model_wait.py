@@ -115,8 +115,11 @@ def _live_task(task_id: str) -> dict:
 def _decide(root: Any, body: dict, request: Any = None) -> JSONResponse:
     from ouroboros.gateway.owner_settings import BindingRefused, CommitBoundary, record_settings_change, settings_document_mutation
     from ouroboros.owner_mailbox import KIND_MODEL_WAIT, write_owner_message
+    from ouroboros.remote_recipients import CONFIRMATION_FIELD, RecipientPreview, RecipientsUnconfirmed
     from supervisor.queue import _task_drive_for_task
 
+    # The owner's answer about a server engine rides beside the decision (answer_model_wait_decision), never in it.
+    body = {key: value for key, value in body.items() if key != CONFIRMATION_FIELD} if isinstance(body, dict) else body
     boundary = CommitBoundary()
     row: dict = {}
     action: dict = {}
@@ -246,14 +249,17 @@ def _decide(root: Any, body: dict, request: Any = None) -> JSONResponse:
                     try:
                         apply_model_role_override(_owner_read_settings_raw(), role=previous["role"], model=action["model"],
                             credential_profile_id=action["credential_profile_id"], use_local=action["use_local"])
-                    except ValueError as error:
-                        raise WaitDecisionRefused("invalid_role_update", previous, 400) from error
+                    except ValueError as error:  # its words on the card: why this role cannot keep the choice
+                        raise WaitDecisionRefused("invalid_role_update", previous, 400, str(error)) from error
             return {**previous, "pending_action": action}
 
         def first_claim(previous):
             next_row = claim(previous)
             return None if main_role else next_row  # direct reviewers consume a published action immediately
 
+        waiting = mutate(wait_id, lambda previous: None) if action["action"] == "switch" else None
+        if waiting and not action["persist_role"]:  # this work only: judged before anything is claimed
+            action = _with_recipient(action, task, waiting, root, task_id)
         row = mutate(wait_id, first_claim)
         if main_role:
             from ouroboros.gateway.owner_settings import _owner_update_settings
@@ -264,7 +270,7 @@ def _decide(root: Any, body: dict, request: Any = None) -> JSONResponse:
                     return apply_model_role_override(settings, role=main_role, model=action["model"],
                         credential_profile_id=action["credential_profile_id"], use_local=action["use_local"])
                 except ValueError as error:
-                    raise WaitDecisionRefused("invalid_role_update", row, 400) from error
+                    raise WaitDecisionRefused("invalid_role_update", row, 400, str(error)) from error
 
             def commit_wait(commit):
                 nonlocal row
@@ -361,6 +367,10 @@ def _decide(root: Any, body: dict, request: Any = None) -> JSONResponse:
         return json_error(f"{error} To switch only this task, uncheck ‘Also save this role in Settings’.",
                           400, ok=False, reason_code="main_binding_invalid", wait=served_wait(row),
                           applied=False, saved=saved())
+    except (RecipientsUnconfirmed, RecipientPreview) as error:  # nothing saved or claimed: the card shows what goes there
+        applied = claim_as_it_is()
+        return json_error(str(error), 409, ok=False, reason_code=error.code, recipients=error.view,
+                          wait=served_wait(row), applied=applied, saved=saved())
     except WaitDecisionRefused as error:
         # Applied, saved and the refusal are separate facts; after a claim its row is read as it now is.
         applied = claim_as_it_is()
@@ -373,14 +383,36 @@ def _decide(root: Any, body: dict, request: Any = None) -> JSONResponse:
                           applied=applied, saved=saved())
 
 
+def _with_recipient(action: dict, task: dict, current: dict, root: Any, task_id: str) -> dict:
+    """A switch of this work only to a model on a server engine: the recipient the owner consented to for this work
+    and role rides the claim to its wait (``remote_recipients.judge_work_switch``); unanswered, it refuses first."""
+    from ouroboros.remote_recipients import judge_work_switch
+
+    metadata = task.get("metadata") or {}
+    found = judge_work_switch(str(current.get("role") or ""), action["model"], action["use_local"],
+                              root=task.get("budget_drive_root") or root, task_id=task_id,
+                              category=str(task.get("usage_category") or metadata.get("usage_category") or ""), task=task)
+    return {**action, "recipient": found} if found else action
+
+
 async def answer_model_wait_decision(root: Any, body: dict, *, request: Any = None) -> tuple[int, dict]:
     """Share the existing wait effect and settings-writer receipts across transports; ``request`` declares a
-    saved choice's origin (``owner_settings.record_settings_change``)."""
+    saved choice's origin (``owner_settings.record_settings_change``). The owner's ``recipient_confirmation`` rides
+    either path (``remote_recipients.owner_answer``)."""
+    from ouroboros import remote_recipients
+
     decide = functools.partial(_decide, request=request)
     if body.get("persist_role") is True:
         from ouroboros.gateway.settings import _run_settings_writer
 
         response = await _run_settings_writer(decide, root, body)
     else:
-        response = await asyncio.to_thread(decide, root, body)
+        try:
+            answer = remote_recipients.normalize_answer(body.get(remote_recipients.CONFIRMATION_FIELD))
+        except ValueError as error:
+            response = json_error(str(error), 400, ok=False, reason_code="recipient_confirmation_invalid")
+        else:
+            with remote_recipients.owner_answer(answer):  # the task copies it into the decision's thread
+                episode = asyncio.ensure_future(asyncio.to_thread(decide, root, body))
+            response = await episode
     return response.status_code, json.loads(response.body)

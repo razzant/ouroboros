@@ -158,6 +158,28 @@ def observe_run(root, entry, detail: dict) -> bool:
         "source_ref": source, "interaction_ids": ids})
 
 
+def complete_terminal_facts(gateway, run_id: str, detail: dict) -> dict:
+    """An existing terminal collector may complete its own remote snapshot, not re-poll status."""
+    summary = c.summary_of(detail)
+    if (not c.is_terminal(detail) or _content_withheld(detail) or "remoteArtifacts" not in summary
+            or "remoteRunDir" not in summary or c.names_another_run(detail, run_id)):
+        return detail
+    from ouroboros.remote_deadline import note_run_end
+    from ouroboros.remote_engines import RemoteEngineGateway
+
+    if not isinstance(gateway, RemoteEngineGateway):
+        return detail
+    note_run_end(run_id, summary, engine_ref=gateway.engine_ref)
+    if "runDir" in summary:
+        return detail
+    from ouroboros.delegate_custody_usage import run_names
+
+    folder, facts = gateway.mirror_run_facts(run_id, str(summary.get("state") or ""),
+                                             str(summary["remoteRunDir"] or ""), names=run_names(detail))
+    return {**detail, "summary": {**summary, "remoteArtifacts": facts,
+                                  **({"runDir": str(folder)} if folder is not None else {})}}
+
+
 def _collection_failure(entry, step, exc, failures) -> bool:
     """A changed physical failure is loud; unchanged retries keep the same known debt."""
     signature = (entry.terminal_source.get("sha256"), type(exc).__name__,
@@ -483,7 +505,20 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
                     detail = _read_source(root, entry, entry.terminal_source)
             except Exception as exc:
                 _collection_failure(entry, "observation", exc, failures)
+        fact_snapshot = None
         if retry_output:
+            if not (stopped is not None and stopped()):
+                try:
+                    observed_detail = detail
+                    detail = complete_terminal_facts(gateway, run_id, detail)
+                except OSError as exc:
+                    _collection_failure(entry, "remote_facts", exc, failures)
+                else:
+                    summary = c.summary_of(detail)
+                    artifacts = summary.get("remoteArtifacts")
+                    if (detail is not observed_detail and isinstance(artifacts, dict)
+                            and artifacts.get("state") == "mirrored" and summary.get("runDir")):
+                        fact_snapshot = {"terminal_sha": entry.terminal_source["sha256"], "run_dir": summary["runDir"]}
             try:
                 retention = _retain_output(root, entry, detail, gateway if gateway is not None else earlier_gateway,
                                            staging_task_id, output_authority, retained=retained if earlier_only else None)
@@ -558,7 +593,8 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
             retry = ("transient" if closing or transient or not fresh.settled
                      or named.get("retry") == "transient" else "changed_input" if output_owed(fresh) else "")
             if due or retry_final:
-                record_attempt(root, fresh, generation=generation, retry=retry, errors=errors, output=output_attempt)
+                record_attempt(root, fresh, generation=generation, retry=retry, errors=errors,
+                               output=output_attempt, fact_snapshot=fact_snapshot)
             shown = capture
             if capture and not is_in_place_run(fresh) and fresh.resource_ref.get("workspace_kind") != "directory":
                 # With its recorded decision, as capture_projection shows it. A decided run's capture still owed
@@ -668,7 +704,8 @@ def capture_projection(root, entry, *, reader_task_id="") -> dict | None:
 
 def capture_readers(block, entry, task_id):
     """Another admitted reader (retry successor, orphan) gets the starter's exact capture files by absolute
-    artifact path, even before publication: the patch, the manifest and the named-evidence summary. Only a
+    artifact path, even before publication: the patch, the manifest, the named-evidence summary and the run's kept
+    ignored outputs (``returned_outputs``). Only a
     summary the starter's own capture folder holds is addressed; the reader still validates every path."""
     if not block or not task_id or task_id == entry.task_id:
         return block
@@ -681,6 +718,12 @@ def capture_readers(block, entry, task_id):
             and relative.parts[2].startswith("evidence")):
         shown["named_evidence"] = {**named, "summary_read": {
             "root": "artifact_store", "path": str(home / relative.parts[2] / "summary.json")}}
+    outputs = block.get("returned_outputs")
+    if isinstance(outputs, dict):  # the run's kept ignored outputs too, each by the absolute path its block names
+        shown["returned_outputs"] = {**outputs, "files": [
+            {**row, "read": {"root": "artifact_store", "path": row["artifact"]}} for row in outputs.get("files") or ()]}
+        if outputs.get("manifest_artifact"):
+            shown["returned_outputs"]["manifest_read"] = {"root": "artifact_store", "path": outputs["manifest_artifact"]}
     return shown
 
 

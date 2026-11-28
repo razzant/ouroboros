@@ -96,6 +96,35 @@ def test_collection_reads_source_version_after_acquiring_the_result_lock(tmp_pat
     assert fresh.output_terminal_sha == fresh.terminal_source["sha256"]
 
 
+def test_late_remote_fact_mirror_reaches_receipt_without_resettling(tmp_path, monkeypatch, money):
+    from ouroboros import remote_deadline, remote_engines
+    from ouroboros.delegate_terminal import _answer_locators
+
+    entry = started(tmp_path, engine_ref={"kind": "remote"})
+    short = terminal()
+    short["summary"].update(remoteRunDir="/synthetic/run", remoteArtifacts={"state": "deferred"})
+    gateway = object.__new__(remote_engines.RemoteEngineGateway)
+    gateway.engine_ref = entry.engine_ref
+    folder = tmp_path / "mirror" / "final" / "synthetic"
+    folder.mkdir(parents=True)
+    monkeypatch.setattr(remote_deadline, "note_run_end", lambda *_a, **_kw: None)
+    monkeypatch.setattr(gateway, "get_run", lambda *_a, **_kw: pytest.fail("do not poll status again"))
+    monkeypatch.setattr(gateway, "mirror_run_facts", lambda *_a, names=(), **_kw: (folder, {"state": "mirrored"}))
+    assert custody.settle_run(tmp_path, gateway, entry, short)["settled"]
+    before = current.run(tmp_path, entry.run_id)
+    assert "run_dir" not in before.engine_locator
+
+    body.collect_terminal(tmp_path, entry.run_id, gateway=gateway)
+    after = current.run(tmp_path, entry.run_id)
+    receipt = _answer_locators(tmp_path, after)
+    assert receipt["engine_locator"]["run_dir"] == str(folder)
+    assert receipt["terminal_observation"]["sha256"] == before.terminal_source["sha256"] == after.output_terminal_sha
+    assert after.terminal_source == before.terminal_source and after.engine_locator == before.engine_locator
+    assert body.retained_payload(tmp_path, after)["primary_output"]["text"] == "complete answer"
+    assert len(money) == 1
+    assert sum(row.get("type") == custody.SETTLED for row in custody.custody_rows(tmp_path)) == 1
+
+
 def test_question_observation_never_answers_and_terminal_clears_pending(tmp_path):
     entry = started(tmp_path)
     detail = {"summary": {"runId": entry.run_id, "state": "running"}, "lastSeq": 2,

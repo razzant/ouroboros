@@ -51,6 +51,7 @@ def capture_required(entry):
 
     return (entry.mode != "plan" and not entry.patch_disposed and not entry.superseded_by
             and not is_in_place_run(entry)  # its edits are already in place: nothing to capture
+            and not (entry.engine_ref or {}).get("workspace")  # nor a declared remote workspace's (``remote_workspace``)
             and bool(entry.execution_root or entry.resource_ref.get("workspace_kind") == "directory"))
 
 
@@ -91,13 +92,18 @@ def collection_due(entry, *, generation=GENERATION, recapture=False):
             or (attempt.get("retry") == "transient" and attempt.get("generation") != generation))
 
 
-def record_attempt(root, entry, *, generation=GENERATION, retry="", errors=(), output=None):
+def record_attempt(root, entry, *, generation=GENERATION, retry="", errors=(), output=None, fact_snapshot=None):
     from ouroboros import delegate_custody as custody
 
     outcome = {"inputs": inputs(entry), "generation": generation, "retry": retry, "errors": list(errors)}
     output = entry.collection_attempt.get("output") if output is None else output
     if output:
         outcome["output"] = output
+    # An unrelated follow-up capture can update this receipt without discarding the snapshot of the same observation.
+    for snapshot in (fact_snapshot, entry.collection_attempt.get("fact_snapshot")):
+        if isinstance(snapshot, dict) and snapshot.get("terminal_sha") == outcome["inputs"]["terminal_sha"]:
+            outcome["fact_snapshot"] = snapshot
+            break
     if entry.collection_attempt == outcome:
         return True
     return custody.emit(root, custody.COLLECTION_ATTEMPTED,

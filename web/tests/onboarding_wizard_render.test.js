@@ -468,6 +468,49 @@ test('a framed wizard tells its host the chosen access level by its label as wel
     }, { fetch: server.fetch, location: server.location });
 });
 
+test('Start carries the saved-agents read of its draft; once refused, Reload saved agents leads to the save', async () => {
+    const roster = (...ids) => ({ enabled: true, items: ids.map((id) => ({ subagent_id: id, recommended_use: 'Reviews.',
+        review_eligible: true, route: { kind: 'api_model', target_id: 'openai/gpt-5.6-luna' } })) });
+    const preview = (agents, read) => ({ available_subagents: roster(...agents), assignments_if_unchanged: { read },
+        known_spend_gaps: [], partly_counted_spend: [], model_settings: {}, source: 'configured_by_owner' });
+    let saved = preview(['first'], 'before');
+    const moved = { saved: false, code: 'settings_changed_elsewhere',
+        error: 'Saved agents or their engines changed after setup read them, so nothing was saved.' };
+    const server = completionServer({ posted: (count) => (count === 1
+        ? { status: 409, body: moved } : { status: 200, body: receipt('advanced', false) }) });
+    const fetch = async (url, init = {}) => {
+        if (String(url) !== '/api/onboarding/subagents/preview') return server.fetch(url, init);
+        const draft = JSON.parse(init.body).OUROBOROS_SUBAGENTS;
+        const body = structuredClone(draft ? { ...saved, available_subagents: draft } : saved);
+        if (draft) delete body.assignments_if_unchanged;
+        return { ok: true, status: 200, json: async () => body, text: async () => '' };
+    };
+    // The roster editor draws nowhere here; its draft, validation and read are the real ones.
+    const prepare = (doc) => {
+        const byId = doc.getElementById;
+        doc.getElementById = (id) => (id === 'onboarding-available-subagents' ? null : byId(id));
+    };
+    const accountsThenSummary = { ...BOOTSTRAP, initialState: { ...BOOTSTRAP.initialState, openrouterKey: 'sk-or-v1-abcdefghijklmnop' },
+        stepOrder: ['accounts', 'summary', ...BOOTSTRAP.stepOrder.filter((step) => !['accounts', 'summary'].includes(step))] };
+    await withWizard(accountsThenSummary, 'save=assignments-moved', async ({ doc }) => {
+        const press = async (id) => { doc.getElementById(id).fire('click'); await settle(); };
+        const html = () => doc.getElementById('root').innerHTML;
+        await settle();
+        await press('next-btn');   // Accounts → Summary
+        await press('next-btn');   // "Start Ouroboros": refused, nothing saved
+        assert.deepEqual(server.bodies[0].assignments_if_unchanged, { read: 'before' });
+        assert.match(html(), /id="reload-agents-btn"[^>]*>Reload saved agents</);
+        assert.deepEqual(server.replaced, []);
+        saved = preview(['first', 'added'], 'after');   // another window added an agent
+        await press('reload-agents-btn');
+        assert.match(html(), /Saved agents reloaded/);
+        assert.doesNotMatch(html(), /id="reload-agents-btn"/);
+        await press('next-btn');
+        assert.deepEqual(server.bodies[1].assignments_if_unchanged, { read: 'after' });
+        assert.deepEqual(server.bodies[1].OUROBOROS_SUBAGENTS.items.map((row) => row.subagent_id), ['first', 'added']);
+    }, { fetch, location: server.location, prepare });
+});
+
 test('the API section is badged by what is entered: a key or a local model reads Configured, nothing reads Optional', async () => {
     const badge = async (query, initialState) => {
         let html = '';
@@ -1044,6 +1087,10 @@ test('a replaced key\'s catalog never lands late, the key asked again stays the 
         await click('next-btn');                                        // a forced preview that fails
         const line = doc.getElementById('budget-gaps');
         assert.deepEqual([line.hidden, line.textContent], [true, ''], 'no answered preview of this draft: nothing is claimed');
+        // Access holds the reviewers note. Going back forces no preview, so the failure just read is still held when it is drawn: the list is empty and read, and no row is asked for.
+        for (let back = 0; back < 3; back += 1) await click('back-btn');   // limits → Skills → Consciousness → Access
+        assert.equal(doc.getElementById('root').innerHTML.match(/data-reviewers-note>([^<]*)</)?.[1], 'Automatic reviewers are unavailable.');
+        for (let next = 0; next < 3; next += 1) await click('next-btn');   // and on to limits, where the account read below is made
         // An account that connects now acquires subscription evidence independently.
         const asked = reads.length;
         accounts = 1;
@@ -1613,4 +1660,40 @@ test('a Test in setup adds to what is stored only what its box differs in, whate
         const { tests } = await consentWalk(`consent-test-${what.replace(/\W+/g, '-')}`, { stored, first, second, back, test: true });
         assert.deepEqual([tests[0].overrides.OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED, tests[1].overrides.continue_unconfirmed], adds, what);
     }
+});
+
+test('the Models step takes a Main on a remote engine with no account or key here; this computer\'s routes without access are refused', async () => {
+    // A remote engine's Main is configured access there (server_runtime.has_remote_provider counts it): it needs no
+    // account connected here and no key. The controls are the real validator's refusals for this computer's own
+    // subscription with no account connected and an API route with no key.
+    const modelIndex = BOOTSTRAP.stepOrder.indexOf('models');
+    const bootstrap = { ...BOOTSTRAP, initialState: { ...BOOTSTRAP.initialState },
+        stepOrder: [...BOOTSTRAP.stepOrder.slice(modelIndex), ...BOOTSTRAP.stepOrder.slice(0, modelIndex)] };
+    // Next with Main typed: the validator's sentence (the step's error line) and the step the wizard then shows.
+    const next = async (query, main) => {
+        const said = inertElement();
+        said.firstElementChild = inertElement(); // The wizard writes the step error into this status child.
+        let html = '';
+        await withWizard(bootstrap, query, async ({ doc }) => {
+            const input = doc.getElementById('main-model');
+            input.value = main;
+            input.fire('input');
+            doc.getElementById('next-btn').fire('click');
+            html = doc.getElementById('root').innerHTML;
+        }, { prepare: (doc) => {
+            const root = doc.getElementById('root');
+            const find = root.querySelector;
+            root.querySelector = (selector) => (selector === '.wizard-error' ? said : find(selector));
+        } });
+        return { said: said.firstElementChild.textContent, html };
+    };
+    const remote = await next('main=remote-only', 'claudexor@vps::codex=gpt-6-remote');
+    assert.equal(remote.said, '', 'nothing refuses a remote Main');
+    assert.match(remote.html, /How far Ouroboros reaches into its own code and this computer\./, 'Next moved on to Access');
+    const local = await next('main=local-subscription', 'claudexor::codex=gpt-6');
+    assert.equal(local.said, 'Main uses Codex, which has no configured access in this setup.');
+    assert.doesNotMatch(local.html, /How far Ouroboros reaches/);
+    const api = await next('main=api-without-key', 'openai::gpt-x');
+    assert.equal(api.said, 'Main uses OpenAI, which has no configured access in this setup.');
+    assert.doesNotMatch(api.html, /How far Ouroboros reaches/);
 });

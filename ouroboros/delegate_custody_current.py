@@ -30,6 +30,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from ouroboros import store
 from ouroboros.delegate_documents import DOCUMENT_IMPORT_TYPES, fold_document_import, opens_release
+from ouroboros.delegate_pending import OPEN_FACT_TYPES, open_facts
 from ouroboros.utils import append_jsonl
 
 log = logging.getLogger(__name__)
@@ -77,6 +78,7 @@ def collection_pending(entry, root=None) -> bool:
 
 def _held(entry) -> bool:
     return (not entry.settled or entry.project_owned or collection_pending(entry)
+            or ((entry.engine_ref or {}).get("kind") == "remote" and not entry.remote_copy_retired)  # its host copy
             or (entry.mode != "plan" and (entry.snapshot_id or (entry.resource_ref.get("workspace_kind") == "directory"
                                       and entry.resource_ref.get("strategy") == "copy"))
                 and not entry.patch_disposed))
@@ -713,6 +715,10 @@ def _reduce(txn, event: Dict[str, Any], state: Dict[str, Any], marks_by_task: Di
             continue
         txn.delete_row(name, key)  # a closed duty takes the uses linked to it along
         txn.conn.execute("DELETE FROM obligations WHERE set_name=? AND id>=? AND id<?", (_USES, *_use_range(key)))
+    if iid and not rid and kind in OPEN_FACT_TYPES:  # the open invocation's own incident or remote phase
+        open_row = txn.get_row("custody_open", f"invocation:{iid}")
+        if open_row is not None and (updated := open_facts(open_row, event)) != open_row:
+            txn.put_row("custody_open", f"invocation:{iid}", updated)
     closing = (kind == c.STARTED or (kind in (c.START_UNSENT, c.START_FAILED) and event.get("definite") is True
                and not (kind == c.START_FAILED and event.get("pre_admission_rejected") is True
                         and (invocation_row or {}).get("state") != "failed_definite")))
@@ -850,7 +856,7 @@ def publish(root, event: Dict[str, Any], *, propagate_contention: bool = False) 
     owed, changed = "", []
     from ouroboros.delegate_custody import (CANCEL_HANDOFF, CLOSED_ABSENT, PROJECT_RETIRED, SETTLED, START_FAILED,
                                             START_REQUESTED, START_RISK_ACCEPTED, START_STATE_OBSERVED, TERMINAL_STATES)
-    from ouroboros.delegate_pending import pending_invocations
+    from ouroboros.delegate_pending import pending_invocations, remote_phase_admits
     from ouroboros.execution_domain import registration_engine
     # Keep the canonical reference, never a replay-authorizing copy of its body.
     pending = pending_invocations(root, [event], materialize=False) if event.get("type") == START_REQUESTED else None
@@ -865,6 +871,8 @@ def publish(root, event: Dict[str, Any], *, propagate_contention: bool = False) 
                 if int(txn.meta("schema_version") or 1) >= store.SCHEMA_VERSION:
                     if not event.get("event_id") or txn.get_row(inv.EVENTS, str(event["event_id"])) is None:
                         if event["type"] == START_RISK_ACCEPTED and not still_pending(txn, event):
+                            return False
+                        if not remote_phase_admits(txn, event):  # one end of a remote staging: the first commit wins
                             return False
                         if event["type"] == START_FAILED and event.get("pre_admission_rejected") is True:
                             from ouroboros.delegate_continuation import can_settle_pre_admission_rejection
@@ -1055,6 +1063,7 @@ def fold(rows) -> Dict[str, Any]:
     state: Dict[str, Any] = {}
     requests: Dict[str, Dict[str, Any]] = {}
     pending_ids: List[str] = []
+    opened: Dict[str, Dict[str, Any]] = {}  # each open invocation's own incident and remote phase (``open_facts``)
     refused: Dict[str, Dict[str, Any]] = {}
     marks_by_task: Dict[str, Dict[str, Any]] = {}
     owed: Dict[str, Dict[str, Any]] = {}
@@ -1084,6 +1093,8 @@ def fold(rows) -> Dict[str, Any]:
         if kind == c.START_REQUESTED and iid and iid not in requests:
             requests[iid] = row
             pending_ids.append(iid)
+        if iid in requests and not rid and kind in OPEN_FACT_TYPES:
+            opened[iid] = open_facts(opened.get(iid, {}), row)
         c._apply(state, row)
         for name, key, value in _owed_updates(row, state, owed.get):
             if name == _USES:
@@ -1123,7 +1134,7 @@ def fold(rows) -> Dict[str, Any]:
                        (requests[iid].get("task_id"), requests[iid].get("root_task_id")))
     return {
         "runs": {rid: (vars(entry), HELD if _held(entry) else CLOSED) for rid, entry in state.items()},
-        "open": {f"invocation:{iid}": {"request": requests[iid], **inv.decision_facts(invocations[iid])}
+        "open": {f"invocation:{iid}": {"request": requests[iid], **inv.decision_facts(invocations[iid]), **opened.get(iid, {})}
                  for iid in pending_ids},
         "refused": refused, "registrations": owed, "removals": removals, "removal_stamp": removal_stamp,
         "registration_uses": {key: use for uses in linked.values() for key, use in uses.items()},

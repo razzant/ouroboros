@@ -89,7 +89,7 @@ export function renderListBelowHtml(below = {}) {
             </div>
             <div class="available-subagents-review-copies" data-review-pool-copies data-tone="warn" ${below.copies ? '' : 'hidden'}>
                 <span data-review-pool-copies-text>${escapeHtml(below.copies || '')}</span>
-                <button type="button" class="btn btn-default" data-review-pool-keep-one>Keep one per model</button>
+                <button type="button" class="btn btn-default" data-review-pool-keep-one${below.keepOne === false ? ' hidden' : ''}>Keep one per model</button>
             </div>
             <div data-subagents-validation class="available-subagents-diagnostics" data-tone="error" ${below.validation ? '' : 'hidden'}>${escapeHtml(below.validation || '')}</div>`;
 }
@@ -158,6 +158,7 @@ export function projectAgentsList(state, {
             confirm: Boolean(pool.confirm),
             allowEmpty: Boolean(state.allowEmptyReviewPool),
             copies: pool.copies ? said(pool.copies) : '',
+            keepOne: pool.keepOne !== false,
             validation: errors[0] || '',
         },
         footerText,
@@ -258,6 +259,7 @@ export function patchAgentsList(container, projection, {
     patchLine('[data-review-pool-confirm]', null, null, projection.below.confirm, previous.below.confirm);
     patchLine('[data-review-pool-copies]', null, null, Boolean(projection.below.copies), Boolean(previous.below.copies));
     patchLine('[data-review-pool-copies-text]', projection.below.copies, previous.below.copies, true, true);
+    patchLine('[data-review-pool-keep-one]', null, null, projection.below.keepOne, previous.below.keepOne);
     patchLine('[data-subagents-validation]', projection.below.validation, previous.below.validation);
 
     // Reconcile visible rows in exact roster order while preserving surviving rows and their switches.
