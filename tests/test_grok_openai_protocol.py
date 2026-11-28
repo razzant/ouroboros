@@ -150,7 +150,8 @@ def test_options_preserve_host_text_and_add_language_hints(providers, engine, la
                 assert "languages" not in session and "language" not in session
                 assert "transcription" not in session["audio"]["input"]  # several: no hint (28.11.2026)
                 assert session["voice"] == "eve"
-                assert ("Speech recognition should expect: ru-RU, en-US." in text) is bool(languages)
+                assert "should expect" not in text  # several recorded: no hint, and the line says detection
+                assert ("detects the language of each utterance itself" in text) is bool(languages)
                 if languages:
                     assert text.index("Feature then owner rules.") < text.index("Speech recognition")
             else:

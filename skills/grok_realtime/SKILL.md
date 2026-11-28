@@ -23,9 +23,10 @@ o200k stands in for Grok's own count, which the wire does not report; a smaller
 effect of text shape is not excluded. The 231,828 o200k-token accepted input is separate evidence,
 not a fit target. This package never selects or cuts memory. Host facts keep their roles;
 `Respond` opens the greeting only after setup acknowledgements. Call instructions
-follow host system text; language tags add a recognition sentence, and one recorded
-tag is also the session's `audio.input.transcription.language_hint` (with several
-there is no hint and the engine detects each utterance). A call that records new
+follow host system text. One recorded tag is the session's
+`audio.input.transcription.language_hint` and a recognition sentence names it; with
+several there is no hint, the engine detects each utterance, and the sentence says
+so (recognition takes one language at a time). A call that records new
 languages changes the hint in place (`update_languages`): its own session.update,
 alone on the wire until echoed; the echo confirms it only with positive evidence,
 the transcription object carrying the hint or, for automatic detection, the cleared

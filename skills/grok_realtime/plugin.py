@@ -207,8 +207,11 @@ class GrokSession(JsonSession):
             messages = []
         if options.instructions:
             system.append(options.instructions)
-        if options.languages:
-            system.append('Speech recognition should expect: ' + ', '.join(options.languages) + '.')
+        if len(options.languages) == 1:
+            system.append('Speech recognition should expect: ' + options.languages[0] + '.')
+        elif options.languages:  # no hint is sent for several: say what the wire does, as OpenAI's line does
+            system.append('Speech recognition here takes one language at a time, so with several recorded it '
+                          'detects the language of each utterance itself.')
         config = {'instructions': '\n\n'.join(system), 'tools': functions(self.tools),
                   'turn_detection': None,
                   'audio': {'input': {'format': {'type': 'audio/pcm', 'rate': 24000}},
