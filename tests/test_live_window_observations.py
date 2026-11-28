@@ -225,8 +225,8 @@ def test_acceptance_belongs_to_the_account_the_connector_opened(host_world, monk
 @pytest.mark.parametrize('first', [False, True])
 def test_multi_pass_receipt_is_cost_only_not_held_size_or_density(host_world, monkeypatch, aggregate, first):
     host = host_world.host
-    host.model = replace(host.model, facts=replace(host.model.facts,
-        conversation_window_tokens=92000, working_reserve_tokens=10000, acceptance_can_raise=False))
+    host.model = replace(host.model, facts=replace(host.model.facts, conversation_window_tokens=92000,
+        accepted_input_tokens=None, working_reserve_tokens=10000, acceptance_can_raise=False))  # no larger acceptance
     densities = []
     monkeypatch.setattr(ce, 'record_token_density', lambda *a, **kw: densities.append(kw))
     settled = []
