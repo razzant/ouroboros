@@ -475,9 +475,23 @@ failure does not lose the price lookup identity; contradictory IDs record a conf
 Ordinary generation makes no `GET /generation`; `--fetch` requires the recorded
 SDK API base (repeated separators kept) and exact key fingerprint. Legacy bindings
 stripped all trailing slashes, even on canonical-looking public records. They do
-not establish a new GET's path (`legacy_endpoint_unverified`); an already-retained
-price still applies only at its exact original binding. Missing bindings are not
-guessed. The built-in base is source-editable; named connections stay public.
+not establish a new GET's path. For one nonfinal attempt with no retained price,
+inspection or an unconfirmed fetch can show `legacy_endpoint_candidate`: the full
+GET address without a query, if exactly one configured recipient matches the old
+projection and original key fingerprint. Check that address against the original
+connection, then copy it exactly for that attempt:
+
+```bash
+python scripts/reconcile_openrouter_cost.py --attempt-id ID --fetch \
+  --confirm-legacy-endpoint 'https://router.example/api/v1//generation'
+```
+
+Confirmation authorizes only that invocation's GET and cannot set its destination.
+The legacy binding stays as recorded; the actual GET recipient and explicit
+confirmation are retained separately, including for a non-price outcome. A new GET
+after a non-price outcome still needs a new explicit confirmation. Existing valid
+prices/receipts require no key or confirmation. Missing, incompatible or ambiguous
+bindings are not guessed. The built-in base is source-editable; named connections stay public.
 `openai-compatible` connections bind no OpenRouter receipt.
 
 Received prices, zero included, outrank absent token counters and error shape.
