@@ -196,7 +196,8 @@ def test_model_picker_roundtrips_openrouter_native_model_and_connection(role_ui,
 
 
 @pytest.mark.parametrize('saved', ['vendor/model', 'openrouter::vendor/model'])
-def test_main_reselect_keeps_saved_gateway_window_until_source_changes(role_ui, monkeypatch, tmp_path, saved):
+@pytest.mark.parametrize('filter_first', [False, True], ids=['direct', 'filtered'])
+def test_main_reselect_keeps_saved_gateway_window_until_source_changes(role_ui, monkeypatch, tmp_path, saved, filter_first):
     from playwright.sync_api import expect
     from ouroboros import capability_evidence as ce, openrouter_attribution
     from ouroboros.gateway.settings import _active_main_route
@@ -234,13 +235,15 @@ def test_main_reselect_keeps_saved_gateway_window_until_source_changes(role_ui, 
 
     row.locator('.model-role-details:has([data-model-context-note]) > summary').click()
     expect(window_note).to_contain_text('Window 200k tokens (your confirmation)')
+    if filter_first:
+        field.fill('vendor/mo')
     choose_model()
     outcome = press_editor_save(page)
     assert ui['settings']['OUROBOROS_MODEL'] == saved
     assert outcome == 'Nothing to save.' and not settings_saves(ui)
     expect(window_note).to_contain_text('Window 200k tokens (your confirmation)')
     assert preview({'model': [saved]})['window_ack'] is True
-    capture(page, f'main-gateway-reselection-{"explicit" if "::" in saved else "bare"}')
+    capture(page, f'main-gateway-reselection-{"explicit" if "::" in saved else "bare"}-{filter_first}')
 
     source.select_option('api:openrouter@public')
     choose_model()
@@ -278,6 +281,49 @@ def roster_writes(ui):
 def saved_catalog(ui):
     actors = roster_writes(ui)[-1]
     return json.loads(actors) if isinstance(actors, str) else actors
+
+
+@pytest.mark.parametrize('saved', ['vendor/model', 'openrouter::vendor/model', 'openrouter::openai::foo'])
+def test_agent_filtered_reselection_keeps_saved_route(role_ui, saved):
+    ui = role_ui
+    native = saved.removeprefix('openrouter::')
+    api_lane(ui)
+    ui['settings'].update(OUROBOROS_CONNECTIONS=[{'kind': 'openrouter', 'name': 'public', 'api_key': 'fixture-public-key'}],
+                          OUROBOROS_SUBAGENTS={'enabled': True, 'items': [
+                              {'subagent_id': 'sample', 'recommended_use': 'Inspect the project.',
+                               'route': {'kind': 'api_model', 'target_id': saved}}]})
+    ui['fixture']['catalog']['items'] = [
+        {'provider_id': lane, 'id': model, 'value': value}
+        for lane, model, value in [('openrouter', 'vendor/model', 'vendor/model'),
+                                   ('openrouter', 'openai::foo', 'openrouter::openai::foo'),
+                                   ('openrouter@public', native, f'openrouter@public::{native}')]
+    ]
+    row = open_agent(ui, 'sample')
+    page = ui['page']
+    field = row.locator('[data-subagent-field="model"]')
+    source = row.locator('[data-subagent-field="route"]')
+
+    def choose(model):
+        field.fill(model.split('::')[0] if '::' in model else model[:-3])
+        page.locator(f'[role="listbox"]:visible [data-model-value="{model}"]').click(timeout=5000)
+
+    assert field.input_value() == native
+    choose(native)
+    assert source.input_value() == 'api:openrouter' and field.input_value() == native
+    assert press_editor_save(page).startswith('Saved')
+    assert saved_catalog(ui)['items'][0] == {
+        'subagent_id': 'sample', 'recommended_use': 'Inspect the project.',
+        'route': {'kind': 'api_model', 'target_id': saved},
+    }
+    capture(page, f'agent-filtered-reselection-{saved.replace("/", "_").replace(":", "_")}')
+
+    source.select_option('api:openrouter@public')
+    choose(native)
+    assert press_editor_save(page).startswith('Saved')
+    assert saved_catalog(ui)['items'][0]['route']['target_id'] == f'openrouter@public::{native}'
+    field.fill('openai::owner-model')
+    assert press_editor_save(page).startswith('Saved')
+    assert saved_catalog(ui)['items'][0]['route']['target_id'] == 'openai::owner-model'
 
 
 def wait_for_switch(page, agent_id, on):

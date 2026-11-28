@@ -1026,7 +1026,8 @@ export function createAvailableSubagentsEditor({
                 paint();
             });
             rowElement.querySelector('[data-subagent-field="model"]')?.addEventListener('input', (event) => {
-                const picked = routeCatalogPick(event, row.route.target_id);
+                const saved = state.loadedItems.find((item) => item.subagent_id === row.subagent_id);
+                const picked = routeCatalogPick(event, row.route.target_id, undefined, saved?.route.target_id);
                 if (picked === null) return;
                 const previous = encodeRouteChoice(row);
                 row.route.target_id = picked ?? routeTargetFromModel(row.route, event.target.value);

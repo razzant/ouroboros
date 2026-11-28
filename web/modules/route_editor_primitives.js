@@ -337,19 +337,22 @@ export function routeModelFields(route, modelSources = [], { providerProfiles = 
         harness: subscription ? String(descriptor?.credentialHarness || '') : '' };
 }
 
-function catalogTarget(current, source, model, selectionValue) {
+function catalogTarget(current, source, model, selectionValue, saved) {
     const { source: pickedSource, model: pickedModel, valid } = parseModelSource(selectionValue);
     if (valid === false || pickedSource !== source || pickedModel !== model) return current;
-    const before = parseModelSource(current);
-    // A second pick of the same route isn't a rewrite of the saved identity (and its capability evidence).
-    return before.valid !== false && before.source === source && before.model === model ? current : selectionValue;
+    // Filtering changes the editable draft, not the spelling of the route we loaded.
+    const matches = (value) => {
+        const before = parseModelSource(value);
+        return before.valid !== false && before.source === source && before.model === model;
+    };
+    return matches(saved) ? saved : matches(current) ? current : selectionValue;
 }
 
 /** Catalog input: undefined for typing; null for a stale or unchanged pick, restoring the field's native text. */
-export function routeCatalogPick(event, current, source = parseModelSource(current).source) {
+export function routeCatalogPick(event, current, source = parseModelSource(current).source, saved) {
     const selection = event.detail?.selectionValue;
     if (!selection) return undefined;
-    const target = catalogTarget(current, source, event.target.value, selection);
+    const target = catalogTarget(current, source, event.target.value, selection, saved);
     if (target !== current) return target;
     event.target.value = parseModelSource(current).model;
     return null;

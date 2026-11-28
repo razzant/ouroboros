@@ -131,7 +131,8 @@ function modelRoleRow(settings, slot, value, index = -1) {
     if (!parsed.model && !['main', 'fallback'].includes(slot.slot)) parsed.source = 'inherit';
     const local = settings[`USE_LOCAL_${slot.slot.toUpperCase()}`];
     const routeValue = parsed.valid !== false && parsed.model ? String(value).trim() : '';
-    return { slot, ...parsed, routeValue, account: String(option(MODEL_ACCOUNTS_KEY) || ''), context: option(MODEL_CONTEXT_KEY) || 0,
+    return { slot, ...parsed, routeValue, savedRouteValue: routeValue,
+        account: String(option(MODEL_ACCOUNTS_KEY) || ''), context: option(MODEL_CONTEXT_KEY) || 0,
         processing_preference: String(option(MODEL_PROCESSING_PREFERENCES_KEY) || ''), local: local === true || local === 'true' };
 }
 
@@ -766,7 +767,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             node.querySelector('[data-response-limit]')?.addEventListener('input', (event) => { responseEdits.add(event.target); });
             const input = getDoc().getElementById(inputIdFor(row));
             input.addEventListener('input', (event) => {
-                const picked = routeCatalogPick(event, modelRoleValue(row), effectiveSource(row));
+                const picked = routeCatalogPick(event, modelRoleValue(row), effectiveSource(row), row.savedRouteValue);
                 if (picked === null) return;
                 row.model = input.value;
                 row.routeValue = '';
@@ -873,7 +874,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             const fallback = only?.slot === 'fallback' && slots.find((slot) => slot.slot === 'fallback');
             if (fallback && !soleRow()) rows.push(Object.assign(rowState(fallback, '', rows.length), { account: '', context: 0, processing_preference: '' }));
             const at = kept ? rows.indexOf(soleRow()) : -1;
-            if (at >= 0) rows[at] = Object.assign(kept, { slot: rows[at].slot });
+            if (at >= 0) rows[at] = Object.assign(kept, { slot: rows[at].slot, savedRouteValue: rows[at].savedRouteValue });
             loaded = true;
             // A kept draft includes the browser's unfinished number, selection and open Details, not just row values.
             if (at >= 0 && host()?.querySelector(`[data-model-role="${kept.id}"]`)) {
