@@ -187,14 +187,13 @@ def record_response_context(host, key, usage, raw_usage, status):
     bounded = facts.basis == 'provider' and not facts.acceptance_can_raise
     # Physically possible: up to what the endpoint accepted, so a cold-admitted prompt above the window (e01, 118,821)
     # teaches the density and asks for a fresh fit; aggregated multi-pass records beyond it stay out. Acceptance is
-    # still learned only within the window.
-    ceiling = max(facts.conversation_window_tokens or 0, facts.accepted_input_tokens or 0)
-    supported = not (bounded and ceiling and total > ceiling)
+    # still learned only within the window. A route without a declared window bounds nothing (a past success is a floor).
+    window = facts.conversation_window_tokens
+    supported = not (bounded and window and total > max(window, facts.accepted_input_tokens or 0))
     host._record_text_density(key, usage if supported else {}, raw_usage if supported else {})
     if status in {'completed', 'interrupted'}:
         record_live_exposure(host, key)
-    if status == 'completed' and not (bounded and facts.conversation_window_tokens
-                                      and total > facts.conversation_window_tokens):
+    if status == 'completed' and not (bounded and window and total > window):
         from ouroboros.realtime_setup import observe_live_input
         observe_live_input(host, raw_usage)
     measured = 0

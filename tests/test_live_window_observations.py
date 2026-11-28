@@ -256,3 +256,30 @@ def test_multi_pass_receipt_is_cost_only_not_held_size_or_density(host_world, mo
             assert view._held_input == text + audio + image
             assert bool(densities) is first
     asyncio.run(host.session(consume, LiveOptions()))
+
+
+@pytest.mark.parametrize('declared', [False, True])
+def test_a_route_without_a_declared_window_keeps_its_genuine_receipt(host_world, monkeypatch, declared):
+    """GWREV1 Astra 1: a non-raiseable provider route with no declared window and a past success (100,000) holds a
+    genuine 118,821 single-pass receipt and learns its density; with the Gemini window declared, the thinking
+    selection's aggregated record (320,899) teaches neither."""
+    from types import SimpleNamespace
+    from ouroboros import live_context_view
+    host = host_world.host
+    host.model = replace(host.model, facts=replace(host.model.facts, conversation_window_tokens=118000 if declared else None,
+        accepted_input_tokens=100000 if not declared else 129060, working_reserve_tokens=10000, basis='provider',
+        acceptance_can_raise=False))
+    densities = []
+    monkeypatch.setattr(ce, 'record_token_density', lambda *a, **kw: densities.append(kw['prompt_tokens']))
+    host._physical_context = SimpleNamespace(measurement_density=1.0)
+    host._held_input = host._growth = 0
+    host._selected_raw_estimate = host._density_input = 96550
+    host._history_at_receipt = host._history_estimate()
+    text = 320899 if declared else 118821 - 479
+    live_context_view.record_response_context(host, 'receipt', {'text_input_tokens': text, 'audio_input_tokens': 0 if declared else 479},
+        {'promptTokenCount': text + (0 if declared else 479), 'promptTokensDetails': [{'modality': 'TEXT', 'tokenCount': text}]},
+        'completed')
+    if declared:
+        assert host._held_input == 0 and not densities
+    else:
+        assert host._held_input == 118821 and densities
