@@ -99,7 +99,7 @@ _KEPT_REASONS = {
     "in_use": ("task_live", "liveness_unknown", "owner_processes_live", "owner_not_terminal", "task_not_terminal", "parent_not_terminal",
                "not_proven_over", "custody_held", "owner_paused", "review_custody_active", "seat_checking", "operation_live", "review_environment_held", "copy_source_in_use",
                "task_not_proven_over", "tree_live", "tree_unsettled", "review_open", "custody_open", "continuable"),  # a work's closure
-    "busy": ("custody_busy", "mailbox_busy", "store_busy", "busy", "record_busy", "release_pending"),
+    "busy": ("custody_busy", "mailbox_busy", "store_busy", "busy", "record_busy", "release_pending", "copy_records_changed"),
     "unreadable_record": ("task_result_unreadable", "unread_mailbox_unreadable", "record_unreadable", "review_state_unreadable", "marker_unreadable",
                           "tree_unreadable", "tree_unresolved", "census_unknown", "custody_unreadable", "continuation_unverified",
                           "proposal_unreadable", "released_source_unproven", "copy_records_unreadable"),

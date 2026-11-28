@@ -164,10 +164,14 @@ def _refuse_foreign_git_store(root: pathlib.Path, *, system_repo_dir: Any, drive
     """A source ``copy_source_area`` admitted keeps its Git directories (``--git-dir``, ``--git-common-dir``) in that
     area or outside runtime data: preparing the copy writes the child's branch, worktree entry and snapshot into them,
     and a ``gitdir:`` file in the area may name any repository. One in another place of runtime data refuses as that
-    overlap."""
+    overlap. Read as the copy primitive reads them, with the service's repository-location variables removed
+    (``subagent_worktrees._host_env``)."""
+    from ouroboros.subagent_worktrees import _host_env
+
     for flag in ("--git-dir", "--git-common-dir"):  # one call each, as bytes: a folder name may hold a line break
         try:
-            res = subprocess.run(["git", "rev-parse", flag], cwd=str(root), capture_output=True, timeout=5)
+            res = subprocess.run(["git", "rev-parse", flag], cwd=str(root), capture_output=True, timeout=5,
+                                 env=_host_env())
         except (OSError, subprocess.SubprocessError) as exc:
             reason = type(exc).__name__
             raise WorkspaceRootError(f"workspace_root Git directories could not be resolved ({reason})") from exc
@@ -230,12 +234,14 @@ def child_source_hint(exc: BaseException, *, operation: str = "in_place", own_ta
                    "would take runtime data in: put the exact revision in this work's own candidate that does not "
                    "overlap runtime data (prepare_self_change for Ouroboros's body, the project's own folder for "
                    "another repository) and start the child from it")
+    elif operation == "copy" and own_task_drive:
+        refused = (f"In runtime data a worktree child copies only from this work's own task drive ({own_task_drive}), "
+                   "since preparing the copy writes the child's Git records (a worktree entry, a branch, the snapshot "
+                   "commit) into the source's repository: clone the repository into that drive (a clone has its own "
+                   "Git store, a copied .git pointer keeps the old one) and start the child from the clone")
     elif operation == "copy":
-        drive = f" ({own_task_drive})" if own_task_drive else ""
-        refused = (f"In runtime data a worktree child copies only from this work's own task drive{drive}, since "
-                   "preparing the copy writes the child's Git records (a worktree entry, a branch, the snapshot "
-                   "commit) into the source's repository: clone or copy the folder into that drive and start the child "
-                   "from it")
+        refused = ("In runtime data a worktree child copies only from its work's own task drive, and this child has no "
+                   "parent work whose drive answers: start it from a Git copy outside runtime data")
     elif operation == "delegated":
         refused = ("A delegated writer's results land in this folder (written in place, or applied back from its "
                    f"copy), and every writing child's writes stay outside runtime data: {instead}")

@@ -236,6 +236,9 @@ def test_a_worktree_child_copies_from_its_works_own_task_drive_and_other_writers
     source overlapping the system repository keeps its plain refusal, and an ordinary folder outside both is admitted."""
     from types import SimpleNamespace
 
+    from ouroboros import work_domain, workspace_admission
+    from ouroboros.workspace_admission import WorkspaceRootError, validate_workspace_root
+
     runtime, data, copy_, repo, outside = _overlapping_sources(tmp_path)
     for name, value in (("OUROBOROS_DATA_DIR", data), ("OUROBOROS_SUBAGENT_WORKTREE_ROOT", tmp_path / "copies"),
                         ("OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS", "1")):
@@ -273,7 +276,14 @@ def test_a_worktree_child_copies_from_its_works_own_task_drive_and_other_writers
     (spoof / ".git").write_text(f"gitdir: {other / '.git'}\n", encoding="utf-8")
     foreign = admit("self_worktree", str(spoof))[3]
     assert "keeps its Git directory" in foreign and "since preparing the copy writes the child's Git records" in foreign
+    assert "clone the repository into that drive (a clone has its own Git store" in foreign
     assert git(other, "for-each-ref", "--format=%(refname)", "refs/heads/subagent/") == b""  # nothing reached it
+    own = data / "task_drives" / "parent"  # read as the copy primitive reads them: a hook-started service's GIT_DIR
+    monkeypatch.setenv("GIT_DIR", str(project / ".git"))  # names another repository, never this source's own
+    with pytest.raises(WorkspaceRootError, match="keeps its Git directory"):
+        validate_workspace_root(spoof, system_repo_dir=repo, drive_root=data, copy_source_area=own)
+    assert validate_workspace_root(copy_, system_repo_dir=repo, drive_root=data, copy_source_area=own) == copy_.resolve()
+    monkeypatch.delenv("GIT_DIR")
     tricky = data / "task_drives" / "parent" / "a\u2028b"  # a line separator in a name must not hide the common dir
     (tricky / "admin").mkdir(parents=True)
     (tricky / "admin" / "HEAD").write_text("ref: refs/heads/master\n", encoding="utf-8")
@@ -286,6 +296,12 @@ def test_a_worktree_child_copies_from_its_works_own_task_drive_and_other_writers
     assert ("overlap the Ouroboros data drive. In runtime data a worktree child copies only from this work's own task "
             f"drive ({data / 'task_drives' / 'other'})") in elsewhere and "input_files" in elsewhere
     assert "writes the child's Git records (a worktree entry, a branch, the snapshot commit)" in elsewhere
+    orphan = admit("self_worktree", str(copy_), parent="../x")[3]  # no parent work whose own drive answers
+    assert "this child has no parent work whose drive answers: start it from a Git copy outside runtime data" in orphan
+    with monkeypatch.context() as patched:  # the container resolves a work path, never the service
+        patched.setattr(work_domain, "is_work", lambda path: str(path) == "/work/repo")
+        patched.setattr(workspace_admission, "folders_overlap", lambda *_a: pytest.fail("a work path resolved here"))
+        assert admission._copy_source_area(ctx, "/work/repo", "parent") == ""
     in_place = admit("external_workspace", str(copy_))[3]  # a child writing the root's own copy itself
     assert "overlap the Ouroboros data drive. A child working in place writes this folder itself" in in_place
     assert "write_surface='self_worktree'" in in_place and "input_files" in in_place

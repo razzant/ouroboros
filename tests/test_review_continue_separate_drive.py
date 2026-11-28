@@ -1150,7 +1150,8 @@ def test_a_selection_lends_its_source_drive_until_its_duty_is_discharged(stopped
                         lambda c, d, forget=False: calls.append(forget) or (real(c, d, forget=True) if forget else ""))
     kept_b = task_custody.settle_child_drive(canonical, predecessor, root, live=live, guard=lambda: contextlib.nullcontext(True))
     monkeypatch.setattr("ouroboros.review_state_custody.source_lending_hold", real)
-    assert calls == [False, True] and kept_b["reason"] == "review_custody_active" and root.is_dir()
+    # The first gate, the recheck after Phase A's long work (both without the lock), then Phase B under it.
+    assert calls == [False, False, True] and kept_b["reason"] == "review_custody_active" and root.is_dir()
 
     # S ended and a live S2 (no selection of its own) lands the settled review: S's owed duty still holds the drive.
     write_task_result(canonical, SUCCESSOR, "failed", chat_id=7)
@@ -1198,7 +1199,8 @@ def test_a_selection_and_its_source_drives_retirement_are_serialised(stopped_wav
     taken before those locks let the drive go); the move then meets the loan and keeps the drive. ``retirement``: the
     drive is moved after S located its attempt and before the choice is recorded; the selection refuses at $0,
     dispatching nothing and recreating no folder. Both the loan's publication and retirement's in-lock check are
-    observed while P's custody lock file is held; a no-loan move costs two indexed lookups of the loan."""
+    observed while P's custody lock file is held; a no-loan move costs three indexed lookups of the loan (its first
+    gate, the recheck after Phase A's long work, Phase B)."""
     import contextlib
 
     from ouroboros import review_continuation, review_state_custody, store, task_custody
@@ -1253,7 +1255,7 @@ def test_a_selection_and_its_source_drives_retirement_are_serialised(stopped_wav
 
     monkeypatch.setattr(review_continuation, "_retain_sources", retire_first)
     text = select()
-    assert box["retired"]["status"] == "removed" and lookups.count(review_state_custody.SOURCE_LOANS) == 2, box
+    assert box["retired"]["status"] == "removed" and lookups.count(review_state_custody.SOURCE_LOANS) == 3, box
     assert box["locked"] == [("hold", True)], box["locked"]  # the refusal published no loan
     assert "roster_unavailable" in text and "retired" in text, text
     assert len(a.engine.posts) == posts and not root.exists() and not root.parent.exists()
@@ -1265,11 +1267,13 @@ def test_a_selection_and_its_source_drives_retirement_are_serialised(stopped_wav
 def test_a_drive_nobody_lent_costs_each_hold_check_one_lookup(tmp_path, monkeypatch):
     """Each check of a drive no Continue selected from is one indexed lookup and no write; Phase B's, under the queue
     lock, waits for no store while the first gate's keeps its ordinary wait; the canonical root, never lent, opens
-    nothing."""
+    nothing. Phase B compares the copy records with a reading taken before it (``copy_source_hold``), never reads one."""
     from ouroboros import store
     from ouroboros.review_state_custody import SOURCE_LOANS, source_lending_hold
+    from ouroboros.workspace_copies import copy_source_hold
 
     drive, opened, lookups = _child(tmp_path, "synthetic-unlent"), [], []
+    assert copy_source_hold(tmp_path, drive) == ""  # the reading a retirement takes before Phase B
     with store.open_store(tmp_path, write=True) as txn:  # a published store with one unrelated row
         txn.put_row("synthetic_other", "row", {"n": 1})
     real_open, real_get = store.open_store, store.Txn.get_row

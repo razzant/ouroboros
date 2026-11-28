@@ -445,9 +445,13 @@ def _own_task_drive(ctx: Any, task_id: str) -> str:
 
 def _copy_source_area(ctx: Any, source: str, parent_task_id: str) -> str:
     """The scheduling task's own task drive when a worktree child's copy ``source`` lies in runtime data, else ``""``:
-    a source elsewhere needs no area, so it never waits on the parent's row."""
+    a source elsewhere needs no area, so it never waits on the parent's row. A work-domain path is never resolved here
+    (``work_domain``) and never lies in runtime data."""
+    from ouroboros import work_domain
     from ouroboros.workspace_admission import folders_overlap
 
+    if work_domain.is_work(source):
+        return ""
     try:
         inside = folders_overlap(pathlib.Path(str(source).strip()), _data_root(ctx)) == "inside"
     except (OSError, ValueError, RuntimeError):

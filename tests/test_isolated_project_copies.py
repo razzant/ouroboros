@@ -111,15 +111,17 @@ def test_a_folderless_roots_task_drive_copy_reaches_a_worktree_child_and_takes_i
 
 
 def test_a_drive_is_held_while_any_copy_names_a_source_in_it_and_unknown_records_hold(case, monkeypatch):
-    """The hold names a copy's source in THIS drive, by any record that still depends on it: a grandchild made from the
-    child's copy keeps it through its Git directory after the child retired; a spelling of another case is the same
-    folder; a delegated row whose checkout and pins are both released holds nothing. Another task's drive, a prepared
+    """The hold names a copy's Git store in THIS drive, the one its removers use, by any record that still depends on
+    it: a grandchild made from the child's copy keeps it through its Git directory after the child retired; an older
+    row without one, by its source checkout; a spelling of another case is the same folder; a delegated row whose
+    checkout and pins are both released holds nothing, and neither does a copy of a linked worktree there whose
+    repository lies outside runtime data (its link, branch and pins live there). Another task's drive, a prepared
     layout of the same id, the canonical root and the drives folder stay free. A record that cannot be read now, a
     legacy registry awaiting its import and an unlistable folder hold every drive (unknown, never absent) and are never
-    remembered; a record corrupt for good names nothing."""
+    remembered, though one Storage plan reads them once; a record corrupt for good names nothing."""
     from ouroboros import private_copy_read, subagent_worktrees, workspace_copies
     from ouroboros.utils import atomic_write_json
-    from ouroboros.review_state_custody import source_lending_hold
+    from ouroboros.review_state_custody import source_lending_hold, source_loan_probe
 
     _, _, data, _ = case
     drive = data / "task_drives" / "parent"
@@ -132,6 +134,10 @@ def test_a_drive_is_held_while_any_copy_names_a_source_in_it_and_unknown_records
     for never_lent in (data, data / "task_drives"):  # a folder holding drives is no drive: the lending gate skips it
         assert source_lending_hold(data, never_lent) == "", never_lent
     assert trees.remove_worktree(task_id="grand") and source_lending_hold(data, drive) == ""
+    linked = data / "task_drives" / "lent" / "linked"  # the live install's one such record: a C15 child, 28.11
+    git(case[1], "worktree", "add", "-q", "--detach", str(linked))
+    admit(case, "outside-store", "lent", linked)
+    assert source_lending_hold(data, linked.parent) == ""
     records = data / "state" / "private_copies"
 
     def record(name, **row):  # written as the copy primitive writes a record: replaced whole, never edited in place
@@ -140,6 +146,8 @@ def test_a_drive_is_held_while_any_copy_names_a_source_in_it_and_unknown_records
     other = data / "task_drives" / "other"
     record("cased", repo_dir=str(other).upper(), git_dir=str(other / "repo" / ".git").upper())
     assert source_lending_hold(data, other) == "copy_source_in_use"  # one folder, whatever case a record spelled
+    record("cased", repo_dir=str(other / "repo"))  # no Git store recorded: its removers use the source checkout
+    assert source_lending_hold(data, other) == "copy_source_in_use"
     (records / "cased-000000000000.json").unlink()
     released = {"kind": "delegated_exec", "target_root": str(other), "git_dir": str(other / ".git")}
     record("released", **released, checkout_released=True, pins_released=True)
@@ -154,6 +162,11 @@ def test_a_drive_is_held_while_any_copy_names_a_source_in_it_and_unknown_records
         (_ for _ in ()).throw(PermissionError(file)) if file.name.startswith("torn") else real(file)))
     workspace_copies._HELD_LAYOUTS.clear()
     assert workspace_copies.copy_source_hold(data, other) == "copy_records_unreadable"
+    reads, read = [], private_copy_read.read_records
+    monkeypatch.setattr(private_copy_read, "read_records", lambda folder=None: reads.append(folder) or read(folder))
+    probe = source_loan_probe(data)  # one Storage plan over many drives reads the unknown records once
+    assert {probe(data / "task_drives" / name) for name in "abc"} == {"copy_records_unreadable"} and len(reads) == 1
+    monkeypatch.setattr(private_copy_read, "read_records", read)
     monkeypatch.setattr(subagent_worktrees, "_parse_record", real)
     assert workspace_copies.copy_source_hold(data, other) == ""  # the unknown answer was not remembered
     assert workspace_copies.copy_source_hold(data, other) == ""  # a complete reading is kept for the next check
@@ -162,29 +175,82 @@ def test_a_drive_is_held_while_any_copy_names_a_source_in_it_and_unknown_records
         monkeypatch.setattr(private_copy_read, "read_records", lambda _data, read=unknown: read)
         assert workspace_copies.copy_source_hold(data, other) == "copy_records_unreadable", unknown
         # The unknown answer left no older reading behind for a last check that reuses one.
-        assert workspace_copies.copy_source_hold(data, other, fresh=False) == "copy_records_unreadable", unknown
+        assert workspace_copies.copy_source_hold(data, other, fresh=False) == "copy_records_changed", unknown
 
 
 def test_a_data_root_without_copy_records_is_one_kept_reading(tmp_path, monkeypatch):
-    """No copy has been made yet: the absent records folder is kept as an empty reading, so a retirement's last check
-    under the queue lock reads no record even when the first record appeared since its first gate (Carbon REV2 F2); a
-    pending legacy registry is unknown and holds."""
+    """No copy has been made yet: the absent records folder is kept as an empty reading (Carbon REV2 F2). A
+    retirement's last check under the queue lock reads no record: the first record appearing since its first gate makes
+    it hold as changed (Astra REV2 C1). A legacy registry restored beside a complete reading is unknown and holds at
+    once, whatever the records folder did (Astra REV2 C2)."""
     from ouroboros import private_copy_read, workspace_copies
-
+    from ouroboros.review_state_custody import source_lending_hold, source_loan_probe
     from ouroboros.utils import atomic_write_json
 
     data = tmp_path / "data"
-    (data / "task_drives" / "x").mkdir(parents=True)
-    assert workspace_copies.copy_source_hold(data, data / "task_drives" / "x") == ""
+    x = data / "task_drives" / "x"
+    x.mkdir(parents=True)
+    assert workspace_copies.copy_source_hold(data, x) == ""
     records = data / "state" / "private_copies"  # the install's first record lands between the two checks
     atomic_write_json(records / "first-000000000000.json", {"path": "/copies/first", "repo_dir": str(tmp_path / "w")})
     real = private_copy_read.read_records
     monkeypatch.setattr(private_copy_read, "read_records", lambda _data: (_ for _ in ()).throw(AssertionError("read")))
-    assert workspace_copies.copy_source_hold(data, data / "task_drives" / "x", fresh=False) == ""
+    assert workspace_copies.copy_source_hold(data, x, fresh=False) == "copy_records_changed"
     monkeypatch.setattr(private_copy_read, "read_records", real)
-    (records / "first-000000000000.json").unlink()
-    (data / "state" / "subagent_worktrees.json").write_text("[]", encoding="utf-8")
-    assert workspace_copies.copy_source_hold(data, data / "task_drives" / "x") == "copy_records_unreadable"
+    assert workspace_copies.copy_source_hold(data, x) == "" == workspace_copies.copy_source_hold(data, x, fresh=False)
+    (data / "state" / "subagent_worktrees.json").write_text("[]", encoding="utf-8")  # the records folder unmoved
+    assert source_lending_hold(data, x) == "copy_records_unreadable" == source_loan_probe(data)(x)
+    assert workspace_copies.copy_source_hold(data, x, fresh=False) == "copy_records_changed"
+
+
+def test_a_copy_recorded_while_its_sources_drive_retires_holds_it_and_the_move_reads_no_record(case, monkeypatch):
+    """A worktree child's record can land while its parent's drive retires, after the first gate read the records
+    (Phase A's work can take long): read again right before Phase B, it holds the drive (Astra REV2 C1). One landing
+    while Phase B waits for its guard holds it as changed, decided by a ``stat`` alone: no copy record is read under the
+    queue lock. With no copy the drive goes."""
+    import contextlib
+
+    from ouroboros import private_copy_read
+    from ouroboros.task_custody import settle_child_drive
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools import services
+    from ouroboros.utils import atomic_write_json
+
+    _, _, data, _ = case
+    drive = data / "task_drives" / "parent"
+    (drive / "candidate").mkdir(parents=True)
+    write_task_result(data, "parent", "completed", result="Done.", child_drive_root=str(drive))
+    late, locked, preserve, read = data / "state" / "private_copies" / "late-000000000000.json", [], (
+        services.preserve_drive_service_logs), private_copy_read.read_records
+
+    def publish():
+        atomic_write_json(late, {"path": "/copies/late", "repo_dir": str(drive / "candidate"),
+                                 "git_dir": str(drive / "candidate" / ".git")})
+
+    def guard(publishing):
+        @contextlib.contextmanager
+        def held():
+            if publishing:
+                publish()
+            locked.append(True)
+            try:
+                yield True
+            finally:
+                locked.clear()
+        return held
+
+    monkeypatch.setattr(private_copy_read, "read_records", lambda folder=None: (
+        pytest.fail("a copy record read under the queue lock") if locked else read(folder)))
+    monkeypatch.setattr(services, "preserve_drive_service_logs", lambda *args: (publish(), preserve(*args))[1])
+    held = settle_child_drive(data, "parent", drive, live=lambda _task: False, guard=guard(False))
+    assert (held["status"], held["reason"]) == ("retained", "copy_source_in_use") and drive.is_dir()
+    monkeypatch.setattr(services, "preserve_drive_service_logs", preserve)
+    late.unlink()
+    changed = settle_child_drive(data, "parent", drive, live=lambda _task: False, guard=guard(True))
+    assert (changed["status"], changed["reason"]) == ("retained", "copy_records_changed") and drive.is_dir()
+    late.unlink()
+    gone = settle_child_drive(data, "parent", drive, live=lambda _task: False, guard=guard(False))
+    assert gone["status"] == "removed" and not drive.exists()
 
 
 @pytest.mark.parametrize("mode", ["light", "advanced", "cyber_pro"])

@@ -927,7 +927,8 @@ def source_loan_probe(canonical_root: Any) -> Callable[[Any], str]:
     """``source_lending_hold`` without ``forget``, for a pass that only plans over many drives (the Storage preview): the
     loan set, one row per lent drive, is read once, in one short read-only transaction, by the first drive that has a key,
     however many ask after it. ``probe(drive)`` gives the hold's reason, a busy store as ``store_busy`` where the hold
-    raises ``StoreBusy``: a plan reports, it never retires. A retirement rechecks with its own reads."""
+    raises ``StoreBusy``: a plan reports, it never retires. Copy records found unknown stay so for the rest of the plan,
+    never read again for each drive. A retirement rechecks with its own reads."""
     from ouroboros import store
 
     @functools.cache
@@ -940,11 +941,14 @@ def source_loan_probe(canonical_root: Any) -> Callable[[Any], str]:
         except store.StoreError:
             return frozenset(), "review_state_unreadable"
 
+    unknown: list = []
+
     def probe(drive: Any) -> str:
         from ouroboros.workspace_copies import copy_source_hold
 
         key = source_drive_key(canonical_root, drive)[0]
-        if key and (copied := copy_source_hold(canonical_root, drive)):
+        if key and (copied := (unknown or [copy_source_hold(canonical_root, drive)])[0]):
+            unknown[:] = [copied] if copied == "copy_records_unreadable" else []
             return copied
         owed, unreadable = read() if key else (frozenset(), "")
         return unreadable or ("review_custody_active" if key in owed else "")
@@ -956,9 +960,10 @@ def source_lending_hold(canonical_root: Any, drive: Any, *, forget: bool = False
     """``review_custody_active`` while a verified Continue's explicit selection lent ``drive`` and one of the after-end
     duties it named is still owed (``record_explicit_selection``), ``copy_source_in_use`` while a private copy's source
     repository lies in it (``workspace_copies.copy_source_hold``: the copy's checkout is linked there), else ``""``.
-    Each check of a drive nobody selected from costs one indexed lookup (two for a retirement that moves it: its first
-    gate and Phase B) and a ``stat`` of the copy records folder (Phase B, under the queue lock, reuses the reading its
-    first gate made), the canonical root none. Under the owner's custody lock (retirement's Phase B) ``forget`` deletes
+    Each check of a drive nobody selected from costs one indexed lookup (three for a retirement that moves it: its
+    first gate, again after Phase A, and Phase B) and a ``stat`` of the copy records (Phase B, under the queue lock, only
+    compares them with the reading taken right before it: ``copy_records_changed`` when they moved), the canonical root
+    none. Under the owner's custody lock (retirement's Phase B) ``forget`` deletes
     a loan whose duties were all discharged before the move may proceed; without that lock a loan is only read. Phase
     B's read and deletion run under the queue lock and never wait for the store: a busy store, for either, raises
     ``StoreBusy``; another refusal holds as ``review_state_unreadable``: the drive stays for the next pass, which reads
@@ -969,7 +974,7 @@ def source_lending_hold(canonical_root: Any, drive: Any, *, forget: bool = False
     key = source_drive_key(canonical_root, drive)[0]
     if not key:
         return ""
-    if copied := copy_source_hold(canonical_root, drive, fresh=not forget):  # Phase B reuses the first gate's reading
+    if copied := copy_source_hold(canonical_root, drive, fresh=not forget):  # Phase B never reads a copy record
         return copied
     nonblocking = store.acquisition_budget(0) if forget else contextlib.nullcontext()
     try:
