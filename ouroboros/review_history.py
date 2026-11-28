@@ -893,12 +893,37 @@ def _seat_words_once(rounds: list, rows: list) -> list:
     return shown
 
 
+def _rounds_in_brief(rounds: list, repo_root: Any, named: set) -> list:
+    """Whole rounds for the brief's own checkout and the review the author named; every other round of the task is
+    its record, standing and the author's answer, its decisions verbatim in the index and its whole text behind their
+    sources and the record's reader (Fable D5: a C11-sized dispute's letters exceed a counted seat's window; the
+    decision list is what every seat reads whole). A round of no checkout or record (legacy) stays whole."""
+    if repo_root is None:
+        return rounds
+    from ouroboros.review_state import make_repo_key
+
+    own, shown = make_repo_key(pathlib.Path(repo_root)), []
+    for wave in rounds:
+        rid, root = (wave.get("review_record_id"), (wave.get("subject") or {}).get("root")) if isinstance(wave, dict) else (None, None)
+        if not rid or not root or rid in named or make_repo_key(pathlib.Path(root)) == own:
+            shown.append(wave)
+            continue
+        verdict = wave.get("verdict")
+        shown.append({"review_record_id": rid, "surface": wave.get("surface"), "state": wave.get("state"),
+                      "verdict": verdict.get("aggregate") if isinstance(verdict, dict) else verdict,
+                      **({"author_rebuttal": wave["author_rebuttal"]} if wave.get("author_rebuttal") else {}),
+                      "round": "another checkout's round: its decisions are verbatim in the index below, its whole "
+                               "text behind their sources"})
+    return shown
+
+
 def render_review_history(history: Any, *, drive_root: Any, repo_root: Any, task_id: str = "") -> str:
     """The prior-rounds section — the ONE owner for every brief that carries history: the gate's packet,
     the retrieving seats' brief and the public builder, so a brief rebuilt outside the gate reads the
-    history the seat was sent. This task's earlier rounds on every checkout reach the next wave as
-    recorded (``repo_root`` is the brief's own subject, not a filter); an unreadable source is a gap in the
-    index, never an empty history. The index carries each repeated delivery once, as the author's resident rows
+    history the seat was sent. This task's earlier rounds on every checkout reach the next wave: whole for
+    the brief's own checkout (``repo_root``) and the review the author named, as their record, standing and
+    the author's answer for the rest, every decision verbatim in the index (``_rounds_in_brief``); an
+    unreadable source is a gap in the index, never an empty history. The index carries each repeated delivery once, as the author's resident rows
     do (``review_resident_rows._display_view``; the host's ``display`` marker is left out), and a seat's raw answer
     its parsed parts already hold is named by its reader, not repeated (``_seat_words_once``). Not a verdict gate."""
     from ouroboros.review_resident_rows import _display_view
@@ -909,7 +934,9 @@ def render_review_history(history: Any, *, drive_root: Any, repo_root: Any, task
         from ouroboros.review_history_view import selected_review_history
         dispute = selected_review_history(dispute, drive_root=drive_root, task_id=task_id)["history"]
     from ouroboros.tools.review_helpers import build_review_history_section
-    section = build_review_history_section(_seat_words_once(dispute["rounds"], parsed))
+    named = {a.get("review_record_id") for a in (comparison or {}).get("anchors") or [] if a.get("named")}
+    section = build_review_history_section(_rounds_in_brief(_seat_words_once(dispute["rounds"], parsed), repo_root,
+                                                            named))
     if dispute.get("paid_briefs"):
         section += _HISTORY_WORDS["paid"].format(briefs=json.dumps(dispute["paid_briefs"], ensure_ascii=False,
                                                                    sort_keys=True))

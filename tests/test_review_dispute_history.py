@@ -643,12 +643,15 @@ def test_one_task_on_two_checkouts_and_another_repository_is_one_dispute_and_a_s
     hub_briefs: list = []
     third = review(on(hub), "HUB_FINDING", hub_briefs, since_review=sibling)["record_id"]
 
-    for briefs, earlier in ((copy_briefs, ("CORE_FINDING",)), (hub_briefs, ("CORE_FINDING", "COPY_FINDING"))):
+    for briefs, earlier in ((copy_briefs, (core,)), (hub_briefs, (core, second))):
         assert briefs
         for brief in briefs:
             text = _brief_text(brief)
-            for said in (*earlier, "CORE_REBUTTAL_WORDS", "CORE_AUTHOR_RATIONALE", core):
+            for said in (*earlier, "CORE_REBUTTAL_WORDS", "CORE_AUTHOR_RATIONALE"):
                 assert said in text, (brief["slot_id"], said)
+            # Another checkout's round is its record, standing and the author's answer, its decisions in the index:
+            # the golden seats' PASS explanations live only in their raw letters, named there by their sources.
+            assert text.count("another checkout's round") == len(earlier) and "CORE_FINDING" not in text
             assert "SIBLING_FINDING" not in text, "another task's rounds never join"
     inputs = {rid: review_ledger.load_record(ctx.drive_root, rid)["brief"]["dispute_input"] for rid in (second, third)}
     assert inputs[second]["previous_records"] == [] and inputs[second]["presented_records"] == [core]
@@ -659,6 +662,8 @@ def test_one_task_on_two_checkouts_and_another_repository_is_one_dispute_and_a_s
 
     history = review_dispute_history(drive_root=ctx.drive_root, repo_root=None, task_id=ctx.task_id)
     assert [r["review_record_id"] for r in history["rounds"]] == [core, second, third]
+    from ouroboros.review_history import render_review_history
+    assert "CORE_FINDING" in render_review_history(history, drive_root=None, repo_root=project)  # its own: whole
     assert history["record_heads"] == [core, second, third]
     assert {row["history_role"] for row in history["decision_rows"] if row.get("review_record_id") == core} <= {
         "current", "open"}, "seeing a record demotes nothing"
@@ -972,3 +977,59 @@ def test_a_seats_parsed_answer_is_said_once_and_raw_only_commentary_stays_whole(
     index = json.loads(text.split("### Recorded review dispute index", 1)[1].split("```json\n", 1)[1].split("\n```", 1)[0])
     [s1] = [r for r in index["decision_rows"] if r.get("seat_id") == "s1" and r.get("part") == "change"]
     assert s1["status"]["recorded_verdict"] == "FAIL" and s1["reason"]["findings"][0]["reason"] == finding["reason"]
+
+
+def test_a_brief_gives_whole_rounds_for_its_checkout_and_the_named_review_and_a_note_keeps_verdict_and_address(tmp_path):
+    """Fable D5 / item 12, both directions. A brief for one checkout carries that checkout's rounds and the review the
+    author named whole; another checkout's round is its record, standing and the author's answer, its decisions
+    verbatim in the index (C11's letters exceed a counted seat's window; the decision list is what every seat reads
+    whole). An author's single note on a CURRENT decision replaces the critic's words in what the next panel reads,
+    and keeps the typed verdict and the source address there."""
+    import json
+    from types import SimpleNamespace
+
+    from ouroboros import review_ledger as ledger
+    from ouroboros.review_history import render_review_history, review_dispute_history
+    from ouroboros.review_history_view import decision_entries, publish_review_history_view, retain_review_history_view
+    from tests.test_review_history_view import capsule
+    from tests.test_review_ledger import BOTH, _answer, _facts, _raw
+
+    here, there, named = tmp_path / "here", tmp_path / "there", tmp_path / "named"
+    for root in (here, there, named):
+        (root / ".git").mkdir(parents=True)
+
+    def record(root, words):
+        answers = {"change": _answer("change", "FAIL", [{"item": "parser", "verdict": "FAIL", "severity": "critical",
+                                                          "reason": words}]), "coupling": _answer("coupling")}
+        rid = ledger.write_record(tmp_path, ledger.build_commit_gate_record(_facts(
+            [_raw("s1", "m1", parts=BOTH, raw_text="LETTER OF " + words, answers=answers)]), drive_root=tmp_path))["record_id"]
+        ledger.revise_record(tmp_path, rid, lambda r: {**r, "surface": "change", "subject": {**r["subject"], "root": str(root)},
+            "brief": {**r["brief"], "dispute_input": {"previous_records": [], "gaps": [], "rebuttal": None}}})
+        return rid
+    ids = [record(here, "HERE FINDING"), record(there, "THERE FINDING"), record(named, "NAMED FINDING")]
+    history = review_dispute_history(drive_root=tmp_path, repo_root=None, task_id="task-1", previous_records=ids)
+    history["comparison"] = {"anchors": [{"review_record_id": ids[2], "named": True, "relation": "unavailable",
+                                          "reason": "test"}]}
+    text = render_review_history(history, drive_root=None, repo_root=here)
+    for words in ("HERE FINDING", "THERE FINDING", "NAMED FINDING"):
+        assert words in text  # every decision verbatim in the index
+    assert "LETTER OF HERE FINDING" in text and "LETTER OF NAMED FINDING" in text
+    assert "LETTER OF THERE FINDING" not in text and "another checkout's round" in text
+    assert "LETTER OF THERE FINDING" in render_review_history(history, drive_root=None, repo_root=None)
+
+    current = next(e for e in decision_entries(history) if e["bound_decision"] and e["row"]["review_record_id"] == ids[0]
+                   and e["row"]["decision_kind"] == "review_part" and e["row"]["history_role"] == "current")
+    note = {"bound_decision": current["bound_decision"], "remark": "AUTHOR NOTE: refresh nit, fixed in the next commit",
+            "reason": "AUTHOR REASON: the parser path was rewritten"}
+    pointer = retain_review_history_view(tmp_path, "task-1", capsule=capsule([]), covered=[], review_notes=[note],
+                                         applied_receipt={"status": "applied", "view_revision": "d" * 64})
+    publish_review_history_view(SimpleNamespace(task_id="task-1", drive_root=tmp_path), capsule([]),
+                                {"status": "applied"}, pointer=pointer)
+    shown = render_review_history(review_dispute_history(drive_root=tmp_path, repo_root=None, task_id="task-1",
+                                                         previous_records=ids), drive_root=tmp_path, repo_root=here,
+                                  task_id="task-1")
+    index = json.loads(shown.split("### Recorded review dispute index", 1)[1].split("```json\n", 1)[1].split("\n```", 1)[0])
+    [row] = [r for r in index["decision_rows"] if r.get("decision_ref") == current["row"]["decision_ref"]]
+    assert row["remark"] == note["remark"] and row["reason"] == note["reason"]  # the note replaces the critic's words
+    assert row["status"]["recorded_verdict"] == "FAIL" and row["history_role"] == "current"
+    assert row["source"] == current["row"]["source"] and row["authored_view"]["authorship"] == "actor"
