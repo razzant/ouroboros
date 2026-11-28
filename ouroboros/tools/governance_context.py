@@ -862,15 +862,11 @@ def governance_context(
             None if design_missing else design_text, source=DESIGN_PATH if packet else str(root / DESIGN_PATH),
             disclosure=_DESIGN_REVIEW_MAP[delivered], compact=packet)
     nav_heading, nav_words = NAVIGATION_WORDS[BODY_LAYER][PACKET_DELIVERY if packet else RETRIEVING_DELIVERY]
-    # A packet's seat cannot open what was matched and left out: it is told which addresses, on its own wire and at
-    # the packet's own price (the manifest alone reaches no reviewer). DESIGN's form is said by its own map above.
-    withheld = [path for path, _cost in left_out if path.split("#", 1)[0] not in (DESIGN_PATH, *inline_texts)]
     navigation = _join([
         nav_heading, nav_words,
         "\n".join(pointer for pointer in pointers if pointer),
         PACKET_INDEX if packet else "",
-        f"{PACKET_LEFT_OUT}: {'; '.join(f'`{path}`' for path in withheld)}. Their text is not in this packet and this "
-        "seat cannot open it: a judgment that one of them owns stays open, and the answer says which." if packet and withheld else "",
+        _left_out_line(left_out, inline_texts) if packet else "",
         design_map,
         *(_book_navigation(root, book_id, book, load_governance_doc, instructions=not packet,
                            inline="\n".join(text for _title, text in tier1 + selected)) for book_id, book in ((DEVELOPMENT_BOOK_ID, dev_book),
@@ -896,6 +892,16 @@ def governance_context(
 
 
 PACKET_LEFT_OUT = "Matched to this change and left out of this packet for fit"
+
+
+def _left_out_line(left_out: list, inline_texts: dict) -> str:
+    """What a packet's seat is told of the matched units it was not given: it cannot open them, and the manifest
+    reaches no reviewer, so the packet names their addresses on its own wire, at its own price, and says the
+    judgment they own stays open. DESIGN's form is said by its own map; a document inlined whole holds its sections."""
+    withheld = [path for path, _cost in left_out if path.split("#", 1)[0] not in (DESIGN_PATH, *inline_texts)]
+    return (f"{PACKET_LEFT_OUT}: {'; '.join(f'`{path}`' for path in withheld)}. Their text is not in this packet and "
+            "this seat cannot open it: a judgment that one of them owns stays open, and the answer says which."
+            if withheld else "")
 
 
 def settled_by_fit(governance: Any, tokens: int, limit: int, measure: Any) -> Any:
