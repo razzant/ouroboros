@@ -107,6 +107,50 @@ def admitted_copy_metadata(write_root: str, data_dir: Any = None) -> dict:
     raise ValueError("provisioned isolated child has no task-owned registry binding")
 
 
+# Records folder -> (its stat identity, the source repositories and Git directories its records name, resolved).
+_COPY_SOURCES: dict = {}
+
+
+def copy_sources(data_dir: Any = None) -> frozenset[Path] | None:
+    """The source folders the private copies' records name (``repo_dir``, ``git_dir``, ``target_root``), resolved, or
+    ``None`` when the records folder cannot be listed: unknown, never empty. Read again only when that folder changes
+    (a record written, replaced or removed moves its identity), so a pass over many drives costs one ``stat`` each. A
+    record that cannot be read names nothing here: its copy is kept, reported, and no remover reads its source."""
+    from ouroboros import private_copy_read
+    from ouroboros.subagent_worktrees import _records_dir
+
+    folder = _records_dir(data_dir)
+    try:
+        st = folder.stat()
+    except FileNotFoundError:
+        return frozenset()
+    except OSError:
+        return None
+    identity = (st.st_ino, st.st_mtime_ns, st.st_size)
+    if (cached := _COPY_SOURCES.get(str(folder))) and cached[0] == identity:
+        return cached[1]
+    read = private_copy_read.read_records(data_dir)
+    if read.unlistable:
+        return None
+    sources = frozenset(Path(str(value)).resolve(strict=False) for row in read.rows
+                        for value in (row.get("repo_dir"), row.get("git_dir"), row.get("target_root")) if value)
+    _COPY_SOURCES[str(folder)] = (identity, sources)
+    return sources
+
+
+def copy_source_hold(data_dir: Any, drive: Any) -> str:
+    """``copy_source_in_use`` while a private copy's source lies in ``drive`` (a worktree child copied a repository in
+    this work's task drive), ``copy_records_unreadable`` when the copy records cannot be listed, else ``""``. A
+    worktree copy's checkout is linked into its source's Git directory: a drive deleted under a live copy would leave
+    it a copy no retention pass, Free group or discard can judge again (PERSISTENCE ``state/private_copies``), so the
+    drive outlives every copy of it and goes on the first pass after the last one retires."""
+    sources = copy_sources(data_dir)
+    if sources is None:
+        return "copy_records_unreadable"
+    root = Path(drive).resolve(strict=False)
+    return "copy_source_in_use" if any(source.is_relative_to(root) for source in sources) else ""
+
+
 def copy_apply_refusal(ctx: Any, target: Path, touched: list[str]) -> str:
     """Recheck the parent's existing write rights; selecting a copy grants none.
 

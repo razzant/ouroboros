@@ -71,11 +71,16 @@ def test_a_folderless_roots_task_drive_copy_reaches_a_worktree_child_and_takes_i
     """A root without a project folder keeps its code copy in its own task drive (C11). A worktree child starts from
     it and writes its own copy outside runtime data; the copy's Git records sit in the source's repository while the
     child's copy lives (a worktree entry, a ``subagent/<child>`` branch) and leave when it is retired. The child's
-    patch returns into the task drive copy under the root's own write rights."""
+    patch returns into the task drive copy under the root's own write rights. The finished root's drive is held while
+    the copy lives (its checkout is linked into the drive's repository) and goes once the copy is retired."""
+    from ouroboros.review_state_custody import source_loan_probe
+    from ouroboros.task_custody import settle_child_drive
+    from ouroboros.task_results import write_task_result
     from ouroboros.tools.registry import ToolContext
 
     system, _, data, copies = case
-    source = seeded_repository(data / "task_drives" / "parent" / "candidate", {"a.txt": b"base\n"})
+    drive = data / "task_drives" / "parent"
+    source = seeded_repository(drive / "candidate", {"a.txt": b"base\n"})
     folder, task = admit(case, "child", "parent", source)
     assert folder.resolve().is_relative_to(copies.resolve()) and not folder.resolve().is_relative_to(data.resolve())
     branches = ("for-each-ref", "--format=%(refname)", "refs/heads/subagent/")
@@ -88,9 +93,35 @@ def test_a_folderless_roots_task_drive_copy_reaches_a_worktree_child_and_takes_i
     out = _integrate_subagent_patch(root, task_id="child")
     assert "✅ Integrated" in out, out
     assert (source / "a.txt").read_bytes() == b"base\nchild\n" and git(source, "show", ":a.txt") == b"base\nchild\n"
+    write_task_result(data, "parent", "completed", result="Done.", child_drive_root=str(drive))
+    held = settle_child_drive(data, "parent", drive, live=lambda _task: False)
+    assert held == {"status": "retained", "reason": "copy_source_in_use", "published": 0} and source.is_dir()
+    assert source_loan_probe(data)(drive) == "copy_source_in_use"  # the Storage preview offers it as held, too
+    assert git(folder, "status", "--porcelain") == b" M a.txt\n"  # the copy's Git link still reads
     assert trees.remove_worktree(task_id="child") and not folder.exists()
     assert git(source, *branches) == b""
     assert str(folder.resolve()).encode() not in git(source, "worktree", "list", "--porcelain")
+    assert source_loan_probe(data)(drive) == ""
+    assert settle_child_drive(data, "parent", drive, live=lambda _task: False)["status"] == "removed" and not drive.exists()
+
+
+def test_a_drive_is_held_only_for_a_copy_whose_source_lies_in_it_and_unknown_records_hold(case, monkeypatch):
+    """The hold names a copy's source in THIS drive: another task's drive, the canonical root and a drive no copy came
+    from stay free; a records folder that cannot be listed holds every drive (unknown, never absent)."""
+    from ouroboros import private_copy_read, workspace_copies
+    from ouroboros.review_state_custody import source_lending_hold
+
+    _, _, data, _ = case
+    source = seeded_repository(data / "task_drives" / "parent" / "candidate", {"a.txt": b"base\n"})
+    admit(case, "child", "parent", source)
+    assert source_lending_hold(data, data / "task_drives" / "parent") == "copy_source_in_use"
+    for free in (data / "task_drives" / "other", data / "state" / "headless_tasks" / "parent" / "data"):
+        assert workspace_copies.copy_source_hold(data, free) == "" == source_lending_hold(data, free), free
+    for never_lent in (data, data / "task_drives"):  # a folder holding drives is no drive: the lending gate skips it
+        assert source_lending_hold(data, never_lent) == "", never_lent
+    workspace_copies._COPY_SOURCES.clear()
+    monkeypatch.setattr(private_copy_read, "read_records", lambda _data: private_copy_read.RecordsRead(unlistable=True))
+    assert workspace_copies.copy_source_hold(data, data / "task_drives" / "other") == "copy_records_unreadable"
 
 
 @pytest.mark.parametrize("mode", ["light", "advanced", "cyber_pro"])

@@ -11,7 +11,7 @@ keeps settled attempts from starving the bounded history and the heavy-payload s
 The active continuation custody is owned here and imported from here: who still holds a continued wave's operations,
 the owed duty a Continue's explicit selection records before its choice, the unsent choices closed once their holder
 ended, and the loan that keeps another task's retained source drive from retirement (``source_lending_hold``; one read
-for a planning pass over many drives: ``source_loan_probe``).
+for a planning pass over many drives: ``source_loan_probe``), which also holds a drive a private copy's source lies in.
 """
 
 from __future__ import annotations
@@ -941,7 +941,11 @@ def source_loan_probe(canonical_root: Any) -> Callable[[Any], str]:
             return frozenset(), "review_state_unreadable"
 
     def probe(drive: Any) -> str:
+        from ouroboros.workspace_copies import copy_source_hold
+
         key = source_drive_key(canonical_root, drive)[0]
+        if key and (copied := copy_source_hold(canonical_root, drive)):
+            return copied
         owed, unreadable = read() if key else (frozenset(), "")
         return unreadable or ("review_custody_active" if key in owed else "")
 
@@ -950,17 +954,22 @@ def source_loan_probe(canonical_root: Any) -> Callable[[Any], str]:
 
 def source_lending_hold(canonical_root: Any, drive: Any, *, forget: bool = False) -> str:
     """``review_custody_active`` while a verified Continue's explicit selection lent ``drive`` and one of the after-end
-    duties it named is still owed (``record_explicit_selection``), else ``""``. Each check of a drive nobody selected
-    from costs one indexed lookup (two for a retirement that moves it: its first gate and Phase B), the canonical root
-    none. Under the owner's custody lock (retirement's Phase B) ``forget`` deletes a loan whose duties were all
-    discharged before the move may proceed; without that lock a loan is only read. Phase B's read and deletion run
-    under the queue lock and never wait for the store: a busy store, for either, raises ``StoreBusy``; another refusal
-    holds as ``review_state_unreadable``: the drive stays for the next pass, which reads and deletes again."""
+    duties it named is still owed (``record_explicit_selection``), ``copy_source_in_use`` while a private copy's source
+    repository lies in it (``workspace_copies.copy_source_hold``: the copy's checkout is linked there), else ``""``.
+    Each check of a drive nobody selected from costs one indexed lookup (two for a retirement that moves it: its first
+    gate and Phase B) and a ``stat`` of the copy records folder, the canonical root none. Under the owner's custody lock
+    (retirement's Phase B) ``forget`` deletes a loan whose duties were all discharged before the move may proceed;
+    without that lock a loan is only read. Phase B's read and deletion run under the queue lock and never wait for the
+    store: a busy store, for either, raises ``StoreBusy``; another refusal holds as ``review_state_unreadable``: the
+    drive stays for the next pass, which reads and deletes again."""
     from ouroboros import store
+    from ouroboros.workspace_copies import copy_source_hold
 
     key = source_drive_key(canonical_root, drive)[0]
     if not key:
         return ""
+    if copied := copy_source_hold(canonical_root, drive):
+        return copied
     nonblocking = store.acquisition_budget(0) if forget else contextlib.nullcontext()
     try:
         with nonblocking, store.open_store(canonical_root, write=False) as txn:

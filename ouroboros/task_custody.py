@@ -1220,8 +1220,8 @@ def _require_not_live(task_ids: List[str], live: LiveProbe) -> None:
 # (a live or unknown owner, a busy lock, a closed generation, a race, an unreadable row, an
 # I/O error) is attempted again on the next pass.
 TRANSIENT_RETENTIONS = frozenset({"liveness_unknown", "task_live", "generation_closed", "custody_busy",
-                                   "mailbox_busy", "store_busy", "canonical_changed", "drive_occupant_changed",
-                                   "call_inventory_changed", "task_result_unreadable", "review_environment_held",
+                                   "mailbox_busy", "store_busy", "canonical_changed", "drive_occupant_changed", "copy_source_in_use",
+                                   "call_inventory_changed", "task_result_unreadable", "review_environment_held", "copy_records_unreadable",
                                    "review_custody_active", "review_state_unreadable", "kept_service_capture_owed", "service_logs_uncustodied"})
 
 
