@@ -2,6 +2,8 @@
 prices at 1.0, while 1.21-1.29 provider tokens per estimator unit were measured (27.11.2026). A start the engine would
 refuse (its estimate at the engine's measured density passes the accepted 129,060) is not admitted; a start the size
 of the owner's (about 87,000 units) still is."""
+import math
+
 import pytest
 
 from ouroboros.context_budget import bound_host_row
@@ -15,7 +17,7 @@ def gemini_host(host_world):
     provider = loaded_provider('gemini_live:gemini')
     host.model = provider['catalog'].models[0]
     host.turn.native_model = host.model.id
-    host._session_opened = True
+    assert not host._session_opened  # a true first send: the start's own fit, notices and refusal words
     return host, provider
 
 
@@ -114,7 +116,6 @@ def test_a_refused_start_says_what_density_it_assumed(host_world, packages, monk
     from ouroboros import realtime_setup
     from ouroboros.contracts.realtime import RealtimeSetupError
     host, provider = gemini_host(host_world)
-    host._session_opened = False  # the start's own refusal (a renewal's refusal leaves no start notice)
     if basis != 'cold_engine_ceiling':
         monkeypatch.setattr(realtime_setup, '_session_density', lambda *a: (1.22, basis))
     options = padded(host, provider, 103_000 if basis == 'cold_engine_ceiling' else 98_000)
@@ -129,3 +130,29 @@ def test_a_refused_start_says_what_density_it_assumed(host_world, packages, monk
                f"{raw:,} at a density of 1.0. The engine was not contacted.")
     assert (assumed in details) is (basis == 'cold_engine_ceiling'), details
     assert ('measured whole' in details) is (basis != 'cold_engine_ceiling'), details
+
+
+@pytest.mark.parametrize('size', [87_000, 95_000])
+def test_an_owner_depth_first_send_is_admitted_whole_at_the_cold_estimate(host_world, packages, size):
+    """A true first send of about 87,000 and 95,000 estimator units (an owner-depth room) is admitted whole at 1.0,
+    no recovery (GWREV1 Opus M5: a rule against window - reserve would price these at 1.29 and cut them)."""
+    from ouroboros.realtime_setup import session_candidate
+    host, provider = gemini_host(host_world)
+    _, request, evidence = session_candidate(host, provider['session'], padded(host, provider, size))
+    measurement = evidence['fit']['measurement']
+    assert abs(measurement['raw_input_tokens'] - size) < 1_000, measurement['raw_input_tokens']
+    assert measurement['estimated_input_tokens'] == measurement['raw_input_tokens'] == request.prompt_tokens_estimate
+    assert measurement['measurement_basis'] == 'cold_estimate' and not evidence.get('recovery'), evidence.get('recovery')
+
+
+@pytest.mark.parametrize('raw,basis', [(100_046, 'cold_estimate'), (100_047, 'cold_engine_ceiling')])
+def test_the_cold_rule_prices_only_a_start_the_engine_would_not_accept(host_world, packages, raw, basis):
+    """The boundary is the accepted input: 100,046 x 1.29 = 129,060 is priced at 1.0, 100,047 at 1.29 (Neon M2: no
+    cold density prices both at 1.0)."""
+    from ouroboros.realtime_setup import measure_session_wire
+    host, provider = gemini_host(host_world)
+    options = padded(host, provider, raw)
+    measurement = measure_session_wire(host, host.plan, host.messages, host.schemas, provider['session'], options,
+                                       _room_fact=False)[2]['fit']['measurement']
+    assert (measurement['raw_input_tokens'], measurement['measurement_basis']) == (raw, basis)
+    assert measurement['estimated_input_tokens'] == (raw if basis == 'cold_estimate' else math.ceil(raw * 1.29))
