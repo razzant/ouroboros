@@ -341,7 +341,8 @@ def review_dispute_history(history: Any = (), *, drive_root: Any, repo_root: Any
         key, kind = make_repo_key(pathlib.Path(series_root)), _series_class(series_surface)
         result["series_heads"] = [rid for rid in heads if rid != exclude_record_id
                                   and _series_class(records[rid].get("surface")) == kind and _checkout(records[rid]) == key]
-        result["presented_records"] = list(ids)
+        result["presented_records"] = [rid for rid in dict.fromkeys(r.get("review_record_id") for r in rounds)
+                                       if rid in records]  # shown, in order; a failed read is its gap
     return result
 
 
@@ -360,16 +361,50 @@ def retain_author_decision(drive_root: Any, record: dict, decision: dict) -> dic
     return {**decision, "source_ref": ref}
 
 
+def _paid_view(drive: Any, rid: str, inputs: dict, supplied: Any, *, root: Any, task: str, own: Any) -> dict:
+    """What a paid wave's seats were given, read from its retained briefs (each seat's whole brief, the earlier rounds
+    in it) and never from today's records: a later author decision, answer or selection stays out of a rejoin. A wave
+    whose briefs are not retained is read again as it was prepared, its pinned records (the records it presented, or
+    before that field its own checkout's series), beside the gap that says so (BIBLE P1)."""
+    from ouroboros.review_ledger import load_record
+
+    gaps: list = []
+    try:
+        record = (load_record(drive, rid) if rid else None) or {}
+    except (OSError, ValueError) as exc:
+        record = {}
+        gaps.append(_gap(f"the paid wave's record could not be read ({type(exc).__name__})", record_id=rid))
+    briefs = []
+    for row in record.get("rows") or []:
+        prompt = next((s for s in row.get("source_refs") or [] if isinstance(s, dict) and s.get("role") == "prompt"), None)
+        if prompt is not None and prompt.get("status") == "retained":
+            briefs.append({"seat_id": row.get("seat_id"), "parts": row.get("parts"), "source": copy.deepcopy(prompt)})
+        elif row.get("status") not in {"not_dispatched", "skipped"}:
+            gaps.append(_gap("the brief this paid seat was given is not retained", record_id=rid, seat_id=row.get("seat_id")))
+    if briefs:
+        return {"kind": "review_dispute_history", "status": "source_unavailable" if gaps else "complete", "rounds": [],
+                "decision_rows": [], "gaps": gaps, "record_heads": [], "paid_briefs": briefs}
+    gaps.append(_gap("this paid wave's briefs are not retained: its earlier rounds are read again as recorded now",
+                     record_id=rid))
+    presented = inputs.get("presented_records")
+    history = review_dispute_history(supplied, drive_root=drive, repo_root=None if isinstance(presented, list) else root,
+                                     task_id=task, attempts_root=own, previous_records=presented if isinstance(
+                                         presented, list) else inputs.get("previous_records", []))
+    history["gaps"].extend(gaps)
+    return history
+
+
 def prepare_history(ctx: Any, frozen: Any, rebuttal: str) -> dict:
     """Bind the history actually prepared, and exact rebuttal, before dispatch.
 
     The seats are shown the task's one dispute (every record of this task, any checkout); ``dispute_input`` pins
     what they saw (``presented_records``) apart from what this wave succeeds (``previous_records``: the heads of
     this checkout's own series, as before), and the automatic Git comparison uses those heads and the author's
-    named review alone. A rejoin re-renders exactly the pinned records; a wave pinned before this field keeps its
-    own series reading. Commit already has an attempt row here; review_change binds this same value in its wave
-    facts (its paid attempt does not exist until physical dispatch). Neither path creates an attempt or changes
-    custody/paid accounting, and the paid identities never hash the presented list.
+    named review alone. A rejoin reports what the paid seats were given (``_paid_view``: their retained briefs, else
+    the pinned records read again beside a gap) and keeps the saved input, its comparison and the operation's
+    identity. Commit already has an attempt row here; review_change binds this
+    same value in its wave facts (its paid attempt does not exist until physical dispatch). Neither path creates an
+    attempt or changes custody/paid accounting, and the paid identities never hash the presented list.
     """
     from ouroboros.review_ledger import ledger_root, load_record, retain_text_source
     from ouroboros.review_state import make_repo_key, update_state
@@ -400,12 +435,8 @@ def prepare_history(ctx: Any, frozen: Any, rebuttal: str) -> dict:
     if inputs is None:  # a new wave: the task's whole dispute, found cold
         history = review_dispute_history(supplied, drive_root=drive, repo_root=None, task_id=task, exclude_record_id=rid,
                                          attempts_root=own, discover=True, series_root=root, series_surface=surface)
-    elif isinstance(inputs.get("presented_records"), list):  # a rejoin: exactly what its seats were shown
-        history = review_dispute_history(supplied, drive_root=drive, repo_root=None, task_id=task,
-                                         previous_records=inputs["presented_records"], attempts_root=own)
-    else:  # a wave pinned before the task-wide dispute keeps its own checkout's reading
-        history = review_dispute_history(supplied, drive_root=drive, repo_root=root, task_id=task,
-                                         previous_records=inputs.get("previous_records", []), attempts_root=own)
+    else:  # a rejoin: what its seats were given, from their retained briefs
+        history = _paid_view(drive, rid, inputs, supplied, root=root, task=task, own=own)
     heads, presented = history.pop("series_heads", []), history.pop("presented_records", [])
     if inputs is None:
         source = retain_text_source(drive, task, record_id=rid or str(getattr(ctx, "_current_review_retry_key", "") or "preparation"),
@@ -816,6 +847,8 @@ def read_original_run_answers(ctx, task, rows):
 # The prior-rounds section's own words beside the history it renders.
 _HISTORY_WORDS = {
     "authored": "\n### Author's selected account of earlier review sources\n\n{view}\n",
+    "paid": "\n### Earlier rounds as this paid wave's seats were given them\n\nEach seat's whole brief, its earlier "
+            "rounds in it, is retained and read by its source:\n\n```json\n{briefs}\n```\n",
     "index": "\n### Recorded review dispute index\n\nA subject a review record repeats is written once in "
              "`record_subjects` (by `review_record_id`); a decision's `remark_field` names the field of its own "
              "`reason` that is its remark.\n\n```json\n{index}\n```\n",
@@ -838,6 +871,9 @@ def render_review_history(history: Any, *, drive_root: Any, repo_root: Any, task
         dispute = selected_review_history(dispute, drive_root=drive_root, task_id=task_id)["history"]
     from ouroboros.tools.review_helpers import build_review_history_section
     section = build_review_history_section(dispute["rounds"])
+    if dispute.get("paid_briefs"):
+        section += _HISTORY_WORDS["paid"].format(briefs=json.dumps(dispute["paid_briefs"], ensure_ascii=False,
+                                                                   sort_keys=True))
     if dispute.get("authored_view"):
         section += _HISTORY_WORDS["authored"].format(view=json.dumps(dispute["authored_view"], ensure_ascii=False,
                                                                      sort_keys=True))

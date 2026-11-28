@@ -684,37 +684,83 @@ def test_one_task_on_two_checkouts_and_another_repository_is_one_dispute_and_a_s
     assert [r["review_record_id"] for r in named["rounds"]] == [core, third]  # ... and the records it names
 
 
-def test_a_rejoin_renders_exactly_the_records_its_seats_were_shown_and_a_pre_update_wave_its_own_series(tmp_path):
-    """A paid wave's pinned membership: with ``presented_records`` its rejoin shows those records even after the
-    task's dispute grew; a wave pinned before that field keeps the reading it was dispatched with (its own
-    checkout's series), never today's task-wide world."""
+def test_a_rejoin_reports_what_its_paid_seats_were_given_and_a_wave_without_retained_briefs_its_pinned_reading(tmp_path):
+    """Astra R3 / Carbon F4.1. A paid wave's rejoin reports the earlier rounds as its seats were given them: their
+    retained briefs, read by their sources, never today's records, so an author decision written after dispatch, a
+    record appended later and a selection published later stay out of it. A wave whose briefs are not retained is read
+    again as it was prepared, beside the gap that says so: the records it presented, or before that field its own
+    checkout's series (a pre-Update wave). A new wave's ``presented_records`` lists the rounds shown, in order; a
+    record that failed to read is its gap, never listed."""
+    import json
     from types import SimpleNamespace
 
     from ouroboros import review_ledger as ledger
-    from ouroboros.review_history import prepare_history
+    from ouroboros.review_history import prepare_history, render_review_history, review_dispute_history
+    from ouroboros.review_history_view import decision_entries, publish_review_history_view, retain_review_history_view
+    from tests.test_review_history_view import capsule
     from tests.test_review_ledger import BOTH, _facts, _raw
 
     def record(root, task="task-1"):
         rid = ledger.write_record(tmp_path, ledger.build_commit_gate_record(
             _facts([_raw("ok", "m1", parts=BOTH, raw_text="Answer\nEND")]), drive_root=tmp_path))["record_id"]
-        ledger.revise_record(tmp_path, rid, lambda r: {**r, "task_id": task, "subject": {**r["subject"], "root": str(root)}})
+        ledger.revise_record(tmp_path, rid, lambda r: {**r, "task_id": task, "surface": "change",
+                                                         "subject": {**r["subject"], "root": str(root)}})
         return rid
 
     here, there = tmp_path / "here", tmp_path / "there"
     here.mkdir()
     there.mkdir()
-    older, other, later = record(here), record(there), record(there)
+    older, other = record(here), record(there)
     wave = record(here)
+    prompts = [s for row in ledger.load_record(tmp_path, wave)["rows"] for s in row["source_refs"] if s["role"] == "prompt"]
+    assert prompts and all(p["status"] == "retained" for p in prompts)
 
     def rejoin(inputs):
         ledger.revise_record(tmp_path, wave, lambda r: {**r, "brief": {**r["brief"], "dispute_input": inputs}})
         ctx = SimpleNamespace(drive_root=tmp_path, task_id="task-1", repo_dir=here, _current_review_record_id=wave,
                               _review_reconcile_only=True, _current_review_attempt_number=0)
-        return [r["review_record_id"] for r in prepare_history(ctx, None, "")["rounds"]]
+        history = prepare_history(ctx, None, "")
+        assert ctx._review_dispute_input == inputs  # the saved input, its comparison included, stays as saved
+        return history
 
-    assert rejoin({"previous_records": [older], "presented_records": [older, other], "gaps": []}) == [older, other]
-    assert later not in rejoin({"previous_records": [older], "presented_records": [older, other], "gaps": []})
-    assert rejoin({"previous_records": [older], "gaps": []}) == [older]  # pre-Update: its own checkout's series
+    pinned = {"previous_records": [older], "presented_records": [older, other], "gaps": [],
+              "comparison": {"anchors": [], "gap": "frozen at dispatch"}}
+    ledger.note_author_decision(tmp_path, older, {"disposition": "rejected", "rationale": "WORDS WRITTEN AFTER DISPATCH"})
+    later = record(there)
+    note = {"bound_decision": next(e["bound_decision"] for e in decision_entries(review_dispute_history(
+        drive_root=tmp_path, repo_root=None, task_id="task-1", previous_records=[older])) if e["bound_decision"]),
+        "remark": "LATER SELECTION", "reason": "published after dispatch"}
+    pointer = retain_review_history_view(tmp_path, "task-1", capsule=capsule([]), covered=[], review_notes=[note],
+                                         applied_receipt={"status": "applied", "view_revision": "c" * 64})
+    publish_review_history_view(SimpleNamespace(task_id="task-1", drive_root=tmp_path), capsule([]),
+                                {"status": "applied"}, pointer=pointer)
+    live = render_review_history(review_dispute_history(drive_root=tmp_path, repo_root=None, task_id="task-1",
+                                                        previous_records=[older]), drive_root=tmp_path, repo_root=here,
+                                 task_id="task-1")
+    assert "LATER SELECTION" in live and "WORDS WRITTEN AFTER DISPATCH" in live  # today's view has both
+    paid = rejoin(pinned)
+    assert paid["rounds"] == [] and paid["decision_rows"] == [] and paid["status"] == "complete"
+    assert [b["source"] for b in paid["paid_briefs"]] == [{k: v for k, v in p.items()} for p in prompts]
+    assert paid["comparison"] == pinned["comparison"]
+    text = render_review_history(paid, drive_root=tmp_path, repo_root=here, task_id="task-1")
+    assert "Earlier rounds as this paid wave's seats were given them" in text
+    for later_words in ("WORDS WRITTEN AFTER DISPATCH", later, "LATER SELECTION"):
+        assert later_words not in text and later_words not in json.dumps(paid)
+
+    ledger.revise_record(tmp_path, wave, lambda r: {**r, "rows": [{**row, "source_refs": [
+        s for s in row["source_refs"] if s["role"] != "prompt"]} for row in r["rows"]]})  # no brief retained
+    unretained = rejoin(pinned)
+    assert [r["review_record_id"] for r in unretained["rounds"]] == [older, other]
+    assert any("briefs are not retained" in g["reason"] for g in unretained["gaps"])
+    legacy = rejoin({"previous_records": [older], "gaps": []})  # pre-Update: its own checkout's series
+    assert [r["review_record_id"] for r in legacy["rounds"]] == [older]
+
+    gone = ledger.record_path(tmp_path, other)
+    gone.rename(gone.with_name(gone.name + ".offline"))
+    shown = review_dispute_history(drive_root=tmp_path, repo_root=None, task_id="task-1", discover=True,
+                                   series_root=here, exclude_record_id=wave)
+    assert shown["presented_records"] == [older, later] and any(g["source"].get("record_id") == other
+                                                                for g in shown["gaps"])
 
 
 def test_a_code_wave_succeeds_only_the_code_records_of_its_own_checkout_whichever_entrance_found_them(tmp_path):
