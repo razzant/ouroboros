@@ -464,7 +464,7 @@ def test_a_repeated_section_id_reads_alike_with_and_without_the_memo(tmp_path):
 
     parts = capture_sections((HostSection("runtime", "r" * 24_000, "q" * 16_000), HostSection("runtime", "r")),
                              prefix="dynamic")
-    core = cf.ContextCore(base_prompt="Identity", bible_md="Principles", architecture_md="", development_md="",
+    core = cf.ContextCore(base_prompt="Identity", bible_md="Principles", body_map="", development_md="",
                           docs_need_development=False, semi_stable_text="", dynamic_text="\n\n".join(parts),
                           dynamic_sections=tuple(parts), section_root="", section_task_id="k14-review",
                           memory_view_json="", user_content_json=json.dumps("hi"),

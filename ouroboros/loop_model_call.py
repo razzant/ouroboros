@@ -22,7 +22,7 @@ import time
 from dataclasses import asdict, dataclass, replace
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple
-from ouroboros import task_pacing
+from ouroboros import task_pacing, routing_wait
 from ouroboros import loop_output_exhaustion as output_recovery
 from ouroboros.context_anchor import (CONTEXT_REFUSAL_ROUND_KEY, _restore_context_fit_usage, _snapshot_context_fit_usage,
                                       cited_limit_refusal, main_input_anchor, measured_units, record_input_anchor,
@@ -1196,73 +1196,6 @@ def _emit_overflow_retry_skipped(ctx: _RoundModelCallContext, reason: str, *, ru
     })
 
 
-ROUTING_RECEIPTS_HEADER = "[ROUTING_RECEIPTS]"
-
-
-def _append_routing_receipts(ctx: _RoundModelCallContext) -> bool:
-    """Show the model, at this boundary, the routing acts recorded for the owner message(s) it
-    answers and the recorded outcome of its own acts whose tool result was unconfirmed
-    (``ToolContext.unconfirmed_routing_acts``, read by exact ids even where no owner message
-    carries them): one append-only host row in the projection every reader shares
-    (``routing_wait.routing_act_fields``), only when it changed what the model already read.
-    """
-    tool_ctx = ctx.tools._ctx
-    meta = getattr(tool_ctx, "task_metadata", None)
-    meta = meta if isinstance(meta, dict) else {}
-    delivery = getattr(tool_ctx, "last_owner_delivery", None)
-    message = meta.get("client_message_id")
-    contract = meta.get("routing_contract") if isinstance(meta.get("routing_contract"), dict) else {}
-    room, ref = contract.get("source_chat_id"), meta.get("origin_message_ref")
-    if room is None and isinstance(ref, dict) and ref.get("client_message_id") == message:
-        room = ref.get("chat_id")
-    from ouroboros.chat_annotations import receipt_source_room, routing_source_address
-    from ouroboros.chat_references import TURN_ADDRESS
-    room = receipt_source_room(ref, message, room)
-    address = routing_source_address(ref, room, message)
-    sources = ([(room, message, address)] if message and not meta.get("origin_suppressed")
-               and (address or not meta.get(TURN_ADDRESS)) else [])
-    if isinstance(delivery, dict) and delivery.get("client_message_id") and not delivery.get("origin_suppressed"):
-        sources.append((delivery.get("chat_id"), delivery["client_message_id"], delivery.get("source_row_address", "")))
-    own = [ref for ref in getattr(tool_ctx, "unconfirmed_routing_acts", None) or [] if isinstance(ref, dict)]
-    root = (getattr(tool_ctx, "budget_drive_root", "") or meta.get("budget_drive_root") or ctx.drive_root
-            or getattr(tool_ctx, "drive_root", None))
-    if not (sources or own) or not root or str(meta.get("delegation_role") or "") == "subagent":
-        return False
-    try:
-        from ouroboros.routing_wait import append_own_routing_acts, message_routing_acts, routing_act_lines as lines
-
-        root = pathlib.Path(str(root))
-        acts = message_routing_acts(root, sources)
-        replyable = append_own_routing_acts(root, own, acts)
-        if replyable:
-            tool_ctx._confirmed_reply_works = {*getattr(tool_ctx, "_confirmed_reply_works", ()), *replyable}
-    except Exception:
-        log.debug("routing receipts unreadable at the model boundary", exc_info=True)
-        return False
-    current = lines(acts)
-    shown: Optional[List[str]] = None
-    for message in reversed(ctx.messages):
-        text = message.get("content") if isinstance(message, dict) and message.get("role") == "user" else None
-        if isinstance(text, str) and text.startswith(ROUTING_RECEIPTS_HEADER):
-            shown = [line for line in text.splitlines() if line.startswith("- ")]
-            break
-    if shown is None:  # what the turn's own metadata already showed it at start
-        startup = contract.get("message_routing_acts") or (
-            [contract["message_routing_receipt"]] if isinstance(contract.get("message_routing_receipt"), dict) else [])
-        shown = lines([act for act in startup if isinstance(act, dict)])
-    if not current or current == shown:
-        return False
-    ctx.messages.append({"role": "user", "content": "\n".join([
-        f"{ROUTING_RECEIPTS_HEADER} Routing acts recorded so far for the owner message(s) this turn answers "
-        "and late outcomes of its own unconfirmed acts, oldest first — receipts from the routing rail; "
-        "each row identifies the work and its recorded outcome.",
-        *current,
-        *(f"To confirm your handoff to {work}, use finish_task(about_work={work!r}, …)." for work in sorted(replyable)),
-        "Not listed: another turn's act under its own agent-steer id, or an act keyed only to a task id; "
-        "neither links to this message."])})
-    return True
-
-
 def _project_wake_input(ctx: _RoundModelCallContext, *, overflowed: bool = False) -> bool:
     """Deliver a wake's observation by its exact source when the whole one cannot fit.
 
@@ -1358,7 +1291,7 @@ def _call_round_model_once(ctx: _RoundModelCallContext) -> Tuple[Any, float, str
         ctx.tools._ctx._route_facts_pending = ""
         _loop()._append_or_merge_user_message(ctx.messages, facts)
     _fit_route_tool_ceiling(ctx)
-    _append_routing_receipts(ctx)
+    routing_wait.append_routing_receipts(ctx)
     from ouroboros.project_placement import append_placement_notice
     append_placement_notice(ctx.tools._ctx, ctx.messages)
     _project_wake_input(ctx)

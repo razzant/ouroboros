@@ -562,7 +562,7 @@ def test_a_cited_limit_declared_for_the_route_recognises_size_sizes_the_pass_and
     for module, name, value in (
             (loop_mod, "_measure_round_main_fit", lambda ctx, **_kw: SimpleNamespace(measurement=fit.measurement)),
             (loop_mod, "_dispatch_round_model", refuse), (loop_mod, "last_physical_attempt_capture", lambda: refused),
-            (lmc, "_fit_route_tool_ceiling", lambda ctx: False), (lmc, "_append_routing_receipts", lambda ctx: False),
+            (lmc, "_fit_route_tool_ceiling", lambda ctx: False), (lmc.routing_wait, "append_routing_receipts", lambda ctx: False),
             (lmc, "_project_wake_input", lambda ctx, overflowed=False: False),
             (lmc, "_recover_context_overflow", lambda ctx, failed, cost, **kw: entered.append(kw) or ("answered", cost, "max")),
             (pro, "observe_primary_route", lambda ctx: ""), (project_placement, "append_placement_notice", lambda *a, **k: None),
