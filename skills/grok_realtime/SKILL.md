@@ -1,7 +1,7 @@
 ---
 name: grok_realtime
 description: xAI Grok Voice provider for Live Conversation.
-version: 0.1.16
+version: 0.1.19
 type: extension
 runtime: python3
 entry: plugin.py
@@ -23,8 +23,21 @@ o200k stands in for Grok's own count, which the wire does not report; a smaller
 effect of text shape is not excluded. The 231,828 o200k-token accepted input is separate evidence,
 not a fit target. This package never selects or cuts memory. Host facts keep their roles;
 `Respond` opens the greeting only after setup acknowledgements. Call instructions
-follow host system text; language tags add a recognition sentence, not a session
-field. Silent tool outputs do not request another response.
+follow host system text. One recorded tag is the session's
+`audio.input.transcription.language_hint` and a recognition sentence names it; with
+several there is no hint, the engine detects each utterance, and the sentence says
+so (recognition takes one language at a time). A call that records new
+languages changes the hint in place (`update_languages`): its own session.update,
+alone on the wire until echoed; the echo confirms it only with positive evidence,
+the transcription object carrying the hint or, for automatic detection, the cleared
+object (xAI echoes a null hint as {}), and an echo without them confirms nothing.
+Every other audio field keeps the exact setup echo check. xAI refuses with an error and then a trailing
+session.updated, and the gate stays closed until that echo is consumed; a refusal
+or a disagreeing echo leaves the session as it
+was and reports nothing applied (probes 2026-11-28); a written update that is never
+answered keeps holding the wire (`language_update_unanswered`) until the call
+replaces the connection. Silent tool outputs do not request
+another response.
 Selected history containing tool calls is carried as ordered, quoted JSON in
 instructions, preserving arguments and results without reissuing those calls.
 

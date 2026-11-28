@@ -39,6 +39,13 @@ INITIAL_TOOLS = ("send_user_message", "schedule_subagent", "get_task_result")
 # How long a call waits for its peers before ending: nobody joining is `not_connected`, everyone
 # leaving is `peers_left` (a transport bound, not a judgment).
 EMPTY_CALL_GRACE_S = 15
+# How long a recognition-language change waits for its engine's acknowledgement before the list goes the renewal way
+# (a transport bound on one echo, not a judgment).
+LANGUAGE_ECHO_S = 10
+# A session declaring ``languages_take_effect = NEXT_CONNECTION`` takes a new list only in a fresh connection's setup.
+NEXT_CONNECTION = "next_connection"
+# A written language update its engine never answered: the call switches now to a fresh connection holding the list.
+RECONNECTING = "reconnecting"
 
 CALL_INSTRUCTIONS = """## Live calls
 
@@ -82,7 +89,7 @@ def engine_sentence(model):
 
 def languages_opening_sentence(languages):
     if languages:
-        return (f"Speech recognition expects {', '.join(languages)}, as you recorded for these calls; the first is "
+        return (f"You recorded {', '.join(languages)} for these calls' speech recognition; the first is "
                 f"the owner's language, so greet in it and stay in the spoken language. When someone "
                 "speaks a language that is not listed, record the new list with set_call_languages. Recognition "
                 "can still take one language for another: when unsure, ask rather than switch.")
@@ -141,12 +148,20 @@ def call_tools(state_dir):
         if not isinstance(arguments, dict) or set(arguments) != {"languages"}:
             raise ValueError("set_call_languages takes a languages list")
         languages = record_call_languages(state_dir, arguments["languages"], binding_id=host.hub.spec.presence_binding_id)
-        if languages != host.state.get("languages", ()):
-            host.state.update(languages=languages, refit_after_answer=True)
-        if not languages:
-            return "Recorded: no languages. Speech recognition guesses each utterance again from the next pause."
-        return (f"Recorded: speech recognition expects {', '.join(languages)} from the next pause, "
-                "and later calls start with it.")
+        if languages == host.state.get("languages", ()):
+            return languages_result(languages, None if host.state.get("refit_after_answer") else "unchanged")
+        # The list is the call's from now on: any later connection carries it. The serving one takes it in place
+        # when its engine can (#4426); otherwise a renewal at the next quiet moment applies it, as before.
+        host.state["languages"] = languages
+        take = host.state.get("take_languages")
+        taken = await take(languages) if take is not None else None
+        if taken is None:
+            host.state["refit_after_answer"] = True
+        else:  # held in place, or left to the engine's next fresh connection: no renewal for this list
+            host.state.pop("refit_after_answer", None)
+            if taken not in (NEXT_CONNECTION, RECONNECTING):  # a fresh open records what it opens with
+                host.state["recognition"] = languages
+        return languages_result(languages, taken)
 
     return (
         CallTool("end_call", CALL_ENDING_GUIDANCE + " Say your goodbye first; the call ends once it has been heard.",
@@ -154,17 +169,47 @@ def call_tools(state_dir):
         CallTool("set_call_languages", "Record the languages speech recognition should expect in calls with these people, the most "
                  "spoken first, as BCP-47 tags such as ru-RU or en-US; an empty list lets recognition guess "
                  "each utterance again. Judge them from the correspondence and your memory, and add a language "
-                 "you hear someone use. Recognition takes the list at the next pause and later calls start "
-                 "with it. It never decides the language you answer in.",
+                 "you hear someone use. Recognition takes the list at once where the engine can; otherwise from "
+                 "its next fresh connection, which some engines open for it at the next pause and others only "
+                 "when they reconnect for another reason; the result says which. Later calls start with it. It "
+                 "never decides the language you answer in.",
                  {"type": "object", "properties": {"languages": {"type": "array", "items": {"type": "string"}}},
                   "required": ["languages"], "additionalProperties": False}, set_languages),
         attend_tool(),
     )
 
 
+def languages_result(languages, taken):
+    """What the tool tells the mind, from what the serving session reported (``taken``: the tags its engine accepted
+    now, () for detection; None when nothing was applied; "unchanged", RECONNECTING, NEXT_CONNECTION), never from the
+    engine's name. An echo proves the engine accepted a setting, so the words say "accepted"."""
+    listed = ", ".join(languages) or "no languages"
+    if taken == "unchanged":
+        return f"Recorded: unchanged ({listed}); later calls start with it."
+    if taken == RECONNECTING:
+        return (f"Recorded: {listed}. The engine did not confirm the change, so the call reconnects now; the new "
+                "connection starts with the list, and later calls start with it.")
+    if taken == NEXT_CONNECTION:
+        return (f"Recorded: {listed}. This engine takes the list only when it starts a fresh connection for another "
+                "reason, or on the next call; until then recognition keeps the setting this connection started with.")
+    if taken is None:
+        return (f"Recorded: {listed}. The list is saved; a short reconnection at the next pause applies it, and "
+                "later calls start with it.")
+    if taken:
+        return (f"Recorded: {listed}. The engine accepted {', '.join(taken)} for speech recognition now; later calls "
+                "start with it.")
+    if languages:
+        return (f"Recorded: {listed}. Speech recognition takes one language at a time, so with several recorded it now "
+                "detects the language of each utterance itself; later calls start with the list.")
+    return "Recorded: no languages. Speech recognition now detects the language of each utterance itself."
+
+
 def session_options(host, resume_handle=""):
+    """A native resume keeps the recognition its session holds (``recognition``): no vendor documents a changed setup
+    on resume, so a newer recorded list waits for a fresh connection or the next call."""
     config, honours = host.config, host.model.honours
-    languages = tuple(host.state.get("languages", ()))
+    key = "recognition" if resume_handle and "recognition" in host.state else "languages"
+    languages = tuple(host.state.get(key, ()))
     knobs = {key: getattr(config, key) for key in ("pause", "interruptions", "thinking", "search") if key in honours}
     if "thinking" in knobs and knobs["thinking"] not in host.model.thinking_levels:
         knobs["thinking"] = host.model.thinking_default or host.model.thinking_levels[0]
@@ -210,6 +255,7 @@ class _Call:
         self.tool_refit = asyncio.Event()
         self.pending_offers = []
         self.attention = host.state["attention"] = Attention(host)
+        host.state["take_languages"] = self.take_languages
         self.participants, self.meeting_speakers = {}, set()
         self.session = self.last_session = None
         self.played, self.audio_ms, self.pending_spoken = {}, {}, {}
@@ -232,6 +278,7 @@ class _Call:
         self.session_ended = asyncio.Event()  # set when the current connection is gone
         self.preparing = None
         self.preparing_options = None
+        self.language_policy = None
         self.failed_preparation_revision = None
         # What waits for a connection, in order: one connection-owned worker sends it (delivery).
         self.deferred_tool_outputs = []
@@ -340,6 +387,7 @@ class _Call:
             opening = self.session_ended
             try:
                 if lease is not None:
+                    self.host.state["recognition"] = tuple(self.host.state.get("languages", ()))  # its promise held
                     try:
                         result = await lease.run(self.consume)
                         if result or self.preparing is None or not self.preparation_ready():
@@ -350,6 +398,8 @@ class _Call:
                             raise
                         lease = None
                 if lease is None:
+                    if not handle:  # a fresh session's recognition holds the recorded list it opens with
+                        self.host.state["recognition"] = tuple(self.host.state.get("languages", ()))
                     result = await self.host.session(self.consume, session_options(self.host, handle))
             except RealtimeSetupError as exc:
                 if exc.code != 'prepared_stale' or not handle:
@@ -368,6 +418,7 @@ class _Call:
     async def consume(self, session):
         previous = self.last_session
         self.session = self.last_session = session
+        self.language_policy = getattr(session, "languages_take_effect", None)  # read between connections too
         self.resume_tool_output = None
         self.expiry_announced = False
         if not self.resume or self.declared_anew(previous, session):
@@ -577,6 +628,34 @@ class _Call:
         if within is not None:
             deadline = time.monotonic() + float(within)
             self.renewal_deadline = min(self.renewal_deadline, deadline) if self.renewal_deadline else deadline
+
+    async def take_languages(self, languages):
+        """The serving connection takes recorded languages in place when its adapter offers ``update_languages``;
+        None leaves them to a renewal. The wait ends at its answer, the connection's end or LANGUAGE_ECHO_S."""
+        session, ended = self.session, self.session_ended
+        update = getattr(session, "update_languages", None)
+        policy = getattr(session, "languages_take_effect", None) or self.language_policy
+        if update is None and policy == NEXT_CONNECTION:
+            return NEXT_CONNECTION  # setup-only engine, connected or between connections (a resume keeps its setting)
+        if update is None or not self.connected.is_set():
+            return None
+        if getattr(session, "language_update_unanswered", False) and self.host.state.get("refit"):
+            return RECONNECTING  # an earlier unanswered update is already switching: the fresh connection takes this list
+        asked, gone = asyncio.ensure_future(update(languages)), asyncio.ensure_future(ended.wait())
+        try:
+            await asyncio.wait((asked, gone), timeout=LANGUAGE_ECHO_S, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in (asked, gone):
+                task.cancel()
+            await asyncio.gather(asked, gone, return_exceptions=True)
+        if asked.cancelled() or asked.exception() is not None or self.session is not session:
+            if self.session is session and getattr(session, "language_update_unanswered", False):
+                # Written and never answered: what waits behind it (this result included) is released only with this
+                # connection, so the withheld-result refit switches now and the old socket retires with its late echo.
+                self.host.state["refit"] = True
+                return RECONNECTING
+            return None  # unsent, refused or replaced: the list goes the renewal way
+        return asked.result()
 
     def preparation_ready(self):
         return self.preparing is None or (self.preparing.done() and not self.preparing.cancelled()
