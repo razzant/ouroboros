@@ -21,7 +21,8 @@ if TYPE_CHECKING:
     from ouroboros.physical_attempt_context import PhysicalAttemptContext
 
 ContextProfile = Literal["owner_max", "owner_low", "owner_nano", "task_local_low", "task_local_nano"]
-MeasurementBasis = Literal["fresh_route_usage", "fresh_model_usage", "refused_input", "cold_estimate"]
+# cold_engine_ceiling: before any receipt, priced at the engine's highest measured density (realtime_setup).
+MeasurementBasis = Literal["fresh_route_usage", "fresh_model_usage", "refused_input", "cold_estimate", "cold_engine_ceiling"]
 #: A view receipt's estimator tokens of the start note a directly required handbook brings (``context_fit``).
 BOOK_NOTE_KEY = "required_book_note_tokens"
 FIRST_CONTACT_START = {True: "first_contact", "maps": "first_contact_maps"}  # not a physical mode cause

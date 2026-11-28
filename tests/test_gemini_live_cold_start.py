@@ -88,3 +88,44 @@ def test_a_single_pass_prompt_up_to_the_documented_input_is_held(host_world, pac
                                               {'promptTokenCount': prompt}, 'completed')
     assert (host._held_input == prompt) is held and host.renewal_due() is held
     assert not accepted
+
+
+def padded(host, provider, raw_target):
+    """Options whose call instructions (no rung can cut them) bring the sealed estimate to exactly ``raw_target``."""
+    from ouroboros.contracts.live_conversation import LiveOptions
+    from ouroboros.realtime_setup import measure_session_wire
+    options = LiveOptions(instructions='Speak plainly.')
+    for _ in range(12):
+        evidence = measure_session_wire(host, host.plan, host.messages, host.schemas, provider['session'], options,
+                                        _room_fact=False)[2]
+        delta = raw_target - evidence['fit']['measurement']['raw_input_tokens']
+        if not delta:
+            return options
+        text = options.instructions
+        options = LiveOptions(instructions=text + ' x' * (delta * 2) if delta > 0 else text[:delta * 4])
+    raise AssertionError(('estimate not reached', raw_target, delta))
+
+
+@pytest.mark.parametrize('basis', ['cold_engine_ceiling', 'fresh_route_usage'])
+def test_a_refused_start_says_what_density_it_assumed(host_world, packages, monkeypatch, basis):
+    """GWREV1 (G10 -> G11): a smaller room read as needing more, because before any receipt it is priced at the
+    engine's highest measured density. The Details say so, with the estimate and its size at 1.0, and that the engine
+    was not contacted; a measured density keeps the ordinary line."""
+    from ouroboros import realtime_setup
+    from ouroboros.contracts.realtime import RealtimeSetupError
+    host, provider = gemini_host(host_world)
+    host._session_opened = False  # the start's own refusal (a renewal's refusal leaves no start notice)
+    if basis != 'cold_engine_ceiling':
+        monkeypatch.setattr(realtime_setup, '_session_density', lambda *a: (1.22, basis))
+    options = padded(host, provider, 103_000 if basis == 'cold_engine_ceiling' else 98_000)
+    with pytest.raises(RealtimeSetupError):
+        realtime_setup.session_candidate(host, provider['session'], options)
+    measurement = host.trace['fit_refusal']['fit']['measurement']
+    assert measurement['measurement_basis'] == basis
+    details = realtime_setup.session_refusal_notice(host)['notice']['details']
+    raw = measurement['raw_input_tokens']
+    assumed = (f"priced at 1.29 provider tokens per estimated token, the highest density measured on this engine, "
+               f"because this route has no usage receipt yet: its estimate is {raw:,} tokens (characters / 4), "
+               f"{raw:,} at a density of 1.0. The engine was not contacted.")
+    assert (assumed in details) is (basis == 'cold_engine_ceiling'), details
+    assert ('measured whole' in details) is (basis != 'cold_engine_ceiling'), details

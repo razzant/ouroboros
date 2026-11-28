@@ -150,12 +150,13 @@ def _limit_credit(limit):
 
 
 def capacity_notice(engine, facts, *, stage, need, measured, reserve, window, fixed=None, parts=(), extra="", model="",
-                    limit=None):
+                    limit=None, assumed=""):
     """The one System line a call that could not start for lack of room leaves, with its step and Details.
 
     ``engine`` is the engine's name as the call's opening row says it; ``model`` the model id, named in Details.
     ``limit`` is the window in effect as its projection names it (source, basis, date): the catalogue is credited only
     with its own declared number; any other number is credited to ``limit``'s source, or said to be unrecorded.
+    ``assumed`` replaces "measured whole" when the need is priced at an assumed density, saying which and why.
 
     ``need`` is the input this room needs (a lower bound when ``measured`` is false: memory was not priced); what the
     engine takes is the window minus the reserve, in the same units. ``facts`` are the route's ``RouteFacts`` (or
@@ -176,8 +177,8 @@ def capacity_notice(engine, facts, *, stage, need, measured, reserve, window, fi
              + (f"declares {declared:,} ({credit})." if declared is not None else "declares no window."),
              f"Reserve for the reply and the call's working room: {reserve:,} tokens.",
              f"The selected model takes {takes:,} tokens of input on this route today: the window minus the reserve.",
-             (f"{needs}: {need:,} tokens" + (f" (fixed part {fixed:,}, memory {need - fixed:,})."
-              if fixed is not None else ", measured whole with the call's instructions and tools.")) if measured else
+             (f"{needs}: {need:,} tokens" + (f" (fixed part {fixed:,}, memory {need - fixed:,})." if fixed is not None
+              else f", {assumed}" if assumed else ", measured whole with the call's instructions and tools.")) if measured else
              f"{needs}: at least {need:,} tokens (the parts below); memory beyond them was not measured."]
     if parts:
         lines.append("Parts, largest first (estimated tokens): " + "; ".join(f"{name} {size:,}" for name, size in parts) + ".")
@@ -211,7 +212,12 @@ def session_refusal_notice(host):
     return capacity_notice(getattr(host.turn, "engine", "") or host.turn.native_model, refusal.get("route_facts") or {},
         model=host.turn.native_model, stage="session_candidate",
         need=measurement["estimated_input_tokens"], measured=True, reserve=measurement["response_reserve_tokens"],
-        window=measurement["capacity_total_tokens"], extra=str(refusal.get("detail") or ""), limit=measurement.get("window"))
+        window=measurement["capacity_total_tokens"], extra=str(refusal.get("detail") or ""), limit=measurement.get("window"),
+        assumed=(f"priced at {measurement['measurement_density']:g} provider tokens per estimated token, the highest "
+                 "density measured on this engine, because this route has no usage receipt yet: its estimate is "
+                 f"{measurement['raw_input_tokens']:,} tokens (characters / 4), {measurement['raw_input_tokens']:,} at a "
+                 "density of 1.0. The engine was not contacted.")
+        if measurement.get("measurement_basis") == "cold_engine_ceiling" else "")
 
 
 _REFUSED_INPUT = {True: "The call could not start on {engine}: the engine accepted the call's setup, then refused its "

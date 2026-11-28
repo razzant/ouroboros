@@ -394,7 +394,7 @@ def cited_declared_limit(said: Any, reply_allowance: int, *declarations: Any) ->
                 return number, declared[number], speaker, text
     return None
 
-MeasurementBasis = Literal["fresh_route_usage", "fresh_model_usage", "refused_input", "cold_estimate"]
+MeasurementBasis = Literal["fresh_route_usage", "fresh_model_usage", "refused_input", "cold_estimate", "cold_engine_ceiling"]
 ReclaimStatus = Literal[
     "applied", "no_eligible", "checkpoint_failed", "no_measurable_shrink", "binding_mismatch",
     "no_op", "fit_rejected", "source_unavailable", "authored_note_required",

@@ -481,3 +481,17 @@ def test_a_shown_chosen_read_is_an_ordinary_shown_body_only_after_a_providers_re
                                               release_shown_chosen=provider_refused)
     kept = {m["tool_call_id"] for m in rebuilt if m.get("role") == "tool"}
     assert kept == (set() if provider_refused else {"read"})
+
+
+@pytest.mark.parametrize("basis", ["cold_estimate", "cold_engine_ceiling"])
+def test_an_address_written_while_priced_at_the_engines_ceiling_reads_back_as_an_address(tmp_path, basis):
+    """A call's recovery priced at the cold ceiling (realtime_setup) writes its addresses under that basis; they must
+    read back as addresses, not as malformed capsules."""
+    messages = [*_prefix(), bound_host_row(CONTEXT_FACTS_NAME, "Past exact facts. " * 1600),
+                {"role": "user", "content": OWNER}, bound_host_row(CONTEXT_FACTS_NAME, "Current full facts")]
+    request = replace(_request(messages, 1), measurement_basis=basis)
+    rebuilt, receipt = emergency_address_view(messages, request, rung="host_copies", drive_root=tmp_path,
+                                             task_id="source-view")
+    assert receipt.status == "applied"
+    capsules = [row for row in rebuilt if cc._capsule_metadata(row)[0]]
+    assert capsules and all(cc._capsule_metadata(row)[1] for row in capsules)
