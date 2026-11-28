@@ -197,15 +197,18 @@ def test_a_host_charts_default_series_are_the_approved_tokens_of_each_theme():
 
 def test_windows_before_the_server_wear_the_interface_not_a_fixed_palette():
     """Every launcher window whose page is a string is built by ``standalone_page.window_page`` (theme.js and
-    ui.css inlined) and opens in the room colour of macOS (``paint_room``); no colour is written into those pages."""
-    # (host, its name for the builder, its string pages, its served windows also painted: the setup window)
-    for rel, builder, expected, served in (("launcher.py", "_window_page", 3, 0),  # already running, Git, failed
-                                           ("ouroboros/launcher_onboarding.py", "window_page", 1, 1)):  # no setup
+    ui.css inlined) and opens in the room colour of macOS (``paint_room``); no colour is written into those pages.
+    The terminal setup notice's HTML is checked at ``create_window`` in ``test_onboarding_host``."""
+    # (host, its string pages, its served windows also painted: the setup window)
+    for rel, expected, served in (("launcher.py", 3, 0),  # already running, Git, failed
+                                  ("ouroboros/launcher_onboarding.py", 1, 1)):  # no setup
         tree = ast.parse(_read(rel))
         pages = [keyword.value for node in ast.walk(tree) if isinstance(node, ast.Call)
                  and getattr(node.func, "attr", "") == "create_window" for keyword in node.keywords if keyword.arg == "html"]
         assert len(pages) == expected, rel
-        assert all(isinstance(page, ast.Call) and getattr(page.func, "id", "") == builder for page in pages), rel
+        if rel == "launcher.py":
+            assert all(isinstance(page, ast.Call) and getattr(page.func, "id", "") == "_window_page"
+                       for page in pages), rel
         painted = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "paint_room"]
         assert len(painted) == len(pages) + served, rel
     source = _read("launcher.py")

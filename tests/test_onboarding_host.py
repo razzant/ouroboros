@@ -483,8 +483,19 @@ def test_both_setup_entries_follow_the_core_they_reach(monkeypatch, tmp_path, ca
     notice with no Help binding. A real main window's Help can still explain two 404s without navigating. A
     current core keeps both entries as they were. Neither probe runs the older core's setup read."""
     from ouroboros import launcher_onboarding as host
+    from ouroboros.standalone_page import window_page
 
     monkeypatch.setattr(sys, "platform", "darwin")
+    rendered = []
+    if core == "older-without-main-page":
+        assert host.window_page is window_page
+
+        def render_notice(title, body):
+            html = window_page(title, body)
+            rendered.append(html)
+            return html
+
+        monkeypatch.setattr(host, "window_page", render_notice)
     setup_reads, attached = [], []
     app = _current_core(tmp_path) if core == "current" else _older_core(setup_reads, main_page=core == "older")
     with _served(app) as port, caplog.at_level(logging.INFO, logger="launcher"):
@@ -528,6 +539,7 @@ def test_both_setup_entries_follow_the_core_they_reach(monkeypatch, tmp_path, ca
         return
     notice = first_run["window"]
     assert (first_run["title"], first_run["url"], first_run["js_api"], attached) == ("Ouroboros — Setup", None, None, [notice])
+    assert rendered == [first_run["html"]], "create_window must receive the shared renderer's HTML"
     assert all(part in first_run["html"] for part in host._NO_SETUP) and first_run["started"]
     assert (notice.loaded_urls, notice.dialogs) == ([], [])
 
