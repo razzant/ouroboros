@@ -40,6 +40,7 @@ from ouroboros import i18n_memory as memory
 from ouroboros.gateway._helpers import json_error, request_drive_root, request_json_or
 from ouroboros.gateway.owner_settings import (
     _owner_audit,
+    _owner_read_settings_raw,
     _owner_update_settings,
     owner_write_guard,
     settings_document_mutation,
@@ -198,7 +199,8 @@ def choose_language(drive_root: pathlib.Path, body: Any, *,
     previous = memory.current_language()
 
     def _set(current: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        if str(current.get(SETTING_KEY) or LANGUAGE_NOT_CHOSEN) == tag:
+        _owner_read_settings_raw(document_out=(saved := {}))  # the locked document: a tag only the environment shows is unchosen
+        if str(saved.get(SETTING_KEY) or LANGUAGE_NOT_CHOSEN) == tag:
             return None
         current[SETTING_KEY] = tag
         return current

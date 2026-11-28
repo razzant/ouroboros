@@ -393,10 +393,14 @@ def _persisted_role(role: str) -> tuple[str, str]:
     return ("main", "") if (family, identity) == ("reviewer", "main") else (family, identity)
 
 
-def model_role_setting_keys(role: str) -> tuple[str, ...]:
-    """The settings key a wait card's persistence of ``role`` authors (none for a catalog row's role)."""
-    key = MODEL_ROLE_SETTINGS.get(_persisted_role(role)[0], "")
-    return (key,) if key else ()
+def model_role_setting_keys(role: str, *, pinned: bool = False) -> tuple[str, ...]:
+    """The settings keys a wait card's persistence of ``role`` authors, as ``apply_model_role_override`` sets them: the
+    role's model, its own locality (the fallbacks share Settings' one) and, for a ``pinned`` account, the account map
+    with every other role's entry as in force; none for a catalog row's role."""
+    family = _persisted_role(role)[0]
+    key, local_key = MODEL_ROLE_SETTINGS.get(family, ""), f"USE_LOCAL_{family.upper()}"
+    local = (local_key,) if local_key in SETTINGS_DEFAULTS and family != "fallback" else ()
+    return (key, *local, *((MODEL_ACCOUNTS_KEY,) if pinned else ())) if key else ()
 
 
 def apply_model_role_override(settings: dict, *, role: str, model: str,
