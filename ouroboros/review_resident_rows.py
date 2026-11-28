@@ -256,17 +256,102 @@ def _whole_checkout(identity: tuple[str, str]) -> bool:
     return identity[0] == "commit" and identity[1] != "accounts" and not identity[1].startswith("record:")
 
 
+def _comparable(item: Any) -> Any:
+    """An item as rows compare it: the checkout it names inside (its ``subject`` or ``source``) left out, since a
+    whole-checkout row's identity already states its checkout and the task's dispute names it on each item."""
+    if not isinstance(item, Mapping):
+        return item
+    return {key: _without(value, "checkout") if key in ("subject", "source") else value for key, value in item.items()}
+
+
+def row_facts(view: Mapping[str, Any]) -> dict:
+    """What a change-family row shows (a producer's view, ``_resident_view``), by kind of fact: its bound decisions
+    (``decision_ref`` -> its words and standing), the decisions with no binding, the review records it names (its
+    ``review_record`` or a ledger reader in its address table), the author groups (``group_ref`` -> the account) with
+    their members and the groups its record is in, every other field's items, and whether a source is unavailable.
+    A gap a row states for an author group of the plan's decisions (``_foreign_group``) is the plan's fact."""
+    facts: dict = {"decisions": {}, "unbound": set(), "records": set(), "groups": {}, "members": set(),
+                   "grouped": set(view.get("grouped_in") or []), "other": {},
+                   "unavailable": view.get("status") == "source_unavailable"}
+    for row in view.get("decision_rows") or []:
+        if isinstance(row, Mapping) and row.get("decision_kind") == "actor_history_group":
+            facts["groups"][str(row.get("group_ref"))] = _sha(_without(row, "source", "members"))
+            facts["members"].update(str(m.get("decision_ref")) for m in row.get("members") or [] if isinstance(m, Mapping))
+        elif isinstance(row, Mapping) and isinstance(row.get("decision_ref"), str):
+            facts["decisions"][row["decision_ref"]] = _sha(_without(row, "source", "revision"))
+        else:
+            facts["unbound"].add(_sha(_comparable(_without(row, "source", "revision"))))
+    for entry in (view.get("addresses") or {}).values():
+        read = entry.get("read") if isinstance(entry, Mapping) else None
+        arguments = read.get("arguments") if isinstance(read, Mapping) else None
+        if isinstance(arguments, Mapping) and read.get("tool") == "query_data" and arguments.get("kind") == "review_ledger":
+            facts["records"].update(str(rid) for rid in arguments.get("ids") or [])
+    if isinstance(view.get("review_record"), Mapping):
+        facts["records"].add(str(view["review_record"].get("review_record_id")))
+    for key, value in view.items():
+        if key in ("decision_rows", "addresses", "review_record", "grouped_in", "status", *_DISPLAY_KEYS):
+            continue
+        items = value if isinstance(value, list) else [value]
+        if key == "unapplied_review_groups":
+            items = [gap for gap in items if not (isinstance(gap, Mapping) and _foreign_group(gap.get("selection"), "commit"))]
+        facts["other"][key] = {_sha(_comparable(_without(item, "source") if key == "attachments" else item))
+                               for item in items}
+    return facts
+
+
+_FACTS: dict = {}  # visible sha256 -> ``row_facts``: a bound row's text never changes, so its facts are read once
+_FACTS_HELD = 512
+
+
+def _row_facts(row: Mapping[str, Any]) -> dict | None:
+    """``row_facts`` of a valid resident row, memoized by its visible hash; None when its view cannot be read."""
+    key = row[REVIEW_CONTEXT_INDEX_KEY]["visible_sha256"]
+    if key not in _FACTS:
+        try:
+            facts = row_facts(_resident_view(row))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return None
+        while len(_FACTS) >= _FACTS_HELD:
+            _FACTS.pop(next(iter(_FACTS)))
+        _FACTS[key] = facts
+    return _FACTS[key]
+
+
+def _union(rows: Sequence[dict]) -> dict:
+    union: dict = {"decisions": {}, "unbound": set(), "records": set(), "groups": {}, "members": set(),
+                   "grouped": set(), "other": {}, "unavailable": any(row["unavailable"] for row in rows)}
+    for row in rows:
+        for key in ("decisions", "groups"):
+            union[key].update(row[key])
+        for key in ("unbound", "records", "members", "grouped"):
+            union[key] |= row[key]
+        for key, items in row["other"].items():
+            union["other"].setdefault(key, set()).update(items)
+    return union
+
+
+def represented(old: dict, later: Sequence[dict]) -> bool:
+    """Whether the parts standing after a whole-checkout row (``later``, their ``row_facts``) represent every fact the
+    row holds: each bound decision (held by a part, or a member of a group a part holds), each decision with no
+    binding, each review record (a part of its own), each author group, every other field's items (gaps, open
+    obligations, unapplied selections, rounds no record owns, unknown fields) and an unavailable source. A fact
+    nothing after it shows is not represented, so the row and its exact reader stay."""
+    union = _union(later)
+    return (set(old["decisions"]) <= set(union["decisions"]) | union["members"] and old["unbound"] <= union["unbound"]
+            and old["records"] <= union["records"] and set(old["groups"]) <= set(union["groups"])
+            and all(items <= union["other"].get(key, set()) for key, items in old["other"].items())
+            and (union["unavailable"] or not old["unavailable"]))
+
+
 def _covered(messages: Sequence[dict], at: int, latest: Mapping[tuple, int]) -> bool:
-    """The whole-checkout row at ``at`` is represented once a part of every record it holds and the task accounts
-    stand after it. An unreadable or unknown shape never is."""
+    """The whole-checkout row at ``at`` is represented by the parts whose newest copies stand after it, the task
+    accounts among them (``represented``). An unreadable row, or one with a fact nothing after it shows, never is."""
     if latest.get(("commit", "accounts"), -1) <= at:
         return False  # no reading of the row before parts follow it
-    try:
-        records = {str(row["review_record_id"]) for row in _resident_view(messages[at])["decision_rows"]
-                   if row.get("decision_kind") != "actor_history_group"}
-    except (ValueError, KeyError, TypeError, AttributeError):
-        return False
-    return all(latest.get(("commit", "record:" + rid), -1) > at for rid in records)
+    later = [_row_facts(messages[index]) for identity, index in latest.items()
+             if index > at and identity[0] == "commit" and not _whole_checkout(identity)]
+    old = _row_facts(messages[at])
+    return old is not None and None not in later and represented(old, later)
 
 
 def obsolete_review_index_positions(messages: Sequence[dict]) -> tuple[int, ...]:

@@ -35,8 +35,8 @@ import json
 from typing import Any, Callable, Mapping, Sequence
 from ouroboros.review_resident_rows import (BODY_KIND, REVIEW_CONTEXT_INDEX_KEY, _DECISION_KINDS, _FAMILY_KINDS,
                                             _binding, _bytes, _display_view, _foreign_group, _immutable_ref,
-                                            _note_bindings, _resident_view, _review_index_identity, _sha,
-                                            _whole_checkout, change_parts, content_identity,
+                                            _note_bindings, _resident_view, _review_index_identity, _row_facts,
+                                            _sha, _whole_checkout, change_parts, content_identity,
                                             obsolete_review_index_positions)
 from ouroboros.store import StoreError
 
@@ -587,6 +587,21 @@ def _index_message(mandatory: dict, family: str, repo: str = "", *, task_id: str
         "visible_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}}
 
 
+def _resident_records(messages: Sequence[dict]) -> list[str]:
+    """The review records the change rows in ``messages`` show: each record's part, and every record a standing
+    whole-checkout row from before parts holds, so an update reads them without a pass over the ledger index."""
+    obsolete, records = set(obsolete_review_index_positions(messages)), {}
+    for index, row in enumerate(messages):
+        identity = _review_index_identity(row)
+        if identity is None or identity[0] != "commit" or index in obsolete:
+            continue
+        if identity[1].startswith("record:"):
+            records[identity[1].removeprefix("record:")] = None
+        elif _whole_checkout(identity) and (facts := _row_facts(row)) is not None:
+            records.update(dict.fromkeys(sorted(facts["records"])))
+    return list(records)
+
+
 def _change_rows(mandatory: Mapping[str, Any], task_id: str) -> list[dict]:
     """The change dispute's resident rows: one per review record, then the task accounts (``change_parts``)."""
     return [_index_message(part, "commit", task_id=task_id, record=rid) for rid, part in change_parts(mandatory)]
@@ -1044,9 +1059,8 @@ def review_context_updates(ctx: Any, *, families: Mapping[str, str] | None = Non
         views.append((view, [_index_message(view["mandatory"], "plan", task_id=task)]))
     if any(key != "plan" for key in pending):
         named = [value for key, value in pending.items() if key.startswith("record:")]
-        resident = [identity[1].removeprefix("record:") for identity in last if identity[1].startswith("record:")]
         history = review_dispute_history(drive_root=root, repo_root=None, task_id=task, attempts_root=ctx.drive_root,
-                                         include_records=[*named, *resident])
+                                         include_records=[*named, *_resident_records(messages)])
         view = _project_for_context(ctx, history, None, selection)
         views.append((view, _change_rows(view["mandatory"], task)))
     updates = []
@@ -1301,8 +1315,7 @@ def refresh_compacted_review_context(ctx: Any, candidate: list, *, selection: An
         identity = _review_index_identity(row)
         if identity is not None:
             families["plan" if identity[0] == "plan" else "commit"] = ""
-            if identity[1].startswith("record:"):  # a resident record stays in the dispute it was shown in
-                families[identity[1]] = identity[1].removeprefix("record:")
+    families.update({"record:" + rid: rid for rid in _resident_records(candidate)})  # shown stays in the dispute
     if not families:
         return candidate
     base = [row for row in candidate if _review_index_identity(row) is None]

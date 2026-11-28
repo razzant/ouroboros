@@ -1116,3 +1116,80 @@ def test_an_author_group_names_its_members_on_each_record_and_a_mixed_family_gro
     options["entries"] += [{"bound_decision": e["bound_decision"], "groupable": True} for e in clean[1:]]
     accepted, refused, _ = view._available_review_notes(SimpleNamespace(), [one_family], requested_from=0)
     assert len(accepted) == 1 and refused == []
+
+
+def _old_row(history):
+    """The whole-checkout change row a running work holds from before parts (the display's shape)."""
+    return view._index_message(view.split_review_history(history)["mandatory"], "commit", "/repo", task_id=TASK)
+
+
+def _parts(history, *, without=()):
+    """The change dispute's parts of ``history`` (``_change_rows``), leaving out the identities in ``without``."""
+    rows = view._change_rows(view.split_review_history(history)["mandatory"], TASK)
+    return [row for row in rows if view._review_index_identity(row) not in without]
+
+
+def test_a_whole_checkout_row_leaves_only_when_the_parts_after_it_represent_every_fact_it_holds(tmp_path, monkeypatch):
+    """Astra R2 / Carbon F1, both directions at every rewrite boundary that reads standing (the superseded host rows a
+    departure and a recovery pass retire, the renewal seed, the fold's refresh): an old row is retired only when the
+    parts after it show each of its decision bindings (or an author group holding it), each review record it names
+    (a record whose decisions it grouped, a pending record with no decision), each legacy round it kept whole (the
+    task's naming its checkout aside), each producer field and gap it holds. A gap for the plan's group is the plan's
+    fact. Twelve decisions are not represented by three records' empty parts."""
+    from ouroboros.context_renewal import renewal_seed
+    from ouroboros.context_source_view import _obsolete_host_rows
+
+    base = commit_history()
+    members = [e["bound_decision"] for e in view.decision_entries(base) if e["bound_decision"]
+               and e["row"]["review_record_id"] == "rec-1" and e["row"]["history_role"] == "historical"]
+    grouped, groups, _gaps = view.project_decision_groups(base, [{"bound_decisions": members, "remark": "rec-1",
+        "reason": "closed"}], source_history=base, selected_source=ref("selected-view", {"v": 1}))
+    assert len(groups) == 1 and not [r for r in grouped["decision_rows"] if r.get("review_record_id") == "rec-1"
+                                     and r["decision_kind"] != "actor_history_group"]
+    pending = deepcopy(base)
+    pending["rounds"].append({"review_record_id": "rec-4", "revision": 1, "surface": "change", "state": "pending",
+                              "subject": {"root": "/repo"}, "verdict": {"aggregate": "NOT_DISPATCHED"}, "reviewers": []})
+    legacy = deepcopy(base)
+    legacy["rounds"].append({"attempt": 1, "commit_message": "legacy", "subject": {"snapshot_hash": "l" * 64},
+                             "critical": [{"item": "x", "reason": "OPEN LEGACY FINDING"}], "advisory": []})
+    named = deepcopy(legacy)  # the task's dispute names the legacy round's checkout
+    named["rounds"][-1]["subject"]["checkout"] = "/repo"
+    extra = {**deepcopy(base), "producer_note": {"kind": "unknown", "text": "KEEP ME"}}
+    plan, _operative = incident_history()
+    plan_members = [e["bound_decision"] for e in view.decision_entries(plan) if e["bound_decision"]
+                    and e["row"].get("history_role") == "historical"][:2]
+    plan_gap = {**deepcopy(base), "unapplied_review_groups": [
+        {"selection": {"bound_decisions": plan_members, "remark": "plan", "reason": "folded"}, "reason": "'0'"}]}
+    own_gap = {**deepcopy(base), "unapplied_review_groups": [
+        {"selection": {"bound_decisions": [{**m, "content_sha256": "0" * 64} for m in members], "remark": "stale",
+                       "reason": "folded"}, "reason": "current_or_unresolved_decision_stays_explicit"}]}
+    empty = {**deepcopy(base), "decision_rows": []}
+    cases = {  # name: (the old row's history, the history of the parts after it, parts left out, retired?)
+        "complete": (base, base, (), True),
+        "twelve decisions, three empty records": (base, empty, (), False),
+        "grouped record, its part missing": (grouped, grouped, [("commit", "record:rec-1")], False),
+        "grouped record, its part present": (grouped, grouped, (), True),
+        "pending record without decisions, no part": (pending, base, (), False),
+        "pending record without decisions, its part": (pending, pending, (), True),
+        "legacy round, not after it": (legacy, base, (), False),
+        "legacy round, named by its checkout after it": (legacy, named, (), True),
+        "extra producer field, not after it": (extra, base, (), False),
+        "extra producer field, after it": (extra, extra, (), True),
+        "a gap for the plan's group": (plan_gap, base, (), True),
+        "a gap for this family's group, not after it": (own_gap, base, (), False),
+        "no accounts after it": (base, base, [("commit", "accounts")], False),
+    }
+    head = [{"role": "system", "content": "core"}, {"role": "user", "content": "assignment"}]
+    ctx = SimpleNamespace(task_id=TASK, drive_root=tmp_path, _pending_review_context={})
+    for name, (old_history, after, without, retired) in cases.items():
+        old = _old_row(old_history)
+        transcript = [*head, old, {"role": "assistant", "content": "a reply"}, *_parts(after, without=without)]
+        at = transcript.index(old)
+        assert (at in resident.obsolete_review_index_positions(transcript)) is retired, name
+        assert (at in _obsolete_host_rows(transcript)) is retired, name
+        seed, _left = renewal_seed(transcript)
+        assert (old not in seed) is retired, name
+        if retired:  # the fold's refresh retires it in the same candidate
+            monkeypatch.setattr("ouroboros.review_history.review_dispute_history", lambda *a, h=after, **k: deepcopy(h))
+            refreshed = view.refresh_compacted_review_context(ctx, deepcopy(transcript), floor=None, selection=None)
+            assert old not in refreshed, name
