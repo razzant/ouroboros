@@ -771,7 +771,7 @@ class ConversationHost:
                    if facts.basis == "provider" else 1.0)
         held = self._held_input or math.ceil(self._selected_raw_estimate * density)
         pending = math.ceil(max(0, self._history_estimate() - self._history_at_receipt) * density)
-        return held + pending + self._growth + reserve >= window
+        return held + pending + self._growth + reserve > window  # a fit at the edge keeps its whole reserve
 
     def context_view_pending(self):
         from ouroboros.live_context_view import pending_context_view

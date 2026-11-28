@@ -55,3 +55,16 @@ def test_a_real_first_receipt_between_the_window_and_the_accepted_input_asks_for
     live_context_view.record_response_context(host, 'spike', {'text_input_tokens': 320_899}, {'promptTokenCount': 320_899},
                                               'completed')
     assert host._held_input == 0
+
+
+def test_a_fresh_fit_at_the_admission_edge_keeps_its_reserve_and_is_not_renewed_again_until_it_grows(host_world, packages):
+    """A fit at exactly window - reserve (108,000 of 118,000) has its whole working reserve: renewing it gains nothing,
+    so it is not due until something grows (review seat astra: four successive fits at 108,000, each due at once)."""
+    from types import SimpleNamespace
+    host, _ = gemini_host(host_world)
+    host._physical_context = SimpleNamespace(measurement_density=1.0)
+    host._selected_raw_estimate, host._held_input, host._growth = 108_000, 0, 0
+    host._history_at_receipt = host._history_estimate()
+    assert not host.renewal_due()
+    host._growth = 1
+    assert host.renewal_due()

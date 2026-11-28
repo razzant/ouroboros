@@ -148,7 +148,9 @@ def test_retention_renewal_keeps_the_declared_window_and_growth_reserve(host_wor
             host._growth = 0
             host._history_at_receipt = host._history_estimate()
             assert not host.renewal_due()
-            host._held_input = 82000
+            host._held_input = 82000  # exactly window - reserve: the whole reserve is still there, renewing gains nothing
+            assert not host.renewal_due()
+            host._held_input = 82001
             assert host.renewal_due()
 
     asyncio.run(host.session(consume, LiveOptions()))
