@@ -308,7 +308,9 @@ def project_decision_groups(history: dict, notes: Sequence[dict], *, source_hist
 
     Producers name current/open rows. Selection declares that the other named
     history is closed for this author's account; it never changes closure or
-    clears open work. The exact member list lives in the selected source.
+    clears open work. The exact member list lives in the selected source; a change
+    group also names its members (record and ``decision_ref``) from the bindings
+    validated here, so each record's part points at the group holding its decisions.
     """
     entries = {_sha(e["bound_decision"]): e for e in decision_entries(source_history) if e["bound_decision"]}
     family = "commit" if source_history.get("kind") == "review_dispute_history" else "plan"
@@ -331,7 +333,10 @@ def project_decision_groups(history: dict, notes: Sequence[dict], *, source_hist
         groups.append({"decision_kind": "actor_history_group", "authorship": "actor", "group_ref": group_id,
             "remark": note["remark"], "reason": note["reason"], "covered_decisions": len(selected),
             "source": {"source_ref": copy.deepcopy(source["source_ref"]), "field": f"review_notes[{source['note_index']}]"},
-            "rule": "Author's account of selected historical decisions; no new closure or reviewer verdict."})
+            "rule": "Author's account of selected historical decisions; no new closure or reviewer verdict.",
+            **({"members": [{"review_record_id": entry["row"].get("review_record_id"),
+                             "decision_ref": "decision:" + _sha(entry["bound_decision"])} for entry in selected]}
+               if family == "commit" else {})})
         replaced.update({entry["index"]: group_id for entry in selected})
     if not groups:
         return result, groups, gaps
@@ -401,13 +406,13 @@ DISPLAY_RULE = _RULE_CONTENT + _RULE_DISPLAY + _RULE_STANDING
 # The change dispute's parts: the whole rule once, on the task accounts row; a record's row says enough alone.
 CONTRIBUTION_RULE = (_RULE_CONTENT + _RULE_DISPLAY + "This task's change reviews, from every checkout, are one "
                      "dispute: one row per review record and this task accounts row (task-wide status and gaps, "
-                     "author groups, rounds no record owns). A row supersedes earlier copies of the same record or "
+                     "author groups with their members, rounds no record owns). A row supersedes earlier copies of the same record or "
                      "accounts, and a whole-checkout row from before these rows once the rows after it represent "
                      "everything it holds; it is not a new verdict.")
 RECORD_RULE = ("One review record's part of this task's change dispute: `review_record` names it and where it "
                "stands, its decisions are verbatim (`remark_field` names the field of a decision's own `reason` that "
-               "is its remark), its readers behind `addresses`; the task accounts row states the whole rule. Not a "
-               "new verdict.")
+               "is its remark), `grouped_in` names the author groups holding others, its readers are behind "
+               "`addresses`; the task accounts row states the whole rule. Not a new verdict.")
 # Producer fields the resident row carries by address instead of verbatim.
 _INDEX_ADDRESSED = frozenset({"rounds", "decision_rows", "author_selections", "current_author_plan", "record_heads", "kind"})
 
@@ -1205,6 +1210,9 @@ def _available_review_notes(ctx, notes, *, requested_from=None):
                 raise ValueError("stale_or_unknown_decision")
             if "bound_decisions" in note and any(not current[_sha(binding)]["groupable"] for binding in bindings):
                 raise ValueError("current_or_unresolved_decision_stays_explicit")
+            if "bound_decisions" in note and all(any(binding["field"].removeprefix("decision:") in kinds
+                                                     for binding in bindings) for kinds in _FAMILY_KINDS.values()):
+                raise ValueError("a group holds one family's decisions: plan and change decisions share no account")
             if not all(isinstance(note.get(k), str) and note[k].strip() for k in ("remark", "reason")):
                 raise ValueError("short_remark_and_reason_missing")
             accepted.append({**({"bound_decisions": bindings} if "bound_decisions" in note else {"bound_decision": bindings[0]}),

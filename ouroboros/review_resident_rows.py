@@ -127,9 +127,9 @@ def _resident_view(row: Mapping[str, Any]) -> Mapping[str, Any]:
 
 def change_parts(mandatory: Mapping[str, Any]) -> list[tuple[str, dict]]:
     """The task's change dispute as resident parts, in the producer's order: ``(record id, part)`` for each review
-    record (its round and its own decisions), then ``("", accounts)``: every other field (task-wide status and gaps,
-    author groups, rounds and decisions no record owns, unknown fields). Nothing is dropped: the parts together hold
-    the mandatory part."""
+    record (its round, its own decisions and ``grouped_in``, the author groups holding some of them), then
+    ``("", accounts)``: every other field (task-wide status and gaps, author groups with their members, rounds and
+    decisions no record owns, unknown fields). Nothing is dropped: the parts together hold the mandatory part."""
     rounds: dict = {}
     for wave in mandatory.get("rounds") or []:
         rid = wave.get("review_record_id") if isinstance(wave, Mapping) else None
@@ -141,8 +141,15 @@ def change_parts(mandatory: Mapping[str, Any]) -> list[tuple[str, dict]]:
         rows.setdefault(rid if own else "", []).append(row)
     accounts = {key: value for key, value in mandatory.items() if key not in ("rounds", "decision_rows")}
     accounts.update(rounds=rounds.pop("", []), decision_rows=rows.pop("", []))
-    return [*((rid, {"rounds": waves, "decision_rows": rows.get(rid, [])}) for rid, waves in rounds.items()),
-            ("", accounts)]
+    grouped: dict = {}  # record -> the author groups holding some of its decisions (the groups' validated members)
+    for row in accounts["decision_rows"]:
+        if isinstance(row, Mapping) and row.get("decision_kind") == "actor_history_group":
+            for member in row.get("members") or []:
+                if isinstance(member, Mapping):
+                    grouped.setdefault(member.get("review_record_id"), set()).add(row.get("group_ref"))
+    return [*((rid, {"rounds": waves, "decision_rows": rows.get(rid, []),
+                     **({"grouped_in": sorted(grouped[rid])} if grouped.get(rid) else {})})
+              for rid, waves in rounds.items()), ("", accounts)]
 
 
 def _without(value: Any, *keys: str) -> Any:

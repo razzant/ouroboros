@@ -1066,3 +1066,53 @@ def test_a_parts_identity_follows_every_operative_fact_and_ignores_custody(tmp_p
         for row in h["decision_rows"]:
             row["revision"] = row["revision"] + 5
     assert changed(churn) == []
+
+
+def test_an_author_group_names_its_members_on_each_record_and_a_mixed_family_group_is_refused(tmp_path, monkeypatch):
+    """Astra R8, both directions. A group of two clean PASS answers (no finding prose for a reference to name) from
+    two records is one account in the task accounts row with its validated members, and each record's part names it
+    in ``grouped_in``; a record none of whose decisions it holds names nothing. A group joining a plan objection and
+    a change decision, each advertised as groupable, is refused at selection with its reason, so no receipt says it
+    applied while no family shows it."""
+    from ouroboros.review_resident_rows import change_parts
+
+    history = commit_history()
+    for row in history["decision_rows"]:
+        if row["decision_kind"] == "review_part" and row["seat_id"] == "seat1":
+            row["reason"]["findings"], row["remark"] = [], []  # a clean PASS: nothing for a prose walk to find
+    history = view.canonical_decision_projection({**history, "decision_rows": [
+        {k: v for k, v in row.items() if k != "decision_ref"} for row in history["decision_rows"]]})
+    clean = [e for e in view.decision_entries(history) if e["bound_decision"] and e["row"]["decision_kind"] == "review_part"
+             and e["row"]["seat_id"] == "seat1" and e["row"]["review_record_id"] in ("rec-1", "rec-2")]
+    note = {"bound_decisions": [e["bound_decision"] for e in clean], "remark": "Closed parser passes.",
+            "reason": "Both earlier PASS answers concern the parser the later record replaced."}
+    shown, groups, gaps = view.project_decision_groups(history, [note], source_history=history,
+                                                       selected_source=ref("selected-view", {"v": 1}))
+    assert len(groups) == 1 and gaps == [] and groups[0]["covered_decisions"] == 2
+    assert groups[0]["members"] == [{"review_record_id": e["row"]["review_record_id"],
+                                     "decision_ref": "decision:" + view._sha(e["bound_decision"])} for e in clean]
+    parts = dict(change_parts(shown))
+    assert parts["rec-1"]["grouped_in"] == parts["rec-2"]["grouped_in"] == [groups[0]["group_ref"]]
+    assert "grouped_in" not in parts["rec-3"]
+    assert [r["group_ref"] for r in parts[""]["decision_rows"] if r["decision_kind"] == "actor_history_group"] == [
+        groups[0]["group_ref"]]
+    rows = {view._review_index_identity(row): row for row in view._change_rows(shown, TASK)}
+    record = json.loads(rows[("commit", "record:rec-1")]["content"].partition("\n")[2])["current"]
+    assert record["grouped_in"] == [groups[0]["group_ref"]]
+
+    plan, _operative = incident_history()
+    objection = next(e for e in view.decision_entries(plan) if e["bound_decision"]
+                     and e["row"]["decision_kind"] == "plan_objection" and e["row"]["history_role"] == "historical")
+    change = clean[0]
+    options = {"entries": [{"bound_decision": e["bound_decision"], "groupable": True} for e in (objection, change)],
+               "preserved_fields": []}
+    monkeypatch.setattr(view, "review_note_options", lambda ctx: options)
+    mixed = {"bound_decisions": [objection["bound_decision"], change["bound_decision"]], "remark": "Mixed.",
+             "reason": "One account across the plan and a change review."}
+    accepted, refused, _ = view._available_review_notes(SimpleNamespace(), [mixed], requested_from=0)
+    assert accepted == [] and [gap["reason"] for gap in refused] == [
+        "a group holds one family's decisions: plan and change decisions share no account"]
+    one_family = {**mixed, "bound_decisions": [e["bound_decision"] for e in clean]}
+    options["entries"] += [{"bound_decision": e["bound_decision"], "groupable": True} for e in clean[1:]]
+    accepted, refused, _ = view._available_review_notes(SimpleNamespace(), [one_family], requested_from=0)
+    assert len(accepted) == 1 and refused == []
