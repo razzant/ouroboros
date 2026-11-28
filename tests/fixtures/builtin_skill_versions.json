@@ -24,8 +24,8 @@
   "version": "0.1.43"
  },
  "openai_realtime": {
-  "content_hash": "934965184dca605b10a02d16b5b3138e15d1a0e173f0cfb2c1616c62bb113f4c",
-  "version": "0.1.13"
+  "content_hash": "4adaac41e1747f4bb8c51fe0c7fef2612a0515f5d68ef764022e37a14529470b",
+  "version": "0.1.14"
  },
  "telegram": {
   "content_hash": "a85cd530d81808668f31d666a4b7d766a97a61a31b9173f4607a4f7e35c18494",

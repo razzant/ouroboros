@@ -175,7 +175,7 @@ async def opened(providers, wire, languages=()):
 
 
 @pytest.mark.parametrize("languages,sent,taken", [
-    (("ru-RU",), {"model": "gpt-4o-transcribe", "language": "ru"}, ("ru-RU",)),
+    (("ru-RU",), {"model": "gpt-4o-transcribe", "language": "ru"}, ("ru",)),  # the code sent and echoed
     (("ru-RU", "en-US"), {"model": "gpt-4o-transcribe"}, ()),  # several: the engine detects each utterance
     ((), {"model": "gpt-4o-transcribe"}, ()),
 ])
@@ -278,7 +278,7 @@ def test_a_language_request_cancelled_before_its_write_is_never_sent(providers, 
             assert adapter.language_update_unanswered
             assert await asyncio.wait_for(adapter.update_languages(("en-US",)), 1) is None
             await adapter.receive()
-            assert await asyncio.wait_for(pending, 1) == ("ru-RU",)
+            assert await asyncio.wait_for(pending, 1) == (("ru",) if engine == "openai" else ("ru-RU",))
         finally:
             await adapter.close()
     asyncio.run(run())

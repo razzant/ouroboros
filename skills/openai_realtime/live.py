@@ -223,7 +223,9 @@ class OpenAISession(JsonSession):
         if not self.ready or self.language_request is not None or self.language_update is not None:
             return None
         tags = tuple(languages)
-        request = (transcription(tags), tags if len(tags) == 1 else (), asyncio.get_running_loop().create_future())
+        config = transcription(tags)  # the receipt names what the wire took: the primary code it sends and echoes
+        taken = (config["language"],) if "language" in config else ()
+        request = (config, taken, asyncio.get_running_loop().create_future())
         self.language_request = request
         try:  # a request cancelled before it was written is withdrawn, never sent later
             await self.advance_context()
