@@ -9,7 +9,7 @@ from ouroboros.artifacts import task_artifact_dir_path
 from ouroboros.tools.subagent_integration import _integrate_subagent_patch
 from ouroboros.workspace_copies import is_system_copy
 from tests._isolated_copy_shared import admit, case as case, parent_context
-from tests._workspace_git import git, publish_capture
+from tests._workspace_git import git, publish_capture, seeded_repository
 
 
 def test_current_staged_unstaged_new_and_binary_inputs_return_only_child_delta(case):
@@ -65,6 +65,32 @@ def test_nested_copy_sees_parent_work_and_bubbles_child_delta(case):
     assert trees.remove_worktree(task_id="child")
     assert trees.remove_worktree(task_id="grand")
     assert git(source, "branch", "--list", "subagent/*") == b""
+
+
+def test_a_folderless_roots_task_drive_copy_reaches_a_worktree_child_and_takes_its_patch_back(case):
+    """A root without a project folder keeps its code copy in its own task drive (C11). A worktree child starts from
+    it and writes its own copy outside runtime data; the copy's Git records sit in the source's repository while the
+    child's copy lives (a worktree entry, a ``subagent/<child>`` branch) and leave when it is retired. The child's
+    patch returns into the task drive copy under the root's own write rights."""
+    from ouroboros.tools.registry import ToolContext
+
+    system, _, data, copies = case
+    source = seeded_repository(data / "task_drives" / "parent" / "candidate", {"a.txt": b"base\n"})
+    folder, task = admit(case, "child", "parent", source)
+    assert folder.resolve().is_relative_to(copies.resolve()) and not folder.resolve().is_relative_to(data.resolve())
+    branches = ("for-each-ref", "--format=%(refname)", "refs/heads/subagent/")
+    assert git(source, *branches) == b"refs/heads/subagent/child\n"
+    assert str(folder.resolve()).encode() in git(source, "worktree", "list", "--porcelain")
+    (folder / "a.txt").write_bytes(b"base\nchild\n")
+    publish_capture(data, task)
+    root = ToolContext(repo_dir=system, drive_root=data, task_id="parent", project_id="folderless",
+                       task_metadata={"project_id": "folderless"})
+    out = _integrate_subagent_patch(root, task_id="child")
+    assert "✅ Integrated" in out, out
+    assert (source / "a.txt").read_bytes() == b"base\nchild\n" and git(source, "show", ":a.txt") == b"base\nchild\n"
+    assert trees.remove_worktree(task_id="child") and not folder.exists()
+    assert git(source, *branches) == b""
+    assert str(folder.resolve()).encode() not in git(source, "worktree", "list", "--porcelain")
 
 
 @pytest.mark.parametrize("mode", ["light", "advanced", "cyber_pro"])

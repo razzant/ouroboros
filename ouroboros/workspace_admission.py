@@ -102,17 +102,24 @@ def validate_workspace_root(
     *,
     system_repo_dir: Any,
     drive_root: Any,
+    copy_source_area: Any = None,
 ) -> Optional[pathlib.Path]:
     """Return an existing ordinary folder or Git worktree root, ``None`` for
     empty input, or raise ``WorkspaceRootError``. Git is optional, but an
     existing repository must resolve to its worktree root, not a subdirectory.
     Repo/data overlap and broken addresses never become workspace-less tasks.
+
+    ``copy_source_area`` is the one folder of runtime data a worktree child's copy SOURCE may lie in: the
+    scheduling work's own task drive. The child writes its copy outside runtime data (its destination keeps
+    ``subagent_worktrees._provision_git_copy``'s own refusal); only the copy's Git records reach the source's
+    repository: a worktree entry and a branch, removed when the child's copy is retired, and the snapshot's
+    objects, which that repository's own gc or the drive's pruning removes. Every other overlap still refuses.
     """
     text = str(value or "").strip()
     if not text:
         return None
     root = pathlib.Path(text).expanduser().resolve(strict=False)
-    _refuse_protected_overlap(root, system_repo_dir=system_repo_dir, drive_root=drive_root)
+    _refuse_protected_overlap(root, system_repo_dir=system_repo_dir, drive_root=drive_root, admitted=copy_source_area)
     if not root.exists() or not root.is_dir():
         raise WorkspaceRootError(f"workspace_root is not a directory: {text}")
     bootstrap_process_path()
@@ -181,25 +188,30 @@ def folders_overlap(folder: pathlib.Path, target: pathlib.Path) -> str:
     return "around" if within(right, left) or guard.is_relative_to(kept) else ""
 
 
-# What works instead when a writing child's source overlaps runtime data, in the guard's own geometry
-# (``WorkspaceRootError.overlap``); the refusal stands. A worktree child's files are written outside the source, but
-# preparing it records the child in the source's Git store; a child working in place writes the folder itself.
-_CHILD_SOURCE_IN_DATA = {
-    "inside": "A folder in runtime data (a task drive copy, for one) cannot be a writing child's source, since the "
-              "child's Git records (and, for a child working in place, its writes) would land in runtime data",
-    "around": "A folder that holds runtime data cannot be a writing child's source, since runtime data would sit "
-              "inside the folder the child writes"}
-
-
-def child_source_hint(exc: BaseException) -> str:
-    """What works instead for a writing child's source the guard refused for overlapping runtime data, worded for its
-    geometry (``WorkspaceRootError.overlap``), else ``""``: every other refusal keeps its own text."""
+def child_source_hint(exc: BaseException, *, own_task_drive: Any = "") -> str:
+    """What works instead for a writing child's folder the guard refused for overlapping runtime data, worded for its
+    geometry (``WorkspaceRootError.overlap``), else ``""``: every other refusal keeps its own text. ``own_task_drive``
+    names the scheduling work's own task drive when the folder was a worktree child's copy source (the one place in
+    runtime data such a source may lie, ``validate_workspace_root``); without it the folder is one a child writes in
+    place, which stays outside runtime data like every writing child's writes."""
     label, side = getattr(exc, "overlap", ("", ""))
-    if label != "Ouroboros data drive" or side not in _CHILD_SOURCE_IN_DATA:
+    if label != "Ouroboros data drive" or side not in ("inside", "around"):
         return ""
-    return (f". {_CHILD_SOURCE_IN_DATA[side]}: put the exact revision in this work's own candidate that does not "
-            "overlap runtime data (prepare_self_change for Ouroboros's body, the project's own folder for another "
-            "repository) and start the child from it, or give a read-only child the exact files as input_files.")
+    if side == "around":
+        refused = ("A folder that holds runtime data cannot be a writing child's source, since runtime data would sit "
+                   "inside the folder the child writes: put the exact revision in this work's own candidate that does "
+                   "not overlap runtime data (prepare_self_change for Ouroboros's body, the project's own folder for "
+                   "another repository) and start the child from it")
+    elif own_task_drive:
+        refused = (f"In runtime data a worktree child copies only from this work's own task drive ({own_task_drive}), "
+                   "since preparing the copy writes the child's Git records (a worktree entry, a branch, the snapshot "
+                   "commit) into the source's repository: clone or copy the folder into that drive and start the "
+                   "child from it")
+    else:
+        refused = ("A child working in place writes this folder itself, and every writing child's writes stay outside "
+                   "runtime data: start a worktree child (write_surface='self_worktree') from a Git copy in this "
+                   "work's own task drive instead, which writes its own copy outside runtime data and returns its patch")
+    return f". {refused}, or give a read-only child the exact files as input_files."
 
 
 def _own_root_overlap(root: pathlib.Path, *, system_repo_dir: Any, drive_root: Any) -> tuple[str, str]:
@@ -216,8 +228,14 @@ def protected_overlap(root: pathlib.Path, *, system_repo_dir: Any, drive_root: A
     return _own_root_overlap(root, system_repo_dir=system_repo_dir, drive_root=drive_root)[0]
 
 
-def _refuse_protected_overlap(root: pathlib.Path, *, system_repo_dir: Any, drive_root: Any) -> None:
+def _refuse_protected_overlap(root: pathlib.Path, *, system_repo_dir: Any, drive_root: Any,
+                              admitted: Any = None) -> None:
+    """Refuse ``root`` overlapping the system repo or the data drive; a folder inside ``admitted`` (a folder in the data
+    drive, ``validate_workspace_root``'s ``copy_source_area``) passes the data drive's refusal alone."""
     label, side = _own_root_overlap(root, system_repo_dir=system_repo_dir, drive_root=drive_root)
+    if (label == "Ouroboros data drive" and side == "inside" and admitted
+            and folders_overlap(root, admitted) == "inside"):
+        return
     if label:
         raise WorkspaceRootError(f"workspace_root must not overlap the {label}", overlap=(label, side))
 

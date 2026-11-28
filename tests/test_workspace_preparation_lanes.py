@@ -21,6 +21,7 @@ from supervisor import queue
 from supervisor import workspace_preparation as prep
 from tests.test_workspace_preparation import _WAIT_SEC, spy_provisions
 from tests.test_workspace_preparation import env as env
+from tests._workspace_git import git, seeded_repository
 
 
 _COPY_THREAD, _VALIDATION_THREAD = "workspace-preparation", "workspace-preparation-validation"
@@ -211,49 +212,65 @@ def test_stop_while_a_task_copy_is_still_provisioning_frees_it_only_after_it_ret
 
 
 def _overlapping_sources(tmp_path):
-    """A data drive inside a runtime folder, a task drive copy in it, the system repository and an ordinary folder."""
+    """A data drive inside a runtime folder, a Git copy kept in the scheduling task's own task drive there (the C11
+    shape), the system repository and an ordinary folder."""
     runtime, repo, outside = tmp_path / "runtime", tmp_path / "repo", tmp_path / "work"
     data = runtime / "data"
-    copy_ = data / "task_drives" / "root-task" / "candidate"
-    for folder in (copy_, repo, outside):
+    copy_ = seeded_repository(data / "task_drives" / "parent" / "candidate", {"a.txt": b"base\n"})
+    for folder in (repo, outside):
         folder.mkdir(parents=True)
     return runtime, data, copy_, repo, outside
 
 
-def test_a_native_writing_child_source_in_runtime_data_hears_what_works_in_the_guards_own_geometry(tmp_path, monkeypatch):
-    """The overlap guard still refuses a writing child's source that lies in runtime data or holds it, and the refusal
-    names what works instead (C11, 27.11: three fixers died on the bare overlap message), worded for the guard's own
-    geometry and carried by its typed reason, never by reading the path again (Astra rev1 C2): an address the
-    validator cannot resolve keeps its structured refusal, surrounding spaces keep the hint, a source overlapping the
-    system repository keeps its plain refusal, and an ordinary folder outside both is admitted."""
+def test_a_worktree_child_copies_from_its_works_own_task_drive_and_other_writers_in_runtime_data_stay_refused(
+        tmp_path, monkeypatch):
+    """A worktree child's copy source may lie in the scheduling work's own task drive, where a folderless root keeps its
+    whole code copy (C11, 27.11: three fixers were refused there): its copy is written outside runtime data and the
+    source's HEAD, index and status stay as they were. Every other writing source in runtime data is still refused at
+    the same seam and hears what works, worded for the guard's own geometry and carried by its typed reason (Astra
+    rev1 C2): the same copy scheduled by another task, a child working in place in it, a folder holding the drive. An
+    address the validator cannot resolve keeps its structured refusal, surrounding spaces keep the hint, a source
+    overlapping the system repository keeps its plain refusal, and an ordinary folder outside both is admitted."""
     from types import SimpleNamespace
 
-    monkeypatch.setenv("OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS", "1")
     runtime, data, copy_, repo, outside = _overlapping_sources(tmp_path)
+    for name, value in (("OUROBOROS_DATA_DIR", data), ("OUROBOROS_SUBAGENT_WORKTREE_ROOT", tmp_path / "copies"),
+                        ("OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS", "1")):
+        monkeypatch.setenv(name, str(value))
     ctx = SimpleNamespace(REPO_DIR=repo, DRIVE_ROOT=data)
 
-    def refusal(surface, path):
+    def admit(surface, path, parent="parent"):
         return admission._resolve_subagent_constraint(
-            ctx, tid="child", requested_constraint={"mode": "acting_subagent", "surface": surface,
-                                                    "write_root": path if surface == "external_workspace" else ""},
+            ctx, tid=f"child-of-{parent}", requested_constraint={
+                "mode": "acting_subagent", "surface": surface,
+                "write_root": path if surface == "external_workspace" else ""},
             workspace_root=path if surface == "self_worktree" else "", workspace_mode="", base_sha="",
-            parent_task_id="parent")[3]
+            parent_task_id=parent)
 
-    nul = refusal("external_workspace", f"{tmp_path}/bad\x00name")  # the exception's own words differ by Python and OS
+    def state():
+        return git(copy_, "rev-parse", "HEAD"), (copy_ / ".git" / "index").read_bytes(), git(copy_, "status", "--porcelain")
+
+    before = state()
+    _constraint, folder, mode, error = admit("self_worktree", str(copy_))  # the C11 fixers' own path, by its own root
+    assert (error, mode) == ("", "self_worktree") and (pathlib.Path(folder) / "a.txt").read_bytes() == b"base\n"
+    assert not pathlib.Path(folder).resolve().is_relative_to(data.resolve())  # the child writes outside runtime data
+    assert state() == before
+    elsewhere = admit("self_worktree", str(copy_), parent="other")[3]  # the same copy, another task's own drive
+    assert ("overlap the Ouroboros data drive. In runtime data a worktree child copies only from this work's own task "
+            f"drive ({data / 'task_drives' / 'other'})") in elsewhere and "input_files" in elsewhere
+    in_place = admit("external_workspace", str(copy_))[3]  # a child writing the root's own copy itself
+    assert "overlap the Ouroboros data drive. A child working in place writes this folder itself" in in_place
+    assert "write_surface='self_worktree'" in in_place and "input_files" in in_place
+    nul = admit("external_workspace", f"{tmp_path}/bad\x00name")[3]  # the exception's own words differ by Python and OS
     assert nul.startswith("Subagent rejected: invalid external workspace: ") and "null" in nul and "input_files" not in nul
     spaced = admission._validate_external_workspace(ctx, f"  {copy_}  ")  # the validator strips them: so does the hint
-    assert "input_files" in spaced and spaced == admission._validate_external_workspace(ctx, str(copy_))
-    assert admission._validate_external_workspace(ctx, str(runtime)) != spaced  # a folder holding the drive: its own words
-    inside = refusal("self_worktree", str(copy_))  # the C11 fixers' own path
-    around = refusal("external_workspace", str(runtime))
-    assert "overlap the Ouroboros data drive. A folder in runtime data (a task drive copy" in inside
-    assert ("since the child's Git records (and, for a child working in place, its writes) would land in runtime data"
-            in inside)  # a worktree child's files are written outside runtime data (R1F D4, REV3F C-F1)
-    assert "prepare_self_change" in inside and "input_files" in inside
+    assert spaced == in_place == admission._validate_external_workspace(ctx, str(copy_))
+    around = admit("external_workspace", str(runtime))[3]
     assert "overlap the Ouroboros data drive. A folder that holds runtime data" in around and "input_files" in around
-    assert refusal("external_workspace", str(repo / "sub")) == (
+    assert "A folder that holds runtime data" in admit("self_worktree", str(runtime))[3]  # it holds the own drive too
+    assert admit("external_workspace", str(repo / "sub"))[3] == (
         "Subagent rejected: invalid external workspace: workspace_root must not overlap the Ouroboros system repo")
-    assert refusal("external_workspace", str(outside)) == ""
+    assert admit("external_workspace", str(outside))[3] == ""
 
 
 def test_a_delegated_writer_hears_what_works_and_an_investigation_keeps_its_readonly_repair(tmp_path):
@@ -274,7 +291,7 @@ def test_a_delegated_writer_hears_what_works_and_an_investigation_keeps_its_read
 
     assert refusal(f" {copy_} ") == refusal(copy_) and "input_files" in refusal(copy_)
     assert refusal(runtime) != refusal(copy_)  # its own geometry: a folder holding the drive is not a copy kept in it
-    assert refusal(copy_).startswith("workspace_root must not overlap the Ouroboros data drive. A folder in runtime data")
+    assert refusal(copy_).startswith("workspace_root must not overlap the Ouroboros data drive. A child working in place")
     assert refusal(runtime).startswith("workspace_root must not overlap the Ouroboros data drive. A folder that holds")
     assert refusal(copy_, investigation=True) == (
         "workspace_root must not overlap the Ouroboros data drive; an evidence-only investigation has no private copy "
