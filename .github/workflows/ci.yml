@@ -2660,6 +2660,10 @@ jobs:
                 dpkg-deb -x "$artifact" "$root"
                 ;;
               *.rpm)
+                # Ubuntu 22.04's cpio writes a symlink as a placeholder under --no-absolute-filenames
+                # and skips -d for it (LP: #2066157); the rpm does not own /usr/bin, so make the CLI
+                # alias's parent first.
+                mkdir -p "$root/usr/bin"
                 rpm2cpio "$artifact" | (cd "$root" && cpio -idmu --quiet --no-absolute-filenames)
                 ;;
               *)
