@@ -19,6 +19,7 @@ from ouroboros.utils import update_json_locked, utc_now_iso
 CONTEXT_FACTS_NAME = "ouroboros_context_facts"
 LOW_START_EPISODE = "low_start_episode.json"  # under state/: the open Main-line periods of Low starts, by cause
 SIZE_REFUSAL_KEY = "_context_size_refusal"  # in a task's usage: its round's latest size refusal, whole
+FALLBACK_PRESEND_SIZE_KEY = "_fallback_presend_size"  # deciding failure beside the walk's proven unsent alternatives
 #: In a task's usage: the refused sends no request has told yet, each its own two counts (``size_refusal.counts``),
 #: queued as their calls end (``llm_observability.SendRefusals``) and told once by the next facts row.
 REFUSED_SENDS_KEY = "_refused_sends"
@@ -503,7 +504,7 @@ def refusal_frame_facts(usage, round_idx):
     (``largest_parts``, captured by ``context_renewal._cannot_help``)."""
     from ouroboros.context_anchor import REFUSED_INPUTS_KEY
 
-    slot = size_refusal(usage, round_idx)
+    slot = (usage.get(FALLBACK_PRESEND_SIZE_KEY) or {}).get("size") or size_refusal(usage, round_idx)
     refused = int((usage.get(REFUSED_INPUTS_KEY) or {}).get(slot.get("key") or "") or 0) if slot else 0
     parts = largest_parts_text(usage.get("_context_refusal_frame") or ())
     return "; ".join(fact for fact in (f"smallest refused request ~{refused:,} tokens" if refused else "",
@@ -518,15 +519,28 @@ def request_window_fact(usage, *, overflow=False, round_idx=None, earlier_only=F
     refusal's own facts alone (``required_book_fact``). ``earlier_only``: a resolved outage/deadline terminal
     reads only its round's earlier refusal, even if the mutable last error still names a size failure."""
     kind, slot, walked = usage.get("_last_llm_error_kind"), size_refusal(usage, round_idx), usage.get("_acting_route_failure")
-    own = slot is not None and not earlier_only and (overflow or kind == "context_overflow")
+    unsent = usage.get(FALLBACK_PRESEND_SIZE_KEY)
+    deciding = (unsent or {}).get("size") if unsent else slot
+    own = deciding is not None and not earlier_only and (overflow or kind == "context_overflow")
     lines = []
     if own:
-        lines.append(_refused_request_text(slot))
+        lines.append(_refused_request_text(deciding))
     elif not earlier_only and (overflow or kind in {"bad_request", "request_too_large", "context_overflow"}):
         lines.append(_failure_request_text(usage, walked))
-    if slot is not None and not own:
+    if skips := (unsent or {}).get("skipped"):
+        for index, skip in enumerate(skips):
+            if size := skip.get("size"):
+                last = index == len(skips) - 1 and unsent.get("trailing_skip", True)
+                label = "The last alternative" if last else "An earlier alternative"
+                route = f" Route: {skip['route']}." if skip["route"] != size.get("model") else ""
+                lines.append(f"{label} was not sent: {_refused_request_text(size)}{route}")
+            else:
+                lines.append(f"Alternative {skip['route']} was not sent: {skip['words']}")
+    elif slot is not None and unsent:  # an older checkpoint carried only the last sizing observation
+        lines.append("The last alternative was not sent: " + _refused_request_text(slot))
+    elif slot is not None and not own:
         lines.append("Earlier in this round, a size refusal: " + _refused_request_text(slot))
-    return "".join(f"\n{line}" for line in lines if line) + (required_book_fact(usage, slot) if overflow and not earlier_only else "")
+    return "".join(f"\n{line}" for line in lines if line) + (required_book_fact(usage, deciding) if overflow and not earlier_only else "")
 
 
 def _failure_request_text(usage, walked):

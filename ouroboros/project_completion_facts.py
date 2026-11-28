@@ -180,6 +180,7 @@ def same_attempt_ending(result: dict, current: dict, offer, *, final: bool) -> d
     from ouroboros.history_retention import retention_summary
     from ouroboros.project_dialogue import outcome_phase
     from ouroboros.subagent_messages import initiator_meta
+    from ouroboros.terminal_projection import provider_completion_fields
     from ouroboros.terminal_time import terminal_time_fact
 
     axes = normalize_outcome_axes(result)
@@ -192,6 +193,8 @@ def same_attempt_ending(result: dict, current: dict, offer, *, final: bool) -> d
         "outcome_phase": phase, "outcome_final": final,
         **({"terminal_delivery": delivery} if delivery else {}),
         **initiator_meta(result)}  # + the origin label, from the persisted metadata
+    if final:
+        ending.update(provider_completion_fields({**result, "outcome_axes": axes, "terminal_delivery": delivery or {}}))
     for key in ("model_execution", "cancel_origin", "review_projection", "review_overrides", "finalization_recovery"):
         if isinstance(result.get(key), dict):
             ending[key] = dict(result[key])
@@ -216,6 +219,13 @@ def same_attempt_ending(result: dict, current: dict, offer, *, final: bool) -> d
     ending["continuation_offer"] = offer
     ending.update(carry_cost_meta(result))  # ABI-3 fields override the row fallback
     return ending
+
+
+def apply_current_ending(row: dict, facts: dict) -> None:
+    """Backfill current metadata without replacing a same-attempt publication's notice."""
+    if isinstance(notice := row.get("completion_notice"), dict) and facts.get("completion_notice"):
+        facts = {**facts, "completion_notice": {**facts["completion_notice"], **notice}}
+    row.update(facts)
 
 
 def recorded_ending_labels(row: dict) -> dict:
@@ -288,6 +298,8 @@ def _copy_recorded_outcomes(rec: dict, entry: dict) -> None:
             if (isinstance(outcome.get("terminal_time"), dict)
                     and outcome["terminal_time"].get("source") in {"executor_terminal", "supervisor_cancel"}):
                 facts["terminal_time"] = dict(outcome["terminal_time"])
+            if isinstance(outcome.get("completion_notice"), dict):
+                facts["completion_notice"] = dict(outcome["completion_notice"])
             for key, part in (("artifact_bundle", "status"), ("review_status", "status"), ("root_phase_checkpoint", "post_task_synthesis")):
                 if isinstance(outcome.get(key), dict) and part in outcome[key]:
                     facts[key] = {part: outcome[key][part]}
@@ -305,7 +317,7 @@ def copy_task_summary_metadata(rec: dict, entry: dict) -> None:
     _copy_recorded_outcomes(rec, entry)
     rec.update(recorded_ending_labels(entry))
     for key in ("model_execution", "review_projection", "history_retention", "terminal_time", "cancel_origin",
-                "terminal_delivery", "finalization_recovery"):
+                "terminal_delivery", "finalization_recovery", "completion_notice"):
         if isinstance(entry.get(key), dict):
             rec[key] = dict(entry[key])
     for key in ("summary_kind", "target_label", "terminal_origin", "status"):

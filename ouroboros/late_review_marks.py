@@ -429,6 +429,7 @@ def current_outcome(row: Mapping[str, Any], delivery: Optional[Mapping[str, Any]
     from ouroboros.project_completion_facts import recorded_attempt
     from ouroboros.project_dialogue import outcome_phase  # D15->D17 is lazy-only
     from ouroboros.task_finalization import quiet_finish
+    from ouroboros.terminal_projection import provider_completion_fields
     from ouroboros.terminal_time import terminal_time_fact
 
     delivery = {key: value for key, value in (delivery or {}).items()
@@ -449,6 +450,7 @@ def current_outcome(row: Mapping[str, Any], delivery: Optional[Mapping[str, Any]
     # source label beside an attempt that moved on, or a time no observer recorded, leaves it unknown.
     ended = terminal_time_fact(dict(row))
     return {**{key: row[key] for key in _CARD_FACTS if row.get(key) not in (None, "")},
+            **provider_completion_fields({**row, "terminal_delivery": delivery}),
             **({"task_attempt": attempt} if (attempt := recorded_attempt(row)) is not None else {}),
             **({"terminal_time": ended} if ended["source"] != "unknown" else {}),
             **{key: {part: row[key][part]} for key, part in _CARD_PARTS.items()

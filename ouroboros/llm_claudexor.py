@@ -795,6 +795,7 @@ class _ModelInvocation:
                 error.content_policy_denial = _typed_denial(self, result)
             error.physical_attempt_capture = self.capture
             error.usage = usage
+            error.provider_response_received = (self.detail.get("dispatch") or {}).get("state") == "response_received"
             raise error
         message = result.get("message")
         if not isinstance(message, dict):

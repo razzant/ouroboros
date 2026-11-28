@@ -154,6 +154,42 @@ for (const order of ['saved ending first', 'live narration first']) test(`a held
     assert.equal(f.activity(), cause, 'the collapsed line is the held cause in both arrival orders');
 });
 
+test('a server incident on a collapsed Project card needs no task title or narration on reload', async t => {
+    const f = fixture(t);
+    const incident = "The model provider reported a server timeout. The request's outcome and cost are unconfirmed.";
+    const summary = { ...warned, status: 'failed', task_terminal_status: 'failed', task_attempt: 1,
+        outcome_phase: 'error', reason_code: 'provider_unavailable',
+        outcome_axes: { lifecycle: { status: 'failed' }, execution: { status: 'infra_failed', reason_code: 'provider_unavailable' } },
+        completion_notice: { phase: 'error', provider_incident: incident },
+        history_id: 'chat:40', history_position: { source: 'chat', offset: 40 } };
+    await f.read([summary]);
+    const card = f.card();
+    assert.equal(card.dataset.expanded, '0');
+    assert.equal(card.querySelector('[data-live-phase]').textContent, 'Failed');
+    assert.equal(f.title(), '');
+    assert.equal(f.activity(), incident);
+    const notes = card.querySelector('[data-live-count]').textContent;
+    await f.read([summary, { ...summary, history_id: 'chat:41', ts: at(41) }]);
+    assert.equal(f.card(), card);
+    assert.equal(card.querySelector('[data-live-count]').textContent, notes);
+    assert.equal(f.activity(), incident);
+    f.log({ type: 'task_started', task_attempt: 2, ts: at(42) });
+    const resumed = narration(43, 'Checking the new attempt', { task_attempt: 2 });
+    await f.read([summary, resumed]);
+    assert.equal(f.card(), card);
+    assert.equal(f.title(), resumed.text);
+    assert.equal(f.activity(), '', 'a prior attempt cannot restore the server incident');
+    assert.equal(card.dataset.finished, '0');
+});
+
+test('other untitled terminal outcomes keep their existing compact presentation', async t => {
+    const f = fixture(t);
+    await f.read([{ ...warned, history_id: 'chat:40' }]);
+    assert.equal(f.title(), '');
+    assert.equal(f.activity(), '');
+    assert.equal(f.card().querySelector('[data-live-phase]').dataset.phase, 'warn');
+});
+
 // Promoted from the independent review's probe: equal words are not equal ownership.
 test('a terminal cause that repeats earlier narration still owns the collapsed line', async t => {
     const f = fixture(t);

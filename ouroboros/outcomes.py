@@ -943,6 +943,9 @@ def public_task_result(result: Dict[str, Any], *, include_outcome_axes: bool = T
         public["outcome_axes"] = normalize_outcome_axes(result)
         if isinstance(public.get("artifact_bundle"), dict) and public["artifact_bundle"].get("status"):
             public["artifact_status"] = public["outcome_axes"]["artifacts"]["status"]
+    from ouroboros.terminal_projection import provider_completion_fields
+
+    public.update(provider_completion_fields(public))
     return public
 
 

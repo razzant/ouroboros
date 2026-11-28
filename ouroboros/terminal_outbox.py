@@ -8,10 +8,14 @@ from __future__ import annotations
 import pathlib
 from typing import Any, Dict, List, Optional
 
+from ouroboros.finalization_timing import without_finalization_timing
 from ouroboros.utils import update_json_locked, utc_now_iso
 
 _SCHEMA_VERSION = 4
 _REGISTRY_CAP = 512
+# Owe before enqueue, retire only on confirmed delivery; at capacity keep the
+# newest pending rows and retain older ones under their exhausted disposition.
+PENDING_CAP = 64
 
 
 def _registry_path(drive_root: Any) -> pathlib.Path:
@@ -77,6 +81,30 @@ def _exhausted_row(row: Dict[str, Any], *, reason: str) -> Dict[str, Any]:
     return {**row, "exhausted_at": utc_now_iso(), "reason": reason,
             "attempts": _dispatch_attempts(row) if "dispatch_attempts" in row else None,
             "attempts_basis": "recorded_replay_dispatch_entries", "preserved_path": ""}
+
+
+def owed_row(event: Dict[str, Any]) -> Dict[str, Any]:
+    """A newly owed row: the event's exact bytes, when it was owed and (Main aside) a fresh dispatch allowance."""
+    row = {**without_finalization_timing(event), "registered_at": utc_now_iso()}
+    if not event.get("terminal_projection_token"):
+        row["dispatch_attempts"] = 0
+    row.pop("type", None)
+    return row
+
+
+def evict_over_cap(pending: Dict[str, Any], exhausted: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Move the oldest owed rows beyond the cap to the Done card's exhausted record.
+
+    The payload stays with the debt. After the write the caller preserves a copy
+    and discloses the typed transition for each returned row.
+    """
+    evicted: List[Dict[str, Any]] = []
+    for stale in list(pending)[: max(0, len(pending) - PENDING_CAP)]:
+        row = pending.pop(stale, None)
+        if isinstance(row, dict):
+            exhausted[str(stale)] = _exhausted_row(row, reason="outbox_capacity")
+            evicted.append({**exhausted[str(stale)], "delivery_id": str(stale)})
+    return evicted
 
 
 def retire_producer(root: Any, *, delivery_prefix: str, system_type: str) -> int:

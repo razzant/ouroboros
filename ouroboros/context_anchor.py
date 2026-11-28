@@ -275,18 +275,18 @@ def measured_units(refused_density: Optional[float], measurement: Any,
                  for value in tokens)
 
 
-#: The round needing size recovery (``context_renewal`` reads it); a fallback's other failure cannot cancel it.
+#: The acting route's round needing size recovery (``context_renewal`` reads it).
 CONTEXT_REFUSAL_ROUND_KEY = "_context_refusal_round"
 
 
 def _route_fit_key(key: str) -> bool:
     """Route-fit state a failed candidate's walk must not leave behind. The conversation's per-model
-    facts (anchors, accepted floors, refused sizes) and this round's own size refusal (its round, its whole facts)
-    are not route state: a candidate's refusal keeps the round's renewal (review r2, 18.10) and its own facts."""
+    facts (anchors, accepted floors, refused sizes) and the latest size refusal are evidence, not route state.
+    Renewal authority belongs to the restored route, not an unadopted candidate."""
     from ouroboros.context_view_facts import SIZE_REFUSAL_KEY
 
     return key.startswith("_context_") and key not in {
-        INPUT_ANCHOR_KEY, ACCEPTED_INPUTS_KEY, REFUSED_INPUTS_KEY, CONTEXT_REFUSAL_ROUND_KEY, SIZE_REFUSAL_KEY}
+        INPUT_ANCHOR_KEY, ACCEPTED_INPUTS_KEY, REFUSED_INPUTS_KEY, SIZE_REFUSAL_KEY}
 
 
 def _snapshot_context_fit_usage(usage: Dict[str, Any]) -> Dict[str, Any]:

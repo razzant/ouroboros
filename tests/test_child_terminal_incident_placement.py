@@ -105,18 +105,18 @@ def _replayed_rows(tmp_path):
     return json.loads(response.body)["messages"]
 
 
-def _worker_final(tmp_path, task, **usage):
+def _worker_final(tmp_path, task, *, origin="host_salvage", text=RAW, **usage):
     """The worker's own terminal frame, as ``emit_task_results`` builds it."""
     from ouroboros.subagent_messages import subagent_message_meta
     from ouroboros.task_finalization import prepare_terminal_send_event
 
-    send_event = {"type": "send_message", "chat_id": task["chat_id"], "text": RAW, "log_text": RAW,
+    send_event = {"type": "send_message", "chat_id": task["chat_id"], "text": text, "log_text": text,
                   "format": "markdown", "task_id": task["id"], "ts": "2026-09-20T00:00:00Z"}
     meta = subagent_message_meta(task, task_id=task["id"])
     if meta:
         send_event["progress_meta"] = dict(meta)
     return prepare_terminal_send_event(
-        tmp_path, task, RAW, {"terminal_origin": "host_salvage", **usage}, send_event, presence=False,
+        tmp_path, task, text, {"terminal_origin": origin, **usage}, send_event, presence=False,
     )
 
 
@@ -153,6 +153,51 @@ def test_root_salvage_row_stays_an_ordinary_system_row_end_to_end(tmp_path, monk
     assert "card_row" not in stored and "card_row_id" not in stored
     (live,) = [frame for frame in frames if frame.get("type") == "chat"]
     assert live["system_type"] == "terminal_incident" and "card_row" not in live
+
+
+@pytest.mark.parametrize(("origin", "cause", "code", "words"), [
+    ("host_salvage", "server_is_overloaded", "provider_overloaded", "reported overload"),
+    ("host_notice", "server_error", "provider_server_error", "returned a server error"),
+])
+@pytest.mark.parametrize("direct", [True, False])
+def test_server_incident_keeps_the_cause_and_exact_details_on_delivery_and_reload(
+    tmp_path, monkeypatch, direct, origin, cause, code, words,
+):
+    from pathlib import Path
+
+    from supervisor.terminal_delivery import build_completed_result_event
+
+    host, frames, published = _wire(tmp_path, monkeypatch)
+    task_id = "root-1"
+    task = {"id": task_id, "chat_id": 1, "root_task_id": task_id, "_is_direct_chat": direct}
+    phrase = f"The provider for test-model {words}. The last alternative was not sent because the request did not fit its context window."
+    sizing = "The last alternative was not sent: request input estimated 284,792 tokens; assumed window 220,000 total."
+    notice_text = f"⚠️ {phrase}\n{sizing}"
+    text = RAW if origin == "host_salvage" else notice_text
+    usage = {"terminal_provider_cause": cause, "terminal_provider_notice": notice_text}
+    event = _worker_final(tmp_path, task, origin=origin, text=text, **usage)
+    replay = build_completed_result_event(tmp_path, task, task_id,
+                                          {"result": text, "terminal_origin": origin, **usage})
+    assert replay["delivery_id"] == event["delivery_id"] == delivery_id_for(task_id, text)
+    assert replay["text"] == event["text"] and replay["progress_meta"]["notice"] == event["progress_meta"]["notice"]
+    if origin == "host_salvage":
+        from ouroboros.observability import preserved_salvage_path
+
+        assert Path(preserved_salvage_path(tmp_path, task_id)).read_bytes() == text.encode()
+        assert "Intermediate output is saved" in event["text"] and text not in event["text"]
+    else:
+        assert event["terminal_record"] == text and "system_type" not in event
+
+    delivery._handle_send_message(event, host)
+    (stored,) = _stored_rows(tmp_path)
+    (history,) = _replayed_rows(tmp_path)
+    (live,) = [frame for frame in frames if frame.get("type") == "chat"]
+    (outbound,) = published
+    for surface in (stored, live, history, outbound):
+        assert surface["notice"]["code"] == code and surface["notice"]["details"] == sizing
+        display = surface.get("text") or surface["content"]
+        assert phrase in display and sizing not in display
+        assert "card_row" not in surface and "card_row_id" not in surface
 
 
 def test_owed_outbox_replay_keeps_the_same_row_identity(tmp_path):

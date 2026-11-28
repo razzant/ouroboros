@@ -27,7 +27,7 @@ from ouroboros.tool_result_delivery import project_tool_result_batch
 from ouroboros.usage_accounting import PhysicalAttemptPreconditionFailed
 from tests import _memory_view_synthetic as syn
 from tests._budget_pause_exact_helpers import _install_queue
-from tests._reference_book_fixtures import booked, map_saving
+from tests._reference_book_fixtures import RATIO, RESERVE, SCHEMAS, _core, booked, map_saving
 from tests.test_book_context_capture import _capture, _text
 from tests.test_book_context_capture import _plan as _capture_plan
 from tests.test_doc_context import foreign_tree
@@ -39,12 +39,6 @@ from tests.test_subscription_main_wait import ROUTE_B, _failed, main_call as mai
 
 setup, live_wait, main_call = gateway_fixture, wait_fixture, main_fixture
 KEY = "context_requires_development"
-RESERVE = 65_536
-RATIO = 1.25
-SCHEMAS = [{"type": "function", "function": {"name": name, "description": "d", "parameters": {"type": "object"}}}
-           for name in ("read_file", "enable_tools", "compact_context", "list_available_tools", *(f"x{i}" for i in range(40)))]
-
-
 @pytest.fixture(autouse=True)
 def _isolated_projects_root(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("OUROBOROS_SUBAGENT_PROJECTS_ROOT", str(tmp_path_factory.mktemp("projects_root")))
@@ -63,21 +57,6 @@ def _route(window, known=True, source="metadata", provider="fixture"):
     evidence = SimpleNamespace(route_fp="route", status="confirmed" if known else "unprobeable",
                                stale=False, window_tokens=window, source=source, ts=utc_now_iso())
     return lambda *_a, **_kw: ({"provider": provider, "model": "fixture"}, evidence)
-
-
-def _core(root, *, required=False, subject=False, book_tokens=40_000, assignment="Do the work.", memory=True,
-          arch_words=40_000, page_chars=16_000):
-    """A real capture shape over synthetic memory: pages, rows and task lines the floor can walk."""
-    lane = [*(syn.spoken(i, "ouroboros", 8_000) for i in range(2, 8)),
-            {**syn.spoken(1, "human", 200), "owner_side": True, "immune": True}]
-    snapshot = syn.snapshot(room_facts=syn.room("1", lane1=lane, lane2=6, legacy=4, legacy_chars=8_000),
-                            story=syn.pages(12, page_chars), conversations=[syn.conversation(i) for i in range(4)], mark_count=2)
-    return fit.ContextCore(
-        base_prompt="SYSTEM", bible_md="BIBLE", architecture_md="# Architecture\n\n" + "body " * arch_words,
-        development_md="# Development\n\n## Review\n\n" + "handbook " * (book_tokens * 4 // 9),
-        semi_stable_text="IDENTITY", dynamic_text="", user_content_json=json.dumps(assignment),
-        docs_need_development=subject, development_required=required, section_root=str(root), section_task_id="t",
-        memory_view_json=memory_view.snapshot_json(snapshot) if memory else "")
 
 
 def _plan(root, core, preferred, window, *, known=True, task=None, source="metadata", provider="fixture"):
