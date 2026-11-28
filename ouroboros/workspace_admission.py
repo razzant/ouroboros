@@ -165,17 +165,17 @@ def _refuse_foreign_git_store(root: pathlib.Path, *, system_repo_dir: Any, drive
     area or outside runtime data: preparing the copy writes the child's branch, worktree entry and snapshot into them,
     and a ``gitdir:`` file in the area may name any repository. One in another place of runtime data refuses as that
     overlap."""
-    try:
-        res = subprocess.run(["git", "rev-parse", "--git-dir", "--git-common-dir"], cwd=str(root),
-                             capture_output=True, text=True, timeout=5)
-    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
-        reason = type(exc).__name__
-        raise WorkspaceRootError(f"workspace_root Git directories could not be resolved ({reason})") from exc
-    if res.returncode != 0:
-        reason = _git_root_probe_failure(res)
-        raise WorkspaceRootError(f"workspace_root Git directories could not be resolved: {reason}")
-    for line in (res.stdout or "").splitlines()[:2]:
-        path = pathlib.Path(line.strip())
+    for flag in ("--git-dir", "--git-common-dir"):  # one call each, as bytes: a folder name may hold a line break
+        try:
+            res = subprocess.run(["git", "rev-parse", flag], cwd=str(root), capture_output=True, timeout=5)
+        except (OSError, subprocess.SubprocessError) as exc:
+            reason = type(exc).__name__
+            raise WorkspaceRootError(f"workspace_root Git directories could not be resolved ({reason})") from exc
+        if res.returncode != 0:
+            reason = _git_root_probe_failure(subprocess.CompletedProcess(
+                res.args, res.returncode, "", os.fsdecode(res.stderr or b"")))
+            raise WorkspaceRootError(f"workspace_root Git directories could not be resolved: {reason}")
+        path = pathlib.Path(os.fsdecode((res.stdout or b"").removesuffix(b"\n")))
         git_dir = (path if path.is_absolute() else root / path).resolve(strict=False)
         label, side = _own_root_overlap(git_dir, system_repo_dir=system_repo_dir, drive_root=drive_root)
         in_area = label == "Ouroboros data drive" and side == "inside" and folders_overlap(git_dir, area) == "inside"

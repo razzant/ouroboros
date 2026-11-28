@@ -148,17 +148,22 @@ def held_layouts(data_dir: Any = None, *, fresh: bool = True) -> tuple | None:
     from ouroboros.subagent_worktrees import _data_dir, _legacy_registry_path, _parse_record, _records_dir
 
     folder = _records_dir(data_dir)
-    cached = _HELD_LAYOUTS.get(str(folder))
+    key = str(folder)
+    cached = _HELD_LAYOUTS.get(key)
     if cached and not fresh:
         return cached[1:]
+    _HELD_LAYOUTS.pop(key, None)  # an unknown answer below leaves no older reading behind
     try:
         st = folder.stat()
+        identity = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, st.st_mode)
     except FileNotFoundError:
-        return None if _legacy_registry_path(data_dir).is_file() else (_folds(_data_dir(data_dir)), frozenset())
+        if _legacy_registry_path(data_dir).is_file():
+            return None
+        identity = "absent"  # no copy yet: kept as a reading, so a later check costs one stat too
     except OSError:
         return None
-    identity = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, st.st_mode)
     if cached and cached[0] == identity:
+        _HELD_LAYOUTS[key] = cached
         return cached[1:]
     read = private_copy_read.read_records(data_dir)
     if read.unlistable or read.import_pending:
@@ -177,7 +182,7 @@ def held_layouts(data_dir: Any = None, *, fresh: bool = True) -> tuple | None:
     paths = {str(value) for row in rows if not (row.get("checkout_released") and row.get("pins_released"))
              for value in (row.get("repo_dir"), row.get("git_dir"), row.get("target_root")) if value}
     layouts = frozenset(filter(None, (_layout(_folds(path), root) for path in paths if not work_domain.is_work(path))))
-    _HELD_LAYOUTS[str(folder)] = (identity, root, layouts)
+    _HELD_LAYOUTS[key] = (identity, root, layouts)
     return root, layouts
 
 

@@ -156,10 +156,35 @@ def test_a_drive_is_held_while_any_copy_names_a_source_in_it_and_unknown_records
     assert workspace_copies.copy_source_hold(data, other) == "copy_records_unreadable"
     monkeypatch.setattr(subagent_worktrees, "_parse_record", real)
     assert workspace_copies.copy_source_hold(data, other) == ""  # the unknown answer was not remembered
+    assert workspace_copies.copy_source_hold(data, other) == ""  # a complete reading is kept for the next check
     for unknown in (private_copy_read.RecordsRead(unlistable=True), private_copy_read.RecordsRead(import_pending=True)):
-        workspace_copies._HELD_LAYOUTS.clear()
+        record(f"moved-{len(unknown.rows)}-{unknown.unlistable}")  # the folder moves: the next check reads again
         monkeypatch.setattr(private_copy_read, "read_records", lambda _data, read=unknown: read)
         assert workspace_copies.copy_source_hold(data, other) == "copy_records_unreadable", unknown
+        # The unknown answer left no older reading behind for a last check that reuses one.
+        assert workspace_copies.copy_source_hold(data, other, fresh=False) == "copy_records_unreadable", unknown
+
+
+def test_a_data_root_without_copy_records_is_one_kept_reading(tmp_path, monkeypatch):
+    """No copy has been made yet: the absent records folder is kept as an empty reading, so a retirement's last check
+    under the queue lock reads no record even when the first record appeared since its first gate (Carbon REV2 F2); a
+    pending legacy registry is unknown and holds."""
+    from ouroboros import private_copy_read, workspace_copies
+
+    from ouroboros.utils import atomic_write_json
+
+    data = tmp_path / "data"
+    (data / "task_drives" / "x").mkdir(parents=True)
+    assert workspace_copies.copy_source_hold(data, data / "task_drives" / "x") == ""
+    records = data / "state" / "private_copies"  # the install's first record lands between the two checks
+    atomic_write_json(records / "first-000000000000.json", {"path": "/copies/first", "repo_dir": str(tmp_path / "w")})
+    real = private_copy_read.read_records
+    monkeypatch.setattr(private_copy_read, "read_records", lambda _data: (_ for _ in ()).throw(AssertionError("read")))
+    assert workspace_copies.copy_source_hold(data, data / "task_drives" / "x", fresh=False) == ""
+    monkeypatch.setattr(private_copy_read, "read_records", real)
+    (records / "first-000000000000.json").unlink()
+    (data / "state" / "subagent_worktrees.json").write_text("[]", encoding="utf-8")
+    assert workspace_copies.copy_source_hold(data, data / "task_drives" / "x") == "copy_records_unreadable"
 
 
 @pytest.mark.parametrize("mode", ["light", "advanced", "cyber_pro"])

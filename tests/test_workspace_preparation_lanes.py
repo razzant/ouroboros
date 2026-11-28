@@ -274,6 +274,14 @@ def test_a_worktree_child_copies_from_its_works_own_task_drive_and_other_writers
     foreign = admit("self_worktree", str(spoof))[3]
     assert "keeps its Git directory" in foreign and "since preparing the copy writes the child's Git records" in foreign
     assert git(other, "for-each-ref", "--format=%(refname)", "refs/heads/subagent/") == b""  # nothing reached it
+    tricky = data / "task_drives" / "parent" / "a\u2028b"  # a line separator in a name must not hide the common dir
+    (tricky / "admin").mkdir(parents=True)
+    (tricky / "admin" / "HEAD").write_text("ref: refs/heads/master\n", encoding="utf-8")
+    (tricky / "admin" / "commondir").write_text(f"{other / '.git'}\n", encoding="utf-8")
+    (tricky / "wt").mkdir()
+    (tricky / "wt" / ".git").write_text("gitdir: ../admin\n", encoding="utf-8")
+    assert "keeps its Git directory" in admit("self_worktree", str(tricky / "wt"))[3]
+    assert git(other, "for-each-ref", "--format=%(refname)", "refs/heads/subagent/") == b""
     elsewhere = admit("self_worktree", str(copy_), parent="other")[3]  # the same copy, another task's own drive
     assert ("overlap the Ouroboros data drive. In runtime data a worktree child copies only from this work's own task "
             f"drive ({data / 'task_drives' / 'other'})") in elsewhere and "input_files" in elsewhere
