@@ -3414,18 +3414,18 @@ GEOMETRY = """() => {
 
 def _board_at_rest(page, rounds: int = 3, wait_ms: int = 250) -> dict:
     """The board's geometry once it has laid its cards out and none moved or resized for `rounds` looks `wait_ms` apart
-    (or as it is after 20). A frame reports its content height after the board gives its card a width, and the board
+    (fail with the last two samples after 20). A frame reports its content height after the board gives its card a width, and the board
     places the cards again on the frame after one grows, so a look at a fixed time can come before the board's first
     plan or between a card's growth and its new place (the Linux WebKit runner read both after 400 ms)."""
-    last, same = None, 0
+    previous, last, same = None, None, 0
     for _ in range(20):
         current = page.evaluate(GEOMETRY)
         same = same + 1 if current == last and current["layout"] else 0
-        last = current
+        previous, last = last, current
         if same >= rounds:
-            break
+            return current
         page.wait_for_timeout(wait_ms)
-    return last
+    raise AssertionError(("board did not settle", previous, last))
 
 
 @pytest.mark.parametrize("engine", ("chromium", "webkit"))
