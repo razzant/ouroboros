@@ -316,9 +316,9 @@ def _heavy_snapshot():
     return replace(snap, room=room)
 
 
-@pytest.mark.parametrize("window, connections", [pytest.param(290_666, 780_000, id="call:max-low-nano"),
-                                                 pytest.param(150_000, 2_000, id="call:low")])
-def test_the_heavy_install_reads_alike_priced_from_scratch(tmp_path, window, connections):
+@pytest.mark.parametrize("window, connections, ends_in", [pytest.param(290_666, 780_000, "nano", id="call:max-low-nano"),
+                                                          pytest.param(150_000, 2_000, "low", id="call:low")])
+def test_the_heavy_install_reads_alike_priced_from_scratch(tmp_path, window, connections, ends_in):
     """The heavy shape where every mechanism of step two runs (a call whose Max start walks Low and leaves it for Nano,
     and one that keeps Low): the shipped fit equals the fit without the step-one memo, the oracle at every priced level
     and the fit priced from scratch on its own parse, whose makers ran (rooms drawn whole, numbers made, owner levels by
@@ -326,7 +326,7 @@ def test_the_heavy_install_reads_alike_priced_from_scratch(tmp_path, window, con
     core = _core(tmp_path, connections=connections, snap=_heavy_snapshot())
     fit = fit_on(_env(core), core, window=window, mode="max")
     now, then, shipped, _before = both(fit)
-    assert now == then and now[0] == "plan" and shipped["low"] > 0
+    assert now == then and now[0] == "plan" and shipped["low"] > 0 and now[1].initial_mode == ends_in  # each its own route
     checked = collections.Counter()
     with oracle(checked):
         assert outcome(fit) == now
@@ -618,6 +618,35 @@ def test_a_row_range_priced_again_reads_its_new_members():
         assert _ordered(ff._holding_room(snapshot, level)) == _ordered(_scratch_holding(snapshot, level)), k
         gone = dict(level.addressed)
         assert mv.room_block_chars(snapshot, gone) == mv.json_chars(mv._room_text(snapshot.room, gone)), k
+
+
+def test_a_row_range_ending_at_rows_with_a_recorded_structured_timestamp_is_priced_and_starts(tmp_path, monkeypatch):
+    """A reply imported from an older archive can keep its recorded timestamp as an object (``minute`` prints what is
+    no date as it is). A row range ending at such rows is priced as its line is drawn, in the room and in the holding
+    room, and a start whose walk prices that range reads as the fit without the memo (it does not fail on the key)."""
+    snap = _snapshot(marks=12)
+    room = dict(snap.room)
+    lane1 = [dict(row) for row in room["lane1"]]
+    plain = sorted((row for row in lane1 if not row.get("immune")), key=lambda row: row["pos"])
+    plain[0]["ts"], plain[-1]["ts"] = {"seconds": 1_700_000_000}, {"seconds": 1_700_000_600}
+    room["lane1"] = lane1
+    odd = replace(snap, room=room)
+    level = mv.FloorLevel((("F2", tuple(row["address"] for row in plain)), ("F7a", ("1",))))
+    gone = dict(level.addressed)
+    for view in (odd, snap):  # the recorded object, and the same range over ordinary moments
+        text = mv._room_text(view.room, gone)
+        assert ("{'seconds': 1700000000} → {'seconds': 1700000600}" in text) is (view is odd)
+        assert mv.room_block_chars(view, gone) == mv.json_chars(text)
+        assert _ordered(ff._holding_room(view, level)) == _ordered(_scratch_holding(view, level))
+    spans, real = [], mv.rows_span
+    monkeypatch.setattr(mv, "rows_span", lambda items: spans.append(len(items)) or real(items))
+    core = _core(tmp_path, connections=2_000, snap=odd)
+    outcomes = []
+    for window in (85_000, 120_000, 150_000):
+        now, then, _shipped, _before = both(fit_on(_env(core), core, window=window, mode="max"))
+        assert now == then, window
+        outcomes.append(now[0])
+    assert spans and "plan" in outcomes, (len(spans), outcomes)  # a walk priced the range, and a start was admitted
 
 
 @pytest.mark.parametrize("seed", range(8))

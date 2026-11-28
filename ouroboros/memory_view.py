@@ -1093,10 +1093,11 @@ def _row_opening(item: Mapping[str, Any], what: str) -> str:
 
 def rows_span(items: List[Dict[str, Any]]) -> Tuple[Any, ...]:
     """All a range line reads of its rows (``_rows_line``): how many, how many are my replies and reactions, and the
-    time and address of the first and the last by position; a price of the line is keyed by it."""
+    time and address of the first and the last by position; a price of the line is keyed by it. The times are the text
+    ``_minute`` reads: an imported row may keep a recorded timestamp that is an object, which no key can hold."""
     first, last = min(items, key=lambda i: i['pos']), max(items, key=lambda i: i['pos'])
-    return (len(items), sum(item['kind'] == 'ouroboros' for item in items),
-            sum(item['kind'] == 'place_fact' for item in items), first['ts'], first['address'], last['ts'], last['address'])
+    return (len(items), sum(item['kind'] == 'ouroboros' for item in items), sum(item['kind'] == 'place_fact' for item in items),
+            str(first['ts']), first['address'], str(last['ts']), last['address'])
 
 
 def _rows_line(room: Mapping[str, Any], items: List[Dict[str, Any]]) -> str:
