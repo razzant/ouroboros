@@ -1271,7 +1271,8 @@ test('the replacement socket uses its own scope, not a late frame from the previ
 // ---------------------------------------------------------------------------
 
 // A hand-driven watchdog: the interval callback, the clock and a hidden page's wait are the test's, everything
-// else is the real WS. The one timer a tick itself starts is that wait: captured, run only by `grace(at)`.
+// else is the real WS. A cleared interval never ticks again. The one timer a tick itself starts is that wait:
+// captured, run only by `grace(at)`.
 function watchdogHarness({ hidden = false, refuse = 0 } = {}) {
     const saved = {
         setInterval: globalThis.setInterval, clearInterval: globalThis.clearInterval,
@@ -1280,8 +1281,8 @@ function watchdogHarness({ hidden = false, refuse = 0 } = {}) {
     const clock = { now: 1_000_000 };
     const ticks = [];
     const graces = [];
-    globalThis.setInterval = (fn, ms) => { ticks.push({ fn, ms }); return ticks.length; };
-    globalThis.clearInterval = () => {};
+    globalThis.setInterval = (fn, ms) => { ticks.push({ fn, ms, cleared: false }); return ticks.length; };
+    globalThis.clearInterval = (id) => { if (ticks[id - 1]) ticks[id - 1].cleared = true; };
     globalThis.clearTimeout = (handle) => {
         if (graces.includes(handle)) handle.cleared = true;
         else saved.clearTimeout(handle);
@@ -1305,7 +1306,8 @@ function watchdogHarness({ hidden = false, refuse = 0 } = {}) {
             graces.push(wait);
             return wait;
         };
-        try { ticks.at(-1).fn(); } finally { globalThis.setTimeout = saved.setTimeout; }
+        const interval = ticks.at(-1);
+        try { if (!interval.cleared) interval.fn(); } finally { globalThis.setTimeout = saved.setTimeout; }
     };
     // The page runs a wait's callback at `at` (the newest by default; a cleared one only to prove its own guard).
     const grace = (at, wait = graces.at(-1)) => { clock.now = at; wait.fn(); };
@@ -1349,6 +1351,7 @@ test('the watchdog closes a silent socket with its code and a reason naming sile
         h.socket.readyState = FakeSocket.CLOSED;
         h.socket.onclose();
         assert.deepEqual(closes, [true]);
+        assert.equal(h.ticks[0].cleared, true, 'the close of the current socket disarms its watchdog');
         assert.notEqual(h.ws._reconnectTimer, null, 'a reconnect is scheduled as before');
         assert.equal(h.ws.reconnectDelay, 1500, 'with the same backoff');
     } finally {
@@ -1511,6 +1514,37 @@ test('a pending wait closes nothing once its socket is gone, and hidden ticks ne
         h.tick(1_142_000);
         assert.equal(h.graces.length, 2, 'one wait per socket');
         assert.deepEqual(next.closes, [], 'and nothing closed it');
+    } finally {
+        h.restore();
+        await teardown(h.ws);
+    }
+});
+
+test('an older socket that closes late leaves the newer socket, its watchdog, the room and the retry alone', async () => {
+    installEnv([{ body: { sha: 'abc' } }]);
+    const h = watchdogHarness();
+    const closes = [];
+    h.ws.on('close', () => closes.push(true));
+    try {
+        h.tick(1_050_000);  // shown and silent for 50 s: the watchdog closes A
+        assert.equal(h.socket.closes.length, 1);
+        h.socket.readyState = FakeSocket.CLOSING;  // its close event waits for a peer that never answers
+        h.ws.send({ type: 'chat', content: 'typed meanwhile' });  // A is neither OPEN nor CONNECTING: B opens
+        const next = FakeSocket.instances.at(-1);
+        assert.notEqual(next, h.socket);
+        next.closes = [];
+        next.close = (...args) => { next.closes.push(args); };
+        next.readyState = FakeSocket.OPEN;
+        next.onopen();  // B's own watchdog starts
+        h.socket.readyState = FakeSocket.CLOSED;
+        h.socket.onclose();  // A's close event lands at last
+        assert.equal(h.ws.ws, next, 'B stays the socket');
+        assert.deepEqual(closes, [], 'the room hears no close while B is open');
+        assert.equal(h.ws._reconnectTimer, null, 'and no retry is scheduled');
+        assert.equal(h.ticks.at(-1).cleared, false, "B's watchdog stays armed");
+        h.tick(1_100_000);  // B shown and silent for 50 s
+        assert.equal(next.closes.length, 1, "B's watchdog still closes a silent socket");
+        assert.equal(next.closes[0][0], WATCHDOG_CLOSE_CODE);
     } finally {
         h.restore();
         await teardown(h.ws);
