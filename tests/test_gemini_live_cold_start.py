@@ -38,25 +38,45 @@ def test_a_cold_start_is_never_admitted_above_what_the_engine_accepts(host_world
     assert stepped is engine_would_refuse, evidence.get('recovery')
 
 
-def test_a_real_first_receipt_between_the_window_and_the_accepted_input_asks_for_a_quiet_fresh_fit(host_world, packages):
+def test_a_real_first_receipt_between_the_window_and_the_accepted_input_asks_for_a_quiet_fresh_fit(host_world, packages,
+                                                                                                   monkeypatch):
     """e01 (27.11.2026): admitted cold at 96,550 estimator units, the engine reported 118,821 prompt tokens. That is
-    physically possible (under the accepted 129,060) and must become held input, so the host asks for a fresh fit at
-    the learned density; a thinking selection's aggregated record (about 320,000) stays out (review seat astra)."""
+    one prompt (under the documented input) and must become held input and teach the route's density from its real
+    text split (about 1.22), so the host asks for a fresh fit at it; acceptance stays unrecorded above the window, and
+    a thinking selection's aggregated record (about 320,000) teaches neither (review seats astra and neon M4b)."""
+    from dataclasses import replace
     from types import SimpleNamespace
-    from ouroboros import live_context_view
+    from ouroboros import capability_evidence as ce, live_context_view
     host, _ = gemini_host(host_world)
-    host._selected_raw_estimate, host._held_input, host._growth = 96_550, 0, 0
-    host._physical_context = SimpleNamespace(measurement_density=1.0)
+    monkeypatch.setattr(ce, 'canonical_evidence_root', lambda: host.ctx.drive_root)
+    host.plan = replace(host.plan, route_fp='gemini-e01-scope', window_witness_bound=True)
+    host._connection_accounting = True
+    host._selected_raw_estimate = host._density_input = 96_550
+    host._held_input = host._growth = 0
+    host._physical_context = SimpleNamespace(measurement_density=1.0, response_reserve_tokens=10_000)
     host._history_at_receipt = host._history_estimate()
-    host._record_text_density = lambda *a: None
-    assert not host.renewal_due()
-    live_context_view.record_response_context(host, 'e01', {'text_input_tokens': 118_821 - 479, 'audio_input_tokens': 479},
-                                              {'promptTokenCount': 118_821}, 'completed')
-    assert host._held_input == 118_821 and host.renewal_due()
-    host._held_input = 0
-    live_context_view.record_response_context(host, 'spike', {'text_input_tokens': 320_899}, {'promptTokenCount': 320_899},
-                                              'completed')
-    assert host._held_input == 0
+
+    def learned():
+        from ouroboros.context_window import resolve_window
+        return resolve_window(host.plan, 10_000, root=host.ctx.drive_root).accepted, ce.resolve_main_token_density(
+            host.ctx.drive_root, 'gemini-e01-scope', host.turn.model, estimate_tokens=96_550, view_kind=host.plan.view_kind)
+
+    assert not host.renewal_due() and learned()[1][1] == 'cold_estimate'
+
+    def receipt(text, audio):
+        live_context_view.record_response_context(host, f'r{text}', {'text_input_tokens': text, 'audio_input_tokens': audio},
+            {'promptTokenCount': text + audio, 'promptTokensDetails': [
+                {'modality': 'TEXT', 'tokenCount': text}, {'modality': 'AUDIO', 'tokenCount': audio}]}, 'completed')
+
+    receipt(118_821 - 479, 479)
+    observations, (density, basis) = learned()
+    assert host._held_input == 118_821 and host.renewal_due() and not observations
+    assert basis == 'fresh_route_usage' and 1.2 < density < 1.25, (density, basis)
+    host._held_input, host._density_input = 0, 96_550  # the aggregate gets the same chance to teach
+    receipt(320_899, 0)
+    assert host._held_input == 0 and learned() == (observations, (density, basis))
+    receipt(106_500, 500)  # inside the window, acceptance is evidence
+    assert learned()[0] == 107_000
 
 
 def test_a_fresh_fit_at_the_admission_edge_keeps_its_reserve_and_is_not_renewed_again_until_it_grows(host_world, packages):
