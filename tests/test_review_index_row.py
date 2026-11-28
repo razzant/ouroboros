@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import review_history_view as view
+from ouroboros import review_resident_rows as resident
 
 TASK = "incident-task"
 WAVES, REVIEWERS, FINDINGS, ASKS = 8, 4, 3, 3
@@ -247,7 +248,7 @@ def test_updates_append_only_when_the_decisions_change_and_the_helper_names_only
         return indexes, identities["plan"]
 
     first, identity = update()
-    assert len(first) == 1 and view.obsolete_review_index_positions(messages) == ()
+    assert len(first) == 1 and resident.obsolete_review_index_positions(messages) == ()
     bodies = [m for m in messages if view.REVIEW_HISTORY_MESSAGE_KEY in m]
     assert bodies, "exact bodies travel as their own rows"
     # Receipts and addresses churn, decisions stand: nothing is appended (bodies already present are not repeated).
@@ -263,11 +264,11 @@ def test_updates_append_only_when_the_decisions_change_and_the_helper_names_only
     third, changed = update()
     assert len(third) == 1 and changed != identity
     positions = [i for i, m in enumerate(messages) if view.REVIEW_CONTEXT_INDEX_KEY in m]
-    assert view.obsolete_review_index_positions(messages) == (positions[0],)
-    assert view.obsolete_review_index_positions(messages[positions[-1]:]) == ()
+    assert resident.obsolete_review_index_positions(messages) == (positions[0],)
+    assert resident.obsolete_review_index_positions(messages[positions[-1]:]) == ()
     # Another family's copy is its own identity: a commit row never supersedes a plan row.
     messages.append(view._index_message({"decision_rows": []}, "commit", "/repo"))
-    assert view.obsolete_review_index_positions(messages) == (positions[0],)
+    assert resident.obsolete_review_index_positions(messages) == (positions[0],)
 
 
 def test_decision_refs_resolve_from_the_row_alone_when_no_inspection_was_pinned():
@@ -425,7 +426,7 @@ def test_a_folds_refresh_leaves_every_index_before_its_note_and_retires_or_repla
     current = before[-1]
     assert before[:-1] == [*messages, note] and view.REVIEW_CONTEXT_INDEX_KEY in current
     assert current[view.REVIEW_CONTEXT_INDEX_KEY] != stale[view.REVIEW_CONTEXT_INDEX_KEY]
-    assert view.obsolete_review_index_positions(before) == (messages.index(stale),)  # the stale copy is superseded
+    assert resident.obsolete_review_index_positions(before) == (messages.index(stale),)  # the stale copy is superseded
 
     after = [messages[0], note, *messages[1:]]  # the stale copy after the note: replaced in place
     replaced = view.refresh_compacted_review_context(ctx, deepcopy(after), floor=1)
@@ -440,14 +441,14 @@ def test_a_folds_refresh_leaves_every_index_before_its_note_and_retires_or_repla
     last_stale = [*rest, current, stale, note]
     appended = view.refresh_compacted_review_context(ctx, deepcopy(last_stale), floor=len(last_stale) - 1)
     assert appended == [*last_stale, current]
-    assert view.obsolete_review_index_positions(appended) == (len(rest), len(rest) + 1)  # the appended copy stays
+    assert resident.obsolete_review_index_positions(appended) == (len(rest), len(rest) + 1)  # the appended copy stays
     last_current = [*rest, stale, current, note]
     assert view.refresh_compacted_review_context(ctx, deepcopy(last_current), floor=len(last_current) - 1) == last_current
 
 
 def _full_display(current):
     """The display a reader from before the display writes: the producer's view of a displayed one, no display keys."""
-    return {key: value for key, value in view._expanded_view(current).items() if key not in ("record_subjects", "display")}
+    return {key: value for key, value in resident._expanded_view(current).items() if key not in ("record_subjects", "display")}
 
 
 def without_sources(rows):
@@ -592,16 +593,16 @@ def test_the_envelope_decides_how_a_row_is_read_and_only_the_integer_1_is_the_di
         shown = rewritten(full, meta={"family": "commit", "checkout": "/repo", "display": 1})
         assert view._review_index_identity(shown) == ("commit", "/repo") and view._resident_view(shown) != current
     displayed = view._index_message(view.split_review_history(history)["mandatory"], "commit", "/repo", task_id=TASK)
-    assert view.obsolete_review_index_positions([displayed, displayed]) == (0,)
+    assert resident.obsolete_review_index_positions([displayed, displayed]) == (0,)
     for tag in (True, 1.0, "1", 2):
         tagged = {**displayed, view.REVIEW_CONTEXT_INDEX_KEY: {**displayed[view.REVIEW_CONTEXT_INDEX_KEY], "display": tag}}
         assert view._review_index_identity(tagged) is None, tag
-        assert view.obsolete_review_index_positions([tagged, displayed]) == (), tag
+        assert resident.obsolete_review_index_positions([tagged, displayed]) == (), tag
     assert view._review_index_identity(full) == ("commit", "/repo")  # the full shape: no tag at all
     for tag in (True, 1.0):  # a tag beside a full row's repo_root is unknown too and displaces no genuine row
         tagged = {**full, view.REVIEW_CONTEXT_INDEX_KEY: {**full[view.REVIEW_CONTEXT_INDEX_KEY], "display": tag}}
         assert view._review_index_identity(tagged) is None, tag
-        assert view.obsolete_review_index_positions([full, tagged]) == (), tag
+        assert resident.obsolete_review_index_positions([full, tagged]) == (), tag
 
 
 def test_a_subject_leaves_its_rows_only_when_it_repeats():
@@ -736,7 +737,7 @@ def test_a_folds_refresh_ignores_only_another_familys_gap_on_an_old_full_row(tmp
         assert view._review_index_identity(old) == view._review_index_identity(current) == ("commit", "/repo")
         assert view._same_index(old, current) is same and len(old["content"]) > len(current["content"])
         before = [old if m is current else m for m in messages] + [note]
-        assert view.obsolete_review_index_positions([*before, current]) == (before.index(old),)
+        assert resident.obsolete_review_index_positions([*before, current]) == (before.index(old),)
         kept = view.refresh_compacted_review_context(ctx, deepcopy(before), floor=len(before) - 1)
         assert kept == (before if same else [*before, current])
         after = [messages[0], note, *(old if m is current else m for m in messages[1:])]
@@ -864,5 +865,5 @@ def test_a_reader_from_before_the_display_ignores_a_compact_row_and_binds_every_
     notes = [{"bound_decision": key, "remark": "r", "reason": "x"} for key in bound(changes)]
     resolved = view.resolve_observed_review_notes(notes, {"messages": [compact]})
     assert [note["bound_decision"] for note in resolved] == list(bound(changes).values())
-    assert view.obsolete_review_index_positions([older, compact]) == (0,)
-    assert view.obsolete_review_index_positions([compact, older]) == (0,)
+    assert resident.obsolete_review_index_positions([older, compact]) == (0,)
+    assert resident.obsolete_review_index_positions([compact, older]) == (0,)

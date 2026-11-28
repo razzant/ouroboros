@@ -1,0 +1,159 @@
+"""The resident ``[Current review decisions]`` rows in a transcript: their display, identity and standing.
+
+``review_history_view`` writes these rows from a projected review history (``review_index_view``, ``_index_message``);
+this leaf owns what a written row is. Repeated deliveries leave its display without changing what it says
+(``_display_view``): a review record's repeated subject once (``record_subjects``), and a review part's remark that
+is a field of its own reason named by ``remark_field``, the rows so named listed in the marker ``display``. A row so
+written names its root ``checkout`` in the display envelope (``display: 1``), not ``repo_root``, so a reader from
+before the display, which rebuilds bindings from the visible decisions, recognizes none; a row with nothing to leave
+out is written as that reader wrote it. The envelope alone decides how a row is read (``_resident_view``). Both
+shapes are one identity (family, root) (``_review_index_identity``), and every copy but the newest of an identity is
+superseded host state (``obsolete_review_index_positions``) that the host retires at its rewrite boundaries.
+Transcript identity only: nothing here reads producer state, so the renewal, the physical cut, the departure and the
+facts row read rows without the projection.
+"""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+from typing import Any, Mapping, Sequence
+
+REVIEW_CONTEXT_INDEX_KEY = "_review_context_index"
+_HEX = frozenset("0123456789abcdef")
+# A review part's remark is the first of these fields of its answer (``review_history.review_dispute_history``).
+_REMARK_FIELDS = ("items", "findings", "summary")
+# The view keys of the display; a producer view that already has one is shown whole.
+_DISPLAY_KEYS = ("display", "record_subjects")
+
+
+def _bytes(value: Any) -> bytes:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                      allow_nan=False).encode("utf-8")
+
+
+def _sha(value: Any) -> str:
+    return hashlib.sha256(_bytes(value)).hexdigest()
+
+
+def _hash(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and set(value) <= _HEX
+
+
+def _same_json(left: Any, right: Any) -> bool:
+    """Canonical JSON equality, as source bindings compare (``true`` is not ``1``); no canonical form equals nothing."""
+    try:
+        return _bytes(left) == _bytes(right)
+    except (TypeError, ValueError):
+        return False
+
+
+def _display_view(view: Mapping[str, Any]) -> dict:
+    """A view without repeated deliveries (BIBLE P1): the subject of a review record (a non-empty string id whose
+    two or more rows all carry one canonical subject) once in ``record_subjects``, and a review part's remark that is
+    canonically a field of its own ``reason`` named by ``remark_field``, the rows so named listed in the marker
+    ``display``. ``_expanded_view`` is its exact inverse for a row the writer put in the display envelope
+    (``_resident_view``), so nothing a decision says, its source binding or a saved note changes. A row with its own
+    ``remark_field``, another kind or any other shape stays whole; a view that already has a display key, or has
+    nothing to leave out, is returned whole."""
+    rows = view.get("decision_rows")
+    if any(key in view for key in _DISPLAY_KEYS) or not isinstance(rows, list):
+        return dict(view)
+    members: dict = {}
+    for row in rows:
+        rid = row.get("review_record_id") if isinstance(row, Mapping) else None
+        if isinstance(rid, str) and rid:
+            members.setdefault(rid, []).append(row)
+    subjects = {rid: group[0]["subject"] for rid, group in members.items() if len(group) > 1  # a repeat, or inline
+                and all("subject" in row and _same_json(row["subject"], group[0]["subject"]) for row in group)}
+    compact, aliased = [], []
+    for index, row in enumerate(rows):
+        if isinstance(row, Mapping):
+            rid, reason = row.get("review_record_id"), row.get("reason")
+            row = {key: value for key, value in row.items()
+                   if not (key == "subject" and isinstance(rid, str) and rid in subjects)}
+            if (row.get("decision_kind") == "review_part" and "remark" in row and "remark_field" not in row
+                    and isinstance(reason, Mapping)):
+                field = next((name for name in _REMARK_FIELDS if name in reason
+                              and _same_json(reason[name], row["remark"])), None)
+                if field is not None:
+                    del row["remark"]
+                    row["remark_field"] = field
+                    aliased.append(index)
+        compact.append(row)
+    if not subjects and not aliased:
+        return dict(view)
+    return {**view, "decision_rows": compact, **({"record_subjects": subjects} if subjects else {}),
+            "display": {"version": 1, "remark_rows": aliased}}
+
+
+def _expanded_view(current: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The view exactly as its producer wrote it: a display under the marker ``display`` (``_display_view``) is
+    restored, and only when displaying the restored view gives back the same canonical bytes; else it is verbatim."""
+    if not isinstance(current.get("display"), Mapping) or current["display"].get("version") != 1:
+        return current
+    view = {key: value for key, value in current.items() if key not in _DISPLAY_KEYS}
+    try:  # any shape the display did not write fails here or in the check below and is read verbatim
+        subjects = current.get("record_subjects") or {}
+        view["decision_rows"] = rows = [dict(row) if isinstance(row, Mapping) else row
+                                        for row in current["decision_rows"]]
+        for row in rows:
+            rid = row.get("review_record_id") if isinstance(row, dict) else None
+            if isinstance(rid, str) and rid in subjects and "subject" not in row:
+                row["subject"] = copy.deepcopy(subjects[rid])
+        for index in current["display"]["remark_rows"]:
+            rows[index]["remark"] = copy.deepcopy(rows[index]["reason"][rows[index].pop("remark_field")])
+    except (KeyError, IndexError, TypeError, AttributeError):
+        return current
+    return view if _same_json(_display_view(view), current) else current
+
+
+def _compact_envelope(meta: Any) -> bool:
+    """The writer put this row in the display envelope: its meta ``display`` is exactly the integer 1."""
+    return isinstance(meta, Mapping) and type(meta.get("display")) is int and meta["display"] == 1
+
+
+def _resident_view(row: Mapping[str, Any]) -> Mapping[str, Any]:
+    """A resident row's view as its producer wrote it. The envelope decides: a row in the display envelope is
+    expanded (``_expanded_view``); any other row is read verbatim, whatever its content looks like."""
+    current = json.loads(row["content"].partition("\n")[2])["current"]
+    return _expanded_view(current) if _compact_envelope(row.get(REVIEW_CONTEXT_INDEX_KEY)) else current
+
+
+def _review_index_identity(row: dict) -> tuple[str, str] | None:
+    """``(family, root)`` of a valid resident row, in either shape: the ``repo_root`` a row without the display
+    names, or the ``checkout`` of a row in the display envelope (``_compact_envelope``), so the two shapes supersede
+    each other; any other tag is an unknown row, never retired."""
+    meta, text = row.get(REVIEW_CONTEXT_INDEX_KEY), row.get("content")
+    if (not isinstance(meta, dict) or meta.get("family") not in {"plan", "commit"} or not _hash(meta.get("sha256"))
+            or not isinstance(text, str)
+            or meta.get("visible_sha256") != hashlib.sha256(text.encode("utf-8")).hexdigest()):
+        return None
+    if _compact_envelope(meta):
+        root = meta.get("checkout")
+    elif "display" not in meta:
+        root = meta.get("repo_root")
+    else:  # an envelope tag no writer emits: an unknown row, never retired
+        return None
+    return (meta["family"], root) if isinstance(root, str) else None
+
+
+def obsolete_review_index_positions(messages: Sequence[dict]) -> tuple[int, ...]:
+    """The superseded copies of the resident review row: every valid copy of one
+    (family, root) identity (``_review_index_identity``) except the newest in ``messages``, as sorted positions.
+
+    The newest copy is never named; a row whose visible text no longer matches its
+    binding is unknown and stays whole. Superseded copies are typed host state: the
+    host retires them at its rewrite boundaries (an applied fold, a recovery pass
+    after a provider refusal, a renewal) after retaining the exact transcript
+    checkpoint; ``refresh_compacted_review_context`` does the same at an applied
+    authored fold. Transcript identity only, never a read of producer state.
+    """
+    latest, obsolete = {}, []
+    for index, row in enumerate(messages):
+        identity = _review_index_identity(row)
+        if identity is not None:
+            if identity in latest:
+                obsolete.append(latest[identity])
+            latest[identity] = index
+    return tuple(sorted(obsolete))

@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import review_history_view as view
+from ouroboros import review_resident_rows as resident
 from ouroboros.artifacts import read_actor_source_bytes, task_artifact_dir_path
 from ouroboros.context_compaction import context_units, unit_kind
 from ouroboros.loop_round_limits import _run_authored_context_view
@@ -318,8 +319,8 @@ def test_obsolete_index_helper_keeps_latest_and_unknown_rows():
     other = view._index_message({"value": 3}, "commit", "/another/repo")
     invalid = deepcopy(current)
     invalid["content"] += "not the bound index"
-    assert view.obsolete_review_index_positions([first, other, current, invalid]) == (0,)
-    assert view.obsolete_review_index_positions([current, invalid]) == ()
+    assert resident.obsolete_review_index_positions([first, other, current, invalid]) == (0,)
+    assert resident.obsolete_review_index_positions([current, invalid]) == ()
 
 
 def test_an_old_settled_fail_outside_the_selected_group_survives_another_history_group(staged_body, tmp_path, monkeypatch):

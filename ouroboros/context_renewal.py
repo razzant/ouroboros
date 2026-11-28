@@ -143,7 +143,7 @@ def renewal_seed(messages: Sequence[Dict[str, Any]], *, usable_input: Any = None
     from ouroboros.llm_messages import DISPLAY_KEY, shown_content
     from ouroboros.loop_messages import _visible_round_text
     from ouroboros.main_context_authority import PREDECESSOR_NOTES_NAME
-    from ouroboros.review_history_view import REVIEW_CONTEXT_INDEX_KEY, obsolete_review_index_positions
+    from ouroboros.review_resident_rows import REVIEW_CONTEXT_INDEX_KEY, obsolete_review_index_positions
     from ouroboros.context_source_view import chosen_read_rows
     from ouroboros.context_view_facts import CONTEXT_FACTS_NAME
     from ouroboros.send_clock import CLOCK_ROW_NAME
@@ -371,8 +371,8 @@ def _cut_units(messages, *, usable_input=None, density=1.0):
     from ouroboros.main_context_authority import LATE_ANSWER_NOTES_NAME, PREDECESSOR_NOTES_NAME
     from ouroboros.mark_anchors import MARK_CHANGES_KIND
     from ouroboros.openai_responses_custody import responses_tool_unit_active
-    from ouroboros.review_history_view import (REVIEW_CONTEXT_INDEX_KEY, REVIEW_HISTORY_MESSAGE_KEY,
-                                               obsolete_review_index_positions)
+    from ouroboros.review_history_view import REVIEW_HISTORY_MESSAGE_KEY
+    from ouroboros.review_resident_rows import REVIEW_CONTEXT_INDEX_KEY, obsolete_review_index_positions
     first = next((i for i, row in enumerate(messages) if row.get('role') == 'user'), -1)
     newest = max((i for i, row in enumerate(messages) if i > first
                   and row.get(HOST_CONTEXT_KIND_KEY) == OWNER_WORDS_KIND), default=None)

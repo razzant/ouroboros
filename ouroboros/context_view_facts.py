@@ -75,7 +75,8 @@ def _producer_kind(messages, index, first_user):
     no binding vouches for is an ordinary delivered row."""
     from ouroboros.context_budget import OWNER_ROW_KINDS, OWNER_WORDS_KIND, host_row_intact
     from ouroboros.context_compaction import _capsule_metadata, _review_source_ref
-    from ouroboros.review_history_view import REVIEW_HISTORY_MESSAGE_KEY, _review_index_identity
+    from ouroboros.review_history_view import REVIEW_HISTORY_MESSAGE_KEY
+    from ouroboros.review_resident_rows import _review_index_identity
 
     row = messages[index]
     if _review_index_identity(row) is not None:

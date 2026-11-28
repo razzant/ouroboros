@@ -768,8 +768,8 @@ def render_review_history(history: Any, *, drive_root: Any, repo_root: Any, task
     history the seat was sent. This task's earlier rounds on every checkout reach the next wave as
     recorded (``repo_root`` is the brief's own subject, not a filter); an unreadable source is a gap in the
     index, never an empty history. The index carries each repeated delivery once, as the author's resident rows
-    do (``review_history_view._display_view``; the host's ``display`` marker is left out). Not a verdict gate."""
-    from ouroboros.review_history_view import _display_view
+    do (``review_resident_rows._display_view``; the host's ``display`` marker is left out). Not a verdict gate."""
+    from ouroboros.review_resident_rows import _display_view
 
     dispute = review_dispute_history(history, drive_root=drive_root, repo_root=None, task_id=task_id)
     comparison = dispute.get("comparison")

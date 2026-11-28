@@ -53,7 +53,7 @@ def _obsolete_host_rows(messages: Sequence[Mapping[str, Any]]) -> set[int]:
     from ouroboros.loop_messages import CONTEXT_FACTS_NAME
     from ouroboros.mark_anchors import superseded_change_rows
     from ouroboros.peer_roster import ROSTER_SNAPSHOT_NAME, ROSTER_UPDATE_NAME
-    from ouroboros.review_history_view import obsolete_review_index_positions
+    from ouroboros.review_resident_rows import obsolete_review_index_positions
     from ouroboros.send_clock import CLOCK_ROW_NAME
     from ouroboros.skill_context_snapshot import obsolete_snapshot_positions
 
