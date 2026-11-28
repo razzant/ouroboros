@@ -162,9 +162,20 @@ def test_old_custody_upsert_invalidates_columns_in_its_own_transaction(tmp_path)
             "new", 1, seq + 1)
 
 
-def test_workspace_lookup_keeps_legacy_users_during_backfill(tmp_path):
-    from ouroboros.delegate_workspace_hold import workspace_holds, workspace_lock
+def _workspace_holds(root, project_id, folder):
+    """A release's reading of its folder's uses (``remove_custody_registration``): local reads under the route's
+    lock, the word on each folder after it (equal to the root here: no engine is asked), the verdict under it."""
+    from ouroboros.delegate_workspace_hold import ask_folders, folder_uses, judged, workspace_lock
 
+    with workspace_lock(root, {}):
+        uses = folder_uses(root, project_id, folder, {}, live_task_ids=set())
+    answers = {}
+    ask_folders(None, project_id, folder, {}, uses, answers, exhaustive=True)
+    with workspace_lock(root, {}):
+        return judged(root, uses, answers, live_task_ids=set())
+
+
+def test_workspace_lookup_keeps_legacy_users_during_backfill(tmp_path):
     folder = str(tmp_path / "q")
     run = {"run_id": "ended", "project_id": "p", "task_id": "legacy", "settled": True, "source": "review_substrate"}
     with store.open_store(tmp_path, write=True) as txn:
@@ -180,8 +191,7 @@ def test_workspace_lookup_keeps_legacy_users_during_backfill(tmp_path):
             assert hot.run_hot_facts(tmp_path)["state"] == "done"
             with store.open_store(tmp_path, write=False) as txn:
                 assert txn.conn.execute("SELECT registration_workspace FROM custody_runs").fetchone()[0] == folder
-        with workspace_lock(tmp_path, {}):
-            assert workspace_holds(tmp_path, None, "q", folder, {}, live_task_ids=set()) == (False, {"legacy"})
+        assert _workspace_holds(tmp_path, "q", folder) == (False, {"legacy"})
 
 
 def _drop_workspace_projection(txn):
@@ -196,7 +206,6 @@ def test_workspace_lookup_reads_a_store_the_boot_has_not_upgraded(tmp_path, monk
     """A drive still at ``schema_version < WORKSPACE_VERSION`` (boot upgrades the root in place; a child waits
     for its first writer) has no ``registration_workspace`` column or partial index: the passive lookup reads its
     rows without DDL and still holds the registration — never a StoreError from the index it cannot name."""
-    from ouroboros.delegate_workspace_hold import workspace_holds, workspace_lock
     from ouroboros.store_import import upgrade_current_schema
 
     folder = str(tmp_path / "q")
@@ -228,8 +237,7 @@ def test_workspace_lookup_reads_a_store_the_boot_has_not_upgraded(tmp_path, monk
     with store.open_store(tmp_path, write=False) as txn:
         assert txn.meta("schema_version") == version
         assert "registration_workspace" not in [each[1] for each in txn.conn.execute("PRAGMA table_info(custody_runs)")]
-    with workspace_lock(tmp_path, {}):
-        assert workspace_holds(tmp_path, None, "releasing", folder, {}, live_task_ids=set()) == (False, {"legacy"})
+    assert _workspace_holds(tmp_path, "releasing", folder) == (False, {"legacy"})
     with store.open_store(tmp_path, write=False) as txn:
         assert txn.meta("schema_version") == version, "the passive read ran no schema upgrade"
         assert "registration_workspace" not in {record["name"] for record in txn.conn.execute("PRAGMA table_info(custody_runs)")}
@@ -240,8 +248,7 @@ def test_workspace_lookup_reads_a_store_the_boot_has_not_upgraded(tmp_path, monk
         assert txn.meta("schema_version") == store.SCHEMA_VERSION >= hot.WORKSPACE_VERSION > version
         assert txn.row("legacy", "has_payload_offer") == 1 and txn.body_text("legacy") == stored_task
         assert txn.conn.execute("SELECT registration_workspace FROM custody_runs WHERE run_id='old'").fetchone()[0] is None
-    with workspace_lock(tmp_path, {}):
-        assert workspace_holds(tmp_path, None, "releasing", folder, {}, live_task_ids=set()) == (False, {"legacy"})
+    assert _workspace_holds(tmp_path, "releasing", folder) == (False, {"legacy"})
 
 
 def _schema_five(root, monkeypatch):
@@ -268,8 +275,8 @@ def test_schema_gate_is_atomic_and_never_decodes_old_bodies(tmp_path, monkeypatc
     assert list(custody.health_runs(tmp_path)) == ["old-run"]
     upgrade = hot.upgrade
 
-    def fail_after_ddl(txn):
-        upgrade(txn)
+    def fail_after_ddl(txn, held, target):
+        upgrade(txn, held, target)
         raise RuntimeError("injected schema publication failure")
 
     with monkeypatch.context() as patch:

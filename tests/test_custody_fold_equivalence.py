@@ -59,6 +59,10 @@ def _chain():
     add(custody.START_REQUESTED, invocation_id="inv-link", task_id="t6", root_task_id="t6",
         registration_links=[current.owed_key("project", {}), current.owed_key("bound", origin)])
     add(custody.STARTED, run_id="link-run", invocation_id="inv-link", task_id="t6", root_task_id="t6")
+    # A release's match: one row per run under each live duty; "project" closes below and takes its row along.
+    add(current.USE_MATCHED, project_id="bound", daemon_store_id="store", matched_runs=["link-run"])
+    add(current.USE_MATCHED, project_id="project", matched_runs=["link-run"])
+    add(current.USE_MATCHED, project_id="never-owed", matched_runs=["link-run"])  # no live duty: nothing kept
     add(current.REMOVAL_EVENT, project_id="project", daemon_store_id="elsewhere", removal_lane="historical")
     add(custody.PROJECT_RETIRED, run_id="d", project_id="project", removal_lane="", removal_outcome="removed")
     add(custody.PROJECT_RETIRED, project_id="project", removal_lane="")  # distinct event, already closed
@@ -129,8 +133,9 @@ def test_required_chain_matches_at_every_prefix_and_at_import(tmp_path):
     assert set(live["refused"]) == {"inv-b"}
     [duty] = live["registrations"].values()
     bound_key = current.owed_key("bound", {"daemon_store_id": "store"})
-    assert live["registration_uses"] == {f"{bound_key}\ninv-link": {"invocation_id": "inv-link"}}, (
-        "one row per linked START, never a rewritten list; the closed duty's row went with it")
+    assert live["registration_uses"] == {f"{bound_key}\ninv-link": {"invocation_id": "inv-link"},
+                                         f"{bound_key}\nrun:link-run": {"run_id": "link-run", "same": True}}, (
+        "one row per linked START and per matched run, never a rewritten list; the closed duty's rows went with it")
     origin = live["runs"]["bound-run"][0]["project_resolution"]
     assert all(duty[key] == value for key, value in origin.items())
     assert (duty["project_id"], duty["registration_store_id"], duty["registration_root"]) == (

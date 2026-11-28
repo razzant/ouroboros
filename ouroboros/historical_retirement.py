@@ -23,12 +23,12 @@ requests and retirement duty. Minted folder and registration creation are separa
 is not ownership. Only original, unreleased ownership in the same store can authorize release, and only at the exact
 root and store its creator's receipt names (never the list's current name or a local respelling; no receipt keeps
 the registration). A waiting task defers it.
-With the tasks’ Keep gates held, an addressed read confirms the binding before the walk records intent (``shared``:
-the conditional bound release, with its project, store and root) and requests bound release. Only a matching
-receipt can prove release or absence. An unanswered request stays the walk's open intent (its cursor and
-``done_at`` wait) until a bound read finds it absent, its binding dead (a confirmed 409), or a repeat of the same
-release, after the same checks and from the saved address, is answered (``remove_registration``). A served base
-that is not the one that took the request, or an operation the engine does not offer now, answers nothing: the
+An addressed read, outside the route's workspace lock, confirms the binding; with the tasks’ Keep gates held the walk
+records intent (``shared``: the conditional bound release, with its project, store and root) and requests bound
+release. Only a matching receipt can prove release or absence. An unanswered request stays the walk's open intent (its
+cursor and ``done_at`` wait) until a bound read finds it absent, its binding dead (a confirmed 409), or a repeat of
+the same release, after the same checks and from the saved address, is answered (``send_release``). A served
+base that is not the one that took the request, or an operation the engine does not offer now, answers nothing: the
 intent waits for their return. An older walk's intent has no ``shared``: its id-only DELETE is only read (absence
 or a dead binding settle it as above), never sent again, and a registration still there ends as held. The final
 list read counts removed ids still listed. All changes concern engine registrations and preserve artifacts.
@@ -353,13 +353,14 @@ def _intend(run: Any, record: Dict[str, Any], pending: Dict[str, Any]) -> None:
     record["pending"] = pending
 
 
-def _release(root: Any, engine: Any, project_id: str, facts: dict, registration_root: str, *,
-             repeat: bool = False) -> Tuple[str, Any]:
-    from ouroboros.delegate_registration_policy import REMOVAL_CONFLICTS, remove_registration
+def _mapped(step: Any, *, repeat: bool = False) -> Any:
+    """One step of the walk's bound release (``mark_release`` under the workspace lock, ``send_release`` after it),
+    its refusals read as the walk's outcomes."""
+    from ouroboros.delegate_registration_policy import REMOVAL_CONFLICTS
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
     try:
-        return remove_registration(root, engine, project_id, facts, registration_root=registration_root, lane="historical")
+        return step()
     except ClaudexorUnavailable as exc:
         if exc.status_code == 409 and exc.code in REMOVAL_CONFLICTS:
             return "kept", exc.code
@@ -419,88 +420,188 @@ def _retire(run: Any, record: Dict[str, Any], engine: Any, facts: dict, project:
     return ("unknown", outcome[1]) if _repeats(record, project, facts, lane) else outcome
 
 
+_UNREAD = object()  # ``_decide``: the binding's addressed read has not been made yet
+
+
+def _sources(rows: List[Any]) -> Dict[str, Any]:
+    """What ``_recorded_roots`` reads of each run, compared between that read and each later hold."""
+    return {row.run_id: (row.invocation_id, row.project_id, row.daemon_store_id, row.engine_ref,
+                         row.registration_outcome, row.request_event, row.project_resolution) for row in rows}
+
+
 def _attempt(run: Any, record: Dict[str, Any], engine: Any, facts: dict, project: Dict[str, Any],
              rows: List[Any]) -> Tuple[str, Any]:
-    """Prove eligibility under the project's retirement lock, and hold each task's Keep gate across the intent and
-    the engine's removal (no wait: a busy gate sends nothing). The walk's own unanswered release goes again only
-    through these same proofs; a read finding it absent is gone after an unknown request."""
+    """Hold the project retirement lock throughout; read recorded roots without the route's workspace lock
+    because an older invocation or request body may be cold. Recheck runs and sources on each workspace hold,
+    as in ``remove_custody_registration``. Read the addressed binding and compare uses outside that lock;
+    remember matching runs at once (``HistoricalWindow.remember``). Under the final workspace hold, ``_decide``
+    takes the tasks' Keep gates without waiting (a busy gate sends nothing), writes intent and marks the release.
+    Send after that hold ends, with the retirement lock and Keep gates still held."""
+    from ouroboros import store
     from ouroboros.delegate_custody_current import registration_snapshot, removal_status
-    from ouroboros.delegate_custody_usage import project_preparing, project_retirement_lock
-    from ouroboros.delegate_registration_policy import ANSWERED_BY_OWN_STORE, PROJECT_HAS_THREADS, engine_facts, removal_answered
-    from ouroboros.delegate_workspace_hold import workspace_holds, workspace_lock
+    from ouroboros.delegate_custody_usage import LockRefused, project_preparing, project_retirement_lock
+    from ouroboros.delegate_registration_policy import PROJECT_HAS_THREADS, engine_facts, send_release
+    from ouroboros.delegate_workspace_hold import (
+        ROUNDS, Bodies, HistoricalWindow, ask_folders, folder_uses, judged, unasked, workspace_lock,
+    )
     from ouroboros.execution_domain import may_share_registration
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
     from ouroboros.gateways.claudexor_maintenance import bound_registration_supported
-    from ouroboros.owner_keep import OWNER_KEEP, gate
 
     project_id = str(project["id"])
     store_id = facts.get("daemon_store_id", "")
     rows = [row for row in rows if may_share_registration(row, facts)]
     if not rows or not store_id or any(row.daemon_store_id != store_id for row in rows):
         return "held", "store_unproven"
+    answers: Dict[Any, bool] = {}
+    classifications: Dict[Any, str] = {}
+    window, bodies, durable = HistoricalWindow(project_id), Bodies(), set()
+    binding: Any = _UNREAD
+    offered = False  # whether the engine offers the bound operations, read with the binding outside the lock
     try:
-        with project_retirement_lock(run.root, project_id, engine=engine), workspace_lock(run.root, facts):
-            if engine_facts(engine) != facts:
-                return "held", "store_changed"
-            try:
-                named, pending, owed = registration_snapshot(run.root, project_id, facts)
-                now = [row for row in named.values() if may_share_registration(row, facts)]
-                recorded = _recorded_roots(run.root, now, store_id)
-                address = _creator_root(recorded)  # exact: never the list's current name or a local respelling
-                workspace_live, workspace_tasks = workspace_holds(run.root, engine, project_id, address, facts,
-                                                                  live_task_ids=run.census())
-                pending_use = (project_preparing(run.root, project_id, facts)
-                               or any(may_share_registration(row, facts) for row in pending)
-                               or workspace_live)
-            except Exception:
-                return "held", "custody_unreadable"
-            if {row.run_id for row in now} != {row.run_id for row in rows}:
-                return "held", "custody_changed"
-            lane, _ = removal_status(run.root, project_id, facts)
-            if lane == "custody_kept":  # the engine's remembered refusal: kept for its threads, not unanswered
-                return "kept", PROJECT_HAS_THREADS
-            repeat = lane in _WALK_LANES
-            if lane and not repeat:
-                return "held", "engine_unanswered"
-            tasks = sorted(workspace_tasks.union(_tasks(now)))
-            linked = sorted(set(tasks) & set(record["waiting"]))
-            if linked:
-                return "deferred", linked
-            why = _hold(run, project, address, recorded, now, engine, store_id, tasks, pending=pending_use, owed=owed)
-            if why:
-                return "held", why
-            with contextlib.ExitStack() as gates:
-                for task in tasks:
-                    why = gates.enter_context(gate(run.root, task, timeout_sec=0))
-                    if why:
-                        return ("held", why) if why == OWNER_KEEP else ("busy", why)
-                if engine_facts(engine) != facts:
-                    return "held", "store_changed"
-                try:
-                    if not bound_registration_supported(engine):
-                        return "held", "registration_unproven"
-                    binding = engine.bound_registration(project_id, store_id, address)
-                except ClaudexorUnavailable as exc:
-                    if repeat and exc.status_code == 409 and exc.code in ANSWERED_BY_OWN_STORE:
-                        removal_answered(run.root, project_id, facts, address, "")  # its own store's answer
-                    if repeat and exc.status_code == 409 and exc.code == "store_mismatch":
-                        return "unknown", "store_changed"  # another base answers nothing: the intent waits
-                    return "held", exc.code
-                if binding["state"] == "absent":  # invalidate earlier admissions that saw this id
-                    removal_answered(run.root, project_id, facts, address, "")
-                    return ("gone_after_unknown" if repeat else "absent"), binding
-                if repeat and not _repeats(record, {"id": project_id, "root": address}, facts, lane):
-                    return "held", "engine_unanswered"  # an older release, or one no saved intent proves: only read
-                _intend(run, record, {"project_id": project_id, "root": address, "store_id": store_id,
-                                      **({"engine_ref": facts["engine_ref"]} if "engine_ref" in facts else {}),
-                                      "shared": True})
-                outcome = _release(run.root, engine, project_id, facts, binding["root"], repeat=repeat)
-                if outcome[0] in ("removed", "absent", "gone_after_unknown"):
-                    _intend(run, record, {**record["pending"], "outcome": list(outcome)})
-                    _finish_removal(run, project_id, facts, binding["root"])
-                return outcome
+        with project_retirement_lock(run.root, project_id, engine=engine), \
+                contextlib.ExitStack() as gates:  # the gates outlive the last hold, until the release's answer
+            recorded = _recorded_roots(run.root, rows, store_id)
+            address = _creator_root(recorded)  # exact: never the list's current name or a local respelling
+            for round_ in range(ROUNDS + 1):
+                with workspace_lock(run.root, facts), store.acquisition_budget(0):
+                    if engine_facts(engine) != facts:
+                        return "held", "store_changed"
+                    try:
+                        named, pending, owed = registration_snapshot(run.root, project_id, facts)
+                        now = [row for row in named.values() if may_share_registration(row, facts)]
+                        preparing = (project_preparing(run.root, project_id, facts)
+                                     or any(may_share_registration(row, facts) for row in pending))
+                    except store.StoreError:
+                        return "workspace_wait", "custody_unreadable"
+                    except Exception:
+                        return "held", "custody_unreadable"
+                    if _sources(now) != _sources(rows):  # a run started, or its read sources changed
+                        return "held", "custody_changed"
+                    lane, _ = removal_status(run.root, project_id, facts)
+                    if lane == "custody_kept":  # the engine's remembered refusal: kept for its threads, not unanswered
+                        return "kept", PROJECT_HAS_THREADS
+                    if lane and lane not in _WALK_LANES:
+                        return "held", "engine_unanswered"
+                    try:
+                        uses = folder_uses(run.root, project_id, address, facts, live_task_ids=run.census(),
+                                           window=window, bodies=bodies, durable=durable)
+                        ready = not bodies.cold and (uses is None or not unasked(uses, answers))
+                        if ready:
+                            window.confirm(uses or (), classifications)
+                    except Exception:  # an unread observation cannot forget the run that may hold this binding
+                        return "workspace_wait", "custody_unreadable"
+                    if ready:
+                        live, tasks = (True, set()) if uses is None else judged(
+                            run.root, uses, answers, live_task_ids=run.census(), historical=True)
+                        decided = _decide(run, record, engine, facts, project, now, recorded, owed, gates,
+                                          preparing or live, tasks, binding, lane, offered, window)
+                        if isinstance(decided, tuple):
+                            kind, reason = decided
+                            if kind == "held" and ((reason == "owner_keep" and tasks) or (reason == "run_unsettled" and live)):
+                                return "workspace_wait", reason
+                            if kind == "workspace_wait" and reason in ("workspace_order_unproven", "workspace_observations_pending"):
+                                try:
+                                    return decided if window.advance(run.root) else ("workspace_wait", "workspace_unconfirmed")
+                                except store.StoreError:
+                                    return "workspace_wait", "custody_unreadable"
+                            return decided
+                        if decided is not _UNREAD:
+                            break
+                    elif round_ == ROUNDS:  # uses keep arriving: busy, the project's answer owed to the next pass
+                        return "workspace_wait", "run_unsettled"
+                if bodies.cold:  # an older use's request body, read off the route lock; its uses are read again
+                    bodies.read(run.root)
+                    continue
+                if binding is _UNREAD:  # the binding's one addressed read
+                    try:
+                        offered = bound_registration_supported(engine)
+                        binding = engine.bound_registration(project_id, store_id, address) if offered else None
+                    except ClaudexorUnavailable as exc:
+                        binding = exc
+                if uses is not None:
+                    ask_folders(engine, project_id, address, facts, uses, answers, exhaustive=True,
+                                classifications=classifications)
+                    window.remember(run.root, classifications, durable)  # before another round or a wait
+            else:
+                return "workspace_wait", "run_unsettled"
+            repeat, folder = lane in _WALK_LANES, decided["root"]
+            outcome = _mapped(lambda: send_release(run.root, engine, project_id, facts, registration_root=folder,
+                                                    lane="historical", pending=decided["pending"]), repeat=repeat)
+            if outcome[0] in ("removed", "absent", "gone_after_unknown"):
+                _intend(run, record, {**record["pending"], "outcome": list(outcome)})
+                _finish_removal(run, project_id, facts, folder)
+            return outcome
+    except store.StoreError:
+        if (record.get("pending") or {}).get("project_id") == project_id:
+            return "unknown", "custody_unreadable"  # saved intent, possible effect: reconcile first
+        return "workspace_wait", "custody_unreadable"
     except TimeoutError:
         return "busy", "project_lock"
+    except LockRefused:  # a lock the system refused: nothing was sent, and never a busy one
+        return "held", "project_lock_refused"
+
+
+def _decide(run: Any, record: Dict[str, Any], engine: Any, facts: dict, project: Dict[str, Any], now: List[Any],
+            recorded: Any, owed: Any, gates: Any, pending_use: bool, workspace_tasks: set, binding: Any,
+            lane: str, offered: bool, window: Any) -> Any:
+    """Under the last hold of the workspace lock: the walk's decision, its Keep gates (entered on ``gates``), its
+    intent and its marks. An outcome ends the attempt; ``_UNREAD``: the binding must be read first (nothing taken);
+    else ``{"root", "pending"}``: the marked release to send once the hold ended."""
+    from ouroboros.delegate_registration_policy import (
+        ANSWERED_BY_OWN_STORE,
+        engine_facts,
+        mark_release,
+        removal_answered,
+    )
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.owner_keep import OWNER_KEEP, gate
+
+    project_id, store_id = str(project["id"]), facts.get("daemon_store_id", "")
+    address, repeat = _creator_root(recorded), lane in _WALK_LANES
+    tasks = sorted(workspace_tasks.union(_tasks(now)))
+    linked = sorted(set(tasks) & set(record["waiting"]))
+    if linked:
+        return "deferred", linked
+    why = _hold(run, project, address, recorded, now, engine, store_id, tasks, pending=pending_use, owed=owed)
+    if why:
+        return "held", why
+    if binding is _UNREAD:
+        return _UNREAD
+    if engine_facts(engine) != facts:
+        return "held", "store_changed"
+    if binding is None:
+        return "held", "registration_unproven"
+    if isinstance(binding, ClaudexorUnavailable):
+        if repeat and binding.status_code == 409 and binding.code in ANSWERED_BY_OWN_STORE:
+            removal_answered(run.root, project_id, facts, address, "")  # its own store's answer
+        if repeat and binding.status_code == 409 and binding.code == "store_mismatch":
+            return "unknown", "store_changed"  # another base answers nothing: the intent waits
+        return "held", binding.code
+    if binding["state"] == "absent":  # invalidate earlier admissions that saw this id
+        removal_answered(run.root, project_id, facts, address, "")
+        return ("gone_after_unknown" if repeat else "absent"), binding
+    if repeat and not _repeats(record, {"id": project_id, "root": address}, facts, lane):
+        return "held", "engine_unanswered"  # an older release, or one no saved intent proves: only read
+    if window.unconfirmed:
+        return "workspace_wait", "workspace_unconfirmed"
+    if window.order_gap:
+        return "workspace_wait", "workspace_order_unproven"
+    if window.more:
+        return "workspace_wait", "workspace_observations_pending"
+    for task in tasks:
+        why = gates.enter_context(gate(run.root, task, timeout_sec=0))
+        if why:
+            return ("held", why) if why == OWNER_KEEP else ("busy", why)
+    _intend(run, record, {"project_id": project_id, "root": address, "store_id": store_id,
+                          **({"engine_ref": facts["engine_ref"]} if "engine_ref" in facts else {}), "shared": True})
+    marked = _mapped(lambda: mark_release(run.root, engine, project_id, facts, registration_root=binding["root"],
+                                           lane="historical", offered=offered), repeat=repeat)
+    if isinstance(marked[0], str):  # refused before anything left: the walk's outcome
+        return marked
+    if marked[0] is not None:  # nothing to send (an engine that cannot bind the release)
+        return marked[0]
+    return {"root": binding["root"], "pending": marked[1]}
 
 
 def _apply(run: Any, record: Dict[str, Any], project: Dict[str, Any], outcome: Tuple[str, Any], *,
@@ -512,12 +613,26 @@ def _apply(run: Any, record: Dict[str, Any], project: Dict[str, Any], outcome: T
     if kind == "unknown":  # the intent stays until a definite answer: a readback, or the same release repeated
         run.hold("historical_release_unanswered")
         return False
+    if kind == "workspace_wait":
+        run.hold(detail)
+        # No session wait to intersect; revisit directly next pass, without restarting the rest of the list.
+        record.setdefault("deferred", {})[project_id] = []
+        record.setdefault("deferred_roots", {})[project_id] = str(project.get("root") or "")
+        record.setdefault("workspace_waits", {})[project_id] = detail
+        if main:
+            record["project_cursor"] = project_id
+        return True
     if kind == "busy":
+        if project_id in (record.get("deferred") or {}):
+            run.hold(detail)  # an open comparison is not discharged by the local lock budget
+            return False
         attempts = (int(retry.get("attempts") or 0) if retry.get("project_id") == project_id else 0) + 1
         record["retry"] = {"project_id": project_id, "attempts": attempts}
         if attempts < _BUSY_LIMIT:
             return False  # nothing was sent
         kind, detail = "held", "busy"
+    prior, record = record, dict(record)
+    observed = None
     if retry.get("project_id") == project_id:
         record.pop("retry", None)
     intent = record.get("pending", {})
@@ -526,26 +641,44 @@ def _apply(run: Any, record: Dict[str, Any], project: Dict[str, Any], outcome: T
         intent = {key: value for key, value in intent.items() if key not in ("outcome", "shared")}
     else:
         intent = {}
-    deferred = record.setdefault("deferred", {})
+    deferred = record["deferred"] = dict(record.get("deferred") or {})
+    roots = record["deferred_roots"] = dict(record.get("deferred_roots") or {})
+    waits = record["workspace_waits"] = dict(record.get("workspace_waits") or {})
+    waits.pop(project_id, None)
     if kind == "deferred":
         deferred[project_id] = detail
+        roots[project_id] = str(project.get("root") or "")
     else:
         deferred.pop(project_id, None)
-        counts = record["registrations"]
+        roots.pop(project_id, None)
+        counts = record["registrations"] = dict(record["registrations"])
         counts["candidates"] = int(counts.get("candidates") or 0) + 1
         if kind in ("removed", "absent", "gone_after_unknown"):
             counts[kind] = int(counts.get(kind) or 0) + 1
             if kind == "removed":
-                record.setdefault("removed_ids", []).append(project_id)
+                record["removed_ids"] = [*(record.get("removed_ids") or []), project_id]
         else:
-            bucket = counts.setdefault("kept" if kind == "kept" else "held", {})
+            name = "kept" if kind == "kept" else "held"
+            bucket = counts[name] = dict(counts.get(name) or {})
             bucket[detail] = int(bucket.get(detail) or 0) + 1
-        run.report["observed"].append({"historical_registration": {
+        observed = {"historical_registration": {
             "project_id": project_id, "root": str(project.get("root") or ""), "outcome": kind,
             **({"intent": intent} if intent else {}),
-            **({"receipt": detail} if isinstance(detail, dict) else {"code": detail} if detail else {})}})
+            **({"receipt": detail} if isinstance(detail, dict) else {"code": detail} if detail else {})}}
     if main:
         record["project_cursor"] = project_id
+    if kind != "deferred":
+        from ouroboros import maintenance_jobs, store
+        from ouroboros.delegate_workspace_hold import close_window_in
+        from ouroboros.maintenance_retirement import JOB
+
+        with store.open_store(run.root, write=True) as txn:
+            if close_window_in(txn, project_id):
+                maintenance_jobs.record_in(txn, JOB, **{WALK: record})
+    prior.clear()
+    prior.update(record)
+    if observed:
+        run.report["observed"].append(observed)
     return True
 
 
@@ -624,9 +757,8 @@ def _reconcile_saved(run: Any, record: Dict[str, Any], project_id: str) -> bool:
     """The saved release is rechecked alone, before any pass-wide read: its own project's rows answer for it,
     so an original store that stays away costs one addressed question a pass — not every custody row and the
     whole inventory. A conditional intent carries its whole address (``_conditional``); an older id-only one
-    is read through the full pass, as before. False ends the pass with the intent still open; True lets the
-    pass below run — whose ``_reconcile`` then has nothing left, and the cursor's discovery resumes with the
-    answer."""
+    is read through the full pass, as before. A hold may defer the project without settling its saved intent;
+    only after that intent closes may discovery resume, never by rechecking it without its addressed rows."""
     from ouroboros.delegate_custody_current import runs
     from ouroboros.delegate_registration_policy import engine_facts
 
@@ -641,8 +773,9 @@ def _reconcile_saved(run: Any, record: Dict[str, Any], project_id: str) -> bool:
     if engine is None:
         run.hold("historical_engine_unavailable")
         return False
-    return _reconcile(run, record, {}, engine, engine_facts(engine),
-                      {project_id: list(runs(run.root, "project_id=?", (project_id,)).values())})
+    reconciled = _reconcile(run, record, {}, engine, engine_facts(engine),
+                            {project_id: list(runs(run.root, "project_id=?", (project_id,)).values())})
+    return reconciled and not record.get("pending")
 
 
 def _settled(record: Dict[str, Any]) -> bool:
@@ -652,10 +785,23 @@ def _settled(record: Dict[str, Any]) -> bool:
         set(tasks) & set(record["waiting"]) for tasks in (record.get("deferred") or {}).values()))
 
 
+def _finish_discovery(run, record):
+    from ouroboros import maintenance_jobs, store
+    from ouroboros.delegate_workspace_hold import close_orphan_windows_in
+    from ouroboros.maintenance_retirement import JOB
+    from ouroboros.utils import utc_now_iso
+
+    done_at = utc_now_iso()
+    with store.open_store(run.root, write=True) as txn:
+        if close_orphan_windows_in(txn, record.get("deferred") or {}):
+            maintenance_jobs.record_in(txn, JOB, **{WALK: {**record, "done_at": done_at}})
+    # Without a window to close, the maintenance pass's final save owns this checkpoint.
+    record["done_at"] = done_at
+
+
 def _registrations(run: Any, record: Dict[str, Any]) -> None:
     from ouroboros.delegate_custody_current import runs
     from ouroboros.delegate_registration_policy import engine_facts
-    from ouroboros.utils import utc_now_iso
 
     named: Dict[str, List[Any]] = {}
     if _settled(record):
@@ -665,10 +811,12 @@ def _registrations(run: Any, record: Dict[str, Any]) -> None:
         return
     if _settled(record):  # the saved release just settled the last open work: this pass reads nothing more
         return
-    for entry in runs(run.root, "project_id<>?", ("",)).values():
-        named.setdefault(entry.project_id, []).append(entry)
+    discover = not record.get("done_at")
+    if discover:
+        for entry in runs(run.root, "project_id<>?", ("",)).values():
+            named.setdefault(entry.project_id, []).append(entry)
     if not (named or record.get("pending") or record.get("deferred") or record.get("removed_ids")):
-        record.setdefault("done_at", utc_now_iso())
+        _finish_discovery(run, record)
         return
     if run.stopped or run.stop():
         run.stopped = True
@@ -677,34 +825,41 @@ def _registrations(run: Any, record: Dict[str, Any]) -> None:
         return  # no task can be proven over now
     engine = run.engine()
     reader = getattr(engine, "project_registrations", None)
-    if engine is None or reader is None:
+    if engine is None:
         run.hold("historical_engine_unavailable")
         return
     listed_by = engine_facts(engine)
-    try:
-        listing = {str(row["id"]): row for row in reader()}
-    except Exception:  # unreadable or malformed: it proves no project's absence
-        run.hold("historical_projects_unread")
-        log.info("The historical walk could not read the engine's projects", exc_info=True)
-        return
+    waiting = set(record["waiting"])
+    deferred = sorted(pid for pid, tasks in (record.get("deferred") or {}).items() if not set(tasks) & waiting)
+    roots = record.get("deferred_roots") or {}
+    listing = {}
+    if discover or record.get("pending") or any(not roots.get(pid) for pid in deferred):
+        try:
+            listing = {str(row["id"]): row for row in reader()}
+        except Exception:  # unreadable or malformed: it proves no project's absence
+            run.hold("historical_projects_unread")
+            log.info("The historical walk could not read the engine's projects", exc_info=True)
+            return
     record.setdefault("registrations", {"candidates": 0, "removed": 0, "absent": 0, "kept": {}, "held": {}})
     if listed_by != engine_facts(engine):
         run.hold("historical_projects_unread")
         return
     if not _reconcile(run, record, listing, engine, listed_by, named):
         return
-    for project_id, tasks in sorted((record.get("deferred") or {}).items()):
-        if set(tasks) & set(record["waiting"]):
-            continue  # its sessions' release is still owed
+    for project_id in deferred:
         if run.stop():
             run.stopped = True
             return
-        project = listing.get(project_id)
+        if (root := roots.get(project_id)):
+            project = {"id": project_id, "root": root}
+        else:
+            project = listing.get(project_id)  # a checkpoint written by an older body had only the id
+        rows = named.get(project_id) if discover else list(runs(run.root, "project_id=?", (project_id,)).values())
         outcome = ("held", "not_listed") if project is None else _retire(
-            run, record, engine, listed_by, project, named.get(project_id, []))
+            run, record, engine, listed_by, project, rows or [])
         if not _apply(run, record, project or {"id": project_id}, outcome, main=False):
             return
-    if not record.get("done_at"):
+    if discover:
         cursor = str(record.get("project_cursor") or "")
         for project_id in sorted(pid for pid in listing if pid > cursor and pid in named):
             if run.stop():
@@ -713,7 +868,7 @@ def _registrations(run: Any, record: Dict[str, Any]) -> None:
             if not _apply(run, record, listing[project_id],
                           _retire(run, record, engine, listed_by, listing[project_id], named[project_id]), main=True):
                 return
-        record["done_at"] = utc_now_iso()
+        _finish_discovery(run, record)
     _readback(run, record, reader)
 
 
@@ -754,8 +909,12 @@ _REASONS = {"ownership_unproven": "Ouroboros could not prove it registered them"
             "task_not_proven_over": "their tasks are not proven over", "run_unsettled": "a run of theirs is not settled",
             "continuable": "their work can still be continued", "custody_changed": "a run started meanwhile",
             "census_unknown": "the task queue could not be read", "engine_unanswered": "their removal is unconfirmed",
-            "busy": "their tasks stayed busy", "custody_owned": "the ordinary cleanup still owns them",
-            "project_has_threads": "they still hold sessions", "project_has_active_run": "a run is active there"}
+            "busy": "their tasks stayed busy", "project_lock_refused": "the system refused their registration lock",
+            "custody_owned": "the ordinary cleanup still owns them",
+            "project_has_threads": "they still hold sessions", "project_has_active_run": "a run is active there",
+            "workspace_observations_pending": "more workspace uses need checking",
+            "workspace_order_unproven": "more earlier starts without a recorded order need checking",
+            "workspace_unconfirmed": "the engine has not confirmed a workspace's identity"}
 
 
 def _why(buckets: Dict[str, Any]) -> str:
@@ -769,7 +928,10 @@ def receipt(record: Dict[str, Any]) -> str:
     accepted, waiting = _number(threads.get("accepted")), len(record.get("waiting") or [])
     held = sum(1 for task in record.get("task_holds") or {} if task not in (record.get("waiting") or []))
     removed, absent = _number(regs.get("removed")), _number(regs.get("absent"))
-    lost, deferred = _number(regs.get("gone_after_unknown")), len(record.get("deferred") or {})
+    lost = _number(regs.get("gone_after_unknown"))
+    deferred = list((record.get("deferred") or {}).values())
+    session_waits = sum(bool(tasks) for tasks in deferred)
+    workspace_waits = len(deferred) - session_waits
     kept = {code: _number(n) for code, n in (regs.get("kept") or {}).items()}
     stays = {code: _number(n) for code, n in (regs.get("held") or {}).items()}
     unconfirmed = stays.pop("not_listed", 0)  # presence was never confirmed: no retention is claimed for it
@@ -792,9 +954,16 @@ def receipt(record: Dict[str, Any]) -> str:
     if lost:
         clauses.append(f"{_plural(lost, 'project')} disappeared after a request whose answer was lost, so whether "
                        "that request removed it is unknown")
-    if deferred:
-        clauses.append(f"{_plural(deferred, 'project')} {'waits' if deferred == 1 else 'wait'} until its sessions' "
+    if session_waits:
+        clauses.append(f"{_plural(session_waits, 'project')} {'waits' if session_waits == 1 else 'wait'} until its sessions' "
                        "release settles and is not cleaned up yet")
+    if workspace_waits:
+        reasons: Dict[str, int] = {}
+        for code in (record.get("workspace_waits") or {}).values():
+            reasons[code] = reasons.get(code, 0) + 1
+        extra = f" ({_why(reasons)})" if reasons else ""
+        clauses.append(f"{_plural(workspace_waits, 'project')} still {'waits' if workspace_waits == 1 else 'wait'} "
+                       f"for workspace-use checks{extra}")
     if sum(kept.values()):
         clauses.append(f"the engine kept {_plural(sum(kept.values()), 'project')} ({_why(kept)})")
     if sum(stays.values()):

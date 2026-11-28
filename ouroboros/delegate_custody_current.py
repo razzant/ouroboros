@@ -122,7 +122,10 @@ _LEGACY_TREE = "json_extract(facts, '$.root_task_id')=? OR (json_extract(facts, 
 
 
 def runs(root, where: str = "", params: tuple = (), *, transaction=None):
-    """Custody selected by typed columns (all runs when unfiltered)."""
+    """Custody selected by typed columns (all runs when unfiltered). One project's runs (``project_id=?``) read through
+    its partial index, which equality alone never meets; an empty id, a legal input, reads as before."""
+    if where == "project_id=?" and params and params[0]:
+        where = PROJECT_WHERE
     with (nullcontext(transaction) if transaction is not None else store.open_store(root, write=False)) as txn:
         raw = txn.custody_raw_rows(where, params)
     return _decode_all({rid: json_loads(text) for rid, text in raw.items()})
@@ -138,6 +141,7 @@ def has_runs(root) -> bool:
 # child's ANALYZE writes, SQLite would rather walk every run in run_id order than sort these few (always before
 # 3.46: tests/test_cost_contract.py B7); ``unlikely`` states the selection is rare, so the read stays on its index.
 HELD_WHERE = "unlikely(state=?)"
+PROJECT_WHERE = "project_id<>'' AND project_id=?"  # a non-empty project's runs: ``custody_project`` is partial
 
 
 # The held rows' facts as this process last read them: data root -> run id -> (stamp, facts). The stamp
@@ -511,12 +515,15 @@ def registration_snapshot(root, project_id, engine, *, include_runs=True):
 
 
 _REMOVALS = "custody_registration_removals"
-# One row per START a claim linked to an owed duty (``<duty key>\n<invocation>``), so a new START adds a row and never
-# rewrites a duty's growing list; read and closed by the duty's key range, with the duty.
+# One row per START a claim linked to an owed duty (``<duty key>\n<invocation>``) and per matched run (``USE_MATCHED``),
+# so a new use adds a row and never rewrites a duty's growing list; read and closed by the duty's key range, with it.
 _USES = "custody_registration_uses"
 REGISTRATION_SETS = (OWED, _REMOVALS, _USES)
 _REMOVAL_STAMP = "registration_removal_stamp"
 REMOVAL_EVENT = "delegate_run_registration_removal"
+# A release's question matched a run's folder to an owed duty's registration (``delegate_workspace_hold.matched``): one
+# uses row per run (``<duty key>\nrun:<run id>``, never an invocation's id), kept and closed with that duty.
+USE_MATCHED = "delegate_run_registration_use_matched"
 
 
 def _use_range(key):
@@ -762,13 +769,18 @@ def owed_key(project_id, engine) -> str:
 def _owed_updates(event, state, read):
     """``(set, key, value or None)`` per owed duty an event opens (the first wins) or closes, and per use it links: a
     START adds its invocation, as its own row (``_USES``), to each duty its claim found alive (``registration_links``,
-    ``delegate_workspace_hold``); no duty's row is rewritten for it."""
+    ``delegate_workspace_hold``), and a release's match adds each run it matched to its live duty (``USE_MATCHED``);
+    no duty's row is rewritten for either."""
     from ouroboros import delegate_custody as c
 
     kind, use = event.get("type"), {"invocation_id": str(event.get("invocation_id") or "")}
     if kind == c.START_REQUESTED:
         return [(_USES, f"{key}\n{use['invocation_id']}", use)
                 for key in map(str, event.get("registration_links") or ()) if use["invocation_id"] and read(key)]
+    if kind == USE_MATCHED:
+        key = owed_key(str(event.get("project_id") or ""), event)
+        return [(_USES, f"{key}\nrun:{run_id}", {"run_id": run_id, "same": True})
+                for run_id in map(str, event.get("matched_runs") or ()) if run_id and read(key)]
     if kind == c.START_FAILED:
         if event.get("definite") is not True or not isinstance(event.get("registration_owed"), dict):
             return []
@@ -813,7 +825,7 @@ def _loaded(txn, event: Dict[str, Any]) -> Dict[str, Any]:
             own = txn.custody_row(rid)
             project_id = str((own or {}).get("project_id") or "")
         if project_id:
-            state.update(_decode_all(txn.custody_rows("project_id=?", (project_id,))))
+            state.update(_decode_all(txn.custody_rows(PROJECT_WHERE, (project_id,))))
     if rid and rid not in state:
         facts = txn.custody_row(rid)
         if facts is not None:

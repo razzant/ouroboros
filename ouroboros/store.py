@@ -35,7 +35,7 @@ LOCK_NAME = "current.lock"  # the name-tier lock around every access
 IMPORT_LOCK_NAME = "current_import.lock"
 GENERATION = 8  # the lifecycle generation that owns the store
 GENERATION_KEY = "current_store_generation"  # in state/migrations.json
-SCHEMA_VERSION = 13  # 6–11: hot facts, cards, root windows, list selection, origin, chat; 12: payload offers; 13: workspace lookup
+SCHEMA_VERSION = 14  # 6–11: hot facts, cards, root windows, list selection, origin, chat; 12: payloads; 13–14: workspace lookup/start order
 STORE_WAIT_SEC = 10.0
 TIER_ENFORCED, TIER_NAME = "enforced", "name"
 PUBLISHED, EXPORTING, RETIRED = "published", "exporting", "retired"
@@ -1369,8 +1369,7 @@ class Txn:
         # schema step's addition runs once, with the version, never on a passive read.
         if key == "schema_version":
             held = int(self.meta(key) or 1)
-            if any(int(value) >= version > held for version in store_hot_facts.VERSIONS):
-                store_hot_facts.upgrade(self)
+            store_hot_facts.upgrade(self, held, int(value))
             if int(value) >= store_task_cards.VERSION > held:
                 store_task_cards.upgrade(self)
         self.conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, machine_json(value)))
