@@ -182,7 +182,7 @@ def worker_position(invocation: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """Where an abandoned call's worker stands as its wait ends (BIBLE P1): ``worker_at`` names the
     innermost frame of Ouroboros's own code and the frame it waits in, for the live row and the
     model; ``worker_stack`` is the whole stack without locals, for the observability record.
-    ``worker_started: False`` when the call never reached a worker thread."""
+    ``worker_started: False`` when the call had not reached a worker thread as its wait ended."""
     import sys
 
     from ouroboros.server_liveness import _innermost_repo_frame, _loop_thread_stack
@@ -204,7 +204,7 @@ def worker_position(invocation: Optional[Dict[str, Any]]) -> Dict[str, Any]:
 def worker_phrase(position: Dict[str, Any]) -> str:
     """The same fact in the sentence the model reads."""
     if position.get("worker_started") is False:
-        return " The call never reached a worker."
+        return " The call had not reached a worker when the wait ended."
     if not position.get("worker_at"):
         return ""
     return f" Its worker {'was at' if position.get('worker_stack') else 'stood:'} {position['worker_at']}."

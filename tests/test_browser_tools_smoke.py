@@ -10,13 +10,18 @@ import socketserver
 import subprocess
 import sys
 import threading
+import time
+import types
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
 from ouroboros import chromium_runtime, owner_pause
+from ouroboros.loop_tool_execution import StatefulToolExecutor, handle_tool_calls
+from ouroboros.observability import read_call_payload
 from ouroboros.task_results import write_task_result
-from ouroboros.tools.browser import _browse_page, _browser_action, cleanup_browser
+from ouroboros.tools.browser import _CLICK_TIMEOUT_NOTE, _browse_page, _browser_action, cleanup_browser
 from ouroboros.contracts.task_constraint import TaskConstraint
 from ouroboros.server_entrypoint import bound_service_socket
 from ouroboros.tools.registry import ToolContext, ToolRegistry
@@ -28,6 +33,7 @@ _EXPECTED_BROWSER_ENGINES = {
     for item in os.environ.get("OUROBOROS_EXPECT_BROWSER_ENGINES", "").split(",")
     if item.strip()
 }
+_CHROMIUM_REQUIRED = bool(_EXPECTED_BROWSER_ENGINES & {"chromium", "all"})
 
 
 class _StaticHandler(http.server.BaseHTTPRequestHandler):
@@ -134,7 +140,7 @@ def test_browser_tools_launch_real_chromium(tmp_path, static_page_url, monkeypat
 
     pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path)
-    expect_chromium = "chromium" in _EXPECTED_BROWSER_ENGINES or "all" in _EXPECTED_BROWSER_ENGINES
+    expect_chromium = _CHROMIUM_REQUIRED
     try:
         try:
             text = _browse_page(ctx, url=static_page_url)
@@ -178,11 +184,18 @@ def test_browser_tools_launch_real_chromium(tmp_path, static_page_url, monkeypat
 
 
 def _pinned_chromium_or_skip() -> None:
-    pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
+    """The installed pinned Chromium for a real-browser smoke. Where CI declares chromium required
+    (``OUROBOROS_EXPECT_BROWSER_ENGINES``) a missing Playwright or pinned browser FAILS the test;
+    only an environment that does not expect it skips."""
+    required = _CHROMIUM_REQUIRED
+    if required:
+        import playwright.sync_api  # noqa: F401 - a required engine's absence must fail, not skip
+    else:
+        pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
     try:
         _pinned_executable()
     except chromium_runtime.ChromiumRefusal as refusal:
-        pytest.skip(refusal.tool_text())
+        (pytest.fail if required else pytest.skip)(refusal.tool_text())
 
 
 def test_the_administrator_opt_out_is_real_warned_and_disclosed(tmp_path, static_page_url, monkeypatch, caplog):
@@ -402,3 +415,109 @@ def test_real_chromium_large_page_outputs_are_returned_whole(tmp_path, large_pag
         assert "E" * 25_000 + "EVAL_TAIL_5a5a" in evaluated and "[truncated]" not in evaluated  # host notes may follow
     finally:
         cleanup_browser(ctx)
+
+
+@pytest.fixture()
+def click_service():
+    """A form with a disabled Send, a Send the receiver answers late and a quick one, and its own receipt of the POSTs."""
+    received: list = []
+    answered = threading.Event()
+    page = (b"<!doctype html><title>Click timer</title>"
+            b'<form method="post" action="/late"><button id="off" disabled>Send</button></form>'
+            b'<form method="post" action="/late"><button id="late">Send</button></form>'
+            b'<form method="post" action="/quick"><button id="quick">Quick</button></form>')
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def _reply(self, body, kind="text/html; charset=utf-8"):
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):  # noqa: N802 - stdlib callback name
+            if self.path == "/receipt":
+                self._reply(json.dumps(received).encode(), "application/json")
+            else:
+                self._reply(page)
+
+        def do_POST(self):  # noqa: N802 - stdlib callback name
+            received.append(self.path)  # the receiver has the form before it answers
+            if self.path == "/late":
+                time.sleep(2)  # well past the click's 700 ms timer
+                answered.set()
+            self._reply(b"<!doctype html><title>Received</title><p>Received</p>")
+
+        def log_message(self, *_args):
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield types.SimpleNamespace(url=f"http://127.0.0.1:{server.server_address[1]}/", received=received,
+                                    answered=answered)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+
+
+def test_real_click_timer_expiry_may_have_fired_and_nothing_replays(tmp_path, click_service):
+    """The same Playwright words end a click on a disabled Send (nothing reached the receiver) and on a working one the
+    receiver took and answered late. Through the registry and the loop, the calling model reads that the click may have
+    fired, then Playwright's own log, and the saved record holds that same text; the tab stays, nothing clicks twice,
+    and the receiver's receipt, read twice, never grows past what the page really sent."""
+    _pinned_chromium_or_skip()
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path)
+    ctx.task_id = ctx.root_task_id = "click-timer"
+    write_task_result(tmp_path, ctx.task_id, "running", root_task_id=ctx.task_id)
+    tools = ToolRegistry(tmp_path, tmp_path)
+    tools.set_context(ctx)
+    executor, messages, trace = StatefulToolExecutor(), [{"role": "user", "content": "go"}], {"tool_calls": []}
+
+    def model_call(name, **args):  # one call as the loop runs a model's request: its tool message and trace entry
+        call = {"id": f"call-{len(trace['tool_calls'])}", "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args)}}
+        messages.append({"role": "assistant", "content": "", "tool_calls": [call]})
+        handle_tool_calls([call], tools, tmp_path / "logs", ctx.task_id, executor, messages, trace,
+                          lambda *_a, **_k: None)
+        [read] = [row["content"] for row in messages if row["role"] == "tool" and row["tool_call_id"] == call["id"]]
+        return read, trace["tool_calls"][-1]
+
+    def receipt():  # the receiver's own account, read outside the browser
+        with urllib.request.urlopen(click_service.url + "receipt", timeout=10) as response:
+            return json.load(response)
+
+    try:
+        opened, _entry = model_call("browse_page", url=click_service.url)
+        if "BROWSER_INFRA_ERROR" in opened:  # where chromium is required a broken engine is red, as above
+            (pytest.fail if _CHROMIUM_REQUIRED else pytest.skip)(opened[:300])
+        tab, first_lines = ctx.browser_state, set()
+        for button, posts in (("off", []), ("late", ["/late"])):
+            read, entry = model_call("browser_action", action="click", selector=f"#{button}", timeout=700)
+            if posts:
+                assert click_service.answered.wait(10), "the receiver finished its late answer"
+            assert receipt() == posts, button
+            said = f"⚠️ TOOL_ERROR (browser_action): {_CLICK_TIMEOUT_NOTE}"
+            assert read.startswith(said + "Page.click: Timeout 700ms exceeded."), read
+            assert "Call log:" in read and f'locator("#{button}")' in read, "Playwright's own log reaches the model"
+            assert ("The click may already have taken effect" in read
+                    and "check the result in the target service before repeating it" in read), button  # the advice, in plain words
+            assert entry["is_error"] and entry["tool_result_code"] == "TOOL_ERROR"
+            _manifest, record, _ref = read_call_payload(
+                tmp_path, task_id=ctx.task_id, call_id=entry["trace_ref"]["manifest_ref"]["call_id"])
+            assert record["result"] == read, "the saved details are the text the model read"
+            first_lines.add(read.splitlines()[0])
+        assert len(first_lines) == 1, "the premise: both timers end in the same words"
+        assert receipt() == receipt() == ["/late"], "a read of the receipt clicks nothing"
+        assert ctx.browser_state is tab, "the tab stays"
+        gone, _entry = model_call("browser_action", action="wait", selector="#off", state="hidden", timeout=5000)
+        assert json.loads(gone)["matched_elements"] == 0 and json.loads(gone)["url"].endswith("/late")
+        model_call("browse_page", url=click_service.url)
+        assert model_call("browser_action", action="click", selector="#quick")[0] == "Clicked: #quick"
+        assert receipt() == ["/late", "/quick"]
+    finally:
+        cleanup_browser(ctx)
+        executor.shutdown(wait=True)

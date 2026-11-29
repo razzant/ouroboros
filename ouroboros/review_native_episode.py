@@ -1089,8 +1089,12 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
             future, release = submit_tool_future(context, invocation["invocation_id"], name, submit, execute)
             try:
                 return future_result(future, timeout)
-            except (TimeoutError, concurrent.futures.TimeoutError):
-                if future.done():
+            except (TimeoutError, concurrent.futures.TimeoutError) as exc:
+                # The exception object, not ``future.done()``, says whose timeout ended the
+                # wait: a host expiry raises one the reader never touched, even when the
+                # reader finishes between expiry and this check; the reader's own timeout
+                # re-raises the exact object it settled with inside the bound.
+                if future.done() and future.exception() is exc:
                     raise
                 raise _ToolAbandoned(tool_timeout_text(name, timeout)) from None
             finally:

@@ -12,6 +12,8 @@ from __future__ import annotations
 import json
 import shutil
 import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -106,6 +108,62 @@ def abort_spill_transaction(patch):
         return real(self, event)
 
     patch.setattr(store.Txn, "outbox_put", outbox_put)
+
+
+@pytest.mark.parametrize("publisher", ["addressed", "boot", "sweep", "unconfirmed"])
+def test_replaced_interrupted_attempt_publishes_for_a_cold_reader(tmp_path, monkeypatch, publisher):
+    ctx = retry_context(tmp_path, monkeypatch, split=True)
+    data = custody.custody_root(ctx)
+    held = durable_run(ctx)
+    write_task_result(data, held.task_id, "interrupted", reason_code="idle_timeout",
+                      accounted_upper_bound_usd=1.75, cost_final=False, delegated_runs_started=1)
+    before = load_task_result(data, held.task_id)
+    bind_gateway(monkeypatch, TerminalGateway(output="retained synthetic answer " * 8000))
+    baseline = len(custody.custody_rows(data))
+    if publisher == "addressed":
+        artifact = wait_result(ctx, held.run_id)["output_delivery"]["artifact"]
+    else:
+        with monkeypatch.context() as lost_refresh:
+            lost_refresh.setattr(delegate_custody_current, "_refresh_owed_receipt", lambda *_: None)
+            artifact = wait_result(ctx, held.run_id)["output_delivery"]["artifact"]
+        assert owed_source(data, held.task_id, held.run_id)["sha256"] == artifact["sha256"]
+        custody._CUSTODY.clear()
+        if publisher == "boot":
+            assert refresh(data, monkeypatch) == [held.task_id]
+        elif publisher == "sweep":
+            assert delegate_terminal.refresh_recently_settled_terminals(data, live_task_ids={ctx.task_id}) == 1
+        else:
+            write_task_result(data, ctx.task_id, "running", supersedes_task_id="")
+            assert refresh(data, monkeypatch) == []
+            assert owed_source(data, held.task_id, held.run_id)["sha256"] == artifact["sha256"]
+    spills = [row for row in custody.custody_rows(data)[baseline:] if row["type"] == custody.OUTPUT_SPILLED]
+    assert [row["sha256"] for row in spills] == [artifact["sha256"]]
+    after = load_task_result(data, held.task_id)
+    for field in ("status", "reason_code", "outcome_axes", "superseded_by", "retry_task_id",
+                  "accounted_upper_bound_usd", "cost_final", "delegated_runs_started", "terminal_time"):
+        assert after.get(field) == before.get(field)
+    if publisher in {"boot", "sweep"}:
+        assert not owed_source(data, held.task_id, held.run_id)
+    # A new interpreter sees only the stored physical publisher and exact digest.
+    raw = subprocess.check_output([sys.executable, "-c", """
+import sys
+from pathlib import Path
+from ouroboros.tools.registry import ToolContext
+from tests.test_delegate_late_output_publication import source_page
+data, repo, drive, reader, task, digest = sys.argv[1:]
+ctx = ToolContext(repo_dir=Path(repo), drive_root=Path(drive), task_id=reader)
+ctx.budget_drive_root = Path(data)
+import json
+print(json.dumps(source_page(ctx, task, {"sha256": digest})))
+""", str(data), str(ctx.repo_dir), str(ctx.drive_root), ctx.task_id, held.task_id, artifact["sha256"]],
+                                  cwd=str(Path(__file__).resolve().parents[1]), timeout=120, text=True)
+    page = json.loads(raw)
+    if publisher == "unconfirmed":
+        assert page["reason"] == "source_not_published"
+    else:
+        assert page["status"] == "available" and page["staging_task_id"] == ctx.task_id
+        assert page["text"] == Path(artifact["abs_path"]).read_text(encoding="utf-8")[:80]
+    assert not receipts(ctx)
 
 
 @pytest.mark.parametrize("state", ["succeeded", "failed", "cancelled"])

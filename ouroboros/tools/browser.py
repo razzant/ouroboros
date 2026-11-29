@@ -1298,7 +1298,10 @@ def _browser_action(ctx: ToolContext, action: str, selector: str = "",
         if isinstance(e, chromium_runtime.ChromiumRefusal):
             return _chromium_refused(ctx, own, e)
         if reason := browser_session.take_block_since(own, mark if own is entry else 0):
-            return "⚠️ " + reason
+            # The refusal keeps its own line and boundary; only an exception ``_act`` marked as this call's own
+            # click timer adds that the click's outcome is unknown. No hidden detail is reopened here.
+            outcome = f"\n\n{_CLICK_MAY_HAVE_FIRED}." if getattr(e, "click_timer", False) else ""
+            return "⚠️ " + reason + outcome
         if _is_infrastructure_error(own):
             log.warning("Browser action connection failed; preserving unknown outcome: %s", e)
             if cleanup_browser(ctx, expected=own) is None:
@@ -1313,6 +1316,10 @@ def _browser_action(ctx: ToolContext, action: str, selector: str = "",
 
 _SCROLLS = {"down": "window.scrollBy(0, 600)", "up": "window.scrollBy(0, -600)", "top": "window.scrollTo(0, 0)",
             "bottom": "window.scrollTo(0, document.body.scrollHeight)"}
+# The click timer runs out the same way whether the page never got the click or got it and answered late.
+_CLICK_MAY_HAVE_FIRED = ("The click may already have taken effect (the timer ran out inside the click call itself): "
+                         "check the result in the target service before repeating it")
+_CLICK_TIMEOUT_NOTE = _CLICK_MAY_HAVE_FIRED + ". Playwright reported: "
 
 
 async def _act(ctx: ToolContext, page: Any, generation: Any, action: str, raw_action: str, selector: str,
@@ -1327,7 +1334,14 @@ async def _act(ctx: ToolContext, page: Any, generation: Any, action: str, raw_ac
     if action in ("click", "fill", "select") and not selector:
         return "arguments", f"Error: selector required for {action}"
     if action == "click":
-        await page.click(selector, timeout=timeout)
+        from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+
+        try:
+            await page.click(selector, timeout=timeout)
+        except PlaywrightTimeoutError as exc:  # only this call's own timer: errors before or after it stay as they were
+            fired = type(exc)(_CLICK_TIMEOUT_NOTE + str(exc))
+            fired.click_timer = True
+            raise fired from exc
         await page.wait_for_timeout(500)
         return "receipt", f"Clicked: {selector}"
     if action == "fill":

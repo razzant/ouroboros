@@ -216,11 +216,16 @@ def repair_round(ctx, root, *, repo_key, tool_name, retry_key):
 
 def collect_change(ctx, reference, continue_seats=None):
     """Join original operations at $0; never freeze, test, apply or consume a cycle. ``continue_seats`` (or a
-    recorded continuation this collection finds unsent) sends the chosen successors first, in the same wave."""
+    recorded continuation this collection finds unsent) sends the chosen successors first, in the same wave. A code
+    result carries the work's allowance as a new wave's answer does (read free, for the wave's own checkout)."""
+    from ouroboros.review_cycles import allowance_field
+    from ouroboros.tools.commit_gate import resolve_root_task_id
+
     root, attempt, record = resolve_reference(ctx, reference)
     result = collect_wave(ctx, root, attempt, record, continue_seats,
                           reissue="review_change(review_reference=the original reference)")
-    return _with_run_answers(ctx, attempt, record, result)[1]
+    return {**_with_run_answers(ctx, attempt, record, result)[1],
+            **allowance_field(ctx, resolve_root_task_id(ctx), attempt.tool_name, checkout=attempt.repo_key)}
 
 
 def _with_run_answers(ctx, attempt, record, result):
