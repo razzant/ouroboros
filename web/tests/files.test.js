@@ -68,7 +68,7 @@ test('Files lists a folder\'s own entries first and its hidden ones after them; 
     const entry = (name, type = 'file') => ({ name, path: name, type, size: 1 });
     // The host's order: an older host, or the frozen read of a home, sends the dot folders first.
     const state = { entries: [entry('.cache', 'dir'), entry('Desktop', 'dir'), entry('.zshrc'), entry('notes.txt')],
-        filter: '', showHidden: true, path: '.', parentPath: '.', selectedPath: '', editorIsNew: false };
+        filter: '', showHidden: true, path: '.', parentPath: '.', selectedPath: '', editorIsNew: false, listing: { filter: '', cut: false } };
     const context = vm.createContext({ state, listEl, document: { createElement: (tag) => new Stub(tag) },
         escapeHtml: String, formatBytes: String, entryIcon: () => '', SHELL_ICONS: { chevron: '' }, unsavedPath: () => '' });
     vm.runInContext(source.match(/^const hiddenEntry = .+$/m)[0], context);
@@ -93,6 +93,13 @@ test('Files lists a folder\'s own entries first and its hidden ones after them; 
     assert.deepEqual(shown(), ['No matches in this folder.']);
     Object.assign(state, { filter: '', entries: [] });
     assert.deepEqual(shown(), ['Folder is empty.']);
+    // Never listed (the first read failed, as the status says): the list concludes nothing, whatever the switch or filter.
+    state.listing = null;
+    for (const change of [{}, { showHidden: false }, { filter: 'zsh' }]) {
+        Object.assign(state, change);
+        assert.deepEqual(shown(), [], JSON.stringify(change));
+    }
+    Object.assign(state, { listing: { filter: '', cut: false }, showHidden: true, filter: '' });
     // Below the root the way up stays first and is never a hidden entry; what the list says stands under it.
     Object.assign(state, { path: 'docs', showHidden: false, entries: [entry('.git', 'dir')] });
     assert.deepEqual(shown(), ['..', 'Only hidden files here.']);

@@ -474,8 +474,9 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             });
             listEl.appendChild(button);
         });
-        if (entries.length) return;
         // Nothing to list, under the way up when there is one: what Hidden files leaves out is said, never an empty folder.
+        // Before any folder was listed (its first read failed, which the status says) the list concludes nothing.
+        if (entries.length || !state.listing) return;
         const hidden = !state.showHidden && filteredEntries(true).length > 0;
         const empty = document.createElement('div');
         empty.className = 'files-empty';

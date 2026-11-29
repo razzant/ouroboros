@@ -821,6 +821,42 @@ def test_what_the_list_says_in_place_of_rows_reads_in_the_meta_ink(files_ui, sch
     assert all(note["theme"] == scheme and note["ink"] == note["meta"] and note["contrast"] >= 4.5 for note in seen), seen
 
 
+FAILED_READ = """() => ({status: document.querySelector('#files-preview-status').textContent,
+    list: document.querySelector('#files-list').innerText.trim(), on: document.querySelector('#files-hidden').checked})"""
+
+
+def test_a_folder_whose_first_read_failed_is_never_called_empty(files_ui):
+    """A first read that fails says so in the status and the list concludes nothing: Hidden files (owner decision
+    27.11.2026, #4372 item 2) or the filter changed then never makes it read "Folder is empty." or "No matches in this
+    folder."; once a read answers, an empty folder says so."""
+    ui = files_ui
+    page = ui["new_page"](viewport={"width": 390, "height": 844}, has_touch=True)
+    _files_gateway(page)
+    failing = {"on": True}
+
+    def listing(route):
+        if failing["on"]:
+            route.fulfill(status=503, json={"error": "Files are unavailable."})
+            return
+        route.fulfill(json={"path": ".", "parent_path": ".", "root_path": "/home/me", "display_path": "/home/me",
+                            "breadcrumb": [{"name": "/home/me", "path": "."}], "entries": []})
+
+    page.route("**/api/files/list*", listing)
+    page.goto(ui["url"] + "/")
+    page.wait_for_selector("#page-chat")
+    page.evaluate("() => document.querySelector('[data-nav-page=\"files\"]').click()")
+    page.wait_for_function("() => document.querySelector('#files-preview-status').textContent.includes('Files are unavailable.')")
+    page.locator(".ui-switch-field", has=page.locator("#files-hidden")).click()
+    off = page.evaluate(FAILED_READ)
+    page.fill("#files-search", "zsh")
+    filtered = page.evaluate(FAILED_READ)
+    assert not off["on"] and off["list"] == "" and filtered["list"] == "", (off, filtered)
+    page.fill("#files-search", "")
+    failing["on"] = False
+    page.click("#files-refresh")
+    page.wait_for_function("() => document.querySelector('#files-list').innerText.trim() === 'Folder is empty.'", timeout=5000)
+
+
 LISTED = """() => [...document.querySelectorAll('#files-list .files-entry:not(.parent-link) .files-entry-name')].map((name) => name.textContent)"""
 
 
