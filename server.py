@@ -1101,7 +1101,7 @@ async def lifespan(app):
     live = not pytest_default_real_data_dir  # a bare pytest run must not initialize the real data root
     if live:  # an imported ASGI app is admitted here; main() already was
         admit_data_root(lifespan_drive_root)
-        server_boot.prepare_process_scope(lifespan_drive_root)  # local Panic recovery before any owner endpoint opens
+        process_scope.initialize_installation_scope(lifespan_drive_root)  # idempotent after main(); first for an imported app
     held_reset = live and server_boot.hold_interrupted_reset(lifespan_drive_root, BOOT)
     if held_reset:
         settings, _, _ = apply_runtime_provider_defaults(load_settings())

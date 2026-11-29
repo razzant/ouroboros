@@ -9,6 +9,7 @@ import time
 import pytest
 
 import ouroboros.loop_tool_execution as execution
+from ouroboros.late_tool_results import late_hint
 from ouroboros.observability import read_call_payload
 from ouroboros.tool_call_log import HOST_SETTLED_STATUSES, logical_calls, worker_phrase, worker_position
 from ouroboros.tools.tool_result import ToolResult
@@ -96,6 +97,11 @@ def test_timeout_then_late_settlement_keeps_both_rows(tmp_path):
     assert f"Its worker was at {waited['worker_at']}." in result["result"]  # the model reads the same fact
     _manifest, record, _ref = read_call_payload(tmp_path / "child", task_id="task-1", call_id=waited["result_ref"]["call_id"])
     assert record["worker_at"] == waited["worker_at"] and record["worker_stack"][-1] == waits
+    # One text for the answer, the wait-end row and its record: the shared sentence, what was seen, the possibility.
+    text = result["result"]
+    assert record["result"] == waited["result_preview"] == result["tool_result"].text == text
+    assert text.startswith(execution.tool_timeout_text("read_file", 1) + " Its worker was at ")
+    assert (hint := late_hint(None, waited)) and text.endswith(hint)
     release.set()
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline and len(_rows(logs / "tools.jsonl")) < 3:
@@ -668,3 +674,17 @@ def test_a_worker_position_states_only_what_it_saw(monkeypatch):
     assert settled == {"worker_at": "settled as its wait ended"}
     assert worker_phrase(settled) == " Its worker stood: settled as its wait ended."
     assert worker_position({}) == {"worker_started": False} and worker_position(None) == {}
+    # A snapshot as the wait ended, never a verdict that the call will not run.
+    assert worker_phrase(worker_position({})) == " The call had not reached a worker when the wait ended."
+
+
+def test_the_timeout_and_hint_sentences_are_hardcoded_independent_of_the_constants():
+    """The protected statements in plain words, independent of the product constants: advice that only
+    says to retry fails here — unknown outcome, check-before-repeat, the plain-read exemption, the hint."""
+    assert execution.tool_timeout_text("probe", 5) == (
+        "⚠️ TOOL_TIMEOUT (probe): no answer within 5s, so control is returned to you. "
+        "The call's outcome is unknown: an effect may already have happened, or may happen later. "
+        "Before repeating a call that changes something, check what the original did (a plain read needs no check).")
+    assert late_hint(None, {"invocation_id": "a" * 32}) == (
+        " If its result is saved, a later turn of this work may be given an address to read it.")
+    assert late_hint(None, {}) == ""

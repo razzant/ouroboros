@@ -539,7 +539,7 @@ returns plain ones there): the next Send is ordinary.
 and leaves with its room. From the top: the field (`Model or source`), while the room follows Main one line
 naming `Settings › Models`, Main's pin and a pick's effect (new tasks take it on Auto with its own window;
 running keep theirs), `Pinned`, `Recent` (the room's model now first), then the sources that can lead a work (those Settings
-offers the Main role, never agent sessions; a connected computer's own, `Codex on build-box`, wears the server glyph): one source's models at once, several under `All sources · Codex,
+offers the Main role, never agent sessions): one source's models at once, several under `All sources · Codex,
 OpenRouter + 7`. No row follows Main: every row is that route, Main's model included, and the one current now changes nothing.
 A row is one model through one source, however many accounts list it, never an account: the source, whether it is a
 subscription or paid by key (in its place the price a role's line says, §7, where the tier this pick
@@ -674,9 +674,7 @@ still attach, and a pointer that opens it from the field leaves the focus in the
 The dictation mic has a slot between the field and Send that takes no room until an
 engine is chosen. Contributed chips have a slot at the end of the capsule row that takes
 only the room the capsules leave (never a second line: the chips that do not fit fold
-into one "+N" whose list holds them) and steps aside with them. A room has no engine choice of its own and the header
-no engine switch: a model a server engine answers says it after the model (`gpt-6.2-astra ·
-build-box`), never This computer, and yields last.
+into one "+N" whose list holds them) and steps aside with them.
 
 ### The composer field
 
@@ -1686,17 +1684,6 @@ reading` returns to the passage left, reading its page again if it was let go, o
 to the present the reader was following. Navigation never changes the next message's
 recipient, opens another pane or manufactures activity.
 
-**A session on another computer** keeps confirmed engine policy apart from the local return receipt. Without confirmed permission, its file receipt remains visible, without session controls. Once one of a card's runs is
-elsewhere, each delegated row names the computer its recorded run names (never this computer by absence). Each session has
-its own Details, kept once it ended: `Runs on` (the server glyph and the computer, `stops no later than 18:53:07`,
-`deadline not confirmed yet`, an unknown state or refusal by its word), `If MacBook Pro goes silent` (`Stop after 15
-min` | `Finish on its own until 23:30`: the choice its engine confirmed; a press says `Applying…`, then why not or
-`Sent, not confirmed`; none once a Stop is asked), `Started by` and the files there (`size unknown`). `Let them go`
-confirms discard and names the loss of uncopied files. A stop time is conditional on the engine stopping every process; a group line
-promises what each does. While its computer is silent, a stop is unconfirmed or the engine is stopping it, its foot says
-so with the ring and the word (`Stop asked, not confirmed`, `Stopping`) and `Check status`, never colour alone
-(`web/modules/remote_sessions.js`). A Panic press marks only the sessions then known to it; a new session keeps its own controls.
-
 ### List editors
 
 A list editor is a section where the owner adds and edits entries in place: setup's roster and
@@ -1870,14 +1857,14 @@ Anatomy, top to bottom:
    answerability (a late answer arrives as the owner's message); `You answered` uses the recorded-answer word and mark
    roles: owner blue in dark, the existing meta/ok treatment in light; unknown delivery retains its owner-action mark;
    `Replaced by a newer question` and `Question closed` use the disabled dot; an unreadable source
-   reads `Status unavailable`, never an invented invitation. While the asking task is a paused member of its work
+   reads `Status unavailable`. A complete Main copy keeps its form disabled while unverified. While the asking task is a paused member of its work
    (the browser's work projection), a waiting question or a saved answer says it is read after Resume; a queued or
    held task keeps the plain words, and nothing resumes it for the owner. No answer-deadline
    countdown: task completion closes its mailbox, not the question's answerability.
    Pressing immediately shows `Sending…` and the brand-marked choice, keeping the
    full form and focus, the head's mark neutral until the answer is confirmed; inert controls are faded in light (in
    dark they keep full ink beside `Sending…`) and submitted fields become
-   read-only. No success before canonical confirmation. `Not confirmed` means unknown,
+   read-only. Its live announcement adds no line. No success before canonical confirmation. `Not confirmed` means unknown,
    not failed: only then, under the answer, show Forget unconfirmed local answer
    (quiet, first), Check status and Retry same answer. Recovery first reads exact-quiz
    truth; explicit retry sends identical
@@ -1902,7 +1889,7 @@ Anatomy, top to bottom:
    `--text-primary` at 600; an optional per-option detail steps down to meta ink inside
    the card. Hover and press change the card's colour. After settlement unchosen options lie flat and remain
    readable. The chosen answer uses the chosen-answer roles: sapphire/white with its rest lift in dark, the existing
-   green/meta flat treatment in light. Its accessible name identifies it; dark also shows `Your choice`.
+   green/meta flat treatment in light. Its accessible name identifies it; dark also shows `Your choice`, a tab on its top edge moving no line.
    Recommendation is separate from the owner's answer. Options are capped by the shared Python↔JS constant
    (`MAX_QUIZ_OPTIONS`); with none, the free answer is the whole answer.
 5. **Free answer** — while the card is open, the always-visible `Your answer` field
@@ -1938,8 +1925,7 @@ Anatomy, top to bottom:
 
 Inside a bubble the card adds no box: the bubble is its object. Its × is a quiet
 control, without a body until hover. The card uses tokens for every
-type size and colour, including pill radius and option gap. Every focusable control shares the 2px `--focus-accent-border` ring
-with 2px offset; the answer's frame wears the field idiom instead (§3 Focus). Component min/max widths keep local literals, as elsewhere in chat.
+type size and colour, including pill radius and option gap. Focus follows §3 Focus. Component min/max widths keep local literals, as elsewhere in chat.
 
 **Secret request.** A question asked with `showSecretHitl(pluginName, fields)` is the same card with the
 same head, status and waiting line; its question is the host's sentence (`Secret needed for <plugin>: <fields>.`).
@@ -1978,13 +1964,13 @@ A chat transport shows such a request as the host's note on where to enter it, w
 
 **Project question mirror.** A Project question's Main copy is its own `buildQuizCard` card, whole as anatomized above, in an assistant bubble at its ask time in the feed, not a section of its own; the Project reference in its voice line opens the exact original, and answers, materials and recovery controls work in Main. It uses the shared ring and `--project` tints; names ellipsize (full titles); the head stays the room's row. History, live pointers and the census share one task/quiz card and lifecycle wording; the canonical current questions only confirm or settle copies the feed holds, never mount them, and an incomplete read withholds only what its typed gaps name. Optional, resumed and terminal-author questions stay answerable until answered or closed; no display/history cap drops them. Replaced questions stay read-only. The owner closes from the card, a model its own or a host-proven continued task line's question, or a finished task's, always with its own reason. Closure records a reason, never an answer/approval. A late answer left delivery-unknown by a restart offers Remove from pending (no resend, never marked delivered). Publication destination stays fixed across Project conversion; current room membership controls display. Explicit materials use registered task artifacts and the existing reader.
 
-A task that cannot continue without the owner is one System message in the feed, stamped when first seen: the task, one sentence (none where its own control already says it: a plain resume pause beside Resume), its own controls (revision-bound model access, Resume/Stop, children's included; activity counts each work once, its subagents within it). Sign-in, unobservable automatic access, disabled automatic continuation, budget pauses and Resume-only holds qualify; viable automatic account/quota recovery, queues, self-waking sleep, background scope verification and own Pause stay quiet. Deduplicate the same quiz/wait identity, not all waits on a task; the message leaves when a complete census drops the row. Missing action evidence stays unavailable (a row no census names now keeps its message, its controls and Project reference withdrawn); visibility never authorizes login, budget changes or automatic Resume.
+A task that cannot continue without the owner is one System message in the feed, stamped when first seen: the task, one sentence (none where its own control already says it: a plain resume pause beside Resume), its own controls (revision-bound model access, Resume/Stop, children's included; activity counts each work once, its subagents within it). Sign-in, unobservable automatic access, disabled automatic continuation, budget pauses and Resume-only holds qualify; viable automatic account/quota recovery, queues, self-waking sleep, background scope verification and own Pause stay quiet. Deduplicate the same quiz/wait identity, not all waits on a task; once a complete census drops the row, its controls go inert and it leaves unseen at rest. Missing action evidence stays unavailable (a row no census names now keeps its message, its controls and Project reference withdrawn); visibility never authorizes login, budget changes or automatic Resume.
 
 Work a Panic stopped comes back only by choice: one System message, `Stopped by Panic`, names every room's such work from the host's census of saved work, each with a check box, none chosen, and the `Stop…` its card had. `Choose all N` counts the rows a read offers now; it and `nothing waits` stand only on today's census saying its list is whole. The host's own word that it is not stands until a read says it is, after the last answer and through a missing read; with no row read Main holds no message: a host still starting is said by its bar's `Starting…`, and a ready host's word is one toast per episode, claiming no Panic, stop or work, its Retry a read that says so again when the list still is not whole. It stands until a whole read ends the episode; one the person closed stays closed for that run of the host, and Main left and returned to, or the tab reloaded, shows it again only on a ready host's fresh word. A host silent on it is taken as neither. `Resume N selected` sends each chosen work's own Resume once, in census order, with the stop it was chosen under; each row says that stop's answer (accepted in its door's words, which is not running; refused in the host's; changed since chosen; no answer, never retried), an answer about a stop since changed reads as the earlier one's, and what was not chosen stays stopped. A work's Stop stands while its card grants it, whatever its Resume answered, and waits only for its own answer. Opening, reconnecting and repainting send nothing; the pill counts the message as one action and lands on its first box. It replaces only an owner-action card offering just that Resume; a card for anything else (a spending limit, a restart, model access) and a work the list cannot name keep their own.
 
 One amber pill among the composer's pills (their row, height and type, at its end; `--status-warn-*`) counts the unanswered questions and owner actions — `1 question`, `3 questions`, `1 action`, `4 waiting` — and shows only while one of them is off screen; a narrow row keeps the glyph and number. A room's mark and Ouroboros's picture turn amber for the same questions; the sidebar feed holds the row of a listed Project whose room is the owner's turn for as long as Main's pill keeps its question (the same reads keep and drop both). Each press shows the next, oldest first, cycling: the card head lands under the chat header and the question text takes focus, never the answer field, so no touch keyboard opens; an action's landing focuses its explicit Resume while a press of it would act — the pill leads to the door, it never sends it. A question outside the loaded history mounts at its own date under the existing history note; there is no history seek.
 
-A confirmed answer/closure shows its result for five seconds, then retires only the Main copy through message/media disposal without moving the viewport; the Project card stays. Pending canonical delivery keeps the read-only form and a compact pending fact. The interval starts once, including simultaneous form/result delivery. Focus remains during it, then moves to the next Main question or keyboard owner's composer without summoning a touch keyboard. History, reconnect and stale snapshots cannot resurrect settled forms; a settled pointer never mounts unless its delivery is owed. A newly accepted question closed before first exposure publishes only its closed state; an old answer without explicit delivery debt creates no new owner turn.
+A confirmed answer/closure locks the card at once: the field, its notes and a stale waiting line leave their box to the record, which scrolls in it when longer and opens at a rest moving no line read. Main's copy shows its first result five seconds or more, then leaves unseen at rest; the Project card stays. Pending canonical delivery keeps the read-only form and a compact pending fact. Focus remains until the copy leaves, then goes to the next Main question or keyboard owner's composer without summoning a touch keyboard. History, reconnect and stale snapshots cannot resurrect settled forms; a settled pointer never mounts unless its delivery is owed. A question closed before first exposure publishes only its closed state; an old answer without delivery debt creates no new owner turn.
 
 Unavailable canonical refresh retains text, references and drafts but disables affected controls. Missing, failed or wrong-Project reads say `Status unavailable`; absent form text says `Open the original question for its text.` The chip opens the original; owned refresh retries.
 
@@ -3158,11 +3144,7 @@ and quota-wait offer the same grouped menu. A returned subscription appears in t
 keyboard focus and a tap keep their source by value as rows arrive. In order: Subscriptions · models,
 API keys (one per enabled, credentialed connection, e.g. “OpenRouter” or “OpenRouter · Claude credits”,
 then a disabled pointer to Accounts; a saved “(no key)”, “(off)” or “(removed)” choice stays selectable),
-and Agents · sessions where supported. Main's editor alone (and a room's Model) adds `Remote engines`, each trusted
-computer's own models named where they answer (`On build-box · Codex`), a disconnected one saying so, and under it
-`If build-box is unreachable, Main tries: …` from its fallbacks, or that Main's next turn is refused; the confirming
-sheet says the same. An agent's computer is its Engine field, never its source. A selection survives every catalog
-arriving late. Each field reads suggestions from its selected source; any model id
+and Agents · sessions where supported. Each field reads suggestions from its selected source; any model id
 can be typed. The composer's Model capsule searches across sources, naming each row's source; place and circle fields also use the whole list. The
 stored spellings (`provider::model`, `claudexor::source=model`,
 `harness=model`) are serialization authored by the editor: never required from
@@ -3209,15 +3191,10 @@ Stored or edited values remain intact.
 
 Review & start computes the skipped model and reviewer steps before showing
 Summary. After a failed automatic setup, an explicit recovery action prepares
-the reviewers. Its name says what it does (Skip agent defaults), never a result
-setup cannot know before the press; its note afterwards says what it did: it
-kept the reviewers of a saved agent list and otherwise chose the selected Main
-model for them, disclosed as one model for every review, not diversity. Summary
-shows the result before a separate Start saves it. For a session or a
-subscription model, a reviewer's row also names the computer it runs on and
-its subscription account (the pin, else Auto); a model paid by key or the
-local one names neither. Later manual edits stay authoritative. Completion
-without the automatic preset
+all reviewers on the selected Main model, including its account and processing
+choice. It is disclosed as one model for every review, not diversity.
+Summary shows it before a separate Start saves it; later manual edits stay
+authoritative. Completion without the automatic preset
 leaves later configuration to Settings. Summary leads with the first hour's choices, one row each in the rail's
 order: connections, Main by source and model (a pinned account too), Access, Consciousness where offered, Skills with
 Change, the limits; where a first state is to come its copy says Start also begins the first conversation. One
@@ -3338,43 +3315,6 @@ call or wake, to new tasks, after restart, on the local model's restart; while a
 values. A refusal keeps the typed text and says why. Raising Access, lowering a Safety level, opening to the
 network, turning automatic grants on and a removal ask first. An editor of several fields and the owner's rules
 keep their own Save.
-
-**Claudexor engines** (a Settings page beside Accounts and keys): an engine runs Claude Code, Codex,
-Cursor and subscription models with its own computer's sign-ins; models paid by key use none and are called from this
-computer. Add engine stands in its list's head. This computer (`Built-in` with its engine's state as Accounts reads it),
-each saved server engine (one server glyph; `Ready · accounts for Claude Code and Codex`) and the engines not built
-(`Claudexor app`, `Your other Ouroboros`, a `Soon` chip, secondary ink, no door) are heads. `Ready` means Check found
-the engine fit for sessions, not just a tunnel (`Connected`) or a switched-off engine (`Off`). An enabled account is not a verified login. `Default engine for agents` is a separate strip under the order sentence, `Who
-decides where it runs: a request in chat first, then the agent, then Settings.`, which an agent's `Engine` field under Source repeats. Its Save applies the form and engine together or keeps both as a draft on refusal.
-Add engine checks a host from ~/.ssh/config or user@host: the connection, the engine and whether it keeps a deadline
-by stopping the session's Linux cgroup (else it refuses and names why), the accounts there; an empty server offers
-`Install Claudexor` under what Claudexor's own preflight read (address, machine, system user, version, folder),
-one press without admin rights, then Check. Only a Linux runtime with the default home and no running engine gets
-a start command. Check before sign-in; unread stays unknown. An interrupted install reports known facts and offers Check again.
-Then `What a session there receives` with its recipient as Check proved it (user@host and the engine's store), `I
-trust <name> with this`, a test session, and `Add engine` once it answered; the trust is bound to that store and
-covers agents' sessions: their memory can include other rooms', and the card says that Main, a room's or a work's own
-model and the roles that follow Main send there only what is confirmed when they are chosen. An engine's page: `Accepts new
-sessions`, its state with Check, Accounts there, `What goes there` (its `Review what goes there` shows what Main and
-the roles that follow it already route there with no consent, and confirms it), its connection fields, Disconnect and Remove
-(`web/modules/settings_engine_connections.js`, `settings_computers.js`).
-
-**What goes to a server engine** (`web/modules/recipient_disclosure.js`; rules: `ouroboros/remote_recipients.py`) is
-said before it is saved, in the server's own words, never a guess of the page, and only what this change starts
-sending. Each recipient is a head (label · user@host · engine home), `Provider there: <source>` and `Engine store
-…xxxxxx`, a native disclosure that shows the whole store ID; then one line per thing that starts going there (Main
-with the rooms that follow it now, a role with no model of its own, a room, this work's role or its checks) and what
-it carries. Main's `Change Main` sheet carries it under the route's facts; elsewhere the shared confirm dialog (`What
-goes to a server engine`) asks: a room's pick, a work card's model and a wait card's switch (`Confirm and switch`),
-the first-run Start, a Settings save, a trust, a role returning to following Main. When Safety's checks would move
-there, `Where Safety checks actions` offers `Keep the checker it has now · <model>` and `Send its checks there too`,
-each only where it is open (else disabled, its reason under it), with what is known of that checker (set here,
-missing, or unknown); a checker on a server stays only while its checks are confirmed there, and Main's sheet saves
-`Send` through Safety's own owner settings. With neither open the dialog only explains and OK saves nothing.
-Confirming saves the change and its consent in one write; Cancel changes nothing and accepts nothing; a composition that
-changed meanwhile is shown again and never sent on unasked. A room's sheet says before the pick, under its head when a
-server engine is connected, `On a server engine, this work's context can include other rooms' memory; checks of other
-rooms stay where they are.`; its confirmation names that room alone.
 
 **More and Advanced.** A page's rare rows fold under one `More` that names what it holds; what an install rarely
 changes is This computer › Advanced. One word names one thing on a page. Search (the one search field, §3) is literal
@@ -3957,12 +3897,7 @@ failed read says so on that line, a place gone since disables its row; an own wa
 `Dashboard ›`, `Costs ›` while the allowance is the next step and no held wake's block says so,
 and, during a campaign, `Evolution ›`
 (`web/modules/consciousness_status.js`). Evolve and Review live in Dashboard › Evolution (`Run review…` opens
-`/review`'s picker).
-**A computer that stops answering** is said under the bar, in flow, its height reserved so nothing is covered, on the
-product's floating surface: the server glyph, `build-box unreachable since 18:38 · its engine promised to stop this
-work by 18:53, in 11 min; not confirmed` and Check; after Panic, a line per computer, `2 sessions on build-box: stop
-asked, not confirmed; 1 allowed to finish on their own; the last stops no later than 23:30:00` (`web/modules/remote_sessions.js`).
-In Main and Project, the bar has no continuous backing strip:
+`/review`'s picker). In Main and Project, the bar has no continuous backing strip:
 the title and status share one floating capsule (`--chip-float`, non-shrinking
 mark and caret with inline inset), and each command is its own floating capsule
 (owner 21.10). No band, mask or clip is drawn under or between them, so the capsules float over the transcript

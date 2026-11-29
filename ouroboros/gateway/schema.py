@@ -215,8 +215,7 @@ _BODY_MEDIA = {
 }
 CONTRACT_MODULES = (
     "ouroboros.gateway.contracts", "ouroboros.gateway.client_contracts",
-    "ouroboros.gateway.management_contracts", "ouroboros.gateway.engine_connection_contracts",
-    "ouroboros.gateway.history_contracts",
+    "ouroboros.gateway.management_contracts", "ouroboros.gateway.history_contracts",
     "ouroboros.gateway.ui_i18n_contracts", "ouroboros.gateway.mcp_import_contracts",
     "ouroboros.gateway.model_route_contracts", "ouroboros.gateway.card_contracts",
     "ouroboros.gateway.skill_source_contracts", "ouroboros.gateway.skill_mcp_contracts",

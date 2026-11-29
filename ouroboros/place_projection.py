@@ -150,12 +150,9 @@ def place_view(root, place, *, declarations: list[dict] | None = None, allowance
                        for i, n in enumerate(result["notes"])]
     circle = records.circle_context(place.place_id)
     model, layer = place_model_route(place, circle)
-    from ouroboros.remote_recipients import resolve_place_model
-    routed, local, _stamped, code, message = resolve_place_model(model)
-    route = {"value": routed or model, "layer": layer, "local": local}
-    if code:
-        route.update(unavailable=True, reason_code=code, reason=message)
-    result["model_route"] = route
+    # No model of its own follows consciousness; the aliases are roles. Each resolves by its slot's one rule.
+    model, local = following_route(model or "consciousness") if model in ("", "main", "light") else (model, False)
+    result["model_route"] = {"value": model, "layer": layer, "local": local}
     result["circle"] = circle if brief or circle is None else {
         key: circle[key] for key in ("circle_id", "placed_by", "placed_at")}
     result["description"] = records.description(place.place_id)

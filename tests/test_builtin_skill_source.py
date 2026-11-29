@@ -514,7 +514,7 @@ def test_call_skill_release_reseeds_the_old_payload_but_preserves_owner_edits(en
             if previous_version != '0.1.38' or path == 'ui/call.css':
                 assert payload != (repo / "skills" / name / path).read_bytes()
     else:
-        version = {'live_conversation': '0.1.44', 'grok_realtime': '0.1.19', 'gemini_live': '0.1.23', 'openai_realtime': '0.1.14',
+        version = {'live_conversation': '0.1.46', 'grok_realtime': '0.1.19', 'gemini_live': '0.1.23', 'openai_realtime': '0.1.14',
                    'unix_computer_use': '0.9.2'}.get(name, '0.1.1')
         assert f"version: {version}\n" in (installed / "SKILL.md").read_text(encoding="utf-8")
         assert compute_content_hash(installed) == compute_content_hash(repo / "skills" / name)
@@ -522,7 +522,7 @@ def test_call_skill_release_reseeds_the_old_payload_but_preserves_owner_edits(en
         # Pin the files that stayed stale on the stand, not just the manifest.
         paths = ["plugin.py"]
         if name == "live_conversation":
-            paths += ["driver.py", "ui/call.css", "ui/call_mark.js", "ui/call_settings.js", "ui/index.js"]
+            paths += ["driver.py", "call_setup.py", "ui/call.css", "ui/call_mark.js", "ui/call_settings.js", "ui/index.js"]
         elif name == "openai_realtime":
             paths += ["live.py"]
         elif name == "unix_computer_use":

@@ -712,7 +712,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         from ouroboros.review_records import apply_review_model_override
 
         slot = self.assignment.slot
-        updated = apply_review_model_override(slot, {slot.model_role: {
+        updated = apply_review_model_override(slot, {f"reviewer:{slot.slot_id}": {
             "model": values["model"], "use_local": values.get("use_local", False),
             "model_account_override": values.get("model_account_override", slot.session_profile)}})
         messages[:] = LLMClient.sanitize_reasoning_on_model_switch(messages, slot.model, updated.model)
@@ -725,10 +725,8 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
     def _run_episode(self) -> None:
         from ouroboros.llm import add_usage
         from ouroboros.openai_chat_dispatch import custom_validation_by_call_id, pop_custom_validation_receipts
-        from ouroboros.remote_recipients import seated_review
 
         request, slot = self.assignment.request, self.assignment.slot
-        selected_slot = slot
         root = str(request.session_root or "").strip()
         chat = getattr(self.llm, "chat", None)
         if not callable(chat):
@@ -793,9 +791,9 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                     chat_kwargs["timeout"] = transport
                 chat_kwargs.update(caller_deadline_arguments(deadline_at, logical_deadline,
                                    reserve_sec=get_finalization_grace_sec()))
-                preparation_scope = (self._waiter.register_reprepare(slot.model_role, functools.partial(self._reprepare_model_call, messages=messages))
+                preparation_scope = (self._waiter.register_reprepare(f"reviewer:{slot.slot_id}", functools.partial(self._reprepare_model_call, messages=messages))
                                      if self._waiter else contextlib.nullcontext())
-                with bind_api_review_paid_stamp(self.assignment.dispatch_stamp), preparation_scope, seated_review(selected_slot):
+                with bind_api_review_paid_stamp(self.assignment.dispatch_stamp), preparation_scope:
                     self._round_messages = []
                     try:
                         msg, usage = chat(**chat_kwargs)
@@ -1033,7 +1031,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
             "messages": self._images.prepare(messages, slot),
             "model": slot.model,
             "chat_conversation_id": self.assignment.call_id,
-            "model_role": slot.model_role,
+            "model_role": f"reviewer:{slot.slot_id}",
             "model_account_override": slot.session_profile,
             "tools": schemas,
             "tool_choice": "auto",
@@ -1091,8 +1089,12 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
             future, release = submit_tool_future(context, invocation["invocation_id"], name, submit, execute)
             try:
                 return future_result(future, timeout)
-            except (TimeoutError, concurrent.futures.TimeoutError):
-                if future.done():
+            except (TimeoutError, concurrent.futures.TimeoutError) as exc:
+                # The exception object, not ``future.done()``, says whose timeout ended the
+                # wait: a host expiry raises one the reader never touched, even when the
+                # reader finishes between expiry and this check; the reader's own timeout
+                # re-raises the exact object it settled with inside the bound.
+                if future.done() and future.exception() is exc:
                     raise
                 raise _ToolAbandoned(tool_timeout_text(name, timeout)) from None
             finally:

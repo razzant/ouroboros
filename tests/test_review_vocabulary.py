@@ -68,3 +68,29 @@ def test_review_status_explains_the_pool_gate_codes_in_the_gates_words():
             "effective_status": "stale"})
         assert "commit" not in rendered.split("|")[0].replace("Last result review", ""), rendered
         assert "commit" in line(code).split("|")[0].replace("Last commit", ""), line(code)
+
+
+def test_a_recorded_exhaustion_is_past_tense_in_its_own_kind_and_guides_only_when_spent_now():
+    """RQ2 F4, A8: a refused attempt's spent allowance is told in the past tense; a result or skill row keeps its own
+    count and never points to the code allowance; present guidance appears only when the code allowance this
+    status carries is spent now, never under an unlimited or raised cap (which show what is left)."""
+    from types import SimpleNamespace
+
+    from ouroboros.review_status_projection import _review_status_message
+
+    def line(tool="commit_reviewed", **fact):
+        projection = {"selected_attempt": SimpleNamespace(status="blocked", block_reason="review_cycles_exhausted",
+                                                          tool_name=tool), "effective_status": "stale"}
+        return _review_status_message({**projection, **({"code_review_allowance": fact} if fact else {})}).split("  |  ")[0]
+
+    past, guidance = "was spent when this attempt was refused", "land with a plain statement of what was not reviewed"
+    spent_now = line(remaining=0)
+    assert past in spent_now and "It is spent now (code_review_allowance)" in spent_now and guidance in spent_now
+    for room, shown in ((line(remaining=3), "remaining 3"), (line(remaining="unlimited"), "remaining unlimited"),
+                        (line(remaining=3, floor=True), "remaining at most 3")):
+        assert past in room and shown in room and guidance not in room and "spent now" not in room, room
+    assert past in line() and guidance not in line() and "code_review_allowance" not in line()  # no live fact
+    for tool in ("review_result", "review_skill"):
+        neutral = line(tool, remaining=0)
+        assert past in neutral and "keeps its own count" in neutral, neutral
+        assert "code_review_allowance" not in neutral and "code-review" not in neutral and guidance not in neutral

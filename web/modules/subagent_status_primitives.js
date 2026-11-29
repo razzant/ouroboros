@@ -8,7 +8,6 @@
 import { accountRows, familyLabel, nextUpAccount } from './claudexor_status_store.js';
 import { sourcePresentation } from './harness_presentation.js';
 import { translateString } from './i18n.js';
-import { agentEngineKey, agentShowsEngine, sameAgentEngineAs } from './agent_computer_field.js';
 import {
     ROUTE_KIND_AGENT_SESSION,
     catalogEntryIdentity,
@@ -16,6 +15,7 @@ import {
     harnessModelsKnown,
     modelsGapNote,
     routeModelFields,
+    sameEngineAs,
     sourceIdentityLabel,
     sourceIdentityParts,
     splitSessionTarget,
@@ -260,21 +260,13 @@ export function sessionRouteVerdict(row, state, nowMs = Date.now()) {
 // (`subagents_settings.js` toolbar). An API model's availability is only ever
 // known when a child starts, so its word says exactly that.
 export function rowStatus(row, state) {
-    // Its own Computer, else Settings' default, names another computer (a request in chat may still move it): this
-    // computer's accounts and quotas say nothing about that engine's, which its session uses there.
-    const own = state.computers ? String(state.computers.agents?.[row.subagent_id] || row.route?.engine || '') : '';  // a PR-era row's own engine places it too
-    const placed = own || String(state.computers?.new_sessions || '');
-    const session = row.route.kind === ROUTE_KIND_AGENT_SESSION;
-    // The sentence names the lane or source the owner picked, not a bare API channel (owner decision 4A).
-    const fields = routeModelFields(row.route, state.modelSources, {
-        providerProfiles: state.providerProfiles, connections: state.connections,
-    });
-    if (placed && placed !== 'local' && agentShowsEngine(row.route, fields)) {
-        const where = (state.computers?.engines || []).find((entry) => entry.name === placed)?.label || placed;
-        return { label: 'Checked at start', tone: 'neutral', reason: '', text: `Starts on ${where} · `
-            + 'its accounts there are checked when a session starts; a request in chat may place it elsewhere' };
-    }
-    if (!session) {
+    if (row.route.kind !== ROUTE_KIND_AGENT_SESSION) {
+        // The sentence names the SOURCE the owner picked, not a bare channel:
+        // "API model" alone left two rows on different providers reading
+        // identically (owner decision 4A).
+        const fields = routeModelFields(row.route, state.modelSources, {
+            providerProfiles: state.providerProfiles, connections: state.connections,
+        });
         return {
             label: 'Checked at start', tone: 'neutral', reason: '',
             text: `${fields.local ? 'Local model' : fields.subscription ? 'Subscription model' : `${fields.providerLabel} API model`} · availability is checked when a child starts`,
@@ -296,38 +288,6 @@ export function rowStatusReason(status) {
 }
 
 const ROUTE_HINT = 'Choose how this subagent runs: an API model or an agent session.';
-
-/** The rows that review: marked Reviewer and switched on, in catalog order. */
-export function reviewPoolRows(setting) {
-    return (setting?.items || []).filter((row) => row?.review_eligible === true && row?.enabled !== false);
-}
-
-/** Repeated review assignments; only copies equivalent also as ordinary assistants may be removed in bulk. */
-export function reviewPoolCopies(setting, inherited = '', computers, { removable = false } = {}) {
-    const items = setting?.items || [];
-    const firstByKey = new Map(), groups = new Map();
-    for (const row of reviewPoolRows(setting)) {
-        const reviewKey = agentEngineKey(row, inherited, computers, { review: true });
-        const key = removable ? JSON.stringify([reviewKey, agentEngineKey(row, inherited, computers)]) : reviewKey;
-        const first = firstByKey.get(key);
-        if (first) groups.set(first, [...(groups.get(first) || []), row]);
-        else firstByKey.set(key, row);
-    }
-    return [...groups].map(([kept, copies]) => ({ keep: items.indexOf(kept), copies: copies.map((row) => items.indexOf(row)) }));
-}
-
-const subagentList = (indices) => `Subagents ${indices.slice(0, -1).map((index) => index + 1).join(', ')} and ${indices.at(-1) + 1}`;
-
-/** The offer under a pool of copies: what they cost when a review asks every copy, and how many independent seats the pool has. How many seats a review asks follows the strictness, never this line. */
-export function reviewCopiesText(groups, poolSize) {
-    if (!groups.length) return '';
-    const independent = poolSize - groups.reduce((sum, group) => sum + group.copies.length, 0);
-    const named = groups.map((group) => subagentList([group.keep, ...group.copies])).join('; ');
-    const cost = groups.length === 1
-        ? `are copies of one model: a review that asks all of them pays for ${groups[0].copies.length + 1} runs of it`
-        : 'are copies of one model per group: a review that asks every copy pays for each one';
-    return `${named} ${cost} and gets no second opinion. The pool has ${independent} independent seat${independent === 1 ? '' : 's'}, with or without the copies.`;
-}
 
 // Match configured_subagents.validate_unique_engines: both Reviewer marks or
 // either runtime birth marker allow twins, including two migrated rows.
@@ -361,7 +321,7 @@ export function rowMeta(row, state, errors) {
     // A twin is SAID even while it blocks nothing: the editor judges twins only
     // once the roster is edited, so one saved earlier never blocks an unrelated Save.
     const items = state.setting?.items || [];
-    const twin = sameAgentEngineAs(items, items.indexOf(row), state.processingPreference, state.computers);
+    const twin = sameEngineAs(items, items.indexOf(row), state.processingPreference);
     if (twin >= 0 && !reviewTwinAllowed(items[twin], row)) return { text: `Runs the same engine as Subagent ${twin + 1} — change one of them to tell them apart.`, tone: '' };
     // The independent catalog qualifier stays readable where no hover exists.
     const qualifier = session ? sessionCatalogQualifier(row, state) : '';
@@ -438,7 +398,7 @@ export function reviewMoneyLine(row, cost, tariff) {
  * and range (the words `## Review` prints) — or its non-money equivalent; unknown is never zero, and a row
  * whose cost was not read (a draft not saved yet) says nothing. */
 export function reviewCostText(row, cost = null) {
-    if (agentShowsEngine(row?.route)) return 'uses a session seat and time';
+    if (routeSupportsAccount(row?.route || {})) return 'uses a session seat and time';
     if (!cost) return '';
     if (cost.basis === 'local_route') return 'no API cost per review';
     const usd = cost.usd_per_review;

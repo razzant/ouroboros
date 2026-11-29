@@ -123,6 +123,64 @@ test('only downward intent on a scrollable feed can resume follow', t => {
     assert.deepEqual(navigation, [1, -1, 1, -1, -1]);
 });
 
+test('release of a detached touch reaches rest without scrollend, even with a downward tail', t => {
+    for (const height of [300, 1000]) {
+        const f = fixture(t, true, null), nav = [];
+        f.feed.scrollHeight = height;
+        f.reading.bindGestures(direction => nav.push(direction));
+        const listeners = new Map();
+        const target = { inFeed: true, addEventListener: (type, fn) => listeners.set(type, fn),
+            removeEventListener: type => listeners.delete(type) };
+        const frames = count => { for (let i = 0; i < count; i++) f.frame(); };
+        const touch = y => [{ clientY: y, clientX: 180 }];
+        f.gesture({ type: 'touchstart', target, touches: touch(400) });
+        f.gesture({ type: 'touchmove', target, touches: touch(370) });
+        let rested = [];
+        f.reading.whenResting(() => { rested.push(f.feed.scrollTop); });
+        frames(8);
+        assert.deepEqual([rested, nav], [[], [1]], 'the finger can pause without ending the gesture');
+        target.inFeed = false;
+        listeners.get('touchend')?.({ target, touches: [] }); // neither the feed nor document hears it
+        if (height > 500) {
+            for (const top of [100, 120, 140]) {
+                f.feed.scrollTop = top; f.reading.scroll(); f.frame();
+                assert.deepEqual(rested, [], 'the last scroll samples still belong to the reader');
+            }
+        }
+        frames(20);
+        assert.deepEqual([rested, f.restored(), f.frames.length], [[height > 500 ? 140 : 0], 0, 0],
+            'no second gesture, forced scroll, or idle polling');
+        assert.equal(listeners.size, 0, 'detached target is no longer held');
+    }
+});
+
+test('a write that keeps a node keeps it, not the line it would find passing; a follower keeps the end', () => {
+    // A slot 100 px taller than its record opens above the read band; the row after it stood at feed y 800.
+    let top = 700, height = 1200, after = 800;
+    const feed = { get scrollTop() { return top; }, set scrollTop(value) { top = Math.max(0, Math.min(value, height - 500)); },
+        get scrollHeight() { return height; }, clientHeight: 500, clientWidth: 400, offsetHeight: 500,
+        contains: () => true, getBoundingClientRect: () => ({ top: 0, bottom: 500, height: 500 }) };
+    const kept = { isConnected: true, getBoundingClientRect: () => ({ top: after - top, bottom: after - top + 20, height: 20 }) };
+    const restored = [];
+    const reading = createChatReadingPosition({ feed, visible: () => true, alive: () => true, ready: () => true,
+        anchors: { capture: () => ({ line: true }), serialize: () => null,
+            restore: (anchor) => {
+                restored.push(anchor?.line ? 'line' : anchor?.node === kept ? 'kept' : 'none');
+                if (anchor?.node) feed.scrollTop += anchor.node.getBoundingClientRect().top - anchor.offset;
+                return true;
+            } },
+        changed() {}, afterWrite() {}, activity() {}, updateButton() {} });
+    reading.stick = false;
+    const open = (options) => reading.mutate(() => { height -= 100; after -= 100; return true; }, options);
+    open({ keep: kept });
+    assert.deepEqual([restored, top, kept.getBoundingClientRect().top], [['kept'], 600, 100], 'what follows the slot stays put');
+    open({ keep: { isConnected: false } });
+    assert.deepEqual(restored, ['kept', 'line'], 'a node already gone keeps nothing: the line read does');
+    reading.stick = true; top = height - 500;
+    open({ keep: kept });
+    assert.deepEqual([restored.length, top], [2, height - 500], 'a reader following the newest message keeps the end');
+});
+
 test('keys scroll the pressed feed or its focused control even though keydown never targets the feed', t => {
     const f = fixture(t), navigation = [];
     const control = { inFeed: true, closest: selector => selector.includes('button') ? {} : null };
@@ -1442,4 +1500,98 @@ test('the feed moved by a bar entering the flow outside its own parent shifts th
     f.page.offsetTop = 56;  // a Project room's bar enters the flow above the room, outside the feed's own offsetParent
     f.reading.reflow();
     assert.deepEqual(f.restored, [100, 44], 'the feed moved down 56 px, so the row goes 56 px up in it and stays on the screen');
+});
+
+test('geometry nothing waits on changes at rest: no finger, no held scrollbar, no motion either way, no place pending', t => {
+    const f = fixture(t);
+    f.ready(); f.reading.position(); f.frame(); f.frame();  // the opening's place is reached: nothing pending
+    f.reading.bindGestures(() => {});
+    const ran = [];
+    let done = false;
+    f.reading.whenResting(() => { ran.push('task'); return done; });  // false: it waits for the rest after
+    assert.equal(f.reading.resting, true);
+    f.frame(); f.frame();
+    assert.deepEqual(ran, ['task'], 'at rest it runs after two quiet frames');
+    // A finger on the page holds the rest, even a still one; a write meanwhile looks again and waits.
+    f.gesture({ type: 'touchstart', touches: [{ clientX: 10, clientY: 100 }] });
+    assert.equal(f.reading.resting, false);
+    f.reading.mutate(() => true);
+    for (let i = 0; i < 4; i++) f.frame();
+    assert.deepEqual(ran, ['task']);
+    // Lifted, the feed may still fly, up or down: each scroll keeps the rest two frames away.
+    f.gesture({ type: 'touchend', touches: [] });
+    assert.equal(f.reading.resting, false, 'a fling may follow the finger');
+    for (let i = 0; i < 3; i++) { f.frame(); f.reading.scroll(); }
+    assert.deepEqual(ran, ['task'], 'still moving');
+    done = true;
+    f.frame(); f.frame(); f.frame();
+    assert.deepEqual([ran, f.reading.resting], [['task', 'task'], true], 'two frames without a scroll: rest, and it is done');
+    f.reading.mutate(() => true); f.frame(); f.frame();
+    assert.equal(ran.length, 2, 'a done task never runs again');
+    // A held feed scrollbar holds it until released and quiet; so does a reader's own wheel.
+    f.reading.whenResting(() => { ran.push('bar'); });
+    f.gesture({ type: 'pointerdown', target: f.feed });
+    assert.equal(f.reading.resting, false);
+    f.frame(); f.frame();
+    f.gesture({ type: 'pointerup', target: f.feed });
+    assert.equal(ran.length, 2, 'released, its last scrolls may still arrive');
+    f.frame(); f.frame();
+    assert.deepEqual(ran.slice(2), ['bar']);
+    f.feed.scrollHeight = 1000; f.feed.scrollTop = 500;
+    f.reading.whenResting(() => { ran.push('wheel'); });
+    f.gesture({ type: 'wheel', deltaY: -1 }); f.reading.scroll();
+    assert.equal(f.reading.resting, false);
+    f.frame(); f.reading.scroll(); f.frame(); f.frame();
+    assert.equal(ran.length, 3, 'the wheel\'s scrolls still arrive');
+    f.frame(); f.frame();
+    assert.deepEqual(ran.slice(3), ['wheel']);
+    // A place still being reached holds it; a hidden room runs nothing.
+    f.reading.whenResting(() => { ran.push('place'); });
+    f.reading.request();
+    f.frame();
+    assert.equal(ran.length, 4, 'not while a place is pending');
+    f.frame(); f.frame(); f.frame();
+    assert.deepEqual(ran.slice(4), ['place'], 'once it is reached');
+    f.reading.whenResting(() => { ran.push('hidden'); });
+    f.hide();
+    for (let i = 0; i < 4; i++) f.frame();
+    assert.equal(ran.length, 5, 'a room away changes nothing of its geometry');
+});
+
+test('a node changes unseen only when nothing of it shows in the read band and its change moves no line that does', () => {
+    const feed = { scrollTop: 1000, scrollHeight: 3000, clientHeight: 600, clientWidth: 400, offsetHeight: 600,
+        contains: () => true, getBoundingClientRect: () => ({ top: 0, bottom: 600, height: 600 }) };
+    const reading = createChatReadingPosition({ feed, visible: () => true, alive: () => true, ready: () => true,
+        anchors: { capture: () => null, restore: () => true, serialize: () => null },
+        changed() {}, afterWrite() {}, activity() {}, updateButton() {}, band: () => ({ top: 60, bottom: 480 }) });
+    const at = (top, height) => ({ isConnected: true, getBoundingClientRect: () => ({ top, bottom: top + height, height }) });
+    assert.equal(reading.unseen(at(100, 200)), false, 'in the read band it shows');
+    assert.equal(reading.unseen(at(-300, 380)), false, 'one line of it in the band is enough');
+    assert.equal(reading.unseen(at(-300, 340)), 'above', 'above the band a write keeps what follows it');
+    assert.equal(reading.unseen(at(500, 300)), 'below', 'below the band (the composer\'s part included) with feed below it to spare');
+    feed.scrollTop = 2400;  // the feed's end: the last 300 px going would pull every line down
+    assert.equal(reading.unseen(at(500, 300)), false);
+    assert.equal(reading.unseen(at(-300, 340)), 'above');
+    // Above, the feed must scroll back by as much: near its top it cannot, and every line would drop.
+    feed.scrollTop = 290;
+    assert.equal(reading.unseen(at(-50, 100), 300), false, 'a 300 px change with 290 px of feed above the view');
+    assert.equal(reading.unseen(at(-50, 100), 290), 'above');
+    assert.equal(reading.unseen({ isConnected: false }), true, 'a node already gone');
+    // Its share of the flow is what goes: the 14 px gap to the row after it too (read from where that row starts,
+    // never a number). 307 px of feed below would let 300 go, not 314.
+    const row = (top, height) => ({ ...at(top, height), getClientRects: () => [{}] });
+    const last = row(500, 300), before = row(300, 186), tucked = { getClientRects: () => [] };
+    Object.assign(last, { previousElementSibling: tucked });
+    Object.assign(tucked, { previousElementSibling: before });
+    feed.scrollTop = 2093;
+    assert.equal(reading.unseen(last), false, 'the last row takes the gap above it with it');
+    feed.scrollTop = 2086;
+    assert.equal(reading.unseen(last), 'below');
+    const middle = row(500, 300), after = row(814, 120);
+    middle.nextElementSibling = after;
+    feed.scrollTop = 2093;
+    assert.equal(reading.unseen(middle), false, 'a row between others takes the gap after it');
+    feed.scrollTop = 2086;
+    assert.equal(reading.unseen(middle), 'below');
+    assert.equal(reading.unseen(middle, 280), 'below', 'or the extent its owner names');
 });

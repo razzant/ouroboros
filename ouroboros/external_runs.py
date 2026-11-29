@@ -174,11 +174,6 @@ def observe_task_runs(root: Any, task_id: str, *, reason: str = "budget_resume_u
     issued = {str(row.get("run_id") or "") for row in ((prior or {}).get("runs") or [])
               if isinstance(row, dict) and row.get("stop_policy") == "request_stop"
               and not str(row.get("stop_outcome") or "").startswith("not_issued")}
-    from ouroboros.delegate_custody_reconcile import note_remote_stop_intent
-
-    for run in stopping:
-        if run.run_id not in issued:
-            note_remote_stop_intent(run)
     gateway = None
     if stopping:
         try:
@@ -191,7 +186,7 @@ def observe_task_runs(root: Any, task_id: str, *, reason: str = "budget_resume_u
             gateway = None
     from ouroboros.execution_domain import EngineClients
 
-    engines = EngineClients(lambda: gateway, attach=False)  # each run's stop goes to the engine it runs on (``execution_domain``)
+    engines = EngineClients(lambda: gateway)  # each run's stop goes to the engine it runs on (``execution_domain``)
     try:
         from ouroboros import delegate_custody as custody
 

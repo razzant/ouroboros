@@ -5,9 +5,9 @@ page holds only transport: the press's own reply and this quiz's live frames wai
 exact detail read waits until the census has applied, and the census goes out once the backend has
 discharged the answer and finished the task. Nothing is fabricated: every held body is the server's
 own, released unchanged and in order. The copy that took the press must stay the same node through
-the census without claiming an answer it has not seen, show the recorded winner and words for its
-five seconds once real evidence arrives, then leave once; the Project keeps the record, also after a
-fresh reopen. The ACK-before-census order of the same journey stays in tests/test_ui_result_browser.py.
+the census without claiming an answer it has not seen, show the recorded winner and words for at
+least five seconds, then leave once when off screen and safe. The Project keeps the record, also
+after a fresh reopen. The ACK-before-census order stays in tests/test_ui_result_browser.py.
 """
 import json
 import uuid
@@ -20,6 +20,7 @@ from tests.test_native_owner_wait_browser import chat_connection
 from tests._shared import producer_evidence_dir
 from tests.ui_console_errors import PageErrors
 from tests.test_chat_history_paging_browser import _OBSERVE_HISTORY
+from tests.test_quiz_reading_position_browser import SCROLL_QUIZ_OUT_OF_VIEW, seed_reading_above_quiz
 from tests.test_ui_result_browser import _journey_history_painted
 from tests.system_e2e.harness import (
     ArtifactOracle, KeylessIsolatedServer, ScriptedStubModel, keyless_settings,
@@ -208,6 +209,18 @@ _INVERSE_ORDER = r"""() => {
             s.gates[which].open();
             if (which === 'frames') for (const deliver of s.held.splice(0)) deliver();
         };
+        s.trackReadingRow = () => {
+            const bounds = feed.getBoundingClientRect();
+            const row = [...feed.querySelectorAll('.chat-bubble[data-history-id]')].find(node => {
+                const rect = node.getBoundingClientRect();
+                return rect.height > 0 && rect.top >= bounds.top + 8 && rect.bottom <= bounds.bottom - 8;
+            });
+            if (!row) return false;
+            s.refs = [row];
+            s.refNames = [row.dataset.historyId];
+            s.beforeDetach = place();
+            return true;
+        };
         s.snapshot = () => {
             const { node, gates, held, describe, release, snapshot, refs, ...plain } = s;
             return JSON.parse(JSON.stringify({ ...plain, view: describe(), heldCount: held.length,
@@ -261,11 +274,10 @@ def _ours(row, task_id, quiz_id):
     return isinstance(row, dict) and row.get("task_id") == task_id and row.get("quiz_id") == quiz_id
 
 
-def _confirmed_interval(segments, detached_at):
-    """The frames from the first one that showed the recorded answer until the copy left: every one of them
-    must still show it, on screen (a gap would be an answer taken back and shown again)."""
+def _confirmed_interval(segments, scroll_away_at):
+    """Every frame still shows the recorded answer until the reader deliberately scrolls away."""
     first = next((i for i, segment in enumerate(segments) if segment["confirmed"] and segment["visible"]), None)
-    stretch = [segment for segment in segments[first:] if segment["from"] < detached_at] if first is not None else []
+    stretch = [segment for segment in segments[first:] if segment["from"] < scroll_away_at] if first is not None else []
     return stretch, [segment for segment in stretch if not (segment["confirmed"] and segment["visible"])]
 
 
@@ -384,6 +396,7 @@ def test_main_copy_survives_census_before_ack_and_shows_recorded_answer(
         oracle = ArtifactOracle(root)
         try:
             project = _api(server.base_url, "POST", "/api/projects", {"name": "Evidence review"})["project"]
+            seed_reading_above_quiz(root)
             with sync_playwright() as pw:
                 browser = getattr(pw, live_engine).launch()
                 theme = "light" if live_engine == "webkit" else "dark"
@@ -498,7 +511,13 @@ def test_main_copy_survives_census_before_ack_and_shows_recorded_answer(
                         page.evaluate("() => window.__inverseState().release('detail')")
                         page.wait_for_function("() => window.__inverseState().youAnsweredAt !== null", timeout=40000)
                         page.screenshot(animations="disabled", path=str(evidence / f"{prefix}-4-recorded-answer.png"))
-                        page.wait_for_function("() => window.__inverseState().afterDetach", timeout=20000)
+                        page.wait_for_function("() => performance.now() - window.__inverseState().youAnsweredAt >= 5500")
+                        visible = page.evaluate("() => window.__inverseState().snapshot()")
+                        assert visible["view"]["present"] and visible["view"]["visible"] and not visible["detaches"], visible
+                        scroll_away_at = page.evaluate('performance.now()')
+                        assert main_question.evaluate(SCROLL_QUIZ_OUT_OF_VIEW)
+                        assert page.evaluate("() => window.__inverseState().trackReadingRow()")
+                        page.wait_for_function("() => window.__inverseState().afterDetach", timeout=8000)
                         settled = page.evaluate("() => window.__inverseState().snapshot()")
                         record["settled"] = settled
                         shown_after = _answer_evidence(settled)
@@ -507,13 +526,14 @@ def test_main_copy_survives_census_before_ack_and_shows_recorded_answer(
                         assert not settled["acks"][0].get("deliveredAt") and settled["heldCount"] >= 1, settled
                         assert len(settled["detaches"]) == 1 and not settled["reattaches"] and not settled["remounts"], settled
                         detached_at = settled["detaches"][0]
-                        stretch, broken = _confirmed_interval(settled["segments"], detached_at)
+                        stretch, broken = _confirmed_interval(settled["segments"], scroll_away_at)
                         assert stretch and not broken, ("the recorded answer showed with a gap", settled["segments"])
                         shown_for = detached_at - stretch[0]["from"]
-                        assert 4500 <= shown_for <= 7000, ("one five-second interval, neither cut short nor restarted", shown_for)
-                        assert detached_at - stretch[-1]["to"] <= 500, ("frames showed the answer until it left", stretch[-1])
-                        # DESIGN: focus remains in the copy during the interval, then moves only to the next
-                        # Main question or a keyboard owner's composer; retiring it does not move the viewport.
+                        assert shown_for >= 5500, ("the visible receipt stayed beyond the grace interval", shown_for)
+                        assert scroll_away_at - stretch[-1]["to"] <= 500, ("frames showed the answer until scrolling away", stretch[-1])
+                        assert all(s["confirmed"] for s in settled["segments"] if scroll_away_at <= s["from"] < detached_at)
+                        # DESIGN: focus remains in the copy until it retires, then moves only to the next
+                        # Main question or a keyboard owner's composer; the same reading row stays put.
                         # WebKit gives a clicked button no focus, so a pointer press may leave it outside the copy.
                         index = settled["segments"].index(stretch[0])
                         prior = settled["segments"][index - 1] if index else None
@@ -521,9 +541,9 @@ def test_main_copy_survives_census_before_ack_and_shows_recorded_answer(
                         assert stretch[0]["focusIn"] or not (prior or {}).get("focusIn"), ("the settle took focus out", prior, stretch[0])
                         before, after = settled["beforeDetach"], settled["afterDetach"]
                         assert after["active"]["connected"] and (after["active"]["body"] or after["active"]["composer"]), after
-                        moves = [abs(a - b) for a, b in zip(after["tops"], before["tops"]) if a is not None and b is not None]
-                        assert moves and min(moves) <= 2, ("retiring the copy moved the reading position",
-                                                           settled["refNames"], before, after)
+                        assert len(before["tops"]) == len(after["tops"]) == 1
+                        assert all(top is not None for top in before["tops"] + after["tops"]), (before, after)
+                        assert abs(after["tops"][0] - before["tops"][0]) <= 2, (settled["refNames"], before, after)
 
                         # The held reply and frames arrive late: nothing returns, nothing is sent again.
                         page.evaluate("() => { window.__inverseState().release('ack'); window.__inverseState().release('frames'); }")

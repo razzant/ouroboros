@@ -669,12 +669,12 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
     # waiting, billing and explicit acknowledgement. The engine owns account
     # choice; this client preserves the caller's Auto/pin request verbatim.
 
-    def list_model_sources(self, *, view: Optional[str] = None, timeout_sec: Optional[float] = None) -> Dict[str, Any]:
+    def list_model_sources(self, *, view: Optional[str] = None) -> Dict[str, Any]:
         """Return the engine's opaque source ids and credential-harness bindings."""
         path = "/v2/model-sources"
         if view is not None:
             path += "?" + urlencode({"view": view})
-        return _model_object(self._request("GET", path, **({"timeout_sec": timeout_sec} if timeout_sec is not None else {})))
+        return _model_object(self._request("GET", path))
 
     def list_source_models(self, source: str,
                            credential_profile_id: Optional[str] = None, *,
@@ -1005,8 +1005,8 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
         return response.content
 
     @timed_phase("custody_daemon_request", within="release_task_runs")
-    def stream_run_artifact(self, run_id: str, path: str, sink: Any, *,
-                            expected: Dict[str, Any] | None = None, timeout_sec: float | None = None) -> Dict[str, Any]:
+    def stream_run_artifact(self, run_id: str, path: str, sink: Any,
+                            *, expected: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Stream exact run bytes into a caller-owned temporary file.
 
         The caller publishes only after this read verifies the manifest identity.
@@ -1018,7 +1018,6 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
         try:
             with self._client.stream(
                 "GET", f"/v2/runs/{quote(str(run_id), safe='')}/artifacts/{quote(str(path), safe='/')}",
-                **_request_timeout(timeout_sec),
             ) as response:
                 if response.status_code >= 400:
                     response.read()

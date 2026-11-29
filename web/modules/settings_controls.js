@@ -1,7 +1,6 @@
 import { APP_SETTINGS_ORIGIN, apiClient, fetchJson } from './api_client.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { saveCheckerSettings, saveSafetyLevel, saveSafetyRules } from './consciousness_api.js';
-import { CONFIRMATION_FIELD, confirmRecipients, withRecipients } from './recipient_disclosure.js';
 import { isDoorId, settingsDoorName } from './settings_pages.js';
 import { rowById } from './settings_rows.js';
 import { errorWords, escapeHtmlAttr, setResult, setRowMeta } from './ui_primitives.js';
@@ -299,14 +298,8 @@ const refusal = (row, message, code = 'invalid_value') => ({ state: 'refused', e
 const unchanged = (row) => ({ state: 'unchanged', effect: effectOf(row), withheld: '', message: '', code: '' });
 
 async function attempt(row, value, call) {
-    try { return savedOutcome(row, value, await call()); } catch (error) {
-        return error?.declined ? unchanged(row) : failureOutcome(row, value, error);  // a declined preview saved nothing
-    }
+    try { return savedOutcome(row, value, await call()); } catch (error) { return failureOutcome(row, value, error); }
 }
-// A save the server answers with what it sends to a server engine asks with its preview, then goes again with the
-// owner's answer (recipient_disclosure.js); `ask` is the shared confirm dialog.
-const answered = (send, ask) => withRecipients(send, { ask: (preview) => confirmRecipients({ preview, dialog: ask }) });
-const saveAsApp = (body) => apiClient.saveSettings(body, { headers: APP_SETTINGS_ORIGIN });
 
 // An owner endpoint (or the desktop's bridge) answers `ok: true` once it wrote; any other answer wrote nothing.
 function ownerResult(result, fallback) {
@@ -370,21 +363,20 @@ const preconditionOf = (row, token) => (!token ? null : typeof token === 'string
 
 /** Every way a row is written. Each answers an Outcome and never throws. */
 export const WRITERS = {
-    generic(row, value, { ifUnchanged = '', unset = [], only = null, ask = openConfirmDialog } = {}) {
+    generic(row, value, { ifUnchanged = '', unset = [], only = null } = {}) {
         const precondition = preconditionOf(row, ifUnchanged);
         const body = { ...bodyOf(row, value, only), ...(precondition ? { if_unchanged: precondition } : {}) };
         if (unset.length) {
             unset.forEach((key) => { delete body[key]; });
             body.unset = unset;
         }
-        return attempt(row, value, () => answered((answer) => saveAsApp(answer ? { ...body, [CONFIRMATION_FIELD]: answer } : body), ask));
+        return attempt(row, value, () => apiClient.saveSettings(body, { headers: APP_SETTINGS_ORIGIN }));
     },
     // Every key of SAFETY_MODEL_KEYS: the owner's checker transaction. A change that leaves no reviewer asks first,
     // then the same settings go again with the owner's confirmation.
     async checker(row, value, { ifUnchanged = '', only = null, ask = openConfirmDialog } = {}) {
-        const send = (allowEmptyReviewPool) => attempt(row, value, () => answered((answer) => saveCheckerSettings(
-            bodyOf(row, value, only), { allowEmptyReviewPool, ifUnchanged: preconditionOf(row, ifUnchanged),
-                headers: APP_SETTINGS_ORIGIN, recipientConfirmation: answer }), ask));
+        const send = (allowEmptyReviewPool) => attempt(row, value, () => saveCheckerSettings(bodyOf(row, value, only),
+            { allowEmptyReviewPool, ifUnchanged: preconditionOf(row, ifUnchanged), headers: APP_SETTINGS_ORIGIN }));
         const outcome = await send(false);
         if (outcome.code !== 'empty_review_pool') return outcome;
         return (await CONFIRMS.emptyReviewPool(row, outcome, null, ask)) ? send(true) : unchanged(row);
@@ -511,25 +503,22 @@ async function writeOnce(row, state, value, options) {
     return outcome;
 }
 
-/** Whether a write's outcome put the value in the settings document (saved, or saved with a follow-up failure). */
-export const landed = (outcome) => outcome?.state === 'saved' || outcome?.state === 'saved_then_failed';
-
 async function drain(row, state, first) {
     let job = first;
     while (job) {
         Object.assign(state, { busy: true, job });
         repaintRow(row.id);
         const outcome = job.local || await writeOnce(row, state, job.value, job.options);
-        const saved = landed(outcome);
-        if (saved) patchSettings(row, job.value, outcome);
+        const landed = outcome.state === 'saved' || outcome.state === 'saved_then_failed';
+        if (landed) patchSettings(row, job.value, outcome);
         if (!job.local) state.sent = job.value;
         // The answer stands as the row's result unless a newer value is already on its way.
         if (!state.waiting) {
             Object.assign(state, { outcome, seen: false });
-            if (saved || outcome.state === 'unchanged' || outcome.state === 'changed_elsewhere') state.typed = null;
+            if (landed || outcome.state === 'unchanged' || outcome.state === 'changed_elsewhere') state.typed = null;
         }
         job.settle.forEach((settle) => settle(outcome));
-        if (saved) {
+        if (landed) {
             globalThis.window?.dispatchEvent?.(new CustomEvent('ouro:settings-updated',
                 { detail: { reason: 'setting saved', source: 'settings-row', row: row.id, page: row.page, keys: row.keys } }));
         }
@@ -567,15 +556,6 @@ export async function commitSetting(row, value, { confirmed = false, ifUnchanged
     return enqueue(row, { value, options: { ifUnchanged, unset, only, ask } });
 }
 
-const fifo = (key, run) => {
-    const queued = (ENTRY_QUEUES.get(key) || Promise.resolve()).then(run);
-    ENTRY_QUEUES.set(key, queued.catch(() => {}));
-    return queued;
-};
-
-/** Send only the recipient answer; the caller receives the server's preview refusal unchanged. */
-export const writeConsent = (body) => fifo(CONFIRMATION_FIELD, () => saveAsApp({ [CONFIRMATION_FIELD]: body?.[CONFIRMATION_FIELD] }));
-
 function entryList(document) {
     let parsed = document;
     if (typeof parsed === 'string') { try { parsed = JSON.parse(parsed || 'null'); } catch { return null; } }
@@ -591,9 +571,9 @@ const entryId = (entry) => String(entry?.id || entry?.subagent_id || entry?.slug
  * `empty_review_pool` refusal asks the owner and repeats the same body with the flag. `shown` is the list on screen
  * for a list never saved, written whole; `checker` is the editor's adapter for a roster change that must go through
  * the Safety checker's transaction: given the body, it answers the server's answer, or null to leave it to the
- * generic save. `companions(fresh)` adds settings to that same transaction, guarded by the same read.
+ * generic save.
  */
-export function writeEntry(key, id, change, { confirmed = false, ask = openConfirmDialog, name = '', shown = null, checker = null, companions = null } = {}) {
+export function writeEntry(key, id, change, { confirmed = false, ask = openConfirmDialog, name = '', shown = null, checker = null } = {}) {
     const row = { id: key, keys: [key], name };
     const run = async () => {
         if (change === null && !confirmed && !(await CONFIRMS.removeEntry(row, null, null, ask))) return unchanged(row);
@@ -608,35 +588,24 @@ export function writeEntry(key, id, change, { confirmed = false, ask = openConfi
         const after = typeof change === 'function' ? await change(before, token) : change === null ? null : { ...before, ...change };
         const next = after === null || after === undefined ? stored.list.filter((_, i) => i !== index)
             : index < 0 ? [...stored.list, after] : stored.list.map((entry, i) => (i === index ? after : entry));
-        const values = { ...companions?.(fresh), [key]: stored.wrap(next) };
-        const keys = [key, ...Object.keys(values).filter((other) => other !== key)];
-        const ifUnchanged = Object.fromEntries(keys.flatMap((name) => {
-            const observed = fresh._meta?.tokens?.[name];
-            return observed ? [[name, observed]] : [];
-        }));
-        if (keys.length > 1 && keys.some((name) => !ifUnchanged[name])) {
-            return refusal(row, 'Reload Settings before saving these values together.', 'settings_unread');
-        }
-        const body = { ...values, ...(Object.keys(ifUnchanged).length ? { if_unchanged: ifUnchanged } : {}) };
-        const value = keys.length === 1 ? values[key] : keys.map((name) => values[name]);
-        const send = (sent, answer = null) => checker?.({ key, id, body: sent, fresh, answer })
-            ?? saveAsApp(answer ? { ...sent, [CONFIRMATION_FIELD]: answer } : sent);
-        const post = (sent) => attempt({ ...row, keys }, value,
-            () => checker ? answered((answer) => send(sent, answer), ask) : send(sent));
+        const body = { [key]: stored.wrap(next), ...(token ? { if_unchanged: { [key]: token } } : {}) };
+        const post = (sent) => attempt(row, sent[key],
+            () => checker?.({ key, id, body: sent, fresh }) ?? apiClient.saveSettings(sent, { headers: APP_SETTINGS_ORIGIN }));
         let outcome = await post(body);
         if (outcome.state === 'refused' && outcome.code === 'empty_review_pool') {
             if (!(await CONFIRMS.emptyReviewPool(row, outcome, null, ask))) return unchanged(row);
             outcome = await post({ ...body, allow_empty_review_pool: true });  // the same roster, never a newer one
         }
         if (outcome.state === 'saved' || outcome.state === 'saved_then_failed') {
-            if (keys.length === 1) patchSettings(row, stored.wrap(next), { ...outcome, new: undefined });
-            else settingsEpoch += 1;  // the page rereads both keys; do not publish a partial or guessed document
+            patchSettings(row, stored.wrap(next), { ...outcome, new: undefined });
             globalThis.window?.dispatchEvent?.(new CustomEvent('ouro:settings-updated',
-                { detail: { reason: 'entry saved', source: 'settings-row', row: key, keys } }));
+                { detail: { reason: 'entry saved', source: 'settings-row', row: key, keys: [key] } }));
         }
         return outcome;
     };
-    return fifo(key, run);
+    const queued = (ENTRY_QUEUES.get(key) || Promise.resolve()).then(run);
+    ENTRY_QUEUES.set(key, queued.catch(() => {}));
+    return queued;
 }
 
 /** What a row says after a write (the one wording of every row): `{ text, tone, undo, note, details }`, or null for

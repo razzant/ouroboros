@@ -3,16 +3,13 @@
 The host retains complete immutable artifact bytes and ordinary run custody. It
 does not make a second execution copy, invent a Git baseline, or apply files itself.
 An explicit ``workspace="in_place"`` Git writer, which works in its starter's own
-folder and so has nothing to capture, is recognized and projected here too (with a run
-that worked in a declared remote workspace: ``worked_in_place_block``), as is whether a
-task's direct writers of a folder may still be live.
+folder and so has nothing to capture, is recognized and projected here too, as is
+whether a task's direct writers of a folder may still be live.
 """
 from __future__ import annotations
 
 import json
-import re
 from pathlib import Path
-from posixpath import normpath
 from hashlib import sha256
 import subprocess
 import uuid
@@ -116,25 +113,6 @@ def in_place_block(entry):
             "note": (f"This run worked directly in {target} by its starter's choice (workspace='in_place'): its edits "
                      "are already there. There is nothing to apply or reject; inspect them with vcs_read diff and undo "
                      "through git, which also reverts any uncommitted edit of your own there.")}
-
-
-def worked_in_place_block(drive, entry, gateway=None):
-    """The terminal capture block of a run whose edits stay where it made them, else ``None`` (capture goes on).
-    A run in a declared remote workspace is projected by its owner (``remote_workspace.remote_workspace_block``):
-    its effects are on that host. An in-place Git writer first refreshes its task's native capture
-    (``headless.refresh_in_place_native_capture``), then takes ``in_place_block`` with that note as
-    ``native_capture`` when there is one; a projection that must not capture calls ``in_place_block`` itself."""
-    if (entry.engine_ref or {}).get("workspace"):
-        from ouroboros.remote_workspace import remote_workspace_block
-
-        return remote_workspace_block(entry, gateway, drive=drive)
-    if not is_in_place_run(entry):
-        return None
-    from ouroboros.headless import refresh_in_place_native_capture
-
-    note = refresh_in_place_native_capture(drive, entry)
-    block = in_place_block(entry)  # no run patch, disposition or fictitious apply
-    return {**block, "native_capture": note} if note else block
 
 
 def started_receipt(payload, resource_ref, target_root, *, durable, investigation, receipt=""):
@@ -298,7 +276,7 @@ def prepare_directory_execution(ctx, gateway, target_root, authority, strategy, 
             validate_workspace_root(target_root, system_repo_dir=ctx.repo_dir, drive_root=custody.custody_root(ctx))
         except ValueError as exc:
             if not investigation:
-                if hint := child_source_hint(exc):
+                if hint := child_source_hint(exc, operation="delegated"):
                     raise WorkspaceRootError(f"{exc}{hint}") from exc
                 raise
             raise ValueError(f"{exc}; an evidence-only investigation has no private copy for this folder, "
@@ -316,32 +294,17 @@ def prepare_directory_execution(ctx, gateway, target_root, authority, strategy, 
     return replace(authority, isolation=options["isolation"]), options, reference
 
 
-def _download(gateway, run_id, source, destination, expected=None, *, secrets=(), budget=None, check_manifest=None):
+def _download(gateway, run_id, source, destination, expected=None, *, secrets=()):
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_name(f".{uuid.uuid4().hex}.tmp")
     try:
         from ouroboros.secret_masking import SecretScan
         with temporary.open("xb") as sink:
             scan = SecretScan(secrets, sink)
-            stream = scan
-            if budget is not None:
-                from ouroboros.remote_returns import ArtifactSink
-
-                stream = ArtifactSink(scan, budget, listing=check_manifest is not None)
-            measured = gateway.stream_run_artifact(run_id, source, stream, expected=expected)
+            measured = gateway.stream_run_artifact(run_id, source, scan, expected=expected)
         if scan.found:
             return {"reason": "installation_settings", "size": scan.size}
-        if budget is not None:
-            from ouroboros.gateways.claudexor import ClaudexorUnavailable
-
-            size = temporary.stat().st_size
-            if size != measured["size"]:
-                raise ClaudexorUnavailable("artifact_integrity_error", "The kept artifact differs from the read.")
-        if check_manifest is not None:
-            check_manifest(temporary)
         temporary.replace(destination)
-        if budget is not None:
-            budget.spend(size)
         return {"kind": "workspace_file_output", "name": destination.name,
                 "path": str(destination), **measured, "immutable": True}
     finally:
@@ -352,130 +315,6 @@ def _settled(path: object) -> Path:
     from ouroboros import work_domain  # a work folder by its spelling, any other resolved as before
 
     return work_domain.settle(path)
-
-
-def _files_manifest_ref(product):
-    files, meta = product.get("files"), product.get("meta")
-    source = files.get("manifest") if isinstance(files, dict) else None
-    sha = meta.get("manifest_sha256") if isinstance(meta, dict) else None
-    digest = sha.removeprefix("sha256:") if isinstance(sha, str) else ""
-    if not isinstance(source, str) or not source or not re.fullmatch(r"[a-f0-9]{64}", digest):
-        raise ValueError("the file work product has no verifiable manifest")
-    return source, digest
-
-
-def _fetch_manifest_files(gateway, run_id, original, cap_dir, *, secrets, direct, budget=None):
-    from ouroboros.gateways.claudexor import ClaudexorUnavailable
-
-    records, retained, gaps = [], {}, []
-    for index, row in enumerate(original["entries"]):
-        for side in ("before", "after"):
-            state = row.get(side)
-            if not isinstance(state, dict) or state.get("kind") != "file":
-                continue
-            source = state.get("artifactPath")
-            if not source:
-                if direct and side == "before":
-                    continue  # a live manifest records the identity, not necessarily the preimage bytes
-                raise ValueError(f"file {side} has no complete reference: {row.get('path')}")
-            identity = (state.get("sha256"), state.get("sizeBytes"))
-            if identity not in retained:
-                try:
-                    retained[identity] = _download(gateway, run_id, source, cap_dir / f"{side}-{index}",
-                                                   state, secrets=secrets, budget=budget)
-                except (ClaudexorUnavailable, OSError) as exc:
-                    if budget is None:
-                        raise  # legacy local directory capture retains its existing retry path
-                    retained[identity] = {"reason": str(getattr(exc, "code", "") or type(exc).__name__)}
-            item = retained[identity]
-            if "reason" in item:
-                gaps.append({"path": row["path"], "side": side, **item})
-            else:
-                records.append({**item, "source_path": row["path"], "side": side})
-    return records, gaps
-
-
-def _manifest_relative(path):
-    return (isinstance(path, str) and not any(c in path for c in ('\\', '\0'))
-            and not re.match(r"^[A-Za-z]:", path)
-            and all(part not in ('', '.', '..') for part in path.split('/')))
-
-
-def _bound_remote_files(path, entry):
-    from ouroboros.gateways.claudexor import ClaudexorUnavailable
-    from ouroboros.remote_engines import remote_path_error
-
-    original = json.loads(path.read_text(encoding="utf-8"))
-    binding = entry.resource_ref or {}
-    workspace = (entry.engine_ref or {}).get("workspace")
-    if (not isinstance(original, dict) or type(original.get("version")) is not int or original["version"] != 1
-            or not isinstance(original.get("entries"), list) or type(original.get("complete")) is not bool
-            or binding.get("workspace_kind") != "directory" or binding.get("strategy") != "direct"
-            or original.get("isolation") != "live" or not isinstance(original.get("scopePaths"), list)
-            or original["scopePaths"] != binding.get("scopePaths", [])
-            or remote_path_error(workspace, home_ok=False)
-            or any(remote_path_error(original.get(key), home_ok=False)
-                   or normpath(original[key]) != normpath(workspace) for key in ("sourceRoot", "executionRoot"))):
-        raise ClaudexorUnavailable("artifact_integrity_error", "The file manifest differs from the recorded remote workspace.")
-    seen = set()
-    for row in original["entries"]:
-        if not isinstance(row, dict) or not _manifest_relative(row.get("path")) or row["path"] in seen:
-            raise ValueError("invalid directory manifest entry")
-        seen.add(row["path"])
-        for side in ("before", "after"):
-            state = row[side] if side in row else False
-            if state is None or (side == "before" and state == "unknown"):
-                continue
-            if not isinstance(state, dict) or state.get("kind") not in ("file", "directory", "symlink"):
-                raise ValueError("invalid directory file state")
-            if state["kind"] != "file":
-                continue
-            sha, size = state.get("sha256"), state.get("sizeBytes")
-            if (not isinstance(sha, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", sha)
-                    or type(size) is not int or size < 0
-                    or ((side == "after" or "artifactPath" in state)
-                        and not _manifest_relative(state.get("artifactPath")))):
-                raise ValueError("invalid directory file reference")
-    return original
-
-
-def retain_remote_files_product(gateway, entry, product, capture, budget):
-    """Return verified artifact bytes for this live directory manifest, not an inventory of all remote edits."""
-    from ouroboros.delegate_registration_policy import evidence_only
-    from ouroboros.gateways.claudexor import ClaudexorUnavailable
-    from ouroboros.secret_masking import installation_secret_bytes
-
-    spent = budget.spent
-    files, original = [], {}
-    result = {"kind": "files", "files": files, "complete": False}
-    try:
-        source, digest = _files_manifest_ref(product)
-        if not _manifest_relative(source):
-            raise ValueError("invalid directory manifest reference")
-        cap = capture / "files" / digest
-        result["manifest_sha256"] = digest
-        secrets = installation_secret_bytes() if evidence_only(entry) else ()
-
-        def check(path):
-            original.update(_bound_remote_files(path, entry))
-
-        raw = _download(gateway, entry.run_id, source, cap / "engine-files-manifest.json", {"sha256": digest},
-                        secrets=secrets, budget=budget, check_manifest=check)
-        if "reason" in raw:
-            result["unread"] = raw["reason"]
-        else:
-            files.append(raw)
-            records, gaps = _fetch_manifest_files(gateway, entry.run_id, original, cap, secrets=secrets,
-                                                   direct=True, budget=budget)
-            files.extend(records)
-            result.update(scope_paths=original["scopePaths"], manifest_complete=original["complete"], gaps=gaps,
-                          complete=original["complete"] and not gaps)
-            if not result["complete"]:
-                result["unread"] = "incomplete_return"
-    except (ClaudexorUnavailable, OSError, ValueError, RecursionError) as exc:
-        result["unread"] = str(getattr(exc, "code", "") or type(exc).__name__)
-    result["bytes"] = budget.spent - spent
-    return result
 
 
 def capture_directory_result(drive, entry, gateway, *, publish=True):
@@ -521,7 +360,10 @@ def capture_directory_result(drive, entry, gateway, *, publish=True):
             custody.record_patch_captured(drive, entry, status="ready", sha256="", capture_dir=str(cap_dir),
                                          execution_root="", no_changes=succeeded)
         return manifest
-    source, digest = _files_manifest_ref(product)
+    source = (product.get("files") or {}).get("manifest")
+    digest = str((product.get("meta") or {}).get("manifest_sha256") or "").removeprefix("sha256:")
+    if not source or len(digest) != 64:
+        raise ValueError("the file work product has no verifiable manifest")
     raw_path = cap_dir / "engine-files-manifest.json"
     from ouroboros.delegate_registration_policy import evidence_only
     from ouroboros.secret_masking import installation_secret_bytes
@@ -547,8 +389,25 @@ def capture_directory_result(drive, entry, gateway, *, publish=True):
         raise ValueError("engine directory strategy differs from the recorded request")
     if not direct and original.get("complete") is not True:
         raise ValueError("the selected execution copy was not completely captured")
-    file_records, gaps = _fetch_manifest_files(gateway, entry.run_id, original, cap_dir, secrets=secrets, direct=direct)
-    records = [raw, *file_records]
+    gaps = []
+    records, retained = [raw], {}  # retained: this capture's verified file per content identity
+    for index, row in enumerate(original["entries"]):
+        for side in ("before", "after"):
+            state = row.get(side)
+            if not isinstance(state, dict) or state.get("kind") != "file":
+                continue
+            if not state.get("artifactPath"):
+                if direct and side == "before":
+                    continue
+                raise ValueError(f"file {side} has no complete reference: {row.get('path')}")
+            identity = (state.get("sha256"), state.get("sizeBytes"))
+            if identity not in retained:
+                retained[identity] = _download(gateway, entry.run_id, state["artifactPath"],
+                                               cap_dir / f"{side}-{index}", state, secrets=secrets)
+            if "reason" in retained[identity]:
+                gaps.append({"path": row["path"], "side": side, **retained[identity]})
+                continue
+            records.append({**retained[identity], "source_path": row["path"], "side": side})
     manifest = {
         "schema_version": 1, "capture_kind": "engine_directory", "status": "ready",
         **({"status": "partial", "gaps": gaps} if gaps else {}),

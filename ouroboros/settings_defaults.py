@@ -96,18 +96,6 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     "ZAI_API_KEY": "",
     "ZAI_PLAN": "",
     "OUROBOROS_CONNECTIONS": [],  # extra keys/endpoints per kind, one row each (provider_connections)
-    "OUROBOROS_ENGINE_CONNECTIONS": [],  # named remote Claudexor engines over SSH, one row each (remote_engines)
-    # Where new agent sessions run (remote_placement): each agent's own Computer {subagent_id: name} beside the
-    # roster, and the Settings default ("" = this computer).
-    "OUROBOROS_SUBAGENT_COMPUTERS": "{}",
-    "OUROBOROS_NEW_SESSIONS_COMPUTER": "",
-    # The store each trusted engine proved when the owner confirmed it {name: store} (remote_engines.trust_store):
-    # beside the rows, so an older body that reads the rows strictly still reads them.
-    "OUROBOROS_ENGINE_TRUST": "{}",
-    # What the owner consented may go to a server engine's recipient beyond its sessions: [{engine, ssh_host,
-    # engine_home, store, source, scope}], minted by the settings writers' own judgement, never by a request
-    # (remote_recipients).
-    "OUROBOROS_ENGINE_SCOPES": "[]",
     "OUROBOROS_NETWORK_PASSWORD": "",
     "OUROBOROS_SERVER_HOST": "127.0.0.1",
     "OUROBOROS_HOST_SERVICE_PORT": 8767,
@@ -575,8 +563,6 @@ SETTINGS_KEYS_NOT_EXPORTED_TO_ENV = frozenset({
     "MCP_SERVERS",
     # The same for the API connection rows, whose keys would otherwise ride every child's environment.
     "OUROBOROS_CONNECTIONS",
-    # And the remote engine rows (no secret, but the same structured list a child never needs).
-    "OUROBOROS_ENGINE_CONNECTIONS",
     # The subagent catalog: its readers take the document or the task's snapshot (``settings_integrity.
     # runtime_catalog_settings``), and a copy of its rows' free text outgrows one environment entry (Linux execve: 32
     # pages; Windows documents 32,767 characters per variable). An operator's own variable stays input for a document

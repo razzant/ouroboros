@@ -1229,6 +1229,17 @@ def test_first_screen_keeps_checking_until_the_first_full_read(resources_ui, the
 
 ENGINE = os.environ.get("OUROBOROS_UI_BROWSER_ENGINE")
 PROVIDER = '[data-settings-page="accounts/claude"]'
+# Every write to a Settings level's scroll, for a wheel that stops short: Linux WebKit animates one wheel over many
+# frames, and a write meanwhile ends it where it stands. Installed before the app's modules load, so theirs pass here.
+SETTINGS_WRITES = """(() => {
+    const platform = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop');
+    const writes = window.__settingsWrites = [];
+    Object.defineProperty(Element.prototype, 'scrollTop', {configurable: true, get: platform.get, set(value) {
+        if (this.matches('[data-settings-page]')) writes.push([Math.round(performance.now()), value,
+            platform.get.call(this), String(new Error().stack).split('\\n').slice(1, 6).join(' < ')]);
+        platform.set.call(this, value);
+    }});
+})()"""
 
 
 @pytest.fixture(params=[ENGINE] if ENGINE else ["webkit", "chromium"])
@@ -1241,6 +1252,7 @@ def more_ui(request, monkeypatch):
     origin = urlparse(ui["url"]).netloc
     page.route("**/*", lambda r: r.fallback() if urlparse(r.request.url).netloc == origin else r.abort())
     page.add_init_script("localStorage.setItem('ouroboros.theme', 'light')")
+    page.add_init_script(SETTINGS_WRITES)
     ui["fixture"]["status"]["resources"][15]["resets"]["value"] = []
     budgets(ui, 0)
     return page, ui
@@ -1298,7 +1310,8 @@ def wheel_to(page, selector, *, bottom_edge=False, inset=None):
     except Exception as error:
         after = button.evaluate("""b => {
             const box = b.closest('[data-settings-page]');
-            return [box?.scrollTop, box?.scrollHeight, box?.clientHeight];
+            return [box?.scrollTop, box?.scrollHeight, box?.clientHeight, performance.now(),
+                    window.__settingsWrites?.slice(-4)];
         }""")
         raise AssertionError((selector, view, center(button), after)) from error
     point = center(button)
@@ -1491,6 +1504,103 @@ def test_poll_wraps_metadata_above_pressed_more_on_phone(more_ui):
     observe(page, ui, 37)
     assert meta.bounding_box()["height"] > height + 8
     assert_at(page.locator(selector), point)
+
+
+def test_poll_growing_above_the_view_keeps_the_row_read_while_small_wheels_move_it(more_ui):
+    """What grows above the view while the owner's hand moves the box (a trackpad, a finger, momentum: small wheels,
+    a move every frame) still leaves the row they read where it was: it moves only as the hand moves it (DESIGN "A
+    repaint keeps the reading place")."""
+    from playwright.sync_api import expect
+
+    page, ui = more_ui
+    budgets(ui, 18, number=19)  # room below for a long stream
+    level = show_more_page(page, ui)
+    for number in (19, 3):
+        more = row(number) + " [data-resources]"
+        page.mouse.click(*wheel_to(page, more))
+        expect(page.locator(more)).to_have_attribute("aria-expanded", "true")
+    wheel_to(page, row(5) + " [data-resources]", inset=24)  # account 3's open panel now lies above the view
+    poll = "**/api/claudexor/status?view=quota"
+    pending = []
+    page.route(poll, lambda route: pending.append(route), times=1)
+    store_call(page, "s.observe({afterCurrent: true})", wait=False)
+    wait_for_count(page, pending, 1)
+    level.evaluate("""box => {
+        const seen = window.__stream = {frames: [], repaint: null, wheels: 0};
+        box.addEventListener('wheel', () => { seen.wheels += 1; }, {passive: true});
+        new MutationObserver(() => { seen.repaint ??= seen.frames.length; })
+            .observe(box.querySelector('[data-profile="account-03"] .account-resource-panel'), {childList: true, subtree: true});
+        const look = () => {
+            const read = box.querySelector('[data-profile="account-09"]').getBoundingClientRect().top;
+            seen.frames.push([box.scrollTop, read, seen.wheels]);
+            if (seen.frames.length < 3000) requestAnimationFrame(look);
+        };
+        requestAnimationFrame(look);
+    }""")
+    view = level.bounding_box()
+    page.mouse.move(view["x"] + view["width"] / 2, view["y"] + view["height"] / 2)
+    budgets(ui, 12, number=3)  # the answer grows account 3's panel, above the view
+    step = 2
+    for wheel in range(300):
+        page.mouse.wheel(0, step)
+        if wheel == 75:
+            pending[0].fallback()
+    expect(page.locator(row(3))).to_contain_text("Workspace budget 11")
+    frames, at = page.evaluate("[window.__stream.frames, window.__stream.repaint]")
+    (top_before, read_before, wheels_before), (top_after, read_after, wheels_after) = frames[at - 1], frames[at]
+    grew = (read_after - read_before) + (top_after - top_before)
+    assert grew > level.evaluate("b => b.clientHeight"), ("the answer must grow above the view", frames[at - 2:at + 3])
+    assert abs(read_after - read_before) <= step * max(1, wheels_after - wheels_before) + 1, (
+        "the row read moves only with the hand", frames[at - 2:at + 3])
+    assert frames[-1][0] > top_after, ("the hand still moves the box", frames[at:at + 3], frames[-1])
+
+
+def test_poll_drawn_as_the_owners_scroll_leaves_the_top_lets_it_run_to_its_end(more_ui):
+    """The first frames of a scroll from the page's top, where the engine would anchor the box in the lead, service
+    line and quota card above the list. A poll drawn there moves nothing the owner reads, so the engine's animated
+    scroll (a Linux WebKit wheel, a key, momentum) runs to its end: nothing moves the box but the owner."""
+    page, ui = more_ui
+    # Hold the next status answer in the page itself, to deliver it in the very frame the box first moves.
+    page.add_init_script("""(() => {
+        const platform = window.fetch.bind(window);
+        window.fetch = (input, init) => {
+            const answer = platform(input, init);
+            if (!window.__holdNext || !String(input?.url || input).includes('/api/claudexor/status')) return answer;
+            window.__holdNext = false;
+            return answer.then(response => new Promise(done => { window.__release = () => done(response); }));
+        };
+    })()""")
+    level = show_more_page(page, ui)
+    assert level.evaluate("b => b.scrollTop") == 0
+    # The case is an answer drawn while a part above the list still stands at the box's top edge. A slow frame draws it
+    # later, past them: that is the runner's pace, not the page's fault, so the scroll is made again from the top.
+    for attempt in range(4):
+        budgets(ui, 3 + attempt, number=1)
+        store_call(page, "(window.__holdNext = true, s.observe({afterCurrent: true}))", wait=False)
+        page.wait_for_function("() => typeof window.__release === 'function'")
+        frames = level.evaluate("""box => new Promise(done => {
+            const frames = [box.scrollTop];
+            const list = box.querySelector('#harness-accounts-groups').getBoundingClientRect().top - box.getBoundingClientRect().top;
+            let drawn = null;
+            const seen = new MutationObserver(() => { drawn ??= [frames.length, box.scrollTop]; });
+            seen.observe(box, {childList: true, subtree: true});
+            const look = () => {
+                frames.push(box.scrollTop);
+                if (window.__release && box.scrollTop > 0) { window.__release(); window.__release = null; }
+                const still = drawn !== null && frames.length > drawn[0] + 10 && frames.slice(-10).every(top => top === frames.at(-1));
+                if (!still && frames.length <= 600) { requestAnimationFrame(look); return; }
+                seen.disconnect();
+                done({frames, drawn, list});
+            };
+            Element.prototype.scrollTo.call(box, {top: 1000, behavior: 'smooth'});
+            requestAnimationFrame(look);
+        })""")
+        if frames["drawn"] and 0 < frames["drawn"][1] < frames["list"]:
+            break
+        level.evaluate("box => { box.scrollTop = 0; }")
+        page.evaluate(SETTLED)
+    assert frames["drawn"] and 0 < frames["drawn"][1] < frames["list"], ("drawn as it leaves the top", attempt, frames)
+    assert frames["frames"][-1] == 1000, ("the scroll must run to its end", attempt, frames["frames"][:16])
 
 
 def fit_closed_list(page, level, first):

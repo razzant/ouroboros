@@ -12,19 +12,11 @@
 // model left the list. Main's row, where a list has one, is the one way to follow Main: a model row is always that
 // route, even the model Main runs on now. A Pin chooses nothing and leaves the list open.
 import { fmt, tr } from './i18n.js';
-import { computerMarkHtml } from './computers.js';
 import { sourceMark } from './model_source_mark.js';
 import { SHELL_ICONS } from './page_icons.js';
 import { escapeHtmlAttr as esc } from './ui_primitives.js';
 import { describeRoute, routeKey, sameRoute, searchModels, typedRoute } from './chat_model_routes.js';
 import { bindScrollFade, revealPastFade } from './scroll_fade.js';
-
-// The computer a remote source answers on, by its saved name, with the server glyph (only Claudexor sources wear it).
-const remoteMark = (said) => computerMarkHtml(said.computer, { engines: [{ name: said.computer, label: said.computerLabel || said.computer }] },
-    { size: 12 });
-// A source named where it is told apart from this computer's same-named one: `Codex on build-box`.
-const sourceName = (entry) => (entry?.computer ? fmt('{source} on {computer}', { source: entry.label, computer: entry.computerLabel || entry.computer })
-    : entry?.label || '');
 
 // How many suggestions one list shows; the rest wait for another letter.
 const LIST_ROWS = 60;
@@ -95,8 +87,7 @@ export function createModelList({ el, input, id, store, main, current, recents, 
             + (said ? sourceMark(said) : SEARCH_ICON)
             + `<span class="chat-model-row-id" data-i18n-skip>${esc(name || said.id)}</span>`
             + (tag ? `<span class="chat-model-row-tag">${esc(tag)}</span>` : '')
-            + `<span class="chat-model-row-facts" data-i18n-skip>${esc(facts || (said ? [said.window, said.sourceLabel, said.price || payWords(said)].filter(Boolean).join(' · ') : ''))}`
-            + `${!facts && said?.computer ? ` · ${remoteMark(said)}` : ''}</span>${extra}</span>${pinCell}</div>`;
+            + `<span class="chat-model-row-facts" data-i18n-skip>${esc(facts || (said ? [said.window, said.sourceLabel, said.price || payWords(said)].filter(Boolean).join(' · ') : ''))}</span>${extra}</span>${pinCell}</div>`;
     };
 
     function paint() {
@@ -150,12 +141,12 @@ export function createModelList({ el, input, id, store, main, current, recents, 
                     + '<span role="gridcell" class="chat-model-gridcell chat-model-cell"><span class="chat-model-row-id">Add a subscription or a key in Settings › Accounts and keys</span></span></div>');
             } else if (index.sources.length === 1) {
                 // One source: its models at once, no source step.
-                section(sourceName(index.sources[0]), true);
+                section(index.sources[0].label, true);
                 listRows(others.map((row) => ({ route: row.route })));
             } else if (index.sources.length > 1) {
                 // More sources fold under one row; opened, each is a step into its own models.
                 picks.set('sources', { sources: !search.sources });
-                const names = index.sources.map(sourceName);
+                const names = index.sources.map((entry) => entry.label);
                 const named = names.length > NAMED_SOURCES + 1
                     ? fmt('{sources} + {n}', { sources: names.slice(0, NAMED_SOURCES).join(', '), n: names.length - NAMED_SOURCES }) : names.join(', ');
                 parts.push(`<div role="row" class="chat-model-row chat-model-sources" data-row="sources" aria-selected="false"`
@@ -169,7 +160,7 @@ export function createModelList({ el, input, id, store, main, current, recents, 
                             entry.problems.length ? tr('model.list_not_read', 'list not read') : ''].filter(Boolean).join(' · ');
                         parts.push(`<div role="row" class="chat-model-row chat-model-source" data-row="${esc(`source:${entry.id}`)}" aria-selected="false">`
                             + `<span role="gridcell" class="chat-model-gridcell chat-model-cell">${sourceMark(entry)}<span class="chat-model-row-id" data-i18n-skip>${esc(entry.label)}</span>`
-                            + `<span class="chat-model-row-facts" data-i18n-skip>${esc(facts)}${entry.computer ? ` · ${remoteMark(entry)}` : ''}</span></span></div>`);
+                            + `<span class="chat-model-row-facts" data-i18n-skip>${esc(facts)}</span></span></div>`);
                     }
                 }
             }
@@ -178,7 +169,7 @@ export function createModelList({ el, input, id, store, main, current, recents, 
                 picks.set('source:', { only: '' });
                 parts.push(`<div role="row" class="chat-model-row chat-model-source" data-row="source:" aria-selected="false">`
                     + `<span role="gridcell" class="chat-model-gridcell chat-model-cell">${SEARCH_ICON}<span class="chat-model-row-id">All sources</span>`
-                    + `<span class="chat-model-row-facts" data-i18n-skip>${esc(sourceName(index.source(search.only)))}</span></span></div>`);
+                    + `<span class="chat-model-row-facts" data-i18n-skip>${esc(index.source(search.only)?.label || '')}</span></span></div>`);
             }
             const found = searchModels(index, search.query, search.only);
             listRows(found.map((row) => ({ route: row.route })));
@@ -194,7 +185,7 @@ export function createModelList({ el, input, id, store, main, current, recents, 
             }
             const gaps = (search.only ? [index.source(search.only)] : index.sources).filter((entry) => entry?.problems.length);
             if (status.failed) note('The model catalog could not be read; earlier suggestions are kept.');
-            else if (gaps.length) note(fmt('Could not read every list: {sources}.', { sources: gaps.map(sourceName).join(', ') }));
+            else if (gaps.length) note(fmt('Could not read every list: {sources}.', { sources: gaps.map((entry) => entry.label).join(', ') }));
         }
         if (!status.failed && !search.only) for (const problem of index.problems || []) note(problem);
         // A state read that changes nothing here writes nothing: the list keeps its scroll and its active row.
@@ -216,7 +207,7 @@ export function createModelList({ el, input, id, store, main, current, recents, 
         // A pinned row moves between sections and another window's pin inserts rows: the active row follows its model,
         // never the place it left, and a model that left the list leaves nothing active.
         setActive(search.key ? search.rows.findIndex((made) => made.dataset.row === search.key) : -1, search.cell);
-        input.placeholder = search.only ? fmt('{source}: type a model', { source: sourceName(index.source(search.only)) })
+        input.placeholder = search.only ? fmt('{source}: type a model', { source: index.source(search.only)?.label || '' })
             : tr('model.search.placeholder', 'Model or source');
         onPaint();
     }

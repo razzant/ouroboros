@@ -683,12 +683,14 @@ def test_question_mirrors_full_form_settle_and_reload(subscription_ui, width, he
     A realistic burst of one task's Project questions in Main: every unanswered, passed, finished
     or replaced question is the Project's own form plus one Project chip; an answered one never
     enters Main. The first confirmed answer from any source — a press in Main, the Project form
-    over quiz_state, a keyboard press — shows the result for five seconds and removes only the
-    Main copy, keeping the reading position. A copy that learns its form together with its answer
-    gets the same five seconds; stale snapshots and a reconnect never bring a removed copy back,
+    over quiz_state, a keyboard press — keeps the result readable and retires only the off-screen
+    Main copy, no earlier than five seconds. A copy that learns its form together with its answer
+    gets the same grace; stale snapshots and a reconnect never bring a removed copy back,
     also after Main's bounded question memory forgot it (one canonical task-detail read decides)."""
     import copy
     from urllib.parse import parse_qs
+
+    from tests.test_quiz_reading_position_browser import SCROLL_QUIZ_OUT_OF_VIEW
 
     ui = subscription_ui
     page = ui['page']
@@ -912,12 +914,11 @@ def test_question_mirrors_full_form_settle_and_reload(subscription_ui, width, he
     setup_browser.capture(page, f'question-mirror-same-form-{width}')
     page.locator('#project-panel-close').click()
 
-    # One touch answers from Main: the recorded result reads for five seconds, then only the
-    # Main copy goes. A duplicate live frame and the census's own answer never restart it.
+    # One touch answers from Main: the result remains readable past the earliest
+    # retirement time. Once the owner scrolls away, only the Main copy goes.
     card('waiting').locator('.chat-quiz-comment').fill(owner_comment)
     card('waiting').locator('.chat-quiz-option').nth(1).click()
     page.locator('#chat-messages .project-question-card[data-quiz-id="waiting"][data-state="answered"]').wait_for()
-    confirmed = page.evaluate('performance.now()')
     assert card('waiting').locator('.chat-quiz-option.chosen').inner_text().startswith('Wait for written permission')
     assert card('waiting').locator('.chat-quiz-status-text').inner_text() == 'You answered'
     assert card('waiting').locator('.chat-quiz-comment').count() == 0
@@ -930,10 +931,10 @@ def test_question_mirrors_full_form_settle_and_reload(subscription_ui, width, he
     page.wait_for_timeout(3000)
     sockets[-1].send(json.dumps({'type': 'quiz_state', 'task_id': 'proof-task', 'quiz_id': 'waiting', 'state': 'answered',
                                  'answered_index': 1, 'ts': '2026-09-16T00:04:00Z'}))
-    assert card('waiting').count() == 1, 'the result stays readable for the whole moment'
-    page.wait_for_function("() => !document.querySelector('#chat-messages [data-quiz-id=\"waiting\"]')", timeout=10000)
-    elapsed = page.evaluate('performance.now()') - confirmed
-    assert 4700 <= elapsed <= 6500, elapsed
+    page.wait_for_timeout(2500)
+    assert card('waiting').locator('.chat-quiz-status-text').inner_text(timeout=1000) == 'You answered'
+    assert card('waiting').evaluate(SCROLL_QUIZ_OUT_OF_VIEW)
+    card('waiting').wait_for(state='detached', timeout=2000)
     setup_browser.capture(page, f'question-mirror-removed-{width}')
     # Only the Main copy went: the Project keeps its answered card.
     page.evaluate("""p => window.dispatchEvent(new CustomEvent('ouro:open-project', {detail: {project: p,
@@ -976,13 +977,14 @@ def test_question_mirrors_full_form_settle_and_reload(subscription_ui, width, he
     page.keyboard.press('Enter')
     page.locator('#chat-messages .project-question-card[data-quiz-id="finished"][data-state="answered"]').wait_for()
     assert page.evaluate("document.activeElement.closest('.chat-quiz-card')?.dataset.quizId") == 'finished'
+    assert card('finished').evaluate(SCROLL_QUIZ_OUT_OF_VIEW)
     page.wait_for_function("() => !document.querySelector('#chat-messages [data-quiz-id=\"finished\"]')", timeout=10000)
     assert page.evaluate("document.activeElement.closest('.chat-quiz-card')?.dataset.quizId") == 'replaced'
     assert ids() == ['second', 'replaced']
 
     # The census names another task's wait before any row carries its form: a partial copy with
     # its way to the Project. The complete row then arrives already answered (the Project form
-    # answered meanwhile): the whole form shows the recorded result for five seconds, then goes.
+    # answered meanwhile): the whole form shows the recorded result before it can retire.
     base = {'role': 'system', 'system_type': 'project_question_pointer', 'task_id': 'late-task', 'quiz_id': 'late-form',
             'project_id': project['id'], 'project_name': project['name'], 'project_chat_id': 42, 'chat_id': 1,
             'ts': late['asked_at'], 'wait_for_answer': True}
@@ -1007,6 +1009,7 @@ def test_question_mirrors_full_form_settle_and_reload(subscription_ui, width, he
     assert card('late-form').locator('.chat-quiz-stake').inner_text() == 'At stake: The cover layout.'
     card('late-form').evaluate("el => el.scrollIntoView({block: 'center'})")
     setup_browser.capture(page, f'question-mirror-late-form-answered-{width}')
+    assert card('late-form').evaluate(SCROLL_QUIZ_OUT_OF_VIEW)
     page.wait_for_function("() => !document.querySelector('#chat-messages [data-quiz-id=\"late-form\"]')", timeout=10000)
     elapsed = page.evaluate('performance.now()') - started
     assert 4500 <= elapsed <= 6500, elapsed
@@ -1182,6 +1185,9 @@ def test_main_waiting_pill_reaches_each_target_and_one_tap_close(subscription_ui
     assert decisions == [{'request_id': decisions[0]['request_id'], 'decision_id': 'quiz:pill-task:scale',
                           'action': 'close', 'reason': ''}], decisions
     setup_browser.capture(page, f'main-waiting-closed-{width}')
+    from tests.test_quiz_reading_position_browser import SCROLL_QUIZ_OUT_OF_VIEW
+
+    assert card.evaluate(SCROLL_QUIZ_OUT_OF_VIEW)
     page.wait_for_function("() => !document.querySelector('#chat-messages [data-quiz-id=\"scale\"]')", timeout=10000)
     elapsed = page.evaluate('performance.now()') - shown
     assert 4500 <= elapsed <= 6500, elapsed

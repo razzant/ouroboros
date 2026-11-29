@@ -1747,3 +1747,71 @@ def test_concurrent_async_ladders_keep_pin_notes_isolated(monkeypatch):
     sealed_usage, plain_usage = asyncio.run(main())
     assert sealed_usage["reasoning_pin"] == {"sealed": True, "artifact": "encrypted"}
     assert "reasoning_pin" not in plain_usage
+
+
+def _api_error_rows(logs):
+    path = logs / "events.jsonl"
+    return [row for row in map(json.loads, path.read_text(encoding="utf-8").splitlines())
+            if row.get("type") == "llm_api_error"] if path.exists() else []
+
+
+def test_a_cloud_route_without_its_key_ends_after_one_attempt_in_words_that_name_it(tmp_path, monkeypatch):
+    """Main routed to OpenRouter with no key (an owner write that froze ``USE_LOCAL_MAIN=false``, stand runs of
+    28.11): the SDK's untyped "Missing credentials" was read as a provider failure, repeated three times over 4 + 8 s
+    and reported as "provider unavailable". The route refuses before the SDK is built, once, typed, in owner words."""
+    import os
+
+    import openai
+
+    from ouroboros import loop_llm_call
+    from ouroboros.llm import LLMClient
+    from ouroboros.loop_transport import provider_terminal_fallback_text
+    from tests.launcher_network_guard import deny_real_network
+
+    for key in [key for key in os.environ if key.endswith(("_API_KEY", "_CREDENTIALS"))]:
+        monkeypatch.delenv(key)
+    built, sleeps = [], []
+
+    class _Sdk:  # the SDK client's constructor: on the old path it is built, refuses untyped and is retried
+        def __init__(self, **kwargs):
+            built.append(sorted(kwargs))
+            raise openai.OpenAIError("Missing credentials. Please pass an `api_key`.")
+
+    monkeypatch.setattr(openai, "OpenAI", _Sdk)
+    monkeypatch.setattr(openai, "AsyncOpenAI", _Sdk)
+    monkeypatch.setattr(loop_llm_call, "_sleep_within_deadline", lambda *args, **kwargs: sleeps.append(args) or True)
+    usage = {}
+    with deny_real_network() as network:
+        msg, _cost = call_llm_with_retry(LLMClient(), [{"role": "user", "content": "hi"}], "vendor/model", None,
+                                         "medium", 3, tmp_path / "logs", "task-no-key", 1, None, usage, "task", False)
+    words = "This request could not get an API key for OpenRouter, so vendor/model was not asked."
+    assert msg is None and built == [] and sleeps == [] and network == []
+    [row] = _api_error_rows(tmp_path / "logs")
+    assert (row["attempt"], row["error_kind"], row["retry_same_request"]) == (1, "provider_policy_refusal", False)
+    assert row["error"].startswith(words) and (row["use_local"], row["provider"]) == (False, "openrouter")
+    assert usage["_last_llm_route_withheld"].startswith(words)
+    terminal = provider_terminal_fallback_text(usage, round_idx=1, is_context_overflow=False, is_transport_wait=False,
+                                               waited_sec=0.0, is_deadline_exhausted=False)
+    assert terminal.startswith("⚠️ " + words) and "Settings › Accounts and keys" in terminal
+
+
+def test_a_failed_attempt_records_the_routes_locality_and_provider(tmp_path):
+    """``llm_api_error`` says which route failed: the local model or a provider (never request content or keys)."""
+    usage = {}
+    call_llm_with_retry(_FailingLLM(), [{"role": "user", "content": "hi"}], "qwen3.5-9b (local)", None, "medium", 1,
+                        tmp_path / "logs", "task-local", 1, None, usage, "task", True)
+    call_llm_with_retry(_FailingLLM(), [{"role": "user", "content": "hi"}], "openai::gpt-5.5", None, "medium", 1,
+                        tmp_path / "logs", "task-cloud", 1, None, usage, "task", False)
+    rows = _api_error_rows(tmp_path / "logs")
+    assert [(row["task_id"], row["use_local"], row["provider"]) for row in rows] == [
+        ("task-local", True, "local"), ("task-cloud", False, "openai")]
+
+
+def test_a_remote_attempt_names_the_provider_its_route_resolves_to(tmp_path):
+    """A fallback written ``other (local)`` with its locality off goes to OpenRouter (``llm_routing._resolver_route``
+    keeps the remote head), so its failure row names OpenRouter, never the local lane its spelling suggests."""
+    usage = {}
+    call_llm_with_retry(_FailingLLM(), [{"role": "user", "content": "hi"}], "other (local)", None, "medium", 1,
+                        tmp_path / "logs", "task-fallback", 1, None, usage, "task", False)
+    [row] = _api_error_rows(tmp_path / "logs")
+    assert (row["model"], row["use_local"], row["provider"]) == ("other (local)", False, "openrouter")

@@ -8,7 +8,6 @@ the profile predicate also serves browser actions and origin delegation.
 from __future__ import annotations
 
 import pathlib
-import posixpath
 from typing import TYPE_CHECKING, Callable
 
 from ouroboros.contracts.skill_payload_policy import (
@@ -52,9 +51,6 @@ def _is_runtime_secret_data_path(norm: str, *, include_owner_state: bool = True)
     if parts[0] in {"auth", "credentials", "secrets", "tokens"} or (
         ".." not in parts and parts[:2] == ["state", "sign_in"]
     ):
-        return True
-    clean = posixpath.normpath("/".join(parts)).split("/")
-    if clean[:2] == ["state", "remote_engines"] and (len(clean) == 2 or clean[2] != "_facts"):
         return True
     name = parts[-1]
     normalized_names = {name, name.lstrip(".")}
@@ -146,14 +142,11 @@ def make_runtime_secret_target_check(
     Only roots and candidate path names are retained. Each target still resolves
     and checks live owner-state aliases and file identity before admission.
     """
-    from ouroboros.credential_shapes import SSH_CONTROL_HOME_NAME, owner_credential_locations
-    from ouroboros.test_environment import private_scratch_home
+    from ouroboros.credential_shapes import owner_credential_locations
     from ouroboros.tool_access import resource_root_path
 
     root = pathlib.Path(repo_root).resolve(strict=False)
     protected, allowed = owner_credential_locations(pathlib.Path.home())
-    if (physical_home := private_scratch_home()) is not None:
-        protected.append(physical_home / SSH_CONTROL_HOME_NAME)
     protected = [path.resolve(strict=False) for path in protected]
     # Host-selected task/output roots hold ordinary content. Their filenames
     # do not turn them into repository credentials, while resolved owner-state

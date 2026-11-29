@@ -435,7 +435,7 @@ def _delegated_run_blockers(drive_root: pathlib.Path, *, cleared: bool) -> list[
     try:
         if starts:
             runs.reconcile_orphaned_runs(drive_root, set(), gateway_factory=runs.attach_only_gateway,
-                                         observe_pending=lambda: True, attach_remote=False)
+                                         observe_pending=lambda: True)
             # The one start class that sweep leaves to its panel (#1006): a review start the engine may
             # have accepted, whose START_REQUESTED row outlived its worker. An owner Reset stops this
             # generation first, so no recovering seat ever rejoins it (rejoin_recorded_review is a live

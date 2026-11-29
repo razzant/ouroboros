@@ -30,7 +30,6 @@ from ouroboros.deployment_policy import (
 )
 from ouroboros.safety_config import OWNER_RULES_KEY, coverage_kind
 from ouroboros.peer_letters import check_peer_assignment, letter_evidence  # noqa: F401 - the letter seam is bound here
-from ouroboros.remote_recipients import SEND_REFUSAL, checking  # what a check may send to a server engine
 
 from ouroboros.safety_records import (
     _safety_drive_root, _record_safety_usage, _emit_durable_safety_event, _emit_safety_mode_skip, coalesce_verdicts,
@@ -738,8 +737,12 @@ def _build_check_prompt(tool_name, arguments, messages=None, *, args_json=None, 
 
 
 def _classify_safety_parse_failure(msg: Dict[str, Any], usage: Optional[Dict[str, Any]]) -> str:
-    """Keep empty, budget-truncated and malformed responses distinct in durable events:
-    routing, output-limit and prompt problems need different fixes."""
+    """Classify an unparseable safety response for the durable event (v6.54.3).
+
+    ``empty`` (no content came back), ``truncated`` (the output budget was
+    exhausted before the JSON closed), or ``unparseable`` (content present but no
+    valid status object). Distinct classes need distinct fixes — model routing vs
+    output budget vs prompt — so the event must not flatten them."""
     content = str((msg or {}).get("content") or "").strip()
     if not content:
         return "empty"
@@ -830,14 +833,19 @@ def _resolve_safety_routing() -> Tuple[bool, bool, Optional[str]]:
         # Subscription credentials and readiness belong to the model transport.
         return False, False, None
 
-    remote_configured = _any_remote_provider_configured()
-    if remote_configured and _light_model_has_reachable_provider(light_model):
-        return False, False, None
-    if not explicit and _any_local_routing_enabled():
-        return True, True, None  # an inherited local fallback tolerates outage
-    if remote_configured:
+    if _any_remote_provider_configured():
+        # The direct light-model provider needs its own key.
+        if _light_model_has_reachable_provider(light_model):
+            return False, False, None
+        if not explicit and _any_local_routing_enabled():
+            # Provider mismatch: local is fallback, so local outage is tolerated.
+            return True, True, None
         return False, False, (f"its model's provider key is missing for {light_model}: other remote keys are set "
                               "but none covers this provider")
+
+    if not explicit and _any_local_routing_enabled():
+        # Local-only configs should warn, not hard-block, on local outage.
+        return True, True, None
 
     return False, False, "no Safety model is available: neither remote provider keys nor local routing are configured"
 
@@ -1042,7 +1050,7 @@ def _safety_model_call(
 
     if latch and time.time() < _SAFETY_STORM_UNTIL:
         raise _SafetyRateLimited("safety lane cooling down after a recent rate-limit storm; no attempt made", latched=True)
-    with safety_check_wait(ctx, tool_name), checking():  # the tool waits on this check, its retry included
+    with safety_check_wait(ctx, tool_name):  # the tool waits on this check, its bounded retry included
         reason = ""
         for attempt in range(attempts_limit):
             if attempt:
@@ -1139,8 +1147,6 @@ def _unanswered(ctx: Optional[Any], tool_name: str, error: Exception, *, fail_op
     from ouroboros.llm_claudexor import propagate_model_error
     propagate_model_error(error)
     safe_error = sanitize_tool_result_for_log(f"{type(error).__name__}: {error}")
-    if getattr(error, "code", "") == SEND_REFUSAL:  # a server engine not confirmed for checks: it waits in every mode
-        return _hold(ctx, tool_name, f"its check would go where it is not confirmed: {safe_error}")
     if fail_open:  # a fallback local outage warns instead of blocking all unknown tools
         log.warning("Safety local-fallback LLM call failed for %s (%s); proceeding with warning", tool_name, safe_error)
         cause = f"the local Safety runtime is unreachable: {safe_error}"
@@ -1241,10 +1247,10 @@ def _run_llm_check(
             own_reply = (msg, usage) if failure and not index else own_reply
         except Exception as error:
             if not isinstance(error, _SafetyRateLimited) and not model_wait_reason(error):
-                stops = True  # an interruption, unknown outcome or unconfirmed server never moves to another route
+                stops = True  # an interruption or an unknown outcome never moves to another route
                 try:
                     propagate_model_error(error)
-                    stops = outcome_unknown_on_chain(error) or getattr(error, "code", "") == SEND_REFUSAL
+                    stops = outcome_unknown_on_chain(error)  # a direct call that may have answered
                 finally:
                     if stops and skipped:
                         record_skips(None)
@@ -1330,15 +1336,10 @@ def _run_llm_check(
     verdicts, row, failure, second = [{"stage": "first", **result}], None, "", None
     if result["status"] != "SAFE" and managed is None:  # a deployment's Supervisor decides alone
         from ouroboros.configured_subagents import normalize_configured_subagents
-        from ouroboros.remote_placement import second_check_refusal
         try:
-            settings = runtime_catalog_settings()
-            raw = settings.get("OUROBOROS_SUBAGENTS")
+            raw = runtime_catalog_settings().get("OUROBOROS_SUBAGENTS")
             catalog, _ = normalize_configured_subagents(raw or {"enabled": False, "items": []})
             row = next((r for r in catalog.items if r.rechecks_flags and r.enabled), None) if catalog.enabled else None
-            # It reads where its permission and data stay: its agent on another computer is refused before any send.
-            failure = second_check_refusal(row, settings) if row is not None else ""
-            row = None if failure else row
         except (ValueError, SettingsDocumentUnknown) as exc:
             failure = f"its roster is unreadable: {sanitize_tool_result_for_log(str(exc))}"
     if row is not None:

@@ -456,13 +456,6 @@ def execute_panic_stop(
     recycled descriptor ports never authorize signalling an unrelated process.
     A managed execution domain's dedicated containers are killed by the identity
     this generation measured (``execution_domain``); their settlement only reports.
-    A remote engine's open runs, starts without a run id (looked up by their task group on
-    the recorded store) and model operations get one best-effort stop each on their own
-    thread, never joined and never ahead of a local kill. Beside the census, the SSH
-    forwards the process ledger names are stopped by measured identity whatever Settings
-    name now, so such a stop is often cut. The remote engine itself is never stopped; the
-    owed stop stays in custody and the next start delivers it (``remote_stops``). Without a
-    remote engine connection the remote request imports and reads nothing remote.
     """
     global _restart_stop_requested
     _restart_stop_requested = True  # claim termination before any import, stop callback or I/O
@@ -473,7 +466,7 @@ def execute_panic_stop(
 
         request_threads = []
 
-        def attempt(name, fn, *, settle=False, native=False, join_request=True):
+        def attempt(name, fn, *, settle=False, native=False):
             def run():
                 try:
                     value = fn()
@@ -496,7 +489,7 @@ def execute_panic_stop(
             except Exception as exc:
                 (settlements if settle else requests)[name] = {"requested": False, "error": str(exc)}
                 return  # failure of one owner cannot skip the remaining native children
-            if not settle and join_request:
+            if not settle:
                 request_threads.append(thread)
 
         from ouroboros.gateway.history_reader import reader as history_reader
@@ -556,9 +549,6 @@ def execute_panic_stop(
         # A kept launch whose worker retired: no worker tree or Popen here reaches it, and on
         # macOS a platform binary hides its markers from the census below.
         attempt("kept-services", lambda: panic_stop_kept(data_dir))
-        # Remote engines: one best-effort stop each, on its own thread, imported there (a broken remote module ends
-        # that attempt only) and never joined: its custody reads and intent writes hold up no local settlement.
-        attempt("remote-engines", lambda: _remote_panic_step(data_dir), join_request=False)
         # One more bounded request attempt: every live member of the installation scope
         # (marker, recorded task groups, the engine's recorded runs) by re-measured identity,
         # excluding this server, its launcher and pid 1; a restart successor carries the
@@ -568,9 +558,6 @@ def execute_panic_stop(
         from ouroboros.process_scope import panic_scope_census
 
         attempt("scope-census", lambda: panic_scope_census(data_dir))
-        # Beside it, the SSH forwards the process ledger names, by measured identity: a platform ssh can hide its
-        # marker from the census, and a removed connection's forward is still this installation's to stop.
-        attempt("remote-engines", lambda: _remote_panic_step(data_dir, settle=True), settle=True)
         children = multiprocessing.active_children()
         for child in children:
             attempt(f"child-{child.pid}", lambda child=child: kill_worker_tree(
@@ -617,24 +604,6 @@ def execute_panic_stop(
                                           requests, settlements, flag_written, controls_written, panic_exit_code), 0.5)
         finally:
             os._exit(panic_exit_code)
-
-
-def _remote_panic_step(data_dir: pathlib.Path, *, settle: bool = False) -> Any:
-    """Panic's remote-engine steps, each inside its own ``attempt`` thread. ``settle``: the local SSH forwards the
-    process ledger names, whatever Settings name now (``remote_stops.close_forwards``; no engine is asked). Else
-    nothing on an installation with no remote engine connection and no recorded remote work, otherwise one
-    best-effort stop per known remote run, start and model operation (``remote_stops.panic_stop_work``)."""
-    if settle:
-        from ouroboros.remote_stops import close_forwards
-
-        return close_forwards(data_dir)
-    from ouroboros.delegate_recovery import remote_engines_named
-
-    if not remote_engines_named(data_dir):  # the raw setting, else current custody: nothing remote is opened
-        return {"requested": True, "remote_engines": 0}
-    from ouroboros.remote_stops import panic_stop_work
-
-    return panic_stop_work(data_dir)
 
 
 def _bounded(fn, timeout_sec: float) -> bool:

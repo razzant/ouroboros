@@ -737,20 +737,29 @@ test('Browse redraw keeps each detail opener; Widgets leaves a sheet through the
     const ready = { name: entry.name, version: '1.0.0', type: 'extension', enabled: true, live_loaded: true,
         review_status: 'clean' };
     let live;
+    let revision = 0;  // a new revision is a new answer (the entry's words changed), so Browse draws its board again
     const jumps = [];
     const browse = createSkillBrowse({ pane, chrome, host: {
         installedByName: () => new Map([[ready.name, ready]]), live: () => live,
-        sources: async () => [source], sourceSnapshot: () => ({ rows: [source] }), catalog: async () => ({ items: [entry] }),
+        sources: async () => [source], sourceSnapshot: () => ({ rows: [source] }),
+        catalog: async () => ({ items: [{ ...entry, description: `${entry.description}${revision}` }] }),
         runInstalledAction(name, action, options) {
             jumps.push({ name, action, options, modal: doc.body.querySelector('.skills-detail-sheet') });
         },
     } });
     try {
         await browse.show();
+        // The same answer read again (every return to Browse reads it) rewrites nothing (DESIGN principle 6).
+        const kept = pane.querySelector('.skills-card-name');
+        kept.focus();
+        await browse.show();
+        assert.equal(kept.isConnected, true, 'an unchanged answer leaves the board as it stands');
+        assert.equal(doc.activeElement, kept);
         for (const selector of ['.skills-card-name', '.skills-read-more', '.skills-card-action-row [data-browse-action="open"]']) {
             const before = pane.querySelector(selector);
             assert.ok(before, selector);
             before.focus();
+            revision += 1;
             await browse.show();
             assert.equal(before.isConnected, false, 'a real board rebuild took place');
             assert.equal(doc.activeElement, pane.querySelector(selector), selector);
@@ -764,6 +773,7 @@ test('Browse redraw keeps each detail opener; Widgets leaves a sheet through the
         const opener = pane.querySelector('.skills-read-more');
         opener.focus();
         opener.click();
+        revision += 1;
         await browse.show();  // the modal remains up, but its opening button was replaced
         assert.equal(opener.isConnected, false);
         const current = pane.querySelector('.skills-read-more');

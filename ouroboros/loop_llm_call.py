@@ -40,6 +40,7 @@ from ouroboros.openai_chat_dispatch import CUSTOM_RECEIPTS_USAGE_KEY, pop_custom
 from ouroboros.llm_attempt import PROVIDER_POLICY_REFUSAL, _is_provider_policy_refusal, is_size_refusal, single_physical_send, track_physical_attempts
 from ouroboros.observability import mark_last_answer, new_call_id, new_execution_id, persist_call
 from ouroboros.pricing import emit_llm_usage_event, infer_model_category, normalize_usage_cost as _normalize_usage_cost
+from ouroboros.llm_routing import _resolver_route
 from ouroboros.send_clock import main_send_scope
 from ouroboros.task_pacing import main_loop_wire_options, task_chat_conversation_id
 from ouroboros.task_custody import canonical_owner_root
@@ -932,7 +933,7 @@ def _record_llm_call_error(
         "ts": utc_now_iso(), "type": "llm_api_error", **identity, "error": display_error,
         "error_kind": classification.kind, "retry_same_request": will_retry,
         "status_code": classification.status_code, "provider_code": classification.provider_code,
-        "provider_message": provider_message,
+        "provider_message": provider_message, "use_local": ctx.use_local, "provider": "local" if ctx.use_local else _resolver_route(ctx.model).kind,  # where it went
         "requested_profile": ((getattr(error, "usage", {}) or {}).get("claudexor") or {}).get("requested_profile", ctx.requested_profile),
         "observed_route": dict(getattr(error, "route", {}) or {}),
         **custody_fields, **({"operation_id": str(error.operation_id)} if getattr(error, "operation_id", "") else {}),
@@ -1061,15 +1062,14 @@ def _empty_response_wall_spent(is_provider_glitch: bool, permanent_body_error: b
 
 def provider_no_call_source(accumulated_usage: Dict[str, Any], deadline_exhausted: bool) -> Tuple[str, bool]:
     """The provider-unavailable rail's no-call decision → (typed source, wall_spent).
-    Unknown in-flight outcome forbids a RESEND (outranks the wall); a SPENT same-model wall makes
-    one more forced call a second full retry window; the deadline_local rail keeps its grace call,
-    so ``deadline_exhausted`` suppresses the wall but not a granted timeout repeat (its parent
-    decides). A round still holding an unresolved attempt (its transport-death record: written at
-    a grant, cleared only by a usable response) forbids the resend whatever the sticky kind.
-    Sources: ``provider_outcome_unknown_no_resend``, ``resource_refusal_no_resend`` and
-    ``same_route_refusal_no_resend`` (typed refusals), ``timeout_repeat_spent_no_resend`` (``TIMEOUT_REPEAT_KEY``),
-    ``retry_wall_exhausted_no_repay`` (``RETRY_WALL_EXHAUSTED_KEY``, a per-invocation bool on the shared
-    usage dict). The rail stamps ``provider_unavailable`` except for ``resource_refusal_no_resend``."""
+    Unknown in-flight outcome forbids a RESEND (outranks the wall); a SPENT same-model wall makes one more forced
+    call a second full retry window; the deadline_local rail keeps its grace call, so ``deadline_exhausted``
+    suppresses the wall but not a granted timeout repeat (its parent decides). A round still holding an unresolved
+    attempt (its transport-death record: written at a grant, cleared only by a usable response) forbids the resend
+    whatever the sticky kind. Sources: ``provider_outcome_unknown_no_resend``, ``resource_refusal_no_resend`` and
+    ``same_route_refusal_no_resend`` (typed refusals, an unsent policy one too), ``timeout_repeat_spent_no_resend``
+    (``TIMEOUT_REPEAT_KEY``), ``retry_wall_exhausted_no_repay`` (``RETRY_WALL_EXHAUSTED_KEY``, a per-invocation bool
+    on the shared usage dict). The rail stamps ``provider_unavailable`` except for ``resource_refusal_no_resend``."""
     if (str(accumulated_usage.get("_last_llm_error_kind") or "") == "provider_outcome_unknown"
             or accumulated_usage.get("_pending_transport_outcome") or isinstance(accumulated_usage.get(TRANSPORT_DEATHS_KEY), dict)):
         return "provider_outcome_unknown_no_resend", False

@@ -226,7 +226,7 @@ def session_spy(monkeypatch):
     from ouroboros.live_conversation import ConversationHost
     from ouroboros.tool_capabilities import CORE_TOOL_NAMES, META_TOOL_NAMES
     from ouroboros.tools import registry as registry_module
-    from skills.live_conversation.driver import INITIAL_TOOLS
+    from skills.live_conversation.call_setup import INITIAL_TOOLS
     from tests._socket_seal import block_network_except_socketpair
 
     # The offline call ends its host on an event loop. Windows builds one through connect() (a TCP socketpair,

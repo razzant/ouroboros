@@ -72,17 +72,11 @@ def recorded_openrouter_catalog() -> tuple[dict, str]:
 
 
 def model_catalog(source: str, credential_profile_id: str | None = None, *,
-                  requested_model: str | None = None, timeout_sec: float | None = None, engine: str = "") -> dict:
+                  requested_model: str | None = None, timeout_sec: float | None = None) -> dict:
     """Metadata-only transport under one connect, negotiation and read budget; the capability
-    evidence owner interprets the envelope. An elapsed budget reads nothing more. ``engine`` names
-    the remote engine whose catalog answers (``remote_engines``), "" the owned one."""
+    evidence owner interprets the envelope. An elapsed budget reads nothing more."""
     started = time.monotonic()
-    if engine:
-        from ouroboros import remote_engines
-
-        gateway = remote_engines.gateway(engine, timeout_sec=timeout_sec)
-    else:
-        gateway = read_owned_gateway(**({} if timeout_sec is None else {"timeout_sec": timeout_sec}))
+    gateway = read_owned_gateway(**({} if timeout_sec is None else {"timeout_sec": timeout_sec}))
 
     def budget() -> dict:
         if timeout_sec is None:

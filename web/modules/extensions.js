@@ -162,16 +162,25 @@ export function createExtensions({ ctx = {}, viewsHtml = '', toolbarHtml = '', v
     const viewPlaces = new Map();
     const pagePlaces = new WeakMap();
     let railPlace = 0;
-    let placed = null;
+    const AWAY = {};    // `placed` while the section is off screen or not yet put back: none of its boxes holds a place
+    let placed = AWAY;  // the level last put back where it was left (null: the list alone)
     const scrollerOf = (level) => (level?.own ? viewScroller : level?.el) || null;
     const placeOf = (level) => (level.own ? viewPlaces.get(level.path) : pagePlaces.get(level.el)) || 0;
     const rememberPlace = (level, top) => {
         if (level.own) viewPlaces.set(level.path, top);
         else pagePlaces.set(level.el, top);
     };
+    // The page left stands where it is now: its last scroll event may not have come yet (it comes with the next frame).
+    const keepPlaces = () => {
+        if (placed !== top()) return;
+        const box = scrollerOf(top());
+        if (visible(box)) rememberPlace(top(), box.scrollTop);
+        if (visible(rail)) railPlace = rail.scrollTop;
+    };
 
     /* ---- Levels -------------------------------------------------------------------------------------------------- */
     function open(path, { row = '', under = levels.length, opener = null, quiet = false, remember = true, jump = landedBy } = {}) {
+        keepPlaces();
         if (remember && !under && path !== lastFirst) {
             lastFirst = path;
             try { globalThis.localStorage?.setItem(LAST_PAGE_KEY, path); } catch { /* storage blocked: kept for this load */ }
@@ -182,6 +191,7 @@ export function createExtensions({ ctx = {}, viewsHtml = '', toolbarHtml = '', v
     }
 
     function closeLevels(keep, { row = '', quiet = false } = {}) {
+        keepPlaces();
         const left = sectionLevels.closeLevels(keep);
         paint({ row, returned: left, quiet });
     }
@@ -248,7 +258,7 @@ export function createExtensions({ ctx = {}, viewsHtml = '', toolbarHtml = '', v
             if (!level || beside()) rail.scrollTop = railPlace;
             placed = level;
         } else {
-            placed = null;
+            placed = AWAY;
         }
         syncLayers();
         if (!level) queueMicrotask(land);
@@ -411,7 +421,7 @@ export function createExtensions({ ctx = {}, viewsHtml = '', toolbarHtml = '', v
     const onPageShown = (event) => {
         if (event.detail?.page !== PLACE) {
             railShown = false;
-            placed = null;
+            placed = AWAY;
             syncViews();
             syncLayers();
             return;
@@ -459,10 +469,7 @@ export function createExtensions({ ctx = {}, viewsHtml = '', toolbarHtml = '', v
     // Leaving Extensions captures visible scroll places before hiding/collapsing secrets puts them at 0.
     const offLeave = setBeforePageLeave?.(({ from }) => {
         if (from === PLACE) {
-            const level = top();
-            const box = scrollerOf(level);
-            if (visible(box)) rememberPlace(level, box.scrollTop);
-            if (visible(rail)) railPlace = rail.scrollTop;
+            keepPlaces();
             resetSecretReveals(page);
         }
         return true;

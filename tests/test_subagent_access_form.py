@@ -41,7 +41,7 @@ def test_api_all_fields_form_queues_without_changing_write_surface(registry, acc
         "subagent_id": "api-scout", "access": access,
         "objective": "Inspect the assigned source.", "expected_output": "Findings.",
         "role": "", "context": "", "constraints": "", "memory_mode": "forked",
-        "input_sources": "shared", "computer": "",
+        "input_sources": "shared",
         "write_surface": surface, "write_root": "", "workspace_root": "", "directory_strategy": "direct",
         "scope_paths": [], "protected_paths_grant": False, "external_tool_grants": [],
         "allowed_origins": [], "delegation_intent": "", "may_mutate": False,
@@ -53,12 +53,9 @@ def test_api_all_fields_form_queues_without_changing_write_surface(registry, acc
     }
     schema = registry.get_schema_by_name("schedule_subagent")["function"]["parameters"]
     # Session-only choices have no API-child default; omission preserves native execution.
-    # API children refuse document selection (attachment_paths_unsupported), so it is session-only too;
-    # computer_confirmation applies only when repeating an explicit computer offer after Run once.
+    # API children refuse document selection (attachment_paths_unsupported), so it is session-only too.
     assert set(args) == set(schema["properties"]) - {
-        "mode", "supervisor", "workspace", "attachment_paths", "attachment_import", "computer_confirmation"}
-    assert schema["properties"]["computer_confirmation"]["type"] == "string"
-    assert "computer_confirmation" not in schema.get("required", ())
+        "mode", "supervisor", "workspace", "attachment_paths", "attachment_import"}
     access_schema = schema["properties"]["access"]
     assert access_schema["enum"] == ["inherit", "readonly", "workspace_write"]
     assert access_schema["default"] == "inherit"
@@ -115,7 +112,6 @@ def test_invalid_access_names_field_value_and_selected_route(access):
     ({"access": "full"}, "subagent_access_invalid"),
     ({"subagent_id": "missing"}, "unknown_subagent_id"),
     ({"executor": "native"}, "subagent_selector_conflict"),
-    ({"computer": "", "computer_confirmation": ""}, "computer_selection_changed"),
 ])
 def test_selection_refusal_reaches_registered_pipeline_trace_and_outcome(registry, monkeypatch, args, reason):
     from ouroboros._outcome_tool_errors import _classify_tool_errors

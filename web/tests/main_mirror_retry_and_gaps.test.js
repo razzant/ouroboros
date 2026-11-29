@@ -54,7 +54,7 @@ test('replacing an unknown mirror releases its material listeners and reader whi
     const old = column.children[0], sibling = column.children[1];
     const draft = sibling.querySelector('.chat-quiz-comment');
     draft.value = 'Keep my unfinished answer';
-    const oldFile = old.querySelector('.chat-file-card');
+    const oldFile = old.querySelector('.chat-file-card'), oldCard = old.querySelector('.chat-quiz-card');
     await oldFile.click(); await turn();
     const reader = document.body.querySelector('.document-reader');
     assert.ok(reader.attributes.has('open'));
@@ -68,8 +68,10 @@ test('replacing an unknown mirror releases its material listeners and reader whi
     assert.equal(document.activeElement, draft);
     assert.equal(draft.value, 'Keep my unfinished answer');
     assert.equal(column.children[1], sibling);
+    // The bubble keeps its place in the feed; the whole form replaces only the card inside it.
     const fresh = column.children[0];
-    assert.notEqual(fresh, old);
+    assert.equal(fresh, old);
+    assert.notEqual(fresh.querySelector('.chat-quiz-card'), oldCard);
     assert.ok(fresh.querySelector('.chat-quiz-comment'));
     await oldFile.click(); await turn();
     assert.equal(reader.attributes.has('open'), false);

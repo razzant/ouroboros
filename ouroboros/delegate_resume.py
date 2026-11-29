@@ -254,23 +254,12 @@ def checked_start(root, task_id, iid, submit):
 
 def close_unsent_start(root, member, iid, reason):
     """A fresh sender stopped before handoff must close its claim before retiring its resources."""
-    return _close_start(root, member, iid, "START_UNSENT", {"reason": reason, "definite": True})
-
-
-def close_sent_refusal(root, member, iid, reason, history=None):
-    """A start its engine refused before accepting anything (``remote_deadline.start_refusal``) closes with its one
-    START_FAILED, which says it was sent and carries its start's history facts: never a local no-send or a zero-spend
-    receipt. ``False`` (custody moved on or the row did not commit) leaves it pending, its token the caller's."""
-    return _close_start(root, member, iid, "START_FAILED", {**(history or {}), "run_id": "", "project_id": "",
-                        "reason": reason, "definite": True, "start_sent": True, "project_retired": False})
-
-
-def _close_start(root, member, iid, kind, facts):
     from ouroboros import delegate_custody as custody
 
     try:
         with _admit_start(root, member, iid):
-            return custody.emit(root, getattr(custody, kind), {**facts, "invocation_id": iid, "task_id": member})
+            return custody.emit(root, custody.START_UNSENT, {"invocation_id": iid, "task_id": member,
+                "reason": reason, "definite": True})
     except StartHeld:
         return False
 

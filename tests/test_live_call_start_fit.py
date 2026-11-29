@@ -166,7 +166,7 @@ def _adapter_start(tmp_path, monkeypatch, host_world, skill, model_id, *, window
     from ouroboros.tool_policy import initial_tool_schemas
     from ouroboros.tools.registry import ToolRegistry
     from ouroboros.tools.tool_context import ToolContext
-    from skills.live_conversation.driver import INITIAL_TOOLS, call_tools, session_options
+    from skills.live_conversation.call_setup import INITIAL_TOOLS, call_tools, session_options
 
     path = pathlib.Path(__file__).resolve().parents[1] / "skills" / skill / "plugin.py"
     spec = importlib.util.spec_from_file_location(f"_adapter_start_{skill}", path,

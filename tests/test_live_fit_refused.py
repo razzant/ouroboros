@@ -413,7 +413,7 @@ def _run_call(host_world, monkeypatch, handler, *, window=None):
 def _refusing_handler(host_world, *, opened):
     async def handler(port):
         from ouroboros.realtime_setup import session_candidate
-        from skills.live_conversation.driver import session_options
+        from skills.live_conversation.call_setup import session_options
         port._session_opened = opened  # True: the refusal of a renewal of a call that is already serving
         await asyncio.to_thread(session_candidate, port, host_world.provider['session'], session_options(port))
     return handler
