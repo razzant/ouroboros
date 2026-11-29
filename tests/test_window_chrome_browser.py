@@ -344,7 +344,8 @@ def test_an_rtl_project_panel_clears_the_lights_only_where_it_reaches_them(subsc
 
 
 # A wide room's column with the lights on its left (DESIGN "A wide room reads in one column"; owner 27.11: "one width
-# for the conversation", variant A, 29.11 margins at the sides, the dialogue in the centre): both voices, each long enough to reach its edge.
+# for the conversation", variant A; 29.11: margins at the sides, the dialogue in the centre): both voices, each long
+# enough to reach its edge.
 COLUMN_HISTORY = {"profile_scope": PREVIEW_SCOPE, "progress": [], "messages": [row for i in range(6) for row in (
     {"role": "user", "text": f"Question {i}: " + "an owner's line long enough to fill its bubble to the cap " * 4,
      "ts": f"2026-11-29T10:{i:02}:00Z"},

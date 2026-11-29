@@ -2361,11 +2361,11 @@ html[data-layout="stack"] .chat-find {
 /* A wide room reads in one column (DESIGN "A wide room reads in one column"): the bar's contents, the conversation and
    the composer share one inset, the room's ordinary one or, past --room-reading-width, the one that centres the column
    in the room (100% is the room's width wherever the inset is used, never the window's). The feed still spans the room,
-   scrolling in the margins with its scrollbar at the room's edge inside the inset: every engine draws it at the feed's
-   inline end, where its rows give back the lane chat.js measures (--chat-feed-lane, none where scrollbars overlay the
-   page). A phone's Main keeps the stack's smaller inset, and a lane wider than Main's inset (a classic 15-17 px bar)
-   widens it to the lane and a little air; a Project's adds the lane, so its focus corners keep their gutter beside the
-   scrollbar (§3 Focus). */
+   scrolling in the margins with its scrollbar at the room's edge inside the inset: WebKit and Chromium draw it at the
+   feed's inline end (measured, in both directions), where its rows give back the lane chat.js measures
+   (--chat-feed-lane, none where scrollbars overlay the page). A phone's Main keeps the stack's smaller inset, and a lane
+   wider than Main's inset (a classic 15-17 px bar) widens it to the lane and a little air; a Project's adds the lane,
+   so its focus corners keep their gutter beside the scrollbar (§3 Focus). */
 :is(#page-chat, .project-panel, .chat-instance-panel) {
     --room-gutter: max(var(--room-inset, var(--space-4)), calc(var(--space-1) + var(--chat-feed-lane, 0px)),
         calc((100% - var(--room-reading-width)) / 2));

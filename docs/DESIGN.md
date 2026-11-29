@@ -1389,11 +1389,11 @@ preference when it opens and on every reconnect; there is no file watcher.
   620px or less — a phone or a narrow Project panel alike — drops the
   wide-screen gutters; the column, not the viewport, decides.
 - **A wide room reads in one column.** Where a room is wider than its reading
-  column (`--room-reading-width`), the column stands centred in it: the bar's
-  contents, the conversation and the composer share its edges — Ouroboros
-  starts at one edge, the owner's message ends at the other — while the feed
-  still scrolls across the whole room and the room's edges span it. A room no
-  wider than the column keeps the ordinary inset.
+  column (`--room-reading-width`) and the ordinary insets, the column stands
+  centred in it: the bar's contents, the conversation and the composer share
+  its edges — Ouroboros starts at one edge, the owner's message ends at the
+  other — while the feed still scrolls across the whole room and the room's
+  edges span it. A narrower room keeps the ordinary inset.
 - **Task summaries outrank Details.** Activity: `--type-body`; collapsed rows:
   `--type-meta`/`--text-secondary`; expanded: `--type-body`/`--text-primary`.
   Details never exceed summary size; inline labels stay semibold at row size.

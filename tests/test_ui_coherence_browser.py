@@ -160,9 +160,9 @@ def test_chat_header_decoration_does_not_clip_its_shade_and_system_actions_keep_
     page.locator("#page-chat .cx-chip").click()
 
 
-# A wide room reads in one column (DESIGN "A wide room reads in one column"; owner 27.11: "one width for the conversation",
-# variant A, 29.11 margins at the sides, the dialogue in the centre). Read from the objects, never the formula: the bar's first
-# capsule and last control, Ouroboros's cards, the owner's messages and the composer field share the column's edges.
+# A wide room reads in one column (DESIGN "A wide room reads in one column"; owner 27.11: "one width for the
+# conversation", variant A; 29.11: margins at the sides, the dialogue in the centre). Read from the objects, never the
+# formula: the bar's first capsule and last control, every row in view and the composer field share the column's edges.
 COLUMN_ROWS = [row for i in range(8) for row in (
     {"role": "user", "text": f"Question {i}: " + "an owner's line long enough to fill its bubble to the cap " * 4,
      "ts": f"2026-11-29T10:{i:02}:00Z"},
