@@ -7,6 +7,7 @@ import { summarizeLogEvent } from '../modules/log_events.js';
 import { initCosts } from '../modules/costs.js';
 import { initDashboard } from '../modules/dashboard.js';
 import { initStorage } from '../modules/storage.js';
+import { createStateSnapshotSequencer } from '../modules/state_snapshots.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
 
 const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => data });
@@ -1011,6 +1012,57 @@ test('Logs files a wake-up group under Consciousness with its label, from the or
     assert.equal(card('turn-2').dataset.category, 'tasks');
     assert.equal(card('turn-2').querySelector('.log-name').textContent, 'Task');
     assert.deepEqual([card('turn-2').querySelector('.log-task').textContent, card('turn-2').querySelector('.log-facts').textContent], ['', 'task turn-2']);
+});
+
+test('Logs names a card by its work and keeps a wake\'s or a typed run\'s origin beside the name', async (t) => {
+    const { mount, routes, ws } = setup(t);
+    for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));
+    const named = (id, name) => ({ work_id: id, name, episode: { task_id: id, live: true } });
+    const works = [named('wake-1', 'Morning review of open work'), named('rev-1', 'Check the release'), named('turn-2', 'Release notes')];
+    initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' }, stateSnapshots: { latest: () => ({ works }) } });
+    ws.emit('log', { data: { type: 'task_heartbeat', task_id: 'wake-1', initiator: 'consciousness', phase: 'running', ts: '2026-09-16T12:00:00Z' } });
+    ws.emit('log', { data: { type: 'task_heartbeat', task_id: 'rev-1', task_type: 'review', phase: 'running', ts: '2026-09-16T12:00:01Z' } });
+    ws.emit('log', { data: { type: 'task_heartbeat', task_id: 'turn-2', task_type: 'task', phase: 'running', ts: '2026-09-16T12:00:02Z' } });
+    await settle();
+    const head = (id) => ['.log-name', '.log-task'].map((part) => mount.querySelector('#log-entries').children
+        .find((node) => node.dataset.taskGroup === id).querySelector(part).textContent);
+    // Under All a wake still says it is one, a review that it is one; the generic Task gives its place to the name.
+    assert.deepEqual(head('wake-1'), ['Consciousness', 'Morning review of open work']);
+    assert.deepEqual(head('rev-1'), ['Review', 'Check the release']);
+    assert.deepEqual(head('turn-2'), ['Release notes', '']);
+});
+
+test('Logs heads follow the state read: a name that comes after the events, a rename, never lost to a retired read', async (t) => {
+    const { mount, routes, ws } = setup(t);
+    // The history arrives before the first state read has applied (a cold load, a reconnect).
+    routes.set(logUrl('events'), response({ entries: [{ type: 'task_heartbeat', task_id: 'root-1', phase: 'running', ts: '2026-11-26T13:00:00Z' }] }));
+    for (const name of ['tools', 'progress']) routes.set(logUrl(name), response({ entries: [] }));
+    routes.set(logUrl('supervisor'), response({ entries: [{ type: 'cancel_intent', event: 'requested', task_id: 'root-1', ts: '2026-11-26T13:00:01Z' }] }));
+    const reads = createStateSnapshotSequencer(() => {});
+    initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' }, stateSnapshots: reads });
+    for (let turn = 0; turn < 6; turn += 1) await settle();
+    const rows = () => mount.querySelector('#log-entries').children;
+    const card = () => rows().find((node) => node.dataset.taskGroup === 'root-1');
+    const stop = () => rows().find((node) => !node.dataset.taskGroup);
+    const heads = () => [card().querySelector('.log-name').textContent, stop().querySelector('.log-task').textContent];
+    assert.deepEqual(heads(), ['Task', ''], 'no read has named the task yet');
+    const opened = card();
+    opened.open = true;
+    mount.querySelector('#log-entries').dispatchEvent({ type: 'toggle', target: opened });
+    opened.querySelector('summary').focus();
+    const read = (name) => reads.apply(reads.begin(), { works: [{ work_id: 'root-1', name, episode: { task_id: 'root-1', live: true } }] });
+    read('Release notes');
+    assert.deepEqual(heads(), ['Release notes', 'Release notes'], 'the read names both heads in place');
+    assert.equal(card(), opened, 'the same card');
+    assert.equal(opened.open, true, 'still open');
+    assert.equal(globalThis.document.activeElement, opened.querySelector('summary'), 'the focus stays');
+    read('Release notes for 7.13');
+    assert.deepEqual(heads(), ['Release notes for 7.13', 'Release notes for 7.13'], 'a rename is said');
+    // A reconnect retires the read; an event meanwhile keeps the name it had.
+    reads.retire();
+    ws.emit('log', { data: { type: 'task_heartbeat', task_id: 'root-1', phase: 'running', ts: '2026-11-26T13:00:05Z' } });
+    await settle();
+    assert.deepEqual(heads(), ['Release notes for 7.13', 'Release notes for 7.13'], 'a retired read takes no name away');
 });
 
 test('Logs keeps the executor chip quiet and prints its detail sentence as text (#360 A)', async (t) => {

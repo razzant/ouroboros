@@ -312,10 +312,11 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
         }
 
         const view = summarizeLogEvent(evt);
+        const subject = view.subject || evt.subagent_task_id || evt.task_id || '';
         // An event of a task with no card of its own says its task after its name, as a card does: runs side by side part.
         const entry = addEntry({
             kind: 'standalone', evt, view, ts, repeat: 1, dedupeKey, at: now, omitted: omittedNote(evt),
-            category: categorizeLogEvent(evt, view), execution: executorChip(evt), subject: view.subject || evt.subagent_task_id || evt.task_id || '',
+            category: categorizeLogEvent(evt, view), execution: executorChip(evt), subject, title: taskNames.get(subject) || '',
         });
         if (dedupeKey) duplicateState.set(dedupeKey, { entry, ts: now, count: 1 });
     }
@@ -390,7 +391,7 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
     }
 
     function createTaskGroupCard(groupId) {
-        const record = { kind: 'group', groupId, events: 0, recent: [], terminal: false, at: 0 };
+        const record = { kind: 'group', groupId, events: 0, recent: [], terminal: false, at: 0, title: taskNames.get(groupId) || '' };
         taskGroups.set(groupId, record);
         return addEntry(record);
     }
@@ -437,14 +438,33 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
         words: wordsOf(view, view.body), whole: wordsOf(view, view.full), facts: [timeOf(ts).exact, ...view.meta, taskFact(subject)],
         serviceStop: view.serviceStop });
 
-    // A task's name as the newest state read holds it: the work it leads (never the work a helper belongs to), '' when
-    // that read names none, or names the work only by its id. No read per row; an unknown task is said by its event.
-    function taskTitle(id) {
+    // The names of the tasks the newest state read holds: the work each leads (never the work a subagent belongs to),
+    // '' for a work named only by its id. No read per row. A retired or failed read (a reconnect) holds no works and
+    // changes nothing; each entry keeps the name a read last gave its task (`title`), until a read names it anew.
+    const taskNames = new Map();
+    function readTaskNames() {
         const works = stateSnapshots?.latest?.()?.works;
-        const work = id && Array.isArray(works) ? works.find((each) => each?.episode?.task_id === id || each?.work_id === id) : null;
-        const name = String(work?.name || '').trim();
-        return name && name !== String(work.work_id || '') ? name : '';
+        if (!Array.isArray(works)) return false;
+        taskNames.clear();
+        for (const work of works) {
+            const id = String(work?.work_id || ''), name = String(work?.name || '').trim();
+            for (const key of [String(work?.episode?.task_id || ''), id]) if (key && !taskNames.has(key)) taskNames.set(key, name === id ? '' : name);
+        }
+        return true;
     }
+    readTaskNames();
+    // Every read applied says the names again: a head whose name changed (one that came after its event, a work
+    // renamed) is drawn again in place, its fold, its timeline and the focus as they were.
+    const unwatchTaskNames = stateSnapshots?.watch?.(() => {
+        if (!readTaskNames()) return;
+        for (const entry of entries.values()) {
+            const id = entry.kind === 'group' ? entry.groupId : entry.subject;
+            if (!taskNames.has(id) || taskNames.get(id) === entry.title) continue;
+            entry.title = taskNames.get(id);
+            stale.add(entry);
+        }
+        paint();
+    });
 
     // An event's parts, each written only when it changed. A delegated executor is a quiet chip among its facts, and its
     // detail sentence is text in the fold (#360 A).
@@ -497,7 +517,7 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
         const { node, view } = entry;
         setAttr(node, 'data-category', entry.category);
         setAttr(node, 'data-log-time', String(entry.at));
-        paintEvent(node, { ...eventParts(view, entry.ts, entry.subject), task: taskTitle(entry.subject), count: entry.repeat > 1 ? `×${entry.repeat}` : '',
+        paintEvent(node, { ...eventParts(view, entry.ts, entry.subject), task: entry.title, count: entry.repeat > 1 ? `×${entry.repeat}` : '',
             execution: entry.execution, omitted: entry.omitted });
         raw.changed(node);
     }
@@ -517,8 +537,12 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
         // A task that failed says the outcome's word; one that holds failed steps while it works says how many, never
         // Failed (DESIGN §4: a local failure does not relabel a working task). Its count is its events, not repeats.
         const failed = entry.failed ? taskPresentation('error').headline : entry.failures ? `${plural(entry.failures, 'step')} failed` : '';
-        paintEvent(node, { ts: entry.ts, name: taskTitle(entry.groupId) || entry.name, failure: failed, facts: [taskFact(entry.groupId)],
-            count: plural(entry.events, 'event'), words: failed ? entry.failure.words : entry.words, execution: entry.execution });
+        // Its work's name takes the generic Task's place; a wake or a typed run keeps its origin (Consciousness, Review)
+        // and says the name beside it.
+        const typed = entry.wake || (Boolean(entry.taskType) && entry.taskType !== 'task');
+        paintEvent(node, { ts: entry.ts, name: (!typed && entry.title) || entry.name, task: typed ? entry.title : '', failure: failed,
+            facts: [taskFact(entry.groupId)], count: plural(entry.events, 'event'), words: failed ? entry.failure.words : entry.words,
+            execution: entry.execution });
         // The task's review sentence opens with its timeline.
         setText(dom.review, entry.review || '');
         dom.review.hidden = !entry.review;
@@ -818,7 +842,7 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
     // place is set again, the newest entry or the one being read.
     window.addEventListener('ouro:page-shown', show);
     window.addEventListener('pagehide', (event) => {
-        if (!event?.persisted) disposeLocalReport();
+        if (!event?.persisted) { disposeLocalReport(); unwatchTaskNames?.(); }
     });
     document.addEventListener('visibilitychange', show);
     setControls?.('logs', page.querySelector('.logs-filters'));
