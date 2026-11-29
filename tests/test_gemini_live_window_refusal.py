@@ -327,3 +327,29 @@ def test_a_serving_reader_settles_what_it_received_before_a_writers_1007_ends_th
             await asyncio.gather(writer, return_exceptions=True)
             await session.close()
     asyncio.run(run())
+
+
+
+@pytest.mark.parametrize("basis", ["cold_estimate", "fresh_route_usage"])
+def test_a_refusal_on_a_route_with_no_density_says_the_starts_estimated_size(host_world, monkeypatch, basis):
+    """GWREV4 Opus R3: the engine's typed refusal gave a person nothing to act on. On a route with no density yet (the
+    serving measurement is the cold estimate) the Details add the start's estimated size, why its engine size is
+    unknown, that pressing again sends the same and what teaches the route; on a calibrated route they stay as they are."""
+    from types import SimpleNamespace
+    from ouroboros import call_peers
+    host = host_world.host
+    monkeypatch.setattr(call_peers, "get_hub", lambda _: host.hub)
+    monkeypatch.setattr(call_peers, "close_hub", lambda *a, **kw: None)
+
+    async def refusing_engine(port):
+        port._physical_context = SimpleNamespace(measurement_basis=basis)
+        port._selected_raw_estimate = 99_900
+        raise RealtimeSetupError("input_refused", "1007 " + REFUSED)
+    monkeypatch.setitem(host.turn.feature, "handler", refusing_engine)
+    _sentence, metadata, _trace = host.turn.run(host.ctx, host.messages, host.tools, task=host.task, initial_effort="")
+    details = metadata["host_notice_row"]["notice"]["details"]
+    said = ("An estimate, not what the engine said: the start was 99,900 estimated tokens (characters / 4), and this "
+            "route has not answered a call yet")
+    assert (said in details) is (basis == "cold_estimate"), details
+    assert "Pressing again sends the same" in details if basis == "cold_estimate" else "estimated tokens" not in details
+    assert "1007 Request contains an invalid argument" in details and "no window" in details

@@ -229,9 +229,15 @@ def ending_notice(host, reason, detail):
     if reason != "input_refused":
         return None
     model = host.turn.native_model
+    serving = getattr(host, '_connection_view', None) or host
+    physical, raw = getattr(serving, '_physical_context', None), getattr(serving, '_selected_raw_estimate', 0)
+    cold = (f"An estimate, not what the engine said: the start was {raw:,} estimated tokens (characters / 4), and this "
+            "route has not answered a call yet, so its size in this engine's tokens is not known; a start this large "
+            "may be what was refused. Pressing again sends the same; a call this route answers, for example from a "
+            "shorter room, teaches it." if raw and getattr(physical, 'measurement_basis', None) == 'cold_estimate' else "")
     details = "\n".join((f"Model: {model}.", f"The engine closed the connection after its setup: {detail.rstrip('.')}.",
         "This close is the engine's generic invalid-argument code: it does not say the input was too large, so no "
-        "window was learned from it, and the call was not retried."))
+        "window was learned from it, and the call was not retried.", *((cold,) if cold else ())))
     text, said = phrase("input_refused", _REFUSED_INPUT[not host.completed], step="open_calls", details=details,
                         engine=getattr(host.turn, "engine", "") or model)
     return {"text": text, "record": f"{text} {STEPS['open_calls']}", **said}
