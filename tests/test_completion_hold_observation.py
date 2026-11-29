@@ -748,16 +748,15 @@ def test_the_finish_door_returns_an_unexamined_result_and_a_red_last_check_once_
         objective.get("verification_red") or {}), "the task row keeps the fact, the receipt keeps the command"
 
 
-@pytest.mark.parametrize("code, held", [("print('kept')", []),
-                                         ("from pathlib import Path; Path('report.md').write_text('Report 2')",
-                                          ["pre_delivery_notice"])])
-def test_after_a_passed_check_registering_the_same_bytes_is_no_change(tmp_path, monkeypatch, code, held):
-    """Owner 29.11 (Q10 = A), through the real loop: after a passed check, a command that registers a user file it
-    left unchanged changes nothing, so the door accepts the first finish; one that changed the file is a change after
-    the check and gets the notice once."""
+@pytest.mark.parametrize("case", ["found", "changed", "command_between", "scratch_between"])
+def test_after_a_passed_check_registering_bytes_found_unchanged_is_no_change(tmp_path, monkeypatch, case):
+    """Owner 29.11 (Q10 = A), through the real loop: after a passed check, a command that registers a file it found and
+    left unchanged changes nothing, so the door accepts the first finish. One that changed the file, and one after
+    another command or a scratch write since the check (either may have written what it captures; the first is the
+    host's own advice for an undeclared change), is a change after the check and gets the notice once."""
     import sys
 
-    from tests.test_tool_api_v2_public_surface import _registry_under_fake_home
+    from tests._fake_home_registry import _registry_under_fake_home
 
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "light")
@@ -765,7 +764,16 @@ def test_after_a_passed_check_registering_the_same_bytes_is_no_change(tmp_path, 
     registry, _repo, data, desktop = _registry_under_fake_home(tmp_path, monkeypatch)
     registry._ctx.is_direct_chat = True
     (desktop / "report.md").write_text("Report", encoding="utf-8")
-    script = [_check(0), act("run_command", cmd=[sys.executable, "-c", code], cwd=str(desktop), outputs=["report.md"]),
+    rewrite = "from pathlib import Path; Path('report.md').write_text('Report 2')"
+    cwd, between, code = str(desktop), [], "print('kept')"
+    if case == "changed":
+        code = rewrite
+    elif case == "command_between":
+        between = [act("run_command", cmd=[sys.executable, "-c", rewrite], cwd=cwd)]
+    elif case == "scratch_between":
+        cwd, between = "task_drive", [act("write_file", root="task_drive", path="report.md", content="Report 2")]
+    held = [] if case == "found" else ["pre_delivery_notice"]
+    script = [_check(0), *between, act("run_command", cmd=[sys.executable, "-c", code], cwd=cwd, outputs=["report.md"]),
               finish("Answer"), *([finish("Answer")] if held else [])]
     responses, calls = iter(script), []
 
@@ -779,11 +787,12 @@ def test_after_a_passed_check_registering_the_same_bytes_is_no_change(tmp_path, 
                                             lambda _text, **_kw: None, queue.Queue(), task_id="author-task",
                                             drive_root=data)
 
-    [registration] = [call for call in trace["tool_calls"] if call["tool"] == "run_command"]
+    registration = [call for call in trace["tool_calls"] if call["tool"] == "run_command"][-1]
     assert registration["tool_result_meta"].get("artifact_registered") is True, registration["result"]
-    assert ("registered_bytes_unchanged" in registration["tool_result_meta"]) is not held
+    assert ("captured_as_found" in registration["tool_result_meta"]) == (case != "changed")
     assert text == "Answer" and len(calls) == len(script), "every scripted round ran, and the last one delivered"
-    assert [(row["reason"], row["subreason"]) for row in holds(data)] == [("finalization_nudge", cause) for cause in held]
+    assert [(row["reason"], row["subreason"]) for row in holds(data)] == [
+        ("finalization_nudge", cause) for cause in held]
 
 
 def test_a_root_under_required_is_told_its_red_last_check_before_the_review(tmp_path, monkeypatch):
@@ -827,27 +836,37 @@ def test_only_a_current_bound_result_review_examines_the_result():
     assert result_unexamined(trace) is True, "a refusal dispatched no reviewer"
 
 
-def test_a_registration_of_bytes_its_command_left_unchanged_after_a_check_changes_nothing():
-    """Owner 29.11 (Q10 = A): after an executed check, a registration whose records all hold bytes its own command
-    left unchanged is no change, so nothing is left unexamined; a registration that changed its bytes, one with no
-    check before it, and a write after the check each still leave the result unexamined."""
+def test_a_registration_of_bytes_found_unchanged_after_a_check_changes_nothing():
+    """Owner 29.11 (Q10 = A): after an executed check, a registration whose records all hold the bytes its own command
+    found and left unchanged is no change when only pure reads lie between them, so nothing is left unexamined. One
+    that changed its bytes, one with no check before it, and one after any other call since the check (a write, a
+    scratch write, a command, another registration) each still leave the result unexamined."""
     from ouroboros.outcomes import result_unexamined
 
     write = {"tool": "write_file", "status": "ok", "args": {"path": "report.md"}}
-    check = {"tool": "verify_and_record", "status": "ok", "is_error": False, "args": {"contract_kind": "explicit_command"}}
+    scratch = {"tool": "write_file", "status": "ok", "args": {"path": "report.md", "root": "task_drive"}}
+    command = {"tool": "run_command", "status": "ok", "is_error": False, "args": {}, "tool_result_meta": {}}
+    read = {"tool": "read_file", "status": "ok", "args": {"path": "report.md"}}
+    check = {"tool": "verify_and_record", "status": "ok", "is_error": False,
+             "args": {"contract_kind": "explicit_command"}}
 
-    def register(unchanged):
-        meta = {"artifact_registered": True, **({"registered_bytes_unchanged": True} if unchanged else {})}
+    def register(found):
+        meta = {"artifact_registered": True, **({"captured_as_found": True} if found else {})}
         return {"tool": "run_command", "status": "ok", "is_error": False, "args": {}, "tool_result_meta": meta}
 
     def unexamined(*calls):
         return result_unexamined({"tool_calls": [dict(call) for call in calls], "review_runs": []})
 
-    assert unexamined(write, check, register(True)) is False, "the bytes it registered stood before the check"
+    assert unexamined(write, check, register(True)) is False, "the bytes it registered stood when the check ran"
     assert unexamined(check, register(True)) is False, "after the check nothing changed at all"
+    assert unexamined(write, check, read, register(True)) is False, "a pure read between them changes nothing"
     assert unexamined(write, check, register(False)) is True, "the command changed what it registered"
     assert unexamined(write, register(True)) is True, "no check before it: the registration counts as a change"
     assert unexamined(write, check, dict(write), register(True)) is True, "the write after the check is unexamined"
+    assert unexamined(write, check, scratch, register(True)) is True, "registering makes the scratch bytes the result"
+    assert unexamined(write, check, command, register(True)) is True, "a command since the check may have written them"
+    assert unexamined(check, register(True), register(True)) is True, "the first registering command ran in between"
+    assert unexamined(write, check, scratch, dict(check), register(True)) is False, "a later check saw those bytes"
 
 
 def test_a_result_review_call_proved_refused_or_superseded_does_not_count():

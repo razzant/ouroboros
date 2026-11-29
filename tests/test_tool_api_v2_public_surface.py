@@ -5,6 +5,7 @@ import sys
 import pytest
 
 from ouroboros.tools.registry import ToolRegistry
+from tests._fake_home_registry import _registry_under_fake_home
 
 
 LEGACY_PUBLIC_TOOL_NAMES = {
@@ -180,35 +181,6 @@ def _assert_refused_before_launch(result, marker):
 
 
 _MARK = "from pathlib import Path; Path('ran.marker').write_text('ran')"
-
-
-def _registry_under_fake_home(tmp_path, monkeypatch):
-    home = tmp_path / "home"
-    repo = home / "Ouroboros" / "repo"
-    data = home / "Ouroboros" / "data"
-    desktop = home / "Desktop"
-    repo.mkdir(parents=True)
-    data.mkdir(parents=True)
-    desktop.mkdir(parents=True)
-    monkeypatch.setattr(pathlib.Path, "home", lambda: home)
-    registry = ToolRegistry(repo_dir=repo, drive_root=data)
-    registry._ctx.task_id = "task1"
-    from ouroboros.tools import shell
-
-    original_env = shell._shell_env_for_cwd
-
-    def fixture_child_env(ctx, cwd):
-        return {**original_env(ctx, cwd), "HOME": str(home), "USERPROFILE": str(home),
-                "OUROBOROS_DATA_DIR": str(data), "OUROBOROS_SETTINGS_PATH": str(data / "settings.json")}
-
-    # Bind the process environment without moving the parent pytest live-data
-    # guard onto this fixture's production-shaped home/Ouroboros/data tree.
-    monkeypatch.setattr(shell, "_shell_env_for_cwd", fixture_child_env)
-    child_env = shell._shell_env_for_cwd(registry._ctx, registry._ctx.task_drive_root())
-    assert child_env["HOME"] == child_env["USERPROFILE"] == str(home)
-    assert child_env["OUROBOROS_DATA_DIR"] == str(data)
-    assert child_env["OUROBOROS_SETTINGS_PATH"] == str(data / "settings.json")
-    return registry, repo, data, desktop
 
 
 def test_user_files_root_is_public_and_task_artifact_audited(tmp_path, monkeypatch):
@@ -958,8 +930,8 @@ def test_run_command_unchanged_output_is_captured_once_then_cosmetic(tmp_path, m
     # declaration registers the canonical capture of the bytes as found.
     assert first.code == "OK" and first.meta.get("artifact_registered") is True, first.text
     assert "ARTIFACT_OUTPUTS" in first.text and "(existing output, captured as found)" in first.text
-    # The finish door's fact (owner 29.11, Q10 = A): every record holds bytes this command left unchanged.
-    assert first.meta.get("registered_bytes_unchanged") is True, first.meta
+    # The finish door's fact (owner 29.11, Q10 = A): every record holds the bytes this command found unchanged.
+    assert first.meta.get("captured_as_found") is True, first.meta
     assert (data / "task_results" / "artifacts" / "task1" / "personal_notes.txt").read_text(encoding="utf-8") == "old"
     # C2 (v6.36.0): a repeat with that capture current is a cosmetic note, not a blocking
     # ARTIFACT_OUTPUT_ERROR (a missing output still blocks — sibling test). round-5: it must
@@ -972,7 +944,50 @@ def test_run_command_unchanged_output_is_captured_once_then_cosmetic(tmp_path, m
     assert [row["name"] for row in collect_task_artifact_records(data, "task1")] == ["personal_notes.txt"]
     changed = registry.execute_result("run_command", {**args, "cmd": [
         "python3", "-c", "from pathlib import Path; Path('personal_notes.txt').write_text('new')"]})
-    assert changed.meta.get("artifact_registered") is True and "registered_bytes_unchanged" not in changed.meta, changed.meta
+    assert changed.meta.get("artifact_registered") is True, changed.text
+    assert "captured_as_found" not in changed.meta, changed.meta
+
+
+@pytest.mark.parametrize("case", ["found", "changed_beside", "directory", "changed_before_copy", "repo_change_beside"])
+def test_run_command_says_outputs_were_captured_as_found_only_when_every_record_was(tmp_path, monkeypatch, case):
+    """The finish door's fact (owner 29.11, Q10 = A): every record this call registered holds the bytes its command
+    found and left unchanged. A changed output beside an unchanged one, a directory (its stat baseline proves no
+    bytes), bytes saved between the fingerprint and the copy, and a command that also changed its repository each
+    leave the fact out; the registration itself stands."""
+    import subprocess
+
+    import ouroboros.tools.shell_outputs as shell_outputs
+
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *a, **k: (True, ""))
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced" if case == "repo_change_beside" else "light")
+    registry, repo, _data, desktop = _registry_under_fake_home(tmp_path, monkeypatch)
+    for name in ("kept.txt", "changed.txt"):
+        (desktop / name).write_text("old", encoding="utf-8")
+    (desktop / "folder").mkdir()
+    (desktop / "folder" / "inside.txt").write_text("old", encoding="utf-8")
+    write = "from pathlib import Path; Path({!r}).write_text('new')"
+    cwd, code, outputs = str(desktop), "print('kept')", ["kept.txt"]
+    if case == "changed_beside":
+        code, outputs = write.format("changed.txt"), ["changed.txt", "kept.txt"]
+    elif case == "directory":
+        outputs = ["folder"]
+    elif case == "changed_before_copy":
+        copy = shell_outputs.copy_file_to_task_artifacts
+
+        def late_writer(ctx, source, **kwargs):  # a writer outside the command saves after the second fingerprint
+            pathlib.Path(source).write_text("new", encoding="utf-8")
+            return copy(ctx, source, **kwargs)
+
+        monkeypatch.setattr(shell_outputs, "copy_file_to_task_artifacts", late_writer)
+    elif case == "repo_change_beside":
+        subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+        cwd, code, outputs = str(repo), write.format("new-result.md"), [str(desktop / "kept.txt")]
+
+    result = registry.execute_result("run_command",
+                                     {"cmd": [sys.executable, "-c", code], "cwd": cwd, "outputs": outputs})
+
+    assert result.meta.get("artifact_registered") is True, result.text
+    assert ("captured_as_found" in result.meta) is (case == "found"), result.meta
 
 
 def test_run_command_outputs_missing_is_semantic_failure(tmp_path, monkeypatch):

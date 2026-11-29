@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from ouroboros.shell_parse import canonical_command_text, verify_run_kind
+from ouroboros.tool_capabilities import PURE_READ_TOOLS
 from ouroboros.utils import json_dumps_utf8, truncate_review_artifact
 
 # How many observed paths one reviewer projection carries inline. The bound stays;
@@ -137,16 +138,33 @@ def review_run_ledger_status(
     return ("superseded" if superseded else ("failed" if failed else "ok")), superseded
 
 
+def executed_check(call: Dict[str, Any]) -> bool:
+    """A ``verify_and_record`` of a run kind that ran, any verdict: its author saw the outcome."""
+    args = call.get("args") if isinstance(call.get("args"), dict) else {}
+    return not call.get("is_error") and call.get("tool") == "verify_and_record" and bool(verify_run_kind(args))
+
+
 def result_changes(calls: List[Any], effects: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """The effects that changed the result for the finish door. After an executed check, a registration whose records
-    all hold bytes its own command left unchanged (``registered_bytes_unchanged``) is no change (owner 29.11, Q10 = A):
-    the bytes it records stood before it. Disclosed residual: a file edited by an undeclared command between that check
-    and the registration counts as unchanged by the registering command and stays unexamined."""
-    first = next((index for index, call in enumerate(calls) if isinstance(call, dict) and not call.get("is_error")
-                  and call.get("tool") == "verify_and_record"
-                  and verify_run_kind(call.get("args") if isinstance(call.get("args"), dict) else {})), None)
-    return [effect for effect in effects
-            if not (effect.get("registered_bytes_unchanged") and first is not None and first < effect["index"])]
+    """The effects that changed the result, as the finish door reads them (owner 29.11, Q10 = A). A registration whose
+    records all hold the bytes its own command found and left unchanged (``captured_as_found``) is no change when an
+    executed check ran after every other call that could change bytes, so only known pure reads (``PURE_READ_TOOLS``)
+    lie between them: registering is when such bytes become the result, and the check ran on them. Any other call in
+    between, another registration included, may have changed what a later one captures, so that one still counts.
+    Disclosed residual: a writer outside this turn's calls (a process still running from earlier, another task, a
+    person) can change a file between the check and the registration."""
+    effect_at = {effect["index"]: effect for effect in effects}
+    examined, dropped = False, set()
+    for index, call in enumerate(calls):
+        if not isinstance(call, dict):
+            continue
+        effect = effect_at.get(index)
+        if examined and effect is not None and effect.get("captured_as_found"):
+            dropped.add(index)
+        if executed_check(call):
+            examined = True
+        elif str(call.get("tool") or "") not in PURE_READ_TOOLS:
+            examined = False  # it may have changed bytes the check did not see
+    return [effect for effect in effects if effect["index"] not in dropped]
 
 
 def plan_review_awaiting(*records: Any) -> bool:

@@ -572,8 +572,8 @@ def _register_process_outputs(
     is a failed command's view: only an output this run demonstrably created or changed (against its
     pre-run baseline) is its partial result; a missing, unchanged or unbaselined one is only noted.
     Optional ``reports`` receives one capture observation per declaration, with only admitted records.
-    Optional ``facts`` receives ``registered_bytes_unchanged`` when the call registered records and every
-    one holds a file whose digest this command left unchanged (a directory's stat baseline proves no bytes)."""
+    Optional ``facts`` receives ``captured_as_found`` when the call registered records and every one holds the
+    bytes of a file this command found and left unchanged (a directory's stat baseline proves no bytes)."""
 
     if not outputs:
         return "", False, False
@@ -644,8 +644,8 @@ def _register_process_outputs(
                 notes.append(f"failed output copy {text}: {type(exc).__name__}: {exc}")
                 failed = True
                 continue
-            if record:
-                registered, fresh = True, fresh or not unchanged
+            if record:  # unchanged only if the copy holds the very bytes fingerprinted before and after the run
+                registered, fresh = True, fresh or not unchanged or str(record.get("sha256") or "") != after[2]
                 report.update(status="saved", records=[record])
                 notes.append(
                     f"registered output {source} -> artifact_store:{record.get('name')} "
@@ -717,8 +717,8 @@ def _register_process_outputs(
             failed = True
     if not notes:
         return "", False, False
-    if facts is not None and registered and not fresh:
-        facts["registered_bytes_unchanged"] = True
+    if facts is not None and registered and not fresh and not failed:
+        facts["captured_as_found"] = True
     # Only canonical registration gets ARTIFACT_OUTPUTS; cosmetic unchanged-output
     # notes use ARTIFACT_OUTPUT_NOTE and cannot forge artifact_registered recovery.
     if failed:

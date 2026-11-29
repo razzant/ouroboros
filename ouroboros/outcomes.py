@@ -60,7 +60,6 @@ from ouroboros.outcome_receipt_store import (  # noqa: F401 - public compatibili
     read_verification_receipts_from_roots,
     verification_receipts_path,
 )
-from ouroboros.shell_parse import verify_run_kind
 from ouroboros.task_results import (
     STATUS_CANCEL_REQUESTED,
     STATUS_REJECTED_DUPLICATE,
@@ -303,10 +302,9 @@ def result_unexamined(llm_trace: Dict[str, Any]) -> bool:
         if not isinstance(call, dict) or call.get("is_error"):
             continue
         args = call.get("args") if isinstance(call.get("args"), dict) else {}
-        tool = str(call.get("tool") or "")
-        if tool == "verify_and_record" and verify_run_kind(args):
+        if _outcome_receipts.executed_check(call):
             return False
-        if tool == "review_change" and str(args.get("subject") or "") == "result":
+        if call.get("tool") == "review_change" and str(args.get("subject") or "") == "result":
             meta = call.get("tool_result_meta") if isinstance(call.get("tool_result_meta"), dict) else {}
             receipt = meta.get("review_delivery") if isinstance(meta.get("review_delivery"), dict) else {}
             record_id = str(receipt.get("record_id") or "")
@@ -486,7 +484,7 @@ def reviewable_effect_projection(llm_trace: Dict[str, Any], *, observed_only: bo
                 "status": str(call.get("status") or "ok"),
                 "result": call.get("result"),
                 "artifact_registered": artifact,
-                "registered_bytes_unchanged": artifact and meta.get("registered_bytes_unchanged") is True,
+                **({"captured_as_found": True} if artifact and meta.get("captured_as_found") is True else {}),
             })
     return effects
 
