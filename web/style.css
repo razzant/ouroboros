@@ -12012,12 +12012,16 @@ html[data-layout="stack"] .project-panel {
     position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
 }
 /* Settling, what goes (the answer field, a waiting line, a routing picker) leaves its box to what replaces it
-   (chat_decision.holdSlot): a longer record scrolls in it, and the box opens where nothing read moves. */
+   (chat_decision.holdSlot): a longer record scrolls in it, and the box opens where nothing read moves. Shown, a box the
+   record fits closes to it on the sheet curve first, at once under reduced motion (chat_decision.closeSlot). The
+   transition names physical properties: engines run a block-size change as `height` and end it by that name. */
 .chat-settle-slot {
     display: flex; flex-direction: column; gap: inherit;
     block-size: var(--settle-slot-block); margin-block: var(--settle-slot-start) var(--settle-slot-end);
     overflow: clip auto; border-radius: var(--radius-inner);
 }
+.chat-settle-slot[data-motion] { transition: height var(--motion-close) var(--ease-sheet), margin-bottom var(--motion-close) var(--ease-sheet); }
+@media (prefers-reduced-motion: reduce) { .chat-settle-slot[data-motion] { transition: none; } }
 .chat-quiz-submission-note, .chat-quiz-storage-note { flex-basis: 100%; white-space: pre-wrap; }
 .chat-quiz-feedback > :is(.chat-quiz-submission-note, .chat-quiz-storage-note):empty { display: none; }
 .chat-quiz-storage-note { color: var(--status-warn-fg); }
