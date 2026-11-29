@@ -706,7 +706,7 @@ def prepare_retrieving_seats(ctx: Any, row_plan: dict, models: list, row_routes:
             policy["native_data_root"] = manifest["native_data_root"]
         session_policies[i] = policy
         retrieving_manifests.append({"slot_id": str(row_plan["slot_ids"][i]), **{
-            k: manifest.get(k) for k in ("delivery", "parts", "diff_delivery", "diff_source", "first_send_chars",
+            k: manifest.get(k) for k in ("delivery", "parts", "diff_delivery", "diff_source", "history_views", "first_send_chars",
                                          "first_send_bound", "brief_chars", "governance_manifest", "repository_index",
                                          "sha")}})
     row_plan.update(session_tasks=session_tasks, session_policies=session_policies, brief_shas=brief_shas)

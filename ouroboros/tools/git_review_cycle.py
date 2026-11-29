@@ -55,6 +55,9 @@ def _release_review_evidence_if_settled(ctx: ToolContext) -> None:
 
     if not _review_custody_pending(ctx):
         release_commit_review_session_view(getattr(ctx, "_commit_review_evidence", None) or {})
+        for manifest in (getattr(ctx, "_last_review_structured", {}) or {}).get("retrieving_manifests") or []:
+            for view in (manifest or {}).get("history_views") or []:  # a delegated seat's history copies too
+                release_commit_review_session_view(view)
 
 
 def _fingerprint_staged_diff(repo_dir: pathlib.Path) -> Dict[str, Any]:

@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros.artifacts import read_actor_source_bytes
+from ouroboros.artifacts import read_actor_source_bytes, store_actor_source_bytes
 from ouroboros.observability import persist_call, promote_child_task_refs, read_blob_ref
 from ouroboros.outcomes import collect_trace_refs
 from ouroboros.review_evidence import (
@@ -327,6 +327,28 @@ def test_session_copy_lifetime_follows_existing_review_custody(evidence_context,
     git_review_cycle._release_review_evidence_if_settled(ctx)
     assert path.exists() is pending
     assert read_actor_source_bytes(ctx.budget_drive_root, ctx.task_id, ctx._commit_review_evidence["source_ref"])
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_a_delegated_seats_history_copies_leave_the_checkout_at_settlement(evidence_context, monkeypatch, pending):
+    """Astra RA4D advisory, both directions: the project copy of an earlier letter a delegated seat reads in the
+    author's own checkout (a synchronous reading) leaves at settlement, as the evidence view does, and stays while
+    custody is pending; the canonical source stays either way."""
+    from ouroboros.tools import git_review_cycle
+    from ouroboros.tools.review_brief_coupling import BriefInputs, _history_reader, history_views
+
+    ctx, letter = evidence_context, b"AN EARLIER CRITIC'S LETTER"
+    ref = store_actor_source_bytes(ctx.budget_drive_root, ctx.task_id, category="context_checkpoints",
+                                   source_id="review-ledger-earlier", data=letter, extension="txt")
+    reader = _history_reader(ctx.repo_dir, BriefInputs(delegated=True, drive_root=ctx.budget_drive_root,
+                                                       task_id=ctx.task_id, source_root=str(ctx.budget_drive_root)))
+    path = ctx.repo_dir / reader({"role": "response", "status": "retained", "ref": ref, "task_id": ctx.task_id})["path"]
+    assert path.read_bytes() == letter
+    ctx._last_review_structured = {"retrieving_manifests": [{"history_views": history_views(ctx.repo_dir, reader.stored)}]}
+    monkeypatch.setattr(git_review_cycle, "_review_custody_pending", lambda c: pending)
+    git_review_cycle._release_review_evidence_if_settled(ctx)
+    assert path.exists() is pending
+    assert read_actor_source_bytes(ctx.budget_drive_root, ctx.task_id, ref) == letter
 
 
 @pytest.mark.parametrize("delivery", ["native", "session"])

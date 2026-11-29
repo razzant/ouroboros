@@ -222,6 +222,14 @@ def _history_reader(repo_dir: pathlib.Path, brief: BriefInputs) -> Any:
     return reader
 
 
+def history_views(repo_dir: pathlib.Path, stored: Sequence[dict]) -> list:
+    """The project copies of history letters a delegated seat reads (``_history_reader``): disposable, released at
+    settlement as the evidence view is (``git_review_cycle._release_review_evidence_if_settled``), so none is left in
+    the author's checkout (Astra RA4D advisory)."""
+    return [{"session_source_status": "ready", "session_path": str(pathlib.Path(repo_dir) / item["session_relative_path"]),
+             "source_ref": {"sha256": item["sha256"]}} for item in stored if item.get("session_relative_path")]
+
+
 def _history_unfit(brief: BriefInputs, complete: str) -> str:
     """Why this seat reads other checkouts' rounds shortened, "" when it holds the whole reading: the complete brief
     as delivered (its diff paged where the builder pages it) within the seat's usable input, read through the
@@ -813,6 +821,7 @@ def build_retrieving_brief(
         "governance_manifest": governance.manifest,
         "governance_tokens_estimate": governance.tokens_estimate,
         "preimage_sources": preimage_sources,
+        "history_views": history_views(repo_dir, reader.stored),
         "native_data_root": (str(brief.source_root or "") if preimage_sources or reader.stored
                              or delivery.get("diff_delivery") == "paged" or delivery.get("brief_delivery") == "paged" else ""),
         "first_send_bound": bound,
