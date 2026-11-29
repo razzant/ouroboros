@@ -16,6 +16,7 @@ from tests._skills_page_harness import (
     no_overflow,
     open_skills,
     open_view,
+    refresh,
     skills_browser as _skills_browser,
     URL,
 )
@@ -194,6 +195,33 @@ def test_the_installed_list_arriving_counts_built_in_and_leaves_an_open_source_m
         assert page.locator("body > .skills-card-menu-dialog:not([data-leaving])").is_visible()
         page.keyboard.press("Escape")
         assert page.evaluate("document.activeElement === openedFrom"), "Escape returns to the ⋮ that opened the menu"
+    finally:
+        if skills:
+            skills.close(browser)
+
+
+@pytest.mark.parametrize("browser_name,width", ENGINES)
+def test_refresh_on_sources_reads_the_installed_list_again_so_built_in_can_recover_its_count(skills_browser, browser_name, width):
+    browser = getattr(skills_browser, browser_name).launch(headless=True)
+    skills = None
+    try:
+        page = browser.new_page(viewport={"width": width, "height": 900})
+        sources = fixture("skill_sources.json")
+        for row in sources["sources"]:
+            row["confirmed"] = True
+        skills = open_skills(page, sources=sources)
+        skills.fail("/api/extensions", "installed skills unavailable")
+        page.goto(URL, wait_until="domcontentloaded")
+        page.wait_for_function("window.skillsView")
+        open_view(page, "sources")
+        builtin = page.locator('[data-source-row="builtin"] .skills-source-facts')
+        builtin.wait_for()
+        page.wait_for_timeout(200)
+        assert builtin.inner_text() == "count not read", "an unread installed list gives no count"
+        # The listing recovers; the page's Refresh on Sources reads it again with the sources and the catalogue.
+        skills.set_skills([_row("telegram", "Telegram", source="native", payload_root="skills/native/telegram"), _row("weather", "Local forecast")])
+        refresh(page)
+        page.wait_for_function("document.querySelector('[data-source-row=builtin] .skills-source-facts').textContent.trim() === '1 installed'")
     finally:
         if skills:
             skills.close(browser)

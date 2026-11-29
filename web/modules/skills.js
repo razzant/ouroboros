@@ -1503,8 +1503,8 @@ export function initSkills(ctx = {}) {
         refreshBtn.textContent = 'Refreshing';
         try {
             if (activeTab === 'installed') await readInstalled({ quiet: true });
-            else if (activeTab === 'browse') await Promise.all([browse.refresh(), readInstalled({ quiet: true })]);
-            else await sourcesView.refresh();
+            // Browse and Sources say facts of the installed list too (an entry's installed state, Built in's count).
+            else await Promise.all([activeTab === 'browse' ? browse.refresh() : sourcesView.refresh(), readInstalled({ quiet: true })]);
         } catch (err) {
             if (!destroyed) showToast(`Skills view failed: ${err.message || err}`, 'danger');
         } finally {
