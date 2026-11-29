@@ -12,6 +12,7 @@ run). Uses the static-server/API fixture; never starts the runtime or reads live
 from __future__ import annotations
 
 import io
+import re
 
 import pytest
 from PIL import Image
@@ -121,14 +122,13 @@ def test_the_chosen_place_underlines_its_name_and_nothing_beside_it(forced_ui):
         chosen = '#page-settings .section-row[aria-current="page"]'
         other = '#page-settings .section-row:not([aria-current="page"])'
         assert page.locator(f"{chosen} .section-row-answer").inner_text().strip(), "the chosen row says its answer"
+        # The chip's words and its count, read as a person reads them, whatever elements hold them.
         chip = '#page-settings [data-agents-filter][aria-pressed="true"]'
-        count = page.locator(chip).evaluate(
-            "node => node.textContent.slice(node.querySelector('.filter-chip-label').textContent.length).trim()")
-        assert count.isdigit(), count
+        words, count = re.fullmatch(r"\s*(.*?)\s+(\d+)\s*", page.locator(chip).inner_text()).groups()
         expect(page, [("the chosen row's title", f"{chosen} .section-row-title", None),
                       ("its answer", f"{chosen} .section-row-answer", None),
                       ("another row's title", f"{other} .section-row-title", None),
-                      ("the chosen filter's words", f"{chip} .filter-chip-label", None),
+                      ("the chosen filter's words", chip, words),
                       ("its count", chip, count),
                       ("another filter", '#page-settings [data-agents-filter][aria-pressed="false"]', None)],
                {"the chosen row's title", "the chosen filter's words"})
@@ -136,15 +136,15 @@ def test_the_chosen_place_underlines_its_name_and_nothing_beside_it(forced_ui):
         open_settings(page, "permissions", "OUROBOROS_RUNTIME_MODE")
         rest(page)
         access = '#page-settings [data-setting-row="OUROBOROS_RUNTIME_MODE"]'
-        # While a restart waits the chosen option says so beside its label (settings_controls.js paints the words).
-        page.locator(f'{access} .settings-choice[aria-checked="true"] [data-setting-mark]').evaluate(
-            "node => { node.textContent = 'After restart'; }")
         chosen = f'{access} .settings-choice[aria-checked="true"]'
         other = f'{access} .settings-choice[aria-checked="false"]'
-        expect(page, [("the chosen label", f"{chosen} .settings-choice-label", None),
+        label = page.locator(f"{chosen} .settings-choice-name").inner_text().strip()
+        # While a restart waits the chosen option says so beside its label (settings_controls.js paints the words).
+        page.locator(f"{chosen} [data-setting-mark]").evaluate("node => { node.textContent = 'After restart'; }")
+        expect(page, [("the chosen label", f"{chosen} .settings-choice-name", label),
                       ("its badge", f"{chosen} .settings-choice-mark", None),
                       ("its note", f"{chosen} .settings-choice-note", None),
-                      ("another label", f"{other} .settings-choice-label", None)],
+                      ("another label", f"{other} .settings-choice-name", None)],
                {"the chosen label"})
     finally:
         setup_browser.capture(page, f"forced-chosen-place-{forced_ui['engine']}")
