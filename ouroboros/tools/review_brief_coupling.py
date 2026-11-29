@@ -194,7 +194,9 @@ def _history_reader(repo_dir: pathlib.Path, brief: BriefInputs) -> Any:
     bytes, read by its ledger reference from its owner's task (a Continue root's too), stored where this seat's own
     reader reaches (``_store_review_source``: the artifact store a native episode reads, and the project's
     ``.review-drive`` copy a delegated harness reads with its own file tools). Without a store it is said not readable
-    by this seat. ``stored`` lists what it wrote, so a native seat's data root is pinned."""
+    by this seat. ``stored`` lists what it wrote, so a native seat's data root is pinned. Only a copy that opened is
+    kept by its bytes' digest: an address that fails is tried no further, and another address of the same bytes may
+    still open (Astra RA4D)."""
     from ouroboros.review_history_brief import _HISTORY_WORDS
     from ouroboros.review_ledger import read_source
 
@@ -210,9 +212,11 @@ def _history_reader(repo_dir: pathlib.Path, brief: BriefInputs) -> Any:
                 stored = _store_review_source(repo_dir, brief, raw, name.rsplit("-", 1)[0] or "review-letter")
             except (OSError, ValueError, TypeError, KeyError) as exc:
                 stored = {"error": type(exc).__name__}
-            reader.stored += [stored] if stored.get("path") else []
+            if not stored.get("path"):
+                return _HISTORY_WORDS["not_readable"]
+            reader.stored.append(stored)
             held[key] = ({"path": stored["session_relative_path"], "read_with": "your own file tools"}
-                         if stored.get("session_relative_path") else stored.get("read") or _HISTORY_WORDS["not_readable"])
+                         if stored.get("session_relative_path") else stored["read"])
         return held[key]
     reader.stored = []
     return reader

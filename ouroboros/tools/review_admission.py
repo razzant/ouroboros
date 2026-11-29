@@ -735,7 +735,8 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
     retrieving seat), ``user`` the one user turn every seat opens with, ``sha``
     = ``{"brief", "change_prompt_sha", "coupling_brief_sha"}``.
     ``preflight_execution`` is the frozen test execution exhibit a gate wave renders; the
-    diff pulse is read from the subject's reading root exactly as the wave reads it.
+    diff pulse is read from the subject's reading root exactly as the wave reads it. A retrieving seat's paged and
+    history sources are stored under ``source_root``, by default the canonical ``drive_root`` the gate uses.
     """
     from ouroboros.review_ledger import seat_parts
     from ouroboros.tools import review as _rv
@@ -792,8 +793,8 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
             checklist_section=checklist_section, commit_message=commit_message, intent=intent, parts=parts,
             delegated=delegated, model=model, slot_id=slot_id, session_profile=str(_field("session_profile") or ""),
             use_local=_field("use_local", None), task_evidence_section=task_evidence_section, drive_root=drive_root,
-            task_id=task_id, source_root=source_root, review_words=frozen_subject.review_words,
-            history_root=frozen_subject.spec.root)
+            task_id=task_id, source_root=source_root or str(drive_root or ""),  # the gate's root by default (Astra RA4D)
+            review_words=frozen_subject.review_words, history_root=frozen_subject.spec.root)
         return {"system": text, "user": TRIAD_USER_TURN, "parts": list(parts), "sha": manifest["sha"],
                 "delivery": "retrieving", "manifest": manifest, "stable_prefix_len": 0}
     # A packet seat: the assembled change evidence, fit to the seat's window.

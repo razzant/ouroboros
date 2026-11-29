@@ -1516,7 +1516,10 @@ def test_a_seat_reads_other_checkouts_rounds_whole_when_its_own_window_holds_the
     brief = build_two_part_brief(frozen, {"slot_id": "fresh", "model": "fake/reviewer", "route": route,
                                           "retrieves": retrieves}, drive_root=drive, task_id="public-task",
                                  review_history=[])
-    text = brief["system"]
+    text, manifest = brief["system"], brief.get("manifest") or {}
+    if manifest.get("brief_delivery") == "paged":  # the complete brief as the seat reads it (stored under drive_root)
+        text = (drive / "task_results" / "artifacts" / "public-task" / manifest["brief_source"]["path"]).read_text(
+            encoding="utf-8")
     assert "THERE FINDING" in text, len(text)  # the decision, verbatim in the index, in every reading
     if window in ("fits", "sizing"):
         assert "THE OTHER CHECKOUT'S WHOLE LETTER" in text and "another checkout's round" not in text
@@ -1621,7 +1624,7 @@ def test_every_letter_a_brief_names_has_a_reader_its_seat_can_call(staged_body, 
     ledger.revise_record(drive, rid, lambda r: {**r, "surface": "change", "subject": {**r["subject"], "root": str(there)}})
     brief = build_two_part_brief(frozen, {"slot_id": "fresh", "model": "fake/reviewer", "route": route,
                                           "retrieves": retrieves}, drive_root=drive, task_id="public-task",
-                                 source_root=str(drive), review_history=[])
+                                 review_history=[])  # no source_root: the canonical root it received (Astra RA4D)
     text = brief["system"]
     rounds = text.split("### Recorded review dispute index")[0]
     assert "THE OTHER CHECKOUT'S LETTER" not in rounds and '"letters"' in rounds and "THERE FINDING" in text
@@ -1639,6 +1642,46 @@ def test_every_letter_a_brief_names_has_a_reader_its_seat_can_call(staged_body, 
         [read] = [letter["read"] for block in blocks for letter in block.get("letters") or []]
         assert read["tool"] == "read_file" and (drive / "task_results" / "artifacts" / "public-task" / read[
             "arguments"]["path"]).read_text(encoding="utf-8") == "THE OTHER CHECKOUT'S LETTER"
+
+
+def test_every_shown_source_shape_gets_the_seats_reader_and_equal_bytes_read_by_the_address_that_opens(tmp_path):
+    """Carbon RA4D-F2, Astra RA4D (G3), both directions: an author decision's source, historical feedback and an
+    author group's ``{"source_ref", "field"}`` envelope get the seat's own reader like every letter (no owner
+    read_file left); and of two addresses of the same bytes, one missing and one that opens, both carriers read
+    by the copy that opened, whichever comes first, while a letter with no readable address says so."""
+    from ouroboros.artifacts import store_actor_source_bytes
+    from ouroboros.review_history_brief import _with_readers, packet_reader, render_review_history
+    from ouroboros.tools.review_brief_coupling import BriefInputs, _history_reader
+
+    owner_read = {"tool": "read_file", "arguments": {"root": "artifact_store", "path": "source_handles/x"}}
+    bare = {"kind": "task_source", "root": "artifact_store", "path": "source_handles/x", "size": 1, "sha256": "e" * 64,
+            "read": owner_read}
+    wrapped = {"role": "author_decision", "status": "retained", "ref": dict(bare), "task_id": "task-1"}
+    history = {"kind": "review_dispute_history", "status": "complete", "record_heads": [], "gaps": [],
+               "rounds": [{"review_record_id": "rec-1", "author_decisions": [{"rationale": "R", "source_ref": wrapped}],
+                           "historical_feedback": [{"source": {"source_ref": dict(bare), "field": "parsed_findings"}}]}],
+               "decision_rows": [{"decision_kind": "actor_history_group", "group_ref": "g", "remark": "m", "reason": "r",
+                                  "source": {"source_ref": dict(bare), "field": "review_notes[0]"}}]}
+    text = render_review_history(history, drive_root=None, repo_root=None, task_id="task-1", reader=packet_reader)
+    assert '"tool": "read_file"' not in text and text.count("not readable by this seat") >= 3
+    assert '"tool": "read_file"' in render_review_history(history, drive_root=None, repo_root=None, task_id="task-1")
+
+    letter = b"THE SAME LETTER, KEPT AT TWO ADDRESSES"
+    kept = store_actor_source_bytes(tmp_path, "task-1", category="context_checkpoints", source_id="review-ledger-b",
+                                    data=letter, extension="txt")
+    lost = {**kept, "path": kept["path"].replace("review-ledger-b", "review-ledger-a")}  # its file is gone
+    project = tmp_path / "project"
+    project.mkdir()
+    brief = BriefInputs(delegated=True, drive_root=tmp_path, task_id="task-1", source_root=str(tmp_path))
+    for order in ((lost, kept), (kept, lost)):
+        carriers = [{"source": {"role": "response", "status": "retained", "ref": dict(ref), "task_id": "task-1"}}
+                    for ref in order]
+        _with_readers([{"reviewers": [{"response": carrier} for carrier in carriers]}], [], _history_reader(project, brief))
+        reads = [carrier["source"]["read"] for carrier in carriers]
+        assert all(isinstance(read, dict) and (project / read["path"]).read_bytes() == letter for read in reads), order
+    gone = {"source": {"role": "response", "status": "retained", "ref": dict(lost, sha256="f" * 64), "task_id": "task-1"}}
+    _with_readers([{"reviewers": [{"response": gone}]}], [], _history_reader(project, brief))
+    assert gone["source"]["read"] == packet_reader(None)  # no address opens: said not readable
 
 
 @pytest.mark.parametrize("seat", ["packet", "delegated", "the author"])
