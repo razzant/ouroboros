@@ -253,7 +253,8 @@ org (`dataset` agent-kwarg) and REFUSES a same-named task of another org or an a
 name — the run is deadline-blind instead. The trial's agent metadata records
 `task_timeout_sec`, `task_timeout_source` and the forwarded `forwarded_settings`
 (`OUROBOROS_EFFORT_TASK`, `OUROBOROS_EFFORT_MAX`, `OUROBOROS_REVIEW_MAX_CYCLES`; empty = the
-container's shipped default) before the agent phase, so a timed-out or failed trial keeps them.
+container's shipped default) as soon as each is known (the deadline before the instruction upload,
+the forwarded settings right after it), so a timed-out or failed trial keeps them.
 They are what the adapter forwarded: a Harbor `--agent-env` value for the same key overrides it
 inside the container (the run manifest lists such keys in `agent_env_keys`).
 The cap handed to the agent is the task's own `[agent].timeout_sec`: a job's
