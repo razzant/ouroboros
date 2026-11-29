@@ -479,10 +479,73 @@ def test_mains_card_is_chosen_only_where_main_is_and_rests_in_its_note_tint() ->
     # Both ways, on sheets of their own: a resting card in the voice's colour is caught, a :not(.active) included and
     # the card token too; the chosen card's own fill and another element's paint are not.
     assert _loud_cards(".nav-ouro:not(.active) { background: var(--voice-ouroboros); }") == [".nav-ouro:not(.active)"]
-    assert _loud_cards("@media (hover: hover) { .x, .nav-row.nav-ouro:hover { --nav-ouro-fill: var(--voice-ouroboros-card) } }") \
-        == [".nav-row.nav-ouro:hover"]
+    hovered = "@media (hover: hover) { .x, .nav-row.nav-ouro:hover { --nav-ouro-fill: var(--voice-ouroboros-card) } }"
+    assert _loud_cards(hovered) == [".nav-row.nav-ouro:hover"]
     assert _loud_cards(":root .nav-ouro.active { --nav-ouro-fill: var(--voice-ouroboros); }") == []
     assert _loud_cards(".nav-ouro-text, .nav-ouro .nav-ouro-ava { background: var(--voice-ouroboros); }") == []
+
+
+def _rules(source: str):
+    """(selector, its declarations) for each innermost rule of a sheet, each selector of a list on its own."""
+    for selector_list, body in RULE.findall(source):
+        declarations = {name.lower(): value.strip() for name, value in re.findall(r"([\w-]+)\s*:\s*([^;]+)", body)}
+        for selector in (" ".join(each.split()) for each in _top_level(selector_list, ",")):
+            yield selector, declarations
+
+
+def _has(compound: str, name: str) -> bool:
+    return bool(re.search(rf"\.{name}(?![\w-])", compound))
+
+
+def _faint_notes_and_examples(sheets: dict[str, str]) -> list[str]:
+    """Where a progress note or a field's example reads faint: a placeholder not in the meta ink at full strength (a
+    deliberately empty one, transparent, aside), a progress note given an opacity, its words an ink other than the
+    meta ink, or its sender an ink of the note's own instead of its role's."""
+    found = []
+    for name, source in sheets.items():
+        for selector, said in _rules(source):
+            compounds = _top_level(NOT_ARGUMENT.sub("", selector), " >+~")
+            subject = compounds[-1]
+            if subject.endswith("::placeholder") and said.get("color") != "transparent" and (
+                    said.get("color") != "var(--text-meta)" or said.get("opacity") != "1"):
+                found.append(f"{name}: {selector} reads color {said.get('color')}, opacity {said.get('opacity')}")
+            if not any(_has(each, "chat-bubble") and _has(each, "progress") for each in compounds):
+                continue
+            if _has(subject, "chat-bubble") and _has(subject, "progress") and said.get("opacity", "1") != "1":
+                found.append(f"{name}: {selector} fades the whole note ({said['opacity']})")
+            if _has(subject, "sender") and "color" in said:
+                found.append(f"{name}: {selector} gives the sender the note's own ink ({said['color']})")
+            if _has(subject, "message") and said.get("color", "var(--text-meta)") != "var(--text-meta)":
+                found.append(f"{name}: {selector} writes the note's words in {said['color']}")
+    return found
+
+
+def test_progress_notes_and_field_examples_read_in_the_meta_ink() -> None:
+    """Readable progress notes and placeholders (owner 27.11.2026): a progress note is quiet by its size and the meta
+    ink, never faded as a whole; its sender keeps its role's ink; a field's example (the shared field, the composers,
+    Settings search, the model picker, a question's comment, setup) is the meta ink at full strength in every engine,
+    where it was the disabled ink, a muted ink or Firefox's own fade. The no-limit field's example is deliberately
+    empty (its No limit says it) and stays transparent."""
+    sheets = _sheet_sources()
+    assert _faint_notes_and_examples(sheets) == []
+    words = [said.get("color") for source in sheets.values() for selector, said in _rules(source)
+             if (parts := _top_level(selector, " >+~")) and _has(parts[-1], "message")
+             and any(_has(each, "chat-bubble") and _has(each, "progress") for each in parts)]
+    assert "var(--text-meta)" in words, words
+    assert any(said == {"color": "var(--text-meta)", "opacity": "1"} for selector, said in _rules(sheets["web/ui.css"])
+               if selector.endswith("::placeholder") and _has(selector, "ui-control")), "the shared field's example"
+    # Both ways, on sheets of their own: each faint form is caught; the empty example and a note that is not one
+    # are not.
+    faint = {"a.css": ".chat-bubble.progress { opacity: 0.72; }"
+                      " .chat-bubble.progress .sender { color: var(--assistant-sender); }"
+                      " .chat-bubble.progress > .message { color: var(--text-secondary); }"
+                      " .settings-search > input::placeholder { color: var(--text-disabled); }"
+                      " .ui-control::placeholder { color: var(--text-meta); }"}
+    assert len(_faint_notes_and_examples(faint)) == 5, _faint_notes_and_examples(faint)
+    quiet = {"b.css": ".costs-limits .ui-control::placeholder { color: transparent; }"
+                      " .chat-bubble:not(.progress) { opacity: 0.5; }"
+                      " .chat-bubble.progress .message { color: var(--text-meta); }"}
+    assert _faint_notes_and_examples(quiet) == []
 
 
 def test_the_cards_quiet_label_keeps_its_words_in_a_narrow_sidebar() -> None:
