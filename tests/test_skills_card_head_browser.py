@@ -305,3 +305,33 @@ def test_switch_and_menu_close_the_name_line_and_a_purpose_folds_only_when_it_ov
     finally:
         if skills:
             skills.close(browser)
+
+
+@pytest.mark.parametrize("browser_name", ["chromium", "webkit"])
+def test_under_a_finger_a_wrapped_name_keeps_the_switch_and_menu_on_its_first_line(skills_browser, browser_name):
+    browser = getattr(skills_browser, browser_name).launch(headless=True)
+    skills = None
+    try:
+        # A phone: a coarse pointer parts a wrapped head's lines by the touch reach (style.css .skills-head-title).
+        page = browser.new_context(viewport={"width": 390, "height": 844}, has_touch=True).new_page()
+        built_in = {"official": True, "source": {"kind": "builtin", "id": "builtin", "name": "Built in"}}
+        skills = open_skills(page, extensions=[
+            _row("a_skill_whose_name_is_long_enough_to_wrap", LONG, source="native", payload_root="skills/native/wrap", install=built_in),
+            _row("notes", "Keeps short notes.")])
+        page.goto(URL, wait_until="domcontentloaded")
+        page.locator('.skills-card[data-skill="notes"]').wait_for()
+        line = """name => {
+            const card = document.querySelector(`.skills-card[data-skill="${name}"]`);
+            const box = (selector) => card.querySelector(selector).getBoundingClientRect();
+            const title = card.querySelector('.skills-card-name'), height = parseFloat(getComputedStyle(title).lineHeight);
+            return {top: box('.skills-card-name').top, height, title: box('.skills-head-title').height,
+                middles: ['.ui-switch-track', '.skills-card-menu-trigger'].map((selector) => box(selector).top + box(selector).height / 2)};
+        }"""
+        wrapped, single = page.evaluate(line, "a_skill_whose_name_is_long_enough_to_wrap"), page.evaluate(line, "notes")
+        assert wrapped["title"] > 2.5 * wrapped["height"], ("the head wraps onto parted lines", wrapped)
+        for facts in (wrapped, single):
+            # Centred on the name's first line: never down in the gap a finger's reach opens between the lines.
+            assert all(facts["top"] - 1 <= middle <= facts["top"] + facts["height"] + 1 for middle in facts["middles"]), facts
+    finally:
+        if skills:
+            skills.close(browser)

@@ -7807,12 +7807,15 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
 .skills-card-title { min-width: 0; display: grid; gap: var(--space-1); }
 /* An installed skill's first line is a row as in Agents at every width (DESIGN §6): the name and marks, the chip that
    says what the switch cannot, then the switch and ⋮ at its end; the name wraps rather than push them off. A narrow card
-   gives the chip its own line under it. The purpose, the who line and the facts run the card's width below. */
-.skills-card-head-row { display: flex; align-items: center; gap: var(--space-1) var(--space-2); }
+   gives the chip its own line under it. The purpose, the who line and the facts run the card's width below. Its parts
+   stand on the name's first line: the switch and ⋮, a small control taller than that line, are centred on it, so a name
+   or marks that wrap (under a finger their lines part further) never take them down between the lines. */
+.skills-card-head-row { display: flex; align-items: flex-start; gap: var(--space-1) var(--space-2); }
 .skills-card-head-row > .skills-head-title { flex: 1 1 0; min-width: 0; margin-inline-end: var(--space-2); }
 .skills-card-status:empty,
 .skills-card-toggle:empty { display: none; }
-.skills-card-toggle { display: flex; flex: 0 0 auto; align-items: center; gap: var(--space-2); }
+.skills-card-toggle { display: flex; flex: 0 0 auto; align-items: center; gap: var(--space-2);
+    margin-block-start: min(0px, (var(--type-section) * var(--line-title) - var(--control-h-sm)) / 2); }
 .skills-head-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-2); min-width: 0; }
 /* A head that wraps (a long name, its marks on the next line) parts its lines under a finger by the two reaches between
    them (a name's and a mark's overshoot, together less than the touch minimum less --space-4), so neither covers the
