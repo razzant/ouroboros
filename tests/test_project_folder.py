@@ -787,11 +787,16 @@ def test_a_no_folder_create_never_clears_a_folder_a_promoted_source_attached_mea
     assert _view(data, alone.json()["project"]["id"])["state"] == "none"
 
 
-@pytest.mark.parametrize("source", ["", "with_workspace"])
-def test_a_create_never_overwrites_a_folder_chosen_after_its_registration(client, data, tmp_path, monkeypatch, source):
+@pytest.mark.parametrize(("source", "moment"), [
+    ("", "stamp"), ("with_workspace", "replay"),
+    ("with_workspace", "binding"),  # the workspace helper swallows its refused bind: the route's own stamp refuses
+])
+def test_a_create_never_overwrites_a_folder_chosen_after_its_registration(
+        client, data, tmp_path, monkeypatch, source, moment):
     """Astra 29.11.2026: the create route waits off the loop, so the owner's other tab can choose a Working folder
     between the route's registration and its source stamp. That choice stands, its provenance and trust kept: a
-    source-less create fills only blanks and answers 200; a workspace create refuses its own stamp with 409."""
+    source-less create fills only blanks and answers 200; a workspace create answers 409, whether the choice lands
+    before its provisioning re-reads the row or while it binds the new folder."""
     from ouroboros import project_folder, projects_registry
     from ouroboros.project_facts import project_id_from_display_name
 
@@ -808,12 +813,13 @@ def test_a_create_never_overwrites_a_folder_chosen_after_its_registration(client
         assert chosen["status"] == "changed", chosen
 
     def create(drive_root, project_id, **kwargs):
-        if armed[0] and "admission_basis" in kwargs:  # the workspace step re-reads the row the route registered
+        if armed[0] and moment == "replay" and "admission_basis" in kwargs:  # the workspace step re-reads the row
             choose_attached(drive_root, project_id)
         return real_create(drive_root, project_id, **kwargs)
 
     def update(drive_root, project_id, **kwargs):
-        if armed[0] and "provenance" in kwargs:  # the route's own source stamp
+        if armed[0] and (moment == "stamp" and "provenance" in kwargs  # the route's own source stamp
+                         or moment == "binding" and kwargs.get("only_if_empty") == ("working_dir",)):
             choose_attached(drive_root, project_id)
         return real_update(drive_root, project_id, **kwargs)
 

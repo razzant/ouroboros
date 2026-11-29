@@ -353,7 +353,7 @@ async def api_projects_create(request: Request) -> JSONResponse:
                                                    admission_basis=basis)
                     if row and str(row.get("working_dir") or "").strip():  # its provisioning recorded the folder
                         basis, source = project_admission_basis(row["id"], row), "genesis"
-                guard = ({"admission_basis": basis} if source != "none" or no_folder
+                guard = ({"admission_basis": basis} if source != "none" or no_folder or with_workspace
                          else {"only_if_empty": ("provenance", "clone_url", "trusted_at")})
                 stamped = update_project(
                     drive_root, entry["id"], provenance=source, clone_url=clone_url,
