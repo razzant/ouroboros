@@ -16,8 +16,9 @@ Playwright, no browser, no page given) the browser check says ``not_run`` and wh
    outside it are the recorded debt (``ui_scale_debt.json``: per sheet, property and value, how many declarations
    carry it). The debt only shrinks: a literal beyond the record warns with its places; a record larger than the
    sheets is reported, to be rewritten with ``--write-debt`` (which is also how a literal someone accepts enters it:
-   never by itself). Type sizes, the edge's curve and blur, and the floating objects' material have their own tests
-   and are not read here.
+   never by itself). With no sheet to read the check is ``not_run`` and ``--write-debt`` refuses, leaving the record
+   as it is. Type sizes, the edge's curve and blur, and the floating objects' material have their own tests and are
+   not read here.
 3. ``floating_cover``: toasts and floating buttons lying on other controls. ``not_run`` until docs/DESIGN.md says in
    one line what may cover what (a menu or a sheet covers what it owns on purpose); the measurement starts with it.
 
@@ -112,10 +113,13 @@ def write_debt(path: pathlib.Path, literals: dict[tuple[str, str, str], list[int
 
 
 def check_scale(web: pathlib.Path = WEB, debt_path: pathlib.Path = DEBT_PATH) -> dict:
+    sheets = first_party_sheets(web)
+    if not sheets:
+        return result("scale", NOT_RUN, f"no first-party style sheet under {web}: nothing was read")
     debt = read_debt(debt_path)
     if debt is None:
         return result("scale", NOT_RUN, f"no readable debt list at {debt_path}: record today's with --write-debt")
-    literals = scale_literals(first_party_sheets(web), web.parent)
+    literals = scale_literals(sheets, web.parent)
     now = Counter({key: len(lines) for key, lines in literals.items()})
     grown = [{"sheet": sheet, "property": prop, "value": value, "lines": literals[(sheet, prop, value)],
               "recorded": debt[(sheet, prop, value)], "now": now[(sheet, prop, value)]}
@@ -291,7 +295,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--write-debt", action="store_true", help="record today's off-scale literals as the debt and stop")
     args = parser.parse_args(argv)
     if args.write_debt:
-        count = write_debt(args.debt, scale_literals(first_party_sheets(args.web), args.web.parent))
+        sheets = first_party_sheets(args.web)
+        if not sheets:  # an empty measurement never rewrites the record
+            parser.error(f"no first-party style sheet under {args.web}: {args.debt} is left as it is")
+        count = write_debt(args.debt, scale_literals(sheets, args.web.parent))
         print(f"recorded {count} off-scale literal(s) in {args.debt}")
         return 0
     band = run_top_band(args.url, args.engine, args.viewport or ((1280, 860), (390, 844)), args.window_chrome)

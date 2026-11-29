@@ -8,6 +8,8 @@ import builtins
 import json
 import pathlib
 
+import pytest
+
 import devtools.ui_physical_checks as checks
 
 
@@ -62,6 +64,21 @@ def test_without_a_readable_debt_the_scale_check_is_not_run_never_clean(tmp_path
     for debt in (tmp_path / "missing.json", _debt(tmp_path, None)):
         found = checks.check_scale(web, debt)
         assert found["status"] == "not_run" and "--write-debt" in found["reason"], found
+
+
+def test_no_sheet_to_read_is_not_run_and_never_empties_the_record(tmp_path, capsys):
+    debt = _debt(tmp_path, [["web/page.css", "padding", "10px", 1]])
+    recorded = debt.read_text(encoding="utf-8")
+    (tmp_path / "empty").mkdir()
+    for web in (tmp_path / "absent", tmp_path / "empty"):
+        found = checks.check_scale(web, debt)
+        assert (found["status"], found["observations"]) == ("not_run", []) and str(web) in found["reason"], found
+        with pytest.raises(SystemExit) as refused:
+            checks.main(["--write-debt", "--web", str(web), "--debt", str(debt)])
+        assert refused.value.code == 2 and "left as it is" in capsys.readouterr().err
+        assert debt.read_text(encoding="utf-8") == recorded, "an empty measurement never rewrites the record"
+    # A folder with its sheet is read and written as before.
+    assert checks.check_scale(_web(tmp_path, ".a { padding: 10px; }\n"), debt)["status"] == "clean"
 
 
 def test_write_debt_records_todays_literals_and_the_next_run_is_clean(tmp_path):
