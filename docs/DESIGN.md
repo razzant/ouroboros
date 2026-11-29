@@ -3659,7 +3659,8 @@ are this row; a list groups it under a quiet group name, on a phone one card of 
 ### A section with pages
 
 Settings, Dashboard and Extensions share a list and page layout. From a 40rem section box, the list is a rail
-(`--section-rail-w`) beside its page, whose first card stands level with the rail's first row. The band holds list controls (Settings' search; on phones, in the list) and
+(`--section-rail-w`) beside its page; in Settings, Dashboard and MCP servers its first card stands level with the rail's first row.
+The band holds list controls (Settings' search; on phones, in the list) and
 page controls. The chosen row names its page; the heading stays for readers, deeper levels keep their names, and a page reached by a
 jump from another place shows its name after the named Back.
 A page is always open: initially Models in Settings, Skills in Extensions; later the device's last choice.
