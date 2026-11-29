@@ -1522,8 +1522,7 @@ function mountAgents(container, { path, view = '', ctx }) {
     const entry = path.split('/')[1] || '';
     const hostId = `agents-root-${++roots}`;
     const root = `<div id="${hostId}" class="settings-stack agents-root"></div>`;
-    container.innerHTML = entry ? root : `<p class="settings-page-lead">Subagents Ouroboros can delegate to, and reviewers that check its work.</p>
-        <section class="ui-card settings-card">${settingsRow({ ...rowById(KEY), control: { kind: 'switch' } })}</section>
+    container.innerHTML = entry ? root : `<section class="ui-card settings-card">${settingsRow({ ...rowById(KEY), control: { kind: 'switch' } })}</section>
         ${root}
         <section class="ui-card settings-card"><details class="ui-disclosure" data-settings-fold>
             <summary>More: subagent limits and folders</summary>

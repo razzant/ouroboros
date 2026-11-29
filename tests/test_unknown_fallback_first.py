@@ -549,7 +549,7 @@ def test_route_facts_reach_only_the_acting_routes_own_next_round(monkeypatch):
 
     tool_ctx = SimpleNamespace(_route_facts_pending="[ROUTE FACTS] facts")
     monkeypatch.setattr(loop_mod, "_dispatch_round_model", lambda *_a, **_kw: ({"content": "x"}, 0.0))
-    monkeypatch.setattr(loop_model_call, "_append_routing_receipts", lambda _ctx: False)
+    monkeypatch.setattr(loop_model_call.routing_wait, "append_routing_receipts", lambda _ctx: False)
     monkeypatch.setattr(loop_model_call, "_project_wake_input", lambda *_a, **_kw: False)
     monkeypatch.setattr(loop_mod, "_measure_round_main_fit", lambda *_a, **_kw: None)
 

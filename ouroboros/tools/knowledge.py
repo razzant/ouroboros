@@ -400,7 +400,7 @@ def _holds_names(result: knowledge_store.KnowledgeWriteResult) -> bool:
                 and note.source is not None and note.address.topic != OVERVIEW_TOPIC)
 
 
-# Where a head yields to the physical window (``memory_floor._held_note_steps``), keyed by how the present situations
+# Where a head yields to the physical window (``held_notes.head_steps``), keyed by how the present situations
 # holding the note hold it: by its own names (True) it yields last; only by a link (False), before every claimed head.
 _YIELDS = {
     frozenset({True}): "A held head takes its space ahead of the memory of other rooms and yields to the window last.",

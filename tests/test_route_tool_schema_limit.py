@@ -283,7 +283,7 @@ def test_main_leaves_fitting_catalogs_and_other_routes_untouched():
 
 def test_the_main_round_measures_and_sends_the_fitted_list(monkeypatch):
     seen = {}
-    monkeypatch.setattr(loop_model_call, "_append_routing_receipts", lambda ctx: False)
+    monkeypatch.setattr(loop_model_call.routing_wait, "append_routing_receipts", lambda ctx: False)
     monkeypatch.setattr(loop_model_call, "_project_wake_input", lambda ctx, **_kw: False)
     monkeypatch.setattr(loop_module, "_measure_round_main_fit",
                         lambda ctx, **_kw: seen.setdefault("measured", len(ctx.tool_schemas)) and None)
