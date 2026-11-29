@@ -695,7 +695,7 @@ function controlHtml(row, control, ctx) {
     // Options that each need a line of meaning: one under another, a radio group; the chosen one is `aria-checked`.
     case 'choices': return `<div class="settings-choices" role="radiogroup" ${named}>${options.map((option) =>
         `<button type="button" class="settings-choice" role="radio" aria-checked="false" data-setting-value="${escapeHtmlAttr(option.value)}">`
-        + `<span class="settings-choice-name">${escapeHtmlAttr(option.label ?? option.value)}<span class="settings-choice-mark" data-setting-mark></span></span>`
+        + `<span class="settings-choice-name"><span class="settings-choice-label">${escapeHtmlAttr(option.label ?? option.value)}</span><span class="settings-choice-mark" data-setting-mark></span></span>`
         + `<span class="settings-choice-note">${escapeHtmlAttr(option.note || '')}</span></button>`).join('')}</div>`;
     case 'door': return `${ctx.doorValue?.(row) || ''}${doorSign(control.to)}`;  // a door may say its value before its sign
     default: return ctx.custom?.(row) || '';

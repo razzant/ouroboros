@@ -1,0 +1,192 @@
+"""What marks the chosen place, page, tab, filter, segment or option when forced colours drop every fill (docs/DESIGN.md
+principle 4 and the column, owner 27.11.2026): its words are underlined, and only its words: never the time, line of
+words, count, badge or note beside them, and nothing that is not chosen. An icon-only rail glyph, which shows no words,
+takes the system highlight as its edge.
+
+Read by paint, so a rule's spelling, grouping or order neither fools nor trips it: each part is shot, then shot again
+with every underline switched off, and a part whose pixels change is underlined. The sidebar and Settings are the real
+SPA; the tabs and segments come from the product's own renderers on its page. Both engines, under Playwright's emulation
+of the forced-colors media feature (a real High Contrast palette is not run). Uses the static-server/API fixture; never
+starts the runtime or reads live data.
+"""
+from __future__ import annotations
+
+import io
+
+import pytest
+from PIL import Image
+
+from tests import test_subscription_setup_browser as setup_browser
+from tests.settings_browser_helpers import open_settings
+from tests.test_design_system_gate_browser import PROJECTS, rest, settle
+from tests.test_shell_interactions_browser import open_project
+from tests.test_status_marks_nav_browser import open_app, snapshot
+
+subscription_ui = setup_browser.subscription_ui
+pytestmark = [pytest.mark.ui_browser]
+
+# The box of a part on screen: an element, or a piece of its words (a count written in the same line as a name).
+# The underline lies under the words' baseline, in their descent; three pixels under the box keep it whole.
+BOX = """([selector, words]) => {
+    const node = document.querySelector(selector);
+    if (!node) return null;
+    node.scrollIntoView({block: 'nearest', inline: 'nearest'});
+    let box = words === null ? node.getBoundingClientRect() : null;
+    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+    for (let text = words === null ? null : walker.nextNode(); text && !box; text = walker.nextNode()) {
+        const at = text.data.indexOf(words);
+        if (at < 0) continue;
+        const range = document.createRange();
+        range.setStart(text, at);
+        range.setEnd(text, at + words.length);
+        box = range.getBoundingClientRect();
+    }
+    return box && box.width && box.height ? {x: box.x, y: box.y, width: box.width, height: box.height + 3} : null;
+}"""
+NO_UNDERLINE = "*, *::before, *::after { text-decoration-line: none !important; }"
+
+
+def _pixels(page, box):
+    return Image.open(io.BytesIO(page.screenshot(clip=box))).convert("RGB").tobytes()
+
+
+def underlined(page, parts):
+    """{name: whether its words are underlined} for each (name, selector, words or None)."""
+    found = {}
+    for name, selector, words in parts:
+        box = page.evaluate(BOX, [selector, words])
+        assert box, f"{name}: nothing of {selector} {words or ''} is on screen"
+        drawn = _pixels(page, box)
+        style = page.add_style_tag(content=NO_UNDERLINE)
+        found[name] = _pixels(page, box) != drawn
+        style.evaluate("node => node.remove()")
+    return found
+
+
+def expect(page, parts, chosen):
+    """Assert that exactly the parts named in ``chosen`` are underlined."""
+    found = underlined(page, parts)
+    assert found == {name: name in chosen for name, _selector, _words in parts}, found
+
+
+EDGE = """(selector) => {
+    const probe = document.createElement('i');
+    probe.style.color = 'Highlight';
+    document.body.append(probe);
+    const highlight = getComputedStyle(probe).color;
+    probe.remove();
+    return getComputedStyle(document.querySelector(selector)).borderTopColor === highlight;
+}"""
+
+
+@pytest.fixture(params=["chromium", "webkit"])
+def forced_ui(request, monkeypatch):
+    monkeypatch.setenv("OUROBOROS_UI_BROWSER_ENGINE", request.param)
+    ui = request.getfixturevalue("subscription_ui")
+    ui["engine"] = request.param
+    return ui
+
+
+def forced(page):
+    page.emulate_media(forced_colors="active", reduced_motion="reduce")
+    settle(page)
+
+
+def test_the_chosen_place_underlines_its_name_and_nothing_beside_it(forced_ui):
+    """Main's card, a Project row, the rail and Settings in the real SPA: the place in front underlines its name alone
+    (Main's name and Main Chat; a Project's name, never its time or its line of words); a section's chosen row beside
+    its page underlines its title, never its answer; a chosen filter on Agents underlines its words, never its count; a
+    chosen choice on Permissions underlines its label, never the badge beside it or its note; the rail's chosen glyph
+    is edged in the highlight and the others are not."""
+    first = PROJECTS[0]["id"]
+    page, _sync = open_app(forced_ui, 1230, 838, snapshot(work=[first]))
+    try:
+        forced(page)
+        row = f'#nav-projects-list [data-project-id="{first}"]'
+        place = [("Main's name", ".nav-ouro .nav-ouro-name", None), ("Main Chat", ".nav-ouro .nav-row-label", None),
+                 ("a Project's name", f"{row} .nav-row-label", None), ("its time", f"{row} .nav-project-time", None),
+                 ("its line", f"{row} .nav-project-says", None)]
+        assert page.locator(".nav-ouro").evaluate("node => node.classList.contains('active')")
+        expect(page, place, {"Main's name", "Main Chat"})
+        open_project(page)
+        page.wait_for_function("(row) => document.querySelector(row)?.classList.contains('active')", arg=row)
+        expect(page, place, {"a Project's name"})
+
+        settings, files = '.nav-rail [data-nav-page="settings"]', '.nav-rail [data-nav-page="files"]'
+        assert not page.evaluate(EDGE, settings)
+        open_settings(page, "agents")
+        rest(page)
+        assert page.evaluate(EDGE, settings) and not page.evaluate(EDGE, files)
+        chosen = '#page-settings .section-row[aria-current="page"]'
+        other = '#page-settings .section-row:not([aria-current="page"])'
+        assert page.locator(f"{chosen} .section-row-answer").inner_text().strip(), "the chosen row says its answer"
+        chip = '#page-settings [data-agents-filter][aria-pressed="true"]'
+        count = page.locator(chip).evaluate(
+            "node => node.textContent.slice(node.querySelector('.filter-chip-label').textContent.length).trim()")
+        assert count.isdigit(), count
+        expect(page, [("the chosen row's title", f"{chosen} .section-row-title", None),
+                      ("its answer", f"{chosen} .section-row-answer", None),
+                      ("another row's title", f"{other} .section-row-title", None),
+                      ("the chosen filter's words", f"{chip} .filter-chip-label", None),
+                      ("its count", chip, count),
+                      ("another filter", '#page-settings [data-agents-filter][aria-pressed="false"]', None)],
+               {"the chosen row's title", "the chosen filter's words"})
+
+        open_settings(page, "permissions", "OUROBOROS_RUNTIME_MODE")
+        rest(page)
+        access = '#page-settings [data-setting-row="OUROBOROS_RUNTIME_MODE"]'
+        # While a restart waits the chosen option says so beside its label (settings_controls.js paints the words).
+        page.locator(f'{access} .settings-choice[aria-checked="true"] [data-setting-mark]').evaluate(
+            "node => { node.textContent = 'After restart'; }")
+        expect(page, [("the chosen label", f'{access} .settings-choice[aria-checked="true"] .settings-choice-label', None),
+                      ("its badge", f'{access} .settings-choice[aria-checked="true"] .settings-choice-mark', None),
+                      ("its note", f'{access} .settings-choice[aria-checked="true"] .settings-choice-note', None),
+                      ("another label", f'{access} .settings-choice[aria-checked="false"] .settings-choice-label', None)],
+               {"the chosen label"})
+    finally:
+        setup_browser.capture(page, f"forced-chosen-place-{forced_ui['engine']}")
+        page.close()
+
+
+CONTROLS = """async () => {
+    const host = document.createElement('div');
+    host.id = 'forced-controls';
+    host.style.cssText = 'position:fixed;inset:0;z-index:9999;overflow:auto;padding:16px;background:var(--bg-primary)';
+    document.body.append(host);
+    const header = await import('/static/modules/page_header.js');
+    host.insertAdjacentHTML('beforeend', header.renderTabStrip({dataAttr: 'data-probe-tab', active: 'overview',
+        items: [{value: 'overview', label: 'Overview', pillId: 'probe-pill'}, {value: 'history', label: 'History'}]}));
+    const pill = host.querySelector('#probe-pill');
+    pill.textContent = '3';
+    pill.hidden = false;
+    host.insertAdjacentHTML('beforeend', header.renderSegmentedField({target: 'probe', chosen: 'low',
+        options: [{value: 'low', label: 'Low'}, {value: 'high', label: 'High'}]}));
+    // Setup's three appearance choices, as theme.js writes them into its control.
+    host.insertAdjacentHTML('beforeend', '<div class="theme-choice-group" role="radiogroup">'
+        + '<button type="button" class="theme-choice" role="radio" aria-checked="true">Light</button>'
+        + '<button type="button" class="theme-choice" role="radio" aria-checked="false">Dark</button></div>');
+    return true;
+}"""
+
+
+def test_a_chosen_tab_segment_or_choice_underlines_its_words_alone(forced_ui):
+    """The product's own tab strip, segment strip and setup's appearance choices on its page: the chosen one's words are
+    underlined, never the count pill beside a tab's words, and the others are not."""
+    page = forced_ui["new_page"](viewport={"width": 900, "height": 700})
+    try:
+        page.goto(forced_ui["url"] + "/")
+        page.wait_for_selector("#chat-input", state="attached")
+        forced(page)
+        page.evaluate(CONTROLS)
+        settle(page)
+        expect(page, [("the chosen tab", '[data-probe-tab="overview"]', "Overview"),
+                      ("its count", "#probe-pill", None),
+                      ("another tab", '[data-probe-tab="history"]', "History"),
+                      ("the chosen segment", '[data-effort-value="low"]', None),
+                      ("another segment", '[data-effort-value="high"]', None),
+                      ("the chosen appearance", '.theme-choice[aria-checked="true"]', None),
+                      ("another appearance", '.theme-choice[aria-checked="false"]', None)],
+               {"the chosen tab", "the chosen segment", "the chosen appearance"})
+    finally:
+        setup_browser.capture(page, f"forced-chosen-controls-{forced_ui['engine']}")
+        page.close()

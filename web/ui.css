@@ -914,7 +914,8 @@ html[data-layout="stack"] { --card-pad: var(--space-4) 18px; }
      each end --edge-curve over its depth (the one edge: a room's edge and a painted fade read that curve too).
      scroll_fade.js marks live edges; a preview or a folded answer marks its clipped body, not its door. The focus
      frame puts the ring outside the mask; quiet focus omits the fade's ring.
-   - .filter-chip — a quiet filter with no body; chosen (.active), the soft crimson.
+   - .filter-chip .filter-chip-label — a quiet filter with no body; chosen (.active), the soft crimson. Its words are
+     its label, a count beside them outside it, so under forced colours only the words are underlined.
    - .ui-segment-group .ui-segment .ui-segment-fill — one choice among a few short words (page_header.js
      renderSegmentedField; a lone .ui-segment stands as a capsule); the soft crimson travels to the chosen word
      (segment_fill.js). It wraps and never scrolls sideways; a page never measures or writes its layout.
@@ -1747,9 +1748,10 @@ textarea[placeholder]:where(:placeholder-shown) { overflow-x: hidden; }
     }
     .ui-checkbox:not(input)[aria-checked="mixed"] { background-image: linear-gradient(HighlightText, HighlightText); }
     .ui-checkbox:not(input)::before { background: HighlightText; }
-    /* They also drop the fill of a chosen tab, option or filter: its label is underlined instead (owner 27.11.2026). */
-    :is(.app-tab:is(.active, .is-active), .filter-chip.active, .theme-choice[aria-checked="true"],
-        .ui-segment:is(.active, [aria-checked="true"])) { text-decoration: underline; }
+    /* They also drop the fill of a chosen tab, option or filter: its words are underlined instead, a filter's label
+       alone, never the count beside it (owner 27.11.2026). */
+    :is(.app-tab:is(.active, .is-active), .theme-choice[aria-checked="true"], .ui-segment:is(.active, [aria-checked="true"])),
+    .filter-chip.active > .filter-chip-label { text-decoration: underline; }
 }
 /* Beside its page a section's chosen row underlines its name, never its answer (a list alone marks no row). */
 @container sectionplace (min-width: 40rem) {

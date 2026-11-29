@@ -1477,9 +1477,10 @@ button.settings-row:focus-visible { outline: 2px solid var(--focus-accent-border
 .settings-choice-name { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: var(--type-body); font-weight: 600; line-height: var(--line-title); }
 .settings-choice-note { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .settings-choice:is([aria-checked="true"], [aria-pressed="true"]) .settings-choice-note { color: inherit; }
-/* Forced colours drop the chosen fill: the chosen choice underlines its name, never its note (owner 27.11.2026). */
+/* Forced colours drop the chosen fill: the chosen choice underlines its label, never the badge beside it (After restart,
+   Now) or its note (owner 27.11.2026). */
 @media (forced-colors: active) {
-    .settings-choice:is([aria-checked="true"], [aria-pressed="true"]) .settings-choice-name { text-decoration: underline; }
+    .settings-choice:is([aria-checked="true"], [aria-pressed="true"]) .settings-choice-label { text-decoration: underline; }
 }
 .settings-choice-mark {
     padding: 1px var(--space-2);

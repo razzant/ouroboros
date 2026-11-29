@@ -484,6 +484,8 @@ test('Updates marks its accepted channel while the follow-up read is held, and k
     const choices = card.querySelectorAll('[data-setting-value]');
     const pressed = () => choices.filter((button) => button.getAttribute('aria-pressed') === 'true').map((button) => button.dataset.settingValue);
     assert.deepEqual(pressed(), ['stable']);
+    assert.deepEqual(choices.map((button) => button.querySelector('.settings-choice-label').textContent),
+        rowById('OUROBOROS_UPDATE_CHANNEL').control.options.map((option) => option.label), 'each choice\'s name is its label');
     const original = server.routes.get('/api/settings');
     const followup = deferred();
     server.routes.set('/api/settings', (url, init = {}) => init.method === 'POST' ? original(url, init) : followup.promise);
