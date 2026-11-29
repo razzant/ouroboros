@@ -369,8 +369,9 @@ def local_documents():
                 iframe_started.set()
                 iframe_release.wait(10)
             if self.path == '/slow' and hits.count('/slow') == 1:
-                # Leave goto waiting for headers, then let the native
-                # navigation settle without swapping the original document.
+                # Leave goto waiting for headers, then let the native navigation
+                # settle without swapping the original document: a PDF downloads in
+                # every engine, while Linux WebKit would show a late text attachment.
                 time.sleep(0.9)
             redirects = {'/start': '/pdf', '/denied': '/middle', '/middle': '/denied.pdf'}
             if self.path in redirects:
@@ -387,6 +388,7 @@ def local_documents():
                 '/pdf?author=O%27Reilly': (200, pdf, 'application/pdf', 'practice.pdf', len(pdf)),
                 '/inline': (200, pdf, 'application/pdf', '', len(pdf)),
                 '/text': (200, TEXT, 'text/plain; charset=utf-8', 'file.txt', len(TEXT)),
+                '/capitalized': (200, TEXT, 'text/plain; charset=utf-8', 'file.txt', len(TEXT)),
                 '/flaky': (200, TEXT, 'text/plain', 'recovered.txt', len(TEXT)),
                 '/retry-file': (200, RECOVERED, 'text/plain', 'new.txt', len(RECOVERED)),
                 '/retry-file?author=O%27Reilly': (200, RECOVERED, 'text/plain', 'new.txt', len(RECOVERED)),
@@ -396,7 +398,7 @@ def local_documents():
                 '/missing.pdf': (404, TEXT, 'application/pdf', 'missing.pdf', len(TEXT)),
                 '/large': (200, pdf, 'application/pdf', 'large.pdf', LARGE_BYTES),
                 '/broken': (200, TEXT, 'text/plain', 'broken.txt', len(TEXT) + 1000),
-                '/slow': (200, TEXT, 'text/plain', 'slow.txt', len(TEXT)),
+                '/slow': (200, pdf, 'application/pdf', 'slow.pdf', len(pdf)),
                 '/stalled-download': (200, BLOCK, 'application/octet-stream', 'stalled.bin', len(BLOCK) + len(TEXT)),
             }
             html = b'<link rel="icon" href="data:,"><p>HTML_CONTROL</p>'
@@ -409,7 +411,8 @@ def local_documents():
             self.send_header('Content-Type', mime)
             self.send_header('Content-Length', str(size))
             if filename:
-                self.send_header('Content-Disposition', f'attachment; filename="{filename}"')
+                kind = 'Attachment' if self.path == '/capitalized' else 'attachment'
+                self.send_header('Content-Disposition', f'{kind}; filename="{filename}"')
             elif self.path == '/inline':
                 self.send_header('Content-Disposition', 'inline')
             self.end_headers()
@@ -581,6 +584,72 @@ def test_reader_denial_precedes_publication_and_keeps_existing_copy(tmp_path, mo
     assert published.read_bytes() == TEXT and published.stat().st_ino == before.st_ino
 
 
+@pytest.mark.parametrize('disposition,status,block,outcome', [
+    pytest.param('attachment; filename="notes.txt"', 200, '', 'download', id='attachment'),
+    pytest.param("ATTACHMENT; filename*=UTF-8''notes.txt", 200, '', 'download', id='any-case-rfc2231-name'),
+    pytest.param('Attachment; filename="notes.txt"', 200, 'BROWSER_LOCAL_READONLY_BLOCKED: synthetic decision',
+                 'blocked', id='blocked'),
+    pytest.param('attachment; filename="notes.txt"', 404, '', 'download_failed', id='http-404'),
+    pytest.param('inline; filename="notes.txt"', 200, '', 'page', id='inline'),
+    pytest.param(None, 200, '', 'page', id='no-disposition'),
+])
+def test_committed_attachment_retains_the_gotos_own_response(tmp_path, monkeypatch, disposition, status, block,
+                                                             outcome):
+    """Linux WebKit shows a displayable attachment instead of downloading it, so goto succeeds."""
+    from tests._browser_fakes import close_generations, run_on
+    from ouroboros.tools.tool_context import BrowserState
+
+    url, calls, decided = 'https://documents.example/notes', [], []
+    headers = {'content-type': 'text/plain; charset=utf-8', 'content-length': str(len(TEXT))}
+    if disposition:
+        headers['content-disposition'] = disposition
+
+    async def body():
+        calls.append('body')
+        return TEXT
+
+    response = SimpleNamespace(url=url, status=status, headers=headers, body=body,
+                               request=SimpleNamespace(url=url, redirected_from=None))
+
+    async def goto(target, **_):
+        calls.append(('goto', target))
+        return response
+
+    async def page_output(*_):
+        return 'PAGE_OUTPUT'
+
+    def first_url_block(targets, *_):
+        decided.append(list(targets))
+        return block
+
+    page = SimpleNamespace(main_frame=object(), url=url, on=lambda *_: None, remove_listener=lambda *_: None,
+                           set_default_timeout=lambda _ms: None, goto=goto)
+    generation = BrowserState()
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path / 'data', task_id='a4018005', browser_state=generation)
+    monkeypatch.setattr(browser, '_first_url_block', first_url_block)
+    monkeypatch.setattr(browser, '_page_output', page_output)
+    try:
+        kind, payload = run_on(generation, browser._navigate(
+            ctx, page, generation, url, 'screenshot', '', 30000, '', 'visible', False))
+    finally:
+        close_generations(generation)
+    root = tmp_path / 'data' / 'task_results' / 'artifacts' / ctx.task_id
+    assert kind == outcome and decided == [[url]]
+    if outcome != 'download':
+        assert calls == [('goto', url)] and not own_sources(root)
+        assert payload == {'blocked': block, 'page': 'PAGE_OUTPUT'}.get(outcome, payload)
+        assert outcome != 'download_failed' or 'HTTP 404' in payload
+        return
+    text, ref = payload
+    # One navigation and one read of its response body: no second request for the file.
+    assert calls == [('goto', url), 'body']
+    path, = own_sources(root)
+    assert path.read_bytes() == TEXT and path.suffix == '.txt'
+    assert (ref['sha256'], ref['size']) == (hashlib.sha256(TEXT).hexdigest(), len(TEXT))
+    assert 'text/plain' in text and ref['sha256'] in text and f'Absolute path: {path}' in text
+    assert ref['read'] == {'tool': 'read_file', 'arguments': {'root': 'artifact_store', 'path': str(path)}}
+
+
 @pytest.mark.browser
 @pytest.mark.parametrize('engine', ['chromium', 'webkit'])
 def test_direct_download_retention_and_readers(tmp_path, monkeypatch, local_documents, engine):
@@ -666,6 +735,10 @@ def test_direct_download_retention_and_readers(tmp_path, monkeypatch, local_docu
         text = check_download('/text', ['/text'], '.txt', TEXT, 'text/plain')
         assert text == check_download('/annual^report.txt', ['/annual%5Ereport.txt'], '.txt', TEXT, 'text/plain')
         assert text == check_download('/annual%5Ereport.txt', ['/annual%5Ereport.txt'], '.txt', TEXT, 'text/plain')
+        # The type token is case-insensitive (RFC 6266). macOS WebKit downloads only `attachment` exactly and
+        # shows this text, as Linux WebKit shows every displayable attachment: goto succeeds with the file.
+        # WebKit then reports no later download from that tab until another document loads.
+        assert text == check_download('/capitalized', ['/capitalized'], '.txt', TEXT, 'text/plain')
         assert navigate('/with-frame').status == 'ok'
         assert iframe_started.wait(2)
         try:
@@ -753,7 +826,7 @@ def test_direct_download_retention_and_readers(tmp_path, monkeypatch, local_docu
             assert not cancelled_paths and 'Absolute path:' not in loading.text and own_sources(root) == before
             check_original_document(loading)
             assert late_download.wait(5)
-            assert text == check_download('/slow', ['/slow'], '.txt', TEXT, 'text/plain')
+            assert direct == check_download('/slow', ['/slow'], '.pdf', pdf, 'application/pdf')
 
             begin = len(hits)
             stalled = navigate('/stalled-download', timeout=2500)
