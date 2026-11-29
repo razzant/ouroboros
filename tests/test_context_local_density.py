@@ -483,6 +483,31 @@ def test_an_older_local_row_under_the_cloud_name_sizes_neither_its_reviews_nor_c
     assert basis == "measured" and density == pytest.approx(0.95 * ce.MEASURED_DENSITY_SAFETY_FACTOR)
 
 
+@pytest.mark.parametrize("configured,asked", [
+    ("google/gemini-4-hydrogen", "google/gemini-4-hydrogen"),
+    ("google/gemini-4-hydrogen", "openrouter::google/gemini-4-hydrogen"),  # another spelling, the same bucket
+    ("claudexor::codex=gpt-6.2-astra", "claudexor::codex=gpt-6.2-astra"),
+])
+def test_an_older_local_row_alone_sizes_neither_its_reviews_nor_claudexor_main(
+        routes, monkeypatch, tmp_path, configured, asked):
+    """r6 (Astra r2): the older release's row stands alone, the lane's own row beside it gone. Its fingerprint is
+    still a local route's: the one a local Main serving under the configured name has (``_active_main_route``), so it
+    sizes neither that model's reviews (it gave 1.575 measured) nor a Claudexor Main (1.5 fresh_model_usage)."""
+    from ouroboros.provider_models import capability_base_url, normalize_model_identity
+
+    monkeypatch.setenv("OUROBOROS_MODEL", configured)
+    old = ce.route_fingerprint(provider="local", base_url=capability_base_url(configured), model=configured)
+    ce.record_token_density(tmp_path, normalize_model_identity(configured), prompt_chars=80_000, prompt_tokens=30_000,
+                            route_fp=old, basis=ce.MAIN_DENSITY_BASIS, view_kind="owner_turn")
+    assert set(ce._read(tmp_path)["token_density"]) == {normalize_model_identity(asked)}
+    assert ce.resolve_review_token_density(tmp_path, asked)[1] == "cold_conservative"
+    engine = ce.route_fingerprint(provider="claudexor", base_url="", model=asked)
+    assert ce.resolve_main_token_density(tmp_path, engine, normalize_model_identity(asked), estimate_tokens=20_000,
+                                         view_kind="owner_turn")[1] == "cold_estimate"
+    assert ce.resolve_main_token_density(tmp_path, old, normalize_model_identity(asked), estimate_tokens=20_000,
+                                         view_kind="owner_turn") == (1.5, "fresh_route_usage")  # its own route's still
+
+
 @pytest.mark.parametrize("measured", [1.5, None], ids=["measured", "cold"])
 def test_local_light_calls_size_by_the_local_routes_measured_density(routes, monkeypatch, tmp_path, measured):
     """Consolidation and the fallback writer write no witness of their own: on a local route they take its measured

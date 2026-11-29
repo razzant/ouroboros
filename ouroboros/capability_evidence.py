@@ -715,14 +715,15 @@ def _fresh_density_pairs(
     ]
 
 
-def _local_route_fps(store: Dict[str, Any]) -> frozenset:
-    """Route fingerprints the built-in lane's own bucket holds: local routes'. Their rows that an older release filed
-    under the configured cloud or Claudexor model's name measured the local tokenizer, never that model's."""
-    from ouroboros.context_measurement import LOCAL_DENSITY_MODEL
+def _local_route_fps(store: Dict[str, Any], model_id: Any) -> frozenset:
+    """Local routes' fingerprints: those the built-in lane's own bucket holds and a local Main's under ``model_id``'s
+    or the configured name (``local_twin_fps``). Their rows that an older release filed under the configured cloud or
+    Claudexor model's name measured the local tokenizer, never that model's, with or without the lane's row beside."""
+    from ouroboros.context_measurement import LOCAL_DENSITY_MODEL, local_twin_fps
 
     entry = store.get(LOCAL_DENSITY_MODEL)
-    return frozenset(str(pair.get("route_fp")) for pair in (entry.get("pairs") or [] if isinstance(entry, dict) else [])
-                     if isinstance(pair, dict) and pair.get("route_fp"))
+    return local_twin_fps(model_id) | frozenset(str(pair.get("route_fp")) for pair in (
+        entry.get("pairs") or [] if isinstance(entry, dict) else []) if isinstance(pair, dict) and pair.get("route_fp"))
 
 
 def _main_density_witnesses(store: Dict[str, Any], route_fp: str, model_id: str,
@@ -737,7 +738,7 @@ def _main_density_witnesses(store: Dict[str, Any], route_fp: str, model_id: str,
 
     route_pairs = [item for item in _fresh_density_pairs(store, basis=MAIN_DENSITY_BASIS)
                    if route and str(item[0].get("route_fp") or "") == route and same_view(item)]
-    local = _local_route_fps(store) if str(model_id).startswith("claudexor::") else frozenset()
+    local = _local_route_fps(store, model_id) if str(model_id).startswith("claudexor::") else frozenset()
     model_pairs = [item for item in _fresh_density_pairs(store, _normalized_density_model(model_id), basis=MAIN_DENSITY_BASIS)
                    if str(model_id).startswith("claudexor::") and item[0].get("route_fp") and same_view(item)
                    and str(item[0]["route_fp"]) not in local]
@@ -818,7 +819,7 @@ def resolve_review_token_density(drive_root: Any, model_id: str) -> Tuple[float,
         from ouroboros.context_measurement import LOCAL_DENSITY_MODEL
 
         model = _normalized_density_model(model_id)
-        local = _local_route_fps(store) if model != LOCAL_DENSITY_MODEL else frozenset()
+        local = _local_route_fps(store, model_id) if model != LOCAL_DENSITY_MODEL else frozenset()
         exact = [item for item in _fresh_density_pairs(store, model) if str(item[0].get("route_fp") or "") not in local]
         if exact:
             return max(item[1] for item in exact) * MEASURED_DENSITY_SAFETY_FACTOR, "measured"

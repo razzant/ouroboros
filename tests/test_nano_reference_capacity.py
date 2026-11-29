@@ -78,7 +78,13 @@ def _row(**overrides):
     ({"W": 80_000 - 8_191}, ["input plus the reply floor exceeds the window"]),
     ({"work": 14_999}, ["work kept whole is under 15000"]),
     ({"index_form": "whole"}, ["did not yield to its outline"]),
-    ({"refused": "exact_reply_shortfall"}, ["the start does not fit"]),
+    ({"refused": "context_overflow", "W": 73_396}, ["the start does not fit: context_overflow (exact input 73396"]),
+    ({"refused": "start_refused: MinimumViewUnfit", "refusal": {"estimated_input": 75_701, "reserve": 8_192,
+                                                                "window": 80_000, "deficit": 3_893}},
+     ["the start does not fit: start_refused: MinimumViewUnfit"]),
+    ({"refused": "start_refused: MinimumViewUnfit",  # the request fits; the frame with its work room does not
+      "refusal": {"estimated_input": 60_000, "reserve": 8_192, "window": 80_000, "deficit": 0, "fixed_input": 57_000,
+                  "work_room": 15_000}}, ["the start does not fit: start_refused: MinimumViewUnfit"]),
     ({"memory_parts_missing": ["marks"]}, ["memory parts not whole in the start: marks"]),
 ])
 def test_a_start_fits_only_with_whole_work_its_reply_floor_and_the_outline_at_the_limit(overrides, expected):
@@ -139,6 +145,26 @@ def test_the_machine_part_is_this_machines_own_strings_and_nothing_else():
     assert "/ouroboros/profile/data/memory/identity.md" in free_system["content"]
     with pytest.raises(ValueError, match="does not read back"):
         reference.machine_free([{"role": "system", "content": line.replace(":", ": ", 1)}])
+
+
+def test_only_this_machines_disk_numbers_stand_in_any_other_storage_fact_is_compared():
+    """r6 (Astra r2): only the four numbers ``disk_view`` reads become stand-ins; any other storage fact, nested or not,
+    stays in the comparison: a nested text of 1 and of 5 000 characters no longer normalize to the same request."""
+    disk = ("free_bytes", "free_gb", "volume_total_bytes", "volume_total_gb")
+
+    def normalized(note):
+        facts = {"context_captured_at": "2026-01-01T00:00:00+00:00", "repo_dir": "/Users/someone/ouroboros",
+                 "drive_root": "/var/tmp/nano-reference-x1/data", "git_head": "ab" * 20, "git_branch": "feat/x",
+                 "runtime_env": {"platform": "darwin"}, "storage": {
+                     **dict(zip(disk, (187_200_000_000, 187.2, 994_662_584_320, 994.7))), "disk_read_at": "now",
+                     "bytes": 4_096, "holds": {"retirer": {"why": note}}}}
+        rows = [{"role": "system", "content": "Head.\n" + json.dumps(facts, ensure_ascii=False, separators=(",", ":"))}]
+        return json.loads(reference.machine_free(rows)[0]["content"].split("\n")[1])["storage"]
+
+    short, long = normalized("x"), normalized("x" * 5_000)
+    assert short != long and long["holds"] == {"retirer": {"why": "x" * 5_000}}
+    assert {key: short[key] for key in disk} == dict.fromkeys(disk, 0)
+    assert short["bytes"] == 4_096 and short["disk_read_at"] == "now"
 
 
 def test_a_frame_over_36808_is_said_with_its_memory_limit_never_failed():
@@ -407,16 +433,115 @@ def test_a_start_refused_before_dispatch_is_the_rounds_own_recovery(monkeypatch)
     assert row["memory_parts_missing"] == [] and not row.get("work_moved") and row["work"] > 0  # whole, the fixture's
 
 
+def _second(counts=(70_914,), **overrides):
+    """A second start's facts as ``run_profile`` records them: its ``round_facts`` over its request's decomposition."""
+    counts = list(counts)
+    return {"sent": 1, "counts": counts, "first_count": counts[0] if counts else None, "refused_first": len(counts) > 1,
+            "cold_count": None, "W": counts[-1] if counts else 70_914, "work": 15_058, "memory_parts_missing": [],
+            **overrides}
+
+
 @pytest.mark.parametrize("second,expected", [
     (None, []),
-    ({"sent": 1, "refused_first": False, "counts": [70_914], "first_count": 70_914, "W": 70_914}, []),
-    ({"sent": 1, "refused_first": True, "counts": [74_998, 70_293], "first_count": 74_998, "W": 70_293},
-     ["refused before dispatch again: exact input 74998"]),
-    ({"sent": 0, "refused_first": True, "counts": [71_946], "first_count": 71_946, "W": None},
-     ["the second start sent nothing"]),
-    ({"sent": 1, "refused_first": False, "counts": [71_809], "first_count": 71_809, "W": 71_809},
-     ["leaves under 8192 for the reply"]),
+    (_second(), []),
+    (_second((74_998, 70_293)), ["refused before dispatch again: exact input 74998"]),
+    (_second((73_946,), sent=0, refused="context_overflow", refused_first=True),
+     ["the second start sent nothing: the start does not fit: context_overflow (exact input 73946"]),
+    (_second((71_809,)), ["the second start: input plus the reply floor exceeds the window"]),
+    # r6 (Astra r2): what the second request holds, read as the first's, and its counts
+    (_second((1_000,), work=0, work_moved=True), ["the second start: the start moved the work to a source"]),
+    (_second((61_000,), work=4_000), ["the second start: work kept whole is under 15000: 4000"]),
+    (_second(memory_parts_missing=["marks"]), ["the second start: memory parts not whole in the start: marks"]),
+    (_second(()), ["the second start counted [] after a cold count of None"]),
+    (_second(cold_count=89_223), ["the second start counted [70914] after a cold count of 89223"]),
 ])
 def test_a_second_start_plans_with_what_the_first_send_taught(second, expected):
     errors = reference.second_problems({} if second is None else {"second": second})
     assert len(errors) == len(expected) and all(word in error for word, error in zip(expected, errors))
+
+
+def test_a_second_start_that_loses_a_memory_part_turns_the_lane_red():
+    """r6 (Astra r2): the second start's sent request is decomposed as the first's: one exact count with no cold
+    recount, the work and the six memory parts whole; a mark cut short in it alone is seen (r5 kept its numbers)."""
+    from ouroboros import memory_view
+
+    render, real = memory_view._marks_text, reference.capture_start
+    cut = {"second": False}
+
+    def cut_marks(marks, **kwargs):
+        return render([{**mark, "text": mark["text"][:-87]} for mark in marks] if cut["second"] else marks, **kwargs)
+
+    def capture(*args, installed=None, **kwargs):
+        cut["second"] = installed is not None
+        return real(*args, installed=installed, **kwargs)
+
+    for lose in (False, True):
+        with patch.object(memory_view, "_marks_text", cut_marks if lose else render), \
+                patch.object(reference, "capture_start", capture):
+            row = reference.run_profile("wiring-again", _counter([]), WORK, FIXTURE_SKILL,
+                                        sizes=reference.mature_sizes(12), present=False, again=True)["fixture"]
+        second = row["second"]
+        assert second["sent"] == 1 and len(second["counts"]) == 1 and second["cold_count"] is None
+        assert second["work"] > 0 and abs(second["work"] - row["work"]) <= 1 and row["memory_parts_missing"] == []
+        assert second["memory_parts_missing"] == (["marks"] if lose else [])
+        problems = [error for error in reference.second_problems(row) if "work kept whole" not in error]  # small WORK
+        assert problems == (["the second start: memory parts not whole in the start: marks; Nano would lose them"]
+                            if lose else [])
+
+
+def test_a_refusal_for_anything_but_its_size_measures_nothing():
+    """r6 (Astra r2): a provider that did not answer counted nothing: no start, first or second, is judged on it."""
+    for row in ({"refused": "provider_unavailable", "W": None}, {"refused": "context_overflow", "W": 60_000},
+                {"refused": "start_refused: MinimumViewUnfit", "refusal": {"estimated_input": 50_000, "reserve": 8_192,
+                                                                           "window": 80_000, "deficit": 0}}):
+        with pytest.raises(ValueError, match="refused for something other than its size"):
+            reference.fit_problems(row)
+    with pytest.raises(ValueError, match="other than its size: provider_unavailable"):
+        reference.second_problems({"second": {"sent": 0, "refused": "provider_unavailable", "counts": [], "W": None}})
+
+
+def _profiles(overflow):
+    """Substituted profile results (Astra r2's probe): every profile fits beside a 30 000-token frame; the start over
+    its memory limit returns ``overflow``."""
+    from ouroboros.memory_view_legacy import indented
+
+    def grown(part, lines):
+        text = reference.abracadabra(f"Nano {part}", lines)
+        return len(indented(text) if part == "mark" else text) // 3
+
+    def profile(label, counters, _text, _instruction, *, sizes, present=True, grow=False, again=False):
+        memory = 9_000 + (grown("identity", sizes["identity"]) + grown("mark", sizes["mark"]) if sizes else 0)
+        row = {"F": 30_000, "memory": memory, "memory_outline": memory, "work": 15_058, "W": 30_000 + memory + 15_058,
+               "index_form": "outline", "memory_parts_missing": [], "governance": 18_100}
+        if again:
+            row["second"] = {"sent": 1, "counts": [row["W"]], "cold_count": None, "W": row["W"], "work": 15_058,
+                             "memory_parts_missing": [], "refused_first": False, "first_count": row["W"]}
+        over = not again and not grow and label != "fresh" and not label.endswith("-probe")
+        return {model: dict(overflow if over else row) for model in counters}
+
+    return profile
+
+
+@pytest.mark.parametrize("overflow,codes", [
+    ({"refused": "context_overflow", "W": 73_396}, (0, 1)),
+    ({"refused": "start_refused: MinimumViewUnfit", "refusal": {"estimated_input": 75_701, "reserve": 8_192,
+                                                                "window": 80_000, "deficit": 3_893}}, (0, 1)),
+    ({"refused": "provider_unavailable", "W": None}, (2, 2)),  # Astra r2: 0 and 1, the codes of a working lane
+    ({"refused": "context_overflow", "W": 60_000}, (2, 2)),  # the word without the numbers that show it
+    ({"W": 61_487, "work": 0, "work_moved": True, "memory_parts_missing": []}, (1, 1)),  # it started: not refused
+])
+def test_an_overflow_is_confirmed_only_by_a_refusal_for_its_size(monkeypatch, tmp_path, capsys, overflow, codes):
+    """(г) r6: memory over M(W) passes the ordinary run only refused for its size, by its numbers, and fails the
+    negative control the same way; a refusal for anything else measured nothing: exit 2 in both."""
+    monkeypatch.setattr(reference, "MODELS", {"qwen35": reference.MODELS["qwen35"]})
+    monkeypatch.setattr(reference, "read_pin", lambda *_args, **_kwargs: b"")
+    monkeypatch.setattr(reference, "reference_counter", lambda _assets, _bos: (None, lambda text: len(text) // 3))
+    monkeypatch.setattr(reference, "reference_instruction", lambda raw: raw)
+    monkeypatch.setattr(reference, "working_text", lambda _counters, _floor: "work")
+    monkeypatch.setattr(reference, "run_profile", _profiles(overflow))
+    for mode, code in zip(([], ["--negative-control", "overflow"]), codes):
+        monkeypatch.setattr("sys.argv", ["nano_reference_capacity.py", "--cache", str(tmp_path), *mode])
+        result, err = reference.main(), capsys.readouterr().err
+        assert result == code, err
+        assert code != 2 or f"other than its size: {overflow['refused']}" in err
+        assert (code, mode) != (1, []) or "memory over M(W) was not refused for its size" in err

@@ -126,6 +126,30 @@ def density_model(provider: Any, model: Any) -> str:
     return LOCAL_DENSITY_MODEL if str(provider or "") == "local" else str(model or "")
 
 
+def local_twin_fps(model: Any) -> frozenset:
+    """The fingerprints a local Main serving under ``model``'s name, or under the configured Main's, has, as
+    ``_active_main_route`` builds that route: provider ``local``, the name, its capability endpoint, no options. An
+    older release filed their density in that name's bucket; the lane's own row beside one may be gone (r6). Each name
+    bare and with its " (local)" suffix, with its endpoint and without one (another connection setting since)."""
+    from ouroboros.capability_evidence import route_fingerprint
+    from ouroboros.provider_models import capability_base_url
+    from ouroboros.settings_integrity import runtime_setting
+
+    try:
+        configured = str(runtime_setting("OUROBOROS_MODEL", "") or "").strip()
+    except Exception:  # an unreadable settings view: the asked name's alone
+        configured = ""
+    fps = set()
+    for name in {str(model or "").strip(), configured} - {""}:
+        for spelled in (name.removesuffix(" (local)"), name.removesuffix(" (local)") + " (local)"):
+            try:
+                endpoints = {"", capability_base_url(spelled)}
+            except Exception:  # an unreadable connection: the fingerprint without an endpoint
+                endpoints = {""}
+            fps |= {route_fingerprint(provider="local", base_url=url, model=spelled) for url in endpoints}
+    return frozenset(fps)
+
+
 def cold_start_witness(root: Any, route_fp: str, model: str, view_kind: str, local: Any = None,
                        sendable: Optional[int] = None) -> str:
     """The witness bucket a start resolves ``route_fp`` in, after a cold local start's one count of what it sends.

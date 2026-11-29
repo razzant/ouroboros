@@ -18,10 +18,18 @@ on:
       - 'ouroboros/skill_catalogue.py'
       - 'ouroboros/skill_loader.py'
       - 'ouroboros/contracts/skill_manifest.py'
-      # The default-on built-ins every new install gets: their cards stand in each Main request.
+      # The default-on built-ins every new install gets: their cards, manifests and the tools their plugins register
+      # stand in each Main request, so any file of theirs runs the lane (tests/test_context_gate.py derives the list
+      # from skills/builtin.json; the call engines' folders stand with the live call's files below).
       - 'ouroboros/skill_builtin.py'
       - 'skills/builtin.json'
       - 'skills/*/SKILL.md'
+      - 'skills/unix_computer_use/**'
+      - 'skills/windows_computer_use/**'
+      - 'skills/ui_design/**'
+      - 'skills/ui_look/**'
+      - 'skills/templates/**'
+      - 'skills/device_voice/**'
       - 'ouroboros/client_surface.py'
       - 'ouroboros/server_routing_context.py'
       - 'ouroboros/queue_observation.py'

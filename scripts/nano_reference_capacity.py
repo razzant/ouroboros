@@ -6,27 +6,29 @@ synthetic gibberish memory, two tokenizers, a failing check when SYSTEM or BIBLE
 up to M(W) = W - R - K(W) - F - X with work K(W) = max(15000, ceil(3W/16)) and the reply floor R = 8192. F is the
 first round's frame as measured: a fresh install's may not grow past its reference (FRAME_REFERENCE), by part.
 
-This instrument builds a queued Web Main start with the real context capture and the shipped start planner (its
-own estimates and density; nothing here chooses forms) and runs the product's own first Main round on it: the local
-lane counts the candidate exactly before dispatch, and a refusal there runs the round's refusal passes. A stub server
+This instrument builds a queued Web Main start with the real context capture and the shipped start planner (its own
+estimates and density; nothing here chooses forms) and runs the product's own first Main round on it: the local lane
+counts the candidate exactly before dispatch, and a refusal there runs the round's refusal passes. A stub server
 answers with its count and generates nothing; the sent candidate is the start, counted with each pinned public
 tokenizer and chat template. Exact spans of it are ablated to price the frame F (no memory, no work), the memory S
 and the work, once each seeded producer is found whole in it (the knowledge index as its outline). Every profile is
-a fresh install's: default-on built-ins installed and turned on, their extensions loaded in this process so the tools
-they register stand in the start. A second start on the same installation must fit without a refusal. Profiles:
-fresh memory; mature gibberish (Cyrillic, Latin, JSON) just under M_test = min(20 000, M(W) of its measured frame)
-(less beside a frame over 36 808: said, not failed), where the knowledge index must yield to its outline; the same
-memory in an active mark beside the room's chronicle; and memory over this frame's measured M(W), a negative control
-the lane must see as a start that does not fit. It neither connects to a model nor qualifies any serving tokenizer
-or window; the report holds numbers and hashes, never prompt text. The pinned public anti-slop text is installed as
-an enabled, reviewed Hub skill of the synthetic profile, so the product draws its card and body: never run.
+a fresh install's: default-on built-ins installed and turned on, their extensions loaded in this process so the
+tools they register stand in the start. A second start on the same installation sends at one exact count, with no
+cold recount, a request read as the first's. Profiles: fresh memory; mature gibberish (Cyrillic, Latin, JSON) just
+under M_test = min(20 000, M(W) of its measured frame) (less beside a frame over 36 808: said, not failed), where
+the knowledge index must yield to its outline; the same memory in an active mark beside the room's chronicle; and
+memory over this frame's measured M(W), a negative control whose start must be refused for its size, by its numbers.
+It neither connects to a model nor qualifies any serving tokenizer or window; the report holds numbers and hashes,
+never prompt text. The pinned public anti-slop text is installed as an enabled, reviewed Hub skill of the synthetic
+profile, so the product draws its card and body: never run.
 
 Pinned inputs: MODELS (tokenizer and chat template of each model at a revision, by size and SHA-256) and the Hub
 anti-slop file (SKILL_PIN); --fetch retrieves a missing or mismatched one, retrying once. CI installs the wheels of
 scripts/nano_reference_requirements.txt, hash-pinned for Linux x86_64 and Python 3.10 only. Locally, on any system,
 the same versions unhashed: `pip install --no-deps --target W tokenizers==0.23.3 jinja2==3.1.6 markupsafe==3.0.3`,
 then `PYTHONPATH=W python scripts/nano_reference_capacity.py --cache DIR --fetch` (REFERENCE_DEPS checks them).
-Exit 0: every check holds; 1: a check failed (what Nano would lose is named); 2: the instrument could not run.
+Exit 0: every check holds; 1: a check failed (what Nano would lose is named); 2: the instrument could not run
+(a start refused for anything but its size, by its numbers, measured nothing).
 """
 from __future__ import annotations
 
@@ -112,10 +114,7 @@ def sha(data: bytes) -> str:
 def read_pin(path, pin, url, fetch, *, attempts=2):
     """The pinned bytes of ``path``; with ``fetch``, a missing or mismatched file is downloaded, retrying once."""
     size, digest = pin
-    data = None
-    if path.exists():
-        with path.open("rb") as source:
-            data = source.read(size + 1)
+    data = path.read_bytes()[:size + 1] if path.exists() else None
     if fetch and (data is None or len(data) != size or sha(data) != digest):
         for attempt in range(attempts):
             try:
@@ -200,13 +199,11 @@ def install_default_builtins(drive):
     from ouroboros.extension_liveness import is_extension_live
     from ouroboros.skill_builtin import default_on_names, install_builtin_skill
 
-    def no_child(*_args, **_kwargs):
-        raise RuntimeError("the reference run starts no extension process")
-
     seed, drive = ROOT / "skills", Path(drive)
     names = default_on_names(seed)
     unload_extensions()
-    with patch.object(extension_process_runner, "catalog_extension_surfaces", no_child):
+    with patch.object(extension_process_runner, "catalog_extension_surfaces",
+                      side_effect=RuntimeError("the reference run starts no extension process")):
         for name in names:
             installed = install_builtin_skill(name, drive_root=drive, seed_dir=seed, turn_on_when_ready=True,
                                               installed_by="owner", reason="starter skills")
@@ -327,9 +324,8 @@ def seed_memory(memory, sizes: dict) -> dict:
 
     note("overview", texts["overview"])
     for i in range(sizes["notes"]):
-        topic = f"nano-fixture-note-{i:02d}"
-        note(topic, f"# Nano fixture note {i:02d}\n\nSynthetic note body.", summary=abracadabra(f"Nano summary {i:02d}", 2)
-             .replace("\n", " "))
+        note(f"nano-fixture-note-{i:02d}", f"# Nano fixture note {i:02d}\n\nSynthetic note body.",
+             summary=abracadabra(f"Nano summary {i:02d}", 2).replace("\n", " "))
     store = ChronicleStore(root)
     store.ensure_activated()
     author = {"kind": "mind", "task_id": "fixture", "focus": {"role": "root", "task_id": "fixture"}}
@@ -427,11 +423,10 @@ def first_round(llm, registry, ctx, plan, tools, task, drive):
         emit_progress=lambda *_args, **_kwargs: None)
     message, _cost, _mode = loop._call_round_model(call)
     kinds = []
-    while not events.empty():
+    while not events.empty():  # each emitted event's data, or the event itself
         event = events.get_nowait()
         data = event.get("data") if isinstance(event, dict) and isinstance(event.get("data"), dict) else event
-        if isinstance(data, dict) and data.get("checkpoint_kind"):
-            kinds.append(data["checkpoint_kind"])
+        kinds += [data["checkpoint_kind"]] if isinstance(data, dict) and data.get("checkpoint_kind") else []
     return call, message, kinds
 
 
@@ -555,7 +550,8 @@ def capture_start(text, model, count, source, *, present, sizes, installed=None)
         except MinimumViewUnfit as unfit:
             return {**results, "refused": f"start_refused: {type(unfit).__name__}",
                     "refusal": {"estimated_input": unfit.estimated_input_tokens, "reserve": unfit.response_reserve_tokens,
-                                "window": unfit.window_tokens, "deficit": unfit.deficit_tokens}}
+                                "window": unfit.window_tokens, "deficit": unfit.deficit_tokens,
+                                "fixed_input": unfit.fixed_input_tokens, "work_room": unfit.work_room_tokens}}
         rows = plan.messages_for("nano")
         if plan.initial_mode != "nano" or system_text(rows) not in projections:
             raise ValueError(f"the start did not select and render Nano ({plan.initial_mode!r})")
@@ -632,8 +628,8 @@ def measure_governance(count, rows, tools, governance, grow=False):
 
 
 def machine_free(rows):
-    """The request with this machine's own strings (checkout and profile paths, git head and branch, platform, disk,
-    runtime versions; from its runtime facts) as fixed stand-ins, so frames compare across machines (CI is no Mac)."""
+    """The request with this machine's own strings (paths, git head and branch, platform, disk numbers, runtime
+    versions: these known runtime facts, any other stays compared, r6) as stand-ins: frames compare across machines."""
     index = next(i for i, row in enumerate(rows) if row["role"] == "system")
     lines = rows[index]["content"].split("\n")
     at = next((i for i, line in enumerate(lines) if line.startswith('{"context_captured_at"')), None)
@@ -644,9 +640,9 @@ def machine_free(rows):
         raise ValueError("the runtime facts row does not read back; its machine strings cannot be told apart")
     found = [(str(Path(facts["drive_root"]).parent), "/ouroboros/profile"), (facts["repo_dir"], "/ouroboros/repo"),
              (facts.get("git_head") or "", "0" * 40)]
-    facts.update(git_branch="main", storage={key: value if isinstance(value, str) else 0
-                                             for key, value in (facts.get("storage") or {}).items()})
-    facts["runtime_env"]["platform"] = "linux"
+    disk = facts["storage"] if isinstance(facts.get("storage"), dict) else {}  # its other facts stay compared (r6)
+    disk.update({key: 0 for key in ("free_bytes", "free_gb", "volume_total_bytes", "volume_total_gb") if key in disk})
+    facts["git_branch"], facts["runtime_env"]["platform"] = "main", "linux"
     if "runtime" in (facts.get("vitals") or {}):
         facts["vitals"]["runtime"] = "python, sqlite"
     lines[at] = json.dumps(facts, ensure_ascii=False, separators=(",", ":"))
@@ -690,6 +686,8 @@ def frame_parts(count, rows, tools, host_rows, extension_tools):
 
 def decompose(count, tokens, start, model, text, *, grow=False):
     """Exact counts of the prepared candidate and its ablations: W, W0 (no work), WB (no memory), F (neither)."""
+    if start.get("refused"):  # before its plan: the planner's own numbers
+        return {"refused": start["refused"], "refusal": start["refusal"]}
     prepared = start["prepared"][model]
     if prepared.get("refused"):
         return {"refused": prepared["refused"], "W": prepared.get("input_tokens")}
@@ -726,11 +724,9 @@ def decompose(count, tokens, start, model, text, *, grow=False):
     outline = memory if index_form != "whole" else memory - tokens(spans["knowledge_index"]) + tokens(index_outline(observed))
     projection = start["plan"].nano_projection
     return {"W": w, "work": w - w_work, "memory": memory, "memory_outline": outline, "F": frame,
-            "memory_parts_missing": missing,
-            "governance": sum(parts.values()), "governance_parts": parts, "frame_parts": pieces,
-            "reply_room": WINDOW - w,
-            "max_tokens": prepared["max_tokens"], "index_form": index_form,
-            "index_whole_tokens": tokens(index.full_text) if index is not None else 0,
+            "memory_parts_missing": missing, "governance": sum(parts.values()), "governance_parts": parts,
+            "frame_parts": pieces, "reply_room": WINDOW - w, "max_tokens": prepared["max_tokens"],
+            "index_form": index_form, "index_whole_tokens": tokens(index.full_text) if index is not None else 0,
             "memory_part_tokens": {name: tokens(spans[name]) for name in MEMORY_PARTS if name in spans},
             "planner_estimate": projection.estimated_tokens, "planner_calibrated": projection.calibrated_tokens,
             "tool_schemas": len(tools), "request_sha256": sha(json.dumps(rows, ensure_ascii=False).encode())}
@@ -773,10 +769,19 @@ def limit_note(label, model, row):
 
 
 def fit_problems(row, *, outline_required=False):
-    """(б, в) The start keeps its seeded memory and the work whole and its reply floor, letting the index yield first."""
+    """(б, в) The start keeps its seeded memory and the work whole and its reply floor, letting the index yield first.
+    A refusal counts only for its size, by its numbers (r6): any other measured nothing and stops the lane, exit 2."""
     if row.get("refused"):
-        numbers = row.get("refusal") or {"exact input": row.get("W")}
-        return [f"the start does not fit: {row['refused']} ({', '.join(f'{k} {v}' for k, v in numbers.items())})"]
+        n = row.get("refusal") or {"exact input": row.get("W"), "reply floor": REPLY_FLOOR, "window": WINDOW}
+        if row["refused"] == "start_refused: MinimumViewUnfit":  # the planner's estimate, or frame and work room
+            size = max(n.get("estimated_input", 0), n.get("fixed_input", 0) + n.get("work_room", 0)) + n.get(
+                "reserve", 0) > n.get("window", WINDOW)
+        else:  # the round's word for an exact count leaving less than the reply floor (LocalContextTooLargeError)
+            size = row["refused"] == "context_overflow" and (row.get("W") or 0) + REPLY_FLOOR > WINDOW
+        said = f"{row['refused']} ({', '.join(f'{k} {v}' for k, v in n.items())})"
+        if not size:  # a provider that did not answer, nothing sent: the overflow control may never pass on it
+            raise ValueError(f"a start was refused for something other than its size: {said}; nothing was measured")
+        return [f"the start does not fit: {said}"]
     errors = []
     if row.get("memory_parts_missing"):
         errors.append(f"memory parts not whole in the start: {', '.join(row['memory_parts_missing'])}; "
@@ -784,8 +789,8 @@ def fit_problems(row, *, outline_required=False):
     if row.get("work_moved"):
         return [*errors, f"the start moved the work to a source instead of keeping {work_floor(WINDOW)} of it whole "
                          f"(exact input {row['W']})"]
-    if row["work"] < work_floor(WINDOW):
-        errors.append(f"work kept whole is under {work_floor(WINDOW)}: {row['work']}")
+    if row.get("work", 0) < work_floor(WINDOW):
+        errors.append(f"work kept whole is under {work_floor(WINDOW)}: {row.get('work', 0)}")
     if row["W"] + REPLY_FLOOR > WINDOW:
         errors.append(f"input plus the reply floor exceeds the window: {row['W']} + {REPLY_FLOOR} > {WINDOW}")
     if outline_required and row["index_form"] != "outline":
@@ -822,14 +827,13 @@ def run_profile(label, counters, text, instruction, *, sizes, present=True, grow
                 try:
                     start = capture_start(text, model, count, {"instruction": instruction}, present=present,
                                           sizes=sizes)
-                    if start.get("refused"):
-                        row = {"refused": start["refused"], "refusal": start["refusal"]}
-                    else:
-                        row = decompose(count, tokens, start, model, text, grow=grow)
+                    row = decompose(count, tokens, start, model, text, grow=grow)
+                    if not start.get("refused"):
                         row.update(round=round_facts(start), extension_tools=len(start["extension_tools"]))
-                    if again and not start.get("refused") and start["prepared"][model].get("messages"):
-                        row["second"] = round_facts(capture_start(text, model, count, {"instruction": instruction},
-                                                                  present=present, sizes=sizes, installed=start))
+                    if again and (start.get("prepared") or {}).get(model, {}).get("messages"):  # read as the first
+                        second = capture_start(text, model, count, {"instruction": instruction}, present=present,
+                                               sizes=sizes, installed=start)
+                        row["second"] = {**decompose(count, tokens, second, model, text), **round_facts(second)}
                     if blocked:
                         raise ValueError("reference profile tried to connect while assembling its request")
                 finally:
@@ -839,18 +843,21 @@ def run_profile(label, counters, text, instruction, *, sizes, present=True, grow
 
 
 def second_problems(row):
-    """(е) The second start plans with what the first one's send taught: it fits without a refusal before dispatch."""
+    """(е) A second start on the installation plans with what the first one's send taught: one exact count, no cold
+    recount, and its sent request holds the work and the six memory parts whole, as the first's (r6)."""
     second = row.get("second")
     if second is None:
         return []
     if not second.get("sent"):
-        return [f"the second start sent nothing (exact counts {second.get('counts')})"]
-    if second["refused_first"]:
-        return [f"the second start was refused before dispatch again: exact input {second['first_count']} > "
-                f"{WINDOW - REPLY_FLOOR}; the first send taught its route nothing"]
-    if second["W"] + REPLY_FLOOR > WINDOW:
-        return [f"the second start leaves under {REPLY_FLOOR} for the reply: {second['W']}"]
-    return []
+        return [f"the second start sent nothing: {e}" for e in fit_problems({"refused": "not_sent", **second})]
+    counts, errors = second.get("counts") or [], []
+    if len(counts) > 1:
+        errors.append(f"the second start was refused before dispatch again: exact input {counts[0]} > "
+                      f"{WINDOW - REPLY_FLOOR}; the first send taught its route nothing")
+    elif len(counts) != 1 or second.get("cold_count") is not None:
+        errors.append(f"the second start counted {counts} after a cold count of {second.get('cold_count')}: one exact "
+                      f"count of what it sends was expected, without a cold recount")
+    return errors + [f"the second start: {e}" for e in fit_problems(second)]
 
 
 PROBE_FACTS = ("refused", "refusal", "F", "memory", "memory_outline", "index_form", "W")
@@ -905,9 +912,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cache", required=True, type=Path, help="directory holding the pinned reference inputs")
     parser.add_argument("--fetch", action="store_true", help="GET missing pinned public inputs; default is offline")
-    parser.add_argument("--negative-control", choices=("growth", "overflow"),
-                        help="prove the lane fails: grow SYSTEM past its allowance, or judge the over-limit "
-                             "memory as an ordinary profile")
+    parser.add_argument("--negative-control", choices=("growth", "overflow"), help="prove the lane fails: grow "
+                        "SYSTEM past its allowance, or judge the over-limit memory as an ordinary profile")
     args = parser.parse_args()
     try:
         counters = {}
@@ -942,11 +948,15 @@ def main():
             errors += [f"fresh/{model}: {e}" for e in
                        fit_problems(row) + second_problems(row) + frame_ratchet_problems(row, model)]
         notes = report["notes"] = []
+
+        def at_limit(label, model, **kwargs):  # a profile at its limit, the search beside it in the report
+            row, lines, search = fill_to_limit(counters, text, instruction, model, **kwargs)
+            probe, row["search"] = search.pop("row"), search
+            report["profiles"].setdefault(label, {})[model] = row
+            return row, lines, probe
+
         for model in counters:
-            mature, lines, trials = fill_to_limit(counters, text, instruction, model)
-            probe = trials.pop("row")
-            mature["search"] = trials
-            report["profiles"].setdefault("mature", {})[model] = mature
+            mature, lines, probe = at_limit("mature", model)
             errors += limit_problems(mature, lines, model, "mature")
             errors += [f"mature/{model}: {e}" for e in second_problems(mature)]
             notes += filter(None, [limit_note("mature", model, mature)])
@@ -954,27 +964,22 @@ def main():
                 framed = mature if mature.get("F") is not None else probe
                 if grow:  # the same start with SYSTEM grown past its allowance, priced the same way
                     framed = run_profile(f"{model}-growth", {model: counters[model]}, text, instruction,
-                                         sizes=mature_sizes(trials["probe_lines"]), grow=True)[model]
+                                         sizes=mature_sizes(mature["search"]["probe_lines"]), grow=True)[model]
                     mature["growth_control"] = {key: framed.get(key) for key in ("F", "governance", "governance_parts")}
                 if framed.get("governance") is not None:
                     errors += [f"mature/{model}: {e}" for e in frame_problems(framed, model)]
-                # (г) The same profile with its memory over this frame's M(W): its start must not fit, and the lane sees it.
-                overflow, _, search = fill_to_limit(counters, text, instruction, model, over=OVERFLOW_MARGIN,
-                                                    probe=probe)
-                search.pop("row")
-                overflow["search"] = search
-                report["profiles"].setdefault("overflow", {})[model] = overflow
+                # (г) The same profile with its memory over this frame's M(W): its start is refused for its size, with
+                # the numbers that show it (r6); a refusal for anything else stops the lane in either mode (exit 2).
+                overflow = at_limit("overflow", model, over=OVERFLOW_MARGIN, probe=probe)[0]
                 problems = fit_problems(overflow)
                 if args.negative_control == "overflow":
                     errors += [f"overflow/{model}: {e}" for e in problems]
-                elif not problems:
-                    errors.append(f"overflow/{model}: memory over M(W) still started; the lane cannot see an overflow")
+                elif not overflow.get("refused"):
+                    errors.append(f"overflow/{model}: memory over M(W) was not refused for its size "
+                                  f"({'; '.join(problems) or 'it fit'}); the lane cannot see an overflow")
             # (д) The promised memory in an active mark beside the room's chronicle: a cold count must see the room.
             # Its frame holds the chronicle, so the governance ratchet stays the mature profile's.
-            marked, lines, search = fill_to_limit(counters, text, instruction, model, sizes=marked_sizes, part="mark")
-            search.pop("row")
-            marked["search"] = search
-            report["profiles"].setdefault("marked", {})[model] = marked
+            marked, lines, _probe = at_limit("marked", model, sizes=marked_sizes, part="mark")
             errors += limit_problems(marked, lines, model, "marked")
             errors += [f"marked/{model}: {e}" for e in second_problems(marked)]
             notes += filter(None, [limit_note("marked", model, marked)])
