@@ -405,7 +405,21 @@ def test_the_result_review_reads_the_marks_in_force_with_author_and_date_and_nam
         "surface": "task_acceptance", "task_id": "done-1", "publication_id": "acceptance-late:done-1", "room_id": "1",
         "settled_at": "2026-10-14T05:00:00+00:00", "subject": {"reviewed_revision": "delivered"}, "source_ref": ref,
         "lines": ["On the delivered version of this answer, reviewers later rejected it.", "- model/x: rejected it"]})
+    ledger = "state/review_ledger/rl-20261129T100000-aaaaaaaaaaaa.json"  # a source that names its own reader
+    (harness.drive / ledger).parent.mkdir(parents=True, exist_ok=True)
+    (harness.drive / ledger).write_bytes(b'{"seats": "all"}')
+    noted = publish_late_review(harness.drive, {
+        "surface": "change_review", "task_id": "done-3", "publication_id": "change-late:done-3", "room_id": "1",
+        "settled_at": "2026-10-16T05:00:00+00:00", "subject": {"record_id": "rl-1"}, "lines": ["A later seat disagreed."],
+        "source_ref": {"kind": "review_ledger_record", "path": ledger, "sha256": "ef" * 32},
+        "source_read": {"tool": "read_file", "arguments": {"root": "runtime_data", "path": ledger}}})
     assert mine.ok and theirs.ok and elsewhere.ok and august.ok and incomplete.ok and late.status == "saved", late
+    unplaced = publish_late_review(harness.drive, {
+        "surface": "change_review", "task_id": "done-5", "publication_id": "change-late:done-5", "room_id": "1",
+        "settled_at": "2026-10-17T05:00:00+00:00", "subject": {"record_id": "rl-2"}, "lines": ["Another seat agreed late."],
+        "source_ref": {"kind": "review_ledger_record", "path": "state/elsewhere.json", "sha256": "12" * 32},
+        "source_read": {"tool": "chat_history", "arguments": {"chat_id": 1}}})
+    assert noted.status == "saved" and unplaced.status == "saved", (noted, unplaced)
     asked = _ask(ctx)
     head = "Readings: the marks in force at this ask (Main and the global ones), each with its author, the day it was marked"
     readings = asked[asked.index(head):asked.index("Late review feedback (host)")]
@@ -426,6 +440,9 @@ def test_the_result_review_reads_the_marks_in_force_with_author_and_date_and_nam
     assert (f"- [mark {late.mark_id} by host, kept since " in advice  # kept, never dropped
             and f"; full source {place} in the runtime data, sha256 {ref['sha256'][:12]}] Late " in advice)
     assert (harness.drive / place).read_bytes() == b'{"review": "the second seat"}'  # the printed path opens the source
+    assert (f"- [mark {noted.mark_id} by host, kept since " in advice  # its writer's own runtime-data reader, as a path
+            and f"; full source {ledger} in the runtime data, sha256 {'ef' * 6}] Late " in advice)
+    assert f"- [mark {unplaced.mark_id} by host, kept since " in advice and f"; full source sha256 {'12' * 6}] Late " in advice
     assert "\n  - model/x: rejected it" in advice  # indented under its own line: never a heading of the ask
     assert "memory_read(" not in advice  # a reviewer is named no reader it cannot call
     assert "Another room's reading" not in asked and asked.index("## My human's words") < asked.index("Readings:")
