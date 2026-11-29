@@ -39,6 +39,7 @@ import hashlib
 import json
 import pathlib
 import subprocess
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional, Sequence, Tuple
 
@@ -214,20 +215,42 @@ def _history_reader(repo_dir: pathlib.Path, brief: BriefInputs) -> Any:
                 stored = {"error": type(exc).__name__}
             if not stored.get("path"):
                 return _HISTORY_WORDS["not_readable"]
+            if stored.get("session_relative_path"):  # this reader holds the project copy until its wave releases it
+                holders = repo_dir / (stored["session_relative_path"] + ".holders")
+                holders.mkdir(parents=True, exist_ok=True)
+                (holders / reader.token).touch()
             reader.stored.append(stored)
             held[key] = ({"path": stored["session_relative_path"], "read_with": "your own file tools"}
                          if stored.get("session_relative_path") else stored["read"])
         return held[key]
-    reader.stored = []
+    reader.stored, reader.token = [], uuid.uuid4().hex
     return reader
 
 
-def history_views(repo_dir: pathlib.Path, stored: Sequence[dict]) -> list:
-    """The project copies of history letters a delegated seat reads (``_history_reader``): disposable, released at
-    settlement as the evidence view is (``git_review_cycle._release_review_evidence_if_settled``), so none is left in
-    the author's checkout (Astra RA4D advisory)."""
+def history_views(repo_dir: pathlib.Path, stored: Sequence[dict], holder: str = "") -> list:
+    """The project copies of history letters a delegated seat reads (``_history_reader``), each with the reader that
+    holds it: disposable, released by its wave (``release_history_views``), so none is left in the author's checkout
+    (Astra RA4D advisory, RA5F F7)."""
     return [{"session_source_status": "ready", "session_path": str(pathlib.Path(repo_dir) / item["session_relative_path"]),
-             "source_ref": {"sha256": item["sha256"]}} for item in stored if item.get("session_relative_path")]
+             "source_ref": {"sha256": item["sha256"]}, "holder": holder} for item in stored
+            if item.get("session_relative_path")]
+
+
+def release_history_views(views: Sequence[dict]) -> None:
+    """A wave's settlement (or its failed preparation) lets go of its project copies: each copy leaves only with its
+    last holder, so an operation still reading the same letter keeps it (Astra RA5F F10)."""
+    from ouroboros.review_evidence import release_commit_review_session_view
+
+    for view in views or ():
+        holders = pathlib.Path(str(view.get("session_path") or "") + ".holders")
+        try:
+            (holders / str(view.get("holder") or "")).unlink(missing_ok=True) if view.get("holder") else None
+            if holders.is_dir() and any(holders.iterdir()):
+                continue  # another reader of this copy is still in flight
+            holders.rmdir() if holders.is_dir() else None
+        except OSError:
+            continue
+        release_commit_review_session_view(view)
 
 
 def _diff_page_preview(brief: BriefInputs, body: str, tree_sha: str) -> Dict[str, Any]:
@@ -854,7 +877,7 @@ def build_retrieving_brief(
         "governance_manifest": governance.manifest,
         "governance_tokens_estimate": governance.tokens_estimate,
         "preimage_sources": preimage_sources,
-        "history_views": history_views(repo_dir, reader.stored),
+        "history_views": history_views(repo_dir, reader.stored, reader.token),
         "native_data_root": (str(brief.source_root or "") if preimage_sources or reader.stored
                              or delivery.get("diff_delivery") == "paged" or delivery.get("brief_delivery") == "paged" else ""),
         "first_send_bound": bound,

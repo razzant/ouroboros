@@ -841,6 +841,10 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
         owner_words=owner_words, task_evidence=task_evidence, preflight_execution=execution, diff_pulse=pulse,
         review_words=words)
     if brief_failure is not None:
+        from ouroboros.tools.review_brief_coupling import release_history_views
+
+        for manifest in retrieving_manifests:  # nothing is sent: the copies already made for earlier seats go
+            release_history_views(manifest.get("history_views"))
         failed_slot, exc = brief_failure
         ctx._last_review_block_reason = "infra_failure"
         _handle_review_block_or_warning(

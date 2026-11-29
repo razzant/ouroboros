@@ -331,11 +331,11 @@ def test_session_copy_lifetime_follows_existing_review_custody(evidence_context,
 
 @pytest.mark.parametrize("pending", [False, True])
 def test_a_delegated_seats_history_copies_leave_the_checkout_at_settlement(evidence_context, monkeypatch, pending):
-    """Astra RA4D advisory, both directions: the project copy of an earlier letter a delegated seat reads in the
-    author's own checkout (a synchronous reading) leaves at settlement, as the evidence view does, and stays while
-    custody is pending; the canonical source stays either way."""
+    """Astra RA4D advisory and RA5F F10, both directions: the project copy of an earlier letter a delegated seat reads
+    in the author's own checkout (a synchronous reading) leaves at settlement with its last holder, stays while
+    custody is pending or another operation's reader still holds it; the canonical source stays either way."""
     from ouroboros.tools import git_review_cycle
-    from ouroboros.tools.review_brief_coupling import BriefInputs, _history_reader, history_views
+    from ouroboros.tools.review_brief_coupling import BriefInputs, _history_reader, history_views, release_history_views
 
     ctx, letter = evidence_context, b"AN EARLIER CRITIC'S LETTER"
     ref = store_actor_source_bytes(ctx.budget_drive_root, ctx.task_id, category="context_checkpoints",
@@ -344,10 +344,17 @@ def test_a_delegated_seats_history_copies_leave_the_checkout_at_settlement(evide
                                                        task_id=ctx.task_id, source_root=str(ctx.budget_drive_root)))
     path = ctx.repo_dir / reader({"role": "response", "status": "retained", "ref": ref, "task_id": ctx.task_id})["path"]
     assert path.read_bytes() == letter
-    ctx._last_review_structured = {"retrieving_manifests": [{"history_views": history_views(ctx.repo_dir, reader.stored)}]}
+    ctx._last_review_structured = {"retrieving_manifests": [{"history_views": history_views(
+        ctx.repo_dir, reader.stored, reader.token)}]}
+    # Astra RA5F F10: another operation's reader of the same letter is still in flight
+    other = _history_reader(ctx.repo_dir, BriefInputs(delegated=True, drive_root=ctx.budget_drive_root,
+                                                      task_id=ctx.task_id, source_root=str(ctx.budget_drive_root)))
+    other({"role": "response", "status": "retained", "ref": ref, "task_id": ctx.task_id})
     monkeypatch.setattr(git_review_cycle, "_review_custody_pending", lambda c: pending)
     git_review_cycle._release_review_evidence_if_settled(ctx)
-    assert path.exists() is pending
+    assert path.exists() and path.read_bytes() == letter  # kept for the other reader either way
+    release_history_views(history_views(ctx.repo_dir, other.stored, other.token))  # its operation settles
+    assert path.exists() is pending  # the last holder gone: the copy leaves (kept while this wave is pending)
     assert read_actor_source_bytes(ctx.budget_drive_root, ctx.task_id, ref) == letter
 
 
