@@ -7197,7 +7197,8 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 .dashboard-shell:not(.section-shell) { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
 .dashboard-row-mark[hidden] { display: none; }
 @container sectionplace (min-width: 40rem) {
-    .dashboard-shell .dashboard-body { padding-inline-start: var(--space-4); }
+    /* Beside the list a page's first card stands on the line of the list's first row (ui.css --section-top). */
+    .dashboard-shell .dashboard-body { padding-top: var(--section-top); padding-inline-start: var(--space-4); }
     /* An automatic page beside the list is shown by ui.css's shared rule, which draws a pane as a grid: the Dashboard's
        pane stays the flex column its panels fill (below), as on a chosen page. */
     .dashboard-shell[data-section-view="auto"] > .dashboard-panels { display: flex; }

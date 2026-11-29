@@ -1459,8 +1459,9 @@ def test_settings_page_keeps_its_fade_when_a_click_then_page_down_scroll_it(fade
     page.set_viewport_size({"width": 1100, "height": 420})
     level = open_settings(page, "permissions")
     page.wait_for_function("el => el.hasAttribute('data-scroll-below')", arg=level.element_handle())
-    lead = level.locator(".settings-page-lead").first
-    lead.click()
+    # The page starts with its first card (owner 27.11.2026): a click on that card's heading, plain text, lands in the page.
+    heading = level.locator(".settings-card-title").first
+    heading.click()
     page.keyboard.press("PageDown")
     page.wait_for_function("el => el.scrollTop > 0 && el.hasAttribute('data-scroll-above')", arg=level.element_handle())
     seen = level.evaluate(_LANDING)

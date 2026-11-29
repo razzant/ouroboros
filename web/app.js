@@ -78,7 +78,7 @@ const state = {
     mainSeenLoaded: false,
     activePage: 'chat',
     settingsPath: '',
-    dashboardActiveSubtab: 'logs',
+    dashboardActiveSubtab: 'activity',  // the Dashboard's first page until one is chosen (dashboard.js DASHBOARD_TABS)
     beforePageLeave: null,
     // Project-thread isolation SSOT for the live WS fan-out. Initialized to an
     // empty Set (never undefined) so chat.js::isMyThread is deterministic before

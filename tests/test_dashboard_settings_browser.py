@@ -411,12 +411,12 @@ def test_one_columns_arrow_keys_select_costs_without_any_of_its_reads_and_the_pr
     _nav(page, "dashboard", 390)
     # The drawer is still leaving under the place it handed over, and the room stays inert until its close motion ends
     # (app.js): a focus now lands nowhere. Wait for the state the shell settles into (the drawer closed, the list live),
-    # then say where the keys start: the list's Logs row holds the focus before the first arrow.
+    # then say where the keys start: the list's first row, Activity, holds the focus before the first arrow.
     wait_drawer_closed(page)
-    page.wait_for_function("() => { const row = document.querySelector('[data-dashboard-tab=\"logs\"]'); return Boolean(row) && !row.closest('[inert]'); }")
-    page.focus('[data-dashboard-tab="logs"]')
-    assert page.evaluate("() => document.activeElement === document.querySelector('[data-dashboard-tab=\"logs\"]')"), \
-        "the arrow keys start from the list's Logs row"
+    page.wait_for_function("() => { const row = document.querySelector('[data-dashboard-tab=\"activity\"]'); return Boolean(row) && !row.closest('[inert]'); }")
+    page.focus('[data-dashboard-tab="activity"]')
+    assert page.evaluate("() => document.activeElement === document.querySelector('[data-dashboard-tab=\"activity\"]')"), \
+        "the arrow keys start from the list's Activity row"
     for _ in range(3):
         page.keyboard.press("ArrowDown")
     page.wait_for_function("() => document.querySelector('#dashboard-tab-costs').getAttribute('aria-selected') === 'true'")

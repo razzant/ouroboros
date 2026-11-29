@@ -1112,8 +1112,7 @@ function mountModels(container, { path, ctx }) {
     const sourceWordsHtml = (words, { live = false } = {}) => (words.label
         ? `<span data-i18n-authored${live && words.mark ? ` data-source-id="${escapeHtml(words.mark)}"` : ''}>${live && words.mark ? '' : escapeHtml(words.label)}</span><span>${escapeHtml(words.source.slice(words.label.length))}</span>`
         : escapeHtml(words.source));
-    container.innerHTML = `<p class="settings-page-lead">Which model does which work.</p>
-        <section class="ui-card settings-card" data-setting-row="models:main">
+    container.innerHTML = `<section class="ui-card settings-card" data-setting-row="models:main">
             <h3 class="settings-card-title">${escapeHtml(wordsOf('models:main').name)}</h3>
             <p class="settings-card-lead">${escapeHtml(wordsOf('models:main').meta)}</p>
             <div class="settings-rows models-main" data-entry-id="main"></div>
