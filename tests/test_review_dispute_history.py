@@ -1248,10 +1248,10 @@ def test_the_public_brief_finds_a_ledger_only_record_cold_and_passes_a_prepared_
         ledger.revise_record(drive, rid, lambda r: {**r, "surface": "change", "subject": {**r["subject"], "root": str(root)}})
         return rid
 
-    def brief(history):
+    def brief(history, **folder):
         return build_two_part_brief(frozen, {"slot_id": "fresh", "model": "fake/reviewer", "route": "api_chat",
                                              "retrieves": retrieves}, drive_root=drive, task_id="public-task",
-                                    review_history=history, attempts_root=own)["system"]
+                                    review_history=history, **(folder or {"attempts_root": own}))["system"]
     from ouroboros.review_state import AdvisoryReviewState, CommitAttemptRecord, make_repo_key, save_state
     own, state = tmp_path / "own", AdvisoryReviewState()
     state.attempts = [CommitAttemptRecord(ts="2026-10-09T01:00:00Z", commit_message="legacy", status="reviewed",
@@ -1261,6 +1261,12 @@ def test_the_public_brief_finds_a_ledger_only_record_cold_and_passes_a_prepared_
     record("LEDGER ONLY FINDING")  # no attempt row anywhere: only the index names it
     cold = brief([])
     assert "LEDGER ONLY FINDING" in cold and "OWN FOLDER FINDING" in cold and "Change since earlier reviews" in cold
+    # Astra RA3 / Fable N3: by default (no ``attempts_root``) the public builder reads the task's own retained data
+    # folder at its standard placement, as the gate does; a folder at no retained placement is never guessed.
+    assert "OWN FOLDER FINDING" not in brief([], attempts_root=None) and "LEDGER ONLY FINDING" in cold
+    save_state(drive / "state" / "headless_tasks" / "public-task" / "data", state)
+    default = brief([], attempts_root=None)
+    assert "OWN FOLDER FINDING" in default and "LEDGER ONLY FINDING" in default and "Change since earlier" in default
     ctx = SimpleNamespace(drive_root=drive, task_id="public-task", repo_dir=root, _current_review_record_id="",
                           _current_review_attempt_number=0, _current_review_tool_name="review_change")
     prepared = prepare_history(ctx, None, "")

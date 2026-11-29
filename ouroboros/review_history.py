@@ -28,9 +28,10 @@ def _attempts(drive_root: Any, repo_root: Any, task_id: str, attempts_root: Any 
     folders hold, in the loader's own order; an identity names its checkout, so equal attempt numbers of two
     checkouts stay two rows). With ``unread``, a folder whose state cannot be read is named there and the other
     folder's rows stay; without it the failure is the caller's. ``tasks`` widens the exact task to the roots it
-    continues (``_member_tasks``), each root's commit gate rows read on its own retained data folders as the paid
-    pool reads them (``review_cycles``, ``source_retention.retained_task_roots``); one paid attempt is always looked
-    up on its own task."""
+    continues (``_member_tasks``). Each task's commit gate rows are read on its own retained data folders as the paid
+    pool reads them (``review_cycles``, ``source_retention.retained_task_roots``), the task's own included, so a
+    caller naming no ``attempts_root`` (the public cold builder) reads what the gate reads (Astra RA3, Fable N3); one
+    paid attempt is always looked up on its own task."""
     from ouroboros.review_state import _load_state_unlocked, make_repo_key
     from ouroboros.review_state_records import _attempt_identity_tuple, _attempt_order_key
     from ouroboros.source_retention import retained_task_roots
@@ -40,7 +41,7 @@ def _attempts(drive_root: Any, repo_root: Any, task_id: str, attempts_root: Any 
     key = make_repo_key(pathlib.Path(repo_root)) if repo_root is not None else None
     folders = [pathlib.Path(drive_root)]
     on_error = None if unread is None else (lambda path, exc: unread.append((path, exc)))
-    for extra in [attempts_root, *(path for member in tasks if member != task_id
+    for extra in [attempts_root, *(path for member in (tasks or (task_id,))
                                    for path in retained_task_roots(folders[0], member, on_error=on_error))]:
         if extra and pathlib.Path(extra).resolve() not in {folder.resolve() for folder in folders}:
             folders.append(pathlib.Path(extra))
