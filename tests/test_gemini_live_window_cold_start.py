@@ -296,3 +296,35 @@ def test_a_native_prompt_total_without_a_modality_split_is_held(host_world, pack
     live_context_view.record_response_context(host, done['response_id'], done['usage'], done['raw_usage'], done['status'])
     assert not any(value for key, value in done['usage'].items() if key.endswith('_input_tokens')), done['usage']
     assert host._held_input == held and host.renewal_due() is bool(held) and not learned, (host._held_input, learned)
+
+
+
+def test_a_refusal_on_a_previously_answered_sparse_route_does_not_say_it_never_answered(host_world, packages, monkeypatch):
+    """GWREV5 Astra 3.3: an answered 129,500-token prompt without a modality split is held and billed but teaches no
+    density, so the route is still at the cold estimate. A later refusal's Details must say the host has no comparable
+    measurement for a start of this size, never that the route has not answered a call."""
+    import asyncio
+    from ouroboros import capability_evidence as ce, live_usage, realtime_setup
+    host, provider = gemini_host(host_world)
+    host.turn.route = provider['route']
+    host.turn.model = host.turn.route.model_prefix + host.model.id
+    monkeypatch.setattr(ce, 'canonical_evidence_root', lambda: host.ctx.drive_root)
+    billed = []
+    monkeypatch.setattr(live_usage, 'reserve_live_response', lambda **kw: object())
+    monkeypatch.setattr(live_usage, 'settle_live_response', lambda r, **kw: billed.append(kw['raw_usage']['promptTokenCount']))
+    session, request, evidence = first_send(host, provider, 101_000)
+    host._physical_context = request.physical_context
+    host._history_at_receipt = host._history_estimate()
+    host._session_opened = True
+    for event in asyncio.run(session.convert({'usageMetadata': {'promptTokenCount': 129_500, 'responseTokenCount': 16},
+                                              'serverContent': {'turnComplete': True}})):
+        if event.kind == 'response_started':
+            host.response_started(event.data['response_id'])
+        if event.kind == 'response_done':
+            data = event.data
+            host.response_done(data['response_id'], usage=data['usage'], raw_usage=data['raw_usage'], status=data['status'])
+    assert len(host.completed) == 1 and billed == [129_500] and host._held_input == 129_500
+    raw = evidence['fit']['measurement']['raw_input_tokens']
+    assert realtime_setup._session_density(host, host.plan, raw)[1] == 'cold_estimate'
+    details = realtime_setup.ending_notice(host, 'input_refused', '1007 Request contains an invalid argument.')['notice']['details']
+    assert 'has not answered' not in details and 'no comparable measurement' in details, details

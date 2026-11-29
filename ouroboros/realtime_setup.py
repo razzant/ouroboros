@@ -229,12 +229,15 @@ def ending_notice(host, reason, detail):
     if reason != "input_refused":
         return None
     model = host.turn.native_model
-    serving = getattr(host, '_connection_view', None) or host
-    physical, raw = getattr(serving, '_physical_context', None), getattr(serving, '_selected_raw_estimate', 0)
-    cold = (f"An estimate, not what the engine said: the start was {raw:,} estimated tokens (characters / 4), and this "
-            "route has not answered a call yet, so its size in this engine's tokens is not known; a start this large "
-            "may be what was refused. Pressing again sends the same; a call this route answers, for example from a "
-            "shorter room, teaches it." if raw and getattr(physical, 'measurement_basis', None) == 'cold_estimate' else "")
+    # The refused connection's own fit (its lease records it, even before publication), else the serving view.
+    raw, basis = getattr(host, '_refused_fit', None) or (
+        getattr(getattr(host, '_connection_view', None) or host, '_selected_raw_estimate', 0),
+        getattr(getattr(getattr(host, '_connection_view', None) or host, '_physical_context', None), 'measurement_basis', None))
+    size = f"the start was {raw:,} estimated tokens (characters / 4), and " if raw else ""
+    cold = (f"An estimate, not what the engine said: {size}the host has no comparable measurement of this engine's "
+            "tokens for a start of this size, so a start this large may be what was refused. Pressing again with the "
+            "same room can meet the same refusal; an answered call of comparable size with a usable text receipt, for "
+            "example from a shorter room, teaches the route." if basis == 'cold_estimate' else "")
     details = "\n".join((f"Model: {model}.", f"The engine closed the connection after its setup: {detail.rstrip('.')}.",
         "This close is the engine's generic invalid-argument code: it does not say the input was too large, so no "
         "window was learned from it, and the call was not retried.", *((cold,) if cold else ())))

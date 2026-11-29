@@ -330,8 +330,8 @@ def test_a_serving_reader_settles_what_it_received_before_a_writers_1007_ends_th
 
 
 
-@pytest.mark.parametrize("basis", ["cold_estimate", "fresh_route_usage"])
-def test_a_refusal_on_a_route_with_no_density_says_the_starts_estimated_size(host_world, monkeypatch, basis):
+@pytest.mark.parametrize("basis,raw", [("cold_estimate", 99_900), ("fresh_route_usage", 99_900), ("cold_estimate", 0)])
+def test_a_refusal_on_a_route_with_no_density_says_the_starts_estimated_size(host_world, monkeypatch, basis, raw):
     """GWREV4 Opus R3: the engine's typed refusal gave a person nothing to act on. On a route with no density yet (the
     serving measurement is the cold estimate) the Details add the start's estimated size, why its engine size is
     unknown, that pressing again sends the same and what teaches the route; on a calibrated route they stay as they are."""
@@ -343,15 +343,19 @@ def test_a_refusal_on_a_route_with_no_density_says_the_starts_estimated_size(hos
 
     async def refusing_engine(port):
         port._physical_context = SimpleNamespace(measurement_basis=basis)
-        port._selected_raw_estimate = 99_900
+        port._selected_raw_estimate = raw
         raise RealtimeSetupError("input_refused", "1007 " + REFUSED)
     monkeypatch.setitem(host.turn.feature, "handler", refusing_engine)
     _sentence, metadata, _trace = host.turn.run(host.ctx, host.messages, host.tools, task=host.task, initial_effort="")
     details = metadata["host_notice_row"]["notice"]["details"]
-    said = ("An estimate, not what the engine said: the start was 99,900 estimated tokens (characters / 4), and this "
-            "route has not answered a call yet")
-    assert (said in details) is (basis == "cold_estimate"), details
-    assert "Pressing again sends the same" in details if basis == "cold_estimate" else "estimated tokens" not in details
+    said = ("An estimate, not what the engine said: the start was 99,900 estimated tokens (characters / 4), and the "
+            "host has no comparable measurement of this engine's tokens for a start of this size")
+    assert (said in details) is (basis == "cold_estimate" and bool(raw)), details
+    if not raw:  # an unknown size is omitted, never printed as zero
+        assert "An estimate, not what the engine said: the host has no comparable measurement" in details, details
+    assert ("can meet the same refusal" in details if basis == "cold_estimate"
+            else "estimated tokens" not in details), details
+    assert "has not answered" not in details
     assert "1007 Request contains an invalid argument" in details and "no window" in details
 
 
@@ -484,3 +488,45 @@ def test_a_refused_successor_ends_the_call_without_waiting_for_the_serving_socke
     _, metadata, _ = host.turn.run(host.ctx, host.messages, host.tools, task=host.task, initial_effort="")
     assert len(sockets) == 2 and events == ["image-write-1007"] and all(s.closed for s in sockets), (sockets, events)
     assert metadata["reason_code"] in (("input_refused",) if mode == "end" else ("input_refused", "owner_stop")), metadata
+
+
+
+def test_the_refusal_of_a_first_fit_before_publication_names_that_fits_size(host_world, gemini, monkeypatch):
+    """GWREV5 Astra 3.3: a real first fit's acknowledged image write ends input_refused before its view is published;
+    the Details still give that fit's own estimate (carried by its lease), not a zero or a stale size."""
+    from ouroboros import call_peers, call_protocol as cp
+    from skills.live_conversation.driver import _Call
+    from tests._live_wire import Wire
+    wire, progress = Wire(), []
+    standard = wire.send
+
+    async def refuse_image(raw):
+        turns = json.loads(raw).get("clientContent", {}).get("turns", ())
+        if any("inlineData" in part for turn in turns for part in turn.get("parts", ())):
+            progress.append("image-write-1007")
+            raise refused()
+        return await standard(raw)
+    wire.send = refuse_image
+    host = host_world.host
+
+    async def handler(port):
+        port.model = gemini.CATALOG.model("")
+        port.turn.native_model = port.model.id
+        port.messages.append({"role": "user", "content": [
+            {"type": "text", "text": "A synthetic image for the call."},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]})
+        port._context_changed()
+        await asyncio.wait_for(_Call(port).run(), 30)
+    monkeypatch.setattr(call_peers, "get_hub", lambda _: host.hub)
+    monkeypatch.setattr(call_peers, "close_hub", lambda *a, **kw: None)
+    monkeypatch.setitem(host_world.provider, "session", lambda choice, options, *, observe: gemini.GeminiSession(
+        choice, options, connect=wire.connect, observe=observe))
+    monkeypatch.setitem(host.turn.feature, "handler", handler)
+    host.hub.join(cp.PeerInfo("owner", cp.PEER_OWNER, True, True), 16000)
+    _, metadata, _ = host.turn.run(host.ctx, host.messages, host.tools, task=host.task, initial_effort="")
+    prepared = [json.loads(json.loads(line)["raw"]) for line in host.wire_path.read_text().splitlines()]
+    fits = [row["fit"]["measurement"] for row in prepared if row.get("type") == "call.prepared"]
+    assert progress == ["image-write-1007"] and metadata["reason_code"] == "input_refused"
+    assert len(fits) == 1 and fits[0]["measurement_basis"] == "cold_estimate", fits
+    details = metadata["host_notice_row"]["notice"]["details"]
+    assert f"the start was {fits[0]['raw_input_tokens']:,} estimated tokens" in details, details
