@@ -2439,6 +2439,24 @@ def test_the_owners_card_names_a_failed_review_of_earlier_code_and_a_pass_stays_
     assert label == merge_receipts._REJECTED
 
 
+@pytest.mark.parametrize("coverage", [
+    {"status": "changes_after_review"},
+    {"status": "unknown", "gaps": ["merged_tree_differs_from_reviewed_head"]},
+    {"status": "covers_head"},
+])
+def test_a_named_review_refused_before_sending_reads_not_reviewed_whatever_the_trees(coverage):
+    """RQ2 A6: a named review refused before any reviewer was sent (its record settled NOT_DISPATCHED) reads "not
+    reviewed" on the owner's card for the same subject and a changed one alike, never "earlier version reviewed" or
+    "no review verdict"; a review that ran keeps its own words."""
+    def receipt(verdict):
+        return {"number": 7, "outcome": {"status": "merged", "merge_sha": "a" * 40}, "coverage": coverage,
+                "review": {"record": {"state": "settled", "verdict": {"aggregate": verdict}}}}
+    assert merge_receipts.coverage_reading(receipt("NOT_DISPATCHED")) == (merge_receipts._REFUSED, "")
+    assert merge_receipts.card_row_text(receipt("NOT_DISPATCHED")).partition("\n")[0].endswith(merge_receipts._REFUSED)
+    ran = merge_receipts.coverage_reading(receipt("FAIL"))[0]
+    assert ran == merge_receipts._REJECTED if coverage["status"] == "covers_head" else ran.startswith(merge_receipts._EARLIER)
+
+
 # --- 28 Nov (owner: «Исправить сообщения, узко перепроверить и влить»): each answer says only what it knows ---------
 
 
