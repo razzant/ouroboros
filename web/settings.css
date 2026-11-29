@@ -1624,6 +1624,10 @@ textarea.ui-control.settings-rules-text {
     overflow-anchor: none;
     padding-block: var(--account-start-room) var(--account-end-room);
 }
+/* The page keeps the reader's place itself (account_resources.js), so the engine anchors nothing on it: an anchor in the
+   lead, service line or quota card above the list moved the box a few pixels as they were drawn again, and in WebKit
+   that move ends the owner's animated scroll. */
+.settings-page:has(#harness-accounts-groups) { overflow-anchor: none; }
 .agent-family-list > .agent-family-card { gap: var(--space-4); padding: 0; border: 0; background: none; }
 .agent-family-program:empty,
 .agent-family-accounts[hidden] { display: none; }
