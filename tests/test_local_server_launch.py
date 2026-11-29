@@ -54,7 +54,6 @@ def _launch(monkeypatch, *, gpu=_answer(), n_gpu_layers=-1, exits=False, runtime
 
     monkeypatch.setattr(local_model, "subprocess", SimpleNamespace(**{**vars(subprocess), "Popen": popen}))
     monkeypatch.setattr(local_model, "_run_runtime_probe", run_probe)
-    monkeypatch.setattr(local_model, "port_answers", lambda port: False, raising=False)  # not this host's ports
     manager = local_model.LocalModelManager()
     for name in ("_drain_stderr", "_wait_for_healthy"):
         monkeypatch.setattr(manager, name, lambda *args, **kwargs: None)
@@ -159,8 +158,7 @@ def test_a_caller_that_just_checked_the_runtime_starts_without_a_second_check(mo
     checks, started = [], []
     manager = SimpleNamespace(is_running=False, check_runtime=lambda: checks.append(True) or True,
                               download_model=lambda source, filename: "/models/fixture.gguf",
-                              start_server=lambda path, **kwargs: started.append(kwargs),
-                              begin_launch=lambda: True, end_launch=lambda: None)
+                              start_server=lambda path, **kwargs: started.append(kwargs))
     monkeypatch.setattr(local_model, "get_manager", lambda: manager)
     auto_start_local_model({"LOCAL_MODEL_SOURCE": "/models/fixture.gguf"})
     app = Starlette(routes=[Route("/api/local-model/start", api_local_model_start, methods=["POST"])])
@@ -196,8 +194,7 @@ def test_a_blank_or_malformed_launch_number_reads_its_default_everywhere(monkeyp
     started = []
     manager = SimpleNamespace(is_running=False, check_runtime=lambda: True,
                               download_model=lambda source, filename: source,
-                              start_server=lambda path, **kwargs: started.append(kwargs),
-                              begin_launch=lambda: True, end_launch=lambda: None)
+                              start_server=lambda path, **kwargs: started.append(kwargs))
     monkeypatch.setattr(local_model, "get_manager", lambda: manager)
     app = Starlette(routes=[Route("/api/local-model/start", api_local_model_start, methods=["POST"])])
     with TestClient(app) as client:
@@ -222,8 +219,7 @@ def test_a_fresh_install_defaults_to_every_layer_on_a_gpu(monkeypatch):
     started = []
     manager = SimpleNamespace(is_running=False, check_runtime=lambda: True,
                               download_model=lambda source, filename: "/models/fixture.gguf",
-                              start_server=lambda path, **kwargs: started.append(kwargs),
-                              begin_launch=lambda: True, end_launch=lambda: None)
+                              start_server=lambda path, **kwargs: started.append(kwargs))
     monkeypatch.setattr(local_model, "get_manager", lambda: manager)
     auto_start_local_model({"LOCAL_MODEL_SOURCE": "/models/fixture.gguf"})
     assert [launch["n_gpu_layers"] for launch in started] == [-1]
@@ -257,7 +253,7 @@ def test_a_gpu_number_every_save_once_wrote_reads_as_auto_once_whatever_its_spel
     view = config.load_settings()
     assert (view[_GPU], view[_GPU_MARK]) == (-1, 1)
     assert local_model.local_model_settings(view)[_GPU] == -1
-    config.save_settings(view)  # the Settings form's whole-document save
+    config.save_settings(view)  # config's own whole-document writer (Settings writes through ``persisted_settings``)
     saved_document = json.loads(launch_settings.read_text(encoding="utf-8"))
     assert (saved_document[_GPU], saved_document[_GPU_MARK]) == (-1, 1)
     launch_settings.write_text(json.dumps({**saved_document, _GPU: 0}), encoding="utf-8")
@@ -345,10 +341,11 @@ def test_a_start_that_ends_names_its_log_and_offers_fewer_layers_only_for_a_memo
             assert offered is hinted, status["error"]
 
 
-def test_a_status_read_before_the_health_wait_records_the_same_full_exit(monkeypatch):
-    """The settings page reads the status right after Start and every 3 s. The server dies while the health wait
-    sleeps: the status read that comes first waits for the log the drain is still reading and records code, log and
-    the GPU words; the health wait that wakes later finds the record and leaves it."""
+def test_a_status_read_leaves_a_starts_end_to_its_health_wait_which_records_it_in_full(monkeypatch):
+    """The settings page reads the status right after Start and every 3 s, on the gateway's event loop. The server
+    dies while the health wait sleeps: the status read that comes first records nothing (it shows loading and can
+    start nothing); the health wait that wakes later waits for the log the drain is still reading and records code,
+    log and the GPU words (Astra r5 A4, Opus r5 N3)."""
     manager, _launches, _probes = _launch(monkeypatch, n_gpu_layers=12)
     proc, died, asked = manager._proc, threading.Event(), threading.Event()
     proc.poll, proc.returncode = (lambda: 1 if died.is_set() else None), 1
@@ -369,11 +366,11 @@ def test_a_status_read_before_the_health_wait_records_the_same_full_exit(monkeyp
     manager._stderr_thread = threading.Thread(target=drain)
     died.set()
     manager._stderr_thread.start()
-    status = manager.status_dict()  # the page's poll comes first
-    assert status["status"] == "error"
-    assert "failed to allocate buffer" in status["error"] and "Layers on the GPU" in status["error"], status["error"]
+    assert manager.status_dict()["status"] == "loading" and manager._proc is proc  # the page's poll comes first
     waiter.join(10)
-    assert not waiter.is_alive() and manager.status_dict()["error"] == status["error"] and manager._proc is None
+    status = manager.status_dict()
+    assert not waiter.is_alive() and status["status"] == "error" and manager._proc is None
+    assert "failed to allocate buffer" in status["error"] and "Layers on the GPU" in status["error"], status["error"]
 
 
 class _EndedServer:
@@ -422,7 +419,6 @@ def _crashed_start(monkeypatch, *, close_stderr_after=0.0, during_custody=lambda
     monkeypatch.setattr(local_model, "_run_runtime_probe", lambda script=local_model.RUNTIME_PROBE: _answer()())
     monkeypatch.setattr(process_custody, "record_process", custody)
     monkeypatch.setattr(local_model, "terminate_process_tree", lambda child: None)
-    monkeypatch.setattr(local_model, "port_answers", lambda port: False, raising=False)
     monkeypatch.setattr(manager, "_wait_for_healthy", gated)
     monkeypatch.setattr(manager, "health_check", not_listening)
     manager.start_server("/models/fixture.gguf", port=8123, n_gpu_layers=12, n_ctx=80000)  # the owner's number
@@ -436,8 +432,9 @@ def _full_start_exit(error):
 
 @pytest.mark.parametrize("calls", [("status",), ("status", "stop"), ("stop", "status")])
 def test_a_status_read_and_a_stop_before_the_health_wait_keep_their_own_outcome(monkeypatch, calls):
-    """The server is dead before the health wait's first step. A status read records code, log and the GPU words; a
-    stop leaves a clean offline. The health wait that starts afterwards writes nothing over either."""
+    """The server is dead before the health wait's first step. A status read records nothing; a stop leaves a clean
+    offline. The health wait that starts afterwards records the start's code, log and GPU words unless a stop came
+    first, and never writes over its offline."""
     manager, gate, settled, stderr = _crashed_start(monkeypatch)
     seen = {}
     try:
@@ -445,43 +442,44 @@ def test_a_status_read_and_a_stop_before_the_health_wait_keep_their_own_outcome(
             if call == "stop":
                 manager.stop_server()
             seen[call] = manager.status_dict()
-        expected = manager.status_dict()
     finally:
         gate.set()
         assert settled.wait(5)
         manager._stderr_thread.join(5)
         stderr.close()
     if calls[0] == "status":
-        assert seen["status"]["status"] == "error" and _full_start_exit(seen["status"]["error"]), seen
+        assert seen["status"]["status"] == "loading" and seen["status"]["error"] is None, seen
     if "stop" in seen:
         assert seen["stop"]["status"] == "offline" and seen["stop"]["error"] is None, seen
-    assert manager.status_dict() == expected
-    assert expected["status"] == ("offline" if "stop" in calls else "error")
+    final = manager.status_dict()
+    if "stop" in calls:
+        assert (final["status"], final["error"]) == ("offline", None), final
+    else:
+        assert final["status"] == "error" and _full_start_exit(final["error"]), final
 
 
-def test_a_status_read_while_the_start_still_holds_the_manager_waits_for_this_servers_log(monkeypatch):
-    """The server dies before its drain exists, and a status read sees it while the start is still recording the
-    process: the read waits for the start and then for that same process's drain, so the record keeps code, log and the
-    GPU words; the health wait that comes later leaves it."""
+def test_the_health_wait_that_records_a_starts_end_waits_for_that_servers_log(monkeypatch):
+    """The server dies before its drain exists, and its pipe ends a moment after the start recorded the process: the
+    health wait waits for that same process's drain, so the record keeps code, log and the GPU words; a status read
+    while the start still holds the manager records nothing."""
     reads = []
 
-    def read_now(manager):
+    def read_now(manager):  # a status read while the start holds the manager answers at once
         reader = threading.Thread(target=lambda: reads.append(manager.status_dict()))
         reader.start()
-        time.sleep(0.1)  # the read has seen the dead server and waits for the manager
-        reads.append(reader)
+        reader.join(5)
 
     manager, gate, settled, stderr = _crashed_start(monkeypatch, close_stderr_after=0.25, during_custody=read_now)
     try:
-        reads.pop(0).join(5)
-        [status] = reads
+        [read] = reads
     finally:
         gate.set()
         assert settled.wait(5)
         manager._stderr_thread.join(5)
         stderr.close()
-    assert status["status"] == "error" and _full_start_exit(status["error"]), status
-    assert manager.status_dict()["error"] == status["error"] and manager._proc is None
+    status = manager.status_dict()
+    assert read["status"] == "loading" and status["status"] == "error" and _full_start_exit(status["error"]), status
+    assert manager._proc is None
 
 
 def test_a_status_read_of_a_ready_server_that_ended_does_not_wait_for_its_log(monkeypatch):
@@ -528,14 +526,15 @@ def test_an_auto_start_whose_gpu_start_ends_starts_once_on_the_processor_and_say
     manager, launches, _probes = _launch(monkeypatch, exits=True)
     first = manager._proc
     manager._stderr_buf = _GPU_LOG
-    status = manager.status_dict()  # the first observer of the GPU start's end
-    reason = ("the GPU ran out of memory or failed to load it. "
-              "To skip the GPU attempt, set Layers on the GPU to 0")
+    local_model.LocalModelManager._wait_for_healthy(manager, timeout=1)  # the GPU start's health wait records its end
+    status = manager.status_dict()
+    reason = "the GPU ran out of memory or failed to load it"
+    step = ". To skip the GPU attempt, set Layers on the GPU to 0"
     assert [_served(launch) for launch in launches] == ["-1", "0"]
     assert launches[1]["cmd"] == [part if index != launches[0]["cmd"].index("--n_gpu_layers") + 1 else "0"
                                   for index, part in enumerate(launches[0]["cmd"])]
-    assert (status["status"], status["error"], status["gpu"]) == ("loading", None, {"layers": 0, "note": reason})
-    local_model.LocalModelManager._wait_for_healthy(manager, timeout=1, proc=first)  # the GPU start's late health wait
+    assert (status["status"], status["error"], status["gpu"]) == ("loading", None, {"layers": 0, "note": reason + step})
+    local_model.LocalModelManager._wait_for_healthy(manager, timeout=1, proc=first)  # a late wait for the GPU start
     assert len(launches) == 2 and manager._launch_settings["LOCAL_MODEL_N_GPU_LAYERS"] == -1
     if processor_start == "ready":
         manager._proc.poll = lambda: None
@@ -543,14 +542,16 @@ def test_an_auto_start_whose_gpu_start_ends_starts_once_on_the_processor_and_say
         monkeypatch.setattr(server_process, "record_service_binding", lambda *args, **kwargs: None)
         local_model.LocalModelManager._wait_for_healthy(manager, timeout=1)
         status = manager.status_dict()
-        assert (status["status"], status["gpu"]) == ("ready", {"layers": 0, "note": reason})
+        assert (status["status"], status["gpu"]) == ("ready", {"layers": 0, "note": reason + step})
         saved = {"LOCAL_MODEL_PORT": 8123, "LOCAL_MODEL_N_GPU_LAYERS": -1, "LOCAL_MODEL_CONTEXT_LENGTH": 80000}
         assert manager.settings_application(saved)["pending_keys"] == []
         manager._proc = None
     else:
+        local_model.LocalModelManager._wait_for_healthy(manager, timeout=1)  # the processor start's health wait
         status = manager.status_dict()
         assert len(launches) == 2 and status["status"] == "error"
         assert status["error"] == "Server process exited during startup (code 1)", status["error"]
+        assert status["gpu"] == {"layers": 0, "note": reason}, "no step to skip a GPU attempt the processor followed"
 
 
 @pytest.mark.parametrize("layers, panic", [(12, False), (-1, True)])
@@ -559,6 +560,7 @@ def test_an_owners_number_or_a_panic_never_starts_it_again_on_the_processor(monk
     ended start stays ended."""
     manager, launches, _probes = _launch(monkeypatch, n_gpu_layers=layers, exits=True)
     manager._stderr_buf, manager._panic_requested = _GPU_LOG, panic
+    local_model.LocalModelManager._wait_for_healthy(manager, timeout=1)
     status = manager.status_dict()
     assert len(launches) == 1 and status["status"] == "error" and status["gpu"]["note"] == ""
     assert "failed to allocate buffer" in status["error"] and "Layers on the GPU" in status["error"]
@@ -617,140 +619,92 @@ def test_the_runtime_probe_needs_only_the_import_and_the_gpu_probe_reports_offlo
         assert str(layers) == served, index
 
 
-# --- r5: CONFIG_FILE, a start that never becomes ready, one launch at a time, readiness of this start's own server ---
+# --- r6: the reviews of r5 against base, kept to the owner's choices ---
 
-def _on_loop() -> bool:
-    import asyncio
-
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return False
-    return True
-
-
-def _ready_health(name="/models/fixture.gguf"):
+def _ready_health(name="fixture"):
     return lambda: {"ok": True, "model_name": name, "context_length": 0}
 
 
-@pytest.mark.parametrize("config, port, window", [
-    ({"port": 8124, "models": [{"model": "/models/other.gguf", "n_gpu_layers": 17, "n_ctx": 32768}]}, 8124, 32768),
-    ({"models": [{"model": "/models/other.gguf"}]}, 8000, 0),  # the vendor's port and a window it does not name
-    (None, 8123, 0),  # a file that cannot be read
-])
-def test_a_config_file_sets_the_server_so_no_processor_window_or_retry_is_claimed(monkeypatch, tmp_path, config,
-                                                                                 port, window):
+def _not_listening():
+    raise ConnectionError("not listening")
+
+
+def test_a_config_file_launch_is_the_base_launch_with_only_the_logits_exception(monkeypatch, tmp_path):
     """llama-cpp-python 0.3.38 takes every server and model setting from a non-empty ``CONFIG_FILE`` and ignores the
-    command line (Astra r4 C2): its GPU layers are not this manager's to state, check or retry, and its window is
-    confirmed only as the file names it. The status says the file sets them, and why the window is unconfirmed."""
-    monkeypatch.delenv("OUROBOROS_IN_WORKER", raising=False)
+    command line (Astra r5 C2, Opus r5 N1). PR-0 claims nothing about such a server: the launch keeps the configured
+    port and window as before, runs no GPU check, says nothing of the GPU and starts nothing again on the processor;
+    only the logits default is the file's (``with_last_position_logits``)."""
+    _clear_logits_settings(monkeypatch)
     path = tmp_path / "llama.json"
-    if config is not None:
-        path.write_text(json.dumps(config), encoding="utf-8")
+    path.write_text(json.dumps({"port": 8124, "models": [{"model": "/models/other.gguf", "n_ctx": 32768}]}),
+                    encoding="utf-8")
     monkeypatch.setenv("CONFIG_FILE", str(path))
-    manager, launches, probes = _launch(monkeypatch)
-    assert probes == [local_model.RUNTIME_PROBE]  # no GPU check
-    gpu = manager.status_dict()["gpu"]
-    assert gpu["layers"] is None and gpu["note"].startswith("the server's CONFIG_FILE sets its GPU layers and window")
-    assert ("the window is not confirmed" in gpu["note"]) is not bool(window)
+    manager, launches, probes = _launch(monkeypatch, exits=True)
     cmd = launches[0]["cmd"]
-    assert (cmd[cmd.index("--n_ctx") + 1] if "--n_ctx" in cmd else None) == (str(window) if window else None)
-    assert manager.port == port and manager._serving_context_length == window
-    manager._status = "ready"  # as its health would make it
-    evidence = manager.serving_context_evidence()
-    assert (evidence["confirmed"], evidence["context_window"]) == (bool(window), window or None)
-    manager._status, manager._stderr_buf = "loading", _GPU_LOG
-    manager._proc.poll, manager._proc.returncode = (lambda: 1), 1
-    assert manager.status_dict()["status"] == "error" and len(launches) == 1  # never a processor start
-
-
-def test_a_program_already_on_the_port_is_refused_before_anything_starts(monkeypatch):
-    """A server already listening on the port would answer this start's health check (Astra r4 C5): the start names
-    the port and where to change it, and starts no process."""
-    import socket
-
-    started = []
-    monkeypatch.setattr(local_model, "subprocess", SimpleNamespace(**{
-        **vars(subprocess), "Popen": lambda cmd, **kwargs: started.append(cmd)}))
-    monkeypatch.setattr(local_model, "_run_runtime_probe", lambda script=local_model.RUNTIME_PROBE: _answer()())
-    manager = local_model.LocalModelManager()
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        listener.listen()
-        port = listener.getsockname()[1]
-        assert local_model.port_answers(port)
-        with pytest.raises(RuntimeError, match=f"Another program already answers on port {port}"):
-            manager.start_server("/models/fixture.gguf", port=port, n_gpu_layers=-1, n_ctx=80000)
-    status = manager.status_dict()
-    assert started == [] and status["status"] == "error" and "Local model → More → Port" in status["error"]
-    assert not local_model.port_answers(port)  # nothing listens there any more
-
-
-@pytest.mark.parametrize("alias", ["", "fixture-alias"])
-def test_only_this_starts_own_model_on_the_port_is_readiness(monkeypatch, alias):
-    """A program that begins answering on the port while this server loads names its own model in /v1/models: that
-    is no readiness (Astra r4 C5). The start ends with the port named and its process stopped, and no window is
-    confirmed. The server this start launched names its ``--model``, or the ``MODEL_ALIAS`` its environment sets."""
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-    from ouroboros import server_process
-
-    class Other(BaseHTTPRequestHandler):
-        def do_GET(self):
-            body = json.dumps({"data": [{"id": "someone-else.gguf"}]}).encode()
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, *args):
-            pass
-
-    monkeypatch.delenv("OUROBOROS_IN_WORKER", raising=False)
-    if alias:
-        monkeypatch.setenv("model_alias", alias)  # the vendor reads it in any letter case
-    other = ThreadingHTTPServer(("127.0.0.1", 0), Other)
-    thread = threading.Thread(target=other.serve_forever, daemon=True)
-    thread.start()
-    try:
-        manager, _launches, _probes = _launch(monkeypatch, port=other.server_port)
-        proc, ended = manager._proc, []
-        monkeypatch.setattr(local_model, "terminate_process_tree", lambda child: ended.append(child))
-        local_model.LocalModelManager._wait_for_healthy(manager, timeout=5)
-        status = manager.status_dict()
-        assert status["status"] == "error" and manager._proc is None and ended == [proc], status
-        assert f"Another program answers on port {other.server_port}" in status["error"]
-        assert "someone-else.gguf" in status["error"] and not manager.serving_context_evidence()["confirmed"]
-    finally:
-        other.shutdown()
-        other.server_close()
-        thread.join(5)
-    manager, _launches, _probes = _launch(monkeypatch)
-    monkeypatch.setattr(manager, "health_check", _ready_health(alias or "/models/fixture.gguf"))
-    monkeypatch.setattr(server_process, "record_service_binding", lambda *args, **kwargs: None)
+    assert probes == [local_model.RUNTIME_PROBE] and manager.port == 8123
+    assert (cmd[cmd.index("--port") + 1], cmd[cmd.index("--n_ctx") + 1]) == ("8123", "80000")
+    assert not {key.lower() for key in launches[0]["env"]} & {"logits_all"}
+    manager._stderr_buf = _GPU_LOG
     local_model.LocalModelManager._wait_for_healthy(manager, timeout=1)
-    assert manager.status_dict()["status"] == "ready"
+    status = manager.status_dict()
+    assert status["status"] == "error" and len(launches) == 1 and status["gpu"] == {"layers": None, "note": ""}
+
+
+@pytest.mark.parametrize("code, log, again", [
+    (1, _GPU_LOG, True),
+    (1, b"llama_model_load: error loading model: unknown model architecture: 'fixture'\n", False),
+    (-15, b"", False),  # an external SIGTERM during the load (Astra r5)
+    (-9, b"", False),  # a kill that left nothing in the log
+    (0xC0000005, b"", False),  # a Windows crash status with no log
+])
+def test_only_the_gpus_own_words_start_an_auto_start_again_on_the_processor(monkeypatch, code, log, again):
+    """Only the log's memory or device words say the GPU failed (Astra r5): a signal or an empty log is the error it
+    is, with no processor start; the GPU's own failure gets the one processor start (Opus r4 advisory 1)."""
+    manager, launches, _probes = _launch(monkeypatch, exits=True)
+    manager._proc.returncode, manager._stderr_buf = code, log
+    local_model.LocalModelManager._wait_for_healthy(manager, timeout=1)
+    status = manager.status_dict()
+    assert len(launches) == (2 if again else 1) and status["status"] == ("loading" if again else "error"), status
+
+
+@pytest.mark.parametrize("outlives", [False, True])
+def test_a_start_that_never_becomes_ready_stops_before_it_says_so_and_no_start_meets_it_alive(monkeypatch, outlives):
+    """The readiness limit ends this start's own process (Astra r5 C3): until that process has exited (its grace,
+    then a kill) it is still the manager's, so a second Start is refused while it lives; once it has exited the error
+    says why and the next Start is free. One that outlives the kill keeps the port, and Start stays refused."""
+    manager, launches, _probes = _launch(monkeypatch)
+    proc, alive, attempts = manager._proc, [True], []
+
+    def terminate(child):  # a Start while the process still exits
+        try:
+            manager.start_server("/models/fixture.gguf", port=8123, n_gpu_layers=-1, n_ctx=80000)
+        except RuntimeError as error:
+            attempts.append(str(error))
+        alive[0] = outlives
+
+    def wait(timeout=None):
+        if alive[0]:
+            raise subprocess.TimeoutExpired("server", timeout)
+        return -15
+
+    proc.poll, proc.wait = (lambda: None if alive[0] else -15), wait
+    monkeypatch.setattr(local_model, "terminate_process_tree", terminate)
+    monkeypatch.setattr(local_model, "kill_process_tree", lambda child: None)
+    monkeypatch.setattr(manager, "health_check", _not_listening)
+    local_model.LocalModelManager._wait_for_healthy(manager, timeout=1)
+    status = manager.status_dict()
+    assert attempts == ["Local model server is already running"] and len(launches) == 1, attempts
+    assert status["status"] == "error" and "did not become ready within 1 seconds" in status["error"]
+    if outlives:
+        assert manager._proc is proc and "did not stop when it was killed" in status["error"]
+        with pytest.raises(RuntimeError, match="already running"):
+            manager.start_server("/models/fixture.gguf", port=8123, n_gpu_layers=-1, n_ctx=80000)
+        alive[0] = False
+    else:
+        assert manager._proc is None and "so it was stopped. Start it again" in status["error"]
+        manager.start_server("/models/fixture.gguf", port=8123, n_gpu_layers=-1, n_ctx=80000)
+        assert len(launches) == 2
     manager._proc = None
-
-
-def test_a_start_that_never_becomes_ready_is_stopped_with_its_reason_and_frees_the_next(monkeypatch):
-    """The health wait's limit is a definite end of this start's own process (Astra r4 C3, Opus r4 5): the process is
-    stopped, the error says why and what to do next, and the next Start is free (no "already running")."""
-    manager, _launches, _probes = _launch(monkeypatch)
-    proc, ended = manager._proc, []
-    monkeypatch.setattr(local_model, "terminate_process_tree", lambda child: ended.append(child))
-
-    def not_listening():
-        raise ConnectionError("not listening")
-
-    monkeypatch.setattr(manager, "health_check", not_listening)
-    local_model.LocalModelManager._wait_for_healthy(manager, timeout=1)
-    status = manager.status_dict()
-    assert status["status"] == "error" and ended == [proc] and manager._proc is None, status
-    assert "did not become ready within 1 seconds, so it was stopped" in status["error"]
-    assert "Start it again" in status["error"]
-    assert manager.begin_launch()
-    manager.end_launch()
 
 
 @pytest.mark.parametrize("where", ["start", "processor start"])
@@ -771,41 +725,105 @@ def test_a_process_that_cannot_be_created_is_an_error_never_loading_without_a_pr
             manager.start_server("/models/fixture.gguf", port=8123, n_gpu_layers=-1, n_ctx=80000)
     else:
         manager._stderr_buf = _GPU_LOG
+        local_model.LocalModelManager._wait_for_healthy(manager, timeout=1)
     status = manager.status_dict()
     assert status["status"] == "error" and "Cannot allocate memory" in status["error"] and manager._proc is None
-    assert status["gpu"]["note"].startswith("the GPU ran out of memory") is (where == "processor start")
+    assert status["gpu"]["note"] == ("the GPU ran out of memory or failed to load it" if where != "start" else "")
 
 
-@pytest.mark.parametrize("code, log, again", [
-    (1, _GPU_LOG, True),
-    (1, b"llama_model_load: error loading model: unknown model architecture: 'fixture'\n", False),
-    (-9, b"", True),  # killed by a signal, as an out-of-memory kill ends it
-    (0xC0000005, b"", True),  # a Windows access violation
-])
-def test_only_the_gpus_failure_starts_an_auto_start_again_on_the_processor(monkeypatch, code, log, again):
-    """Opus r4 advisory 1: an end that is not the GPU's (an unknown architecture, a busy port) keeps its own error
-    instead of loading the model a second time; a failure the log names, or a crash, gets the one processor start."""
+def test_a_status_read_or_the_test_button_of_a_start_that_ended_starts_nothing(monkeypatch):
+    """Status, Settings and Test read the manager on the gateway's event loop (Astra r5 A4, Opus r5 N3): a read that
+    meets a start whose GPU start just failed records nothing and starts nothing; its health wait, in its own thread,
+    records the end and starts the processor start."""
     manager, launches, _probes = _launch(monkeypatch, exits=True)
-    manager._proc.returncode, manager._stderr_buf = code, log
-    status = manager.status_dict()
-    assert len(launches) == (2 if again else 1) and status["status"] == ("loading" if again else "error"), status
-
-
-def test_a_failed_gpu_start_sends_the_same_model_and_window_straight_to_the_processor(monkeypatch):
-    """Opus r4 advisory 2: once Auto's GPU start failed, the next start with that model file and window runs no GPU
-    check, starts on the processor and says why in the owner's words; another window tries the GPU again."""
-    manager, launches, probes = _launch(monkeypatch, exits=True, runtime_checked=True)
     manager._stderr_buf = _GPU_LOG
-    manager.status_dict()  # the processor start after the GPU failure
+    assert manager.status_dict()["status"] == "loading" and not manager.is_running
+    assert manager.settings_application({"LOCAL_MODEL_SOURCE": "/models/fixture.gguf"})["status"] == "loading"
+    assert len(launches) == 1 and manager._proc is not None
+    local_model.LocalModelManager._wait_for_healthy(manager, timeout=1)
+    assert len(launches) == 2 and manager.status_dict()["gpu"]["layers"] == 0
+
+
+def test_stop_waits_for_the_server_off_the_event_loop(monkeypatch):
+    """Stop is open while a model loads, and a loading server can take its whole grace to exit (10 s, then a kill and
+    5 s): the gateway waits for it in a worker thread, never on its event loop (Carbon r5 C3, Opus r5 N3)."""
+    import asyncio
+
+    from ouroboros.gateway import models
+
+    seen = []
+
+    def stop():
+        try:
+            asyncio.get_running_loop()
+            seen.append("event loop")
+        except RuntimeError:
+            seen.append("worker thread")
+
+    monkeypatch.setattr(local_model, "get_manager", lambda: SimpleNamespace(stop_server=stop))
+    answer = asyncio.run(models.api_local_model_stop(SimpleNamespace()))
+    assert json.loads(answer.body) == {"status": "stopped"} and seen == ["worker thread"], seen
+
+
+def test_the_server_never_takes_host_or_port_from_the_environment(monkeypatch):
+    """llama-cpp-python 0.3.38 takes HOST and PORT over ``--port`` (``server/__main__.py``): a platform's PORT would
+    move the server off the port Ouroboros sends to, HOST=0.0.0.0 would open its API to the network (Opus r5 N2).
+    Neither reaches the child in any letter case; the rest of the environment does."""
+    for key, value in (("HOST", "0.0.0.0"), ("PORT", "8000"), ("port", "8001"), ("Host", "::"), ("PATH_HINT", "kept")):
+        monkeypatch.setenv(key, value)
+    _manager, [launch], _probes = _launch(monkeypatch)
+    env = launch["env"]
+    assert not {key for key in env if key.lower() in ("host", "port")} and env["PATH_HINT"] == "kept"
+
+
+def test_the_readiness_limit_counts_the_loads_own_time_not_the_wall_clock(monkeypatch):
+    """A computer that sleeps during the load wakes with its wall clock far ahead (Opus r5 N4): the limit counts the
+    time the load had, so a server that answers then is ready, never stopped for a sleep."""
+    from ouroboros import server_process
+
+    manager, _launches, _probes = _launch(monkeypatch)
+    wall = iter([0.0] + [10.0 ** 9] * 50)
+    monkeypatch.setattr(local_model, "time", SimpleNamespace(**{**vars(time), "time": lambda: next(wall)}))
+    monkeypatch.setattr(local_model, "terminate_process_tree", lambda child: None)
+    monkeypatch.setattr(manager, "health_check", _ready_health())
+    monkeypatch.setattr(server_process, "record_service_binding", lambda *args, **kwargs: None)
+    local_model.LocalModelManager._wait_for_healthy(manager, timeout=300)
+    assert manager.status_dict()["status"] == "ready"
     manager._proc = None
-    probes.clear()
-    manager.start_server("/models/fixture.gguf", port=8123, n_gpu_layers=-1, n_ctx=80000, runtime_checked=True)
-    assert _served(launches[-1]) == "0" and probes == []
-    assert manager._gpu_note.startswith("its GPU start with this model file and window failed earlier")
-    manager._proc = None
-    manager.start_server("/models/fixture.gguf", port=8123, n_gpu_layers=-1, n_ctx=65536, runtime_checked=True)
-    assert _served(launches[-1]) == "-1" and probes == [local_model.GPU_PROBE]
-    manager._proc = None
+
+
+def test_the_test_passes_only_when_chat_and_tool_calling_both_work(monkeypatch, tmp_path):
+    """A chat that answers and a tool call that fails is no pass (Astra r5): Settings then says the test did not pass
+    and shows why, as setup does, instead of «Chat and tool calling work»."""
+    import sys
+
+    from ouroboros import config, llm_attempt
+    from ouroboros import model_concurrency as mc
+    from ouroboros.utils import atomic_write_json
+
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("TOTAL_BUDGET", "10")
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
+    monkeypatch.setattr(llm_attempt, "require_physical_dispatch_window", lambda: None)
+    atomic_write_json(tmp_path / "settings.json", {})
+    mc.reset_for_tests()
+
+    class Completions:
+        def create(self, **payload):
+            if payload.get("tools"):
+                raise ConnectionError("the server dropped the tool call")
+            message = SimpleNamespace(content="hello", tool_calls=[])
+            return SimpleNamespace(choices=[SimpleNamespace(message=message)],
+                                   usage=SimpleNamespace(completion_tokens=1))
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=Completions()))
+    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(OpenAI=lambda **_kwargs: client))
+    try:
+        result = local_model.LocalModelManager().test_tool_calling()
+    finally:
+        mc.reset_for_tests()
+    assert (result["chat_ok"], result["tool_call_ok"], result["success"]) == (True, False, False), result
+    assert result["details"].startswith("Tool call test failed"), result
 
 
 def test_a_new_start_shows_nothing_of_the_last_launchs_gpu_while_it_starts(monkeypatch):
@@ -841,59 +859,3 @@ def test_the_log_is_kept_as_it_is_read_so_an_end_recorded_first_keeps_it(monkeyp
     drain.join(5)
     proc.stderr.close()
     assert status["error"] == "Server exited with code -6: GGML_ASSERT: ggml-metal.m:1234: failed", status
-
-
-def test_one_launch_at_a_time_from_start_and_autostart(monkeypatch):
-    """Astra r4 C4: Start and autostart hold the one launch from before the download, so another Start while one is
-    held or a model loads or runs is refused before any download, and autostart starts nothing; a refused Start never
-    turns a ready model into a download."""
-    from starlette.applications import Starlette
-    from starlette.routing import Route
-    from starlette.testclient import TestClient
-
-    from ouroboros.gateway.models import api_local_model_start
-    from ouroboros.local_model_autostart import auto_start_local_model
-
-    manager, downloads, started = local_model.LocalModelManager(), [], []
-    monkeypatch.setattr(manager, "check_runtime", lambda: True)
-    monkeypatch.setattr(manager, "download_model", lambda source, filename: downloads.append(source) or source)
-    monkeypatch.setattr(manager, "start_server", lambda path, **kwargs: started.append(path) or loops.append(_on_loop()))
-    loops = []
-    monkeypatch.setattr(local_model, "get_manager", lambda: manager)
-    app = Starlette(routes=[Route("/api/local-model/start", api_local_model_start, methods=["POST"])])
-    body = {"source": "/models/fixture.gguf"}
-    with TestClient(app) as client:
-        assert manager.begin_launch() and not manager.begin_launch()  # held: a download may be under way
-        refused = client.post("/api/local-model/start", json=body)
-        auto_start_local_model({"LOCAL_MODEL_SOURCE": "/models/fixture.gguf"})
-        assert refused.status_code == 409 and "already starting or running" in refused.json()["error"]
-        assert downloads == [] and started == []
-        manager.end_launch()
-        assert client.post("/api/local-model/start", json=body).status_code == 200
-        assert downloads == started == ["/models/fixture.gguf"] and manager.begin_launch()  # released after it
-        assert loops == [False], "the GPU check a start runs (up to 15 s) is never on the event loop"
-        manager.end_launch()
-        for status in ("loading", "ready"):
-            manager._status, manager._proc = status, SimpleNamespace(poll=lambda: None)
-            assert client.post("/api/local-model/start", json=body).status_code == 409
-            auto_start_local_model({"LOCAL_MODEL_SOURCE": "/models/fixture.gguf"})
-            assert manager._status == status and len(downloads) == 1
-    manager._proc = None
-
-
-def test_the_status_read_records_an_end_and_its_processor_start_off_the_event_loop(monkeypatch):
-    """Opus r4 advisory 3, Neon r4 5: the status read is where an ended Auto start is recorded and its processor start
-    begins (a pipe drain of up to 0.5 s, a process start); the gateway does it in a worker thread."""
-    import asyncio
-
-    from ouroboros.gateway import models
-
-    manager, launches, _probes = _launch(monkeypatch, exits=True)
-    manager._stderr_buf, seen = _GPU_LOG, []
-    record = manager._record_process_exit
-    monkeypatch.setattr(manager, "_record_process_exit", lambda proc: seen.append(_on_loop()) or record(proc))
-    monkeypatch.setattr(local_model, "get_manager", lambda: manager)
-    monkeypatch.setattr(models, "load_settings", dict)
-    answer = json.loads(asyncio.run(models.api_local_model_status(SimpleNamespace())).body)
-    assert seen and not any(seen), seen  # each record (the stand-in processor start ends too) ran off the loop
-    assert len(launches) == 2 and answer["gpu"]["note"].startswith("the GPU ran out of memory"), answer

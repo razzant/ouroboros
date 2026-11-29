@@ -1,16 +1,14 @@
 """What one launch of the built-in llama-cpp server is made of and what its end means: the values a launch takes from
-settings or a ``CONFIG_FILE``, the GPU layers it serves, the port it needs free, how its process starts, and the error
-or processor start a server that exited leaves."""
+settings, the GPU layers it serves, how its process starts, and the error or processor start a server that exited
+leaves."""
 
 from __future__ import annotations
 
-import json
 import os
 import pathlib
 import re
-import socket
 import subprocess
-from typing import Any, Callable, Mapping, Optional, Tuple
+from typing import Any, Callable, Tuple
 
 # Asked only for -1, in a process of its own: a GPU driver that crashes it leaves the model on the processor with that
 # reason, never a missing runtime. ``gpu_offload=1`` names a GPU the installed build can offload layers to.
@@ -77,7 +75,7 @@ def exit_words(returncode: Any, log_text: str, served: int, *, starting: bool) -
     """The error a server that exited leaves: its exit code and the end of its log. A start that offloaded layers and
     whose log reports a memory or GPU failure also says how to start with fewer layers or on the processor; any other
     end keeps only its own words. Only an Auto start whose GPU start failed (``gpu_start_failed``) relaunches, once, on
-    the processor (``processor_note``)."""
+    the processor (``PROCESSOR_NOTE``)."""
     words = (f"Server process exited during startup (code {returncode})" if starting
              else f"Server exited with code {returncode}")
     if tail := log_text.strip()[-_SHOWN_LOG_CHARS:]:
@@ -90,68 +88,16 @@ def exit_words(returncode: Any, log_text: str, served: int, *, starting: bool) -
     return words
 
 
-def gpu_start_failed(returncode: Any, log_text: str) -> bool:
-    """Whether a start that loaded layers onto the GPU ended because of the GPU: its log names a memory or device
-    failure, or it was killed (a signal on POSIX, a crash status on Windows). Any other end is not the GPU's."""
-    crashed = type(returncode) is int and (returncode < 0 or returncode >= 0xC0000000)
-    return bool(_DEVICE_FAILURE.search(log_text)) or crashed
+# Why an Auto start runs on the processor after its GPU start failed, and the next step while it loads or runs there
+# (an error after the processor start too keeps only the reason: ``LocalModelManager._record_process_exit``).
+SKIP_GPU_STEP = ". To skip the GPU attempt, set Layers on the GPU to 0"
+PROCESSOR_NOTE = "the GPU ran out of memory or failed to load it" + SKIP_GPU_STEP
 
 
-def processor_note(returncode: Any, log_text: str, *, remembered: bool = False) -> str:
-    """Why an Auto start runs on the processor, in the owner's words with the next step (Settings shows it after "on
-    the processor"; the raw failure stays in the server's log)."""
-    if remembered:
-        return ("its GPU start with this model file and window failed earlier; a new model file or window, or a "
-                "restart of Ouroboros, tries the GPU again")
-    what = ("the GPU ran out of memory or failed to load it" if _DEVICE_FAILURE.search(log_text)
-            else f"its GPU start crashed (code {returncode})")
-    return f"{what}. To skip the GPU attempt, set Layers on the GPU to 0"
-
-
-def config_file_launch(environ: Mapping[str, str]) -> Optional[dict]:
-    """What a non-empty ``CONFIG_FILE`` decides instead of the command line (llama-cpp-python 0.3.38
-    ``server/__main__.py`` then takes every server and model setting from it): ``None`` without one, else its one
-    model's window (0 where the file names none or cannot be read: nothing is confirmed), port and served name."""
-    path = environ.get("CONFIG_FILE")
-    if not path:
-        return None
-    facts: dict = {"n_ctx": 0, "port": None, "model": ""}
-    try:
-        with open(path, "rb") as handle:
-            if path.endswith((".yaml", ".yml")):
-                import yaml
-
-                data = yaml.safe_load(handle)
-            else:
-                data = json.loads(handle.read())
-        models = data.get("models") or []
-        model = models[0] if len(models) == 1 and isinstance(models[0], dict) else {}
-        window, port = model.get("n_ctx"), data.get("port", 8000)  # the vendor's ServerSettings.port default
-        facts.update(n_ctx=window if type(window) is int and window > 0 else 0,
-                     port=port if type(port) is int else None,
-                     model=str(model.get("model_alias") or model.get("model") or ""))
-    except Exception:
-        pass
-    note = "the server's CONFIG_FILE sets its GPU layers and window"
-    return {**facts, "note": note + ("" if facts["n_ctx"] else "; the window is not confirmed")}
-
-
-def served_names(model_path: str, environ: Mapping[str, str], config: Optional[dict]) -> frozenset:
-    """The model ids this launch's ``/v1/models`` may list (llama-cpp-python names a model by its alias, else by its
-    ``--model``; ``MODEL_ALIAS`` in any letter case is an alias too). A config file names its own, and one that names
-    no single model leaves the set empty: then the launch cannot say, and any answer counts."""
-    if config is not None:
-        return frozenset({config["model"]} - {""})
-    return frozenset({model_path, *(value for key, value in environ.items() if key.lower() == "model_alias" and value)})
-
-
-def port_answers(port: int) -> bool:
-    """Whether a program already answers on this loopback port, so the built-in server would not get it."""
-    try:
-        with socket.create_connection(("127.0.0.1", int(port)), timeout=0.5):
-            return True
-    except OSError:
-        return False
+def gpu_start_failed(log_text: str) -> bool:
+    """Whether a start that loaded layers onto the GPU failed because of the GPU: only its log's own memory or device
+    words say so. A signal (an external SIGTERM, a kill) or an empty log is the error it is, never a GPU failure."""
+    return bool(_DEVICE_FAILURE.search(log_text))
 
 
 def on_processor(cmd: list) -> list:
@@ -162,11 +108,15 @@ def on_processor(cmd: list) -> list:
 
 def server_popen_kwargs() -> dict:
     """How the managed server process starts: a process group of its own, stderr kept for its exit record, and in its
-    environment this tree's import path and the last-position logits default (``with_last_position_logits``)."""
+    environment this tree's import path and the last-position logits default (``with_last_position_logits``), without
+    ``HOST`` and ``PORT``: llama-cpp-python 0.3.38 takes them over ``--port`` (``server/__main__.py``), so a platform's
+    ``PORT`` would move the server off the port Ouroboros sends to and ``HOST=0.0.0.0`` would open its API to the
+    network."""
     from ouroboros.local_model_server import with_last_position_logits
     from ouroboros.platform_layer import subprocess_new_group_kwargs
 
-    paths = (str(pathlib.Path(__file__).resolve().parent.parent), os.environ.get("PYTHONPATH", ""))
+    environ = {key: value for key, value in os.environ.items() if key.lower() not in ("host", "port")}
+    paths = (str(pathlib.Path(__file__).resolve().parent.parent), environ.get("PYTHONPATH", ""))
     return {"stdout": subprocess.DEVNULL, "stderr": subprocess.PIPE, "stdin": subprocess.DEVNULL,
-            "env": with_last_position_logits({**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, paths))}),
+            "env": with_last_position_logits({**environ, "PYTHONPATH": os.pathsep.join(filter(None, paths))}),
             **subprocess_new_group_kwargs()}

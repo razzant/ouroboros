@@ -807,12 +807,12 @@ def validate_setup_payload(data: dict, current_settings: dict) -> Tuple[dict, st
         "OUROBOROS_SKILLS_REPO_PATH": _string(data.get("OUROBOROS_SKILLS_REPO_PATH")),
         "LOCAL_MODEL_SOURCE": local_source if has_local else "",
         "LOCAL_MODEL_FILENAME": local_filename if has_local else "",
-        "LOCAL_MODEL_CONTEXT_LENGTH": local_context_length,
-        "LOCAL_MODEL_N_GPU_LAYERS": local_gpu_layers,
         "LOCAL_MODEL_CHAT_FORMAT": local_chat_format if has_local else "",
         "USE_LOCAL_MAIN": use_local[0],
         "USE_LOCAL_LIGHT": use_local[1],
         "USE_LOCAL_CONSCIOUSNESS": use_local[2],
         "USE_LOCAL_FALLBACK": use_local[3],
     })
+    if has_local:  # without a local model its saved window and GPU layers stay as they are (owner, 29.11.2026)
+        prepared.update(LOCAL_MODEL_CONTEXT_LENGTH=local_context_length, LOCAL_MODEL_N_GPU_LAYERS=local_gpu_layers)
     return prepared, None

@@ -1061,7 +1061,7 @@ class LocalModelStatusResponse(TypedDict, total=False):
     context_length: Any
     port: Any
     download_progress: Any
-    gpu: Dict[str, Any]  # {"layers": the launch's --n_gpu_layers (-1 all, 0 the processor), "note": why -1 stays off}
+    gpu: Dict[str, Any]  # {"layers": the launch's --n_gpu_layers (-1 all, 0 CPU; null: CONFIG_FILE's), "note": why}
     runtime_status: str
     runtime_install_log: str  # the last 500 characters
     settings_application: Dict[str, Any]  # {status, pending_keys, unknown_keys, summary}

@@ -134,8 +134,7 @@ def run_tool_calling_test(port: int) -> Dict[str, Any]:
     except UsageAccountingError:
         raise
     except Exception as e:
-        result["details"] = f"Tool call test failed: {e}"
-        result["success"] = result["chat_ok"]
+        result["details"] = f"Tool call test failed: {e}"  # success needs both checks, on every exit
         return result
 
     result["success"] = result["chat_ok"] and result["tool_call_ok"]

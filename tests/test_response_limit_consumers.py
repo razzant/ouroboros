@@ -264,7 +264,6 @@ def test_a_maximum_applied_while_stopped_holds_after_the_model_starts(transport,
     monkeypatch.setattr(local_model, "threading", SimpleNamespace(**{
         **vars(local_model.threading), "Thread": Mock(return_value=SimpleNamespace(start=lambda: None))}))
     monkeypatch.setattr("ouroboros.process_custody.record_process", lambda *a, **k: None)
-    monkeypatch.setattr(local_model, "port_answers", lambda port: False, raising=False)  # not this host's 8766
     stopped = preview()
     assert stopped["route"]["provider"] == "local"
     acked = api.post("/api/owner/capability-ack", json={**stopped["route"], "max_output_tokens": 4096,

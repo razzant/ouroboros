@@ -543,10 +543,8 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
             const isReady = data.status === 'ready';
             let text = 'Status: ' + ((data.status || 'offline').charAt(0).toUpperCase() + (data.status || 'offline').slice(1));
             if (data.status === 'ready' && data.context_length) text += ` (ctx: ${data.context_length})`;
-            const gpu = data.gpu || {};  // why an Auto start runs on the processor, or who sets its GPU layers
-            if (gpu.note && ['ready', 'loading', 'error'].includes(data.status)) {
-                text += gpu.layers == null ? ` · ${gpu.note}` : ` · on the processor: ${gpu.note}`;
-            }
+            const gpu = data.gpu || {};  // why an Auto start runs on the processor
+            if (gpu.note && ['ready', 'loading', 'error'].includes(data.status)) text += ` · on the processor: ${gpu.note}`;
             if (data.status === 'downloading' && data.download_progress) text += ` ${Math.round(data.download_progress * 100)}%`;
             if (data.error) text += ` - ${data.error}`;
             state.localRuntimeReady = isReady;

@@ -815,35 +815,33 @@ async def api_local_model_start(request: Request) -> JSONResponse:
         from ouroboros.local_model import get_manager, _get_runtime_hint
         mgr = get_manager()
 
-        # One launch at a time, held from before the download: a second Start is refused, never a second download.
-        if not await asyncio.to_thread(mgr.begin_launch):
-            return JSONResponse({"error": "The local model is already starting or running"}, status_code=409)
-        try:
-            # Preflight: check llama-cpp-python is installed BEFORE downloading the model.
-            # This prevents users from waiting through a large download only to hit an
-            # install error at the end.
-            # Run in a thread to avoid blocking the async event loop (subprocess.run, 15s timeout).
-            runtime_ok = await asyncio.to_thread(mgr.check_runtime)
-            if not runtime_ok:
-                return JSONResponse(
-                    {
-                        "error": "runtime_missing",
-                        "message": (
-                            "llama-cpp-python is not installed. "
-                            "Use the 'Install Local Runtime' button to install it first."
-                        ),
-                        "hint": _get_runtime_hint(),
-                    },
-                    status_code=412,
-                )
+        if mgr.is_running:
+            return JSONResponse({"error": "Local model server is already running"}, status_code=409)
 
-            # Download can be slow, run in thread to not block the async event loop
-            model_path = await asyncio.to_thread(mgr.download_model, source, filename)
-            # The GPU check is a process of its own (up to 15 s): never on the event loop.
-            await asyncio.to_thread(mgr.start_server, model_path, port=port, n_gpu_layers=n_gpu_layers, n_ctx=n_ctx,
-                                    chat_format=chat_format, source=source, filename=filename, runtime_checked=True)
-        finally:
-            mgr.end_launch()
+        # Preflight: check llama-cpp-python is installed BEFORE downloading the model.
+        # This prevents users from waiting through a large download only to hit an
+        # install error at the end.
+        # Run in a thread to avoid blocking the async event loop (subprocess.run, 15s timeout).
+        runtime_ok = await asyncio.to_thread(mgr.check_runtime)
+        if not runtime_ok:
+            return JSONResponse(
+                {
+                    "error": "runtime_missing",
+                    "message": (
+                        "llama-cpp-python is not installed. "
+                        "Use the 'Install Local Runtime' button to install it first."
+                    ),
+                    "hint": _get_runtime_hint(),
+                },
+                status_code=412,
+            )
+
+        # Download can be slow, run in thread to not block the async event loop
+        model_path = await asyncio.to_thread(mgr.download_model, source, filename)
+
+        # The GPU check is a process of its own (up to 15 s): never on the event loop.
+        await asyncio.to_thread(mgr.start_server, model_path, port=port, n_gpu_layers=n_gpu_layers, n_ctx=n_ctx,
+                                chat_format=chat_format, source=source, filename=filename, runtime_checked=True)
         return JSONResponse({"status": "starting", "model_path": model_path})
     except Exception as e:
         return json_exception(e)
@@ -852,7 +850,8 @@ async def api_local_model_start(request: Request) -> JSONResponse:
 async def api_local_model_stop(request: Request) -> JSONResponse:
     try:
         from ouroboros.local_model import get_manager
-        get_manager().stop_server()
+        # A loading server can take its whole grace to exit (10 s, then a kill and 5 s): never on the event loop.
+        await asyncio.to_thread(get_manager().stop_server)
         return JSONResponse({"status": "stopped"})
     except Exception as e:
         return json_exception(e)
@@ -862,17 +861,12 @@ async def api_local_model_status(request: Request) -> JSONResponse:
     try:
         from ouroboros.local_model import get_manager
         mgr = get_manager()
-
-        def read() -> dict:
-            # If runtime status is still unknown and no operation is running,
-            # run a quick probe so the Settings page can surface the Install button
-            # on the very first poll — before the user clicks Start. A server that ended
-            # is recorded here and an Auto start's processor start begins: off the event loop.
-            if mgr._runtime_status == "unknown" and mgr.get_status() == "offline":
-                mgr.check_runtime()
-            return {**mgr.status_dict(), "settings_application": mgr.settings_application(load_settings())}
-
-        return JSONResponse(await asyncio.to_thread(read))
+        # If runtime status is still unknown and no operation is running,
+        # run a quick probe so the Settings page can surface the Install button
+        # on the very first poll — before the user clicks Start.
+        if mgr._runtime_status == "unknown" and mgr.get_status() == "offline":
+            await asyncio.to_thread(mgr.check_runtime)
+        return JSONResponse({**mgr.status_dict(), "settings_application": mgr.settings_application(load_settings())})
     except Exception as e:
         return JSONResponse({"status": "error", "error": str(e)})
 

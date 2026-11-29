@@ -126,8 +126,8 @@ def healthy_model_process(tmp_path, monkeypatch):
         '  socketserver.TCPServer.server_bind(self)\n'
         '  self.server_name,self.server_port=self.server_address[:2]\n'
         'class Handler(http.server.BaseHTTPRequestHandler):\n'
-        ' def do_GET(self):\n'  # it names the model it was started with, as llama-cpp-python does
-        '  body=json.dumps({"data":[{"id":sys.argv[2],"context_window":9999}]}).encode()\n'
+        ' def do_GET(self):\n'
+        '  body=json.dumps({"data":[{"id":"fixture","context_window":9999}]}).encode()\n'
         '  self.send_response(200);self.send_header("Content-Length",str(len(body)));self.end_headers();self.wfile.write(body)\n'
         ' def log_message(self,*args):pass\n'
         'LoopbackHTTPServer(("127.0.0.1",int(sys.argv[1])),Handler).serve_forever()\n', encoding="utf-8")
@@ -137,8 +137,7 @@ def healthy_model_process(tmp_path, monkeypatch):
     def popen(command, **kwargs):
         if "ouroboros.local_model_server" in command:
             commands.append(list(command))
-            command = [sys.executable, str(script), str(command[command.index("--port") + 1]),
-                       str(command[command.index("--model") + 1])]
+            command = [sys.executable, str(script), str(command[command.index("--port") + 1])]
         return original_popen(command, **kwargs)
 
     def run(command, **kwargs):

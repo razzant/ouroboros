@@ -442,7 +442,6 @@ LOCAL_GPU_KEY = "LOCAL_MODEL_N_GPU_LAYERS"
 LOCAL_GPU_LEGACY = (0,)  # every shipped default before Auto: the processor
 LOCAL_GPU_FORMAT_KEY = "_local_gpu_layers_format"  # disk format, never an environment setting or owner knob
 _UNCHOSEN_LAUNCH = ((LOCAL_GPU_KEY, LOCAL_GPU_LEGACY, LOCAL_GPU_FORMAT_KEY),)
-LAUNCH_NUMBER_KEYS = (LOCAL_GPU_KEY, "LOCAL_MODEL_CONTEXT_LENGTH")  # the built-in model's launch numbers
 
 
 def unchosen_saved_document(raw: Any) -> Any:
@@ -453,17 +452,11 @@ def unchosen_saved_document(raw: Any) -> Any:
     the migration, and a partial save writes the blank the migration read."""
     if not isinstance(raw, Mapping):
         return raw
-    blank = _unmarked_saved(raw, _UNCHOSEN_SAVED)
+    blank = {key: "" for key, saved, marker in _UNCHOSEN_SAVED
+             if raw.get(marker) != 1 and raw.get(key) in (saved, str(saved))}
     today = {key: SETTINGS_DEFAULTS[key] for key, legacy, marker in _UNCHOSEN_LAUNCH
              if raw.get(marker) != 1 and saved_number(raw.get(key)) in legacy}
-    if not blank and not today:
-        return raw
-    return {**raw, **dict.fromkeys(blank, ""), **today}
-
-
-def _unmarked_saved(raw: Mapping, table: tuple) -> set:
-    """The keys of ``table`` whose document still holds the earlier shipped value without the marker that ends it."""
-    return {key for key, saved, marker in table if raw.get(marker) != 1 and raw.get(key) in (saved, str(saved))}
+    return {**raw, **blank, **today} if blank or today else raw
 
 
 def saved_number(value: Any) -> Optional[int]:
@@ -474,27 +467,6 @@ def saved_number(value: Any) -> Optional[int]:
         return int(value.strip() if isinstance(value, str) else value) if type(value) in (int, str) else None
     except ValueError:
         return None
-
-
-def launch_numbers_as_authored(written: Mapping, raw: Any, decided: Any) -> dict:
-    """What one owner write lands for the built-in model's launch numbers (``LAUNCH_NUMBER_KEYS``), whole or partial.
-    A number the write decides (it moves what was in force, or its writer names it: a Settings row, setup that
-    configures the model) is the owner's choice and lands with its marker, so a 0 chosen again stays 0. Any other
-    keeps the document's own form, marker included: absent stays absent and an unmarked old 0 stays unmarked, so a
-    value in force only from the environment or a default never becomes one."""
-    landed, raw = dict(written), raw if isinstance(raw, Mapping) else {}
-    markers = {key: marker for key, _legacy, marker in _UNCHOSEN_LAUNCH}
-    for key in LAUNCH_NUMBER_KEYS:
-        names = (key, markers[key]) if key in markers else (key,)
-        if key in decided and key in landed:
-            landed.update(dict.fromkeys(names[1:], 1))
-            continue
-        for name in names:
-            if name in raw:
-                landed[name] = raw[name]
-            else:
-                landed.pop(name, None)
-    return landed
 
 
 def model_cap_value(raw: Any) -> Optional[int]:

@@ -26,10 +26,10 @@ export function applyLocalModelPolicy(root, fixed) {
 }
 
 /** Where a model computes, from the status's `gpu` (`layers` it was started with, `note` on why -1 runs on the
- *  processor; no `layers` and a note when the server's CONFIG_FILE sets them). An owner's number is a launch
- *  parameter, not a measured placement. */
+ *  processor; no `layers` when the server's CONFIG_FILE sets them, and nothing is claimed). An owner's number is a
+ *  launch parameter, not a measured placement. */
 function gpuWords(gpu) {
-    if (gpu && gpu.layers == null) return gpu.note ? ` · ${gpu.note}` : '';
+    if (gpu && gpu.layers == null) return '';
     const layers = Number(gpu?.layers);
     if (!gpu || !Number.isInteger(layers)) return '';
     if (layers < 0) return ' · on the GPU';
@@ -50,7 +50,7 @@ export function localModelStatusWords(d = {}) {
     const installing = d.runtime_status === 'installing';
     let text = status.charAt(0).toUpperCase() + status.slice(1);
     if (status === 'ready' && d.context_length) text += ` · context ${d.context_length}`;
-    // Why the processor, or who sets the layers: while it loads, once ready, and beside an error that followed it.
+    // Why the processor: while it loads, once ready, and beside an error that followed it.
     if (status === 'ready' || (['loading', 'error'].includes(status) && d.gpu?.note)) text += gpuWords(d.gpu);
     if (status === 'downloading' && d.download_progress != null) text += ` · ${Math.round(d.download_progress * 100)}%`;
     if (installing) text = 'Installing the local runtime…';

@@ -12,9 +12,8 @@ import threading
 import time
 from typing import Any, Callable, Dict, Optional
 
-from ouroboros.local_model_launch import (GPU_PROBE, config_file_launch, exit_words, gpu_start_failed,
-                                          local_model_settings, on_processor, port_answers, processor_note,
-                                          served_gpu_layers, served_names, server_popen_kwargs)
+from ouroboros.local_model_launch import (GPU_PROBE, PROCESSOR_NOTE, SKIP_GPU_STEP, exit_words, gpu_start_failed,
+                                          local_model_settings, on_processor, served_gpu_layers, server_popen_kwargs)
 from ouroboros.platform_layer import (
     IS_MACOS, terminate_process_tree, kill_process_tree,
     subprocess_new_group_kwargs, subprocess_hidden_kwargs,
@@ -141,11 +140,8 @@ class LocalModelManager:
         self._serving_context_length: int = 0
         self._measurement_route: bool = False
         self._served_gpu_layers: Optional[int] = 0  # the --n_gpu_layers the current launch passed (None: CONFIG_FILE's)
-        self._gpu_note: str = ""  # why that launch keeps a requested -1 on the processor, or who sets its layers
+        self._gpu_note: str = ""  # why that launch keeps a requested -1 on the processor
         self._launch_cmd: list = []  # the command line of that launch, for its one processor start
-        self._served_names: frozenset = frozenset()  # the model ids its /v1/models may list (``served_names``)
-        self._gpu_failed: set = set()  # (model file, window) whose Auto GPU start failed: they start on the processor
-        self._launching = False  # a Start or autostart holds the one launch from before its download (``begin_launch``)
         self._model_name: str = ""
         self._launch_settings: dict = {}
         self._applied_settings: dict = {}
@@ -163,16 +159,17 @@ class LocalModelManager:
 
     def get_status(self) -> str:
         proc = self._proc
-        if proc is not None and proc.poll() is not None:
+        # A start's end is its health wait's to record (and to start again on the processor), never a status read's.
+        if proc is not None and self._status != "loading" and proc.poll() is not None:
             self._record_process_exit(proc)
         return self._status
 
     def _record_process_exit(self, proc: Optional[subprocess.Popen]) -> None:
         """The one record of an exited server, written only while ``proc`` is still the manager's (after a stop or a
         newer start nothing is): its code, the log its own drain read, for a start the words of ``exit_words``. Only a
-        start waits for that drain (0.5 s at most); a later end, read on the event loop, keeps the log already read.
-        An Auto start whose GPU start failed (``gpu_start_failed``) starts once more on the processor, its reason in
-        ``gpu.note``; that model file and window then start on the processor while Ouroboros runs."""
+        start, recorded by its health wait, waits for that drain (0.5 s at most); a later end, read on the event loop,
+        keeps the log already read. An Auto start whose GPU start failed (``gpu_start_failed``) starts once more on the
+        processor, its reason in ``gpu.note``."""
         with self._lock:
             if proc is None or self._proc is not proc:
                 return
@@ -186,17 +183,18 @@ class LocalModelManager:
             self._proc = None
             auto = self._launch_settings.get("LOCAL_MODEL_N_GPU_LAYERS") == -1
             if not (starting and auto and self._served_gpu_layers and not self._panic_requested
-                    and gpu_start_failed(code, log_text)):
+                    and gpu_start_failed(log_text)):
                 self._error = exit_words(code, log_text, self._served_gpu_layers, starting=starting)
                 self._status = "error"  # an owner's number, a processor start, a Panic, an end not the GPU's
+                self._gpu_note = self._gpu_note.removesuffix(SKIP_GPU_STEP)  # an ended start needs no next step
                 return
-            self._gpu_failed.add((self._model_path, self._serving_context_length))
-            self._served_gpu_layers, self._gpu_note = 0, processor_note(code, log_text)
+            self._served_gpu_layers, self._gpu_note = 0, PROCESSOR_NOTE
             log.warning("Local model GPU start failed (code %s); starting on the processor: %s", code,
                         log_text.strip()[-300:])
             try:
                 proc = self._spawn(on_processor(self._launch_cmd))
-            except RuntimeError:
+            except RuntimeError:  # its error stands; no processor start follows to skip a GPU attempt for
+                self._gpu_note = self._gpu_note.removesuffix(SKIP_GPU_STEP)
                 return
         self._watch(proc)
 
@@ -207,20 +205,6 @@ class LocalModelManager:
     @property
     def is_running(self) -> bool:
         return self.get_status() == "ready"
-
-    def begin_launch(self) -> bool:
-        """Hold the one launch from before its download (Start and autostart): False while a server runs or loads or
-        another launch holds it, so a second Start never downloads over a ready model. ``end_launch`` releases it."""
-        status = self.get_status()  # an exited server's record first
-        with self._lock:
-            live = self._proc is not None and self._proc.poll() is None
-            if self._launching or live or status in ("loading", "ready"):
-                return False
-            self._launching = True
-            return True
-
-    def end_launch(self) -> None:
-        self._launching = False
 
     def status_dict(self) -> Dict[str, Any]:
         return {
@@ -549,20 +533,13 @@ class LocalModelManager:
                                     if not ((key == "LOCAL_MODEL_SOURCE" and source is None)
                                             or (key == "LOCAL_MODEL_FILENAME" and filename is None))}
             self._applied_settings = {}
-            config = config_file_launch(os.environ)  # a non-empty CONFIG_FILE, not this command line, sets the server
-            port = launch["LOCAL_MODEL_PORT"] if config is None or config["port"] is None else config["port"]
+            self._port = port = launch["LOCAL_MODEL_PORT"]
             n_gpu_layers, chat_format = launch["LOCAL_MODEL_N_GPU_LAYERS"], launch["LOCAL_MODEL_CHAT_FORMAT"]
-            effective_ctx = launch["LOCAL_MODEL_CONTEXT_LENGTH"] if config is None else config["n_ctx"]  # 0: unknown
-            self._port, self._context_length = port, effective_ctx
+            effective_ctx = launch["LOCAL_MODEL_CONTEXT_LENGTH"]
+            self._context_length = effective_ctx
+
             self._serving_context_length = effective_ctx
             self._measurement_route = True
-            self._served_names = served_names(model_path, os.environ, config)
-            if port_answers(port):  # a program on the port would answer for this server (``_wait_for_healthy``)
-                self._status = "error"
-                self._error = (f"Another program already answers on port {port}, so the local model cannot start "
-                               "there. Stop that program or choose another port: Settings → Models → Local model → "
-                               "More → Port.")
-                raise RuntimeError(self._error)
 
             try:
                 probe = None if runtime_checked else _run_runtime_probe()
@@ -580,25 +557,22 @@ class LocalModelManager:
                 raise RuntimeError(self._error)
 
             # The applied settings keep the configured value; the command line carries what this runtime can serve.
-            if config is not None:  # its file's layers: no GPU check, no processor start to offer
-                self._served_gpu_layers, self._gpu_note = None, config["note"]
-            elif n_gpu_layers == -1 and (model_path, effective_ctx) in self._gpu_failed:
-                self._served_gpu_layers, self._gpu_note = 0, processor_note(None, "", remembered=True)
+            if os.environ.get("CONFIG_FILE"):  # the vendor takes the server from that file: nothing to check or retry
+                self._served_gpu_layers = None
             else:
                 self._served_gpu_layers, self._gpu_note = served_gpu_layers(
                     n_gpu_layers, lambda: _run_runtime_probe(GPU_PROBE))
             if self._gpu_note:
-                log.warning("Local model GPU layers: %s", self._gpu_note)
+                log.warning("Local model runs on the processor: %s", self._gpu_note)
             cmd = [
                 sys.executable, "-m", "ouroboros.local_model_server",
                 "--model", model_path,
                 "--port", str(port),
-                "--n_gpu_layers", str(n_gpu_layers if config is not None else self._served_gpu_layers),
+                "--n_gpu_layers", str(n_gpu_layers if self._served_gpu_layers is None else self._served_gpu_layers),
             ]
             if chat_format:
                 cmd.extend(["--chat_format", chat_format])
-            if effective_ctx:  # a config file's unknown window leaves no --n_ctx a worker could confirm
-                cmd.extend(["--n_ctx", str(effective_ctx)])
+            cmd.extend(["--n_ctx", str(effective_ctx)])
 
             proc = self._spawn(cmd)
         self._watch(proc)
@@ -646,24 +620,15 @@ class LocalModelManager:
     def _wait_for_healthy(self, timeout: float = 300.0, proc: Optional[subprocess.Popen] = None) -> None:
         """Poll this launch's server (``proc``; the current one when omitted) until healthy or timed out."""
         proc = self._proc if proc is None else proc
-        start = time.time()
-        while time.time() - start < timeout:
+        start = time.monotonic()  # a computer that sleeps during the load does not spend the limit asleep
+        while time.monotonic() - start < timeout:
             if proc is None or self._proc is not proc:
                 return  # stopped, replaced, or its end already recorded
             if proc.poll() is not None:
-                self._record_process_exit(proc)  # a status read may have recorded it first: one record either way
+                self._record_process_exit(proc)  # a start's end is this wait's to record (``get_status``)
                 return
             try:
                 health = self.health_check()
-            except Exception:
-                health = {}  # not answering yet
-            if health.get("ok") and self._served_names and health.get("model_name") not in self._served_names:
-                self._abandon(proc, f"Another program answers on port {self._port} (it serves "
-                                    f"{str(health.get('model_name'))[:80]!r}), so the local model cannot start there. "
-                                    "Stop that program or choose another port: Settings → Models → Local model → "
-                                    "More → Port.")
-                return
-            try:
                 if health.get("ok"):
                     from ouroboros.config import DATA_DIR
                     from ouroboros.server_process import record_service_binding
@@ -692,19 +657,20 @@ class LocalModelManager:
                 pass
             time.sleep(2.0)
 
-        if proc is not None:  # a stop's offline and a newer start keep their own state
-            self._abandon(proc, f"The local model did not become ready within {timeout:.0f} seconds, so it was "
-                                "stopped. Start it again, or choose a smaller model or window.")
-
-    def _abandon(self, proc: subprocess.Popen, error: str) -> None:
-        """End a launch that cannot become this manager's ready server: its error stands and its process stops."""
+        with self._lock:  # a stop's offline and a newer start keep their own state
+            if proc is None or self._proc is not proc:
+                return
+        self._end(proc)  # it exits (killed after the grace) while it is still the manager's: no Start meanwhile
         with self._lock:
             if self._proc is not proc:
-                return
-            self._proc, self._status, self._error = None, "error", error
-            self._stopping.add(proc)  # out of view, still Panic's to reach until its exit is seen
-        log.error("Local model server stopped: %s", error)
-        self._end(proc)
+                return  # a Stop took it over
+            limit = f"The local model did not become ready within {timeout:.0f} seconds"
+            if proc.poll() is None:  # it outlived the kill: it still holds its memory and port
+                self._status, self._error = "error", f"{limit} and did not stop when it was killed."
+            else:
+                self._proc, self._status = None, "error"
+                self._error = f"{limit}, so it was stopped. Start it again, or choose a smaller model or window."
+        log.error("Local model: %s", self._error)
 
     def panic_stop(self, *, request_only: bool = False) -> list:
         """Signal our captured children before manager locks or cleanup waits; release, never signal, an exited one."""

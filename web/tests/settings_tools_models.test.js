@@ -1328,16 +1328,16 @@ test('the local model says where it computes, and a cleared GPU layers field sta
     assert.equal(words({ layers: 0, note: 'this runtime reports no GPU' }),
         'Ready · context 65536 · on the processor: this runtime reports no GPU');
     assert.equal(words(undefined), 'Ready · context 65536', 'an older core reports no gpu: nothing is claimed');
-    const reason = 'the GPU ran out of memory or failed to load it. To skip the GPU attempt, set Layers on the GPU to 0';
+    const cause = 'the GPU ran out of memory or failed to load it';
+    const reason = `${cause}. To skip the GPU attempt, set Layers on the GPU to 0`;
     assert.equal(words({ layers: 0, note: reason }, 'loading'), `Loading · on the processor: ${reason}`,
         'an Auto start that left the GPU says why while it loads on the processor');
     assert.equal(words({ layers: -1, note: '' }, 'loading'), 'Loading');
     assert.equal(localModelStatusWords({ status: 'error', error: 'Server process exited during startup (code 1)',
-        gpu: { layers: 0, note: reason } }).text, `Error · on the processor: ${reason} · Server process exited during startup (code 1)`,
+        gpu: { layers: 0, note: cause } }).text, `Error · on the processor: ${cause} · Server process exited during startup (code 1)`,
         'a processor start that failed too keeps the first reason beside its own');
-    const config = "the server's CONFIG_FILE sets its GPU layers and window; the window is not confirmed";
-    assert.equal(words({ layers: null, note: config }), `Ready · context 65536 · ${config}`,
-        'a config file sets the layers: nothing is said about the GPU or the processor');
+    assert.equal(words({ layers: null, note: '' }), 'Ready · context 65536',
+        "the server's CONFIG_FILE sets the layers: nothing is said about the GPU or the processor");
     assert.deepEqual(['', ' ', 'many', '-1', '0', '12'].map(launchGpuLayers), [-1, -1, -1, -1, 0, 12]);
     assert.match(rowById('LOCAL_MODEL_N_GPU_LAYERS').meta, /-1 puts every layer there when the runtime finds a GPU; 0 keeps the model on the processor/);
 });
