@@ -155,14 +155,14 @@ def result_changes(calls: List[Any], effects: List[Dict[str, Any]]) -> List[Dict
     """The effects that changed the result, as the finish door reads them (owner 29.11, Q10 = A: a check passed and
     afterwards the work only registered files). A registration whose records all hold the bytes its own command found
     and left unchanged (``captured_as_found``) is no change when a check passed after every other call that could
-    change bytes, so only inert reads (``INERT_READ_TOOLS``: no file published outside this task's store or the
-    runtime's own data, whose files are never found) lie between them: registering is when such bytes become the
-    result, and nothing that could change them ran since the check. Any other call in between, a failed check or
-    another registration included, may have changed what a later one captures, so that one still counts. Disclosed
-    residuals: a writer outside this turn's calls (a process still running from earlier, another task, a person); the
-    registering command's own writes beside its declared outputs, beyond a change in which paths its working
-    directory's repository lists (as for any command, the door counts no command's own writes); a directory replaced by
-    a file that fingerprints the same (an empty directory by an empty file)."""
+    change bytes, so only inert reads (``INERT_READ_TOOLS``: no file published outside this task's store, where a file
+    is never found, or the runtime's own data, which only Cyber Pro admits as an output) lie between them: registering
+    is when such bytes become the result, and nothing that could change them ran since the check. Any other call in
+    between, a failed check or another registration included, may have changed what a later one captures, so that one
+    still counts. Disclosed residuals: a writer outside this turn's calls (a process still running from earlier,
+    another task, a person); the registering command's own writes beside its declared outputs, beyond a change in
+    which paths its working directory's repository lists (as for any command, the door counts no command's own
+    writes); a directory replaced by a file that fingerprints the same (an empty directory by an empty file)."""
     effect_at = {effect["index"]: effect for effect in effects}
     examined, dropped = False, set()
     for index, call in enumerate(calls):

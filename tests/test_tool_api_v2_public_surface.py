@@ -954,7 +954,7 @@ def test_run_command_says_outputs_were_captured_as_found_only_when_every_record_
     """The finish door's fact (owner 29.11, Q10 = A): every record this call registered holds the bytes its command
     found and left unchanged. It holds from a repository whose changed files the command left alone too. A changed
     output beside an unchanged one in either order, a directory (its stat baseline proves no bytes), bytes saved
-    between the fingerprint and the copy, a file already in the task's store (any spelling of its path), and a
+    between the fingerprint and the copy, a file already in the task's store (a case alias of it too), and a
     command after which its repository lists other changed paths each leave the fact out; the registration stands."""
     import subprocess
 
@@ -989,7 +989,7 @@ def test_run_command_says_outputs_were_captured_as_found_only_when_every_record_
         kept.write_text("retained", encoding="utf-8")
         cwd, outputs = "task_drive", [str(kept)]
         alias = data.with_name(data.name.upper()).joinpath(*kept.relative_to(data).parts)  # DATA/... for data/...
-        assert alias != kept and shell_outputs._kept_by_the_host(registry._ctx, alias), "a case alias is the store too"
+        assert str(alias) != str(kept) and shell_outputs._kept_by_the_host(registry._ctx, alias), "a case alias too"
     elif case == "directory":
         outputs = ["folder"]
     elif case == "changed_before_copy":
