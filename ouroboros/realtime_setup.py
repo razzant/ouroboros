@@ -213,11 +213,11 @@ def session_refusal_notice(host):
         model=host.turn.native_model, stage="session_candidate",
         need=measurement["estimated_input_tokens"], measured=True, reserve=measurement["response_reserve_tokens"],
         window=measurement["capacity_total_tokens"], extra=str(refusal.get("detail") or ""), limit=measurement.get("window"),
-        assumed=(f"priced at {measurement['measurement_density']:g} provider tokens per estimated token, the highest "
+        assumed=(f"priced at {refusal.get('assumed_density')} provider tokens per estimated token, the highest "
                  "density measured on this engine, because this route has no usage receipt yet: its estimate is "
                  f"{measurement['raw_input_tokens']:,} tokens (characters / 4), {measurement['raw_input_tokens']:,} at a "
                  "density of 1.0. The engine was not contacted.")
-        if measurement.get("measurement_basis") == "cold_engine_ceiling" else "")
+        if refusal.get("assumed_density") else "")
 
 
 _REFUSED_INPUT = {True: "The call could not start on {engine}: the engine accepted the call's setup, then refused its "
@@ -373,12 +373,12 @@ def measure_session_wire(host, plan, messages, schemas, factory, options, *, _ro
             raise RealtimeSetupError("output_bound", "provider output bound must be positive or unknown")
         raw = max(canonical, estimate_context_prompt_tokens([session.wire]))
         ratio, basis = _session_density(host, plan, raw)
-        cold = getattr(session, 'cold_token_density', None)  # the engine's highest measured density, by getattr
+        cold, assumed = getattr(session, 'cold_token_density', None), None  # the engine's highest measured density
         if (basis == 'cold_estimate' and cold and facts.accepted_input_tokens
                 and math.ceil(raw * cold) > facts.accepted_input_tokens):
             # Before any receipt the route's density is unknown: a start the engine would refuse at its own measured
             # density is priced at it, so the fit steps down or refuses before any socket instead of the engine.
-            ratio, basis = cold, 'cold_engine_ceiling'
+            ratio, assumed = cold, cold
         measured, book = math.ceil(raw * ratio), math.ceil(raw_book * ratio)
         working = max(facts.working_reserve_tokens or plan.output_reserve_tokens, bound or 0)
         request = AttemptRequest(model=host.turn.model, provider=host.turn.route.accounting_provider,
@@ -393,7 +393,7 @@ def measure_session_wire(host, plan, messages, schemas, factory, options, *, _ro
             owner_nano=plan.preferred_mode == 'nano', input_tokens=measured - book,
             raw_input_tokens=raw - raw_book, window_record=window)
             if window.usable is not None else allowance)
-        return item, session, request, window, raw, ratio, basis, measured, book, reserve, reply
+        return item, session, request, window, raw, ratio, basis, assumed, measured, book, reserve, reply
 
     price_reply = (plan.initial_mode == 'nano' and opening_allowance_tokens is None
                    and resolve_window(plan, plan.output_reserve_tokens, root=host.ctx.drive_root,
@@ -420,7 +420,7 @@ def measure_session_wire(host, plan, messages, schemas, factory, options, *, _ro
             result = measure(floor)
     else:
         result = measure(selected.output_allowance_tokens)
-    selected, session, request, window, raw, ratio, basis, measured, book, reserve, _ = result
+    selected, session, request, window, raw, ratio, basis, assumed, measured, book, reserve, _ = result
     wire = canonical_json(session.wire)
     capacity = window.total_equivalent if window.usable is not None else None
     deficit = max(0, measured + reserve - capacity) if capacity is not None else None
@@ -441,7 +441,7 @@ def measure_session_wire(host, plan, messages, schemas, factory, options, *, _ro
         candidate_context_sha256=selected.sha256, candidate_context_size_bytes=len(selected.messages_json.encode()))
     evidence = {"fit": asdict(fit), "route_facts": asdict(facts), "tool_count": len(schemas),
                 "input_sha256": request.candidate_context_sha256, "wire_sha256": request.candidate_raw_sha256,
-                "units": facts.basis}
+                "units": facts.basis, **({"assumed_density": assumed} if assumed else {})}
     return session, request, evidence, window
 
 
