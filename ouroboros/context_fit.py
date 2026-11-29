@@ -354,10 +354,10 @@ class ContextFitPlan:
         provider: str = "",
         reasoning_effort: str = "",
     ) -> int:
-        """Calibrated physical prompt projection after schemas are available: the estimator's one count of this
-        mode's messages and ``tools`` in their longest shape for ``provider`` (at this plan's address when it is its own) and ``reasoning_effort``."""
-        return int(estimate_context_prompt_tokens(self.messages_for(mode), tools, provider=provider, reasoning_effort=reasoning_effort,
-                                                  base_url=self.route_base_url if provider == self.provider else "") * self.projection(mode).calibration_ratio)
+        """Calibrated physical prompt projection after schemas are available: the estimator's one count of this mode's messages
+        and ``tools`` in their longest shape for ``provider`` (unnamed: this plan's own; its own at its address) and ``reasoning_effort``."""
+        return int(estimate_context_prompt_tokens(self.messages_for(mode), tools, provider=provider or self.provider, reasoning_effort=reasoning_effort,
+                                                  base_url=self.route_base_url if provider in ("", self.provider) else "") * self.projection(mode).calibration_ratio)
 
 @dataclass(frozen=True)
 class ContextCore:
@@ -1427,7 +1427,7 @@ def build_context_fit_plan(
                                window_basis=window_basis, bound=bound, window_record=window_record, ratio=ratio,
                                known_window=window_record.usable is not None,
                                walked=(limits, window_record.usable is not None, output_reserve, working_reserve, ratio,
-                                       _custom_ladder(provider, reasoning_effort), base_url))
+                                       _custom_ladder(provider, reasoning_effort), provider, base_url))  # what the copy sent there counts
 
     def project(state, user_content_json, **options):
         provider, base_url = str(state.route.get("provider") or ""), str(state.route.get("base_url") or "")

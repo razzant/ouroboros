@@ -19,7 +19,7 @@ from ouroboros.deadline_utils import physical_dispatch_timeout
 from ouroboros.model_concurrency import limit_physical_send, measurement_slot
 
 from ouroboros.context_budget import LocalContextTooLargeError  # the typed overflow lives with the overflow vocabulary
-from ouroboros.llm_messages import DISPLAY_KEY, split_local_system_prefix
+from ouroboros.llm_messages import DISPLAY_KEY, project_local_system_prefix
 from ouroboros.llm_stream import LATER_OUTPUT_LIMIT_USAGE_KEY
 from ouroboros.llm_attempt import (
     _attempt_request,
@@ -190,7 +190,7 @@ class _LocalLaneMixin:
         ``base_url`` names the endpoint the SDK will actually reach. When given, the
         candidate's serving facts are bound to that endpoint: a count from a manager
         listening elsewhere stays uncertain rather than describing another server."""
-        messages, moved = split_local_system_prefix(self._normalize_system_message_placement(messages))  # before the count
+        messages, moved, notice = project_local_system_prefix(self._normalize_system_message_placement(messages))  # before the count
         clean_messages = self._strip_openrouter_roundtrip_metadata(
             self._copy_messages_with_cache_policy(
                 messages, allow_message_cache_control=False, flatten_tool_content_blocks=True,
@@ -209,14 +209,15 @@ class _LocalLaneMixin:
         else:
             evidence = manager.serving_context_evidence() or {}
         _ctx_len, local_max = local_context_limits(max_tokens, evidence)
-        for msg in clean_messages:
+        for index, msg in enumerate(clean_messages):
             content = msg.get("content")
             if content is None and msg.get("role") == "assistant":
                 msg["content"] = ""
             if isinstance(content, list):
-                msg["content"] = "\n\n".join(
-                    b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"
-                )
+                texts = [b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
+                if notice and index == notice["message"] and len(texts) > 1 and len(texts[0]) == notice["chars"] + 2:
+                    texts[0] = texts[0][:-2]  # the part holding the notice alone: the join below puts its blank line
+                msg["content"] = "\n\n".join(texts)
         clean_tools = None
         if tools:
             clean_tools = [{k: v for k, v in t.items() if k != "cache_control"} for t in tools]
@@ -236,7 +237,7 @@ class _LocalLaneMixin:
         if base_url:
             target["local_dispatch_base_url"] = str(base_url)
         if moved:
-            target["wire_layout"] = {"local_stable_prefix": True, "moved_blocks": moved}
+            target["wire_layout"] = {"local_stable_prefix": True, "moved_blocks": moved, "notice": notice}
         return target, kwargs
 
     def _finalize_local_candidate(self, target: Dict[str, Any], payload: Dict[str, Any],

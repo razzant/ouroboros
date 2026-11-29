@@ -14,7 +14,6 @@ transform copies before touching.
 from __future__ import annotations
 
 import copy
-import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros.anthropic_native_custody import custody_private_key, scrub_native_custody
@@ -117,7 +116,6 @@ HOST_CONTEXT_NOTICE_LOCAL = (
 )
 LOCAL_NOTICE_END = "[END SYSTEM NOTICE]"
 _LOCAL_LEAD, _LOCAL_TRAIL = HOST_CONTEXT_NOTICE_LOCAL.split(LOCAL_NOTICE_END)  # the header around the end line it names
-_NAMED_END = re.compile(r"\[END SYSTEM NOTICE(?: [1-9][0-9]*)?\]")
 SYSTEM_PREFIX_SPLIT_PLACEMENTS = ("before_task", "after_task")
 
 
@@ -138,44 +136,44 @@ def local_notice(body: str, end: str = LOCAL_NOTICE_END) -> str:
     return f"[SYSTEM NOTICE]\n{_LOCAL_LEAD}{end}{_LOCAL_TRAIL}\n\n{body}\n{end}"
 
 
-def local_notice_parts(text: Any) -> Optional[Tuple[int, int, str]]:
-    """``(body_start, body_end, end)`` of the ``local_notice`` that opens ``text``, else None: its header names its
-    end line, and its body stops where that line first follows it (no body or task holds the line it names)."""
-    lead = "[SYSTEM NOTICE]\n" + _LOCAL_LEAD
-    if not isinstance(text, str) or not text.startswith(lead):
+def local_notice_body(text: Any, notice: Any) -> Optional[Tuple[int, int]]:
+    """``(start, stop)`` of the body of the notice ``notice`` describes, the projection's insertion fact
+    (``project_local_system_prefix``), when ``text`` opens with it; else None. The fact fixes the notice's
+    length and end line, so neither is read from text a record or task could quote."""
+    end, chars = (notice.get("end"), notice.get("chars")) if isinstance(notice, dict) else (None, None)
+    if not isinstance(text, str) or not isinstance(end, str) or type(chars) is not int:
         return None
-    named = _NAMED_END.match(text, len(lead))
-    if named is None or not text.startswith(_LOCAL_TRAIL + "\n\n", named.end()):
-        return None
-    end, start = named.group(0), named.end() + len(_LOCAL_TRAIL) + 2
-    stop = text.find("\n" + end, start)
-    return None if stop < 0 else (start, stop, end)
+    head, stop = f"[SYSTEM NOTICE]\n{_LOCAL_LEAD}{end}{_LOCAL_TRAIL}\n\n", chars - len(end) - 1
+    return (len(head), stop) if stop > len(head) and text.startswith(head) and text[stop:chars] == "\n" + end else None
 
 
 def _text_parts(content: Any) -> List[str]:
-    """The text a user turn's content holds: the string, or each text part of a list."""
+    """The text a user turn's content holds: the string, or each part's text and each image's caption (a lane that
+    cannot carry the image may say it in its place)."""
     if isinstance(content, str):
         return [content]
-    return [str(part.get("text")) for part in content or () if isinstance(part, dict) and isinstance(part.get("text"), str)
-            and str(part.get("type") or "") in {"text", "input_text"}] if isinstance(content, list) else []
+    return [part[key] for part in content or () if isinstance(part, dict)
+            for key in ("text", "_caption") if isinstance(part.get(key), str)] if isinstance(content, list) else []
 
 
-def _opened_by_notice(notice: str, content: Any) -> Any:
-    """``content`` after ``notice`` and a blank line, placed as ``_content_with_system_notice_marker`` places its
-    marker: a string stays one string; a list's leading text part takes it, as plain ``text`` (a local lane keeps
-    no ``input_text``), else it leads as a part of its own, so an image keeps its place and every other part its
-    bytes. None for a content shape no user turn has."""
+def _opened_by_notice(notice: str, content: Any) -> Optional[Tuple[Any, str]]:
+    """``(content, part)``: ``content`` after ``notice`` and a blank line, placed as
+    ``_content_with_system_notice_marker`` places its marker, and how it entered (``part``). A string stays one
+    string and a list's leading text part takes it (``"lead"``); else it leads as a part of its own, so an image
+    keeps its place and every other part its bytes (``"own"``). Every ``input_text`` part becomes plain ``text``:
+    a local lane keeps no other kind. None for a content shape no user turn has."""
     lead = notice + "\n\n"
     if content is None or isinstance(content, str):
-        return lead + (content or "")
+        return lead + (content or ""), "lead"
     if not isinstance(content, list):
         return None
-    opened = copy.deepcopy(content)
+    opened = [{**part, "type": "text"} if isinstance(part, dict) and part.get("type") == "input_text"
+              and isinstance(part.get("text"), str) else part for part in copy.deepcopy(content)]
     first = opened[0] if opened else None
-    if isinstance(first, dict) and str(first.get("type") or "") in {"text", "input_text"} and isinstance(first.get("text"), str):
-        opened[0] = {**first, "type": "text", "text": lead + first["text"]}
-        return opened
-    return [{"type": "text", "text": lead}, *opened]
+    if isinstance(first, dict) and first.get("type") == "text" and isinstance(first.get("text"), str):
+        opened[0] = {**first, "text": lead + first["text"]}
+        return opened, "lead"
+    return [{"type": "text", "text": lead}, *opened], "own"
 
 
 def _declared_leading(messages: List[Dict[str, Any]]):
@@ -258,9 +256,16 @@ def split_leading_system_prefix(
 
 
 def split_local_system_prefix(messages: List[Dict[str, Any]], *, end: str = "") -> tuple[List[Dict[str, Any]], int]:
+    """``project_local_system_prefix`` without its insertion fact: ``(messages, moved_blocks)``."""
+    return project_local_system_prefix(messages, end=end)[:2]
+
+
+def project_local_system_prefix(
+    messages: List[Dict[str, Any]], *, end: str = "",
+) -> tuple[List[Dict[str, Any]], int, Optional[Dict[str, Any]]]:
     """Project a declared leading system message for a local server's message-boundary cache.
 
-    Returns ``(messages, moved_blocks)`` for the shape ``split_leading_system_prefix`` takes;
+    Takes the shape ``split_leading_system_prefix`` takes;
     any other shape comes back unchanged with ``0``. llama.cpp and Ollama restore a hybrid
     model's state only from checkpoints they take at message boundaries (llama.cpp: where a user
     message starts), so a room, clock or counter that changes inside the leading system message
@@ -274,10 +279,17 @@ def split_local_system_prefix(messages: List[Dict[str, Any]], *, end: str = "") 
     its own). The end line is one neither the moved text nor that message holds (``local_notice_end``;
     ``end`` replays a sent one). Pure: the canonical messages are never mutated, so a round's copy
     extends the last and a count reads the send.
+
+    Returns ``(messages, moved_blocks, notice)``. ``notice`` is the insertion fact, None when nothing
+    moved: ``{"message": 1, "part", "chars", "end"}``, the projected message the notice opened (or is),
+    how it entered that message's first text (``"lead"`` prefixed to it, ``"own"`` its own leading part,
+    ``"alone"`` a message of its own), the notice's length and its end line. The sender carries it on
+    the call's ``wire_layout`` to every reader of the sent copy, which never infers a notice from text
+    a record or task could quote.
     """
     found = _declared_leading(messages)
     if found is None:
-        return messages, 0
+        return messages, 0, None
     leading, declared, content = found
     kept = [copy.deepcopy(block) for block in content[:declared]]
     tail = [block["text"] for block in content[declared:]]
@@ -289,7 +301,7 @@ def split_local_system_prefix(messages: List[Dict[str, Any]], *, end: str = "") 
         tail[0] = tail[0][chars:].removeprefix("\n\n")  # the blank line that joined them belongs to neither
     moved = [text for text in tail if text.strip()]
     if not moved:
-        return messages, 0
+        return messages, 0, None
     system = {key: copy.deepcopy(value) for key, value in leading.items() if key != STABLE_PREFIX_BLOCKS_KEY}
     system["content"] = kept
     body, rest = "\n\n".join(moved), [copy.deepcopy(m) for m in messages[1:]]
@@ -299,8 +311,10 @@ def split_local_system_prefix(messages: List[Dict[str, Any]], *, end: str = "") 
     if opened is None:
         rest.insert(0, {"role": "user", "content": notice})
     else:
-        rest[0] = {**first, "content": opened}
-    return [system, *rest], len(moved)
+        rest[0] = {**first, "content": opened[0]}
+    placed = {"message": 1, "part": "alone" if opened is None else opened[1], "chars": len(notice),
+              "end": notice.rsplit("\n", 1)[1]}
+    return [system, *rest], len(moved), placed
 
 
 def project_declared_system_prefix(

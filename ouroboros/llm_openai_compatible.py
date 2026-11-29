@@ -21,7 +21,7 @@ from ouroboros.llm_attempt import (
     _applied_payload_cache_ttl, apply_processing_preference, attach_processing_receipt, body_error_facts,
     openai_family_route, supports_message_cache_control,
 )
-from ouroboros.llm_messages import project_declared_system_prefix, split_local_system_prefix
+from ouroboros.llm_messages import project_declared_system_prefix, project_local_system_prefix
 from ouroboros.openai_responses import (
     REPLY_FACT_KEYS, attach_reply_facts, completion_view, responses_payload, responses_route,
 )
@@ -120,13 +120,14 @@ def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]])
     """This route's send copy of a declared leading system message, for its builder and its fit alike.
 
     A local server (``local_server_route``) gets one system message and the notice before the task
-    (``split_local_system_prefix``), stamped on ``target["wire_layout"]`` as the OpenAI-family split is;
-    every other route goes through ``_project_openai_family_system``, unchanged off that family."""
+    (``project_local_system_prefix``), stamped with its insertion fact on ``target["wire_layout"]`` as the
+    OpenAI-family split is; every other route goes through ``_project_openai_family_system``, unchanged off
+    that family."""
     if not local_server_route(target):
         return _project_openai_family_system(target, messages)
-    projected, moved_blocks = split_local_system_prefix(messages)
+    projected, moved_blocks, notice = project_local_system_prefix(messages)
     if moved_blocks:
-        target["wire_layout"] = {"local_stable_prefix": True, "moved_blocks": moved_blocks}
+        target["wire_layout"] = {"local_stable_prefix": True, "moved_blocks": moved_blocks, "notice": notice}
     return projected
 
 

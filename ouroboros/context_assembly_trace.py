@@ -233,7 +233,7 @@ def _text_block(content, index, path):
             yield f'{path}[{index}].text', item['text']
 
 
-def _layout_carriers(candidate, row):
+def _layout_carriers(candidate, row, notice=None):
     """Only route-owned coordinates: a source repeated later in chat is not a witness. Each carrier is
     ``(path, text, start, end, rest)``: ``text[start:end]``, then ``rest`` (``(path, text, start, end)``) when C's
     head and rest were sent apart."""
@@ -251,7 +251,7 @@ def _layout_carriers(candidate, row):
         if messages[0].get('role') in role:
             for path, text in _text_block(messages[0].get('content'), index, f'$.{key}[0].content'):
                 yield path, text, 0, len(text), None
-            yield from _local_carriers(messages, key, row)
+            yield from _local_carriers(messages, key, row, notice)
         if not index or index >= len(messages):
             continue
         current = messages[index]
@@ -274,19 +274,20 @@ def _layout_carriers(candidate, row):
 _HEAD_JOIN = '\n\n'  # what joins C's head to its rest (``section_floor._system_blocks``); a local send keeps neither copy
 
 
-def _local_carriers(messages, key, row):
-    """C in a local server's send (``llm_messages.split_local_system_prefix``): whole inside the notice that opens
-    the first user item, or its head ending the system item's last text (a block, or a lane's fold of them) and its
-    rest inside that notice, up to the end line the notice names (``llm_messages.local_notice_parts``)."""
-    from ouroboros.llm_messages import local_notice_parts
+def _local_carriers(messages, key, row, notice):
+    """C in a local server's send, where its insertion fact ``notice`` (``llm_messages.project_local_system_prefix``)
+    put the notice: whole inside that notice, or its head ending the system item's last text (a block, or a lane's
+    fold of them) and its rest inside that notice. Without the fact no item holds a notice: one in text is quoted."""
+    from ouroboros.llm_messages import local_notice_body
 
-    opened = messages[1] if len(messages) > 1 and isinstance(messages[1], dict) else None
-    if not row['changing'] or opened is None or opened.get('role') != 'user':
+    index = notice.get('message') if isinstance(notice, dict) else None
+    opened = messages[index] if type(index) is int and 0 < index < len(messages) else None
+    if not row['changing'] or not isinstance(opened, dict) or opened.get('role') != 'user':
         return
-    for rest_path, rest in _text_block(opened.get('content'), 0, f'$.{key}[1].content'):
-        if (bounds := local_notice_parts(rest)) is None:
+    for rest_path, rest in _text_block(opened.get('content'), 0, f'$.{key}[{index}].content'):
+        if (bounds := local_notice_body(rest, notice)) is None:
             continue
-        start, end, _line = bounds
+        start, end = bounds
         if end - start == row['carrier_chars']:
             yield rest_path, rest, start, end, None
         head_chars = row['carrier_chars'] - len(_HEAD_JOIN) - (end - start)
@@ -297,14 +298,15 @@ def _local_carriers(messages, key, row):
                 yield path, text, len(text) - head_chars, len(text), (rest_path, rest, start, end)
 
 
-def verified_layout(candidate, witnesses):
-    """Report every selected logical block, including an ambiguous/changed layout."""
+def verified_layout(candidate, witnesses, *, notice=None):
+    """Report every selected logical block, including an ambiguous/changed layout. ``notice``: the send's local
+    insertion fact (``llm_messages.project_local_system_prefix``), the one witness of a notice the host put in."""
     blocks, bound_paths, measured = [], set(), {}
     for row in witnesses:
         if row.get('source_kind') != 'system_block':
             continue
         matches = set()
-        for path, text, start, end, rest in _layout_carriers(candidate, row):
+        for path, text, start, end, rest in _layout_carriers(candidate, row, notice):
             tail = '' if rest is None else _HEAD_JOIN + rest[1][rest[2]:rest[3]]
             if end - start + len(tail) != row['carrier_chars']:
                 continue
@@ -569,25 +571,27 @@ def _carry(row):
     return (role, *parts)
 
 
-def _after_local_notice(row):
-    """A first user item a local server's notice opened (``llm_messages.local_notice_parts``), as the task's own
-    content after the notice's end line and blank line: the row a producer noted. None for any other item."""
-    from ouroboros.llm_messages import local_notice_parts
+def _after_local_notice(row, notice):
+    """The user item the host opened with a local notice (``notice``, its insertion fact), as the task's own content
+    after the notice and its blank line: the row a producer noted. The fact says how the notice entered: leading the
+    first text part, which keeps the rest of its text, even none (``"lead"``), or as a part of its own, dropped
+    (``"own"``; a lane that folded or split the item leaves no such row). None for a notice of its own."""
+    from ouroboros.llm_messages import local_notice_body
 
-    content = row.get('content')
+    content, part = row.get('content'), notice.get('part')
     first = content[0] if isinstance(content, list) and content and isinstance(content[0], dict) else None
-    text = content if isinstance(content, str) else first.get('text') if first is not None else None
-    if row.get('role') != 'user' or (bounds := local_notice_parts(text)) is None:
+    text = content if isinstance(content, str) else first.get('text') if first and first.get('type') == 'text' else None
+    if row.get('role') != 'user' or part not in {'lead', 'own'} or local_notice_body(text, notice) is None:
         return None
-    after = text[bounds[1] + 1 + len(bounds[2]):]
-    if not after.startswith('\n\n'):
-        return None  # a notice of its own: no task shares it
+    after = text[notice['chars']:]
+    if not after.startswith('\n\n') or isinstance(content, str) and part != 'lead':
+        return None
     if isinstance(content, str):
         return {**row, 'content': after[2:]}
-    return {**row, 'content': [*([{**first, 'text': after[2:]}] if after[2:] else []), *content[1:]]}
+    return {**row, 'content': [*([{**first, 'text': after[2:]}] if part == 'lead' else []), *content[1:]]}
 
 
-def _indexed_contributions(candidate):
+def _indexed_contributions(candidate, notice=None):
     from collections import defaultdict
 
     field = 'messages' if 'messages' in candidate else 'input'
@@ -601,7 +605,8 @@ def _indexed_contributions(candidate):
             continue
         if key := _carry(row):
             index[key].append(f'$.{field}[{i}]')
-        if i == 1 and (opened := _after_local_notice(row)) is not None and (key := _carry(opened)):
+        if (isinstance(notice, dict) and i == notice.get('message')
+                and (opened := _after_local_notice(row, notice)) is not None and (key := _carry(opened))):
             index[key].append(f'$.{field}[{i}]')  # the task's own part, after a local server's notice
         content = row.get('content')
         if isinstance(content, list):
@@ -658,12 +663,13 @@ def _schema_occurrences(tools):
     return rows
 
 
-def verified_contributions(candidate, captured):
-    """A logical producer observation and a verified prepared location are independent."""
+def verified_contributions(candidate, captured, *, notice=None):
+    """A logical producer observation and a verified prepared location are independent. ``notice``: as
+    ``verified_layout`` takes it; only the item it names has the task's own part after a host notice."""
     from collections import Counter
 
     rows, tools, total, notes, origins, image_forms = captured
-    physical, inspected, omitted = _indexed_contributions(candidate)
+    physical, inspected, omitted = _indexed_contributions(candidate, notice)
     keys = [_carry(row) if isinstance(row, dict) else None for row in rows]
     counts = Counter(key for key in keys if key is not None)
     entries = []

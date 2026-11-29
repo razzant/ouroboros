@@ -77,7 +77,7 @@ def owner_row_standing(row) -> str:
     return "context" if carrier in _BACKGROUND_CARRIERS or carrier.startswith("went to ") else "tree"
 
 
-def helper_owner_rows_in_system(ctx, messages, system=None) -> dict[str, str]:
+def helper_owner_rows_in_system(ctx, messages, system=None, notice=None) -> dict[str, str]:
     """Exact row identities in the helper's rendered owner-word fragment, at its system slot.
 
     The memory renderer puts these words first in the room; the system composer
@@ -85,7 +85,8 @@ def helper_owner_rows_in_system(ctx, messages, system=None) -> dict[str, str]:
     holds that system text in the layout its own lane produced: the leading system
     row's blocks, the one string a string-system lane folded them into, a native
     request's top-level ``system`` blocks, the OpenAI-family split of that row, or a
-    local server's one system row with its notice.
+    local server's one system row with its notice, where the send's insertion fact
+    ``notice`` (``llm_messages.project_local_system_prefix``, kept on its manifest) put it.
     Only the composed text at that layout's own position attests the placement; a
     printout of a stamp does not, and any other layout attests nothing.
     """
@@ -143,24 +144,26 @@ def helper_owner_rows_in_system(ctx, messages, system=None) -> dict[str, str]:
                    for index, row in enumerate(rows[:lead + 1]))
 
     def local_matches(composed, rows):
-        """Whether the sealed rows open with a local server's projection of the composed message
-        (``llm_messages.split_local_system_prefix``): its one system row, as blocks or one lane's fold
-        of them, then the user row its notice opens, with the same notice, under the end line it names,
-        before the task's own words, or that notice alone where no user row followed the system one."""
-        from ouroboros.llm_messages import local_notice_parts, split_local_system_prefix
+        """Whether the sealed rows open with the local projection of the composed message its insertion
+        fact ``notice`` names (``llm_messages.project_local_system_prefix``): its one system row, as blocks
+        or one lane's fold of them, then the user row the fact names, opened by the same notice under the
+        same end line, whose first end line closes the body the composed message restores, before the
+        task's own words or alone as the fact says. Without the fact, ordinary delivery stays."""
+        from ouroboros.llm_messages import local_notice_body, project_local_system_prefix
 
-        if len(rows) < 2 or not all(isinstance(row, dict) for row in rows[:2]):
+        if (notice or {}).get("message") != 1 or len(rows) < 2 or not all(isinstance(row, dict) for row in rows[:2]):
             return False
         system, opened = rows[:2]
         texts = block_texts(opened.get("content"))
-        bounds = local_notice_parts(texts[0]) if texts else None
-        sent, moved = split_local_system_prefix([composed], end=bounds[2]) if bounds else ([], 0)
-        if not moved:
+        bounds = local_notice_body(texts[0], notice) if texts else None
+        sent, moved, placed = project_local_system_prefix([composed], end=notice["end"]) if bounds else ([], 0, None)
+        if not moved or placed["chars"] != notice["chars"] or not texts[0].startswith(sent[1]["content"]):
             return False
-        content, kept, notice = system.get("content"), sent[0]["content"], sent[1]["content"]
-        placed = folded_matches(content, kept) if isinstance(content, str) else block_texts(content) == block_texts(kept)
-        return (placed and system.get("role") == "system" and opened.get("role") == "user"
-                and (texts[0] == notice or texts[0].startswith(notice + "\n\n")))
+        content, kept, after = system.get("content"), sent[0]["content"], texts[0][notice["chars"]:]
+        same = folded_matches(content, kept) if isinstance(content, str) else block_texts(content) == block_texts(kept)
+        return (same and system.get("role") == "system" and opened.get("role") == "user"
+                and texts[0].find("\n" + notice["end"], bounds[0] - 1) == bounds[1]  # a reader's end is the host's
+                and (after == "" if notice.get("part") == "alone" else after.startswith("\n\n")))
 
     plan = getattr(ctx, "context_fit_plan", None)
     core = getattr(plan, "core", None)
@@ -248,7 +251,8 @@ def _historical_anchor(ctx, observation, roots, task_id, *, birth=False):
                     # A native lane keeps the system text outside the message list; the recorded source holds it.
                     native_system = sealed.get("system")
                     owner_rows = helper_owner_rows_in_system(
-                        ctx, physical, native_system if isinstance(native_system, list) else None)
+                        ctx, physical, native_system if isinstance(native_system, list) else None,
+                        manifest.get("local_notice"))
                 break
             except EvidenceUnavailable as exc:
                 unlocated = exc
