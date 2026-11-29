@@ -908,6 +908,33 @@ def test_accounts_catalog_failure_is_visible_and_retry_keeps_the_draft(subscript
     assert not any(path == '/api/onboarding/complete' for path, _ in ui['posts'])
 
 
+def test_models_step_read_again_on_a_core_that_lists_all_models_together_asks_the_drafts_list_again(subscription_ui):
+    """A core that lists all models together answers no scoped read: setup's sources and a key's list are views of the
+    draft's one list. After that list failed, the owner types a model on a key's role; once the core answers, the role's
+    own Read again (Models step, owner decision of 27.11.2026) asks the draft's list once through setup's discovery,
+    never the Settings reader, and the typed model stays."""
+    ui, page = subscription_ui, subscription_ui['page']
+    ui['bootstrap']['contract']['scopedModelCatalogs'] = False
+    page.goto(ui['url'] + '/onboarding')
+    page.locator('[data-collapse="api-access"] > summary').click()
+    page.locator('#openai-key').fill('fixture-api-credential')
+    ui['backend'].update(catalog_status=500, catalog_response={'error': 'Fixture list timed out.'})
+    page.locator('#next-btn').click()
+    main = page.locator('[data-model-role="main"]')
+    main.locator('[data-model-role-source]').select_option(label='OpenAI', force=True)
+    main.locator('[data-model-role-model]').fill('owner-typed-model')
+    retry = main.locator('[data-model-role-retry]')
+    retry.wait_for(state='visible')
+    ui['backend'].pop('catalog_status'), ui['backend'].pop('catalog_response')
+    before = len(ui['reads'])
+    retry.click()
+    retry.wait_for(state='hidden')
+    asked = [urlparse(url) for url in ui['reads'][before:]]
+    assert [url.path for url in asked].count('/api/onboarding/model-catalog') == 1, ui['reads'][before:]
+    assert not [url for url in asked if url.path == '/api/model-catalog' and not url.query], 'never the Settings reader'
+    assert main.locator('[data-model-role-model]').input_value() == 'owner-typed-model'
+
+
 @pytest.mark.parametrize('fresh_install', [False, True])
 def test_declared_source_with_failed_inventory_preserves_stored_or_owner_authored_defaults(subscription_ui, fresh_install):
     ui, page = subscription_ui, subscription_ui['page']

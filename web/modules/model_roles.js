@@ -605,19 +605,23 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             const status = node.querySelector('[data-model-role-status]');
             const rowCatalog = catalogs.get(catalogKey(row));
             const read = rowCatalog || catalog;  // the read the line speaks of: the row's own, else the general one
-            // A subscription row, and any role alone on its page, says that read in full; an API row among the others
-            // keeps to the compact form. An API row whose own catalog (OpenRouter's) states a price says it.
+            // A subscription row, and any role alone on its page, says that read in full; an API row among the others keeps
+            // to the compact form, as does one a core that lists all models together has not read (its line says why once).
+            // An API row whose own catalog (OpenRouter's) states a price says it.
             const whole = Boolean(sources?.errors?.some(error => error.code === 'scoped_catalog_unsupported'));
             const sourcesFailed = !whole && ['failed', 'transport'].includes(sources?.read_state);
             const sourceIssue = whole ? 'This core lists all models together. ' : sourcesFailed ? 'Subscription sources could not be read. ' : '';
-            const note = catalogReadNote(read, { compact: !only && !sourceId(row), retryHere: true });
+            const note = catalogReadNote(read, { compact: !sourceId(row) && (!only || whole), retryHere: true });
             const local = row.local || localSlot(row.slot.slot) || usesLocalSuffix(row.slot.slot, responseModel(row));
-            // What the line says could not be read is what its Read again reads again, each by the reader it came from: a
-            // core that lists all models together reads that list, then the scopes it answers; a host its own reads.
-            const failed = !local && !keyNote(row) && catalogReadRetryable(read), general = failed && !rowCatalog;
-            row.reads = whole ? [() => refreshModelCatalog().then(() => refreshCatalogs())] : [failed && rowCatalog && (() => refreshRow(row, { force: true })),
-                readHostCatalog ? (sourcesFailed || general) && (() => readHostCatalog({ sources: sourcesFailed, catalog: general }))
-                    : sourcesFailed && (() => catalogs.read('view=sources', { force: true }))].filter(Boolean);
+            // What the line says could not be read is what its Read again reads again, by the reader it came from. On a core
+            // that lists all models together the sources and a key's list are views of its one general read (settings_catalog.js
+            // fetchScope): that read again, which reads every scope after it; a subscription's own list is a read of its own.
+            const failed = !local && !keyNote(row) && catalogReadRetryable(read), legacy = whole || !(supportsScopes?.(settings) ?? true);
+            const general = whole || (legacy && sourcesFailed) || (failed && (!rowCatalog || (legacy && !sourceId(row))));
+            const ownSources = sourcesFailed && !legacy;
+            row.reads = [failed && rowCatalog && !(legacy && general) && (() => refreshRow(row, { force: true })),
+                readHostCatalog ? (ownSources || general) && (() => readHostCatalog({ sources: ownSources, catalog: general }))
+                    : ownSources ? () => catalogs.read('view=sources', { force: true }) : legacy && general && (() => refreshModelCatalog().then(() => refreshCatalogs()))].filter(Boolean);
             node.querySelector('[data-model-role-retry]').hidden = !row.reads.length;
             const choosing = !local && Boolean(choiceNote(row)) && keyNote(row) === choiceNote(row);
             status.classList.toggle('ui-status', choosing);
