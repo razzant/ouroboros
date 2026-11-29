@@ -265,6 +265,43 @@ def test_a_wide_room_reads_in_one_column_and_a_narrow_one_keeps_its_inset(reques
     assert settle_room(page)["pad"] == ["104px", "102px"]
 
 
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_a_project_room_reads_in_its_own_column_and_its_search_keeps_to_it(request, monkeypatch, engine):
+    """A Project dragged wider than the column gathers its bar, rows, composer and search into its own column; on a
+    phone its search spans its bar, the Project's inset (wider than Main's, for its focus corners)."""
+    monkeypatch.setenv("OUROBOROS_UI_BROWSER_ENGINE", engine)
+    ui = request.getfixturevalue("subscription_ui")
+    page = ui["page"]
+    page.set_viewport_size({"width": 1800, "height": 900})
+    page.route("**/api/chat/history*", lambda route: route.fulfill(content_type="application/json", body=json.dumps(
+        {"profile_scope": setup_browser.PREVIEW_SCOPE, "messages": COLUMN_ROWS, "progress": []})))
+    page.route("**/api/projects?id=*", lambda route: answer_projects(
+        route, [{"id": "column", "name": "A project", "chat_id": 101, "lifecycle": "active"}]))
+    open_app(ui)
+    page.evaluate("document.documentElement.style.setProperty('--project-panel-width', '1200px')")
+    page.evaluate("window.dispatchEvent(new CustomEvent('ouro:open-project', {detail: {project: {id: 'column', name: 'A project'}}}))")
+    page.wait_for_function("""() => { const p = document.getElementById('project-panel'), t = getComputedStyle(p).transform;
+        return p.classList.contains('open') && !p.hidden && (t === 'none' || t === 'matrix(1, 0, 0, 1, 0, 0)'); }""")
+    page.wait_for_selector("#project-panel .chat-messages .chat-bubble.assistant")
+    wide = settle_room(page, True)
+    assert wide["right"] - wide["left"] > 1100, ("a Project wider than the column", wide)
+    assert_one_column(wide, None)
+    page.keyboard.press("ControlOrMeta+f")
+    page.wait_for_selector("#project-panel .chat-find:not([hidden])")
+    sheet = settle_room(page, True)["sheet"]
+    assert abs(sheet[1] - wide["field"][1]) <= 1 and sheet[0] >= wide["field"][0] - 1, ("the sheet ends at the column", sheet, wide)
+    page.keyboard.press("Escape")
+    # On a phone the Project covers Main at its own inset: 16px plus the scrollbar its feed draws; its search spans its bar.
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.wait_for_function("document.documentElement.dataset.layout === 'stack'")
+    phone = settle_room(page, True)
+    assert_one_column(phone, 16 + phone["lane"])
+    page.keyboard.press("ControlOrMeta+f")
+    page.wait_for_selector("#project-panel .chat-find:not([hidden])")
+    sheet = settle_room(page, True)["sheet"]
+    assert abs(sheet[0] - phone["field"][0]) <= 1 and abs(sheet[1] - phone["field"][1]) <= 1, ("the bar's width", sheet, phone)
+
+
 def test_scroll_fade_tracks_edges_late_content_and_stops_after_disposal(subscription_ui):
     page = open_app(subscription_ui)
     # A flat, high-contrast strip makes the mask's painted alpha measurable. This uses the shipped CSS and binder,

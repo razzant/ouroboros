@@ -1934,9 +1934,9 @@ html[data-layout="docked"] .app-page-lead .files-crumb-sep { flex: none; font-si
     pointer-events: auto;
 }
 
-/* Search in a chat (DESIGN "Search in a chat", chat_search.js): one sheet floating under the room's bar, ending where
-   its contents end (the room's inset, the column's edge in a wide room), over moving content, so it wears the menus'
-   material (--popup-float, the float shadow). Its corner is
+/* Search in a chat (DESIGN "Search in a chat", chat_search.js): one sheet floating under the room's bar at its right
+   end, the column's edge in a wide room (in RTL too, clear of the notices at the inline end; the bar's width on a
+   phone), over moving content, so it wears the menus' material (--popup-float, the float shadow). Its corner is
    the composer field's: the sheet radius, half the height of the field alone in it, so the field alone is a capsule
    and a sheet grown by matches or a note is a card with the same corner, never an oval; the field inside is concentric
    (the sheet radius less the sheet's inset). Its field row is built as Find a project's is (the words' row has no
@@ -1947,13 +1947,13 @@ html[data-layout="docked"] .app-page-lead .files-crumb-sep { flex: none; font-si
 .chat-find {
     position: absolute;
     top: calc(var(--chat-header-bar, 56px) + var(--space-1));
-    inset-inline-end: var(--room-gutter);
+    right: var(--room-gutter, var(--page-header-padding-x));
     z-index: var(--z-page-header);
     box-sizing: border-box;
     display: flex;
     flex-direction: column;
     gap: var(--space-1);
-    width: min(440px, calc(100% - 2 * var(--room-gutter)));
+    width: min(440px, calc(100% - 2 * var(--room-gutter, var(--page-header-padding-x))));
     padding: var(--space-1);
     border-radius: var(--radius-sheet);
     background: var(--popup-float);
@@ -1964,8 +1964,8 @@ html[data-layout="docked"] .app-page-lead .files-crumb-sep { flex: none; font-si
 }
 .chat-find[hidden] { display: none; }
 html[data-layout="stack"] .chat-find {
-    left: var(--space-3);
-    right: var(--space-3);
+    left: var(--room-gutter, var(--space-3));
+    right: var(--room-gutter, var(--space-3));
     width: auto;
 }
 .chat-find-bar {

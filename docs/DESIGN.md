@@ -2255,7 +2255,7 @@ Room closure, Escape, Back and Panic close the sheet (`message_share.js`).
 
 Cmd+F on a Mac (Ctrl+F stays the field's), Ctrl+F elsewhere, searches the saved messages of the room in front: Main, or
 the Project over it; elsewhere, and in a dialog or menu, the key stays the page's. A finger opens it from "+" → Search
-this chat. One sheet floats under the room's bar, its trailing edge the bar's (the column's in a wide room; the bar's
+this chat. One sheet floats under the room's bar at its trailing edge, the column's edge in a wide room (the bar's
 width on a phone), in the menus' material: the field with its count, ↑ newer, ↓ older and ×, then the matches newest
 first, each its author, time and a
 snippet with the words in the crimson word. Its corner is the composer field's sheet radius: half its height around the
