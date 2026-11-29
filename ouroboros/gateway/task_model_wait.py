@@ -240,14 +240,18 @@ def _decide(root: Any, body: dict, request: Any = None) -> JSONResponse:
                 raise WaitDecisionRefused(MANAGED_BY_DEPLOYMENT, previous, 403,  # Retry and auto-continue stay
                                           "Your organization sets this model; its administrator changes it. Retry or keep waiting.")
             if action.get("persist_role"):
-                from ouroboros.gateway.owner_settings import _owner_read_settings_raw
+                from ouroboros.gateway.owner_authorship import in_force
+                from ouroboros.gateway.owner_settings import _owner_read_settings_raw, _settings_document_present
                 from ouroboros.model_slots import apply_model_role_override
 
                 if previous["role"] in ("main", "reviewer:main"):
                     main_role = previous["role"]
-                else:
+                else:  # judged on the settings in force as the save below reads them: the document as saved
+                    _owner_read_settings_raw(raw_out=(raw := {}))
+                    present = _settings_document_present()
                     try:
-                        apply_model_role_override(_owner_read_settings_raw(), role=previous["role"], model=action["model"],
+                        apply_model_role_override(in_force(raw if present else None, present=present),
+                            role=previous["role"], model=action["model"],
                             credential_profile_id=action["credential_profile_id"], use_local=action["use_local"])
                     except ValueError as error:  # its words on the card: why this role cannot keep the choice
                         raise WaitDecisionRefused("invalid_role_update", previous, 400, str(error)) from error
@@ -292,7 +296,8 @@ def _decide(root: Any, body: dict, request: Any = None) -> JSONResponse:
 
             with settings_document_mutation():
                 record_settings_change(request, _owner_update_settings(change, boundary=boundary, commit_if_current=commit_wait,
-                    authored_keys=model_role_setting_keys(main_role), allow_safety_lowering=True))
+                    authored_keys=model_role_setting_keys(main_role),
+                    allow_safety_lowering=True))
         claimed = True
         applied = row.get("applied_request_id") == action["request_id"]
         if not applied:
@@ -328,10 +333,10 @@ def _decide(root: Any, body: dict, request: Any = None) -> JSONResponse:
                         transformation_completed = True
                         return value
 
-                    with settings_document_mutation():  # a chosen model is authored, the shown default included
+                    with settings_document_mutation():  # a chosen model and locality are authored, the shown default included
                         record_settings_change(request, _owner_update_settings(  # the writer's receipt, as Settings
-                            transform, boundary=boundary, authored_keys=model_role_setting_keys(row["role"]),
-                            allow_safety_lowering=True))
+                            transform, boundary=boundary, allow_safety_lowering=True,
+                            authored_keys=model_role_setting_keys(row["role"])))
                     if transformation_completed:
                         row = mutate(wait_id,
                                      lambda previous: {**previous, "saved_request_id": action["request_id"]})

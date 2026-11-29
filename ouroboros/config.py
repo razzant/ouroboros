@@ -369,6 +369,15 @@ def get_task_review_mode() -> str:
     return raw if raw in {"off", "auto", "required"} else default_val
 
 
+FLAG_SETTING_KEYS = ("OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS", "OUROBOROS_TRUST_NATIVE_SEEDED_SKILLS",
+                     "OUROBOROS_STARTER_SKILLS_TURN_ON")  # read by ``_settings_flag_enabled``
+
+
+def flag_value(raw: Any) -> bool:
+    """A flag's spelling read as on: a stored JSON ``false``, ``0`` or blank is off."""
+    return str(raw or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _settings_flag_enabled(key: str) -> bool:
     """Disk-then-env-then-default boolean: an explicitly STORED value wins, so a UI toggle
     applies without a restart, while env still seeds a key the file never mentions."""
@@ -383,7 +392,7 @@ def _settings_flag_enabled(key: str) -> bool:
         raw = None
     if raw is None:
         raw = os.environ.get(key, SETTINGS_DEFAULTS[key])
-    return str(raw or "").strip().lower() in {"1", "true", "yes", "on"}
+    return flag_value(raw)
 
 
 def get_auto_grant_enabled() -> bool:
@@ -499,7 +508,7 @@ def prepare_settings_for_persist(settings: dict, *, authored_keys: Sequence[str]
     prepared = strip_masked_secrets(prepared, known_setting_keys=SETTINGS_DEFAULTS)
     if judge is not None:  # it refuses before the effects below: rooms' cognition, the upgrades a locked read saves
         judge(prepared)
-    composer_cognition.preserve_project_cognition(prepared, SETTINGS_PATH)
+    composer_cognition.preserve_project_cognition(prepared, SETTINGS_PATH, saved=stored or {})
     return prepared
 
 
