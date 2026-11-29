@@ -133,7 +133,10 @@ export function tunePermissionRows(rows, settings, row = (id) => rows.find((each
     const supervisor = row('permissions:supervisor');
     const second = row('permissions:second-check');
     supervisor.meta = settings ? facts.supervisor : '';
-    second.meta = settings ? `${facts.secondCheck}${facts.unmeasured ? ' · not measured yet: no replay of real checks exists' : ''}` : '';
+    // The state in one phrase; what makes an agent ready and what no replay measured wait behind its More, which a
+    // read changes only with the deployment (and so with the row's control): the page is not drawn again for it.
+    second.meta = settings ? facts.secondCheck : '';
+    second.more = facts.secondCheckMore;
     // An organization's Supervisor is said, never offered for change: its two rows lead nowhere.
     for (const each of [supervisor, second]) each.control = facts.fixed ? { kind: 'custom' } : structuredClone(rowById(each.id).control);
     // A stored cap the strip does not offer (a 4 migrated from the retired acceptance-pass setting, or written through

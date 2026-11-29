@@ -293,6 +293,23 @@ test('Permissions and checks: three questions and what it is trusted with, doors
     assert.deepEqual(kept.server.writes('/api/settings'), [{ [CAP]: '5' }, { [CAP]: '4' }]);
 });
 
+test('Second check says its state in one phrase; what makes an agent ready and what no replay measured wait in the More under its door', async (t) => {
+    const page = await open(t, 'permissions', { values: { OUROBOROS_SUBAGENTS: { enabled: true, items: [] } } });
+    const door = page.row('permissions:second-check');
+    assert.equal(page.meta('permissions:second-check'), 'Off. No agent is ready to re-check flagged actions.');
+    // A door row is one press, so its More is the element right after it, never inside the button.
+    const more = door.nextElementSibling;
+    assert.deepEqual([more?.tagName?.toLowerCase(), more?.classList?.contains('settings-row-more'), door.querySelector('details')],
+        ['details', true, null]);
+    assert.equal(more.querySelector('summary').textContent, 'More');
+    assert.equal(more.querySelector('.settings-row-copy').textContent, 'An agent is ready to re-check when it is enabled and runs '
+        + 'an API model with Packet delivery. Not measured yet: no replay of real checks exists.');
+    await page.press(door);
+    assert.equal(page.opened.at(-1), 'agents', 'the row still opens Agents, where an agent is made ready and marked');
+    // A door without a More draws none after it.
+    assert.equal(page.row('permissions:supervisor').nextElementSibling, door);
+});
+
 const settingsPageSource = () => fs.readFileSync(new URL('../modules/settings_ui.js', import.meta.url), 'utf8')
     + fs.readFileSync(new URL('../modules/settings_safety.js', import.meta.url), 'utf8');
 
@@ -405,7 +422,7 @@ test('Notifications keeps the notifier\'s own switches, as switches that act at 
     }
     // The first row's line is the notifier's sentence about this system; the test row's is its attention line.
     assert.ok(page.row('notify:enabled').querySelector('[data-setting-meta]').hasAttribute('data-notify-status'));
-    assert.match(page.meta('notify:enabled'), /Notifications are off|This device blocks storage/);
+    assert.match(page.meta('notify:enabled'), /^Off\. Turn it on to get alerts on this device\.$|This device blocks storage/);
     assert.ok(page.row('notify:test').querySelector('[data-setting-meta]').hasAttribute('data-notify-attention-status'));
     // Off, the test row has no attention line and its row says so (settings.css: one line); turned on, the notifier writes
     // the line through the rows' one writer, and the row has words again (in WebKit a `:has()` kept the line hidden).
