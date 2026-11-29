@@ -365,10 +365,14 @@ def test_the_council_and_the_result_review_read_the_objective_with_its_author(ha
 
 def test_the_result_review_reads_the_marks_in_force_with_author_and_date_and_names_one_the_work_set_itself(harness):
     """The result subject carries the marks in force at the ask beside the words (the work's room — Main for a
-    tree outside every Project — and the global ones), each with its author and date; a mark the work under
-    review set itself says so; a released mark or another room's is none; no mark, no line; an unreadable store
-    is one host line and the rest of what was asked stands."""
+    tree outside every Project — and the global ones), each with its author, the day it was marked and its target
+    (a chat row's address carries the row's own time); a mark the work under review set itself says so; the room's
+    host late reviews are no readings but stay in the ask, apart, as the room view's advice with their source
+    reader; a released mark or another room's is none; no mark, no line; an unreadable store is one host line and
+    the rest of what was asked stands."""
+    from ouroboros.artifacts import store_actor_source_bytes
     from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.late_review_marks import publish_late_review
     from ouroboros.tools.review_result import _ask
 
     ctx = _plan_ctx(harness, "root", task_id="task-3")
@@ -382,12 +386,29 @@ def test_the_result_review_reads_the_marks_in_force_with_author_and_date_and_nam
     theirs = store.mark({"kind": "task", "task_id": "x"}, "For everyone\n## and every room", other, room_id="1", scope="global")
     elsewhere = store.mark({"kind": "task", "task_id": "y"}, "Another room's reading", other, room_id="555")
     assert mine.ok and theirs.ok and elsewhere.ok
+    row = {"kind": "chat_row", "chat_id": 1, "ts": "2026-08-14T09:30:00+00:00", "row_sha256": "ab" * 32, "hint": {}}
+    august = store.mark(row, "His August rule, pinned later", other, room_id="1", scope="global")
+    ref = store_actor_source_bytes(harness.drive, "done-1", category="context_checkpoints", source_id="late-done-1",
+                                   data=b'{"review": "the second seat"}', extension="json")
+    late = publish_late_review(harness.drive, {
+        "surface": "task_acceptance", "task_id": "done-1", "publication_id": "acceptance-late:done-1", "room_id": "1",
+        "settled_at": "2026-10-14T05:00:00+00:00", "subject": {"reviewed_revision": "delivered"}, "source_ref": ref,
+        "lines": ["On the delivered version of this answer, reviewers later rejected it.", "- model/x: rejected it"]})
+    assert august.ok and late.status == "saved", late
     asked = _ask(ctx)
-    readings = asked[asked.index("Readings: the marks in force at this ask"):]
+    readings = asked[asked.index("Readings: the marks in force at this ask"):asked.index("Late review feedback (host)")]
     date = str(mine.record["ts"])[:10]
-    assert (f"- [mark {mine.record['id']} by root, task task-3, {date}; room; set by the work under review] "
-            "Hold the deck to five slides") in readings
-    assert f"- [mark {theirs.record['id']} by child, task t9, {date}; global] For everyone\n  ## and every room" in readings  # indented: never a heading of the ask
+    assert (f"- [mark {mine.record['id']} by root, task task-3, marked {date}; room; set by the work under review; "
+            "target task task-3] Hold the deck to five slides") in readings
+    assert (f"- [mark {theirs.record['id']} by child, task t9, marked {date}; global; target task x] For everyone\n"
+            "  ## and every room") in readings  # indented: never a heading of the ask
+    assert (f"- [mark {august.record['id']} by child, task t9, marked {date}; global; target "
+            f"row:1@2026-08-14T09:30:00+00:00#{'ab' * 6}] His August rule, pinned later") in readings  # placed today, said in August
+    advice = asked[asked.index("Late review feedback (host)"):]
+    assert "Late review feedback (host) of this work's room: Reviewer feedback that settled after its work ended" in advice
+    assert "It is advice, not a decision or a veto" in advice and late.mark_id not in readings
+    assert f"- [mark {late.mark_id} by host, kept since " in advice and "model/x: rejected it" in advice
+    assert "full source (sha256 " in advice and "memory_read(source_ref=" in advice  # kept, never dropped: its reader
     assert "Another room's reading" not in asked and asked.index("## My human's words") < asked.index("Readings:")
     assert store.release_mark(mine.record["id"], own, "done").ok
     assert "Hold the deck" not in _ask(ctx) and "For everyone" in _ask(ctx)

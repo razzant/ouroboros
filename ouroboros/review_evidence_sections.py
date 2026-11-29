@@ -1,5 +1,6 @@
 """Shared evidence sections: the task contract and its effective claims, the
-host-attested verification receipts, and the owner's verbatim corpus.
+host-attested verification receipts, the owner's verbatim corpus and the marks
+in force at a result ask (the readings, and the room's late reviews kept apart).
 
 Each section carries its sources' own text and discloses omissions. Readers: result
 review (``tools.review_result``), delivery criteria (``loop_delivery``), owner
@@ -224,24 +225,64 @@ def _accept_receipt_exhibits(receipts: list) -> list:
 
 
 def marks_in_force(ctx: Any, task_id: str) -> List[Dict[str, Any]]:
-    """The marks in force at a result ask, as a reviewer's readings beside the rows they target: the work's room
-    (Main's for a tree outside every Project) and the global ones, each with its ``id``, ``scope``, ``text``, its
-    author (``who``: ``chronicle_store.draft_signer`` for the mind, else the author's kind), its ``date`` and
-    whether the work under review set it itself (``own``). Raises what the store raised: the caller names it."""
-    from ouroboros.chronicle_store import ChronicleStore, draft_signer
+    """The marks in force at a result ask, beside the rows they target: the work's room (Main's for a tree outside
+    every Project) and the global ones. A reading has its ``id``, ``scope``, ``text``, author (``who``:
+    ``chronicle_store.draft_signer`` for the mind, else the author's kind), the day it was marked (``date``), its
+    ``target`` as the marks block names it (a chat row's address carries the row's own time, never the day the mark
+    was placed) and whether the work under review set it itself (``own``). The host's late reviews of the room are
+    no readings: each is the room view's own entry (``late_review``: its source reader and sha), kept apart as
+    advice. Raises what the store raised: the caller names it."""
+    from ouroboros.chronicle_store import ChronicleStore, draft_signer, is_late_review_mark
     from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
+    from ouroboros.memory_view_marks import late_review_entry, mark_entry
     from ouroboros.projects_registry import project_chat_for_task_tree
 
     meta, store = getattr(ctx, "task_metadata", None) or {}, ChronicleStore(ctx.drive_root)
     room = project_chat_for_task_tree(ctx.drive_root, task_id, meta.get("parent_task_id"), meta.get("root_task_id"))
     readings = []
     for mark in store.active_marks(str(room or WEB_UI_CHAT_ID)) if store.log_path.exists() else []:
+        if is_late_review_mark(mark):
+            readings.append(late_review_entry(mark, str))
+            continue
         author = mark.get("author") if isinstance(mark.get("author"), dict) else {}
         readings.append({"id": mark.get("id"), "scope": mark.get("scope") or "room", "text": mark.get("text") or "",
                          "who": draft_signer(author) if author.get("kind") == "mind" else author.get("kind") or "not recorded",
                          "date": str(mark.get("ts") or "")[:10] or "date not recorded",
-                         "own": str(author.get("task_id") or "") == task_id})
+                         "target": mark_entry(mark, str)["target"], "own": str(author.get("task_id") or "") == task_id})
     return readings
+
+
+# How a result ask names the marks in force (``marks_in_force``): the readings, then the room's late reviews as advice.
+_READINGS = {"head": "Readings: the marks in force at this ask (the work's room and the global ones), each with its "
+                     "author, the day it was marked and its target.",
+             "reading": "- [mark {id} by {who}, marked {date}; {scope}{own}; target {target}] {text}",
+             "own": "; set by the work under review",
+             "late": "- [mark {id} by host, kept since {date}] {text}\n  full source (sha256 {sha}): {source}",
+             "unreadable": "Readings: the marks in force could not be read here ({error}); memory_read reads a mark."}
+
+
+def readings_lines(ctx: Any, task_id: str) -> List[str]:
+    """The result ask's lines for the marks in force: the readings under their own line, the room's late reviews
+    under the room view's advisory heading (``memory_view_marks.LATE_REVIEW_INTRO``), none when nothing is in force,
+    and one host line when the store is unreadable (the rest of what was asked stands). A mark's further lines are
+    indented under its own, as a row's words are (``words_block``): never a heading of the ask."""
+    from ouroboros.memory_view_marks import LATE_REVIEW_INTRO
+
+    try:
+        marks = marks_in_force(ctx, task_id) if getattr(ctx, "drive_root", None) else []
+    except Exception as exc:  # an unreadable store hides nothing else of what was asked
+        return [_READINGS["unreadable"].format(error=f"{type(exc).__name__}: {exc}")]
+    readings = [item for item in marks if "late_review" not in item]
+    late = [item for item in marks if "late_review" in item]
+    lines = [_READINGS["head"], *(_READINGS["reading"].format(**{**item, "own": _READINGS["own"] if item["own"] else ""})
+                                  .replace("\n", "\n  ") for item in readings)] if readings else []
+    if late:
+        lines += ["Late review feedback (host) of this work's room: "
+                  + LATE_REVIEW_INTRO.format(who="the integrating mind releases it"),
+                  *(_READINGS["late"].format(id=item["id"], date=item["date"], text=item["text"].replace("\n", "\n  "),
+                                             sha=item["late_review"]["sha256"][:12], source=item["late_review"]["source"])
+                    for item in late)]
+    return lines
 
 
 def _accept_effective_claims(
