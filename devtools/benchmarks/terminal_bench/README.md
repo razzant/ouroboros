@@ -195,7 +195,8 @@ await agent.run(instruction, environment, context)
 4. ensures the workspace is a git worktree root;
 5. starts in-container Ouroboros server;
 6. creates an Ouroboros task through `/api/tasks`;
-7. polls `/api/tasks/<task_id>` until a final status;
+7. polls `/api/tasks/<task_id>` until a final status, retrying a transient read
+   failure while the server process lives (see "Infra-Failure Semantics");
 8. saves task result and trace files;
 9. by default leaves the in-container server running until Harbor finishes the
    verifier/cleanup boundary, so `service_teardown=keep` services remain
@@ -250,7 +251,12 @@ so a multi-org dataset such as FrontierHarness and launcher-chosen trial names r
 too. Without a record, the name from the trial directory is looked up under the dataset's
 org (`dataset` agent-kwarg) and REFUSES a same-named task of another org or an ambiguous
 name — the run is deadline-blind instead. The trial's agent metadata records
-`task_timeout_source`. See `METHODOLOGY.md` § "Dataset identity". Therefore
+`task_timeout_sec`, `task_timeout_source` and the forwarded `forwarded_settings`
+(`OUROBOROS_EFFORT_TASK`, `OUROBOROS_EFFORT_MAX`, `OUROBOROS_REVIEW_MAX_CYCLES`; empty = the
+container's shipped default) before the agent phase, so a timed-out or failed trial keeps them.
+The cap handed to the agent is the task's own `[agent].timeout_sec`: a job's
+`override_timeout_sec`, `max_timeout_sec` or agent timeout multiplier changes Harbor's kill but
+not that deadline (leaderboard-valid runs set none of them). See `METHODOLOGY.md` § "Dataset identity". Therefore
 deadline milestones and deadline-derived `run_command` caps are usually active on
 leaderboard-shaped cached runs; they are inert only when neither Harbor context nor
 the public task cache exposes a timeout. Passing a synthetic `task_timeout_sec`
@@ -652,7 +658,9 @@ lightweight JSON decisions on the expensive measured model.
 
 `run_tb.py --all-model` pins the review pool (ONE packet review seat on the solve model,
 written as a catalog row of `OUROBOROS_SUBAGENTS`, with no effort pin, so it reviews at the
-task's effort; `--review-effort` pins one) and the Light lane to the solve model. This is
+top of the container's effort range: the declared `OUROBOROS_EFFORT_TASK`, or with none declared
+the forwarded `OUROBOROS_EFFORT_MAX`, else the shipped `high`; `--review-effort` pins one) and
+the Light lane to the solve model. This is
 intentional and must stay:
 a TB run claims a SINGLE-MODEL measurement, so the result-review findings —
 which re-enter the measured agent's context before the answer is delivered —
@@ -693,7 +701,18 @@ adapter now:
   (`OUROBOROS_BENCH_OPENROUTER_MIN_CREDIT_USD`, default `$5`);
 - treats `llm_api_error` / `infra_failed` as adapter errors rather than
   ordinary semantic failures;
-- writes `openrouter-credit-preflight.json` beside the agent logs.
+- writes `openrouter-credit-preflight.json` beside the agent logs;
+- retries a transient status-poll failure (timeout, refused or reset connection, 5xx,
+  cut or unparsable body) after a pause that doubles up to 30 s, while the server process
+  lives, writing `poll_retry` events to `ouroboros-run.jsonl`; a 4xx still ends the runner at
+  once. It gives up (`poll_gave_up`, a `task poll gave up` line in
+  `ouroboros-run.stderr.log`, last stdout line `status: poll_failed` with `reason_code`
+  `server_exited` or `deadline_passed`) only when the server process is gone or 60 s after
+  Harbor's own kill should have landed. That stays an adapter error (`provider_infra` in the
+  disclosure ledger), never a scored answer. A server that stays alive without answering now
+  runs into Harbor's agent timeout, which is graded, instead of failing on the first slow
+  poll; with no known deadline (a task without `[agent].timeout_sec`) only the server's exit
+  or Harbor's own limit ends the wait, as a task without a deadline already could run on.
 
 ## Trace Locations
 

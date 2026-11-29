@@ -148,6 +148,8 @@ def test_frontierharness_deadline_reaches_the_agent_from_the_trial_record(tmp_pa
     handed = int(re.search(r"^\s*task_timeout = (\d+)$", runner, re.M).group(1))
     assert 3600 - 105 - 5 <= handed <= 3600 - 105  # the cap minus the run's own elapsed time and the margin
     assert calls[-1]["timeout_sec"] == 3600 + 60
+    # The runner's own give-up waits past Harbor's kill (margin + slack), so Harbor's graded timeout lands first.
+    assert "poll_deadline = (started + task_timeout + 165" in runner
 
     # The body the runner POSTs, read by the gateway's own rule: the agent's task carries the deadline.
     posted = []
@@ -175,6 +177,44 @@ def test_frontierharness_deadline_reaches_the_agent_from_the_trial_record(tmp_pa
     assert handed - 60 < remaining <= handed + 1
 
 
+def test_the_deadline_and_forwarded_settings_are_recorded_before_the_agent_phase(tmp_path, monkeypatch):
+    """A trial whose runner fails, or that Harbor cancels at its wall clock, keeps the deadline facts and the
+    settings it forwarded: Harbor keeps the context it created before calling ``run``."""
+    cache = tmp_path / "packages"
+    _task_toml(cache / "terminal-bench" / "fix-ocaml-gc" / DIGEST, 3600.0)
+    monkeypatch.setattr(tb_agent.OuroborosTerminalBenchAgent, "_PACKAGE_CACHE_DIR", cache)
+    trial = _trial_dir(tmp_path, "e2__fix-ocaml-gc__s1t1_5f2a", {
+        "name": "terminal-bench/fix-ocaml-gc", "ref": f"sha256:{DIGEST}"})
+    agent = tb_agent.OuroborosTerminalBenchAgent(logs_dir=trial / "agent", dataset=FH_DATASET,
+                                                 reasoning_effort="max", host_settings_path=str(tmp_path / "none.json"))
+
+    async def _noop(*_args, **_kwargs):
+        return {}
+
+    async def _runner_failed(*_args, **_kwargs):
+        raise RuntimeError("Ouroboros task runner failed: poll_failed")
+
+    for name in ("_network_preflight", "_resolve_workspace_dir", "_ensure_workspace_git_root", "_start_server",
+                 "_capture_current_task_summary", "_emit_trajectory", "_stop_server"):
+        monkeypatch.setattr(agent, name, _noop)
+    monkeypatch.setattr(agent, "_run_ouroboros_task", _runner_failed)
+    monkeypatch.setattr(agent, "_enforce_container_secret_policy", lambda _env: None)
+    monkeypatch.setattr(agent, "_openrouter_credit_preflight", lambda _settings: None)
+
+    class _Environment:
+        async def upload_file(self, *_args, **_kwargs):
+            return None
+
+    context = SimpleNamespace(metadata=None)
+    with pytest.raises(RuntimeError, match="poll_failed"):
+        asyncio.run(agent.run("Fix the GC.", _Environment(), context))
+    assert context.metadata == {
+        "task_timeout_sec": 3600, "task_timeout_source": "trial_record",
+        "forwarded_settings": {"OUROBOROS_EFFORT_TASK": "max", "OUROBOROS_EFFORT_MAX": "max",
+                               "OUROBOROS_REVIEW_MAX_CYCLES": ""},
+    }
+
+
 def test_trial_record_never_guesses_and_the_dataset_org_rule_still_holds(tmp_path, monkeypatch):
     """The record is exact or nothing: a pinned digest that is not cached gives no cap although another
     version of the package is. Without a record the configured org stays authoritative, so the same
@@ -195,6 +235,47 @@ def test_trial_record_never_guesses_and_the_dataset_org_rule_still_holds(tmp_pat
     assert fh._trial_task_toml() == (False, None)
     assert fh._resolve_task_timeout_from_dataset(object()) is None
 
+    # A malformed package name is refused outright (no cap, no fallback); a git task is not identified by the
+    # record and keeps the name lookup it always had; a record that cannot be read mid-download is no cap.
+    bad = _trial_dir(tmp_path / "bad", "fix-ocaml-gc__AbCdEfG", {"name": "terminal-bench/../fix-ocaml-gc"})
+    assert tb_agent.OuroborosTerminalBenchAgent(logs_dir=bad / "agent", dataset=FH_DATASET)._trial_task_toml() == (
+        True, None)
+    git = _trial_dir(tmp_path / "git", "fix-ocaml-gc__AbCdEfG", {
+        "git_url": "https://example.invalid/tasks.git", "path": "fix-ocaml-gc"})
+    assert tb_agent.OuroborosTerminalBenchAgent(logs_dir=git / "agent", dataset=FH_DATASET)._trial_task_toml() == (
+        False, None)
+
+    def _vanished():
+        raise FileNotFoundError("task.toml removed while Harbor re-downloads the package")
+
+    monkeypatch.setattr(agent, "_trial_task_toml", _vanished)
+    assert agent._resolve_task_timeout_from_dataset(object()) is None
+
+
+def test_the_cap_is_read_whole_or_not_at_all(tmp_path, monkeypatch):
+    """A value this reader cannot parse whole is unknown (deadline-blind), never its numeric prefix, and a
+    trailing comment never hides a section header (which would hand the agent the verifier's cap)."""
+    def cap_of(toml_text: str):
+        task = tmp_path / f"task{len(list(tmp_path.iterdir()))}"
+        task.mkdir()
+        (task / "task.toml").write_text(toml_text, encoding="utf-8")
+        trial = _trial_dir(task, "local__t", {"path": str(task)})
+        return tb_agent.OuroborosTerminalBenchAgent(logs_dir=trial / "agent")._resolve_task_timeout_from_dataset(object())
+
+    assert cap_of("[agent]\ntimeout_sec = 3600.0 # one hour\n") == 3600
+    assert cap_of("[agent] # the agent phase\ntimeout_sec = 1800\n") == 1800
+    assert cap_of("[agent]\ntimeout_sec = 3_600\n") is None
+    assert cap_of("[agent]\ntimeout_sec = 3.6e3\n") is None
+    assert cap_of("[agent]\n\n[verifier] # grading\ntimeout_sec = 600.0\n") is None
+
+
+def test_a_known_cap_never_hands_the_agent_the_no_deadline_sentinel(tmp_path):
+    agent = tb_agent.OuroborosTerminalBenchAgent(logs_dir=tmp_path / "agent", task_timeout_sec=106)
+    agent._run_started_monotonic = time.monotonic() - 0.5  # 0.5 s left after the 105 s margin
+    assert agent._effective_task_timeout_sec() == 1  # 0 would read as "no deadline"
+    agent._run_started_monotonic = time.monotonic() - 600
+    assert agent._effective_task_timeout_sec() == 1
+
 
 def test_trial_record_reads_a_local_task_and_a_tag_resolved_in_the_lock(tmp_path, monkeypatch):
     """A launcher that hands Harbor a local task directory (``TaskConfig(path=...)``, as the FrontierHarness
@@ -202,7 +283,8 @@ def test_trial_record_reads_a_local_task_and_a_tag_resolved_in_the_lock(tmp_path
     ``lock.json`` at trial construction."""
     cache = tmp_path / "packages"
     _task_toml(cache / "terminal-bench" / "sqlite-db-truncate" / DIGEST, 900.0)
-    _task_toml(cache / "terminal-bench" / "sqlite-db-truncate" / ("c" * 64), 120.0)
+    newer = _task_toml(cache / "terminal-bench" / "sqlite-db-truncate" / ("c" * 64), 120.0)
+    os.utime(newer, (time.time() + 60, time.time() + 60))  # the newest cached version is unambiguously "c…"
     monkeypatch.setattr(tb_agent.OuroborosTerminalBenchAgent, "_PACKAGE_CACHE_DIR", cache)
 
     local_task = cache / "terminal-bench" / "sqlite-db-truncate" / DIGEST
@@ -293,12 +375,30 @@ def test_poll_gives_up_only_on_a_gone_server_or_a_passed_deadline(tmp_path):
     with pytest.raises(urllib.error.HTTPError):
         lost["poll_task"]("t1", None, sleep=_no_pause)
 
+    # A 5xx is the server's own "retry shortly" (503 while migrating): retried like a timeout.
+    answers = iter((urllib.error.HTTPError("/api/tasks/t1", 503, "Service Unavailable", {}, io.BytesIO(b"{}")),
+                    {"status": "completed", "task_id": "t1"}))
+
+    def _busy_then_done(method, path, body=None, timeout=30):
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    pauses = []
+    busy = _runner_namespace(tmp_path / "busy", api=_busy_then_done, server_alive=lambda: True)
+    assert busy["poll_task"]("t1", None, sleep=pauses.append)[0]["status"] == "completed"
+    assert pauses == [2]
+
 
 def test_server_alive_reads_the_server_pid_file(tmp_path):
     namespace = _runner_namespace(tmp_path)
     pid_file = namespace["server_pid_path"]
     assert namespace["server_alive"]() is None  # no PID to check: unknown, never "gone"
     pid_file.write_text(str(os.getpid()), encoding="utf-8")
+    if os.name != "posix":  # no /proc and no signal-0 probe there (signal 0 is a console event): unknown
+        assert namespace["server_alive"]() is None
+        return
     assert namespace["server_alive"]() is True
     finished = subprocess.Popen([sys.executable, "-c", "pass"])
     finished.wait()
@@ -370,6 +470,13 @@ def test_review_is_capped_at_two_cycles_and_reviewer_and_helpers_run_at_the_task
     assert "OUROBOROS_REVIEW_MAX_CYCLES" not in env  # the container's shipped default decides
     assert (env["OUROBOROS_EFFORT_TASK"], env["OUROBOROS_EFFORT_MAX"]) == ("max", "max")
     assert _container_view(env, tmp_path / "container") == {"cycles": 2, "reviewers": ["max"], "helper": "max"}
+    # The forward's own effect: a settings-less container widens the shipped ceiling ``high`` up to a declared
+    # ``max`` by itself, but below ``high`` only the forwarded ceiling keeps the reviewer at the label.
+    low = tb_agent.OuroborosTerminalBenchAgent(
+        logs_dir=tmp_path / "low", ouroboros_model=model, ouroboros_light_model=model, reasoning_effort="low",
+        host_settings_path=str(tmp_path / "none.json"))
+    assert _container_view(low._container_env(), tmp_path / "container-low") == {
+        "cycles": 2, "reviewers": ["low"], "helper": "low"}
 
     monkeypatch.setenv("OUROBOROS_REVIEW_MAX_CYCLES", "unlimited")
     assert agent._container_env()["OUROBOROS_REVIEW_MAX_CYCLES"] == "unlimited"

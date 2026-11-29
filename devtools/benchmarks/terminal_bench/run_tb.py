@@ -100,8 +100,10 @@ def apply_all_model(model: str, review_slots: int = 1,
     single-model run cannot achieve reviewer-model diversity anyway. Its row carries no effort pin
     (Auto) by default, so it reviews at the top of the container's effort range, which the adapter
     sets to the run's declared effort (``OUROBOROS_EFFORT_TASK``): the reviewer runs at the task's
-    effort, as FrontierHarness's proxy runs every call (owner's choice, 27.11.2026); an undeclared
-    run keeps the product's own range. ``review_effort`` pins another level.
+    effort, as FrontierHarness's proxy runs every call (owner's choice, 27.11.2026). An undeclared
+    run has no label to follow: the adapter forwards the operator's ``OUROBOROS_EFFORT_MAX``
+    (environment, else host settings), else the container ships ``high``, and the reviewer runs at
+    that top. ``review_effort`` pins another level.
     The seats are catalog rows on the roster (the host never multiplies a seat). This is a
     BENCHMARK setting, NOT a claim that the review subsystem got more reliable
     (single_reviewer_no_diversity stays loud); scope review does not fire on a terminal-bench
@@ -1150,7 +1152,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=REVIEW_EFFORT_AUTO,
         choices=[REVIEW_EFFORT_AUTO, *EFFORT_SCALE],
         help="reasoning effort for the in-task review under --all-model (default auto: no pin, the "
-             "reviewer runs at the declared OUROBOROS_EFFORT_TASK; a tier pins the reviewer row)",
+             "reviewer runs at the declared OUROBOROS_EFFORT_TASK, or with none declared at the forwarded "
+             "OUROBOROS_EFFORT_MAX, else the shipped high; a tier pins the reviewer row)",
     )
     parser.add_argument(
         "--base-job-config",

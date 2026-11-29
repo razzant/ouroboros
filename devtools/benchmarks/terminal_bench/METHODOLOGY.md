@@ -145,7 +145,9 @@ assumed in two places that used to hardcode TB2.1:
   which a multi-org dataset does not share: FrontierHarness (`frontier-harness-eval/...`) lists
   `terminal-bench/<task>` packages, and before 2026-11-29 its Max and Low series (trial names
   `e2__<task>__…`) ran 215 of 215 trials deadline-blind. The trial's agent metadata records
-  `task_timeout_source`. A trial with no such record falls back to a name lookup under the
+  `task_timeout_source`, written before the agent phase so timed-out and failed trials keep it.
+  On harbor 0.13.1, which keeps no per-trial `lock.json`, a package given by tag takes the newest
+  cached version of that same package. A trial with no such record falls back to a name lookup under the
   dataset's org (`<org>/<name>` travels through the job config; the cache holds `terminal-bench/`,
   `gaia/` and `scale-ai/` side by side). That org is AUTHORITATIVE: a miss uses no cap at all —
   there is deliberately no fallback to another org's cached entry, because the borrowed field is
@@ -313,8 +315,11 @@ Acceptance improvement passes are bounded by the owner's shared `OUROBOROS_REVIE
 (default 2, `unlimited` available) since 2026-08-15 — including under `required`+`blocking`,
 which had no local count cap before. This template carries no explicit value: the adapter
 forwards an operator's value (environment, else the host settings file) and otherwise the
-default applies; an exhausted cap terminates honestly with the typed `review_cycles_exhausted`
-reason. Runs from before 2026-08-15 are not comparable on this axis, nor are adapter runs before
+default applies; each trial's agent metadata records the value it forwarded
+(`forwarded_settings`). Once the cap is spent, the next review wave is refused with the typed
+`review_cycles_exhausted` reason (on that review, and as an escalation event); the agent then
+decides whether to deliver, so an exhausted cap does not by itself end the task. Runs from
+before 2026-08-15 are not comparable on this axis, nor are adapter runs from 2026-08-21 to
 2026-11-29, which pinned `unlimited` against this paragraph unless their launcher overrode it.
 
 ## Leaderboard submission
@@ -338,7 +343,12 @@ leaderboard" for the verified mechanics. Methodology-relevant consequences:
   `reasoning_effort` of the submission key and forwarded into the container as the task's
   effort and the helpers' ceiling (`OUROBOROS_EFFORT_MAX`), so subagents and the `--all-model`
   reviewer run at it (since 2026-11-29 that reviewer carries no effort pin unless
-  `--review-effort` sets one; it was pinned `low` before).
+  `--review-effort` sets one; it was pinned `low` before). At a declared `high` or above the
+  container's ceiling already followed the declaration (a container without a settings file
+  widens the shipped `high` to it), so the forward changes nothing there; below `high` it lowers
+  an unpinned reviewer and the helpers' ceiling from `high` to the declared level. The floor stays
+  the product's (`OUROBOROS_EFFORT_MIN`, `low`), so a call the agent itself orders at a lower
+  level still runs lower.
 - CI requires an **ATIF trajectory for every rewarded trial** (the direct
   `trajectory.json` upload; the trial row must carry `trajectory_path`). The
   adapter emits it in-container at the end of each trial; pre-existing runs

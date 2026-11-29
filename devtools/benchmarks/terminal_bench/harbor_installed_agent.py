@@ -866,6 +866,8 @@ PY
                         return None
                     fields = stat.rsplit(")", 1)[-1].split()
                     return not (fields and fields[0] in ("Z", "X"))  # a zombie has already exited
+                if os.name != "posix":  # signal 0 is a console event on Windows, not a liveness probe
+                    return None
                 try:
                     os.kill(pid, 0)
                 except ProcessLookupError:
@@ -950,9 +952,11 @@ PY
                 task_id_path.write_text(task_id, encoding="utf-8")
                 emit({{"type": "task_created", "task_id": task_id, "data": created}})
 
-                # Harbor's own kill lands about {self._DEADLINE_SAFETY_SEC}s after the agent's deadline, so polls are
-                # retried until then: a trial Harbor would still grade is never cut short here.
-                poll_deadline = started + task_timeout + {self._DEADLINE_SAFETY_SEC} if task_timeout > 0 else None
+                # Harbor's own kill lands about {self._DEADLINE_SAFETY_SEC}s after the agent's deadline; polls are retried
+                # {self._PAST_HARBOR_KILL_SEC}s beyond it, so Harbor's timeout (which is graded) always lands first and a
+                # trial Harbor would still grade is never cut short here.
+                poll_deadline = (started + task_timeout + {self._DEADLINE_SAFETY_SEC + self._PAST_HARBOR_KILL_SEC}
+                                 if task_timeout > 0 else None)
                 latest, gave_up, last_error = poll_task(task_id, poll_deadline)
                 if gave_up:
                     with stderr_log.open("a", encoding="utf-8") as f:
@@ -1023,7 +1027,7 @@ PY
             command=command,
             env=env,
             cwd=self.workspace_dir,
-            timeout_sec=(self.task_timeout_sec + 60 if self.task_timeout_sec is not None else None),
+            timeout_sec=(self.task_timeout_sec + self._PAST_HARBOR_KILL_SEC if self.task_timeout_sec is not None else None),
         )
         parsed: dict[str, Any] | None = None
         try:
@@ -1182,6 +1186,12 @@ PY
     # provider-recovery gap + a final round); 105s covers the measured
     # finalization overhead with margin (owner decision #15, range 90-120).
     _DEADLINE_SAFETY_SEC = 105
+    # Slack past Harbor's own kill: the runner exec's timeout and the runner's poll give-up both wait this long
+    # beyond it, so Harbor's agent timeout, which still grades the trial, always lands first.
+    _PAST_HARBOR_KILL_SEC = 60
+    # Forwarded settings that can differ between runs of one commit (operator env, else host settings), recorded
+    # per trial in the agent metadata so a comparison can be checked from its artifacts.
+    _RECORDED_FORWARDS = ("OUROBOROS_EFFORT_TASK", "OUROBOROS_EFFORT_MAX", "OUROBOROS_REVIEW_MAX_CYCLES")
 
     # Mirror of ouroboros/tools/registry.py::_WEB_TOOLS (the adapter must stay
     # importable without the runtime package on the harbor host; a sync test in
@@ -1199,7 +1209,7 @@ PY
         ``Trial.run`` writes ``<trial_dir>/config.json`` before the agent phase (``_init_result``,
         harbor 0.18.0 and 0.24.0) and ``logs_dir`` is ``<trial_dir>/agent``. Its ``task`` block is
         the dataset manifest's entry for this trial: a package as ``name="<org>/<task>"`` with
-        ``ref="sha256:<digest>"`` (``JobConfig._get_package_task_configs`` copies the manifest's
+        ``ref="sha256:<digest>"`` (``DatasetConfig._get_package_task_configs`` copies the manifest's
         ``DatasetTaskRef``), or a local task as ``path``. That names the package exactly, under its
         OWN org, which in a multi-org dataset is not the dataset's: FrontierHarness
         (``frontier-harness-eval/...``) lists ``terminal-bench/<task>`` packages. So this is no
@@ -1274,7 +1284,10 @@ PY
         trial names such as ``e2__<task>__…`` do not follow) or the context, and looked up under
         the dataset's org (``_cached_task_toml``). Best-effort: None on any failure (the agent
         then runs deadline-blind, as before)."""
-        identified, chosen = self._trial_task_toml()
+        try:
+            identified, chosen = self._trial_task_toml()
+        except Exception:  # an unreadable cache entry mid-download: no cap, never another task's
+            return None
         source = "trial_record"
         if not identified:
             source = "dataset_cache"
@@ -1307,12 +1320,13 @@ PY
         section = None
         cap = None
         for line in text.splitlines():
-            s = line.strip()
+            s = line.split("#", 1)[0].strip()  # a trailing comment belongs to neither a header nor a value
             if s.startswith("[") and s.endswith("]"):
                 section = s[1:-1].strip()
                 continue
             if section == "agent":
-                m = re.match(r"timeout_sec\s*=\s*([0-9]+(?:\.[0-9]+)?)", s)
+                # The whole value or nothing: a form this reader does not parse (3_600, 3.6e3) is unknown, not 3.
+                m = re.fullmatch(r"timeout_sec\s*=\s*([0-9]+(?:\.[0-9]+)?)", s)
                 if m:
                     try:
                         cap = int(float(m.group(1)))
@@ -1337,9 +1351,10 @@ PY
             elapsed = max(0.0, time.monotonic() - self._run_started_monotonic)
         effective = float(int(cap)) - elapsed - float(self._DEADLINE_SAFETY_SEC)
         # Cap IS known here (guard above returned for unknown caps). If install/server already ate
-        # the budget, hand the agent a 1s deadline so it enters graceful finalization immediately
-        # rather than running blind into Harbor's hard kill with an empty result.
-        return int(effective) if effective > 0 else 1
+        # the budget (or all but a fraction of a second of it), hand the agent a 1s deadline so it
+        # enters graceful finalization immediately rather than running blind into Harbor's hard kill
+        # with an empty result: 0 would mean "no deadline".
+        return max(1, int(effective))
 
     async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
         self.logs_dir.mkdir(parents=True, exist_ok=True)
@@ -1363,6 +1378,15 @@ PY
         await environment.upload_file(self.logs_dir / "instruction.txt", "/logs/agent/instruction.txt")
 
         env = self._container_env()
+        # Written before the agent phase, so a trial Harbor cancels at its wall clock or one that ends in an
+        # adapter error keeps them (Harbor keeps the context it created before calling run): the deadline the
+        # agent was handed and the run settings this trial forwarded ("" = the container's shipped default).
+        run_facts = {
+            "task_timeout_sec": self.task_timeout_sec,
+            "task_timeout_source": self._task_timeout_source if self.task_timeout_sec else "",
+            "forwarded_settings": {key: env.get(key, "") for key in self._RECORDED_FORWARDS},
+        }
+        context.metadata = dict(run_facts)
         reached_terminal_result = False
         try:
             self._enforce_container_secret_policy(env)
@@ -1412,8 +1436,7 @@ PY
             "adapter_mode": "installed_ouroboros",
             "workspace_dir": self.workspace_dir,
             "runtime_mode": self.runtime_mode,
-            "task_timeout_sec": self.task_timeout_sec,
-            "task_timeout_source": self._task_timeout_source if self.task_timeout_sec else "",
+            **run_facts,
             "summary": self._run_summary,
         }
 
