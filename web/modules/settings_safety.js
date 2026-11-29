@@ -29,11 +29,16 @@ export function agentRowHandle(rowId, settings = {}) {
     return row?.route?.target_id ? modelName(row.route.target_id) : rowId;
 }
 
+// The second check's More (settings_controls.js draws a door row's More under its press): what makes an agent ready,
+// and, until a replay measures it, that none has.
+const SECOND_CHECK_NEEDS = 'An agent is ready to re-check when it is enabled and runs an API model with Packet delivery.';
+const UNMEASURED = 'Not measured yet: no replay of real checks exists.';
+
 /** Who re-checks a flagged action, from the saved Agents roster (the marked row and the rows that may be marked). */
 export function secondCheckWords(recheck, settings = {}) {
     if (!recheck.rowId) {
         return recheck.known && !recheck.eligibleRows.length
-            ? 'Off. No agent can re-check yet: it needs an API model with Packet delivery.' : 'Off';
+            ? 'Off. No agent is ready to re-check flagged actions.' : 'Off';
     }
     if (recheck.offReason === 'row_disabled') return 'Off: the marked agent is disabled';
     if (recheck.offReason === 'delegation_off') return 'Off: Delegation is off in Agents';
@@ -42,7 +47,7 @@ export function secondCheckWords(recheck, settings = {}) {
 
 /**
  * The facts beside the two levels, from one settings document: `supervisor` (the model that checks: the Safety
- * Supervisor's own, else the Light model), `secondCheck` and whether no replay has measured it (`unmeasured`), and a
+ * Supervisor's own, else the Light model), `secondCheck` and the paragraph behind its More (`secondCheckMore`), and a
  * managed deployment's part: its checker decides alone and is said, never offered for change (`fixed`), the exits it
  * closes (`exits`) and whether its own rules apply too (`organizationRules`).
  */
@@ -51,13 +56,14 @@ export function safetyFacts(settings = {}) {
     const own = String(settings?.[SAFETY_MODEL_KEY] ?? '').trim();
     if (deployment?.checker) {
         return { fixed: true, supervisor: `${modelName(deployment.checker.model)} · Set by your organization`,
-            secondCheck: 'None. Your organization’s Supervisor decides alone.', unmeasured: false,
+            secondCheck: 'None. Your organization’s Supervisor decides alone.', secondCheckMore: '',
             exits: safetyExitsNote(deployment), organizationRules: Boolean(deployment.organization_rules) };
     }
     const recheck = recheckFromSettings(settings);
     return { fixed: false, supervisor: own ? modelName(own) : 'The Light model', secondCheck: secondCheckWords(recheck, settings),
-        // Said wherever the second check is offered, the default Off included: no replay has measured it.
-        unmeasured: Boolean(recheck.known && !recheck.measured),
+        // Said wherever the second check can run, the default Off and an unreadable roster included; the page shows it
+        // once a settings document says where it runs (settings_ui.js paintSecondCheckMore).
+        secondCheckMore: recheck.measured ? SECOND_CHECK_NEEDS : `${SECOND_CHECK_NEEDS} ${UNMEASURED}`,
         exits: safetyExitsNote(deployment), organizationRules: Boolean(deployment?.organization_rules) };
 }
 
@@ -136,8 +142,8 @@ export function rulesSaveWords(outcome, row = rowById(SAFETY_RULES_KEY)) {
 /** Your rules, as a page: the text, Save and its result. `mount(container, { ctx })` of settings_pages.js. */
 export function mountRulesPage(container, { ctx, save = commitSetting } = {}) {
     const row = rowById(SAFETY_RULES_KEY);
-    container.innerHTML = `<p class="settings-page-lead">Standing rules in your own words. Ouroboros reads them every time; the Safety Supervisor reads them before actions.</p>
-        <section class="ui-card settings-card" data-setting-row="${SAFETY_RULES_KEY}">
+    container.innerHTML = `<section class="ui-card settings-card" data-setting-row="${SAFETY_RULES_KEY}">
+            <p class="settings-card-lead">Standing rules in your own words. Ouroboros reads them every time; the Safety Supervisor reads them before actions.</p>
             <textarea id="settings-rules" class="ui-control settings-rules-text" rows="10" spellcheck="false" aria-label="Your rules"
                 aria-describedby="settings-rules-note settings-rules-result" data-setting-control></textarea>
             <div class="ui-action-row">

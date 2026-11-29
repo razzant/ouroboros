@@ -53,6 +53,7 @@ from ouroboros.physical_attempt_context import observe_dispatch
 from ouroboros.primary_route_observation import note_content_refusal
 from ouroboros.transcript_prefix import note_prefix_answer, refresh_attempt_prefix, served_account_fields, settle_rewrite_reread
 from ouroboros.contracts.record_contract import RECORD_CONTRACT_VERSION
+from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS
 from ouroboros.event_usage import REPORTED_TOKENS_KEY, event_token_counts
 from ouroboros.utils import (
     append_jsonl,
@@ -65,7 +66,8 @@ from ouroboros.utils import (
 )
 
 log = logging.getLogger(__name__)
-MAIN_LOOP_MAX_TOKENS = 65_536
+# What a Main request asks without a planned raise (``MainFitMeasurement.raised_reply_tokens``): the reserve.
+MAIN_LOOP_MAX_TOKENS = MAIN_REPLY_RESERVE_TOKENS
 
 
 # Preserve native retrieval evidence across calls; add_usage only folds numbers.

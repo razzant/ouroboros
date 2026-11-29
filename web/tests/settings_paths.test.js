@@ -32,8 +32,8 @@ test('an empty Settings page band passes over its scroller; a named level retain
     assert.match(wide, /#page-settings:is\(\[data-settings-depth="0"\], \[data-settings-depth="1"\]\) > \.app-page-header:not\(\[data-return\]\) \{[^}]*position: absolute/);
     assert.match(wide, /\.settings-home \{ margin-top: var\(--page-header-row-h\);/,
         'the list keeps its band in a native window and in a browser without a chrome token');
-    assert.match(wide, /\.settings-page \{ padding-top: calc\(var\(--page-header-row-h\) \+ var\(--space-2\)\);/,
-        'both hosts start the page below the band, before content scrolls beneath it');
+    assert.match(wide, /\.settings-page \{ padding-top: calc\(var\(--page-header-row-h\) \+ var\(--section-top\)\);/,
+        'both hosts start the page below the band, before content scrolls beneath it, its first card on the list\'s first row');
     assert.match(css, /\.settings-page \{[^}]*padding: var\(--space-2\) var\(--page-header-padding-x\) 56px/,
         'a named band and one-column pages keep their ordinary inset');
     assert.doesNotMatch(css, /#page-settings > \.app-page-header\[data-lead\] \{ grid-template-columns/,

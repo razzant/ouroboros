@@ -1190,8 +1190,8 @@ async function importServers(ctx, result) {
 function mountList(container, { path, ctx }) {
     const custom = (row) => `<button type="button" class="btn btn-default btn-sm" data-tools-action="${escapeHtml(row.id)}">${escapeHtml(row.control.label)}</button>`;
     const rows = (fold) => rowsOf('tools', { fold }).filter((row) => !row.id.startsWith('tools:door:')).map((row) => settingsRow(row, { custom })).join('');
-    container.innerHTML = `<p class="settings-page-lead">Outside services Ouroboros can call.</p>
-        <section class="ui-card settings-card"><div class="settings-rows">${rows(false)}</div></section>
+    container.innerHTML = `<section class="ui-card settings-card"><p class="settings-card-lead">Outside services Ouroboros can call.</p>
+            <div class="settings-rows">${rows(false)}</div></section>
         <section class="ui-card settings-card" data-setting-row="${KEY}">
             <div class="settings-card-head"><h3 class="settings-card-title">Servers</h3>
                 <span class="ui-result" data-entry-result role="status" aria-live="polite"></span>
