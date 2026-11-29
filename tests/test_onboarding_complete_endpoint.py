@@ -1914,3 +1914,25 @@ def test_setup_with_a_local_model_saves_its_numbers_as_the_owners(onboarding, la
     assert not [key for key in saved if key.startswith("_local_context")]
     view = config.load_settings()
     assert (view["LOCAL_MODEL_N_GPU_LAYERS"], view["LOCAL_MODEL_CONTEXT_LENGTH"]) == expected
+
+
+@pytest.mark.parametrize("window", [16384, 65536, 40960])
+def test_setup_run_again_for_the_same_local_model_without_its_numbers_keeps_the_saved_ones(onboarding, window):
+    """Setup run again with the same built-in model and neither number (another API client, or a form that omits
+    them) keeps the saved window and a CPU 0 chosen after the move (Astra r6 A1; owner, 29.11.2026, «Только новое
+    умолчание»). Only an install without a saved number gets 80 000 / Auto
+    (``test_setup_with_a_local_model_saves_its_numbers_as_the_owners``)."""
+    import ouroboros.config as config
+
+    source = "/models/owner.gguf"
+    onboarding.settings_path.write_text(json.dumps({
+        "LOCAL_MODEL_SOURCE": source, "LOCAL_MODEL_CONTEXT_LENGTH": window,
+        "LOCAL_MODEL_N_GPU_LAYERS": 0, "_local_gpu_layers_format": 1}), encoding="utf-8")
+    response = onboarding.client.post("/api/onboarding/complete", json={
+        **WIZARD_PAYLOAD, "LOCAL_MODEL_SOURCE": source, "LOCAL_ROUTING_MODE": "cloud"})
+    assert response.status_code == 200, response.text
+    saved = onboarding.saved()
+    assert (saved["LOCAL_MODEL_SOURCE"], saved["LOCAL_MODEL_N_GPU_LAYERS"], saved["_local_gpu_layers_format"],
+            saved["LOCAL_MODEL_CONTEXT_LENGTH"]) == (source, 0, 1, window), saved
+    view = config.load_settings()
+    assert (view["LOCAL_MODEL_N_GPU_LAYERS"], view["LOCAL_MODEL_CONTEXT_LENGTH"]) == (0, window)

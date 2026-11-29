@@ -156,6 +156,7 @@ class LocalModelManager:
         self._install_cancelled = threading.Event()
         self._panic_requested = False
         self._stopping: set = set()  # children a stop detached and still awaits: Panic's request reaches them
+        self._stop_pending: Optional[subprocess.Popen] = None  # the server a Stop ends: the manager's until it exits
 
     def get_status(self) -> str:
         proc = self._proc
@@ -169,15 +170,15 @@ class LocalModelManager:
         newer start nothing is): its code, the log its own drain read, for a start the words of ``exit_words``. Only a
         start, recorded by its health wait, waits for that drain (0.5 s at most); a later end, read on the event loop,
         keeps the log already read. An Auto start whose GPU start failed (``gpu_start_failed``) starts once more on the
-        processor, its reason in ``gpu.note``."""
+        processor, its reason in ``gpu.note``. The end of a server a Stop is ending is that Stop's (``stop_server``)."""
         with self._lock:
-            if proc is None or self._proc is not proc:
+            if proc is None or self._proc is not proc or proc is self._stop_pending:
                 return
             drain, starting = self._stderr_thread, self._status == "loading"
         if starting and drain is not None:
             drain.join(timeout=0.5)  # the drain keeps the log only once it reads the end of the pipe
         with self._lock:
-            if self._proc is not proc:
+            if self._proc is not proc or proc is self._stop_pending:
                 return
             code, log_text = getattr(proc, "returncode", "?"), self._stderr_buf.decode("utf-8", "replace")
             self._proc = None
@@ -224,8 +225,10 @@ class LocalModelManager:
         """A ready owned process applies its captured inputs; other states do not."""
         desired = local_model_settings(settings)
         status = self.get_status()  # read before the lock: an exited server's record takes it itself
-        with self._lock:
-            applied = dict(self._applied_settings) if status == "ready" else {}
+        applied = {}
+        if status == "ready":  # only a ready server's inputs are read: a loading start's probes hold the lock (N3)
+            with self._lock:
+                applied = dict(self._applied_settings)
         pending = sorted(key for key in desired if key in applied and desired[key] != applied[key])
         unknown = sorted(set(desired) - set(applied)) if status == "ready" else []
         if pending:
@@ -403,6 +406,8 @@ class LocalModelManager:
         progress_cb: Optional[Callable[[float], None]] = None,
     ) -> str:
         """Resolve/download a .gguf; split GGUFs download all shards from shard 1."""
+        if self._proc is not None and self._proc.poll() is None:  # the status stays that launch's own (Astra r6 A5)
+            raise RuntimeError("The local model is already starting or running. Stop it first.")
         if os.path.isfile(source):
             log.info("Using local model file: %s", source)
             return source
@@ -581,7 +586,7 @@ class LocalModelManager:
         """Start the server ``cmd`` names and its stderr drain, published together; the caller holds the lock."""
         log.info("Starting local model server: %s", " ".join(cmd))
         try:
-            self._proc = proc = subprocess.Popen(cmd, **_with_hidden_subprocess(server_popen_kwargs()))
+            self._proc = proc = subprocess.Popen(cmd, **_with_hidden_subprocess(server_popen_kwargs(self._port)))
         except OSError as error:  # no interpreter, or no memory or file handles for one more process
             self._proc, self._status = None, "error"
             self._error = ("Python executable not found. Cannot start local model server."
@@ -636,8 +641,10 @@ class LocalModelManager:
                     with self._lock:
                         # The health response belongs only to this live manager
                         # generation; a concurrent stop/restart cannot publish it.
-                        if proc is None or self._proc is not proc or proc.poll() is not None:
+                        if proc is None or self._proc is not proc or proc is self._stop_pending:
                             return
+                        if proc.poll() is not None:
+                            continue  # it ended after it answered: its end is recorded, never a lasting loading (A2)
                         try:
                             self._service_binding = record_service_binding(
                                 DATA_DIR, "local_model", "127.0.0.1", self._port, pid=proc.pid)
@@ -658,18 +665,25 @@ class LocalModelManager:
             time.sleep(2.0)
 
         with self._lock:  # a stop's offline and a newer start keep their own state
-            if proc is None or self._proc is not proc:
+            if proc is None or self._proc is not proc or proc is self._stop_pending:
                 return
+        if proc.poll() is not None:  # it ended during the last sleep: its own end, never the limit (N2)
+            self._record_process_exit(proc)
+            return
         self._end(proc)  # it exits (killed after the grace) while it is still the manager's: no Start meanwhile
         with self._lock:
-            if self._proc is not proc:
+            if self._proc is not proc or proc is self._stop_pending:
                 return  # a Stop took it over
             limit = f"The local model did not become ready within {timeout:.0f} seconds"
+            self._gpu_note = self._gpu_note.removesuffix(SKIP_GPU_STEP)  # an ended start needs no next step (C1, N1)
             if proc.poll() is None:  # it outlived the kill: it still holds its memory and port
                 self._status, self._error = "error", f"{limit} and did not stop when it was killed."
             else:
                 self._proc, self._status = None, "error"
-                self._error = f"{limit}, so it was stopped. Start it again, or choose a smaller model or window."
+                self._error = f"{limit}, so it was stopped. " + (  # CONFIG_FILE chose its model and window (O1)
+                    f"It was started with CONFIG_FILE {os.environ.get('CONFIG_FILE')}; Ouroboros waited for it at "
+                    f"127.0.0.1:{self._port}." if self._served_gpu_layers is None
+                    else "Start it again, or choose a smaller model or window.")
         log.error("Local model: %s", self._error)
 
     def panic_stop(self, *, request_only: bool = False) -> list:
@@ -697,18 +711,11 @@ class LocalModelManager:
             binding, self._service_binding = self._service_binding, None
             install_proc = self._install_proc
             self._stopping.update(child for child in (install_proc, proc) if child is not None)  # before leaving view
-            self._proc = None
             self._install_proc = None
-            self._status = "offline"
-            self._applied_settings = {}
-            self._error = None
-            self._context_length = 0
-
-            self._serving_context_length = 0
-            self._measurement_route = False
-            self._served_gpu_layers, self._gpu_note = 0, ""
-            self._model_name = ""
-            self._stderr_buf = b""
+            if proc is None:
+                self._go_offline()
+            else:  # it stays the manager's, in its status, until it has exited: no Start meets it alive (A3)
+                self._stop_pending = proc
 
         if install_proc is not None:
             log.info("Terminating ongoing llama-cpp-python install (pid=%s)...", install_proc.pid)
@@ -725,11 +732,32 @@ class LocalModelManager:
         if proc is None:
             return
         self._end(proc)
+        with self._lock:
+            if self._stop_pending is proc:
+                self._stop_pending = None
+            if self._proc is proc and proc.poll() is None:  # it outlived the kill: it still holds its memory and port
+                self._status, self._error = "error", "The local model server did not stop when it was killed."
+            elif self._proc is proc:
+                self._go_offline()
         if binding is not None and proc.poll() is not None:
             from ouroboros.config import DATA_DIR
             from ouroboros.server_process import clear_service_binding
 
             clear_service_binding(DATA_DIR, "local_model", binding)
+
+    def _go_offline(self) -> None:
+        """Forget the launch: no process, offline, nothing of it shown (the caller holds the lock)."""
+        self._proc = None
+        self._status = "offline"
+        self._applied_settings = {}
+        self._error = None
+        self._context_length = 0
+
+        self._serving_context_length = 0
+        self._measurement_route = False
+        self._served_gpu_layers, self._gpu_note = 0, ""
+        self._model_name = ""
+        self._stderr_buf = b""
 
     def _end(self, proc: subprocess.Popen) -> None:
         """Signal one server's process tree and wait for it, force-killing one that does not exit."""

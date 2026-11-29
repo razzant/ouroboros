@@ -768,11 +768,15 @@ def validate_setup_payload(data: dict, current_settings: dict) -> Tuple[dict, st
             return {}, error
         parsed_budget[key] = float(value)
 
+    def _in_force(key: str) -> Any:  # an omitted number keeps the saved one; only an install without one: the default
+        saved = current_settings.get(key)  # (owner, 29.11.2026, «Только новое умолчание»; Astra r6 A1)
+        return saved if saved not in (None, "") else SETTINGS_DEFAULTS[key]
+
     try:
-        local_context_length = int(data.get("LOCAL_MODEL_CONTEXT_LENGTH") or SETTINGS_DEFAULTS["LOCAL_MODEL_CONTEXT_LENGTH"])
-        raw_gpu_layers = data.get("LOCAL_MODEL_N_GPU_LAYERS")  # a blank field is the default, a typo an error
+        local_context_length = int(data.get("LOCAL_MODEL_CONTEXT_LENGTH") or _in_force("LOCAL_MODEL_CONTEXT_LENGTH"))
+        raw_gpu_layers = data.get("LOCAL_MODEL_N_GPU_LAYERS")  # a blank field keeps the saved number, a typo an error
         local_gpu_layers = int(raw_gpu_layers if raw_gpu_layers not in (None, "")
-                               else SETTINGS_DEFAULTS["LOCAL_MODEL_N_GPU_LAYERS"])
+                               else _in_force("LOCAL_MODEL_N_GPU_LAYERS"))
     except (TypeError, ValueError):
         return {}, "Local model context length and GPU layers must be integers."
 

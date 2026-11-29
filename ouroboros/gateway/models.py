@@ -815,8 +815,10 @@ async def api_local_model_start(request: Request) -> JSONResponse:
         from ouroboros.local_model import get_manager, _get_runtime_hint
         mgr = get_manager()
 
-        if mgr.is_running:
-            return JSONResponse({"error": "Local model server is already running"}, status_code=409)
+        if (state := mgr.get_status()) in ("ready", "downloading", "loading"):  # one launch at a time (Astra r6 A5)
+            refusal = ("Local model server is already running" if state == "ready"
+                       else "The local model is already starting. Wait for it, or Stop it first.")
+            return JSONResponse({"error": refusal}, status_code=409)
 
         # Preflight: check llama-cpp-python is installed BEFORE downloading the model.
         # This prevents users from waiting through a large download only to hit an

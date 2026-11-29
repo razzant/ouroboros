@@ -14,9 +14,14 @@ from typing import Any, Callable, Tuple
 # reason, never a missing runtime. ``gpu_offload=1`` names a GPU the installed build can offload layers to.
 GPU_PROBE = "import llama_cpp; print('gpu_offload=%d' % bool(llama_cpp.llama_supports_gpu_offload()))"
 
-# What a server's own log says when memory or the GPU device failed (llama.cpp's Metal, CUDA, ROCm and Vulkan words).
-_DEVICE_FAILURE = re.compile(r"out of memory|outof(?:device)?memory|failed to allocate|unable to allocate|"
-                             r"insufficient memory|cuda error|cudamalloc|hipmalloc|ggml_metal\w*: error", re.I)
+# A fatal GPU-backend failure in a server's own log: one line names a GPU backend (llama.cpp's Metal, CUDA, Vulkan or
+# ROCm/HIP) and an allocation or initialisation failure. A processor buffer that could not be allocated
+# (``ggml_backend_cpu_buffer_type_alloc_buffer``) and a warning that goes on with host copies are no GPU failure
+# (Astra r6 A4).
+_GPU_BACKEND = re.compile(r"metal|cuda|vulkan|vk::|rocm|(?<![a-z])hip", re.I)
+_GPU_FAILURE = re.compile(r"failed to (?:allocate|initiali[sz]e|init\b|create)|unable to allocate"
+                          r"|out of (?:device )?memory|outofdevicememory|allocation of size \d+ failed|malloc failed", re.I)
+_GPU_FALLBACK = re.compile(r"host cop|through ram|falling back", re.I)
 _SHOWN_LOG_CHARS = 500
 
 
@@ -80,7 +85,7 @@ def exit_words(returncode: Any, log_text: str, served: int, *, starting: bool) -
              else f"Server exited with code {returncode}")
     if tail := log_text.strip()[-_SHOWN_LOG_CHARS:]:
         words += f": {tail}"
-    if starting and served and _DEVICE_FAILURE.search(log_text):
+    if starting and served and gpu_start_failed(log_text):
         layers = "every layer" if served < 0 else f"{served} layer{'' if served == 1 else 's'}"
         words += (f" The server was loading {layers} onto the GPU, and its log reports a memory or GPU failure. "
                   "Put fewer layers there, or 0 to run on the processor: Settings → Models → Local model → "
@@ -95,9 +100,11 @@ PROCESSOR_NOTE = "the GPU ran out of memory or failed to load it" + SKIP_GPU_STE
 
 
 def gpu_start_failed(log_text: str) -> bool:
-    """Whether a start that loaded layers onto the GPU failed because of the GPU: only its log's own memory or device
-    words say so. A signal (an external SIGTERM, a kill) or an empty log is the error it is, never a GPU failure."""
-    return bool(_DEVICE_FAILURE.search(log_text))
+    """Whether a start that loaded layers onto the GPU failed because of the GPU: only a line of its own log that names
+    a GPU backend's allocation or initialisation failure says so. A signal (an external SIGTERM, a kill), an empty
+    log, a processor buffer and a host-copy warning are the errors they are, never a GPU failure."""
+    return any(_GPU_BACKEND.search(line) and _GPU_FAILURE.search(line) and not _GPU_FALLBACK.search(line)
+               for line in log_text.splitlines())
 
 
 def on_processor(cmd: list) -> list:
@@ -106,17 +113,18 @@ def on_processor(cmd: list) -> list:
     return [*cmd[:index], "0", *cmd[index + 1:]]
 
 
-def server_popen_kwargs() -> dict:
+def server_popen_kwargs(port: int) -> dict:
     """How the managed server process starts: a process group of its own, stderr kept for its exit record, and in its
-    environment this tree's import path and the last-position logits default (``with_last_position_logits``), without
-    ``HOST`` and ``PORT``: llama-cpp-python 0.3.38 takes them over ``--port`` (``server/__main__.py``), so a platform's
-    ``PORT`` would move the server off the port Ouroboros sends to and ``HOST=0.0.0.0`` would open its API to the
-    network."""
+    environment this tree's import path, the last-position logits default (``with_last_position_logits``) and
+    ``HOST``/``PORT`` set to where Main and the health wait reach it (127.0.0.1 and ``port``), over inherited ones in
+    any letter case. llama-cpp-python 0.3.38 listens at ``HOST``/``PORT`` over ``--port`` and over a ``CONFIG_FILE``
+    (``server/__main__.py``): a platform's ``PORT`` would move the server off the port Ouroboros sends to, and
+    ``HOST=0.0.0.0`` would open its API to the network (Opus r5 N2, Astra r6 A6)."""
     from ouroboros.local_model_server import with_last_position_logits
     from ouroboros.platform_layer import subprocess_new_group_kwargs
 
     environ = {key: value for key, value in os.environ.items() if key.lower() not in ("host", "port")}
     paths = (str(pathlib.Path(__file__).resolve().parent.parent), environ.get("PYTHONPATH", ""))
+    environ.update(HOST="127.0.0.1", PORT=str(port), PYTHONPATH=os.pathsep.join(filter(None, paths)))
     return {"stdout": subprocess.DEVNULL, "stderr": subprocess.PIPE, "stdin": subprocess.DEVNULL,
-            "env": with_last_position_logits({**environ, "PYTHONPATH": os.pathsep.join(filter(None, paths))}),
-            **subprocess_new_group_kwargs()}
+            "env": with_last_position_logits(environ), **subprocess_new_group_kwargs()}

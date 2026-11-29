@@ -156,7 +156,8 @@ def test_a_caller_that_just_checked_the_runtime_starts_without_a_second_check(mo
     _manager, [launch], probes = _launch(monkeypatch, runtime_checked=True)
     assert probes == [local_model.GPU_PROBE] and _served(launch) == "-1"
     checks, started = [], []
-    manager = SimpleNamespace(is_running=False, check_runtime=lambda: checks.append(True) or True,
+    manager = SimpleNamespace(is_running=False, get_status=lambda: "offline",
+                              check_runtime=lambda: checks.append(True) or True,
                               download_model=lambda source, filename: "/models/fixture.gguf",
                               start_server=lambda path, **kwargs: started.append(kwargs))
     monkeypatch.setattr(local_model, "get_manager", lambda: manager)
@@ -192,7 +193,7 @@ def test_a_blank_or_malformed_launch_number_reads_its_default_everywhere(monkeyp
     assert prepare_onboarding_settings({**local, "LOCAL_MODEL_N_GPU_LAYERS": "many"}, {})[1]  # a typo stays an error
 
     started = []
-    manager = SimpleNamespace(is_running=False, check_runtime=lambda: True,
+    manager = SimpleNamespace(is_running=False, get_status=lambda: "offline", check_runtime=lambda: True,
                               download_model=lambda source, filename: source,
                               start_server=lambda path, **kwargs: started.append(kwargs))
     monkeypatch.setattr(local_model, "get_manager", lambda: manager)
@@ -217,7 +218,7 @@ def test_a_fresh_install_defaults_to_every_layer_on_a_gpu(monkeypatch):
     assert build_initial_setup_state(fresh, "web")["localGpuLayers"] == -1
 
     started = []
-    manager = SimpleNamespace(is_running=False, check_runtime=lambda: True,
+    manager = SimpleNamespace(is_running=False, get_status=lambda: "offline", check_runtime=lambda: True,
                               download_model=lambda source, filename: "/models/fixture.gguf",
                               start_server=lambda path, **kwargs: started.append(kwargs))
     monkeypatch.setattr(local_model, "get_manager", lambda: manager)
@@ -656,6 +657,15 @@ def test_a_config_file_launch_is_the_base_launch_with_only_the_logits_exception(
     (-15, b"", False),  # an external SIGTERM during the load (Astra r5)
     (-9, b"", False),  # a kill that left nothing in the log
     (0xC0000005, b"", False),  # a Windows crash status with no log
+    # Astra r6 A4: only a GPU backend's own allocation or initialisation failure is the GPU's.
+    (1, b"ggml_backend_cpu_buffer_type_alloc_buffer: failed to allocate buffer of size 128\n", False),
+    (1, b"llama_model_load: failed to allocate the layer input device buffer, using host copies\n"
+        b"ggml_metal_buffer_init: warning: failed to allocate buffer, copying through RAM\n"
+        b"llama_model_load: error loading model: unknown model architecture: 'fixture'\n", False),
+    (1, b"ggml_backend_cuda_buffer_type_alloc_buffer: allocating 9000.00 MiB on device 0: cudaMalloc failed: "
+        b"out of memory\n", True),
+    (1, b"ggml_vulkan: Device memory allocation of size 9437184000 failed.\n", True),
+    (1, b"llama_model_load: error loading model: unable to allocate ROCm0 buffer\n", True),
 ])
 def test_only_the_gpus_own_words_start_an_auto_start_again_on_the_processor(monkeypatch, code, log, again):
     """Only the log's memory or device words say the GPU failed (Astra r5): a signal or an empty log is the error it
@@ -765,15 +775,17 @@ def test_stop_waits_for_the_server_off_the_event_loop(monkeypatch):
     assert json.loads(answer.body) == {"status": "stopped"} and seen == ["worker thread"], seen
 
 
-def test_the_server_never_takes_host_or_port_from_the_environment(monkeypatch):
+def test_the_server_listens_only_where_ouroboros_reaches_it_whatever_the_environment(monkeypatch):
     """llama-cpp-python 0.3.38 takes HOST and PORT over ``--port`` (``server/__main__.py``): a platform's PORT would
     move the server off the port Ouroboros sends to, HOST=0.0.0.0 would open its API to the network (Opus r5 N2).
-    Neither reaches the child in any letter case; the rest of the environment does."""
-    for key, value in (("HOST", "0.0.0.0"), ("PORT", "8000"), ("port", "8001"), ("Host", "::"), ("PATH_HINT", "kept")):
+    The child gets the loopback and the manager's port, never an inherited value in any letter case (Astra r6 A6);
+    the rest of the environment reaches it."""
+    for key, value in (("HOST", "0.0.0.0"), ("PORT", "9999"), ("port", "8001"), ("Host", "::"), ("PATH_HINT", "kept")):
         monkeypatch.setenv(key, value)
     _manager, [launch], _probes = _launch(monkeypatch)
     env = launch["env"]
-    assert not {key for key in env if key.lower() in ("host", "port")} and env["PATH_HINT"] == "kept"
+    assert {key: value for key, value in env.items() if key.lower() in ("host", "port")} == {
+        "HOST": "127.0.0.1", "PORT": "8123"} and env["PATH_HINT"] == "kept"
 
 
 def test_the_readiness_limit_counts_the_loads_own_time_not_the_wall_clock(monkeypatch):
@@ -859,3 +871,234 @@ def test_the_log_is_kept_as_it_is_read_so_an_end_recorded_first_keeps_it(monkeyp
     drain.join(5)
     proc.stderr.close()
     assert status["error"] == "Server exited with code -6: GGML_ASSERT: ggml-metal.m:1234: failed", status
+
+
+# --- r7: Astra r6 A2-A6, Carbon r6 C1 = Neon r6 N1, Neon r6 N2/N3, Opus r6 O1 ---
+
+def _alive_until_signalled(manager, monkeypatch, during_stop=lambda: None):
+    """The current stand-in lives until ``terminate_process_tree`` reaches it, which first runs ``during_stop``."""
+    proc, alive = manager._proc, [True]
+
+    def terminate(child):
+        during_stop()
+        alive[0] = False
+
+    proc.poll, proc.returncode = (lambda: None if alive[0] else -15), -15
+    proc.wait = lambda timeout=None: None if alive[0] else -15
+    monkeypatch.setattr(local_model, "terminate_process_tree", terminate)
+    monkeypatch.setattr(local_model, "kill_process_tree", lambda child: None)
+    return proc
+
+
+@pytest.mark.parametrize("layers, log, again", [(12, b"", False), (-1, _GPU_LOG, True)])
+def test_a_server_that_ends_right_after_it_answers_is_recorded_never_left_loading(monkeypatch, layers, log, again):
+    """Astra r6 A2: the server answers ``/v1/models`` and exits before the next ``poll()``. Its end is recorded like
+    any start's end (an error, or the one processor start after a GPU failure), never a lasting loading."""
+    manager, launches, _probes = _launch(monkeypatch, n_gpu_layers=layers)
+    proc, exited = manager._proc, []
+    proc.poll, proc.returncode = (lambda: 1 if exited else None), 1
+    manager._stderr_buf = log
+
+    def answer_then_exit():
+        exited.append(True)
+        return _ready_health()()
+
+    monkeypatch.setattr(manager, "health_check", answer_then_exit)
+    local_model.LocalModelManager._wait_for_healthy(manager, timeout=5, proc=proc)
+    status = manager.status_dict()
+    if again:
+        assert len(launches) == 2 and status["status"] == "loading" and manager._proc is not proc, status
+    else:
+        assert len(launches) == 1 and manager._proc is None, status
+        assert (status["status"], status["error"]) == ("error", "Server process exited during startup (code 1)")
+
+
+@pytest.mark.parametrize("layers, again", [(12, False), (-1, True)])
+def test_a_server_that_ends_during_the_last_sleep_keeps_its_own_end_not_the_limit(monkeypatch, layers, again):
+    """Neon r6 N2: the server dies with a GPU failure while the health wait sleeps for the last time before the
+    limit. Its code, log and (for Auto) the one processor start stand; it is not reported as a readiness timeout."""
+    manager, launches, _probes = _launch(monkeypatch, n_gpu_layers=layers)
+    proc, exited, signalled = manager._proc, [], []
+    proc.poll, proc.returncode = (lambda: 1 if exited else None), 1
+    manager._stderr_buf = _GPU_LOG
+    clock = iter([0.0, 0.0])
+    fake_time = {**vars(time), "monotonic": lambda: next(clock, 301.0), "sleep": lambda seconds: exited.append(True)}
+    monkeypatch.setattr(local_model, "time", SimpleNamespace(**fake_time))
+    monkeypatch.setattr(local_model, "terminate_process_tree", signalled.append)
+    monkeypatch.setattr(manager, "health_check", _not_listening)
+    local_model.LocalModelManager._wait_for_healthy(manager, timeout=300, proc=proc)
+    status = manager.status_dict()
+    assert not signalled and "did not become ready" not in str(status["error"]), status
+    if again:
+        assert len(launches) == 2 and status["status"] == "loading", status
+    else:
+        assert len(launches) == 1 and status["status"] == "error" and _full_start_exit(status["error"]), status
+
+
+def test_a_processor_start_that_times_out_after_the_gpu_failed_offers_no_gpu_step(monkeypatch):
+    """Carbon r6 C1 = Neon r6 N1: Auto failed on the GPU, the processor start never became ready within the limit.
+    The error keeps the reason the processor was used and no «set Layers on the GPU to 0» beside it."""
+    manager, launches, _probes = _launch(monkeypatch, exits=True)
+    manager._stderr_buf = _GPU_LOG
+    local_model.LocalModelManager._wait_for_healthy(manager, timeout=1)
+    assert len(launches) == 2 and manager.status_dict()["gpu"]["note"].endswith(local_model.SKIP_GPU_STEP)
+    _alive_until_signalled(manager, monkeypatch)
+    monkeypatch.setattr(manager, "health_check", _not_listening)
+    local_model.LocalModelManager._wait_for_healthy(manager, timeout=0)
+    status = manager.status_dict()
+    assert status["status"] == "error" and "did not become ready within 0 seconds" in status["error"], status
+    assert status["gpu"] == {"layers": 0, "note": "the GPU ran out of memory or failed to load it"}, status
+
+
+def test_a_config_file_launch_that_times_out_names_the_file_and_the_address_waited_on(monkeypatch, tmp_path):
+    """Opus r6 O1: under ``CONFIG_FILE`` the file chooses the model and window, so the readiness error names it and the
+    address Ouroboros waited on instead of advising a smaller model or window."""
+    _clear_logits_settings(monkeypatch)
+    path = tmp_path / "llama.json"
+    path.write_text(json.dumps({"models": [{"model": "/models/other.gguf"}]}), encoding="utf-8")
+    monkeypatch.setenv("CONFIG_FILE", str(path))
+    manager, _launches, _probes = _launch(monkeypatch)
+    _alive_until_signalled(manager, monkeypatch)
+    monkeypatch.setattr(manager, "health_check", _not_listening)
+    local_model.LocalModelManager._wait_for_healthy(manager, timeout=0)
+    error = manager.status_dict()["error"]
+    assert str(path) in error and "127.0.0.1:8123" in error and "smaller model" not in error, error
+
+
+@pytest.mark.parametrize("state", ["ready", "loading"])
+def test_no_start_meets_a_stopped_server_while_it_still_lives(monkeypatch, state):
+    """Astra r6 A3: Stop waits off the event loop, so a Start can arrive while the old server still exits. Until its
+    exit is confirmed the manager stays busy: the status is not offline, Start is refused (409 from the gateway), the
+    old server's end starts nothing on the processor and records no error, and its answer can confirm no new launch.
+    Once it has exited the status is offline and the next Start is free."""
+    import asyncio
+
+    from ouroboros import server_process
+    from ouroboros.gateway import models
+
+    manager, launches, _probes = _launch(monkeypatch)
+    monkeypatch.setattr(server_process, "record_service_binding", lambda *args, **kwargs: None)
+    if state == "ready":
+        monkeypatch.setattr(manager, "health_check", _ready_health())
+        local_model.LocalModelManager._wait_for_healthy(manager, timeout=1)
+    manager._stderr_buf = _GPU_LOG
+    monkeypatch.setattr(local_model, "get_manager", lambda: manager)
+    monkeypatch.setattr(manager, "check_runtime", lambda: False)  # a Start that got past the refusal ends at 412
+    seen = []
+
+    class Request:
+        async def json(self):
+            return {"source": "/models/fixture.gguf", "port": 8123}
+
+    def during_stop():
+        seen.append(manager.status_dict()["status"])
+        seen.append(asyncio.run(models.api_local_model_start(Request())).status_code)
+        try:
+            manager.start_server("/models/fixture.gguf", port=8123, n_gpu_layers=-1, n_ctx=80000)
+        except RuntimeError as error:
+            seen.append(str(error))
+
+    proc = _alive_until_signalled(manager, monkeypatch, during_stop)
+    original_end = manager._end
+
+    def end_then_health_wait(child):  # the old start's health wait meets the exited server before the stop settles
+        original_end(child)
+        local_model.LocalModelManager._wait_for_healthy(manager, timeout=1, proc=proc)
+        seen.append(manager.get_status())
+
+    monkeypatch.setattr(manager, "_end", end_then_health_wait)
+    manager.stop_server()
+    assert seen == [state, 409, "Local model server is already running", state] and len(launches) == 1, seen
+    status = manager.status_dict()
+    assert (status["status"], status["error"], manager._proc) == ("offline", None, None), status
+    manager.start_server("/models/fixture.gguf", port=8123, n_gpu_layers=-1, n_ctx=80000)
+    assert len(launches) == 2
+
+
+@pytest.mark.parametrize("state", ["downloading", "loading"])
+def test_a_second_start_while_one_downloads_or_loads_is_refused_before_its_download(monkeypatch, state):
+    """Astra r6 A5, chosen fix: one launch at a time. A Start while another downloads or loads gets 409 before any
+    runtime check or download, so the first launch's status stays its own."""
+    import asyncio
+
+    from ouroboros.gateway import models
+
+    manager, calls = local_model.LocalModelManager(), []
+    manager._status = state
+    monkeypatch.setattr(manager, "check_runtime", lambda: calls.append("runtime") or True)
+    monkeypatch.setattr(manager, "download_model", lambda *args, **kwargs: calls.append("download"))
+    monkeypatch.setattr(local_model, "get_manager", lambda: manager)
+
+    class Request:
+        async def json(self):
+            return {"source": "unsloth/Qwen3.5-9B-GGUF", "filename": "Qwen3.5-9B-Q4_K_M.gguf"}
+
+    answer = asyncio.run(models.api_local_model_start(Request()))
+    assert answer.status_code == 409 and "already starting" in json.loads(answer.body)["error"]
+    assert calls == [] and manager._status == state
+
+
+def test_a_download_never_takes_the_status_of_a_launch_whose_server_lives(monkeypatch):
+    """Astra r6 A5: a Start that passed the gateway before the first launch began loading reaches the download while
+    the first server loads. It is refused without touching the status, and the first launch's GPU failure still gets
+    its one processor start."""
+    import sys
+
+    manager, launches, _probes = _launch(monkeypatch)
+    hub = SimpleNamespace(hf_hub_download=lambda **kwargs: "/cache/Qwen3.5-9B-Q4_K_M.gguf")  # no network
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+    monkeypatch.setattr(local_model.LocalModelManager, "_resolve_hf_path", staticmethod(lambda source, name: name))
+    with pytest.raises(RuntimeError, match="already starting"):
+        manager.download_model("unsloth/Qwen3.5-9B-GGUF", "Qwen3.5-9B-Q4_K_M.gguf")
+    assert manager.status_dict()["status"] == "loading"
+    manager._proc.poll, manager._proc.returncode, manager._stderr_buf = (lambda: 1), 1, _GPU_LOG
+    local_model.LocalModelManager._wait_for_healthy(manager, timeout=1)
+    assert len(launches) == 2 and manager.status_dict()["status"] == "loading"
+
+
+def test_a_config_file_without_a_port_listens_where_main_and_the_health_wait_look(monkeypatch, tmp_path):
+    """Astra r6 A6: a ``CONFIG_FILE`` with ``host: 0.0.0.0`` and no port, an operator's ``HOST=127.0.0.1`` and
+    ``PORT=8766``. llama-cpp-python 0.3.38 listens at ``os.getenv("HOST", file host)`` and
+    ``int(os.getenv("PORT", file port))`` (8000 by default): the child's environment puts it on the loopback port Main
+    (``local_dispatch_port``) and the health wait use, and an inherited ``PORT=9999``/``HOST=0.0.0.0`` does not move
+    it."""
+    _clear_logits_settings(monkeypatch)
+    path = tmp_path / "llama.json"
+    path.write_text(json.dumps({"host": "0.0.0.0", "models": [{"model": "/models/fixture.gguf"}]}), encoding="utf-8")
+    config_file = json.loads(path.read_text(encoding="utf-8"))
+    monkeypatch.setenv("CONFIG_FILE", str(path))
+    monkeypatch.delenv("LOCAL_MODEL_PORT", raising=False)
+    for inherited in ({"HOST": "127.0.0.1", "PORT": "8766"}, {"HOST": "0.0.0.0", "PORT": "9999"}):
+        with monkeypatch.context() as patch:
+            for key, value in inherited.items():
+                patch.setenv(key, value)
+            manager, [launch], _probes = _launch(patch, port=8766)
+        env = launch["env"]
+        listens = (env.get("HOST", config_file.get("host", "localhost")),
+                   int(env.get("PORT", config_file.get("port", 8000))))
+        assert listens == ("127.0.0.1", manager.port) == ("127.0.0.1", local_model.local_dispatch_port()), listens
+
+
+def test_the_vendor_still_listens_at_host_and_port_from_the_environment():
+    """The rule the launch environment relies on (``server_popen_kwargs``); recheck on a vendor upgrade."""
+    import inspect
+
+    main = pytest.importorskip("llama_cpp.server.__main__")
+    source = inspect.getsource(main)
+    assert 'os.getenv("HOST", server_settings.host)' in source and 'os.getenv("PORT", server_settings.port)' in source
+
+
+def test_status_and_settings_reads_do_not_wait_for_a_starts_probes():
+    """Neon r6 N3: the start holds the manager lock through its GPU probe (up to 15 s). A status or Settings read
+    while it loads answers at once; a ready server's answer still reads its applied settings under the lock
+    (``test_an_auto_start_whose_gpu_start_ends_starts_once_on_the_processor_and_says_why``)."""
+    manager, answers = local_model.LocalModelManager(), []
+    manager._status = "loading"
+    reader = threading.Thread(target=lambda: answers.append(
+        manager.settings_application({"LOCAL_MODEL_SOURCE": "/models/fixture.gguf"})), daemon=True)
+    with manager._lock:  # the start, in its GPU probe
+        reader.start()
+        reader.join(2)
+        read_while_held = list(answers)
+    reader.join(5)
+    assert read_while_held and read_while_held[0]["status"] == "loading", answers
