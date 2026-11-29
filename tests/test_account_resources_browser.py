@@ -1284,14 +1284,6 @@ def wait_at_y(page, selector, y):
         const r = document.querySelector(selector).getBoundingClientRect();
         return Math.abs(r.top + r.height / 2 - y) <= 2;
     }""", arg=[selector, y])
-    # An engine that animates the wheel (Linux WebKit) may still move its last pixels: the owner acts at rest, the frame
-    # that finds the box where the previous one did (until then a repaint keeps no place, account_resources.js).
-    page.locator(selector).evaluate("""b => new Promise(done => {
-        const box = b.closest('[data-settings-page]');
-        let last = box.scrollTop;
-        const look = () => (box.scrollTop === last ? done() : (last = box.scrollTop, requestAnimationFrame(look)));
-        requestAnimationFrame(look);
-    })""")
     page.evaluate(SETTLED)
 
 
@@ -1514,63 +1506,53 @@ def test_poll_wraps_metadata_above_pressed_more_on_phone(more_ui):
     assert_at(page.locator(selector), point)
 
 
-def test_poll_answered_during_the_owners_scroll_motion_lets_it_run_to_its_end(more_ui):
-    """Only the owner, or the page on purpose, moves a box (DESIGN "A repaint keeps the reading place"). A poll
-    answered while the engine still animates the owner's scroll (an animated key or wheel, a trackpad's momentum)
-    writes no place, since a write would stop the motion where it is: the motion runs to its end, and once the box
-    is still a repaint keeps the place the owner reached."""
+def test_poll_growing_above_the_view_keeps_the_row_read_while_small_wheels_move_it(more_ui):
+    """What grows above the view while the owner's hand moves the box (a trackpad, a finger, momentum: small wheels,
+    a move every frame) still leaves the row they read where it was: it moves only as the hand moves it (DESIGN "A
+    repaint keeps the reading place")."""
     from playwright.sync_api import expect
 
     page, ui = more_ui
-    budgets(ui, 18, number=19)  # room below for a long motion
+    budgets(ui, 18, number=19)  # room below for a long stream
     level = show_more_page(page, ui)
     for number in (19, 3):
         more = row(number) + " [data-resources]"
         page.mouse.click(*wheel_to(page, more))
         expect(page.locator(more)).to_have_attribute("aria-expanded", "true")
     wheel_to(page, row(5) + " [data-resources]", inset=24)  # account 3's open panel now lies above the view
-    start, height = level.evaluate("b => [b.scrollTop, b.scrollHeight]")
-    target = start + 900
     poll = "**/api/claudexor/status?view=quota"
     pending = []
     page.route(poll, lambda route: pending.append(route), times=1)
     store_call(page, "s.observe({afterCurrent: true})", wait=False)
     wait_for_count(page, pending, 1)
-    # The engine animates a smooth scroll in both engines; it has moved the box in two frames when this returns.
-    level.evaluate("""(box, top) => new Promise(moving => {
-        const seen = window.__motion = {frames: [box.scrollTop], repaint: null, still: false};
+    level.evaluate("""box => {
+        const seen = window.__stream = {frames: [], repaint: null, wheels: 0};
+        box.addEventListener('wheel', () => { seen.wheels += 1; }, {passive: true});
         new MutationObserver(() => { seen.repaint ??= seen.frames.length; })
             .observe(box.querySelector('[data-profile="account-03"] .account-resource-panel'), {childList: true, subtree: true});
-        let moves = 0;
         const look = () => {
-            const top = box.scrollTop, last = seen.frames.at(-1);
-            seen.frames.push(top);
-            if (top !== last && ++moves === 2) moving();
-            seen.still = seen.repaint !== null && seen.frames.length > seen.repaint + 10
-                && seen.frames.slice(-10).every(value => value === top);
-            if (!seen.still && seen.frames.length < 1200) requestAnimationFrame(look);
+            const read = box.querySelector('[data-profile="account-09"]').getBoundingClientRect().top;
+            seen.frames.push([box.scrollTop, read, seen.wheels]);
+            if (seen.frames.length < 3000) requestAnimationFrame(look);
         };
-        Element.prototype.scrollTo.call(box, {top, behavior: 'smooth'});
         requestAnimationFrame(look);
-    })""", target)
-    budgets(ui, 12, number=3)  # the answer grows that panel, above the view, by more than the whole motion
-    pending[0].fallback()
-    page.wait_for_function("() => window.__motion.still", timeout=15_000)
+    }""")
+    view = level.bounding_box()
+    page.mouse.move(view["x"] + view["width"] / 2, view["y"] + view["height"] / 2)
+    budgets(ui, 12, number=3)  # the answer grows account 3's panel, above the view
+    step = 2
+    for wheel in range(300):
+        page.mouse.wheel(0, step)
+        if wheel == 75:
+            pending[0].fallback()
     expect(page.locator(row(3))).to_contain_text("Workspace budget 11")
-    assert level.evaluate("b => b.scrollHeight") - height > target - start
-    frames, at = page.evaluate("[window.__motion.frames, window.__motion.repaint]")
-    landed = frames[at - 1]
-    assert frames[at - 2] < landed < target - 1, ("the answer must land while the box moves", at, frames)
-    assert frames[-1] == pytest.approx(target, abs=1), ("the motion must run to its end", landed, frames[at - 2:])
-
-    # At rest a repaint keeps the place again: what grows above the view leaves the More below it where it is.
-    below = page.locator(row(4) + " [data-resources]")
-    expect(below).to_be_in_viewport()
-    point = center(below)
-    budgets(ui, 18, number=3)
-    observe(page, ui, 37, number=3)
-    expect(page.locator(row(3))).to_contain_text("Workspace budget 17")
-    assert_at(below, point)
+    frames, at = page.evaluate("[window.__stream.frames, window.__stream.repaint]")
+    (top_before, read_before, wheels_before), (top_after, read_after, wheels_after) = frames[at - 1], frames[at]
+    grew = (read_after - read_before) + (top_after - top_before)
+    assert grew > level.evaluate("b => b.clientHeight"), ("the answer must grow above the view", frames[at - 2:at + 3])
+    assert abs(read_after - read_before) <= step * max(1, wheels_after - wheels_before) + 1, (
+        "the row read moves only with the hand", frames[at - 2:at + 3])
+    assert frames[-1][0] > top_after, ("the hand still moves the box", frames[at:at + 3], frames[-1])
 
 
 def fit_closed_list(page, level, first):

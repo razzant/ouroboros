@@ -287,7 +287,7 @@ const ROW = '[data-harness][data-profile]';
 export function createAccountResourcesController({ store }) {
     const panelMarkup = new WeakMap();
     const room = { start: 0, end: 0 };
-    let anchor, press, pointer, lastTop, painting, box, list, pending, movedUnderPress, motion, scrolledTo;
+    let anchor, press, pointer, lastTop, painting, box, list, pending, movedUnderPress;
 
     const mounted = () => box?.isConnected && !box.ownerDocument.hidden && box.getClientRects().length;
     function visible(rect, view) {
@@ -407,26 +407,8 @@ export function createAccountResourcesController({ store }) {
         anchor = pending = null;
         return true;
     }
-    // The owner's scroll moves the box (a wheel, keys, a finger, the scrollbar, the engine's animation of any of them)
-    // until a frame passes with no new move. A write to the box would end an engine's motion where it stands.
-    function ownerMoves() {
-        if (motion) { motion.moved = true; return; }
-        const win = box.ownerDocument.defaultView;
-        if (typeof win?.requestAnimationFrame !== 'function') return;
-        const watched = motion = { moved: true };
-        const look = () => {
-            if (motion !== watched) return;
-            if (!watched.moved || !mounted()) { motion = null; return; }
-            watched.moved = false;
-            win.requestAnimationFrame(look);
-        };
-        win.requestAnimationFrame(look);
-    }
     function onScroll() {
-        if (!mounted()) return;
-        scrolledTo = box.scrollTop;
-        if (!noticeScroll()) return;
-        ownerMoves();
+        if (!mounted() || !noticeScroll()) return;
         if (room.start || room.end) place(lastTop, lastTop, room.end);
     }
     function releaseStart() {
@@ -437,7 +419,6 @@ export function createAccountResourcesController({ store }) {
         if (!mounted() || !event.deltaY || event.ctrlKey) return;
         pointer = { x: event.clientX, y: event.clientY };
         anchor = pending = null;
-        ownerMoves();
         if (event.deltaY < 0 && box.scrollTop <= 1) releaseStart();
     };
     const onKeyDown = event => {
@@ -466,7 +447,7 @@ export function createAccountResourcesController({ store }) {
         box?.ownerDocument.removeEventListener('pointercancel', onPointerEnd, true);
         setRoom('start', 0);
         setRoom('end', 0);
-        anchor = press = pointer = lastTop = box = list = pending = movedUnderPress = motion = scrolledTo = null;
+        anchor = press = pointer = lastTop = box = list = pending = movedUnderPress = null;
     }
     // The page moves on purpose: the shortest way to the whole result, which the owner then reads from.
     function show(node) {
@@ -546,7 +527,7 @@ export function createAccountResourcesController({ store }) {
             dispose();
             list = host;
             box = host.closest?.('[data-settings-page]');
-            lastTop = scrolledTo = box?.scrollTop;
+            lastTop = box?.scrollTop;
             box?.addEventListener('scroll', onScroll, { passive: true });
             box?.addEventListener('pointermove', onPointerMove, { passive: true });
             box?.addEventListener('pointerdown', onPointerDown);
@@ -565,7 +546,7 @@ export function createAccountResourcesController({ store }) {
             update(control);
             return;
         }
-        if (noticeScroll()) ownerMoves();
+        noticeScroll();
         const view = box.getBoundingClientRect();
         if (anchor && !visible(anchor.node.getBoundingClientRect(), view)) anchor = null;
         const anchors = readingAnchors(host, view).filter(node => node !== anchor?.node).map(node => snapshot(node));
@@ -581,10 +562,6 @@ export function createAccountResourcesController({ store }) {
             painting = false;
         }
         if (!mounted()) return;
-        // While the owner's scroll moves the box, where it stops is theirs to choose: a repaint keeps no place. One
-        // that dropped the box above all the motion reached (WebKit, an <svg> drawn again in a size container) is no
-        // one's choice, and the engine's own drop ends the motion: the place is kept as at rest.
-        if (motion && box.scrollTop >= Math.min(before, scrolledTo)) { rehit(); return; }
         restore(anchors, before);
         const slip = held?.node.getClientRects().length ? held.node.getBoundingClientRect().top - held.top : 0;
         if (Math.abs(slip) >= 1) {
