@@ -48,11 +48,11 @@ export function elapsedWords(seconds) {
     if (seconds === null || seconds === '' || !Number.isFinite(value)) return '';
     const total = Math.max(0, Math.round(value));
     if (total < 60) return `${total}s`;
-    if (total >= 86400) return fmt(total % 86400 < 3600 ? '{days} d' : '{days} d {hours} h', { days: Math.floor(total / 86400), hours: Math.floor(total % 86400 / 3600) });
+    const days = Math.floor(total / 86400), dayHours = Math.floor(total % 86400 / 3600);
+    if (days) return dayHours ? fmt('{days} d {hours} h', { days, hours: dayHours }) : fmt('{n} d', { n: days });
     const minutes = Math.round(total / 60);
     if (minutes < 60) return fmt('{n} min', { n: minutes });
-    const hours = Math.floor(minutes / 60);
-    const rest = minutes % 60;
+    const hours = Math.floor(minutes / 60), rest = minutes % 60;
     return rest ? fmt('{hours} h {minutes} min', { hours, minutes: rest }) : fmt('{n} h', { n: hours });
 }
 

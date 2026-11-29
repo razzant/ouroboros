@@ -25,6 +25,28 @@ test('from a whole day a running time reads in days and whole hours, never 90 h 
     assert.notEqual(elapsedWords(day - 1), '1 d');
 });
 
+test('a whole day\'s count chooses its plural form in a translation, as an hour\'s does, and names no hours', async () => {
+    const { applyPayload, flushMisses, setMissTransport } = await import('../modules/i18n.js');
+    const forms = (unit) => ({ forms: { one: `{n} ${unit}-ONE`, few: `{n} ${unit}-FEW`, many: `{n} ${unit}-MANY`, other: `{n} ${unit}-OTHER` } });
+    const plural = { map: { 1: 'one', 2: 'few', 5: 'many' }, period: 100 };
+    const reported = [];
+    setMissTransport((payload) => { reported.push(...payload.items); });
+    try {
+        applyPayload({ language: 'ru', english: false, revision: 1, plural_select: plural, entries: { '{n} d': forms('d'), '{n} h': forms('h') } });
+        assert.deepEqual([1, 2, 5].map((n) => elapsedWords(n * 86400)), ['1 d-ONE', '2 d-FEW', '5 d-MANY']);
+        assert.deepEqual([1, 2, 5].map((n) => elapsedWords(n * 3600)), ['1 h-ONE', '2 h-FEW', '5 h-MANY'], 'the hour already did');
+        // A key the memory lacks is reported with the parameters its words use: a whole day has no hours.
+        applyPayload({ language: 'ru', english: false, revision: 2, entries: {} });
+        elapsedWords(2 * 86400);
+        elapsedWords(2 * 86400 + 7200);
+        await flushMisses();
+        assert.deepEqual(reported.map((item) => [item.key, item.context.params]), [['{n} d', ['n']], ['{days} d {hours} h', ['days', 'hours']]]);
+    } finally {
+        applyPayload({ language: '', english: true, revision: 3, entries: {} });
+        setMissTransport(() => null);
+    }
+});
+
 test('a duration the row does not carry is no words, never 0s', () => {
     for (const missing of [null, undefined, '', 'abc', NaN, Infinity]) assert.equal(elapsedWords(missing), '', String(missing));
 });
