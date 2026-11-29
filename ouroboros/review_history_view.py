@@ -1425,7 +1425,7 @@ def refresh_compacted_review_context(ctx: Any, candidate: list, *, selection: An
     of the same decisions in another display (``_same_index``) is never re-sent: it takes the
     current display in place where its position may be rewritten and stays as it is before the
     floor. A whole-checkout change row from before parts leaves (at or after the floor) once the
-    parts after it represent it; until then it stays byte-identical.
+    parts represent it (``_covered``); until then it stays byte-identical.
     """
     families = dict(getattr(ctx, "_pending_review_context", {}) or {})
     for row in candidate:

@@ -976,8 +976,13 @@ def test_a_whole_checkout_row_retires_only_once_contributions_cover_every_record
     assert resident.obsolete_review_index_positions(whole) == (messages.index(old),)
     no_accounts = [m for m in whole if view._review_index_identity(m) != ("commit", "accounts")]
     assert resident.obsolete_review_index_positions(no_accounts) == ()
-    before = [*messages[:-1], by_identity[("commit", "record:rec-3")], old]  # a contribution BEFORE it covers nothing
-    assert resident.obsolete_review_index_positions([*before, *partial[len(messages):]]) == ()
+    # A contribution BEFORE it covers it only as the same facts (an older binary's row appended after parts, Astra
+    # RA3): one that shows the record otherwise (a changed answer) covers nothing, whatever stands after the row.
+    before = [*messages[:-1], by_identity[("commit", "record:rec-3")], old]
+    assert resident.obsolete_review_index_positions([*before, *partial[len(messages):]]) == (before.index(old),)
+    stale = next(r for r in _parts(_with_changed_author_decision(commit_history()))
+                 if view._review_index_identity(r) == ("commit", "record:rec-3"))
+    assert resident.obsolete_review_index_positions([*messages[:-1], stale, old, *partial[len(messages):]]) == ()
     opaque = {**old, "content": "[Current review decisions]\n{not json"}
     opaque[view.REVIEW_CONTEXT_INDEX_KEY] = {**old[view.REVIEW_CONTEXT_INDEX_KEY], "visible_sha256": hashlib.sha256(
         opaque["content"].encode("utf-8")).hexdigest()}
@@ -1240,6 +1245,21 @@ def test_a_whole_checkout_row_leaves_only_when_the_parts_after_it_represent_ever
             monkeypatch.setattr("ouroboros.review_history.review_dispute_history", lambda *a, h=after, **k: deepcopy(h))
             refreshed = view.refresh_compacted_review_context(ctx, deepcopy(transcript), floor=None, selection=None)
             assert old not in refreshed, name
+    # Astra RA3, the same cases in the other order: an older binary after a rollback appends its row AFTER the parts.
+    # It is retired only where the standing parts show every fact it shows the same way; a fact it holds newer than
+    # them (a gap, an author group, a later answer, a later settlement) keeps it.
+    shown_the_same_way = {"complete", "grouped record, its part present", "pending record without decisions, its part",
+                          "legacy round, named by its checkout after it", "extra producer field, after it",
+                          "a gap for the plan's group", "an empty producer field, after it",
+                          "a zero-decision record, the same revision after it"}
+    for name, (old_history, before, without, _retired) in cases.items():
+        old = _old_row(old_history)
+        transcript = [*head, *_parts(before, without=without), {"role": "assistant", "content": "a reply"}, old]
+        at, retired = transcript.index(old), name in shown_the_same_way
+        assert (at in resident.obsolete_review_index_positions(transcript)) is retired, name
+        assert (at in _obsolete_host_rows(transcript)) is retired, name
+        seed, _left = renewal_seed(transcript)
+        assert (old not in seed) is retired, name
 
 
 def test_an_ordinary_turn_sends_what_the_old_row_contradicts_and_a_fold_never_doubles_it(tmp_path, monkeypatch):

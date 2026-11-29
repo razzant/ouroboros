@@ -13,7 +13,8 @@ superseded host state (``obsolete_review_index_positions``) that the host retire
 The change family is the task's one dispute (owner 6A, 09.10) kept as parts (``change_parts``): one row per review
 record and one task accounts row, each in an envelope (``contribution``, no ``repo_root``, no ``checkout``) that no
 reader from before parts recognizes, so a rolled-back reader never retires records as copies of one row. A
-whole-checkout change row written before parts is superseded once the parts standing after it represent what it holds.
+whole-checkout change row written before parts is superseded once the parts standing after it represent what it holds,
+or, wherever it stands (an older binary's row after a rollback), once the standing parts show all of it the same way.
 The rows compare decisions by their exact source bindings (``_binding``, ``_note_bindings``) and tell one family's
 author group from the other's (``_foreign_group``), so those primitives live here too. Transcript identity only:
 nothing here reads producer state, so the renewal, the physical cut, the departure and the facts row read rows
@@ -442,19 +443,23 @@ def standing_checkout_rows(messages: Sequence[dict]) -> list[int]:
 
 def _covered(messages: Sequence[dict], at: int, latest: Mapping[tuple, int]) -> bool:
     """The whole-checkout row at ``at`` is represented by the parts whose newest copies stand after it, the task
-    accounts among them (``represented``). An unreadable row, or one with a fact nothing after it shows, never is."""
-    if latest.get(("commit", "accounts"), -1) <= at:
-        return False  # no reading of the row before parts follow it
-    later = [_row_facts(messages[index]) for identity, index in latest.items()
-             if index > at and identity[0] == "commit" and not _whole_checkout(identity)]
+    accounts among them (``represented``), or, wherever they stand, by the standing parts that show every fact it
+    shows the same way (``shown_by`` too: an older binary after a rollback appends its row after parts that already
+    show all of it, Astra RA3). An unreadable row, or one with a fact no standing part shows so, never is."""
+    parts = {index: _row_facts(messages[index]) for identity, index in latest.items()
+             if identity[0] == "commit" and not _whole_checkout(identity)}
     old = _row_facts(messages[at])
-    return old is not None and None not in later and represented(old, later)
+    if old is None or None in parts.values() or ("commit", "accounts") not in latest:
+        return False  # no reading of the row without the task accounts
+    later, standing = [facts for index, facts in parts.items() if index > at], list(parts.values())
+    return ((latest[("commit", "accounts")] > at and represented(old, later))
+            or (represented(old, standing) and shown_by(old, standing, accounts=True)))
 
 
 def obsolete_review_index_positions(messages: Sequence[dict]) -> tuple[int, ...]:
     """The superseded copies of the resident review rows, as sorted positions: every valid copy of one identity
     (``_review_index_identity``) except the newest in ``messages``, and a whole-checkout change row from before parts
-    once the parts after it represent it (``_covered``).
+    once the parts after it represent it, or the standing parts show all of it the same way (``_covered``).
 
     The newest copy is never named; a row whose visible text no longer matches its
     binding is unknown and stays whole. Superseded copies are typed host state: the
