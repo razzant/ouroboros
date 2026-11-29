@@ -428,6 +428,25 @@ def _declarations(source: str, selector: str) -> dict[str, str]:
     return found
 
 
+def test_mains_card_is_chosen_only_where_main_is_and_rests_in_its_note_tint() -> None:
+    """One chosen place in the sidebar (owner 27.11.2026): Main's card takes the strong crimson only while Main is where
+    you are, and everywhere else (a Project, a section in front) rests in its voice's calm note tint, which a hover
+    deepens one step. The card names its fill once, so its picture's dot is ringed in whatever it shows; no rule paints
+    a card that is not chosen in the voice's full colour."""
+    source = _decommented(_read("web/style.css"))
+    fill = lambda selector: _declarations(source, selector).get("--nav-ouro-fill")  # noqa: E731
+    assert fill(".nav-ouro") == "var(--voice-ouroboros-note)"
+    assert fill(":root .nav-ouro.active") == "var(--tone-crimson)"
+    hover = _declarations(source, ".nav-ouro:not(.active):hover")
+    assert hover.get("--nav-ouro-fill") == "var(--voice-ouroboros-note-hover)"
+    assert hover.get("background") == "var(--nav-ouro-fill)"
+    assert _declarations(source, ".nav-ouro-ava > .nav-ava-mark").get("box-shadow") == "0 0 0 2px var(--nav-ouro-fill)"
+    loud = [selector for selector_list, body in RULE.findall(source) for selector in selector_list.split(",")
+            if ".nav-ouro" in selector and ".active" not in selector
+            and re.search(r"(?:background|--nav-ouro-fill)\s*:[^;]*var\(--voice-ouroboros\)", body)]
+    assert not loud, f"a card that is not chosen is painted in the voice's full colour: {loud}"
+
+
 def test_the_cards_quiet_label_keeps_its_words_in_a_narrow_sidebar() -> None:
     """Main Chat moves below the name in a narrow card; a wide card keeps the existing single row."""
     source = _decommented(_read("web/style.css"))

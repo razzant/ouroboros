@@ -703,7 +703,7 @@ html[data-layout="stack"] .resize-handle { display: none; }
    each voice colours its own objects): its picture with its dot, its name with a quiet "Main Chat" (the place it opens), Main's
    count and its room's mark in the Project rows' mark column, and under them what Main is doing now across the
    card's width; nothing under them while it rests, so the card is one line tall then. As the chosen place it takes
-   the crimson tone. */
+   the crimson tone; anywhere else it rests in the voice's calm note tint, so one place reads chosen (owner 27.11.2026). */
 .nav-ouro {
     flex: 0 0 auto;
     min-height: 56px;
@@ -711,7 +711,7 @@ html[data-layout="stack"] .resize-handle { display: none; }
     padding-block: var(--space-2);
     padding-inline: var(--space-2) calc(var(--nav-kebab-w) + var(--space-1) + 1px);
     border-radius: var(--radius-object);
-    --nav-ouro-fill: var(--voice-ouroboros);  /* the card's fill, named once: the picture's dot is ringed in it */
+    --nav-ouro-fill: var(--voice-ouroboros-note);  /* the card's fill, named once: the picture's dot is ringed in it */
     background: var(--nav-ouro-fill);
     box-shadow: var(--elev-rest);
     color: var(--text-primary);
@@ -741,8 +741,8 @@ html[data-layout="stack"] .resize-handle { display: none; }
     border-radius: 50%;
     background: url("logo.jpg") center / cover no-repeat, #e6e0de;
 }
-/* The picture's dot says the owner's move in Main or a Project (app.js paintMainRow): the shared 7px fact dot on the
-   picture's top-right rim, ringed in the card's fill as the places control's dot is ringed in the room's. */
+/* The picture's dot says a Project's wait for the owner (app.js paintMainRow; Main's own is its room's mark): the shared
+   7px fact dot on the picture's top-right rim, ringed in the card's fill as the places control's dot is ringed in the room's. */
 .nav-ouro-ava > .nav-ava-mark { position: absolute; top: -1px; right: -1px; border-radius: 50%; box-shadow: 0 0 0 2px var(--nav-ouro-fill); }
 .nav-ouro-text {
     flex: 1 1 auto;
@@ -821,13 +821,8 @@ html[data-layout="stack"] .resize-handle { display: none; }
         border-color: transparent;
         color: var(--text-primary);
     }
-    /* A hovered card keeps its own material: the hover tint lies over the voice instead of replacing it (on dark the
-       voice restates the tint as its opaque lighter step, so it reads as before). */
-    .nav-ouro:not(.active):hover {
-        background: linear-gradient(var(--tone-quiet-hover), var(--tone-quiet-hover)), var(--voice-ouroboros);
-    }
-    /* Its picture's dot stays ringed in what the card shows now: the same tint over the same fill. */
-    .nav-ouro:not(.active):hover .nav-ouro-ava > .nav-ava-mark { box-shadow: 0 0 0 2px var(--tone-quiet-hover), 0 0 0 2px var(--nav-ouro-fill); }
+    /* A hovered card keeps its own material, the note's one step deeper; its picture's dot stays ringed in that fill. */
+    .nav-ouro:not(.active):hover { --nav-ouro-fill: var(--voice-ouroboros-note-hover); background: var(--nav-ouro-fill); }
 }
 .nav-row.active {
     background: var(--tone-crimson);
@@ -846,6 +841,14 @@ html[data-layout="stack"] .resize-handle { display: none; }
    their ring restates the same token the same way. */
 :root .nav-project-pin:has(+ .nav-project-row.active),
 :root .nav-project-row.active ~ .nav-project-kebab { --focus-accent-border: var(--tone-crimson-ink); }
+/* Forced colours drop the fill that says where you are: the chosen place underlines its name instead (its name alone,
+   never a time, a line of words or a count), and a rail glyph, which shows no words, takes the system highlight as its
+   edge (owner 27.11.2026). Focus keeps its own ring. */
+@media (forced-colors: active) {
+    .nav-ouro.active :is(.nav-ouro-name, .nav-row-label),
+    .nav-project-row.active .nav-row-label { text-decoration: underline; }
+    .nav-rail .nav-row.active { border-color: Highlight; }
+}
 
 .nav-row:focus,
 .app-tab:focus,
@@ -2826,22 +2829,21 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     text-align: left;
 }
 
-/* Subdued progress messages. */
+/* Progress notes are quiet by their size and the meta ink, never faded as a whole: each keeps its voice's sender ink and
+   reads at the meta ink's contrast (DESIGN principle 5; owner 27.11.2026). */
 .chat-bubble.progress {
     border-left: 2px solid var(--accent-18);
     max-width: var(--feed-measure);
-    opacity: 0.72;
 }
 
 .chat-bubble.progress .sender {
     font-size: var(--type-meta);
-    color: var(--assistant-sender);
 }
 
 .chat-bubble.progress .message {
     font-size: var(--type-body);
     line-height: 1.45;
-    color: var(--text-secondary);
+    color: var(--text-meta);
 }
 
 .chat-live-card {
@@ -5402,7 +5404,7 @@ textarea.chat-input[data-sizing="content"] { field-sizing: content; }
 #chat-input[data-sizing="fit"],
 textarea.chat-input[data-sizing="fit"] { overflow-y: hidden; }
 #chat-input::placeholder,
-textarea.chat-input::placeholder { color: var(--text-muted); }
+textarea.chat-input::placeholder { color: var(--text-meta); opacity: 1; }
 
 .chat-send-group {
     flex: 0 0 auto;
@@ -6083,7 +6085,7 @@ body.keyboard-open .model-sheet[data-sheet="bottom"] {
 @media (pointer: coarse) {
     .chat-model-query { font-size: max(16px, 1em); }  /* a phone does not zoom the page into the field */
 }
-.chat-model-query::placeholder { color: var(--text-disabled); }
+.chat-model-query::placeholder { color: var(--text-meta); opacity: 1; }
 /* The list: a grid the field drives. A row is one model through one source: its pick cell (the source's mark, the
    model, then its window when known, the source and how it is paid or its price) and its Pin. Where a row cannot hold
    both on one line (a narrow pane, a long model name) the facts go under the name; wrapped lines share its start, and
@@ -12091,7 +12093,7 @@ html[data-layout="stack"] .project-panel {
 }
 .chat-quiz-comment[data-sizing="content"] { field-sizing: content; }
 .chat-quiz-comment[data-sizing="fit"] { overflow-y: hidden; }
-.chat-quiz-comment::placeholder { color: var(--text-meta); }
+.chat-quiz-comment::placeholder { color: var(--text-meta); opacity: 1; }
 /* Main's removal of an unknown late answer: a secondary action at its natural width. */
 .chat-quiz-card > .chat-quiz-dismiss { align-self: flex-start; }
 /* Send is the primary action's crimson capsule at the composer's control height; until there is something to send it

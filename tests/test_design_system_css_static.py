@@ -410,6 +410,51 @@ def forced_mark_problems(ui_css):
     return found
 
 
+# Under forced colours every fill drops, the chosen one's too (owner 27.11.2026): each chosen place, page, tab and option
+# underlines its label, and only its label; a rail glyph, which shows no words, takes the highlight as its edge.
+FORCED_CHOSEN_LABELS = (
+    ".nav-ouro.active :is(.nav-ouro-name, .nav-row-label)", ".nav-project-row.active .nav-row-label",
+    '.section-row:is([aria-current="page"], [aria-selected="true"]) .section-row-title',
+    ".app-tab:is(.active, .is-active)", ".filter-chip.active", '.theme-choice[aria-checked="true"]',
+    '.ui-segment:is(.active, [aria-checked="true"])',
+    '.settings-choice:is([aria-checked="true"], [aria-pressed="true"]) .settings-choice-name',
+)
+FORCED_NOT_LABELS = (".nav-project-time", ".nav-project-says", ".nav-ouro-work", ".unread-badge", ".section-row-answer",
+                     ".settings-choice-note", ".nav-mark")
+
+
+def forced_chosen_problems(sheets):
+    """What under forced colours marks no chosen label, or underlines words beside one (a time, a line, an answer)."""
+    underlined, edged = [], []
+    for css in map(without_comments, sheets):
+        for block in re.findall(r"@media \(forced-colors: active\) \{((?:[^{}]*\{[^{}]*\})*)\s*\}", css):
+            for selector, body in re.findall(r"([^{}]+)\{([^{}]*)\}", block):
+                flat = " ".join(selector.split())
+                if re.search(r"text-decoration(?:-line)?\s*:\s*underline", body):
+                    underlined.append(flat)
+                if re.search(r"border-color\s*:\s*Highlight", body):
+                    edged.append(flat)
+    found = [f"no underline for {label}" for label in FORCED_CHOSEN_LABELS
+             if not any(label in each for each in underlined)]
+    found += [f"words beside a label are underlined: {each}" for each in underlined
+              for part in FORCED_NOT_LABELS if part in each]
+    if not any(".nav-rail .nav-row.active" in each for each in edged):
+        found.append("the rail's chosen glyph has no edge")
+    return found
+
+
+def test_forced_colours_underline_each_chosen_label_and_nothing_beside_it():
+    sheets = [(WEB / name).read_text(encoding="utf-8") for name in ("ui.css", "style.css", "settings.css")]
+    assert forced_chosen_problems(sheets) == [], forced_chosen_problems(sheets)
+    # The guard reads what it guards: the chosen Project's time underlined, or the section rows' rule gone, is caught.
+    time = ".nav-project-row.active .nav-project-time"
+    loud = sheets + [f"@media (forced-colors: active) {{\n    {time} {{ text-decoration: underline; }}\n}}"]
+    assert forced_chosen_problems(loud) == [f"words beside a label are underlined: {time}"]
+    rule = ".section-row-title { text-decoration: underline; }"
+    silent = [sheet.replace(rule, ".section-row-title { }") for sheet in sheets]
+    assert any("section-row-title" in problem for problem in forced_chosen_problems(silent))
+
+
 def test_forced_colours_keep_every_drawn_mark_visible():
     ui = (WEB / "ui.css").read_text(encoding="utf-8")
     assert forced_mark_problems(ui) == [], forced_mark_problems(ui)

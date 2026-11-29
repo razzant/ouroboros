@@ -13,7 +13,7 @@ import { cardWords, initConsciousnessDashboard, waitWords } from '../modules/con
 import { allowancePresentation, costDashboardPresentation, initCosts, subscriptionDoors } from '../modules/costs.js';
 import { focusSettingRow, initDashboard, mountTabSettings } from '../modules/dashboard.js';
 import { SAFETY_LEVELS } from '../modules/consciousness_words.js';
-import { initEvolution, whenMode, whenName, whenWords } from '../modules/evolution.js';
+import { campaignView, initEvolution, whenMode, whenName, whenWords } from '../modules/evolution.js';
 import { CODECS, GUARDED_WRITERS, HIDDEN_WHEN, bindSettingRows, commitSetting, forgetSettingRows, outcomeLine, readSettings, settingsReadMessage, settingsRow,
     settingsSnapshot } from '../modules/settings_controls.js';
 import { spendGapsWords } from '../modules/route_editor_primitives.js';
@@ -107,7 +107,7 @@ test('the evolution choice is one row over two keys: one body carries both, and 
     assert.deepEqual(CODECS.evolutionWhen.read(await readSettings(), row), [false, 'llm']);
     const saved = await commitSetting(row, [true, 'every_n:5']);
     assert.deepEqual(server.posts, [{ OUROBOROS_POST_TASK_EVOLUTION: true, OUROBOROS_POST_TASK_EVOLUTION_CADENCE: 'every_n:5' }]);
-    assert.equal(outcomeLine(row, saved).text, 'Saved · applies to new tasks · was Off', 'it names the choice it replaced');
+    assert.equal(outcomeLine(row, saved).text, 'Saved · applies to new tasks · was Never', 'it names the choice it replaced');
     assert.deepEqual(CODECS.evolutionWhen.read(await readSettings(), row), [true, 'every_n:5']);
     assert.equal(outcomeLine(row, await commitSetting(row, [false, 'llm'])).text, 'Saved · applies to new tasks · was Every 5 tasks');
     assert.deepEqual(server.posts.at(-1), { OUROBOROS_POST_TASK_EVOLUTION: false, OUROBOROS_POST_TASK_EVOLUTION_CADENCE: 'llm' });
@@ -160,7 +160,7 @@ test('the wake range is one row of two numbers; a first number above the second 
         OUROBOROS_MODEL_CONSCIOUSNESS: 'anthropic::claude-test', OUROBOROS_CONSCIOUSNESS_SAFETY_MODE: 'off',
         OUROBOROS_POST_TASK_EVOLUTION: false, OUROBOROS_POST_TASK_EVOLUTION_CADENCE: 'every_n:3' }), {
         OUROBOROS_CONSCIOUSNESS_AUTONOMY: '', OUROBOROS_BG_WAKEUP: 'It wakes every 15 minutes.',
-        'consciousness-allowance': '$12.50', 'consciousness-model': '', 'consciousness-safety': 'Off', 'consciousness-evolution': 'Off' });
+        'consciousness-allowance': '$12.50', 'consciousness-model': '', 'consciousness-safety': 'Off', 'consciousness-evolution': 'Never' });
     assert.deepEqual(words({}), { OUROBOROS_CONSCIOUSNESS_AUTONOMY: '', OUROBOROS_BG_WAKEUP: '', 'consciousness-allowance': '',
         'consciousness-model': '', 'consciousness-safety': '', 'consciousness-evolution': '' },
     'a value that was not read is not said: no "$0", no level and no "Off" the document did not carry');
@@ -174,7 +174,11 @@ test('the wake range is one row of two numbers; a first number above the second 
     // The Safety door speaks the scale's one list, whatever its words are, and the evolution door the choice's own names.
     for (const level of SAFETY_LEVELS) assert.equal(words({ OUROBOROS_CONSCIOUSNESS_SAFETY_MODE: level.value })['consciousness-safety'], level.label);
     assert.deepEqual([[true, 'llm'], ['1', 'every_n:1'], [true, 'every_n:12'], ['false', 'llm']].map(whenName),
-        ['After each task', 'Every task', 'Every 12 tasks', 'Off']);
+        ['After each task', 'Every task', 'Every 12 tasks', 'Never']);
+    // The frequency is named Never on its strip, in Undo and on Consciousness' row; the campaign's own status stays Off
+    // (owner 27.11.2026): one word no longer names both.
+    assert.deepEqual(rowById('OUROBOROS_POST_TASK_EVOLUTION').control.options.map((option) => option.label), ['Never', 'After each task', 'Every N tasks']);
+    assert.equal(campaignView({ evolution_state: { status: 'disabled', enabled: false } }).chip.text, 'Off');
 });
 
 test('Consciousness: its cards are drawn once beside the summary; a refresh leaves them and a typed field alone', async (t) => {
@@ -311,7 +315,7 @@ test('Undo on the wake range and the evolution choice sends the old values back 
     // The evolution choice: "was" names the old choice, and Undo sends the stored pair itself back, the word 'false' as off.
     await commitSetting(when, [true, 'llm']);
     await settle();
-    assert.equal(result(host, when.id), 'Saved · applies to new tasks · was Off · Undo');
+    assert.equal(result(host, when.id), 'Saved · applies to new tasks · was Never · Undo');
     const pair = { [ON]: server.tokens[ON], [CADENCE]: server.tokens[CADENCE] };
     await press(when.id);
     assert.deepEqual(server.posts.at(-1), { [ON]: false, [CADENCE]: 'every_n:4', if_unchanged: pair }, 'the count it had comes back with it');
@@ -379,6 +383,7 @@ test('Evolution: the cycles card presses one choice; "Every N tasks" shows its c
     };
     painted(7);  // bind uses the snapshot, before this tab's own read answers
     assert.deepEqual(pressed(), ['Every N tasks']);
+    assert.deepEqual(choices.map((button) => button.textContent), ['Never', 'After each task', 'Every N tasks'], 'a frequency, not Off');
     assert.equal(count.parentElement.hidden, false);
     assert.equal(count.parentElement.querySelector('.settings-row-unit').textContent, 'N');
     await settle();

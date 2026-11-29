@@ -1570,7 +1570,8 @@ label.ui-field-inline > :not(input) { grid-column: 2; }  /* placed only where th
     outline: none;
     transition: border-color 0.2s, box-shadow 0.2s;
 }
-.ui-control::placeholder { color: var(--text-disabled); }
+/* A field's example is quiet but readable: the meta ink, never the disabled ink (and at full strength in every engine). */
+.ui-control::placeholder { color: var(--text-meta); opacity: 1; }
 .ui-control:focus {
     border-color: var(--focus-accent-border);
     box-shadow: 0 0 0 3px var(--focus-accent-ring);
@@ -1746,6 +1747,16 @@ textarea[placeholder]:where(:placeholder-shown) { overflow-x: hidden; }
     }
     .ui-checkbox:not(input)[aria-checked="mixed"] { background-image: linear-gradient(HighlightText, HighlightText); }
     .ui-checkbox:not(input)::before { background: HighlightText; }
+    /* They also drop the fill of a chosen tab, option or filter: its label is underlined instead (owner 27.11.2026). */
+    :is(.app-tab:is(.active, .is-active), .filter-chip.active, .theme-choice[aria-checked="true"],
+        .ui-segment:is(.active, [aria-checked="true"])) { text-decoration: underline; }
+}
+/* Beside its page a section's chosen row underlines its name, never its answer (a list alone marks no row). */
+@container sectionplace (min-width: 40rem) {
+    @media (forced-colors: active) {
+        .section-shell:is([data-section-view="page"], [data-section-view="auto"])
+            .section-row:is([aria-current="page"], [aria-selected="true"]) .section-row-title { text-decoration: underline; }
+    }
 }
 /* The switch: a label holding a checkbox with role="switch" and aria-checked, then its track and thumb, for a change
    that acts at once (a .ui-checkbox belongs to a form with its own Save). Green when on. One that cannot be used now

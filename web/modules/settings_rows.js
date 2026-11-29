@@ -267,7 +267,7 @@ export const ROWS = [
     { id: 'OUROBOROS_POST_TASK_EVOLUTION', keys: ['OUROBOROS_POST_TASK_EVOLUTION', 'OUROBOROS_POST_TASK_EVOLUTION_CADENCE'],
         page: 'dashboard:evolution', fold: false,
         name: 'After finishing your tasks', meta: '', more: '',
-        control: { kind: 'custom', options: [{ value: 'off', label: 'Off' }, { value: 'llm', label: 'After each task' },
+        control: { kind: 'custom', options: [{ value: 'off', label: 'Never' }, { value: 'llm', label: 'After each task' },
             { value: 'every_n', label: 'Every N tasks' }] },
         aliases: ['Post-Task Self-Evolution', 'Every N Tasks', 'evolution cadence'],
         writer: 'evolutionWhen', codec: 'evolutionWhen', confirm: '', hiddenWhen: '' },

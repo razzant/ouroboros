@@ -217,7 +217,7 @@ def test_every_n_tasks_shows_its_count_and_saves_both_keys_in_one_body(ui):
     page.click(f'{card} [data-evo-when="every_n"]')
     page.wait_for_selector(f'{card} [data-evo-when="every_n"][aria-pressed="true"]')
     assert saves == [{ON: True, CADENCE: "every_n:3"}], saves
-    page.wait_for_function("(id) => document.getElementById(id)?.textContent === 'Saved · applies to new tasks · was Off · Undo'", arg=result)
+    page.wait_for_function("(id) => document.getElementById(id)?.textContent === 'Saved · applies to new tasks · was Never · Undo'", arg=result)
     page.wait_for_function("(s) => document.querySelector(s)?.textContent.startsWith('After every 3 tasks, chats included,')", arg=caption)
     page.fill(f"{card} [data-evo-n]", "5")
     assert len(saves) == 1, "typing the count saves nothing"
@@ -291,7 +291,7 @@ def test_the_doors_of_consciousness_lead_where_they_say_and_settings_leads_back(
     around = page.locator('#page-dashboard [data-cx-settings] > section[aria-label="Around it"] [data-setting-door]')
     assert [" ".join(text.split()) for text in around.evaluate_all(
         "(doors) => doors.map((door) => [door.querySelector('.ui-row-title').textContent, door.querySelector('[data-row-value]')?.textContent ?? ''].join(' | '))")] == [
-        "Model | gpt-6-astra (Main model)", f"Its actions are checked | {_scale_word(page, 'light')}", "Where it lives |", "Improving itself | Off"]
+        "Model | gpt-6-astra (Main model)", f"Its actions are checked | {_scale_word(page, 'light')}", "Where it lives |", "Improving itself | Never"]
     # The Safety door opens its row's page in Settings, whose Back names this tab and returns to it.
     page.click(row("consciousness-safety"))
     page.locator('#page-settings [data-settings-page="permissions"]').wait_for(state="visible")

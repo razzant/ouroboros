@@ -493,7 +493,8 @@ CODECS.evolutionWhen = {
     body: ([on, cadence]) => ({ OUROBOROS_POST_TASK_EVOLUTION: Boolean(on), OUROBOROS_POST_TASK_EVOLUTION_CADENCE: cadence }),
 };
 const everyWords = (value, n = Number(String(value?.[1]).slice(8))) => (n === 1 ? 'every task' : `every ${n} tasks`);
-export const whenName = (pair) => ({ off: 'Off', llm: 'After each task', every_n: capital(everyWords(pair)) }[whenMode(pair)]);
+// The choice's own name, as its strip says it: a frequency (Never), apart from the campaign's Off (owner 27.11.2026).
+export const whenName = (pair) => ({ off: 'Never', llm: 'After each task', every_n: capital(everyWords(pair)) }[whenMode(pair)]);
 // Checks the count, then writes as the generic writer does. "was" names the old pair, which rides on the name for Undo.
 WRITERS.evolutionWhen = async (row, value, options, undo = value?.pair) => {
     if (!undo && !CADENCE.test(String(value?.[1]))) return { state: 'refused', effect: '', withheld: '', message: 'Enter a whole number of tasks, 1 or more.', code: 'invalid_value' };
