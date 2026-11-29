@@ -1177,7 +1177,9 @@ def test_a_seats_parsed_answer_is_said_once_and_raw_only_commentary_stays_whole(
     raws = [seat("s1", json.dumps({"change": [finding, passed]})),
             seat("s2", json.dumps({"change": [{**finding, "reason": "SECOND REASON", "file": "ouroboros/dropped.py",
                                                "independently_verified": False, "alternate_evidence": "critical"}]})),
-            seat("s3", "COMMENTARY AROUND THE JSON\n```json\n" + json.dumps({"change": [finding]}) + "\n```")]
+            seat("s3", "COMMENTARY AROUND THE JSON\n```json\n" + json.dumps({"change": [finding]}) + "\n```"),
+            seat("s4", '{"change": [{"item": "parser", "verdict": "FAIL", "severity": "critical", '
+                       '"reason": "A FIRST INDEPENDENT REASON", "reason": "A SECOND REASON"}]}')]  # duplicate keys
     rid = ledger.write_record(tmp_path, ledger.build_commit_gate_record(_facts(raws, task_id="words-task"),
                                                                         drive_root=tmp_path))["record_id"]
     history = review_dispute_history(drive_root=tmp_path, repo_root=None, task_id="words-task", previous_records=[rid])
@@ -1187,6 +1189,7 @@ def test_a_seats_parsed_answer_is_said_once_and_raw_only_commentary_stays_whole(
     assert text.count("THE PARSED REASON STANDS") == 2  # s1's words once, in the index; s3's raw stays whole
     assert "COMMENTARY AROUND THE JSON" in text and "ouroboros/dropped.py" in text and "A PASS ROW ONLY THE LETTER" in text
     assert "independently_verified" in text and "alternate_evidence" in text  # a dropped field stays with its key
+    assert "A FIRST INDEPENDENT REASON" in text  # not strictly decodable: the raw text stays (Astra RA3)
     assert text.count('\\"in_index\\": \\"parser\\"') == 1 and f"### Round {rid}" in text and "### Round ?" not in text
     index = json.loads(text.split("### Recorded review dispute index", 1)[1].split("```json\n", 1)[1].split("\n```", 1)[0])
     [s1] = [r for r in index["decision_rows"] if r.get("seat_id") == "s1" and r.get("part") == "change"]
