@@ -106,6 +106,7 @@ class _Call:
         # changes, and only after what is owed was released (release_first).
         self.failed_preparation_snapshot = self.preparing_snapshot = None
         self.release_first = False
+        self.told_beyond = None  # the conversation already told it serves past its declared window
         # What waits for a connection, in order: one connection-owned worker sends it (delivery).
         self.deferred_tool_outputs = []
         self.pending_context_rows = []
@@ -547,6 +548,19 @@ class _Call:
         self.tool_refit.clear()
         self.release_first = self.preparing_snapshot is not None and bool(  # what is owed goes out first
             self.deferred_tool_outputs or self.pending_context_rows or self.pending_offers)
+        self.delivery_due.set()
+
+    async def tell_beyond_window(self):
+        """Once per serving conversation past its engine's declared window: one host fact, written silently in the tail
+        with what is owed next (no paid response of its own); recording it re-arms no fit."""
+        take = getattr(self.host, 'beyond_window_fact', None)
+        text = take() if take is not None and self.told_beyond != self.conversation else None
+        if text is None:
+            return
+        self.told_beyond = self.conversation
+        await self.host.record_fact(text)
+        self.pending_context_rows.append({"role": "user", "content": "[Host fact; not owner words]\n" + text,
+                                          "_canonical": True})
         self.delivery_due.set()
 
     def snapshot(self):
@@ -1037,6 +1051,7 @@ class _Call:
                     if self.receipts.get(response) != receipt:
                         self.host.response_done(response, **receipt)
                         self.receipts[response] = receipt
+                        await self.tell_beyond_window()
                     self.active_responses.discard(response)
                     self.response_open = bool(self.active_responses) or bool(data.get("continues"))
                     self.hub.send_turn(cp.TURN_AWAITING if self.response_open or self.tools_running else cp.TURN_IDLE)

@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import asyncio
 import json
+import re
 from dataclasses import replace
 
 from ouroboros.contracts.live_conversation import Audio, ContextUpdate, Interrupt, LiveEvent, Respond, ToolOutputs, Video
@@ -450,9 +451,16 @@ class OpenAISession(JsonSession):
             self.capture_response_context(rid)
             events = [LiveEvent("response_done", {"usage": _usage(response), "raw_usage": response.get("usage") or {},
                 "response_id": rid, "status": status, "continues": False})]
-            # A failed response still reports usage before the host stops it.
-            if response.get("status") not in {"completed", "cancelled"}:
-                events.append(LiveEvent("closed", {"reason": response.get("status"), "resumable": False}))
+            # Usage is settled first. ``incomplete`` (an output limit or a filter) keeps its partial caption and the
+            # session for the next turn; ``failed`` (or no status) ends with the engine's own code, never its text,
+            # which may echo credentials. Neither closed the socket, so neither says the provider ended it.
+            if response.get("status") not in {"completed", "cancelled", "incomplete"}:
+                details = response.get("status_details") or {}
+                code = next((str(value) for value in ((details.get("error") or {}).get("code"),
+                             (details.get("error") or {}).get("type"), details.get("reason"))
+                             if value and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", str(value))), "no code")
+                events.append(LiveEvent("closed", {"reason": response.get("status"), "resumable": False,
+                    "detail": f"OpenAI {'failed' if response.get('status') == 'failed' else 'ended'} its answer ({code})"}))
             for output in response.get("output", []) if response.get("status") == "completed" else ():
                 if output.get("type") == "function_call":
                     self.waiting_tools.add(output["call_id"])

@@ -762,6 +762,10 @@ class ConversationHost:
         from ouroboros.live_context_view import renewal_due
         return renewal_due(self)
 
+    def beyond_window_fact(self):
+        from ouroboros.live_context_view import beyond_window_fact
+        return beyond_window_fact(self)
+
     def refit_snapshot(self):
         from ouroboros.live_context_view import refit_snapshot
         return refit_snapshot(self)

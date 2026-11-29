@@ -136,6 +136,23 @@ def refit_snapshot(host):
     return snapshot
 
 
+def beyond_window_fact(host):
+    """What the mind is told once its serving connection holds more than the engine's declared window (the driver
+    tells each serving conversation once); None while it is inside."""
+    facts = host.model.facts
+    window, held = facts.conversation_window_tokens, host._held_input
+    if not window or not held or held <= window:
+        return None
+    unit = ("tokens by the engine's own count" if facts.basis == 'provider'
+            else "units of the host's own estimate, which counts no audio")
+    known = (f" The largest input this engine is recorded to have accepted is {facts.accepted_input_tokens:,} tokens."
+             if facts.accepted_input_tokens else "")
+    return (f"This call's connection held {held:,} {unit} on its last completed answer, past this engine's declared "
+            f"window of {window:,}. Nothing was cut.{known} How well the engine keeps the earliest words past its "
+            "window is not measured; this room's record keeps every word and memory_read reads it. Folding my memory "
+            "into my own shorter tellings lets a fresh connection fit.")
+
+
 def serving_delivery_fits(host, rows, schemas):
     room = serving_delivery_room(host, rows, schemas)
     return room is None or room >= 0

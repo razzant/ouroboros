@@ -78,6 +78,11 @@ def test_a_call_served_past_its_window_delivers_everything_owed_on_one_connectio
             assert [times_written(wire, text) for text in (room, words, 'started showing the screen')] == [1, 1, 1]
             assert list(wire.outputs) == ['edge-lang']
             assert refused_fits(run) == []
+            fact = "past this engine's declared window of 290,666"
+            assert times_written(wire, fact) == 1, 'told once per serving conversation, however many receipts'
+            [told] = [event for event in wire.sent if fact in json.dumps(event)]
+            assert told.get('type') == 'conversation.item.create' and '296,494' in json.dumps(told)
+            assert sum(fact in str(row.get('content')) for row in run.host.messages) == 1
         assert run.result[1]['execution_status'] == 'ok', run.result
     asyncio.run(scenario())
 
@@ -277,3 +282,41 @@ def test_a_speculative_refusal_arriving_after_a_transport_loss_keeps_the_recover
         await call.check_preparation()
         assert (call.provider_closed, call.renewing, call.resume) == (True, True, True) and call.preparing is None
     asyncio.run(exercise())
+
+
+def openai_done(wire, status, details):
+    wire.begin()
+    wire.put({'type': 'response.done', 'response': {'id': wire.active, 'status': status, 'status_details': details,
+              'usage': wire.usage(), 'output': []}})
+    wire.active = ''
+
+
+def test_an_incomplete_openai_answer_settles_and_the_session_serves_the_next_turn(host_world, monkeypatch):
+    """An output limit ends an answer, not the call: usage settles once, and the next turn is answered on the same
+    connection; nothing says the provider ended it."""
+    async def scenario():
+        async with stack(host_world, monkeypatch, 'openai') as run:
+            wire = run.wire
+            openai_done(wire, 'incomplete', {'type': 'incomplete', 'reason': 'max_output_tokens'})
+            await run.quiet()
+            run.provider.script.append(('say', 'Synthetic answer after an incomplete one.'))
+            await run.owner_says('Synthetic owner words after the cut answer.')
+            await run.wait(lambda: 'Synthetic answer after an incomplete one.' in wire.spoken)
+            await run.quiet()
+            assert len(run.provider.connections) == 1 and not run.running.done()
+        assert run.result[1]['execution_status'] == 'ok', run.result
+    asyncio.run(scenario())
+
+
+def test_a_failed_openai_answer_ends_with_the_engines_safe_code(host_world, monkeypatch):
+    """``failed`` settles usage, then ends with the engine's code only (its message may echo credentials), never
+    "provider ended the live connection": no close was sent."""
+    async def scenario():
+        async with stack(host_world, monkeypatch, 'openai') as run:
+            openai_done(run.wire, 'failed', {'type': 'failed', 'error': {
+                'type': 'server_error', 'code': 'synthetic_rejected', 'message': 'secret-looking text sk-123'}})
+            await run.wait(run.running.done)
+        words = run.result[0]
+        assert 'OpenAI failed its answer (synthetic_rejected)' in words and 'provider ended' not in words, words
+        assert 'sk-123' not in json.dumps(run.result)
+    asyncio.run(scenario())
