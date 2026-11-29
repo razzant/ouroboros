@@ -133,15 +133,16 @@ def test_low_and_max_payloads_are_byte_identical_to_an_unbound_send(transport, p
 
 
 
-def _proven(window, *, mode="max", profile="owner_max", **extra):
-    """A measured Main context on a typed total window (what a fitted round's admission carries)."""
+def _proven(window, *, mode="max", profile="owner_max", kind="total", **extra):
+    """A measured Main context on a typed ``kind`` window (what a fitted round's admission carries)."""
     from ouroboros.context_window import WindowLimit, WindowRecord
 
-    total = WindowLimit(window, "total", "provider_metadata", "2026-11-29T00:00:00+00:00")
+    limit = WindowLimit(window, kind, "provider_metadata", "2026-11-29T00:00:00+00:00")
     return ua.PhysicalAttemptContext(
         profile=profile, rendered_mode=mode, measurement_basis="fresh_route_usage", route_fp="r", round_id="x:round:1",
         target_total_tokens=None, capacity_total_tokens=window, context_target_miss=False, automatic_pass_used=False,
-        measurement_density=1.0, response_reserve_tokens=C, window_record=WindowRecord("r", total=total, reserve=C), **extra)
+        measurement_density=1.0, response_reserve_tokens=C, window_record=WindowRecord("r", **{kind: limit}, reserve=C),
+        **extra)
 
 
 @pytest.mark.parametrize(("acked", "extra", "expected"), [
@@ -150,6 +151,7 @@ def _proven(window, *, mode="max", profile="owner_max", **extra):
     (0, {}, C),  # no stated maximum (a carried or rebuilt request included): the reserve every route was sent
     (131_072, {"required_book_tokens": 40_000}, C),  # a required handbook keeps the reply it had without it
     (131_072, {"first_contact_plan": ("chat_function_raw_v2:s:65536", True)}, C),  # a hinted start keeps its scope's
+    (131_072, {"kind": "input"}, C),  # an input-only window leaves the room of a larger reply unknown
 ])
 def test_a_main_request_above_the_reserve_keeps_it_only_on_this_sends_own_proof(transport, acked, extra, expected):
     from ouroboros.response_limits import record_response_ack
@@ -187,6 +189,21 @@ def test_a_raised_low_max_reply_takes_only_the_room_the_input_left(transport, mo
                                                 owner_nano=False, input_tokens=raw, window_tokens=window)
     assert C < sent_reply < MAIN_REPLY_CEILING_TOKENS  # the window-following regime, not a clamp
     assert raw + sent_reply + math.ceil(window / RECLAIM_LOW_WATER_DIVISOR) <= window
+
+
+def test_a_catalog_maximum_raises_no_openrouter_route_whose_routing_may_pick_another_upstream():
+    """#4522 review (Astra): OpenRouter's catalog states its top provider; an order or only rule may choose an upstream
+    it does not describe, so that route keeps the reserve unless its owner acknowledged a maximum."""
+    from ouroboros.llm_helper_window import main_wire_ceiling
+    from ouroboros.response_limits import ResponseLimit
+
+    catalog, ack = (ResponseLimit(131_072, "confirmed", "OpenRouter top_provider.max_completion_tokens"),
+                    ResponseLimit(131_072, "asserted", "owner_ack"))
+    pinned = {"provider": "openrouter", "provider_routing": {"only": ["baseten"]}}
+    context = _proven(1_048_576)
+    assert main_wire_ceiling(MAIN_REPLY_CEILING_TOKENS, catalog, context, {"provider": "openrouter"}) == MAIN_REPLY_CEILING_TOKENS
+    assert main_wire_ceiling(MAIN_REPLY_CEILING_TOKENS, catalog, context, pinned) == C
+    assert main_wire_ceiling(MAIN_REPLY_CEILING_TOKENS, ack, context, pinned) == MAIN_REPLY_CEILING_TOKENS
 
 
 def test_a_request_above_the_reserve_without_a_main_context_keeps_its_own_allowance(transport):

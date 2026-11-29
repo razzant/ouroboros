@@ -59,6 +59,23 @@ def _rebind(monkeypatch, root, plan, messages, *, window, ratio=1.0, status="ass
     return rebound, mode, [e for e in events if e.get("checkpoint_kind") == "context_fit_route_rebound"][-1]
 
 
+def _round(tmp_path, plan, *, mode="low", words=0):
+    """A real round-call context on ``plan``: its own measurement, usage and transcript (``words`` of owner text)."""
+    from ouroboros import loop
+
+    tool_ctx = SimpleNamespace(messages=None, active_context_mode=mode, context_fit_plan=plan, task_metadata={},
+                               _context_overflow_retries=set(), _execution_trace={})
+    messages = [*plan.messages_for(mode), *([{"role": "user", "content": "word " * words}] if words else [])]
+    ctx = loop._RoundModelCallContext(
+        llm=SimpleNamespace(), messages=messages, tools=SimpleNamespace(_ctx=tool_ctx), context_fit_plan=plan,
+        active_model=plan.model, tool_schemas=[], active_effort="high", max_retries=1, drive_logs=tmp_path / "logs",
+        task_id="t", round_idx=1, event_queue=None, accumulated_usage={"execution_id": "e"}, task_type="task",
+        active_use_local=False, active_context_mode=mode, drive_root=tmp_path)
+    tool_ctx.messages = ctx.messages
+    (tmp_path / "logs").mkdir(exist_ok=True)
+    return ctx
+
+
 def _refusal_ctx(tmp_path, plan):
     from ouroboros import memory_floor as mf
 

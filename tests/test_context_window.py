@@ -151,6 +151,23 @@ def test_numberless_refusal_bounds_the_window_only_at_a_measured_size(tmp_path, 
     assert resolve_window(replace(evidence, route_fp="other"), 65_536, root=tmp_path).total.tokens == 872_000
 
 
+def test_a_numberless_refusal_of_a_raised_reply_records_the_whole_request_as_a_total(tmp_path, monkeypatch):
+    """#4522 review (Fable A2): a reply raised past the reserve may alone have overrun the window, so its numberless
+    refusal teaches the route that the whole request was too large, never that its input was (which narrowed every
+    later fit on the route while each raised round was refused again)."""
+    from types import SimpleNamespace
+    from ouroboros.context_anchor import record_refused_input
+
+    monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
+    plan = SimpleNamespace(route_fp="r", window_witness_bound=True, provider="openai", model="model")
+    for reply, refused, kind in ((131_072, 75_000 + 131_072, "total"), (65_536, 75_000, "input")):
+        usage = {"_last_llm_provider_message": "Codex reported a failed response.",
+                 "_last_llm_provider_answer": {"basis": "typed"}}
+        record_refused_input(usage, plan, 75_000, measured=True, candidate=SimpleNamespace(max_completion_tokens=reply))
+        row = ce._load(tmp_path)["main_windows"]["r"]["observations"][-1]
+        assert (row["refused"], row["kind"]) == (refused, kind)
+
+
 @pytest.mark.parametrize("size,kind,admitted", [
     (240_000, "total", 234_464),  # sent inside the reply reservation and refused: the stated total holds the reply too
     (230_000, "input", 230_000),  # refused although it left the whole reserve: its size caps the input, as before

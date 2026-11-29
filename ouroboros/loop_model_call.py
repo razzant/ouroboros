@@ -892,7 +892,7 @@ def _dispatch_round_model(
             resource_reason = (lambda error: {"auth_error": "auth", "quota_exhausted": "quota"}.get(
                 classify_llm_exception(error).kind, "")) if getattr(ctx.tools._ctx, "route_wait_on_primary", False) else None
             binding.enter_context(waiter.register_reprepare(
-                role, lambda kwargs: _reprepare_waiting_main(ctx, kwargs), resource_reason=resource_reason, owner_model_wake=True))
+                role, lambda kwargs: _reprepare_waiting_main(ctx, kwargs, max_tokens), resource_reason=resource_reason, owner_model_wake=True))
             if ((not waiter.waits_allowed or _fallback_route_follows(ctx)) if primary else ctx.defer_resource_wait):
                 deferral = binding.enter_context(waiter.defer_resource_wait(role))
         letter_skipped = False
@@ -920,7 +920,7 @@ def _dispatch_round_model(
                     getattr(ctx.tools._ctx, "task_metadata", {}), task_type=ctx.task_type),
                 configured_api_child=is_configured_api_child(ctx.tools._ctx),
                 physical_send_claim=ctx.physical_send_claim, response_meta_out=output_recovery.response_facts(ctx.tools._ctx),
-                **({"max_tokens": int(asked)} if (asked := max_tokens or getattr(getattr(disposition, "measurement", None), "raised_reply_tokens", 0)) else {}),
+                max_tokens=int(max_tokens or getattr(getattr(disposition, "measurement", None), "raised_reply_tokens", 0) or MAIN_REPLY_RESERVE_TOKENS),
                 **({"local_consideration": True} if restricted else {}),
                 **({"letter_send": letter} if letter is not None else {}),
             )
@@ -985,8 +985,8 @@ def _dispatch_round_model(
     return result
 
 
-def _reprepare_waiting_main(ctx: _RoundModelCallContext, kwargs: dict):
-    """Rebuild from the same immutable core; never replay completed tools/review."""
+def _reprepare_waiting_main(ctx: _RoundModelCallContext, kwargs: dict, max_tokens: Optional[int] = None):
+    """Rebuild from the same immutable core; never replay completed tools/review, nor the last route's reply ask."""
     from ouroboros.model_wait import PreparedModelCall, current_model_wait
     from ouroboros.usage_accounting import current_physical_attempt_predicate, bind_physical_attempt_context
 
@@ -1039,7 +1039,6 @@ def _reprepare_waiting_main(ctx: _RoundModelCallContext, kwargs: dict):
         from ouroboros.route_choice import explicit
         ctx.tools._ctx.route_choice = explicit("wait_card")
     _fit_route_tool_ceiling(ctx)  # an owner's switch may land on a route with a schema ceiling
-    kwargs["tools"] = ctx.tool_schemas  # wait kwargs carried the previous candidate's schemas
     if model != previous_model:
         ctx.tools._ctx._pending_handover_reason = "model_wait"
     _project_wake_input(ctx)
@@ -1049,6 +1048,8 @@ def _reprepare_waiting_main(ctx: _RoundModelCallContext, kwargs: dict):
     _loop()._retire_main_reasoning(ctx)
     append_context_facts(ctx)
     disposition = _loop()._measure_round_main_fit(ctx, automatic_pass_used=False)
+    kwargs.update(tools=ctx.tool_schemas, max_tokens=int(  # wait kwargs carried the previous candidate's schemas and ask
+        max_tokens or getattr(getattr(disposition, "measurement", None), "raised_reply_tokens", 0) or MAIN_REPLY_RESERVE_TOKENS))
     from ouroboros.send_clock import MainSendClock
     from ouroboros.loop_llm_call import _prepare_main_messages
     from ouroboros.llm_attempt import single_physical_send, track_physical_attempts
@@ -1141,7 +1142,7 @@ def _failed_capture_is_comparable(capture: Any) -> bool:
 
 
 def _strict_context_shrink_predicate(failed: Any, *, same_round: bool = True) -> Callable[[Any], bool]:
-    """Admit only a strictly smaller candidate of the same provider/model.
+    """Admit only a strictly smaller candidate of the same provider/model, or a refused raised reply's view at the reserve.
 
     Size recovery also binds the round. Output recovery may carry its exact
     comparison with an unsent prepared view in the saved task across rounds.
@@ -1152,18 +1153,17 @@ def _strict_context_shrink_predicate(failed: Any, *, same_round: bool = True) ->
     the retry is measured and sent under that route's own ``physical_context``.
     """
     def predicate(request: Any) -> bool:
-        failed_context = failed.physical_context
-        current_context = request.physical_context
         return bool(
             request.candidate_measurement_kind == "canonical_json_v1"
             and request.provider == failed.provider
             and request.model == failed.model
             and request.max_completion_tokens <= failed.max_completion_tokens  # the retry's ceiling is the failed allowance
-            and (not same_round or (current_context is not None and failed_context is not None
-                                    and current_context.round_id == failed_context.round_id))
+            and (not same_round or None not in (request.physical_context, failed.physical_context)
+                 and request.physical_context.round_id == failed.physical_context.round_id)
             and request.candidate_raw_sha256 != failed.candidate_raw_sha256
-            and request.candidate_context_size_bytes is not None
-            and int(request.candidate_context_size_bytes) < int(failed.candidate_context_size_bytes)
+            and request.candidate_context_size_bytes is not None  # smaller in (context bytes, reply past the reserve)
+            and (int(request.candidate_context_size_bytes), request.max_completion_tokens > MAIN_REPLY_RESERVE_TOKENS) < (
+                int(failed.candidate_context_size_bytes), failed.max_completion_tokens > MAIN_REPLY_RESERVE_TOKENS)
         )
 
     return predicate
@@ -1383,10 +1383,10 @@ def _call_round_model_once(ctx: _RoundModelCallContext) -> Tuple[Any, float, str
     if not refused:  # a provider's refusal stating its window in tokens: the route learns it, the plan is rebound (P1)
         from ouroboros.window_learning import learn_window_from_refusal
         learn_window_from_refusal(ctx, _loop(), failed_capture, _context_fit_round_id(ctx))
-    # A wake's stored-source delivery, or the view the refusal's route rebind narrowed: model-free, already applied,
-    # it earns the first retry (memory then keeps what that view kept unless this candidate is refused too).
+    # The model-free change already made (the steps below) earns the first retry; memory keeps that view's unless refused.
     rebound = ctx.active_context_mode != mode or (bool(ctx.messages) and ctx.messages[0] != shown)
-    prepared = (WAKE_DELIVERY_STEP if _project_wake_input(ctx, overflowed=True) else REBOUND_VIEW_STEP if rebound else "")
+    prepared = (WAKE_DELIVERY_STEP if _project_wake_input(ctx, overflowed=True) else REBOUND_VIEW_STEP if rebound else
+                RESERVE_REPLY_STEP if int(getattr(failed_capture, "max_completion_tokens", 0) or 0) > MAIN_REPLY_RESERVE_TOKENS else "")
     return _recover_context_overflow(ctx, failed_capture, cost, prepared=prepared, sized=sized)
 
 
@@ -1396,6 +1396,7 @@ def _call_round_model_once(ctx: _RoundModelCallContext) -> Tuple[Any, float, str
 # receives the view as applied and walks nothing again. The fallback chain and the end of the path follow in the caller.
 WAKE_DELIVERY_STEP = "wake_delivery"  # the change applied before the passes, when there was one
 REBOUND_VIEW_STEP = "rebound_view"  # or the view the refusal's route rebind narrowed
+RESERVE_REPLY_STEP = "reserve_reply"  # or, its reply raised past the reserve (#4392), the same view at the reserve
 
 
 def _refusal_window(ctx: _RoundModelCallContext, fit: Any,
@@ -1412,7 +1413,7 @@ def _refusal_window(ctx: _RoundModelCallContext, fit: Any,
     from ouroboros.size_refusal import refusal_measure
 
     measurement = fit.measurement
-    stated, reply, provider_size = refusal_measure(ctx.accumulated_usage, measurement.reply_allowance_tokens)
+    stated, reply, provider_size = refusal_measure(ctx.accumulated_usage, int(getattr(refused, "max_completion_tokens", 0) or 0) or measurement.reply_allowance_tokens)
     sent = int(getattr(refused, "prompt_tokens_bounded_estimate", 0) or 0)  # the refused attempt's own bytes, in this
     sent = math.ceil(sent * measurement.measurement_density) if sent else 0  # measurement's units, never a rebound view
     # The provider's own count of the refused request beats the estimate when it states both; a stated limit
@@ -1421,9 +1422,8 @@ def _refusal_window(ctx: _RoundModelCallContext, fit: Any,
         stated = None
     size = provider_size or sent or measurement.estimated_input_tokens
     exact_window, exact_input = (int(getattr(refused, key, 0) or 0) for key in ("context_window_tokens", "input_tokens"))
-    if exact_window and exact_input:  # the instance's own counts, with the reply its exact request reserved
+    if exact_window and exact_input:  # the instance's own counts, beside the reply its exact request reserved (above)
         stated, size = exact_window, exact_input
-        reply = int(getattr(refused, "max_completion_tokens", 0) or reply)
     if not stated and measurement.probes_reply_reservation:  # numberless, inside the reply reservation: the stated
         stated = int(measurement.window["tokens"])  # total's own refusal is measured against that total
     window = stated or measurement.capacity_total_tokens or max(
@@ -1499,7 +1499,7 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
             retry_msg, retry_cost = _loop()._dispatch_round_model(
                 ctx, fit, attempt_cap=1,
                 candidate_predicate=_strict_context_shrink_predicate(failed_capture),
-                max_tokens=min(int(getattr(failed_capture, "max_completion_tokens", 0) or 0), MAIN_REPLY_RESERVE_TOKENS) or None,
+                max_tokens=min(int(getattr(failed_capture, "max_completion_tokens", 0) or 0) or MAIN_REPLY_RESERVE_TOKENS, MAIN_REPLY_RESERVE_TOKENS),
             )
         except PhysicalAttemptPreconditionFailed:  # the changed, unsent view is not the refused request
             _emit_overflow_retry_skipped(ctx, "context_candidate_not_strictly_smaller", rung="+".join(steps))

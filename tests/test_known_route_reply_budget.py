@@ -319,16 +319,14 @@ def test_helper_uses_input_refusal_beside_total(tmp_path, monkeypatch, declared)
 
 
 def test_vllm_reply_alone_over_window_changes_the_next_real_request(tmp_path, monkeypatch):
+    """The ordinary Main entry on stored evidence (#4392 review: Opus A4, Fable A4, Astra): the owner's 90,000 maximum,
+    the advertised total and a measured density raise the first request through the real send seam; the serving
+    instance's smaller window refuses that reply alone, and the next real request fits it."""
     from pathlib import Path
-    from ouroboros import loop
-    from ouroboros import llm_helper_window
-    original_call = loop.call_llm_with_retry
-    def call(*args, **kwargs):
-        kwargs.setdefault('max_tokens', 90000)
-        return original_call(*args, **kwargs)
-    monkeypatch.setattr(loop, 'call_llm_with_retry', call)
-    # A request this large needs its route's own proof (``main_wire_ceiling``); the scenario is the instance's answer.
-    monkeypatch.setattr(llm_helper_window, 'main_wire_ceiling', lambda requested, limit, _context: limit.ceiling(requested))
+    from ouroboros.capability_evidence import MAIN_DENSITY_BASIS, canonical_evidence_root, record_token_density
+    from ouroboros.config import runtime_settings
+    from ouroboros.provider_models import normalize_model_identity
+    from ouroboros.response_limits import dispatch_target, record_response_ack
     sentence = json.loads((Path(__file__).parent / 'fixtures/size_refusals/bodies/'
                            'vllm-0.11.2-max_tokens-alone.body.json').read_text())['error']['message']
     with ScriptedStubModel(final_answer=ANSWER) as server:
@@ -340,7 +338,15 @@ def test_vllm_reply_alone_over_window_changes_the_next_real_request(tmp_path, mo
                 return super()._send(payload, stream=stream, status=status)
         server._server.RequestHandlerClass = VllmHandler
         # The route has a known catalogue window, but the serving instance shrank.
-        episode = _episode(tmp_path, monkeypatch, server)
+        first = _episode(tmp_path, monkeypatch, server)  # the installation and its evidence store
+        target = dispatch_target(MOCK_SLUG, runtime_settings())
+        record_response_ack(canonical_evidence_root(), provider=target["provider"], model=MOCK_SLUG,
+                            base_url=target["base_url"], max_output_tokens=90_000)
+        estimate = first.plan.max_projection.estimated_tokens  # a witness this request's size compares with
+        record_token_density(canonical_evidence_root(), normalize_model_identity(first.plan.model),
+                             prompt_chars=estimate * 4, prompt_tokens=estimate, route_fp=first.plan.route_fp,
+                             basis=MAIN_DENSITY_BASIS, view_kind=first.plan.view_kind)
+        episode = _episode(tmp_path, monkeypatch, server, chat="reply-alone")  # its start reads that evidence
         assert episode.plan.window_record.total.tokens == server.window_tokens
         posts = []
         complete = server._completion
@@ -355,7 +361,7 @@ def test_vllm_reply_alone_over_window_changes_the_next_real_request(tmp_path, mo
             return complete(body)
         server._completion = completion
         text, usage, _ = _run(episode)
-    assert posts[0]['reply'] > WINDOW
+    assert posts[0]['reply'] == 90_000 > WINDOW  # the measured round's own raise, proven at the send
     assert len(posts) > 1, (text, [(p['input'], p['reply']) for p in posts])
     assert posts[1]['body'] != posts[0]['body']
     assert posts[1]['reply'] <= WINDOW - posts[1]['input'], [(p['input'], p['reply']) for p in posts]
@@ -366,9 +372,11 @@ def test_vllm_reply_alone_over_window_changes_the_next_real_request(tmp_path, mo
 def test_a_fitted_round_asks_its_measurements_raised_reply_and_otherwise_what_it_asked_before(tmp_path, monkeypatch,
                                                                                                raised):
     """The round's request carries the reply its own measurement planned past the reserve (#4392); without such a
-    raise it carries no ceiling of its own, as before, and the send's default reserve applies."""
-    from ouroboros import context_measurement, loop, loop_messages
-    from tests.test_context_refused_density import _real_plan, _round
+    raise it asks the reserve, the send's own default, as before."""
+    from dataclasses import replace
+
+    from ouroboros import context_fit, context_measurement, loop, loop_messages
+    from tests._context_fit_fixtures import _plan, _round
 
     monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path / "evidence")
     monkeypatch.setattr(ce, "_DENSITY_MEMO", {})
@@ -380,17 +388,21 @@ def test_a_fitted_round_asks_its_measurements_raised_reply_and_otherwise_what_it
     asked = []
     monkeypatch.setattr(loop, "call_llm_with_retry", lambda *_a, **kw: (
         asked.append(kw.get("max_tokens")) or ({"role": "assistant", "content": ANSWER}, 0.0)))
-    ctx = _round(tmp_path, _real_plan(preferred="max", window=1_048_576), mode="max", words=1_000)
+    plan = _plan(preferred="max", window=1_048_576)
+    plan = replace(plan, core=context_fit.ContextCore("", "", "", "", "", "", plan.user_content_json, False))
+    ctx = _round(tmp_path, plan, mode="max", words=1_000)
     assert loop._call_round_model(ctx)[0]["content"] == ANSWER
-    assert asked == [raised or None]
+    assert asked == [raised or 65_536]
 
 
-@pytest.mark.parametrize(("output_source", "basis", "expected"), [
-    ("owner_ack", "fresh_route_usage", 131_072),  # the plan's stated maximum on its typed total: the raised reply
-    ("legacy_owner_ceiling", "fresh_route_usage", 65_536),  # a legacy ceiling only lowers
-    ("owner_ack", "cold_estimate", 65_536),  # an unmeasured input does not measure the larger reply's room
+@pytest.mark.parametrize(("output_source", "basis", "kind", "expected"), [
+    ("owner_ack", "fresh_route_usage", "total", 131_072),  # the plan's stated maximum on its typed total: the raise
+    ("legacy_owner_ceiling", "fresh_route_usage", "total", 65_536),  # a legacy ceiling only lowers
+    ("owner_ack", "cold_estimate", "total", 65_536),  # an unmeasured input does not measure the larger reply's room
+    ("owner_ack", "fresh_route_usage", "input", 65_536),  # an input-only window leaves the larger reply's room unknown
 ])
-def test_the_measurement_plans_a_raised_reply_only_on_the_plans_own_proof(monkeypatch, output_source, basis, expected):
+def test_the_measurement_plans_a_raised_reply_only_on_the_plans_own_proof(monkeypatch, output_source, basis, kind,
+                                                                          expected):
     """The fit keeps the same reserve either way, so the input it admits does not change with the reply it plans."""
     from dataclasses import replace
 
@@ -400,10 +412,10 @@ def test_the_measurement_plans_a_raised_reply_only_on_the_plans_own_proof(monkey
 
     monkeypatch.setattr(ce, "resolve_main_token_density", lambda *_a, **_kw: (1.0, basis))
     at = ce.utc_now_iso()
-    total = WindowLimit(1_048_576, "total", "provider_metadata", at)
+    limit = WindowLimit(1_048_576, kind, "provider_metadata", at)
     plan = replace(_plan(preferred="max", window=1_048_576), window_record=WindowRecord(
-        "route-a", total=total, output=WindowLimit(131_072, "output", output_source, at), reserve=65_536,
-        declared=(total,)))
+        "route-a", **{kind: limit}, output=WindowLimit(131_072, "output", output_source, at), reserve=65_536,
+        declared=(limit,)))
     fit = measure_main_fit(plan, plan.messages_for("max"), None, profile="owner_max", rendered_mode="max",
                            round_id="route-a:round:1")
     assert fit.measurement.response_reserve_tokens == 65_536 and not fit.measurement.capacity_deficit_tokens

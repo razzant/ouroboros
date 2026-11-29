@@ -587,6 +587,22 @@ def test_a_providers_requested_total_holds_the_reply_once():
     assert _refused_size(bare) == 390_000
 
 
+def test_a_bare_requested_total_is_split_by_the_reply_its_own_request_sent():
+    """#4522 review (Carbon C1, Astra): the measurement may already plan the learned window's smaller reply, so a bare
+    total less that reply read the raised 131,072 as input; the refused attempt's own sent allowance splits it."""
+    rebound = _fit(1, anchor=None, accepted=None, reply=65_536)
+    raised = SimpleNamespace(max_completion_tokens=131_072, physical_context=SimpleNamespace(route_fp="r"))
+    bare = _ctx("This model's maximum context length is 200000 tokens. However, you requested 241072 tokens. Please "
+                "reduce the length of the messages.")
+    # 110,000 input fits beside the reserve: memory owes the slack alone, and the raised reply leaves no refused input
+    assert lmc._refusal_target(bare, rebound, raised) == (25_000, 25_000)
+    assert REFUSED_INPUTS_KEY not in bare.accumulated_usage
+    at_reserve = _ctx("This model's maximum context length is 200000 tokens. However, you requested 215536 tokens.")
+    sent = SimpleNamespace(max_completion_tokens=65_536, physical_context=SimpleNamespace(route_fp="r"))
+    assert _target(at_reserve, _fit(1, anchor=None, accepted=None, reply=20_000), sent) == 15_536 + 25_000
+    assert _refused_size(at_reserve) == 150_000
+
+
 def test_a_refusal_is_measured_on_the_bytes_it_refused_and_a_rebound_view_is_not_asked_twice():
     """Astra 11(ii) and R4 A4: the refused size is the last physical attempt's own (its capture's estimate of the bytes
     it sent), not the candidate a rebind narrowed since: 950k refused stays recorded as 950k beside a 600k view. Beside

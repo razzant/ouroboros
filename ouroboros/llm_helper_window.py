@@ -83,14 +83,14 @@ def _helper_attempt_context(target: Dict[str, Any], payload: Dict[str, Any]):
         window_witness_bound=True, window_observation_fp=scope, window_record=record)
 
 
-def main_wire_ceiling(requested: int, limit, context) -> int:
+def main_wire_ceiling(requested: int, limit, context, target=None) -> int:
     """What a Main candidate may ask for on this attempt (``context_budget.main_reply_ceiling``): the route's maximum
     lowers it, and it stays above the reserve only on this send's own proof, the fresh route maximum and the context's
     typed total window, as ``main_reply_may_grow`` allows. A ceiling carried from another route's proof (a rebuilt
     call) is held to this route's reserve here."""
     from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS, main_reply_ceiling, main_reply_may_grow
 
-    grows = limit.proven() and main_reply_may_grow(
+    grows = limit.proven(target) and main_reply_may_grow(
         required_book_tokens=int(getattr(context, "required_book_tokens", 0) or 0),
         hinted_start=bool((getattr(context, "first_contact_plan", None) or ("", False))[1]),
         measurement_basis=str(getattr(context, "measurement_basis", "") or ""))

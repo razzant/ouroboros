@@ -869,6 +869,8 @@ def record_refusal(usage, plan, refused_input: int = 0, basis: str = "anchored_e
     accepted request of this conversation), passed only when measured and outside the Chat start-hint scope.
     A numberless refusal of a request sent inside the reply reservation of a stated total says that total holds the
     reply too, so it is recorded as the total's own refusal (``WindowRecord.admitted`` then charges the reserve).
+    A numberless refusal of a request whose reply was raised past the Main reserve (#4392) records that whole request
+    as the refused total: the reply may alone have overrun the window, so its input is no refused size.
     Without a stated limit or a measured size a refusal adds no ceiling, and a refusal of one input string's
     length (``INPUT_STRING_LENGTH_CODES``) adds none at any size: it says nothing of the token window.
     A refusal recognised only by HTTP 413 or by a cited number equal to a declared limit (``UNTAUGHT_BASES``)
@@ -879,7 +881,7 @@ def record_refusal(usage, plan, refused_input: int = 0, basis: str = "anchored_e
     serving endpoint; its smaller statement sizes only this round (``loop_model_call._refusal_window``).
     False means the refusal did not qualify for a window observation or rebind."""
     from ouroboros import capability_evidence as ce
-    from ouroboros.context_budget import INPUT_STRING_LENGTH_CODES
+    from ouroboros.context_budget import INPUT_STRING_LENGTH_CODES, MAIN_REPLY_RESERVE_TOKENS
 
     plan = observed_plan(plan, usage, candidate)
     if (plan is None or not getattr(plan, "window_witness_bound", True)
@@ -904,9 +906,10 @@ def record_refusal(usage, plan, refused_input: int = 0, basis: str = "anchored_e
             record, size = getattr(plan, "window_record", None), int(refused_input)
             total = record.total.tokens if record is not None and record.total else 0
             confirms = total - (record.reserve if record is not None else 0) < size <= total
+            raised = reply if (reply := int(getattr(candidate, "max_completion_tokens", 0) or 0)) > MAIN_REPLY_RESERVE_TOKENS else 0
             if confirms or not chat:
                 record_observation(ce.canonical_evidence_root(), scope, basis=basis,
-                                   refused=total if confirms else size, kind="total" if confirms else "input",
+                                   refused=total if confirms else size + raised, kind="total" if confirms or raised else "input",
                                    read_sequence=refusal.ollama_read_sequence)
                 return True
         return False

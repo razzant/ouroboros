@@ -384,7 +384,11 @@ def measure_main_fit(
     hinted = bool(getattr(plan, "first_contact", "") and getattr(plan, "first_contact_normal", None) is not None)
     proof = current.output.tokens if current.output is not None and current.output.source != "legacy_owner_ceiling" and (
         main_reply_may_grow(required_book_tokens=book, hinted_start=hinted, measurement_basis=basis)) else 0
-    reply = reply_allowance_tokens(caller_max_tokens=main_reply_ceiling(ceiling, proof, current.total is not None),
+    raised = main_reply_ceiling(ceiling, proof, current.total is not None)
+    if raised > ceiling and plan.provider == "local":  # the local send keeps a quarter of its serving window
+        from ouroboros.llm_local import local_context_limits
+        raised = max(ceiling, local_context_limits(raised)[1])
+    reply = reply_allowance_tokens(caller_max_tokens=raised,
         nano=nano, owner_nano=profile == "owner_nano", input_tokens=estimated_input - book,
         raw_input_tokens=raw_input - raw_book, window_tokens=capacity, window_record=current)
     target_deficit = max(0, total - target) if target is not None else None

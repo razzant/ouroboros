@@ -180,9 +180,11 @@ def record_refused_input(usage: Dict[str, Any], plan: Any, estimate_tokens: int,
 
     A measured, numberless text Chat refusal informs only a future start's composition (at its own raw size).
     Otherwise ``measured`` permits the existing window observation, exact local counts included.
-    Confirmation of a declared total, numeric provider limits and task-local recovery are independent."""
+    Confirmation of a declared total, numeric provider limits and task-local recovery are independent. A request whose
+    reply was raised past the Main reserve leaves no refused input here: the same view is retried at the reserve first."""
     if plan is None or int(estimate_tokens or 0) <= 0:
         return
+    from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS
     from ouroboros.context_window import observed_plan, planned_chat, record_refusal, record_start_refusal
 
     record_start_refusal(usage, candidate, round_id)
@@ -191,6 +193,8 @@ def record_refused_input(usage: Dict[str, Any], plan: Any, estimate_tokens: int,
     exact = getattr(candidate, "context_window_tokens", None) and getattr(candidate, "input_tokens", None)
     record_refusal(usage, plan, refused_input=int(estimate_tokens) if measured else 0,
                    basis="exact_local_count" if exact else "anchored_estimate", candidate=candidate, round_id=round_id)
+    if int(getattr(candidate, "max_completion_tokens", 0) or 0) > MAIN_REPLY_RESERVE_TOKENS:
+        return
     refused = usage.setdefault(REFUSED_INPUTS_KEY, {})
     key = _anchor_model_key(plan)
     refused[key] = min(int(refused.get(key) or estimate_tokens), int(estimate_tokens))
