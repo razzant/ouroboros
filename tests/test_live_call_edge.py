@@ -257,3 +257,23 @@ def test_a_result_the_projector_left_whole_asks_no_refit_and_a_refused_catalogue
         note = await restore_serving_catalog(host, proposed, delivered, revision)
         assert note is not None and host.schemas == delivered and 'later_tool' in note['content']
     asyncio.run(host.session(consume, LiveOptions()))
+
+
+def test_a_speculative_refusal_arriving_after_a_transport_loss_keeps_the_recovery(host_world):
+    """Astra's order: the loss already owns the transition (a resume), so the late refusal settles only its candidate."""
+    from ouroboros.contracts.realtime import RealtimeSetupError
+    from skills.live_conversation.driver import _Call
+    async def exercise():
+        host = host_world.host
+        call = _Call(host)
+        async def refusal():
+            error = RealtimeSetupError('context_capacity', 'synthetic speculative refusal')
+            error.source_revision = host._history_version
+            raise error
+        call.preparing = asyncio.create_task(refusal())
+        await asyncio.gather(call.preparing, return_exceptions=True)
+        call.lost_connection(resuming=True)
+        assert (call.provider_closed, call.renewing, call.resume) == (True, True, True)
+        await call.check_preparation()
+        assert (call.provider_closed, call.renewing, call.resume) == (True, True, True) and call.preparing is None
+    asyncio.run(exercise())

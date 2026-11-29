@@ -514,8 +514,10 @@ class _Call:
         # ready successor and retire the serving socket meanwhile.
         self.failed_preparation_revision = revision if revision is not None else self.preparing_revision
         self.failed_preparation_snapshot = self.preparing_snapshot
-        self.renewing = self.resume = False
-        self.renewal_deadline = None
+        owned = self.provider_closed  # a transport loss owns the transition: the refusal settles only its candidate
+        if not owned:
+            self.renewing = self.resume = False
+            self.renewal_deadline = None
         note, restore = None, getattr(self.host, 'restore_serving_catalog', None)
         try:
             if restore is not None and rejected is not None:
@@ -534,6 +536,8 @@ class _Call:
                     break
             else:
                 self.pending_context_rows.append(note)
+        if owned:
+            return
         current = getattr(self.host, "_history_version", None)
         if (note is None and self.preparing_snapshot is None and revision is not None and current is not None
                 and revision != current):
