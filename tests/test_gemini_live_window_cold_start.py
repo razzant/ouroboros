@@ -7,6 +7,7 @@ import math
 import pytest
 
 from ouroboros.context_budget import bound_host_row
+from ouroboros.contracts.live_conversation import LiveOptions
 from tests._live_world import host_world as host_world
 from tests.test_live_conversation import packages as packages
 
@@ -247,3 +248,29 @@ def test_the_adapter_states_its_window_and_wire_numbers(host_world, packages):
                 facts.basis, facts.acceptance_can_raise) == (118_000, 10_000, 129_060, 'provider', False), model.id
     session = module.GeminiSession
     assert (session.cold_token_density, session.engine_input_tokens) == (1.29, 131_072)
+
+
+@pytest.mark.parametrize('floor', [91_550, 95_000, 100_046, 100_047, 104_000])
+def test_a_floor_the_engine_was_shown_to_accept_starts_cold_at_one(host_world, packages, floor):
+    """GWREV2 Opus N3: a start that cannot be shed (its call instructions: no rung can cut them) at about 91.5k units
+    was refused cold on every press, so its route never got the receipt that would make it warm. Nothing left to shed,
+    the cold rule's line is what the engine was shown to accept (129,060): 100,046 x 1.29 = 129,060 starts at 1.0
+    (its first receipt refits it); 100,047 and above are refused, saying the density they assumed."""
+    from ouroboros import realtime_setup
+    from ouroboros.contracts.realtime import RealtimeSetupError
+    host, provider = gemini_host(host_world)
+    realtime_setup.session_candidate(host, provider['session'], padded(host, provider, 99_000))  # sheds what it can
+    options = padded(host, provider, floor)
+    if floor * 1.29 <= host.model.facts.accepted_input_tokens:
+        _, request, evidence = realtime_setup.session_candidate(host, provider['session'], options)
+        measurement = evidence['fit']['measurement']
+        assert measurement['measurement_basis'] == 'cold_estimate' and 'assumed_density' not in evidence
+        assert measurement['raw_input_tokens'] == measurement['estimated_input_tokens'] == request.prompt_tokens_estimate
+        raw = measurement['raw_input_tokens']
+        assert (raw == floor if floor == 100_046 else abs(raw - floor) <= 2) and not evidence.get('recovery'), (
+            raw, evidence.get('recovery'))  # whole: the boundary exactly, the others to a unit of padding
+    else:
+        with pytest.raises(RealtimeSetupError):
+            realtime_setup.session_candidate(host, provider['session'], options)
+        assert host.trace['fit_refusal'].get('assumed_density') == 1.29
+        assert 'priced at 1.29' in realtime_setup.session_refusal_notice(host)['notice']['details']
