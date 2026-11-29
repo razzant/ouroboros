@@ -922,7 +922,9 @@ def test_models_step_read_again_on_a_core_that_lists_all_models_together_asks_th
     page.locator('#next-btn').click()
     main = page.locator('[data-model-role="main"]')
     main.locator('[data-model-role-source]').select_option(label='OpenAI', force=True)
-    main.locator('[data-model-role-model]').fill('owner-typed-model')
+    model = main.locator('[data-model-role-model]')
+    model.fill('owner-typed-model')
+    model.press('Escape')  # the model list closes, as the owner closes it before pressing what it covered
     retry = main.locator('[data-model-role-retry]')
     retry.wait_for(state='visible')
     ui['backend'].pop('catalog_status'), ui['backend'].pop('catalog_response')
