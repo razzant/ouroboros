@@ -139,7 +139,8 @@ def record_input_anchor(usage: Dict[str, Any], plan: Any, *, round_idx: int, rew
         if statement is None or order is not None:
             record_observation(root, scope, accepted=accepted, kind="input",
                                reserve=int(usage.get("_context_response_reserve_tokens", plan.output_reserve_tokens) or 0),
-                               transmitted=int(usage.get("_context_reply_allowance_tokens") or 0),
+                               transmitted=int(getattr(candidate, "max_completion_tokens", 0)  # what was sent, else planned
+                                               or usage.get("_context_reply_allowance_tokens") or 0),
                                read_sequence=order)
         record_token_density(root, normalize_model_identity(plan.model), prompt_chars=estimate * 4,
                              prompt_tokens=real, route_fp=plan.route_fp, basis=MAIN_DENSITY_BASIS,

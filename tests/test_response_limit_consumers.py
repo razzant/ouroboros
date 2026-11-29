@@ -98,6 +98,19 @@ def test_legacy_compatible_endpoint_and_fit_reserve_use_the_same_cap(transport, 
     assert resolve_response_limit(root, **ack).ceiling(65536) == 65536
 
 
+
+def test_only_a_stated_fresh_maximum_proves_room_above_the_reserve():
+    """A Main request asks past the reserve only on a maximum the route's metadata or its owner stated (#4392);
+    a legacy ceiling, stale or absent metadata still lower a request and never raise one."""
+    from ouroboros.response_limits import ResponseLimit
+
+    assert ResponseLimit(131_072, "confirmed", "OpenRouter top_provider.max_completion_tokens").proven()
+    assert ResponseLimit(128_000, "asserted", "owner_ack").proven()
+    legacy = ResponseLimit(100_000, "reconfirmation_required", "legacy_owner_ceiling")
+    assert not legacy.proven() and legacy.ceiling(131_072) == 100_000
+    assert not ResponseLimit(131_072, "confirmed", "OpenRouter", stale=True).proven()
+    assert not ResponseLimit().proven() and ResponseLimit().ceiling(131_072) == 131_072
+
 def test_old_output_metadata_cannot_borrow_the_fresh_context_timestamp(tmp_path, monkeypatch):
     from ouroboros.response_limits import record_metadata_limit
     route = {"provider": "openai-compatible", "model": "openai-compatible::new", "base_url": "https://old.invalid/v1"}

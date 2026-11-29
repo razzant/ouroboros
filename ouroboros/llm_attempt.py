@@ -673,37 +673,40 @@ def _finalized_physical_candidate(
 
 
 def bound_reply_allowance(target: Dict[str, Any], payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Apply the exact-route output maximum, then Nano's window-room policy.
+    """Apply the exact-route output maximum, then the window-room policy of the rendered mode.
 
     ``context_budget.reply_allowance_tokens`` on THIS candidate: its own bounded count
     (rows and tools, Chat or Responses) times the density Main measured with, against the bound
     capacity (the local lane: its confirmed serving window); the local server's exact
-    count replaces the estimate and needs no slack. Low and Max retain the caller's
-    allowance up to the separate known output maximum (no window-room shrink). A
+    count replaces the estimate and needs no slack. Low and Max send a request up to
+    ``MAIN_REPLY_RESERVE_TOKENS`` as asked (their fit kept that room); a Main request above it
+    stays there only on this send's own proof (``llm_helper_window.main_wire_ceiling``) and
+    then follows the window down to the reserve. A
     payload without a numeric field (the web-search Responses body) is left alone too;
-    the field is never created. An exact shortfall is the typed local overflow before
+    the field is never created. An exact Nano shortfall is the typed local overflow before
     any send, carrying this candidate's facts; an estimate never refuses.
     """
-    from ouroboros.context_budget import LocalContextTooLargeError
-    from ouroboros.llm_helper_window import window_reply_candidate
+    from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS, LocalContextTooLargeError
+    from ouroboros.llm_helper_window import main_wire_ceiling, window_reply_candidate
+    from ouroboros.response_limits import response_limit_for_target
 
     context = current_physical_attempt_context()
     helper = context is None
     field = next((key for key in ("max_completion_tokens", "max_tokens", "max_output_tokens")
                   if isinstance(payload.get(key), int) and not isinstance(payload.get(key), bool)), None)
-    if field is not None:
-        from ouroboros.response_limits import response_limit_for_target
-        payload = {**payload, field: response_limit_for_target(target).ceiling(payload[field])}
     if field is None:
         return payload
+    limit = response_limit_for_target(target)
+    payload = {**payload, field: limit.ceiling(payload[field]) if helper else main_wire_ceiling(payload[field], limit, context)}
     context = context or _helper_attempt_context(target, payload)
-    if context is None or context.rendered_mode != "nano":
+    if context is None or (context.rendered_mode != "nano" and payload[field] <= MAIN_REPLY_RESERVE_TOKENS):
         return priced_for(payload, context) if helper else payload  # only a context built here is bound
+    nano = context.rendered_mode == "nano"
     window, measured = context.capacity_total_tokens, _exact_local_measurement(target, payload)
     if target.get("provider") == "local":
         window = target.get("context_window_tokens") if target.get("context_window_confirmed") else window
     candidate, shortfall, input_tokens, window = window_reply_candidate(
-        payload, field, context, window, measured, helper=helper)
+        payload, field, context, window, measured, helper=helper, nano=nano)
     if shortfall:
         request = _attempt_request(target, priced_for(candidate, context) if helper else candidate)
         error = LocalContextTooLargeError(

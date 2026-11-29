@@ -83,11 +83,28 @@ def _helper_attempt_context(target: Dict[str, Any], payload: Dict[str, Any]):
         window_witness_bound=True, window_observation_fp=scope, window_record=record)
 
 
-def window_reply_candidate(payload, field, context, window, measured, *, helper):
-    """Price reply room in the complete candidate; only an exact count can refuse.
+def main_wire_ceiling(requested: int, limit, context) -> int:
+    """What a Main candidate may ask for on this attempt (``context_budget.main_reply_ceiling``): the route's maximum
+    lowers it, and it stays above the reserve only on this send's own proof, the fresh route maximum and the context's
+    typed total window, as ``main_reply_may_grow`` allows. A ceiling carried from another route's proof (a rebuilt
+    call) is held to this route's reserve here."""
+    from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS, main_reply_ceiling, main_reply_may_grow
 
-    Helpers keep intact input on an estimated shortfall. A required handbook
+    grows = limit.proven() and main_reply_may_grow(
+        required_book_tokens=int(getattr(context, "required_book_tokens", 0) or 0),
+        hinted_start=bool((getattr(context, "first_contact_plan", None) or ("", False))[1]),
+        measurement_basis=str(getattr(context, "measurement_basis", "") or ""))
+    total = getattr(getattr(context, "window_record", None), "total", None) is not None
+    return min(limit.ceiling(requested), main_reply_ceiling(
+        limit.ceiling(MAIN_REPLY_RESERVE_TOKENS), limit.max_output_tokens if grows else 0, total))
+
+
+def window_reply_candidate(payload, field, context, window, measured, *, helper, nano=True):
+    """Price reply room in the complete candidate; only an exact Nano count can refuse.
+
+    Helpers keep intact input on an estimated shortfall. In Nano a required handbook
     retains the reply allowance of the candidate without it; admission charges both.
+    Low and Max (``nano=False``) price the whole input: their fit already kept the reply floor.
     """
     import math
 
@@ -110,13 +127,13 @@ def window_reply_candidate(payload, field, context, window, measured, *, helper)
         # An inferred or older input refusal bounds this helper's budget but does not say the reply is outside.
         # Keep the conservative numeric allowance without promoting the estimate to a provider's total limit.
         record = None
-    frame = dict(caller_max_tokens=int(payload[field]), nano=True, input_tokens=input_tokens, window_tokens=window)
+    frame = dict(caller_max_tokens=int(payload[field]), nano=nano, input_tokens=input_tokens, window_tokens=window)
     if helper and not exact:
         reply_window = (record.total.tokens if record.total else None) if record else window
         if exact_reply_shortfall(**{**frame, "input_tokens": max(input_tokens, raw), "window_tokens": reply_window}):
             return payload, False, input_tokens, window
-    book = int(getattr(context, "required_book_tokens", 0) or 0)
+    book = int(getattr(context, "required_book_tokens", 0) or 0) if nano else 0
     candidate = {**payload, field: reply_allowance_tokens(owner_nano=context.profile == "owner_nano", exact=exact,
         **{**frame, "input_tokens": input_tokens - book}, raw_input_tokens=raw - book / density,
         window_record=record)}
-    return candidate, exact and exact_reply_shortfall(**frame), input_tokens, window
+    return candidate, exact and nano and exact_reply_shortfall(**frame), input_tokens, window

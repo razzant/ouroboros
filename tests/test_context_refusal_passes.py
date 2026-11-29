@@ -562,7 +562,9 @@ def test_a_providers_requested_total_holds_the_reply_once():
     openrouter = _ctx("This endpoint's maximum context length is 128000 tokens. However, you requested about 129782 "
                       "tokens (928 of text input, 854 of tool input, 128000 in the output). Please reduce the length "
                       "of either one, or use the \"middle-out\" transform to compress your prompt automatically.")
-    assert _target(openrouter, _fit(1, anchor=None, accepted=None, reply=20_000)) == 1_782 + 16_000
+    # A reply above the reserve is the host's own raise (#4392): its retry asks at most the reserve, so memory pays only
+    # what the input itself exceeds there (nothing here) beside the return-after-fold slack.
+    assert _target(openrouter, _fit(1, anchor=None, accepted=None, reply=20_000)) == 16_000
     assert _refused_size(openrouter) == 1_782
     parts = _ctx("This endpoint's maximum context length is 200000 tokens. However, you requested about 237000 tokens "
                  "(205000 of text input, 32000 in the output).")

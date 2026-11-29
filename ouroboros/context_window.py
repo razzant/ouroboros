@@ -314,8 +314,10 @@ def signed_first_contact(physical, target, payload, reply_cap):
     if physical is None:
         return None
     planned = (physical.first_contact_plan or ("",))[0]
+    cap = planned.rpartition(":")[2]  # a reply the window rule raised past the planned one compares with no start
     compare = (planned and physical.view_kind == "owner_turn" and physical.rendered_mode in {"max", "low"}
-               and physical.preferred_mode in {"max", "low"} and physical.round_id)
+               and physical.preferred_mode in {"max", "low"} and physical.round_id
+               and not (cap.isdigit() and int(reply_cap) > int(cap)))
     actual = first_contact_scope(target, reply_cap, payload=payload) if planned else ""
     scope = actual if (compare and actual and payload.get("model") == target.get("resolved_model")
             and infer_tool_dialect(payload) == "function"

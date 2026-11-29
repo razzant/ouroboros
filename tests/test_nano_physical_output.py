@@ -3,7 +3,8 @@
 One rule (``context_budget.reply_allowance_tokens``) on the candidate about to be sealed:
 its own bounded count times Main's density against the bound capacity. Every lane with a
 numeric field gets it through the existing mock transports; a payload without the field
-stays without it; Low and Max payloads are byte-identical to an unbound send.
+stays without it; Low and Max payloads up to their reserve are byte-identical to an unbound send. A Main request
+above the reserve (#4392) keeps that height only on this send's own proof and follows the window down to the reserve.
 """
 import copy
 import json
@@ -14,7 +15,8 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import llm_attempt, usage_accounting as ua
-from ouroboros.context_budget import NANO_MIN_HEADROOM_TOKENS, OWNER_NANO_TARGET_TOKENS, reply_allowance_tokens
+from ouroboros.context_budget import (MAIN_REPLY_CEILING_TOKENS, NANO_MIN_HEADROOM_TOKENS, OWNER_NANO_TARGET_TOKENS,
+                                      RECLAIM_LOW_WATER_DIVISOR, reply_allowance_tokens)
 from ouroboros.context_fit import bounded_prompt_tokens_for_payload
 from ouroboros.request_wire_recovery import current_wire_candidate
 from tests.test_processing_transport import transport as _transport
@@ -129,6 +131,69 @@ def test_low_and_max_payloads_are_byte_identical_to_an_unbound_send(transport, p
     client.chat(messages, "openai::test-model", max_tokens=C, tools=[TOOL])
     assert sent[0] == sent[1] and sent[0]["max_completion_tokens"] == C
 
+
+
+def _proven(window, *, mode="max", profile="owner_max", **extra):
+    """A measured Main context on a typed total window (what a fitted round's admission carries)."""
+    from ouroboros.context_window import WindowLimit, WindowRecord
+
+    total = WindowLimit(window, "total", "provider_metadata", "2026-11-29T00:00:00+00:00")
+    return ua.PhysicalAttemptContext(
+        profile=profile, rendered_mode=mode, measurement_basis="fresh_route_usage", route_fp="r", round_id="x:round:1",
+        target_total_tokens=None, capacity_total_tokens=window, context_target_miss=False, automatic_pass_used=False,
+        measurement_density=1.0, response_reserve_tokens=C, window_record=WindowRecord("r", total=total, reserve=C), **extra)
+
+
+@pytest.mark.parametrize(("acked", "extra", "expected"), [
+    (131_072, {}, MAIN_REPLY_CEILING_TOKENS),  # a stated maximum on a known 1M total: the whole raised ceiling
+    (128_000, {}, 128_000),  # an acknowledged 128,000 is never exceeded
+    (0, {}, C),  # no stated maximum (a carried or rebuilt request included): the reserve every route was sent
+    (131_072, {"required_book_tokens": 40_000}, C),  # a required handbook keeps the reply it had without it
+    (131_072, {"first_contact_plan": ("chat_function_raw_v2:s:65536", True)}, C),  # a hinted start keeps its scope's
+])
+def test_a_main_request_above_the_reserve_keeps_it_only_on_this_sends_own_proof(transport, acked, extra, expected):
+    from ouroboros.response_limits import record_response_ack
+
+    root, client, sent = transport
+    model = "openai::test-model"
+    if acked:
+        target = client._resolve_remote_target(model)
+        record_response_ack(root, provider=target["provider"], model=model, base_url=target["base_url"],
+                            max_output_tokens=acked)
+    with ua.bind_physical_attempt_context(_proven(1_048_576, **extra)):
+        client.chat([{"role": "user", "content": "complete source " * 6_000}], model,
+                    max_tokens=MAIN_REPLY_CEILING_TOKENS, tools=[TOOL])
+    assert _sent_payload(sent[0])["max_completion_tokens"] == expected
+
+
+@pytest.mark.parametrize("mode", ["max", "low"])
+def test_a_raised_low_max_reply_takes_only_the_room_the_input_left(transport, monkeypatch, mode):
+    """The input keeps its room: a smaller total holds the input, the slack and a reply between the reserve and the
+    ceiling, exactly as the rule prices this candidate."""
+    from ouroboros.response_limits import record_response_ack
+
+    root, client, sent = transport
+    model = "openai::test-model"
+    target = client._resolve_remote_target(model)
+    record_response_ack(root, provider=target["provider"], model=model, base_url=target["base_url"],
+                        max_output_tokens=131_072)
+    measured, window = _spy_measured_candidates(monkeypatch), 160_000
+    with ua.bind_physical_attempt_context(_proven(window, mode=mode, profile=f"owner_{mode}")):
+        client.chat([{"role": "user", "content": "complete source " * 6_000}], model,
+                    max_tokens=MAIN_REPLY_CEILING_TOKENS, tools=[TOOL])
+    raw = bounded_prompt_tokens_for_payload({key: measured[0][key] for key in ("messages", "tools") if key in measured[0]}, 0)
+    sent_reply = _sent_payload(sent[0])["max_completion_tokens"]
+    assert sent_reply == reply_allowance_tokens(caller_max_tokens=MAIN_REPLY_CEILING_TOKENS, nano=False,
+                                                owner_nano=False, input_tokens=raw, window_tokens=window)
+    assert C < sent_reply < MAIN_REPLY_CEILING_TOKENS  # the window-following regime, not a clamp
+    assert raw + sent_reply + math.ceil(window / RECLAIM_LOW_WATER_DIVISOR) <= window
+
+
+def test_a_request_above_the_reserve_without_a_main_context_keeps_its_own_allowance(transport):
+    """A helper's own ceiling (deep self-review asks 100,000) is not the Main rule's: nothing lowers it to the reserve."""
+    _root, client, sent = transport
+    client.chat([{"role": "user", "content": "review this"}], "openai::test-model", max_tokens=100_000)
+    assert _sent_payload(sent[0])["max_completion_tokens"] == 100_000
 
 def test_a_nano_the_window_chose_answers_to_the_window_alone(transport):
     _root, client, sent = transport

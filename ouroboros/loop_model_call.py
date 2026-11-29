@@ -27,7 +27,7 @@ from ouroboros import loop_output_exhaustion as output_recovery
 from ouroboros.context_anchor import (CONTEXT_REFUSAL_ROUND_KEY, _restore_context_fit_usage, _snapshot_context_fit_usage,
                                       cited_limit_refusal, main_input_anchor, measured_units, record_input_anchor,
                                       refused_request_density, reservation_refusal)
-from ouroboros.context_budget import BOOK_YIELD_PASSES, REFUSAL_PASSES, WHOLE_CATEGORY  # one rung order; dispatch stays in this driver
+from ouroboros.context_budget import BOOK_YIELD_PASSES, MAIN_REPLY_RESERVE_TOKENS, REFUSAL_PASSES, WHOLE_CATEGORY  # one rung order; dispatch stays in this driver
 from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY, FRESH_FACTS_KEY, SIZE_REFUSAL_KEY, remember_size_refusal
 from ouroboros.extension_late_result import return_account, return_processing_preference, take_letter_send
 from ouroboros.llm import LLMClient
@@ -920,7 +920,7 @@ def _dispatch_round_model(
                     getattr(ctx.tools._ctx, "task_metadata", {}), task_type=ctx.task_type),
                 configured_api_child=is_configured_api_child(ctx.tools._ctx),
                 physical_send_claim=ctx.physical_send_claim, response_meta_out=output_recovery.response_facts(ctx.tools._ctx),
-                **({"max_tokens": int(max_tokens)} if max_tokens else {}),
+                **({"max_tokens": int(asked)} if (asked := max_tokens or getattr(getattr(disposition, "measurement", None), "raised_reply_tokens", 0)) else {}),
                 **({"local_consideration": True} if restricted else {}),
                 **({"letter_send": letter} if letter is not None else {}),
             )
@@ -1454,7 +1454,7 @@ def _refusal_target(ctx: _RoundModelCallContext, fit: Any, refused: Any = None, 
                          round_id=getattr(measurement, "round_id", ""))
     shed = max(0, sent - measurement.estimated_input_tokens) if rebound else 0  # a view rebound since already dropped it
     if stated:
-        return max(0, size + reply - stated - shed) + slack, slack
+        return max(0, size + min(reply, MAIN_REPLY_RESERVE_TOKENS) - stated - shed) + slack, slack  # memory pays no raised reply
     accepted = measurement.accepted_input_tokens
     if measurement.anchor_input_tokens is None or not accepted or size <= accepted:
         return None, slack
@@ -1499,7 +1499,7 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
             retry_msg, retry_cost = _loop()._dispatch_round_model(
                 ctx, fit, attempt_cap=1,
                 candidate_predicate=_strict_context_shrink_predicate(failed_capture),
-                max_tokens=int(getattr(failed_capture, "max_completion_tokens", 0) or 0) or None,
+                max_tokens=min(int(getattr(failed_capture, "max_completion_tokens", 0) or 0), MAIN_REPLY_RESERVE_TOKENS) or None,
             )
         except PhysicalAttemptPreconditionFailed:  # the changed, unsent view is not the refused request
             _emit_overflow_retry_skipped(ctx, "context_candidate_not_strictly_smaller", rung="+".join(steps))

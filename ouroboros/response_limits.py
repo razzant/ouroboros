@@ -21,6 +21,11 @@ class ResponseLimit:
     def ceiling(self, requested: int) -> int:
         return min(requested, self.max_output_tokens) if self.max_output_tokens > 0 and not self.stale else requested
 
+    def proven(self) -> bool:
+        """A fresh maximum the route's metadata or its owner stated: the evidence a Main request needs to ask for more
+        than every route was sent (``context_budget.main_reply_ceiling``). A legacy ceiling only lowers."""
+        return self.max_output_tokens > 0 and not self.stale and self.status in {"confirmed", "asserted"}
+
 
 # These providers derive the endpoint from dispatch, not a preview's URL.
 # Only OpenRouter can dispatch its built-in and named routes to different endpoints.
