@@ -214,6 +214,17 @@ def test_the_deadline_and_forwarded_settings_are_recorded_before_the_agent_phase
                                "OUROBOROS_REVIEW_MAX_CYCLES": ""},
     }
 
+    # The deadline is published as soon as it is resolved: a failure at the very first await (the instruction
+    # upload) keeps it too; the forwarded settings follow once computed.
+    class _UploadFails:
+        async def upload_file(self, *_args, **_kwargs):
+            raise OSError("upload failed")
+
+    early = SimpleNamespace(metadata=None)
+    with pytest.raises(OSError, match="upload failed"):
+        asyncio.run(agent.run("Fix the GC.", _UploadFails(), early))
+    assert early.metadata == {"task_timeout_sec": 3600, "task_timeout_source": "trial_record"}
+
 
 def test_trial_record_never_guesses_and_the_dataset_org_rule_still_holds(tmp_path, monkeypatch):
     """The record is exact or nothing: a pinned digest that is not cached gives no cap although another
@@ -252,9 +263,10 @@ def test_trial_record_never_guesses_and_the_dataset_org_rule_still_holds(tmp_pat
     assert agent._resolve_task_timeout_from_dataset(object()) is None
 
 
-def test_the_cap_is_read_whole_or_not_at_all(tmp_path, monkeypatch):
-    """A value this reader cannot parse whole is unknown (deadline-blind), never its numeric prefix, and a
-    trailing comment never hides a section header (which would hand the agent the verifier's cap)."""
+def test_the_cap_is_read_as_toml(tmp_path):
+    """``task.toml`` is read as TOML, as Harbor reads it: a valid number in any TOML spelling is the cap, a
+    comment or a ``#`` inside a string never moves a section boundary (which would hand the agent the
+    verifier's or an example's cap), and anything else is no cap at all (deadline-blind), never a guess."""
     def cap_of(toml_text: str):
         task = tmp_path / f"task{len(list(tmp_path.iterdir()))}"
         task.mkdir()
@@ -264,9 +276,14 @@ def test_the_cap_is_read_whole_or_not_at_all(tmp_path, monkeypatch):
 
     assert cap_of("[agent]\ntimeout_sec = 3600.0 # one hour\n") == 3600
     assert cap_of("[agent] # the agent phase\ntimeout_sec = 1800\n") == 1800
-    assert cap_of("[agent]\ntimeout_sec = 3_600\n") is None
-    assert cap_of("[agent]\ntimeout_sec = 3.6e3\n") is None
+    assert cap_of("[agent]\ntimeout_sec = 3_600\n") == 3600
+    assert cap_of("[agent]\ntimeout_sec = 3.6e3\n") == 3600
     assert cap_of("[agent]\n\n[verifier] # grading\ntimeout_sec = 600.0\n") is None
+    example = '[metadata]\ndescription = """\nExample:\n[agent] # sample\ntimeout_sec = 60\n"""\n\n[agent]\ntimeout_sec = 3600.0\n'
+    assert cap_of(example) == 3600
+    assert cap_of('[agent]\n\n[metadata."C#"]\ntimeout_sec = 600\n') is None
+    assert cap_of("[agent]\ntimeout_sec = true\n") is None
+    assert cap_of("[agent\ntimeout_sec = 10\n") is None  # not TOML
 
 
 def test_a_known_cap_never_hands_the_agent_the_no_deadline_sentinel(tmp_path):

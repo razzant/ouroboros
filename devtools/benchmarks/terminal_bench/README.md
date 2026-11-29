@@ -254,6 +254,8 @@ name — the run is deadline-blind instead. The trial's agent metadata records
 `task_timeout_sec`, `task_timeout_source` and the forwarded `forwarded_settings`
 (`OUROBOROS_EFFORT_TASK`, `OUROBOROS_EFFORT_MAX`, `OUROBOROS_REVIEW_MAX_CYCLES`; empty = the
 container's shipped default) before the agent phase, so a timed-out or failed trial keeps them.
+They are what the adapter forwarded: a Harbor `--agent-env` value for the same key overrides it
+inside the container (the run manifest lists such keys in `agent_env_keys`).
 The cap handed to the agent is the task's own `[agent].timeout_sec`: a job's
 `override_timeout_sec`, `max_timeout_sec` or agent timeout multiplier changes Harbor's kill but
 not that deadline (leaderboard-valid runs set none of them). See `METHODOLOGY.md` § "Dataset identity". Therefore
@@ -659,8 +661,9 @@ lightweight JSON decisions on the expensive measured model.
 `run_tb.py --all-model` pins the review pool (ONE packet review seat on the solve model,
 written as a catalog row of `OUROBOROS_SUBAGENTS`, with no effort pin, so it reviews at the
 top of the container's effort range: the declared `OUROBOROS_EFFORT_TASK`, or with none declared
-the forwarded `OUROBOROS_EFFORT_MAX`, else the shipped `high`; `--review-effort` pins one) and
-the Light lane to the solve model. This is
+the forwarded `OUROBOROS_EFFORT_MAX` (else the shipped `high`), widened to a forwarded
+`OUROBOROS_EFFORT_TASK` above it; `--review-effort` pins one) and the Light lane to the solve
+model. This is
 intentional and must stay:
 a TB run claims a SINGLE-MODEL measurement, so the result-review findings —
 which re-enter the measured agent's context before the answer is delivered —

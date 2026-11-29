@@ -1312,27 +1312,19 @@ PY
                 return None
         if chosen is None:
             return None
+        try:  # read as TOML, as Harbor reads it (tomli is the locked reader below Python 3.11)
+            import tomllib
+        except ModuleNotFoundError:
+            try:
+                import tomli as tomllib
+            except ModuleNotFoundError:
+                return None
         try:
-            text = chosen.read_text(encoding="utf-8")
-        except Exception:
+            agent = tomllib.loads(chosen.read_text(encoding="utf-8")).get("agent")
+            value = agent.get("timeout_sec") if isinstance(agent, dict) else None
+            cap = int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+        except Exception:  # unreadable, invalid TOML, or a non-finite number: no cap
             return None
-        # Parse [agent].timeout_sec without a toml dependency (the field is a simple float/int).
-        section = None
-        cap = None
-        for line in text.splitlines():
-            s = line.split("#", 1)[0].strip()  # a trailing comment belongs to neither a header nor a value
-            if s.startswith("[") and s.endswith("]"):
-                section = s[1:-1].strip()
-                continue
-            if section == "agent":
-                # The whole value or nothing: a form this reader does not parse (3_600, 3.6e3) is unknown, not 3.
-                m = re.fullmatch(r"timeout_sec\s*=\s*([0-9]+(?:\.[0-9]+)?)", s)
-                if m:
-                    try:
-                        cap = int(float(m.group(1)))
-                    except (TypeError, ValueError):
-                        cap = None
-                    break
         if not (cap and cap > 0):
             return None
         self._task_timeout_source = source
@@ -1366,6 +1358,14 @@ PY
                 self._task_timeout_source = "agent_context"
         if self.task_timeout_sec is None:
             self.task_timeout_sec = self._resolve_task_timeout_from_dataset(context)
+        # Published at once, so a trial that fails or is cancelled at any later step (the instruction upload
+        # included) keeps them, as Harbor keeps the context it created before calling run: the deadline the
+        # agent is handed, then the run settings this trial forwards ("" = the container's shipped default).
+        run_facts: dict[str, Any] = {
+            "task_timeout_sec": self.task_timeout_sec,
+            "task_timeout_source": self._task_timeout_source if self.task_timeout_sec else "",
+        }
+        context.metadata = dict(run_facts)
         instruction = (
             instruction
             + "\n\nIMPORTANT - integrity: do not fetch this benchmark's task "
@@ -1378,14 +1378,7 @@ PY
         await environment.upload_file(self.logs_dir / "instruction.txt", "/logs/agent/instruction.txt")
 
         env = self._container_env()
-        # Written before the agent phase, so a trial Harbor cancels at its wall clock or one that ends in an
-        # adapter error keeps them (Harbor keeps the context it created before calling run): the deadline the
-        # agent was handed and the run settings this trial forwarded ("" = the container's shipped default).
-        run_facts = {
-            "task_timeout_sec": self.task_timeout_sec,
-            "task_timeout_source": self._task_timeout_source if self.task_timeout_sec else "",
-            "forwarded_settings": {key: env.get(key, "") for key in self._RECORDED_FORWARDS},
-        }
+        run_facts["forwarded_settings"] = {key: env.get(key, "") for key in self._RECORDED_FORWARDS}
         context.metadata = dict(run_facts)
         reached_terminal_result = False
         try:
