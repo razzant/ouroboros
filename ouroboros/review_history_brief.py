@@ -99,8 +99,9 @@ _HISTORY_WORDS = {
 def history_choice(history: Any, *, drive_root: Any, repo_root: Any, task_id: str = "", reader: Any = None) -> dict:
     """The two renderings a seat's fit chooses between (A2_REWORK 12, Fable D5: no blanket cap): ``whole``, every
     round whole, and ``short``, other checkouts' rounds shortened (``_rounds_in_brief``); ``shortened(reason)`` is
-    the short one with the words that say why (``shortened_unfit``: measured against the seat's own window;
-    ``shortened_unknown``: no evidenced window, the conservative reading). Equal renderings leave nothing to choose."""
+    the short one with the words that say why (``shortened_unfit``: measured against the seat's own input limit;
+    ``shortened_packet``: the smallest among a packet's seats; ``shortened_unknown``: no number for its window, the
+    conservative reading). Equal renderings leave nothing to choose."""
     whole = render_review_history(history, drive_root=drive_root, repo_root=None, task_id=task_id, reader=reader)
     short = render_review_history(history, drive_root=drive_root, repo_root=repo_root, task_id=task_id, reader=reader)
     return {"whole": whole, "short": short, "choice": whole != short}
@@ -113,14 +114,6 @@ def packet_reader(_source: Any) -> str:
 
 def shortened(choice: dict, reason: str) -> str:
     return choice["short"] + _HISTORY_WORDS[reason]
-
-
-def window_evidenced(window: Any) -> bool:
-    """A reviewer window the fit may trust (``scope_window_provenance``): confirmed or asserted, never a sizing
-    fallback or a stale record."""
-    from ouroboros.tools.scope_window import WINDOW_ASSERTED, WINDOW_CONFIRMED, scope_window_provenance
-
-    return scope_window_provenance(window) in (WINDOW_CONFIRMED, WINDOW_ASSERTED)
 
 
 def _said_in(entry: Any, findings: list) -> bool:
