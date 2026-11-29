@@ -757,37 +757,52 @@ export function createChatDecision({
         // A record longer than the box scrolls in it (the shared edge fade, a keyboard stop while it scrolls): read to its
         // end by the reader's own move even where the card never leaves the read band (a short feed, the last message).
         const unbind = bindScrollFade(slot, { region: tr('quiz.recorded_answer_region', 'Your recorded answer') });
-        let closing = null;
-        const cancel = rest.whenResting(() => {
+        // The box as it holds the record now (`block`: the leaving run's extent until a closing changes it) and its motion.
+        const held = { slot, extent, end: parseFloat(style?.(last).marginBlockEnd) || 0, block: extent, motion: null };
+        const task = () => {
             if (slots.get(slot) === undefined) return true;
             const side = slot.isConnected && rest.unseen(slot, extent);
             if (side) onDomWrite(() => { openSlot(slot); return true; }, { keep: side === 'above' ? after(slot) : null });
-            else if (rest.unseen(slot, 0) || !(closing = closeSlot(slot, extent, feed))) return false;
+            else if (rest.unseen(slot, 0) || !closeSlot(held, feed, settle)) return false;
             return true;
-        });
-        slots.set(slot, () => { cancel(); unbind(); closing?.(); });
+        };
+        // Its motion over, a box whose record still runs as it closed to opens, moving nothing. A record that changed
+        // meanwhile (a later read, a new width) is followed at the feed's next rest, never past the held extent; one
+        // longer than that keeps the held box, scrolling in it, until the box can open unseen.
+        const settle = (run) => {
+            if (!slots.has(slot)) return;
+            if (run <= extent + 0.5 && Math.abs(recordRun(slot, feed) - run) <= 0.5) onDomWrite(() => { openSlot(slot); return true; });
+            else rest.whenResting(() => { if (slots.has(slot) && !closeSlot(held, feed, settle)) rest.whenResting(task); return true; });
+        };
+        const cancel = rest.whenResting(task);
+        slots.set(slot, () => { cancel(); unbind(); held.motion?.cancel(); });
         return slot;
     }
-    // A shown slot closes to what of it the record fills: the record's own run (all of it, however far the reader has
-    // scrolled it in its box), or with nothing of it drawn nothing, the owner's gap beside it too, so that opening it then
-    // moves no line. Its motion is the stylesheet's (none under reduced motion, when the one write lands it at once); the
-    // slot opens when that motion ends (motion.afterMotion). A record longer than the box closes nothing (null).
-    function closeSlot(slot, extent, feed) {
-        const view = slot.ownerDocument?.defaultView || null, px = (node, side) => parseFloat(view?.getComputedStyle(node)[side]) || 0;
-        const drawn = [...slot.children].filter((part) => part.getClientRects?.().length), last = drawn[drawn.length - 1];
-        const run = last ? (last.getBoundingClientRect().bottom - slot.getBoundingClientRect().top) / feedScale(feed)
-            + (slot.scrollTop || 0) + px(last, 'marginBottom') : -px(slot.parentElement, 'rowGap');
-        if (run > extent + 0.5) return null;
-        const end = px(slot, 'marginBottom') + Math.min(0, run);
+    // A shown slot fits what of it the record fills, never past the box it held: it closes to the record's own run, or
+    // with nothing of it drawn to nothing, the owner's gap beside it too, so that opening it then moves no line; a record
+    // grown past the box takes the held box back. Its motion is the stylesheet's (none under reduced motion, when the one
+    // write lands it at once), and `settle` hears its end (motion.afterMotion). A longer record in the held box: false.
+    function closeSlot(held, feed, settle) {
+        const { slot, extent } = held, run = recordRun(slot, feed), block = Math.min(Math.max(0, run), extent);
+        if (run > extent + 0.5 && block === held.block) return false;
         onDomWrite(() => {
             slot.dataset.motion = 'shut';
-            slot.style.setProperty('--settle-slot-block', `${Math.max(0, run)}px`);
-            slot.style.setProperty('--settle-slot-end', `${end}px`);
+            slot.style.setProperty('--settle-slot-block', `${block}px`);
+            slot.style.setProperty('--settle-slot-end', `${held.end + Math.min(0, run)}px`);
             return true;
         });
-        const motion = afterMotion(slot, { property: 'height', win: view });
-        motion.done.then(() => { if (slots.has(slot)) onDomWrite(() => { openSlot(slot); return true; }); });
-        return motion.cancel;
+        held.block = block;
+        held.motion = afterMotion(slot, { property: 'height', win: slot.ownerDocument?.defaultView || null });
+        held.motion.done.then(() => { held.motion = null; settle(run); });
+        return true;
+    }
+    // The record's own run in its slot: from the slot's top to its last drawn part's margin edge, all of it however far
+    // the reader has scrolled it in the box; with nothing of it drawn, minus the owner's gap a 0px item still keeps.
+    function recordRun(slot, feed) {
+        const view = slot.ownerDocument?.defaultView || null, px = (node, side) => parseFloat(view?.getComputedStyle(node)[side]) || 0;
+        const drawn = [...slot.children].filter((part) => part.getClientRects?.().length), last = drawn[drawn.length - 1];
+        return last ? (last.getBoundingClientRect().bottom - slot.getBoundingClientRect().top) / feedScale(feed)
+            + (slot.scrollTop || 0) + px(last, 'marginBottom') : -px(slot.parentElement, 'rowGap');
     }
     // The card's slot, if one holds, takes the record's parts in their order.
     function gatherRecord(card) {
