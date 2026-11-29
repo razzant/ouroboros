@@ -31,6 +31,8 @@
 .model-role-head { margin-bottom: var(--space-1); }
 .model-role-notes { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: var(--space-2); }
 .model-role-notes > .model-role-details { flex-basis: 100%; }
+/* Read again beside an unread catalogue: on its own line under a long note it keeps a step of air above. */
+.model-role-notes > [data-model-role-retry] { margin-block-start: var(--space-1); }
 .model-role-copy,
 .model-role-meta,
 .model-role-details {

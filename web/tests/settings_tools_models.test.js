@@ -17,6 +17,7 @@ import { localModelStatusWords } from '../modules/settings_local_model.js';
 import { settingsPageFor } from '../modules/settings_pages.js';
 import { HAND_WRITTEN, ROWS, rowById, rowsOf } from '../modules/settings_rows.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
+import { toneOf } from './helpers/button_html.js';
 
 const { contract } = JSON.parse(readFileSync(new URL('./fixtures/onboarding_bootstrap.json', import.meta.url), 'utf8'));
 const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => structuredClone(data) });
@@ -143,6 +144,15 @@ test('the MCP servers list: the client switch is a plain row, each server is a h
     await page.press(inside(slack, '[data-entry-open]'));
     await page.press(page.container.querySelector('[data-tools-add]'));
     assert.deepEqual(page.opened, ['tools/slack', 'tools/new']);
+});
+
+test('an MCP entry that cannot be read keeps its Remove, in the danger tone every Remove of a saved thing wears', async (t) => {
+    const page = await open(t, 'tools', { values: { MCP_SERVERS: [...SERVERS, 'not a server'] } });
+    const invalid = page.container.querySelector('[data-mcp-invalid="2"]');
+    assert.match(invalid.textContent, /Entry 3 cannot be read/);
+    assert.equal(toneOf(inside(invalid, '[data-mcp-invalid-remove]')), 'btn-danger');
+    assert.deepEqual(page.container.querySelectorAll('[data-entry-id]').map((node) => node.dataset.entryId), ['slack', 'files'],
+        'the readable servers keep their heads');
 });
 
 test('a server\'s switch writes one entry from a fresh read with its token, and a stale list is refused and shown again', async (t) => {
@@ -1152,6 +1162,62 @@ test('the fallbacks\' order and removal are written on the list: the order throu
     assert.match(page.asked[0].title, /Remove fallback 3, gpt-b\?/);
     assert.equal(page.server.values.OUROBOROS_MODEL_FALLBACKS, 'moonshotai/kimi, anthropic::claude-a');
     assert.match(page.container.querySelector('[data-entry-result]').textContent, /^Removed/);
+});
+
+test('a lone fallback keeps its chevron and Remove; the order arrows come with a second and go with it', async (t) => {
+    const page = await open(t, 'models', { values: { OUROBOROS_MODEL_FALLBACKS: 'anthropic::claude-a, moonshotai/kimi' } });
+    const moves = (id) => head(page.container, id).querySelectorAll('[data-fallback-move]');
+    const remove = (id) => inside(head(page.container, id), '[data-fallback-remove]');
+    assert.deepEqual([moves('fallback/1').length, moves('fallback/2').length], [2, 2], 'two fallbacks have an order to change');
+    assert.deepEqual([moves('fallback/1')[0].disabled, moves('fallback/2')[1].disabled], [true, true], 'the ends of the order stay put');
+    // Remove is the danger tone the other lists' Remove wears (DESIGN principle 4: red for danger).
+    assert.equal(toneOf(remove('fallback/1')), 'btn-danger');
+    // 2 → 1: the one left has nothing to move past; its head keeps the chevron that opens its page, and Remove.
+    await page.press(remove('fallback/2'));
+    assert.equal(page.server.values.OUROBOROS_MODEL_FALLBACKS, 'anthropic::claude-a');
+    assert.equal(moves('fallback/1').length, 0);
+    assert.ok(inside(head(page.container, 'fallback/1'), '.settings-row-chevron'), 'its door stays');
+    assert.equal(toneOf(remove('fallback/1')), 'btn-danger');
+    // A second saved elsewhere (its own page, another device): the arrows return.
+    page.server.values.OUROBOROS_MODEL_FALLBACKS = 'anthropic::claude-a, openai::gpt-b';
+    page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models' } });
+    await settle();
+    assert.deepEqual([moves('fallback/1').length, moves('fallback/2').length], [2, 2]);
+    // 1 → 0: the add action takes the caret.
+    page.server.values.OUROBOROS_MODEL_FALLBACKS = 'anthropic::claude-a';
+    page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models' } });
+    await settle();
+    await page.press(remove('fallback/1'));
+    assert.equal(page.server.values.OUROBOROS_MODEL_FALLBACKS, '');
+    assert.equal(page.document.activeElement, page.container.querySelector('[data-fallback-add]'));
+});
+
+test('how images reach a model stands right under Vision model, one row each with its own writer, found by its old names', async (t) => {
+    const page = await open(t, 'models');
+    const vision = page.container.querySelector('[data-setting-row="models:vision"]');
+    const images = page.container.querySelectorAll('[data-setting-row="OUROBOROS_IMAGE_INPUT_MODE"]');
+    assert.equal(images.length, 1, 'drawn once');
+    assert.equal(vision.nextElementSibling, images[0], 'directly under the vision model');
+    assert.notEqual(page.container.querySelector('[data-setting-row="models:light"]').nextElementSibling, images[0]);
+    assert.equal(inside(vision, '.ui-row-title').textContent, 'Vision model');
+    assert.equal(inside(images[0], '.ui-row-title').textContent, 'Images for models');
+    // The mode keeps its four choices and its explanation; its select writes its key alone, the door writes nothing.
+    const select = inside(images[0], 'select');
+    assert.deepEqual(select.querySelectorAll('option').map((option) => option.getAttribute('value')), ['auto', 'caption', 'inline', 'off']);
+    assert.ok(inside(images[0], '.settings-row-more'), 'its More stays');
+    select.value = 'caption';
+    await page.change(select);
+    assert.deepEqual(routed(page.server), { checker: [], generic: ['OUROBOROS_IMAGE_INPUT_MODE'] });
+    await page.press(vision);
+    assert.deepEqual(page.opened, ['models/role/vision']);
+    assert.deepEqual(routed(page.server), { checker: [], generic: ['OUROBOROS_IMAGE_INPUT_MODE'] }, 'the door opens, it writes nothing');
+    // The words the owner knew still find both rows.
+    const { searchEntries, searchSettings } = await import('../modules/settings_home.js');
+    const entries = searchEntries({ forms: [] });
+    for (const [words, id] of [['Images for models without vision', 'OUROBOROS_IMAGE_INPUT_MODE'],
+        ['When a model cannot read images', 'OUROBOROS_IMAGE_INPUT_MODE'], ['Vision', 'models:vision']]) {
+        assert.ok(searchSettings(words, entries).some((hit) => hit.id === id), `${id} by "${words}"`);
+    }
 });
 
 test('a route is said in the owner\'s words', () => {

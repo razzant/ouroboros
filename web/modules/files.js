@@ -51,7 +51,7 @@ export function filesPageTemplate() {
                         <button class="btn btn-default" id="files-download" hidden>Download</button>
                         <button class="btn btn-default" id="files-open-external" hidden>Open externally</button>
                         <button class="btn btn-ghost" id="files-discard" hidden>Discard</button>
-                        <button class="btn btn-primary" id="files-save" hidden disabled>Save</button>
+                        <button class="btn btn-save" id="files-save" hidden disabled>Save</button>
                     </div>
                 </div>
                 <div id="files-preview-status" class="ui-status files-preview-status" role="status" aria-live="polite" hidden></div>
