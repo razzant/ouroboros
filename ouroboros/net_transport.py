@@ -371,7 +371,8 @@ def openai_client_class(target: Dict[str, Any], *, async_client: bool = False):
     OpenAI-compatible endpoint saved without a key, "Leave empty for no auth"); a key on
     the target always wins, and every other target gets the SDK class unchanged. openai 2.x
     refuses a blank key twice before any HTTP: construction raises "Missing credentials"
-    and each request "Could not resolve authentication method". The keyless form waives
+    and each request "Could not resolve authentication method". A route that needs its key
+    and has none refuses here instead, typed (``credential_refusal.require_key``). The keyless form waives
     the construction check and sends the SDK's own explicit ``Authorization`` omission
     with every request, so no credential from any source (a key, the SDK's environment,
     default headers) reaches the endpoint, and no placeholder key exists anywhere. A private compatible
@@ -380,8 +381,11 @@ def openai_client_class(target: Dict[str, Any], *, async_client: bool = False):
     """
     import openai
 
+    from ouroboros.credential_refusal import require_key
+
+    require_key(target)
     client = openai.AsyncOpenAI if async_client else openai.OpenAI
-    if target.get("keyless") and not str(target.get("api_key") or ""):
+    if target.get("keyless") and not str(target.get("api_key") or "").strip():
         keyless = _keyless_client_classes.get(client)
         if keyless is None:
             keyless = _keyless_client_classes[client] = _keyless_client_class(client, async_client)

@@ -171,11 +171,11 @@ class ProviderPolicyRefusal(RuntimeError):
 
 
 class ConnectionUnavailable(ProviderPolicyRefusal):
-    """The route names an API connection that cannot serve it: ``missing`` (no such
-    row, or it lacks its credential/endpoint), ``disabled``, ``kind_mismatch`` (the
-    name belongs to another kind), ``invalid`` (a malformed spelling) or
-    ``invalid_api_surface`` (an OpenAI API choice outside its closed set). Raised while
-    the target is resolved, so nothing is dispatched ($0); never re-sent on another
+    """The route names an API connection that cannot serve it: ``missing`` (no such row,
+    or one without its endpoint; one without its key: ``credential_refusal.CredentialMissing``),
+    ``disabled``, ``kind_mismatch`` (the name belongs to another kind), ``invalid`` (a malformed
+    spelling) or ``invalid_api_surface`` (an OpenAI API choice outside its closed set). Raised
+    while the target is resolved, so nothing is dispatched ($0); never re-sent on another
     connection's key (``provider_connections.connection_values``)."""
 
     def __init__(self, connection: str, reason: str) -> None:
