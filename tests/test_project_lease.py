@@ -513,6 +513,34 @@ def test_marker_follows_a_rename_on_the_next_tick(tmp_path):
     assert marker["name"] == "After"
 
 
+def test_marker_upkeep_reads_every_store_with_the_registry_writer_free(tmp_path, monkeypatch):
+    """The pass reads the stores outside the writer lock, so a room edit is never held behind them."""
+    import threading
+
+    from ouroboros import project_registry_recovery as recovery, projects_registry as registry
+
+    registry.create_project(tmp_path, _GHOST_ID, name="Room")
+    _store(tmp_path, _GHOST_ID)
+    registry.reconcile_projects(tmp_path)  # stamps the marker: nothing is due on the next tick
+    real_read, writer_free = registry._read_store_marker, []
+
+    def read_while_probing(store_dir):
+        def probe():
+            try:
+                with recovery.writer_lock(registry._registry_path(tmp_path), timeout=0):
+                    writer_free.append(True)
+            except TimeoutError:
+                writer_free.append(False)
+        prober = threading.Thread(target=probe)
+        prober.start()
+        prober.join(10)
+        return real_read(store_dir)
+
+    monkeypatch.setattr(registry, "_read_store_marker", read_while_probing)
+    assert registry.reconcile_projects(tmp_path) == 0
+    assert writer_free == [True]
+
+
 def test_deleted_room_stays_dead_even_after_registry_file_loss(tmp_path):
     """The exact registry includes its tombstone, and the owner's memory survives deletion."""
     from ouroboros.projects_registry import (

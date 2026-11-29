@@ -21,6 +21,10 @@ from ouroboros.project_admission import ProjectAdmissionError, project_admission
 
 log = logging.getLogger(__name__)
 
+# An owner's room edit waits for the registry writer longer than background writers do (4 s): it waits off the
+# event loop, holding up no other request, and so outlasts a long writer hold on a large, busy install.
+OWNER_EDIT_LOCK_WAIT_SEC = 30.0
+
 
 def _task_from_live_queue(drive_root: object, task_id: str) -> dict:
     """The read-back task record of a live or pending attempt."""
@@ -286,7 +290,7 @@ async def api_projects_create(request: Request) -> JSONResponse:
                 status_code=409,
             )
 
-        _existing = get_project(drive_root, sanitize_project_id(raw_id), strict=True)
+        _existing = await run_in_threadpool(get_project, drive_root, sanitize_project_id(raw_id), strict=True)
         if _existing and (attach_path or git_url or with_workspace or no_folder):
             return _project_exists()
 
@@ -327,7 +331,8 @@ async def api_projects_create(request: Request) -> JSONResponse:
                 return JSONResponse({"error": detail, "error_code": code}, status_code=status)
             working_dir, provenance, clone_url = cloned, "cloned", git_url
 
-        entry = create_project(
+        entry = await run_sync_to_completion(
+            create_project,
             drive_root,
             sanitize_project_id(raw_id),
             name=name,
@@ -337,12 +342,13 @@ async def api_projects_create(request: Request) -> JSONResponse:
         if no_folder and not entry.get("created"):
             return _project_exists()  # registered since the check above (a promoted source=): never re-chosen here
         if with_workspace:
-            workspace = ensure_project_workspace(drive_root, entry["id"], repo_dir)
+            workspace = await run_sync_to_completion(ensure_project_workspace, drive_root, entry["id"], repo_dir)
             if workspace:
                 working_dir, provenance = workspace, "genesis"
         if working_dir and not str(entry.get("working_dir") or "").strip():
             # create_project was idempotent for an existing row — bind the folder now.
-            update_project(drive_root, entry["id"], working_dir=working_dir)
+            await run_sync_to_completion(update_project, drive_root, entry["id"], working_dir=working_dir,
+                                         lock_wait_sec=OWNER_EDIT_LOCK_WAIT_SEC)
         if not entry["created"] and provenance == "none":
             # Source-less repeat create of an EXISTING project is a pure idempotent
             # lookup: provenance/clone_url/trusted_at are ADDITIVE HISTORICAL FACTS
@@ -352,8 +358,9 @@ async def api_projects_create(request: Request) -> JSONResponse:
             return JSONResponse({"project": entry})
         trusted_at = utc_now_iso() if provenance in ("attached", "cloned") else str(entry.get("trusted_at") or "")
         try:  # No folder binds the row this request registered: a folder attached since refuses it, never cleared
-            stamped = update_project(
-                drive_root, entry["id"], provenance=provenance, clone_url=clone_url, trusted_at=trusted_at,
+            stamped = await run_sync_to_completion(
+                update_project, drive_root, entry["id"], provenance=provenance, clone_url=clone_url,
+                trusted_at=trusted_at, lock_wait_sec=OWNER_EDIT_LOCK_WAIT_SEC,
                 **({"no_folder": {"at": utc_now_iso(), "by": "owner"},
                     "admission_basis": project_admission_basis(entry["id"], entry)} if no_folder else {}),
             )
@@ -394,7 +401,7 @@ async def api_project_update(request: Request) -> JSONResponse:
         if not isinstance(body, dict):
             return JSONResponse({"error": "body must be a JSON object"}, status_code=400)
         drive_root = request_drive_root(request)
-        if get_project(drive_root, project_id, strict=True) is None:
+        if await run_in_threadpool(get_project, drive_root, project_id, strict=True) is None:
             return JSONResponse({"error": f"unknown project: {project_id}"}, status_code=404)
         updates = {}
         if "name" in body:
@@ -413,7 +420,8 @@ async def api_project_update(request: Request) -> JSONResponse:
             updates["closed"] = {"at": utc_now_iso(), "by": "owner", "note": "Closed by owner."} if body["closed"] else None
         if not updates:
             return JSONResponse({"error": "name, pinned or closed is required"}, status_code=400)
-        entry = update_project(drive_root, project_id, **updates)
+        entry = await run_sync_to_completion(
+            update_project, drive_root, project_id, lock_wait_sec=OWNER_EDIT_LOCK_WAIT_SEC, **updates)
         if entry is None:
             return JSONResponse({"error": "project is no longer active"}, status_code=409)
         _broadcast_projects_changed(str((entry or {}).get("id") or project_id), (entry or {}).get("chat_id"))
@@ -439,14 +447,14 @@ async def api_project_delete(request: Request) -> JSONResponse:
 
         project_id = str(request.path_params.get("project_id") or "").strip()
         drive_root = request_drive_root(request)
-        entry = get_reserved_project(drive_root, project_id, strict=True)
+        entry = await run_in_threadpool(get_reserved_project, drive_root, project_id, strict=True)
         if entry is None:
             return JSONResponse({"error": f"unknown project: {project_id}"}, status_code=404)
         # All queue/binding comparisons use the canonical registry id.  The
         # lookup accepts a case-variant for compatibility, but cancellation must
         # not compare that raw route token against canonical task.project_id.
         project_id = str(entry.get("id") or project_id)
-        fenced = begin_project_deletion(drive_root, project_id)
+        fenced = await run_sync_to_completion(begin_project_deletion, drive_root, project_id)
         if fenced is None:
             return JSONResponse({"error": f"unknown project: {project_id}"}, status_code=404)
         chat_id = fenced.get("chat_id")
