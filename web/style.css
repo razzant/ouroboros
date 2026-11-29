@@ -6492,6 +6492,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 .log-line > .log-failure { margin-inline-end: var(--space-2); }
 .log-title[hidden] ~ .log-line { grid-area: 1 / 2; }  /* a head without a name: its line stands in the name's place */
 .log-fold[open] > .log-head > .log-line { display: block; overflow: visible; }
+.log-fold[open] > .log-head .log-task { white-space: normal; overflow-wrap: anywhere; }  /* open, a task's name reads whole */
 
 /* The fold's sections: facts and notes in the meta ink, then the raw record. */
 :is(.log-facts, .log-note) {
