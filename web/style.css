@@ -597,7 +597,7 @@ html[data-layout="docked"] #primary-sidebar {
     --panel-w: var(--drag-width, var(--project-panel-width));
 }
 :root[data-window-chrome="integrated"][data-layout="docked"]:not([data-pointer="coarse"])[dir="rtl"] .project-panel-bar {
-    padding-left: max(var(--room-gutter), calc(var(--window-chrome-clearance)
+    padding-left: max(var(--room-gutter, var(--space-4)), calc(var(--window-chrome-clearance)
         - max(0px, var(--app-width) - var(--sidebar-effective-width) - var(--panel-w))));
 }
 
@@ -5021,7 +5021,7 @@ html[data-layout="stack"] .app-page-header {
 }
 /* A room's bar takes the room's inset in either layout (above, "A wide room reads in one column"); Telegram's shared
    row and the macOS lights keep their own clearance, their rules winning. */
-html[data-layout] :is(.chat-page-header, .project-panel-bar) { padding-inline: var(--room-gutter); }
+html[data-layout] :is(.chat-page-header, .project-panel-bar) { padding-inline: var(--room-gutter, var(--page-header-padding-x)); }
 /* A page's row, and the drawer's rail (its ×) and head, stand at the bands' one inset, as on a desk (DESIGN "Page
    header"): 18px below a browser's top, or just under the system's band where the screen has one. A room keeps its
    own top, Telegram its row, a macOS window the traffic lights' line. */
@@ -5046,7 +5046,7 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
     flex-direction: column;
     gap: 4px;
     --composer-air: 24px;  /* above the capsule row: the room's bottom edge clears at its end */
-    padding: var(--composer-air) var(--room-gutter) max(16px, var(--inset-bottom));
+    padding: var(--composer-air) var(--room-gutter, var(--space-4)) max(16px, var(--inset-bottom));
     align-items: stretch;
     position: absolute;
     bottom: 0;
@@ -10225,7 +10225,7 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
     justify-content: flex-end;
     align-items: center;
     flex: 0 0 auto;
-    padding: 8px var(--room-gutter) 0;
+    padding: 8px var(--room-gutter, var(--space-4)) 0;
 }
 
 .project-panel .chat-panel-statusbar {
