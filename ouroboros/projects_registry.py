@@ -35,9 +35,6 @@ from ouroboros.utils import atomic_write_json, json_snapshot, read_json_dict, ut
 log = logging.getLogger(__name__)
 
 _BINDINGS_NAME = "project_task_bindings.json"
-# Additive schema: unstamped rows are version 0; reconstructed rows may lack
-# optional provenance fields, whose defaults must remain compatible.
-_REGISTRY_SCHEMA_VERSION = 2
 # Bindings optionally retain source_text, source_projectable, measured source_attachments, source_channel,
 # source_text_placeholder and a card answer's typed source_input. origin_absent records an explicitly absent opening.
 _BINDINGS_SCHEMA_VERSION = 1
@@ -1267,7 +1264,7 @@ def _store_marker_due(store: pathlib.Path, row: dict, *, repair: bool = False) -
     tombstoned = row["lifecycle"] == PROJECT_TOMBSTONED
     echo = {key: row.get(key) for key in ("id", "name", "origin", "created_at", "cognition")}
     try:
-        due = marker.exists() if tombstoned else (
+        due = (marker.is_symlink() or marker.exists()) if tombstoned else (
             row["lifecycle"] == PROJECT_ACTIVE and row.get("origin") != "reconcile" and store.is_dir()
             and _read_store_marker(store) != echo)
         if due and repair and tombstoned:
@@ -1392,7 +1389,9 @@ def reconcile_projects(drive_root: Any) -> int:
                     return added
             # Every room's store is read outside the lock: an owner's edit never waits behind this look.
             due = {row["id"] for row in rows if _store_marker_due(stores / row["id"], row)}
-            legacy = complete and next(unregistered_project_stores(drive_root, rows), None) is not None
+            taken = {row["chat_id"] for row in rows}  # a shelf whose chat is reserved never registers: no second hold
+            legacy = complete and any(project_chat_id(pid) not in taken
+                                      for pid, *_ in unregistered_project_stores(drive_root, rows))
     except Exception:
         log.warning("Project registry reconcile failed", exc_info=True)
     return 0

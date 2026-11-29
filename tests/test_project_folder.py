@@ -729,14 +729,18 @@ def test_a_folder_the_filesystem_will_not_let_one_look_at_reads_as_unusable_and_
         assert folder.is_symlink() and pathlib.Path(os.readlink(folder)) == folder
 
 
-@pytest.mark.parametrize("moment", ["before_registration", "before_choice"])
+@pytest.mark.parametrize(("source", "moment"), [
+    ("no_folder", "before_registration"), ("no_folder", "before_choice"),
+    ("with_workspace", "before_registration"),  # the route waits off the loop now, so another create can land first
+])
 def test_a_no_folder_create_never_clears_a_folder_a_promoted_source_attached_meanwhile(
-        client, data, tmp_path, monkeypatch, moment):
+        client, data, tmp_path, monkeypatch, source, moment):
     """Astra 15.11.2026: the supported promote ``source=`` path registers and attaches the same id after the route's
     absent-row check (``before_registration``: the route's registration then finds the row), or between the route's
     own registration and its folder choice (``before_choice``). Either way the route answers 409 and writes nothing
-    more: the attached folder, its provenance and its generation stand, no No folder is recorded. Without such
-    interleaving a No-folder create records its choice and a source-less create stays a lookup."""
+    more: the attached folder, its provenance and its generation stand, no No folder is recorded and no workspace
+    relabels it ``genesis``. Without such interleaving a No-folder create records its choice and a source-less
+    create stays a lookup."""
     from ouroboros import projects_registry
     from ouroboros.project_facts import project_id_from_display_name
     from ouroboros.projects_registry import get_project
@@ -765,7 +769,7 @@ def test_a_no_folder_create_never_clears_a_folder_a_promoted_source_attached_mea
 
     monkeypatch.setattr(projects_registry, "create_project", create)
     monkeypatch.setattr(projects_registry, "update_project", update)
-    refused = client.post("/api/projects", json={"name": "Research", "no_folder": True})
+    refused = client.post("/api/projects", json={"name": "Research", source: True})
     assert not armed[0], "the promoted source ran inside the route"
     assert refused.status_code == 409, refused.text
     row = get_project(data, pid)
