@@ -36,9 +36,9 @@ from typing import Any, Callable, Mapping, Sequence
 from ouroboros.review_resident_rows import (BODY_KIND, REVIEW_CONTEXT_INDEX_KEY, _DECISION_KINDS, _FAMILY_KINDS,
                                             _binding, _bytes, _display_view, _foreign_group, _immutable_ref,
                                             _note_bindings, _resident_view, _review_index_identity, _row_facts,
-                                            _sha, _union, _whole_checkout, change_parts, content_identity,
-                                            obsolete_review_index_positions, part_standing, shown_by,
-                                            standing_checkout_rows)
+                                            _sha, _union, _whole_checkout, body_binding, change_parts,
+                                            content_identity, obsolete_review_index_positions, part_standing,
+                                            repeated_bodies, shown_by, standing_checkout_rows)
 from ouroboros.store import StoreError
 
 _DEFAULT_SELECTION = object()
@@ -47,19 +47,6 @@ VIEW_KIND = "review_history_view"
 REVIEW_HISTORY_MESSAGE_KEY = "_review_history_source"
 SELECTED_VIEW_FIELD = "selected_review_history_view"
 _VIEW_VERSION = 1
-
-
-def body_binding(source: Mapping[str, Any], field: str, value: Any) -> dict | None:
-    """Bind a logical field to its immutable wave/supplement AND its exact value.
-
-    ``source`` is C's {source_ref, field, read, file} address or a bare source ref.
-    The returned object can ride the existing unit/capsule ``source_refs`` list.
-    Unbound legacy inline material remains full; a cycle id is never a source.
-    """
-    ref = _immutable_ref(source.get("source_ref", source)) if isinstance(source, Mapping) else None
-    if ref is None or not isinstance(field, str) or not field:
-        return None
-    return {"kind": BODY_KIND, "source_ref": ref, "field": field, "content_sha256": _sha(value)}
 
 
 def _at(value: Any, path: Sequence[Any]) -> Any:
@@ -1097,9 +1084,9 @@ def review_context_updates(ctx: Any, *, families: Mapping[str, str] | None = Non
                 updates.append(row)
                 held = set((_row_facts(earlier) or {}).get("decisions", ())) if earlier is not None else set(
                     exposed["decisions"])  # an old row's showing is a showing: a cut there stays cut (Astra RA3)
-                fresh |= set() if materialize else {(_decision_ref(r.get("source")) or {}).get("sha256") for r in view[
-                    "mandatory"].get("decision_rows") or [] if isinstance(r, Mapping) and r.get("decision_ref") not in
-                    held and identity[1] == "record:" + str(r.get("review_record_id"))}
+                fresh |= set() if materialize else {(str(r.get("review_record_id")), (_decision_ref(r.get("source")) or {}).get(
+                    "sha256")) for r in view["mandatory"].get("decision_rows") or [] if isinstance(r, Mapping) and r.get(
+                    "decision_ref") not in held and identity[1] == "record:" + str(r.get("review_record_id"))}
                 news = identity == ("commit", "accounts") or earlier is None and identity[1].removeprefix(
                     "record:") not in exposed["records"]  # a record shown the first time
                 sent.add(identity[1].removeprefix("record:") if news and not materialize else None)
@@ -1109,9 +1096,10 @@ def review_context_updates(ctx: Any, *, families: Mapping[str, str] | None = Non
             owner = (waves[at].get("review_record_id") or "accounts") if isinstance(at, int) and at < len(waves) \
                 and isinstance(waves[at], Mapping) else "accounts"
             if ident not in known and (rows[0][REVIEW_CONTEXT_INDEX_KEY]["family"] == "plan" or owner in sent
-                                       or body["binding"]["source_ref"].get("sha256") in fresh):
-                updates.append(_body_message(body, task))
+                                       or (owner, body["binding"]["source_ref"].get("sha256")) in fresh):
+                updates.append(_body_message(body, task))  # a fresh decision brings its own record's body only
                 known.add(ident)
+        updates += [_body_message(body, task) for body in repeated_bodies(waves, view["bodies"], sent, known)]
     return updates
 
 

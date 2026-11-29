@@ -1584,6 +1584,42 @@ def test_a_body_a_cut_removed_comes_back_with_its_own_records_news_and_never_wit
 
 
 
+def test_a_new_author_or_reviewer_repeating_a_cut_letter_gets_its_own_attributed_body(tmp_path, monkeypatch):
+    """Astra RA4D (G6), both directions: after a cut took the bodies, a new record whose seat repeats an earlier
+    critic's letter byte for byte, and whose author quotes it as the rebuttal, is shown each under its own binding
+    (the reading coalesced the equal bytes onto the cut letter): never the cut critic's body under the cut binding.
+    While the earlier body is resident the shared words are in view and nothing is sent twice."""
+    history = commit_history()
+    state = {"history": history}
+    ctx, messages, update = _dispute_updates(tmp_path, monkeypatch, state)
+    update()  # the parts of rec-1..3; no body resident: a cut took them
+    first = history["rounds"][0]["reviewers"][0]["response"]["source"]
+
+    def own(name, role):  # this record's own retained address of the same bytes
+        return {**first, "role": role, "ref": {**ref(name, {"own": name}), "sha256": first["ref"]["sha256"],
+                                               "size": first["ref"]["size"]}}
+    reply, rebuttal = own("review-ledger-rec-4-seat0-response", "response"), own("review-ledger-rec-4-rebuttal", "rebuttal")
+    new = deepcopy(history["rounds"][2])
+    new.update(review_record_id="rec-4", commit_message="fix 4", author_rebuttal={"source": rebuttal, "same_content_as": first})
+    new["reviewers"][0]["response"] = {"source": reply, "same_content_as": first}
+    rows = [{**deepcopy(row), "review_record_id": "rec-4", **({"source": reply} if row.get("seat_id") == "seat0" else {})}
+            for row in history["decision_rows"] if row["review_record_id"] == "rec-3"]
+    state["history"] = view.canonical_decision_projection({**deepcopy(history), "rounds": [*history["rounds"], new],
+        "decision_rows": [{k: v for k, v in row.items() if k != "decision_ref"} for row in [*history["decision_rows"], *rows]]})
+
+    def sent(resident):
+        return [r[view.REVIEW_HISTORY_MESSAGE_KEY]["binding"]["source_ref"]["path"] for r in view.review_context_updates(
+            ctx, families={"commit": "", "record:rec-4": "rec-4"}, messages=[*messages, *resident])
+            if view.REVIEW_HISTORY_MESSAGE_KEY in r]
+    paths = sent([])
+    assert reply["ref"]["path"] in paths and rebuttal["ref"]["path"] in paths  # each in its own name
+    assert first["ref"]["path"] not in paths  # the cut letter stays cut
+    held = next(b for b in view.split_review_history(history)["bodies"]
+                if b["binding"]["source_ref"]["path"] == first["ref"]["path"])
+    paths = sent([view._body_message(held, TASK)])  # the earlier letter resident: its words are in view
+    assert reply["ref"]["path"] not in paths and rebuttal["ref"]["path"] not in paths
+
+
 def test_a_hand_over_reads_by_name_the_records_an_old_row_holds_that_no_attempt_binds(tmp_path):
     """Repair 3 at the real producer: a whole-checkout row from before parts holds records the ledger index found
     (no attempt row binds them, none is otherwise resident). The rewrite that admits it reads those records by name,
