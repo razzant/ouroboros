@@ -87,7 +87,7 @@ def main_loop(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("carrier", ["messages", "anthropic_system", "local_string", "split_before_task",
-                                     "local_compatible", "local_ollama_native"])
+                                     "local_compatible", "local_ollama_native", "local_after_answer"])
 @pytest.mark.parametrize("carried_in_accepted_input", [True, False])
 def test_late_helper_delivery_uses_the_first_accepted_owner_words(
         main_loop, tmp_path, carried_in_accepted_input, carrier):
@@ -149,6 +149,10 @@ def test_late_helper_delivery_uses_the_first_accepted_owner_words(
         if carrier == "local_compatible":  # a local server's /v1 copy: one system row of blocks, then the notice
             sent, moved = split_local_system_prefix(source)
             assert moved, "the fixture's composed system message declares no changing rest to move"
+            return {**candidate, "messages": sent}
+        if carrier == "local_after_answer":  # no user row after the system one: the notice is a row of its own
+            sent, moved = split_local_system_prefix([source[0], {"role": "assistant", "content": "Earlier."}, *source[1:]])
+            assert moved and [row["role"] for row in sent[:3]] == ["system", "user", "assistant"]
             return {**candidate, "messages": sent}
         if carrier == "local_ollama_native":  # native /api/chat folds that system row's blocks with one newline
             from ouroboros.llm_ollama_wire import native_messages

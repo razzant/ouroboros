@@ -120,6 +120,37 @@ def test_a_local_send_locates_c_across_the_system_and_the_notice(room, words):
             assert inventory['fields'][0]['items_with_origin'] == (2 if lane == '/v1' or head else 1), (lane, inventory)
 
 
+@pytest.mark.parametrize("words", ["Where did the attachment go?", [{"type": "text", "text": "Where did the attachment go?"}]])
+def test_the_opening_inputs_note_is_located_after_the_local_notice(words):
+    """A local server's send opens the task's own user item with the notice (``split_local_system_prefix``): the note
+    a producer put on that row (``attachment_manifest/opening_input``) is located at it on every lane, as on the
+    canonical layout, the task's part read after the end line the notice names."""
+    from types import SimpleNamespace
+
+    from ouroboros.context_assembly_trace import bind_contribution_input, note_contribution, verified_contributions
+    from ouroboros.llm import LLMClient
+    from ouroboros.llm_messages import STABLE_HEAD_KEY, project_wire_messages, split_local_system_prefix
+    from ouroboros.llm_ollama_wire import native_messages
+    from ouroboros.physical_attempt_context import PhysicalAttemptContext
+
+    blocks = [{'type': 'text', 'text': 'Guide', 'cache_control': {'type': 'ephemeral'}},
+              {'type': 'text', 'text': 'Knowledge\n\n## This room\n\nrow', STABLE_HEAD_KEY: {'chars': 9}}]
+    task = {'role': 'user', 'content': copy.deepcopy(words)}
+    canonical = [{'role': 'system', 'content': blocks, STABLE_PREFIX_BLOCKS_KEY: 1}, task]
+    slot = SimpleNamespace()
+    note_contribution(slot, task, 'attachment_manifest', form='opening_input', observation={'manifest_items': 1})
+    fit = PhysicalAttemptContext('owner_max', 'max', 'cold_estimate', '', '', None, None, False, False)
+    fit = bind_contribution_input(fit, {'messages': canonical}, canonical, slot)
+    local = split_local_system_prefix(canonical)[0]
+    lanes = {'canonical': project_wire_messages(canonical), '/v1': project_wire_messages(local),
+             'Ollama': native_messages(local),
+             'built-in': LLMClient.__new__(LLMClient)._build_local_candidate(canonical, None, 512, 'auto')[1]['messages']}
+    for lane, messages in lanes.items():
+        entries = verified_contributions({'messages': messages}, fit.contribution_input)['entries']
+        note = next(row for row in entries if row['family'] == 'attachment_manifest')
+        assert (note['form'], note['status'], note.get('path')) == ('opening_input', 'carrier_located', '$.messages[1]'), lane
+
+
 def test_projection_witness_is_bound_to_the_selected_blocks_and_declared_append():
     core = ContextCore(base_prompt='Guide', bible_md='Constitution', architecture_md='Map text',
                        development_md='Handbook', semi_stable_text='', dynamic_text='', user_content_json='null',

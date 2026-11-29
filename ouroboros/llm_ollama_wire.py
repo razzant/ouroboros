@@ -60,6 +60,14 @@ class OllamaUnsupportedRequest(OllamaIntegrityError, ProviderNotDispatched):
     code, kind = "ollama_unsupported_request", "bad_request"
 
 
+def _notice_alone(text):
+    """Whether ``text`` is a local notice and nothing else (``llm_messages.local_notice`` and its blank line)."""
+    from ouroboros.llm_messages import local_notice_parts
+
+    parts = local_notice_parts(text)
+    return parts is not None and text == text[:parts[1]] + "\n" + parts[2] + "\n\n"
+
+
 def _content_rows(role, content, image_urls):
     if content is None or isinstance(content, str):
         return [{"role": role, "content": content or ""}]
@@ -82,6 +90,10 @@ def _content_rows(role, content, image_urls):
     # Ollama's own compatible reader splits mixed content into same-role messages:
     # one image array next to concatenated text cannot say which caption belongs where.
     if any("images" in part for part in parts):
+        if len(parts) > 1 and "images" in parts[1] and not parts[1]["content"] and _notice_alone(parts[0]["content"]):
+            # A local notice before the person's first image (``llm_messages._opened_by_notice``) rides that
+            # image's row, so it adds no row of its own and the other parts keep their rows and order.
+            return [{**parts[1], "content": parts[0]["content"]}, *parts[2:]]
         return parts
     separator = "" if role == "tool" else "\n"
     return [{"role": role, "content": separator.join(part["content"] for part in parts)}]

@@ -355,9 +355,9 @@ class ContextFitPlan:
         reasoning_effort: str = "",
     ) -> int:
         """Calibrated physical prompt projection after schemas are available: the estimator's one count of this
-        mode's messages and ``tools`` in their longest shape for ``provider`` and ``reasoning_effort``."""
-        return int(estimate_context_prompt_tokens(self.messages_for(mode), tools, provider=provider,
-                                                  reasoning_effort=reasoning_effort) * self.projection(mode).calibration_ratio)
+        mode's messages and ``tools`` in their longest shape for ``provider`` (at this plan's address when it is its own) and ``reasoning_effort``."""
+        return int(estimate_context_prompt_tokens(self.messages_for(mode), tools, provider=provider, reasoning_effort=reasoning_effort,
+                                                  base_url=self.route_base_url if provider == self.provider else "") * self.projection(mode).calibration_ratio)
 
 @dataclass(frozen=True)
 class ContextCore:

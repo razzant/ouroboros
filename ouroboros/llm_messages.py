@@ -14,7 +14,8 @@ transform copies before touching.
 from __future__ import annotations
 
 import copy
-from typing import Any, Dict, List
+import re
+from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros.anthropic_native_custody import custody_private_key, scrub_native_custody
 from ouroboros.context_budget import ROW_ONLY_HOST_KEYS
@@ -106,7 +107,8 @@ HOST_CONTEXT_NOTICE_AFTER_TASK = (
 )
 # The local-server notice (``split_local_system_prefix``): the knowledge index stays in the system message there, and
 # a small model reads the room's record in a user turn as earlier words, so it names that record as the same message.
-# It opens the task's own user message and closes with ``LOCAL_NOTICE_END``: a strict template refuses two user turns.
+# It opens the task's own user message and closes with the end line it names (``local_notice_end``): a strict template
+# refuses two user turns, and a record or task that quotes an end line must not end it early.
 HOST_CONTEXT_NOTICE_LOCAL = (
     "Host context for this turn: memory, runtime facts and recent activity, rendered by the runtime as a "
     "continuation of the system prompt. Not written by my human and not a message to answer; the message to act on "
@@ -114,19 +116,55 @@ HOST_CONTEXT_NOTICE_LOCAL = (
     "a repeat; bracketed row headers are host labels, never reply text."
 )
 LOCAL_NOTICE_END = "[END SYSTEM NOTICE]"
+_LOCAL_LEAD, _LOCAL_TRAIL = HOST_CONTEXT_NOTICE_LOCAL.split(LOCAL_NOTICE_END)  # the header around the end line it names
+_NAMED_END = re.compile(r"\[END SYSTEM NOTICE(?: [1-9][0-9]*)?\]")
 SYSTEM_PREFIX_SPLIT_PLACEMENTS = ("before_task", "after_task")
 
 
-def local_notice(body: str) -> str:
+def local_notice_end(*texts: str) -> str:
+    """This request's end line: ``LOCAL_NOTICE_END`` unless a text holds it, else the first numbered one no text
+    holds (``[END SYSTEM NOTICE 2]``, ``3``, ...), so a record or task quoting an end line, never escaped, cannot end
+    the notice early. Deterministic: the same texts take the same line, an ordinary request the unnumbered one."""
+    end, number = LOCAL_NOTICE_END, 1
+    while any(end in text for text in texts):
+        number += 1
+        end = f"[END SYSTEM NOTICE {number}]"
+    return end
+
+
+def local_notice(body: str, end: str = LOCAL_NOTICE_END) -> str:
     """The host context a local server's send puts before the task (``split_local_system_prefix``), bounded on
-    both sides: the ``[SYSTEM NOTICE]`` marker and ``HOST_CONTEXT_NOTICE_LOCAL``, then ``body``, then its end line."""
-    return f"[SYSTEM NOTICE]\n{HOST_CONTEXT_NOTICE_LOCAL}\n\n{body}\n{LOCAL_NOTICE_END}"
+    both sides: the ``[SYSTEM NOTICE]`` marker and ``HOST_CONTEXT_NOTICE_LOCAL`` naming ``end``, ``body``, then ``end``."""
+    return f"[SYSTEM NOTICE]\n{_LOCAL_LEAD}{end}{_LOCAL_TRAIL}\n\n{body}\n{end}"
+
+
+def local_notice_parts(text: Any) -> Optional[Tuple[int, int, str]]:
+    """``(body_start, body_end, end)`` of the ``local_notice`` that opens ``text``, else None: its header names its
+    end line, and its body stops where that line first follows it (no body or task holds the line it names)."""
+    lead = "[SYSTEM NOTICE]\n" + _LOCAL_LEAD
+    if not isinstance(text, str) or not text.startswith(lead):
+        return None
+    named = _NAMED_END.match(text, len(lead))
+    if named is None or not text.startswith(_LOCAL_TRAIL + "\n\n", named.end()):
+        return None
+    end, start = named.group(0), named.end() + len(_LOCAL_TRAIL) + 2
+    stop = text.find("\n" + end, start)
+    return None if stop < 0 else (start, stop, end)
+
+
+def _text_parts(content: Any) -> List[str]:
+    """The text a user turn's content holds: the string, or each text part of a list."""
+    if isinstance(content, str):
+        return [content]
+    return [str(part.get("text")) for part in content or () if isinstance(part, dict) and isinstance(part.get("text"), str)
+            and str(part.get("type") or "") in {"text", "input_text"}] if isinstance(content, list) else []
 
 
 def _opened_by_notice(notice: str, content: Any) -> Any:
     """``content`` after ``notice`` and a blank line, placed as ``_content_with_system_notice_marker`` places its
-    marker: a string stays one string; a list's leading text part takes it, else it leads as a part of its own, so an
-    image keeps its place and every part its bytes. None for a content shape no user turn has."""
+    marker: a string stays one string; a list's leading text part takes it, as plain ``text`` (a local lane keeps
+    no ``input_text``), else it leads as a part of its own, so an image keeps its place and every other part its
+    bytes. None for a content shape no user turn has."""
     lead = notice + "\n\n"
     if content is None or isinstance(content, str):
         return lead + (content or "")
@@ -135,7 +173,7 @@ def _opened_by_notice(notice: str, content: Any) -> Any:
     opened = copy.deepcopy(content)
     first = opened[0] if opened else None
     if isinstance(first, dict) and str(first.get("type") or "") in {"text", "input_text"} and isinstance(first.get("text"), str):
-        opened[0] = {**first, "text": lead + first["text"]}
+        opened[0] = {**first, "type": "text", "text": lead + first["text"]}
         return opened
     return [{"type": "text", "text": lead}, *opened]
 
@@ -219,7 +257,7 @@ def split_leading_system_prefix(
     return [*systems, {"role": "user", "content": notice}, *rest], len(moved)
 
 
-def split_local_system_prefix(messages: List[Dict[str, Any]]) -> tuple[List[Dict[str, Any]], int]:
+def split_local_system_prefix(messages: List[Dict[str, Any]], *, end: str = "") -> tuple[List[Dict[str, Any]], int]:
     """Project a declared leading system message for a local server's message-boundary cache.
 
     Returns ``(messages, moved_blocks)`` for the shape ``split_leading_system_prefix`` takes;
@@ -233,8 +271,9 @@ def split_local_system_prefix(messages: List[Dict[str, Any]]) -> tuple[List[Dict
     the changing text, verbatim, opens the first user message as a ``local_notice``, the person's own
     content after its end line, since a template that wants alternating roles refuses a second user
     turn as well (with no user message right after the system one the notice is a user message of
-    its own). Pure: the canonical messages are never mutated, so a round's copy extends the last and
-    a count reads the send.
+    its own). The end line is one neither the moved text nor that message holds (``local_notice_end``;
+    ``end`` replays a sent one). Pure: the canonical messages are never mutated, so a round's copy
+    extends the last and a count reads the send.
     """
     found = _declared_leading(messages)
     if found is None:
@@ -253,8 +292,9 @@ def split_local_system_prefix(messages: List[Dict[str, Any]]) -> tuple[List[Dict
         return messages, 0
     system = {key: copy.deepcopy(value) for key, value in leading.items() if key != STABLE_PREFIX_BLOCKS_KEY}
     system["content"] = kept
-    notice, rest = local_notice("\n\n".join(moved)), [copy.deepcopy(m) for m in messages[1:]]
+    body, rest = "\n\n".join(moved), [copy.deepcopy(m) for m in messages[1:]]
     first = rest[0] if rest and isinstance(rest[0], dict) and str(rest[0].get("role") or "") == "user" else None
+    notice = local_notice(body, end or local_notice_end(body, *_text_parts(first and first.get("content"))))
     opened = None if first is None else _opened_by_notice(notice, first.get("content"))
     if opened is None:
         rest.insert(0, {"role": "user", "content": notice})

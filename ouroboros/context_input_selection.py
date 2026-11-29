@@ -145,18 +145,22 @@ def helper_owner_rows_in_system(ctx, messages, system=None) -> dict[str, str]:
     def local_matches(composed, rows):
         """Whether the sealed rows open with a local server's projection of the composed message
         (``llm_messages.split_local_system_prefix``): its one system row, as blocks or one lane's fold
-        of them, then the user row its notice opens, with the same notice before the task's own words."""
-        from ouroboros.llm_messages import split_local_system_prefix
+        of them, then the user row its notice opens, with the same notice, under the end line it names,
+        before the task's own words, or that notice alone where no user row followed the system one."""
+        from ouroboros.llm_messages import local_notice_parts, split_local_system_prefix
 
-        sent, moved = split_local_system_prefix([composed, {"role": "user", "content": ""}])
-        if not moved or len(rows) < 2 or not all(isinstance(row, dict) for row in rows[:2]):
+        if len(rows) < 2 or not all(isinstance(row, dict) for row in rows[:2]):
             return False
         system, opened = rows[:2]
-        content, kept = system.get("content"), sent[0]["content"]
-        placed = folded_matches(content, kept) if isinstance(content, str) else block_texts(content) == block_texts(kept)
         texts = block_texts(opened.get("content"))
+        bounds = local_notice_parts(texts[0]) if texts else None
+        sent, moved = split_local_system_prefix([composed], end=bounds[2]) if bounds else ([], 0)
+        if not moved:
+            return False
+        content, kept, notice = system.get("content"), sent[0]["content"], sent[1]["content"]
+        placed = folded_matches(content, kept) if isinstance(content, str) else block_texts(content) == block_texts(kept)
         return (placed and system.get("role") == "system" and opened.get("role") == "user"
-                and bool(texts) and texts[0].startswith(sent[1]["content"]))
+                and (texts[0] == notice or texts[0].startswith(notice + "\n\n")))
 
     plan = getattr(ctx, "context_fit_plan", None)
     core = getattr(plan, "core", None)

@@ -277,28 +277,24 @@ _HEAD_JOIN = '\n\n'  # what joins C's head to its rest (``section_floor._system_
 def _local_carriers(messages, key, row):
     """C in a local server's send (``llm_messages.split_local_system_prefix``): whole inside the notice that opens
     the first user item, or its head ending the system item's last text (a block, or a lane's fold of them) and its
-    rest inside that notice. The person's words may follow the notice's end line in the same text."""
-    from ouroboros.llm_messages import local_notice
+    rest inside that notice, up to the end line the notice names (``llm_messages.local_notice_parts``)."""
+    from ouroboros.llm_messages import local_notice_parts
 
     opened = messages[1] if len(messages) > 1 and isinstance(messages[1], dict) else None
     if not row['changing'] or opened is None or opened.get('role') != 'user':
         return
-    opening, closing = local_notice('\0').split('\0')
     for rest_path, rest in _text_block(opened.get('content'), 0, f'$.{key}[1].content'):
-        if not rest.startswith(opening):
+        if (bounds := local_notice_parts(rest)) is None:
             continue
-        start = len(opening)
-        if rest.startswith(closing, start + row['carrier_chars']):
-            yield rest_path, rest, start, start + row['carrier_chars'], None
+        start, end, _line = bounds
+        if end - start == row['carrier_chars']:
+            yield rest_path, rest, start, end, None
+        head_chars = row['carrier_chars'] - len(_HEAD_JOIN) - (end - start)
         content = messages[0].get('content')
         last = len(content) - 1 if isinstance(content, list) else 0
-        end = rest.find(closing, start)
-        while end >= 0:  # each end line the room could hold as text: the digest picks the notice's own
-            head_chars = row['carrier_chars'] - len(_HEAD_JOIN) - (end - start)
-            for path, text in _text_block(content, last, f'$.{key}[0].content'):
-                if 0 < head_chars <= len(text):
-                    yield path, text, len(text) - head_chars, len(text), (rest_path, rest, start, end)
-            end = rest.find(closing, end + 1)
+        for path, text in _text_block(content, last, f'$.{key}[0].content'):
+            if 0 < head_chars <= len(text):
+                yield path, text, len(text) - head_chars, len(text), (rest_path, rest, start, end)
 
 
 def verified_layout(candidate, witnesses):
@@ -573,6 +569,24 @@ def _carry(row):
     return (role, *parts)
 
 
+def _after_local_notice(row):
+    """A first user item a local server's notice opened (``llm_messages.local_notice_parts``), as the task's own
+    content after the notice's end line and blank line: the row a producer noted. None for any other item."""
+    from ouroboros.llm_messages import local_notice_parts
+
+    content = row.get('content')
+    first = content[0] if isinstance(content, list) and content and isinstance(content[0], dict) else None
+    text = content if isinstance(content, str) else first.get('text') if first is not None else None
+    if row.get('role') != 'user' or (bounds := local_notice_parts(text)) is None:
+        return None
+    after = text[bounds[1] + 1 + len(bounds[2]):]
+    if not after.startswith('\n\n'):
+        return None  # a notice of its own: no task shares it
+    if isinstance(content, str):
+        return {**row, 'content': after[2:]}
+    return {**row, 'content': [*([{**first, 'text': after[2:]}] if after[2:] else []), *content[1:]]}
+
+
 def _indexed_contributions(candidate):
     from collections import defaultdict
 
@@ -587,6 +601,8 @@ def _indexed_contributions(candidate):
             continue
         if key := _carry(row):
             index[key].append(f'$.{field}[{i}]')
+        if i == 1 and (opened := _after_local_notice(row)) is not None and (key := _carry(opened)):
+            index[key].append(f'$.{field}[{i}]')  # the task's own part, after a local server's notice
         content = row.get('content')
         if isinstance(content, list):
             omitted_parts += max(0, len(content) - _CONTRIBUTION_PARTS)
