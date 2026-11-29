@@ -911,9 +911,9 @@ def test_accounts_catalog_failure_is_visible_and_retry_keeps_the_draft(subscript
 def test_models_step_read_again_on_a_core_that_lists_all_models_together_asks_the_drafts_list_again(subscription_ui):
     """A core that lists all models together answers no scoped read: setup's sources and a key's list are views of the
     draft's one list. After that list failed, the owner types a model on a key's role; once the core answers, the role's
-    own Read again (Models step, owner decision of 27.11.2026) asks the draft's list once through setup's discovery,
-    never the Settings reader; the typed model stays, and a keyboard press leaves the caret on the role's source picker
-    once the role has read the new list, never on the page."""
+    own Read again (Models step, owner decision of 27.11.2026) asks the draft's list once through setup's discovery, as a
+    POST of the draft with the key typed on Accounts, never the Settings reader; the typed model stays, and a keyboard
+    press leaves the caret on the role's source picker once the role has read the new list, never on the page."""
     ui, page = subscription_ui, subscription_ui['page']
     ui['bootstrap']['contract']['scopedModelCatalogs'] = False
     page.goto(ui['url'] + '/onboarding')
@@ -931,7 +931,10 @@ def test_models_step_read_again_on_a_core_that_lists_all_models_together_asks_th
     ui['backend'].pop('catalog_status'), ui['backend'].pop('catalog_response')
     before = len(ui['reads'])
     retry.focus()
-    retry.press('Enter')
+    with page.expect_request(lambda request: urlparse(request.url).path == '/api/onboarding/model-catalog') as sent:
+        retry.press('Enter')
+    assert sent.value.method == 'POST'
+    assert (sent.value.post_data_json or {}).get('OPENAI_API_KEY') == 'fixture-api-credential', 'the draft, with the key typed on Accounts'
     retry.wait_for(state='hidden')
     page.wait_for_function("() => document.activeElement?.matches('[data-model-role=\"main\"] [data-source-picker]')")
     asked = [urlparse(url) for url in ui['reads'][before:]]
