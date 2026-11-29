@@ -208,6 +208,10 @@ def test_main_card_keeps_its_stop_beside_close_and_never_counts_as_waiting(spa, 
                 works=[work("task-helper", "Windows window check", activity="paused", because=[EXPIRED, PAUSED, WAITING],
                             controls=[close("task-helper", scope="cascade"), stop("task-helper")],
                             members={"ids": ["task-helper"], "states": {"task-helper": helper_member}})])
+    # Older conversation above the cards, so the reader can read away from them.
+    core.history = {**EMPTY_HISTORY, "messages": [
+        {"ts": f"2026-11-23T06:{i:02d}:00Z", "role": "user", "chat_id": 1, "text": f"Earlier note {i}. " + "Words. " * 30}
+        for i in range(30)]}
     page, errors = spa(core, theme=theme, ready=".owner-action-body")
     card = '.owner-action-body[data-task-id="task-helper"]'
     page.locator(card).wait_for(state="visible")
@@ -226,9 +230,19 @@ def test_main_card_keeps_its_stop_beside_close_and_never_counts_as_waiting(spa, 
     pill = page.locator(".chat-question-nav")
     assert pill.count() == 0 or "2" not in pill.inner_text()
     shot(page, f"main-card-{theme}", page.locator("#chat-messages"))
+    stop_btn = exact(page, card, "Stop…")
+    controls = [close_btn.element_handle(), stop_btn.element_handle()]
     close_btn.click()
-    page.locator(card).wait_for(state="detached", timeout=15_000)
+    # The census that follows no longer names it: "its controls go inert and it leaves unseen at rest" (DESIGN "Project
+    # question mirror"), never from under the reader. Stop goes inert only on that read (Close also while it is sent).
+    page.wait_for_function("([close, stop]) => close.disabled && stop.disabled", arg=controls, timeout=15_000)
     assert core.cancels == [("task-helper", {"stop_policy": "close_expired", "close_expired": TOKEN})]
+    page.evaluate("async () => { for (let i = 0; i < 10; i += 1) await new Promise(r => requestAnimationFrame(r)); }")
+    assert page.locator(card).is_visible() and close_btn.is_disabled() and stop_btn.is_disabled(), "on screen it stays"
+    assert pill.count() == 0 or "2" not in pill.inner_text()
+    # Read away from it (the feed's top): below the view, it leaves at the feed's next rest.
+    page.evaluate("() => { document.querySelector('#chat-messages').scrollTop = 0; }")
+    page.locator(card).wait_for(state="detached", timeout=15_000)
     assert not errors
 
 
