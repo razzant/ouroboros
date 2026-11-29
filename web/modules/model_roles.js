@@ -6,7 +6,7 @@ import { SAFETY_MODEL_KEYS } from './consciousness_api.js';
 import { API_PROVIDER_LABELS, sourcePresentation } from './harness_presentation.js';
 import { sourceMark } from './model_source_mark.js';
 import { bindSourcePickers } from './source_picker.js';
-import { createScopedModelCatalog, modelSlotCatalogQuery, catalogReadNote, invalidateModelCatalogReads, mergeModelCatalog, refreshModelCatalog, watchAccountModelCatalog, withConnectionCatalogs } from './settings_catalog.js';
+import { createScopedModelCatalog, modelSlotCatalogQuery, catalogReadNote, catalogReadRetryable, invalidateModelCatalogReads, mergeModelCatalog, refreshModelCatalog, watchAccountModelCatalog, withConnectionCatalogs } from './settings_catalog.js';
 import { CODECS, CONFIRMS, bindSettingRows, commitSetting, doorSign, outcomeLine, setButtonBusy, settingsRow, searchModelAfterSourceSwitch, searchModelForKey, settingsReadMessage, settingsSnapshot, syncSearchKey, webSearchPreviewWords } from './settings_controls.js';
 import { registerSettingsPage } from './settings_pages.js';
 import { HAND_WRITTEN, rowsOf } from './settings_rows.js';
@@ -197,10 +197,12 @@ export const MAIN_FOLLOW_NOTE = 'Running work that follows Main switches at its 
  *  source may always return to the role it follows, and a fallback past the saved ones is a new, unsaved one.
  *  A row's Processing offers what its own route says where it is bound (its source, model and account; DESIGN
  *  "Composer owner controls"); `tierStore` holds a key model's own endpoints, asked for a role's page alone, and
- *  `askUltrafast` is the question before Main's draft takes Ultrafast, which only Main's page offers. */
+ *  `askUltrafast` is the question before Main's draft takes Ultrafast, which only Main's page offers. A host that
+ *  supplies the sources and the general catalog (setup's draft discovery) reads them again with
+ *  `readHostCatalog({ sources, catalog })` when a row's Read again finds one of them failed. */
 export function createModelRolesEditor({ hostId, store = claudexorStatus,
     doc = () => document, onChange = () => {}, catalogFetch = fetchJson, supportsScopes, legacyCatalog = () => modelCatalog.catalog(), readApiCatalog = null, apiCatalogAllowed = () => true, showContext = true, mainNote = false, only = null,
-    tierStore = modelCatalog, askUltrafast = confirmMainUltrafast, localSlot = () => false } = {}) {
+    tierStore = modelCatalog, askUltrafast = confirmMainUltrafast, localSlot = () => false, readHostCatalog = null } = {}) {
     const getDoc = typeof doc === 'function' ? doc : () => doc;
     let slots = [];
     let offeredSlots = [];  // every slot in contract order; a `managed` one (a deployment's checker) is shown, never a row
@@ -480,12 +482,13 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         const model = modelChooserHtml(`id="${escapeHtml(inputId)}" data-model-role-model aria-label="${escapeHtml(row.slot.label)}${isFallback ? ` ${index + 1}` : ''}"${described}`, row.model, `${hostId}-${row.id}-models`, [], { placeholder: row.slot.slot === 'main' ? 'Choose a model' : emptyUsesText(row) });
         const account = `<select class="ui-control" data-model-role-account aria-label="${escapeHtml(row.slot.label)} account" ${sourceId(row) ? '' : 'hidden'}></select>`;
         const local = only && row.slot.settingsToggleId ? `<label class="local-toggle ui-field ui-field-inline"><input class="ui-checkbox" id="${escapeHtml(row.slot.settingsToggleId)}" type="checkbox" data-model-local ${row.local ? 'checked' : ''}> Use the local model for this role</label>` : '';
+        const statusId = escapeHtml(`${hostId}-${row.id}-status`);
         return `<div class="model-role-row" data-model-role="${escapeHtml(row.id)}"${only ? ' data-solo' : ''}>
             <div class="model-role-controls">
                 ${field('Source', source)}${field('Model', model)}${only ? `<div class="ui-field model-role-field" data-model-role-account-field ${sourceId(row) ? '' : 'hidden'}><span>Account</span>${account}</div>` : account}
                 ${isFallback && !only ? `<span class="model-role-order"><button type="button" class="btn btn-default" data-model-up aria-label="Move fallback up" ${index === 0 ? 'disabled' : ''}>↑</button><button type="button" class="btn btn-default" data-model-down aria-label="Move fallback down" ${index === total - 1 ? 'disabled' : ''}>↓</button><button type="button" class="btn btn-default" data-model-remove aria-label="Remove fallback">Remove</button></span>` : ''}
             </div>${local}
-            <div class="model-role-notes"><span id="${escapeHtml(hostId)}-${escapeHtml(row.id)}-status" class="model-role-meta ui-field-help" data-model-role-status></span>${only ? '' : detailsHtml(row)}</div>
+            <div class="model-role-notes"><span id="${statusId}" class="model-role-meta ui-field-help" data-model-role-status></span><button type="button" class="btn btn-default btn-sm" data-model-role-retry aria-describedby="${statusId}" hidden>Read again</button>${only ? '' : detailsHtml(row)}</div>
             <div class="ui-status ui-field-help" id="${escapeHtml(hostId)}-${escapeHtml(row.id)}-error" data-model-role-error data-tone="error" hidden></div>
             ${only ? `${mainNote && row.slot.slot === 'main' ? `<p class="model-role-copy" id="${escapeHtml(hostId)}-main-note" data-main-follow-note>${escapeHtml(MAIN_FOLLOW_NOTE)}</p>` : ''}${only.actions || ''}${detailsHtml(row)}` : ''}
         </div>`;
@@ -602,15 +605,21 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             }
             const status = node.querySelector('[data-model-role-status]');
             const rowCatalog = catalogs.get(catalogKey(row));
-            // A subscription row reports its own account read in full; an API row
-            // sits under the section banner, so it keeps to the compact form. An
-            // API row whose own catalog (OpenRouter's) states a price says it.
-            const own = Boolean(rowCatalog);
-            const sourceIssue = sources?.errors?.some(error => error.code === 'scoped_catalog_unsupported')
-                ? 'This core lists all models together. Press Read again in Models. '
-                : sources && ['failed', 'transport'].includes(sources.read_state) ? 'Subscription sources could not be read. ' : '';
-            const note = catalogReadNote(own ? rowCatalog : catalog, { compact: !sourceId(row) });
+            const read = rowCatalog || catalog;  // the read the line speaks of: the row's own, else the general one
+            // A subscription row, and any role alone on its page, says that read in full; an API row among the others
+            // keeps to the compact form. An API row whose own catalog (OpenRouter's) states a price says it.
+            const whole = Boolean(sources?.errors?.some(error => error.code === 'scoped_catalog_unsupported'));
+            const sourcesFailed = !whole && ['failed', 'transport'].includes(sources?.read_state);
+            const sourceIssue = whole ? 'This core lists all models together. ' : sourcesFailed ? 'Subscription sources could not be read. ' : '';
+            const note = catalogReadNote(read, { compact: !only && !sourceId(row), retryHere: true });
             const local = row.local || localSlot(row.slot.slot) || usesLocalSuffix(row.slot.slot, responseModel(row));
+            // What the line says could not be read is what its Read again reads again, each by the reader it came from: a
+            // core that lists all models together reads that list, then the scopes it answers; a host its own reads.
+            const failed = !local && !keyNote(row) && catalogReadRetryable(read), general = failed && !rowCatalog;
+            row.reads = whole ? [() => refreshModelCatalog().then(() => refreshCatalogs())] : [failed && rowCatalog && (() => refreshRow(row, { force: true })),
+                readHostCatalog ? (sourcesFailed || general) && (() => readHostCatalog({ sources: sourcesFailed, catalog: general }))
+                    : sourcesFailed && (() => catalogs.read('view=sources', { force: true }))].filter(Boolean);
+            node.querySelector('[data-model-role-retry]').hidden = !row.reads.length;
             const choosing = !local && Boolean(choiceNote(row)) && keyNote(row) === choiceNote(row);
             status.classList.toggle('ui-status', choosing);
             if (choosing) status.dataset.tone = 'warn'; else delete status.dataset.tone;
@@ -658,6 +667,20 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         if (!sourceId(row) && (!readApiCatalog || !apiCatalogAllowed()
             || !apiProviders.some(provider => provider.id === effectiveSource(row)))) return;
         return catalogs.read(key, { force, joinPending });
+    }
+
+    // Read again runs `row.reads`; nothing is drawn anew, so what the owner typed, chose and opened stays.
+    async function readAgain(row, button, node) {
+        const doc = getDoc();
+        const focused = doc?.activeElement === button;
+        setButtonBusy(button, true);
+        await Promise.allSettled((row.reads || []).map((read) => read()));
+        if (destroyed || !button.isConnected) return;
+        setButtonBusy(button, false);
+        updateCatalogViews();
+        // An answered read takes its button away: the caret moves to the row's first field (its picker's face where one is
+        // drawn over the select), never to the page.
+        if (focused && [null, doc.body, button].includes(doc.activeElement)) (button.hidden ? node.querySelector('[data-source-picker], [data-model-role-source]') : button).focus?.();
     }
 
     async function responseLimit(row, node, apply = false) {
@@ -764,6 +787,8 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
                 }
             });
             node.querySelector('[data-response-apply]')?.addEventListener('click', () => { void responseLimit(row, node, true); });
+            const retry = node.querySelector('[data-model-role-retry]');
+            retry?.addEventListener('click', () => { void readAgain(row, retry, node); });
             node.querySelector('[data-response-limit]')?.addEventListener('input', (event) => { responseEdits.add(event.target); });
             const input = getDoc().getElementById(inputIdFor(row));
             input.addEventListener('input', (event) => {

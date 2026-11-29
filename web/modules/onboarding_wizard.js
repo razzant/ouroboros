@@ -153,8 +153,10 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
             modelRoles.resetCatalogs(); agentsStep?.resetCatalogs(); compatibleCatalogs = {};
             modelCatalog = {};
         }, changed: syncCurrentStepActionState });
-    const modelRoles = createModelRolesEditor({ hostId: 'onboarding-model-roles', localSlot,
-        supportsScopes, legacyCatalog: () => modelCatalog, readApiCatalog: discovery.readApi, apiCatalogAllowed: discovery.allowed, onChange: (settings, { slot } = {}) => {
+    // A role's Read again asks this draft's own discovery again for what it supplied and could not read.
+    const modelRoles = createModelRolesEditor({ hostId: 'onboarding-model-roles', localSlot, supportsScopes, legacyCatalog: () => modelCatalog,
+        readHostCatalog: ({ sources, catalog }) => Promise.allSettled([sources && discovery.sources({ force: true }), catalog && discovery.full()]),
+        readApiCatalog: discovery.readApi, apiCatalogAllowed: discovery.allowed, onChange: (settings, { slot } = {}) => {
         delete proposedModels[MODEL_SLOTS.find((entry) => entry.slot === slot)?.stateKey];  // edited: the owner's now
         adoptModelSettings(settings);
         state.modelsDirty = true;

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createScopedModelCatalog, modelSlotCatalogQuery, catalogReadNote, catalogReadState, mergeModelCatalog, refreshMaintenanceCatalogs, refreshModelCatalog, summarizeReadErrors, withConnectionCatalogs } from '../modules/settings_catalog.js';
+import { createScopedModelCatalog, modelSlotCatalogQuery, catalogReadNote, catalogReadRetryable, catalogReadState, mergeModelCatalog, refreshMaintenanceCatalogs, refreshModelCatalog, summarizeReadErrors, withConnectionCatalogs } from '../modules/settings_catalog.js';
 import { claudexorStatus } from '../modules/claudexor_status_store.js';
 
 const first = {
@@ -282,6 +282,21 @@ test('read errors drop the httpx documentation pointer and rows get the compact 
     assert.equal(catalogReadNote({ errors: [{ error: 'boom' }] }, { compact: true }),
         'Model catalog could not be read. Existing suggestions and your selection are kept.');
     assert.equal(catalogReadNote({ items: [] }, { compact: true }), '');
+});
+
+test('a note beside its own Read again keeps its cause and sends nobody to Models; a read that answered offers none', () => {
+    const failed = { items: [], errors: [{ error: 'engine offline' }] };
+    assert.equal(catalogReadNote(failed, { retryHere: true }),
+        'Model catalog could not be read: engine offline. Existing suggestions and your selection are kept.');
+    assert.match(catalogReadNote(failed), /To retry, press Read again in Models\.$/, 'elsewhere the note still names the button that exists');
+    assert.equal(catalogReadNote(failed, { compact: true, retryHere: true }),
+        'Model catalog could not be read. Existing suggestions and your selection are kept.');
+    // What Read again may answer anew: a failure, a part, a last-known list; never an answer or a read still out.
+    for (const data of [failed, { read_state: 'transport' }, { items: [{ value: 'openai::x' }], errors: [{ error: 'one source down' }] },
+        { items: [], stale: true }]) assert.equal(catalogReadRetryable(data), true, JSON.stringify(data));
+    for (const data of [{ items: [] }, { items: [{ value: 'openai::x' }] }, {}, { read_state: 'not_read' }]) {
+        assert.equal(catalogReadRetryable(data), false, JSON.stringify(data));
+    }
 });
 
 const QUOTA_LIMIT = 'The account has an active quota limit';
