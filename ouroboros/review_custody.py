@@ -84,6 +84,7 @@ _PENDING_STATES = {"in_flight", "custody_lost", "pending_dispatch"}
 # status or ''}, "total": roster size}; registered whole (_register_released_roster).
 _RELEASED_WAVES: Dict[str, Dict[str, Any]] = {}
 _PHYSICAL_CAPTURE_STATES = frozenset({"", *POSITIVE_PHYSICAL_ATTEMPT_STATES})
+_POSITIVE_CAPTURE_STATES = POSITIVE_PHYSICAL_ATTEMPT_STATES
 
 
 @dataclass
@@ -118,7 +119,7 @@ class _ReviewAttemptHistory:
             self.unknown_outcome_seen = True
             self.provider_status_code = None
             return
-        if state not in POSITIVE_PHYSICAL_ATTEMPT_STATES:
+        if state not in _POSITIVE_CAPTURE_STATES:
             return
         self.dispatched = True
         self.capture_state = state
@@ -280,7 +281,7 @@ def _worker_exception_operation_state(exc: BaseException, retry_state: Dict[str,
     route_refusal = isinstance(exc, ReviewRouteUnavailable)
     table = (
         (capture and capture not in PHYSICAL_ATTEMPT_STATES, "custody_lost"),
-        (capture in POSITIVE_PHYSICAL_ATTEMPT_STATES, "settled"),
+        (capture in _POSITIVE_CAPTURE_STATES, "settled"),
         (isinstance(exc, ReviewPollUnavailable), "in_flight"),
         (started, "settled"),
         (route_refusal and pending and getattr(exc, "held_before_send", False), "in_flight"),
@@ -731,7 +732,6 @@ def _attempt_key(request: Any, slot: Any) -> str:
         slot_data["processing_preference"] = slot.processing_preference
     if str(getattr(slot, "session_access", "") or "readonly") != "readonly":
         slot_data["session_access"] = slot.session_access  # writable rights are identity
-    slot_data.update({"engine": slot.engine} if getattr(slot, "engine", "") else {})  # where a seat runs; owned: old key
     identity = {
         "retry_key": retry_key,
         "surface": getattr(request, "surface", ""),
@@ -969,7 +969,7 @@ def finalize_review_actor(actor: Any, *, operation_id: str, late: bool = False) 
         actor.failure_code = "provider_outcome_unknown"
     if malformed_physical_state and hasattr(actor, "http_status"):
         actor.http_status = None
-    positive_physical_custody = physical_attempt_state in POSITIVE_PHYSICAL_ATTEMPT_STATES
+    positive_physical_custody = physical_attempt_state in _POSITIVE_CAPTURE_STATES
     synthetic_not_dispatched = (
         str(getattr(actor, "operation_state", "") or "").strip().lower()
         == "not_dispatched"

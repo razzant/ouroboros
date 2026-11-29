@@ -1218,10 +1218,20 @@ async def _navigate(ctx: ToolContext, page: Any, generation: Any, url: str, outp
             if not capture.available or not browser_download.is_download_transition(exc):
                 raise
             return await browser_download.capture_file(ctx, generation, capture, deadline, readonly, _first_url_block)
+    reason = None
+    if capture.available and (name := browser_download.attachment_name(response)) is not None:
+        if reason := await _navigation_block_reason(page, generation, ctx, readonly, response):
+            return "blocked", reason
+        # None: the body cannot be shown to be the bytes sent, so the shown page is the answer.
+        if (kept := await browser_download.capture_response(ctx, generation, response, name, deadline)) is not None:
+            return kept
     waited = (True, "")
     if wait_for:
+        reason = None  # The wait can move the page on: decide on what it reached.
         waited = await _wait_for_page_state(page, wait_for, state, timeout) if state in _WAIT_STATES else None
-    if reason := await _navigation_block_reason(page, generation, ctx, readonly, response):
+    if reason is None:
+        reason = await _navigation_block_reason(page, generation, ctx, readonly, response)
+    if reason:
         return "blocked", reason
     if waited is None:
         return "arguments", _WAIT_ARGUMENTS

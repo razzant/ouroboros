@@ -42,21 +42,3 @@ export function updateEffectsText(preflight, { replace = false } = {}) {
     parts.push('In-app Update keeps the interpreter and SQLite. Install a newer runtime separately to change them.');
     return parts.join('\n\n');
 }
-
-/** The heading the confirmation gives what a version change does to connected computers' sessions. */
-export const REMOTE_IMPACT_HEADING = 'Connected computers after this change';
-export const REMOTE_IMPACT_UNREAD = 'Effect on connected computers could not be read';
-
-/**
- * What Restore, Replace or Update does to sessions on connected computers (GET /api/update/remote-impact,
- * `{supported, lines}`), as the paragraph the confirmation adds after its body: '' when the target keeps them
- * (`supported`) or says nothing, the heading and the server's plain lines otherwise, and a failed read said, never
- * blocking. `target` is a ref or sha; '' lets the server use the update's own target.
- */
-export async function remoteImpactText(api, target = '') {
-    let answer;
-    try { answer = await api.updateRemoteImpact(target); } catch { return `\n\n${REMOTE_IMPACT_UNREAD}.`; }
-    const lines = Array.isArray(answer?.lines) ? answer.lines.filter((line) => typeof line === 'string' && line.trim()) : [];
-    if (answer?.supported !== false || !lines.length) return '';
-    return `\n\n${REMOTE_IMPACT_HEADING}\n${lines.join('\n')}`;
-}

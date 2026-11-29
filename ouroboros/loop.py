@@ -456,7 +456,7 @@ def _reset_turn_state(ctx: Any) -> None:
     ctx._selected_answer_context = ctx._recovered_tool_draft = None
     ctx._delivery_evidence_revision, ctx._delivery_evidence_fingerprint = 0, ""
     ctx.model_turn_state, ctx._authoring_handover, ctx._pending_handover_reason = ModelTurnState(), None, None
-    ctx.route_wait_on_primary, ctx.active_role_override, ctx._switch_role, ctx._route_facts_pending = False, None, None, ""
+    ctx.route_wait_on_primary, ctx.active_role_override, ctx._route_facts_pending = False, None, ""
     ctx._round_prep_since = None  # an earlier turn's batch end starts no round of this one (``round_window``)
     ctx._primary_route_observation, ctx._accepted_route_binding, ctx._primary_return_requested = None, None, None
     ctx._lead_last_sent = ctx._lead_episode = ctx._lead_return_from = None

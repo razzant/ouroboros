@@ -132,38 +132,6 @@ def test_owner_settings_post_blocked_in_browser():
         req("POST", "http://127.0.0.1:8765/api/tasks", '{"OUROBOROS_POST_TASK_EVOLUTION":"true"}')) is False
 
 
-def test_remote_owner_actions_use_the_existing_browser_control_boundary(monkeypatch):
-    import json
-
-    from ouroboros import browser_policy as policy
-
-    monkeypatch.setattr(policy, "browser_url_block_reason", lambda *args, **kwargs: "")
-    monkeypatch.setattr(policy, "runtime_service_kind", lambda url, _ctx: "main" if ":9100" in url else "")
-
-    def reason(path, body=None, *, method="POST", port=9100, mode="pro"):
-        request = SimpleNamespace(url=f"http://127.0.0.1:{port}{path}", method=method,
-                                  post_data=json.dumps(body) if body is not None else None)
-        return policy.browser_request_block_reason(request, _ctx(), restricted=False, runtime_mode=mode)
-
-    for path in ("/api/engine-connections/orchard/install", "/api/engine-connections/orchard/test-session",
-                 "/api/engine-connections/orchard/disconnect", "/api/remote-sessions/run-fixture/permission",
-                 "/api/remote-sessions/run-fixture/release-copy"):
-        assert "BROWSER_OWNER_CONTROL_BLOCKED" in reason(path)
-        assert not reason(path, method="GET")
-        assert not reason(path, port=9101)
-        assert not reason(path, mode="cyber_pro")
-    assert not reason("/api/engine-connections/orchard/preflight")
-    assert not reason("/api/engine-connections/orchard/check")
-    assert not reason("/api/engine-connections/orchard/catalog", method="GET")
-    for key in ("OUROBOROS_ENGINE_CONNECTIONS", "OUROBOROS_ENGINE_TRUST", "OUROBOROS_SUBAGENT_COMPUTERS",
-                "OUROBOROS_NEW_SESSIONS_COMPUTER"):
-        assert "BROWSER_OWNER_CONTROL_BLOCKED" in reason("/api/settings", {key: ""})
-    paths = (("/api/settings", {}), ("/api/decisions", {"decision_id": "model_wait:fixture"}))
-    for path, data in paths:
-        assert "BROWSER_OWNER_CONTROL_BLOCKED" in reason(path, {**data, "recipient_confirmation": {"fingerprint": "a" * 32}})
-        assert not reason(path, {**data, "recipient_confirmation": {"preview": True}})
-
-
 def test_vlm_and_screenshot_available_to_subagents():
     from ouroboros.tool_capabilities import (
         ACTING_SUBAGENT_TOOL_NAMES,

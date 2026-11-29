@@ -280,7 +280,7 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
         "route": {key: getattr(ctx, key, None) for key in (
             "active_model", "active_effort", "active_use_local", "active_context_mode",
             "active_model_override", "active_effort_override", "active_use_local_override",
-            "active_role_override", "_switch_role", "route_wait_on_primary", "primary_route", "_route_facts_pending",
+            "active_role_override", "route_wait_on_primary", "primary_route", "_route_facts_pending",
             "route_choice", "_pending_handover_reason",  # a host switch may still be waiting for its first reply
             "_lead_episode", "_lead_cause", "_lead_return_from", "_lead_role",  # one departure fact, including an unaccepted return
             "_owner_model_applied_id",  # only a completed handover survives a checkpoint
@@ -1343,9 +1343,10 @@ def restore_continuation_state(tools: Any, state: dict, messages: list, trace: d
     candidate = state.get("delivery_candidate")
     ctx._delivery_candidate = DeliveryCandidate(**{key: value for key, value in candidate.items()
         if key != "repair_attempted"}) if candidate else None
-    if (value := ctx._delivery_candidate) is not None:
-        if schedule_report:
-            value.quiet = True  # a pre-upgrade report, selected or not, stays a record on every place state
+    if ctx._delivery_candidate is not None and schedule_report:
+        ctx._delivery_candidate.quiet = True  # a pre-upgrade report, selected or not, stays a record on every place state
+    if ctx._delivery_candidate is not None:
+        value = ctx._delivery_candidate
         if value.control_episode_seen or value.finalization_control not in {"candidate", *FRESH_ANSWER_CONTROLS}:
             ctx._delivery_control_required = True
             value.control_episode_seen = True
@@ -1406,8 +1407,7 @@ def _continuation_fit_route(ctx: Any, state: dict, messages: list, *, initial_ef
     preview.active_model, preview.active_use_local, effort = pending_runtime_route(preview, *acting,
         str(getattr(preview, "active_effort", None) or initial_effort or ""))
     role, account = task_model_binding(
-        {"model_role": (getattr(preview, "active_role_override", None) or getattr(preview, "_switch_role", None)
-                        or state.get("context_model_role")),
+        {"model_role": getattr(preview, "active_role_override", None) or state.get("context_model_role"),
          "task_metadata": preview.task_metadata}, context_fit_plan=getattr(preview, "context_fit_plan", None),
         overrides=preview.model_wait_context.overrides)
     load_window = _saved_native_load_window(ctx, state)

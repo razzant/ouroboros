@@ -234,8 +234,6 @@ export function readCompletionAnswer({ status = 0, ok = false, parsed = false, d
                 // already landed. Both spellings are read so a stored or proxied
                 // older body is not silently dropped.
                 stage: String(body.post_commit_failed || body.stage || ''),
-                // What a server engine would receive, to confirm on the same Start (remote_recipients).
-                ...(body.recipients && typeof body.recipients === 'object' ? { recipients: body.recipients } : {}),
             },
         };
     }
@@ -705,13 +703,10 @@ export function createAgentsStep({
         baseline: 'generated',
     });
 
-    // A draft goes with the read of the saved agents it descends from: the server refuses once those moved.
-    const assignmentGuard = () => (subagents.assignmentsRead ? { assignments_if_unchanged: subagents.assignmentsRead } : {});
-
     function previewRequest({ includeVisibleRoster = false } = {}) {
         return {
             ...(previewPayload() || {}),
-            ...(subagents.dirty || (includeVisibleRoster && subagents.loaded) ? { OUROBOROS_SUBAGENTS: subagents.setting, ...assignmentGuard() } : {}),
+            ...(subagents.dirty || (includeVisibleRoster && subagents.loaded) ? { OUROBOROS_SUBAGENTS: subagents.setting } : {}),
             ...subscriptionDeclaration({
                 connected: state.connected,
                 skipPresets: state.skipPresets,
@@ -976,9 +971,6 @@ export function createAgentsStep({
         adoptCatalog: subagents.adoptCatalog, adoptSources: subagents.adoptSources, refreshCatalogs: subagents.refreshCatalogs,
         resetCatalogs() { subagents.resetCatalogs(); },
         get availableSubagents() { return subagents.setting; },
-        get seats() { return subagents.seats; },  // each reviewer's seat, from the editor's rows and its one preview
-        get assignmentGuard() { return assignmentGuard(); },  // Start sends it beside the draft
-        reloadSavedAgents() { subagents.discardDraft(); return refreshSubagentsPreview({ force: true }); },
         get allowEmptyReviewPool() { return subagents.allowEmptyReviewPool; },
         setProcessingPreference(value) { subagents.setProcessingPreference(value); },
         /** Re-derive the provider list after the owner edits Accounts. */

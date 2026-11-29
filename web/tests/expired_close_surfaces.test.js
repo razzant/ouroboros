@@ -231,7 +231,8 @@ function mainRig(t) {
     const insert = node => { feed.append(node); node.getBoundingClientRect = () => box(feed.children.indexOf(node) * 1000 - feed.scrollTop, 200); return true; };
     const waiting = createMainWaiting({ page, messagesDiv: feed, toolbar, insertMessageNode: insert, stampNodeTimestamp,
         decision: () => ({ syncCurrentQuestions() {}, setConnected() {}, observedQuestion: () => null }),
-        reading: () => ({ claim() {}, stick: true }) });
+        // The reading owner's rest never comes here: a message nothing names leaves later (main_waiting retireAction).
+        reading: () => ({ claim() {}, stick: true, whenResting: () => () => {}, unseen: () => true }) });
     t.after(() => waiting.destroy());
     const pill = toolbar.children.at(-1);
     const named = id => one(feed, node => node.dataset?.taskId === id && node.classList?.contains('owner-action-body'));

@@ -742,7 +742,7 @@ def test_native_messages_recovers_after_inapplicable_learned_drop(evidence_root,
     import json
     import requests
 
-    target = {**_target("anthropic"), "requested_reasoning_effort": "ultra"}
+    target = {**_target("anthropic"), "requested_reasoning_effort": "ultra", "api_key": "sk-ant-fixture"}  # a native send carries its key
     client = LLMClient(api_key="unused")
     messages = [{"role": "user", "content": "probe"}]
     source = client._build_remote_candidate(target, messages, "ultra", 32, "auto", 0.4, None)

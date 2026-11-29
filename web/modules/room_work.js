@@ -38,7 +38,6 @@ import { roomCoversMain } from './layout.js';
 import { closingLine } from './settled_card.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { closeModelSheet } from './model_sheet.js';
-import { createRemoteSessions } from './remote_sessions.js';
 
 // The closed list rises back as it fades (room_work.css rw-unfold, reversed).
 const SHADE_FOLDS = [{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'translateY(-6px)' }];
@@ -276,9 +275,6 @@ export function createRoomWork({
     const detailReads = new Set();
     const disposers = [];
     disposers.push(bindScrollFade(scroll));
-    // Helper sessions on another computer: their cards' facts and the outage line under this room's bar.
-    const remote = createRemoteSessions({ page, records, latest: () => stateSnapshots?.latest?.() });
-    disposers.push(() => remote.destroy());
     const listen = (target, type, fn, options) => {
         if (!target?.addEventListener) return;
         target.addEventListener(type, fn, options);
@@ -1285,7 +1281,7 @@ export function createRoomWork({
 
     render();
     return {
-        update() { schedule(); remote.update(); },
+        update: schedule,
         extras,
         close: () => close({ restoreFocus: false }),
         // The room leaves the screen: the list closes, a Model sheet its composer or a card opened closes, and the saved

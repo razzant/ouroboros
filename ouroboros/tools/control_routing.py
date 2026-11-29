@@ -606,7 +606,7 @@ def _start_task(
     from ouroboros.tools.control_models import start_choice, refuse
 
     try:
-        model_metadata, model_note = start_choice(ctx, model, model_basis, pid, model_as_typed=model_as_typed, private=bool(private), mine=bool(mine), owner_basis=owner_basis, presence_carrier=bool(presence_carrier))
+        model_metadata, model_note = start_choice(ctx, model, model_basis, pid, model_as_typed=model_as_typed)
     except ValueError as exc:
         return refuse(ctx, str(exc))
     try:

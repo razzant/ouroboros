@@ -76,7 +76,7 @@ def _display_api_model_target(target: str) -> str:
     text after ``::`` is shown as written. So bare/opaque ids and ``@`` inside model names stay
     intact, one trailing `` (local)`` suffix survives (a repeated mark no longer hides the head
     behind it), and malformed or model-less named heads return ``""`` without leaking the
-    connection name or fabricating a model. A named remote engine is the requested place, not an API key.
+    connection name or fabricating a model.
     """
     from ouroboros.provider_models import parse_model_route
 
@@ -95,8 +95,7 @@ def _display_api_model_target(target: str) -> str:
         return ""
     if "@" in head and head.partition("@")[0] == parts.kind:
         model = model.strip()
-        place = f"@{parts.connection}" if parts.kind == "claudexor" and parts.connection and not suffix else ""
-        return f"{parts.kind}{place}::{model}{suffix}" if model else ""
+        return f"{parts.kind}::{model}{suffix}" if model else ""
     return f"{text}{suffix}"
 
 
