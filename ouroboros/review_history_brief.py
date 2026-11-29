@@ -12,10 +12,9 @@ from __future__ import annotations
 
 import copy
 import json
-import pathlib
 from typing import Any
 
-from ouroboros.review_history import _COMPARED_ANCHORS, review_dispute_history
+from ouroboros.review_history import _COMPARED_ANCHORS, checkout_key, review_dispute_history
 
 
 def render_comparison(comparison: Any) -> str:
@@ -123,12 +122,10 @@ def _rounds_in_brief(rounds: list, repo_root: Any, named: set) -> list:
     decision list is what every seat reads whole). A round of no checkout or record (legacy) stays whole."""
     if repo_root is None:
         return rounds
-    from ouroboros.review_state import make_repo_key
-
-    own, shown = make_repo_key(pathlib.Path(repo_root)), []
+    own, shown = checkout_key(repo_root), []
     for wave in rounds:
         rid, root = (wave.get("review_record_id"), (wave.get("subject") or {}).get("root")) if isinstance(wave, dict) else (None, None)
-        if not rid or not root or rid in named or make_repo_key(pathlib.Path(root)) == own:
+        if not rid or not root or rid in named or checkout_key(root) == own:
             shown.append(wave)
             continue
         verdict = wave.get("verdict")

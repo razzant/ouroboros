@@ -191,11 +191,19 @@ def _series_class(surface: Any) -> str:
     return "code" if surface in _CHANGE_SURFACES else str(surface or "")
 
 
-def _checkout(record: dict) -> str:
+def checkout_key(root: Any) -> str:
+    """A recorded checkout's identity: its repository key while the directory exists, else its own resolved path. A
+    removed checkout (a cleaned-up worktree, a task drive's copy) never takes the key of the directory or repository
+    its path would walk up to now (Carbon C3: 18 of C11's 20 records collapsed into their task drive)."""
     from ouroboros.review_state import make_repo_key
 
+    path = pathlib.Path(root)
+    return make_repo_key(path) if path.exists() else str(path.resolve(strict=False))
+
+
+def _checkout(record: dict) -> str:
     root = (record.get("subject") or {}).get("root")
-    return make_repo_key(pathlib.Path(root)) if root else ""
+    return checkout_key(root) if root else ""
 
 
 def review_dispute_history(history: Any = (), *, drive_root: Any, repo_root: Any, task_id: str,
@@ -303,10 +311,12 @@ def review_dispute_history(history: Any = (), *, drive_root: Any, repo_root: Any
                     {"slot_id", "model", "model_id", "status", "text", "raw_text", "findings", "items"}}
                     for raw in row.triad_raw_results if isinstance(raw, dict)]})
     rounds.extend(copy.deepcopy(list(history or [])))
-    # A record succeeds only its own series' kind: a link an older wave wrote across kinds demotes nothing.
+    # A record succeeds only its own series: its kind, and for code its checkout. A link an older wave wrote across
+    # kinds or checkouts demotes nothing.
     referenced = {p for record in records.values()
                   for p in ((record.get("brief") or {}).get("dispute_input") or {}).get("previous_records") or []
-                  if p in records and _series_class(records[p].get("surface")) == _series_class(record.get("surface"))}
+                  if p in records and _series_class(records[p].get("surface")) == _series_class(record.get("surface"))
+                  and (_series_class(record.get("surface")) != "code" or _checkout(records[p]) == _checkout(record))}
     heads = [rid for rid in dict.fromkeys(r.get("review_record_id") for r in rounds) if rid in records
              and rid not in referenced]
     from ouroboros.review_doctrine import history_author_fields
@@ -333,9 +343,7 @@ def review_dispute_history(history: Any = (), *, drive_root: Any, repo_root: Any
     result = canonical_decision_projection({"kind": "review_dispute_history", "status": "source_unavailable" if gaps else "complete",
             "rounds": rounds, "decision_rows": decision_rows, "gaps": gaps, "record_heads": heads})
     if series_root is not None:
-        from ouroboros.review_state import make_repo_key
-
-        key, kind = make_repo_key(pathlib.Path(series_root)), _series_class(series_surface)
+        key, kind = checkout_key(series_root), _series_class(series_surface)
         result["series_heads"] = [rid for rid in heads if rid != exclude_record_id
                                   and _series_class(records[rid].get("surface")) == kind and _checkout(records[rid]) == key]
         result["presented_records"] = [rid for rid in dict.fromkeys(r.get("review_record_id") for r in rounds)

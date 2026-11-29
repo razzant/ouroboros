@@ -897,6 +897,49 @@ def test_a_continue_successor_reviews_with_the_rounds_of_the_roots_it_continues(
     assert [r["review_record_id"] for r in alone["rounds"]] == [first]  # the predecessor reads no successor
 
 
+def test_a_removed_checkout_keeps_its_own_identity_and_a_link_across_checkouts_demotes_nothing(tmp_path):
+    """Carbon C3 / Astra RA2 repair 4, both directions: a record keeps the checkout it was recorded on after that
+    directory is removed (a worktree inside another repository, sibling copies on one task drive), so it never
+    becomes a series head of the directory its path walks up to, and a brief for that directory gives its round as
+    another checkout's; a code record that names a record of another checkout in its links does not make that answer
+    historical, while the same link on one checkout still does."""
+    import shutil
+
+    from ouroboros import review_ledger as ledger
+    from ouroboros.review_history import review_dispute_history
+    from ouroboros.review_history_brief import render_review_history
+    from tests.test_review_ledger import BOTH, _facts, _raw
+
+    outer, task = tmp_path / "outer", "task-1"
+    inner, copies = outer / "copy", [tmp_path / "drive" / name for name in ("first-copy", "second-copy")]
+    for root in (outer, inner, *copies):
+        (root / ".git").mkdir(parents=True)
+
+    def record(root, previous=()):
+        rid = ledger.write_record(tmp_path, ledger.build_commit_gate_record(
+            _facts([_raw("s1", "m1", parts=BOTH, raw_text="Answer")], task_id=task), drive_root=tmp_path))["record_id"]
+        ledger.revise_record(tmp_path, rid, lambda r: {**r, "surface": "change", "subject": {**r["subject"], "root": str(root)},
+            "brief": {**r["brief"], "dispute_input": {"previous_records": list(previous), "gaps": []}}})
+        return rid
+
+    def read(root=outer):
+        return review_dispute_history(drive_root=tmp_path, repo_root=None, task_id=task, discover=True, series_root=root)
+
+    nested, first, second = record(inner), record(copies[0]), record(copies[1])
+    assert nested not in read()["series_heads"]
+    shutil.rmtree(inner)
+    for root in copies:
+        shutil.rmtree(root)
+    assert nested not in read()["series_heads"] and read(tmp_path / "drive")["series_heads"] == []
+    brief = render_review_history(read(tmp_path / "drive"), drive_root=None, repo_root=tmp_path / "drive", task_id=task)
+    assert brief.count("another checkout's round") == 3  # each removed copy is its own checkout, none the drive's
+    across = record(outer, previous=[nested])
+    roles = {row["history_role"] for row in read()["decision_rows"] if row.get("review_record_id") == nested}
+    assert roles == {"current"} and across in read()["series_heads"]
+    later = record(outer, previous=[across])
+    assert across not in read()["series_heads"] and later in read()["series_heads"]  # one checkout: succeeded
+
+
 def test_a_continue_successor_opens_its_roots_sources_and_attempts_through_their_owner(tmp_path):
     """Carbon C1 / Astra R11, the three lifetimes on a real admitted continuation: a predecessor's letter is read by
     the reader the successor's resident part advertises (its owner named in it; the predecessor's own relative reader
