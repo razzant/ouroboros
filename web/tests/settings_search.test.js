@@ -37,6 +37,8 @@ test('the tabs Settings had are aliases, and a row is found by its page\'s title
     const entries = searchEntries({ forms: [] });
     const dead = { Behavior: 'home:permissions', Advanced: 'home:computer', Secrets: 'home:accounts', Providers: 'home:accounts' };
     for (const [tab, home] of Object.entries(dead)) assert.ok(ids(tab, entries).includes(home), tab);
+    // A name the owner replaced still finds its row: the level Changes itself.
+    assert.ok(ids('Evolves', entries).includes('OUROBOROS_CONSCIOUSNESS_AUTONOMY'), 'Evolves');
     // A Costs row lives behind the door `dashboard:costs`; its page title is the home row that opens it.
     const costs = searchSettings('costs', entries);
     assert.ok(costs.some((entry) => entry.id === 'TOTAL_BUDGET' && entry.where === 'Costs'));

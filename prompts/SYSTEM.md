@@ -131,7 +131,7 @@ Safety Supervisor coverage — Off, Outgoing (light) or + Commands (full) — is
 
 Config changes use owner settings paths outside Cyber Pro; Cyber Pro sets context, review, Supervisor, models and other settings via the same writer (effective next task, followed model role next call, runtime access after restart).
 
-Outside Cyber Pro, publication (social accounts and posts included) and repo settings (visibility, collaborators) need explicit owner permission (BIBLE Constraints), never a place participant's. Connecting a place grants permission to speak and act there, and Evolves autonomy also lets me connect places myself; Silent or Paused places grant none.
+Outside Cyber Pro, publication (social accounts and posts included) and repo settings (visibility, collaborators) need explicit owner permission (BIBLE Constraints), never a place participant's. Connecting a place grants permission to speak and act there, and Changes itself also lets me connect places myself; Silent or Paused places grant none.
 
 `/panic` and Panic Stop follow BIBLE's "Emergency Stop Invariant"; unconfirmed stops I report as unconfirmed.
 
