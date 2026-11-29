@@ -1466,13 +1466,13 @@ def process_tool_results(
     notes = [anchored_note(ctx, row["fn_name"], row.get("tool_args") or {}) for row in results]
     results = prepare_producer_sources(with_knowledge_index(ctx, results), getattr(ctx, "drive_root", None),
                                        task_id_for_artifacts(ctx) if ctx is not None else "", notes)
-    review_updates, review_pending = [], {}
+    from ouroboros.tools.owner_delivery import pending_owner_dialogue, acknowledge_owner_dialogue
+    dialogue_updates, review_updates, review_pending = pending_owner_dialogue(ctx), [], {}
     if ctx is not None and getattr(ctx, "_pending_review_context", None):
         from ouroboros.review_history_view import fitting_review_updates as updates_for
-        review_pending = dict(ctx._pending_review_context)
-        messages[:], review_updates = updates_for(ctx, review_pending, messages, fit_candidate, tool_schemas, results)
-    from ouroboros.tools.owner_delivery import pending_owner_dialogue, acknowledge_owner_dialogue
-    dialogue_updates = pending_owner_dialogue(ctx)
+        review_pending, deliver = dict(ctx._pending_review_context), project_results or _deliver_tool_results
+        messages[:], review_updates = updates_for(ctx, review_pending, messages, fit_candidate and (lambda rows, news, trace: deliver(
+            ctx, results, rows, tool_schemas, fit_candidate, trace, [*news, *dialogue_updates])))
     # Eviction sees old + new images on one private candidate. Adopt that exact
     # projection only after fitting, with new images after the whole tool block.
     # Eviction replaces content-list entries; the rest of each old row is reused.

@@ -1111,28 +1111,24 @@ def review_context_updates(ctx: Any, *, families: Mapping[str, str] | None = Non
     return updates
 
 
-def fitting_review_updates(ctx: Any, pending: Mapping[str, str], messages: list, fit: Any, schemas: Any,
-                           results: Sequence[dict] = ()) -> tuple[list, list]:
+def fitting_review_updates(ctx: Any, pending: Mapping[str, str], messages: list, deliver: Any = None) -> tuple[list, list]:
     """An ordinary turn's review updates read after the transcript as it stands, its prefix kept (CHECKLISTS 24).
-    While whole-checkout rows from before parts stand and that transcript with this turn's results whole and the
-    updates does not fit the measured window (``fit``, the delivery's own measure: its input less a required book,
-    and the reply reserve, against the capacity), the envelope requires the rewrite their hand-over is: they hand
-    over here (``materialize_change_parts``) and leave as one host record, their exact rows retained
-    (``context_source_view.retire_host_rows``), when that envelope is smaller (Astra RA2: a 9,521-token union was
-    published over an 8,426-token window beside an 8,306-token replacement)."""
+    While whole-checkout rows from before parts stand, the decision is the publisher's own: ``deliver(rows, news,
+    trace)`` runs the very batch delivery the turn publishes (projected result sources, staged outward dialogue, the
+    fit rules) on a trial trace. Only when the transcript as it stands cannot be published within its window
+    (``minimum_view_unfit``) do the old rows hand over (``materialize_change_parts``) and leave as one retained host
+    record (``context_source_view.retire_host_rows``), and only when that rewritten request is published within it
+    (Astra RA3: the same request decided and published)."""
     updates = review_context_updates(ctx, families=pending, messages=messages)
-    if fit is None or not standing_checkout_rows(messages):
+
+    def unfit(rows: list, news: list) -> bool:
+        trace: dict = {}
+        deliver(rows, news, trace)
+        return any(r.get("status") == "minimum_view_unfit" for r in trace.get("tool_result_delivery") or [])
+    if deliver is None or not standing_checkout_rows(messages) or not unfit(messages, updates):
         return messages, updates
-    shown = [{"role": "tool", "tool_call_id": row.get("tool_call_id"), "content": str(row.get("result"))} for row in results]
-
-    def over(rows: list, news: list) -> int:  # tokens beyond the capacity, or None when the window is unknown
-        measured = fit([*rows, *shown, *news], list(schemas or []))
-        capacity = measured.get("capacity_total_tokens")
-        return None if not isinstance(capacity, int) else int(measured.get("estimated_input_tokens") or 0) - int(
-            measured.get("required_book_tokens") or 0) + int(measured.get("response_reserve_tokens") or 0) - capacity
-
-    excess, rows = over(messages, updates), list(messages)
-    handed = materialize_change_parts(ctx, rows) if excess is not None and excess > 0 else rows
+    rows = list(messages)
+    handed = materialize_change_parts(ctx, rows)
     if handed is rows:
         return messages, updates
     from ouroboros.context_source_view import retire_host_rows
@@ -1141,12 +1137,14 @@ def fitting_review_updates(ctx: Any, pending: Mapping[str, str], messages: list,
     rebuilt, facts = retire_host_rows(handed, covered, start=covered[0], cause="review_update_unfit", drive_root=getattr(
         ctx, "budget_drive_root", None) or ctx.drive_root, task_id=str(ctx.task_id),
         where="where this turn's review news and results did not fit beside them, their parts written instead")
-    again = review_context_updates(ctx, families=pending, messages=rebuilt) if facts is not None else []
+    if facts is None:
+        return messages, updates
+    again = review_context_updates(ctx, families=pending, messages=rebuilt)
     held = {_sha(row[REVIEW_HISTORY_MESSAGE_KEY].get("binding")) for row in [*rebuilt, *again]
             if isinstance(row.get(REVIEW_HISTORY_MESSAGE_KEY), dict)}  # the wave's letters this turn sends stay sent
     again += [row for row in updates if isinstance(row.get(REVIEW_HISTORY_MESSAGE_KEY), dict)
               and _sha(row[REVIEW_HISTORY_MESSAGE_KEY].get("binding")) not in held]
-    return (rebuilt, again) if facts is not None and over(rebuilt, again) < excess else (messages, updates)
+    return (messages, updates) if unfit(rebuilt, again) else (rebuilt, again)
 
 
 def materialize_change_parts(ctx: Any, messages: list, *, start: int = 0) -> list:

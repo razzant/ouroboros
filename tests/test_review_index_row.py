@@ -1334,7 +1334,7 @@ def test_an_ordinary_turn_after_an_update_sends_only_what_changed_beside_the_old
     assert estimate_context_prompt_tokens(messages, []) <= window and ctx._pending_review_context == {}
 
 
-@pytest.mark.parametrize("notice", ["named", "generic"])
+@pytest.mark.parametrize("notice", ["named", "generic", "long result"])
 def test_an_ordinary_turn_whose_window_cannot_hold_the_old_row_beside_its_news_hands_it_over(tmp_path, monkeypatch,
                                                                                                notice):
     """Astra RA2 (critical, repair 3): through the real tool-result publisher, a window that holds the old row with
@@ -1343,7 +1343,8 @@ def test_an_ordinary_turn_whose_window_cannot_hold_the_old_row_beside_its_news_h
     decision reaches the author at once, the result is delivered whole and the published view fits (before: the
     9,521-token union published over an 8,426-token window as ``minimum_view_unfit``). A generic notice (the commit
     gate's ``family="commit"``, no record named) keeps the new letters the turn sends through the hand-over (Carbon
-    RA3-F1: they were dropped)."""
+    RA3-F1: they were dropped). The decision is the publisher's own delivery (Astra RA3): a long result the ordinary
+    projection fits beside the old row keeps the prefix whole and the old row in place."""
     from ouroboros import review_history
     from ouroboros.context_fit import estimate_context_prompt_tokens
     from ouroboros.loop_tool_execution import process_tool_results
@@ -1375,9 +1376,14 @@ def test_an_ordinary_turn_whose_window_cannot_hold_the_old_row_beside_its_news_h
     view.queue_review_history_context(ctx, family="commit", repo_root=repo,
                                       record_id="rec-3" if notice == "named" else "")
     trace = {"tool_calls": []}
-    process_tool_results([{"fn_name": "review_change", "is_error": False, "tool_call_id": "review", "result": "Stored.",
+    result = "Stored. " + "A LONG RESULT LINE\n" * 4000 if notice == "long result" else "Stored."
+    window += 8000 if notice == "long result" else 0  # the old row and the news fit; the result is projected
+    process_tool_results([{"fn_name": "review_change", "is_error": False, "tool_call_id": "review", "result": result,
                            "args_for_log": {}, "trace_ref": {}}], messages, trace, lambda _text: None,
                          SimpleNamespace(_ctx=ctx), fit_candidate=measured_fit(window=window), tool_schemas=[])
+    if notice == "long result":
+        assert old in messages and measure(messages) <= window  # the prefix is kept: the projection fits it
+        return
     assert all(any(m.get(view.REVIEW_HISTORY_MESSAGE_KEY) == f[view.REVIEW_HISTORY_MESSAGE_KEY] for m in messages)
                for f in fresh)  # every new letter of the turn reaches the author
     assert old not in messages and measure(messages) <= window and ctx._pending_review_context == {}
