@@ -220,48 +220,62 @@ def _rounds_in_brief(rounds: list, repo_root: Any, named: set, decided: set = fr
 
 def _shown_sources(rounds: list, rows: list) -> list:
     """Every retained source a brief shows, as ``(holder, key)``: each seat's answer and the rebuttal (and what they
-    name as the same bytes), a shortened round's letters, the author's decisions and historical feedback, and the
-    index rows' sources, an author group's ``{"source_ref", "field"}`` envelope among them."""
+    name as the same bytes), a shortened round's letters, the author's decisions and historical feedback, an author's
+    selected view folded over a body (``actor_authored_view``: ``selected_view`` and the ``original``), and the index
+    rows' sources, an author group's ``{"source_ref", "field"}`` envelope among them."""
     holders = []
     for wave in rounds:
         if not isinstance(wave, dict):
             continue
+        decisions = [decision for decision in wave.get("author_decisions") or [] if isinstance(decision, dict)]
         for carrier in [*_carriers(wave), *(wave.get("letters") or [])]:
             holders += [(carrier, "source"), (carrier, "same_content_as")]
-        holders += [(decision, "source_ref") for decision in wave.get("author_decisions") or [] if isinstance(decision, dict)]
+        holders += [(decision, "source_ref") for decision in decisions]
         holders += [(feedback, "source") for feedback in wave.get("historical_feedback") or [] if isinstance(feedback, dict)]
+        for holder in [*_carriers(wave), *decisions]:
+            for value in list(holder.values()):
+                if isinstance(value, dict) and value.get("representation") == "actor_authored_view":
+                    holders += [(value, "selected_view"), (value.get("original") or {}, "source_ref")]
     holders += [(row, "source") for row in rows if isinstance(row, dict)]
     return [(holder, key) for holder, key in holders if isinstance(holder.get(key), dict)]
 
 
+def _requests(rounds: list, rows: list, task_id: str) -> list:
+    """``(source, asked, how)`` for each shown source a reader can resolve: a ledger source (``ref`` and ``role``), a
+    ``source_ref`` envelope (``how`` its envelope) or a bare task source (``how`` "bare")."""
+    out = []
+    for holder, key in _shown_sources(rounds, rows):
+        source = holder[key]
+        bare = source.get("source_ref") if isinstance(source.get("source_ref"), dict) else None
+        if isinstance(source.get("ref"), dict) and "role" in source:
+            out.append((source, source, None))
+        elif bare is not None and isinstance(bare.get("ref"), dict) and "role" in bare:
+            out.append((bare, bare, None))
+        elif (bare or source).get("kind") == "task_source":
+            ref = {k: v for k, v in (bare or source).items() if k != "read"}
+            out.append((source, {"ref": ref, "role": str(source.get("field") or key), "task_id": str(
+                source.get("task_id") or task_id)}, source if bare is not None else "bare"))
+    return out
+
+
 def _with_readers(rounds: list, rows: list, reader: Any, task_id: str = "") -> None:
     """Every retained source the brief shows gets this seat's reader in place of its owner's task-relative one (a
-    Continue root's ``read_file`` resolves under another task; a delegated or packet seat has none), a ledger
-    source (``ref`` and ``role``) and a bare ``source_ref`` envelope alike. Each is asked once first, so a letter
-    whose one address is missing reads by another address of the same bytes that opens (Astra RA4D)."""
-    def request(source: dict) -> tuple:
-        if isinstance(source.get("ref"), dict) and "role" in source:
-            return source, None
-        bare = source.get("source_ref")
-        if isinstance(bare, dict) and isinstance(bare.get("ref"), dict) and "role" in bare:
-            return bare, None
-        if isinstance(bare, dict) and bare.get("kind") == "task_source":
-            return {"ref": {k: v for k, v in bare.items() if k != "read"}, "role": str(source.get("field") or "source"),
-                    "task_id": str(source.get("task_id") or task_id)}, source
-        return None, None
-    shown = [(source, *request(source)) for holder, key in _shown_sources(rounds, rows) for source in [holder[key]]]
-    for _source, asked, _envelope in shown:  # each once first: a readable address of equal bytes serves them all
-        if asked is not None:
-            reader(asked)
-    for source, asked, envelope in shown:
-        if asked is None:
-            continue
-        if envelope is None:
+    Continue root's ``read_file`` resolves under another task; a delegated or packet seat has none). Each is asked
+    once first (``render_review_history`` does it before any round is shortened), so a letter whose one address is
+    missing reads by another address of the same bytes that opens (Astra RA4D, Carbon RA5F-F2b)."""
+    shown = _requests(rounds, rows, task_id)
+    for _source, asked, _how in shown:
+        reader(asked)
+    for source, asked, how in shown:
+        if how is None:
             asked["ref"] = {key: value for key, value in asked["ref"].items() if key != "read"}
             asked["read"] = reader(asked)
+        elif how == "bare":
+            source.pop("read", None)
+            source["read"] = reader(asked)
         else:
-            envelope["source_ref"] = asked["ref"]
-            envelope["read"] = reader(asked)
+            how["source_ref"] = asked["ref"]
+            how["read"] = reader(asked)
 
 
 def render_review_history(history: Any, *, drive_root: Any, repo_root: Any, task_id: str = "",
@@ -287,6 +301,8 @@ def render_review_history(history: Any, *, drive_root: Any, repo_root: Any, task
                if isinstance(row, dict) and row.get("history_role") != "open"}
     # Shortening and shared bytes first, on the exact texts; then each seat's entries are named in the index only
     # where the rows the brief SHOWS (after the author's selection: a noted decision shows the note) hold them.
+    for _source, asked, _how in _requests(dispute["rounds"], dispute["decision_rows"], task_id) if reader else ():
+        reader(asked)  # every shown address once, before a round is shortened: equal bytes read by one that opens
     rounds = _seat_words_once(_rounds_in_brief(dispute["rounds"], repo_root, named, decided, reader),
                               dispute["decision_rows"], task_id, reader)
     if reader is not None:  # the seat's own readers for every source it is shown (``reader``: its transport's)

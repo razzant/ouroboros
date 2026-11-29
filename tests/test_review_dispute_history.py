@@ -1777,6 +1777,10 @@ def test_every_shown_source_shape_gets_the_seats_reader_and_equal_bytes_read_by_
                            "historical_feedback": [{"source": {"source_ref": dict(bare), "field": "parsed_findings"}}]}],
                "decision_rows": [{"decision_kind": "actor_history_group", "group_ref": "g", "remark": "m", "reason": "r",
                                   "source": {"source_ref": dict(bare), "field": "review_notes[0]"}}]}
+    history["rounds"][0]["reviewers"] = [{"seat_id": "s1", "response": {"source": dict(wrapped, role="response"), "text": {
+        "representation": "actor_authored_view", "original": {"kind": "review_history_body", "source_ref": {
+            k: v for k, v in bare.items() if k != "read"}, "field": "text", "content_sha256": "c" * 64},
+        "selected_view": dict(bare)}}}]  # an author's view folded over the letter (Carbon RA5F-F2a)
     text = render_review_history(history, drive_root=None, repo_root=None, task_id="task-1", reader=packet_reader)
     assert '"tool": "read_file"' not in text and text.count("not readable by this seat") >= 3
     assert '"tool": "read_file"' in render_review_history(history, drive_root=None, repo_root=None, task_id="task-1")
@@ -1794,6 +1798,17 @@ def test_every_shown_source_shape_gets_the_seats_reader_and_equal_bytes_read_by_
         _with_readers([{"reviewers": [{"response": carrier} for carrier in carriers]}], [], _history_reader(project, brief))
         reads = [carrier["source"]["read"] for carrier in carriers]
         assert all(isinstance(read, dict) and (project / read["path"]).read_bytes() == letter for read in reads), order
+    # Carbon RA5F-F2b: rendered whole, another checkout's round shortened to its letters: the missing address first
+    # still reads by the copy that opened, since every shown address is asked before a round is shortened.
+    sources = [{"role": "response", "status": "retained", "ref": dict(ref), "task_id": "task-1"} for ref in (lost, kept)]
+    there = {"kind": "review_dispute_history", "status": "complete", "record_heads": [], "gaps": [], "rounds": [{
+        "review_record_id": "rec-x", "surface": "change", "subject": {"root": str(tmp_path / "there")},
+        "reviewers": [{"seat_id": f"s{i}", "response": {"source": source}} for i, source in enumerate(sources)]}],
+        "decision_rows": [{"review_record_id": "rec-x", "decision_kind": "review_part", "seat_id": "s0", "part": "change",
+                           "history_role": "current", "source": sources[0], "remark": "m", "reason": {"verdict": "FAIL"}}]}
+    shown = render_review_history(there, drive_root=None, repo_root=str(project), task_id="task-1",
+                                  reader=_history_reader(project, brief))
+    assert '"letters"' in shown and "not readable by this seat" not in shown.split("### Recorded review dispute index")[0]
     gone = {"source": {"role": "response", "status": "retained", "ref": dict(lost, sha256="f" * 64), "task_id": "task-1"}}
     _with_readers([{"reviewers": [{"response": gone}]}], [], _history_reader(project, brief))
     assert gone["source"]["read"] == packet_reader(None)  # no address opens: said not readable
