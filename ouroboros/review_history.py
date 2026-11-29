@@ -58,22 +58,48 @@ def _attempts(drive_root: Any, repo_root: Any, task_id: str, attempts_root: Any 
             continue
         for row in held:
             if (row.task_id in tasks if tasks else row.task_id == task_id) and (key is None or row.repo_key == key):
-                rows.setdefault(_attempt_identity_tuple(row), row)
+                # one physical send, as the paid pool counts it: two credible sends of one local number stay two
+                rows.setdefault((*_attempt_identity_tuple(row), row.review_retry_key, row.started_ts), row)
     return sorted(rows.values(), key=_attempt_order_key)
 
 
-def _member_tasks(drive_root: Any, task_id: str) -> tuple:
+def _unshown_paid_waves(drive_root: Any, tasks: Any, attempts: list, records: dict) -> list:
+    """Gaps for the paid code waves this work's canonical accounting keeps (``review_cycles.note_paid_code_wave``,
+    #4511) that no attempt row read here and no record found here carries (its own drive retired, its index row
+    lost): a witnessed paid round is an attributed gap, never an empty "complete" dispute (Astra RA4D). Each send
+    once; a task without such receipts gets none."""
+    from ouroboros.review_state import _load_state_unlocked
+
+    try:
+        notes = _load_state_unlocked(pathlib.Path(drive_root), strict_attempt_authority=True).paid_code_waves
+    except (OSError, TypeError, ValueError) as exc:
+        return [_gap(f"this work's paid-wave accounting could not be read ({type(exc).__name__})")]
+    sends = {(row.task_id, row.attempt, row.review_retry_key, row.started_ts) for row in attempts}
+    keys = {str((record.get("fingerprints") or {}).get("retry_key") or "") for record in records.values()} - {""}
+    unshown = {(note.get("task_id"), note.get("attempt"), note.get("review_retry_key"), note.get("started_ts")): note
+               for note in notes if isinstance(note, dict) and note.get("task_id") in tasks}
+    return [_gap("a paid code review wave this work's accounting keeps has no round here: its attempt row and record "
+                 "could not be read", task_id=send[0], attempt=send[1], tool=note.get("tool_name"), started=send[3])
+            for send, note in unshown.items() if send not in sends and str(send[2] or "") not in keys]
+
+
+def _member_tasks(drive_root: Any, task_id: str, gaps: list | None = None) -> tuple:
     """The tasks whose reviews are this task's one dispute: the task and the roots it continues, nearest first
     (``continuation_admission.continuation_ancestry``, the chain the paid review pool already follows), so a Continue
     successor's first panel and resident rows see the rounds its predecessors ran. A sibling or a child is never one;
-    an unprovable hop ends the chain there. Read at each use, as the pool reads it: a hop that failed once is read
-    again, never remembered short."""
+    an unprovable hop ends the chain there, and ``gaps`` receives the episode where a read or check failed (the
+    lineage behind it unproven, as the paid pool's allowance states it: Astra RA4D). Read at each use, as the pool
+    reads it: a hop that failed once is read again, never remembered short."""
+    lineage: list = []
     try:
         from supervisor.continuation_admission import continuation_ancestry
 
-        return tuple(continuation_ancestry(drive_root, task_id)) or (task_id,)
+        return tuple(continuation_ancestry(drive_root, task_id, lineage)) or (task_id,)
     except Exception:  # noqa: BLE001 -- an unreadable chain is this task alone, as the walk itself ends
+        lineage.append(task_id)
         return (task_id,)
+    finally:
+        (gaps if gaps is not None else []).extend(lineage)
 
 
 # Review records that belong to a task's change dispute: every ledger surface but the plan family's intentions.
@@ -233,7 +259,11 @@ def review_dispute_history(history: Any = (), *, drive_root: Any, repo_root: Any
         return copy.deepcopy(history)
     rounds, gaps, seen_text, records, done, visiting = [], [], {}, {}, set(), set()
     unread: list = []
-    tasks = _member_tasks(drive_root, task_id) if repo_root is None and drive_root is not None and task_id else (task_id,)
+    lineage: list = []
+    tasks = _member_tasks(drive_root, task_id, lineage) if repo_root is None and drive_root is not None and task_id else (
+        task_id,)
+    gaps.extend(_gap("the Continue lineage behind this episode could not be read: rounds of the roots it continues "
+                     "may be missing here", task_id=str(episode)) for episode in lineage)
     try:
         attempts = _attempts(drive_root, repo_root, task_id, attempts_root, unread, tasks=tasks)
     except (OSError, TypeError, ValueError) as exc:
@@ -288,6 +318,8 @@ def review_dispute_history(history: Any = (), *, drive_root: Any, repo_root: Any
         except (ImportError, OSError, KeyError, TypeError, ValueError) as exc:
             gaps.append(_gap(str(exc), record_id=rid))
             done.add(rid)
+    if previous_records is None and repo_root is None:
+        gaps.extend(_unshown_paid_waves(drive_root, tasks, attempts, records))
     if previous_records is None:
         views = {view["review_record_id"]: view for view in rounds}
         for row in attempts:

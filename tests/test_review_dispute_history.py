@@ -993,7 +993,7 @@ def test_a_continue_successor_reviews_with_the_rounds_of_the_roots_it_continues(
     (here / ".git").mkdir(parents=True)
     chains = {"successor": ("successor", "first")}
     monkeypatch.setattr("supervisor.continuation_admission.continuation_ancestry",
-                        lambda drive, task: chains.get(task, (task,)))
+                        lambda drive, task, gaps=None: chains.get(task, (task,)))  # the real signature
 
     def record(task):
         rid = ledger.write_record(tmp_path, ledger.build_commit_gate_record(
@@ -1122,6 +1122,43 @@ def test_a_continue_successor_opens_its_roots_sources_and_attempts_through_their
         short = review_dispute_history(drive_root=tmp_path, repo_root=None, task_id=child, discover=True)
     again = review_dispute_history(drive_root=tmp_path, repo_root=None, task_id=child, discover=True)
     assert rid not in str(short["rounds"]) and rid in str(again["rounds"])  # read again once the hop reads
+    lineage = [g for g in short["gaps"] if "Continue lineage" in g["reason"]]  # stated, as the allowance states it
+    assert lineage and short["status"] == "source_unavailable" and not [
+        g for g in again["gaps"] if "Continue lineage" in g["reason"]]
+
+
+def test_the_dispute_counts_sends_as_the_paid_pool_does_and_names_a_kept_paid_wave_it_cannot_show(tmp_path):
+    """Astra RA4D (#4511 interplay), both directions: two credible sends of one local attempt number (different retry
+    keys and starts, in two attempt stores) are two rounds, a send replicated in both stores is one; a paid wave
+    the canonical accounting keeps whose attempt row and record cannot be read is a named gap, never an empty
+    "complete" dispute, while a work without such a receipt stays plainly empty."""
+    from ouroboros.review_history import review_dispute_history
+    from ouroboros.review_state import AdvisoryReviewState, CommitAttemptRecord, make_repo_key, save_state
+
+    repo, canonical, own = tmp_path / "repo", tmp_path / "data", tmp_path / "own"
+    (repo / ".git").mkdir(parents=True)
+
+    def attempt(words, retry, started):
+        return CommitAttemptRecord(ts=started, commit_message="legacy", status="reviewed", repo_key=make_repo_key(repo),
+                                   task_id="t", root_task_id="t", attempt=1, paid=True, tool_name="commit_reviewed",
+                                   review_retry_key=retry, started_ts=started,
+                                   critical_findings=[{"item": "c", "reason": words}])
+    first, second = attempt("FIRST SEND", "k1", "2026-11-01T00:00:00Z"), attempt("SECOND SEND", "k2", "2026-11-02T00:00:00Z")
+    for folder, rows in ((canonical, [first]), (own, [second, attempt("FIRST SEND", "k1", "2026-11-01T00:00:00Z")])):
+        state = AdvisoryReviewState()
+        state.attempts = rows
+        save_state(folder, state)
+    rounds = str(review_dispute_history(drive_root=canonical, repo_root=None, task_id="t", attempts_root=own)["rounds"])
+    assert rounds.count("FIRST SEND") == 1 and rounds.count("SECOND SEND") == 1
+    assert review_dispute_history(drive_root=tmp_path / "empty", repo_root=None, task_id="t")["gaps"] == []
+    kept = AdvisoryReviewState()  # its own drive retired, its index row lost: only the canonical receipt is left
+    kept.paid_code_waves = [{"root_task_id": "t", "review_budget_repo_key": "", "repo_key": make_repo_key(repo),
+                             "tool_name": "commit_reviewed", "task_id": "t", "attempt": 2, "review_retry_key": "k3",
+                             "started_ts": "2026-11-03T00:00:00Z"}]
+    save_state(tmp_path / "kept", kept)
+    shown = review_dispute_history(drive_root=tmp_path / "kept", repo_root=None, task_id="t")
+    assert shown["status"] == "source_unavailable" and [(g["source"].get("attempt"), g["source"].get("started"))
+                                                         for g in shown["gaps"]] == [(2, "2026-11-03T00:00:00Z")]
 
 
 def test_a_rejoin_names_only_what_its_dispatched_seats_were_given_and_keeps_its_presented_list(tmp_path):
