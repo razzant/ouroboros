@@ -192,13 +192,10 @@ def _series_class(surface: Any) -> str:
 
 
 def checkout_key(root: Any) -> str:
-    """A recorded checkout's identity: its repository key while the directory exists, else its own resolved path. A
-    removed checkout (a cleaned-up worktree, a task drive's copy) never takes the key of the directory or repository
-    its path would walk up to now (Carbon C3: 18 of C11's 20 records collapsed into their task drive)."""
-    from ouroboros.review_state import make_repo_key
-
-    path = pathlib.Path(root)
-    return make_repo_key(path) if path.exists() else str(path.resolve(strict=False))
+    """A recorded checkout's identity: the path it recorded, resolved as a path, never the directory or repository
+    that path walks up to on today's disk, which removing or reusing it changes (Carbon C3: 18 of C11's 20 records
+    collapsed into their task drive; Astra RA3: a reused path joined the enclosing worktree's series)."""
+    return str(pathlib.Path(root).resolve(strict=False))
 
 
 def _checkout(record: dict) -> str:

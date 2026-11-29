@@ -976,6 +976,8 @@ def test_a_removed_checkout_keeps_its_own_identity_and_a_link_across_checkouts_d
     for root in copies:
         shutil.rmtree(root)
     assert nested not in read()["series_heads"] and read(tmp_path / "drive")["series_heads"] == []
+    inner.mkdir()  # the path reused as an ordinary directory inside the outer repository (Astra RA3)
+    assert nested not in read()["series_heads"]
     brief = render_review_history(read(tmp_path / "drive"), drive_root=None, repo_root=tmp_path / "drive", task_id=task)
     assert brief.count("another checkout's round") == 3  # each removed copy is its own checkout, none the drive's
     across = record(outer, previous=[nested])
