@@ -133,12 +133,14 @@ def _seat_words_once(rounds: list, rows: list, task_id: str = "") -> list:
             parsed.setdefault((row.get("review_record_id"), row.get("seat_id"), row.get("part")), []).extend(
                 row["reason"].get("findings") or [])
     shown = copy.deepcopy(rounds)
+    shared = {(_decision_ref(c.get("source")) or {}).get("sha256") for wave in shown for c in _carriers(wave)
+              if "same_content_as" in c}  # bytes another carrier points at stay exactly as they were
     for wave in shown:
         for seat in wave.get("reviewers") or [] if isinstance(wave, dict) else []:
             response = seat.get("response") if isinstance(seat, dict) else None
             text = response.get("text") if isinstance(response, dict) else None
             ref = _decision_ref((response or {}).get("source"))
-            value = _whole_json(text) if isinstance(text, str) and ref else None
+            value = _whole_json(text) if isinstance(text, str) and ref and ref["sha256"] not in shared else None
             parts = value if isinstance(value, dict) else {(seat.get("parts") or ["change"])[0]: value}
             said = 0
             for part, entries in parts.items():
@@ -189,12 +191,16 @@ def _rounds_in_brief(rounds: list, repo_root: Any, named: set, decided: set = fr
                       **({"author_rebuttal": wave["author_rebuttal"]} if wave.get("author_rebuttal") else {}),
                       "round": _HISTORY_WORDS["other_checkout"], "read": {"tool": "query_data", "arguments": {
                           "op": "json", "kind": "review_ledger", "ids": [rid]}}})
-    inline = {(_decision_ref(c.get("source")) or {}).get("sha256") for wave in shown for c in _carriers(wave) if "text" in c}
+    inline = {(_decision_ref(c.get("source")) or {}).get("sha256"): c.get("source") for wave in shown
+              for c in _carriers(wave) if "text" in c}
     for carrier in (c for wave in shown for c in _carriers(wave) if "same_content_as" in c and "text" not in c):
         sha = (_decision_ref(carrier.get("source")) or {}).get("sha256")
         if sha not in inline and sha in texts:
-            carrier["text"] = texts[sha]
-            inline.add(sha)
+            carrier["text"] = texts[sha]  # its own exact bytes, before any seat display is applied
+            carrier.pop("same_content_as", None)
+            inline[sha] = carrier.get("source")
+        elif sha in inline:
+            carrier["same_content_as"] = inline[sha]  # the copy this brief shows
     return shown
 
 
@@ -210,7 +216,7 @@ def render_review_history(history: Any, *, drive_root: Any, repo_root: Any, task
     from ouroboros.review_resident_rows import _display_view
 
     dispute = review_dispute_history(history, drive_root=drive_root, repo_root=None, task_id=task_id)
-    comparison, parsed = dispute.get("comparison"), dispute["decision_rows"]  # the producer's words, before notes
+    comparison = dispute.get("comparison")
     if task_id and drive_root is not None:
         from ouroboros.review_history_view import selected_review_history
         dispute = selected_review_history(dispute, drive_root=drive_root, task_id=task_id)["history"]
@@ -218,8 +224,10 @@ def render_review_history(history: Any, *, drive_root: Any, repo_root: Any, task
     named = {a.get("review_record_id") for a in (comparison or {}).get("anchors") or [] if a.get("named")}
     decided = {row.get("review_record_id") for row in dispute["decision_rows"]  # a settled decision, not an open one
                if isinstance(row, dict) and row.get("history_role") != "open"}
-    section = build_review_history_section(_rounds_in_brief(_seat_words_once(dispute["rounds"], parsed, task_id), repo_root,
-                                                            named, decided))
+    # Shortening and shared bytes first, on the exact texts; then each seat's entries are named in the index only
+    # where the rows the brief SHOWS (after the author's selection: a noted decision shows the note) hold them.
+    section = build_review_history_section(_seat_words_once(_rounds_in_brief(dispute["rounds"], repo_root, named,
+                                                                             decided), dispute["decision_rows"], task_id))
     if dispute.get("paid_briefs"):
         section += _HISTORY_WORDS["paid"].format(briefs=json.dumps(dispute["paid_briefs"], ensure_ascii=False,
                                                                    sort_keys=True))

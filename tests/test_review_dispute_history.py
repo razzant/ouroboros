@@ -1382,3 +1382,65 @@ def test_a_seat_reads_other_checkouts_rounds_whole_when_its_own_window_holds_the
     else:
         assert "THE OTHER CHECKOUT'S WHOLE LETTER" not in text and "another checkout's round" in text, len(text)
         assert ("does not fit this seat's window" if window == "unfit" else "window is not evidenced") in text
+
+
+def test_a_seat_entry_is_named_in_the_index_only_where_the_shown_row_holds_it_and_shared_bytes_stay_exact(tmp_path):
+    """Fable F1, Carbon RA3-F4, Astra RA3 (author attribution), both directions. An entry is named `in_index` only
+    where the row the brief shows still holds the critic's words: an author's note on a current FAIL keeps the
+    critic's words inline in its round (the note in the index), an un-noted finding is still said once. Shared bytes
+    are restored as their own exact text before any seat display: a later round whose answer has the same bytes as a
+    shortened round's reads them raw against its own decisions, and an author's rebuttal quoting a critic's JSON
+    verbatim keeps exactly the author's text."""
+    import json
+    from types import SimpleNamespace
+
+    from ouroboros import review_ledger as ledger
+    from ouroboros.review_history import review_dispute_history
+    from ouroboros.review_history_brief import render_review_history
+    from ouroboros.review_history_view import decision_entries, publish_review_history_view, retain_review_history_view
+    from ouroboros.triad_review import parse_two_part_answer
+    from tests.test_review_history_view import capsule
+    from tests.test_review_ledger import _facts, _raw
+
+    here, there = tmp_path / "here", tmp_path / "there"
+    for root in (here, there):
+        (root / ".git").mkdir(parents=True)
+    finding = {"item": "code_quality", "verdict": "FAIL", "severity": "critical", "reason": "THE CRITIC'S OWN SENTENCE"}
+    raw = json.dumps({"change": [finding]})
+
+    def record(root, text, parts=("change",), rebuttal=None):
+        answers = parse_two_part_answer(text, list(parts), model_label="m", slot_id="s1") or {}
+        for answer in answers.values():
+            answer.pop("items", None)
+        rid = ledger.write_record(tmp_path, ledger.build_commit_gate_record(_facts([_raw(
+            "s1", "m", "responded" if answers else "parse_failure", parts=parts, raw_text=text,
+            answers=answers or None)], task_id="task-1"), drive_root=tmp_path))["record_id"]
+        source = ledger.retain_text_source(tmp_path, "task-1", record_id=rid, seat_id="author", role="rebuttal",
+                                           text=rebuttal) if rebuttal else None
+        ledger.revise_record(tmp_path, rid, lambda r: {**r, "surface": "change", "subject": {**r["subject"], "root": str(root)},
+            "brief": {**r["brief"], "dispute_input": {"previous_records": [], "gaps": [], "rebuttal": source}}})
+        return rid
+
+    first = record(there, raw)  # another checkout: shortened in a brief for `here`
+    record(there, json.dumps({"change": [{**finding, "reason": "A SOLO FINDING"}]}))  # unique bytes, not noted
+    same = record(here, raw, parts=("change", "coupling"))  # the same bytes; as two parts it parses to no finding
+    quoting = record(here, json.dumps({"change": []}) , rebuttal=raw)  # the author quotes the critic verbatim
+    history = review_dispute_history(drive_root=tmp_path, repo_root=None, task_id="task-1", discover=True)
+    text = render_review_history(history, drive_root=None, repo_root=here, task_id="task-1")
+    rounds = text.split("### Recorded review dispute index")[0]
+    assert rounds.count(json.dumps(raw)[1:-1]) == 1  # once, exact: the copy the rebuttal names as the same bytes
+    assert "in_index" not in rounds.split(f"### Round {same}")[1].split("### Round")[0]  # pointed at: never rewritten
+    assert quoting in text and "another checkout's round" in text and first in text
+
+    current = next(e for e in decision_entries(history) if e["bound_decision"] and e["row"]["review_record_id"] == first)
+    note = {"bound_decision": current["bound_decision"], "remark": "AUTHOR NOTE", "reason": "AUTHOR REASON"}
+    pointer = retain_review_history_view(tmp_path, "task-1", capsule=capsule([]), covered=[], review_notes=[note],
+                                         applied_receipt={"status": "applied", "view_revision": "e" * 64})
+    publish_review_history_view(SimpleNamespace(task_id="task-1", drive_root=tmp_path), capsule([]),
+                                {"status": "applied"}, pointer=pointer)
+    noted = render_review_history(history, drive_root=tmp_path, repo_root=there, task_id="task-1")
+    assert "THE CRITIC'S OWN SENTENCE" in noted.split("### Recorded review dispute index")[0]  # inline, not in_index
+    assert "AUTHOR NOTE" in noted.split("### Recorded review dispute index")[1]
+    plain = render_review_history(review_dispute_history(drive_root=tmp_path, repo_root=None, task_id="task-1",
+                                                         discover=True), drive_root=None, repo_root=there, task_id="task-1")
+    assert '\\"in_index\\": \\"code_quality\\"' in plain and plain.count("A SOLO FINDING") == 1  # said once
