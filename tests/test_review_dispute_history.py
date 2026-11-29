@@ -1,4 +1,5 @@
 """Both parts of the existing review brief preserve supplied dispute facts."""
+import json
 from copy import deepcopy
 from pathlib import Path
 
@@ -859,6 +860,44 @@ def test_a_damaged_index_row_is_a_stated_gap_of_cold_discovery_and_a_task_withou
             "missing here"]
     segment.write_text(segment.read_text(encoding="utf-8").replace("{not json\n", ""), encoding="utf-8")
     assert not [g for g in cold()["gaps"] if "index" in g["reason"]] and cold("task-without-reviews")["gaps"] == []
+
+    # Astra RA2: an unreadable segment, an unlistable archive and a row naming no record exactly are each a stated
+    # gap beside every readable row; and the next ordinary notification reads as the cold reading does.
+    import os
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from ouroboros import review_history_view as view, review_resident_rows as resident
+    hot_rid = ledger.write_record(tmp_path, ledger.build_commit_gate_record(
+        _facts([_raw("s1", "m1", parts=BOTH, raw_text="Hot answer")]), drive_root=tmp_path))["record_id"]
+    opened, listed = Path.open, os.scandir
+
+    def denied(self, *args, **kwargs):
+        if self == segment:
+            raise PermissionError("segment unreadable")
+        return opened(self, *args, **kwargs)
+
+    def unlisted(path="."):
+        if Path(path) == ledger.ledger_dir(tmp_path):
+            raise PermissionError("listing not permitted")
+        return listed(path)
+
+    def reasons(history):
+        return [g["reason"] for g in history["gaps"] if "index" in g["reason"]]
+    for patched, reason, kept in ((patch.object(Path, "open", denied), "unreadable_segment", [hot_rid]),
+                                  (patch.object(os, "scandir", unlisted), "unlistable_archive", [hot_rid])):
+        with patched:
+            partial = cold()
+        assert [r["review_record_id"] for r in partial["rounds"]] == kept and reason in reasons(partial)[0], reason
+    with hot.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"task_id": "task-1", "surface": "change", "record_id": hot_rid,
+                                 "revision": "torn"}) + "\n")
+    torn = cold()
+    assert [r["review_record_id"] for r in torn["rounds"]] == [rid, hot_rid] and "invalid_index_row" in reasons(torn)[0]
+    ctx = SimpleNamespace(task_id="task-1", drive_root=tmp_path, _pending_review_context={})
+    updates = view.review_context_updates(ctx, families={"record:" + hot_rid: hot_rid}, messages=[])
+    accounts = next(r for r in updates if resident._review_index_identity(r) == ("commit", "accounts"))
+    assert resident._resident_view(accounts)["status"] == "source_unavailable"  # the cold gap is not withdrawn
 
 
 def test_a_continue_successor_reviews_with_the_rounds_of_the_roots_it_continues(tmp_path, monkeypatch):

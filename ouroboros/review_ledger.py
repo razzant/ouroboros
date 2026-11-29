@@ -449,14 +449,14 @@ def index_row(drive_root: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
     return row
 
 
-def _index_segments(drive_root: Any) -> List[pathlib.Path]:
+def _index_segments(drive_root: Any, gap_reasons: set[str] | None = None) -> List[pathlib.Path]:
     """Archived index segments, oldest first (``index.<stamp>.jsonl``)."""
     try:
         with os.scandir(ledger_dir(drive_root)) as entries:
             return sorted(pathlib.Path(e.path) for e in entries if e.is_file() and e.name != INDEX_NAME
                           and e.name.startswith("index.") and e.name.endswith(".jsonl"))
-    except OSError:
-        return []
+    except OSError as exc:  # a missing folder holds no archive; any other failure is a stated gap, never "complete"
+        return [] if (gap_reasons is None or isinstance(exc, FileNotFoundError)) else gap_reasons.add("unlistable_archive") or []
 
 
 def _rotate_index_if_needed(drive_root: Any) -> None:
@@ -471,9 +471,7 @@ def _rotate_index_if_needed(drive_root: Any) -> None:
         return
     keep: List[Dict[str, Any]] = []
     archive: List[Dict[str, Any]] = []
-    for row in iter_jsonl_objects(hot):
-        if not isinstance(row, dict):
-            continue
+    for row in iter_jsonl_objects(hot):  # objects only (``dict_only``)
         record = load_record(drive_root, str(row.get("record_id") or "")) if row.get("heavy_stripped") else row
         (archive if record is not None and record_sources_resolvable(drive_root, record) else keep).append(row)
     target, suffix = ledger_dir(drive_root) / f"index.{_stamp()}.jsonl", 0
@@ -509,33 +507,35 @@ def newest_rotation_ts(drive_root: Any) -> str:
     an archived segment, rows written after it are all in the hot index."""
     stamps = [m.group(1) for path in _index_segments(drive_root)
               if (m := re.fullmatch(r"index\.(\d{8}T\d{6})(?:_\d+)?\.jsonl", path.name))]
-    if not stamps:
-        return ""
-    s = max(stamps)
-    return f"{s[0:4]}-{s[4:6]}-{s[6:8]}T{s[9:11]}:{s[11:13]}:{s[13:15]}+00:00"
+    s = max(stamps, default="")
+    return f"{s[0:4]}-{s[4:6]}-{s[6:8]}T{s[9:11]}:{s[11:13]}:{s[13:15]}+00:00" if s else ""
 
 
 def _index_rows(drive_root: Any, *, task_id: str = "", surface: str = "", limit: Optional[int] = None,
                 hot_only: bool = False, exact_task: bool = False, gap_reasons: set[str] | None = None) -> List[Dict[str, Any]]:
     seen: Dict[str, int] = {}
     out: List[Dict[str, Any]] = []
-    paths = [index_path(drive_root)] + ([] if hot_only else [*reversed(_index_segments(drive_root))])
-    for row in (r for p in paths for r in reversed(list(iter_jsonl_objects(p, gap_reasons=gap_reasons)))):
-        record_id = str(row.get("record_id") or "")
-        if not record_id or (task_id and task_id not in (row.get("task_id"), row.get("root_task_id"))):
-            continue
-        if exact_task and row.get("task_id") != task_id:
-            continue
-        if surface and str(row.get("surface") or "") != surface:
-            continue
-        prior = seen.get(record_id)
-        if prior is None:
-            seen[record_id] = len(out)
-            out.append(row)
-        elif int(row.get("revision") or 0) > int(out[prior].get("revision") or 0):
-            out[prior] = row  # a revision row appended out of order still wins by number
-        if limit is not None and len(out) >= limit:
-            break
+    for path in [index_path(drive_root)] + ([] if hot_only else [*reversed(_index_segments(drive_root, gap_reasons))]):
+        try:  # with ``gap_reasons`` an unreadable segment is its reason beside the readable ones, else the caller's
+            rows = list(iter_jsonl_objects(path, gap_reasons=gap_reasons))
+        except OSError:
+            if gap_reasons is None:
+                raise
+            rows = gap_reasons.add("unreadable_segment") or []
+        for row in reversed(rows):
+            record_id, revision = str(row.get("record_id") or ""), row.get("revision") or 0
+            if ((task_id and task_id not in (row.get("task_id"), row.get("root_task_id"))) or (exact_task and row.get(
+                    "task_id") != task_id) or (surface and str(row.get("surface") or "") != surface)):
+                continue
+            if not record_id or isinstance(revision, bool) or not isinstance(revision, int):  # names no record exactly
+                (gap_reasons if gap_reasons is not None else set()).add("invalid_index_row")
+            elif (prior := seen.get(record_id)) is None:
+                seen[record_id] = len(out)
+                out.append(row)
+            elif revision > (out[prior].get("revision") or 0):
+                out[prior] = row  # a revision row appended out of order still wins by number
+            if limit is not None and len(out) >= limit:
+                return out
     return out
 
 
