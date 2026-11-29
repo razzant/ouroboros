@@ -14,7 +14,7 @@ from ouroboros import delegate_custody_current as current
 from ouroboros import delegate_registration_policy as policy
 from ouroboros import delegate_workspace_hold as hold
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
-from tests._bound_registration import binding
+from tests._bound_registration import binding, release
 from tests._delegated_transport_shared import _owned_gateway_uses_each_test_transport  # noqa: F401 -- autouse
 from tests.test_delegate_shared_registration import WAIT, _owed, _rows, _start, w  # noqa: F401 -- shared fixture
 
@@ -154,13 +154,13 @@ def test_a_later_registration_of_the_folder_waits_for_the_earlier_ones_unanswere
     w.engine.projects[folder] = "q0"
     removed = _answers(w, monkeypatch, "applied")
     with pytest.raises(TimeoutError):
-        policy.remove_registration(w.root, w.engine, "q0", facts, registration_root=folder)
+        release(w.root, w.engine, "q0", facts, registration_root=folder)
     w.engine.projects[folder] = "q1"  # the folder registered again, under a new id
     with pytest.raises(ClaudexorUnavailable) as held:
-        policy.remove_registration(w.root, w.engine, "q1", facts, registration_root=folder)
+        release(w.root, w.engine, "q1", facts, registration_root=folder)
     assert held.value.code == "registration_unconfirmed" and w.engine.deletes == ["q0"], "nothing sent for q1"
-    assert policy.remove_registration(w.root, w.engine, "q0", facts, registration_root=folder)[0] == "gone_after_unknown"
-    assert policy.remove_registration(w.root, w.engine, "q1", facts, registration_root=folder)[0] == "removed"
+    assert release(w.root, w.engine, "q0", facts, registration_root=folder)[0] == "gone_after_unknown"
+    assert release(w.root, w.engine, "q1", facts, registration_root=folder)[0] == "removed"
     assert removed == ["q0", "q1"] and hold.folder_release(w.root, folder, facts) == ""
 
 
@@ -171,12 +171,12 @@ def test_custody_repeats_a_lost_historical_release_only_at_the_folder_it_left_fo
     w.engine.projects[folder] = "q0"
     removed = _answers(w, monkeypatch, "lost")
     with pytest.raises(TimeoutError):
-        policy.remove_registration(w.root, w.engine, "q0", facts, registration_root=folder, lane="historical")
+        release(w.root, w.engine, "q0", facts, registration_root=folder, lane="historical")
     assert _held(w, "q0", folder) == ("historical", "q0") and w.engine.deletes == ["q0"]
     with pytest.raises(ClaudexorUnavailable) as moved:  # another folder: no bound release of it ever left
-        policy.remove_registration(w.root, w.engine, "q0", facts, registration_root=str(w.root / "elsewhere"))
+        release(w.root, w.engine, "q0", facts, registration_root=str(w.root / "elsewhere"))
     assert moved.value.code == "registration_unconfirmed" and w.engine.deletes == ["q0"]
-    assert policy.remove_registration(w.root, w.engine, "q0", facts, registration_root=folder)[0] == "removed"
+    assert release(w.root, w.engine, "q0", facts, registration_root=folder)[0] == "removed"
     assert removed == ["q0"] and w.engine.deletes == ["q0", "q0"] and _held(w, "q0", folder) == ("historical", "")
 
 
@@ -188,7 +188,7 @@ def test_custody_only_holds_for_an_old_row_no_bound_release_left_under(w, lane):
     w.engine.projects[folder] = "q0"
     current.mark_removal(w.root, "q0", facts, lane)
     with pytest.raises(ClaudexorUnavailable) as held:
-        policy.remove_registration(w.root, w.engine, "q0", facts, registration_root=folder)
+        release(w.root, w.engine, "q0", facts, registration_root=folder)
     assert held.value.code == "registration_unconfirmed" and not w.engine.deletes
     assert _held(w, "q0", folder) == (lane, "") and w.engine.projects[folder] == "q0"
 
@@ -198,7 +198,7 @@ def test_a_proof_that_cannot_be_read_is_no_reason_to_send(w, monkeypatch):  # no
     w.engine.projects[folder] = "q0"
     removed = _answers(w, monkeypatch, "lost")
     with pytest.raises(TimeoutError):
-        policy.remove_registration(w.root, w.engine, "q0", facts, registration_root=folder, lane="historical")
+        release(w.root, w.engine, "q0", facts, registration_root=folder, lane="historical")
 
     def unreadable(*_args):
         raise OSError("the removal marks cannot be read")
@@ -206,7 +206,7 @@ def test_a_proof_that_cannot_be_read_is_no_reason_to_send(w, monkeypatch):  # no
     with monkeypatch.context() as broken:
         broken.setattr(hold, "folder_release", unreadable)
         with pytest.raises(OSError):
-            policy.remove_registration(w.root, w.engine, "q0", facts, registration_root=folder)
+            release(w.root, w.engine, "q0", facts, registration_root=folder)
     assert w.engine.deletes == ["q0"] and removed == [], "the failure delayed the repeat and sent nothing"
-    assert policy.remove_registration(w.root, w.engine, "q0", facts, registration_root=folder)[0] == "removed"
+    assert release(w.root, w.engine, "q0", facts, registration_root=folder)[0] == "removed"
     assert removed == ["q0"]

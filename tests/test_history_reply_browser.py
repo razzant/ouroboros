@@ -1342,6 +1342,106 @@ def test_an_answered_questions_owner_words_are_found_and_marked_where_its_card_d
     assert not errors, errors
 
 
+# An answer settled while its card is drawn: the record waits in the answer field's box (chat_decision.holdSlot), and a
+# record longer than that box scrolls in it. Its last line, the only one holding "kestrel", starts below the box's fold.
+HELD_ANSWER = "\n".join(f"{n:02d}. Count the herons at the weir before dawn." for n in range(1, 15)) \
+    + "\n15. Then note the kestrel over the alders."
+HELD_FILES = [{"name": "egret-tally.csv", "kind": "file", "unavailable": "missing"}]
+# Each of this room's marks: its words, the record part holding it, and whether it shows inside the box's clip.
+_HELD_MARKS = """feed => [...(CSS.highlights?.get('ouro-chat-find') || [])]
+    .filter(range => document.querySelector(feed).contains(range.startContainer))
+    .map(range => {
+        const part = range.startContainer.parentElement.closest(
+            '.chat-quiz-answer-label, .chat-quiz-answer, .chat-quiz-answer-files');
+        const slot = part?.closest('.chat-settle-slot'), clip = slot?.getBoundingClientRect(), word = range.getClientRects()[0];
+        return {text: range.toString(), in: part?.className || '', held: Boolean(slot),
+                shown: Boolean(clip && word && word.top >= clip.top - 1 && word.bottom <= clip.bottom + 1)};
+    })"""
+# Where the reader sees the held box (screen px, rounded) and how far it is scrolled in itself.
+_HELD_SCROLL = """feed => { const slot = document.querySelector(feed).querySelector('.chat-settle-slot');
+    return {top: Math.round(slot.getBoundingClientRect().top), slot: slot.scrollTop}; }"""
+
+
+@pytest.mark.parametrize("browser_engine", ["webkit", "chromium"])
+def test_a_held_answer_record_is_found_marked_and_brought_into_its_box(direct_server_with_data, browser_engine, tmp_path):
+    """The owner answers a question its Project shows: the record waits in the answer field's box, scrolling in it.
+    Search finds its words and file names there as the card's candidate does; typing moves nothing, and a landing marks
+    them and brings a match below the box's fold inside it. The record's labels stay outside the words."""
+    from playwright.sync_api import sync_playwright
+
+    from ouroboros.owner_quiz import record_answered
+
+    root = direct_server_with_data["data_dir"]
+    room = _seed_search_rooms(root)
+    errors = []
+    with sync_playwright() as pw:
+        try:
+            browser = getattr(pw, browser_engine).launch(headless=True)
+        except Exception as error:  # an engine this host has not installed is named, never passed silently
+            if "Executable doesn't exist" in str(error):
+                pytest.skip(f"{browser_engine} is not installed for this Playwright")
+            raise
+        page = browser.new_page(viewport={"width": 1512, "height": 949}, device_scale_factor=2, color_scheme="dark")
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        try:
+            _open_main_for_search(page, direct_server_with_data["url"])
+            room_browser._open(page, room["id"])
+            panel, feed = f'[id="panel-pchat-{room["id"]}"]', f'[id="pchat-{room["id"]}-messages"]'
+            page.locator(f"{feed} .chat-quiz-comment-box").wait_for(timeout=30_000)
+            assert record_answered(root, "survey-asker", quiz_id="route", option_index=None, request_id="held-answer",
+                                   comment=HELD_ANSWER, attachments=HELD_FILES)["ok"]
+            _emit_ws_frame(page, {"type": "quiz_state", "task_id": "survey-asker", "quiz_id": "route",
+                                  "state": "answered", "comment": HELD_ANSWER, "attachments": HELD_FILES})
+            page.locator(f"{feed} .chat-settle-slot .chat-quiz-answer-files").wait_for(timeout=30_000)
+            page.evaluate(_SETTLE_RESTORE_FRAMES)
+            held = page.evaluate("""feed => { const slot = document.querySelector(`${feed} .chat-settle-slot`);
+                const clip = slot.getBoundingClientRect(), answer = slot.querySelector('.chat-quiz-answer');
+                return {parts: [...slot.children].map(part => part.className)
+                            .filter(name => name === 'chat-quiz-answer' || name === 'chat-quiz-answer-files'),
+                        scrolls: slot.scrollHeight > slot.clientHeight + 1, below: answer.getBoundingClientRect().bottom > clip.bottom};
+            }""", feed)
+            assert held == {"parts": ["chat-quiz-answer", "chat-quiz-answer-files"], "scrolls": True, "below": True}, held
+            page.locator(feed).click(position={"x": 40, "y": 200})
+            page.keyboard.press("ControlOrMeta+f")
+            page.wait_for_function("() => document.activeElement?.classList.contains('chat-find-input')")
+            still = page.evaluate(_HELD_SCROLL, feed)
+            page.keyboard.type("kestrel")
+            _wait_search_results(page, panel, 1)
+            assert page.evaluate(_HELD_SCROLL, feed) == still, "typing and its results move neither the box nor its words"
+            _land(page)
+            page.wait_for_function("() => window.__quoteMarks.length", timeout=30_000)  # the landing marked its row
+            page.evaluate(_SETTLE_RESTORE_FRAMES)
+            marks = page.evaluate(_HELD_MARKS, feed)
+            state = _search_state(page, panel)
+            assert marks == [{"text": "kestrel", "in": "chat-quiz-answer", "held": True, "shown": True}], (marks, state["note"])
+            assert "not shown here" not in state["note"], state
+            assert page.evaluate(_HELD_SCROLL, feed)["slot"] > 0, "the landing scrolled the box to its words"
+            page.screenshot(path=str(_search_evidence(tmp_path) / f"{browser_engine}-held-answer-landed.png"))
+            page.fill(f"{panel} .chat-find-input", "egret-tally")
+            _wait_search_results(page, panel, 1)
+            _land(page)
+            page.wait_for_function("() => window.__quoteMarks.length", timeout=30_000)  # the landing marked its row
+            page.evaluate(_SETTLE_RESTORE_FRAMES)
+            marks = page.evaluate(_HELD_MARKS, feed)
+            state = _search_state(page, panel)
+            assert marks == [{"text": "egret-tally", "in": "chat-quiz-answer-files", "held": True, "shown": True}], (marks, state["note"])
+            page.screenshot(path=str(_search_evidence(tmp_path) / f"{browser_engine}-held-file-landed.png"))
+            page.fill(f"{panel} .chat-find-input", "Owner's answer")
+            _wait_search_results(page, panel, 0)
+            page.keyboard.press("Escape")
+            # A Reply landing on these words marks them (chat_reply.js markTarget) and they light their files line with
+            # them, held in the box as when the record opens.
+            lit = page.evaluate("""feed => { const slot = document.querySelector(`${feed} .chat-settle-slot`);
+                slot.querySelector('.chat-quiz-answer').classList.add('is-quote-target');
+                const name = getComputedStyle(slot.querySelector('.chat-quiz-answer-files')).animationName;
+                slot.querySelector('.chat-quiz-answer').classList.remove('is-quote-target');
+                return name; }""", feed)
+            assert lit == "chat-quote-target", lit
+        finally:
+            browser.close()
+    assert not errors, errors
+
+
 # A finger's targets in the sheet (ui.css "Touch reach"): each control's box, what a touch 1px inside each of its edges
 # and at its centre hits (the topmost target there, as a tap does), and the field's width.
 _SEARCH_TARGETS = """scope => {

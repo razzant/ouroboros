@@ -214,13 +214,23 @@ across everyone's imports. START takes over that hold through binding or definit
 another project whose `execution.workspaceRoot` may be a temporary registration's folder holds it too,
 without registering or owning it (`delegate_workspace_hold`): only the engine's `candidateMatch` on the
 bound read (`candidate` = the folder as sent) frees it with `different`; `unknown`, no field, a refusal
-or a lost read hold, and no START carries it. One lock per engine route orders preparations, claims and
-releases; each side records what it observed before the lock goes, and a release's folder mark keys its
-exact recorded root until answered. An ended use keeps holding through its task's Keep gate and Continue,
-found only through the owed duty of each temporary registration (`workspace_uses`, gone with the duty): a
-START's claim names the duties alive on its engine and adds its invocation to each, and a creation records
-the live uses it observed before its possibly-creating request, under the one hold that writes its duty; unable to
-observe, it sends nothing. A use that ended before a registration existed never met it; its next start prepares again.
+or a lost read hold, and no START carries it. An older START with no recorded folder names its execution folder,
+else the scope root it or its thread ran in; an unreadable body holds. One lock per engine route orders preparations,
+claims and releases in short local holds, the engine asked between them. Each side records before unlocking; a use
+read after a question is asked again. An unanswered release marks its exact root; after waiting, a still-marked
+preparation confirms the same binding even for an exact folder match. `absent` frees it; uncertainty does not. The
+only engine request under the route lock is the possibly creating POST, between reading live uses and recording the
+duty. Legacy scope locking and lookup happen first. Claims link invocations to existing duties; ended users hold
+through Keep and Continue, a matched run even once no page or spelling finds it. Contention or OS refusal can defer
+release, not settlement of a definite nonstart. A failed unlink of a preparation note is logged and left for a later
+scan; it decides no START or hold. The historical walk keeps its first observed users and pages `STARTED` facts by
+`(ordinal, run id)`, including settled predecessors: the old creation receipt proves the binding, not its birth.
+Releases read cold evidence and ask the engine off the route lock. Keep, Continue or a session wait parks the
+cursor. Inconclusive comparisons do not advance. Another route's, known other store's
+and separately checked same-registration users do not fill the unordered page. The walk pages the rest by indexed
+key, not admission order; a change to unordered facts rewinds that cursor without forgetting matches. A saved
+bound intent still waiting after its addressed check ends that pass; the window closes with the terminal decision. A use that
+ended before creation must prepare again on its next start.
 
 ## 3. What Ouroboros actually controls
 

@@ -130,7 +130,8 @@ def _run_cross_model_fallback_chain(
     from ouroboros.model_slots import task_model_binding, route_binding
     from ouroboros.model_wait import current_model_wait
     from ouroboros.loop_llm_call import RETRY_ATTEMPTS_SPENT_KEY, RETRY_WALL_EXHAUSTED_KEY, _COOLDOWN_ERROR_KINDS as _cooldown_kinds
-    from ouroboros.primary_route_observation import failure_facts, fallback_adoption_text, fallback_route_words, own_call_record, route_facts_text
+    from ouroboros.primary_route_observation import (failure_facts, fallback_adoption_text, fallback_route_words,
+        own_call_record, route_facts_text, settle_unsent_walk, turn_reason)
     from ouroboros.route_choice import explicit
 
     def _cooled(model: str, use_local: bool, role: str) -> None:
@@ -158,8 +159,7 @@ def _run_cross_model_fallback_chain(
                 RETRY_WALL_EXHAUSTED_KEY, RETRY_ATTEMPTS_SPENT_KEY)},
             "size": accumulated_usage.get(SIZE_REFUSAL_KEY) if kind == "context_overflow" else None}
 
-    waiter = current_model_wait()
-    held_choices = dict(waiter.overrides) if waiter is not None else {}  # the role entries themselves, not copies
+    held_choices = dict(waiter.overrides) if (waiter := current_model_wait()) is not None else {}  # the entries, not copies
     _cooled(active_model, active_use_local, str(getattr(context_fit_plan, "model_role", "") or "main"))
     primary_context_usage = _snapshot_context_fit_usage(accumulated_usage)
     attempt_cap = _fcd.attempts_per_model()
@@ -175,8 +175,7 @@ def _run_cross_model_fallback_chain(
     # A primary resource refusal returned here, not waited: the configured routes come
     # first, and the owner question is that refusal's own wait, asked after them.
     deferred, tools._ctx._deferred_resource_refusal = getattr(tools._ctx, "_deferred_resource_refusal", None), None
-    slot = tools._ctx
-    source = context_fit_plan, messages, tool_schemas, active_context_mode, active_model
+    slot, source = tools._ctx, (context_fit_plan, messages, tool_schemas, active_context_mode, active_model)
     deferred_candidate = None  # The route that actually refused; never replay an unrelated primary.
     held_fields = ("_route_left_out_tool_names", "_primary_view", "_pending_handover_reason", "route_choice")
     acting_fields = {key: getattr(slot, key) for key in held_fields if hasattr(slot, key)}
@@ -239,11 +238,9 @@ def _run_cross_model_fallback_chain(
                                              answered=answered, own_call=own_call, fresh=fresh))
         return model, local, plan, mode
 
-    rows = _route_candidates(tools._ctx, active_model, active_use_local,
-                             str(getattr(context_fit_plan, "model_role", "") or ""), waiter)
-    tried, skipped = [], []  # only proven local skips of this walk, not a request history
-    recovering_output = output_recovery.ready_for_fallback(accumulated_usage)
-    previous_model, previous_use_local = active_model, active_use_local
+    rows = _route_candidates(tools._ctx, active_model, active_use_local, str(getattr(context_fit_plan, "model_role", "") or ""), waiter)
+    tried, skipped, recovering_output = [], [], output_recovery.ready_for_fallback(accumulated_usage)  # skips: this walk's
+    previous_model, previous_use_local, kept = active_model, active_use_local, turn_reason(accumulated_usage)
     msg, adopted, fresh, restore_cause, skip = None, False, True, False, None
     for index, (fallback_model, fallback_role, fallback_use_local, is_primary) in enumerate(rows):
         binding = route_binding(fallback_model, fallback_use_local, fallback_role, overrides=waiter.overrides if waiter else None)
@@ -277,9 +274,10 @@ def _run_cross_model_fallback_chain(
                 accumulated_usage, before_size, first_ref, before_capture, _loop().last_physical_attempt_capture(),
                 fresh=fresh, keep_request_refusal=keep_refusal)
             if skip:
-                skipped.append({**skip, "route": asked})
+                skipped.append({**skip, "route": asked, "model": fallback_model})
             else:
                 reached = candidate_failure
+            kept = kept if skip and "words" in skip else turn_reason(accumulated_usage)  # an asked route's reason
             if withheld := accumulated_usage.get("_last_llm_route_withheld"):
                 deciding = deciding and {**deciding, "withheld": withheld}
             elif fresh and not restore_cause and (deciding is not None or restorable_provider_failure(failure_facts(accumulated_usage))):
@@ -313,11 +311,11 @@ def _run_cross_model_fallback_chain(
                           f"{fallback_last_attempt_words(accumulated_usage, previous_model, fresh=fresh)}")
     elif not tried and (unasked := unasked_refusal_row(accumulated_usage, active_model, active_use_local)):
         emit_progress(unasked)  # every configured route was passed over: the refusal's own row, no attempt claimed
+    settle_unsent_walk(accumulated_usage, kept, skip if msg is None and not adopted else None)
     fenced = msg is None and _walk_fenced(tools._ctx, accumulated_usage)
     if msg is None and tried and not fenced and str(accumulated_usage.get("_last_llm_error_kind") or "") != "llm_output_exhausted":
         accumulated_usage["_acting_route_failure"] = entry_failure  # its own failure decides its salvage; the last row stays the walk's
-    if deferred is None:
-        deferred = getattr(tools._ctx, "_deferred_resource_refusal", None)
+    deferred = deferred if deferred is not None else getattr(tools._ctx, "_deferred_resource_refusal", None)
     accumulated_usage.pop(RESOURCE_REFUSAL_KEY, None)
     if msg is None and _asks_owner() and not fenced:
         # Only the refused route is eligible to re-send after the owner wait;
@@ -353,15 +351,17 @@ def _run_cross_model_fallback_chain(
             context_fit_plan, active_context_mode = retry_call.context_fit_plan, retry_mode
     elif (msg is None and deferred is not None and not own_wait
           and accumulated_usage.get("_last_llm_error_kind") != CODEX_CONTENT_POLICY_DENIED):
-        accumulated_usage[RESOURCE_REFUSAL_KEY] = deferred.terminal(
-            fallbacks_tried=tried, owner_wait="not_asked" if _asks_owner() else "not_allowed")
+        accumulated_usage[RESOURCE_REFUSAL_KEY] = deferred.terminal(owner_wait="not_asked" if _asks_owner() else "not_allowed",
+            fallbacks_tried=[model for model in tried if model not in {row["model"] for row in skipped if "words" in row}])
+        if unsent := [row for row in skipped if "words" in row]:  # not sent, never "tried without an answer"
+            accumulated_usage[FALLBACK_PRESEND_SIZE_KEY] = {"skipped": unsent, "trailing_skip": bool(skip)}
     if (msg is None and not adopted and not fenced and deferred is None and not recovering_output
             and not accumulated_usage.get("_pending_transport_outcome")):
         if restore_cause and deciding is not None:
             accumulated_usage.update(deciding["restored"])
             accumulated_usage[FALLBACK_PRESEND_SIZE_KEY] = {key: deciding.get(key) for key in ("failure", "size", "withheld")}
         received = {"reached": reached} if received_terminal_failure(reached) else {}
-        if skipped and (received or FALLBACK_PRESEND_SIZE_KEY in accumulated_usage):
+        if skipped and (received or FALLBACK_PRESEND_SIZE_KEY in accumulated_usage or any("words" in row for row in skipped)):
             accumulated_usage.setdefault(FALLBACK_PRESEND_SIZE_KEY, {}).update(skipped=skipped, trailing_skip=bool(skip), **received)
         for key in (RETRY_WALL_EXHAUSTED_KEY, RETRY_ATTEMPTS_SPENT_KEY):
             if entry["restored"][key]:  # a recap would dial the still-acting route

@@ -42,6 +42,26 @@ def failure_facts(usage: dict) -> dict:
     return {key: value for key, value in (("failure_code", kind), ("error", error)) if value}
 
 
+# What a failed call leaves as the turn's reason (``loop_llm_call._record_llm_call_error``, ``note_withheld_route``).
+TURN_REASON_KEYS = ("_last_llm_failure", "_last_llm_error", "_last_llm_resource_refusal", "_last_llm_error_kind",
+                    "_last_llm_retry_same_request", "_last_llm_attempt_custody", "_last_llm_reset_at",
+                    "_last_llm_status_code", "_last_llm_provider_code", "_last_llm_route_withheld")
+
+
+def turn_reason(usage: dict) -> dict:
+    """The reason the turn would end on now: the last asked route's own failure, its reset and withheld words."""
+    return {key: usage[key] for key in TURN_REASON_KEYS if key in usage}
+
+
+def settle_unsent_walk(usage: dict, kept: dict, skip: Any) -> None:
+    """A fallback walk that ended on an alternative it could not send (no key, a withheld route: ``skip`` with its
+    words) ends the turn on ``kept``, the reason of the last route it asked, whatever that route's attempt state or a
+    deferred resource refusal; the alternative stays only the one not sent (``context_view_facts.request_window_fact``)."""
+    if isinstance(skip, dict) and "words" in skip:
+        for key in TURN_REASON_KEYS:
+            usage.pop(key, None)
+        usage.update(kept)
+
 def accepted_call(usage: dict, round_idx) -> dict:
     """This round's accepted call: its recorded usage facts, plus its call id when its meta is that same call."""
     call, meta = usage.get("_last_round_cache_usage") or {}, usage.get("_last_llm_call_meta") or {}

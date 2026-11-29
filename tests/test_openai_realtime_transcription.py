@@ -1,5 +1,6 @@
 """An item transcription failure does not end the native spoken conversation."""
 import asyncio
+import copy
 from dataclasses import replace
 
 import pytest
@@ -127,3 +128,199 @@ def test_a_component_sample_without_its_model_still_lands_priced_unknown(host_wo
         [row] = ua.read_usage_records(host.ctx.drive_root)
     assert row['source'] == 'live_transcription_usage' and row['model'] == ''
     assert row['cost_usd'] is None and row['cost_evidence']['unpriced'], 'unknown, never free'
+
+
+# Recorded on 28.11.2026 (probes/languages, gpt-realtime-2.1): the transcription echo carries the whole object with
+# "prompt": null added, an omitted language reads back null, and a refusal leaves the session open.
+REFUSED_CODE = {"type": "error", "error": {"type": "invalid_request_error", "code": "invalid_value",
+    "message": "Invalid value: 'zz'.", "param": "session.audio.input.transcription.language", "event_id": None}}
+REFUSED_FIELD = {"type": "error", "error": {"type": "invalid_request_error", "code": "invalid_parameter",
+    "message": "The 'languages' parameter is not supported for this model.",
+    "param": "session.audio.input.transcription.languages", "event_id": None}}
+
+
+def language_wire(answer=None, echoed=None):
+    from tests.test_grok_openai_protocol import Wire
+
+    class Recorded(Wire):
+        def put(self, event):
+            if event.get("type") == "session.updated":
+                transcription = event["session"].get("audio", {}).get("input", {}).get("transcription")
+                if transcription is not None:
+                    shaped = {"model": transcription.get("model"), "language": transcription.get("language"), "prompt": None}
+                    event = {**event, "session": {**event["session"], "audio": {**event["session"]["audio"], "input": {
+                        **event["session"]["audio"]["input"], "transcription": {**shaped, **(echoed or {})}}}}}
+            super().put(event)
+
+        async def send(self, raw):
+            import json
+            event = json.loads(raw)
+            if answer is not None and str(event.get("event_id", "")).startswith("languages_"):
+                self.sent.append(event)
+                refusal = copy.deepcopy(answer)
+                if refusal["error"]["code"] == "invalid_value":
+                    refusal["error"]["event_id"] = event["event_id"]
+                self.put(refusal)
+                return
+            await super().send(raw)
+    return Recorded()
+
+
+async def opened(providers, wire, languages=()):
+    from ouroboros.contracts.live_conversation import LiveOptions
+    adapter, wire = make(providers, "openai", LiveOptions(languages=languages), wire=wire)
+    await adapter.open()
+    assert (await adapter.receive())[0].kind == "ready"
+    return adapter
+
+
+@pytest.mark.parametrize("languages,sent,taken", [
+    (("ru-RU",), {"model": "gpt-4o-transcribe", "language": "ru"}, ("ru",)),  # the code sent and echoed
+    (("ru-RU", "en-US"), {"model": "gpt-4o-transcribe"}, ()),  # several: the engine detects each utterance
+    ((), {"model": "gpt-4o-transcribe"}, ()),
+])
+def test_languages_change_in_place_alone_on_the_wire_until_echoed(providers, languages, sent, taken):
+    from ouroboros.contracts.live_conversation import ContextUpdate
+
+    async def run():
+        wire = language_wire()
+        adapter = await opened(providers, wire, ("de-DE",))
+        try:
+            setup = [event for event in wire.sent if event["type"] == "session.update"]
+            update = asyncio.create_task(adapter.update_languages(languages))
+            await asyncio.sleep(0.01)
+            change = wire.sent[-1]
+            assert change == {"type": "session.update", "event_id": "languages_1",
+                              "session": {"type": "realtime", "audio": {"input": {"transcription": sent}}}}
+            assert not adapter.renewal_ready and not update.done()
+            await adapter.send(ContextUpdate(({"role": "user", "content": "Room words."},)))
+            assert wire.sent[-1] is change, "nothing crosses the update before its echo"
+            await adapter.receive()  # the echo
+            assert await update == taken
+            await adapter.receive()  # the held item's acknowledgement
+            assert [event["type"] for event in wire.sent[-2:]] == ["conversation.item.create", "response.create"]
+            # Instructions, tools and history are not rewritten: the cached prefix stays as it was set up.
+            assert [event for event in wire.sent if event["type"] == "session.update"] == [*setup, change]
+            assert not any(event.get("item", {}).get("role") == "system" for event in wire.sent[len(setup) + 2:])
+        finally:
+            await adapter.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("answer", [REFUSED_CODE, REFUSED_FIELD, "other language echoed"])
+def test_a_refused_or_disagreeing_language_update_changes_nothing_and_keeps_the_call(providers, answer):
+    async def run():
+        wire = language_wire(None if isinstance(answer, str) else answer,
+                             echoed={"language": "en"} if isinstance(answer, str) else None)
+        adapter = await opened(providers, wire)
+        try:
+            update = asyncio.create_task(adapter.update_languages(("ru-RU",)))
+            await asyncio.sleep(0.01)
+            events = await adapter.receive()
+            assert not any(event.kind == "closed" for event in events) and not wire.closed
+            assert await update is None
+            assert adapter.renewal_ready, "the list now goes the renewal way"
+        finally:
+            await adapter.close()
+    asyncio.run(run())
+
+
+def test_an_error_that_is_not_the_language_updates_stays_fatal(providers):
+    from ouroboros.contracts.realtime import RealtimeSetupError
+
+    async def run():
+        wire = language_wire({"type": "error", "error": {"type": "server_error", "code": "server_error",
+                                                         "param": None, "event_id": None}})
+        adapter = await opened(providers, wire)
+        try:
+            update = asyncio.create_task(adapter.update_languages(("ru-RU",)))
+            await asyncio.sleep(0.01)
+            with pytest.raises(RealtimeSetupError):
+                await adapter.receive()
+            update.cancel()
+        finally:
+            await adapter.close()
+    asyncio.run(run())
+
+
+def test_a_session_not_ready_takes_no_languages(providers):
+    async def run():
+        adapter, wire = make(providers, "openai")
+        assert await adapter.update_languages(("ru-RU",)) is None and not wire.sent
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("engine", ["openai", "grok"])
+def test_a_language_request_cancelled_before_its_write_is_never_sent(providers, engine):
+    """The request waits for the context lock; cancelled there, it is withdrawn and nothing is written later."""
+    async def run():
+        if engine == "openai":
+            wire = language_wire()
+            adapter = await opened(providers, wire)
+        else:
+            from tests.test_grok_realtime_events import grok_opened, hint_wire
+            wire = hint_wire()
+            adapter = await grok_opened(providers, wire)
+        try:
+            async with adapter.context_lock:
+                change = asyncio.create_task(adapter.update_languages(("de-DE",)))
+                await asyncio.sleep(.015)
+                assert adapter.language_request is not None and not adapter.renewal_ready
+                change.cancel()
+                await asyncio.gather(change, return_exceptions=True)
+            before = len(wire.sent)
+            await adapter.advance_context()
+            assert wire.sent[before:] == [] and adapter.language_request is None
+            assert not adapter.language_update_unanswered and adapter.renewal_ready
+            # A second request while one is pending is refused at once; afterwards a new one goes through.
+            pending = asyncio.create_task(adapter.update_languages(("ru-RU",)))
+            await asyncio.sleep(.01)
+            assert adapter.language_update_unanswered
+            assert await asyncio.wait_for(adapter.update_languages(("en-US",)), 1) is None
+            await adapter.receive()
+            assert await asyncio.wait_for(pending, 1) == (("ru",) if engine == "openai" else ("ru-RU",))
+        finally:
+            await adapter.close()
+    asyncio.run(run())
+
+
+ODD_SHAPES = [{"audio": None}, {"audio": "x"}, {"audio": {"input": None}}, {"audio": {"input": 3}},
+              {"audio": {"input": {"transcription": None}}}, {"audio": {"input": {"transcription": []}}}]
+
+
+@pytest.mark.parametrize("odd", ODD_SHAPES + [None, "x"])
+def test_echoes_of_an_unexpected_shape_are_not_confirmed_on_either_adapter(providers, odd):
+    """A null or non-object at each step of audio -> input -> transcription reads as "not confirmed" (the renewal
+    way), never as a failure of the reader."""
+    import importlib
+    live = importlib.import_module(providers["openai"].module.__name__ + ".live")
+    hint_echoed = providers["grok"].module.hint_echoed
+    session = odd if odd is None or isinstance(odd, str) else {"voice": "eve", **odd}
+    assert live.echoed_transcription(session) is None or not isinstance(live.echoed_transcription(session), dict)
+    for requested in ({"model": "gpt-4o-transcribe", "language": "ru"}, {"model": "gpt-4o-transcribe"}):
+        assert live.transcription_echoed(requested, live.echoed_transcription(session)) is False
+    assert hint_echoed("ru-RU", session) is False and hint_echoed(None, session) is False
+
+
+@pytest.mark.parametrize("odd", [None, [], "x"])
+def test_an_openai_echo_whose_transcription_is_not_an_object_keeps_the_call(providers, odd):
+    """Through the adapter: the language update reads as not applied and the call goes on."""
+    async def run():
+        wire = language_wire()
+        adapter = await opened(providers, wire)
+        downstream = wire.events.put_nowait  # after the recorded shaping: only the echo's transcription changes
+        def reshape(event):
+            if event.get("type") == "session.updated" and adapter.language_update is not None:
+                event = copy.deepcopy(event)
+                event["session"]["audio"]["input"]["transcription"] = odd
+            downstream(event)
+        wire.events.put_nowait = reshape
+        try:
+            update = asyncio.create_task(adapter.update_languages(("ru-RU",)))
+            await asyncio.sleep(0.01)
+            events = await asyncio.wait_for(adapter.receive(), 2)
+            assert not any(event.kind == "closed" for event in events) and not wire.closed
+            assert await asyncio.wait_for(update, 1) is None and adapter.renewal_ready
+        finally:
+            await adapter.close()
+    asyncio.run(run())

@@ -383,8 +383,8 @@ def unedited_unauthored_slots(document, written, shown) -> set[str]:
     """The ``SAVED_MODEL_ROLE_KEYS`` a write leaves unauthored: absent from the ``document`` on disk and
     either not ``written`` or written exactly as the writer read them (``shown``; for the Settings save, what
     GET showed, respelled onto the exclusive provider: an operator's ``openai/x`` reads ``openai::x``).
-    Settings posts every model role and an owner endpoint writes back the whole document, so posting
-    a proposal back unchanged is not a choice; the key stays absent and keeps following the configured access."""
+    The Settings save posts every model role, so posting a proposal back unchanged is not a choice; the key
+    stays absent and keeps following the configured access (an owner's partial write: ``gateway.owner_authorship``)."""
     return {key for key in SAVED_MODEL_ROLE_KEYS if key not in document
             and (key not in written or str(written[key]) == str(shown.get(key)))}
 

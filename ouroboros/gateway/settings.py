@@ -403,11 +403,11 @@ def _api_owner_runtime_mode_sync(request: Request, body: Any) -> JSONResponse:
         return unsaved_error("'mode' must be one of: light, advanced, pro, cyber_pro", 400)
     if refusal := choice_refusal("OUROBOROS_RUNTIME_MODE", raw_mode):  # even when the document already says so
         return unsaved_error(refusal, 403, code=MANAGED_BY_DEPLOYMENT)
-    # The digest is taken BEFORE the read that decides, so a write landing between the
-    # two is refused rather than silently reverted by this request's write.
+    # The digest is taken BEFORE the read that decides, so a write landing between the two is refused rather than
+    # silently reverted by this request's write; it decides on the mode the next boot reads, never the bare default.
     digest = settings_document_digest()
-    old_settings = _owner_read_settings_raw()
-    previous_mode = _config.normalize_runtime_mode(old_settings.get("OUROBOROS_RUNTIME_MODE"))
+    _owner_read_settings_raw(document_out=(document := {}))
+    previous_mode = _config.normalize_runtime_mode(settings_in_place_of(document).get("OUROBOROS_RUNTIME_MODE"))
     active_mode = _config.get_runtime_mode()
     next_mode = _config.normalize_runtime_mode(raw_mode)
     restart_required = active_mode != next_mode

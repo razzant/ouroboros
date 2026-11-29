@@ -117,13 +117,21 @@ class VoiceWire:
         if 'setup' in event:
             self.put({'setupComplete': {}})
         elif kind == 'session.update':
-            for key, value in event['session'].items():
+            # Records and echoes are copies: a later update never rewrites an earlier request or echo.
+            for key, value in copy.deepcopy(event['session']).items():
                 if key == 'audio' and key in self.session:
                     for direction, fields in value.items():
                         self.session['audio'].setdefault(direction, {}).update(fields)
                 else:
                     self.session[key] = value
-            self.put({'type': 'session.updated', 'session': self.session.copy()})
+            echo = copy.deepcopy(self.session)
+            transcription = echo.get('audio', {}).get('input', {}).get('transcription')
+            if isinstance(transcription, dict):  # the recorded dialects (probes/languages, 28.11.2026)
+                if self.engine == 'openai':  # the whole object, prompt null added, an omitted language null
+                    echo['audio']['input']['transcription'] = {'language': None, 'prompt': None, **transcription}
+                elif self.engine == 'grok' and transcription.get('language_hint') is None:
+                    echo['audio']['input']['transcription'] = {}  # a cleared hint
+            self.put({'type': 'session.updated', 'session': echo})
         elif kind == 'conversation.item.create':
             self.put({'type': 'conversation.item.done', 'item': event['item'],
                       'previous_item_id': event.get('previous_item_id')})

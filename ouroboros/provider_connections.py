@@ -75,6 +75,12 @@ def _ready(kind: str, get: Callable[..., Any]) -> bool:
     return any(all(_text(get(field)) for field in group) for group in PROVIDER_KINDS[kind].ready)
 
 
+def _keyed(kind: str) -> bool:
+    """Whether ``kind`` is made ready by a secret (each ready group holds one), not by an endpoint."""
+    secrets = {field for field, _flat, secret in PROVIDER_KINDS[kind].fields if secret}
+    return all(secrets & set(group) for group in PROVIDER_KINDS[kind].ready)
+
+
 def unavailable(route: RouteParts, reason: str) -> Exception:
     from ouroboros.llm_attempt import ConnectionUnavailable
 
@@ -87,7 +93,8 @@ def connection_values(route: RouteParts, read: Reader, rows: Iterable[Mapping[st
     The built-in connection reads its kind's flat settings through ``read``; a named
     one reads its row, which must exist for that kind, be enabled and carry its
     credential or endpoint. Anything else raises ``ConnectionUnavailable`` with the
-    reason ``missing``, ``disabled``, ``kind_mismatch`` or ``invalid``."""
+    reason ``missing``, ``disabled``, ``kind_mismatch`` or ``invalid``; a row there and
+    on but without its key, ``credential_refusal.CredentialMissing`` (no wait)."""
     rows = tuple(rows)
     spec = PROVIDER_KINDS.get(route.kind)
     if spec is None or not route.valid:
@@ -103,6 +110,10 @@ def connection_values(route: RouteParts, read: Reader, rows: Iterable[Mapping[st
     if not _enabled(row):
         raise unavailable(route, "disabled")
     if not _ready(route.kind, row.get):
+        if _keyed(route.kind):
+            from ouroboros.credential_refusal import CredentialMissing
+
+            raise CredentialMissing(route.kind, route.connection, route.model)
         raise unavailable(route, "missing")
     return lambda field, default="": row.get(field, default)
 
