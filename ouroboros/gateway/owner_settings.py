@@ -918,8 +918,8 @@ def _owner_update_settings(
         to_write = dict(proposed)
         if not whole_document:
             decided = {*authored_keys, *(transform.changes if exact else changed_keys(proposed, view))}
-            if not decided and not unset and commit_if_current is None and set(saved) <= set(proposed):
-                return {}  # the decision changes nothing in force: no write, and no document created for it
+            if not present and not decided and not unset and commit_if_current is None:
+                return {}  # it changes nothing in force: no document is created for it
             to_write = landed_document({**view, **proposed} if exact else proposed, view=view, saved=saved,
                                        decided=decided, environ=environ)
             authored_keys = tuple(to_write)  # the prologue keeps what the rule landed (a pinned default included)

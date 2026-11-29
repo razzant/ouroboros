@@ -458,6 +458,26 @@ def test_a_decision_beside_main_cognition_leaves_the_rooms_registry_alone(enviro
     _post_context_mode(environment_routed_install)
     assert [baseline["subagents_mode"] for baseline in frozen] == ["swarm"]
 
+@pytest.mark.parametrize("environment", ["0", "off", ""])
+def test_a_switch_the_environment_sets_is_judged_by_its_reader(environment_routed_install, monkeypatch, environment):
+    """The grant reads the environment in the same spellings as a stored value (``config.flag_value``): with ``0`` there,
+    choosing off changes nothing and creates no document, and choosing on lands with an off → on receipt (Astra r3: the
+    writer compared ``0`` with ``false``, recorded a change and pinned both unlimited task bounds)."""
+    from ouroboros import config as cfg
+
+    key = "OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS"
+    monkeypatch.setenv(key, environment)
+    assert cfg.get_auto_grant_enabled() is False
+    route = "/api/owner/auto-grant"
+    client = TestClient(_decision_app("settings", "api_owner_auto_grant", route, environment_routed_install))
+    same = client.post(route, json={"enabled": False})
+    assert same.status_code == 200 and same.json()["changes"] == {} and not environment_routed_install.exists()
+    chosen = client.post(route, json={"enabled": True})
+    assert chosen.status_code == 200, chosen.text
+    assert json.loads(environment_routed_install.read_text(encoding="utf-8"))[key] == "true"
+    assert cfg.get_auto_grant_enabled() is True
+    assert {field: chosen.json()["changes"][key][field] for field in ("old", "new")} == {"old": "false", "new": "true"}
+
 def test_runtime_mode_choice_is_judged_against_the_mode_in_force(environment_routed_install, monkeypatch):
     """The next boot reads the configured mode (document, then environment): choosing advanced over an environment
     ``light`` lands and restarts into advanced; choosing what is in force saves nothing."""

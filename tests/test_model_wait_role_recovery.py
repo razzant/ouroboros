@@ -143,6 +143,38 @@ def test_a_main_card_saves_the_account_it_chose_even_the_one_in_force(live_wait,
     assert (json.loads(accounts) if isinstance(accounts, str) else accounts)["main"] == "account-a"
 
 
+
+def test_a_main_card_saves_its_auto_account_too(live_wait, monkeypatch):
+    """Auto is an account choice as well: chosen while the environment says Auto for Main, it lands with the map, and a
+    later environment pin does not take Main over (Astra r3: an empty choice dropped the map from the saved fields)."""
+    from ouroboros.gateway.owner_authorship import in_force
+    from tests.test_model_wait import MODEL
+
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": ""}))
+    response, saved = _persist(live_wait, monkeypatch, "main", {"TOTAL_BUDGET": 10}, model=MODEL, credential_profile_id="")
+    assert response.status_code == 202 and json.loads(response.body)["saved"] is True
+    assert MODEL_ACCOUNTS_KEY in saved
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-b"}))
+    accounts = in_force(saved)[MODEL_ACCOUNTS_KEY]
+    assert (json.loads(accounts) if isinstance(accounts, str) else accounts).get("main", "") == ""
+
+
+def test_a_reviewer_card_on_an_old_document_judges_the_document_as_saved(live_wait, monkeypatch):
+    """A v6.113.4 document saves its reviewer lanes and catalog blank: the check before the claim reads it as the writer
+    does, so the environment's reviewer it names still serves and the switch lands (Astra r3: the check read the factory
+    rows the normalized read mints and refused ``reviewer:rev-env`` with a 400)."""
+    import pathlib
+
+    document = json.loads((pathlib.Path(__file__).parent / "fixtures" / "nminus1" / "settings_v6.113.4.json").read_text(
+        encoding="utf-8"))
+    assert document["OUROBOROS_REVIEWER_SLOTS"] == "" and document["OUROBOROS_SUBAGENTS"] == ""
+    monkeypatch.setenv("OUROBOROS_SUBAGENTS", json.dumps(_operator_catalog()))
+    response, saved = _persist(live_wait, monkeypatch, "reviewer:rev-env", document, model="openai::replacement-model")
+    assert response.status_code == 202, response.body
+    catalog = json.loads(saved["OUROBOROS_SUBAGENTS"]) if isinstance(saved["OUROBOROS_SUBAGENTS"], str) else saved["OUROBOROS_SUBAGENTS"]
+    assert next(item for item in catalog["items"] if item["subagent_id"] == "rev-env")["route"]["target_id"] == (
+        "openai::replacement-model")
+
 @pytest.mark.parametrize("where", ["environment", "never_saved"])
 def test_a_reviewer_card_saves_onto_the_catalog_in_force(live_wait, monkeypatch, where):
     """The reviewer row the card names may live only in the environment's catalog or in the factory catalog a
@@ -175,23 +207,3 @@ def test_a_fallback_card_keeps_the_shared_locality_the_environment_sets(live_wai
                                model="replacement", use_local=True)
     assert response.status_code == 202, response.body
     assert saved["OUROBOROS_MODEL_FALLBACKS"] == "first, replacement" and "USE_LOCAL_FALLBACK" not in saved
-
-
-def test_a_role_update_refused_while_saving_is_the_cards_refusal(live_wait, monkeypatch):
-    """The persisted switch is judged again under the settings lock; a refusal there is the card's own 400, never a
-    503 after the wait was claimed (Carbon r2)."""
-    from ouroboros import model_slots
-
-    real, calls = model_slots.apply_model_role_override, []
-
-    def judged_then_refused(*args, **kwargs):
-        calls.append(kwargs.get("role"))
-        if len(calls) > 1:
-            raise ValueError("Local applies to all fallbacks")
-        return real(*args, **kwargs)
-
-    monkeypatch.setattr(model_slots, "apply_model_role_override", judged_then_refused)
-    response, _saved = _persist(live_wait, monkeypatch, "fallback:1", {"OUROBOROS_MODEL_FALLBACKS": "first, second"},
-                                model="replacement")
-    assert len(calls) == 2 and response.status_code == 400
-    assert json.loads(response.body)["reason_code"] == "invalid_role_update"

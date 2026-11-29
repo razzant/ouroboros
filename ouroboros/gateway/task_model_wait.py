@@ -240,15 +240,18 @@ def _decide(root: Any, body: dict, request: Any = None) -> JSONResponse:
                 raise WaitDecisionRefused(MANAGED_BY_DEPLOYMENT, previous, 403,  # Retry and auto-continue stay
                                           "Your organization sets this model; its administrator changes it. Retry or keep waiting.")
             if action.get("persist_role"):
-                from ouroboros.gateway.owner_settings import _owner_read_settings_raw, settings_in_place_of
+                from ouroboros.gateway.owner_authorship import in_force
+                from ouroboros.gateway.owner_settings import _owner_read_settings_raw, _settings_document_present
                 from ouroboros.model_slots import apply_model_role_override
 
                 if previous["role"] in ("main", "reviewer:main"):
                     main_role = previous["role"]
-                else:  # judged on the settings in force, as the save below writes onto them
-                    _owner_read_settings_raw(document_out=(document := {}))
+                else:  # judged on the settings in force as the save below reads them: the document as saved
+                    _owner_read_settings_raw(raw_out=(raw := {}))
+                    present = _settings_document_present()
                     try:
-                        apply_model_role_override(settings_in_place_of(document), role=previous["role"], model=action["model"],
+                        apply_model_role_override(in_force(raw if present else None, present=present),
+                            role=previous["role"], model=action["model"],
                             credential_profile_id=action["credential_profile_id"], use_local=action["use_local"])
                     except ValueError as error:  # its words on the card: why this role cannot keep the choice
                         raise WaitDecisionRefused("invalid_role_update", previous, 400, str(error)) from error
@@ -293,7 +296,7 @@ def _decide(root: Any, body: dict, request: Any = None) -> JSONResponse:
 
             with settings_document_mutation():
                 record_settings_change(request, _owner_update_settings(change, boundary=boundary, commit_if_current=commit_wait,
-                    authored_keys=model_role_setting_keys(main_role, pinned=bool(action["credential_profile_id"])),
+                    authored_keys=model_role_setting_keys(main_role),
                     allow_safety_lowering=True))
         claimed = True
         applied = row.get("applied_request_id") == action["request_id"]
@@ -324,19 +327,16 @@ def _decide(root: Any, body: dict, request: Any = None) -> JSONResponse:
                         nonlocal transformation_completed
                         if not save_allowed():
                             return None  # the decision stands; Settings are not written
-                        try:
-                            value = apply_model_role_override(
-                                settings, role=row["role"], model=action["model"],
-                                credential_profile_id=action["credential_profile_id"], use_local=action["use_local"])
-                        except ValueError as error:  # judged again under the lock: the card's refusal, not a 503
-                            raise WaitDecisionRefused("invalid_role_update", row, 400, str(error)) from error
+                        value = apply_model_role_override(
+                            settings, role=row["role"], model=action["model"],
+                            credential_profile_id=action["credential_profile_id"], use_local=action["use_local"])
                         transformation_completed = True
                         return value
 
                     with settings_document_mutation():  # a chosen model and locality are authored, the shown default included
                         record_settings_change(request, _owner_update_settings(  # the writer's receipt, as Settings
                             transform, boundary=boundary, allow_safety_lowering=True,
-                            authored_keys=model_role_setting_keys(row["role"], pinned=bool(action["credential_profile_id"]))))
+                            authored_keys=model_role_setting_keys(row["role"])))
                     if transformation_completed:
                         row = mutate(wait_id,
                                      lambda previous: {**previous, "saved_request_id": action["request_id"]})

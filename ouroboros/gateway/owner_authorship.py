@@ -28,15 +28,17 @@ def in_force(document: Optional[Mapping[str, Any]], *, present: bool = True,
     """What the loader reads for ``document`` once the values this tree mirrored into the environment no longer stand
     in for a key it leaves unset (``settings_integrity.skill_environ``, or the one ``environ`` a write took); an
     operator's own variable still does. A flag reads as its reader does (``config._settings_flag_enabled``): a stored
-    value first, JSON ``false`` or ``0`` too."""
+    value first, then the environment's, in any spelling (JSON ``false``, ``0``, ``off``, blank: off)."""
     from ouroboros import config, deployment_policy
     from ouroboros.settings_integrity import settings_read_environ, skill_environ
 
-    with settings_read_environ(dict(skill_environ() if environ is None else environ)):
+    environ = dict(skill_environ() if environ is None else environ)
+    with settings_read_environ(environ):
         view = config.settings_of_document(document, present=present)
     for key in config.FLAG_SETTING_KEYS:
-        if isinstance(document, Mapping) and document.get(key) is not None:
-            view[key] = deployment_policy.effective_value(key, "true" if config.flag_value(document[key]) else "false")
+        raw = document.get(key) if isinstance(document, Mapping) else None
+        if (raw := environ.get(key) if raw is None else raw) is not None:
+            view[key] = deployment_policy.effective_value(key, "true" if config.flag_value(raw) else "false")
     return view
 
 
