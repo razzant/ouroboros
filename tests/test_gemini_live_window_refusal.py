@@ -268,3 +268,62 @@ def test_a_turn_boundary_is_a_generation_even_without_model_output(gemini, bound
         finally:
             await session.close()
     asyncio.run(asyncio.wait_for(run(), 30))
+
+
+@pytest.mark.parametrize("prior", ["answer", "owner_activity"])
+def test_a_serving_reader_settles_what_it_received_before_a_writers_1007_ends_the_call(host_world, gemini, monkeypatch,
+                                                                                    prior):
+    """GWREV4 Astra 1: on a serving connection Gemini sends an answer with its receipt in one frame, then closes 1007; a
+    concurrent microphone write meets the close first. The active reader keeps its right to drain and classify: the
+    answered, metered response is settled and the call ends as on the development branch (provider_closed); with only
+    the owner's voice activity before the close, it still ends input_refused with nothing settled."""
+    from ouroboros import live_usage
+    from skills.live_conversation.driver import _Call
+    from tests.test_gemini_live_boundaries import make_session
+    billed = []
+    host = host_world.host
+    monkeypatch.setattr(live_usage, "reserve_live_response", lambda **kw: object())
+    monkeypatch.setattr(live_usage, "settle_live_response",
+                        lambda reservation, **kw: billed.append(kw["raw_usage"]["promptTokenCount"]))
+    first = ({"serverContent": {"modelTurn": {"parts": [{"text": "Synthetic answer."}]}, "turnComplete": True},
+              "usageMetadata": {"promptTokenCount": 71000, "responseTokenCount": 16,
+                                "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 71000}]}}
+             if prior == "answer" else {"voiceActivity": {"type": "ACTIVITY_END"}})
+
+    async def run():
+        session, wire = make_session(gemini)
+        seen = asyncio.Event()
+        original_send = wire.send
+
+        def observe(direction, raw):
+            host.observe(direction, raw)
+            if direction == "receive" and json.loads(raw) == first:
+                seen.set()
+
+        async def closed_send(raw):
+            if "realtimeInput" in json.loads(raw):
+                raise refused()
+            await original_send(raw)
+        session.observe, wire.send = observe, closed_send
+        await session.open()
+        call = _Call(host)
+        writer = call.writer = asyncio.create_task(call.save_rows())
+
+        async def microphone():
+            await call.connected.wait()
+            wire.put(first)
+            wire.put(refused())
+            await seen.wait()  # the reader has the frame before the microphone meets the close
+            await session.send(Audio(bytes(320), 16000))
+        call.peers = microphone
+        try:
+            with pytest.raises(RealtimeSetupError) as raised:
+                await asyncio.wait_for(call.consume(session), 15)
+            result = (raised.value.code, len(host.completed), host._held_input, billed)
+            expected = ("provider_closed", 1, 71000, [71000]) if prior == "answer" else ("input_refused", 0, 0, [])
+            assert result == expected, result
+        finally:
+            writer.cancel()
+            await asyncio.gather(writer, return_exceptions=True)
+            await session.close()
+    asyncio.run(run())

@@ -284,10 +284,14 @@ class _Call:
                 for child in done:
                     try:
                         await child
-                    except ConnectionClosed:
-                        if child is provider:
+                    except (ConnectionClosed, RealtimeSetupError) as exc:
+                        # A write's typed refusal of a closed socket (the adapter's 1007 classification) is still a
+                        # closed socket here: the reader may already hold an answer and its receipt.
+                        written = isinstance(exc, ConnectionClosed) or (
+                            exc.code == 'input_refused' and isinstance(exc.__cause__, ConnectionClosed))
+                        if child is provider or not written:
                             raise
-                        # The native reader owns the receipts and resumption authority
+                        # The native reader owns the receipts, the close's classification and resumption authority
                         # when a microphone/context write sees the closed socket first.
                         await provider
                         if not self.provider_closed:
