@@ -223,6 +223,7 @@ class GeminiSession(JsonSession):
     # sessions of memory-shaped text, 27.11.2026). Before any receipt teaches the route's density the host prices at
     # 1.0; a start whose estimate times this density passes the declared window is priced at it (cut or refused).
     cold_token_density = 1.29
+    acknowledged = False  # setupComplete read on this connection
     # The engine's documented input (131,072 provider tokens for both selections, read 2026-10-21): the most one prompt
     # can be, so a receipt up to it is held input and a larger one is an aggregate of passes.
     engine_input_tokens = 131_072
@@ -257,7 +258,7 @@ class GeminiSession(JsonSession):
         if len(self.events) > 1:
             self.input_modalities.add('image')
         self.renewal_announced = False
-        self.generated = False  # a generation (model output or usage) on this session; a native resume carries it
+        self.generated = False  # a generation (output, turn boundary, usage) here; a native resume carries it
         self.held_audio = self.audio_growth = 0
         self.prompt_peak = None
         self.interrupted = False
@@ -319,14 +320,9 @@ class GeminiSession(JsonSession):
             handshake.extend(await self.convert(event))
             if 'setupComplete' in event:
                 break
+        self.acknowledged = True
         for event in self.events[1:]:  # images after the acknowledgement: a refusal here reads as one too
-            try:
-                await self.write(event)
-            except ConnectionClosed as exc:
-                refused = self.refused_input(exc)
-                if refused is not None:
-                    raise refused from exc
-                raise
+            await self.write(event)
         self.resume_requested = False
         self.queue_events(LiveEvent('ready', {'input_rate': 16000, 'output_rate': 24000, 'vision': True}), *handshake)
 
@@ -368,6 +364,17 @@ class GeminiSession(JsonSession):
                                                   'transport_loss': lost,
                                                   **({'detail': detail} if detail else {})})]
         return await self.convert(event)
+
+    async def write(self, payload, *, snapshot=None):
+        """Every write after the acknowledgement (seeded images, a prepared successor's catch-up, audio) reads a 1007
+        close as the reader does; other closes keep their type."""
+        try:
+            return await super().write(payload, snapshot=snapshot)
+        except ConnectionClosed as exc:
+            refused = self.refused_input(exc) if self.acknowledged else None
+            if refused is not None:
+                raise refused from exc
+            raise
 
     def refused_input(self, exc):
         """Recorded 27.11.2026 (m08): Gemini answers setupComplete even for a setup above the model's input limit, then
@@ -431,8 +438,9 @@ class GeminiSession(JsonSession):
                 self.seen_calls[cid] = identity
                 self.hold_tool_call(cid, call['name'], canonical_json(call.get('args', {})))
                 calls.append(call)
-        # Only the model's own output or a usage receipt is a generation. The owner's recognised words and voice activity
-        # arrive before the refusal on the recorded m08 trace (27.11.2026) and generate nothing.
+        # Only the model's own output, a turn boundary (the engine ended a turn on this input, even an interrupted one
+        # with no output) or a usage receipt is a generation. The owner's recognised words and voice activity arrive
+        # before the refusal on the recorded m08 trace (27.11.2026) and generate nothing.
         server = event.get('serverContent') or {}
         self.generated |= bool(event.get('toolCall') or 'usageMetadata' in event or any(
             server.get(key) for key in ('modelTurn', 'outputTranscription', 'turnComplete', 'generationComplete')))

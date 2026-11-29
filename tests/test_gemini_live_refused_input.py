@@ -178,18 +178,19 @@ def test_a_native_resume_carries_the_generation_so_a_later_1007_keeps_the_partia
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("ending", ["refused", "network"])
+@pytest.mark.parametrize("ending", ["refused", "network", "setup"])
 def test_the_post_acknowledgement_image_write_classifies_a_refusal_like_the_reader(gemini, ending):
-    """An image sent right after setupComplete: a 1007 there is the engine's refusal; a network break keeps its type."""
+    """An image sent right after setupComplete: a 1007 there is the engine's refusal; a network break keeps its type,
+    and so does a 1007 on the setup write itself (nothing was acknowledged)."""
     async def run():
         session, wire = make_session(gemini, messages=[{"role": "system", "content": "Host rules."}, {"role": "user",
             "content": [{"type": "image_url", "image_url": "data:image/png;base64,AA=="}]}])
         assert len(session.events) > 1
         original = wire.send
         async def send(raw):
-            if "setup" in json.loads(raw):
+            if "setup" in json.loads(raw) and ending != "setup":
                 return await original(raw)
-            raise refused() if ending == "refused" else ConnectionClosedError(None, None)
+            raise refused() if ending in ("refused", "setup") else ConnectionClosedError(None, None)
         wire.send = send
         try:
             if ending == "refused":
@@ -202,3 +203,68 @@ def test_the_post_acknowledgement_image_write_classifies_a_refusal_like_the_read
         finally:
             await session.close()
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("ending", ["refused", "network"])
+def test_a_prepared_successors_catch_up_write_classifies_a_refusal_like_the_reader(host_world, gemini, monkeypatch,
+                                                                                    ending):
+    """GWREV1 Astra 3: a prepared adapter acknowledged its setup, a canonical row arrived, and its first catch-up
+    write (clientContent) met 1007: the engine's refusal, as on the reader and the seeded image; a network break
+    keeps the existing handling of a lost prepared transport."""
+    from websockets.exceptions import ConnectionClosed
+    from ouroboros.contracts.live_conversation import LiveOptions
+    from tests._live_wire import Wire
+    host = host_world.host
+    host._session_opened = True
+    host.model = gemini.CATALOG.model("")
+    host.turn.native_model = host.model.id
+    wire = Wire()
+    original = wire.send
+    monkeypatch.setitem(host_world.provider, "session", lambda choice, options, *, observe: gemini.GeminiSession(
+        choice, options, connect=wire.connect, observe=observe))
+
+    async def run():
+        lease = await host.prepare_session(LiveOptions())
+        try:
+            assert lease is not None and not lease.session.generated and "setup" in wire.sent[0]
+
+            async def send(raw):
+                if "clientContent" in json.loads(raw):
+                    raise refused() if ending == "refused" else ConnectionClosedError(None, None)
+                return await original(raw)
+            wire.send = send
+            await host.observe_context({"role": "user", "content": "The owner added this sentence during preparation."})
+
+            async def consume(session):
+                pytest.fail("a closed write reached the consumer")
+            with pytest.raises((RealtimeSetupError, ConnectionClosed)) as raised:
+                await asyncio.wait_for(lease.run(consume), 30)
+            if ending == "refused":
+                assert isinstance(raised.value, RealtimeSetupError) and raised.value.code == "input_refused", raised.value
+            else:  # the existing handling of a lost prepared transport, never the engine's refusal
+                assert getattr(raised.value, "code", None) == "prepared_stale", raised.value
+        finally:
+            await lease.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("boundary", ["turnComplete", "generationComplete"])
+def test_a_turn_boundary_is_a_generation_even_without_model_output(gemini, boundary):
+    """GWREV1 Astra 2.5: an interrupted turn the engine closes with a turn boundary but no model output and no usage
+    has generated (the engine took the input and ended a turn); a later 1007 keeps its generic close, as the skill
+    says."""
+    async def run():
+        session, wire = make_session(gemini)
+        try:
+            await session.open()
+            await session.receive()
+            await receive(session, wire, {"serverContent": {"inputTranscription": {"text": "Owner speaking."}}})
+            await receive(session, wire, {"serverContent": {"interrupted": True}})
+            assert not session.generated
+            await receive(session, wire, {"serverContent": {boundary: True}})
+            assert session.generated and not session.response
+            events = await receive(session, wire, refused())
+            assert any(e.kind == "closed" for e in events)
+        finally:
+            await session.close()
+    asyncio.run(asyncio.wait_for(run(), 30))
