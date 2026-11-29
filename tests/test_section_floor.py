@@ -25,7 +25,7 @@ def test_host_ladder_lists_live_producers_and_keeps_only_the_actual_protected_co
     from ouroboros.context_layout import TIER0_ALWAYS_FULL
 
     assert memory_floor.HOST_STEPS == ("runtime", "review_pool", "review_continuity", "installed_skills",
-        "drive_state", "world", "subagents", "architecture_map", "development_map", "return_facts_words")
+        "drive_state", "world", "subagents", "body_map", "return_facts_words")
     assert memory_floor.OPTIONAL_STEPS == ("design_bible",)
     assert section_floor.PROTECTED == TIER0_ALWAYS_FULL
     # The overview joins the protected core by the owner's choice (20.10.2026): never an address.
@@ -102,8 +102,7 @@ def _evidence(window):
 
 def _core(root, dynamic=(), head=(), snapshot=None):
     return fit.ContextCore(base_prompt="SYSTEM WHOLE", bible_md="BIBLE WHOLE",
-        architecture_md="# Architecture", development_md="# Development", docs_need_development=True,
-        semi_stable_text="IDENTITY WHOLE", dynamic_text="\n\n".join(dynamic),
+        body_map="# Architecture", development_md="# Development", semi_stable_text="IDENTITY WHOLE", dynamic_text="\n\n".join(dynamic),
         dynamic_head_text="\n\n".join(head), user_content_json=json.dumps("WORDS THAT STARTED THE WORK"),
         dynamic_sections=capture_sections(dynamic, prefix="dynamic"),
         dynamic_head_sections=capture_sections(head, prefix="head"),
@@ -240,20 +239,33 @@ def test_physical_mode_lowering_carries_host_addresses_from_the_shown_view(tmp_p
     assert core.dynamic_text not in _text(lowered, "nano")
 
 
-def test_a_shown_view_keeps_its_books_while_its_own_completed_view_fits(tmp_path):
-    """A Max view already shown, on a smaller known window (no tools): its own folded view, receipt included, needs
-    8,719 tokens with the reply reserve. Before, a generic Nano-note price of its shortest view (465 vs its real 360
-    tokens) lowered it from 8,724 to 8,814 tokens, to a Nano view that itself needed 8,960."""
+@pytest.mark.parametrize("map_parts", [False, True], ids=["map-without-parts", "map-with-parts"])
+def test_a_shown_view_keeps_its_frame_while_its_own_completed_view_fits(tmp_path, map_parts):
+    """A Max view already shown, on a smaller known window (no tools): its own folded view, receipt included, fits
+    and stays Max. Before, a generic Nano-note price of its shortest view (465 vs its real 360 tokens) lowered such a
+    view to a Nano view that itself needed more. Below its own completed view, the frame steps down."""
     snapshot = syn.snapshot(story=syn.pages(4, 8_000), room_facts=syn.room("1", lane1=[
         syn.spoken(1, "human", 2_000), syn.spoken(2, "ouroboros", 2_000)]))
-    roomy = _plan(_core(tmp_path, snapshot=snapshot), 2_000_000)
+    core = _core(tmp_path, snapshot=snapshot)
+    if map_parts:
+        core = dataclasses.replace(core, body_map="## Body map\n\n" + "### Part\nSource: `docs/a.md`\nIts opening.\n" * 40,
+                                   body_map_parts="## Body map (parts and addresses)\n\n- Part: `docs/a.md`")
+    roomy = _plan(core, 2_000_000)
+    plain = _plan(_core(tmp_path, snapshot=snapshot), 2_000_000)
+    shift = roomy.max_projection.estimated_tokens - plain.max_projection.estimated_tokens
+    windows = (8_684 + shift, 8_620 + shift)
     held = {window: roomy.reproject_for_route(window_tokens=window, known_window=True, ratio=1.0,
                                               output_reserve=RESERVE, tool_schemas=[], start_mode="max")
-            for window in (8_764, 8_700)}
-    kept = held[8_764].projection(held[8_764].initial_mode)
-    assert held[8_764].initial_mode == "max" and kept.estimated_tokens + RESERVE <= 8_764
-    assert "F5" in kept.memory_facts["floor"]["steps"]  # memory folded; the books stayed
-    assert held[8_700].initial_mode != "max"  # below its own completed view, the books step down
+            for window in windows}
+    kept = held[windows[0]].projection(held[windows[0]].initial_mode)
+    low = held[windows[1]].projection(held[windows[1]].initial_mode)
+    assert held[windows[0]].initial_mode == "max" and kept.estimated_tokens + RESERVE <= windows[0]
+    assert "F5" in kept.memory_facts["floor"]["steps"]  # memory folded; the frame stayed
+    # Below its own completed view the frame steps down: to Low with the Map at its parts where that saves, to Nano
+    # (the last physical rescue) where a Map without a shorter form leaves Low nothing to give.
+    assert held[windows[1]].initial_mode == ("low" if map_parts else "nano")
+    addressed = {row["section_id"] for row in low.memory_facts.get("host_sections_addressed", ())}
+    assert ("body_map" in addressed) is map_parts
 
 
 def test_tool_schema_cost_and_route_density_both_count_toward_physical_pressure(tmp_path, monkeypatch):
@@ -295,11 +307,16 @@ def _presence_ceiling(*tool_names):
 
 def test_host_sections_stay_whole_for_an_actor_that_could_not_read_a_pointer_back(tmp_path):
     env = SimpleNamespace(drive_root=tmp_path)
-    # An owner turn (no ceiling) and a Presence ceiling that grants read_file: pointers resolve.
+    # An owner turn (no ceiling): pointers resolve. (A Presence ceiling that admits the read of a retained capture
+    # through the real registry: tests/test_book_context_capture.py, "retained-reader".)
     assert context._section_root_for(env, SimpleNamespace()) == str(tmp_path)
-    assert context._section_root_for(env, SimpleNamespace(task_contract=_presence_ceiling("read_file"))) == str(tmp_path)
-    # A Presence ceiling without read_file: a pointer would name a source this actor cannot
+    # A Presence ceiling without read_file, or with it and no grant that admits the artifact store's retained
+    # captures, or a task whose contract disables the tool: a pointer would name a source this actor cannot
     # open, so the preparation leaves its host sections whole (an empty section root).
+    assert context._section_root_for(env, SimpleNamespace(task_contract=_presence_ceiling("read_file"))) == ""
+    assert context._section_root_for(env, SimpleNamespace(task_contract={"disabled_tools": ["read_file"]})) == ""
+    assert context._section_root_for(env, None, {"task_contract": {"disabled_tools": ["read_file"]}}) == ""
+    assert context._section_root_for(env, None, {"task_contract": {"disabled_tools": ["web_search"]}}) == str(tmp_path)
     assert context._section_root_for(env, SimpleNamespace(task_contract=_presence_ceiling())) == ""
     assert context._section_root_for(env, SimpleNamespace(task_metadata={"task_contract": _presence_ceiling()})) == ""
     # An unreadable carrier also keeps the sections whole rather than publishing a dead pointer.
@@ -487,7 +504,7 @@ def test_failed_retention_keeps_the_whole_section(tmp_path, monkeypatch):
     assert section.full_text in _text(plan) and not _host_facts(plan)
 
 
-def test_declared_inputs_use_the_same_book_map_floor_without_loading_shared_memory(tmp_path, monkeypatch):
+def test_declared_inputs_use_the_same_body_map_floor_without_loading_shared_memory(tmp_path, monkeypatch):
     from tests.test_doc_context import _make_env_and_memory
 
     env, memory = _make_env_and_memory(tmp_path)
@@ -510,7 +527,7 @@ def test_declared_inputs_use_the_same_book_map_floor_without_loading_shared_memo
         output_reserve=RESERVE, tool_schemas=[], start_mode="nano")
     assert _host_facts(small)
     addressed = {row["section_id"] for row in _host_facts(small)}
-    assert addressed <= {"architecture_map", "development_map", "runtime", "review_pool", "subagents"}
+    assert addressed <= {"body_map", "runtime", "review_pool", "subagents"}
     assert {'runtime', 'review_pool'} <= {p.section_id for p in (*core.dynamic_sections, *core.semi_stable_sections)}
     assert all(p.full_text in _text(small) for p in core.dynamic_sections if p.section_id not in addressed)
     assert "Exact assignment" in core.user_content_json
@@ -540,40 +557,312 @@ def test_authored_memory_selection_keeps_host_addresses(tmp_path):
     assert core.dynamic_text not in _text(selected)
 
 
-def test_an_integrating_low_start_keeps_both_book_maps_while_the_window_holds_them_beside_my_telling(tmp_path):
-    """#3649 (owner 17.11.2026: keep both maps whole). A new Low start of a focus that integrates keeps both books'
-    detailed maps while the window's start bound holds the request with them beside my shortest telling: neither the
-    owner's Low target nor the start's own room shortens them, while other host forms still pay the target, in the
-    owner's Low and in a Max lowered for the window alike. A delegated child's compact maps keep their old steps."""
+WHOLE_MAP, MAP_PARTS = "Mechanism 149: its facts", "## Body map (parts and addresses)"
+
+
+def test_an_integrating_low_start_keeps_the_body_map_while_the_window_holds_it_beside_my_telling(tmp_path):
+    """#3649 (owner 17.11.2026: keep both maps whole; one Body Map since 25.11.2026). A new start of the owner's Low
+    keeps the whole Map while the window's start bound holds the request with it beside my shortest telling:
+    neither the owner's Low target nor the start's own room shortens it, while other host forms still pay the
+    target. A delegated child's Map answers to the physical window alone too. A Max the window lowers runs in Low, temporarily, for the
+    window, and there the Map stands at its parts before any memory goes below a telling."""
     talk = [syn.conversation(i, words=20, word_chars=1_000) for i in range(150)]  # whole far above Low's target
     core = booked(_core(tmp_path, [_service(size=20_000)], snapshot=syn.snapshot(conversations=talk)), tmp_path,
-                   body="Its whole mechanism and why. " * 60)  # whole books Max cannot hold in 150,000
-    for window, preferred in ((1_000_000, "low"), (150_000, "max")):
-        plan = _plan(core, window, preferred)
-        stepped = [row["section_id"] for row in _host_facts(plan, "low")]
-        assert plan.initial_mode == "low" and "runtime" in stepped, (window, preferred, stepped)
-        assert not {"architecture_map", "development_map"} & set(stepped), (window, preferred, stepped)
-        assert "Mechanism 149 — lines" in _text(plan, "low") and "Rule 149 — lines" in _text(plan, "low")
-    child = dataclasses.replace(core, compact_reference_docs=True, memory_view_json=memory_view.snapshot_json(
+                  body="Its whole mechanism and why. " * 60)  # a Map Max cannot hold beside my tellings in 100,000
+    owner_low = _plan(core, 1_000_000, "low")
+    stepped = [row["section_id"] for row in _host_facts(owner_low, "low")]
+    assert owner_low.initial_mode == "low" and "runtime" in stepped and "body_map" not in stepped, stepped
+    assert WHOLE_MAP in _text(owner_low, "low") and MAP_PARTS not in _text(owner_low, "low")
+    lowered = _plan(core, 100_000, "max")
+    rows = {row["section_id"]: row for row in _host_facts(lowered, "low")}
+    assert lowered.initial_mode == "low" and lowered.low_projection.memory_facts["floor"]["mode_switch"] == {
+        "from": "max", "to": "low"}
+    assert "start_room" not in rows["body_map"] and MAP_PARTS in _text(lowered, "low")
+    assert WHOLE_MAP not in _text(lowered, "low")
+    child = dataclasses.replace(core, delegated_focus=True, memory_view_json=memory_view.snapshot_json(
         syn.snapshot(role="child", story=syn.pages(40, 30_000))))  # its own whole story above Low's target
-    rows = {row["section_id"]: row for row in _host_facts(_plan(child, 1_000_000, "low"), "low")}
-    assert rows["architecture_map"]["start_room"] == rows["development_map"]["start_room"] == "low"
+    child_plan = _plan(child, 1_000_000, "low")
+    assert "body_map" not in {row["section_id"] for row in _host_facts(child_plan, "low")}
+    assert WHOLE_MAP in _text(child_plan, "low")
 
 
-def test_a_low_start_the_window_cannot_hold_shortens_only_the_book_map_it_needs(tmp_path):
-    """Past the physical window beside reply reserve and my shortest telling the maps step in ``HOST_STEPS`` order, only as many
-    as that bound needs, each to its chapter list beside its retained full text, named a step for the window."""
+def _repository_map(core):
+    """``core`` with the Body Map and its parts form as ``reference_books.body_map`` renders this repository's books."""
+    from ouroboros.reference_books import body_map, load_reference_book
+
+    repo = Path(__file__).resolve().parents[1]
+    view, parts = body_map(*(load_reference_book(repo, book) for book in ("architecture", "development")))
+    return dataclasses.replace(core, body_map=view.text, body_map_parts=parts)
+
+
+def test_a_delegated_focus_in_owner_max_carries_the_body_map_whole_or_runs_in_low_with_its_parts(tmp_path):
+    """Max carries the Body Map whole in every focus, a delegated child's too. Its Max room is
+    measured with the Map whole (priced as an integrating root's is); where Max does not hold, the child runs in Low
+    with the Map at its parts like any focus. No window gives a Max frame with the Map at its parts."""
+    child = dataclasses.replace(_repository_map(_core(tmp_path, snapshot=syn.snapshot(role="child", story=syn.pages(6, 3_000)))),
+                                delegated_focus=True)
+    root = dataclasses.replace(child, delegated_focus=False)
+    probed = {}
+
+    def start(window):
+        plan = probed[window] = probed.get(window) or _plan(child, window, "max")
+        return plan.initial_mode == "max"
+
+    lost, held = 12_000, 40_000  # Low, Max: the boundary lies between
+    assert not start(lost) and start(held)
+    while held - lost > 1:
+        middle = (lost + held) // 2
+        lost, held = (lost, middle) if start(middle) else (middle, held)
+    kept, lowered = probed[held], probed[lost]
+    assert not _host_facts(kept, "max") and MAP_PARTS not in _text(kept, "max") and "## Body map\n" in _text(kept, "max")
+    price = dict(kept.max_projection.memory_facts["max_room"]["parts"])["body map"]
+    assert price == dict(_plan(root, held, "max").max_projection.memory_facts["max_room"]["parts"])["body map"]
+    assert lowered.initial_mode == "low" and "body_map" in [row["section_id"] for row in _host_facts(lowered, "low")]
+    assert MAP_PARTS in _text(lowered, "low") and "## Body map\n" not in _text(lowered, "low")
+    # Both sides of the boundary, and the cost of the whole Map inside Max: one token below it the child runs in Low
+    # (a Max that could carry the parts would still hold there); in that Low the parts keep every item of its memory
+    # at a telling, which the same start with a Map that cannot step does not.
+    assert held - lost == 1 and _below_a_telling(lowered, "low") == 0
+    unstepping = _plan(dataclasses.replace(child, body_map_parts=""), lost, "max")
+    assert unstepping.initial_mode == "low" and _below_a_telling(unstepping, "low") > 0
+    for window, plan in probed.items():  # never Max with the Map addressed, in the start or its Max projection
+        assert "body_map" not in [row["section_id"] for row in _host_facts(plan, "max")], window
+
+
+def _below_a_telling(plan, mode):
+    """How many memory items this projection shows below a telling (an address or less)."""
+    from ouroboros import memory_forms
+
+    snapshot = memory_view.snapshot_from_json(plan.core.memory_view_json)
+    level = memory_floor.kept_level(snapshot, plan.projection(mode).memory_facts)
+    return len({ident.removeprefix("bare:") for step, idents in level.addressed if not step.endswith("a")
+                for ident in idents if memory_forms.stage_of(snapshot, step, ident) not in memory_forms.TELLING_STAGES})
+
+
+def _mature_memory(pages=300, replies=2_400, conversations=100, role="integrator"):
+    """A mature probe memory: 300 authored story pages, 2,400 replies, 100 other conversations (or as many as asked)."""
+    from ouroboros.chronicle_lead import LEAD_RULE_VERSION
+
+    story = [dict(page, lead_rule=LEAD_RULE_VERSION,
+                  text=(f"Room {i} " + "recorded understanding " * 38 + f"settled point {i}. ") + syn.prose(2_400))
+             for i, page in enumerate(syn.pages(pages, 2_400))]
+    return syn.snapshot(role=role, story=story,
+                        room_facts=syn.room(lane1=[syn.spoken(i, "ouroboros", 400) for i in range(replies)], lane2=2),
+                        conversations=[syn.conversation(i, engaged=False) for i in range(conversations)])
+
+
+def _map_form(plan, mode=None):
+    """``whole`` or ``parts``: the Body Map as this projection carries it, by its receipt and its text alike."""
+    mode = mode or plan.initial_mode
+    stepped, text = "body_map" in [row["section_id"] for row in _host_facts(plan, mode)], _text(plan, mode)
+    assert (MAP_PARTS in text) is stepped and ("## Body map\n" in text) is not stepped, mode
+    return "parts" if stepped else "whole"
+
+
+@pytest.mark.parametrize("window", [872_000, 64_000, 0], ids=["wide", "below-nano-target", "unmeasured"])
+def test_the_owners_nano_target_steps_the_body_map_before_it_takes_memory_below_a_telling(tmp_path, window):
+    """Under the owner's own Nano a mature memory goes below a telling on any route: by Nano's target on a wide
+    window and on a route that names no window, by the window itself where it is at or under that target. In each
+    the Map stands at its parts first (BIBLE P1), so fewer items go below a telling than with the Map held whole (a
+    Map with no parts form) and no fewer than with no Map at all, and its receipt names what took it: the owner's
+    Nano budget, or the window. A small memory that fits keeps the Map whole on the same route. The owner's own Low
+    never takes memory below a telling by its target: on a window that holds both, the Map is whole."""
+    mature = _repository_map(_core(tmp_path / "mature", snapshot=_mature_memory()))
+    nano = _plan(mature, window, "nano")
+    [row] = _host_facts(nano, "nano")
+    assert nano.initial_mode == "nano" and row["section_id"] == "body_map" and _map_form(nano) == "parts"
+    by_budget = window != 64_000  # there the window is the tighter bound, and the step is the window's
+    assert row.get("start_room", False) == ("nano" if by_budget else False)
+    assert ("omitted for the owner's Nano mode budget, not for the physical window" in _text(nano, "nano")) is by_budget
+    held_whole = _plan(dataclasses.replace(mature, body_map_parts=""), window, "nano")
+    no_map = _plan(dataclasses.replace(mature, body_map="", body_map_parts=""), window, "nano")
+    counts = [_below_a_telling(plan, "nano") for plan in (no_map, nano, held_whole)]
+    assert counts[0] <= counts[1] < counts[2], counts
+    small = _repository_map(_core(tmp_path / "small", snapshot=syn.snapshot(story=syn.pages(3, 2_000))))
+    roomy = _plan(small, window, "nano")
+    assert not _host_facts(roomy, "nano") and _map_form(roomy) == "whole" and not _below_a_telling(roomy, "nano")
+    low = _plan(mature, 872_000, "low")
+    assert low.initial_mode == "low" and not _host_facts(low, "low") and "## Body map\n" in _text(low, "low")
+    assert _below_a_telling(low, "low") == 0
+
+
+@pytest.mark.parametrize("preferred", ["max", "low", "nano"])
+def test_one_order_for_the_body_map_in_every_owner_mode_at_one_window(tmp_path, preferred):
+    """The approved order (BIBLE P1), the same in my human's Max, Low and Nano at one window and one memory. Where
+    the window holds my tellings and the work's room beside the whole Map, it is whole. One step narrower the Map
+    takes its parts first, and that keeps every memory item at a telling; the same start with a Map that cannot step
+    puts items below one. And a start whose memory has nothing a window could take below a telling keeps the Map
+    whole even where the work's room is short: nothing needs its room (the owner's "keep both maps whole")."""
+    core = booked(_core(tmp_path / "told", snapshot=_mature_memory(40, 60, 6)), tmp_path / "told", body="Its mechanism. " * 12)
+    unstepping, saving = dataclasses.replace(core, body_map_parts=""), map_saving(core)
+    assert saving > 2_000
+
+    def told(window):  # every memory item of this start stands at a telling or better beside the whole Map
+        try:
+            plan = _plan(unstepping, window, preferred)
+        except fit.MinimumViewUnfit:
+            return False
+        return _below_a_telling(plan, plan.initial_mode) == 0
+
+    short, holds = 12_000, 80_000  # under the owner's Nano target, so the window is what presses in all three modes
+    assert not told(short) and told(holds)
+    while holds - short > 1:
+        middle = (short + holds) // 2
+        short, holds = (short, middle) if told(middle) else (middle, holds)
+    whole, stepped = _plan(core, holds, preferred), _plan(core, holds - saving // 2, preferred)
+    assert _map_form(whole) == "whole" and _below_a_telling(whole, whole.initial_mode) == 0
+    assert _map_form(stepped) == "parts" and _below_a_telling(stepped, stepped.initial_mode) == 0
+    [row] = [row for row in _host_facts(stepped) if row["section_id"] == "body_map"]
+    assert "start_room" not in row  # the window's step: the work's room is the window's own bound
+    kept = _plan(unstepping, holds - saving // 2, preferred)
+    assert _below_a_telling(kept, kept.initial_mode) > 0  # what the Map's step spared
+
+    bare = booked(_core(tmp_path / "bare", snapshot=syn.snapshot()), tmp_path / "bare", body="Its mechanism. " * 12)
+    request = _plan(bare, 2_000_000, "low").low_projection.estimated_tokens
+    tight = _plan(bare, request + RESERVE + 862, preferred)  # the request fits; the work's room is short
+    assert tight.initial_mode != "max" or preferred != "max"
+    assert _map_form(tight) == "whole" and not _host_facts(tight)
+
+
+def test_the_body_map_yields_before_an_optional_excerpt_and_the_excerpt_only_when_that_is_not_enough(tmp_path, preferred="low"):
+    """The Map yields before an optional excerpt (owner-written DESIGN guidance), as the chapter maps did before it:
+    where the Map's parts make the room my tellings need, the excerpt stays whole; where they do not, the excerpt
+    takes its map too; in both no memory item goes below a telling. Below Max, never the excerpt's map beside a
+    whole Map. Inside my human's Max the gate is unchanged (the Map whole, the excerpt answering to Max's own room);
+    the first frame the window lowers takes the Map's parts and keeps the excerpt whole."""
+    excerpt = HostSection("design_bible", "## Design bible\n\n" + "A rule of the room. " * 1_200, "## Design bible (map)")
+    core = booked(_core(tmp_path, head=[excerpt], snapshot=_mature_memory(30, 60, 6)), tmp_path, body="Its mechanism. " * 12)
+    unstepping = dataclasses.replace(core, body_map_parts="", dynamic_head_sections=capture_sections(
+        [excerpt.full_text], prefix="head"))
+    map_step = map_saving(core)
+    excerpt_step = memory_floor.view_tokens(excerpt.full_text) - memory_floor.view_tokens(excerpt.operative_view) - 100
+    assert map_step > 2_000 and excerpt_step > 2_000
+
+    def told(window):  # every memory item at a telling or better with the excerpt and the Map both whole
+        try:
+            plan = _plan(unstepping, window, preferred)
+        except fit.MinimumViewUnfit:
+            return False
+        return _below_a_telling(plan, plan.initial_mode) == 0
+
+    short, holds = 12_000, 200_000
+    assert not told(short) and told(holds)
+    while holds - short > 1:
+        middle = (short + holds) // 2
+        short, holds = (short, middle) if told(middle) else (middle, holds)
+    whole, first, both = (_plan(core, holds - gap, preferred) for gap in (0, map_step // 2, map_step + excerpt_step // 2))
+    assert not _host_facts(whole) and _map_form(whole) == "whole" and excerpt.full_text in _text(whole)
+    assert [row["section_id"] for row in _host_facts(first)] == ["body_map"] and excerpt.full_text in _text(first)
+    assert [row["section_id"] for row in _host_facts(both)] == ["body_map", "design_bible"]
+    assert excerpt.full_text not in _text(both) and _map_form(both) == "parts"
+    assert _below_a_telling(first, first.initial_mode) == _below_a_telling(both, both.initial_mode) == 0
+    lost, held = 12_000, 200_000
+    while held - lost > 1:
+        middle = (lost + held) // 2
+        lost, held = (lost, middle) if _plan(core, middle, "max").initial_mode == "max" else (middle, held)
+    lowered = _plan(core, lost, "max")
+    assert lowered.initial_mode == "low" and [row["section_id"] for row in _host_facts(lowered)] == ["body_map"]
+    assert excerpt.full_text in _text(lowered) and _below_a_telling(lowered, "low") == 0
+    # Beside a near-empty memory the Map's own test never presses (nothing there can go below a telling): the
+    # excerpt's own turn takes the Map's parts first, never the excerpt's map beside the whole Map.
+    spare = booked(_core(tmp_path / "spare", head=[excerpt], snapshot=syn.snapshot()), tmp_path / "spare", body="Its mechanism. " * 12)
+    lost, held = 12_000, 200_000
+    while held - lost > 1:
+        middle = (lost + held) // 2
+        lost, held = (lost, middle) if not _host_facts(_plan(spare, middle, preferred)) else (middle, held)
+    near = _plan(spare, held - 1, preferred)  # the first window that cannot hold both whole
+    assert [row["section_id"] for row in _host_facts(near)] == ["body_map"] and excerpt.full_text in _text(near)
+
+
+def test_a_reader_of_the_manuals_alone_keeps_the_excerpt_whole_where_the_maps_parts_make_its_room(tmp_path, preferred="low"):
+    """The same order for an actor that reads the shipped manuals and no retained text (a Presence granted
+    ``read_file`` and no artifact-store read: ``section_root`` empty, the Map pointing at its own source), in a
+    measured window: the Map takes its parts before the owner-written excerpt loses its text; the excerpt keeps only
+    its heading, named unavailable, where even the parts leave it no room; both ride whole where the window holds them."""
+    excerpt = HostSection("design_bible", "## Design bible\n\n" + "A rule of the room. " * 1_200, "## Design bible (map)")
+    rooted = booked(_core(tmp_path, head=[excerpt], snapshot=_mature_memory(30, 60, 6)), tmp_path, body="Its mechanism. " * 12)
+    core = dataclasses.replace(rooted, section_root="")
+    unstepping = dataclasses.replace(core, body_map_parts="", dynamic_head_sections=capture_sections(
+        [excerpt.full_text], prefix="head"))
+    map_step = map_saving(core)
+    excerpt_step = memory_floor.view_tokens(excerpt.full_text) - memory_floor.view_tokens(excerpt.operative_view) - 100
+    assert map_step > 2_000 and excerpt_step > 2_000
+
+    def told(window):  # every memory item at a telling or better with the excerpt and the Map both whole
+        try:
+            plan = _plan(unstepping, window, preferred)
+        except fit.MinimumViewUnfit:
+            return False
+        return _below_a_telling(plan, plan.initial_mode) == 0
+
+    short, holds = 12_000, 200_000
+    assert not told(short) and told(holds)
+    while holds - short > 1:
+        middle = (short + holds) // 2
+        short, holds = (short, middle) if told(middle) else (middle, holds)
+    whole, first, both = (_plan(core, holds - gap, preferred) for gap in (0, map_step // 2, map_step + excerpt_step // 2))
+    assert not _host_facts(whole) and _map_form(whole) == "whole" and excerpt.full_text in _text(whole)
+    [row] = _host_facts(first)  # only the Map's step makes the room: the excerpt rides whole beside the parts
+    assert row["section_id"] == "body_map" and row["source_ref"] is None and row["reader"].startswith("read_file(root='system_repo'")
+    assert _map_form(first) == "parts" and excerpt.full_text in _text(first)
+    assert sorted(row["section_id"] for row in _host_facts(both)) == ["body_map", "design_bible"]
+    assert _map_form(both) == "parts" and excerpt.full_text not in _text(both) and "unavailable to this actor" in _text(both)
+    assert _below_a_telling(first, first.initial_mode) == _below_a_telling(both, both.initial_mode) == 0
+    assert not (tmp_path / "task_results/artifacts").exists()  # nothing is retained for an actor that cannot read it back
+
+
+@pytest.mark.parametrize("focus", ["root-max", "child-max", "root-low", "child-low", "root-nano"])
+def test_a_measured_recount_takes_the_body_map_to_its_parts_before_memory_goes_below_a_telling(tmp_path, focus):
+    """A refusal or a re-count in the middle of a work, in every focus and mode (BIBLE P1): my tellings pay first and
+    the Map stays whole while they can. Where they cannot, the Map takes its parts before any item goes below a
+    telling (a delegated focus's Max runs in Low for the window there, as a root's does), and only what is still
+    owed after that takes memory below one. The call is the measured floor pass's own
+    (``loop_round_limits._coarsen_memory_view``)."""
+    role, preferred = focus.split("-")
+    memory = _mature_memory(30, 60, 6, role="child" if role == "child" else "integrator")
+    core = dataclasses.replace(booked(_core(tmp_path, snapshot=memory), tmp_path, body="Its mechanism. " * 12),
+                               delegated_focus=role == "child")
+    shown = _plan(core, 2_000_000, preferred)
+    assert shown.initial_mode == preferred and _map_form(shown) == "whole"
+    assert not any(shown.projection(preferred).memory_facts["floor"]["steps"].values())
+
+    def size(level):
+        return sum(memory_floor.tokens_of(chars(memory, level)) for chars in (memory_view.story_chars, memory_view.room_chars))
+
+    tellings = size(memory_view.FULL_VIEW) - size(memory_floor.telling_level(memory))  # what my tellings can pay
+    saving = map_saving(core)
+    assert tellings > 2_000 and saving > 2_000
+
+    def recount(refused):
+        return shown.reproject_for_route(window_tokens=2_000_000, known_window=True, ratio=1.0, output_reserve=RESERVE,
+            tool_schemas=[], start_mode=preferred, current_messages=shown.messages_for(preferred),
+            refused_tokens=refused, telling_floor=True, admitted=True)
+
+    paid = recount(tellings // 2)
+    assert paid.initial_mode == preferred and _map_form(paid) == "whole" and _below_a_telling(paid, preferred) == 0
+    assert any(paid.projection(preferred).memory_facts["floor"]["steps"].values())
+    lowered = "low" if preferred == "max" else preferred
+    stepped = recount(tellings + saving // 2)
+    assert stepped.initial_mode == lowered and _map_form(stepped) == "parts" and _below_a_telling(stepped, lowered) == 0
+    deeper = recount(tellings + saving + 1_000)
+    assert deeper.initial_mode == lowered and _map_form(deeper) == "parts" and _below_a_telling(deeper, lowered) > 0
+
+
+def test_a_low_start_the_window_cannot_hold_steps_the_body_map_to_its_parts(tmp_path):
+    """Past the physical window beside reply reserve and my shortest telling the Body Map steps to its parts and
+    addresses beside its retained full text, named a step for the window (no ``start_room``)."""
     core = booked(_core(tmp_path, snapshot=syn.snapshot()), tmp_path)
-    request = _plan(core, 2_000_000, "low").low_projection.estimated_tokens  # both maps whole beside all of memory
-    saving = map_saving(core.reference_books[0], "architecture_map")
+    request = _plan(core, 2_000_000, "low").low_projection.estimated_tokens  # the Map whole beside all of memory
+    saving = map_saving(core)
     plan = _plan(core, request - saving // 2 + RESERVE, "low")  # physical shortfall, not the desired work margin
     rows, text = _host_facts(plan, "low"), _text(plan, "low")
-    assert plan.initial_mode == "low" and [row["section_id"] for row in rows] == ["architecture_map"], rows
-    assert "start_room" not in rows[0] and "## Body (chapters)" in text and "Mechanism 149 — lines" not in text
+    assert plan.initial_mode == "low" and [row["section_id"] for row in rows] == ["body_map"], rows
+    assert "start_room" not in rows[0] and MAP_PARTS in text and WHOLE_MAP not in text
     assert "omitted for the physical window; retained full text: read_file(root='artifact_store'" in text
-    assert "Rule 149 — lines" in text
+    # The parts still name every chapter of both books: its folder and extension once, then its name with its title.
+    assert "`docs/architecture/<name>.md`:\ncore: Core" in text and "`docs/development/<name>.md`:\nchange: Change" in text
 
-    # Without held heads, the cold fit prices the previously shown ARCH list without shortening DEV first.
+    # Without held heads, the cold fit prices the previously shown parts list.
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.held_notes import restored_capture
     from ouroboros.owner_wait import continuation_state
@@ -585,29 +874,29 @@ def test_a_low_start_the_window_cannot_hold_shortens_only_the_book_map_it_needs(
     captured = dataclasses.replace(core, held_note_resume=restored_capture(continuation_state(ctx, messages, {}, {}, 1, [], set())))
     cold = _plan(captured, 2_000_000, "low")
     assert _host_facts(cold, "low") == rows
-    [arch] = rows
-    source = read_actor_source_bytes(core.section_root, core.section_task_id, arch["source_ref"]).decode()
-    assert arch["reader"] in _text(cold) and "Mechanism 149 — lines" in source and "Rule 149 — lines" in _text(cold)
-    # The held handle is absent in this actor's store: the cold replay retains the CURRENT map's full text for this
-    # reader at the same digest-named address, so the chapter list stays — confirmed by reading it back, not by the
-    # path's existence; without it the map would show whole ("Mechanism 149 — lines" in the request itself).
+    [body] = rows
+    source = read_actor_source_bytes(core.section_root, core.section_task_id, body["source_ref"]).decode()
+    assert body["reader"] in _text(cold) and WHOLE_MAP in source and WHOLE_MAP not in _text(cold)
+    # The held handle is absent in this actor's store: the cold replay retains the CURRENT Map's full text for this
+    # reader at the same digest-named address, so the parts list stays — confirmed by reading it back, not by the
+    # path's existence; without it the Map would show whole (its mechanisms in the request itself).
     unavailable = _plan(dataclasses.replace(captured, section_task_id="different-task"), 2_000_000, "low")
     [fresh] = _host_facts(unavailable, "low")
-    assert fresh["section_id"] == arch["section_id"] and not fresh.get("predicted")
-    assert fresh["source_ref"] == arch["source_ref"] and fresh["reader"] in _text(unavailable)
+    assert fresh["section_id"] == body["section_id"] and not fresh.get("predicted")
+    assert fresh["source_ref"] == body["source_ref"] and fresh["reader"] in _text(unavailable)
     retained = read_actor_source_bytes(core.section_root, "different-task", fresh["source_ref"]).decode()
-    assert "Mechanism 149 — lines" in retained and "Mechanism 149 — lines" not in _text(unavailable)
-    assert "## Body (chapters)" in _text(unavailable) and "Rule 149 — lines" in _text(unavailable)
+    assert WHOLE_MAP in retained and WHOLE_MAP not in _text(unavailable)
+    assert MAP_PARTS in _text(unavailable)
 
-    # A store this actor can neither read the held handle from nor write to keeps the map whole: the request shows
-    # the map's own text and no chapter-list pointer, while the other book keeps its whole form as before.
+    # A store this actor can neither read the held handle from nor write to keeps the Map whole: the request shows
+    # the Map's own text and no parts-list pointer.
     blocked = tmp_path / "blocked"
     blocked.mkdir()
     (blocked / "task_results").write_text("not a directory", encoding="utf-8")
     unretainable = _plan(dataclasses.replace(captured, section_task_id="different-task", section_root=str(blocked)),
                          2_000_000, "low")
-    assert not _host_facts(unretainable, "low") and "## Body (chapters)" not in _text(unretainable)
-    assert "Mechanism 149 — lines" in _text(unretainable) and "Rule 149 — lines" in _text(unretainable)
+    assert not _host_facts(unretainable, "low") and MAP_PARTS not in _text(unretainable)
+    assert WHOLE_MAP in _text(unretainable)
 
     # ``memory_read``'s counterfactual start models a fresh start of the same material: it never takes this
     # continuation's list (``counterfactual_starts``), and it writes nothing.
@@ -621,14 +910,14 @@ def test_a_low_start_the_window_cannot_hold_shortens_only_the_book_map_it_needs(
     assert sorted(path for path in Path(core.section_root).rglob("*") if path.is_file()) == files
 
 
-def test_a_required_book_yields_optional_maps_then_its_own_map_and_never_one_that_saves_nothing(monkeypatch):
-    """A directly required handbook's first request takes every optional attachment's map first, then its own book's
-    map, then ARCHITECTURE's, one at a time (``memory_floor.yield_for_book``; owner 23.11.2026, 1); a map whose chapter
-    list with its receipt saves nothing, or one with nowhere to retain its full text, stays whole."""
+def test_a_required_book_yields_optional_maps_then_the_body_map_and_never_one_that_saves_nothing(monkeypatch):
+    """A directly required handbook's first request takes every optional attachment's map first, then the Body Map's
+    parts, one at a time (``memory_floor.yield_for_book``; owner 23.11.2026, 1); a Map whose parts list with its
+    receipt saves nothing, or one with nowhere to retain its full text, stays whole."""
     monkeypatch.setattr(memory_floor, "retain_section", lambda part, **_kw: {
         "section_id": part.section_id, "reader": "read_file(root='artifact_store', path='host.md')"})
-    arch = HostSection("architecture_map", "## Body\n\n" + "- Mechanism — lines 1-2\n" * 200, "## Body (chapters)\n\n- Core")
-    dev = HostSection("development_map", "## Engineering\n\n" + "- Rule — lines 1-2\n" * 200, "## Engineering (chapters)")
+    body = HostSection("body_map", "## Body map\n\n" + "### Part\nSource: `docs/a/part.md`\nIts opening.\n" * 200,
+                       "## Body map (parts and addresses)\n\n- Part: `docs/architecture/part.md`")
     design = HostSection("design_bible", "## Design bible\n\n" + "A rule of the room. " * 200, "## Design bible (map)")
 
     held, readerless = (SimpleNamespace(section_root=root, section_task_id="t") for root in ("r", ""))
@@ -636,29 +925,70 @@ def test_a_required_book_yields_optional_maps_then_its_own_map_and_never_one_tha
     def ids(rows):
         return None if rows is None else [row["section_id"] for row in rows]
 
-    first = memory_floor.yield_for_book([design, arch, dev], [], held, maps=True)
+    first = memory_floor.yield_for_book([design, body], [], held, maps=True)
     assert ids(first) == ["design_bible"]
-    second = memory_floor.yield_for_book([design, arch, dev], first, held, maps=True)
-    assert ids(second) == ["design_bible", "development_map"] and second[-1]["tokens_saved"] > 0
-    third = memory_floor.yield_for_book([design, arch, dev], second, held, maps=True)
-    assert ids(third) == ["design_bible", "development_map", "architecture_map"]
-    assert memory_floor.yield_for_book([design, arch, dev], third, held, maps=True) is None
-    assert memory_floor.yield_for_book([arch, dev], [], held) is None  # not an unread Low start
-    small = HostSection("development_map", "## Engineering (chapters)\n\n- Change: `docs/development/change.md`",
-                        "## Engineering (chapters)\n\n- Change")  # shorter than its own, but not beside its receipt
+    second = memory_floor.yield_for_book([design, body], first, held, maps=True)
+    assert ids(second) == ["design_bible", "body_map"] and second[-1]["tokens_saved"] > 0
+    assert memory_floor.yield_for_book([design, body], second, held, maps=True) is None
+    assert memory_floor.yield_for_book([body], [], held) is None  # not an unread Low start
+    small = HostSection("body_map", "## Body map\n\n- Core: `docs/architecture/core.md`",
+                        "## Body map (parts and addresses)\n\n- Core")  # shorter than its own, but not beside its receipt
     assert memory_floor.yield_for_book([small], [], held, maps=True) is None
-    assert memory_floor.yield_for_book([arch, dev], [], readerless, maps=True) is None
+    assert memory_floor.yield_for_book([body], [], readerless, maps=True) is None
 
 
-def test_unsent_start_reprojection_keeps_detailed_book_maps_distinct_from_sent_views(tmp_path):
-    """Unsent start reprojection (e.g. first text rebind before any send) keeps both detailed book maps of a new
-    integrating Low start while tellings fit the physical frame, independent of assistant/user message roles;
-    an already-sent or cold-restored view (unsent_start=False) keeps host forms before memory."""
+@pytest.mark.parametrize("reader", ["retained", "source", "none"])
+def test_the_maps_parts_point_at_what_their_actor_can_read(tmp_path, monkeypatch, reader):
+    """Where the window takes the Map to its parts, the pointer beside them is one this actor can follow. An actor
+    that reads retained captures back gets the retained full text. One that reads the shipped manuals but no
+    retained capture (a Presence whose ceiling grants ``read_file`` and no artifact-store read) is pointed at the
+    Map's own source in the system repository, and nothing is retained for it. One with no reader at all keeps the
+    Map whole: no pointer it could follow exists. The same three for a refusal's Map rung (``lowered_maps``)."""
+    from ouroboros.context_layout import body_map_section
+    from ouroboros.reference_books import BODY_MAP_NO_READER, BODY_MAP_READER
+    from ouroboros.section_floor import section_views
+
+    line = BODY_MAP_NO_READER if reader == "none" else BODY_MAP_READER
+    whole = "## Body map\n\n" + "What this part gives me and how I reach it. " * 400 + "\n\n" + line
+    body = body_map_section(whole, "## Body map (parts and addresses)\n\n- Core: `docs/architecture/core.md`", steppable=True)
+    source = "read_file(root='system_repo', path='docs/ARCHITECTURE.md')"
+    assert body.reader == ("" if reader == "none" else source)
+    retained = []
+    monkeypatch.setattr(memory_floor, "retain_section", lambda part, **_kw: retained.append(part.section_id) or {
+        "section_id": part.section_id, "source_ref": {"path": "kept.md"}, "reader": "read_file(root='artifact_store', path='kept.md')"})
+    root = "store" if reader == "retained" else ""
+    core = SimpleNamespace(section_root=root, section_task_id="t")
+    price = lambda forms: memory_floor.view_tokens(forms.get("body_map", body.full_text)) + 1_000  # noqa: E731
+    over = price({}) + RESERVE - 500  # the physical window is 500 tokens short of the request beside the whole Map
+    marker = {"retained": "omitted for the physical window; retained full text: read_file(root='artifact_store', path='kept.md').]",
+              "source": f"omitted for the physical window; each part's opening is at its address above; the book's entry: {source}.]"}
+    for stepped in (memory_floor._host_steps([body], [], measure=price, window=over, reserve=RESERVE, ratio=1.0, saving=0,
+                                             root=root, task_id="t")[0],
+                    memory_floor.lowered_maps([body], core, [])):
+        if reader == "none":
+            assert stepped == [] and section_views([body], stepped) == {}
+            continue
+        [row] = stepped
+        assert row["section_id"] == "body_map" and "start_room" not in row and row["tokens_saved"] > 0
+        text = section_views([body], stepped)["body_map"]
+        assert text.startswith("## Body map (parts and addresses)") and text.endswith(marker[reader])
+        assert (row["source_ref"] is None, row["reader"] == source) == ((True, True) if reader == "source" else (False, False))
+    assert retained == (["body_map", "body_map"] if reader == "retained" else [])
+    # A window that holds the request leaves the Map whole for every one of them.
+    held = memory_floor._host_steps([body], [], measure=price, window=price({}) + RESERVE, reserve=RESERVE, ratio=1.0,
+                                    saving=0, root=root, task_id="t")[0]
+    assert held == []
+
+
+def test_an_unsent_and_a_sent_reprojection_keep_the_whole_body_map_while_the_window_holds_it(tmp_path):
+    """Unsent start reprojection (e.g. first text rebind before any send) keeps the whole Body Map of a new Low start
+    while tellings fit the physical frame, independent of assistant/user message roles; an already-sent view
+    (unsent_start=False) keeps it whole too while the window holds my tellings beside it, and steps it only where not."""
     talk = [syn.conversation(i, words=8, word_chars=400) for i in range(40)]
     core = booked(_core(tmp_path, snapshot=syn.snapshot(conversations=talk)), tmp_path, body="Its practice. " * 20)
     roomy = _plan(core, 2_000_000, "low")
     assert not _host_facts(roomy, "low") and not any(roomy.low_projection.memory_facts["floor"]["steps"].values())
-    assert "Mechanism 149 — lines" in _text(roomy, "low") and "Rule 149 — lines" in _text(roomy, "low")
+    assert WHOLE_MAP in _text(roomy, "low")
 
     tight = roomy.low_projection.estimated_tokens + RESERVE - 4_000
     # Applied review capsule carries role='assistant': unsent_start must not rely on message roles.
@@ -668,25 +998,37 @@ def test_unsent_start_reprojection_keeps_detailed_book_maps_distinct_from_sent_v
                 admitted=True, room_if_narrowed=True)
     unsent = roomy.reproject_for_route(**args, unsent_start=True)
     assert unsent.initial_mode == "low"
-    assert not {"architecture_map", "development_map"} & {row["section_id"] for row in _host_facts(unsent, "low")}
-    assert "Mechanism 149 — lines" in _text(unsent, "low") and "Rule 149 — lines" in _text(unsent, "low")
+    assert "body_map" not in {row["section_id"] for row in _host_facts(unsent, "low")}
+    assert WHOLE_MAP in _text(unsent, "low")
     assert any(unsent.low_projection.memory_facts["floor"]["steps"].values())
 
+    # A sent view: below Max the Map answers to the window in every frame, mid-run
+    # reprojections included. It stays whole while my shortest tellings fit the window beside it: here memory folds
+    # and the Map stands whole; it steps only where the window cannot hold my tellings beside it.
     sent = roomy.reproject_for_route(**args, unsent_start=False)
-    assert {"architecture_map", "development_map"} & {row["section_id"] for row in _host_facts(sent, "low")}
+    assert "body_map" not in {row["section_id"] for row in _host_facts(sent, "low")}
+    assert WHOLE_MAP in _text(sent, "low") and any(sent.low_projection.memory_facts["floor"]["steps"].values())
+    shown = _plan(core, 400_000, "low")  # carbon's own numbers: a 300,000 window with a soft slack or a small refusal
+    for soft in ({"slack_tokens": 5_000}, {"refused_tokens": 1_000}):
+        rebound = shown.reproject_for_route(window_tokens=300_000, known_window=True, ratio=1.0, output_reserve=RESERVE,
+                                            tool_schemas=[], start_mode="low", current_messages=shown.messages_for("low"), **soft)
+        assert not _host_facts(rebound, "low") and WHOLE_MAP in _text(rebound, "low"), soft
+    narrow_sent = roomy.reproject_for_route(**{**args, "window_tokens": tight - 36_000}, unsent_start=False)
+    assert "body_map" in {row["section_id"] for row in _host_facts(narrow_sent, "low")}  # the window took it
+    assert MAP_PARTS in _text(narrow_sent, "low") and WHOLE_MAP not in _text(narrow_sent, "low")
 
     bare_core = booked(_core(tmp_path / "bare", snapshot=syn.snapshot()), tmp_path / "bare")
     bare = _plan(bare_core, 2_000_000, "low")
-    saving = map_saving(bare_core.reference_books[0], "architecture_map")
-    too_tight = bare.low_projection.estimated_tokens - saving // 2 + RESERVE
+    too_tight = bare.low_projection.estimated_tokens - map_saving(bare_core) // 2 + RESERVE
     narrow = bare.reproject_for_route(window_tokens=too_tight, known_window=True, ratio=1.0, output_reserve=RESERVE,
                                       tool_schemas=[], start_mode="low", start_work=True, unsent_start=True)
-    assert "architecture_map" in [row["section_id"] for row in _host_facts(narrow, "low")]
+    assert "body_map" in [row["section_id"] for row in _host_facts(narrow, "low")]
 
 
-def test_narrowed_by_window_reports_physical_book_map_cut_under_low_budget_without_false_positives(tmp_path, monkeypatch):
+def test_narrowed_by_window_reports_physical_body_map_cut_under_low_budget_without_false_positives(tmp_path, monkeypatch):
     """Selected Low with window > 250k: a passive soft-target host cut (start_room='low') is not a window narrowing
-    and never re-reads the route, while a physical required-book map cut (no start_room) triggers the horizon guard."""
+    and never re-reads the route, while a physical Body Map cut beside a required handbook (no start_room) triggers
+    the horizon guard."""
     monkeypatch.setattr(fit, "_route_key", lambda _task: "synthetic-route-key")
     env = SimpleNamespace(drive_root=tmp_path)
 
@@ -708,12 +1050,12 @@ def test_narrowed_by_window_reports_physical_book_map_cut_under_low_budget_witho
         booked(_core(tmp_path / "req", snapshot=syn.snapshot()), tmp_path / "req", body="Its practice and why. " * 320),
         development_required=True)
     roomy = _plan(req_core, 1_000_000, "low")
-    dev_saving = map_saving(req_core.reference_books[1], "development_map")
-    tight_over_target = roomy.low_projection.estimated_tokens + RESERVE - dev_saving // 2
+    tight_over_target = roomy.low_projection.estimated_tokens + RESERVE - map_saving(req_core) // 2
     assert tight_over_target > 250_000
     tight_plan = _plan(req_core, tight_over_target, "low")
-    assert [row["section_id"] for row in _host_facts(tight_plan, "low")] == ["development_map"]
+    assert [row["section_id"] for row in _host_facts(tight_plan, "low")] == ["body_map"]
     assert "start_room" not in _host_facts(tight_plan, "low")[0]
+    assert "## Rule 149" in _text(tight_plan, "low")  # the required handbook stays whole
 
     req_windows = iter((tight_over_target, 1_000_000))
     req_calls = []
@@ -727,62 +1069,68 @@ def test_narrowed_by_window_reports_physical_book_map_cut_under_low_budget_witho
                                            route_resolver=fit.RouteQuestion({"id": "task-req"}, req_resolver))
     assert req_calls == [tight_over_target, 1_000_000]
     assert not _host_facts(recovered, "low")
-    assert "Rule 149 — lines" in _text(recovered, "low") and "Mechanism 149 — lines" in _text(recovered, "low")
+    assert "## Rule 149" in _text(recovered, "low") and WHOLE_MAP in _text(recovered, "low")
 
 
-def test_fresh_low_keeps_maps_below_desired_work_room_and_reports_the_remaining_room(tmp_path):
-    """Both maps survive while tellings, tools and the reply reserve fit physically; a required book's separate
-    smaller-room notice survives too. Its unsendable map ladder is covered in test_required_development_book."""
+def test_fresh_low_keeps_the_body_map_below_desired_work_room_and_reports_the_remaining_room(tmp_path):
+    """The Map survives while tellings, tools and the reply reserve fit physically; a required book's separate
+    smaller-room notice survives too. Its unsendable ladder is covered in test_required_development_book."""
     base = booked(_core(tmp_path, snapshot=syn.snapshot()), tmp_path, body="Its practice and why. " * 100)
     roomy = _plan(base, 2_000_000, "low")
     req = roomy.low_projection.estimated_tokens
-    # The physically sendable ordinary view keeps both maps even below its desired work room.
+    # The physically sendable ordinary view keeps the Map even below its desired work room.
     ordinary_window = req + RESERVE + 862
     assert 862 < math.ceil(ordinary_window / 8)
     ordinary = _plan(base, ordinary_window, "low")
     assert ordinary.initial_mode == "low"
     assert not _host_facts(ordinary, "low")
-    assert "Mechanism 149 — lines" in _text(ordinary, "low") and "Rule 149 — lines" in _text(ordinary, "low")
+    assert WHOLE_MAP in _text(ordinary, "low")
     assert "Start room is smaller than requested" in _text(ordinary, "low")
 
     # 2) Required book joined onto an ordinary view that fits its physical frame with room to spare:
-    #    desired work-room shortfall (free ~862 < work_room) keeps BOTH detailed maps whole and emits the notice.
+    #    desired work-room shortfall (free ~862 < work_room) keeps the whole Map and emits the notice.
     required = dataclasses.replace(base, development_required=True)
-    book = required.required_book_tokens("low")
+    book = required.required_book_tokens()
     shortfall_window = req + book + RESERVE + 862
     assert 862 < math.ceil(shortfall_window / 8) < book + 862
     held = _plan(required, shortfall_window, "low")
     assert held.initial_mode == "low" and not _host_facts(held, "low")
-    assert "Mechanism 149 — lines" in _text(held, "low") and "Rule 149 — lines" in _text(held, "low")
+    assert WHOLE_MAP in _text(held, "low") and "## Rule 149" in _text(held, "low")
     assert "Start room at planning was smaller than the" in _text(held, "low")
     assert "this task's directly required handbook takes" in _text(held, "low")
     assert "requested remain." not in _text(held, "low")
 
 
-def test_fresh_low_without_memory_keeps_maps_below_the_desired_work_margin(tmp_path):
+def test_fresh_low_without_memory_keeps_the_body_map_below_the_desired_work_margin(tmp_path):
     core = booked(_core(tmp_path), tmp_path)
     whole = _plan(core, 2_000_000, "low").low_projection.estimated_tokens
     window = whole + RESERVE + 862
     assert 862 < math.ceil(window / 8)
     held = _plan(core, window, "low")
     assert held.initial_mode == "low" and not _host_facts(held, "low")
-    assert "Mechanism 149 — lines" in _text(held) and "Rule 149 — lines" in _text(held)
+    assert WHOLE_MAP in _text(held)
 
 
 @pytest.mark.parametrize("memory", [False, True], ids=["no-snapshot", "with-tellings"])
-def test_low_map_work_margin_exception_never_spares_unrelated_return_facts(tmp_path, memory):
-    """The same request fits physically but misses desired work room: only its two book maps get the exception.
-    Return facts retain their existing start-room rule, also without a memory snapshot."""
+def test_the_body_map_yields_before_returned_words_and_its_work_margin_exception_spares_none_of_them(tmp_path, memory):
+    """The same request fits physically but misses the desired work room. The Map's own exception (it stays whole
+    below a short work room when nothing needs its room) never spares the returned words: beside a Map that cannot
+    step they keep their start-room rule and take their readers, also without a memory snapshot. Beside a Map that
+    can step, the Map yields first: the people's words are not shortened so that the Map can stay whole, and they
+    stay whole where its parts make their room (they step after it where even the parts do not)."""
     returned = HostSection("return_facts_words", "A carried return fact. " * 500, "Return facts at their source.")
     core = dataclasses.replace(booked(_core(tmp_path, snapshot=syn.snapshot() if memory else None), tmp_path),
                                dynamic_sections=(returned,))
     whole = _plan(core, 2_000_000, "low").low_projection.estimated_tokens
     window = whole + RESERVE + 862
+    unstepping = _plan(dataclasses.replace(core, body_map_parts=""), window, "low")
+    assert unstepping.initial_mode == "low"
+    assert {row["section_id"] for row in _host_facts(unstepping, "low")} == {"return_facts_words"}
+    assert returned.full_text not in _text(unstepping, "low") and WHOLE_MAP in _text(unstepping, "low")
     shown = _plan(core, window, "low")
-    assert shown.initial_mode == "low"
-    assert {row["section_id"] for row in _host_facts(shown, "low")} == {"return_facts_words"}
-    assert returned.full_text not in _text(shown, "low")
-    assert "Mechanism 149 — lines" in _text(shown, "low") and "Rule 149 — lines" in _text(shown, "low")
+    stepped = [row["section_id"] for row in _host_facts(shown, "low")]
+    assert shown.initial_mode == "low" and stepped[0] == "body_map" and _map_form(shown, "low") == "parts"
+    assert (returned.full_text in _text(shown, "low")) is (stepped == ["body_map"]) is memory
 
 
 def test_a_cold_return_fits_as_its_fresh_start_did_with_the_maps_it_showed_whole(tmp_path):

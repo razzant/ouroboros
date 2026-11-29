@@ -156,6 +156,93 @@ def _native_prompt(governance_root, *, layer: str, subject_root=None, explicit: 
 DELIVERIES = {"packet": _packet_prompt, "session": _session_prompt, "native": _native_prompt}
 
 
+def test_a_packet_is_the_same_bytes_wherever_its_governance_root_lies(governance_root, tmp_path, _wide_window):
+    """A tool-less seat opens no path: its DESIGN map names the document inside the repository, as its other
+    addresses do. So two checkouts of one body at different path lengths send the same packet, and a delivery
+    measured on one cannot turn red on a deeper one; a seat that reads with its own tools still gets the exact
+    file of its own root."""
+    import shutil
+
+    deeper = tmp_path / "a_deeper_checkout" / "of_the_same_body" / "system_repo"  # short enough for any system's paths
+    shutil.copytree(governance_root, deeper)
+    assert len(str(deeper)) - len(str(governance_root)) > 30
+    near, far = (_packet_prompt(root, layer="body") for root in (governance_root, deeper))
+    assert near == far and "Source: docs/DESIGN.md." in near
+    assert str(governance_root) not in near and str(deeper) not in far
+    for root in (governance_root, deeper):
+        assert f"Source: {root / 'docs' / 'DESIGN.md'}." in _native_prompt(root, layer="body")
+
+
+def test_the_packets_own_room_settles_what_the_inline_share_selected(governance_root):
+    """The inline share is a first selection; the packet's physical room has the last word, in the share's order
+    (razzant/ouroboros#4419). Where the packet fits, the matched units the share left out are carried while it
+    still holds them, nothing already in it displaced; where it does not fit, the share's units are taken out and
+    return in that order while it holds them, so a larger unit never costs the review; a packet with no room
+    carries nothing more, and one that cannot fit bare is the irreducible packet a refusal names."""
+    from ouroboros.tools.governance_context import governance_context, settled_by_fit
+    from ouroboros.utils import estimate_tokens
+
+    def governed(window):
+        return governance_context(governance_root, surface="triad", touched_paths=TOUCHED,
+                                  usable_window_tokens=window, delivery="packet")
+
+    def size(governance):
+        return estimate_tokens("\n\n".join((governance.stable_inline, governance.selected_inline, governance.navigation)))
+
+    def state(governance):
+        return {row["path"]: (row["disposition"], row["reason"]) for row in governance.manifest}
+
+    protocol, section = "docs/development/05-review-and-commit-protocol.md", "docs/architecture/01-core.md#Core loop"
+    for path, words in ((protocol, "A further step of the protocol. "), (section.split("#")[0], "A further fact of the loop. ")):
+        with (governance_root / path).open("a", encoding="utf-8") as stream:  # units larger than a line that names them
+            stream.write("\n" + words * (60 if path == protocol else 30) + "\n")
+    roomy, bare = governed(1_000_000), governed(0)
+    assert [path for path, _cost in roomy.share_admitted] == [protocol, section] and not roomy.left_out
+    assert [path for path, _cost in bare.left_out] == [protocol, section] and not bare.share_admitted
+    assert RELEASE_SYNC_TEXT in roomy.selected_inline and ARCH_TEXT in roomy.selected_inline and not bare.selected_inline
+    # The packet's own measure of each selection (a carried unit also leaves the line that named it as left out, so
+    # a sum of standalone prices is not it): the protocol alone, the section alone, both.
+    one, two, whole = (size(bare.resettle(dict.fromkeys(paths, True))) for paths in ((protocol,), (section,), (protocol, section)))
+    assert size(bare) < two < one < whole, (size(bare), two, one, whole)
+    # It fits and has room for both: carried, the same units a roomy share selects, and the manifest says how.
+    both = settled_by_fit(bare, size(bare), whole, size)
+    assert both.selected_inline == roomy.selected_inline and both.stable_inline == bare.stable_inline
+    assert all(state(both)[path][0] == "inline" and "carried beyond the inline share" in state(both)[path][1]
+               for path in (protocol, section))
+    assert "inline share exhausted" in state(bare)[protocol][1] and state(bare)[protocol][0] == "navigation"
+    # Room for the first in the share's order only: that one, not a later one that would also fit alone.
+    first = settled_by_fit(bare, size(bare), whole - 1, size)
+    assert RELEASE_SYNC_TEXT in first.selected_inline and ARCH_TEXT not in first.selected_inline
+    # Room for the smaller, later one only: the larger is passed over, the smaller rides.
+    later = settled_by_fit(bare, size(bare), one - 1, size)
+    assert ARCH_TEXT in later.selected_inline and RELEASE_SYNC_TEXT not in later.selected_inline
+    # Not even the smaller one fits: the same context.
+    assert settled_by_fit(bare, size(bare), two - 1, size) is bare
+    # It does not fit with what the share selected: the units give way in order instead of the review.
+    tight = settled_by_fit(roomy, size(roomy), whole - 1, size)
+    assert tight.selected_inline == first.selected_inline and size(tight) <= whole - 1
+    assert state(tight)[section][0] == "navigation" and "left out" in state(tight)[section][1]
+    # The share's own unit returns before one it had refused, though that one was considered first: a share that
+    # holds the smaller section and not the protocol, in a rendering one token past a room for either of them alone.
+    mid = next(g for g in map(governed, range(0, 400_000, 250)) if [path for path, _cost in g.share_admitted] == [section])
+    assert [path for path, _cost in mid.left_out] == [protocol]
+    own = settled_by_fit(mid, one + 1, one, size)
+    assert ARCH_TEXT in own.selected_inline and RELEASE_SYNC_TEXT not in own.selected_inline
+    # A packet's seat is told on its own wire which matched addresses it was not given, and only then.
+    from ouroboros.tools.governance_context import PACKET_LEFT_OUT, RETRIEVING_DELIVERY
+
+    assert f"{PACKET_LEFT_OUT}: `{section}`." in tight.navigation and PACKET_LEFT_OUT not in both.navigation
+    assert f"`{protocol}`; `{section}`" in bare.navigation and PACKET_LEFT_OUT not in governance_context(
+        governance_root, surface="triad", touched_paths=TOUCHED, usable_window_tokens=0,
+        delivery=RETRIEVING_DELIVERY).navigation  # a retrieving seat opens them itself
+    # Not even bare: nothing of the share's is left in what the refusal measures.
+    irreducible = settled_by_fit(roomy, size(roomy), size(bare) - 1, size)
+    assert not irreducible.selected_inline and size(irreducible) == size(bare) and not irreducible.share_admitted
+    # A layer with nothing to settle is returned as it is.
+    core = governance_context(governance_root, surface="triad", touched_paths=TOUCHED, layer="core")
+    assert settled_by_fit(core, 10, 5, size) is core
+
+
 @pytest.mark.parametrize("layer", ["body", "core"])
 @pytest.mark.parametrize("delivery", sorted(DELIVERIES))
 def test_countercheck_reaches_each_layer_and_delivery_once(delivery, layer, governance_root, subject_root):
