@@ -436,38 +436,41 @@ def test_the_readers_own_screen_write_drains_what_it_received_before_the_close(h
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("mode", ["end", "stop"])
-def test_a_refused_successor_ends_the_call_without_waiting_for_the_serving_socket(host_world, gemini, monkeypatch, mode):
-    """GWREV5 Astra 3.1: two sockets. The serving one stays healthy; the preparing one acknowledges its setup and its
-    image write meets 1007. Its own typed ending propagates at once (it never waits for the serving reader), so the
-    call ends input_refused; with the task's Stop instead it ends owner_stop. Both leases close."""
+def _two_sockets(host_world, gemini, monkeypatch, action):
+    """A healthy serving socket and a preparing successor whose setup image meets 1007 (GWREV5/6 Astra, Sol 3.3).
+    ``action``: 'refusal' (no owner input), 'learned' (the serving socket first answers with a usable text receipt),
+    'end_first' / 'stop_first' (the owner's End or the task's Stop while the successor's image write is still
+    pending). Returns the ending, both fits (raw estimate, basis) and the Details."""
     import threading
+    import time
     from contextlib import asynccontextmanager
     from ouroboros import call_peers, call_protocol as cp
     from skills.live_conversation.driver import _Call
     from tests._live_wire import Wire
-    serving, preparing, sockets, events = Wire(), Wire(), [], []
-    standard = preparing.send
-
-    async def refuse_image(raw):
-        turns = json.loads(raw).get("clientContent", {}).get("turns", ())
-        if any("inlineData" in part for turn in turns for part in turn.get("parts", ())):
-            events.append("image-write-1007")
-            raise refused()
-        return await standard(raw)
-    preparing.send = refuse_image
+    serving, preparing, opened, progress = Wire(), Wire(), [], {}
     stop = threading.Event()
     waiter = host_world.host.ctx.model_wait_context
-    control_reason = waiter.control_reason
-    monkeypatch.setattr(waiter, "control_reason",
-                        lambda *a, **kw: "owner_stop" if stop.is_set() else control_reason(*a, **kw))
+    check = waiter.control_reason
+    monkeypatch.setattr(waiter, "control_reason", lambda *a, **kw: "owner_stop" if stop.is_set() else check(*a, **kw))
+    send = preparing.send
+
+    async def reject_image(raw):
+        for turn in json.loads(raw).get("clientContent", {}).get("turns", []):
+            if any("inlineData" in part for part in turn["parts"]):
+                progress["image_write"] = time.monotonic()
+                progress["both_open"] = len(opened) == 2 and not any(wire.closed for wire in opened)
+                if action in ("end_first", "stop_first"):
+                    await asyncio.Future()  # the owner acts while the successor's image write is pending
+                raise refused()
+        return await send(raw)
+    preparing.send = reject_image
 
     @asynccontextmanager
     async def connect(model):
-        wire = (serving, preparing)[len(sockets)]
-        sockets.append(wire)
-        async with wire.connect(model) as live:
-            yield live
+        wire = (serving, preparing)[len(opened)]
+        opened.append(wire)
+        async with wire.connect(model) as connection:
+            yield connection
 
     async def until(condition, timeout=20):
         async def poll():
@@ -484,15 +487,23 @@ def test_a_refused_successor_ends_the_call_without_waiting_for_the_serving_socke
             await until(lambda: call.connected.is_set() or running.done())
             if running.done():
                 return await running
+            if action == "learned":
+                count = round(port._connection_view._selected_raw_estimate * 1.17)
+                serving.put({"serverContent": ANSWER["serverContent"], "usageMetadata": {
+                    "promptTokenCount": count, "responseTokenCount": 16,
+                    "promptTokensDetails": [{"modality": "TEXT", "tokenCount": count}]}})
+                await until(lambda: bool(port.completed))
             port.messages.append({"role": "user", "content": [
-                {"type": "text", "text": "A synthetic image for the call."},
+                {"type": "text", "text": "A synthetic image for the call." + " synthetic room material" * (
+                    50 if action == "learned" else 1500)},
                 {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]})
             port._context_changed()
             assert call.request_renewal() is not False
-            await until(lambda: events or running.done())
-            if mode == "end" and not running.done():
+            await until(lambda: "image_write" in progress or running.done())
+            if action == "end_first":
                 port.hub.receive_control("owner", {"type": "bye", "reason": "left"})
-            elif not running.done():
+                progress["owner_end"] = port.hub.ended_by_owner
+            elif action == "stop_first":
                 stop.set()
             return await asyncio.wait_for(asyncio.shield(running), 5)
         finally:
@@ -507,8 +518,36 @@ def test_a_refused_successor_ends_the_call_without_waiting_for_the_serving_socke
     monkeypatch.setitem(host.turn.feature, "handler", handler)
     host.hub.join(cp.PeerInfo("owner", cp.PEER_OWNER, True, True), 16000)
     _, metadata, _ = host.turn.run(host.ctx, host.messages, host.tools, task=host.task, initial_effort="")
-    assert len(sockets) == 2 and events == ["image-write-1007"] and all(s.closed for s in sockets), (sockets, events)
-    assert metadata["reason_code"] in (("input_refused",) if mode == "end" else ("input_refused", "owner_stop")), metadata
+    rows = (json.loads(json.loads(line)["raw"]) for line in host.wire_path.read_text(encoding="utf-8").splitlines())
+    fits = [(row["fit"]["measurement"]["raw_input_tokens"], row["fit"]["measurement"]["measurement_basis"])
+            for row in rows if row.get("type") == "call.prepared"]
+    details = metadata.get("host_notice_row", {}).get("notice", {}).get("details", "")
+    assert progress["both_open"] and all(wire.closed for wire in opened) and len(fits) == 2, (progress, fits)
+    if action == "end_first":
+        assert progress["owner_end"]
+    return metadata["reason_code"], fits, details
+
+
+def test_a_refused_successor_ends_the_call_at_once_and_names_its_own_fit(host_world, gemini, monkeypatch):
+    """With no owner input the successor's typed refusal propagates at once (it never waits for the healthy serving
+    reader), both leases close, and the Details name the successor's own fit, bound to the exception that ended the
+    call: the serving lease's healthy fit never overwrites it (GWREV6 Astra 3.2, Sol 3.2)."""
+    reason, fits, details = _two_sockets(host_world, gemini, monkeypatch, "refusal")
+    (serving, _), (successor, basis) = fits
+    assert reason == "input_refused" and basis == "cold_estimate" and successor != serving, fits
+    assert f"the start was {successor:,} estimated tokens" in details and f"{serving:,} estimated" not in details, details
+
+
+def test_a_refused_successor_on_a_calibrated_route_gets_no_cold_advice(host_world, gemini, monkeypatch):
+    """The serving socket first answers with a usable text receipt, so the successor's fit is measured
+    (fresh_route_usage): its refusal's Details carry no cold-estimate sentence at all."""
+    from ouroboros import capability_evidence, live_usage
+    monkeypatch.setattr(capability_evidence, "canonical_evidence_root", lambda: host_world.host.ctx.drive_root)
+    monkeypatch.setattr(live_usage, "reserve_live_response", lambda **kw: object())
+    monkeypatch.setattr(live_usage, "settle_live_response", lambda reservation, **kw: None)
+    reason, fits, details = _two_sockets(host_world, gemini, monkeypatch, "learned")
+    assert reason == "input_refused" and [basis for _, basis in fits] == ["cold_estimate", "fresh_route_usage"], fits
+    assert "no comparable measurement" not in details and "estimated tokens" not in details, details
 
 
 

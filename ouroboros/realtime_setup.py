@@ -220,7 +220,7 @@ _REFUSED_INPUT = {True: "The call could not start on {engine}: the engine accept
                           "input before answering. Its transcript is in this room."}
 
 
-def ending_notice(host, reason, detail):
+def ending_notice(host, reason, detail, refused_fit=None):
     """The one System line a refused call leaves (with its step and Details), or ``None`` for an ordinary ending."""
     from ouroboros.host_notice import STEPS, phrase
 
@@ -229,8 +229,8 @@ def ending_notice(host, reason, detail):
     if reason != "input_refused":
         return None
     model = host.turn.native_model
-    # The refused connection's own fit (its lease records it, even before publication), else the serving view.
-    raw, basis = getattr(host, '_refused_fit', None) or (
+    # The refused connection's own fit, bound to the exception that ends the call; else the serving view.
+    raw, basis = refused_fit or (
         getattr(getattr(host, '_connection_view', None) or host, '_selected_raw_estimate', 0),
         getattr(getattr(getattr(host, '_connection_view', None) or host, '_physical_context', None), 'measurement_basis', None))
     size = f"the start was {raw:,} estimated tokens (characters / 4), and " if raw else ""

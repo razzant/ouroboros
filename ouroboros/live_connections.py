@@ -358,9 +358,10 @@ class PreparedConnection:
                     CURRENT.reset(token)
                 self.result.set_result(result)
         except BaseException as exc:
-            if isinstance(exc, RealtimeSetupError) and exc.code == 'input_refused' and getattr(self, 'view', None):
+            if (isinstance(exc, RealtimeSetupError) and exc.code == 'input_refused' and getattr(self, 'view', None)
+                    and not hasattr(exc, 'refused_fit')):  # bound once, by the lease whose connection refused
                 physical = getattr(self.view, '_physical_context', None)  # this connection's own fit, published or not
-                self.host._refused_fit = (self.view._selected_raw_estimate, getattr(physical, 'measurement_basis', None))
+                exc.refused_fit = (self.view._selected_raw_estimate, getattr(physical, 'measurement_basis', None))
             if isinstance(exc, RealtimeSetupError) and exc.code == 'context_capacity':
                 exc.source_revision = getattr(self, 'source_revision', None)
                 exc.proposed_schemas = getattr(self, 'source_schemas', None)  # the refused proposal, compared by value

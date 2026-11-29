@@ -231,7 +231,8 @@ class LiveConversationTurn(RealtimeTurn):
             if (reason == "context_capacity" and not (host is not None and host._session_opened)
                     and hub is not None and hub.ended_by_owner):  # the owner's End came first: it stays the owner's
                 reason, status, detail = "finished", "ok", ""
-            elif host is not None and (notice := ending_notice(host, reason, detail)):
+            elif host is not None and (notice := ending_notice(host, reason, detail,
+                                                               getattr(exc, 'refused_fit', None))):
                 detail = notice["text"]  # a refusal's one line, not "Call ended"
             if host is not None:
                 if failure is not None:
