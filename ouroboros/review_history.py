@@ -28,16 +28,22 @@ def _attempts(drive_root: Any, repo_root: Any, task_id: str, attempts_root: Any 
     folders hold, in the loader's own order; an identity names its checkout, so equal attempt numbers of two
     checkouts stay two rows). With ``unread``, a folder whose state cannot be read is named there and the other
     folder's rows stay; without it the failure is the caller's. ``tasks`` widens the exact task to the roots it
-    continues (``_member_tasks``); one paid attempt is always looked up on its own task."""
+    continues (``_member_tasks``), each root's commit gate rows read on its own retained data folders as the paid
+    pool reads them (``review_cycles``, ``source_retention.retained_task_roots``); one paid attempt is always looked
+    up on its own task."""
     from ouroboros.review_state import _load_state_unlocked, make_repo_key
     from ouroboros.review_state_records import _attempt_identity_tuple, _attempt_order_key
+    from ouroboros.source_retention import retained_task_roots
 
     if drive_root is None or not task_id:
         return []
     key = make_repo_key(pathlib.Path(repo_root)) if repo_root is not None else None
     folders = [pathlib.Path(drive_root)]
-    if attempts_root and pathlib.Path(attempts_root).resolve() != folders[0].resolve():
-        folders.append(pathlib.Path(attempts_root))
+    on_error = None if unread is None else (lambda path, exc: unread.append((path, exc)))
+    for extra in [attempts_root, *(path for member in tasks if member != task_id
+                                   for path in retained_task_roots(folders[0], member, on_error=on_error))]:
+        if extra and pathlib.Path(extra).resolve() not in {folder.resolve() for folder in folders}:
+            folders.append(pathlib.Path(extra))
     # Exact task/repository identity, never the lifecycle reader's legacy fallback
     # and never root_task_id (a sibling task's paid budget is not its dispute).
     rows: dict = {}
@@ -55,27 +61,18 @@ def _attempts(drive_root: Any, repo_root: Any, task_id: str, attempts_root: Any 
     return sorted(rows.values(), key=_attempt_order_key)
 
 
-_MEMBERS: dict = {}  # (drive, task) -> the task and the roots it continues: proved once, at its admission
-_MEMBERS_HELD = 16
-
-
 def _member_tasks(drive_root: Any, task_id: str) -> tuple:
     """The tasks whose reviews are this task's one dispute: the task and the roots it continues, nearest first
     (``continuation_admission.continuation_ancestry``, the chain the paid review pool already follows), so a Continue
     successor's first panel and resident rows see the rounds its predecessors ran. A sibling or a child is never one;
-    an unprovable hop ends the chain there."""
-    key = (str(drive_root), task_id)
-    if key not in _MEMBERS:
-        try:
-            from supervisor.continuation_admission import continuation_ancestry
+    an unprovable hop ends the chain there. Read at each use, as the pool reads it: a hop that failed once is read
+    again, never remembered short."""
+    try:
+        from supervisor.continuation_admission import continuation_ancestry
 
-            chain = tuple(continuation_ancestry(drive_root, task_id)) or (task_id,)
-        except Exception:  # noqa: BLE001 -- an unreadable chain is this task alone, as the walk itself ends
-            chain = (task_id,)
-        while len(_MEMBERS) >= _MEMBERS_HELD:
-            _MEMBERS.pop(next(iter(_MEMBERS)))
-        _MEMBERS[key] = chain
-    return _MEMBERS[key]
+        return tuple(continuation_ancestry(drive_root, task_id)) or (task_id,)
+    except Exception:  # noqa: BLE001 -- an unreadable chain is this task alone, as the walk itself ends
+        return (task_id,)
 
 
 # Review records that belong to a task's change dispute: every ledger surface but the plan family's intentions.

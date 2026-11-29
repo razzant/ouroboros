@@ -390,8 +390,14 @@ RECORD_RULE = ("One review record's part of this task's change dispute: `review_
 _INDEX_ADDRESSED = frozenset({"rounds", "decision_rows", "author_selections", "current_author_plan", "record_heads", "kind"})
 
 
-def _reader(source: Any, ref: dict) -> dict | None:
-    """The reader the producer advertised for this source; a task source's own read_file call otherwise."""
+def _reader(source: Any, ref: dict, task_id: str = "") -> dict | None:
+    """The reader the producer advertised for this source; a task source's own read_file call otherwise. A ledger
+    source another task owns (a Continue root's: ``review_ledger.retain_text_source`` names its ``task_id``) is read
+    through that owner, ``memory_read`` with the owner in the reference, since its task-relative reader resolves
+    under the reading task (``memory_form_facts._portable_source``)."""
+    owner = source.get("task_id") if isinstance(source, Mapping) else None
+    if task_id and isinstance(owner, str) and owner and owner != task_id and ref.get("kind") == "task_source":
+        return {"tool": "memory_read", "arguments": {"source_ref": {**ref, "task_id": owner}}}
     carriers = (source, source.get("source_ref"), source.get("ref")) if isinstance(source, Mapping) else ()
     for carrier in carriers:
         if isinstance(carrier, Mapping) and isinstance(carrier.get("read"), Mapping):
@@ -429,7 +435,7 @@ def review_index_view(mandatory: Mapping[str, Any], family: str, *, task_id: str
 
     def address(source: Any, what: str) -> str | None:
         ref = _decision_ref(source)
-        return None if ref is None else entry(_sha(ref), what, _reader(source, ref), ref)
+        return None if ref is None else entry(_sha(ref), what, _reader(source, ref, task_id), ref)
 
     rounds = []
     for wave in mandatory.get("rounds") or []:

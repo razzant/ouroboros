@@ -897,6 +897,64 @@ def test_a_continue_successor_reviews_with_the_rounds_of_the_roots_it_continues(
     assert [r["review_record_id"] for r in alone["rounds"]] == [first]  # the predecessor reads no successor
 
 
+def test_a_continue_successor_opens_its_roots_sources_and_attempts_through_their_owner(tmp_path):
+    """Carbon C1 / Astra R11, the three lifetimes on a real admitted continuation: a predecessor's letter is read by
+    the reader the successor's resident part advertises (its owner named in it; the predecessor's own relative reader
+    resolves under the reading task), the predecessor's paid commit gate attempt on its own data folder joins the
+    successor's dispute as the pool reads it, and a hop that failed to read once is read again, never remembered
+    short. The predecessor's own part keeps its own task-relative reader."""
+    from unittest.mock import patch
+
+    from ouroboros import review_history_view as view, review_ledger as ledger, review_resident_rows as resident
+    from ouroboros.owner_continue import binding_sha
+    from ouroboros.review_history import review_dispute_history
+    from ouroboros.review_state import AdvisoryReviewState, CommitAttemptRecord, make_repo_key, save_state
+    from ouroboros.task_results import write_task_result
+    from ouroboros.task_store import patch_document
+    from ouroboros.tools.chronicle import _memory_read
+    from ouroboros.tools.registry import ToolContext
+    from supervisor.continuation_admission import continuation_ancestry
+    from tests.test_review_ledger import BOTH, _facts, _raw
+
+    here, pred, child = tmp_path / "here", "root-predecessor", "root-successor"
+    (here / ".git").mkdir(parents=True)
+    write_task_result(tmp_path, pred, "completed", chat_id=7)
+    write_task_result(tmp_path, child, "running", chat_id=7)
+    binding = {"successor_task_id": child}
+    patch_document(tmp_path, child, lambda row: {**row, "metadata": {"continuation": {"predecessor_task_id": pred}}})
+    patch_document(tmp_path, pred, lambda row: {**row, "continued_by": {
+        "successor_task_id": child, "binding": binding, "binding_sha256": binding_sha(binding), "state": "admitted"}})
+    assert continuation_ancestry(tmp_path, child) == (child, pred)
+    own = tmp_path / "state" / "headless_tasks" / pred / "data"
+    own.mkdir(parents=True)
+    state = AdvisoryReviewState()
+    state.attempts = [CommitAttemptRecord(ts="2026-10-09T01:00:00Z", commit_message="legacy", status="reviewed",
+                                          repo_key=make_repo_key(here), task_id=pred, root_task_id=pred, attempt=1,
+                                          paid=True, critical_findings=[{"item": "c", "reason": "UNBOUND ROOT FINDING"}])]
+    save_state(own, state)
+    rid = ledger.write_record(tmp_path, ledger.build_commit_gate_record(_facts(
+        [_raw("s1", "m1", parts=BOTH, raw_text="VERBATIM ROOT LETTER")], task_id=pred), drive_root=tmp_path))["record_id"]
+    ledger.revise_record(tmp_path, rid, lambda r: {**r, "surface": "change", "subject": {**r["subject"], "root": str(here)}})
+
+    def answer_reader(task):
+        dispute = review_dispute_history(drive_root=tmp_path, repo_root=None, task_id=task, discover=True)
+        part = next(row for row in view._change_rows(view.split_review_history(dispute)["mandatory"], task)
+                    if row[resident.REVIEW_CONTEXT_INDEX_KEY].get("record") == rid)
+        entries = resident._resident_view(part)["addresses"].values()
+        return dispute, next(e["read"] for e in entries if "answer of seat" in e["what"])
+
+    successor, read = answer_reader(child)
+    assert read["tool"] == "memory_read" and read["arguments"]["source_ref"]["task_id"] == pred
+    assert "VERBATIM ROOT LETTER" in _memory_read(ToolContext(task_id=child, drive_root=tmp_path, repo_dir=here),
+                                                   **read["arguments"])
+    assert "UNBOUND ROOT FINDING" in str(successor["rounds"])  # the root's own-folder paid attempt joins
+    assert answer_reader(pred)[1]["tool"] == "read_file"  # the owner reads its own source as before
+    with patch("supervisor.continuation_admission._root_result", side_effect=OSError("temporarily unavailable")):
+        short = review_dispute_history(drive_root=tmp_path, repo_root=None, task_id=child, discover=True)
+    again = review_dispute_history(drive_root=tmp_path, repo_root=None, task_id=child, discover=True)
+    assert rid not in str(short["rounds"]) and rid in str(again["rounds"])  # read again once the hop reads
+
+
 @pytest.mark.parametrize("retrieves", [False, True], ids=["packet", "retrieving"])
 def test_the_public_brief_finds_a_ledger_only_record_cold_and_passes_a_prepared_history_intact(
         staged_body, tmp_path, monkeypatch, retrieves):

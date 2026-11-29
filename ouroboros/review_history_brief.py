@@ -89,7 +89,7 @@ def _scalars(value: Any) -> set:
     return {json.dumps(value, ensure_ascii=False)}
 
 
-def _seat_words_once(rounds: list, rows: list) -> list:
+def _seat_words_once(rounds: list, rows: list, task_id: str = "") -> list:
     """The rounds a brief carries, each seat's raw answer said once (Astra R10): a source-bound answer whose every
     string and number its parsed parts (the decision rows' ``reason``) hold is the same words twice, so the round
     names its exact reader instead and the index keeps the operative words, readable by a seat without tools. Raw-only
@@ -112,7 +112,7 @@ def _seat_words_once(rounds: list, rows: list) -> list:
             if value is not None and _scalars(value) and _scalars(value) <= _scalars(reasons):
                 response.pop("text")
                 response["same_words_as"] = "this seat's decision rows in the index below"
-                response["read"] = _reader(response.get("source") or {}, ref)
+                response["read"] = _reader(response.get("source") or {}, ref, task_id)
     return shown
 
 
@@ -158,7 +158,7 @@ def render_review_history(history: Any, *, drive_root: Any, repo_root: Any, task
         dispute = selected_review_history(dispute, drive_root=drive_root, task_id=task_id)["history"]
     from ouroboros.tools.review_helpers import build_review_history_section
     named = {a.get("review_record_id") for a in (comparison or {}).get("anchors") or [] if a.get("named")}
-    section = build_review_history_section(_rounds_in_brief(_seat_words_once(dispute["rounds"], parsed), repo_root,
+    section = build_review_history_section(_rounds_in_brief(_seat_words_once(dispute["rounds"], parsed, task_id), repo_root,
                                                             named))
     if dispute.get("paid_briefs"):
         section += _HISTORY_WORDS["paid"].format(briefs=json.dumps(dispute["paid_briefs"], ensure_ascii=False,
