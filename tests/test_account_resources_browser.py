@@ -1229,6 +1229,17 @@ def test_first_screen_keeps_checking_until_the_first_full_read(resources_ui, the
 
 ENGINE = os.environ.get("OUROBOROS_UI_BROWSER_ENGINE")
 PROVIDER = '[data-settings-page="accounts/claude"]'
+# Every write to a Settings level's scroll, for a wheel that stops short: Linux WebKit animates one wheel over many
+# frames, and a write meanwhile ends it where it stands. Installed before the app's modules load, so theirs pass here.
+SETTINGS_WRITES = """(() => {
+    const platform = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop');
+    const writes = window.__settingsWrites = [];
+    Object.defineProperty(Element.prototype, 'scrollTop', {configurable: true, get: platform.get, set(value) {
+        if (this.matches('[data-settings-page]')) writes.push([Math.round(performance.now()), value,
+            platform.get.call(this), String(new Error().stack).split('\\n').slice(1, 6).join(' < ')]);
+        platform.set.call(this, value);
+    }});
+})()"""
 
 
 @pytest.fixture(params=[ENGINE] if ENGINE else ["webkit", "chromium"])
@@ -1241,6 +1252,7 @@ def more_ui(request, monkeypatch):
     origin = urlparse(ui["url"]).netloc
     page.route("**/*", lambda r: r.fallback() if urlparse(r.request.url).netloc == origin else r.abort())
     page.add_init_script("localStorage.setItem('ouroboros.theme', 'light')")
+    page.add_init_script(SETTINGS_WRITES)
     ui["fixture"]["status"]["resources"][15]["resets"]["value"] = []
     budgets(ui, 0)
     return page, ui
@@ -1306,7 +1318,8 @@ def wheel_to(page, selector, *, bottom_edge=False, inset=None):
     except Exception as error:
         after = button.evaluate("""b => {
             const box = b.closest('[data-settings-page]');
-            return [box?.scrollTop, box?.scrollHeight, box?.clientHeight];
+            return [box?.scrollTop, box?.scrollHeight, box?.clientHeight, performance.now(),
+                    window.__settingsWrites?.slice(-4)];
         }""")
         raise AssertionError((selector, view, center(button), after)) from error
     point = center(button)
