@@ -205,14 +205,15 @@ def test_the_bg_status_reply_names_the_position_and_the_level_while_on():
 
 def test_the_level_names_are_the_web_strips_own_words():
     """One owner's word per level (21.10, the third renamed 27.11): the server's /bg reply and the Dashboard's strip say
-    the same names, a name of two words included, and the mind's wake says each level's line as the strip explains it."""
+    the same names, a name of two words included, and the mind's wake says each level's line as the strip explains it.
+    The table is read however its lines wrap."""
     import re
     from pathlib import Path
 
     from ouroboros.consciousness_wake import LEVEL_LINES
 
     source = (Path(__file__).resolve().parents[1] / "web/modules/consciousness_autonomy.js").read_text(encoding="utf-8")
-    levels = re.findall(r"value: '(\w+)', label: '([^']+)', note: '([^']+)'", source)
+    levels = re.findall(r"value: '(\w+)',\s*label: '([^']+)',\s*note: '([^']+)'", source)
     assert {value: label for value, label, _ in levels} == V.LEVEL_NAMES
     assert {value: note for value, _, note in levels} == LEVEL_LINES
     assert V.LEVEL_NAMES["full"] == "Changes itself"

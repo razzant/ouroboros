@@ -219,7 +219,7 @@ export const ROWS = [
         name: 'How far it goes', meta: '', more: '',
         control: { kind: 'strip', options: [{ value: 'observe', label: 'Advises' }, { value: 'act', label: 'Acts' },
             { value: 'full', label: 'Changes itself' }] },
-        aliases: ['Autonomy', 'Consciousness autonomy', 'Evolves'],
+        aliases: ['Autonomy', 'Consciousness autonomy', 'Changes itself', 'Evolves'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OUROBOROS_BG_WAKEUP', keys: ['OUROBOROS_BG_WAKEUP_MIN', 'OUROBOROS_BG_WAKEUP_MAX'], page: 'dashboard:consciousness', fold: false,
         name: 'Wakes every', meta: '', more: '',
