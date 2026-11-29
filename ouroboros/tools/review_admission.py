@@ -730,7 +730,7 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
     from ouroboros.tools.review_multi_model import TRIAD_USER_TURN, triad_api_messages
     from ouroboros.review_records import ReviewSlot
     from ouroboros.review_history import wave_preparation
-    from ouroboros.review_history_brief import history_choice, shortened
+    from ouroboros.review_history_brief import history_choice, packet_reader, shortened
 
     def _field(name: str, default: Any = "") -> Any:
         if isinstance(seat, dict):
@@ -756,7 +756,8 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
     if not (isinstance(review_history, dict) and review_history.get("kind") == "review_dispute_history"):
         review_history = wave_preparation(None, frozen_subject, review_history, drive=drive_root, own=attempts_root,
                                           task=task_id, surface=str(frozen_subject.spec.surface or "change"))
-    choice = history_choice(review_history, drive_root=drive_root, repo_root=frozen_subject.spec.root, task_id=task_id)
+    choice = history_choice(review_history, drive_root=drive_root, repo_root=frozen_subject.spec.root, task_id=task_id,
+                            reader=packet_reader)  # the packet branch below; a retrieving seat builds its own readers
     history_section = choice["whole"]  # every round whole unless the seat cannot hold them (A2_REWORK 12)
     model, slot_id = str(_field("model") or ""), str(_field("slot_id") or "")
     route = _field("route", None)

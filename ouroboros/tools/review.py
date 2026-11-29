@@ -530,9 +530,9 @@ def _review_history_brief(ctx: ToolContext, frozen: Any, rebuttal: str = "") -> 
     """Bind the shared cold dispute before any seat is prepared; its two renderings for the packet's fit ladder
     (``review_history_brief.history_choice``)."""
     from ouroboros.review_history import prepare_history
-    from ouroboros.review_history_brief import history_choice
+    from ouroboros.review_history_brief import history_choice, packet_reader
 
-    return history_choice(
+    return history_choice(reader=packet_reader, history=
         prepare_history(ctx, frozen, rebuttal), drive_root=getattr(ctx, "budget_drive_root", None) or getattr(ctx, "drive_root", None),
         repo_root=frozen.spec.root if frozen is not None else getattr(ctx, "repo_dir", None), task_id=str(ctx.task_id or ""))
 

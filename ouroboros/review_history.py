@@ -301,9 +301,10 @@ def review_dispute_history(history: Any = (), *, drive_root: Any, repo_root: Any
                 continue
             # Across checkouts attempt numbers repeat: a task-wide round names its checkout.
             checkout = {"checkout": row.repo_key} if repo_root is None else {}
-            gaps.append(_gap("attempt has no readable review-record binding", task_id=task_id, attempt=row.attempt,
-                             tool_name=row.tool_name, record_id=row.review_record_id, **checkout))
-            rounds.append({"attempt": row.attempt, "commit_message": row.commit_message,
+            owner = {"task_id": row.task_id} if row.task_id and row.task_id != task_id else {}  # a Continue root's own
+            gaps.append(_gap("attempt has no readable review-record binding", task_id=row.task_id or task_id,
+                             attempt=row.attempt, tool_name=row.tool_name, record_id=row.review_record_id, **checkout))
+            rounds.append({"attempt": row.attempt, "commit_message": row.commit_message, **owner,
                 "subject": {"snapshot_hash": row.snapshot_hash, "binding": row.pre_review_fingerprint, **checkout},
                 "critical": copy.deepcopy(row.critical_findings), "advisory": copy.deepcopy(row.advisory_findings),
                 "author_decisions": [copy.deepcopy(row.author_disposition)] if row.author_disposition else [],

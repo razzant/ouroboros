@@ -189,6 +189,35 @@ def first_send_bound(brief: BriefInputs) -> int:
     return review_native_transcript_bound(brief.model, output_reserve=output_reserve, **binding)
 
 
+def _history_reader(repo_dir: pathlib.Path, brief: BriefInputs) -> Any:
+    """The reader of each retained review letter this seat can call (Fable F2/F3, Carbon RA3-F3): the letter's exact
+    bytes, read by its ledger reference from its owner's task (a Continue root's too), stored where this seat's own
+    reader reaches (``_store_review_source``: the artifact store a native episode reads, and the project's
+    ``.review-drive`` copy a delegated harness reads with its own file tools). Without a store it is said not readable
+    by this seat. ``stored`` lists what it wrote, so a native seat's data root is pinned."""
+    from ouroboros.review_history_brief import _HISTORY_WORDS
+    from ouroboros.review_ledger import read_source
+
+    held: Dict[str, Any] = {}
+
+    def reader(source: Dict[str, Any]) -> Any:
+        ref = source.get("ref") if isinstance(source.get("ref"), dict) else {}
+        key = str(ref.get("sha256") or "")
+        if key not in held:
+            try:
+                raw = read_source(brief.drive_root, str(source.get("task_id") or brief.task_id), source)
+                name = pathlib.PurePosixPath(str(ref.get("path") or "")).name
+                stored = _store_review_source(repo_dir, brief, raw, name.rsplit("-", 1)[0] or "review-letter")
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                stored = {"error": type(exc).__name__}
+            reader.stored += [stored] if stored.get("path") else []
+            held[key] = ({"path": stored["session_relative_path"], "read_with": "your own file tools"}
+                         if stored.get("session_relative_path") else stored.get("read") or _HISTORY_WORDS["not_readable"])
+        return held[key]
+    reader.stored = []
+    return reader
+
+
 def _history_unfit(brief: BriefInputs, complete: str) -> str:
     """Why this seat reads other checkouts' rounds shortened, "" when it holds the whole reading: the complete brief
     with every round whole (its diff inline) and the reply reserve within the seat's own evidenced window. A
@@ -595,8 +624,9 @@ def build_retrieving_brief(
     rebuttal_section = build_rebuttal_section(intent.review_rebuttal)
     from ouroboros.review_history_brief import history_choice, shortened
 
+    reader = _history_reader(repo_dir, brief)
     choice = history_choice(intent.review_history, drive_root=brief.drive_root,
-                            repo_root=brief.history_root or repo_dir, task_id=brief.task_id)
+                            repo_root=brief.history_root or repo_dir, task_id=brief.task_id, reader=reader)
     history_section = choice["whole"]  # every round whole unless this seat cannot hold them (A2_REWORK 12)
     coupling_history_section = build_coupling_history_section(intent.coupling_history)
 
@@ -745,7 +775,7 @@ def build_retrieving_brief(
         "governance_manifest": governance.manifest,
         "governance_tokens_estimate": governance.tokens_estimate,
         "preimage_sources": preimage_sources,
-        "native_data_root": (str(brief.source_root or "") if preimage_sources
+        "native_data_root": (str(brief.source_root or "") if preimage_sources or reader.stored
                              or delivery.get("diff_delivery") == "paged" or delivery.get("brief_delivery") == "paged" else ""),
         "first_send_bound": bound,
         "brief_chars": len(task_text),

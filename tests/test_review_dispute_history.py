@@ -1039,6 +1039,9 @@ def test_a_continue_successor_opens_its_roots_sources_and_attempts_through_their
     assert "VERBATIM ROOT LETTER" in _memory_read(ToolContext(task_id=child, drive_root=tmp_path, repo_dir=here),
                                                    **read["arguments"])
     assert "UNBOUND ROOT FINDING" in str(successor["rounds"])  # the root's own-folder paid attempt joins
+    [legacy] = [r for r in successor["rounds"] if "UNBOUND ROOT FINDING" in str(r)]
+    assert legacy.get("task_id") == pred  # attributed to the root that paid it (Astra RA3), in its gap too
+    assert any(g["source"].get("task_id") == pred and g["source"].get("attempt") == 1 for g in successor["gaps"])
     assert answer_reader(pred)[1]["tool"] == "read_file"  # the owner reads its own source as before
     with patch("supervisor.continuation_admission._root_result", side_effect=OSError("temporarily unavailable")):
         short = review_dispute_history(drive_root=tmp_path, repo_root=None, task_id=child, discover=True)
@@ -1444,3 +1447,54 @@ def test_a_seat_entry_is_named_in_the_index_only_where_the_shown_row_holds_it_an
     plain = render_review_history(review_dispute_history(drive_root=tmp_path, repo_root=None, task_id="task-1",
                                                          discover=True), drive_root=None, repo_root=there, task_id="task-1")
     assert '\\"in_index\\": \\"code_quality\\"' in plain and plain.count("A SOLO FINDING") == 1  # said once
+
+
+@pytest.mark.parametrize("route,retrieves", [("api_chat", False), ("api_chat", True), ("agent_session", True)],
+                         ids=["packet", "native", "delegated"])
+def test_every_letter_a_brief_names_has_a_reader_its_seat_can_call(staged_body, tmp_path, monkeypatch, route, retrieves):
+    """Fable F2/F3, Carbon RA3-F3, Astra RA3 (delegated project reader), per seat kind: a shortened round lists its
+    letters with this seat's reader, and no source keeps its owner's task-relative reader. A native seat gets a copy in
+    the artifact store its episode reads (its data root pinned); a delegated seat a project-relative `.review-drive`
+    copy; a packet seat, which has no tools, the plain statement that the letter is not readable by it."""
+    import json
+
+    from ouroboros import capability_evidence, reviewer_window
+    from ouroboros import review_ledger as ledger
+    from ouroboros.tools.registry import ToolContext
+    from ouroboros.tools.review_admission import build_two_part_brief
+    from ouroboros.tools.review_subject import ReviewSubjectSpec, freeze_subject
+    from tests.test_review_ledger import BOTH, _answer, _facts, _raw
+
+    monkeypatch.setattr("ouroboros.review_history_brief.window_evidenced", lambda window: False)  # shortened
+    monkeypatch.setattr(reviewer_window, "reviewer_context_window", lambda *a, **k: 1_000_000)
+    monkeypatch.setattr(capability_evidence, "probe", lambda *a, **k: None)
+    root, drive, there = Path(staged_body["repo"]), tmp_path / "data", tmp_path / "there"
+    (there / ".git").mkdir(parents=True)
+    frozen = freeze_subject(ToolContext(repo_dir=root, drive_root=drive), ReviewSubjectSpec(
+        root_kind="system_repo", root=str(root), kind="index", governance_root=str(root), surface="change", layer="body"))
+    answers = {"change": _answer("change", "FAIL", [{"item": "parser", "verdict": "FAIL", "severity": "critical",
+                                                      "reason": "THERE FINDING"}]), "coupling": _answer("coupling")}
+    rid = ledger.write_record(drive, ledger.build_commit_gate_record(_facts(
+        [_raw("s1", "m1", parts=BOTH, raw_text="THE OTHER CHECKOUT'S LETTER", answers=answers)], task_id="public-task"),
+        drive_root=drive))["record_id"]
+    ledger.revise_record(drive, rid, lambda r: {**r, "surface": "change", "subject": {**r["subject"], "root": str(there)}})
+    brief = build_two_part_brief(frozen, {"slot_id": "fresh", "model": "fake/reviewer", "route": route,
+                                          "retrieves": retrieves}, drive_root=drive, task_id="public-task",
+                                 source_root=str(drive), review_history=[])
+    text = brief["system"]
+    rounds = text.split("### Recorded review dispute index")[0]
+    assert "THE OTHER CHECKOUT'S LETTER" not in rounds and '"letters"' in rounds and "THERE FINDING" in text
+    index = json.loads(text.split("### Recorded review dispute index", 1)[1].split("```json\n", 1)[1].split("\n```", 1)[0])
+    sources = [row["source"] for row in index["decision_rows"] if isinstance(row.get("source"), dict)]
+    assert sources and all("read" not in source["ref"] and source.get("read") for source in sources)  # the seat's own
+    if not retrieves:
+        assert "not readable by this seat" in rounds
+    elif route == "agent_session":
+        path = next(line.split('"path": "')[1].split('"')[0] for line in rounds.splitlines() if ".review-drive" in line)
+        assert (root / path).read_text(encoding="utf-8") == "THE OTHER CHECKOUT'S LETTER"
+    else:
+        assert brief["manifest"]["native_data_root"] == str(drive)
+        blocks = [json.loads(block.split("\n```", 1)[0]) for block in rounds.split("```json\n")[1:]]
+        [read] = [letter["read"] for block in blocks for letter in block.get("letters") or []]
+        assert read["tool"] == "read_file" and (drive / "task_results" / "artifacts" / "public-task" / read[
+            "arguments"]["path"]).read_text(encoding="utf-8") == "THE OTHER CHECKOUT'S LETTER"

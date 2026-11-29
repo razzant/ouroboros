@@ -77,6 +77,11 @@ _HISTORY_WORDS = {
              "is that seat's decision row below, verbatim; `read` opens the whole original.\n\n```json\n{index}\n```\n",
     "other_checkout": "another checkout's round: its decisions are verbatim in the index below, its whole text "
                       "behind their sources and the record's reader `read`",
+    "other_checkout_letters": "another checkout's round: its decisions are verbatim in the index below, each of its "
+                              "letters in `letters` with the reader this seat can use",
+    # A seat that cannot open a retained letter (a packet seat has no tools; a store this seat's reader does not
+    # reach) is told so, never handed a reader it cannot call (BIBLE P1).
+    "not_readable": "not readable by this seat: the words that decide are verbatim in the index below",
     # Why a seat reads other checkouts' rounds shortened (A2_REWORK 12, Fable D5: whole unless it cannot hold them).
     "shortened_unfit": "\nOther checkouts' rounds above are shortened because the whole reading does not fit this "
                        "seat's window: their decisions are verbatim in the index, their letters behind their sources.\n",
@@ -86,14 +91,19 @@ _HISTORY_WORDS = {
 }
 
 
-def history_choice(history: Any, *, drive_root: Any, repo_root: Any, task_id: str = "") -> dict:
+def history_choice(history: Any, *, drive_root: Any, repo_root: Any, task_id: str = "", reader: Any = None) -> dict:
     """The two renderings a seat's fit chooses between (A2_REWORK 12, Fable D5: no blanket cap): ``whole``, every
     round whole, and ``short``, other checkouts' rounds shortened (``_rounds_in_brief``); ``shortened(reason)`` is
     the short one with the words that say why (``shortened_unfit``: measured against the seat's own window;
     ``shortened_unknown``: no evidenced window, the conservative reading). Equal renderings leave nothing to choose."""
-    whole = render_review_history(history, drive_root=drive_root, repo_root=None, task_id=task_id)
-    short = render_review_history(history, drive_root=drive_root, repo_root=repo_root, task_id=task_id)
+    whole = render_review_history(history, drive_root=drive_root, repo_root=None, task_id=task_id, reader=reader)
+    short = render_review_history(history, drive_root=drive_root, repo_root=repo_root, task_id=task_id, reader=reader)
     return {"whole": whole, "short": short, "choice": whole != short}
+
+
+def packet_reader(_source: Any) -> str:
+    """A packet seat has no tools: every retained letter is named as not readable by it."""
+    return _HISTORY_WORDS["not_readable"]
 
 
 def shortened(choice: dict, reason: str) -> str:
@@ -118,12 +128,13 @@ def _said_in(entry: Any, findings: list) -> bool:
         for found in findings)
 
 
-def _seat_words_once(rounds: list, rows: list, task_id: str = "") -> list:
+def _seat_words_once(rounds: list, rows: list, task_id: str = "", reader: Any = None) -> list:
     """The rounds a brief carries, each seat's raw answer said once (Astra R10, RA2): in a source-bound answer that
     is whole JSON, an entry its parsed answer holds verbatim (``_said_in``, per part) is named there instead
     (``{"in_index": item}``), so the index keeps the operative words, readable by a seat without tools; every other
     entry, field and value (PASS rows, a field the parser drops, prose around the JSON) stays inline, and ``read``
-    names the exact original."""
+    names the exact original by a reader this seat can call (``reader``). Only an answer the strict unique-key decoder
+    reads is transformed (a duplicate key keeps the raw text: Astra RA3)."""
     from ouroboros.review_history_view import _decision_ref, _reader
     from ouroboros.triad_review import _whole_json
 
@@ -140,7 +151,8 @@ def _seat_words_once(rounds: list, rows: list, task_id: str = "") -> list:
             response = seat.get("response") if isinstance(seat, dict) else None
             text = response.get("text") if isinstance(response, dict) else None
             ref = _decision_ref((response or {}).get("source"))
-            value = _whole_json(text) if isinstance(text, str) and ref and ref["sha256"] not in shared else None
+            value = (_whole_json(text, unique_keys=True) if isinstance(text, str) and ref and ref["sha256"] not in shared
+                     else None)
             parts = value if isinstance(value, dict) else {(seat.get("parts") or ["change"])[0]: value}
             said = 0
             for part, entries in parts.items():
@@ -151,8 +163,9 @@ def _seat_words_once(rounds: list, rows: list, task_id: str = "") -> list:
             if said:
                 response["text"] = json.dumps(parts if isinstance(value, dict) else next(iter(parts.values())),
                                               ensure_ascii=False)
-                response["entries_in_index"], response["read"] = said, _reader(response.get("source") or {}, ref,
-                                                                               task_id)
+                response["entries_in_index"] = said
+                response["read"] = (reader(response.get("source") or {}) if reader is not None
+                                    else _reader(response.get("source") or {}, ref, task_id))
     return shown
 
 
@@ -165,7 +178,7 @@ def _carriers(wave: Any) -> list:
             *([wave["author_rebuttal"]] if isinstance(wave.get("author_rebuttal"), dict) else [])]
 
 
-def _rounds_in_brief(rounds: list, repo_root: Any, named: set, decided: set = frozenset()) -> list:
+def _rounds_in_brief(rounds: list, repo_root: Any, named: set, decided: set = frozenset(), reader: Any = None) -> list:
     """Whole rounds for the brief's own checkout and the review the author named; every other round of the task with
     settled decisions in the index (``decided``) is its record, standing, the author's answer and the record's reader, its
     decisions verbatim in the index and its whole text behind their sources (Fable D5: a C11-sized dispute's letters
@@ -189,8 +202,11 @@ def _rounds_in_brief(rounds: list, repo_root: Any, named: set, decided: set = fr
         shown.append({"review_record_id": rid, "surface": wave.get("surface"), "state": wave.get("state"),
                       "verdict": verdict.get("aggregate") if isinstance(verdict, dict) else verdict,
                       **({"author_rebuttal": wave["author_rebuttal"]} if wave.get("author_rebuttal") else {}),
-                      "round": _HISTORY_WORDS["other_checkout"], "read": {"tool": "query_data", "arguments": {
-                          "op": "json", "kind": "review_ledger", "ids": [rid]}}})
+                      **({"round": _HISTORY_WORDS["other_checkout"], "read": {"tool": "query_data", "arguments": {
+                          "op": "json", "kind": "review_ledger", "ids": [rid]}}} if reader is None else {
+                          "round": _HISTORY_WORDS["other_checkout_letters"], "letters": [
+                              {"source": c.get("source"), "read": reader(c.get("source") or {})}
+                              for c in _carriers(wave) if isinstance(c.get("source"), dict)]})})
     inline = {(_decision_ref(c.get("source")) or {}).get("sha256"): c.get("source") for wave in shown
               for c in _carriers(wave) if "text" in c}
     for carrier in (c for wave in shown for c in _carriers(wave) if "same_content_as" in c and "text" not in c):
@@ -204,7 +220,24 @@ def _rounds_in_brief(rounds: list, repo_root: Any, named: set, decided: set = fr
     return shown
 
 
-def render_review_history(history: Any, *, drive_root: Any, repo_root: Any, task_id: str = "") -> str:
+def _with_readers(rounds: list, rows: list, reader: Any) -> None:
+    """Every retained source the brief names gets this seat's reader in place of its owner's task-relative one
+    (a Continue root's ``read_file`` resolves under another task; a delegated or packet seat has none)."""
+    def bind(source: Any) -> None:
+        if isinstance(source, dict) and isinstance(source.get("ref"), dict) and "role" in source:
+            source["ref"] = {key: value for key, value in source["ref"].items() if key != "read"}
+            source["read"] = reader(source)
+    for wave in rounds:
+        for carrier in [*_carriers(wave), *(wave.get("letters") or [] if isinstance(wave, dict) else [])]:
+            bind(carrier.get("source"))
+            bind(carrier.get("same_content_as"))
+    for row in rows:
+        if isinstance(row, dict):
+            bind(row.get("source"))
+
+
+def render_review_history(history: Any, *, drive_root: Any, repo_root: Any, task_id: str = "",
+                          reader: Any = None) -> str:
     """The prior-rounds section — the ONE owner for every brief that carries history: the gate's packet,
     the retrieving seats' brief and the public builder, so a brief rebuilt outside the gate reads the
     history the seat was sent. This task's earlier rounds on every checkout reach the next wave: whole for
@@ -226,8 +259,11 @@ def render_review_history(history: Any, *, drive_root: Any, repo_root: Any, task
                if isinstance(row, dict) and row.get("history_role") != "open"}
     # Shortening and shared bytes first, on the exact texts; then each seat's entries are named in the index only
     # where the rows the brief SHOWS (after the author's selection: a noted decision shows the note) hold them.
-    section = build_review_history_section(_seat_words_once(_rounds_in_brief(dispute["rounds"], repo_root, named,
-                                                                             decided), dispute["decision_rows"], task_id))
+    rounds = _seat_words_once(_rounds_in_brief(dispute["rounds"], repo_root, named, decided, reader),
+                              dispute["decision_rows"], task_id, reader)
+    if reader is not None:  # the seat's own readers for every source it is shown (``reader``: its transport's)
+        _with_readers(rounds, dispute["decision_rows"], reader)
+    section = build_review_history_section(rounds)
     if dispute.get("paid_briefs"):
         section += _HISTORY_WORDS["paid"].format(briefs=json.dumps(dispute["paid_briefs"], ensure_ascii=False,
                                                                    sort_keys=True))
