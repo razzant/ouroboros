@@ -560,6 +560,8 @@
     --text-disabled: var(--user-sender);
     --text-muted: var(--text-disabled);
 }
+/* The owner's own note in a place's sheet: its Remove keeps the danger hue in an ink that reads on his deep blue. */
+:root:not([data-theme="light"]) .place-note.is-owner { --status-error-fg: #ffc2c6; }
 /* Code stays on the room's neutral material inside either voice. */
 .md-code-block { --tone-quiet-hover: var(--menu-item-hover); }
 
@@ -988,10 +990,11 @@ html[data-layout="stack"] { --card-pad: var(--space-4) 18px; }
    - svg[data-glyph="fluent"] — a glyph of the Fluent set (page_icons.js fillIcon, the shell's SHELL_ICONS): filled
      with the text colour and never stroked wherever it sits, so a selector that strokes hand-drawn icons never
      outlines it.
-   - .ouro-ui .keyboard-open .chat-bubble .assistant .user .chat-live-card .settings-voice .md-code-block
-     .app-page-header .app-page-title-block .app-page-title-row .app-page-lead .shell-back .settings-gauge — context,
-     not parts: their owners' classes that recipes here read (the product documents' root, a phone keyboard's state,
-     the voices' materials, a code block's hover, the page header a section list lays out, Back, the Settings gauge). */
+   - .ouro-ui .keyboard-open .chat-bubble .assistant .user .chat-live-card .settings-voice .place-note .is-owner
+     .md-code-block .app-page-header .app-page-title-block .app-page-title-row .app-page-lead .shell-back
+     .settings-gauge — context, not parts: their owners' classes that recipes here read (the product documents' root,
+     a phone keyboard's state, the voices' materials with the owner's note in a place's sheet, a code block's hover,
+     the page header a section list lays out, Back, the Settings gauge). */
 
 /* Content disappears into its backing, not under a new one. The limit leaves an opaque middle even in a short box;
    scroll_fade.js reads these same geometry tokens to bring keyboard focus out from under the painted edge. */

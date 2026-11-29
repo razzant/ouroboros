@@ -4,7 +4,7 @@ import { saveCheckerSettings, saveSafetyLevel, saveSafetyRules } from './conscio
 import { isDoorId, settingsDoorName } from './settings_pages.js';
 import { rowById } from './settings_rows.js';
 import { errorWords, escapeHtmlAttr, setResult, setRowMeta } from './ui_primitives.js';
-import { API_CHOICE_PREFIX, connectionParts, parseModelSource, routeChoiceGroups, selectHtml } from './route_editor_primitives.js';
+import { API_CHOICE_PREFIX, connectionParts, optionsOf, parseModelSource, routeChoiceGroups, selectHtml } from './route_editor_primitives.js';
 
 /** Read the complete custom-key draft, including blank and removed rows. No paint. */
 export function readCustomSecretDraft(root) {
@@ -200,7 +200,7 @@ function contractOf(from) {
 }
 const controlOf = (row) => ({ ...contractOf(row.control?.from), ...row.control });
 const isTyped = (row) => ['number', 'text', 'secret', 'pair'].includes(row.control?.kind);
-const truthy = (value) => value === true || /^(true|1|yes|on)$/i.test(String(value ?? '').trim());
+export const truthy = (value) => value === true || /^(true|1|yes|on)$/i.test(String(value ?? '').trim());
 const isUnlimited = (value) => String(value ?? '').trim().toLowerCase() === 'unlimited';
 
 function currentValue(row, settings = lastSettings) {
@@ -1009,8 +1009,7 @@ export function syncSearchKey(source, field, select, keys = {}) {
     const [group] = routeChoiceGroups({ ...keys, currentChoice: key ? choice : '', includeSessions: false,
         includeSubscriptions: false, providers: (keys.providers || []).filter(({ id }) => connectionParts(id).kind === 'deepseek') });
     if (!key) group.options.unshift({ value: 'saved', label: 'Saved choice (not readable)' });
-    const html = selectHtml('', [group], choice);
-    const options = html.slice(html.indexOf('>') + 1, html.lastIndexOf('</select>'));
+    const options = optionsOf(selectHtml('', [group], choice));
     if (searchKeyOptionsShown.get(select) !== options) {
         searchKeyOptionsShown.set(select, options);
         select.innerHTML = options;

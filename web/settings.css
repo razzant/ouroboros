@@ -1231,7 +1231,11 @@ html[data-layout="stack"] .settings-search { height: 44px; }
 .mcp-headers-fields .settings-section-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); flex-wrap: wrap; }
 .mcp-headers-fields h4 { margin: 0; font-size: var(--type-body); font-weight: 600; color: var(--text-primary); }
 .mcp-headers-fields p { margin: 0; }
-.mcp-header-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) auto; gap: var(--space-2); min-width: 0; }
+/* The rows share one set of columns, so each field stands under the same field of the row above whatever the row's
+   action says (Remove, or the wider Discard row of a row not saved yet); without subgrid each row keeps its own. */
+.mcp-header-rows { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) auto; gap: var(--space-2); min-width: 0; }
+.mcp-header-row { display: grid; grid-column: 1 / -1; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) auto; gap: var(--space-2); min-width: 0; }
+@supports (grid-template-columns: subgrid) { .mcp-header-row { grid-template-columns: subgrid; } }
 .mcp-header-row > button { justify-self: start; align-self: center; }
 .mcp-header-row .form-field, .mcp-header-row .secret-input-row { min-width: 0; }
 .mcp-import-entry { display: flex; flex-direction: column; gap: var(--space-1); overflow-wrap: anywhere; }
