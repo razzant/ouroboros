@@ -556,6 +556,25 @@ def test_mcp_header_a_save_stored_says_remove_while_its_value_is_typed_again(sub
     page.close()
 
 
+def test_mcp_header_rows_keep_their_columns_whatever_their_action_says(subscription_ui):
+    """A saved header says Remove, a row added below it the wider Discard row: the rows share their columns, so each
+    field stands under the same field of the row above, as wide as it."""
+    page, _server = _page(subscription_ui, MCP_SERVERS=[{"id": "notes", "name": "Notes", "url": "https://notes.example.test/mcp",
+                                                          "headers": {"Authorization": "stored-fixture"}}])
+    editor = open_settings(page, "tools/notes")
+    editor.locator("[data-mcp-more] > summary").click()
+    editor.locator("[data-mcp-header-add]").click()
+    rows = editor.locator("[data-mcp-header-row]")
+    assert [rows.nth(0).locator("[data-mcp-header-remove]").inner_text(), rows.nth(1).locator("[data-mcp-header-remove]").inner_text()] \
+        == ["Remove", "Discard row"]
+    fields = rows.evaluate_all("""rows => rows.map((row) => ['name', 'value'].map((field) => {
+        const box = row.querySelector(`[data-mcp-header-field="${field}"]`).getBoundingClientRect();
+        return [Math.round(box.left), Math.round(box.width)];
+    }))""")
+    assert fields[0] == fields[1], fields
+    page.close()
+
+
 # Who asked for each catalogue read, recorded as it starts: its stack names the module that read (the home's own reads
 # start in settings_home.js), since another page may read the catalogue for itself.
 _RECORD_CATALOGUE_READERS = """() => {

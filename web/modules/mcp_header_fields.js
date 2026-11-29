@@ -232,7 +232,7 @@ export function renderHeaderFields(server, index) {
         ? 'SSE sets Accept and Cache-Control on its event stream; message requests send every row as written, so a Content-Type row replaces application/json and the server may refuse it.'
         : 'Streamable HTTP sets Accept and Content-Type on every request, and its session headers once known; those replace a row with the same name.'}</p>
         ${state.unreadable ? '<p class="ui-field-help">Saved headers are malformed. They are retained until you remove them; remove them before adding new headers.</p><button type="button" class="btn btn-default" data-mcp-header-reset>Remove malformed headers</button>' : ''}
-        ${rows}
+        ${rows ? `<div class="mcp-header-rows">${rows}</div>` : ''}
     </section>`;
 }
 
