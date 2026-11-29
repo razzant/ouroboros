@@ -1385,7 +1385,7 @@ def test_an_ordinary_turn_after_an_update_sends_only_what_changed_beside_the_old
     assert estimate_context_prompt_tokens(messages, []) <= window and ctx._pending_review_context == {}
 
 
-@pytest.mark.parametrize("notice", ["named", "generic", "long result"])
+@pytest.mark.parametrize("notice", ["named", "generic", "long result", "image"])
 def test_an_ordinary_turn_whose_window_cannot_hold_the_old_row_beside_its_news_hands_it_over(tmp_path, monkeypatch,
                                                                                                notice):
     """Astra RA2 (critical, repair 3): through the real tool-result publisher, a window that holds the old row with
@@ -1395,7 +1395,9 @@ def test_an_ordinary_turn_whose_window_cannot_hold_the_old_row_beside_its_news_h
     9,521-token union published over an 8,426-token window as ``minimum_view_unfit``). A generic notice (the commit
     gate's ``family="commit"``, no record named) keeps the new letters the turn sends through the hand-over (Carbon
     RA3-F1: they were dropped). The decision is the publisher's own delivery (Astra RA3): a long result the ordinary
-    projection fits beside the old row keeps the prefix whole and the old row in place."""
+    projection fits beside the old row keeps the prefix whole and the old row in place. An image the same batch
+    attaches is part of that request: the old row and the news fit without it, not with it, so the old row hands over
+    (Astra RA4D: the decision preceded the attachment)."""
     from ouroboros import review_history
     from ouroboros.context_fit import estimate_context_prompt_tokens
     from ouroboros.loop_tool_execution import process_tool_results
@@ -1430,9 +1432,24 @@ def test_an_ordinary_turn_whose_window_cannot_hold_the_old_row_beside_its_news_h
     trace = {"tool_calls": []}
     result = "Stored. " + "A LONG RESULT LINE\n" * 4000 if notice == "long result" else "Stored."
     window += 8000 if notice == "long result" else 0  # the old row and the news fit; the result is projected
-    process_tool_results([{"fn_name": "review_change", "is_error": False, "tool_call_id": "review", "result": result,
-                           "args_for_log": {}, "trace_ref": {}}], messages, trace, lambda _text: None,
+    batch = [{"fn_name": "review_change", "is_error": False, "tool_call_id": "review", "result": result,
+              "args_for_log": {}, "trace_ref": {}}]
+    if notice == "image":  # the old row with the news fits by 100 tokens; the screenshot the batch attaches does not
+        import ouroboros.tools.vision as vision
+
+        window = measure([*messages, reply, rec3]) + 100
+        monkeypatch.setattr(vision, "attach_local_image_to_context", lambda c, path, **_k: (c.messages.append(
+            {"role": "user", "content": [{"type": "text", "text": "PIXELS " * 400}]}), (True, "attached"))[1])
+        messages[-1]["tool_calls"].append({"type": "function", "id": "shot", "function": {"name": "ext_1_r_shot",
+                                                                                         "arguments": "{}"}})
+        batch.append({"fn_name": "ext_1_r_shot", "is_error": False, "tool_call_id": "shot", "args_for_log": {},
+                      "trace_ref": {}, "result": json.dumps({"ok": True, "auto_attach_image": "/x/shot.png"})})
+    process_tool_results(batch, messages, trace, lambda _text: None,
                          SimpleNamespace(_ctx=ctx), fit_candidate=measured_fit(window=window), tool_schemas=[])
+    if notice == "image":
+        assert old not in messages and "PIXELS" in str(messages) and measure(messages) <= window, measure(messages)
+        assert not trace.get("tool_result_delivery") and ctx._pending_review_context == {}
+        return
     if notice == "long result":
         assert old in messages and measure(messages) <= window  # the prefix is kept: the projection fits it
         return
