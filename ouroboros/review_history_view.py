@@ -1142,6 +1142,10 @@ def fitting_review_updates(ctx: Any, pending: Mapping[str, str], messages: list,
         ctx, "budget_drive_root", None) or ctx.drive_root, task_id=str(ctx.task_id),
         where="where this turn's review news and results did not fit beside them, their parts written instead")
     again = review_context_updates(ctx, families=pending, messages=rebuilt) if facts is not None else []
+    held = {_sha(row[REVIEW_HISTORY_MESSAGE_KEY].get("binding")) for row in [*rebuilt, *again]
+            if isinstance(row.get(REVIEW_HISTORY_MESSAGE_KEY), dict)}  # the wave's letters this turn sends stay sent
+    again += [row for row in updates if isinstance(row.get(REVIEW_HISTORY_MESSAGE_KEY), dict)
+              and _sha(row[REVIEW_HISTORY_MESSAGE_KEY].get("binding")) not in held]
     return (rebuilt, again) if facts is not None and over(rebuilt, again) < excess else (messages, updates)
 
 

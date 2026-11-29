@@ -1334,12 +1334,16 @@ def test_an_ordinary_turn_after_an_update_sends_only_what_changed_beside_the_old
     assert estimate_context_prompt_tokens(messages, []) <= window and ctx._pending_review_context == {}
 
 
-def test_an_ordinary_turn_whose_window_cannot_hold_the_old_row_beside_its_news_hands_it_over(tmp_path, monkeypatch):
+@pytest.mark.parametrize("notice", ["named", "generic"])
+def test_an_ordinary_turn_whose_window_cannot_hold_the_old_row_beside_its_news_hands_it_over(tmp_path, monkeypatch,
+                                                                                               notice):
     """Astra RA2 (critical, repair 3): through the real tool-result publisher, a window that holds the old row with
     the turn and the parts with the turn but not the old row with the changed record and the result. The envelope
     requires the rewrite: the old row hands over in this candidate (checkpointed, one host record), the changed
     decision reaches the author at once, the result is delivered whole and the published view fits (before: the
-    9,521-token union published over an 8,426-token window as ``minimum_view_unfit``)."""
+    9,521-token union published over an 8,426-token window as ``minimum_view_unfit``). A generic notice (the commit
+    gate's ``family="commit"``, no record named) keeps the new letters the turn sends through the hand-over (Carbon
+    RA3-F1: they were dropped)."""
     from ouroboros import review_history
     from ouroboros.context_fit import estimate_context_prompt_tokens
     from ouroboros.loop_tool_execution import process_tool_results
@@ -1366,13 +1370,19 @@ def test_an_ordinary_turn_whose_window_cannot_hold_the_old_row_beside_its_news_h
     window = max(measure([*messages, reply]), measure([*head, *known, *_parts(changed), call, reply])) + 400
     assert measure([*messages, reply, rec3]) > window  # the old row beside the news does not fit (the host
     # record naming what left is the 400 tokens' margin)
-    view.queue_review_history_context(ctx, family="commit", repo_root=repo, record_id="rec-3")
+    fresh = [m for m in known if "rec-3" in m["content"]] if notice == "generic" else []  # this turn's new letters
+    messages[:] = [m for m in messages if m not in fresh]
+    view.queue_review_history_context(ctx, family="commit", repo_root=repo,
+                                      record_id="rec-3" if notice == "named" else "")
     trace = {"tool_calls": []}
     process_tool_results([{"fn_name": "review_change", "is_error": False, "tool_call_id": "review", "result": "Stored.",
                            "args_for_log": {}, "trace_ref": {}}], messages, trace, lambda _text: None,
                          SimpleNamespace(_ctx=ctx), fit_candidate=measured_fit(window=window), tool_schemas=[])
+    assert all(any(m.get(view.REVIEW_HISTORY_MESSAGE_KEY) == f[view.REVIEW_HISTORY_MESSAGE_KEY] for m in messages)
+               for f in fresh)  # every new letter of the turn reaches the author
     assert old not in messages and measure(messages) <= window and ctx._pending_review_context == {}
-    assert "REVISED AUTHOR DECISION" in str(messages) and messages[-1]["content"].startswith("Stored.")
+    assert "REVISED AUTHOR DECISION" in str(messages)
+    assert next(m for m in messages if m.get("role") == "tool")["content"].startswith("Stored.")
     assert not trace.get("tool_result_delivery")  # delivered whole, no unfit minimum view
     assert ("commit", "accounts") in [view._review_index_identity(m) for m in messages]
 

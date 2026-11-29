@@ -1095,7 +1095,8 @@ def _run_unified_review(ctx: ToolContext, commit_message: str,
     try:
         return _dispatch_unified_review(ctx, commit_message, prepared)
     finally:
-        queue_review_history_context(ctx, family="commit", repo_root=repo_dir or ctx.repo_dir)
+        queue_review_history_context(ctx, family="commit", repo_root=repo_dir or ctx.repo_dir,
+                                     record_id=str(getattr(ctx, "_current_review_record_id", "") or ""))
 
 
 # v7next F2.3a (D06): moved spans live in their owner leaves; re-exported
