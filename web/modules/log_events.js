@@ -1,7 +1,7 @@
 import { accountedUpperBound, accountedUpperBoundWithChildren, isoMicros, machineWords, plainCauseText, projectMarkdownLines, savedTerminalRowNote } from './utils.js';
 import { formatUsd } from './storage_format.js';
 import { compactTokens } from './cost_period.js';
-import { cancelCauseClauses, ownerStopEnding } from './cancel_presentation.js';
+import { cancelCauseClauses, ownerStopEnding, stopRecordView } from './cancel_presentation.js';
 import { DETAIL_ONLY_WARNINGS, TASK_CAUSE_PHRASES, UNSTARTED_REASONS, taskReasonPhrase, describedCause, reasonCodesNote, residualToolErrorsPhrase,
     handledRefusalHeadline, heldCallPhrase, heldCallsLine, deliveredAnswerCause, refusedByStop, refusedStepPhrase, configuredActorCauseKey, firstAttemptClauseKey, refusedSendWords } from './task_reason_words.js';
 export { taskReasonPhrase, reasonCodesNote } from './task_reason_words.js';
@@ -584,9 +584,9 @@ export function summarizeLogEvent(evt) {
         // its executor said (or its count of technical events) is the words; who said it (an attempt's id), the run,
         // its range, its journal's sequence numbers and its source stay in its record.
         const delegated = delegatedActivityView(evt, { seq: false });
-        if (delegated) {
-            return view('progress', '', { body: delegated.body || 'Progress update', markdown: true,
-                full: delegated.fullBody === delegated.body ? '' : delegated.fullBody });
+        if (delegated) {  // its line in owner words; the raw problem, the kinds and the gaps in its whole text
+            return view('progress', '', { body: delegated.logBody || 'Progress update', markdown: true,
+                full: delegated.logFull === delegated.logBody ? '' : delegated.logFull });
         }
         // A host note loses only the opening its producer marks it with (host_notice_text.js), as in a chat's timeline.
         const narration = describeText(hostRowDisplayText({ ...evt, text: String(evt.content || evt.text || '').replace(/^💬\s*/, '') }),
@@ -824,6 +824,10 @@ export function summarizeLogEvent(evt) {
 }
 
 function summarizeHostLogEvent(evt, t, view, about, tool) {
+    if (t === 'cancel_intent' || t === 'task_cancel_subtree_snapshot') {  // what became of a stop, in its own words
+        const stop = stopRecordView(evt);
+        return { ...view(stop.phase, stop.headline, { body: shortText(evt.error || '', 260), meta: stop.meta }), subject: stop.subject };
+    }
     if (t === 'startup_verification') {
         return view(Number(evt.issues_count || 0) > 0 ? 'warn' : 'ok', 'Startup verification', {
             body: describeStartupChecks(evt.checks),

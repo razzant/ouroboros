@@ -21,6 +21,7 @@ import { bindScrollFade } from './scroll_fade.js';
 import { revealStripChoice } from './page_header.js';
 import { createLogRaw, LOG_RAW_HTML } from './logs_raw.js';
 import { bindLocalContextReport } from './context_report_host.js';
+import { fmt } from './i18n.js';
 
 /** Dashboard › Logs (docs/ARCHITECTURE.md §3 "Dashboard"). The panel's entries are data first: every live frame and
  * backfilled row updates its entry (task grouping, ×N collapse, the sticky Errors filter, the settled headline) whether
@@ -40,8 +41,8 @@ const GAP_WORDS = { malformed_jsonl: 'malformed line', incomplete_live_line: 'un
 // An event's time, said by this one function: Main's clock at its head's end (utils.js formatMsgTime), its tooltip the
 // exact moment to the second, as a Main message's time carries its date (chat_text_bubble.js), which leads its facts.
 const timeOf = (ts) => formatMsgTime(ts) || { short: '', exact: '' };
-// A task's id said short: its first eight characters, past the `presence-` its live turns' ids begin with.
-const shortTaskId = (id) => String(id || '').replace(/^presence-/, '').slice(0, 8);
+// A task's id is a fact of its event, said whole where the event opens; its head says what happened (owner 27.11.2026).
+const taskFact = (id) => (id ? fmt('task {id}', { id: String(id) }) : '');
 // Words an author wrote (narration, an executor's message) read as text, without Markdown's marks (chat_activity.js).
 const wordsOf = (view, text) => (view.markdown && text ? plainActivityText(text) : text);
 
@@ -55,7 +56,7 @@ function omittedNote(evt) {
     return `Left out of this view: ${left}. The record below reads the whole row.`;
 }
 
-export function initLogs({ ws, state, mount, setControls, setBeforePageLeave }) {
+export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, stateSnapshots = null }) {
     const MAX_LOGS = 500;
     const MAX_TASK_EVENTS = 30;
     // Entries placed per frame while a shown panel catches up with what changed while it was hidden.
@@ -314,7 +315,7 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave }) 
         // An event of a task with no card of its own says its task after its name, as a card does: runs side by side part.
         const entry = addEntry({
             kind: 'standalone', evt, view, ts, repeat: 1, dedupeKey, at: now, omitted: omittedNote(evt),
-            category: categorizeLogEvent(evt, view), execution: executorChip(evt), task: shortTaskId(evt.subagent_task_id || evt.task_id),
+            category: categorizeLogEvent(evt, view), execution: executorChip(evt), subject: view.subject || evt.subagent_task_id || evt.task_id || '',
         });
         if (dedupeKey) duplicateState.set(dedupeKey, { entry, ts: now, count: 1 });
     }
@@ -397,10 +398,11 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave }) 
     // ---- The panel (DOM): only while shown ------------------------------------------------------------------------
 
     // One anatomy for every event, a task card and a timeline row alike (U027, U028): one shared fold
-    // (details.ui-disclosure) whose summary is its head: its name right after the caret, its task's short id and its count,
-    // its time at the line's end as a sidebar row's; then its line of words from the name's edge, at most three lines, led
-    // by a failure's chip. Open, the words are whole (their whole text where the view cut them) over its facts and its
-    // record, or a task's timeline. A head without a name says its line in the name's place (style.css).
+    // (details.ui-disclosure) whose summary is its head: its name right after the caret, its task's name where the state
+    // read holds one (a task card is named by it) and its count, its time at the line's end as a sidebar row's; then its
+    // line of words from the name's edge, at most three lines, led by a failure's chip. Open, the words are whole (their
+    // whole text where the view cut them) over its facts, its task's id among them, and its record, or a task's timeline.
+    // A head without a name says its line in the name's place (style.css).
     const HEAD_HTML = '<summary class="log-head"><span class="log-title"><span class="log-name"></span>'
         + '<span class="log-task" hidden></span><span class="log-count" hidden></span></span><time class="log-ts"></time>'
         + '<span class="log-line" hidden><span class="chat-live-phase log-failure" data-chip-tone="failed" hidden>'
@@ -430,10 +432,19 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave }) 
     const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
     // An event's own head and fold: its name, a failure's chip (the outcome family's word), its words, and its facts
-    // after the exact moment.
-    const eventParts = (view, ts) => ({ ts, name: view.headline, failure: FAILED_PHASES.has(view.phase) ? taskPresentation(view.phase).headline : '',
-        words: wordsOf(view, view.body), whole: wordsOf(view, view.full), facts: [timeOf(ts).exact, ...view.meta],
+    // after the exact moment, its task's id last.
+    const eventParts = (view, ts, subject = '') => ({ ts, name: view.headline, failure: FAILED_PHASES.has(view.phase) ? taskPresentation(view.phase).headline : '',
+        words: wordsOf(view, view.body), whole: wordsOf(view, view.full), facts: [timeOf(ts).exact, ...view.meta, taskFact(subject)],
         serviceStop: view.serviceStop });
+
+    // A task's name as the newest state read holds it: the work it leads (never the work a helper belongs to), '' when
+    // that read names none, or names the work only by its id. No read per row; an unknown task is said by its event.
+    function taskTitle(id) {
+        const works = stateSnapshots?.latest?.()?.works;
+        const work = id && Array.isArray(works) ? works.find((each) => each?.episode?.task_id === id || each?.work_id === id) : null;
+        const name = String(work?.name || '').trim();
+        return name && name !== String(work.work_id || '') ? name : '';
+    }
 
     // An event's parts, each written only when it changed. A delegated executor is a quiet chip among its facts, and its
     // detail sentence is text in the fold (#360 A).
@@ -484,7 +495,7 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave }) 
         const { node, view } = entry;
         setAttr(node, 'data-category', entry.category);
         setAttr(node, 'data-log-time', String(entry.at));
-        paintEvent(node, { ...eventParts(view, entry.ts), task: entry.task, count: entry.repeat > 1 ? `×${entry.repeat}` : '',
+        paintEvent(node, { ...eventParts(view, entry.ts, entry.subject), task: taskTitle(entry.subject), count: entry.repeat > 1 ? `×${entry.repeat}` : '',
             execution: entry.execution, omitted: entry.omitted });
         raw.changed(node);
     }
@@ -504,7 +515,7 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave }) 
         // A task that failed says the outcome's word; one that holds failed steps while it works says how many, never
         // Failed (DESIGN §4: a local failure does not relabel a working task). Its count is its events, not repeats.
         const failed = entry.failed ? taskPresentation('error').headline : entry.failures ? `${plural(entry.failures, 'step')} failed` : '';
-        paintEvent(node, { ts: entry.ts, name: entry.name, task: shortTaskId(entry.groupId), failure: failed,
+        paintEvent(node, { ts: entry.ts, name: taskTitle(entry.groupId) || entry.name, failure: failed, facts: [taskFact(entry.groupId)],
             count: plural(entry.events, 'event'), words: failed ? entry.failure.words : entry.words, execution: entry.execution });
         // The task's review sentence opens with its timeline.
         setText(dom.review, entry.review || '');

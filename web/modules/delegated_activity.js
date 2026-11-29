@@ -31,7 +31,7 @@
 // line (promote/human false). Consecutive silent rows of one run read as one row.
 import { escapeHtmlAttr, escapeHtmlText as escapeHtml, renderMarkdown } from './utils.js';
 import { taskSourceDownloadUrl } from './api_client.js';
-import { tr } from './i18n.js';
+import { fmt, tr } from './i18n.js';
 
 const RECENT_TECHNICAL = 24;
 // A silent stretch row lists every folded observation's source; past this many the
@@ -578,22 +578,41 @@ export function delegatedActivityBodyHtml(view, { expanded = false } = {}) {
     return html.join('');
 }
 
+// A problem an executor reported as a typed envelope (`{"type": …, "message": …}`, the whole text of its typed problem
+// part) says its message; any other text stays as written. Only a problem part is read so: a message is authored words.
+function problemMessage(text) {
+    const raw = String(text || '');
+    try {
+        const envelope = JSON.parse(raw);
+        const message = envelope && typeof envelope === 'object' && typeof envelope.type === 'string' ? envelope.message : null;
+        return typeof message === 'string' && message.trim() ? message.trim() : raw;
+    } catch { return raw; }
+}
+
 /** The summarizer's view of one observation frame, or null for any other frame. Logs reads it without the journal's
- *  sequence numbers (`seq: false`; "since seq N"): the event's record keeps them. */
+ *  sequence numbers (`seq: false`; "since seq N"): the event's record keeps them. Its Logs line (`logBody`) says a
+ *  problem's message and how many technical events in owner words; its whole text (`logFull`) keeps each problem as
+ *  written and the kinds' count line. */
 export function delegatedActivityView(evt, { seq = true } = {}) {
     const activity = delegatedActivityOf(evt);
     const type = evt?.type || evt?.event || '';
     if (!activity || !(evt.is_progress || type === 'send_message')) return null;
     const view = project(activity, [], [], []);
     const messages = view.parts.filter(({ part }) => part.kind === 'message').map(({ text }) => text);
+    const problems = view.parts.filter(({ part }) => part.kind === 'problem').map(({ text }) => text);
     const counts = countsLine(view.technical, seq);
     const gaps = view.gaps.map((gap) => gapLine(gap, activity));
+    const technical = Number(view.technical?.count || 0);
+    const technicalWords = technical === 1 ? tr('logs.delegated.one_technical', '1 technical event')
+        : technical ? fmt('{count} technical events', { count: technical, n: technical }) : '';
     const run = String(activity.run_id);
     return {
         phase: 'working',
         headline: delegatedHeadline(view),
-        body: messages[0] || view.parts.find(({ part }) => part.kind === 'problem')?.text || counts || gaps[0] || '',
+        body: messages[0] || problems[0] || counts || gaps[0] || '',
         fullBody: [...messages, counts, ...gaps].filter(Boolean).join('\n\n'),
+        logBody: messages[0] || problemMessage(problems[0]) || technicalWords || gaps[0] || '',
+        logFull: [...messages, ...problems, counts, ...gaps].filter(Boolean).join('\n\n'),
         activityPreview: '',
         visible: true,
         promote: false,

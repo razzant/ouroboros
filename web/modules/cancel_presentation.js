@@ -1,4 +1,4 @@
-import { plainCauseText } from './utils.js';
+import { machineWords, plainCauseText } from './utils.js';
 import { fmt, tr } from './i18n.js';
 
 // Twin of supervisor.cancel_publication.cancel_cause_clauses. IDs stay in
@@ -89,4 +89,44 @@ export function ownerStopEnding(record = {}) {
     if (reason !== 'owner_requested_finalization') return ['', ''];
     const unanswered = command === 'wrap_up' && String(record.outcome_axes?.execution?.status || '') === 'failed';
     return [command, command === 'stop_now' || unanswered ? 'stop' : 'summary'];
+}
+
+// What became of a stop, one record of the cancel ledger at a time (ouroboros/cancel_intents.py `event`, its row in the
+// supervisor log): each in its own words, never one label for all; a refusal says what was refused. [phase, English];
+// a record this client does not know keeps its own name. The control words stay English operands, as above.
+const STOP_RECORDS = {
+    requested: ['info', 'Stop requested'],
+    already_settled: ['info', 'Stop requested after the task had ended'],
+    claimed: ['info', 'Stop picked up'],
+    claim_refused: ['warn', 'Stop not picked up: refused'],
+    claim_released: ['warn', 'Stop handed back'],
+    claim_release_refused: ['warn', 'Stop not handed back: refused'],
+    cascade_settle_deferred: ['info', 'Stop waiting to confirm everything it covers has stopped'],
+    settled: ['ok', 'Stop completed'],
+    settle_refused: ['warn', 'Stop not completed: refused'],
+    finalize_control_drained: ['info', 'The task got the request to wrap up'],
+    scope_narrow_refused: ['warn', 'Narrower stop refused: its subagents stop too'],
+    retry_lineage_refused: ['warn', 'Stop refused: which attempt to stop could not be read'],
+    projection_corrupt_refused: ['warn', 'Stop refused: the stop records could not be read'],
+};
+
+/** A stop record's row in Logs, `{ phase, headline, meta, subject }`: `subject` is the task it is about (a subtree
+ *  snapshot's is its root, `root_task_id`, read for this row alone). Its ids stay in its record. */
+export function stopRecordView(evt = {}) {
+    if ((evt.type || evt.event) === 'task_cancel_subtree_snapshot') {
+        const n = Number.isSafeInteger(evt.descendant_count) ? evt.descendant_count
+            : Array.isArray(evt.descendant_task_ids) ? evt.descendant_task_ids.length : 0;
+        return { phase: 'info', subject: String(evt.root_task_id || ''),
+            headline: n === 0 ? tr('logs.stop.snapshot', 'Stop recorded for a task')
+                : n === 1 ? tr('logs.stop.snapshot_one', 'Stop recorded for a task and its subagent')
+                    : fmt('Stop recorded for a task and its {count} subagents', { count: n, n }),
+            meta: [evt.resweep ? tr('logs.stop.snapshot_again', 'some were already stopping') : ''] };
+    }
+    const event = String(evt.event || '');
+    const known = Object.hasOwn(STOP_RECORDS, event) ? STOP_RECORDS[event] : null;
+    const headline = event === 'stop_policy_hardened' ? fmt('{wrap} turned into {stop}', { wrap: 'Wrap up', stop: 'Stop now' })
+        : event === 'scope_recorded' ? (evt.scope === 'cascade' ? tr('logs.stop.scope_cascade', 'Stop covers its subagents too')
+            : tr('logs.stop.scope_single', 'Stop covers this task alone'))
+            : known ? tr(`logs.stop.${event}`, known[1]) : fmt('Stop record: {event}', { event: machineWords(event || 'unknown') });
+    return { phase: known?.[0] || 'info', subject: String(evt.task_id || ''), headline, meta: [] };
 }

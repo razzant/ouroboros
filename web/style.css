@@ -6471,6 +6471,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
     overflow-wrap: anywhere;
 }
 :is(.log-task, .log-count, .log-ts) { color: var(--text-meta); font-weight: 400; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.log-task { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }  /* a task's name: one line, its end cut */
 .log-ts { grid-area: 1 / 3; }
 
 /* The words' line reads: body size, regular weight, primary ink, three lines at most while closed, a failure's chip first. */
