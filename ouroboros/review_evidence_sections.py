@@ -231,8 +231,8 @@ def marks_in_force(ctx: Any, task_id: str) -> Tuple[str, List[Dict[str, Any]]]:
     author's kind), the day it was marked (``date``), its ``target`` as the marks block names it (a chat row's address
     carries the row's own time, never the day the mark was placed; an incomplete one reads ``?``) and whether the work
     under review set it itself (``own``). The host's late reviews of the room are no readings: each is the room view's
-    own entry (``late_review``: its source and sha), kept apart as advice. Raises what the store raised: the caller
-    names it."""
+    own entry (``late_review``: its source and sha) with its full source's ``path`` in the runtime data, kept apart as
+    advice. Raises what the store raised: the caller names it."""
     from ouroboros.chronicle_store import ChronicleStore, draft_signer, is_late_review_mark
     from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
     from ouroboros.memory_view_marks import late_review_entry, mark_entry
@@ -243,8 +243,9 @@ def marks_in_force(ctx: Any, task_id: str) -> Tuple[str, List[Dict[str, Any]]]:
                or WEB_UI_CHAT_ID)
     readings = []
     for mark in store.active_marks(room) if store.log_path.exists() else []:
-        if is_late_review_mark(mark):
-            readings.append(late_review_entry(mark, str))
+        if is_late_review_mark(mark):  # its full source by the path a reading seat opens, not a reader it cannot call
+            target = mark.get("target_ref") if isinstance(mark.get("target_ref"), dict) else {}
+            readings.append({**late_review_entry(mark, str), "path": str(target.get("path") or "not recorded")})
             continue
         author = mark.get("author") if isinstance(mark.get("author"), dict) else {}
         readings.append({"id": mark.get("id"), "scope": mark.get("scope") or "room", "text": mark.get("text") or "",
@@ -255,13 +256,14 @@ def marks_in_force(ctx: Any, task_id: str) -> Tuple[str, List[Dict[str, Any]]]:
 
 
 # How a result ask names the marks in force (``marks_in_force``): the readings, then the room's late reviews as advice.
-# A late review names its full source by digest only: a reviewer cannot call the reader the room view prints.
+# A late review names its full source by its path in the runtime data, which a reviewing seat with file tools opens;
+# the room view's memory_read reader is a call no reviewing seat can make.
 _READINGS = {"head": "Readings: the marks in force at this ask ({room} and the global ones), each with its author, the "
                      "day it was marked and its target.",
              "reading": "- [mark {id} by {who}, marked {date}; {scope}{own}; target {target}] {text}",
              "own": "; set by the work under review",
              "late_head": "Late review feedback (host) of {room}: {intro}",
-             "late": "- [mark {id} by host, kept since {date}; full source sha256 {sha} kept by the host] {text}",
+             "late": "- [mark {id} by host, kept since {date}; full source {path} in the runtime data, sha256 {sha}] {text}",
              "unreadable": "Readings: the marks in force could not be read here ({error})."}
 
 
@@ -272,7 +274,8 @@ def _late_head(room: str) -> str:
 
 
 def _indented(text: Any) -> str:
-    """A mark's further lines under its own, whatever line break the text carries: never a heading of the ask."""
+    """An entry's further lines (its target's or its text's) under its first, whatever line break they carry: never
+    a heading of the ask."""
     return "\n  ".join(str(text or "").splitlines())
 
 
@@ -287,12 +290,11 @@ def readings_lines(ctx: Any, task_id: str) -> List[str]:
         return [_READINGS["unreadable"].format(error=f"{type(exc).__name__}: {exc}")]
     readings = [item for item in marks if "late_review" not in item]
     late = [item for item in marks if "late_review" in item]
-    lines = [_READINGS["head"].format(room=room), *(_READINGS["reading"].format(
-        **{**item, "text": _indented(item["text"]), "own": _READINGS["own"] if item["own"] else ""}) for item in readings)
-             ] if readings else []
-    return lines + ([_late_head(room), *(_READINGS["late"].format(id=item["id"], date=item["date"], text=_indented(item["text"]),
-                                                                  sha=item["late_review"]["sha256"][:12])
-                                         for item in late)] if late else [])
+    lines = [_READINGS["head"].format(room=room), *(_indented(_READINGS["reading"].format(
+        **{**item, "own": _READINGS["own"] if item["own"] else ""})) for item in readings)] if readings else []
+    return lines + ([_late_head(room), *(_indented(_READINGS["late"].format(
+        id=item["id"], date=item["date"], path=item["path"], text=item["text"], sha=item["late_review"]["sha256"][:12]))
+        for item in late)] if late else [])
 
 
 def readings_words_material() -> List[str]:
@@ -304,7 +306,8 @@ def readings_words_material() -> List[str]:
     return [*(_READINGS["head"].format(room=room) for room in rooms),
             *(_READINGS["reading"].format(**item, scope=scope, own=own)
               for scope in ("room", "global") for own in ("", _READINGS["own"])),
-            *(_late_head(room) for room in rooms), _READINGS["late"].format(id="⟨id⟩", date="⟨date⟩", sha="⟨sha⟩", text="⟨text⟩"),
+            *(_late_head(room) for room in rooms),
+            _READINGS["late"].format(id="⟨id⟩", date="⟨date⟩", path="⟨path⟩", sha="⟨sha⟩", text="⟨text⟩"),
             _READINGS["unreadable"].format(error="⟨error⟩")]
 
 

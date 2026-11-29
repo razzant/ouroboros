@@ -394,6 +394,9 @@ def test_the_result_review_reads_the_marks_in_force_with_author_and_date_and_nam
                              "ts": "2026-11-11T08:00:00+00:00"}])
     incomplete = store.mark({"kind": "chat_row", "row_sha256": "cd" * 32}, "A row whose address lacks its chat", other,
                             room_id="1", scope="global")
+    undigested = store.mark({"kind": "chat_row", "chat_id": 1, "ts": "2026-08-14T09:31:00+00:00"},
+                            "A row whose address lacks its digest", other, room_id="1", scope="global")
+    assert undigested.ok
     ref = store_actor_source_bytes(harness.drive, "done-1", category="context_checkpoints", source_id="late-done-1",
                                    data=b'{"review": "the second seat"}', extension="json")
     late = publish_late_review(harness.drive, {
@@ -412,17 +415,18 @@ def test_the_result_review_reads_the_marks_in_force_with_author_and_date_and_nam
             f"row:1@2026-08-14T09:30:00+00:00#{'ab' * 6}] His August rule\n  ## pinned later") in readings  # said in August
     assert (f"- [mark {incomplete.record['id']} by child, task t9, marked {str(incomplete.record['ts'])[:10]}; global; "
             "target ?] A row whose address lacks its chat") in readings  # an incomplete target hides no other reading
+    assert "; target ?] A row whose address lacks its digest" in readings
     advice = asked[asked.index("Late review feedback (host)"):]
     assert "Late review feedback (host) of Main: Reviewer feedback that settled after its work ended" in advice
     assert "It is advice, not a decision or a veto" in advice and late.mark_id not in readings
-    assert (f"- [mark {late.mark_id} by host, kept since " in advice
-            and f"; full source sha256 {ref['sha256'][:12]} kept by the host] Late " in advice)  # kept, never dropped
+    assert (f"- [mark {late.mark_id} by host, kept since " in advice  # kept, never dropped: where a seat opens its source
+            and f"; full source {ref['path']} in the runtime data, sha256 {ref['sha256'][:12]}] Late " in advice)
     assert "\n  - model/x: rejected it" in advice  # indented under its own line: never a heading of the ask
     assert "memory_read(" not in advice  # a reviewer is named no reader it cannot call
     assert "Another room's reading" not in asked and asked.index("## My human's words") < asked.index("Readings:")
     assert store.release_mark(mine.record["id"], own, "done").ok
     assert "Hold the deck" not in _ask(ctx) and "For everyone" in _ask(ctx)
-    for gone in (theirs, august, incomplete):
+    for gone in (theirs, august, incomplete, undigested):
         assert store.release_mark(gone.record["id"], other, "done").ok
     alone = _ask(ctx)  # only the late review is in force: its advice stands without a readings line
     assert "Readings:" not in alone and f"- [mark {late.mark_id} by host, kept since " in alone
@@ -436,7 +440,9 @@ def test_the_result_review_reads_the_marks_in_force_with_author_and_date_and_nam
     file_ref = store_actor_source_bytes(harness.drive, "task-4", category="context_checkpoints", source_id="notes-4",
                                         data=b'{"notes": "kept"}', extension="json")
     on_file = store.mark(file_ref, "A reading on a retained file", other, room_id=project_room)
-    assert record.ok and on_file.ok
+    on_section = store.mark({**file_ref, "location": "section one\nsection two"}, "A reading on two sections", other,
+                            room_id=project_room)
+    assert record.ok and on_file.ok and on_section.ok
     ref2 = store_actor_source_bytes(harness.drive, "done-2", category="context_checkpoints", source_id="late-done-2",
                                     data=b'{"review": "a later seat"}', extension="json")
     late2 = publish_late_review(harness.drive, {
@@ -450,6 +456,7 @@ def test_the_result_review_reads_the_marks_in_force_with_author_and_date_and_nam
     assert late2.mark_id in projected and late.mark_id not in projected  # its own room's late review, not Main's
     assert f"; target node {note['node_id']}] A reading on a record" in projected
     assert f"; target source {file_ref['path']}] A reading on a retained file" in projected
+    assert "at section one\n  section two] A reading on two sections" in projected  # a target's own line break, indented
 
     def unreadable(self, *_args, **_kwargs):
         raise OSError("disk")
