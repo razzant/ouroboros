@@ -193,7 +193,7 @@ def _memory_shaped_start(tmp_path, monkeypatch, host_world, size, density=None):
 
 def test_a_measured_refusal_keeps_its_slack(tmp_path, monkeypatch, host_world):
     """The owner's rule (L33): after a refusal at a measured density the floor is asked for the excess plus the slack
-    (one eighth of the window, 14,750), both at that density; the assumed-density step-down above does not move it."""
+    (one eighth of the window, 14,750), both at that density."""
     evidence, asked = _memory_shaped_start(tmp_path, monkeypatch, host_world, 95_000, density=1.17)
     saving, slack, ratio = asked[0]
     print('L33_ASKED', asked, evidence.get('recovery'), flush=True)
