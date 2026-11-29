@@ -1491,7 +1491,8 @@ def test_a_seat_reads_other_checkouts_rounds_whole_when_its_own_window_holds_the
     from ouroboros.tools.review_subject import ReviewSubjectSpec, freeze_subject
     from tests.test_review_ledger import BOTH, _answer, _facts, _raw
 
-    letter = "THE OTHER CHECKOUT'S WHOLE LETTER " + "evidence " * 20_000
+    # A delegated seat's letter takes the whole reading past its inline ceiling (400,000 characters): Carbon RA4D-F3.
+    letter = "THE OTHER CHECKOUT'S WHOLE LETTER " + "evidence " * (60_000 if route == "agent_session" else 20_000)
     if window == "none" and not retrieves:
         pytest.skip("a packet seat is always sized with a number (the ladder's own sizing window)")
     tokens = {"fits": 1_000_000, "unfit": 90_000, "sizing": 1_000_000, "none": 0}[window]
@@ -1521,6 +1522,8 @@ def test_a_seat_reads_other_checkouts_rounds_whole_when_its_own_window_holds_the
         text = (drive / "task_results" / "artifacts" / "public-task" / manifest["brief_source"]["path"]).read_text(
             encoding="utf-8")
     assert "THERE FINDING" in text, len(text)  # the decision, verbatim in the index, in every reading
+    if route == "agent_session":  # the diff paged only where the history this seat receives takes it past the ceiling
+        assert manifest["diff_delivery"] == ("paged" if window in ("fits", "sizing") else "inline"), window
     if window in ("fits", "sizing"):
         assert "THE OTHER CHECKOUT'S WHOLE LETTER" in text and "another checkout's round" not in text
     else:

@@ -733,18 +733,28 @@ def build_retrieving_brief(
         return "\n\n".join(p for p in (part1, part2, answer_format) if p.strip()), part1, part2
 
     delivery: Dict[str, Any] = {"diff_chars": len(body)}
+    from ouroboros.review_native_episode import native_landing_at
+
+    ceiling = SESSION_INLINE_DIFF_CEILING_CHARS if brief.delegated else native_landing_at(bound)
+    first_send = lambda slot: _first_send_chars(  # noqa: E731 -- the seat's first send with this diff slot
+        repo_dir, brief, _assemble(slot)[0], required_ref if required_rows is not None else None)
+    diff_slot = _retrieval_slot(brief, unavailable) if unavailable else _diff_slot(brief, header, body, "")
+    if choice["choice"]:
+        # The history first, on the delivery the whole reading would get: its diff paged where that send pages it,
+        # so a diff the store must carry never costs the seat the whole reading (Astra RA3); then the diff's own
+        # delivery against the history the seat receives (Carbon RA4D-F3).
+        pageable = not unavailable and bool(str(brief.source_root or "").strip() and str(brief.task_id or "").strip())
+        fit_slot = _diff_slot(brief, header, body, _paged_diff_pointer(brief, body, {
+            "path": DIFF_SOURCE_ID, "session_relative_path": DIFF_SOURCE_ID, "sha256": "0" * 64})) if pageable and \
+            first_send(diff_slot) >= ceiling else diff_slot
+        if reason := _history_unfit(brief, _assemble(fit_slot)[0]):
+            history_section = shortened(choice, reason)
     if unavailable:
-        diff_slot = _retrieval_slot(brief, unavailable)
         delivery.update(diff_delivery="retrieved_by_reviewer", diff_reason=unavailable)
     else:
-        diff_slot = _diff_slot(brief, header, body, "")
-        measured = _first_send_chars(repo_dir, brief, _assemble(diff_slot)[0],
-                                     required_ref if required_rows is not None else None)
+        measured = first_send(diff_slot)
         # Choose inline versus paged delivery using the initial layout hint;
         # a delegated session keeps its own conservative inline ceiling.
-        from ouroboros.review_native_episode import native_landing_at
-
-        ceiling = SESSION_INLINE_DIFF_CEILING_CHARS if brief.delegated else native_landing_at(bound)
         delivery.update(diff_delivery="inline", first_send_chars=measured, first_send_ceiling=ceiling)
         if measured >= ceiling:
             source = _store_review_source(repo_dir, brief, body.encode("utf-8"), DIFF_SOURCE_ID)
@@ -763,15 +773,8 @@ def build_retrieving_brief(
                 delivery.update(diff_paging="unavailable",
                                 diff_paging_reason=str(source.get("error") or "no_source_root"))
     task_text, part1, part2 = _assemble(diff_slot)
-    # Whole unless the delivery as decided (the diff paged where it must be) exceeds this seat's usable input.
-    if choice["choice"] and (reason := _history_unfit(brief, task_text)):
-        history_section = shortened(choice, reason)
-        task_text, part1, part2 = _assemble(diff_slot)
     delivery["history"] = "shortened" if choice["choice"] and history_section != choice["whole"] else "whole"
     measured = _first_send_chars(repo_dir, brief, task_text, required_ref if required_rows is not None else None)
-    from ouroboros.review_native_episode import native_landing_at
-
-    ceiling = SESSION_INLINE_DIFF_CEILING_CHARS if brief.delegated else native_landing_at(bound)
     if measured >= ceiling:
         # History, manifests and task evidence can exceed the layout even after
         # the diff was paged. Keep the complete assembled brief as another source.
