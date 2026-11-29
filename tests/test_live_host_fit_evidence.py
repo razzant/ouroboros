@@ -84,7 +84,7 @@ def test_fresh_default_max_connects_with_real_gemini_envelope_and_allowance(tmp_
     from ouroboros.tools.registry import ToolRegistry
     from ouroboros.tools.tool_context import ToolContext
     from skills.gemini_live.plugin import CATALOG, ROUTE, GeminiSession
-    from skills.live_conversation.driver import CALL_INSTRUCTIONS, call_tools, session_options
+    from skills.live_conversation.call_setup import CALL_INSTRUCTIONS, call_tools, session_options
     from tests.test_budget_fence_liveness import _publish
 
     def no_network(*args, **kwargs):

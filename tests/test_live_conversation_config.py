@@ -158,7 +158,7 @@ def test_call_setup_help_describes_the_owner_flow(config_api):
     ('high', 'gemini_extended'),
 ])
 def test_unset_thinking_uses_the_routes_default_level_without_changing_saved_choices(engine, saved):
-    from skills.live_conversation.driver import session_options
+    from skills.live_conversation.call_setup import session_options
     from skills.openai_realtime.plugin import CATALOG as OPENAI
     from skills.gemini_live.plugin import CATALOG as GEMINI
     model = OPENAI.models[0] if engine == 'openai' else next(model for model in GEMINI.models if model.thinking_levels)
