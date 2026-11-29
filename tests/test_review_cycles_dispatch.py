@@ -321,9 +321,13 @@ def test_one_side_dispatched_attempt_counts_as_paid(tmp_path, monkeypatch):
 
     git_mod, ctx, _progress = _stage_cycle_harness(tmp_path, monkeypatch, fingerprint="fp-b")
     monkeypatch.setattr(git_mod, "_run_parallel_review", _overflow_wave(dispatch=True))
+    monkeypatch.setenv(KEY, "2")
     outcome = git_mod._run_reviewed_stage_cycle(ctx, "msg", 0.0)
     assert outcome["status"] == "reviewed"
     assert count_paid_review_cycles(ctx, root_task_id="root-1") == 1
+    # The handback the author reads carries the work's allowance from its first paid wave on (owner 2A).
+    allowance = json.loads(outcome["message"].rsplit("\n", 1)[1])["code_review_allowance"]
+    assert (allowance["scope"], allowance["paid"], allowance["remaining"], allowance["checkout_paid"]) == ("work", 1, 1, 1)
     assert ctx._review_paid_stamp is None  # the seam never leaks past the wave
     from ouroboros.review_state import load_state, make_repo_key
 
@@ -357,13 +361,15 @@ def test_the_ceiling_replay_drives_the_stage_cycle_to_a_disclosed_outcome(tmp_pa
     outcome = git_mod._run_reviewed_stage_cycle(ctx, "msg", 0.0)
     assert outcome["status"] == "reviewed"
     assert outcome["review_reference"]["pre_review_fingerprint"] in {"fp-r", "fp-m"}
+    allowance = json.loads(outcome["message"].rsplit("\n", 1)[1])["code_review_allowance"]
+    assert (allowance["paid"], allowance["cap"], allowance["remaining"]) == (1, 1, 0), allowance
     notes = [n for n in progress if "Max Review Cycles" in n]
     assert notes and expected_note_part in notes[0]
-    # The loud disclosure reached the advisory channel AND the commit result.
+    # The loud disclosure reached the advisory channel AND the commit result, naming the work-wide allowance.
     assert any(expected_reason in w for w in ctx._review_advisory)
     result = git_mod._format_commit_result(ctx, "msg", "", "")
     assert "No new review wave was bought" in result
-    assert expected_reason in result
+    assert expected_reason in result and "code review by this work (root root-1)" in result
     events = [json.loads(line) for line in
               (ctx.drive_root / "logs" / "events.jsonl").read_text(encoding="utf-8").splitlines()]
     replays = [e for e in events if e["type"] == "commit_review_free_replay"]

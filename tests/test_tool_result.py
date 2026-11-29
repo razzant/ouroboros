@@ -945,6 +945,7 @@ def test_loop_usage_accounting_error_still_escapes_without_text_conversion(tmp_p
 
 def test_loop_outer_timeout_is_native_and_dispatches_once(tmp_path, monkeypatch) -> None:
     import ouroboros.loop_tool_execution as execution
+    from ouroboros.late_tool_results import late_hint
 
     started = threading.Event()
     release = threading.Event()
@@ -991,14 +992,12 @@ def test_loop_outer_timeout_is_native_and_dispatches_once(tmp_path, monkeypatch)
     assert started.is_set()
     assert worker_done.wait(timeout=2)
     assert appended == ["tool_call_started", "tool_call_timeout", "tool_call"]
-    expected = (
-        "⚠️ TOOL_TIMEOUT (read_file): exceeded 1s limit. "
-        "The tool is still running in background but control is returned to you. "
-        "Try a different approach or inform the user about the issue."
-    )
+    expected = execution.tool_timeout_text("read_file", 1)
     assert calls == [("read_file", args)]
-    text = row["result"]  # the same text, then where the abandoned worker stood (BIBLE P1)
+    text = row["result"]  # the same sentence, then where the abandoned worker stood (BIBLE P1)
     assert text.startswith(expected + " Its worker was at ") and "test_tool_result.py:execute_result <- " in text, text
+    # This double saved no wait-end record, so no later turn could pair a result: no later address is named.
+    assert (hint := late_hint(None, row)) and hint not in text, text
     assert row["is_error"] is True
     assert row["tool_result"] == ToolResult(
         status="timeout",
