@@ -254,12 +254,14 @@ def _whole_checkout(identity: tuple[str, str]) -> bool:
     return identity[0] == "commit" and identity[1] != "accounts" and not identity[1].startswith("record:")
 
 
-def _comparable(item: Any) -> Any:
-    """An item as rows compare it: the checkout it names inside (its ``subject`` or ``source``) left out, since a
-    whole-checkout row's identity already states its checkout and the task's dispute names it on each item."""
-    if not isinstance(item, Mapping):
+def _comparable(item: Any, checkout: Any = None) -> Any:
+    """An item as rows compare it: a whole-checkout row's item names inside (its ``subject`` or ``source``) the
+    checkout its row's identity states, as the task's dispute names it on each item, so an equal item of another
+    checkout is another fact (Astra RA3: two attempt-1 gates of two checkouts)."""
+    if not isinstance(item, Mapping) or not checkout:
         return item
-    return {key: _without(value, "checkout") if key in ("subject", "source") else value for key, value in item.items()}
+    return {key: {**value, "checkout": value.get("checkout", checkout)} if key in ("subject", "source")
+            and isinstance(value, Mapping) else value for key, value in item.items()}
 
 
 # The accounts' own state: the latest reading states it whole, as a newer accounts copy supersedes an older one, so a
@@ -269,7 +271,7 @@ def _comparable(item: Any) -> Any:
 _ACCOUNT_STATE = frozenset({"gaps", "open_obligations", "unapplied_review_groups", "unapplied_attachment_transfers"})
 
 
-def row_facts(view: Mapping[str, Any]) -> dict:
+def row_facts(view: Mapping[str, Any], checkout: Any = None) -> dict:
     """What a change-family row shows (a producer's view, ``_resident_view``), by kind of fact: its bound decisions
     (``decision_ref`` -> its words and standing), the decisions with no binding, the review records it names (its
     ``review_record`` or a ledger reader in its address table, with the reader's account of the record but its
@@ -279,6 +281,7 @@ def row_facts(view: Mapping[str, Any]) -> dict:
     revision that answered it (``revisions``), which only a later revision's answer in that place takes over. A gap a
     row states for an author group of the plan's decisions (``_foreign_group``) is the plan's fact."""
     facts: dict = {"decisions": {}, "places": {}, "revisions": {}, "unbound": set(), "records": set(), "lines": {},
+                   "record_revisions": {},
                    "groups": {}, "group_members": {}, "members": set(), "grouped": set(view.get("grouped_in") or []),
                    "keys": set(), "other": {}, "unavailable": view.get("status") == "source_unavailable"}
     for row in view.get("decision_rows") or []:
@@ -294,7 +297,7 @@ def row_facts(view: Mapping[str, Any]) -> dict:
                 facts["places"][row["decision_ref"]] = (row.get("review_record_id"), row.get("seat_id"), row.get("part"))
                 facts["revisions"][row["decision_ref"]] = row.get("revision")
         else:
-            facts["unbound"].add(_sha(_comparable(_without(row, "source", "revision"))))
+            facts["unbound"].add(_sha(_comparable(_without(row, "source", "revision"), checkout)))
     for entry in (view.get("addresses") or {}).values():
         read = entry.get("read") if isinstance(entry, Mapping) else None
         arguments = read.get("arguments") if isinstance(read, Mapping) else None
@@ -302,8 +305,11 @@ def row_facts(view: Mapping[str, Any]) -> dict:
             for rid in arguments.get("ids") or []:
                 facts["records"].add(str(rid))
                 facts["lines"][str(rid)] = _record_line(entry.get("what"), str(rid))
+                number = str(entry.get("what") or "").partition(", revision ")[2].partition(",")[0]
+                facts["record_revisions"][str(rid)] = int(number) if number.isdigit() else None
     if isinstance(view.get("review_record"), Mapping):
         facts["records"].add(str(view["review_record"].get("review_record_id")))
+        facts["record_revisions"][str(view["review_record"].get("review_record_id"))] = view["review_record"].get("revision")
     for key, value in view.items():
         if key in ("decision_rows", "addresses", "review_record", "grouped_in", "status"):
             continue  # a display key left after ``_resident_view`` is the producer's own field: a fact like others
@@ -311,7 +317,7 @@ def row_facts(view: Mapping[str, Any]) -> dict:
         items = value if isinstance(value, list) else [value]
         if key == "unapplied_review_groups":
             items = [gap for gap in items if not (isinstance(gap, Mapping) and _foreign_group(gap.get("selection"), "commit"))]
-        facts["other"][key] = {_sha(_comparable(_without(item, "source") if key == "attachments" else item))
+        facts["other"][key] = {_sha(_comparable(_without(item, "source") if key == "attachments" else item, checkout))
                                for item in items}
     return facts
 
@@ -335,7 +341,8 @@ def _row_facts(row: Mapping[str, Any]) -> dict | None:
     key = row[REVIEW_CONTEXT_INDEX_KEY]["visible_sha256"]
     if key not in _FACTS:
         try:
-            facts = row_facts(_resident_view(row))
+            identity = _review_index_identity(dict(row))
+            facts = row_facts(_resident_view(row), identity[1] if identity and _whole_checkout(identity) else None)
         except (ValueError, KeyError, TypeError, AttributeError):
             return None
         while len(_FACTS) >= _FACTS_HELD:
@@ -346,11 +353,15 @@ def _row_facts(row: Mapping[str, Any]) -> dict | None:
 
 def _union(rows: Sequence[dict]) -> dict:
     union: dict = {"decisions": {}, "places": {}, "unbound": set(), "records": set(), "lines": {}, "groups": {},
+                   "record_revisions": {},
                    "members": set(), "grouped": set(), "keys": set(), "other": {},
                    "unavailable": any(row["unavailable"] for row in rows)}
     for row in rows:
         for key in ("decisions", "groups", "lines"):
             union[key].update(row[key])
+        for rid, revision in row["record_revisions"].items():  # each record's latest shown revision
+            held = union["record_revisions"].get(rid, -1)
+            union["record_revisions"][rid] = max(revision, held) if type(revision) is int and type(held) is int else None
         for ref, place in row["places"].items():  # each place's latest answered revision
             revision, held = row["revisions"].get(ref), union["places"].get(place, -1)
             union["places"][place] = max(revision, held) if type(revision) is int and type(held) is int else None
@@ -378,6 +389,8 @@ def represented(old: dict, later: Sequence[dict]) -> bool:
 
     return (all(ref in held or placed(ref) for ref in old["decisions"])
             and old["unbound"] <= union["unbound"] and old["records"] <= union["records"]
+            and all(type(r) is not int or type(union["record_revisions"].get(rid)) is int  # the same record at its
+                    and union["record_revisions"][rid] >= r for rid, r in old["record_revisions"].items())  # revision
             and all(ref in union["groups"] or bool(members) and members <= held
                     for ref, members in old["group_members"].items())
             and old["keys"] - _ACCOUNT_STATE <= union["keys"]

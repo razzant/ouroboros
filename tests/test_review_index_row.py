@@ -1192,6 +1192,14 @@ def test_a_whole_checkout_row_leaves_only_when_the_parts_after_it_represent_ever
             if row["review_record_id"] == "rec-3" and row.get("seat_id") == "seat0":
                 row["revision"] = revision
     blank = {**deepcopy(base), "producer_checks": []}
+    settled_late = deepcopy(base)  # a zero-decision record the old row shows settled FAIL at revision 12
+    settled_late["rounds"].append({"review_record_id": "rec-4", "revision": 12, "surface": "change", "state": "settled",
+                                   "subject": {"root": "/repo"}, "verdict": {"aggregate": "FAIL"}, "reviewers": []})
+    pending_early = deepcopy(base)  # ... and the part after it from revision 2, still pending (Astra RA3)
+    pending_early["rounds"].append({"review_record_id": "rec-4", "revision": 2, "surface": "change", "state": "pending",
+                                    "subject": {"root": "/repo"}, "verdict": {"aggregate": "NOT_PERFORMED"}, "reviewers": []})
+    elsewhere = deepcopy(legacy)  # an equal attempt-1 gate of another checkout after it
+    elsewhere["rounds"][-1]["subject"]["checkout"] = "/other"
     cases = {  # name: (the old row's history, the history of the parts after it, parts left out, retired?)
         "complete": (base, base, (), True),
         "twelve decisions, three empty records": (base, empty, (), False),
@@ -1214,6 +1222,9 @@ def test_a_whole_checkout_row_leaves_only_when_the_parts_after_it_represent_ever
         "an empty producer field, not after it": (blank, base, (), False),
         "an empty producer field, after it": (blank, blank, (), True),
         "no accounts after it": (base, base, [("commit", "accounts")], False),
+        "a zero-decision record settled later than its part after it": (settled_late, pending_early, (), False),
+        "a zero-decision record, the same revision after it": (settled_late, settled_late, (), True),
+        "a legacy round of this checkout, an equal one of another checkout after it": (legacy, elsewhere, (), False),
     }
     head = [{"role": "system", "content": "core"}, {"role": "user", "content": "assignment"}]
     ctx = SimpleNamespace(task_id=TASK, drive_root=tmp_path, _pending_review_context={})
