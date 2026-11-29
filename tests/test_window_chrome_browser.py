@@ -380,7 +380,7 @@ def test_a_wide_rtl_room_keeps_one_column_past_the_lights_and_a_narrow_one_its_c
     page.evaluate("async () => { const {showToast} = await import('/static/modules/toast.js'); showToast('A notice', 'info', {ttl: 0}); }")
     page.keyboard.press("ControlOrMeta+f")
     page.wait_for_selector("#page-chat .chat-find:not([hidden])")
-    sheet, notice = box(page, "#page-chat .chat-find"), box(page, "#toast-stack .toast")
+    sheet, notice = box(page, "#page-chat .chat-find"), box(page, "#toast-stack")  # the whole stack takes presses
     assert sheet["x"] + sheet["width"] == pytest.approx(wide["field"][1], abs=1), ("the sheet ends at the column", sheet, wide)
     assert (sheet["x"] >= notice["x"] + notice["width"] or notice["x"] >= sheet["x"] + sheet["width"]
             or sheet["y"] >= notice["y"] + notice["height"] or notice["y"] >= sheet["y"] + sheet["height"]), (sheet, notice)
