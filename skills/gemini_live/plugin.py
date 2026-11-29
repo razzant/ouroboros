@@ -57,10 +57,10 @@ VOICES = tuple(CatalogVoice(name, f"{name} \u2014 {style}") for name, style in (
 COMPRESSION_TRIGGER_TOKENS = 128_000
 COMPRESSION_TARGET_TOKENS = 118_000
 # The declared window sits a reserve under the trigger, never at it (a call admitted at the trigger would start on
-# the eviction line). On a calibrated route a setup is held to 108,000 provider tokens and the host asks for a quiet
-# fresh fit once held input passes that; from an actual 108,000 the configured trigger (COMPRESSION_TRIGGER_TOKENS,
-# where the engine's own eviction starts) is 20,000 of growth away.
-# Before a first receipt the fit works in estimator units, so the first setup's provider size is not known. One
+# the eviction line). On a calibrated route admission compares the setup, in estimated provider tokens, with
+# 108,000, and the host asks for a quiet fresh fit once held input passes that; from an actual 108,000 the configured
+# trigger (COMPRESSION_TRIGGER_TOKENS) is 20,000 of growth away. Before a first receipt the fit works in estimator
+# units, so the first setup's provider size is not known. One
 # five-minute call kept the spoken fact from 105k to 115k; setups at 118.8-120.6k provider tokens kept it in two of
 # three calls, so the reserve is needed.
 FACTS = RouteFacts(conversation_window_tokens=118_000, accepted_input_tokens=129_060, working_reserve_tokens=10_000,

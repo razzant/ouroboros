@@ -73,13 +73,15 @@ provider-token window with a 10,000 reserve (setups to about 108,000), under the
 at 118.8-120.6k kept it in two of three calls, and the extended-thinking numbers
 stand on two sessions (2026-11-27). 129,060 is recorded as accepted input; the
 documented 131,072 provider-token input limit is a separate quantity.
-Before a route's first answered call the host does not know this engine's tokens per
-estimated token (measured 1.17 to 1.19 on the mature recall calls and 1.21 to 1.29 on
-memory-shaped text), so a first start is admitted by the ordinary estimate at 1.0
-against the declared window. A start whose real size passes the engine's input is
-refused by the engine after the setup and ends as the typed `input_refused`; that
-refusal teaches nothing, so every press repeats it until a call of comparable size
-on the route is answered. A start whose real size passes the eviction trigger may
+Before a route's first comparable usable receipt the host does not know this engine's
+tokens per estimated token (about 1.19 for the initial whole mature prompt and about 1.17
+for the text witness that calibrates it on the mature recall calls; 1.21 to 1.29 for
+whole prompts of memory-shaped text), so a first start is admitted by the ordinary
+estimate at 1.0 against the declared window. A post-setup refusal was measured once: one
+generic 1007 near an estimated 142,000 provider tokens, with no usage receipt; it ends as
+the typed `input_refused` and teaches nothing, so the same room can meet the same
+refusal, and only an answered call of comparable size with a usable text witness
+teaches the route. A start whose real size passes the eviction trigger may
 lose turns of its first exchange: a usable first receipt asks for a fresh fit and
 the handoff waits for a quiet boundary, by when early turns may already be gone. If
 the room cannot shed to the window at the learned density, that fit is refused, the
