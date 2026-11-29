@@ -608,6 +608,11 @@ def test_the_envelope_decides_how_a_row_is_read_and_only_the_integer_1_is_the_di
         tagged = {**full, view.REVIEW_CONTEXT_INDEX_KEY: {**full[view.REVIEW_CONTEXT_INDEX_KEY], "display": tag}}
         assert view._review_index_identity(tagged) is None, tag
         assert resident.obsolete_review_index_positions([full, tagged]) == (), tag
+    part = _parts(history)[0]  # a change part under a tag no writer emits is unknown too, never retired (Astra RA2)
+    for tag in (True, 2):
+        tagged = {**part, view.REVIEW_CONTEXT_INDEX_KEY: {**part[view.REVIEW_CONTEXT_INDEX_KEY], "display": tag}}
+        assert view._review_index_identity(tagged) is None, tag
+        assert resident.obsolete_review_index_positions([tagged, part]) == (), tag
 
 
 def test_a_subject_leaves_its_rows_only_when_it_repeats():
@@ -1136,7 +1141,11 @@ def test_a_whole_checkout_row_leaves_only_when_the_parts_after_it_represent_ever
     parts after it show each of its decision bindings (or an author group holding it), each review record it names
     (a record whose decisions it grouped, a pending record with no decision), each legacy round it kept whole (the
     task's naming its checkout aside), each producer field and gap it holds. A gap for the plan's group is the plan's
-    fact. Twelve decisions are not represented by three records' empty parts."""
+    fact. Twelve decisions are not represented by three records' empty parts. The accounts' own state (gaps, open
+    obligations, unapplied author groups) is the latest reading's, as a newer accounts copy supersedes an older one:
+    a gap repaired or a group applied since needs no item after the row (Carbon C2); an author group needs itself or
+    every member held, a seat's answer its own revision or a later one in its place (Astra RA2), and a field the row
+    holds, even empty, its key."""
     from ouroboros.context_renewal import renewal_seed
     from ouroboros.context_source_view import _obsolete_host_rows
 
@@ -1165,6 +1174,21 @@ def test_a_whole_checkout_row_leaves_only_when_the_parts_after_it_represent_ever
         {"selection": {"bound_decisions": [{**m, "content_sha256": "0" * 64} for m in members], "remark": "stale",
                        "reason": "folded"}, "reason": "current_or_unresolved_decision_stays_explicit"}]}
     empty = {**deepcopy(base), "decision_rows": []}
+    more = [e["bound_decision"] for e in view.decision_entries(base) if e["bound_decision"]
+            and e["row"]["review_record_id"] == "rec-2" and e["row"]["history_role"] == "historical"]
+    wider, _groups, _gaps = view.project_decision_groups(base, [{"bound_decisions": members + more, "remark": "rec-1-2",
+        "reason": "closed"}], source_history=base, selected_source=ref("selected-view", {"v": 2}))
+    unheld = view.canonical_decision_projection({**deepcopy(base), "decision_rows": [
+        {k: v for k, v in row.items() if k != "decision_ref"} for row in base["decision_rows"]
+        if not (row["review_record_id"] == "rec-1" and row["history_role"] == "historical")]})
+    repaired = {**deepcopy(base), "status": "source_unavailable", "gaps": [
+        {"code": "REVIEW_HISTORY_SOURCE_UNAVAILABLE", "reason": "earlier missing source", "source": {"record_id": "rec-2"}}]}
+    revised, later_answer = _with_changed_author_decision(base), _with_changed_author_decision(base)
+    for history, revision in ((revised, 3), (later_answer, 12)):
+        for row in history["decision_rows"]:
+            if row["review_record_id"] == "rec-3" and row.get("seat_id") == "seat0":
+                row["revision"] = revision
+    blank = {**deepcopy(base), "producer_checks": []}
     cases = {  # name: (the old row's history, the history of the parts after it, parts left out, retired?)
         "complete": (base, base, (), True),
         "twelve decisions, three empty records": (base, empty, (), False),
@@ -1177,7 +1201,15 @@ def test_a_whole_checkout_row_leaves_only_when_the_parts_after_it_represent_ever
         "extra producer field, not after it": (extra, base, (), False),
         "extra producer field, after it": (extra, extra, (), True),
         "a gap for the plan's group": (plan_gap, base, (), True),
-        "a gap for this family's group, not after it": (own_gap, base, (), False),
+        "a gap for this family's group, resolved since": (own_gap, base, (), True),
+        "a source gap repaired since": (repaired, base, (), True),
+        "an author group the newer selection dissolved, its members after it": (grouped, base, (), True),
+        "an author group widened since, its members in the wider one": (grouped, wider, (), True),
+        "an author group, neither it nor its members after it": (grouped, unheld, (), False),
+        "a seat's answer, its later revision in its place after it": (base, revised, (), True),
+        "a seat's answer of a later revision than the one after it": (later_answer, base, (), False),
+        "an empty producer field, not after it": (blank, base, (), False),
+        "an empty producer field, after it": (blank, blank, (), True),
         "no accounts after it": (base, base, [("commit", "accounts")], False),
     }
     head = [{"role": "system", "content": "core"}, {"role": "user", "content": "assignment"}]
@@ -1194,6 +1226,43 @@ def test_a_whole_checkout_row_leaves_only_when_the_parts_after_it_represent_ever
             monkeypatch.setattr("ouroboros.review_history.review_dispute_history", lambda *a, h=after, **k: deepcopy(h))
             refreshed = view.refresh_compacted_review_context(ctx, deepcopy(transcript), floor=None, selection=None)
             assert old not in refreshed, name
+
+
+def test_an_ordinary_turn_sends_what_the_old_row_contradicts_and_a_fold_never_doubles_it(tmp_path, monkeypatch):
+    """Astra RA2, repair 3 both ways. Beside a whole-checkout row from before parts, the first ordinary update sends
+    the accounts when their own state differs from the row's (a gap repaired, an obligation resolved, a new gap) and
+    a record's part when the record's account changed (its aggregate verdict); nothing that the row shows the same
+    way. A fold hands the rows after its floor over all or nothing: a row a fact of which no part holds stays, and
+    the parts it shows stay unsent beside it (the display is never doubled)."""
+    from ouroboros import review_history
+
+    ctx = SimpleNamespace(task_id=TASK, drive_root=tmp_path, _pending_review_context={})
+    head = [{"role": "system", "content": "core"}, {"role": "user", "content": "assignment"}]
+    base = commit_history()
+    aggregate = deepcopy(base)
+    aggregate["rounds"][-1]["verdict"]["aggregate"] = "NOT_PERFORMED"
+    gap = {"code": "REVIEW_HISTORY_SOURCE_UNAVAILABLE", "reason": "missing source", "source": {"record_id": "rec-2"}}
+    cases = {  # name: (the old row's history, the producer's history now, the parts sent)
+        "nothing changed": (base, base, []),
+        "a gap repaired": ({**base, "status": "source_unavailable", "gaps": [gap]}, base, [("commit", "accounts")]),
+        "an obligation resolved": ({**base, "open_obligations": [*base["open_obligations"], {"obligation_id": "o2"}]},
+                                   base, [("commit", "accounts")]),
+        "a new gap": (base, {**base, "status": "source_unavailable", "gaps": [gap]}, [("commit", "accounts")]),
+        "a record's aggregate verdict": (base, aggregate, [("commit", "record:rec-3")]),
+    }
+    for name, (old_history, now, sent) in cases.items():
+        monkeypatch.setattr(review_history, "review_dispute_history", lambda *a, h=now, **k: deepcopy(h))
+        updates = view.review_context_updates(ctx, families={"commit": ""}, messages=[*head, _old_row(old_history)])
+        assert [view._review_index_identity(r) for r in updates if view.REVIEW_CONTEXT_INDEX_KEY in r] == sent, name
+    opaque = _old_row({**base, "producer_checks": {"checked": False}})  # no part holds this field
+    monkeypatch.setattr(review_history, "review_dispute_history", lambda *a, **k: deepcopy(base))
+    folded = view.refresh_compacted_review_context(ctx, [*head, opaque, {"role": "assistant", "content": "note"}],
+                                                   floor=2, selection=None)
+    assert [view._review_index_identity(r) for r in folded if view.REVIEW_CONTEXT_INDEX_KEY in r] == [("commit", "/repo")]
+    plain = _old_row(base)  # the positive control: a represented row hands over in the same fold
+    folded = view.refresh_compacted_review_context(ctx, [*head, plain, {"role": "assistant", "content": "note"}],
+                                                   floor=2, selection=None)
+    assert plain not in folded and ("commit", "accounts") in [view._review_index_identity(r) for r in folded]
 
 
 def _with_changed_author_decision(history, record="rec-3"):

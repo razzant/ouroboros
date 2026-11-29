@@ -597,7 +597,7 @@ def _index_message(mandatory: dict, family: str, repo: str = "", *, task_id: str
 
 def _resident_records(messages: Sequence[dict]) -> list[str]:
     """The review records the change rows in ``messages`` show: each record's part, and every record a standing
-    whole-checkout row from before parts holds, so an update reads them without a pass over the ledger index."""
+    whole-checkout row from before parts holds, so an update reads them by name even where the index cannot."""
     obsolete, records = set(obsolete_review_index_positions(messages)), {}
     for index, row in enumerate(messages):
         identity = _review_index_identity(row)
@@ -965,7 +965,7 @@ def publish_review_history_view(ctx: Any, capsule: dict, receipt: dict, *, trans
 def queue_review_history_context(ctx: Any, *, family: str, repo_root: Any = None, record_id: str = "") -> None:
     """Typed producer notification, consumed once at the completed tool boundary. The change family is the task's
     one dispute, whatever checkout ``repo_root`` named; ``record_id`` names the producing record, so an ordinary
-    update reads it without a pass over the ledger index."""
+    update reads it by name beside the index."""
     pending = dict(getattr(ctx, "_pending_review_context", {}) or {})
     pending["plan" if family == "plan" else "commit"] = ""
     if family != "plan" and record_id:
@@ -1047,8 +1047,9 @@ def review_context_updates(ctx: Any, *, families: Mapping[str, str] | None = Non
     (the meta ``sha256``) differs from the LAST valid copy of its own identity (``_review_index_identity``, in any
     shape) in ``messages``, or none stands, so a decision that returns to an earlier state is current again; churned
     receipts or addresses, or a display change alone, append nothing. The change family is the task's one dispute
-    read from the attempt rows, the producing records ``families`` names (``record:<id>``) and the records already
-    resident, without a pass over the ledger index. Copies are never rewritten in place here; the superseded ones are
+    read as a cold reading reads it (the attempt rows and the exact-task index, so its gaps are the reading's own and
+    a damaged index stays a stated gap, Astra RA2), with the producing records ``families`` names (``record:<id>``)
+    and the records already resident read by name. Copies are never rewritten in place here; the superseded ones are
     host state (``obsolete_review_index_positions``). While whole-checkout rows from before parts stand, a part none
     of whose copies stands and whose every fact they show the same way (``shown_by``) counts as shown and is not sent;
     new or changed decisions and newly operative accounts are. ``materialize`` (a rewrite that admits those rows,
@@ -1073,7 +1074,7 @@ def review_context_updates(ctx: Any, *, families: Mapping[str, str] | None = Non
     if any(key != "plan" for key in pending):
         named = [value for key, value in pending.items() if key.startswith("record:")]
         history = review_dispute_history(drive_root=root, repo_root=None, task_id=task, attempts_root=ctx.drive_root,
-                                         include_records=[*named, *_resident_records(messages)])
+                                         include_records=[*named, *_resident_records(messages)], discover=True)
         view = _project_for_context(ctx, history, None, selection)
         views.append((view, _change_rows(view["mandatory"], task)))
     older = [facts for i in standing_checkout_rows(messages) if (facts := _row_facts(messages[i])) is not None]
@@ -1087,7 +1088,7 @@ def review_context_updates(ctx: Any, *, families: Mapping[str, str] | None = Non
                 due = earlier[REVIEW_CONTEXT_INDEX_KEY].get("sha256") != row[REVIEW_CONTEXT_INDEX_KEY]["sha256"]
             else:
                 due = not (older and not (materialize and identity == ("commit", "accounts"))
-                           and shown_by(_row_facts(row) or {}, older))
+                           and shown_by(_row_facts(row) or {}, older, accounts=identity == ("commit", "accounts")))
             if due:
                 updates.append(row)
                 sent.add(identity[1].removeprefix("record:") if identity[0] == "commit" else None)
@@ -1379,32 +1380,39 @@ def refresh_compacted_review_context(ctx: Any, candidate: list, *, selection: An
     desired = {_review_index_identity(row): row for row in updates if _review_index_identity(row) is not None}
     positions = {identity: [i for i, row in enumerate(candidate) if _review_index_identity(row) == identity]
                  for identity in desired}
-    standing = standing_checkout_rows(candidate)  # a part no copy of which stands, shown by an old row this fold
-    held = [facts for i in standing if floor is not None and i < floor  # keeps (before its floor), stays unsent
-            if (facts := _row_facts(candidate[i])) is not None]
-    for identity in [identity for identity, indices in positions.items() if not indices and held]:
-        if (identity != ("commit", "accounts") or len(held) == len(standing)) and shown_by(
-                _row_facts(desired[identity]) or {}, held):
-            del desired[identity]
-    replacements, removed = {}, set()
-    for identity, indices in positions.items():
-        if not indices:
-            continue
-        current = desired.pop(identity)
-        # The same decisions in an earlier display (a running work's full copy from before an Update) are current.
-        same = [i for i in indices if _same_index(candidate[i], current)]
-        at = (same[-1] if same else indices[-1]) if floor is None else indices[-1]  # with a floor: the last copy
-        removed.update(i for i in indices if i != at and (floor is None or i >= floor))
-        if floor is None or at >= floor:  # a rewritable position: the current display, whether or not it is the same
-            if candidate[at].get(REVIEW_CONTEXT_INDEX_KEY) != current[REVIEW_CONTEXT_INDEX_KEY]:
-                replacements[at] = current
-        elif at not in same:
-            desired[identity] = current  # appended at the tail; the same decisions before the floor stay as they are
-    result = [replacements.get(i, row) for i, row in enumerate(candidate) if i not in removed] + [
-        *desired.values(), *(row for row in updates if _review_index_identity(row) is None)]
-    covered = {i for i in obsolete_review_index_positions(result)
-               if (floor is None or i >= floor) and _whole_checkout(_review_index_identity(result[i]))}
-    return [row for i, row in enumerate(result) if i not in covered]
+    standing = standing_checkout_rows(candidate)
+
+    def fold(keep: Sequence[int]) -> list:  # ``keep``: whole-checkout rows that stay; a part they show stays unsent
+        wanted, held = dict(desired), [facts for i in keep if (facts := _row_facts(candidate[i])) is not None]
+        for identity in [identity for identity, indices in positions.items() if not indices and held]:
+            if (identity != ("commit", "accounts") or len(held) == len(standing)) and shown_by(
+                    _row_facts(wanted[identity]) or {}, held, accounts=identity == ("commit", "accounts")):
+                del wanted[identity]
+        replacements, removed = {}, set()
+        for identity, indices in positions.items():
+            if not indices:
+                continue
+            current = wanted.pop(identity)
+            # The same decisions in an earlier display (a running work's full copy from before an Update) are current.
+            same = [i for i in indices if _same_index(candidate[i], current)]
+            at = (same[-1] if same else indices[-1]) if floor is None else indices[-1]  # with a floor: the last copy
+            removed.update(i for i in indices if i != at and (floor is None or i >= floor))
+            if floor is None or at >= floor:  # a rewritable position: the current display, whether or not it is the same
+                if candidate[at].get(REVIEW_CONTEXT_INDEX_KEY) != current[REVIEW_CONTEXT_INDEX_KEY]:
+                    replacements[at] = current
+            elif at not in same:
+                wanted[identity] = current  # appended at the tail; the same decisions before the floor stay as they are
+        result = [replacements.get(i, row) for i, row in enumerate(candidate) if i not in removed] + [
+            *wanted.values(), *(row for row in updates if _review_index_identity(row) is None)]
+        covered = {i for i in obsolete_review_index_positions(result)
+                   if (floor is None or i >= floor) and _whole_checkout(_review_index_identity(result[i]))}
+        return [row for i, row in enumerate(result) if i not in covered]
+
+    # The rows before the floor stay; the rest hand over all or nothing (as ``materialize_change_parts``): when one of
+    # them stays unrepresented, every part an old row shows stays unsent, never doubling the display beside it.
+    result = fold([i for i in standing if floor is not None and i < floor])
+    shown = {id(row) for row in result}
+    return fold(standing) if any(id(candidate[i]) in shown for i in standing if floor is None or i >= floor) else result
 
 
 def retain_transfer_only_checkpoint(ctx: Any, messages: list, receipt: dict) -> dict:

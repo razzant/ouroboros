@@ -236,18 +236,15 @@ def _review_index_identity(row: dict) -> tuple[str, str] | None:
             or not isinstance(text, str)
             or meta.get("visible_sha256") != hashlib.sha256(text.encode("utf-8")).hexdigest()):
         return None
+    if "display" in meta and not _compact_envelope(meta):  # an envelope tag no writer emits: unknown, never retired
+        return None
     part = meta.get("contribution")
     if part is not None:
         record = meta.get("record")
         if meta["family"] == "commit" and part == "record" and isinstance(record, str) and record:
             return "commit", "record:" + record
         return ("commit", "accounts") if meta["family"] == "commit" and part == "accounts" else None
-    if _compact_envelope(meta):
-        root = meta.get("checkout")
-    elif "display" not in meta:
-        root = meta.get("repo_root")
-    else:  # an envelope tag no writer emits: an unknown row, never retired
-        return None
+    root = meta.get("checkout") if _compact_envelope(meta) else meta.get("repo_root")
     return (meta["family"], root) if isinstance(root, str) else None
 
 
@@ -264,43 +261,68 @@ def _comparable(item: Any) -> Any:
     return {key: _without(value, "checkout") if key in ("subject", "source") else value for key, value in item.items()}
 
 
+# The accounts' own state: the latest reading states it whole, as a newer accounts copy supersedes an older one, so a
+# whole-checkout row's earlier value of it is no item the parts must hold (a gap repaired, an obligation resolved, an
+# author group applied since), and an ordinary turn sends the accounts whenever their value differs from what the
+# standing rows say (``shown_by``).
+_ACCOUNT_STATE = frozenset({"gaps", "open_obligations", "unapplied_review_groups", "unapplied_attachment_transfers"})
+
+
 def row_facts(view: Mapping[str, Any]) -> dict:
     """What a change-family row shows (a producer's view, ``_resident_view``), by kind of fact: its bound decisions
     (``decision_ref`` -> its words and standing), the decisions with no binding, the review records it names (its
-    ``review_record`` or a ledger reader in its address table), the author groups (``group_ref`` -> the account) with
-    their members and the groups its record is in, every other field's items, and whether a source is unavailable.
-    A seat's answer to one part of one record has a place (``places``: ``decision_ref`` -> record, seat, part) that a
-    later revision of that answer takes. A gap a row states for an author group of the plan's decisions
-    (``_foreign_group``) is the plan's fact."""
-    facts: dict = {"decisions": {}, "places": {}, "unbound": set(), "records": set(), "groups": {}, "members": set(),
-                   "grouped": set(view.get("grouped_in") or []), "other": {},
-                   "unavailable": view.get("status") == "source_unavailable"}
+    ``review_record`` or a ledger reader in its address table, with the reader's account of the record but its
+    revision: ``lines``), the author groups (``group_ref`` -> the account, and its members) and the groups its record
+    is in, the fields it holds (``keys``) with every field's items, and whether a source is unavailable. A seat's
+    answer to one part of one record has a place (``places``: ``decision_ref`` -> record, seat, part) and the record
+    revision that answered it (``revisions``), which only a later revision's answer in that place takes over. A gap a
+    row states for an author group of the plan's decisions (``_foreign_group``) is the plan's fact."""
+    facts: dict = {"decisions": {}, "places": {}, "revisions": {}, "unbound": set(), "records": set(), "lines": {},
+                   "groups": {}, "group_members": {}, "members": set(), "grouped": set(view.get("grouped_in") or []),
+                   "keys": set(), "other": {}, "unavailable": view.get("status") == "source_unavailable"}
     for row in view.get("decision_rows") or []:
         if isinstance(row, Mapping) and row.get("decision_kind") == "actor_history_group":
-            facts["groups"][str(row.get("group_ref"))] = _sha(_without(row, "source", "members"))
-            facts["members"].update(str(m.get("decision_ref")) for m in row.get("members") or [] if isinstance(m, Mapping))
+            ref = str(row.get("group_ref"))
+            facts["groups"][ref] = _sha(_without(row, "source", "members"))
+            facts["group_members"][ref] = {str(m.get("decision_ref")) for m in row.get("members") or []
+                                           if isinstance(m, Mapping)}
+            facts["members"] |= facts["group_members"][ref]
         elif isinstance(row, Mapping) and isinstance(row.get("decision_ref"), str):
             facts["decisions"][row["decision_ref"]] = _sha(_without(row, "source", "revision"))
             if row.get("decision_kind") == "review_part":
                 facts["places"][row["decision_ref"]] = (row.get("review_record_id"), row.get("seat_id"), row.get("part"))
+                facts["revisions"][row["decision_ref"]] = row.get("revision")
         else:
             facts["unbound"].add(_sha(_comparable(_without(row, "source", "revision"))))
     for entry in (view.get("addresses") or {}).values():
         read = entry.get("read") if isinstance(entry, Mapping) else None
         arguments = read.get("arguments") if isinstance(read, Mapping) else None
         if isinstance(arguments, Mapping) and read.get("tool") == "query_data" and arguments.get("kind") == "review_ledger":
-            facts["records"].update(str(rid) for rid in arguments.get("ids") or [])
+            for rid in arguments.get("ids") or []:
+                facts["records"].add(str(rid))
+                facts["lines"][str(rid)] = _record_line(entry.get("what"), str(rid))
     if isinstance(view.get("review_record"), Mapping):
         facts["records"].add(str(view["review_record"].get("review_record_id")))
     for key, value in view.items():
         if key in ("decision_rows", "addresses", "review_record", "grouped_in", "status", *_DISPLAY_KEYS):
             continue
+        facts["keys"].add(key)
         items = value if isinstance(value, list) else [value]
         if key == "unapplied_review_groups":
             items = [gap for gap in items if not (isinstance(gap, Mapping) and _foreign_group(gap.get("selection"), "commit"))]
         facts["other"][key] = {_sha(_comparable(_without(item, "source") if key == "attachments" else item))
                                for item in items}
     return facts
+
+
+def _record_line(what: Any, rid: str) -> Any:
+    """The account a ledger reader gives of its record (``review_history_view.review_index_view``: surface, revision,
+    state, aggregate verdict, seats) without the revision, which custody churns while the record stands."""
+    head = f"review record {rid} ("
+    if not isinstance(what, str) or not what.startswith(head) or ", revision " not in what:
+        return what
+    surface, _, rest = what[len(head):].partition(", revision ")
+    return head + surface + ", " + rest.partition(", ")[2]
 
 
 _FACTS: dict = {}  # visible sha256 -> ``row_facts``: a bound row's text never changes, so its facts are read once
@@ -322,12 +344,16 @@ def _row_facts(row: Mapping[str, Any]) -> dict | None:
 
 
 def _union(rows: Sequence[dict]) -> dict:
-    union: dict = {"decisions": {}, "places": {}, "unbound": set(), "records": set(), "groups": {}, "members": set(),
-                   "grouped": set(), "other": {}, "unavailable": any(row["unavailable"] for row in rows)}
+    union: dict = {"decisions": {}, "places": {}, "unbound": set(), "records": set(), "lines": {}, "groups": {},
+                   "members": set(), "grouped": set(), "keys": set(), "other": {},
+                   "unavailable": any(row["unavailable"] for row in rows)}
     for row in rows:
-        for key in ("decisions", "places", "groups"):
+        for key in ("decisions", "groups", "lines"):
             union[key].update(row[key])
-        for key in ("unbound", "records", "members", "grouped"):
+        for ref, place in row["places"].items():  # each place's latest answered revision
+            revision, held = row["revisions"].get(ref), union["places"].get(place, -1)
+            union["places"][place] = max(revision, held) if type(revision) is int and type(held) is int else None
+        for key in ("unbound", "records", "members", "grouped", "keys"):
             union[key] |= row[key]
         for key, items in row["other"].items():
             union["other"].setdefault(key, set()).update(items)
@@ -336,30 +362,44 @@ def _union(rows: Sequence[dict]) -> dict:
 
 def represented(old: dict, later: Sequence[dict]) -> bool:
     """Whether the parts standing after a whole-checkout row (``later``, their ``row_facts``) represent every fact the
-    row holds: each bound decision (held by a part, a member of a group a part holds, or a seat's answer whose later
-    revision a part holds in its place), each decision with no binding, each review record (a part of its own), each
-    author group, every other field's items (gaps, open obligations, unapplied selections, rounds no record owns,
-    unknown fields) and an unavailable source. A fact nothing after it shows is not represented, so the row and its
-    exact reader stay."""
+    row holds: each bound decision (held by a part, a member of a group a part holds, or a seat's answer whose same or
+    later revision a part holds in its place), each decision with no binding, each review record (a part of its
+    own), each author group (held, or every member of it held: the author's newer selection replaced or dissolved
+    it), each field it holds and every item of the fields that are not the accounts' own state (``_ACCOUNT_STATE``:
+    the latest accounts state it): legacy rounds, attachments, subjects, unknown fields. A fact nothing after it shows
+    is not represented, so the row and its exact reader stay."""
     union = _union(later)
-    held, places = set(union["decisions"]) | union["members"], set(union["places"].values())
-    return (all(ref in held or old["places"].get(ref, ()) in places for ref in old["decisions"])
-            and old["unbound"] <= union["unbound"]
-            and old["records"] <= union["records"] and set(old["groups"]) <= set(union["groups"])
-            and all(items <= union["other"].get(key, set()) for key, items in old["other"].items())
-            and (union["unavailable"] or not old["unavailable"]))
+    held = set(union["decisions"]) | union["members"]
+
+    def placed(ref: str) -> bool:
+        revision, latest = old["revisions"].get(ref), union["places"].get(old["places"].get(ref))
+        return type(revision) is int and type(latest) is int and latest >= revision
+
+    return (all(ref in held or placed(ref) for ref in old["decisions"])
+            and old["unbound"] <= union["unbound"] and old["records"] <= union["records"]
+            and all(ref in union["groups"] or bool(members) and members <= held
+                    for ref, members in old["group_members"].items())
+            and old["keys"] - _ACCOUNT_STATE <= union["keys"]
+            and all(items <= union["other"].get(key, set()) for key, items in old["other"].items()
+                    if key not in _ACCOUNT_STATE))
 
 
-def shown_by(part: dict, older: Sequence[dict]) -> bool:
+def shown_by(part: dict, older: Sequence[dict], *, accounts: bool = False) -> bool:
     """Whether standing whole-checkout rows (``older``, their ``row_facts``) already show every fact a part shows the
     same way, so an ordinary turn need not send it while they stand: each decision with its words and standing, each
-    author group with its account and each group the record is in, each decision with no binding, the record, every
-    other field's items and an unavailable source. A record's part with neither a decision nor a group shows its
-    state alone, which no older row states typed: it is not shown."""
+    author group with its account and each group the record is in, each decision with no binding, the record with
+    its reader's account of it (surface, state, aggregate verdict, seats; ``lines``), every other field's items, and
+    for the task ``accounts`` their own state exactly (``_ACCOUNT_STATE`` and whether a source is unavailable): a
+    repaired gap or a resolved obligation is news the old rows contradict. A record's part with neither a decision
+    nor a group shows its state alone, which no older row states typed: it is not shown."""
     union = _union(older)
     if not older or (part["records"] and not (part["decisions"] or part["grouped"])):
         return False
+    if accounts and (part["unavailable"] != union["unavailable"] or any(
+            part["other"].get(key, set()) != union["other"].get(key, set()) for key in _ACCOUNT_STATE)):
+        return False
     return (part["records"] <= union["records"] and part["unbound"] <= union["unbound"]
+            and all(union["lines"].get(rid) == line for rid, line in part["lines"].items())
             and all(union["decisions"].get(ref) == sha for ref, sha in part["decisions"].items())
             and all(union["groups"].get(ref) == sha for ref, sha in part["groups"].items())
             and part["grouped"] <= set(union["groups"])
