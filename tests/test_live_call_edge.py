@@ -9,6 +9,8 @@ input. What is owed must reach the serving connection; only the engine's own ref
 import asyncio
 import json
 
+import pytest
+
 from tests._extension_loader_shared import _clear_loader_state  # noqa: F401
 from tests._live_stack import stack
 from tests._live_world import host_world as host_world
@@ -141,3 +143,50 @@ def test_the_estimator_route_keeps_its_admission_line():
     assert (due(70_000), due(70_001)) == (False, True)
     unknown = RouteFacts(conversation_window_tokens=None, working_reserve_tokens=10_000, basis='provider')
     assert not renewal_due(planning_host(unknown, held=10**9)), 'an unknown window keeps its behaviour'
+
+
+def full_serving_window(run):
+    """Fill the serving connection to its own line, on every later receipt too, so anything owed is past it."""
+    from ouroboros.live_context_view import serving_frame
+    host = run.host
+    window, reserve = serving_frame(host)
+    line = window - reserve
+    if host.model.facts.basis == 'estimator':
+        host._selected_raw_estimate += max(0, line - host._held_input)
+    for wire in run.provider.connections:
+        wire.prompt = line
+    host._held_input = line
+    host._history_at_receipt = host._history_estimate()
+    host._serving_history_at_receipt = host._serving_history_estimate()
+
+
+@pytest.mark.parametrize('engine', ['openai', 'grok', 'gemini'])
+def test_a_refused_refit_at_the_edge_leaves_everything_owed_to_the_serving_connection(host_world, monkeypatch, engine):
+    """Every successor is refused at the line: a native tool result, a room row, the owner's typed words and an offer
+    each reach the one serving connection once, and the call stays up."""
+    from ouroboros.contracts.realtime import RealtimeSetupError
+    async def scenario():
+        async with stack(host_world, monkeypatch, engine) as run:
+            host, wire = run.host, run.wire
+            async def refuse(options):
+                error = RealtimeSetupError('context_capacity', 'protected remainder does not fit')
+                error.source_revision = host._history_version
+                raise error
+            monkeypatch.setattr(host, 'prepare_session', refuse)
+            full_serving_window(run)
+            wire.tool('edge-lang', 'set_call_languages', {'languages': ['ru-RU']})
+            await run.wait(lambda: 'edge-lang' in wire.outputs)
+            await run.quiet()
+            room, words = 'Synthetic room row past the line.', 'Synthetic owner words typed past the line.'
+            run.page.send({'type': 'context', 'source': 'edge-note', 'text': room})
+            await run.wait(lambda: times_written(wire, room))
+            run.mail.put({'text': words, 'msg_id': 'edge-owner'})
+            await run.wait(lambda: times_written(wire, words))
+            run.page.share(True)
+            await run.wait(lambda: times_written(wire, 'started showing the screen'))
+            await run.quiet()
+            assert len(run.provider.connections) == 1 and not run.running.done()
+            assert [times_written(wire, text) for text in (room, words, 'started showing the screen')] == [1, 1, 1]
+            assert list(wire.outputs) == ['edge-lang']
+        assert run.result[1]['execution_status'] == 'ok', run.result
+    asyncio.run(scenario())

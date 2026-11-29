@@ -1,10 +1,11 @@
 """When a connection cannot be fitted or reopened, the call says so; it never says something false to keep going.
 
-A batch that finishes on a later conversation has no native lane: only a fresh fit can hold it, and its pointer claims that
-fit. If the fit is refused the call ends typed ``context_capacity``, the whole result canonical and nothing repeated, and no
-pointer ever reached the serving model. A conversation that issued the call keeps its range fallback. A replacement that
-cannot be opened ends typed ``reconnect_failed``, with no retry of its own. The fake port forces the ordering; the real host
-and adapters show the same ending under the forced refusal existing tests use. No organic capacity failure is produced here.
+A batch that finishes on a later conversation has no native lane: a fresh fit holds it, and its pointer claims that fit. If
+the fit is refused the serving connection gets one host fact with the batch (names, exact arguments, results), never a
+native output or a pointer to a fit that never was; the result stays canonical and nothing is repeated. A conversation that
+issued the call keeps its range fallback, past the window too. A replacement that cannot be opened ends typed
+``reconnect_failed``, with no retry of its own. The fake port forces the ordering; the real host and adapters show the same
+under the forced refusal existing tests use. No organic capacity failure is produced here.
 """
 import asyncio
 import json
@@ -33,6 +34,11 @@ def outputs(session):
     return [command for command in session.sent if isinstance(command, ToolOutputs)]
 
 
+def earlier_facts(session):
+    return [command for command in session.sent if isinstance(command, ContextUpdate)
+            and 'requested on an earlier connection' in str(command.messages)]
+
+
 def refused_at(revision):
     error = RealtimeSetupError('context_capacity', 'protected remainder does not fit')
     error.source_revision = revision
@@ -53,11 +59,13 @@ async def fresh_while_it_runs(host, task, first):
     return second
 
 
-def test_a_refused_fit_for_a_batch_from_an_earlier_conversation_ends_typed_and_tells_no_lie():
-    """Opus's P5: the serving room would pass its guard, so the old path sent a pointer no fit or output stood behind."""
+@pytest.mark.parametrize('silent', [False, True])
+def test_a_refused_fit_for_a_batch_from_an_earlier_conversation_writes_one_host_fact_and_tells_no_lie(silent):
+    """Opus's P5: the old path sent a pointer no fit or output stood behind. Now the serving connection gets one host
+    fact carrying the batch; it asks for an answer unless the batch was all silent."""
     async def scenario():
         host = Host()
-        gate, host.batch_running, _ = held_batch(host)
+        gate, host.batch_running, batches = held_batch(host, silent=silent)
         attempts = []
 
         async def prepare(options):
@@ -69,12 +77,22 @@ def test_a_refused_fit_for_a_batch_from_an_earlier_conversation_ends_typed_and_t
             return True
         host.delivery_fits = fits
         task, first = await started(host)
-        second = await fresh_while_it_runs(host, task, first)
-        gate.set()
-        with pytest.raises(RealtimeSetupError, match='context_capacity'):
-            await asyncio.wait_for(task, 5)
-        assert len(attempts) == 1 and len(host.sessions) == 2
-        assert not pointers(second) and not outputs(second), 'neither a pointer to a fit that never was, nor an orphan output'
+        try:
+            second = await fresh_while_it_runs(host, task, first)
+            gate.set()
+            await until(lambda: earlier_facts(second))
+            await asyncio.sleep(.05)
+            assert len(attempts) == (0 if silent else 1) and len(host.sessions) == 2 and not task.done() and batches == [['work']]
+            assert not pointers(second) and not outputs(second), 'neither a pointer to a fit that never was, nor an orphan output'
+            [fact] = earlier_facts(second)
+            text = fact.messages[0]['content']
+            assert text.startswith('[Host fact; not owner words]') and 'slow_tool({}): Done.' in text
+            assert fact.respond is not silent and ('You may continue' in text) is not silent
+            assert 'work' not in json.dumps(fact.messages[0].get('content')), 'no native call id in what the engine reads'
+        finally:
+            host.hub.ended_by_owner = True
+            if not task.done():
+                await asyncio.wait_for(task, 5)
     asyncio.run(scenario())
 
 
@@ -95,11 +113,15 @@ def test_a_changed_view_gets_its_fit_before_the_refusal_counts():
             return True
         host.delivery_fits = fits
         task, first = await started(host)
-        second = await fresh_while_it_runs(host, task, first)
-        gate.set()
-        with pytest.raises(RealtimeSetupError, match='context_capacity'):
-            await asyncio.wait_for(task, 5)
-        assert len(attempts) == 2 and not pointers(second)
+        try:
+            second = await fresh_while_it_runs(host, task, first)
+            gate.set()
+            await until(lambda: earlier_facts(second))
+            assert len(attempts) == 2 and not pointers(second) and len(earlier_facts(second)) == 1
+        finally:
+            host.hub.ended_by_owner = True
+            if not task.done():
+                await asyncio.wait_for(task, 5)
     asyncio.run(scenario())
 
 
@@ -172,7 +194,7 @@ def test_a_native_resume_before_the_fit_keeps_waiting_for_it():
 
 
 @pytest.mark.parametrize(("engine", "serving"), [('openai', 'has-room'), ('gemini', 'full')])
-def test_real_refused_fit_after_a_reconnection_ends_typed_with_the_result_whole(host_world, monkeypatch, engine, serving):
+def test_real_refused_fit_after_a_reconnection_writes_the_batch_as_one_host_fact(host_world, monkeypatch, engine, serving):
     """Under the forced refusal existing tests use. ``has-room`` is the order that used to send the false pointer."""
     from tests._live_stack import stack
     slow = Held(monkeypatch, text=BODY)
@@ -199,8 +221,13 @@ def test_real_refused_fit_after_a_reconnection_ends_typed_with_the_result_whole(
                     host._serving_history_at_receipt = host._serving_history_estimate()
             finally:
                 slow.release.set()
-            await asyncio.wait_for(asyncio.shield(live.running), 60)
-        assert live.result[1]['reason_code'] == 'context_capacity' and live.result[1]['execution_status'] == 'infra_failed'
+            fact = 'requested on an earlier connection'
+            await live.wait(lambda: any(fact in json.dumps(frame) for frame in second.sent), 60)
+            await live.quiet()
+            assert not live.running.done() and live.wire is second
+            [written] = [json.dumps(frame, ensure_ascii=False) for frame in second.sent if fact in json.dumps(frame)]
+            assert 'list_available_tools({})' in written and ('Result from one completed effect.' in written)
+        assert live.result[1]['execution_status'] == 'ok', live.result
         assert not any(POINTER in json.dumps(frame) for frame in second.sent), 'no fit stood behind it'
         assert not any('large' in json.dumps(frame) and ('functionResponses' in json.dumps(frame) or 'function_call_output' in json.dumps(frame))
                        for frame in second.sent)
@@ -209,8 +236,10 @@ def test_real_refused_fit_after_a_reconnection_ends_typed_with_the_result_whole(
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize('held', ['edge', 'past'])
 @pytest.mark.parametrize('engine', ['openai', 'gemini'])
-def test_real_refused_fit_on_the_issuing_conversation_keeps_its_range_fallback(host_world, monkeypatch, engine):
+def test_real_refused_fit_on_the_issuing_conversation_keeps_its_range_fallback(host_world, monkeypatch, engine, held):
+    """At the edge the result is written; far past the window the serving connection still gets its saved range view."""
     from tests._live_stack import stack
     slow = Held(monkeypatch, text=BODY)
 
@@ -227,7 +256,7 @@ def test_real_refused_fit_on_the_issuing_conversation_keeps_its_range_fallback(h
                 monkeypatch.setattr(host, 'prepare_session', refuse)
                 window = host._renewal_window.total_equivalent if host._renewal_window else host.model.facts.conversation_window_tokens
                 reserve = host._renewal_window.reserve if host._renewal_window else host.model.facts.working_reserve_tokens or 0
-                host._held_input = window - reserve - 1200
+                host._held_input = window - reserve - 1200 if held == 'edge' else 2 * window
                 host._history_at_receipt = host._history_estimate()
                 host._serving_history_at_receipt = host._serving_history_estimate()
             finally:
@@ -235,6 +264,11 @@ def test_real_refused_fit_on_the_issuing_conversation_keeps_its_range_fallback(h
             await live.wait(lambda: 'large' in first.outputs or any('functionResponses' in json.dumps(frame) and 'large' in json.dumps(frame)
                                                                      for frame in first.sent), 60)
             assert not live.running.done()
+            written = [json.dumps(frame) for frame in first.sent if 'large' in json.dumps(frame)
+                       and ('functionResponses' in json.dumps(frame) or 'function_call_output' in json.dumps(frame))]
+            assert len(written) == 1
+            if held == 'past':  # the saved range, never vetoed by the estimate; this catalog loads no reader, and it says so
+                assert BODY not in written[0] and 'truncated from' in written[0] and 'reader is loaded' in written[0]
         assert live.result[1]['reason_code'] == 'finished' and slow.effects == ['list_available_tools']
         assert any(row.get('tool_call_id') == 'large' and BODY in str(row.get('content')) for row in host.messages)
     asyncio.run(scenario())

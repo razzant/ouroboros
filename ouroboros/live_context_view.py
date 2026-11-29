@@ -306,7 +306,5 @@ def fallback_call_tool_results(host, rows, schemas):
         replacements[row['tool_call_id']] = _call_tool_row(result, {**view, 'result':text}, reader_available=reader_available)
     if not replacements:
         return None
-    candidate = [copy.deepcopy(replacements.get(row.get('tool_call_id'), row)) for row in rows]
-    view = copy.copy(host)
-    view.messages = [replacements.get(row.get('tool_call_id'), row) for row in host.messages]
-    return candidate if serving_delivery_fits(view, candidate, schemas) else None
+    # Only when no fit is coming: the saved range goes to the serving connection whatever the estimate says.
+    return [copy.deepcopy(replacements.get(row.get('tool_call_id'), row)) for row in rows]

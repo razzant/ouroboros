@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from dataclasses import dataclass
 from websockets.exceptions import ConnectionClosed
 
 from ouroboros import call_protocol as cp
@@ -34,13 +35,18 @@ EMPTY_CALL_GRACE_S = 15
 LANGUAGE_ECHO_S = 10
 
 
+@dataclass(frozen=True)
+class _EarlierBatch(ToolOutputs):
+    """A finished batch an earlier conversation issued: no native lane here, so a fit holds it or one host fact does."""
+    calls: tuple = ()
+
+
 async def run(host: LiveHost, *, state_dir=None):
     host.state["languages"] = recorded_call_languages(state_dir, host.hub.spec.presence_binding_id)
     host.state["serving_policy"] = True  # this call plans its serving connection against the window itself
     await _Call(host).run()
 
 
-NO_ROOM = "This room's context and working reserve do not fit this engine's window."
 ROOM_POINTER = ("[Host fact; not owner words] New room context is in the fitted history. "
                 "You may answer, act or stay silent.")
 
@@ -515,7 +521,7 @@ class _Call:
             # The note rides the deferred enable_tools output that carried the refused tools, else it waits as a row.
             for i in reversed(range(len(self.deferred_tool_outputs))):
                 output, offers = self.deferred_tool_outputs[i]
-                if output is not None and offers is not None and list(output.tools) == rejected:
+                if type(output) is ToolOutputs and offers is not None and list(output.tools) == rejected:
                     self.deferred_tool_outputs[i] = (
                         ToolOutputs((*output.messages, note), serving, silent=output.silent), offers)
                     break
@@ -535,10 +541,11 @@ class _Call:
             self.delivered_catalog = tuple(json.loads(self.session.selected.tools_json))
         return self.delivered_catalog
 
-    async def guard_serving(self, rows):
+    async def serving_fits(self, rows):
+        """The host's estimate of room: it decides whether a coming fit should hold what is owed, never whether the
+        serving connection may take it. Only the engine's own refusal of a write ends the call."""
         check = getattr(self.host, 'delivery_fits', None)
-        if check is None or not await check(rows, self.serving_catalog()):
-            raise RealtimeSetupError('context_capacity', NO_ROOM)
+        return check is not None and await check(rows, self.serving_catalog())
 
     async def delivery(self):
         """This connection's one sender of what waited for it. It dies with the connection, so nothing it was measuring
@@ -567,22 +574,19 @@ class _Call:
         # withholds them from this retiring connection, and a refusal counts only if no fresh fit is coming to hold them.
         while self.deferred_tool_outputs and not self.tool_refit.is_set():
             output, offers = self.deferred_tool_outputs[0]
-            if output is None:  # no native lane: only a fit can hold this unit, and none is coming once one was refused
+            if isinstance(output, _EarlierBatch):  # no native lane: a coming fit holds it, else one host fact here
                 if self.fit_on_its_way() or self.host.state.get("refit"):
                     return
-                raise RealtimeSetupError('context_capacity', NO_ROOM)
+                await self.write_earlier_batch(output, offers)
+                continue
             rows = output.messages
-            if offers is not None:  # withheld for a fit; an admitted output needs no measure and left no offers
-                try:
-                    await self.guard_serving(rows)
-                except RealtimeSetupError:
-                    if self.fit_on_its_way():
-                        return
-                    fallback = getattr(self.host, 'tool_result_fallback', None)
-                    shortened = await fallback(rows, self.serving_catalog()) if fallback else None
-                    if shortened is None:
-                        raise
-                    rows = tuple(shortened)
+            # Withheld for a fit (an admitted output left no offers): with none coming, the serving connection takes
+            # it, as its saved range view with the exact reader when one exists.
+            if offers is not None and not await self.serving_fits(rows):
+                if self.fit_on_its_way():
+                    return
+                fallback = getattr(self.host, 'tool_result_fallback', None)
+                rows = tuple((await fallback(rows, self.serving_catalog()) if fallback else None) or rows)
             await self.connected.wait()
             if self.owed_calls(output):
                 self.response_open = True
@@ -601,16 +605,35 @@ class _Call:
                 self.request_renewal()  # a genuine new declaration follows the result at a quiet boundary
         rows = tuple(self.pending_context_rows)
         if rows and not self.tool_refit.is_set():
-            try:
-                await self.guard_serving(rows)
-            except RealtimeSetupError:
-                if self.fit_on_its_way():
-                    return
-                raise
+            if not await self.serving_fits(rows) and self.fit_on_its_way():
+                return
             await self.connected.wait()
             await self.custody_write(self.session.send(ContextUpdate(rows, respond=False)))
             self.sent_unrecorded(self.session, rows)
             self.pending_context_rows[:] = [row for row in self.pending_context_rows if all(row is not old for old in rows)]
+
+    async def write_earlier_batch(self, batch, offers):
+        """One host fact on the serving connection for a batch it never issued: names, exact arguments and results (or
+        the saved range with its reader), no call id and no pointer to a fit; an answer is asked for unless all silent."""
+        results = [row for row in batch.messages if row.get("role") == "tool"]
+        fallback = getattr(self.host, 'tool_result_fallback', None)
+        shown = {row.get("tool_call_id"): row.get("content") for row in
+                 ((await fallback(results, self.serving_catalog()) if fallback and results else None) or results)}
+        owed = sorted(self.owed_calls(batch))
+        lines = [f"{call['function']['name']}({call['function'].get('arguments') or ''}): "
+                 f"{shown.get(call['id'], 'did not run; nothing was recorded for it')}" for call in batch.calls]
+        fact = {"role": "user", "content": "[Host fact; not owner words] A tool batch requested on an earlier connection "
+                "of this call finished; this connection never issued it, so its results are here:\n" + "\n".join(lines)
+                + ("\nYou may continue from them, act or stay silent; completed effects stay done." if owed else "")}
+        if owed:
+            fact["_tool_answer"] = owed
+        update = ContextUpdate((fact, *(row for row in batch.messages if row.get("role") != "tool")), respond=bool(owed))
+        await self.connected.wait()
+        await self.custody_write(self.session.send(update))
+        self.sent_unrecorded(self.session, update.messages)
+        self.deferred_tool_outputs.pop(0)
+        self.pending_offers[:] = [row for row in self.pending_offers if all(row is not offer for offer in offers or ())
+                                  or not set(row.get("_tool_answer") or owed) <= set(owed)]
 
     async def close_preparation(self):
         task, self.preparing = self.preparing, None
@@ -797,7 +820,12 @@ class _Call:
                     continue
                 output = ToolOutputs(tuple(changes) + tuple(images), tuple(self.host.schemas), silent=silent)
                 if (self.renewing and not self.resume) or self.tool_refit.is_set() or needs_fit:
-                    if not self.hub.ended_by_ouroboros and (native or ordinary):
+                    if not self.hub.ended_by_ouroboros and not (native or ordinary):
+                        # All silent, from an earlier conversation: no fit is asked for it; one silent host fact here.
+                        self.deferred_tool_outputs.append((_EarlierBatch(
+                            output.messages, output.tools, output.silent, tuple(calls)), []))
+                        self.delivery_due.set()
+                    elif not self.hub.ended_by_ouroboros:
                         # Results and execution receipts are already canonical.
                         # Waiting for quiet would deadlock on the withheld result.
                         offers = []
@@ -809,7 +837,8 @@ class _Call:
                             self.request_renewal()
                         self.tool_refit.set()
                         # A unit no native write can deliver waits for its fit here too, its pointer behind it.
-                        self.deferred_tool_outputs.append((output if native else None, offers))
+                        self.deferred_tool_outputs.append((output if native else _EarlierBatch(
+                            output.messages, output.tools, output.silent, tuple(calls)), offers))
                         if not self.renewing:
                             self.tool_refit.clear()
                             self.delivery_due.set()
@@ -1257,16 +1286,13 @@ class _Call:
             return
         if self.host.renewal_due() or self.host.state.get("refit") or self.host.state.get("refit_after_answer"):
             if self.language_switch or self.request_renewal() is not False:
-                return
-            await self.guard_serving(self.pending_offers)
+                return  # a coming fit holds the offers; with none coming they go to this connection
         self.attention.include_images(self.pending_offers)
         requested = any(row.get("_requested_look") for row in self.pending_offers)
         frames = await self.attention.deliver(self.session, requested=requested)
         self.pending_offers = [*frames, *self.pending_offers]
-        if self.host.renewal_due():
-            if self.request_renewal() is not False:
-                return
-            await self.guard_serving(self.pending_offers)
+        if self.host.renewal_due() and self.request_renewal() is not False:
+            return
         # Persistence or image ACKs may yield to new speech. Keep the facts until
         # quiet is observed again; the frame is already accounted for exactly once.
         if not self.quiet():
