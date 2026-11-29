@@ -107,7 +107,7 @@ def admitted_copy_metadata(write_root: str, data_dir: Any = None) -> dict:
     raise ValueError("provisioned isolated child has no task-owned registry binding")
 
 
-# Records folder -> (its generation, the data root's folds, the drive layouts holding the records' Git stores).
+# Records folder -> (its generation, the data root's folds, the drive layouts its records' sources lie in).
 _HELD_LAYOUTS: dict = {}
 
 
@@ -152,16 +152,17 @@ def _generation(data_dir: Any, folder: Path) -> Any:
 
 
 def held_layouts(data_dir: Any = None, *, fresh: bool = True) -> tuple | None:
-    """``(the data root's folds, the drive layouts holding a private copy's Git store)``, or ``None`` while that is
-    unknown. A record's store is the one its removers use (``git_dir``, else ``repo_dir`` and ``target_root``): a
-    worktree copy's link, its branch and a delegated run's pins live there. A complete reading stands while the records'
-    generation (``_generation``) does; every writer replaces a record whole, which moves it, so a record made unreadable
-    in place (its mode changed, not rewritten) is seen when the folder next changes. ``fresh=False`` (a retirement's
-    last check, under the queue lock) reads no record: a changed or missing reading is ``None``. An unknown answer is
-    never kept: the records folder cannot be listed, a legacy registry awaits its import, or a record cannot be read
-    now. A record corrupt for good names nothing: its copy is already kept and reported, and no remover reads it. A
-    delegated row whose checkout and pins are both released depends on no drive. A work-domain path is never resolved by
-    the service (``work_domain.settle``) and never lies in its data root."""
+    """``(the data root's folds, the drive layouts a private copy's source lies in)``, or ``None`` while that is
+    unknown. A record's source is its checkout (``repo_dir``: the child's patch returns there, and Git may run or read
+    objects through it, a submodule's configured worktree or a shared clone's pool), its Git store (``git_dir``: the
+    copy's link, branch and pins) and a delegated run's target (``target_root``). A complete reading, whoever took it,
+    stands while the records' generation (``_generation``) does; every writer replaces a record whole, which moves it,
+    so a record made unreadable in place (its mode changed, not rewritten) is seen when the folder next changes.
+    ``fresh=False`` (a retirement's last check, under the queue lock) reads no record: a changed or missing reading is
+    ``None``. An unknown answer is never kept: the records folder cannot be listed, a legacy registry awaits its import,
+    or a record cannot be read now. A record corrupt for good names nothing: its copy is already kept and reported, and
+    no remover reads it. A delegated row whose checkout and pins are both released depends on no drive. A work-domain
+    path is never resolved by the service (``work_domain.settle``) and never lies in its data root."""
     from ouroboros import private_copy_read, work_domain
     from ouroboros.subagent_worktrees import _data_dir, _parse_record, _records_dir
 
@@ -187,17 +188,16 @@ def held_layouts(data_dir: Any = None, *, fresh: bool = True) -> tuple | None:
         if row is not None:
             rows.append(row)
     root = _folds(_data_dir(data_dir))
-    stores = {str(store) for row in rows if not (row.get("checkout_released") and row.get("pins_released"))
-              for store in ([row["git_dir"]] if row.get("git_dir") else (row.get("repo_dir"), row.get("target_root")))
-              if store}
-    layouts = frozenset(filter(None, (_layout(_folds(path), root) for path in stores if not work_domain.is_work(path))))
+    paths = {str(value) for row in rows if not (row.get("checkout_released") and row.get("pins_released"))
+             for value in (row.get("repo_dir"), row.get("git_dir"), row.get("target_root")) if value}
+    layouts = frozenset(filter(None, (_layout(_folds(path), root) for path in paths if not work_domain.is_work(path))))
     _HELD_LAYOUTS[key] = (generation, root, layouts)
     return root, layouts
 
 
 def copy_source_hold(data_dir: Any, drive: Any, *, fresh: bool = True) -> str:
-    """``copy_source_in_use`` while a private copy's Git store lies in the drive layout ``drive`` (a worktree child
-    copied a repository in this work's task drive, ``held_layouts``), ``copy_records_unreadable`` while that is unknown,
+    """``copy_source_in_use`` while a private copy's source lies in the drive layout ``drive`` (a worktree child copied
+    a repository in this work's task drive, ``held_layouts``), ``copy_records_unreadable`` while that is unknown,
     ``copy_records_changed`` when ``fresh=False`` finds no reading that still stands, else ``""``. A worktree copy's
     checkout is linked into its source's Git store: a drive deleted under a live copy would leave it a copy no retention
     pass, Free group or discard can judge again (PERSISTENCE ``state/private_copies``), so the drive outlives every copy

@@ -960,14 +960,14 @@ def source_lending_hold(canonical_root: Any, drive: Any, *, forget: bool = False
     """``review_custody_active`` while a verified Continue's explicit selection lent ``drive`` and one of the after-end
     duties it named is still owed (``record_explicit_selection``), ``copy_source_in_use`` while a private copy's source
     repository lies in it (``workspace_copies.copy_source_hold``: the copy's checkout is linked there), else ``""``.
-    Each check of a drive nobody selected from costs one indexed lookup (three for a retirement that moves it: its
-    first gate, again after Phase A, and Phase B) and a ``stat`` of the copy records (Phase B, under the queue lock, only
-    compares them with the reading taken right before it: ``copy_records_changed`` when they moved), the canonical root
-    none. Under the owner's custody lock (retirement's Phase B) ``forget`` deletes
-    a loan whose duties were all discharged before the move may proceed; without that lock a loan is only read. Phase
-    B's read and deletion run under the queue lock and never wait for the store: a busy store, for either, raises
-    ``StoreBusy``; another refusal holds as ``review_state_unreadable``: the drive stays for the next pass, which reads
-    and deletes again."""
+    Each check of a drive nobody selected from costs one indexed lookup (three for a retirement that moves it: its first
+    gate, again after Phase A, and Phase B) and a ``stat`` of the copy records (Phase B, under the queue lock, only
+    compares their generation with the kept complete reading, the one taken right before it or a newer one:
+    ``copy_records_changed`` when they moved), the canonical root none. Under the owner's custody lock (retirement's
+    Phase B) ``forget`` deletes a loan whose duties were all discharged before the move may proceed; without that lock a
+    loan is only read. Phase B's read and deletion run under the queue lock and never wait for the store: a busy store,
+    for either, raises ``StoreBusy``; another refusal holds as ``review_state_unreadable``: the drive stays for the next
+    pass, which reads and deletes again."""
     from ouroboros import store
     from ouroboros.workspace_copies import copy_source_hold
 

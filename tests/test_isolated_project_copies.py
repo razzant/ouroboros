@@ -111,11 +111,12 @@ def test_a_folderless_roots_task_drive_copy_reaches_a_worktree_child_and_takes_i
 
 
 def test_a_drive_is_held_while_any_copy_names_a_source_in_it_and_unknown_records_hold(case, monkeypatch):
-    """The hold names a copy's Git store in THIS drive, the one its removers use, by any record that still depends on
-    it: a grandchild made from the child's copy keeps it through its Git directory after the child retired; an older
-    row without one, by its source checkout; a spelling of another case is the same folder; a delegated row whose
-    checkout and pins are both released holds nothing, and neither does a copy of a linked worktree there whose
-    repository lies outside runtime data (its link, branch and pins live there). Another task's drive, a prepared
+    """The hold names a copy's source in THIS drive, by any record that still depends on it: a grandchild made from the
+    child's copy keeps it through its Git directory after the child retired; a copy of a linked worktree there whose
+    repository lies outside runtime data, through its checkout (the child's patch returns there, and Git may still run
+    or read objects through it: Astra REV3 C3, C4); an older row without a Git store, by its checkout; a spelling of
+    another case is the same folder; a delegated row whose checkout and pins are both released holds nothing. Another
+    task's drive, a prepared
     layout of the same id, the canonical root and the drives folder stay free. A record that cannot be read now, a
     legacy registry awaiting its import and an unlistable folder hold every drive (unknown, never absent) and are never
     remembered, though one Storage plan reads them once; a record corrupt for good names nothing."""
@@ -137,7 +138,7 @@ def test_a_drive_is_held_while_any_copy_names_a_source_in_it_and_unknown_records
     linked = data / "task_drives" / "lent" / "linked"  # the live install's one such record: a C15 child, 28.11
     git(case[1], "worktree", "add", "-q", "--detach", str(linked))
     admit(case, "outside-store", "lent", linked)
-    assert source_lending_hold(data, linked.parent) == ""
+    assert source_lending_hold(data, linked.parent) == "copy_source_in_use"
     records = data / "state" / "private_copies"
 
     def record(name, **row):  # written as the copy primitive writes a record: replaced whole, never edited in place
@@ -210,7 +211,7 @@ def test_a_copy_recorded_while_its_sources_drive_retires_holds_it_and_the_move_r
     queue lock. With no copy the drive goes."""
     import contextlib
 
-    from ouroboros import private_copy_read
+    from ouroboros import private_copy_read, task_custody
     from ouroboros.task_custody import settle_child_drive
     from ouroboros.task_results import write_task_result
     from ouroboros.tools import services
@@ -248,6 +249,8 @@ def test_a_copy_recorded_while_its_sources_drive_retires_holds_it_and_the_move_r
     late.unlink()
     changed = settle_child_drive(data, "parent", drive, live=lambda _task: False, guard=guard(True))
     assert (changed["status"], changed["reason"]) == ("retained", "copy_records_changed") and drive.is_dir()
+    # Asked again on the next pass, never laid to rest by a verdict a copy record cannot move (Fable REV3 R3-1).
+    assert {"copy_source_in_use", "copy_records_unreadable", "copy_records_changed"} <= task_custody.TRANSIENT_RETENTIONS
     late.unlink()
     gone = settle_child_drive(data, "parent", drive, live=lambda _task: False, guard=guard(False))
     assert gone["status"] == "removed" and not drive.exists()
