@@ -19,6 +19,7 @@ import {
     safeExternalHrefAttr as safeExternalUrl,
 } from './utils.js';
 import { installedTime } from './ui_helpers.js';
+import { revealPastFade } from './scroll_fade.js';
 import { HELD_LINES } from './holds.js';
 import { hasSemanticVerdict, lifecycleMeta } from './review_presentation.js';
 import { signInMetaHtml, signInTray } from './skill_sign_in.js';
@@ -803,6 +804,13 @@ function publishHtml(skill, submit, reasonId) {
     return `<button type="button" role="menuitem" class="skills-menu-item skills-submit-hub" ${actionAttrs(skill.name, 'submit_hub')} data-submit-disabled="${submit.disabled ? 'true' : 'false'}" data-submit-reason="${escapeHtml(submit.reason || '')}" data-submit-state="${escapeHtml(submit.state || '')}" data-publication-ready="${submit.publication_ready === true ? 'true' : 'false'}" aria-disabled="${submit.disabled ? 'true' : 'false'}"${described}>Publish…</button>`
         + (why ? `<p class="ui-menu-note" role="none" id="${reasonId}" data-submit-note>${escapeHtml(submit.reason)}</p>` : '')
         + (why && submit.needs_key ? `<button type="button" role="menuitem" class="skills-menu-item" ${actionAttrs(skill.name, 'open_secrets', `data-keys="${escapeHtml(submit.needs_key)}" data-submit-remedy${described}`)}>Open Settings</button>` : '');
+}
+
+/** A press on a locked Publish reads it: the open menu brings its reason, then the Open Settings under it, clear of a
+ *  short menu's edge. An explanation already in view stays where it is; where both cannot be clear, the reason wins. */
+export function revealPublishReason(target) {
+    const note = target.closest('[role="menu"]')?.querySelector('[data-submit-note]');
+    for (const row of [note?.parentElement.querySelector('[data-submit-remedy]'), note]) if (row) revealPastFade(note.parentElement, row);
 }
 
 function menuHtml(skill, { reviewing, repairing, submit, settings = false, reasonId = '' }) {

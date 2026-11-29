@@ -13,7 +13,7 @@ import { apiClient, apiFetch, readStateJson, skillSourcesApi, withinRequestLifet
 import {
     continuableReview, fillFindingsOnOpen, foldInstalledPurposes, installedSkillModel, installedSkillRowKey, installedSourceLabel, isMadeHere, observePurposeFolds, patchInstalledSkillEnrichment,
     renderInstalledSkillCard,
-    renderRequirementNotice,
+    renderRequirementNotice, revealPublishReason,
 } from './skill_card_renderer.js';
 import { createSkillBrowse, installedHere, offeredUpdate } from './skill_browse.js';
 import { createSkillSources, unconfirmedHubRows } from './skill_sources_view.js';
@@ -1289,8 +1289,8 @@ export function initSkills(ctx = {}) {
     // ---- event wiring ---------------------------------------------------------------------------
     const onClick = async (event) => {
         if (routeExternalLink(event)) return;
-        // A locked row (Publish…) is read, not run: its reason stands under it and the menu stays open.
-        if (event.target.closest('.skills-menu-item[aria-disabled="true"]')) return;
+        // A locked row (Publish…) is read, not run: the menu stays open and brings the reason under it into view.
+        if (event.target.closest('.skills-menu-item[aria-disabled="true"]')) return void revealPublishReason(event.target);
         if (event.target.closest('.skills-menu-item')) closeMenus({ restoreFocus: true });
         const mark = event.target.closest('[data-official-mark]');
         if (mark) {

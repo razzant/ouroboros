@@ -61,6 +61,7 @@ def test_a_locked_publish_says_why_in_its_open_menu_and_opens_settings_for_the_n
         # A press on the locked row reads it: the menu stays, and no notice repeats what it already says.
         publish.click(force=True)
         assert menu.is_visible() and page.locator(".toast").count() == 0
+        assert menu.evaluate("menu => menu.querySelector('.ui-popup-body').scrollTop") == 0, "a reason already in view stays put"
         # The keyboard passes over the locked row to Open Settings, which says the same reason.
         page.keyboard.press("Home")
         walked = []
@@ -75,6 +76,38 @@ def test_a_locked_publish_says_why_in_its_open_menu_and_opens_settings_for_the_n
         assert menu.count() == 0
         assert page.evaluate("window.settingsOpened[1].opener === document.querySelector('.skills-card[data-skill=weather] [data-skill-menu-trigger]')"), \
             "Back from Accounts returns to the skill's ⋮, whichever engine focused what"
+    finally:
+        if skills:
+            skills.close(browser)
+
+
+# Whether a menu's reason and Open Settings each lie inside its scrollport.
+EXPLANATION_IN_VIEW = """menu => {
+    const view = menu.querySelector('.ui-popup-body').getBoundingClientRect();
+    return ['[data-submit-note]', '[data-submit-remedy]'].map((selector) => {
+        const box = menu.querySelector(selector).getBoundingClientRect();
+        return box.top >= view.top - 1 && box.bottom <= view.bottom + 1;
+    });
+}"""
+
+
+@pytest.mark.parametrize("browser_name", ["chromium", "webkit"])
+def test_a_press_on_a_locked_publish_brings_its_reason_into_a_short_menus_view(skills_browser, browser_name):
+    browser = getattr(skills_browser, browser_name).launch(headless=True)
+    skills = None
+    try:
+        # A phone on its side: the menu is shorter than its rows, so it opens cut below Publish.
+        page = browser.new_context(viewport={"width": 844, "height": 390}, has_touch=True).new_page()
+        locked = {"visible": True, "publication_ready": False, "task_start_allowed": False, "disabled": True,
+                  "state": "hard_block", "reason": "Configure GITHUB_TOKEN in Settings → Accounts and keys", "needs_key": "GITHUB_TOKEN"}
+        skills = open_skills(page, extensions=[_row("weather", "Local forecast", submit_hub=locked)])
+        page.goto(URL, wait_until="domcontentloaded")
+        page.locator('.skills-card[data-skill="weather"] [data-skill-menu-trigger]').click()
+        menu = page.locator("body > .skills-card-menu-dialog:not([data-leaving])")
+        assert menu.evaluate(EXPLANATION_IN_VIEW) != [True, True], "the short menu opens with the explanation cut"
+        menu.locator(".skills-submit-hub").click(force=True)
+        assert menu.is_visible() and page.locator(".toast").count() == 0
+        assert menu.evaluate(EXPLANATION_IN_VIEW) == [True, True], "the press brings the reason and Open Settings into view"
     finally:
         if skills:
             skills.close(browser)
