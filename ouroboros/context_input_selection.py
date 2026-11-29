@@ -145,17 +145,18 @@ def helper_owner_rows_in_system(ctx, messages, system=None) -> dict[str, str]:
     def local_matches(composed, rows):
         """Whether the sealed rows open with a local server's projection of the composed message
         (``llm_messages.split_local_system_prefix``): its one system row, as blocks or one lane's fold
-        of them, then the notice row before the task with the same text."""
+        of them, then the user row its notice opens, with the same notice before the task's own words."""
         from ouroboros.llm_messages import split_local_system_prefix
 
         sent, moved = split_local_system_prefix([composed, {"role": "user", "content": ""}])
         if not moved or len(rows) < 2 or not all(isinstance(row, dict) for row in rows[:2]):
             return False
-        system, notice = rows[:2]
+        system, opened = rows[:2]
         content, kept = system.get("content"), sent[0]["content"]
         placed = folded_matches(content, kept) if isinstance(content, str) else block_texts(content) == block_texts(kept)
-        return (placed and system.get("role") == "system" and notice.get("role") == "user"
-                and block_texts(notice.get("content")) == block_texts(sent[1]["content"]))
+        texts = block_texts(opened.get("content"))
+        return (placed and system.get("role") == "system" and opened.get("role") == "user"
+                and bool(texts) and texts[0].startswith(sent[1]["content"]))
 
     plan = getattr(ctx, "context_fit_plan", None)
     core = getattr(plan, "core", None)

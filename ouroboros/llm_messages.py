@@ -106,13 +106,38 @@ HOST_CONTEXT_NOTICE_AFTER_TASK = (
 )
 # The local-server notice (``split_local_system_prefix``): the knowledge index stays in the system message there, and
 # a small model reads the room's record in a user turn as earlier words, so it names that record as the same message.
+# It opens the task's own user message and closes with ``LOCAL_NOTICE_END``: a strict template refuses two user turns.
 HOST_CONTEXT_NOTICE_LOCAL = (
     "Host context for this turn: memory, runtime facts and recent activity, rendered by the runtime as a "
     "continuation of the system prompt. Not written by my human and not a message to answer; the message to act on "
-    "follows next. Where the recent activity already shows that message, it is the same message, not a repeat; "
-    "bracketed row headers are host labels, never reply text."
+    "follows [END SYSTEM NOTICE]. Where the recent activity already shows that message, it is the same message, not "
+    "a repeat; bracketed row headers are host labels, never reply text."
 )
+LOCAL_NOTICE_END = "[END SYSTEM NOTICE]"
 SYSTEM_PREFIX_SPLIT_PLACEMENTS = ("before_task", "after_task")
+
+
+def local_notice(body: str) -> str:
+    """The host context a local server's send puts before the task (``split_local_system_prefix``), bounded on
+    both sides: the ``[SYSTEM NOTICE]`` marker and ``HOST_CONTEXT_NOTICE_LOCAL``, then ``body``, then its end line."""
+    return f"[SYSTEM NOTICE]\n{HOST_CONTEXT_NOTICE_LOCAL}\n\n{body}\n{LOCAL_NOTICE_END}"
+
+
+def _opened_by_notice(notice: str, content: Any) -> Any:
+    """``content`` after ``notice`` and a blank line, placed as ``_content_with_system_notice_marker`` places its
+    marker: a string stays one string; a list's leading text part takes it, else it leads as a part of its own, so an
+    image keeps its place and every part its bytes. None for a content shape no user turn has."""
+    lead = notice + "\n\n"
+    if content is None or isinstance(content, str):
+        return lead + (content or "")
+    if not isinstance(content, list):
+        return None
+    opened = copy.deepcopy(content)
+    first = opened[0] if opened else None
+    if isinstance(first, dict) and str(first.get("type") or "") in {"text", "input_text"} and isinstance(first.get("text"), str):
+        opened[0] = {**first, "text": lead + first["text"]}
+        return opened
+    return [{"type": "text", "text": lead}, *opened]
 
 
 def _declared_leading(messages: List[Dict[str, Any]]):
@@ -199,14 +224,17 @@ def split_local_system_prefix(messages: List[Dict[str, Any]]) -> tuple[List[Dict
 
     Returns ``(messages, moved_blocks)`` for the shape ``split_leading_system_prefix`` takes;
     any other shape comes back unchanged with ``0``. llama.cpp and Ollama restore a hybrid
-    model's state only from checkpoints they take at message boundaries, so a room, clock or
-    counter that changes inside the leading system message re-reads everything before it (S18:
-    51-56 thousand tokens per turn on a 9B; S19: with this layout the next turn read 42,947
-    from cache). ONE system message keeps the declared blocks and the changing block's declared
-    head (``STABLE_HEAD_KEY``), since strict chat templates refuse a second system message and
-    the developer role; the rest of the changing text rides verbatim as ONE ``[SYSTEM NOTICE]``
-    user message before the task (``HOST_CONTEXT_NOTICE_LOCAL``). Pure: the canonical
-    messages are never mutated, so a round's copy extends the last and a count reads the send.
+    model's state only from checkpoints they take at message boundaries (llama.cpp: where a user
+    message starts), so a room, clock or counter that changes inside the leading system message
+    re-reads everything before it (S18: 51-56 thousand tokens per turn on a 9B; S19: with the
+    changing text in the first user message the next turn read 42,947 from cache). ONE system
+    message keeps the declared blocks and the changing block's declared head (``STABLE_HEAD_KEY``),
+    since strict chat templates refuse a second system message and the developer role; the rest of
+    the changing text, verbatim, opens the first user message as a ``local_notice``, the person's own
+    content after its end line, since a template that wants alternating roles refuses a second user
+    turn as well (with no user message right after the system one the notice is a user message of
+    its own). Pure: the canonical messages are never mutated, so a round's copy extends the last and
+    a count reads the send.
     """
     found = _declared_leading(messages)
     if found is None:
@@ -225,9 +253,14 @@ def split_local_system_prefix(messages: List[Dict[str, Any]]) -> tuple[List[Dict
         return messages, 0
     system = {key: copy.deepcopy(value) for key, value in leading.items() if key != STABLE_PREFIX_BLOCKS_KEY}
     system["content"] = kept
-    notice = _MessageShapingMixin._content_with_system_notice_marker(
-        HOST_CONTEXT_NOTICE_LOCAL + "\n\n" + "\n\n".join(moved))
-    return [system, {"role": "user", "content": notice}, *(copy.deepcopy(m) for m in messages[1:])], len(moved)
+    notice, rest = local_notice("\n\n".join(moved)), [copy.deepcopy(m) for m in messages[1:]]
+    first = rest[0] if rest and isinstance(rest[0], dict) and str(rest[0].get("role") or "") == "user" else None
+    opened = None if first is None else _opened_by_notice(notice, first.get("content"))
+    if opened is None:
+        rest.insert(0, {"role": "user", "content": notice})
+    else:
+        rest[0] = {**first, "content": opened}
+    return [system, *rest], len(moved)
 
 
 def project_declared_system_prefix(

@@ -123,13 +123,14 @@ def estimate_context_prompt_tokens(
     provider: str = "",
     reasoning_effort: str = "",
     chars: bool = False,
+    base_url: str = "",
 ) -> int:
     """Estimate the complete inspectable context shape with bounded images (``chars``: its JSON characters).
 
-    The built-in model sends a declared leading system message as one system message and a notice
-    (``llm_messages.split_local_system_prefix``), and so may a compatible connection to the person's own
-    server; its address is not read here, so a compatible route counts both shapes and a public gateway
-    is priced that notice high."""
+    A local server (``llm_openai_compatible.local_server_route`` of ``provider`` and ``base_url``, the sender's
+    own predicate) is sent a declared leading system message as one system message and a notice opening the task
+    (``llm_messages.split_local_system_prefix``), and is priced so; any other route, a compatible one whose
+    address is not given included, is priced as it is sent, without the notice."""
     from ouroboros.anthropic_native_custody import (
         context_custody_proxy,
         custody_private_key,
@@ -189,12 +190,13 @@ def estimate_context_prompt_tokens(
         return text
 
     shapes = _request_shapes(visible(messages), tools, provider, reasoning_effort)
-    if provider in ("local", "openai-compatible"):  # projected from the declarations the visible copy drops
+    from ouroboros.llm_openai_compatible import local_server_route
+
+    if local_server_route({"provider": provider, "base_url": base_url}):  # from the declarations visible() drops
         from ouroboros.llm_messages import split_local_system_prefix
 
         local, moved = split_local_system_prefix(messages)
-        if moved:
-            shapes = ((visible(local), shapes[0][1]),) if provider == "local" else (*shapes, (visible(local), shapes[0][1]))
+        shapes = ((visible(local), shapes[0][1]),) if moved else shapes
     longest = max(len(serialized(*shape)) for shape in shapes)
     return longest if chars else max(1, (longest + 3) // 4)
 
@@ -355,7 +357,8 @@ def measure_main_fit(
         OWNER_LOW_TARGET_TOKENS, OWNER_NANO_TARGET_TOKENS, context_mode_limits, reply_allowance_tokens,
     )
 
-    raw_input = int(estimate_context_prompt_tokens(messages, tools, provider=plan.provider, reasoning_effort=reasoning_effort))
+    raw_input = int(estimate_context_prompt_tokens(messages, tools, provider=plan.provider, reasoning_effort=reasoning_effort,
+                                                   base_url=getattr(plan, "route_base_url", "")))
     anchored = anchor is not None and plan.window_basis != "estimator" and not refused_density
     density, basis = ((1.0, "cold_estimate") if plan.window_basis == "estimator" else
                       (float(refused_density), "refused_input") if refused_density else

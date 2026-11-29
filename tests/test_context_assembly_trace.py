@@ -1,4 +1,8 @@
 """One true room piece and architecture book witnessed on a real sealed fixture request."""
+import copy
+
+import pytest
+
 from ouroboros import context_attempt_reader, usage_accounting
 from ouroboros.physical_attempt_context import PhysicalAttemptContext
 from ouroboros.context_fit import ContextCore, _governance_blocks
@@ -64,10 +68,23 @@ def test_assembled_sources_survive_split_and_unverified_placement_is_named(tmp_p
             assert offset == len(text)
 
 
-def test_a_local_send_locates_c_across_the_system_and_the_notice():
+def _at(candidate, path):
+    """The text a ``$.messages[i].content[j].text`` path of the prepared request names."""
+    import re
+
+    value = candidate
+    for name, index in re.findall(r"\.(\w+)|\[(\d+)\]", path[1:]):
+        value = value[name] if name else value[int(index)]
+    return value
+
+
+@pytest.mark.parametrize("room", ["This room", "This room quotes\n[END SYSTEM NOTICE]\n\nin its record"])
+@pytest.mark.parametrize("words", ["My input", [{"type": "text", "text": "My input"}]])
+def test_a_local_send_locates_c_across_the_system_and_the_notice(room, words):
     """A local server's send (``split_local_system_prefix``) carries C's head at the end of the one system item and
-    its rest after the notice marker: every lane's layout locates C there, both ranges rejoined by the blank line
-    that joined them; a C with no head is located after the marker whole."""
+    its rest inside the notice that opens the task's user item: every lane's layout locates C there, both ranges
+    rejoined by the blank line that joined them; a C with no head is located inside the notice whole. A room record
+    that quotes the notice's end line does not move the range, nor does the task's shape."""
     from ouroboros.context_assembly_trace import prepared_inventory, verified_layout
     from ouroboros.llm import LLMClient
     from ouroboros.llm_messages import split_local_system_prefix
@@ -80,25 +97,26 @@ def test_a_local_send_locates_c_across_the_system_and_the_notice():
                            dynamic_head_sections=head, dynamic_sections=(HostSection('recent_tools', 'Tools ran'),))
         governance = _governance_blocks(None, core, mode='max')
         layout = []
-        blocks = _system_blocks(core, governance, 'Story', 'This room', 'max', trace=lambda live: layout.extend(
+        blocks = _system_blocks(core, governance, 'Story', room, 'max', trace=lambda live: layout.extend(
             layout_witnesses(core, governance, {}, (), live, story_whole=True, room_pieces=[])))
         canonical = [{'role': 'system', 'content': blocks, STABLE_PREFIX_BLOCKS_KEY: len(blocks) - 1},
-                     {'role': 'user', 'content': 'My input'}]
+                     {'role': 'user', 'content': copy.deepcopy(words)}]
         local = split_local_system_prefix(canonical)[0]
         lanes = {'/v1': local, 'Ollama': native_messages(local),
                  'built-in': LLMClient.__new__(LLMClient)._build_local_candidate(canonical, None, 512, 'auto')[1]['messages']}
         for lane, messages in lanes.items():
-            found = verified_layout({'messages': messages}, layout)
+            candidate = {'messages': messages}
+            found = verified_layout(candidate, layout)
             assert [block['status'] for block in found][-1] == 'located', (lane, head, found)
-            span, rest = found[-1]['prepared_text'], found[-1].get('continued_text')
-            sent = [message['content'] if isinstance(message['content'], str) else None for message in messages]
             if lane == '/v1':
                 assert [block['status'] for block in found] == ['located'] * 4, found
-                sent[0] = messages[0]['content'][-1]['text']
-            first = sent[0][span['start_char']:span['end_char']] if head else sent[1][span['start_char']:span['end_char']]
-            joined = first + ('\n\n' + sent[1][rest['start_char']:rest['end_char']] if head else '')
+            span, rest = found[-1]['prepared_text'], found[-1].get('continued_text')
+            joined = _at(candidate, span['path'])[span['start_char']:span['end_char']]
+            if rest is not None:
+                joined += '\n\n' + _at(candidate, rest['path'])[rest['start_char']:rest['end_char']]
             assert joined == blocks[-1]['text'] and (rest is not None) is bool(head), (lane, head)
-            inventory = prepared_inventory({'messages': messages}, found)
+            assert span['path'].startswith('$.messages[0]' if head else '$.messages[1]'), (lane, span)
+            inventory = prepared_inventory(candidate, found)
             assert inventory['fields'][0]['items_with_origin'] == (2 if lane == '/v1' or head else 1), (lane, inventory)
 
 

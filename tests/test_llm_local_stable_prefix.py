@@ -1,12 +1,14 @@
 """A local server reads the start of Main's request from its cache on the next turn.
 
 llama.cpp and Ollama restore a hybrid model's state (Qwen3.5) only from checkpoints taken at message
-boundaries. Main's leading system message used to end with the changing block (room, clock, task id,
-counters), so every turn re-read the whole request (S18: 51-56 thousand tokens, 43-56 s on a 9B).
-On a local route the send copy (``llm_messages.split_local_system_prefix``) is ONE system message of the
-declared stable blocks and the changing block's head (``STABLE_HEAD_KEY``), then ONE ``[SYSTEM NOTICE]``
-user message with the rest, verbatim, before the task; cloud routes keep their bytes. The real starts of
-two turns are built by ``context.build_context_fit_plan`` and sent through each local lane's own sender.
+boundaries (llama.cpp: where a user message starts). Main's leading system message used to end with the
+changing block (room, clock, task id, counters), so every turn re-read the whole request (S18: 51-56 thousand
+tokens, 43-56 s on a 9B). On a local route the send copy (``llm_messages.split_local_system_prefix``) is ONE
+system message of the declared stable blocks and the changing block's head (``STABLE_HEAD_KEY``), then the
+task's own user message, opened by a ``[SYSTEM NOTICE]`` with the rest, verbatim, up to its end line: no second
+system message and no second user turn, which strict chat templates refuse. Cloud routes keep their bytes. The
+real starts of two turns are built by ``context.build_context_fit_plan`` and sent through each local lane's own
+sender.
 """
 from __future__ import annotations
 
@@ -20,7 +22,7 @@ import pytest
 
 from ouroboros.llm import LLMClient
 from ouroboros.llm_messages import (
-    HOST_CONTEXT_NOTICE_LOCAL, STABLE_HEAD_KEY, STABLE_PREFIX_BLOCKS_KEY, split_leading_system_prefix,
+    HOST_CONTEXT_NOTICE_LOCAL, STABLE_HEAD_KEY, STABLE_PREFIX_BLOCKS_KEY, local_notice, split_leading_system_prefix,
     split_local_system_prefix,
 )
 from tests._ollama import LlamaCppHTTP, OllamaHTTP, TOOLS, _compatible_target, install_http as install_http
@@ -28,8 +30,11 @@ from tests.test_nano_local_exact import _local_lane, _nano
 from tests.test_physical_candidate_capture import _scope, data_root as _data_root
 
 data_root = _data_root
-TEMPLATE = pathlib.Path(__file__).parent / "fixtures" / "local_reasoning" / "llama-b12421-qwen35-9b-chat-template.jinja"
-NOTICE = "[SYSTEM NOTICE]\n" + HOST_CONTEXT_NOTICE_LOCAL + "\n\n"
+FIXTURES = pathlib.Path(__file__).parent / "fixtures" / "local_reasoning"
+TEMPLATE = FIXTURES / "llama-b12421-qwen35-9b-chat-template.jinja"
+STRICT = FIXTURES / "llama-cpp-mistral-small-3.2-chat-template.jinja"  # alternating user/assistant only
+NOTICE, CLOSING = local_notice("\0").split("\0")  # the notice's opening, and its end line before the task
+assert NOTICE == "[SYSTEM NOTICE]\n" + HOST_CONTEXT_NOTICE_LOCAL + "\n\n" and CLOSING == "\n[END SYSTEM NOTICE]"
 WHEN = ("2026-11-28T18:47:40Z", "2026-11-28T18:52:10Z")
 SAID = ("Привет!", "Сколько будет 17×23? Ответь одним числом.")
 DESIGN = "# Design\n\n## Design bible: fixture\n\n" + "One rule kept whole. " * 60 + "\n\n## Appearance\n\nThe rest.\n"
@@ -106,21 +111,23 @@ def _text(content):
 
 
 def _assert_local_layout(canonical, wire, said):
-    """One system message first, ending with C's head; the notice next; everything the canonical system said, in order
-    and verbatim, but the blank line that joined C's head to its rest."""
+    """One system message, ending with C's head, then ONE user message: the notice with everything else the canonical
+    system said, in order and verbatim but for the blank line that joined C's head to its rest, its end line, and the
+    task after it, the person's words included."""
     roles = [row["role"] for row in wire]
-    assert roles.count("system") == 1 and roles[:2] == ["system", "user"], roles
+    assert roles == ["system", "user"], roles
     stable = [block["text"] for block in canonical[0]["content"][:canonical[0][STABLE_PREFIX_BLOCKS_KEY]]]
     changing = canonical[0]["content"][-1]
     head = changing["text"][:changing[STABLE_HEAD_KEY]["chars"]]
     assert head.strip() and changing["text"][len(head):].startswith("\n\n## This room (")
-    system, notice = _text(wire[0]["content"]), _text(wire[1]["content"])
+    system, opened = _text(wire[0]["content"]), _text(wire[1]["content"])
     position = 0
     for text in (*stable, head):
         position = system.index(text, position) + len(text)
     assert system.endswith(head) and not system.endswith("\n")
-    assert notice == NOTICE + changing["text"][len(head) + 2:] and notice[len(NOTICE):].startswith("## This room (")
-    assert said in _text(wire[-1]["content"]) and wire[-1]["role"] == "user"
+    notice = NOTICE + changing["text"][len(head) + 2:] + CLOSING + "\n\n"
+    assert opened.startswith(notice) and notice[len(NOTICE):].startswith("## This room (")
+    assert said in opened[len(notice):]
 
 
 def test_two_turns_keep_the_leading_system_byte_identical_on_every_local_lane(tmp_path, monkeypatch, install_http,
@@ -195,7 +202,11 @@ def test_cloud_routes_send_the_bytes_they_sent_before_the_head_declaration(tmp_p
     assert codex[0] == codex[1] and HOST_CONTEXT_NOTICE_LOCAL not in json.dumps(codex[0], ensure_ascii=False)
 
 
-def _qwen35():
+def _template(path):
+    """``(jinja2, render)`` for a GGUF chat template, rendered as llama.cpp's server prepares messages for it: a
+    call's JSON arguments parsed into an object, a list of text parts joined by one newline (its
+    ``common_chat_msgs_to_json_oaicompat`` for a template that takes plain text). Ollama's native rows are
+    already strings; its own Go template is not this one, so a native payload's rendering is an approximation."""
     jinja2 = pytest.importorskip("jinja2")  # a dev dependency; the app's own commit gate may lack it
     from jinja2.sandbox import ImmutableSandboxedEnvironment
 
@@ -203,17 +214,40 @@ def _qwen35():
         raise jinja2.exceptions.TemplateError(message)
 
     environment = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
-    environment.globals["raise_exception"] = raise_exception
-    template = environment.from_string(TEMPLATE.read_text(encoding="utf-8"))
+    environment.globals.update(raise_exception=raise_exception, strftime_now=lambda _form: "2026-11-29")
+    template = environment.from_string(path.read_text(encoding="utf-8"))
+
+    def prepared(row):
+        content = row.get("content")
+        if isinstance(content, list) and all(part.get("type") == "text" for part in content):
+            row = {**row, "content": "\n".join(part["text"] for part in content)}
+        if row.get("tool_calls"):
+            row = {**row, "tool_calls": [{**call, "function": {**call["function"], "arguments": json.loads(
+                call["function"]["arguments"])}} if isinstance(call["function"].get("arguments"), str) else call
+                for call in row["tool_calls"]]}
+        return row
 
     def render(messages):
-        # llama.cpp parses a call's JSON arguments before its template runs; the native rows already hold objects.
-        rows = [{**row, "tool_calls": [{**call, "function": {**call["function"], "arguments": json.loads(
-            call["function"]["arguments"])}} if isinstance(call["function"].get("arguments"), str) else call
-            for call in row["tool_calls"]]} if row.get("tool_calls") else row for row in messages]
-        return template.render(messages=rows, tools=TOOLS, add_generation_prompt=True)
+        return template.render(messages=[prepared(row) for row in messages], tools=TOOLS, add_generation_prompt=True,
+                               bos_token="<s>", eos_token="</s>")
 
     return jinja2, render
+
+
+CALL = {"id": "a1b2c3d4e", "type": "function", "function": {"name": "get_value", "arguments": '{"name": "x"}'}}
+
+
+def _rounds(turns):
+    """Each turn's next request: its tool call and the result (nine-character id, as Mistral's template demands)."""
+    from ouroboros.context_fit import seal_task_transcript
+
+    rounds = []
+    for rows in turns:
+        later = [*copy.deepcopy(rows), {"role": "assistant", "content": "", "tool_calls": [copy.deepcopy(CALL)]},
+                 {"role": "tool", "tool_call_id": CALL["id"], "name": "get_value", "content": "42"}]
+        seal_task_transcript(later)
+        rounds.append(later)
+    return rounds
 
 
 def test_the_qwen35_template_renders_every_lanes_payload_for_two_turns_and_a_tool_round(tmp_path, monkeypatch,
@@ -222,17 +256,9 @@ def test_the_qwen35_template_renders_every_lanes_payload_for_two_turns_and_a_too
     turns and the tool round after each: no exception; every request renders alike up to the first user message,
     where the server checkpoints; a round extends its turn's first request. The canonical layout diverges inside the
     system message, and the OpenAI split's second system item is refused."""
-    from ouroboros.context_fit import seal_task_transcript
-
-    jinja2, render = _qwen35()
+    jinja2, render = _template(TEMPLATE)
     turns = _turns(tmp_path, monkeypatch)
-    rounds = []
-    for rows in turns:
-        call = {"id": "call-1", "type": "function", "function": {"name": "get_value", "arguments": '{"name": "x"}'}}
-        later = [*copy.deepcopy(rows), {"role": "assistant", "content": "", "tool_calls": [call]},
-                 {"role": "tool", "tool_call_id": "call-1", "name": "get_value", "content": "42"}]
-        seal_task_transcript(later)
-        rounds.append(later)
+    rounds = _rounds(turns)
     user = "<|im_start|>user\n"
     for lane, pairs in _send(monkeypatch, install_http, data_root, [*turns, *rounds]).items():
         rendered = [render(wire) for wire, _usage in pairs]
@@ -246,6 +272,30 @@ def test_the_qwen35_template_renders_every_lanes_payload_for_two_turns_and_a_too
     assert shared < canonical[0].index(user), "the canonical layout diverges before any checkpoint"
     with pytest.raises(jinja2.exceptions.TemplateError, match="System message must be at the beginning"):
         render(split_leading_system_prefix(turns[0])[0])
+
+
+def test_a_strict_template_takes_every_lanes_first_turn_second_turn_and_tool_round(tmp_path, monkeypatch,
+                                                                                   install_http, data_root):
+    """A template that refuses all but alternating user and assistant turns after the system message (Mistral Small
+    3.2, llama.cpp's copy) renders what each local lane sends for the first turn, the second and the tool round
+    after each; the start up to the first user turn's notice opening stays the same, a round extends its turn. The
+    previous layout, its notice a user turn of its own before the task, is refused."""
+    jinja2, render = _template(STRICT)
+    turns = _turns(tmp_path, monkeypatch)
+    opening = "[INST]" + NOTICE
+    for lane, pairs in _send(monkeypatch, install_http, data_root, [*turns, *_rounds(turns)]).items():
+        rendered = [render(wire) for wire, _usage in pairs]
+        start = rendered[0].index(opening) + len(opening)
+        assert {text[:start] for text in rendered} == {rendered[0][:start]}, lane
+        assert rendered[0].count("[INST]") == 1 and SAID[1] in rendered[1], lane
+        assert rendered[2].startswith(rendered[0]) and rendered[3].startswith(rendered[1]), lane
+        assert "[TOOL_RESULTS]a1b2c3d4e[TOOL_CONTENT]42[/TOOL_RESULTS]" in rendered[3], lane
+    system, opened = split_local_system_prefix(turns[0])[0][:2]
+    task = _text(turns[0][1]["content"])
+    notice = {"role": "user", "content": _text(opened["content"])[:-len(task) - 2]}
+    assert notice["content"].endswith(CLOSING)
+    with pytest.raises(jinja2.exceptions.TemplateError, match="roles must alternate"):
+        render([system, notice, copy.deepcopy(turns[0][1])])
 
 
 def test_the_built_in_model_counts_the_copy_it_sends(tmp_path, monkeypatch, data_root):
@@ -285,39 +335,62 @@ def test_a_local_server_is_the_built_in_model_or_the_persons_own_address(target,
              STABLE_PREFIX_BLOCKS_KEY: 1}, {"role": "user", "content": "task"}]
     assert local_server_route(target) is local
     projected = project_route_system(dict(target), copy.deepcopy(rows))
-    assert (projected[1]["content"] == NOTICE + "## This room\n\nrow") is local
+    assert (projected[1:] == [{"role": "user", "content": NOTICE + "## This room\n\nrow" + CLOSING + "\n\ntask"}]) is local
     assert not private_host("http://100.100.10.20:8080/v1") and not private_host("https://gpu-box.tail1234.ts.net/v1")
 
 
+@pytest.mark.parametrize("provider,base_url,local", [
+    ("deepseek", "", False),
+    ("openai-compatible", "https://compat.invalid/v1", False),  # a public gateway: sent the canonical bytes
+    ("openai-compatible", "", False),  # no address given: priced as a public one is sent
+    ("openai-compatible", "http://127.0.0.1:8080/v1", True),
+    ("openai-compatible", "http://100.100.10.20:8080/v1", True),  # a Tailscale node
+    ("local", "", True),  # the built-in model
+])
+def test_the_estimate_prices_the_copy_its_route_sends(tmp_path, monkeypatch, provider, base_url, local):
+    """The fit counts what the sender sends (``project_route_system`` for the route): the notice only where a local
+    server gets one."""
+    from ouroboros.context_fit import estimate_context_prompt_tokens
+    from ouroboros.llm_openai_compatible import project_route_system
+
+    rows = _turns(tmp_path, monkeypatch)[0]
+    sent = project_route_system({"provider": provider, "base_url": base_url}, copy.deepcopy(rows))
+    assert (sent != rows) is local
+    priced = estimate_context_prompt_tokens(rows, TOOLS, provider=provider, base_url=base_url)
+    assert priced == estimate_context_prompt_tokens(sent, TOOLS, provider=provider, base_url=base_url)
+    canonical = estimate_context_prompt_tokens(rows, TOOLS, provider="deepseek")
+    if local:
+        assert priced - canonical >= len(NOTICE + CLOSING) // 4 - 8
+    else:
+        assert priced == canonical
+
+
 def test_the_estimate_prices_the_local_notice_at_the_window_edge(tmp_path, monkeypatch):
-    """The fit counts what a local server is sent (``estimate_context_prompt_tokens``): at the window where a cloud
-    route's request just fits, the built-in model's and a compatible server's same request misses by the notice."""
+    """At the window where a cloud route's request just fits (``measure_main_fit``), a public compatible gateway's
+    same request fits too: it is sent no notice. The built-in model's and the person's own server's misses by it."""
     from ouroboros.context_anchor import InputAnchor
     from ouroboros.context_fit import estimate_context_prompt_tokens, measure_main_fit
     from tests._context_fit_fixtures import _plan
 
     rows = _turns(tmp_path, monkeypatch)[0]
+    canonical = estimate_context_prompt_tokens(rows, TOOLS, provider="deepseek")
     local = estimate_context_prompt_tokens(split_local_system_prefix(rows)[0], TOOLS)
-    sizes = {provider: estimate_context_prompt_tokens(rows, TOOLS, provider=provider)
-             for provider in ("anthropic", "deepseek", "local", "openai-compatible")}
-    assert sizes == {"anthropic": sizes["deepseek"], "deepseek": sizes["deepseek"], "local": local, "openai-compatible": local}
-    assert local - sizes["deepseek"] >= len(NOTICE) // 4 - 8
-
     anchor = InputAnchor(input_tokens=1_000_000, estimate_tokens=1_000_000, round=1)  # this conversation's density 1.0
 
-    def deficit(provider, window):
-        plan = replace(_plan(preferred="max", window=window), provider=provider)
+    def deficit(provider, window, base_url=""):
+        plan = replace(_plan(preferred="max", window=window), provider=provider, route_base_url=base_url)
         measured = measure_main_fit(plan, rows, TOOLS, anchor=anchor, profile="owner_max", rendered_mode="max",
                                     round_id="edge:round:1").measurement
-        return measured, measured.capacity_deficit_tokens or 0
+        return measured.capacity_deficit_tokens or 0
 
-    low, high = sizes["deepseek"], sizes["deepseek"] + 400_000
+    low, high = canonical, canonical + 400_000
     while low < high:  # the smallest window that holds the cloud route's request
         middle = (low + high) // 2
-        low, high = (low, middle) if deficit("deepseek", middle)[1] == 0 else (middle + 1, high)
-    assert deficit("deepseek", high)[1] == 0 and deficit("deepseek", high - 1)[1] > 0
-    for provider in ("local", "openai-compatible"):
-        assert deficit(provider, high)[1] == local - sizes["deepseek"], provider
+        low, high = (low, middle) if deficit("deepseek", middle) == 0 else (middle + 1, high)
+    assert deficit("deepseek", high) == 0 and deficit("deepseek", high - 1) > 0
+    assert deficit("openai-compatible", high, "https://compat.invalid/v1") == 0
+    for provider, base_url in (("openai-compatible", "http://127.0.0.1:8080/v1"), ("local", "")):
+        assert deficit(provider, high, base_url) == local - canonical > 0, provider
 
 
 def test_the_projection_leaves_every_other_shape_alone():
@@ -327,6 +400,9 @@ def test_the_projection_leaves_every_other_shape_alone():
 
     stable = {"type": "text", "text": "governance", "cache_control": {"type": "ephemeral"}}
     task = {"role": "user", "content": "task"}
+
+    def opened(text):
+        return {"role": "user", "content": NOTICE + text + CLOSING + "\n\ntask"}
 
     def declared(changing):
         return [{"role": "system", "content": [stable, changing], STABLE_PREFIX_BLOCKS_KEY: 1}, task]
@@ -339,19 +415,46 @@ def test_the_projection_leaves_every_other_shape_alone():
         before = copy.deepcopy(shape)
         assert split_local_system_prefix(shape) == (shape, 0) and shape == before
     whole = split_local_system_prefix(declared({"type": "text", "text": "## This room\n\nrow"}))[0]
-    assert whole == [{"role": "system", "content": [stable]}, {"role": "user", "content": NOTICE + "## This room\n\nrow"},
-                     task]
+    assert whole == [{"role": "system", "content": [stable]}, opened("## This room\n\nrow")]
     blank = {"type": "text", "text": "  \n\n## This room", STABLE_HEAD_KEY: {"chars": 3}}
-    assert split_local_system_prefix(declared(blank))[0][1]["content"] == NOTICE + blank["text"]
+    assert split_local_system_prefix(declared(blank))[0][1:] == [opened(blank["text"])]
     changing = {"type": "text", "text": "maps\n\n## This room", STABLE_HEAD_KEY: {"chars": 4}}
     split = split_local_system_prefix(declared(changing))[0]
     assert split[0]["content"] == [stable, {"type": "text", "text": "maps"}]
-    assert split[1]["content"] == NOTICE + "## This room" and split[2] == task
+    assert split[1:] == [opened("## This room")]
     narrowed = reheaded(changing, "maps", "map index, shorter")  # a yielded head (a book map's step)
     assert narrowed == {"type": "text", "text": "map index, shorter\n\n## This room", STABLE_HEAD_KEY: {"chars": 18}}
     assert split_local_system_prefix(declared(narrowed))[0][0]["content"][-1]["text"] == "map index, shorter"
     emptied = reheaded(changing, "maps", "")
     assert emptied == {"type": "text", "text": "## This room"} and changing["text"] == "maps\n\n## This room"
-    assert split_local_system_prefix(declared(emptied))[0][:2] == [{"role": "system", "content": [stable]},
-                                                                   {"role": "user", "content": NOTICE + "## This room"}]
+    assert split_local_system_prefix(declared(emptied))[0] == [{"role": "system", "content": [stable]}, opened("## This room")]
     assert STABLE_HEAD_KEY not in reheaded({"type": "text", "text": "maps", STABLE_HEAD_KEY: {"chars": 4}}, "maps", "m")
+
+
+def test_the_notice_opens_the_task_in_its_own_shape():
+    """The person's message keeps its shape and parts after the notice: a string stays a string, a leading text part
+    takes the notice, an image first gets a text part before it; the task's own keys stay. With no user message right
+    after the system one the notice is a user message of its own, so a turn after the system one is always a user
+    one. The canonical rows are never changed."""
+    stable = {"type": "text", "text": "governance"}
+    system = {"role": "system", "content": [stable, {"type": "text", "text": "room"}], STABLE_PREFIX_BLOCKS_KEY: 1}
+    notice = NOTICE + "room" + CLOSING
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+    shapes = [
+        ({"role": "user", "content": [{"type": "text", "text": "look", "cache_control": {"type": "ephemeral"}}, image],
+          "cache_control": {"type": "ephemeral"}},
+         [{"type": "text", "text": notice + "\n\nlook", "cache_control": {"type": "ephemeral"}}, image]),
+        ({"role": "user", "content": [image, {"type": "text", "text": "what is it?"}]},
+         [{"type": "text", "text": notice + "\n\n"}, image, {"type": "text", "text": "what is it?"}]),
+        ({"role": "user", "content": None}, notice + "\n\n"),
+    ]
+    for task, content in shapes:
+        rows = [copy.deepcopy(system), task]
+        before = copy.deepcopy(rows)
+        sent, moved = split_local_system_prefix(rows)
+        assert moved == 1 and rows == before
+        assert sent == [{"role": "system", "content": [stable]}, {**task, "content": content}]
+    answer = {"role": "assistant", "content": "earlier"}
+    for rest in ([answer], []):
+        assert split_local_system_prefix([copy.deepcopy(system), *rest])[0] == [
+            {"role": "system", "content": [stable]}, {"role": "user", "content": notice}, *rest]

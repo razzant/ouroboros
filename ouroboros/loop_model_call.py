@@ -511,7 +511,7 @@ def _rebind_context_fit_plan(
     window_tokens, known_window = window.total_equivalent, window.usable is not None
     shape = {"provider": str(route.get("provider") or ""),  # the request as the next send shapes it, as a round measures it
              "reasoning_effort": str((getattr(tools._ctx, "active_effort", "") if reasoning_effort is None
-                                      else reasoning_effort) or "")}
+                                      else reasoning_effort) or ""), "base_url": str(route.get("base_url") or "")}
     mode = start_mode or preferred
     trials = schema_trials or (None if route_is_preference else route_schema_trials(
         tools, messages, tool_schemas, shown_mode or mode, model, use_local, reselect=(not route_is_preference and (
@@ -587,7 +587,7 @@ def publish_rebound_view(tools, rebound, mode, messages, tool_schemas, start_mod
                 "window_tokens": rebound.window_tokens,
                 "known_window": bool(rebound.window_record and rebound.window_record.usable is not None),
                 "projected_prompt_tokens": int(estimate_context_prompt_tokens(messages, tool_schemas,
-                    provider=rebound.provider, reasoning_effort=rebound.start_reasoning_effort)
+                    provider=rebound.provider, reasoning_effort=rebound.start_reasoning_effort, base_url=rebound.route_base_url)
                                                * rebound.projection(mode).calibration_ratio),
                 "view_kept": messages[0] == shown,  # the system view sent before this rebind, byte for byte
             },

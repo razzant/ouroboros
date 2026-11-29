@@ -235,13 +235,14 @@ def _text_block(content, index, path):
 
 def _layout_carriers(candidate, row):
     """Only route-owned coordinates: a source repeated later in chat is not a witness. Each carrier is
-    ``(path, text, offset, rest)``: ``text[offset:]``, then ``rest`` when C's head and rest were sent apart."""
+    ``(path, text, start, end, rest)``: ``text[start:end]``, then ``rest`` (``(path, text, start, end)``) when C's
+    head and rest were sent apart."""
     from ouroboros.llm_messages import HOST_CONTEXT_NOTICE_BEFORE_TASK, HOST_CONTEXT_NOTICE_AFTER_TASK
 
     index = row['block']
     for key in ('system', 'instructions'):
         for path, text in _text_block(candidate.get(key), index, f'$.{key}'):
-            yield path, text, 0, None
+            yield path, text, 0, len(text), None
     for key in ('messages', 'input'):
         messages = candidate.get(key)
         if not isinstance(messages, list) or not messages or not isinstance(messages[0], dict):
@@ -249,7 +250,7 @@ def _layout_carriers(candidate, row):
         role = ('system', 'developer') if key == 'input' else ('system',)
         if messages[0].get('role') in role:
             for path, text in _text_block(messages[0].get('content'), index, f'$.{key}[0].content'):
-                yield path, text, 0, None
+                yield path, text, 0, len(text), None
             yield from _local_carriers(messages, key, row)
         if not index or index >= len(messages):
             continue
@@ -258,7 +259,7 @@ def _layout_carriers(candidate, row):
             continue
         if isinstance(current, dict) and current.get('role') in role:
             for path, text in _text_block(current.get('content'), 0, f'$.{key}[{index}].content'):
-                yield path, text, 0, None
+                yield path, text, 0, len(text), None
         if row['changing']:
             for pos, notice_role, prefix in ((index, 'user', HOST_CONTEXT_NOTICE_BEFORE_TASK),
                                              (index + 1, 'developer', HOST_CONTEXT_NOTICE_AFTER_TASK)):
@@ -267,32 +268,37 @@ def _layout_carriers(candidate, row):
                 marker = '[SYSTEM NOTICE]\n' + prefix + '\n\n'
                 for path, text in _text_block(notice.get('content'), 0, f'$.{key}[{pos}].content'):
                     if text.startswith(marker):
-                        yield path, text, len(marker), None
+                        yield path, text, len(marker), len(text), None
 
 
 _HEAD_JOIN = '\n\n'  # what joins C's head to its rest (``section_floor._system_blocks``); a local send keeps neither copy
 
 
 def _local_carriers(messages, key, row):
-    """C in a local server's send (``llm_messages.split_local_system_prefix``): whole after its notice marker in the
-    second item, or its head ending the first item's last text (a block, or a lane's fold of them) and its rest after
-    that marker."""
-    from ouroboros.llm_messages import HOST_CONTEXT_NOTICE_LOCAL
+    """C in a local server's send (``llm_messages.split_local_system_prefix``): whole inside the notice that opens
+    the first user item, or its head ending the system item's last text (a block, or a lane's fold of them) and its
+    rest inside that notice. The person's words may follow the notice's end line in the same text."""
+    from ouroboros.llm_messages import local_notice
 
-    notice = messages[1] if len(messages) > 1 and isinstance(messages[1], dict) else None
-    if not row['changing'] or notice is None or notice.get('role') != 'user':
+    opened = messages[1] if len(messages) > 1 and isinstance(messages[1], dict) else None
+    if not row['changing'] or opened is None or opened.get('role') != 'user':
         return
-    marker = '[SYSTEM NOTICE]\n' + HOST_CONTEXT_NOTICE_LOCAL + '\n\n'
-    for rest_path, rest in _text_block(notice.get('content'), 0, f'$.{key}[1].content'):
-        if not rest.startswith(marker):
+    opening, closing = local_notice('\0').split('\0')
+    for rest_path, rest in _text_block(opened.get('content'), 0, f'$.{key}[1].content'):
+        if not rest.startswith(opening):
             continue
-        yield rest_path, rest, len(marker), None
-        head_chars = row['carrier_chars'] - len(_HEAD_JOIN) - (len(rest) - len(marker))
+        start = len(opening)
+        if rest.startswith(closing, start + row['carrier_chars']):
+            yield rest_path, rest, start, start + row['carrier_chars'], None
         content = messages[0].get('content')
         last = len(content) - 1 if isinstance(content, list) else 0
-        for path, text in _text_block(content, last, f'$.{key}[0].content'):
-            if 0 < head_chars <= len(text):
-                yield path, text, len(text) - head_chars, (rest_path, rest, len(marker))
+        end = rest.find(closing, start)
+        while end >= 0:  # each end line the room could hold as text: the digest picks the notice's own
+            head_chars = row['carrier_chars'] - len(_HEAD_JOIN) - (end - start)
+            for path, text in _text_block(content, last, f'$.{key}[0].content'):
+                if 0 < head_chars <= len(text):
+                    yield path, text, len(text) - head_chars, len(text), (rest_path, rest, start, end)
+            end = rest.find(closing, end + 1)
 
 
 def verified_layout(candidate, witnesses):
@@ -302,22 +308,22 @@ def verified_layout(candidate, witnesses):
         if row.get('source_kind') != 'system_block':
             continue
         matches = set()
-        for path, text, offset, rest in _layout_carriers(candidate, row):
-            tail = '' if rest is None else _HEAD_JOIN + rest[1][rest[2]:]
-            if len(text) - offset + len(tail) != row['carrier_chars']:
+        for path, text, start, end, rest in _layout_carriers(candidate, row):
+            tail = '' if rest is None else _HEAD_JOIN + rest[1][rest[2]:rest[3]]
+            if end - start + len(tail) != row['carrier_chars']:
                 continue
-            key = id(text), offset, None if rest is None else id(rest[1])
+            key = id(text), start, end, None if rest is None else (id(rest[1]), rest[2], rest[3])
             if key not in measured:
-                measured[key] = digest(text[offset:] + tail)
+                measured[key] = digest(text[start:end] + tail)
             if measured[key] == row['carrier_sha256']:
-                matches.add((path, offset, len(text), None if rest is None else (rest[0], rest[2], len(rest[1]))))
-        path, offset, end, rest = next(iter(matches)) if len(matches) == 1 else (None, 0, 0, None)
+                matches.add((path, start, end, None if rest is None else (rest[0], rest[2], rest[3])))
+        path, start, end, rest = next(iter(matches)) if len(matches) == 1 else (None, 0, 0, None)
         block = {key: row[key] for key in ('block', 'groups', 'groups_omitted')}
         block['chars'] = row['carrier_chars']
         if path is not None and path not in bound_paths and (rest is None or rest[0] not in bound_paths):
             bound_paths.update((path, *(() if rest is None else (rest[0],))))
-            block.update(status='located', prepared_text={'path': path, 'start_char': offset, 'end_char': end})
-            if rest is not None:  # C's rest, after the local notice's marker
+            block.update(status='located', prepared_text={'path': path, 'start_char': start, 'end_char': end})
+            if rest is not None:  # C's rest, inside the local notice
                 block['continued_text'] = {'path': rest[0], 'start_char': rest[1], 'end_char': rest[2]}
         else:
             block['status'] = 'position_unverified'
