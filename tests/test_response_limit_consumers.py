@@ -116,6 +116,10 @@ def test_only_a_stated_fresh_maximum_proves_room_above_the_reserve():
     pinned = {"provider": "openrouter", "provider_routing": {"order": ["baseten"], "allow_fallbacks": False}}
     assert not catalog.proven(pinned) and ResponseLimit(131_072, "asserted", "owner_ack").proven(pinned)
     assert catalog.proven({"provider": "openrouter"}) and catalog.proven({"provider": "openrouter", "provider_routing": "repro"})
+    # The routing the candidate itself carries decides (a recovery rung may pin an upstream the settings do not), and an
+    # empty exclusion list excludes nothing.
+    assert not catalog.proven({"provider": "openrouter"}, {"only": ["baseten"]})
+    assert catalog.proven({"provider": "openrouter", "provider_routing": {"ignore": []}})
 
 def test_old_output_metadata_cannot_borrow_the_fresh_context_timestamp(tmp_path, monkeypatch):
     from ouroboros.response_limits import record_metadata_limit

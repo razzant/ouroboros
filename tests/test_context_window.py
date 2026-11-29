@@ -156,16 +156,20 @@ def test_a_numberless_refusal_of_a_raised_reply_records_the_whole_request_as_a_t
     refusal teaches the route that the whole request was too large, never that its input was (which narrowed every
     later fit on the route while each raised round was refused again)."""
     from types import SimpleNamespace
-    from ouroboros.context_anchor import record_refused_input
+    from ouroboros.context_anchor import REFUSED_INPUTS_KEY, record_refused_input
 
     monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
     plan = SimpleNamespace(route_fp="r", window_witness_bound=True, provider="openai", model="model")
-    for reply, refused, kind in ((131_072, 75_000 + 131_072, "total"), (65_536, 75_000, "input")):
+    # Claudexor's engine takes no output field: its logical reserve never explains a refusal, its input stays the size.
+    for provider, reply, refused, kind in (("openai", 131_072, 75_000 + 131_072, "total"), ("openai", 65_536, 75_000, "input"),
+                                           ("claudexor", 131_072, 75_000, "input")):
         usage = {"_last_llm_provider_message": "Codex reported a failed response.",
                  "_last_llm_provider_answer": {"basis": "typed"}}
-        record_refused_input(usage, plan, 75_000, measured=True, candidate=SimpleNamespace(max_completion_tokens=reply))
+        candidate = SimpleNamespace(provider=provider, max_completion_tokens=reply)
+        record_refused_input(usage, plan, 75_000, measured=True, candidate=candidate)
         row = ce._load(tmp_path)["main_windows"]["r"]["observations"][-1]
         assert (row["refused"], row["kind"]) == (refused, kind)
+        assert bool(usage.get(REFUSED_INPUTS_KEY)) is (kind == "input")  # a raised reply leaves no refused input fact
 
 
 @pytest.mark.parametrize("size,kind,admitted", [

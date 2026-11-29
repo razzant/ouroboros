@@ -256,6 +256,25 @@ def test_a_switched_send_asks_the_reply_its_new_route_plans(main_call, monkeypat
     assert prepared.kwargs["max_tokens"] == asked
 
 
+def test_a_repaired_native_send_reserves_the_ask_its_preparation_made(main_call, monkeypatch):
+    """#4522 review wave 2 (Astra): a Claudexor account repair rebuilds the call; its invocation reserves the
+    reprepared route's ask, not the first route's planned raise (Nano admission with a book charges that reserve)."""
+    from ouroboros import context_measurement, llm_claudexor
+
+    ctx, gateway, _controller, _events, _decide, _observations = main_call
+    gateway.results = [_failed("invalid_continuation", ROUTE_B), result(route=ROUTE_B)]
+    gateway.dispatch = ["not_started", "response_received"]
+    planned = iter([131_072])  # the first route's measurement plans a raise; the repaired one plans none
+    monkeypatch.setattr(context_measurement.MainFitMeasurement, "raised_reply_tokens",
+                        property(lambda _self: next(planned, 0)))
+    reserved, accounted = [], llm_claudexor._accounted_request
+    monkeypatch.setattr(llm_claudexor, "_accounted_request",
+                        lambda invocation: reserved.append(invocation.output_reserve) or accounted(invocation))
+    answer, _cost, _mode = _dispatch(ctx)
+    assert answer["content"] == result()["message"]["content"]
+    assert reserved == [131_072, 65_536]
+
+
 def test_processing_repair_does_not_authorize_native_source_reset(main_call, monkeypatch):
     from ouroboros import llm_claudexor
     from tests.test_processing_claudexor import refusal

@@ -204,6 +204,8 @@ def test_a_catalog_maximum_raises_no_openrouter_route_whose_routing_may_pick_ano
     assert main_wire_ceiling(MAIN_REPLY_CEILING_TOKENS, catalog, context, {"provider": "openrouter"}) == MAIN_REPLY_CEILING_TOKENS
     assert main_wire_ceiling(MAIN_REPLY_CEILING_TOKENS, catalog, context, pinned) == C
     assert main_wire_ceiling(MAIN_REPLY_CEILING_TOKENS, ack, context, pinned) == MAIN_REPLY_CEILING_TOKENS
+    sealed = {"extra_body": {"provider": {"only": ["baseten"]}}}  # a recovery rung's own pin on a default-routed route
+    assert main_wire_ceiling(MAIN_REPLY_CEILING_TOKENS, catalog, context, {"provider": "openrouter"}, sealed) == C
 
 
 def test_a_request_above_the_reserve_without_a_main_context_keeps_its_own_allowance(transport):

@@ -26,7 +26,7 @@ from ouroboros import task_pacing
 from ouroboros import loop_output_exhaustion as output_recovery
 from ouroboros.context_anchor import (CONTEXT_REFUSAL_ROUND_KEY, _restore_context_fit_usage, _snapshot_context_fit_usage,
                                       cited_limit_refusal, main_input_anchor, measured_units, record_input_anchor,
-                                      refused_request_density, reservation_refusal)
+                                      refused_request_density, reservation_refusal, reserve_retry_smaller, sent_reply_tokens)
 from ouroboros.context_budget import BOOK_YIELD_PASSES, MAIN_REPLY_RESERVE_TOKENS, REFUSAL_PASSES, WHOLE_CATEGORY  # one rung order; dispatch stays in this driver
 from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY, FRESH_FACTS_KEY, SIZE_REFUSAL_KEY, remember_size_refusal
 from ouroboros.extension_late_result import return_account, return_processing_preference, take_letter_send
@@ -1142,7 +1142,7 @@ def _failed_capture_is_comparable(capture: Any) -> bool:
 
 
 def _strict_context_shrink_predicate(failed: Any, *, same_round: bool = True) -> Callable[[Any], bool]:
-    """Admit only a strictly smaller candidate of the same provider/model, or a refused raised reply's view at the reserve.
+    """Admit only a strictly smaller candidate of the same provider/model, or a refused raised reply resent at the reserve.
 
     Size recovery also binds the round. Output recovery may carry its exact
     comparison with an unsent prepared view in the saved task across rounds.
@@ -1161,9 +1161,9 @@ def _strict_context_shrink_predicate(failed: Any, *, same_round: bool = True) ->
             and (not same_round or None not in (request.physical_context, failed.physical_context)
                  and request.physical_context.round_id == failed.physical_context.round_id)
             and request.candidate_raw_sha256 != failed.candidate_raw_sha256
-            and request.candidate_context_size_bytes is not None  # smaller in (context bytes, reply past the reserve)
-            and (int(request.candidate_context_size_bytes), request.max_completion_tokens > MAIN_REPLY_RESERVE_TOKENS) < (
-                int(failed.candidate_context_size_bytes), failed.max_completion_tokens > MAIN_REPLY_RESERVE_TOKENS)
+            and request.candidate_context_size_bytes is not None
+            and (int(request.candidate_context_size_bytes) < int(failed.candidate_context_size_bytes)  # size recovery
+                 or same_round and reserve_retry_smaller(failed, request))  # may carry the host's report of the refusal
         )
 
     return predicate
@@ -1386,7 +1386,7 @@ def _call_round_model_once(ctx: _RoundModelCallContext) -> Tuple[Any, float, str
     # The model-free change already made (the steps below) earns the first retry; memory keeps that view's unless refused.
     rebound = ctx.active_context_mode != mode or (bool(ctx.messages) and ctx.messages[0] != shown)
     prepared = (WAKE_DELIVERY_STEP if _project_wake_input(ctx, overflowed=True) else REBOUND_VIEW_STEP if rebound else
-                RESERVE_REPLY_STEP if int(getattr(failed_capture, "max_completion_tokens", 0) or 0) > MAIN_REPLY_RESERVE_TOKENS else "")
+                RESERVE_REPLY_STEP if sent_reply_tokens(failed_capture) > MAIN_REPLY_RESERVE_TOKENS else "")
     return _recover_context_overflow(ctx, failed_capture, cost, prepared=prepared, sized=sized)
 
 
@@ -1413,7 +1413,7 @@ def _refusal_window(ctx: _RoundModelCallContext, fit: Any,
     from ouroboros.size_refusal import refusal_measure
 
     measurement = fit.measurement
-    stated, reply, provider_size = refusal_measure(ctx.accumulated_usage, int(getattr(refused, "max_completion_tokens", 0) or 0) or measurement.reply_allowance_tokens)
+    stated, reply, provider_size = refusal_measure(ctx.accumulated_usage, sent_reply_tokens(refused) or measurement.reply_allowance_tokens)
     sent = int(getattr(refused, "prompt_tokens_bounded_estimate", 0) or 0)  # the refused attempt's own bytes, in this
     sent = math.ceil(sent * measurement.measurement_density) if sent else 0  # measurement's units, never a rebound view
     # The provider's own count of the refused request beats the estimate when it states both; a stated limit
@@ -1466,9 +1466,9 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
                               prepared: str = "", sized: bool = False) -> Tuple[Any, float, str]:
     """Run the refusal passes: each pass that changed the candidate earns one strictly smaller retry.
 
-    ``prepared`` names a change the caller already applied without a model (a wake's stored-source
-    delivery, or the view a route rebind narrowed after the refusal): it is retried first, then the passes, then the
-    required handbook's yields (``BOOK_YIELD_PASSES``).
+    ``prepared`` names a change the caller already made without a model (a wake's stored-source delivery, the view a
+    route rebind narrowed after the refusal, or a refused raised reply lowered to the reserve): it is retried first,
+    then the passes, then the required handbook's yields (``BOOK_YIELD_PASSES``).
     """
     def _skipped(reason: str) -> Tuple[Any, float, str]:
         _emit_overflow_retry_skipped(ctx, reason)

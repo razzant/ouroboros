@@ -368,6 +368,57 @@ def test_vllm_reply_alone_over_window_changes_the_next_real_request(tmp_path, mo
     assert ANSWER in str(text)
 
 
+@pytest.mark.parametrize("stated", [True, False])
+def test_a_refused_raised_reply_is_resent_with_its_view_at_the_reserve(tmp_path, monkeypatch, stated):
+    """#4522 review wave 2 (Opus C1, Fable, Astra), on the real loop and send seam: a serving window smaller than the
+    believed one refuses the raised reply alone. The next real request is the same view, plus the host's report of
+    that refusal, at 65,536: no memory pass, no mode change, and it is answered."""
+    from ouroboros import loop_model_call
+    from ouroboros.capability_evidence import MAIN_DENSITY_BASIS, canonical_evidence_root, record_token_density
+    from ouroboros.config import runtime_settings
+    from ouroboros.provider_models import normalize_model_identity
+    from ouroboros.response_limits import dispatch_target, record_response_ack
+
+    with ScriptedStubModel(final_answer=ANSWER) as server:
+        handler = server._server.RequestHandlerClass
+
+        class TypedHandler(handler):
+            def _send(self, payload, *, stream=False, status=200):
+                if status == 400 and not stated:  # OpenAI's typed refusal without numbers
+                    payload["error"].update(type="invalid_request_error", code="context_length_exceeded", param=None)
+                return super()._send(payload, stream=stream, status=status)
+        server._server.RequestHandlerClass = TypedHandler
+        first = _episode(tmp_path, monkeypatch, server)
+        target = dispatch_target(MOCK_SLUG, runtime_settings())
+        record_response_ack(canonical_evidence_root(), provider=target["provider"], model=MOCK_SLUG,
+                            base_url=target["base_url"], max_output_tokens=131_072)
+        estimate = first.plan.max_projection.estimated_tokens
+        record_token_density(canonical_evidence_root(), normalize_model_identity(first.plan.model),
+                             prompt_chars=estimate * 4, prompt_tokens=estimate, route_fp=first.plan.route_fp,
+                             basis=MAIN_DENSITY_BASIS, view_kind=first.plan.view_kind)
+        episode = _episode(tmp_path, monkeypatch, server, chat="raised-refused")
+        posts, complete = [], server._completion
+
+        def completion(body):
+            count = math.ceil(len(json.dumps({"messages": body.get("messages"), "tools": body.get("tools")},
+                                             ensure_ascii=False)) / 4)
+            reply = body.get("max_tokens") or body.get("max_completion_tokens")
+            posts.append({"input": count, "reply": reply, "messages": body.get("messages")})
+            if reply > 65_536:  # the serving window holds this input beside 65,536, not beside the raise
+                raise StubHttpError(400, f"This model's maximum context length is {count + 100_000} tokens. However, "
+                                         f"you requested {count + reply} tokens." if stated else
+                                         "Your input exceeds the context window of this model.")
+            return complete(body)
+        server._completion = completion
+        passes, apply = [], loop_model_call._apply_refusal_pass
+        monkeypatch.setattr(loop_model_call, "_apply_refusal_pass",
+                            lambda ctx, steps, *a, **kw: passes.append(steps) or apply(ctx, steps, *a, **kw))
+        text, _usage, _ = _run(episode)
+    assert ANSWER in str(text) and [post["reply"] for post in posts] == [131_072, 65_536]
+    assert posts[1]["messages"][:len(posts[0]["messages"]) - 1] == posts[0]["messages"][:-1]  # the same view, reported
+    assert not passes  # memory paid nothing for the host's own raise
+
+
 @pytest.mark.parametrize("raised", [0, 131_072])
 def test_a_fitted_round_asks_its_measurements_raised_reply_and_otherwise_what_it_asked_before(tmp_path, monkeypatch,
                                                                                                raised):

@@ -174,6 +174,23 @@ def main_input_anchor(usage: Optional[Mapping[str, Any]], plan: Any, *,
     return anchor, (int(floor) if floor else None)
 
 
+def sent_reply_tokens(candidate: Any) -> int:
+    """The numeric reply field ``candidate`` carried to its provider: none from Claudexor, whose engine takes no output
+    field (its logical reserve rides only the receipt, ``llm_claudexor._accounted_request``)."""
+    return 0 if getattr(candidate, "provider", "") == "claudexor" else int(getattr(candidate, "max_completion_tokens", 0) or 0)
+
+
+def reserve_retry_smaller(failed: Any, request: Any) -> bool:
+    """Whether ``request`` resends a refused reply raised past the Main reserve at most at it (#4392) as a strictly
+    smaller whole request although its view also carries the host's report of that refusal: the view grew by fewer
+    bytes than the reply fell in tokens, and a token spans at least one byte."""
+    from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS
+
+    sent, asked = sent_reply_tokens(failed), sent_reply_tokens(request)
+    grown = int(request.candidate_context_size_bytes or 0) - int(failed.candidate_context_size_bytes or 0)
+    return 0 < asked <= MAIN_REPLY_RESERVE_TOKENS < sent and grown < sent - asked
+
+
 def record_refused_input(usage: Dict[str, Any], plan: Any, estimate_tokens: int, *, measured: bool = False,
                          candidate: Any = None, round_id: str = "") -> None:
     """Remember the smallest input estimate ``plan``'s model refused by size in this task.
@@ -181,7 +198,7 @@ def record_refused_input(usage: Dict[str, Any], plan: Any, estimate_tokens: int,
     A measured, numberless text Chat refusal informs only a future start's composition (at its own raw size).
     Otherwise ``measured`` permits the existing window observation, exact local counts included.
     Confirmation of a declared total, numeric provider limits and task-local recovery are independent. A request whose
-    reply was raised past the Main reserve leaves no refused input here: the same view is retried at the reserve first."""
+    numeric reply was raised past the Main reserve leaves no refused input here: that reply may alone have been refused."""
     if plan is None or int(estimate_tokens or 0) <= 0:
         return
     from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS
@@ -193,7 +210,7 @@ def record_refused_input(usage: Dict[str, Any], plan: Any, estimate_tokens: int,
     exact = getattr(candidate, "context_window_tokens", None) and getattr(candidate, "input_tokens", None)
     record_refusal(usage, plan, refused_input=int(estimate_tokens) if measured else 0,
                    basis="exact_local_count" if exact else "anchored_estimate", candidate=candidate, round_id=round_id)
-    if int(getattr(candidate, "max_completion_tokens", 0) or 0) > MAIN_REPLY_RESERVE_TOKENS:
+    if sent_reply_tokens(candidate) > MAIN_REPLY_RESERVE_TOKENS:
         return
     refused = usage.setdefault(REFUSED_INPUTS_KEY, {})
     key = _anchor_model_key(plan)

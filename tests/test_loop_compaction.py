@@ -710,14 +710,20 @@ def test_strict_shrink_predicate_requires_entire_physical_tuple():
     # A same-model account rotation (another route fingerprint, same provider/model/round) cannot veto
     # the retry; its fresh capacity binds the retry through the rebound plan's own measurement.
     assert predicate(replace(accepted, physical_context=replace(accepted.physical_context, route_fp="other-account"))) is True
-    # A refused reply raised past the reserve (#4392) earns its same view at the reserve once; a reply still above it,
-    # a larger view, or a failed reply already at the reserve does not.
-    raised = loop._strict_context_shrink_predicate(replace(failed, max_completion_tokens=131_072))
-    same_view = replace(accepted, candidate_context_size_bytes=1_000)
-    assert raised(replace(same_view, max_completion_tokens=65_536)) is True
-    assert raised(replace(same_view, max_completion_tokens=100_000)) is False
-    assert raised(replace(same_view, candidate_context_size_bytes=1_001, max_completion_tokens=65_536)) is False
-    assert predicate(replace(same_view, max_completion_tokens=2_048)) is False
+    # A refused reply raised past the reserve (#4392) is resent once at most at the reserve: its view also carries the
+    # host's report of that refusal, so it is smaller as a whole request (the view grew by fewer bytes than the reply
+    # fell in tokens), not in bytes. A reply still above the reserve, a view grown by the drop or more, a failed reply
+    # already at the reserve, an engine that sends no output field (Claudexor) and paid output recovery
+    # (``same_round=False``) keep strict input shrink.
+    raised = replace(failed, max_completion_tokens=131_072)
+    reported = replace(accepted, candidate_context_size_bytes=1_300, max_completion_tokens=65_536)
+    assert loop._strict_context_shrink_predicate(raised)(reported) is True
+    assert loop._strict_context_shrink_predicate(raised)(replace(reported, max_completion_tokens=100_000)) is False
+    assert loop._strict_context_shrink_predicate(raised)(replace(reported, candidate_context_size_bytes=1_000 + 65_536)) is False
+    assert predicate(replace(reported, max_completion_tokens=2_048)) is False
+    native = loop._strict_context_shrink_predicate(replace(raised, provider="claudexor"))
+    assert native(replace(reported, provider="claudexor")) is False
+    assert loop._strict_context_shrink_predicate(raised, same_round=False)(reported) is False
 
 
 @pytest.mark.parametrize(("sent_reply", "pass_first"), [(131_072, False), (65_536, True)])
@@ -740,7 +746,9 @@ def test_a_refused_raised_reply_first_resends_its_view_at_the_reserve(tmp_path, 
         if len(sends) == 1:
             ctx.accumulated_usage["_last_llm_error_kind"] = "context_overflow"
             return None, 0.0
-        if not candidate_predicate(_candidate_request(disposition, size=700 if passes else 1_000, reserve=max_tokens)):
+        # The resend's view also carries the host's report of the refusal; a pass leaves a smaller one.
+        request = _candidate_request(disposition, size=700 if passes else 1_300, reserve=max_tokens)
+        if not candidate_predicate(request):
             raise PhysicalAttemptPreconditionFailed("not smaller")
         return {"role": "assistant", "content": "fits", "tool_calls": []}, 0.0
 

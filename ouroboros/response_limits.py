@@ -21,17 +21,21 @@ class ResponseLimit:
     def ceiling(self, requested: int) -> int:
         return min(requested, self.max_output_tokens) if self.max_output_tokens > 0 and not self.stale else requested
 
-    def proven(self, target: dict | None = None) -> bool:
+    def proven(self, target: dict | None = None, routing: Any = None) -> bool:
         """A fresh maximum the route's metadata or its owner stated: the evidence a Main request needs to ask for more
         than every route was sent (``context_budget.main_reply_ceiling``). A legacy ceiling only lowers. OpenRouter's
         catalog states its top provider (``record_catalog_limits``), which OpenRouter's default routing honours; it
-        proves no ``target`` whose own routing may choose other upstreams (``routing_admits_any_endpoint``)."""
+        proves no send whose routing may choose other upstreams (``routing_admits_any_endpoint``): the ``routing``
+        object the candidate carries, else ``target``'s settings."""
         if not (self.max_output_tokens > 0 and not self.stale and self.status in {"confirmed", "asserted"}):
             return False
+        if not target or self.status != "confirmed" or target.get("provider") != "openrouter":
+            return True
         from ouroboros.llm_routing import _resolve_or_provider, routing_admits_any_endpoint
 
-        return not (target and self.status == "confirmed" and target.get("provider") == "openrouter"
-                    and routing_admits_any_endpoint(_resolve_or_provider(target.get("provider_routing"))))
+        routing = _resolve_or_provider(target.get("provider_routing")) if routing is None else routing
+        return not routing_admits_any_endpoint({key: value for key, value in routing.items() if value not in ([], {}, "")}
+                                               if isinstance(routing, dict) else routing)  # an empty list excludes nothing
 
 
 # These providers derive the endpoint from dispatch, not a preview's URL.
