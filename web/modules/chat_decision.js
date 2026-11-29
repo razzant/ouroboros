@@ -768,15 +768,15 @@ export function createChatDecision({
         slots.set(slot, () => { cancel(); unbind(); closing?.(); });
         return slot;
     }
-    // A shown slot closes to what of it the record fills: the record's own run, or with nothing of it drawn nothing, the
-    // owner's gap beside it too, so that opening it then moves no line. Its motion is the stylesheet's (none under reduced
-    // motion, when the one write lands it at once); the slot opens when that motion ends (motion.afterMotion). A record
-    // longer than the box closes nothing (null).
+    // A shown slot closes to what of it the record fills: the record's own run (all of it, however far the reader has
+    // scrolled it in its box), or with nothing of it drawn nothing, the owner's gap beside it too, so that opening it then
+    // moves no line. Its motion is the stylesheet's (none under reduced motion, when the one write lands it at once); the
+    // slot opens when that motion ends (motion.afterMotion). A record longer than the box closes nothing (null).
     function closeSlot(slot, extent, feed) {
         const view = slot.ownerDocument?.defaultView || null, px = (node, side) => parseFloat(view?.getComputedStyle(node)[side]) || 0;
         const drawn = [...slot.children].filter((part) => part.getClientRects?.().length), last = drawn[drawn.length - 1];
         const run = last ? (last.getBoundingClientRect().bottom - slot.getBoundingClientRect().top) / feedScale(feed)
-            + px(last, 'marginBottom') : -px(slot.parentElement, 'rowGap');
+            + (slot.scrollTop || 0) + px(last, 'marginBottom') : -px(slot.parentElement, 'rowGap');
         if (run > extent + 0.5) return null;
         const end = px(slot, 'marginBottom') + Math.min(0, run);
         onDomWrite(() => {

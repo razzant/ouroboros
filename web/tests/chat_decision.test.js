@@ -1764,10 +1764,10 @@ test('shown at rest, a held box closes to its record and opens once its own moti
     const feed = laidOutFeed();
     const end = (slot, propertyName) => slot.listeners.get('transitionend')({ type: 'transitionend', target: slot, propertyName });
     // A waiting line laid out 300-340 leaves; the record drawn in its box from its top to `bottom` (none: nothing drawn).
-    const held = (quizId, comment, bottom) => {
+    const held = (quizId, comment, bottom, attachments = []) => {
         const card = fx.decision.buildQuizCard({ ...WS_MSG, quiz_id: quizId, options: [], state: 'unknown', wait_for_answer: true });
         layOut(card.querySelector('.chat-quiz-wait'), 300, 340, feed);
-        fx.decision.applyQuizStateFrame(card, { task_id: WS_MSG.task_id, quiz_id: quizId, state: 'answered', comment });
+        fx.decision.applyQuizStateFrame(card, { task_id: WS_MSG.task_id, quiz_id: quizId, state: 'answered', comment, attachments });
         const slot = card.querySelector('.chat-settle-slot');
         Object.assign(layOut(slot, 300, 340, feed), { ownerDocument: { defaultView: view }, parentElement: card });
         if (bottom) layOut(slot.querySelector('.chat-quiz-answer'), 300, bottom, feed);
@@ -1811,5 +1811,18 @@ test('shown at rest, a held box closes to its record and opens once its own moti
         owner.shown.delete(long);
         owner.rest();
         assert.equal(long.isConnected, false, 'unseen at rest it opens');
+        // Read to its end in the box (a wheel, End, a Find landing on its files), a longer record is no shorter: its
+        // 920px of words and files, scrolled 880px in the 40px box, still hold the box at a shown rest.
+        const [, scrolled] = held('scrolled', 'First line.\n'.repeat(35), 0, [{ name: 'diagram.png' }]);
+        scrolled.scrollTop = 880;
+        layOut(scrolled.querySelector('.chat-quiz-answer'), -580, 320, feed);
+        layOut(scrolled.querySelector('.chat-quiz-answer-files'), 320, 340, feed);
+        const before = owner.tasks.size;
+        owner.rest();
+        assert.deepEqual([scrolled.isConnected, scrolled.dataset.motion, scrolled.style.props.get('--settle-slot-block'), owner.tasks.size],
+            [true, undefined, '40px', before], 'read to its end, a longer record holds its box at a shown rest');
+        owner.shown.delete(scrolled);
+        owner.rest();
+        assert.equal(scrolled.isConnected, false, 'unseen at rest it opens');
     } finally { fx.restore(); }
 });

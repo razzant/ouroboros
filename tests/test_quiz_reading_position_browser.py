@@ -614,6 +614,14 @@ LAST_LINE_SEEN = """card => new Promise(done => {
     look();
 })"""
 LAST_LINE_NOW = LAST_LINE_SEEN.replace('++frames > 60', 'true')
+# Long enough for the rest a gesture arms (two quiet frames) and a whole closing motion after it (--motion-close).
+QUIET = """() => new Promise(done => {
+    const close = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--motion-close')) || 280;
+    const start = performance.now();
+    let frames = 0;
+    const tick = () => (++frames >= 12 && performance.now() - start >= 2 * close) ? done() : requestAnimationFrame(tick);
+    requestAnimationFrame(tick);
+})"""
 
 
 @pytest.mark.parametrize('quiz_lab', [0], indirect=True)
@@ -660,9 +668,19 @@ def test_a_long_receipt_on_a_feed_too_short_to_scroll_reads_to_its_end_by_keyboa
     (_evidence_dir(tmp_path) / f'short-receipt-{browser_engine}.json').write_text(
         json.dumps({'before': before, 'keyboard': keyed, 'wheel': wheeled}, indent=1), encoding='utf-8')
     assert reached, wheeled
+    # Read to its very end, the record is still longer than its box: a key pressed there (a rest follows it) and the
+    # closing motion's length after that rest leave the box holding it, its last line in view.
+    slot.evaluate('s => { s.scrollTop = s.scrollHeight; s.focus(); }')
+    page.keyboard.press('ArrowDown')
+    page.evaluate(QUIET)
+    rested = card.evaluate(SEEN)
+    (_evidence_dir(tmp_path) / f'short-receipt-{browser_engine}.json').write_text(
+        json.dumps({'before': before, 'keyboard': keyed, 'wheel': wheeled, 'rested': rested}, indent=1), encoding='utf-8')
+    assert rested['slot'] and card.evaluate(LAST_LINE_NOW), rested
     # Reading the record moves nothing around it: the question stands, the feed never scrolls.
-    assert {round(step['question']) for step in (before, keyed, wheeled)} == {round(before['question'])}, (before, keyed, wheeled)
-    assert {step['scroll'] for step in (before, keyed, wheeled)} == {before['scroll']}
+    steps = (before, keyed, wheeled, rested)
+    assert {round(step['question']) for step in steps} == {round(before['question'])}, steps
+    assert {step['scroll'] for step in steps} == {before['scroll']}
 
 
 # Sends `frame` on the page's socket and, from that same task on (the settlement's own write first), takes each frame's
