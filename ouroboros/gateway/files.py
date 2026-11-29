@@ -377,7 +377,9 @@ async def api_files_list(request: Request) -> JSONResponse:
             with suppress(OSError, RuntimeError):
                 if not (may_be_secret_file(entry) and is_secret_file(entry, data_root)):
                     rows.append(entry)
-        visible_entries = sorted(rows, key=lambda p: (not p.is_dir(), p.name.lower()))
+        # The folder's own entries before its hidden (dot) ones, folders first in each, sorted before the cap below cuts
+        # the list, so a home full of dot folders still lists its Desktop and Documents (the browser keeps this order).
+        visible_entries = sorted(rows, key=lambda p: (p.name.startswith("."), not p.is_dir(), p.name.lower()))
         for entry in visible_entries:
             if len(entries) >= _FILE_BROWSER_MAX_DIR_ENTRIES:
                 break
@@ -404,9 +406,7 @@ async def api_files_list(request: Request) -> JSONResponse:
             accum.append(part)
             breadcrumb.append({"name": part, "path": "/".join(accum)})
 
-        parent_path = "."
-        if target_rel != ".":
-            parent_path = "/".join(parts[:-1]) if len(parts) > 1 else "."
+        parent_path = "/".join(parts[:-1]) or "."
 
         return JSONResponse({
             "root_path": str(root_dir),

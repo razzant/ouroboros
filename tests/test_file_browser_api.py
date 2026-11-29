@@ -30,6 +30,36 @@ def test_network_requests_require_explicit_file_root(monkeypatch: pytest.MonkeyP
     assert "OUROBOROS_FILE_BROWSER_DEFAULT" in response.json()["error"]
 
 
+def test_a_folder_lists_its_own_entries_before_hidden_ones_and_sorts_before_the_cap(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+):
+    """Owner decision 27.11.2026: Files opens on the folder's own entries, its hidden (dot) ones after them. The host
+    sorts before it cuts the list, so a home full of dot folders still lists Desktop and Documents."""
+    root = tmp_path / "root"
+    root.mkdir()
+    for name in (".cache", ".config", "Documents", "desktop"):
+        (root / name).mkdir()
+    for name in (".zshrc", "notes.txt", ".env", "Readme.md"):
+        (root / name).write_text("x", encoding="utf-8")
+    (root / "Documents" / "inner").mkdir()
+
+    with _make_client(root, monkeypatch) as client:
+        listing = client.get("/api/files/list?path=.").json()
+        # Folders before files within each group, by name without case.
+        assert [entry["name"] for entry in listing["entries"]] == [
+            "desktop", "Documents", "notes.txt", "Readme.md", ".cache", ".config", ".env", ".zshrc"]
+        assert listing["truncated"] is False and listing["parent_path"] == "."
+        monkeypatch.setattr(file_browser_api, "_FILE_BROWSER_MAX_DIR_ENTRIES", 3)
+        capped = client.get("/api/files/list?path=.").json()
+        assert [entry["name"] for entry in capped["entries"]] == ["desktop", "Documents", "notes.txt"], \
+            "the cap cuts hidden entries first, never the folder's own"
+        assert capped["truncated"] is True
+        # A folder's way up: its parent, or the root for a folder in the root.
+        assert client.get("/api/files/list?path=Documents/inner").json()["parent_path"] == "Documents"
+        assert client.get("/api/files/list?path=Documents").json()["parent_path"] == "."
+
+
 def test_external_symlink_file_is_listed_but_not_accessible(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: pathlib.Path,

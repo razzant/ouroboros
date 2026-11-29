@@ -3806,8 +3806,9 @@ column) a name still cut leaves the consciousness chip its brain and mark, its a
 state; a desk's panel beside Main keeps the chip's word. Panic and ×
 never yield (audit №2, owner 2026-10-28T22:09Z; sidebar names wait for the navigation decision).
 In Extensions, Back names the return. Each page owns its actions: Skills keeps Refresh and Update all in the header; MCP controls stay with the server.
-Files keeps location and actions in the band, its divider at the window top; the filter heads the list, which
-scrolls under the shared fade. Circles ends the band with New circle; Widgets' band holds its name alone, as low as the name needs without the macOS band.
+Files keeps location and actions in the band, its divider at the window top; the filter and the Hidden files switch
+head the list, which scrolls under the shared fade. The list gives the folder's own entries first and its hidden (dot)
+ones after them in the meta ink; the switch starts on, and off it leaves those out. Circles ends the band with New circle; Widgets' band holds its name alone, as low as the name needs without the macOS band.
 Files shows the folder's list and the chosen file side by side while its own width holds both (the `files`
 container, 700 px); narrower, the list comes first and a chosen file replaces it with a round Back to its folder, which
 keeps an unsaved draft: the file's row says `unsaved` (a new file's draft has its own row at the top) and reopens

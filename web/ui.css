@@ -936,10 +936,11 @@ html[data-layout="stack"] { --card-pad: var(--space-4) 18px; }
      input (a task list's mark, a share part's own) wears the class too, .is-checked or aria-checked its state.
    - .ui-radio — pick one: the same glyph, always a circle, a dot when chosen. No page sizes, recolours or reshapes
      either.
-   - .ui-switch .ui-switch-track .ui-switch-thumb .is-locked — a change that acts at once: a label around an input
-     with role="switch", then its track and thumb. Green when on; locked or disabled, it loses its colour, never its
-     size; a write in flight is disabled and aria-busy, in its value's colour, dimmed. A page never draws a switch of
-     its own or repaints the track and thumb.
+   - .ui-switch .ui-switch-track .ui-switch-thumb .is-locked .ui-switch-field — a change that acts at once: a label
+     around an input with role="switch", then its track and thumb; .ui-switch-field is the label that holds a switch
+     and its own words. Green when on; locked or disabled, it loses its colour, never its size; a write in flight is
+     disabled and aria-busy, in its value's colour, dimmed. A page never draws a switch of its own or repaints the
+     track and thumb.
    - .ui-action-row .ui-result .ui-result-details — the result of an action: its trigger, then a reserved meta line
      that ui_primitives.js setResult writes (errorWords words a failure, the raw text behind Details). An
      acknowledgement ends by itself; a warning or a failure stays until the next result or an edit in its subject. A
@@ -1795,6 +1796,9 @@ textarea[placeholder]:where(:placeholder-shown) { overflow-x: hidden; }
 .ui-switch input[aria-busy="true"] { cursor: progress; }
 .ui-switch input[aria-busy="true"] + .ui-switch-track { opacity: var(--control-disabled-opacity); }
 .ui-switch input[aria-busy="true"]:checked + .ui-switch-track { background: var(--green); }
+/* A switch that says its own words beside it (a list's own filter: Official only, Hidden files): one label holds both,
+   so a press on the words turns it too; the words stay quiet, in the secondary ink at the body size. */
+.ui-switch-field { display: inline-flex; align-items: center; gap: var(--space-2); color: var(--text-secondary); font-size: var(--type-body); cursor: pointer; }
 .ui-status:empty { display: none; }
 @media (max-width: 640px), (pointer: coarse) {
     .ui-control { font-size: var(--type-section); }

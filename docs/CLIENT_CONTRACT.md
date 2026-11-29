@@ -673,7 +673,7 @@ Room writers return saved `cognition` (`context_mode`, `effort_range`, `subagent
 - **Downloading:** `GET /api/files/download?upload=<id>`.
 
 **The file browser** works inside one root: the configured file-browser folder. Without one, a loopback request browses the home folder and a remote one is refused (400). Every path is relative to that root:
-- **Reading:** `GET /api/files/list` (at most 500 entries, directories first), `read` (text capped at 256 KiB or 120,000 characters), `content` and `download` with `?path=`.
+- **Reading:** `GET /api/files/list` (at most 500 entries: the folder's own before its hidden dot entries, directories first in each), `read` (text capped at 256 KiB or 120,000 characters), `content` and `download` with `?path=`.
 - **Writing:** `POST /api/files/upload` (multipart `file` and `path`; at most 100 MiB), `mkdir`, `write`, `delete` and `transfer`. Each answers `FileChangeResponse`.
 - **Repeating a write:** `write` overwrites, so it is safe to repeat. `mkdir`, `upload` and a repeated copy answer 409 (the target exists); a repeated `delete` or `move` answers 404.
 

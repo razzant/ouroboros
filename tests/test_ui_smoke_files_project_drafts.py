@@ -636,6 +636,79 @@ def test_a_page_really_going_releases_the_preview_binding_the_last_file_left(fil
     assert fixture["writes"] == []
 
 
+# The rows as listed, their marks and ink against the theme's own two inks, the type size, the switch, the list's note,
+# and the empty preview's sentence against its pane's centre.
+FILES_ORDER = """() => {
+    const ink = (token) => { const probe = document.createElement('span'); probe.style.color = `var(${token})`;
+        document.body.append(probe); const value = getComputedStyle(probe).color; probe.remove(); return value; };
+    const rows = [...document.querySelectorAll('#files-list .files-entry')];
+    const pane = document.querySelector('#files-preview-content').getBoundingClientRect();
+    const note = document.querySelector('#files-preview-content > .files-choose')?.getBoundingClientRect();
+    const hidden = document.querySelector('#files-hidden'), field = hidden.closest('label').getBoundingClientRect();
+    return {names: rows.map((row) => row.querySelector('.files-entry-name').textContent),
+            marked: rows.map((row) => row.hasAttribute('data-hidden-entry')),
+            ink: rows.map((row) => getComputedStyle(row).color), meta: ink('--text-meta'), primary: ink('--text-primary'),
+            size: rows.length ? getComputedStyle(rows[0]).fontSize : null,
+            note: document.querySelector('#files-list .files-empty')?.textContent || null,
+            centre: note ? [note.left + note.width / 2 - (pane.left + pane.width / 2), note.top + note.height / 2 - (pane.top + pane.height / 2)] : null,
+            on: hidden.checked, words: hidden.closest('label').textContent.trim(),
+            fieldRight: field.right, wide: document.documentElement.scrollWidth - window.innerWidth};
+}"""
+
+
+def test_files_opens_on_the_folders_own_entries_with_its_hidden_ones_after_them(files_ui):
+    """Owner decision 27.11.2026: Files opens on the folder's own entries and its hidden (dot) ones follow in the meta
+    ink, with a quiet Hidden files switch (on) that leaves them out; names read in the body face; nothing chosen, the
+    preview's sentence stands in the middle of its pane. The read here sends the dot folders first, as an older host
+    did: the order is the list's own."""
+    ui, engine = files_ui, files_ui["engine"]
+    page = ui["new_page"](viewport={"width": 1280, "height": 800})
+    _files_gateway(page)
+    folders = {".": [".cache/", ".config/", "Desktop/", "Documents/", "Projects/", ".zshrc", "notes.txt"],
+               "Projects": [".git/", ".env"]}
+
+    def listing(route):
+        path = parse_qs(urlparse(route.request.url).query).get("path", ["."])[0]
+        entries = [{"name": name.rstrip("/"), "path": name.rstrip("/") if path == "." else f"{path}/{name.rstrip('/')}",
+                    "type": "dir" if name.endswith("/") else "file", "size": 3} for name in folders.get(path, [])]
+        route.fulfill(json={"path": path, "parent_path": ".", "root_path": "/home/me", "display_path": "/home/me",
+                            "breadcrumb": [{"name": "/home/me", "path": "."}], "entries": entries})
+
+    page.route("**/api/files/list*", listing)
+    page.goto(ui["url"] + "/")
+    page.wait_for_selector("#page-chat")
+    page.click('[data-nav-page="files"]')
+    page.wait_for_selector("#page-files.active .files-entry")
+    seen = page.evaluate(FILES_ORDER)
+    print(f"FILES_ORDER {engine} open {json.dumps(seen)}")
+    assert seen["names"] == ["Desktop", "Documents", "Projects", "notes.txt", ".cache", ".config", ".zshrc"], seen
+    assert seen["marked"] == [False] * 4 + [True] * 3, seen
+    assert seen["ink"] == [seen["primary"]] * 4 + [seen["meta"]] * 3 and seen["meta"] != seen["primary"], seen
+    assert seen["size"] == "14px", ("the body face, not the browser's button font", seen)
+    assert seen["on"] and seen["words"] == "Hidden files", seen
+    assert seen["centre"] and all(abs(delta) <= 1.5 for delta in seen["centre"]), ("the empty pane's sentence in its middle", seen)
+    _capture(page, f"files-{engine}-own-entries-first")
+
+    # Off: the hidden ones leave the list; a folder of hidden files says so under its way up, never "empty".
+    page.locator(".ui-switch-field", has=page.locator("#files-hidden")).click()
+    seen = page.evaluate(FILES_ORDER)
+    assert not seen["on"] and seen["names"] == ["Desktop", "Documents", "Projects", "notes.txt"], seen
+    page.locator(".files-entry").filter(has_text="Projects").click()
+    page.wait_for_selector("#files-list .files-entry.parent-link")
+    seen = page.evaluate(FILES_ORDER)
+    assert seen["names"] == [".."] and seen["note"] == "Only hidden files here.", seen
+    page.locator(".ui-switch-field", has=page.locator("#files-hidden")).click()
+    seen = page.evaluate(FILES_ORDER)
+    assert seen["names"] == ["..", ".git", ".env"] and seen["marked"] == [False, True, True] and seen["note"] is None, seen
+
+    # A phone's width: the filter and the switch share their row, nothing wider than the screen.
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.evaluate(FRAMES)
+    seen = page.evaluate(FILES_ORDER)
+    assert seen["fieldRight"] <= 390 and seen["wide"] <= 0, seen
+    _capture(page, f"files-{engine}-hidden-switch-phone")
+
+
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_project_sources_keep_selected_target(direct_server_with_data, engine):  # noqa: F811
     pytest.importorskip("playwright.sync_api")
