@@ -37,7 +37,10 @@ def test_workflow_filters_cover_the_lane_and_request_builders():
                  "scripts/nano_reference_requirements.txt",
                  # the Web frame it measures and the pinned instruction it installs (review 29.11)
                  "ouroboros/client_surface.py", "ouroboros/contracts/skill_manifest.py", "ouroboros/skill_loader.py",
-                 "ouroboros/server_routing_context.py", "ouroboros/queue_observation.py"):
+                 "ouroboros/server_routing_context.py", "ouroboros/queue_observation.py",
+                 # the default-on built-ins a new install gets (Opus r1, K1)
+                 "ouroboros/skill_builtin.py", "skills/builtin.json", "skills/ui_design/SKILL.md",
+                 "skills/templates/SKILL.md"):
         assert any(fnmatchcase(path, pattern) for pattern in paths), path
     assert not any(fnmatchcase("web/styles.css", pattern) for pattern in paths)
     # Owner, 27.11.2026: a pull request that changes only a live call's files runs the gate too; nothing wider.
@@ -65,6 +68,11 @@ def test_workflow_filters_cover_the_lane_and_request_builders():
     # The Nano capacity lane: pinned public tokenizer wheels by hash.
     assert "python scripts/nano_reference_capacity.py --cache" in runs("capacity") and "--fetch" in runs("capacity")
     assert "--require-hashes" in runs("capacity") and "--no-deps" in runs("capacity")
+    # Its pinned inputs are cached under a key that moves with each pin (they live in the script) (Opus r1, C2).
+    [cache] = [step for step in jobs["capacity"]["steps"] if "actions/cache@" in step.get("uses", "")]
+    assert cache["with"]["path"] == "${{ runner.temp }}/nano-reference-assets"
+    assert cache["with"]["key"] == "nano-reference-${{ hashFiles('scripts/nano_reference_capacity.py') }}"
+    assert '--cache "$RUNNER_TEMP/nano-reference-assets"' in runs("capacity")
     general = yaml.load((ROOT / ".github/workflows/ci.yml").read_text(), Loader=yaml.BaseLoader)
     assert "pull_request" not in general["on"] and set(general["on"]["push"]) == {"tags"}
 

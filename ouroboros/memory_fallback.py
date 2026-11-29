@@ -146,7 +146,9 @@ def _light_fit(binding: Mapping[str, Any]) -> Tuple[Optional[int], Callable[[str
                 "credential_profile_id": binding.get("model_account_override"), "model_route": None}
         route, evidence = resolve_context_fit_route(
             task, allow_fetch=bool(binding["use_local"]) or provider_for_model(binding["model"]) == "claudexor")
-        density = _route_calibration_ratio(None, evidence.route_fp, density_model(route.get("provider"), route["model"]))
+        local = route.get("provider") == "local"  # a local route's density is its Main views' (it writes none)
+        density = _route_calibration_ratio(None, evidence.route_fp, density_model(route.get("provider"), route["model"]),
+                                           view_kind=None if local else "")
         from ouroboros.response_limits import ResponseLimit
         reserve = ResponseLimit(**(getattr(evidence, "response_limit", {}) or {})).ceiling(ANSWER_RESERVE_TOKENS)
         if binding["use_local"]:

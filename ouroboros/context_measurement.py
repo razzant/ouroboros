@@ -140,7 +140,8 @@ def cold_start_witness(root: Any, route_fp: str, model: str, view_kind: str, loc
     to ``sendable`` (chars/4 under-counts Cyrillic, code and JSON; owner 15.11 and 28.11: the minimum Nano view is
     priced by an exact count on this computer). The count becomes the route's ordinary witness at that size. Nothing
     is asked for a request with images (the server counts their placeholders), for one too small to be recorded or
-    too small for the resolver to compare with ``sendable``, or while an owner's finite slot is busy."""
+    too small for the resolver to compare with ``sendable``, or while an owner's finite slot is busy or an owner's
+    limit of zero or less leaves no queue to wait in."""
     route, forms, usable = local or ({}, None, None)
     if str((route or {}).get("provider") or "") != "local":
         return model
@@ -203,7 +204,8 @@ def _cold_start_sample(forms, usable, sendable):
 def _instance_count(rows, schemas) -> int:
     """The serving instance's exact count of these rows, or 0. The helper price a count outside a Main attempt binds
     stays in its own context copy (``llm_helper_window._PRICED``); an owner's finite slot is tried once, never waited
-    for, so no count opens beside a generation and its timeout."""
+    for, and an owner's limit of zero or less has no queue to try, so no count opens beside a generation and its
+    timeout."""
     import contextvars
 
     from ouroboros.context_budget import LocalContextTooLargeError
@@ -221,7 +223,7 @@ def _instance_count(rows, schemas) -> int:
     cap, queue = _chosen_cap(), built_in_route()  # the queue its generations stand in
     finite = cap is not None and cap > 0  # ``measurement_slot`` leaves an owner's number outside the queue
     held = _attempt_measurement_slot(queue["usage_model"], queue) if finite else None
-    if finite and held is None:
+    if cap is not None and held is None:  # busy, or no queue at all: a generation may hold the server
         return 0
     try:
         return contextvars.copy_context().run(count)

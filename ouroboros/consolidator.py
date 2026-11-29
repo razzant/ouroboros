@@ -143,7 +143,8 @@ def _call_consolidation_llm(
                 credentialProfileId=getattr(evidence, "credential_profile_id", "") or options.get("credential_profile_id", ""),
                 accountFingerprint=getattr(evidence, "account_fingerprint", "") or options.get("account_fingerprint", ""),
             )
-        density = _route_calibration_ratio(None, evidence.route_fp, density_model(route["provider"], route["model"]))
+        density = _route_calibration_ratio(None, evidence.route_fp, density_model(route["provider"], route["model"]),
+                                           view_kind=None if route["provider"] == "local" else "")  # its Main views
         def measure(messages: List[Dict[str, Any]]) -> int:
             return ceil(estimate_context_prompt_tokens(
                 messages, values["tools"],

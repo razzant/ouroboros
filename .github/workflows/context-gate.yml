@@ -18,6 +18,10 @@ on:
       - 'ouroboros/skill_catalogue.py'
       - 'ouroboros/skill_loader.py'
       - 'ouroboros/contracts/skill_manifest.py'
+      # The default-on built-ins every new install gets: their cards stand in each Main request.
+      - 'ouroboros/skill_builtin.py'
+      - 'skills/builtin.json'
+      - 'skills/*/SKILL.md'
       - 'ouroboros/client_surface.py'
       - 'ouroboros/server_routing_context.py'
       - 'ouroboros/queue_observation.py'
@@ -145,6 +149,14 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-python-env
+      # Its pins live in the script, so the key moves with each of them; an older entry is re-verified by size and
+      # SHA-256 and a mismatched file fetched again.
+      - name: Cache the pinned reference inputs
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/nano-reference-assets
+          key: nano-reference-${{ hashFiles('scripts/nano_reference_capacity.py') }}
+          restore-keys: nano-reference-
       - name: Nano capacity at 80k (pinned Qwen and Gemma tokenizers, no generation)
         shell: bash
         run: |

@@ -9,17 +9,20 @@ This instrument builds a queued Web Main start with the real context capture and
 (its own estimates and density; nothing here chooses forms), prepares the local candidate the local lane would
 send, and counts it with each pinned public tokenizer and chat template. Exact spans of the prepared candidate are
 ablated to price the frame F (no memory, no work), the memory S and the work, once each seeded producer is found
-whole in it (the knowledge index as its outline). Profiles: fresh memory; mature gibberish (Cyrillic, Latin, JSON)
-just under M(W), where the knowledge index must yield to its outline; the owner's 20 000 of memory held in an
-active mark beside the room's chronicle; and memory over M(W), a negative control the lane must see as a start
-that does not fit. It neither connects to a model nor qualifies any serving tokenizer or window; the report holds
-numbers and hashes, never prompt text. The pinned public anti-slop text is installed as an enabled, reviewed Hub
-skill of the synthetic profile, so the product draws its card and body: a count-only fixture, never run.
+whole in it (the knowledge index as its outline). Every profile is a fresh install's: its default-on built-ins
+installed and turned on by their own installer. Profiles: fresh memory; mature gibberish (Cyrillic, Latin, JSON)
+just under the promised M = W - R - K(W) - 36 808 (20 000 at 80 000), where the knowledge index must yield to its
+outline; the same memory held in an active mark beside the room's chronicle; and memory over this frame's measured
+M(W), a negative control the lane must see as a start that does not fit. It neither connects to a model nor
+qualifies any serving tokenizer or window; the report holds numbers and hashes, never prompt text. The pinned
+public anti-slop text is installed as an enabled, reviewed Hub skill of the synthetic profile, so the product
+draws its card and body: a count-only fixture, never run.
 
-Pinned inputs: MODELS (tokenizer and chat template of each model at a revision, by size and SHA-256), the Hub
-anti-slop file (SKILL_PIN) and the tokenizer wheels by hash in scripts/nano_reference_requirements.txt. Locally:
-`pip install --no-deps --require-hashes --target W -r scripts/nano_reference_requirements.txt`, then
-`PYTHONPATH=W python scripts/nano_reference_capacity.py --cache DIR --fetch`; --fetch retrieves only missing pins.
+Pinned inputs: MODELS (tokenizer and chat template of each model at a revision, by size and SHA-256) and the Hub
+anti-slop file (SKILL_PIN); --fetch retrieves a missing or mismatched one, retrying once. CI installs the wheels of
+scripts/nano_reference_requirements.txt, hash-pinned for Linux x86_64 and Python 3.10 only. Locally, on any system,
+the same versions unhashed: `pip install --no-deps --target W tokenizers==0.23.3 jinja2==3.1.6 markupsafe==3.0.3`,
+then `PYTHONPATH=W python scripts/nano_reference_capacity.py --cache DIR --fetch` (REFERENCE_DEPS checks them).
 Exit 0: every check holds; 1: a check failed (what Nano would lose is named); 2: the instrument could not run.
 """
 from __future__ import annotations
@@ -66,7 +69,7 @@ GOVERNANCE_BASELINE = {"qwen35": 17_972, "gemma4": 18_346}
 GOVERNANCE_LIMIT = {model: (base * 105 + 99) // 100 for model, base in GOVERNANCE_BASELINE.items()}
 GOVERNANCE_PARTS = ("system", "bible", "architecture_map", "development_map")
 MEMORY_PARTS = ("identity", "scratchpad", "shared_understanding", "marks", "owner_rules", "knowledge_index")
-# How close under M(W) the mature profile lands, and how far over it the negative control starts.
+# How close under the promised M the mature profiles land, and how far over this frame's M(W) the negative control starts.
 MATURE_BAND = 600
 OVERFLOW_MARGIN = 1_500
 WORK_MARGIN = 32
@@ -85,22 +88,35 @@ def memory_limit(window: int, frame: int, extra: int = 0) -> int:
 
 
 FRAME_LIMIT = WINDOW - REPLY_FLOOR - work_floor(WINDOW) - MEMORY_CHOICE  # 36 808: the frame that leaves 20 000
+PROMISED_M = memory_limit(WINDOW, FRAME_LIMIT)  # 20 000: the memory promised beside a frame at its allowance
 
 
 def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def read_pin(path, pin, url, fetch):
+def read_pin(path, pin, url, fetch, *, attempts=2):
+    """The pinned bytes of ``path``; with ``fetch``, a missing or mismatched file is downloaded, retrying once."""
     size, digest = pin
-    download = fetch and not path.exists()
-    with (urlopen(url, timeout=45) if download else path.open("rb")) as source:
-        data = source.read(size + 1)
-    if len(data) != size or sha(data) != digest:
+    data = None
+    if path.exists():
+        with path.open("rb") as source:
+            data = source.read(size + 1)
+    if fetch and (data is None or len(data) != size or sha(data) != digest):
+        for attempt in range(attempts):
+            try:
+                with urlopen(url, timeout=45) as source:
+                    data = source.read(size + 1)
+                break
+            except OSError as exc:  # URLError and timeouts included
+                if attempt + 1 == attempts:
+                    raise OSError(f"could not download {path.name} after {attempts} attempts ({exc}); rerun later "
+                                  f"or supply its pinned bytes with --cache") from exc
+        if len(data) == size and sha(data) == digest:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+    if data is None or len(data) != size or sha(data) != digest:
         raise ValueError(f"reference input {path.name}: expected {size} bytes, sha256 {digest}")
-    if download:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
     return data
 
 
@@ -152,6 +168,26 @@ def reference_instruction(raw):
     if sha(manifest.body.encode()) != ANTI_SLOP_BODY_SHA256:
         raise ValueError("the parsed anti-slop body differs from the pinned public instruction")
     return raw
+
+
+def install_default_builtins(drive):
+    """This host's default-on built-ins, as a new install's starter gets them: ``install_builtin_skill`` asking to
+    turn on when ready, then the ordinary turn-on (its review, grant, conflict and dependency checks and the switch
+    it writes). Only their extension processes are not started, so no card names a tool a running one registers."""
+    from ouroboros import skill_lifecycle_actions
+    from ouroboros.skill_builtin import default_on_names, install_builtin_skill
+
+    seed, drive = ROOT / "skills", Path(drive)
+    names = default_on_names(seed)
+    with patch.object(skill_lifecycle_actions, "_reconcile", lambda *_args, **_kwargs: {"action": None}):
+        for name in names:
+            installed = install_builtin_skill(name, drive_root=drive, seed_dir=seed, turn_on_when_ready=True,
+                                              installed_by="owner", reason="starter skills")
+            turned = skill_lifecycle_actions.reconcile_turn_on_when_ready(drive, name, repo_path="")
+            if not installed.get("ok") or not turned.get("enabled"):
+                raise ValueError(f"default-on built-in {name} did not install and turn on: "
+                                 f"{installed.get('error') or turned}")
+    return names
 
 
 def install_instruction(drive, raw):
@@ -363,6 +399,7 @@ def capture_start(text, model, count, source, *, present, sizes):
     env = Env(repo_dir=ROOT, drive_root=drive)
     memory = Memory(drive_root=drive, repo_dir=ROOT)
     memory.ensure_files()
+    builtins = install_default_builtins(drive)
     if present:
         install_instruction(drive, source["instruction"])
     seeded = seed_memory(memory, sizes) if sizes else {}
@@ -420,7 +457,7 @@ def capture_start(text, model, count, source, *, present, sizes):
     physical = PhysicalAttemptContext(profile="owner_nano", rendered_mode="nano", measurement_basis="cold_estimate",
         route_fp="nano-reference", round_id="nano-reference:round:1", target_total_tokens=OWNER_NANO_TARGET_TOKENS,
         capacity_total_tokens=WINDOW, context_target_miss=False, automatic_pass_used=False)
-    results = {"names": names, "seeded": seeded, "rules": rules, "present": present}
+    results = {"names": names, "seeded": seeded, "rules": rules, "present": present, "builtins": builtins}
     with (patch.object(config, "DATA_DIR", drive),
           patch.object(context, "utc_now_iso", return_value=WHEN.isoformat()),
           patch("ouroboros.memory.utc_now_iso", return_value=WHEN.isoformat()),
@@ -618,23 +655,23 @@ PROBE_FACTS = ("refused", "refusal", "F", "memory", "memory_outline", "index_for
 
 
 def fill_to_limit(counters, text, instruction, model, *, over=0, probe=None, probe_lines=60, sizes=mature_sizes,
-                  part="identity", cap=None):
+                  part="identity"):
     """A profile at the limit: lines of ``part`` (identity, or the mark of ``marked_sizes``) whose outline-form
-    memory S sits in MATURE_BAND under M(W), or under ``cap`` when that is lower (the owner's 20 000), or ``over``
-    above M(W) for the negative control. One fitting probe
-    (``probe``: an earlier one of the same profile) prices the frame and the other producers; ``part`` alone then
-    grows, by its own exact count as it renders, so the start at that size is judged by the planner's own choice.
-    A probe that does not fit is the result, its facts copied into the search: the report keeps its numbers.
+    memory S sits in MATURE_BAND under the promised M (PROMISED_M, beside a frame at its allowance), or ``over``
+    above the measured M(W) of this frame for the negative control. One fitting probe (``probe``: an earlier one of
+    the same profile) prices the frame and the other producers; ``part`` alone then grows, by its own exact count as
+    it renders, so the start at that size is judged by the planner's own choice. A probe that does not fit (refused,
+    or its work moved to a source) is the result, its facts copied into the search: the report keeps its numbers.
 
-    M(W) uses the probe's frame: the start's optional book maps yield under pressure, so the frame the guarantee
-    rests on is the one measured beside a mature memory, not the fresh start's."""
+    The measured M(W) uses the probe's frame: the start's optional book maps yield under pressure, so the frame
+    beside a mature memory is the one measured, not the fresh start's."""
     from ouroboros.memory_view_legacy import indented
 
     _count, tokens = counters[model]
     probe = probe or run_profile(f"{model}-{part}-probe", {model: counters[model]}, text, instruction,
                                  sizes=sizes(probe_lines))[model]
     facts = {key: probe.get(key) for key in PROBE_FACTS if probe.get(key) is not None}
-    if probe.get("refused"):
+    if probe.get("refused") or probe.get("F") is None:
         return dict(probe), None, {"probe": facts, "probe_lines": probe_lines, "row": probe}
 
     def grown(lines):  # a mark's lines stand indented under its entry
@@ -643,27 +680,26 @@ def fill_to_limit(counters, text, instruction, model, *, over=0, probe=None, pro
 
     limit = memory_limit(WINDOW, probe["F"])
     rest = probe["memory_outline"] - grown(probe_lines)
-    goal = limit + over if over else min(limit, cap or limit) - MATURE_BAND // 2
+    goal = limit + over if over else PROMISED_M - MATURE_BAND // 2
     lines = probe_lines
     while rest + grown(lines + 1) <= goal or (over and rest + grown(lines) < goal):
         lines += 1
     row = run_profile(f"{model}-{part}-{lines}", {model: counters[model]}, text, instruction, sizes=sizes(lines))[model]
     measured = limit if row.get("F") is None else memory_limit(WINDOW, row["F"])
-    row.update({f"{part}_lines": lines, "memory_expected": rest + grown(lines), "M": measured,
-                "target": min(measured, cap or measured)})
+    row.update({f"{part}_lines": lines, "memory_expected": rest + grown(lines), "M_measured": measured,
+                "M_promised": PROMISED_M, "target": limit + over if over else PROMISED_M})
     return row, lines, {"probe": facts, "probe_lines": probe_lines, "probe_M": limit, "row": probe}
 
 
 def limit_problems(row, lines, model, label):
-    """A profile at the limit fits like any start, folds its index to the outline and lands in MATURE_BAND under its
-    target (M, or the owner's 20 000 below it)."""
+    """A profile at the promised M fits like any start, folds its index to the outline and lands in MATURE_BAND
+    under it."""
     if lines is None:
-        return [f"{label}/{model}: no fitting probe to price the frame: {row.get('refused')} {row.get('refusal') or ''}"]
+        return [f"{label}/{model}: no fitting probe to price the frame: {'; '.join(fit_problems(row))}"]
     errors = [f"{label}/{model}: {e}" for e in fit_problems(row, outline_required=True)]
-    top = row.get("target", row.get("M"))
-    if row.get("memory") is not None and not top - MATURE_BAND <= row["memory"] <= top:
-        errors.append(f"{label}/{model}: memory {row['memory']} did not land within {MATURE_BAND} under {top} "
-                      f"(M={row['M']})")
+    if row.get("memory") is not None and not row["target"] - MATURE_BAND <= row["memory"] <= row["target"]:
+        errors.append(f"{label}/{model}: memory {row['memory']} did not land within {MATURE_BAND} under the promised "
+                      f"M={row['target']} (this frame's M={row['M_measured']})")
     return errors
 
 
@@ -693,7 +729,7 @@ def main():
         text = working_text(counters, work_floor(WINDOW))
         grow = args.negative_control == "growth"
         report = {"window": WINDOW, "reply_floor": REPLY_FLOOR, "work_floor": work_floor(WINDOW),
-                  "memory_choice": MEMORY_CHOICE, "frame_limit": FRAME_LIMIT,
+                  "memory_choice": MEMORY_CHOICE, "frame_limit": FRAME_LIMIT, "promised_memory": PROMISED_M,
                   "governance_baseline": GOVERNANCE_BASELINE, "governance_limit": GOVERNANCE_LIMIT,
                   "models": {name: {"repo": repo, "revision": revision,
                                     "asset_sha256": {asset: pin[1] for asset, pin in pins.items()}}
@@ -719,7 +755,7 @@ def main():
                     mature["growth_control"] = {key: framed.get(key) for key in ("F", "governance", "governance_parts")}
                 if framed.get("governance") is not None:
                     errors += [f"mature/{model}: {e}" for e in frame_problems(framed, model)]
-                # (г) The same profile with its memory over M(W): its start must not fit, and the lane must see it.
+                # (г) The same profile with its memory over this frame's M(W): its start must not fit, and the lane sees it.
                 overflow, _, search = fill_to_limit(counters, text, instruction, model, over=OVERFLOW_MARGIN,
                                                     probe=probe)
                 search.pop("row")
@@ -730,10 +766,9 @@ def main():
                     errors += [f"overflow/{model}: {e}" for e in problems]
                 elif not problems:
                     errors.append(f"overflow/{model}: memory over M(W) still started; the lane cannot see an overflow")
-            # (д) The owner's 20 000 of memory in an active mark beside the room's chronicle: a cold count must see
-            # the room. Its frame holds the chronicle, so the governance ratchet stays the mature profile's.
-            marked, lines, search = fill_to_limit(counters, text, instruction, model, sizes=marked_sizes, part="mark",
-                                                  cap=MEMORY_CHOICE)
+            # (д) The promised memory in an active mark beside the room's chronicle: a cold count must see the room.
+            # Its frame holds the chronicle, so the governance ratchet stays the mature profile's.
+            marked, lines, search = fill_to_limit(counters, text, instruction, model, sizes=marked_sizes, part="mark")
             search.pop("row")
             marked["search"] = search
             report["profiles"].setdefault("marked", {})[model] = marked

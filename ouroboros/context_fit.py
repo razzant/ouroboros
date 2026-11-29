@@ -503,7 +503,7 @@ def _route_calibration_ratio(
     route_fp: str,
     model: str,
     estimate_tokens: Optional[int] = None,
-    *, view_kind: str = "", local: Any = None,
+    *, view_kind: Optional[str] = "", local: Any = None,
 ) -> float:
     """Fresh comparable-input exact-route/model witness, never an orphan maximum. ``None`` reads the canonical host
     evidence root (one observation store); ``local``: a start's request forms, whose sent frame a cold local route's

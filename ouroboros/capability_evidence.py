@@ -711,19 +711,32 @@ def _fresh_density_pairs(
     ]
 
 
+def _local_route_fps(store: Dict[str, Any]) -> frozenset:
+    """Route fingerprints the built-in lane's own bucket holds: local routes'. Their rows that an older release filed
+    under the configured cloud or Claudexor model's name measured the local tokenizer, never that model's."""
+    from ouroboros.context_measurement import LOCAL_DENSITY_MODEL
+
+    entry = store.get(LOCAL_DENSITY_MODEL)
+    return frozenset(str(pair.get("route_fp")) for pair in (entry.get("pairs") or [] if isinstance(entry, dict) else [])
+                     if isinstance(pair, dict) and pair.get("route_fp"))
+
+
 def _main_density_witnesses(store: Dict[str, Any], route_fp: str, model_id: str,
                             view_kind: str) -> Tuple[List[Tuple[Dict[str, Any], float]], List[Tuple[Dict[str, Any], float]]]:
     """Fresh ``MAIN_DENSITY_BASIS`` witnesses of one view kind, of any size: ``(this exact route's, its model
-    bucket's)``. Only a Claudexor model has a bucket: its accounts share one engine, serializer and tokenizer."""
+    bucket's)``. Only a Claudexor model has a bucket: its accounts share one engine, serializer and tokenizer; a
+    local route's row in it is not one of them."""
     route = str(route_fp or "").strip()
 
-    def same_view(item):
-        return str(item[0].get("view_kind") or "") == view_kind
+    def same_view(item):  # None: any view of this exact route
+        return view_kind is None or str(item[0].get("view_kind") or "") == view_kind
 
     route_pairs = [item for item in _fresh_density_pairs(store, basis=MAIN_DENSITY_BASIS)
                    if route and str(item[0].get("route_fp") or "") == route and same_view(item)]
+    local = _local_route_fps(store) if str(model_id).startswith("claudexor::") else frozenset()
     model_pairs = [item for item in _fresh_density_pairs(store, _normalized_density_model(model_id), basis=MAIN_DENSITY_BASIS)
-                   if str(model_id).startswith("claudexor::") and item[0].get("route_fp") and same_view(item)]
+                   if str(model_id).startswith("claudexor::") and item[0].get("route_fp") and same_view(item)
+                   and str(item[0]["route_fp"]) not in local]
     return route_pairs, model_pairs
 
 
@@ -745,12 +758,13 @@ def lowest_main_token_density(drive_root: Any, route_fp: str, model_id: str, *, 
 
 def resolve_main_token_density(
     drive_root: Any, route_fp: str, model_id: str, *, estimate_tokens: Optional[int] = None,
-    view_kind: str = "",
+    view_kind: Optional[str] = "",
 ) -> Tuple[float, str]:
     """Newest comparable witness of this exact route and view, else the cold family estimate.
 
     View kinds are exact: unclassified legacy rows never calibrate a classified
-    focus, own wake or owner turn. When sizing a candidate, compare raw input with raw input (``prompt_chars / 4``),
+    focus, own wake or owner turn; ``None`` reads every view of the exact route (a local route's Light calls, which
+    write none of their own). When sizing a candidate, compare raw input with raw input (``prompt_chars / 4``),
     within a factor of two. A small helper cannot calibrate a large conversation. A Claudexor model's accounts share
     one engine, serializer and tokenizer, and a witness is written under the account that served while a start asks
     under the one advertised: without an exact-route witness the newest comparable one of the same model bucket,
@@ -793,10 +807,15 @@ def resolve_review_token_density(drive_root: Any, model_id: str) -> Tuple[float,
     letting the densest foreign pair govern could only push the cap BELOW the
     already-conservative floor (paid run 2026-09-04: a gemini-3.8-flash row at
     1.81 sized gpt-5.6-terra, measured 0.87-0.96, at 1.90 and cut its scope cap
-    from 575,757 to 499,627 of a 1,050,000-token window)."""
+    from 575,757 to 499,627 of a 1,050,000-token window). A local route's row filed
+    under this model's name (``_local_route_fps``) is no witness of it either."""
     try:
         store = _read(drive_root).get("token_density", {}) or {}
-        exact = _fresh_density_pairs(store, _normalized_density_model(model_id))
+        from ouroboros.context_measurement import LOCAL_DENSITY_MODEL
+
+        model = _normalized_density_model(model_id)
+        local = _local_route_fps(store) if model != LOCAL_DENSITY_MODEL else frozenset()
+        exact = [item for item in _fresh_density_pairs(store, model) if str(item[0].get("route_fp") or "") not in local]
         if exact:
             return max(item[1] for item in exact) * MEASURED_DENSITY_SAFETY_FACTOR, "measured"
     except Exception:

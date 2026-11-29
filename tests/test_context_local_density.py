@@ -446,3 +446,70 @@ def test_an_owner_chosen_slot_is_tried_once_and_never_shared_with_a_generation(r
     with model_concurrency.model_call_slot(queue["usage_model"], True, route=queue,
                                            deadline_ts=__import__("time").time() + 5):
         pass  # the count's slot was released
+
+
+@pytest.mark.parametrize("cap", [0, -1])
+def test_an_owner_limit_without_a_queue_is_never_counted_beside_a_generation(routes, monkeypatch, tmp_path, cap):
+    """An owner's limit of zero or less has no queue: a count would open beside a generation and wait out its five
+    seconds on the server's inner lock, so the start stays cold at once (Opus r1, C1)."""
+    from ouroboros import model_concurrency
+
+    local, _remote, _foreign = routes
+    monkeypatch.setattr(model_concurrency, "_chosen_cap", lambda: cap)
+    counted = []
+    _instance(monkeypatch, _exact(_uniform(counted)))
+    env, core, task, _lines = _seeded(tmp_path)
+    plan = _start(env, core, task, local)()
+    assert not counted and plan.projection("nano").calibration_ratio == 1.0
+
+
+@pytest.mark.parametrize("configured", ["google/gemini-4-hydrogen", "claudexor::codex=gpt-6.2-astra"])
+def test_an_older_local_row_under_the_cloud_name_sizes_neither_its_reviews_nor_claudexor_main(
+        routes, monkeypatch, tmp_path, configured):
+    """Before this change a local Main's anchor filed its density under the configured cloud name with the local
+    route's fingerprint; for its 90 days that row sizes neither the model's reviews nor a Claudexor Main (K4)."""
+    from ouroboros.provider_models import normalize_model_identity
+
+    local, _remote, _foreign = routes
+    for bucket in ("local-model", normalize_model_identity(configured)):  # the settled lane's own row stands beside it
+        ce.record_token_density(tmp_path, bucket, prompt_chars=80_000, prompt_tokens=42_000, route_fp=local,
+                                basis=ce.MAIN_DENSITY_BASIS, view_kind="owner_turn")
+    assert ce.resolve_review_token_density(tmp_path, configured)[1] == "cold_conservative"
+    engine = ce.route_fingerprint(provider="claudexor", base_url="", model=configured)
+    assert ce.resolve_main_token_density(tmp_path, engine, normalize_model_identity(configured), estimate_tokens=20_000,
+                                         view_kind="owner_turn")[1] == "cold_estimate"
+    ce.record_token_density(tmp_path, normalize_model_identity(configured), prompt_chars=80_000, prompt_tokens=19_000)
+    density, basis = ce.resolve_review_token_density(tmp_path, configured)  # the model's own review row still counts
+    assert basis == "measured" and density == pytest.approx(0.95 * ce.MEASURED_DENSITY_SAFETY_FACTOR)
+
+
+@pytest.mark.parametrize("measured", [1.5, None], ids=["measured", "cold"])
+def test_local_light_calls_size_by_the_local_routes_measured_density(routes, monkeypatch, tmp_path, measured):
+    """Consolidation and the fallback writer write no witness of their own: on a local route they take its measured
+    density from any of its Main views, else 1.0 and the byte bound a refusal leaves (Opus r1, K5)."""
+    from ouroboros import consolidator
+    from ouroboros import memory_fallback
+    from ouroboros.capability_evidence import CapabilityEvidence
+
+    local, _remote, _foreign = routes
+    monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
+    _instance(monkeypatch, _exact(lambda payload: 0), window=80_000)
+    if measured:
+        ce.record_token_density(tmp_path, "local-model", prompt_chars=80_000, prompt_tokens=int(20_000 * measured),
+                                route_fp=local, basis=ce.MAIN_DENSITY_BASIS, view_kind="owner_turn")
+    evidence = CapabilityEvidence(4_000, "confirmed", "published_server_arguments", local, model=MODEL, provider="local")
+    monkeypatch.setattr(context_fit, "resolve_context_fit_route",
+                        lambda task, *, allow_fetch: ({"model": MODEL, "provider": "local"}, evidence))
+    density, text = measured or 1.0, "Сводка хроники. " * 1_000
+    _limit, measure = memory_fallback._light_fit({"model": MODEL, "use_local": True, "model_account_override": None})
+    raw = context.estimate_context_prompt_tokens([{"role": "user", "content": text}], None, provider="local",
+                                                 reasoning_effort="low")
+    assert measure(text) == math.ceil(raw * density)
+    monkeypatch.setattr(consolidator, "_consolidation_route", lambda: (MODEL, True))
+
+    def chat(**_kwargs):
+        raise AssertionError("a request over the window is refused before it is sent")
+
+    _content, usage = consolidator._call_consolidation_llm(SimpleNamespace(chat=chat), text, "Probe")
+    [fact] = usage["_consolidation_errors"]
+    assert fact["kind"] == "context_overflow" and fact["measurement_density"] == pytest.approx(density)

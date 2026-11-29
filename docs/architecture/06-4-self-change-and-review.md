@@ -162,11 +162,11 @@ Structural gates enforce code size (BIBLE P3) over `ouroboros/review.py::iter_ga
 
 #### Prompt size, density and windows
 
-`review_helpers.REVIEW_PROMPT_TOKEN_BUDGET` sizes packet reviews, `review_native_transcript_bound` hints initial layout for retrieving/deep seats (tools still reach exact sources above it), and `reviewer_window.window_scaled_reserves` scales reply reserves to usable window and output max.
+`review_helpers.REVIEW_PROMPT_TOKEN_BUDGET` sizes packet reviews, `review_native_transcript_bound` hints initial layout for retrieving/deep seats, and `reviewer_window.window_scaled_reserves` scales reply reserves to usable window and output max.
 
-`usage_accounting.execute_physical_attempt` stores settled density in `capability_evidence.json`; auxiliary/uncached calls teach none. Main precedence: recovering refusal > route anchor (`context_anchor.py`) > exact route/account/view witness within 2× size > another account's newest Claudexor witness (`fresh_model_usage`) > cold. Review uses the densest fresh exact-model witness or `COLD_START_TOKEN_DENSITY`, with `review_admission.density_probe_before_size_refusal` probing a bounded slice once before refusing irreducible cold packets.
+Settled attempts (`usage_accounting.execute_physical_attempt`) and a cold local start's count (`source=local_start_count`) store density in `capability_evidence.json`; a local route writes and reads `local-model` at its route fingerprint, never a cloud or Claudexor bucket. Main precedence: recovering refusal > route anchor (`context_anchor.py`) > exact route/account/view witness within 2× size > another account's newest Claudexor witness (`fresh_model_usage`) > cold. Review uses the densest fresh exact-model witness or `COLD_START_TOKEN_DENSITY`, with `review_admission.density_probe_before_size_refusal` probing a bounded slice once before refusing irreducible cold packets.
 
-`reviewer_window.resolve_reviewer_window` shares precedence, refusal caps, account scope and kind (`scope_window` names provenance); stale evidence still sizes layouts with provenance, and without evidence API routes assume full window and raw subscriptions use assembler budget. Layout grants no capacity or authority, and failed sends supply no verdict.
+`reviewer_window.resolve_reviewer_window` shares precedence, refusal caps, account scope and kind (`scope_window` names provenance); stale evidence still sizes layouts with provenance. Layout grants no capacity or authority, and failed sends supply no verdict.
 
 #### The coupling question (Part 2 of the brief)
 
