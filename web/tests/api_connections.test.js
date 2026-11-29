@@ -23,6 +23,7 @@ import {
 } from '../modules/settings_connections.js';
 import { serverNote } from '../modules/connection_server_check.js';
 import { renderLiveCardMeta } from '../modules/chat_activity.js';
+import { buttonsIn } from './helpers/button_html.js';
 
 const { contract } = JSON.parse(readFileSync(new URL('./fixtures/onboarding_bootstrap.json', import.meta.url)));
 const entry = (kind, name, { label = '', enabled = true, configured = true, source = 'settings' } = {}) => ({
@@ -216,6 +217,11 @@ test('setup renders one card per provider with its Default row, and an added row
     assert.match(draft, /placeholder="e\.g\. Claude credits"/);
     // Values are escaped where they are written.
     assert.match(connectionRowHtml(PROVIDER_CARDS[0], { uid: 'x', label: '<b>"x"</b>' }), /value="&lt;b&gt;&quot;x&quot;&lt;\/b&gt;"/);
+    // Remove wears the danger tone every Remove of a saved thing wears (DESIGN principle 4); Test and Disable stay neutral.
+    for (const html of [row, draft, connectionRowHtml(PROVIDER_CARDS[0])]) {
+        assert.deepEqual(buttonsIn(html, 'data-connection-remove').map(({ tone, words }) => [tone, words]), [['btn-danger', 'Remove']]);
+        assert.deepEqual(['data-connection-test', 'data-connection-toggle'].map((act) => buttonsIn(html, act)[0]?.tone), ['btn-default', 'btn-default']);
+    }
 });
 
 test('a row says what is true of its key now: status, use, and who provides it', () => {

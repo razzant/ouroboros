@@ -340,14 +340,16 @@ export const ROWS = [
         aliases: ['Refresh all', 'Refresh catalog'],
         writer: '', codec: '', confirm: '', hiddenWhen: '' },
 
-    // Settings › Models (model_roles.js): the rows around the roles, then the fold. The roles themselves are lines
-    // the page draws (HAND_WRITTEN). Context is the room's: the door shows the install's value and opens Main.
+    // Settings › Models (model_roles.js): the rows around the roles, then the fold; how images reach a model stands
+    // under Vision model among the roles. The roles themselves are lines the page draws (HAND_WRITTEN). Context is
+    // the room's: the door shows the install's value and opens Main.
     { id: 'OUROBOROS_IMAGE_INPUT_MODE', keys: ['OUROBOROS_IMAGE_INPUT_MODE'], page: 'models', fold: false,
-        name: 'Images for models without vision', meta: 'Auto asks a vision model to describe them.',
+        name: 'Images for models', meta: 'Auto asks a vision model to describe them.',
         more: 'Auto sends images unless the model says it has no vision; then a vision model writes a caption, or a short note takes the image’s place. Always send sends them even then; an image the provider refuses becomes a note. Always describe replaces every image with a caption. Leave out replaces it with a note and starts no caption work. The local model and GigaChat cannot carry images in any mode.',
         control: { kind: 'select', options: [{ value: 'auto', label: 'Auto' }, { value: 'caption', label: 'Always describe' },
             { value: 'inline', label: 'Always send' }, { value: 'off', label: 'Leave out' }] },
-        aliases: ['Image Input', 'Caption', 'Inline', 'Pictures for models that cannot see'],
+        aliases: ['Images for models without vision', 'When a model cannot read images', 'Image Input', 'Caption', 'Inline',
+            'Pictures for models that cannot see'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'models:context', keys: [], page: 'models', fold: false,
         name: 'Context', meta: 'Set under the message field in Main. Project rooms and running work keep their own.', more: '',
@@ -505,8 +507,8 @@ export const HAND_WRITTEN = [
         meta: 'Small jobs: titles, summaries, quick checks.', aliases: ['Light model'], writer: 'checker' },
     { id: 'models:safety', keys: ['OUROBOROS_MODEL_SAFETY'], page: 'models', name: 'Safety Supervisor',
         meta: 'Reads a step before it runs. Empty uses the Light model.', aliases: ['Safety model', 'Supervisor model'], writer: 'checker' },
-    { id: 'models:vision', keys: ['OUROBOROS_MODEL_VISION'], page: 'models', name: 'Vision',
-        meta: 'Describes images for models without vision.', aliases: ['Vision model'], writer: 'generic' },
+    { id: 'models:vision', keys: ['OUROBOROS_MODEL_VISION'], page: 'models', name: 'Vision model',
+        meta: 'Describes images for models without vision.', aliases: ['Vision'], writer: 'generic' },
     { id: 'models:consciousness', keys: ['OUROBOROS_MODEL_CONSCIOUSNESS', 'USE_LOCAL_CONSCIOUSNESS'], page: 'models', name: 'Consciousness',
         meta: 'Thinks between your tasks.', aliases: ['Consciousness model'], writer: 'generic' },
     { id: 'models:websearch', keys: ['OUROBOROS_WEBSEARCH_BACKEND', 'OUROBOROS_WEBSEARCH_MODEL'], page: 'models', name: 'Web search',
