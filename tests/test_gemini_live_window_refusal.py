@@ -353,3 +353,134 @@ def test_a_refusal_on_a_route_with_no_density_says_the_starts_estimated_size(hos
     assert (said in details) is (basis == "cold_estimate"), details
     assert "Pressing again sends the same" in details if basis == "cold_estimate" else "estimated tokens" not in details
     assert "1007 Request contains an invalid argument" in details and "no window" in details
+
+
+ANSWER = {"serverContent": {"modelTurn": {"parts": [{"text": "Synthetic answer."}]}, "turnComplete": True},
+          "usageMetadata": {"promptTokenCount": 71000, "responseTokenCount": 16,
+                            "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 71000}]}}
+
+
+@pytest.mark.parametrize("has_answer", [True, False])
+def test_the_readers_own_screen_write_drains_what_it_received_before_the_close(host_world, gemini, monkeypatch,
+                                                                              has_answer):
+    """GWREV5 Astra 3.2: owner voice activity prompts the reader to send the pending screen frame; in wire order an
+    answer with its receipt, then 1007. The reader's own write meets the close with the answer buffered: on a
+    connection that is being read the write raises the plain close, so the reader drains both items, settles the
+    answer once and ends as the development branch does; with owner activity only it ends input_refused."""
+    from ouroboros import call_protocol as cp, live_usage
+    from skills.live_conversation.driver import _Call
+    from tests.test_gemini_live_boundaries import make_session
+    host, billed = host_world.host, []
+    monkeypatch.setattr(live_usage, "reserve_live_response", lambda **kw: object())
+    monkeypatch.setattr(live_usage, "settle_live_response",
+                        lambda reservation, **kw: billed.append(kw["raw_usage"]["promptTokenCount"]))
+
+    async def run():
+        session, wire = make_session(gemini)
+        native_send, failed_video = wire.send, []
+
+        async def send(raw):
+            if "video" in json.loads(raw).get("realtimeInput", {}):
+                failed_video.append(True)
+                raise refused()
+            await native_send(raw)
+        session.observe, wire.send = host.observe, send
+        await session.open()
+        call = _Call(host)
+
+        async def turn():
+            await call.connected.wait()
+            call.attention.frame(cp.PeerVideo("owner-screen", cp.PEER_OWNER, "image/png", b"frame"))
+            wire.put({"voiceActivity": {"type": "ACTIVITY_START"}})
+            if has_answer:
+                wire.put(ANSWER)
+            wire.put(refused())
+            await asyncio.Future()
+        call.peers = turn
+        call.writer = asyncio.create_task(call.save_rows())
+        try:
+            with pytest.raises(RealtimeSetupError) as raised:
+                await asyncio.wait_for(call.consume(session), 15)
+            result = (raised.value.code, len(host.completed), host._held_input, billed)
+            assert failed_video == [True]
+            assert result == (("provider_closed", 1, 71000, [71000]) if has_answer else ("input_refused", 0, 0, [])), result
+        finally:
+            call.writer.cancel()
+            await asyncio.gather(call.writer, return_exceptions=True)
+            await session.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["end", "stop"])
+def test_a_refused_successor_ends_the_call_without_waiting_for_the_serving_socket(host_world, gemini, monkeypatch, mode):
+    """GWREV5 Astra 3.1: two sockets. The serving one stays healthy; the preparing one acknowledges its setup and its
+    image write meets 1007. Its own typed ending propagates at once (it never waits for the serving reader), so the
+    call ends input_refused; with the task's Stop instead it ends owner_stop. Both leases close."""
+    import threading
+    from contextlib import asynccontextmanager
+    from ouroboros import call_peers, call_protocol as cp
+    from skills.live_conversation.driver import _Call
+    from tests._live_wire import Wire
+    serving, preparing, sockets, events = Wire(), Wire(), [], []
+    standard = preparing.send
+
+    async def refuse_image(raw):
+        turns = json.loads(raw).get("clientContent", {}).get("turns", ())
+        if any("inlineData" in part for turn in turns for part in turn.get("parts", ())):
+            events.append("image-write-1007")
+            raise refused()
+        return await standard(raw)
+    preparing.send = refuse_image
+    stop = threading.Event()
+    waiter = host_world.host.ctx.model_wait_context
+    control_reason = waiter.control_reason
+    monkeypatch.setattr(waiter, "control_reason",
+                        lambda *a, **kw: "owner_stop" if stop.is_set() else control_reason(*a, **kw))
+
+    @asynccontextmanager
+    async def connect(model):
+        wire = (serving, preparing)[len(sockets)]
+        sockets.append(wire)
+        async with wire.connect(model) as live:
+            yield live
+
+    async def until(condition, timeout=20):
+        async def poll():
+            while not condition():
+                await asyncio.sleep(.005)
+        await asyncio.wait_for(poll(), timeout)
+
+    async def handler(port):
+        port.model = gemini.CATALOG.model("")
+        port.turn.native_model = port.model.id
+        call = _Call(port)
+        running = asyncio.create_task(call.run())
+        try:
+            await until(lambda: call.connected.is_set() or running.done())
+            if running.done():
+                return await running
+            port.messages.append({"role": "user", "content": [
+                {"type": "text", "text": "A synthetic image for the call."},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]})
+            port._context_changed()
+            assert call.request_renewal() is not False
+            await until(lambda: events or running.done())
+            if mode == "end" and not running.done():
+                port.hub.receive_control("owner", {"type": "bye", "reason": "left"})
+            elif not running.done():
+                stop.set()
+            return await asyncio.wait_for(asyncio.shield(running), 5)
+        finally:
+            running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
+
+    host = host_world.host
+    monkeypatch.setattr(call_peers, "get_hub", lambda _: host.hub)
+    monkeypatch.setattr(call_peers, "close_hub", lambda *a, **kw: None)
+    monkeypatch.setitem(host_world.provider, "session", lambda choice, options, *, observe: gemini.GeminiSession(
+        choice, options, connect=connect, observe=observe))
+    monkeypatch.setitem(host.turn.feature, "handler", handler)
+    host.hub.join(cp.PeerInfo("owner", cp.PEER_OWNER, True, True), 16000)
+    _, metadata, _ = host.turn.run(host.ctx, host.messages, host.tools, task=host.task, initial_effort="")
+    assert len(sockets) == 2 and events == ["image-write-1007"] and all(s.closed for s in sockets), (sockets, events)
+    assert metadata["reason_code"] in (("input_refused",) if mode == "end" else ("input_refused", "owner_stop")), metadata

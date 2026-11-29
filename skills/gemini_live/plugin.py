@@ -221,7 +221,6 @@ def layout(selected, options):
 
 class GeminiSession(JsonSession):
     silent_context_updates = True
-    acknowledged = False  # setupComplete read on this connection
     # The engine's documented input (131,072 provider tokens for both selections, read 2026-10-21): the most one prompt
     # can be, so a receipt up to it is held input and a larger one is an aggregate of passes.
     engine_input_tokens = 131_072
@@ -318,9 +317,14 @@ class GeminiSession(JsonSession):
             handshake.extend(await self.convert(event))
             if 'setupComplete' in event:
                 break
-        self.acknowledged = True
-        for event in self.events[1:]:  # images after the acknowledgement: a refusal here reads as one too
-            await self.write(event)
+        for event in self.events[1:]:  # images after the acknowledgement, before any reader: classified here
+            try:
+                await self.write(event)
+            except ConnectionClosed as exc:
+                refused = self.refused_input(exc)
+                if refused is not None:
+                    raise refused from exc
+                raise
         self.resume_requested = False
         self.queue_events(LiveEvent('ready', {'input_rate': 16000, 'output_rate': 24000, 'vision': True}), *handshake)
 
@@ -363,21 +367,13 @@ class GeminiSession(JsonSession):
                                                   **({'detail': detail} if detail else {})})]
         return await self.convert(event)
 
-    async def write(self, payload, *, snapshot=None):
-        """Every write after the acknowledgement (seeded images, a prepared successor's catch-up, audio) reads a 1007
-        close as the reader does; other closes keep their type."""
-        try:
-            return await super().write(payload, snapshot=snapshot)
-        except ConnectionClosed as exc:
-            refused = self.refused_input(exc) if self.acknowledged else None
-            if refused is not None:
-                raise refused from exc
-            raise
-
     def refused_input(self, exc):
         """Recorded 27.11.2026 (m08): Gemini answers setupComplete even for a setup above the model's input limit, then
         closes 1007 before any generation with no error event and no usage. The engine refused this input after
-        accepting the setup: no retry. 1007 is Google's generic invalid-argument code, so nothing is learned from it."""
+        accepting the setup: no retry. 1007 is Google's generic invalid-argument code, so nothing is learned from it.
+        The reader classifies the closes it reads; a write classifies only where no reader consumes this connection:
+        the setup images in ``open`` here, and a prepared connection's catch-up, which its lease classifies through
+        this method before adoption. Any other write meeting the close raises it plainly for the reader to drain."""
         rcvd = getattr(exc, 'rcvd', None)
         if rcvd is None or rcvd.code != 1007 or self.generated:
             return None
