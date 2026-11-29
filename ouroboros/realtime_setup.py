@@ -634,9 +634,14 @@ def session_candidate(host, factory, options, *, observation_fp=None):
                     continue
         book = measurement['required_book_tokens']
         book_only = bool(refusal and book and 0 < -refusal['free_tokens'] <= book)
-        if refusal and not book_only and not return_room:
-            return_room = reclaim_low_water_margin(None, physical_window.boundary)
         ordinary_free = available + book + _reply_room(plan, measurement, reserve) if available is not None else None
+        # Refused only because the density is assumed (it fits at 1.0): step down to the cold rule's own line at 1.0,
+        # with no slack priced at the assumed density (the start room at that line already exceeds the slack's goal).
+        assumed = evidence.get('assumed_density')
+        line = math.floor((cold_line or window) / assumed) if assumed else 0
+        assumed_only = bool(refusal and line and ordinary_free is not None and ordinary_free + measured - raw >= 0)
+        if refusal and not book_only and not return_room and not assumed_only:
+            return_room = reclaim_low_water_margin(None, physical_window.boundary)
         top_up = (refusal is None and not start_work and not floor_attempted
                   and ordinary_free is not None and ordinary_free < return_room)
         if refusal is None and not top_up:
@@ -657,7 +662,7 @@ def session_candidate(host, factory, options, *, observation_fp=None):
                 return measure_session_wire(host, plan, candidate, schemas, factory, options, _room_fact=room_facts,
                                             cold_line=cold_line)[2]['fit']['measurement']['estimated_input_tokens']
             usable += book  # transcript and memory recovery cannot pay for a directly required handbook
-            goal = max(0, return_room - ordinary_free)
+            goal = raw - line if assumed_only else max(0, return_room - ordinary_free)
             if rung == "bodies" and not start_work:  # visible bodies pay only the physical excess
                 goal = max(0, -ordinary_free)
                 if not goal:
@@ -674,7 +679,8 @@ def session_candidate(host, factory, options, *, observation_fp=None):
                     basis = replace(plan, window_record=physical_window, working_reserve_tokens=reserve) if running else plan
                     room = min(return_room, goal)
                     rebound = basis.reproject_for_route(window_tokens=physical_window.total_equivalent if running else window,
-                        known_window=known, ratio=ratio, output_reserve=physical_window.reserve if running else plan.output_reserve_tokens,
+                        known_window=known, ratio=1.0 if assumed_only else ratio,
+                        output_reserve=physical_window.reserve if running else plan.output_reserve_tokens,
                         tool_schemas=schemas, start_mode=plan.initial_mode,
                         current_messages=[*(sent_rows if running else current), *extra], refused_tokens=goal - room,
                         slack_tokens=room, measured_input_tokens=raw, start_work=False, telling_floor=bool(ordered),
@@ -699,7 +705,8 @@ def session_candidate(host, factory, options, *, observation_fp=None):
                     physical_window, sent_rows = next_window, trial_rows
                     ordinary_free, before = next_free, after
                     raw, ratio = next_measurement['raw_input_tokens'], next_measurement['measurement_density']
-                    goal = max(0, return_room - ordinary_free)
+                    goal = (raw - line if assumed_only and next_fit.get('assumed_density')
+                            else max(0, return_room - ordinary_free))
                     if not goal or ordinary_free >= 0 and (not running or after > physical_window.usable):
                         break
                 continue

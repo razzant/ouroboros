@@ -267,10 +267,68 @@ def test_a_floor_the_engine_was_shown_to_accept_starts_cold_at_one(host_world, p
         assert measurement['measurement_basis'] == 'cold_estimate' and 'assumed_density' not in evidence
         assert measurement['raw_input_tokens'] == measurement['estimated_input_tokens'] == request.prompt_tokens_estimate
         raw = measurement['raw_input_tokens']
-        assert (raw == floor if floor == 100_046 else abs(raw - floor) <= 2) and not evidence.get('recovery'), (
-            raw, evidence.get('recovery'))  # whole: the boundary exactly, the others to a unit of padding
+        # Whole at its floor: the boundary exactly; elsewhere the step toward the line may first fold the one small
+        # form this fixture's memory still has (24 units at 91,550) before nothing is left to shed.
+        assert raw == floor if floor == 100_046 else 0 <= floor - raw <= 32, (raw, evidence.get('recovery'))
     else:
         with pytest.raises(RealtimeSetupError):
             realtime_setup.session_candidate(host, provider['session'], options)
         assert host.trace['fit_refusal'].get('assumed_density') == 1.29
         assert 'priced at 1.29' in realtime_setup.session_refusal_notice(host)['notice']['details']
+
+
+def _memory_shaped_start(tmp_path, monkeypatch, host_world, size, density=None):
+    """A new install's real call start (its memory can fold) with the call instructions padded to ``size`` units,
+    through the adapter's own session candidate; returns the evidence and what the floor rung was asked."""
+    from dataclasses import replace
+    from ouroboros import context_fit, realtime_setup
+    from tests.test_live_call_start_fit import _adapter_start
+    asked, real_view, real_candidate = [], context_fit._view_projections, realtime_setup.session_candidate
+
+    def view(*args, **kwargs):
+        asked.append((kwargs.get('saving'), kwargs.get('slack'), kwargs.get('ratio')))
+        return real_view(*args, **kwargs)
+
+    def candidate(host, factory, options, **kwargs):
+        real_candidate(host, factory, options, **kwargs)  # the first send's own view, then the padded start
+        for _ in range(12):
+            delta = size - realtime_setup.measure_session_wire(host, host.plan, host.messages, host.schemas, factory,
+                options, _room_fact=False)[2]['fit']['measurement']['raw_input_tokens']
+            if not delta:
+                break
+            text = options.instructions or ''
+            options = replace(options, instructions=text + ' x' * (delta * 2) if delta > 0 else text[:delta * 4])
+        if density:
+            monkeypatch.setattr(realtime_setup, '_session_density', lambda *a: (density, 'fresh_route_usage'))
+        asked.clear()
+        return real_candidate(host, factory, options, **kwargs)
+    monkeypatch.setattr(context_fit, '_view_projections', view)
+    monkeypatch.setattr(realtime_setup, 'session_candidate', candidate)
+    (_session, _request, evidence), attempts = _adapter_start(tmp_path, monkeypatch, host_world, 'gemini_live',
+                                                              'gemini-3.8-live')
+    assert not attempts
+    return evidence, [row for row in asked if row[0]]
+
+
+@pytest.mark.parametrize('size', [91_473, 95_000])
+def test_a_memory_shaped_cold_start_steps_down_only_to_the_rules_own_line(tmp_path, monkeypatch, host_world, size):
+    """GWREV2 Opus N1: one unit over the cold line, a start whose memory can fold was asked to fold 19,187 units (22,715
+    at 95,000): the excess priced at 1.29 against window - reserve plus the slack priced at 1.29, landing about 10k under
+    the line. Refused only by the assumed density, it steps down to floor(118,000 / 1.29) = 91,472 at 1.0, no slack."""
+    evidence, asked = _memory_shaped_start(tmp_path, monkeypatch, host_world, size)
+    raw = evidence['fit']['measurement']['raw_input_tokens']
+    assert evidence['fit']['measurement']['measurement_basis'] == 'cold_estimate' and 'assumed_density' not in evidence
+    # The memory walk folds whole forms: asked 3,528 at 95,000 it folds about 6.1k (lands 88,855), not the 22,715 it
+    # was asked before (81,020).
+    assert 91_472 - 3_000 <= raw <= 91_472, (raw, asked, evidence.get('recovery'))
+    assert asked and all(slack == 0 and ratio == 1.0 for _saving, slack, ratio in asked), asked
+
+
+def test_a_measured_refusal_keeps_its_slack(tmp_path, monkeypatch, host_world):
+    """The owner's rule (L33): after a refusal at a measured density the floor is asked for the excess plus the slack
+    (one eighth of the window, 14,750), both at that density; the assumed-density step-down above does not move it."""
+    evidence, asked = _memory_shaped_start(tmp_path, monkeypatch, host_world, 95_000, density=1.17)
+    saving, slack, ratio = asked[0]
+    print('L33_ASKED', asked, evidence.get('recovery'), flush=True)
+    assert ratio == 1.17 and abs(slack * 1.17 - 14_750) <= 1.17, asked
+    assert abs(saving['nano'] - slack - (math.ceil(95_000 * 1.17) - 108_000) / 1.17) <= 2, asked
