@@ -32,12 +32,7 @@ import { switchActionWords, switchReadingWords, turnConsciousness } from './cons
 import { autonomyOf } from './consciousness_autonomy.js';
 import { allowanceText } from './consciousness_words.js';
 
-function esc(value) {
-    return String(value ?? '').replace(/[&<>"']/g, (c) => (
-        { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
-    ));
-}
-
+const esc = escapeHtml;
 const getJson = (url) => fetchJson(url, { cache: 'no-store' });
 
 /** How long a task has run, in words (DESIGN §6: quantities in human words): «45s» below a minute, then «9 min»,
