@@ -318,14 +318,24 @@ def test_helper_uses_input_refusal_beside_total(tmp_path, monkeypatch, declared)
     assert context is not None and context.capacity_total_tokens == 80000
 
 
+def _measured_density(plan):
+    """This route's stored density at 1.0, witnessed at ten doublings of the start view's size, so whatever input
+    a round of it measures has a comparable witness (``capability_evidence.resolve_main_token_density``)."""
+    from ouroboros.capability_evidence import MAIN_DENSITY_BASIS, canonical_evidence_root, record_token_density
+    from ouroboros.provider_models import normalize_model_identity
+
+    for size in (plan.max_projection.estimated_tokens * 2 ** step for step in range(10)):
+        record_token_density(canonical_evidence_root(), normalize_model_identity(plan.model), prompt_chars=size * 4,
+                             prompt_tokens=size, route_fp=plan.route_fp, basis=MAIN_DENSITY_BASIS, view_kind=plan.view_kind)
+
+
 def test_vllm_reply_alone_over_window_changes_the_next_real_request(tmp_path, monkeypatch):
     """The ordinary Main entry on stored evidence (#4392 review: Opus A4, Fable A4, Astra): the owner's 90,000 maximum,
     the advertised total and a measured density raise the first request through the real send seam; the serving
     instance's smaller window refuses that reply alone, and the next real request fits it."""
     from pathlib import Path
-    from ouroboros.capability_evidence import MAIN_DENSITY_BASIS, canonical_evidence_root, record_token_density
+    from ouroboros.capability_evidence import canonical_evidence_root
     from ouroboros.config import runtime_settings
-    from ouroboros.provider_models import normalize_model_identity
     from ouroboros.response_limits import dispatch_target, record_response_ack
     sentence = json.loads((Path(__file__).parent / 'fixtures/size_refusals/bodies/'
                            'vllm-0.11.2-max_tokens-alone.body.json').read_text())['error']['message']
@@ -342,10 +352,7 @@ def test_vllm_reply_alone_over_window_changes_the_next_real_request(tmp_path, mo
         target = dispatch_target(MOCK_SLUG, runtime_settings())
         record_response_ack(canonical_evidence_root(), provider=target["provider"], model=MOCK_SLUG,
                             base_url=target["base_url"], max_output_tokens=90_000)
-        estimate = first.plan.max_projection.estimated_tokens  # a witness this request's size compares with
-        record_token_density(canonical_evidence_root(), normalize_model_identity(first.plan.model),
-                             prompt_chars=estimate * 4, prompt_tokens=estimate, route_fp=first.plan.route_fp,
-                             basis=MAIN_DENSITY_BASIS, view_kind=first.plan.view_kind)
+        _measured_density(first.plan)
         episode = _episode(tmp_path, monkeypatch, server, chat="reply-alone")  # its start reads that evidence
         assert episode.plan.window_record.total.tokens == server.window_tokens
         posts = []
@@ -374,9 +381,8 @@ def test_a_refused_raised_reply_is_resent_with_its_view_at_the_reserve(tmp_path,
     believed one refuses the raised reply alone. The next real request is the same view, plus the host's report of
     that refusal, at 65,536: no memory pass, no mode change, and it is answered."""
     from ouroboros import loop_model_call
-    from ouroboros.capability_evidence import MAIN_DENSITY_BASIS, canonical_evidence_root, record_token_density
+    from ouroboros.capability_evidence import canonical_evidence_root
     from ouroboros.config import runtime_settings
-    from ouroboros.provider_models import normalize_model_identity
     from ouroboros.response_limits import dispatch_target, record_response_ack
 
     with ScriptedStubModel(final_answer=ANSWER) as server:
@@ -392,10 +398,7 @@ def test_a_refused_raised_reply_is_resent_with_its_view_at_the_reserve(tmp_path,
         target = dispatch_target(MOCK_SLUG, runtime_settings())
         record_response_ack(canonical_evidence_root(), provider=target["provider"], model=MOCK_SLUG,
                             base_url=target["base_url"], max_output_tokens=131_072)
-        estimate = first.plan.max_projection.estimated_tokens
-        record_token_density(canonical_evidence_root(), normalize_model_identity(first.plan.model),
-                             prompt_chars=estimate * 4, prompt_tokens=estimate, route_fp=first.plan.route_fp,
-                             basis=MAIN_DENSITY_BASIS, view_kind=first.plan.view_kind)
+        _measured_density(first.plan)
         episode = _episode(tmp_path, monkeypatch, server, chat="raised-refused")
         posts, complete = [], server._completion
 
