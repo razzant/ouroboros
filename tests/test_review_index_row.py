@@ -1362,6 +1362,49 @@ def test_a_rewrite_that_admits_the_old_row_hands_it_over_to_its_parts_in_one_can
     assert view.materialize_change_parts(ctx, deepcopy(messages)) == messages
 
 
+@pytest.mark.parametrize("writer", ["late settlement", "author decision"])
+def test_a_hand_over_writes_a_record_revised_again_after_its_last_copy_so_the_newest_stands(tmp_path, writer):
+    """Astra RA2 (critical), with the real ledger writers: an ordinary turn already sent a record's part beside the
+    old whole-checkout row; the record is revised again (a late seat settles it FAIL with a new critical finding, or
+    the author replaces an acceptance with a deferral) before the next rewrite. The hand-over writes the newer copy
+    after that earlier copy, so the renewal seed keeps the newest words, never the stale copy."""
+    from ouroboros import review_ledger as ledger
+    from ouroboros.context_renewal import renewal_seed
+    from ouroboros.review_history import review_dispute_history
+    from ouroboros.tools.registry import ToolContext
+    from tests.test_review_ledger import _answer, _facts, _panel, _pending_panel_record, _raw
+
+    repo, task = tmp_path / "repo", "task-1"
+    (repo / ".git").mkdir(parents=True)
+    ctx = ToolContext(task_id=task, repo_dir=repo, drive_root=tmp_path)
+    rid = (_pending_panel_record(tmp_path) if writer == "late settlement" else ledger.write_record(
+        tmp_path, ledger.build_wave_record(_facts(_panel()), surface="change", drive_root=tmp_path)))["record_id"]
+    ledger.revise_record(tmp_path, rid, lambda r: {**r, "subject": {**r["subject"], "root": str(repo)},
+                                                   "brief": {**r["brief"], "dispute_input": {"previous_records": [], "gaps": []}}})
+    history = review_dispute_history(drive_root=tmp_path, repo_root=repo, task_id=task, previous_records=[rid])
+    old = view._index_message(view.split_review_history(history)["mandatory"], "commit", str(repo), task_id=task)
+    transcript = [{"role": "system", "content": "Core"}, {"role": "user", "content": "Assignment"}, old,
+                  {"role": "assistant", "content": "The author continues."}]
+    if writer == "late settlement":
+        ledger.settle_from_collected(tmp_path, rid, [_raw("s2", "anthropic/claude-x")])
+    else:
+        ledger.note_author_decision(tmp_path, rid, {"disposition": "accepted", "rationale": "MY PROVISIONAL ANSWER"})
+    transcript += view.review_context_updates(ctx, families={"record:" + rid: rid}, messages=transcript)
+    assert ("commit", "record:" + rid) in [view._review_index_identity(r) for r in transcript[4:]]
+    if writer == "late settlement":
+        marker = "LATE SOURCE-BOUND REFUTATION"
+        finding = {"item": "binding", "verdict": "FAIL", "severity": "critical", "reason": marker}
+        ledger.settle_from_collected(tmp_path, rid, [_raw("s3", "google/gemini", raw_text=marker, answers={
+            "change": _answer("change", "FAIL", findings=[finding])})])
+    else:
+        marker = "MY LATEST EXPLICIT DEFERRAL"
+        ledger.note_author_decision(tmp_path, rid, {"disposition": "deferred", "rationale": marker})
+    handed = view.materialize_change_parts(ctx, transcript)
+    seed, _left = renewal_seed(handed)
+    standing = [m for m in seed if view._review_index_identity(m) == ("commit", "record:" + rid)]
+    assert old not in seed and len(standing) == 1 and marker in standing[0]["content"]
+
+
 def test_a_body_a_cut_removed_comes_back_with_its_own_records_news_and_never_with_anothers(tmp_path, monkeypatch):
     """Astra R11, both directions: after a recorded cut took every selectable body, a notification naming rec-3
     re-sends rec-3's own bodies and never rec-1's or rec-2's; a generic notification with nothing changed re-sends

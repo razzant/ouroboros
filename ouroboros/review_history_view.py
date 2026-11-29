@@ -1106,7 +1106,8 @@ def review_context_updates(ctx: Any, *, families: Mapping[str, str] | None = Non
 def materialize_change_parts(ctx: Any, messages: list, *, start: int = 0) -> list:
     """At the first rewrite that admits them (``start``: where this candidate is rewritten or departs from the last
     send), the whole-checkout change rows from before parts at or after ``start`` hand over: the parts they and the
-    rows after them do not yet show are written right after the last of them, so each is represented
+    rows after them do not yet show are written right after the last of them and after every earlier copy of the
+    same parts (a record revised again since its last copy: the newest copy stands last), so each is represented
     (``obsolete_review_index_positions``) in this same candidate, before its fit check, and leaves with the
     rewrite's other superseded host rows. A part an earlier row the rewrite does not admit shows stays unsent. All or
     nothing: unless every admitted row is then represented, or when the producer cannot be read, ``messages`` is
@@ -1121,7 +1122,8 @@ def materialize_change_parts(ctx: Any, messages: list, *, start: int = 0) -> lis
                 if _review_index_identity(row)]
     except Exception:  # noqa: BLE001 -- an unread producer leaves every row as it stands
         return messages
-    at = admitted[-1] + 1
+    written = {_review_index_identity(row) for row in rows}  # each after the last copy of its own identity too
+    at = 1 + max([admitted[-1], *(i for i, row in enumerate(messages) if _review_index_identity(row) in written)])
     candidate = [*messages[:at], *rows, *messages[at:]]
     covered = set(obsolete_review_index_positions(candidate))
     return candidate if rows and all(i in covered for i in admitted) else messages
