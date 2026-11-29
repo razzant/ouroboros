@@ -1154,6 +1154,34 @@ test('the fallbacks\' order and removal are written on the list: the order throu
     assert.match(page.container.querySelector('[data-entry-result]').textContent, /^Removed/);
 });
 
+test('how images reach a model stands right under Vision model, one row each with its own writer, found by its old names', async (t) => {
+    const page = await open(t, 'models');
+    const vision = page.container.querySelector('[data-setting-row="models:vision"]');
+    const images = page.container.querySelectorAll('[data-setting-row="OUROBOROS_IMAGE_INPUT_MODE"]');
+    assert.equal(images.length, 1, 'drawn once');
+    assert.equal(vision.nextElementSibling, images[0], 'directly under the vision model');
+    assert.notEqual(page.container.querySelector('[data-setting-row="models:light"]').nextElementSibling, images[0]);
+    assert.equal(inside(vision, '.ui-row-title').textContent, 'Vision model');
+    assert.equal(inside(images[0], '.ui-row-title').textContent, 'Images for models');
+    // The mode keeps its four choices and its explanation; its select writes its key alone, the door writes nothing.
+    const select = inside(images[0], 'select');
+    assert.deepEqual(select.querySelectorAll('option').map((option) => option.getAttribute('value')), ['auto', 'caption', 'inline', 'off']);
+    assert.ok(inside(images[0], '.settings-row-more'), 'its More stays');
+    select.value = 'caption';
+    await page.change(select);
+    assert.deepEqual(routed(page.server), { checker: [], generic: ['OUROBOROS_IMAGE_INPUT_MODE'] });
+    await page.press(vision);
+    assert.deepEqual(page.opened, ['models/role/vision']);
+    assert.deepEqual(routed(page.server), { checker: [], generic: ['OUROBOROS_IMAGE_INPUT_MODE'] }, 'the door opens, it writes nothing');
+    // The words the owner knew still find both rows.
+    const { searchEntries, searchSettings } = await import('../modules/settings_home.js');
+    const entries = searchEntries({ forms: [] });
+    for (const [words, id] of [['Images for models without vision', 'OUROBOROS_IMAGE_INPUT_MODE'],
+        ['When a model cannot read images', 'OUROBOROS_IMAGE_INPUT_MODE'], ['Vision', 'models:vision']]) {
+        assert.ok(searchSettings(words, entries).some((hit) => hit.id === id), `${id} by "${words}"`);
+    }
+});
+
 test('a route is said in the owner\'s words', () => {
     assert.deepEqual(routeWords('claudexor::codex=gpt-x'), { name: 'gpt-x', mark: 'codex', label: 'Codex',
         source: 'Codex subscription · your accounts in turn' });

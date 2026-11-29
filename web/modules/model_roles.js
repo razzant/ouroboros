@@ -9,7 +9,7 @@ import { bindSourcePickers } from './source_picker.js';
 import { createScopedModelCatalog, modelSlotCatalogQuery, catalogReadNote, catalogReadRetryable, invalidateModelCatalogReads, mergeModelCatalog, refreshModelCatalog, watchAccountModelCatalog, withConnectionCatalogs } from './settings_catalog.js';
 import { CODECS, CONFIRMS, bindSettingRows, commitSetting, doorSign, outcomeLine, setButtonBusy, settingsRow, searchModelAfterSourceSwitch, searchModelForKey, settingsReadMessage, settingsSnapshot, syncSearchKey, webSearchPreviewWords } from './settings_controls.js';
 import { registerSettingsPage } from './settings_pages.js';
-import { HAND_WRITTEN, rowsOf } from './settings_rows.js';
+import { HAND_WRITTEN, rowById, rowsOf } from './settings_rows.js';
 import { setResult } from './ui_primitives.js';
 import { accountRows, bindStatusSurface, claudexorStatus } from './claudexor_status_store.js';
 import { parseModelSource, composeModelSource, catalogEntryIdentity, apiConnections, configuredApiProviders, indexProfilesByHarness,
@@ -999,6 +999,7 @@ const MAP_KEYS = [MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_KEY, MODEL_PROCESSING_PREFER
 const MAP_FIELDS = { [MODEL_ACCOUNTS_KEY]: ['account', ''], [MODEL_CONTEXT_KEY]: ['context', 0], [MODEL_PROCESSING_PREFERENCES_KEY]: ['processing', ''] };
 const FALLBACKS_KEY = 'OUROBOROS_MODEL_FALLBACKS';
 const ROLE_ORDER = ['light', 'vision', 'consciousness', 'safety'];
+const IMAGES = rowById('OUROBOROS_IMAGE_INPUT_MODE');
 const truthy = (value) => value === true || /^(true|1|yes|on)$/i.test(String(value ?? '').trim());
 // A key's value as one text: what is sent, and what a read is compared with when an answer never came.
 const canon = (key, value) => JSON.stringify(key.startsWith('USE_LOCAL_') ? truthy(value) : MAP_KEYS.includes(key) ? modelRoleMap(value) : String(value ?? ''));
@@ -1123,7 +1124,9 @@ function mountModels(container, { path, ctx }) {
     const custom = (row) => `<button type="button" class="btn btn-default btn-sm" id="btn-refresh-model-catalog" data-models-action>${escapeHtml(row.control.label)}</button>`;
     const doors = [...ROLE_ORDER, 'websearch'].map((slot) => ({ ...wordsOf(`models:${slot}`), control: { kind: 'door', to: `models/role/${slot}` } }));
     const door = (row) => settingsRow(row).replace('data-setting-door', `data-setting-door data-entry-id="${row.id.split(':')[1]}"`);
-    const plain = rowsOf('models', { fold: false }).map((row) => settingsRow(row, { custom })).join('');
+    // How images reach a model stands right under the model that describes them: two rows, one writer each.
+    const roles = doors.map((row) => door(row) + (row.id === 'models:vision' ? settingsRow(IMAGES) : '')).join('');
+    const plain = rowsOf('models', { fold: false }).filter((row) => row !== IMAGES).map((row) => settingsRow(row, { custom })).join('');
     // The catalogue a model sheet already holds: its descriptors brand the routes they name, and no read of its
     // own starts for a mark (the home's Models door reads the same held list, settings_home.js).
     const heldSources = () => {
@@ -1153,7 +1156,7 @@ function mountModels(container, { path, ctx }) {
         </section>
         <section class="ui-card settings-card"><h3 class="settings-card-title">Other roles</h3>
             <p class="settings-card-lead">Each uses Main until you give it a model of its own.</p>
-            <div class="settings-rows">${doors.map(door).join('')}</div></section>
+            <div class="settings-rows">${roles}</div></section>
         <section class="ui-card settings-card"><div class="settings-rows">${plain}</div></section>
         <section class="ui-card settings-card"><details class="ui-disclosure" data-settings-fold>
             <summary>More: processing, prompt cache, requests at once</summary>

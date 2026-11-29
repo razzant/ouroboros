@@ -10,10 +10,12 @@ const { contract } = JSON.parse(readFileSync(new URL('./fixtures/onboarding_boot
 
 test('a model role names its destination without repeating the source section, while the parent stays Models', () => {
     assert.equal(settingsTitle('models'), 'Models');
-    for (const [slot, name] of [['main', 'Main model'], ['light', 'Light model'],
+    for (const [slot, name] of [['main', 'Main model'], ['light', 'Light model'], ['vision', 'Vision model'],
         ['consciousness', 'Consciousness model'], ['websearch', 'Web search model'], ['fallback/2', 'Fallback model 2']]) {
         assert.equal(settingsTitle(`models/role/${slot}`), name);
     }
+    // Vision's row is named "Vision model" on the list; its page still says "model" once.
+    assert.doesNotMatch(settingsTitle('models/role/vision'), /model model/);
     assert.equal(settingsTitle('models'), 'Models');
 });
 
