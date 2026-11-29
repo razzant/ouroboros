@@ -554,6 +554,14 @@ def _record_skipped_members(ctx: ToolContext, output: str, members: List[str]) -
                  row["task_id"] or "?", output, len(members), "; ".join(members))
 
 
+def _kept_by_the_host(ctx: ToolContext, source: pathlib.Path) -> bool:
+    """Whether ``source`` lies in this task's artifact store, where the host keeps what it retained; unknown is kept."""
+    try:
+        return path_is_relative_to(source, resource_root_path(ctx, "artifact_store"))
+    except Exception:  # noqa: BLE001 — a store that cannot be resolved proves nothing
+        return True
+
+
 def _register_process_outputs(
     ctx: ToolContext,
     outputs: List[str] | None,
@@ -572,8 +580,10 @@ def _register_process_outputs(
     is a failed command's view: only an output this run demonstrably created or changed (against its
     pre-run baseline) is its partial result; a missing, unchanged or unbaselined one is only noted.
     Optional ``reports`` receives one capture observation per declaration, with only admitted records.
-    Optional ``facts`` receives ``captured_as_found`` when the call registered records and every one holds the
-    bytes of a file this command found and left unchanged (a directory's stat baseline proves no bytes)."""
+    Optional ``facts`` receives ``captured_as_found`` when the call registered records, no output failed, and every
+    record holds the bytes of a file this command found and left unchanged, its stored copy's digest included. A
+    directory's stat baseline proves no bytes, and a file the host kept in this task's artifact store (a download, a
+    saved result) holds bytes the host retained, not bytes the work had: neither is ever found."""
 
     if not outputs:
         return "", False, False
@@ -637,15 +647,16 @@ def _register_process_outputs(
                 notes.append(f"unchanged output (cosmetic): {text}; current capture artifact_store:{capture['name']} "
                              f"sha256={capture['sha256'][:12]}")
                 continue
-            since = " (existing output, captured as found)" if unchanged else ""  # equal digests before and after
             try:
                 record = copy_file_to_task_artifacts(ctx, source, kind="process_output")
             except OSError as exc:
                 notes.append(f"failed output copy {text}: {type(exc).__name__}: {exc}")
                 failed = True
                 continue
-            if record:  # unchanged only if the copy holds the very bytes fingerprinted before and after the run
-                registered, fresh = True, fresh or not unchanged or str(record.get("sha256") or "") != after[2]
+            if record:  # as found: the copy holds the very bytes fingerprinted, equal, before and after the run
+                as_found = unchanged and str(record.get("sha256") or "") == after[2]
+                registered, fresh = True, fresh or not as_found or _kept_by_the_host(ctx, source)
+                since = " (existing output, captured as found)" if as_found else ""
                 report.update(status="saved", records=[record])
                 notes.append(
                     f"registered output {source} -> artifact_store:{record.get('name')} "

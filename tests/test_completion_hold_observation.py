@@ -748,12 +748,13 @@ def test_the_finish_door_returns_an_unexamined_result_and_a_red_last_check_once_
         objective.get("verification_red") or {}), "the task row keeps the fact, the receipt keeps the command"
 
 
-@pytest.mark.parametrize("case", ["found", "changed", "command_between", "scratch_between"])
+@pytest.mark.parametrize("case", ["found", "changed", "command_between", "scratch_between", "red_check"])
 def test_after_a_passed_check_registering_bytes_found_unchanged_is_no_change(tmp_path, monkeypatch, case):
     """Owner 29.11 (Q10 = A), through the real loop: after a passed check, a command that registers a file it found and
     left unchanged changes nothing, so the door accepts the first finish. One that changed the file, and one after
     another command or a scratch write since the check (either may have written what it captures; the first is the
-    host's own advice for an undeclared change), is a change after the check and gets the notice once."""
+    host's own advice for an undeclared change), is a change after the check and gets the notice once. After a red
+    check the same registration counts as before: the owner's class is a check that passed."""
     import sys
 
     from tests._fake_home_registry import _registry_under_fake_home
@@ -773,7 +774,8 @@ def test_after_a_passed_check_registering_bytes_found_unchanged_is_no_change(tmp
     elif case == "scratch_between":
         cwd, between = "task_drive", [act("write_file", root="task_drive", path="report.md", content="Report 2")]
     held = [] if case == "found" else ["pre_delivery_notice"]
-    script = [_check(0), *between, act("run_command", cmd=[sys.executable, "-c", code], cwd=cwd, outputs=["report.md"]),
+    script = [_check(1 if case == "red_check" else 0), *between,
+              act("run_command", cmd=[sys.executable, "-c", code], cwd=cwd, outputs=["report.md"]),
               finish("Answer"), *([finish("Answer")] if held else [])]
     responses, calls = iter(script), []
 
@@ -837,18 +839,23 @@ def test_only_a_current_bound_result_review_examines_the_result():
 
 
 def test_a_registration_of_bytes_found_unchanged_after_a_check_changes_nothing():
-    """Owner 29.11 (Q10 = A): after an executed check, a registration whose records all hold the bytes its own command
-    found and left unchanged is no change when only pure reads lie between them, so nothing is left unexamined. One
-    that changed its bytes, one with no check before it, and one after any other call since the check (a write, a
-    scratch write, a command, another registration) each still leave the result unexamined."""
-    from ouroboros.outcomes import result_unexamined
+    """Owner 29.11 (Q10 = A): a registration whose records all hold the bytes its own command found and left unchanged
+    is no change when only inert reads lie between a passed check and it, so nothing is left unexamined. One that
+    changed its bytes, one with no check or only a failed one before it, and one after any other call since the check
+    (a write, a scratch write, a command, a read that can keep a file, another registration) each still leave the
+    result unexamined. The notice's Changed line counts what the door counts, and only a registration with the fact
+    carries it on its effect (every other trace keeps its evidence fingerprint)."""
+    from ouroboros.loop_nudges import _changed_fact
+    from ouroboros.outcomes import result_unexamined, reviewable_effect_projection
 
     write = {"tool": "write_file", "status": "ok", "args": {"path": "report.md"}}
     scratch = {"tool": "write_file", "status": "ok", "args": {"path": "report.md", "root": "task_drive"}}
     command = {"tool": "run_command", "status": "ok", "is_error": False, "args": {}, "tool_result_meta": {}}
     read = {"tool": "read_file", "status": "ok", "args": {"path": "report.md"}}
+    download = {"tool": "browse_page", "status": "ok", "args": {"url": "https://example.org/report.pdf"}}
     check = {"tool": "verify_and_record", "status": "ok", "is_error": False,
-             "args": {"contract_kind": "explicit_command"}}
+             "args": {"contract_kind": "explicit_command"}, "tool_result_meta": {"verification": {"status": "pass"}}}
+    red = dict(check, tool_result_meta={"verification": {"status": "fail"}})
 
     def register(found):
         meta = {"artifact_registered": True, **({"captured_as_found": True} if found else {})}
@@ -862,11 +869,19 @@ def test_a_registration_of_bytes_found_unchanged_after_a_check_changes_nothing()
     assert unexamined(write, check, read, register(True)) is False, "a pure read between them changes nothing"
     assert unexamined(write, check, register(False)) is True, "the command changed what it registered"
     assert unexamined(write, register(True)) is True, "no check before it: the registration counts as a change"
+    assert unexamined(write, red, register(True)) is True, "after a failed check it counts as before"
     assert unexamined(write, check, dict(write), register(True)) is True, "the write after the check is unexamined"
     assert unexamined(write, check, scratch, register(True)) is True, "registering makes the scratch bytes the result"
     assert unexamined(write, check, command, register(True)) is True, "a command since the check may have written them"
+    assert unexamined(write, check, download, register(True)) is True, "a browser download is kept as a new file"
     assert unexamined(check, register(True), register(True)) is True, "the first registering command ran in between"
     assert unexamined(write, check, scratch, dict(check), register(True)) is False, "a later check saw those bytes"
+    assert _changed_fact({"tool_calls": [dict(check), register(True), dict(write)]}) == "written to active_workspace x1"
+    assert "artifact registered by run_command outputs x1" in _changed_fact(
+        {"tool_calls": [dict(write), register(True)]}), "with no check before it the registration is a change"
+    [plain] = reviewable_effect_projection({"tool_calls": [register(False)]})
+    [found] = reviewable_effect_projection({"tool_calls": [register(True)]})
+    assert "captured_as_found" not in plain and found["captured_as_found"] is True, (plain, found)
 
 
 def test_a_result_review_call_proved_refused_or_superseded_does_not_count():

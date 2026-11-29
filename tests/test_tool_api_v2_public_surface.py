@@ -948,27 +948,53 @@ def test_run_command_unchanged_output_is_captured_once_then_cosmetic(tmp_path, m
     assert "captured_as_found" not in changed.meta, changed.meta
 
 
-@pytest.mark.parametrize("case", ["found", "changed_beside", "directory", "changed_before_copy", "repo_change_beside"])
+@pytest.mark.parametrize("case", ["found", "changed_beside", "changed_beside_reversed", "directory",
+                                  "changed_before_copy", "kept_by_the_host", "repo_change_beside",
+                                  "repo_listed_rewritten", "repo_committed", "configured_repo_changed_from_elsewhere"])
 def test_run_command_says_outputs_were_captured_as_found_only_when_every_record_was(tmp_path, monkeypatch, case):
     """The finish door's fact (owner 29.11, Q10 = A): every record this call registered holds the bytes its command
-    found and left unchanged. A changed output beside an unchanged one, a directory (its stat baseline proves no
-    bytes), bytes saved between the fingerprint and the copy, and a command that also changed its repository each
+    found and left unchanged. A changed output beside an unchanged one in either order, a directory (its stat baseline
+    proves no bytes), bytes saved between the fingerprint and the copy, a file the host kept in the task's store, and
+    a command that also changed its or the configured repository (a new path, a listed path rewritten, a commit) each
     leave the fact out; the registration itself stands."""
     import subprocess
 
     import ouroboros.tools.shell_outputs as shell_outputs
 
     monkeypatch.setattr("ouroboros.safety.check_safety", lambda *a, **k: (True, ""))
-    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced" if case == "repo_change_beside" else "light")
-    registry, repo, _data, desktop = _registry_under_fake_home(tmp_path, monkeypatch)
+    advanced = case in {"repo_change_beside", "configured_repo_changed_from_elsewhere"}  # writes to the system repo
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced" if advanced else "light")
+    registry, repo, data, desktop = _registry_under_fake_home(tmp_path, monkeypatch)
     for name in ("kept.txt", "changed.txt"):
         (desktop / name).write_text("old", encoding="utf-8")
     (desktop / "folder").mkdir()
     (desktop / "folder" / "inside.txt").write_text("old", encoding="utf-8")
     write = "from pathlib import Path; Path({!r}).write_text('new')"
     cwd, code, outputs = str(desktop), "print('kept')", ["kept.txt"]
+    project, git = desktop / "project", ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
+    if case in {"repo_listed_rewritten", "repo_committed"}:  # a listed path rewritten; a clean tree that moves HEAD
+        project.mkdir()
+        subprocess.run(["git", "init"], cwd=project, check=True, capture_output=True)
+        (project / "draft.md").write_text("checked", encoding="utf-8")
+        if case == "repo_committed":
+            for args in (["add", "draft.md"], ["commit", "-qm", "draft"]):
+                subprocess.run([*git, *args], cwd=project, check=True, capture_output=True)
+        cwd, outputs = str(project), [str(desktop / "kept.txt")]
     if case == "changed_beside":
         code, outputs = write.format("changed.txt"), ["changed.txt", "kept.txt"]
+    elif case == "changed_beside_reversed":
+        code, outputs = write.format("changed.txt"), ["kept.txt", "changed.txt"]
+    elif case == "repo_listed_rewritten":
+        code = write.format("draft.md")
+    elif case == "repo_committed":
+        code = (f"import pathlib, subprocess; pathlib.Path('next.md').write_text('new'); git = {git!r}; "
+                "[subprocess.run([*git, *args], check=True) "
+                "for args in (['add', 'next.md'], ['commit', '-qm', 'next'])]")
+    elif case == "kept_by_the_host":
+        kept = data / "task_results" / "artifacts" / "task1" / "source_handles" / "tool_results" / "download.txt"
+        kept.parent.mkdir(parents=True)
+        kept.write_text("retained", encoding="utf-8")
+        cwd, outputs = "task_drive", [str(kept)]
     elif case == "directory":
         outputs = ["folder"]
     elif case == "changed_before_copy":
@@ -982,12 +1008,17 @@ def test_run_command_says_outputs_were_captured_as_found_only_when_every_record_
     elif case == "repo_change_beside":
         subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
         cwd, code, outputs = str(repo), write.format("new-result.md"), [str(desktop / "kept.txt")]
+    elif case == "configured_repo_changed_from_elsewhere":
+        subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+        code = write.format(str(repo / "new-result.md"))
 
     result = registry.execute_result("run_command",
                                      {"cmd": [sys.executable, "-c", code], "cwd": cwd, "outputs": outputs})
 
     assert result.meta.get("artifact_registered") is True, result.text
     assert ("captured_as_found" in result.meta) is (case == "found"), result.meta
+    if case == "changed_before_copy":  # the note says what the fact says
+        assert "captured as found" not in result.text, result.text
 
 
 def test_run_command_outputs_missing_is_semantic_failure(tmp_path, monkeypatch):

@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from ouroboros.shell_parse import canonical_command_text, verify_run_kind
-from ouroboros.tool_capabilities import PURE_READ_TOOLS
+from ouroboros.tool_capabilities import INERT_READ_TOOLS
 from ouroboros.utils import json_dumps_utf8, truncate_review_artifact
 
 # How many observed paths one reviewer projection carries inline. The bound stays;
@@ -144,14 +144,24 @@ def executed_check(call: Dict[str, Any]) -> bool:
     return not call.get("is_error") and call.get("tool") == "verify_and_record" and bool(verify_run_kind(args))
 
 
+def _passed_check(call: Dict[str, Any]) -> bool:
+    """An executed check whose own published verdict passed (``tool_result_meta.verification``)."""
+    meta = call.get("tool_result_meta") if isinstance(call.get("tool_result_meta"), dict) else {}
+    verdict = meta.get("verification") if isinstance(meta.get("verification"), dict) else {}
+    return executed_check(call) and str(verdict.get("status") or "") == "pass"
+
+
 def result_changes(calls: List[Any], effects: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """The effects that changed the result, as the finish door reads them (owner 29.11, Q10 = A). A registration whose
-    records all hold the bytes its own command found and left unchanged (``captured_as_found``) is no change when an
-    executed check ran after every other call that could change bytes, so only known pure reads (``PURE_READ_TOOLS``)
-    lie between them: registering is when such bytes become the result, and the check ran on them. Any other call in
-    between, another registration included, may have changed what a later one captures, so that one still counts.
-    Disclosed residual: a writer outside this turn's calls (a process still running from earlier, another task, a
-    person) can change a file between the check and the registration."""
+    """The effects that changed the result, as the finish door reads them (owner 29.11, Q10 = A: a check passed and
+    afterwards the work only registered files). A registration whose records all hold the bytes its own command found
+    and left unchanged (``captured_as_found``) is no change when a check passed after every other call that could
+    change bytes, so only inert reads (``INERT_READ_TOOLS``: no file published, no other call's result changed) lie
+    between them: registering is when such bytes become the result, and nothing that could change them ran since. Any
+    other call in between, a failed check or another registration included, may have changed what a later one
+    captures, so that one still counts. Disclosed residuals: a writer outside this turn's calls (a process still
+    running from earlier, another task, a person); writes of the registering command its repositories' state does not
+    show (``shell_effects._repository_state``); a directory replaced by a file that fingerprints the same (an empty
+    directory by an empty file)."""
     effect_at = {effect["index"]: effect for effect in effects}
     examined, dropped = False, set()
     for index, call in enumerate(calls):
@@ -160,9 +170,9 @@ def result_changes(calls: List[Any], effects: List[Dict[str, Any]]) -> List[Dict
         effect = effect_at.get(index)
         if examined and effect is not None and effect.get("captured_as_found"):
             dropped.add(index)
-        if executed_check(call):
+        if _passed_check(call):
             examined = True
-        elif str(call.get("tool") or "") not in PURE_READ_TOOLS:
+        elif str(call.get("tool") or "") not in INERT_READ_TOOLS:
             examined = False  # it may have changed bytes the check did not see
     return [effect for effect in effects if effect["index"] not in dropped]
 
