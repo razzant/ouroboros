@@ -178,28 +178,121 @@ def test_a_native_resume_carries_the_generation_so_a_later_1007_keeps_the_partia
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("ending", ["refused", "network", "setup"])
-def test_the_post_acknowledgement_image_write_classifies_a_refusal_like_the_reader(gemini, ending):
-    """An image sent right after setupComplete: a 1007 there is the engine's refusal; a network break keeps its type,
-    and so does a 1007 on the setup write itself (nothing was acknowledged)."""
+def _buffered_opening(gemini, path, before_close):
+    """GWREV7 Astra 3.1 harness: the bundled asyncio WebSocket client (its own frame parser and queue), only the byte
+    transport in memory. The engine acknowledges the setup; around the setup image's write it may first deliver an
+    explicit error or a usage receipt, then 1007. ``path``: 'opening_image' (the frames are parsed and queued before the
+    image write), 'image_in_flight' (they arrive while the handed-over image is still draining). Returns the ending as
+    the call sees it and the frames still unread in the client's queue."""
+    from unittest.mock import Mock
+    from contextlib import asynccontextmanager
+    from websockets.asyncio.client import ClientConnection
+    from websockets.client import ClientProtocol
+    from websockets.datastructures import Headers
+    from websockets.exceptions import ConnectionClosed
+    from websockets.frames import Frame, OP_TEXT, OP_CLOSE
+    from websockets.http11 import Response
+    from websockets.protocol import OPEN
+    from websockets.uri import parse_uri
+    from ouroboros.contracts.live_conversation import LiveOptions
+    from tests._live_wire import selected
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        protocol = ClientProtocol(parse_uri("ws://example.invalid/unused"), state=OPEN)
+        ws = ClientConnection(protocol, ping_interval=None, close_timeout=1)
+        ws.response = Response(101, "Switching Protocols", Headers())
+        transport = Mock(spec=asyncio.Transport)
+        transport.is_closing.return_value = False
+        ws.connection_made(transport)
+        sent = []
+
+        def text_frame(body):
+            return Frame(OP_TEXT, json.dumps(body).encode()).serialize(mask=False)
+        marker = ({"error": {"code": 400, "message": "Fixture error on the input image."}} if before_close == "error"
+                  else {"usageMetadata": {"promptTokenCount": 71000}} if before_close == "usage" else None)
+        terminal = (text_frame(marker) if marker is not None else b"") + Frame(
+            OP_CLOSE, Close(1007, REFUSED).serialize()).serialize(mask=False)
+
+        def finish(data, reset=False):
+            ws.data_received(data)
+            ws.connection_lost(ConnectionResetError("end of fixture transport") if reset else None)
+
+        def send_bytes(payload):
+            if (payload[0] & 15) != OP_TEXT:
+                return
+            sent.append("setup" if not sent else "image")
+            if len(sent) == 1:
+                ack = text_frame({"setupComplete": {}})
+                if path == "image_in_flight":
+                    loop.call_soon(ws.data_received, ack)
+                else:
+                    loop.call_soon(finish, ack + terminal)
+            else:
+                ws.pause_writing()
+                loop.call_soon(finish, terminal, True)
+        transport.write.side_effect = send_bytes
+
+        @asynccontextmanager
+        async def connect(model):
+            yield ws
+        rows = [{"role": "system", "content": "Fixture system."},
+                {"role": "user", "content": [{"type": "image_url", "image_url": "data:image/png;base64,AAAA"}]}]
+        session = gemini.GeminiSession(selected(messages=rows), LiveOptions(), connect=connect, observe=lambda *_: None)
+        try:
+            try:
+                await session.open()
+                ending = "opened"
+            except RealtimeSetupError as exc:
+                ending = exc.code
+            except ConnectionClosed:
+                ending = "provider_closed"  # the call's ending for a raw close (live_conversation.run)
+            unread = []
+            try:
+                while True:
+                    unread.append(json.loads(await ws.recv()))
+            except ConnectionClosed as exc:
+                assert exc.rcvd.code == 1007
+            return ending, unread, sent
+        finally:
+            await session.close()
+    return asyncio.run(asyncio.wait_for(exercise(), 4))
+
+
+@pytest.mark.parametrize("path", ["opening_image", "image_in_flight"])
+@pytest.mark.parametrize("before_close", ["bare", "error", "usage"])
+def test_a_close_met_by_the_setup_image_write_ends_as_on_the_development_branch(gemini, path, before_close):
+    """GWREV7 Astra 3.1: the WebSocket client parses and queues frames on its own, so the setup image's write cannot
+    know whether an explicit engine error or a usage receipt arrived before the close. No write classifies: the close
+    propagates plainly (provider_closed, as on the development branch), and what was queued stays for no one to
+    misread; the bare 1007 in these milliseconds is more plausibly the engine's answer to the image itself."""
+    ending, unread, sent = _buffered_opening(gemini, path, before_close)
+    assert sent == (["setup", "image"] if path == "image_in_flight" else ["setup"]) and ending == "provider_closed", (
+        ending, unread, sent)  # queued first: the image write meets the close before reaching the transport
+    assert unread == ([] if before_close == "bare" else [json.loads(json.dumps(
+        {"error": {"code": 400, "message": "Fixture error on the input image."}} if before_close == "error"
+        else {"usageMetadata": {"promptTokenCount": 71000}}))])
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_the_reader_still_types_a_1007_it_reads_after_a_setup_image(gemini, generated):
+    """A start WITH a setup image whose image write succeeds: a 1007 the reader then reads before any generation is the
+    engine's refusal (the m08 order with an image); after a generation it keeps its ordinary meaning."""
     async def run():
         session, wire = make_session(gemini, messages=[{"role": "system", "content": "Host rules."}, {"role": "user",
             "content": [{"type": "image_url", "image_url": "data:image/png;base64,AA=="}]}])
         assert len(session.events) > 1
-        original = wire.send
-        async def send(raw):
-            if "setup" in json.loads(raw) and ending != "setup":
-                return await original(raw)
-            raise refused() if ending in ("refused", "setup") else ConnectionClosedError(None, None)
-        wire.send = send
         try:
-            if ending == "refused":
-                with pytest.raises(RealtimeSetupError) as raised:
-                    await session.open()
-                assert raised.value.code == "input_refused"
+            await session.open()
+            await session.receive()
+            if generated:
+                await receive(session, wire, {"serverContent": {"modelTurn": {"parts": [{"text": "Hello."}]}}})
+                events = await receive(session, wire, refused())
+                assert any(event.kind == "closed" for event in events)
             else:
-                with pytest.raises(ConnectionClosedError):
-                    await session.open()
+                with pytest.raises(RealtimeSetupError) as raised:
+                    await receive(session, wire, refused())
+                assert raised.value.code == "input_refused"
         finally:
             await session.close()
     asyncio.run(run())
@@ -437,8 +530,10 @@ def test_the_readers_own_screen_write_drains_what_it_received_before_the_close(h
 
 
 def _two_sockets(host_world, gemini, monkeypatch, action):
-    """A healthy serving socket and a preparing successor whose setup image meets 1007 (GWREV5/6 Astra, Sol 3.3).
-    ``action``: 'refusal' (no owner input), 'learned' (the serving socket first answers with a usable text receipt),
+    """A healthy serving socket and a preparing successor whose engine answers its setup image with 1007, read by the
+    successor's waiting reader (GWREV5/6 Astra, Sol 3.3; GWREV7: no write classifies).
+    ``action``: 'refusal' (the serving socket first answers with a receipt that teaches no density, no owner input),
+    'learned' (the serving socket first answers with a usable text receipt),
     'end_first' / 'stop_first' (the owner's End or the task's Stop while the successor's image write is still
     pending). Returns the ending, both fits (raw estimate, basis) and the Details."""
     import threading
@@ -461,7 +556,9 @@ def _two_sockets(host_world, gemini, monkeypatch, action):
                 progress["both_open"] = len(opened) == 2 and not any(wire.closed for wire in opened)
                 if action in ("end_first", "stop_first"):
                     await asyncio.Future()  # the owner acts while the successor's image write is pending
-                raise refused()
+                await send(raw)
+                preparing.put(refused())  # the image write succeeds; the close is read, before any generation
+                return
         return await send(raw)
     preparing.send = reject_image
 
@@ -487,11 +584,12 @@ def _two_sockets(host_world, gemini, monkeypatch, action):
             await until(lambda: call.connected.is_set() or running.done())
             if running.done():
                 return await running
-            if action == "learned":
+            if action in ("learned", "refusal"):
+                # One answered turn gives the handoff its quiet boundary; only a text split calibrates the route.
                 count = round(port._connection_view._selected_raw_estimate * 1.17)
                 serving.put({"serverContent": ANSWER["serverContent"], "usageMetadata": {
-                    "promptTokenCount": count, "responseTokenCount": 16,
-                    "promptTokensDetails": [{"modality": "TEXT", "tokenCount": count}]}})
+                    "promptTokenCount": count, "responseTokenCount": 16, **({"promptTokensDetails": [
+                        {"modality": "TEXT", "tokenCount": count}]} if action == "learned" else {})}})
                 await until(lambda: bool(port.completed))
             port.messages.append({"role": "user", "content": [
                 {"type": "text", "text": "A synthetic image for the call." + " synthetic room material" * (
@@ -529,9 +627,13 @@ def _two_sockets(host_world, gemini, monkeypatch, action):
 
 
 def test_a_refused_successor_ends_the_call_at_once_and_names_its_own_fit(host_world, gemini, monkeypatch):
-    """With no owner input the successor's typed refusal propagates at once (it never waits for the healthy serving
-    reader), both leases close, and the Details name the successor's own fit, bound to the exception that ended the
-    call: the serving lease's healthy fit never overwrites it (GWREV6 Astra 3.2, Sol 3.2)."""
+    """The successor's waiting reader reads the engine's 1007 before any generation; at the handoff its typed refusal
+    ends the call (it never waits on the healthy serving reader), both leases close, and the Details name the
+    successor's own sealed fit, bound to the exception that ended the call: the serving lease's healthy fit never
+    overwrites it (GWREV6 Astra 3.2, Sol 3.2)."""
+    from ouroboros import live_usage
+    monkeypatch.setattr(live_usage, "reserve_live_response", lambda **kw: object())
+    monkeypatch.setattr(live_usage, "settle_live_response", lambda reservation, **kw: None)
     reason, fits, details = _two_sockets(host_world, gemini, monkeypatch, "refusal")
     (serving, _), (successor, basis) = fits
     assert reason == "input_refused" and basis == "cold_estimate" and successor != serving, fits
@@ -559,9 +661,9 @@ def test_the_owner_ends_or_stops_while_a_successor_is_still_preparing(host_world
 
 
 
-def test_the_refusal_of_a_first_fit_before_publication_names_that_fits_size(host_world, gemini, monkeypatch):
-    """GWREV5 Astra 3.3: a real first fit's acknowledged image write ends input_refused before its view is published;
-    the Details still give that fit's own estimate (carried by its lease), not a zero or a stale size."""
+def test_the_refusal_of_a_first_fit_names_that_fits_size(host_world, gemini, monkeypatch):
+    """GWREV5 Astra 3.3, re-pinned by GWREV7: a real first fit's engine answers its setup image with 1007 before any
+    generation; the reader types it, and the Details give that fit's own sealed estimate, not a zero or a stale size."""
     from ouroboros import call_peers, call_protocol as cp
     from skills.live_conversation.driver import _Call
     from tests._live_wire import Wire
@@ -572,7 +674,9 @@ def test_the_refusal_of_a_first_fit_before_publication_names_that_fits_size(host
         turns = json.loads(raw).get("clientContent", {}).get("turns", ())
         if any("inlineData" in part for turn in turns for part in turn.get("parts", ())):
             progress.append("image-write-1007")
-            raise refused()
+            await standard(raw)
+            wire.put(refused())  # the image write succeeds; the close is read, before any generation
+            return
         return await standard(raw)
     wire.send = refuse_image
     host = host_world.host

@@ -318,14 +318,8 @@ class GeminiSession(JsonSession):
             handshake.extend(await self.convert(event))
             if 'setupComplete' in event:
                 break
-        for event in self.events[1:]:  # images after the acknowledgement, before any reader: classified here
-            try:
-                await self.write(event)
-            except ConnectionClosed as exc:
-                refused = self.refused_input(exc)
-                if refused is not None:
-                    raise refused from exc
-                raise
+        for event in self.events[1:]:
+            await self.write(event)
         self.resume_requested = False
         self.queue_events(LiveEvent('ready', {'input_rate': 16000, 'output_rate': 24000, 'vision': True}), *handshake)
 
@@ -372,9 +366,7 @@ class GeminiSession(JsonSession):
         """Recorded 27.11.2026 (m08): Gemini answers setupComplete even for a setup above the model's input limit, then
         closes 1007 before any generation with no error event and no usage. The engine refused this input after
         accepting the setup: no retry. 1007 is Google's generic invalid-argument code, so nothing is learned from it.
-        The reader classifies the closes it reads. A write classifies only the setup images inside ``open``, where no
-        reader of any kind exists yet; every other write meeting the close raises it plainly, as on the development
-        branch, for whatever reads the socket to drain."""
+        Only the reader classifies, a close it reads; a write meeting the close raises it plainly."""
         rcvd = getattr(exc, 'rcvd', None)
         if rcvd is None or rcvd.code != 1007 or self.generated:
             return None
