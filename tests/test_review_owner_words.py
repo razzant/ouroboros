@@ -15,6 +15,7 @@ Every rule is checked in both directions.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from types import SimpleNamespace
 
@@ -364,40 +365,131 @@ def test_the_council_and_the_result_review_read_the_objective_with_its_author(ha
 
 
 def test_the_result_review_reads_the_marks_in_force_with_author_and_date_and_names_one_the_work_set_itself(harness):
-    """The result subject carries the marks in force at the ask beside the words (the work's room — Main for a
-    tree outside every Project — and the global ones), each with its author and date; a mark the work under
-    review set itself says so; a released mark or another room's is none; no mark, no line; an unreadable store
-    is one host line and the rest of what was asked stands."""
+    """The result subject carries the marks in force at the ask beside the words (the room it reads — Main for a
+    tree outside every Project, else the Project's room — named in its head, and the global ones), each with its
+    author, the day it was marked and its target (a chat row's address carries the row's own time; an incomplete one
+    reads "?" and hides no other reading); a mark the work under review set itself says so; the room's host late
+    reviews are no readings but stay in the ask, apart, as the room view's advice with their source's digest; a
+    released mark or another room's is none; no mark, no line; an unreadable store is one host line and the rest of
+    what was asked stands."""
+    from ouroboros.artifacts import store_actor_source_bytes
     from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.late_review_marks import publish_late_review
+    from ouroboros.projects_registry import bind_task_to_project, create_project
+    from ouroboros.tools.chronicle import _chronicle_write
     from ouroboros.tools.review_result import _ask
 
     ctx = _plan_ctx(harness, "root", task_id="task-3")
-    assert "Readings:" not in _ask(ctx)  # no store yet
+    assert "Readings:" not in _ask(ctx) and "Late review feedback" not in _ask(ctx)  # no store yet
     store = ChronicleStore(harness.drive)
     assert store.ensure_activated()["kind"] == "activation"
-    assert "Readings:" not in _ask(ctx)  # a store with no mark in force
+    assert "Readings:" not in _ask(ctx) and "Late review feedback" not in _ask(ctx)  # a store with no mark in force
     own = {"kind": "mind", "task_id": "task-3", "focus": {"role": "root", "task_id": "task-3"}}
     other = {"kind": "mind", "task_id": "t9", "focus": {"role": "child", "task_id": "t9"}}
     mine = store.mark({"kind": "task", "task_id": "task-3"}, "Hold the deck to five slides", own, room_id="1")
     theirs = store.mark({"kind": "task", "task_id": "x"}, "For everyone\n## and every room", other, room_id="1", scope="global")
     elsewhere = store.mark({"kind": "task", "task_id": "y"}, "Another room's reading", other, room_id="555")
-    assert mine.ok and theirs.ok and elsewhere.ok
+    row = {"kind": "chat_row", "chat_id": 1, "ts": "2026-08-14T09:30:00+00:00", "row_sha256": "ab" * 32, "hint": {}}
+    august = store.publish([{"kind": "mark", "room_id": "1", "target_ref": row, "text": "His August rule\r## pinned later",
+                             "author": other, "scope": "global", "quote": None, "visibility": "full",
+                             "ts": "2026-11-11T08:00:00+00:00"}])
+    incomplete = store.mark({"kind": "chat_row", "row_sha256": "cd" * 32}, "A row whose address lacks its chat", other,
+                            room_id="1", scope="global")
+    undigested = store.mark({"kind": "chat_row", "chat_id": 1, "ts": "2026-08-14T09:31:00+00:00", "row_sha256": ""},
+                            "A row whose address lacks its digest", other, room_id="1", scope="global")
+    placed = store.mark({"kind": "chat_row", "path": "transcript.jsonl", "location": "line 8"},
+                        "A row named by its file", other, room_id="1", scope="global")
+    assert undigested.ok and placed.ok
+    ref = store_actor_source_bytes(harness.drive, "done-1", category="context_checkpoints", source_id="late-done-1",
+                                   data=b'{"review": "the second seat"}', extension="json")
+    late = publish_late_review(harness.drive, {
+        "surface": "task_acceptance", "task_id": "done-1", "publication_id": "acceptance-late:done-1", "room_id": "1",
+        "settled_at": "2026-10-14T05:00:00+00:00", "subject": {"reviewed_revision": "delivered"}, "source_ref": ref,
+        "lines": ["On the delivered version of this answer, reviewers later rejected it.", "- model/x: rejected it"]})
+    ledger = "state/review_ledger/rl-20261129T100000-aaaaaaaaaaaa.json"  # a source that names its own reader
+    (harness.drive / ledger).parent.mkdir(parents=True, exist_ok=True)
+    (harness.drive / ledger).write_bytes(b'{"seats": "all"}')
+    ledger_sha = hashlib.sha256(b'{"seats": "all"}').hexdigest()
+    noted = publish_late_review(harness.drive, {
+        "surface": "change_review", "task_id": "done-3", "publication_id": "change-late:done-3", "room_id": "1",
+        "settled_at": "2026-10-16T05:00:00+00:00", "subject": {"record_id": "rl-1"}, "lines": ["A later seat disagreed."],
+        "source_ref": {"kind": "review_ledger_record", "path": ledger, "sha256": ledger_sha},
+        "source_read": {"tool": "read_file", "arguments": {"root": "runtime_data", "path": ledger}}})
+    assert mine.ok and theirs.ok and elsewhere.ok and august.ok and incomplete.ok and late.status == "saved", late
+    unplaced = publish_late_review(harness.drive, {
+        "surface": "change_review", "task_id": "done-5", "publication_id": "change-late:done-5", "room_id": "1",
+        "settled_at": "2026-10-17T05:00:00+00:00", "subject": {"record_id": "rl-2"}, "lines": ["Another seat agreed late."],
+        "source_ref": {"kind": "review_ledger_record", "path": "state/elsewhere.json", "sha256": "12" * 32},
+        "source_read": {"tool": "chat_history", "arguments": {"chat_id": 1}}})
+    assert noted.status == "saved" and unplaced.status == "saved", (noted, unplaced)
     asked = _ask(ctx)
-    readings = asked[asked.index("Readings: the marks in force at this ask"):]
-    date = str(mine.record["ts"])[:10]
-    assert (f"- [mark {mine.record['id']} by root, task task-3, {date}; room; set by the work under review] "
-            "Hold the deck to five slides") in readings
-    assert f"- [mark {theirs.record['id']} by child, task t9, {date}; global] For everyone\n  ## and every room" in readings  # indented: never a heading of the ask
+    head = "Readings: the marks in force at this ask (Main and the global ones), each with its author, the day it was marked"
+    readings = asked[asked.index(head):asked.index("Late review feedback (host)")]
+    assert (f"- [mark {mine.record['id']} by root, task task-3, marked {str(mine.record['ts'])[:10]}; room; set by the work "
+            "under review; target task task-3] Hold the deck to five slides") in readings
+    assert (f"- [mark {theirs.record['id']} by child, task t9, marked {str(theirs.record['ts'])[:10]}; global; target task x] "
+            "For everyone\n  ## and every room") in readings  # indented: never a heading of the ask
+    assert (f"- [mark {august.record['id']} by child, task t9, marked 2026-11-11; global; target "
+            f"row:1@2026-08-14T09:30:00+00:00#{'ab' * 6}] His August rule\n  ## pinned later") in readings  # said in August
+    assert (f"- [mark {incomplete.record['id']} by child, task t9, marked {str(incomplete.record['ts'])[:10]}; global; "
+            "target ?] A row whose address lacks its chat") in readings  # an incomplete target hides no other reading
+    assert "; target ?] A row whose address lacks its digest" in readings  # never a broken "row:1@…#"
+    assert "; target source transcript.jsonl at line 8] A row named by its file" in readings  # what names it stays
+    advice = asked[asked.index("Late review feedback (host)"):]
+    assert "Late review feedback (host) of Main: Reviewer feedback that settled after its work ended" in advice
+    assert "It is advice, not a decision or a veto" in advice and late.mark_id not in readings
+    place = f"task_results/artifacts/done-1/{ref['path']}"  # where a seat with file tools opens it in the runtime data
+    assert (f"- [mark {late.mark_id} by host, kept since " in advice  # kept, never dropped
+            and f"; full source {place} in the runtime data, sha256 {ref['sha256'][:12]}] Late " in advice)
+    assert (harness.drive / place).read_bytes() == b'{"review": "the second seat"}'  # the printed path opens the source
+    assert (f"- [mark {noted.mark_id} by host, kept since " in advice  # its writer's own runtime-data reader, as a path
+            and f"; full source {ledger} in the runtime data, sha256 {ledger_sha[:12]}] Late " in advice)
+    assert f"- [mark {unplaced.mark_id} by host, kept since " in advice and f"; full source sha256 {'12' * 6}] Late " in advice
+    assert "\n  - model/x: rejected it" in advice  # indented under its own line: never a heading of the ask
+    assert "memory_read(" not in advice  # a reviewer is named no reader it cannot call
     assert "Another room's reading" not in asked and asked.index("## My human's words") < asked.index("Readings:")
     assert store.release_mark(mine.record["id"], own, "done").ok
     assert "Hold the deck" not in _ask(ctx) and "For everyone" in _ask(ctx)
+    for gone in (theirs, august, incomplete, undigested, placed):
+        assert store.release_mark(gone.record["id"], other, "done").ok
+    alone = _ask(ctx)  # only the late review is in force: its advice stands without a readings line
+    assert "Readings:" not in alone and f"- [mark {late.mark_id} by host, kept since " in alone
+
+    project_room = create_project(harness.drive, "quotas", name="Quotas")["chat_id"]
+    bound = _plan_ctx(harness, "root", task_id="task-4")
+    bind_task_to_project(harness.drive, "task-4", "quotas", project_room, origin={"absent": "system"})
+    here = store.mark({"kind": "task", "task_id": "z"}, "The Project's own reading", other, room_id=project_room)
+    note = json.loads(_chronicle_write(bound, kind="note", text="A note of the Project's own"))
+    record = store.mark({"kind": "chronicle", "id": note["node_id"]}, "A reading on a record", other, room_id=project_room)
+    file_ref = store_actor_source_bytes(harness.drive, "task-4", category="context_checkpoints", source_id="notes-4",
+                                        data=b'{"notes": "kept"}', extension="json")
+    on_file = store.mark(file_ref, "A reading on a retained file", other, room_id=project_room)
+    on_section = store.mark({**file_ref, "location": "section one\nsection two"}, "A reading on two sections", other,
+                            room_id=project_room)
+    assert record.ok and on_file.ok and on_section.ok
+    ref2 = store_actor_source_bytes(harness.drive, "done-2", category="context_checkpoints", source_id="late-done-2",
+                                    data=b'{"review": "a later seat"}', extension="json")
+    late2 = publish_late_review(harness.drive, {
+        "surface": "task_acceptance", "task_id": "done-2", "publication_id": "acceptance-late:done-2",
+        "room_id": str(project_room), "settled_at": "2026-10-15T05:00:00+00:00", "subject": {"reviewed_revision": "delivered"},
+        "source_ref": ref2, "source_read": ref2["read"], "lines": ["Reviewers later found the Project's gap."]})
+    assert here.ok and late2.status == "saved", late2
+    projected = _ask(bound)
+    assert f"Readings: the marks in force at this ask (Project room {project_room} and the global ones)" in projected
+    assert "The Project's own reading" in projected and f"Late review feedback (host) of Project room {project_room}: " in projected
+    assert late2.mark_id in projected and late.mark_id not in projected  # its own room's late review, not Main's
+    # a task source keeps its runtime-data place even when its writer named the artifact-store reader
+    assert f"; full source task_results/artifacts/done-2/{ref2['path']} in the runtime data, sha256 " in projected
+    assert f"; target node {note['node_id']}] A reading on a record" in projected
+    assert f"; target source {file_ref['path']}] A reading on a retained file" in projected
+    assert "at section one\n  section two] A reading on two sections" in projected  # a target's own line break, indented
 
     def unreadable(self, *_args, **_kwargs):
         raise OSError("disk")
 
     harness.monkeypatch.setattr(ChronicleStore, "active_marks", unreadable)
     broken = _ask(ctx)
-    assert "Readings: the marks in force could not be read here (OSError: disk)" in broken
+    assert "Readings: the marks in force could not be read here (OSError: disk)." in broken
     assert "objective: Deliver the thing" in broken and OWNER in broken
 
 
