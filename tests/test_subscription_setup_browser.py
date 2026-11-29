@@ -922,7 +922,7 @@ def test_models_step_read_again_on_a_core_that_lists_all_models_together_asks_th
     ui['backend'].update(catalog_status=500, catalog_response={'error': 'Fixture list timed out.'})
     page.locator('#next-btn').click()
     main = page.locator('[data-model-role="main"]')
-    main.locator('[data-model-role-source]').select_option(label='OpenAI', force=True)
+    main.locator('[data-model-role-source]').select_option('api:openai')
     model = main.locator('[data-model-role-model]')
     model.fill('owner-typed-model')
     model.press('Escape')  # the model list closes, as the owner closes it before pressing what it covered
@@ -956,7 +956,8 @@ def test_models_step_source_list_says_how_far_the_list_was_read_and_points_to_it
                                          'model_sources': [], 'read_state': state, 'errors': [{'error': 'One source was unavailable.'}]}
     page.locator('#next-btn').click()
     main = page.locator('[data-model-role="main"]')
-    main.locator('[data-model-role-source]').select_option(label='OpenAI', force=True)
+    main.locator('[data-model-role-source]').select_option('api:openai')
+    main.locator('[data-model-role-model]').press('Escape')  # the model list the new source opened closes, as the owner closes it
     retry = main.locator('[data-model-role-retry]')
     retry.wait_for(state='visible')
     said = main.locator('[data-model-role-source] option:disabled').all_text_contents()
@@ -1001,8 +1002,8 @@ def test_models_step_read_again_reads_a_siblings_account_list_only_when_it_came_
     page.route('**/api/model-catalog*', account_list)
     page.locator('#next-btn').click()
     main, light = page.locator('[data-model-role="main"]'), page.locator('[data-model-role="light"]')
-    main.locator('[data-model-role-source]').select_option(label='OpenAI', force=True)
-    light.locator('[data-model-role-source]').select_option('subscription:codex', force=True)
+    main.locator('[data-model-role-source]').select_option('api:openai')
+    light.locator('[data-model-role-source]').select_option('subscription:codex')
     light.locator('[data-model-role-model]').fill('gpt-test')
     light.locator('[data-model-role-model]').press('Escape')
     status = light.locator('[data-model-role-status]')
