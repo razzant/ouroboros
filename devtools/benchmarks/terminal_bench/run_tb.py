@@ -68,8 +68,8 @@ FRONTIER_BENCH_DATASET = "frontier-bench/frontier-bench"
 
 # Every model slot the in-container adapter forwards (plus the review pool, which rides the
 # roster: ``review_slots`` identical packet seats on the measured model, written as catalog rows).
-# Used by --all-model for a single-model run: review STAYS ON but lightened to ONE reviewer at low
-# effort by default (configurable). Exported to os.environ so the harbor subprocess and the adapter's forwarded-slot reads
+# Used by --all-model for a single-model run: review STAYS ON but lightened to ONE reviewer at the
+# task's effort by default (configurable). Exported to os.environ so the harbor subprocess and the adapter's forwarded-slot reads
 # (harbor_installed_agent._container_env) pick them up. This does NOT change repo config defaults.
 # Only slots the in-container adapter actually forwards (harbor_installed_agent._container_env).
 # Deliberately omitted because the container already covers them: the internal Consciousness
@@ -83,17 +83,25 @@ _ALL_MODEL_SLOT_KEYS = (
 )
 
 
+# ``--review-effort`` spelling of a reviewer row with no pin of its own.
+REVIEW_EFFORT_AUTO = "auto"
+
+
 def apply_all_model(model: str, review_slots: int = 1,
-                    review_effort: str = "low") -> dict[str, Any]:
+                    review_effort: str = "") -> dict[str, Any]:
     """Force every FORWARDED model slot to ``model`` for a single-model run. Mutates only this
     process's env, which propagates to the harbor subprocess and the in-container adapter; it does
     NOT edit repo config defaults. The container's internal Consciousness role defaults to Main,
     the adapter pins fallback to Main, and this function authors one exact API actor for child
     work. Legacy Heavy is removed rather than pinned.
 
-    Review for a single-model run defaults to ONE reviewer at ``low`` effort (configurable via
-    --review-slots / --review-effort): three identical-model reviewers add latency/cost but no
-    diversity (a monoculture), and a single-model run cannot achieve reviewer-model diversity anyway.
+    Review for a single-model run defaults to ONE reviewer (configurable via --review-slots):
+    three identical-model reviewers add latency/cost but no diversity (a monoculture), and a
+    single-model run cannot achieve reviewer-model diversity anyway. Its row carries no effort pin
+    (Auto) by default, so it reviews at the top of the container's effort range, which the adapter
+    sets to the run's declared effort (``OUROBOROS_EFFORT_TASK``): the reviewer runs at the task's
+    effort, as FrontierHarness's proxy runs every call (owner's choice, 27.11.2026); an undeclared
+    run keeps the product's own range. ``review_effort`` pins another level.
     The seats are catalog rows on the roster (the host never multiplies a seat). This is a
     BENCHMARK setting, NOT a claim that the review subsystem got more reliable
     (single_reviewer_no_diversity stays loud); scope review does not fire on a terminal-bench
@@ -1139,9 +1147,10 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--review-effort",
-        default="low",
-        choices=list(EFFORT_SCALE),
-        help="reasoning effort for the in-task review under --all-model (default low; cuts the review-latency tax)",
+        default=REVIEW_EFFORT_AUTO,
+        choices=[REVIEW_EFFORT_AUTO, *EFFORT_SCALE],
+        help="reasoning effort for the in-task review under --all-model (default auto: no pin, the "
+             "reviewer runs at the declared OUROBOROS_EFFORT_TASK; a tier pins the reviewer row)",
     )
     parser.add_argument(
         "--base-job-config",
@@ -1201,7 +1210,7 @@ def main(argv: list[str] | None = None) -> int:
         fixed_actor = apply_all_model(
             args.all_model,
             review_slots=args.review_slots,
-            review_effort=args.review_effort,
+            review_effort="" if args.review_effort == REVIEW_EFFORT_AUTO else args.review_effort,
         )
         args.model = args.all_model
         args.light_model = args.all_model

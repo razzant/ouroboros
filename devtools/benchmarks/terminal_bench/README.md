@@ -242,17 +242,15 @@ task.toml [agent].timeout_sec
 ```
 
 Honesty note: Harbor's `AgentContext` does not reliably pass `[agent].timeout_sec`
-to installed agents, but the adapter now has a second legitimate fallback:
-`_resolve_task_timeout_from_dataset` reads the public cached `task.toml` for the
-current task package and forwards that official timeout to Ouroboros. Since v6.79.0
-that lookup is DATASET-AWARE: the cache layout is
-`~/.cache/harbor/tasks/packages/<org>/<name>/<digest>/task.toml` and the org is not a
-constant (`terminal-bench/`, `gaia/`, `scale-ai/` coexist there), so the dataset identity
-is threaded from the job config (`dataset` agent-kwarg) and the exact `<org>/<name>`
-subtree is resolved first. A name-only fallback covers multi-org datasets but REFUSES when
-two orgs cache the same task name, so a same-named task from another dataset can never
-hand the agent a foreign cap — the run is deadline-blind instead. See
-`METHODOLOGY.md` § "Dataset identity". Therefore
+to installed agents, but the adapter has a second legitimate source:
+`_resolve_task_timeout_from_dataset` reads the official timeout from the `task.toml` of
+the task this trial runs, named by Harbor's own trial record (`<trial>/config.json`: the
+package `<org>/<name>@sha256:<digest>` the dataset manifest pins, or a local task path),
+so a multi-org dataset such as FrontierHarness and launcher-chosen trial names resolve
+too. Without a record, the name from the trial directory is looked up under the dataset's
+org (`dataset` agent-kwarg) and REFUSES a same-named task of another org or an ambiguous
+name — the run is deadline-blind instead. The trial's agent metadata records
+`task_timeout_source`. See `METHODOLOGY.md` § "Dataset identity". Therefore
 deadline milestones and deadline-derived `run_command` caps are usually active on
 leaderboard-shaped cached runs; they are inert only when neither Harbor context nor
 the public task cache exposes a timeout. Passing a synthetic `task_timeout_sec`
@@ -653,13 +651,14 @@ lightweight JSON decisions on the expensive measured model.
 ### Why `--all-model` pins the review slots too
 
 `run_tb.py --all-model` pins the review pool (ONE packet review seat on the solve model,
-written as a catalog row of `OUROBOROS_SUBAGENTS`, at low effort) and the Light lane to
-the solve model. This is intentional and must stay:
+written as a catalog row of `OUROBOROS_SUBAGENTS`, with no effort pin, so it reviews at the
+task's effort; `--review-effort` pins one) and the Light lane to the solve model. This is
+intentional and must stay:
 a TB run claims a SINGLE-MODEL measurement, so the result-review findings —
 which re-enter the measured agent's context before the answer is delivered —
 must come from the same model. Substituting a stronger/different reviewer would smuggle a second
 reasoning model into the scaffold and invalidate the single-model claim; the
-lone low-effort reviewer slot keeps review ON (part of the measured harness)
+lone reviewer slot keeps review ON (part of the measured harness)
 without reviewer diversity. `single_reviewer_no_diversity` stays loud in logs
 by design. The Light pin also covers post-task synthesis and memory
 consolidation, so late model work cannot silently introduce another model into

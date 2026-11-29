@@ -137,22 +137,23 @@ differs.
 `run_tb.py` is dataset-parametric, so the dataset identity is now threaded instead of
 assumed in two places that used to hardcode TB2.1:
 
-- **Per-task wall-clock cap.** The adapter reads `[agent].timeout_sec` from the cached
-  `task.toml` at `~/.cache/harbor/tasks/packages/<org>/<name>/<digest>/task.toml`
-  (harbor's own `PackageTaskId.get_local_path`, checked against harbor 0.18 and 0.20).
-  The org is NOT a constant — that cache already holds `terminal-bench/`, `gaia/` and
-  `scale-ai/` side by side, and a multi-org dataset such as Harbor-Index ships tasks from
-  several orgs at once — so the previous hardcoded `terminal-bench` literal silently made
-  every other dataset run deadline-blind. The dataset (`<org>/<name>`) now travels through
-  the job config into the adapter, which resolves the exact `<org>/<name>` subtree.
-  A configured org is AUTHORITATIVE: if that org's cache holds no such task, no cap is used
-  at all (deadline-blind, as before) — there is deliberately no fallback to another org's
-  cached entry, because the borrowed field is the wall-clock cap and borrowing it runs the
-  task under a different benchmark's deadline (`frontier-bench/frontier-bench` verifier caps
-  are 600s against terminal-bench-2-1's 3600s, and both are routinely cached side by side).
-  Harbor's `AgentContext` carries no task identity, so a dataset given with NO org at all
-  still falls back to a name-only search — and that search REFUSES on ambiguity: if two orgs
-  cache the same task name, no cap is used rather than a foreign dataset's cap.
+- **Per-task wall-clock cap.** The adapter reads `[agent].timeout_sec` from the task's own
+  `task.toml`, taking the task from Harbor's record of the trial (`<trial>/config.json`, written
+  before the agent phase in harbor 0.18.0 and 0.24.0): the package `<org>/<name>@sha256:<digest>`
+  the dataset manifest pins, read at `~/.cache/harbor/tasks/packages/<org>/<name>/<digest>/task.toml`
+  (harbor's `PackageTaskId.get_local_path`), or a local task path. The package keeps its own org,
+  which a multi-org dataset does not share: FrontierHarness (`frontier-harness-eval/...`) lists
+  `terminal-bench/<task>` packages, and before 2026-11-29 its Max and Low series (trial names
+  `e2__<task>__…`) ran 215 of 215 trials deadline-blind. The trial's agent metadata records
+  `task_timeout_source`. A trial with no such record falls back to a name lookup under the
+  dataset's org (`<org>/<name>` travels through the job config; the cache holds `terminal-bench/`,
+  `gaia/` and `scale-ai/` side by side). That org is AUTHORITATIVE: a miss uses no cap at all —
+  there is deliberately no fallback to another org's cached entry, because the borrowed field is
+  the wall-clock cap and borrowing it runs the task under a different benchmark's deadline
+  (`frontier-bench/frontier-bench` verifier caps are 600s against terminal-bench-2-1's 3600s, and
+  both are routinely cached side by side). A dataset with NO org still searches by name only —
+  and REFUSES on ambiguity: if two orgs cache the same task name, no cap is used rather than a
+  foreign dataset's cap.
 - **Submission subtree.** The leaderboard tree was hardcoded as
   `submissions/terminal-bench/2.1/…`, so a run on any other dataset would have been filed
   under the TB2.1 tree. It is now derived from the dataset name
@@ -310,9 +311,11 @@ numbers from advisory rows must not be presented as the blocking-config record.
 
 Acceptance improvement passes are bounded by the owner's shared `OUROBOROS_REVIEW_MAX_CYCLES`
 (default 2, `unlimited` available) since 2026-08-15 — including under `required`+`blocking`,
-which had no local count cap before. This template carries no explicit value, so runs use the
-default; an exhausted cap terminates honestly with the typed `review_cycles_exhausted` reason.
-Runs from before that change are not comparable on this axis.
+which had no local count cap before. This template carries no explicit value: the adapter
+forwards an operator's value (environment, else the host settings file) and otherwise the
+default applies; an exhausted cap terminates honestly with the typed `review_cycles_exhausted`
+reason. Runs from before 2026-08-15 are not comparable on this axis, nor are adapter runs before
+2026-11-29, which pinned `unlimited` against this paragraph unless their launcher overrode it.
 
 ## Leaderboard submission
 
@@ -332,7 +335,10 @@ leaderboard" for the verified mechanics. Methodology-relevant consequences:
   permanently invalid and the uploaded job config cannot be fixed post hoc
   (terminal-bench-2-1#121). `run_tb.py` generates such a job config (the file
   the saved `--config` names); `OUROBOROS_EFFORT_TASK` is recorded as the declared
-  `reasoning_effort` of the submission key and forwarded into the container.
+  `reasoning_effort` of the submission key and forwarded into the container as the task's
+  effort and the helpers' ceiling (`OUROBOROS_EFFORT_MAX`), so subagents and the `--all-model`
+  reviewer run at it (since 2026-11-29 that reviewer carries no effort pin unless
+  `--review-effort` sets one; it was pinned `low` before).
 - CI requires an **ATIF trajectory for every rewarded trial** (the direct
   `trajectory.json` upload; the trial row must carry `trajectory_path`). The
   adapter emits it in-container at the end of each trial; pre-existing runs

@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shlex
 import shutil
 import tempfile
@@ -77,6 +78,16 @@ def _json_load(path: Path) -> dict[str, Any]:
         return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return {}
+
+
+def _json_object(path: Path) -> dict[str, Any]:
+    value = _json_load(path)
+    return value if isinstance(value, dict) else {}
+
+
+# One component of a Harbor package name (``harbor.constants.ORG_NAME_PATTERN``) and a package digest.
+_PACKAGE_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+_DIGEST_HEX = re.compile(r"[0-9a-f]{64}")
 
 
 def _repo_root() -> Path:
@@ -265,6 +276,9 @@ class OuroborosTerminalBenchAgent(BaseInstalledAgent):
         # Monotonic timestamp of run() start, so the deadline we hand the agent accounts for the
         # install/server time already consumed inside Harbor's external per-task wall-clock cap.
         self._run_started_monotonic: float | None = None
+        # Where the cap came from (kwarg | agent_context | trial_record | dataset_cache), recorded
+        # in the trial's agent metadata so a run's deadline coverage is countable afterwards.
+        self._task_timeout_source = "kwarg" if self.task_timeout_sec is not None else ""
 
     @staticmethod
     def name() -> str:
@@ -384,7 +398,14 @@ class OuroborosTerminalBenchAgent(BaseInstalledAgent):
             # fallback would silently contaminate the measurement).
             "OUROBOROS_WEBSEARCH_MODEL",
             "OUROBOROS_EFFORT_TASK",
+            # The helpers' ceiling (reviewers and subagents run at most here). Without it the
+            # container reads the shipped "high", which only the legacy-format widening of a
+            # missing settings document lifts to the task's level.
+            "OUROBOROS_EFFORT_MAX",
             "OUROBOROS_RETURN_REASONING",
+            # The owner's shared paid review-cycle cap: forwarded when the operator set one, so
+            # the run follows it; otherwise the container's shipped default ("2") applies.
+            "OUROBOROS_REVIEW_MAX_CYCLES",
             # Working-context mode (low | max) for context-ablation runs: the
             # container has no settings.json, so without this forward the
             # runtime silently falls back to the default ("max"). The one-window
@@ -429,6 +450,10 @@ class OuroborosTerminalBenchAgent(BaseInstalledAgent):
             env["OUROBOROS_MODEL_LIGHT"] = self.ouroboros_light_model
         if self.reasoning_effort:
             env["OUROBOROS_EFFORT_TASK"] = self.reasoning_effort
+            # The declared effort is the run's effort for every role: the ceiling equals it, so
+            # an Auto reviewer row (the range's top) and a subagent (nearest the task's level)
+            # run at it, and no role runs above the label. A reviewer row's own pin still wins.
+            env["OUROBOROS_EFFORT_MAX"] = self.reasoning_effort
 
         # Pin the fallback to the EFFECTIVE main model: the container has no
         # settings.json, so leaving the key unset resurrects the
@@ -465,10 +490,8 @@ class OuroborosTerminalBenchAgent(BaseInstalledAgent):
                 "OUROBOROS_WORKER_START_METHOD": "spawn",
                 "OUROBOROS_RUNTIME_MODE": self.runtime_mode,
                 "OUROBOROS_TASK_REVIEW_MODE": self.task_review_mode,
-                # Pin the shared paid review-cycle ceiling off (bench methodology:
-                # historical campaigns ran unbounded acceptance panels; the shipped
-                # default of 2 would silently change comparability).
-                "OUROBOROS_REVIEW_MAX_CYCLES": "unlimited",
+                # OUROBOROS_REVIEW_MAX_CYCLES is NOT pinned here (METHODOLOGY "Review-mode
+                # disclosure"): an operator's value is forwarded above, else the shipped default.
                 "OUROBOROS_MAX_WORKERS": str(self.max_workers),
                 # v6.55.0: the container is an isolated jail — the LLM safety layer
                 # adds cost/latency without protecting anything the deterministic
@@ -788,19 +811,28 @@ PY
 
         runner = textwrap.dedent(
             f"""
+            import http.client
             import json
             import os
             import pathlib
             import sys
             import time
+            import urllib.error
             import urllib.parse
             import urllib.request
 
-            instruction = pathlib.Path("/logs/agent/instruction.txt").read_text(encoding="utf-8")
-            started = time.time()
+            SERVER_URL = "{_SERVER_URL}"
+            instruction_path = pathlib.Path("/logs/agent/instruction.txt")
             run_log = pathlib.Path("/logs/agent/ouroboros-run.jsonl")
             stderr_log = pathlib.Path("/logs/agent/ouroboros-run.stderr.log")
             task_id_path = pathlib.Path("/logs/agent/ouroboros-current-task-id.txt")
+            task_result_path = pathlib.Path("/logs/agent/ouroboros-task-result.json")
+            run_summary_path = pathlib.Path("/logs/agent/ouroboros-run-summary.json")
+            server_pid_path = pathlib.Path("/logs/agent/ouroboros.pid")
+            FINAL_STATUSES = {{"completed", "failed", "cancelled", "rejected_duplicate"}}
+            POLL_INTERVAL_SEC = 2
+            POLL_REQUEST_TIMEOUT_SEC = 30
+            POLL_RETRY_MAX_SEC = 30
 
             def api(method, path, body=None, timeout=30):
                 data = None
@@ -808,7 +840,7 @@ PY
                 if body is not None:
                     data = json.dumps(body, ensure_ascii=False).encode("utf-8")
                     headers["Content-Type"] = "application/json"
-                req = urllib.request.Request("{_SERVER_URL}" + path, data=data, headers=headers, method=method)
+                req = urllib.request.Request(SERVER_URL + path, data=data, headers=headers, method=method)
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
                     raw = resp.read().decode("utf-8", errors="replace")
                 return json.loads(raw) if raw.strip() else {{}}
@@ -817,99 +849,171 @@ PY
                 with run_log.open("a", encoding="utf-8") as f:
                     f.write(json.dumps(event, ensure_ascii=False) + "\\n")
 
-            task_body = {{
-                "description": instruction,
-                "workspace_root": {workspace_root},
-                "workspace_mode": "external",
-                "memory_mode": "empty",
-                "service_teardown": "keep",
-                "actor_id": "harbor-terminal-bench",
-                "source": "terminal-bench",
-                "metadata": {{"source": "terminal-bench", "delegation_role": "root"}},
-                {disabled_tools_line}
-            }}
-            task_timeout = {int(self._effective_task_timeout_sec())}
-            if task_timeout > 0:
-                task_body["timeout_sec"] = task_timeout
-            created = api("POST", "/api/tasks", task_body)
-            task_id = str(created.get("task_id") or "")
-            if not task_id:
-                stderr_log.write_text(f"task creation did not return task_id: {{created!r}}\\n", encoding="utf-8")
-                print(json.dumps({{"return_code": 1, "elapsed_sec": round(time.time() - started, 3), "status": "create_failed"}}))
-                sys.exit(1)
-            task_id_path.write_text(task_id, encoding="utf-8")
-            emit({{"type": "task_created", "task_id": task_id, "data": created}})
+            def server_alive():
+                # True or False when the server process is known running or gone; None when unknown,
+                # which never counts as gone.
+                try:
+                    pid = int(server_pid_path.read_text(encoding="utf-8").split()[0])
+                except (OSError, ValueError, IndexError):
+                    return None
+                proc = pathlib.Path("/proc")
+                if (proc / "self" / "stat").exists():
+                    try:
+                        stat = (proc / str(pid) / "stat").read_text(encoding="utf-8", errors="replace")
+                    except FileNotFoundError:
+                        return False
+                    except OSError:
+                        return None
+                    fields = stat.rsplit(")", 1)[-1].split()
+                    return not (fields and fields[0] in ("Z", "X"))  # a zombie has already exited
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return False
+                except PermissionError:
+                    return True
+                except OSError:
+                    return None
+                return True
 
-            latest = {{}}
-            seen_events = set()
-            final_statuses = {{"completed", "failed", "cancelled", "rejected_duplicate"}}
-            while True:
-                result = api("GET", "/api/tasks/" + urllib.parse.quote(task_id), timeout=30)
-                for event in result.get("events") or []:
-                    key = (str(event.get("type") or ""), str(event.get("ts") or event.get("seq") or ""))
-                    if key in seen_events:
-                        continue
-                    seen_events.add(key)
-                    emit({{"type": "task_event", "task_id": task_id, "data": event}})
-                status = str(result.get("status") or "")
-                if status in final_statuses:
-                    latest = result
-                    pathlib.Path("/logs/agent/ouroboros-task-result.json").write_text(
-                        json.dumps(latest, ensure_ascii=False, indent=2),
-                        encoding="utf-8",
-                    )
-                    emit({{"type": "final", "task_id": task_id, "result": latest}})
-                    break
-                time.sleep(2)
+            def poll_error_is_transient(exc):
+                # A timeout, a refused or reset connection, a 5xx, a cut or unparsable body: the next
+                # poll may be answered. An HTTP 4xx is an answer, not a hiccup.
+                if isinstance(exc, urllib.error.HTTPError):
+                    return exc.code >= 500
+                return isinstance(exc, (OSError, http.client.HTTPException, ValueError))
 
-            status = str(latest.get("status") or "")
-            reason_code = str(latest.get("reason_code") or "")
-            axes = latest.get("outcome_axes") if isinstance(latest.get("outcome_axes"), dict) else {{}}
-            execution = axes.get("execution") if isinstance(axes.get("execution"), dict) else {{}}
-            infra_failed = (
-                reason_code == "llm_api_error"
-                or str(execution.get("status") or "") == "infra_failed"
-                or str(execution.get("reason_code") or "") == "llm_api_error"
-            )
-            # The runtime can stop a task for a reason that is NOT "the task is finished" --
-            # the per-task USD reservation rail (budget_exhausted), the round cap
-            # (round_limit), the loop-local deadline (deadline_local). That is neither
-            # infra_failed nor a fair-shot wrong answer, and without it a cost-truncated
-            # trial is indistinguishable from an honest failure downstream. The vocabulary is
-            # INTERPOLATED from result_index.RUNTIME_TRUNCATION_REASON_CODES on the host, not
-            # restated here: this runner is a source template executed inside the task
-            # container, so the literal below is generated, and a runtime code added upstream
-            # cannot go missing from it.
-            loop_outcome = latest.get("loop_outcome") if isinstance(latest.get("loop_outcome"), dict) else {{}}
-            resource_limit = latest.get("resource_limit")
-            if not isinstance(resource_limit, dict):
-                resource_limit = loop_outcome.get("resource_limit")
-            truncated = reason_code in {truncation_codes_literal}
-            summary = {{
-                "return_code": 2 if infra_failed else 0,
-                "task_status_code": 0 if status == "completed" else 1,
-                "elapsed_sec": round(time.time() - started, 3),
-                "task_id": latest.get("task_id") or latest.get("id"),
-                "status": status,
-                "reason_code": reason_code,
-                "infra_failed": infra_failed,
-                "truncated": truncated,
-                "resource_limit": resource_limit if isinstance(resource_limit, dict) else {{}},
-                "degraded": bool(latest.get("degraded") or loop_outcome.get("degraded")),
-                "degraded_reason": str(
-                    latest.get("degraded_reason") or loop_outcome.get("degraded_reason") or ""
-                ),
-                "cost_usd": latest.get("cost_usd"),
-                "prompt_tokens": latest.get("prompt_tokens"),
-                "completion_tokens": latest.get("completion_tokens"),
-                "total_rounds": latest.get("total_rounds"),
-            }}
-            pathlib.Path("/logs/agent/ouroboros-run-summary.json").write_text(
-                json.dumps(summary, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            print(json.dumps(summary, ensure_ascii=False))
-            sys.exit(2 if infra_failed else 0)
+            def poll_task(task_id, deadline=None, *, sleep=time.sleep, clock=time.time,
+                          request_timeout=POLL_REQUEST_TIMEOUT_SEC):
+                # Poll until the task is terminal and return (result, "", ""). A transient read failure is
+                # retried after a pause that doubles up to POLL_RETRY_MAX_SEC while the server process lives
+                # and the deadline has not passed; then ({{}}, reason, error), reason server_exited or
+                # deadline_passed. One slow answer no longer ends a trial whose agent is still working.
+                seen_events = set()
+                failures = 0
+                while True:
+                    try:
+                        result = api("GET", "/api/tasks/" + urllib.parse.quote(task_id), timeout=request_timeout)
+                    except Exception as exc:
+                        if not poll_error_is_transient(exc):
+                            raise
+                        failures += 1
+                        error = (type(exc).__name__ + ": " + str(exc))[:300]
+                        alive = server_alive()
+                        if alive is False:
+                            reason = "server_exited"
+                        elif deadline is not None and clock() >= deadline:
+                            reason = "deadline_passed"
+                        else:
+                            delay = min(POLL_RETRY_MAX_SEC, POLL_INTERVAL_SEC * 2 ** min(failures - 1, 5))
+                            emit({{"type": "poll_retry", "task_id": task_id, "attempt": failures,
+                                   "error": error, "server_alive": alive, "retry_in_sec": delay}})
+                            sleep(delay)
+                            continue
+                        emit({{"type": "poll_gave_up", "task_id": task_id, "reason": reason,
+                               "attempts": failures, "error": error}})
+                        return {{}}, reason, error
+                    failures = 0
+                    for event in result.get("events") or []:
+                        key = (str(event.get("type") or ""), str(event.get("ts") or event.get("seq") or ""))
+                        if key in seen_events:
+                            continue
+                        seen_events.add(key)
+                        emit({{"type": "task_event", "task_id": task_id, "data": event}})
+                    if str(result.get("status") or "") in FINAL_STATUSES:
+                        return result, "", ""
+                    sleep(POLL_INTERVAL_SEC)
+
+            def main():
+                instruction = instruction_path.read_text(encoding="utf-8")
+                started = time.time()
+                task_body = {{
+                    "description": instruction,
+                    "workspace_root": {workspace_root},
+                    "workspace_mode": "external",
+                    "memory_mode": "empty",
+                    "service_teardown": "keep",
+                    "actor_id": "harbor-terminal-bench",
+                    "source": "terminal-bench",
+                    "metadata": {{"source": "terminal-bench", "delegation_role": "root"}},
+                    {disabled_tools_line}
+                }}
+                task_timeout = {int(self._effective_task_timeout_sec())}
+                if task_timeout > 0:
+                    task_body["timeout_sec"] = task_timeout
+                created = api("POST", "/api/tasks", task_body)
+                task_id = str(created.get("task_id") or "")
+                if not task_id:
+                    stderr_log.write_text(f"task creation did not return task_id: {{created!r}}\\n", encoding="utf-8")
+                    print(json.dumps({{"return_code": 1, "elapsed_sec": round(time.time() - started, 3), "status": "create_failed"}}))
+                    sys.exit(1)
+                task_id_path.write_text(task_id, encoding="utf-8")
+                emit({{"type": "task_created", "task_id": task_id, "data": created}})
+
+                # Harbor's own kill lands about {self._DEADLINE_SAFETY_SEC}s after the agent's deadline, so polls are
+                # retried until then: a trial Harbor would still grade is never cut short here.
+                poll_deadline = started + task_timeout + {self._DEADLINE_SAFETY_SEC} if task_timeout > 0 else None
+                latest, gave_up, last_error = poll_task(task_id, poll_deadline)
+                if gave_up:
+                    with stderr_log.open("a", encoding="utf-8") as f:
+                        f.write(f"task poll gave up ({{gave_up}}): {{last_error}}\\n")
+                    print(json.dumps({{"return_code": 1, "elapsed_sec": round(time.time() - started, 3), "task_id": task_id,
+                                      "status": "poll_failed", "reason_code": gave_up, "error": last_error}}, ensure_ascii=False))
+                    sys.exit(1)
+                task_result_path.write_text(json.dumps(latest, ensure_ascii=False, indent=2), encoding="utf-8")
+                emit({{"type": "final", "task_id": task_id, "result": latest}})
+
+                status = str(latest.get("status") or "")
+                reason_code = str(latest.get("reason_code") or "")
+                axes = latest.get("outcome_axes") if isinstance(latest.get("outcome_axes"), dict) else {{}}
+                execution = axes.get("execution") if isinstance(axes.get("execution"), dict) else {{}}
+                infra_failed = (
+                    reason_code == "llm_api_error"
+                    or str(execution.get("status") or "") == "infra_failed"
+                    or str(execution.get("reason_code") or "") == "llm_api_error"
+                )
+                # The runtime can stop a task for a reason that is NOT "the task is finished" --
+                # the per-task USD reservation rail (budget_exhausted), the round cap
+                # (round_limit), the loop-local deadline (deadline_local). That is neither
+                # infra_failed nor a fair-shot wrong answer, and without it a cost-truncated
+                # trial is indistinguishable from an honest failure downstream. The vocabulary is
+                # INTERPOLATED from result_index.RUNTIME_TRUNCATION_REASON_CODES on the host, not
+                # restated here: this runner is a source template executed inside the task
+                # container, so the literal below is generated, and a runtime code added upstream
+                # cannot go missing from it.
+                loop_outcome = latest.get("loop_outcome") if isinstance(latest.get("loop_outcome"), dict) else {{}}
+                resource_limit = latest.get("resource_limit")
+                if not isinstance(resource_limit, dict):
+                    resource_limit = loop_outcome.get("resource_limit")
+                truncated = reason_code in {truncation_codes_literal}
+                summary = {{
+                    "return_code": 2 if infra_failed else 0,
+                    "task_status_code": 0 if status == "completed" else 1,
+                    "elapsed_sec": round(time.time() - started, 3),
+                    "task_id": latest.get("task_id") or latest.get("id"),
+                    "status": status,
+                    "reason_code": reason_code,
+                    "infra_failed": infra_failed,
+                    "truncated": truncated,
+                    "resource_limit": resource_limit if isinstance(resource_limit, dict) else {{}},
+                    "degraded": bool(latest.get("degraded") or loop_outcome.get("degraded")),
+                    "degraded_reason": str(
+                        latest.get("degraded_reason") or loop_outcome.get("degraded_reason") or ""
+                    ),
+                    "cost_usd": latest.get("cost_usd"),
+                    "prompt_tokens": latest.get("prompt_tokens"),
+                    "completion_tokens": latest.get("completion_tokens"),
+                    "total_rounds": latest.get("total_rounds"),
+                }}
+                run_summary_path.write_text(
+                    json.dumps(summary, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+                print(json.dumps(summary, ensure_ascii=False))
+                sys.exit(2 if infra_failed else 0)
+
+            if __name__ == "__main__":
+                main()
             """
         ).strip()
         command = "cat > /tmp/run_ouroboros_task.py <<'PY'\n" + runner + "\nPY\n" + (
@@ -1089,14 +1193,57 @@ PY
     # (harbor.models.task.id:PackageTaskId.get_local_path, verified against harbor 0.18/0.20).
     _PACKAGE_CACHE_DIR = Path.home() / ".cache" / "harbor" / "tasks" / "packages"
 
+    def _trial_task_toml(self) -> tuple[bool, Path | None]:
+        """``(identified, task.toml)`` of the task THIS trial runs, from Harbor's own record of it.
+
+        ``Trial.run`` writes ``<trial_dir>/config.json`` before the agent phase (``_init_result``,
+        harbor 0.18.0 and 0.24.0) and ``logs_dir`` is ``<trial_dir>/agent``. Its ``task`` block is
+        the dataset manifest's entry for this trial: a package as ``name="<org>/<task>"`` with
+        ``ref="sha256:<digest>"`` (``JobConfig._get_package_task_configs`` copies the manifest's
+        ``DatasetTaskRef``), or a local task as ``path``. That names the package exactly, under its
+        OWN org, which in a multi-org dataset is not the dataset's: FrontierHarness
+        (``frontier-harness-eval/...``) lists ``terminal-bench/<task>`` packages. So this is no
+        borrow, and a recorded package that is not cached yields no cap rather than a neighbour's.
+        A tag ``ref`` takes the digest Harbor resolved into ``lock.json``. With no readable record,
+        or for a git task, the answer is ``(False, None)`` and the name-based lookup decides."""
+        try:
+            trial_dir = Path(self.logs_dir).resolve().parent
+        except Exception:
+            return False, None
+        task = _json_object(trial_dir / "config.json").get("task")
+        if not isinstance(task, dict):
+            return False, None
+        name = str(task.get("name") or "").strip()
+        if name:
+            org, _, short = name.partition("/")
+            if not (_PACKAGE_PART.fullmatch(org) and _PACKAGE_PART.fullmatch(short)):
+                return True, None
+            ref = str(task.get("ref") or "").strip()
+            if not ref.startswith("sha256:"):
+                lock = _json_object(trial_dir / "lock.json").get("task")
+                if isinstance(lock, dict) and str(lock.get("name") or "") == name:
+                    ref = str(lock.get("digest") or "").strip()
+            base = Path(str(task["download_dir"])).expanduser() if task.get("download_dir") else self._PACKAGE_CACHE_DIR
+            if ref.startswith("sha256:"):
+                digest = ref.removeprefix("sha256:")
+                path = base / org / short / digest / "task.toml"
+                return True, (path if _DIGEST_HEX.fullmatch(digest) and path.is_file() else None)
+            matches = sorted((base / org / short).glob("*/task.toml"))
+            return True, (max(matches, key=lambda path: path.stat().st_mtime) if matches else None)
+        if task.get("path") and not task.get("git_url"):
+            path = Path(str(task["path"])).expanduser() / "task.toml"
+            return True, (path if path.is_file() else None)
+        return False, None
+
     def _cached_task_toml(self, task_name: str) -> Path | None:
         """Resolve one cached ``task.toml`` for ``task_name`` — or None, never a guess.
 
-        The org is NOT a constant: the cache already holds `terminal-bench/`, `gaia/` and
-        `scale-ai/` side by side, and a dataset such as Harbor-Index ships tasks from several
-        orgs at once, so the pre-v6.79.0 hardcoded `terminal-bench` literal simply missed every
-        non-TB dataset. AgentContext carries no task identity (checked in harbor 0.18 and 0.20),
-        so the org comes from the configured dataset.
+        This name-based lookup serves only a trial with no Harbor record of its task
+        (``_trial_task_toml``). The org is NOT a constant: the cache already holds
+        `terminal-bench/`, `gaia/` and `scale-ai/` side by side, and a dataset such as
+        Harbor-Index ships tasks from several orgs at once, so the pre-v6.79.0 hardcoded
+        `terminal-bench` literal simply missed every non-TB dataset. AgentContext carries no task
+        identity (checked in harbor 0.18 and 0.20), so the org comes from the configured dataset.
 
         A configured org is AUTHORITATIVE: when `self.dataset` names one, only that org's cache
         is consulted, and a miss returns None. There is no cross-owner fallback in that case.
@@ -1125,31 +1272,40 @@ PY
         return max(matches, key=lambda path: path.stat().st_mtime) if matches else None
 
     def _resolve_task_timeout_from_dataset(self, context: Any) -> int | None:
-        """Read the per-task agent wall-clock cap from the cached task.toml.
+        """Read the per-task agent wall-clock cap ``[agent].timeout_sec`` from the task's task.toml.
 
-        Harbor's AgentContext does not expose the task.toml timeout, so derive the task
-        name from the trial path (logs_dir = .../<task>__<trialhash>/agent) or context, then
-        read ``[agent].timeout_sec`` from the cached dataset task.toml. Best-effort: returns
-        None on any failure (agent then runs deadline-blind, as before — safe fallback)."""
-        task_name = ""
-        try:
-            parent = Path(self.logs_dir).resolve().parent.name  # "<task>__<trialhash>"
-            if "__" in parent:
-                task_name = parent.rsplit("__", 1)[0]
-        except Exception:
+        Harbor's AgentContext carries neither the cap nor the task identity, so the task comes
+        from Harbor's record of this trial (``_trial_task_toml``). Only without one is the name
+        derived from the trial path (``.../<task>__<trialhash>/agent``, a shape a launcher's own
+        trial names such as ``e2__<task>__…`` do not follow) or the context, and looked up under
+        the dataset's org (``_cached_task_toml``). Best-effort: None on any failure (the agent
+        then runs deadline-blind, as before)."""
+        identified, chosen = self._trial_task_toml()
+        source = "trial_record"
+        if not identified:
+            source = "dataset_cache"
             task_name = ""
-        if not task_name:
-            for attr in ("task_id", "task_name", "task", "name"):
-                raw = getattr(context, attr, None)
-                if isinstance(raw, str) and raw.strip():
-                    task_name = raw.strip().split("/")[-1].rsplit("__", 1)[0]
-                    break
-        if not task_name:
+            try:
+                parent = Path(self.logs_dir).resolve().parent.name  # "<task>__<trialhash>"
+                if "__" in parent:
+                    task_name = parent.rsplit("__", 1)[0]
+            except Exception:
+                task_name = ""
+            if not task_name:
+                for attr in ("task_id", "task_name", "task", "name"):
+                    raw = getattr(context, attr, None)
+                    if isinstance(raw, str) and raw.strip():
+                        task_name = raw.strip().split("/")[-1].rsplit("__", 1)[0]
+                        break
+            if not task_name:
+                return None
+            try:
+                chosen = self._cached_task_toml(task_name)
+            except Exception:
+                return None
+        if chosen is None:
             return None
         try:
-            chosen = self._cached_task_toml(task_name)
-            if chosen is None:
-                return None
             text = chosen.read_text(encoding="utf-8")
         except Exception:
             return None
@@ -1170,7 +1326,10 @@ PY
                     except (TypeError, ValueError):
                         cap = None
                     break
-        return cap if (cap and cap > 0) else None
+        if not (cap and cap > 0):
+            return None
+        self._task_timeout_source = source
+        return cap
 
     def _effective_task_timeout_sec(self) -> int:
         """The deadline (sec from task creation) handed to the agent: the per-task Harbor cap
@@ -1196,6 +1355,7 @@ PY
             probed = self._context_task_timeout_sec(context)
             if probed:
                 self.task_timeout_sec = probed
+                self._task_timeout_source = "agent_context"
         if self.task_timeout_sec is None:
             self.task_timeout_sec = self._resolve_task_timeout_from_dataset(context)
         instruction = (
@@ -1259,6 +1419,8 @@ PY
             "adapter_mode": "installed_ouroboros",
             "workspace_dir": self.workspace_dir,
             "runtime_mode": self.runtime_mode,
+            "task_timeout_sec": self.task_timeout_sec,
+            "task_timeout_source": self._task_timeout_source if self.task_timeout_sec else "",
             "summary": self._run_summary,
         }
 
