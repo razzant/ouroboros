@@ -45,6 +45,10 @@ const timeOf = (ts) => formatMsgTime(ts) || { short: '', exact: '' };
 const taskFact = (id) => (id ? fmt('task {id}', { id: String(id) }) : '');
 // Words an author wrote (narration, an executor's message) read as text, without Markdown's marks (chat_activity.js).
 const wordsOf = (view, text) => (view.markdown && text ? plainActivityText(text) : text);
+// A task card's words: its latest event's name, else its words; a failure's: its own words, else its name (a failed
+// ending's name is its chip). Each card keeps the event that said them, so a language change says them again.
+const cardWords = (view) => wordsOf(view, view.headline || view.body) || 'Task activity';
+const failureWords = (view, settles) => wordsOf(view, view.body) || (settles ? '' : view.headline);
 
 // What a compact row's view leaves out (`_raw.omitted_fields`, at most 64 names of `omitted_field_count`); its record has it.
 function omittedNote(evt) {
@@ -365,11 +369,11 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
         // A task's words are its latest event's (a settled task's are its outcome). While it holds a failure they are its
         // newest failure's own words under every filter (its error, or its name where it has none; a failed ending's
         // name is its chip), kept even after the failure's row leaves the timeline.
-        if (settles || (!record.terminal && !behind)) record.words = wordsOf(view, view.headline || view.body) || 'Task activity';
+        if (settles || (!record.terminal && !behind)) { record.said = evt; record.words = cardWords(view); }
         if (settles) { record.terminal = true; record.failed = view.phase === 'error'; }
         const failed = FAILED_PHASES.has(view.phase);
         if (failed && !settles) record.failures = (record.failures || 0) + 1;
-        if (failed && at >= (record.failure?.at || 0)) record.failure = { at, words: wordsOf(view, view.body) || (settles ? '' : view.headline) };
+        if (failed && at >= (record.failure?.at || 0)) record.failure = { at, evt, words: failureWords(view, settles) };
         const execution = executorChip(evt), review = formatReviewProjection(evt.review_projection);
         record.execution = (behind ? record.execution || execution : execution || record.execution);
         record.review = (behind ? record.review || review : review || record.review);
@@ -841,6 +845,21 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
     // listens to both events the same way): the panel catches up and the reader's
     // place is set again, the newest entry or the one being read.
     window.addEventListener('ouro:page-shown', show);
+    // Logs is outside the page's translation (i18n.js SKIP_ROOTS): its words are chosen as an event is summarized. A
+    // language chosen, or a translation that arrives, after rows were drawn has every row say its event again, in place.
+    window.addEventListener('ouro:language-changed', () => {
+        for (const entry of entries.values()) {
+            if (entry.kind !== 'group') entry.view = summarizeLogEvent(entry.evt);
+            else {
+                for (const item of entry.recent) { item.view = summarizeLogEvent(item.evt); item.rev += 1; }
+                if (entry.said) entry.words = cardWords(summarizeLogEvent(entry.said));
+                const { failure } = entry;
+                if (failure?.evt) failure.words = failureWords(summarizeLogEvent(failure.evt), failure.evt.type === 'task_done');
+            }
+            stale.add(entry);
+        }
+        paint();
+    });
     window.addEventListener('pagehide', (event) => {
         if (!event?.persisted) { disposeLocalReport(); unwatchTaskNames?.(); }
     });

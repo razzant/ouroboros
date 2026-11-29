@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { applyPayload, CODE_PREFIX } from '../modules/i18n.js';
 import { initActivity } from '../modules/activity.js';
 import { initLogs } from '../modules/logs.js';
 import { summarizeLogEvent } from '../modules/log_events.js';
@@ -850,6 +851,42 @@ test('Logs keeps the other task\'s id off a closed card: a message sent, a messa
         const row = node.querySelector('.log-task-timeline').children[0];
         assert.ok(row.querySelector('.log-facts').textContent.includes(fact), fact);
     }
+});
+
+test('Logs says its rows again in a language chosen, or a translation that arrives, after they were drawn', async (t) => {
+    const { mount, routes, ws, window } = setup(t);
+    for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));
+    // The dictionary alone, as the shell's own language event follows it (the stub DOM has no overlay walker).
+    const load = (payload) => {
+        const doc = globalThis.document;
+        if (!doc) return applyPayload(payload);
+        const { body } = doc;
+        doc.body = null;
+        try { return applyPayload(payload); } finally { doc.body = body; }
+    };
+    t.after(() => load({ language: '', english: true, entries: {} }));
+    initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' } });
+    await settle();
+    ws.emit('log', { data: { type: 'cancel_intent', event: 'claimed', task_id: 'c1', ts: '2026-11-26T13:00:00Z' } });
+    ws.emit('log', { data: { type: 'send_message', is_progress: true, task_id: 'run-1', ts: '2026-11-26T13:00:01Z', delegated_activity: {
+        run_id: 'r1', after_seq: 0, through_seq: 2, source: { kind: 'run_events', read_through: 2 }, parts: [],
+        technical: { count: 2, labels: [['Read', 2]], seqs: [[1, 2]] }, gaps: [] } } });
+    await settle();
+    const rows = mount.querySelector('#log-entries').children;
+    const stop = rows.find((node) => !node.dataset.taskGroup), card = rows.find((node) => node.dataset.taskGroup === 'run-1');
+    stop.open = true;
+    mount.querySelector('#log-entries').dispatchEvent({ type: 'toggle', target: stop });
+    const said = () => [stop.querySelector('.log-name').textContent, stop.querySelector('.log-facts').textContent.split(' · ').at(-1),
+        card.querySelector('.log-words').textContent];
+    assert.deepEqual(said(), ['Stop picked up', 'task c1', '2 technical events']);
+    load({ language: 'de', english: false, revision: 7, entries: { [`${CODE_PREFIX}logs.stop.claimed`]: { text: 'Stopp übernommen' },
+        '{count} technical events': { text: '{count} technische Ereignisse' }, 'task {id}': { text: 'Aufgabe {id}' } } });
+    window.dispatchEvent({ type: 'ouro:language-changed' });
+    assert.deepEqual(said(), ['Stopp übernommen', 'Aufgabe c1', '2 technische Ereignisse'], 'the rows drawn before say it again');
+    assert.deepEqual([stop.open, rows.find((node) => !node.dataset.taskGroup)], [true, stop], 'in place, still open');
+    load({ language: '', english: true, entries: {} });
+    window.dispatchEvent({ type: 'ouro:language-changed' });
+    assert.deepEqual(said(), ['Stop picked up', 'task c1', '2 technical events'], 'and back');
 });
 
 test('Logs catches unavailable and malformed sources while retaining later live events', async (t) => {
