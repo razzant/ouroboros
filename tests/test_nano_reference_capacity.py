@@ -574,7 +574,7 @@ def _profiles(overflow):
         text = reference.abracadabra(f"Nano {part}", lines)
         return len(indented(text) if part == "mark" else text) // 3
 
-    def profile(label, counters, _text, _instruction, *, sizes, present=True, grow=False, again=False):
+    def profile(label, counters, _text, _instruction, *, sizes, present=True, grow=False, again=False, dump=None):
         memory = 9_000 + (grown("identity", sizes["identity"]) + grown("mark", sizes["mark"]) if sizes else 0)
         row = {"F": 30_000, "memory": memory, "memory_outline": memory, "work": 15_058, "W": 30_000 + memory + 15_058,
                "index_form": "outline", "memory_parts_missing": [], "governance": 18_100}
