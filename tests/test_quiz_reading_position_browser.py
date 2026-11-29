@@ -1057,18 +1057,20 @@ _ROUTING_SAMPLE = """row => {
         slot: !!row.querySelector('.chat-settle-slot'), scroll: feed.scrollTop,
         receipt: row.querySelector('.msg-routing-annotation')?.getBoundingClientRect().bottom ?? null};
 }"""
-# Sends `frame` on the page's socket and samples the row as soon as a held box stands in it: in the settlement's own task.
-_ROUTED = """([frame, id]) => new Promise(done => {
+# Sends `frame` on the page's socket and samples the row in the settlement's own task, as soon as a held box or the
+# receipt stands in it (a receipt without a box samples `slot: false`), into `window.__routed` for a bounded wait.
+_ROUTED = """([frame, id]) => {
     const row = document.querySelector(`[data-client-message-id="${id}"]`);
+    window.__routed = null;
     const seen = new MutationObserver(() => {
-        if (!row.querySelector('.chat-settle-slot')) return;
+        if (!row.querySelector('.chat-settle-slot, .msg-routing-annotation')) return;
         seen.disconnect();
-        done((""" + _ROUTING_SAMPLE + """)(row));
+        window.__routed = (""" + _ROUTING_SAMPLE + """)(row);
     });
     seen.observe(row, {childList: true, subtree: true});
     const socket = [...window.__testSockets].reverse().find(s => s.readyState === WebSocket.OPEN);
     socket.dispatchEvent(new MessageEvent('message', {data: JSON.stringify(frame)}));
-})"""
+}"""
 
 
 @pytest.mark.parametrize('browser_engine', ['webkit', 'chromium'])
@@ -1093,8 +1095,10 @@ def test_routing_receipt_keeps_its_message_time_while_the_visible_picker_settles
     _place(picker, 'end')
     samples = {'before': row.evaluate(_ROUTING_SAMPLE)}
     _screenshot(page, tmp_path, f'routing-time-{browser_engine}-before')
-    samples['confirmed'] = page.evaluate(_ROUTED, [{**frame, 'status': 'delivered', 'action': 'steer_task', 'target': 't1',
-                                                    'target_label': 'Fix the pane'}, 'routing-time'])
+    page.evaluate(_ROUTED, [{**frame, 'status': 'delivered', 'action': 'steer_task', 'target': 't1',
+                             'target_label': 'Fix the pane'}, 'routing-time'])
+    page.wait_for_function('() => window.__routed')
+    samples['confirmed'] = page.evaluate('() => window.__routed')
     expect(row.locator('.msg-routing-annotation')).to_contain_text('Fix the pane')
     # At rest the picker's box closes to the receipt: the newest row keeps the feed's end and its time line, so its own
     # line comes down by the box's empty rest and no empty chin stays above the time.
