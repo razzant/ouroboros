@@ -969,8 +969,8 @@ def test_a_removed_checkout_keeps_its_own_identity_and_a_link_across_checkouts_d
     def read(root=outer):
         return review_dispute_history(drive_root=tmp_path, repo_root=None, task_id=task, discover=True, series_root=root)
 
-    nested, first, second = record(inner), record(copies[0]), record(copies[1])
-    assert nested not in read()["series_heads"]
+    nested, copied = record(inner), [record(root) for root in copies]
+    assert nested not in read()["series_heads"] and copied[0] in read(copies[0])["series_heads"]
     shutil.rmtree(inner)
     for root in copies:
         shutil.rmtree(root)
