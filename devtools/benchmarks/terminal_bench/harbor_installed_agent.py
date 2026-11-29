@@ -75,14 +75,16 @@ def _default_host_settings_path() -> Path:
 
 def _json_load(path: Path) -> dict[str, Any]:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        value = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return {}
-
-
-def _json_object(path: Path) -> dict[str, Any]:
-    value = _json_load(path)
     return value if isinstance(value, dict) else {}
+
+
+def _newest_task_toml(package_dir: Path) -> Path | None:
+    """``task.toml`` of the newest cached version under ``<cache>/<org>/<name>`` (no stale digest)."""
+    matches = sorted(package_dir.glob("*/task.toml"))
+    return max(matches, key=lambda path: path.stat().st_mtime) if matches else None
 
 
 # One component of a Harbor package name (``harbor.constants.ORG_NAME_PATTERN``) and a package digest.
@@ -371,8 +373,6 @@ class OuroborosTerminalBenchAgent(BaseInstalledAgent):
                 "bridge when available, or set OUROBOROS_BENCH_ALLOW_CONTAINER_SECRETS=1 only for "
                 "trusted local smoke runs where the task container and logs are under operator control."
             )
-        if not blocked and not any(key in env for key in _SECRET_ENV_KEYS):
-            return
 
     def _container_env(self) -> dict[str, str]:
         settings = self._host_settings()
@@ -1210,7 +1210,7 @@ PY
             trial_dir = Path(self.logs_dir).resolve().parent
         except Exception:
             return False, None
-        task = _json_object(trial_dir / "config.json").get("task")
+        task = _json_load(trial_dir / "config.json").get("task")
         if not isinstance(task, dict):
             return False, None
         name = str(task.get("name") or "").strip()
@@ -1220,7 +1220,7 @@ PY
                 return True, None
             ref = str(task.get("ref") or "").strip()
             if not ref.startswith("sha256:"):
-                lock = _json_object(trial_dir / "lock.json").get("task")
+                lock = _json_load(trial_dir / "lock.json").get("task")
                 if isinstance(lock, dict) and str(lock.get("name") or "") == name:
                     ref = str(lock.get("digest") or "").strip()
             base = Path(str(task["download_dir"])).expanduser() if task.get("download_dir") else self._PACKAGE_CACHE_DIR
@@ -1228,8 +1228,7 @@ PY
                 digest = ref.removeprefix("sha256:")
                 path = base / org / short / digest / "task.toml"
                 return True, (path if _DIGEST_HEX.fullmatch(digest) and path.is_file() else None)
-            matches = sorted((base / org / short).glob("*/task.toml"))
-            return True, (max(matches, key=lambda path: path.stat().st_mtime) if matches else None)
+            return True, _newest_task_toml(base / org / short)
         if task.get("path") and not task.get("git_url"):
             path = Path(str(task["path"])).expanduser() / "task.toml"
             return True, (path if path.is_file() else None)
@@ -1259,17 +1258,12 @@ PY
         base = self._PACKAGE_CACHE_DIR
         org = self.dataset.split("/", 1)[0] if "/" in self.dataset else ""
         if org:
-            matches = sorted((base / org / task_name).glob("*/task.toml"))
-        else:
-            owners = sorted({
-                path.parent.parent.parent.name
-                for path in base.glob(f"*/{task_name}/*/task.toml")
-            })
-            if len(owners) != 1:
-                return None
-            matches = sorted((base / owners[0] / task_name).glob("*/task.toml"))
-        # Newest matching package version (avoid a stale cached digest).
-        return max(matches, key=lambda path: path.stat().st_mtime) if matches else None
+            return _newest_task_toml(base / org / task_name)
+        owners = sorted({
+            path.parent.parent.parent.name
+            for path in base.glob(f"*/{task_name}/*/task.toml")
+        })
+        return _newest_task_toml(base / owners[0] / task_name) if len(owners) == 1 else None
 
     def _resolve_task_timeout_from_dataset(self, context: Any) -> int | None:
         """Read the per-task agent wall-clock cap ``[agent].timeout_sec`` from the task's task.toml.
@@ -1310,7 +1304,6 @@ PY
         except Exception:
             return None
         # Parse [agent].timeout_sec without a toml dependency (the field is a simple float/int).
-        import re as _re
         section = None
         cap = None
         for line in text.splitlines():
@@ -1319,7 +1312,7 @@ PY
                 section = s[1:-1].strip()
                 continue
             if section == "agent":
-                m = _re.match(r"timeout_sec\s*=\s*([0-9]+(?:\.[0-9]+)?)", s)
+                m = re.match(r"timeout_sec\s*=\s*([0-9]+(?:\.[0-9]+)?)", s)
                 if m:
                     try:
                         cap = int(float(m.group(1)))
