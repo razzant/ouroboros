@@ -27,7 +27,13 @@ class ResponseLimit:
         catalog states its top provider (``record_catalog_limits``), which OpenRouter's default routing honours; it
         proves no send whose routing may choose other upstreams (``routing_admits_any_endpoint``): the ``routing``
         object the candidate carries, else ``target``'s settings."""
-        if not (self.max_output_tokens > 0 and not self.stale and self.status in {"confirmed", "asserted"}):
+        from types import SimpleNamespace
+
+        from ouroboros.capability_evidence import is_known
+
+        # The one predicate of current, sourced evidence (``is_known``), the output maximum as its magnitude.
+        if not is_known(SimpleNamespace(status=self.status, window_tokens=self.max_output_tokens, stale=self.stale),
+                        require_fresh=True):
             return False
         if not target or self.status != "confirmed" or target.get("provider") != "openrouter":
             return True
