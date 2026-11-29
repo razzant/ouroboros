@@ -131,6 +131,17 @@ class PreparedConnection:
             await self.close()
             raise
 
+    def stale(self):
+        """What adoption would refuse without measuring, read while the serving connection still owns its socket: the
+        fitted prefix or tools changed, or a tool batch completed, since this candidate captured its source."""
+        if not hasattr(self, 'source'):
+            return False
+        if self.reader is not None and self.reader.task.done():
+            return True  # its transport closed, or its engine refused it, while it waited for the handoff
+        messages = self.host.messages
+        return (messages[:len(self.source)] != self.source or self.host.schemas != self.source_schemas
+                or any(row.get('tool_calls') or row.get('role') == 'tool' for row in messages[len(self.source):]))
+
     async def close(self):
         if not self.task.done():
             self.task.cancel()

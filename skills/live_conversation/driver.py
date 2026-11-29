@@ -204,6 +204,8 @@ class _Call:
                 except RealtimeSetupError as exc:
                     if exc.code != 'prepared_stale':
                         raise
+                except asyncio.TimeoutError:
+                    pass  # the candidate's own handshake timed out: the sequential fit opens as for a lost route
                 except (OSError, ConnectionClosed) as exc:
                     from ouroboros.realtime_session import transport_loss
                     if not transport_loss(exc):
@@ -501,15 +503,16 @@ class _Call:
         except RealtimeSetupError as exc:
             if exc.code != 'context_capacity':
                 self.preparing = None
-                if exc.code == 'prepared_stale':
-                    return  # the existing sequential fallback can now take the quiet boundary
+                if exc.code in ('prepared_stale', 'provider_closed', 'provider_error'):  # its transport, or its engine refused it
+                    return self.settle_candidate()
                 raise  # credentials, quota and policy keep their terminal contract
             revision, rejected = getattr(exc, 'source_revision', None), getattr(exc, 'proposed_schemas', None)
         except BaseException as exc:
             from ouroboros.realtime_session import transport_loss
             self.preparing = None
-            if isinstance(exc, (OSError, ConnectionClosed)) and transport_loss(exc):
-                return
+            # A candidate's own open failing (lost route, a handshake timing out) is its transport, not the serving one's.
+            if isinstance(exc, (OSError, ConnectionClosed)) and transport_loss(exc) or isinstance(exc, asyncio.TimeoutError):
+                return self.settle_candidate()
             raise
         # The failed preparation stays visible until the rollback is recorded: "no preparation" must not read as a
         # ready successor and retire the serving socket meanwhile.
@@ -561,6 +564,52 @@ class _Call:
         await self.host.record_fact(text)
         self.pending_context_rows.append({"role": "user", "content": "[Host fact; not owner words]\n" + text,
                                           "_canonical": True})
+        self.delivery_due.set()
+
+    async def settle_stale_successor(self):
+        """At the quiet commitment point, while this connection still owns its socket (it closes the moment consume
+        returns): a ready candidate that adoption would refuse is closed instead of retiring a live incumbent, and a
+        fresh candidate is asked for the current history; until one is ready, or if none may be asked, the incumbent
+        serves what is owed. True when the candidate was stale."""
+        task = self.preparing
+        lease = task.result() if task is not None and task.done() and not task.cancelled() and task.exception() is None else None
+        if lease is None or not getattr(lease, 'stale', lambda: False)():
+            return False
+        failed = getattr(lease, 'reader', None) is not None and lease.reader.task.done()
+        await self.close_preparation()
+        if failed:  # its own transport or engine refused it while waiting: settled like a failed open
+            self.settle_candidate()
+            return True
+        self.renewing = False
+        if self.request_renewal() is False:
+            self.host.state.pop('refit', None)
+            self.tool_refit.clear()
+            self.delivery_due.set()
+        return True
+
+    def settle_candidate(self):
+        """A candidate that failed to open, or that its engine refused before any generation, while this connection
+        serves: the incumbent serves what is owed (natively: it issued it); another candidate is asked only when the
+        structure changes (the latch), so a dead network opens nothing more. A loss of the incumbent itself keeps the
+        compulsory replacement path, and so does an incumbent that cannot serve: an unanswered language update holds
+        every write behind it. The mind hears once if a promised catalogue or language list waits for it."""
+        if self.provider_closed or getattr(self.session, "language_update_unanswered", False):
+            return
+        self.failed_preparation_revision = getattr(self.host, '_history_version', 0)
+        self.failed_preparation_snapshot = self.preparing_snapshot
+        self.renewing = self.resume = False
+        self.renewal_deadline = None
+        self.host.state.pop('refit', None)
+        self.tool_refit.clear()
+        waiting = [what for what, pending in (
+            ("the tool catalog I asked for", self.session is not None and list(self.host.schemas) != list(self.serving_catalog())),
+            ("the recorded recognition languages", self.host.state.get("recognition", ()) != self.host.state.get("languages", ())))
+            if pending]
+        if waiting:
+            self.pending_context_rows.append({"role": "user", "content": "[Host fact; not owner words] "
+                f"The fresh connection that would carry {' and '.join(waiting)} could not open; this connection keeps its "
+                "earlier setting, and the next fresh connection carries them."})
+        self.release_first = bool(self.deferred_tool_outputs or self.pending_context_rows or self.pending_offers)
         self.delivery_due.set()
 
     def snapshot(self):
@@ -1199,7 +1248,7 @@ class _Call:
                     self.renewing = False
                     return
             else:
-                if self.tool_refit.is_set() and self.refit_ready():
+                if self.tool_refit.is_set() and self.refit_ready() and not await self.settle_stale_successor():
                     # A withheld result's fit is taken here, between whole peer events: a planned switch never
                     # cancels a microphone write and then guesses what it did. Consume rechecks after joining
                     # its rows, so the page hears of no reconnection yet.
@@ -1221,6 +1270,8 @@ class _Call:
                                 self.offer_tool_answer()  # always, even if the old socket spoke
                             self.request_renewal()
                             continue  # adopt the fresh result-bearing fit before offering its pointer
+                        if await self.settle_stale_successor():
+                            continue
                         self.hub.send_state(cp.STATE_RECONNECTING, "provider_renewal")
                         return
                     if self.renewal_deadline is not None and time.monotonic() >= self.renewal_deadline:

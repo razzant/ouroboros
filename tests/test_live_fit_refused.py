@@ -372,7 +372,9 @@ def test_only_a_replacement_opening_takes_that_reason(subtests):
 
 @pytest.mark.parametrize('failure', ['none', 'no-route', 'handshake-timeout'])
 def test_stale_prepared_successor_then_replacement_open(host_world, monkeypatch, failure):
-    """A prepared fit can stale when a tool finishes: its replacement uses the same opening-error boundary."""
+    """A prepared fit can stale when a tool finishes. While the incumbent serves, a failed fresh candidate ends nothing:
+    the incumbent writes the result. Only the incumbent's own loss makes the replacement compulsory, and that replacement
+    keeps the same opening-error boundary and words."""
     from tests._live_stack import stack
     from tests.test_live_tool_continuity import Held, POINTER
     from tests.test_live_tool_continuity_stack import fitted, native_output
@@ -405,11 +407,21 @@ def test_stale_prepared_successor_then_replacement_open(host_world, monkeypatch,
                 await live.wait(lambda: any(POINTER in json.dumps(row) for row in live.wire.sent), 60)
                 await live.quiet()
                 assert live.wire is not prepared
+                assert opens == [failure]
+                assert not any(native_output(wire, 'finishes-after-fit') for wire in live.provider.connections)
             else:
+                # The incumbent is alive: the stale candidate is settled and ONE fresh candidate is asked for the current
+                # history; its open fails, it is settled too, and the incumbent takes the result natively (it issued it).
+                await live.wait(lambda: native_output(first, 'finishes-after-fit'), 60)
+                await live.quiet()
+                assert opens == [failure]  # 1: the fresh candidate after the stale one; no retry until something changes
+                assert not live.running.done() and live.call.connected.is_set() and live.call.session is not None
+                assert sum(native_output(wire, 'finishes-after-fit') for wire in live.provider.connections) == 1
+                # Only when the incumbent itself is lost does the compulsory replacement run, fail and end the call.
+                await first.websocket.close(**RESTART)
                 await asyncio.wait_for(asyncio.shield(live.running), 60)
-            assert opens == [failure]
+                assert opens == [failure, failure]  # 2: the compulsory replacement after the incumbent's loss
             assert any(row.get('tool_call_id') == 'finishes-after-fit' for row in live.host.messages)
-            assert not any(native_output(wire, 'finishes-after-fit') for wire in live.provider.connections)
             assert slow.effects == ['list_available_tools']
         assert live.result[1]['reason_code'] == ('finished' if failure == 'none' else 'reconnect_failed')
         if failure == 'none':  # the owner ended a call that opened: its transcript is in the room

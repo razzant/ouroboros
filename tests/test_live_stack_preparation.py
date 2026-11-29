@@ -182,7 +182,9 @@ def test_owner_says_stays_on_the_serving_socket_when_a_successor_is_accepted(tmp
 
 
 @pytest.mark.parametrize('engine,thinking', chosen_rows(ROUTES, 0, 1, 3))
-def test_failed_preparation_falls_back_to_one_sequential_fit(host_world, monkeypatch, engine, thinking):
+def test_a_failed_preparation_leaves_the_incumbent_serving_and_opens_nothing_more(host_world, monkeypatch, engine, thinking):
+    """The candidate's own setup is closed by its engine while the incumbent serves: the candidate is settled, the
+    incumbent answers on, and nothing else opens until something changes (no sequential fallback on a live socket)."""
     async def scenario():
         original = NativeWire.send
         async def fail_second(wire, raw):
@@ -192,12 +194,19 @@ def test_failed_preparation_falls_back_to_one_sequential_fit(host_world, monkeyp
             return await original(wire, raw)
         monkeypatch.setattr(NativeWire, 'send', fail_second)
         async with stack(host_world, monkeypatch, engine, thinking=thinking) as run:
+            first = run.wire
             await request(run)
-            await run.wait(lambda: len(run.provider.connections) == 3 and run.host.connection_number == 3)
+            await run.wait(lambda: len(run.provider.connections) == 2 and run.call.preparing is None
+                           and not run.call.renewing)
             await run.quiet()
             run.provider.script.append(('say', 'Conversation after failed preparation.'))
-            await run.owner_says('Owner still here after setup restart.')
+            before = len(first.audio)  # the incumbent's wire (run.wire names the failed candidate's)
+            first.input_start('owner-after-failed-preparation')
+            await run.wait(lambda: len(first.audio) >= before + 960)
+            first.input_end('owner-after-failed-preparation', 'Owner still here after setup restart.')
+            await run.wait(lambda: 'Conversation after failed preparation.' in first.spoken)
             await run.quiet()
+            assert len(run.provider.connections) == 2 and run.host.connection_number == 1 and run.call.session is not None
             assert sum(s == 'Synthetic greeting heard.' for w in run.provider.connections for s in w.spoken) == 1
         assert run.result[1]['execution_status'] == 'ok', run.result
         assert all(w.closed for w in run.provider.connections)
@@ -283,7 +292,7 @@ def test_catchup_does_not_offer_its_own_speech_but_pending_mail_is_answered(host
 
 
 @pytest.mark.parametrize('engine,thinking', chosen_rows(ROUTES, 0, 1, 3))
-def test_prepared_socket_lost_before_catchup_falls_back_without_losing_words(host_world, monkeypatch, engine, thinking):
+def test_prepared_socket_lost_before_catchup_leaves_the_incumbent_with_the_words(host_world, monkeypatch, engine, thinking):
     async def scenario():
         async with stack(host_world, monkeypatch, engine, thinking=thinking) as run:
             old = run.wire
@@ -294,9 +303,9 @@ def test_prepared_socket_lost_before_catchup_falls_back_without_losing_words(hos
             await run.wire.websocket.close(code=1012, reason='synthetic prepared transport loss')
             run.provider.script.append(('say', 'Answer before the prepared socket failed.'))
             old.input_end('held-owner', 'Exact words arriving after the prepared fit.')
-            await run.wait(lambda: run.host.connection_number == 3)
+            await run.wait(lambda: 'Answer before the prepared socket failed.' in old.spoken)
             await run.quiet()
-            assert any('Exact words arriving after the prepared fit.' in str(v) for v in run.wire.sent)
+            assert run.host.connection_number == 1 and len(run.provider.connections) == 2, 'the live incumbent kept serving'
             assert sum('Exact words arriving after the prepared fit.' in str(r) for r in run.transcript()) == 1
         assert run.result[1]['execution_status'] == 'ok', run.result
     asyncio.run(scenario())

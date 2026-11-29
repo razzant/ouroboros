@@ -264,6 +264,38 @@ def test_a_result_the_projector_left_whole_asks_no_refit_and_a_refused_catalogue
     asyncio.run(host.session(consume, LiveOptions()))
 
 
+def test_a_successor_gone_stale_while_preparing_leaves_the_serving_connection_to_carry_on(host_world, monkeypatch):
+    """Astra's stale handoff (consilium edge3, own/stale-handoff-then-refused.json): a tool effect completes while a
+    successor prepares and the owner types a turn no fresh fit can hold. A live incumbent must not be retired for a
+    stale successor: the effect ran once, its result and the owner's words each reach the incumbent's wire once, the
+    call stays up, and a later fit can still adopt."""
+    from tests.test_live_tool_continuity import Held
+    slow = Held(monkeypatch)
+    async def scenario():
+        async with stack(host_world, monkeypatch, 'gemini') as live:
+            first = live.wire
+            first.tool('effect-on-issuing-socket', 'list_available_tools', {})
+            tail = 'EDGE-STALE-TAIL-END'
+            try:
+                await slow.started()
+                live.host.state['refit'] = True
+                await live.wait(lambda: live.call.preparing is not None and live.call.preparing.done(), 45)
+                assert len(live.provider.connections) == 2 and live.call.connected.is_set()
+                text = 'A deliberately large synthetic owner turn, delivered during preparation. ' * 11500 + tail
+                live.mail.put({'text': text, 'msg_id': 'edge-late-owner'})
+                await live.wait(lambda: any(tail in str(row.get('content', '')) for row in live.call.pending_context_rows), 45)
+            finally:
+                slow.release.set()
+            on_first = lambda: (sum(tail in json.dumps(frame) for frame in first.sent),
+                                'effect-on-issuing-socket' in first.outputs)
+            await live.wait(lambda: on_first() == (1, True), 90)
+            await live.quiet()
+            assert not live.running.done() and slow.effects == ['list_available_tools']
+            assert sum(tail in json.dumps(frame) for wire in live.provider.connections for frame in wire.sent) == 1
+        assert live.result[1]['execution_status'] == 'ok', live.result
+    asyncio.run(scenario())
+
+
 def test_a_speculative_refusal_arriving_after_a_transport_loss_keeps_the_recovery(host_world):
     """Astra's order: the loss already owns the transition (a resume), so the late refusal settles only its candidate."""
     from ouroboros.contracts.realtime import RealtimeSetupError
@@ -320,3 +352,24 @@ def test_a_failed_openai_answer_ends_with_the_engines_safe_code(host_world, monk
         assert 'OpenAI failed its answer (synthetic_rejected)' in words and 'provider ended' not in words, words
         assert 'sk-123' not in json.dumps(run.result)
     asyncio.run(scenario())
+
+
+def test_a_failed_candidate_is_settled_unless_the_incumbent_cannot_serve(host_world):
+    """A candidate that fails to open leaves a serving incumbent in charge (no switch, latched); an incumbent wedged
+    behind an unanswered language update, or one already lost, cannot serve, so its switch stays compulsory."""
+    from types import SimpleNamespace
+    from skills.live_conversation.driver import _Call
+    async def exercise():
+        for wedged, lost in ((False, False), (True, False), (False, True)):
+            call = _Call(host_world.host)
+            call.session = SimpleNamespace(language_update_unanswered=wedged, selected=None)
+            call.provider_closed = lost
+            call.delivered_catalog = tuple(host_world.host.schemas)
+            async def no_route():
+                raise OSError(65, 'No route to host')
+            call.renewing, call.preparing = True, asyncio.create_task(no_route())
+            await asyncio.gather(call.preparing, return_exceptions=True)
+            await call.check_preparation()
+            assert call.preparing is None and call.renewing is (wedged or lost), (wedged, lost)
+            assert (call.failed_preparation_revision is not None) is not (wedged or lost), 'only a settled one latches'
+    asyncio.run(exercise())
