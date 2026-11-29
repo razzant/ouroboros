@@ -850,8 +850,28 @@ test('sources that failed are named where Read again stands: the source list poi
     assert.match(optionsOf(unread), /Model sources not read yet: press Read again below/);
     // An editor that draws no Read again of its own (Agents) keeps its pointer to the Models page.
     assert.equal(modelSourceGroups({ catalogKnown: false })[0].options[0].label, 'Model sources not read yet: press Read again in Models');
-    assert.equal(modelSourceGroups({ catalogKnown: false, sourcesFailed: true })[0].options[0].label,
-        'Model sources not read yet: press Read again in Models');
+    assert.equal(modelSourceGroups({ sourcesState: 'failed' })[0].options[0].label, 'Model sources could not be read: press Read again in Models');
+});
+
+test('a source list read in part or last known says so, and points to the Read again that reads its list again', async (t) => {
+    const optionsOf = (page) => page.host.querySelector('[data-model-role-source]').innerHTML;
+    // On a core that lists all models together the key's list and the sources are views of one general read that came short.
+    for (const [state, words] of [['partial', 'Some model sources could not be read'], ['stale', 'Model sources are last known']]) {
+        const list = { ...ONE_LIST, model_sources: [], read_state: state, errors: [{ error: 'one source was unavailable' }] };
+        const asked = [];
+        const setup = await readsPage(t, OPENAI_ROLE, { only: false, slots: ['main'], answer: () => CODEX_TIERS, supportsScopes: () => false,
+            legacyCatalog: () => list, readHostCatalog: async (what) => { asked.push(what); } });
+        assert.equal(setup.retry().hidden, false);
+        assert.match(optionsOf(setup), new RegExp(`${words}: press Read again below`), state);
+        assert.doesNotMatch(optionsOf(setup), /in Models|not read yet/, state);
+        await setup.press();
+        assert.deepEqual(asked, [{ sources: false, catalog: true }], 'the press reads the list the source list shows');
+    }
+    // Where this row's Read again does not read the sources (a core that reads them apart, read in part), the words stay
+    // true and the pointer stays the Models page's.
+    const partial = { ...CODEX_TIERS, model_sources: [], read_state: 'partial', errors: [{ error: 'one source was unavailable' }] };
+    const scoped = await readsPage(t, OPENAI_ROLE, { answer: (url) => (url === SOURCES_READ ? partial : ONE_LIST) });
+    assert.match(optionsOf(scoped), /Some model sources could not be read: press Read again in Models/);
 });
 
 test('on a core that lists all models together, the general list read again leaves an account\'s answered list alone', async (t) => {

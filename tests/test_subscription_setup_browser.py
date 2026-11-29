@@ -940,6 +940,31 @@ def test_models_step_read_again_on_a_core_that_lists_all_models_together_asks_th
     assert main.locator('[data-model-role-model]').input_value() == 'owner-typed-model'
 
 
+@pytest.mark.parametrize('state, words', [('partial', 'Some model sources could not be read'), ('stale', 'Model sources are last known')])
+def test_models_step_source_list_says_how_far_the_list_was_read_and_points_to_its_read_again(subscription_ui, state, words):
+    """On a core that lists all models together, a draft list read in part or only last known leaves the sources in that
+    state: the role's source list says so and points to the Read again under the row, which reads that list again."""
+    ui, page = subscription_ui, subscription_ui['page']
+    ui['bootstrap']['contract']['scopedModelCatalogs'] = False
+    page.goto(ui['url'] + '/onboarding')
+    page.locator('[data-collapse="api-access"] > summary').click()
+    page.locator('#openai-key').fill('fixture-api-credential')
+    ui['backend']['catalog_response'] = {'items': [{'id': 'fixture', 'value': 'openai::fixture', 'provider_id': 'openai'}],
+                                         'model_sources': [], 'read_state': state, 'errors': [{'error': 'One source was unavailable.'}]}
+    page.locator('#next-btn').click()
+    main = page.locator('[data-model-role="main"]')
+    main.locator('[data-model-role-source]').select_option(label='OpenAI', force=True)
+    retry = main.locator('[data-model-role-retry]')
+    retry.wait_for(state='visible')
+    said = main.locator('[data-model-role-source] option:disabled').all_text_contents()
+    assert f'{words}: press Read again below' in said, said
+    assert not any('in Models' in text or 'not read yet' in text for text in said), said
+    ui['backend'].pop('catalog_response')
+    with page.expect_request(lambda request: urlparse(request.url).path == '/api/onboarding/model-catalog'):
+        retry.click()
+    retry.wait_for(state='hidden')
+
+
 @pytest.mark.parametrize('answered', [True, False], ids=['answered-account', 'failed-account'])
 def test_models_step_read_again_reads_a_siblings_account_list_only_when_it_came_short(subscription_ui, answered):
     """The draft's list comes back through Main's Read again on a core that lists all models together: Light's own account

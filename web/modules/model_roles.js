@@ -59,18 +59,18 @@ export function sourceFromChoice(choice) {
  * The Models source select. One vocabulary with Agents: the same groups, the
  * same order, the same configured-only API list; only the "Uses Main" entry and
  * the absent agent-session group are specific to a model role.
- * @param {{sources?: Array, providers?: Array<{id:string,label?:string}>, connections?: Array,
- *   current?: string, catalogKnown?: boolean, accountsKnown?: boolean, providerProfiles?: object}} args
+ * @param {{sources?: Array, providers?: Array<{id:string,label?:string}>, connections?: Array, current?: string, sourcesState?: string,
+ *   catalogKnown?: boolean, accountsKnown?: boolean, retryHere?: boolean, providerProfiles?: object}} args
  *   `providers` is `configuredApiProviders()` output, `connections` `apiConnections()` output,
- *   `current` a stored row source.
+ *   `current` a stored row source; `sourcesState` the sources' read state (routeChoiceGroups).
  */
 export function modelSourceGroups({ sources = [], sourceDescriptors = sources, providers = [], connections = [], current = '', inheritLabel = 'Uses Main',
-    catalogKnown = false, accountsKnown = false, providerProfiles = {}, hasConfiguredAccounts = false, offerInherit = false, retryHere = false, sourcesFailed = false } = {}) {
+    sourcesState = '', catalogKnown = sourcesState === 'ok', accountsKnown = false, providerProfiles = {}, hasConfiguredAccounts = false, offerInherit = false, retryHere = false } = {}) {
     return [
         ...(current === 'inherit' || offerInherit ? [{ options: [{ value: 'inherit', label: inheritLabel }] }] : []),
         ...routeChoiceGroups({ modelSources: sources, sourceDescriptors, providers, connections, providerProfiles,
             currentChoice: current === 'inherit' ? '' : sourceChoice(current),
-            catalogKnown, accountsKnown, hasConfiguredAccounts, retryHere, sourcesFailed, includeSessions: false }),
+            catalogKnown, accountsKnown, hasConfiguredAccounts, retryHere, sourcesState, includeSessions: false }),
     ];
 }
 
@@ -563,10 +563,23 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
                 if (showContext) void responseLimit(row, node);
                 row.windowIdentity = windowIdentity;
             }
+            const rowCatalog = catalogs.get(catalogKey(row));
+            const read = rowCatalog || catalog;  // the read the line speaks of: the row's own, else the general one
+            const local = row.local || localSlot(row.slot.slot) || usesLocalSuffix(row.slot.slot, responseModel(row));
+            // Read again reads again what the line says failed, by the reader it came from (and the source list points to it when
+            // it reads the sources): on a core that lists all models together the sources and a key's list are views of its one
+            // general read (settings_catalog.js fetchScope), read again with the views it backs; a subscription's list is its own.
+            const failed = !local && !keyNote(row) && catalogReadRetryable(read), legacy = whole || !(supportsScopes?.(settings) ?? true);
+            const general = whole || (legacy && sourcesFailed) || (failed && (!rowCatalog || (legacy && !sourceId(row))));
+            const ownSources = sourcesFailed && !legacy;
+            row.reads = [failed && rowCatalog && !(legacy && general) && (() => refreshRow(row, { force: true })),
+                readHostCatalog ? (ownSources || general) && (() => readHostCatalog({ sources: ownSources, catalog: general }))
+                    : ownSources ? () => catalogs.read('view=sources', { force: true }) : legacy && general && (() => refreshModelCatalog().then(() => refreshCatalogs({ force: 'unanswered' })))].filter(Boolean);
+            node.querySelector('[data-model-role-retry]').hidden = !row.reads.length;
             const source = node.querySelector('[data-model-role-source]');
             const options = optionsOf(selectHtml('', sourceGroupsFor(row, {
-                catalogKnown: (sources?.read_state ?? catalog.sources_read_state) === 'ok', accountsKnown: store.accountsKnown,
-                hasConfiguredAccounts: accountRows(store.snapshot || {}).length > 0, retryHere: whole || sourcesFailed, sourcesFailed,
+                sourcesState: sources?.read_state ?? catalog.sources_read_state, accountsKnown: store.accountsKnown,
+                hasConfiguredAccounts: accountRows(store.snapshot || {}).length > 0, retryHere: ownSources || (legacy && general),
             }), sourceChoice(row.source)));
             if (source.innerHTML !== options) source.innerHTML = options;
             const account = node.querySelector('[data-model-role-account]');
@@ -605,25 +618,12 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
                 if (only && tiers && currentItem(row) && row.tierAsked !== asking) asked = [row, tiers.route, asking];
             }
             const status = node.querySelector('[data-model-role-status]');
-            const rowCatalog = catalogs.get(catalogKey(row));
-            const read = rowCatalog || catalog;  // the read the line speaks of: the row's own, else the general one
             // In full: a subscription row's read, a role's alone on its page, and there why sources failed while its list answered.
             // Compact: an API row's among the others, or one a core that lists all models together has not read (its line says so once).
             // An API row whose own catalog (OpenRouter's) states a price says it.
             const note = catalogReadNote(read, { compact: !sourceId(row) && (!only || whole), retryHere: true });
             const cause = only && !note && summarizeReadErrors(sources?.errors);
             const sourceIssue = whole ? 'This core lists all models together. ' : sourcesFailed ? `Subscription sources could not be read${cause ? `: ${cause}` : ''}. ` : '';
-            const local = row.local || localSlot(row.slot.slot) || usesLocalSuffix(row.slot.slot, responseModel(row));
-            // What the line says could not be read is what its Read again reads again, by the reader it came from. On a core
-            // that lists all models together the sources and a key's list are views of its one general read (settings_catalog.js
-            // fetchScope): that read again, then the views it backs; a subscription's own list is a read of its own.
-            const failed = !local && !keyNote(row) && catalogReadRetryable(read), legacy = whole || !(supportsScopes?.(settings) ?? true);
-            const general = whole || (legacy && sourcesFailed) || (failed && (!rowCatalog || (legacy && !sourceId(row))));
-            const ownSources = sourcesFailed && !legacy;
-            row.reads = [failed && rowCatalog && !(legacy && general) && (() => refreshRow(row, { force: true })),
-                readHostCatalog ? (ownSources || general) && (() => readHostCatalog({ sources: ownSources, catalog: general }))
-                    : ownSources ? () => catalogs.read('view=sources', { force: true }) : legacy && general && (() => refreshModelCatalog().then(() => refreshCatalogs({ force: 'unanswered' })))].filter(Boolean);
-            node.querySelector('[data-model-role-retry]').hidden = !row.reads.length;
             const choosing = !local && Boolean(choiceNote(row)) && keyNote(row) === choiceNote(row);
             status.classList.toggle('ui-status', choosing);
             if (choosing) status.dataset.tone = 'warn'; else delete status.dataset.tone;
