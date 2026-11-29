@@ -389,15 +389,21 @@ def _paid_view(drive: Any, rid: str, inputs: dict, supplied: Any, *, root: Any, 
 
     briefs, owner = [], str(record.get("task_id") or task)
     for row in record.get("rows") or []:
-        if row.get("status") == "skipped" or row_verdict(row) == VERDICT_NOT_DISPATCHED:
-            continue  # the ledger's physical fact (an error-shaped row too): a seat never sent is no paid seat
+        if row.get("status") == "skipped" or row_verdict(row) == VERDICT_NOT_DISPATCHED or (row.get(
+                "owner_pause_preparing") and row.get("operation_state") == "pending_dispatch"):
+            continue  # the ledger's physical fact (an error-shaped row, a Pause before launch): never sent, no paid seat
         prompt = next((s for s in row.get("source_refs") or [] if isinstance(s, dict) and s.get("role") == "prompt"), None)
         try:  # a retained brief is the paid wave's only once its exact bytes open, and a paged one's whole brief too
             if prompt is None or prompt.get("status") != "retained":
                 raise ValueError("the brief this paid seat was given is not retained")
             page = paged_brief_page(read_source(drive, owner, prompt).decode("utf-8", "replace"))
-            if page is not None:  # the landing is a pointer: the seat was given the complete brief it names
-                if (info := handle_info(drive, owner, page["path"])) is None:
+            if page is not None:  # the landing is a pointer: the seat was given the complete brief it names, found
+                # where the task's sources are kept (the canonical root, else its retained drives: Astra RA4D)
+                from ouroboros.source_retention import retained_task_roots
+
+                info = next((found for place in [drive, *retained_task_roots(pathlib.Path(drive), owner)]
+                             if (found := handle_info(place, owner, page["path"])) is not None), None)
+                if info is None:
                     raise FileNotFoundError(f"the complete brief its landing names ({page['path']}) is gone")
                 read_actor_source_bytes(drive, owner, page := {**page, "size": info["size"]})
             briefs.append({"seat_id": row.get("seat_id"), "parts": row.get("parts"), "source": copy.deepcopy(prompt),

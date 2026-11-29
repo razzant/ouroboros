@@ -979,7 +979,7 @@ def _legacy_change_answer(raw: Dict[str, Any], answered: bool, status: str) -> D
 
 
 def _apply_raw(seat: Dict[str, Any], raw: Dict[str, Any]) -> None:
-    from ouroboros.review_records import TYPED_FAILURE_FACT_KEYS
+    from ouroboros.review_records import TYPED_FAILURE_FACT_KEYS, review_failure_facts
     from ouroboros.reviewer_slot_config import review_cost_facts
 
     outcome = raw.get("outcome") or {}
@@ -997,6 +997,8 @@ def _apply_raw(seat: Dict[str, Any], raw: Dict[str, Any]) -> None:
         else:
             seat["answers"][part] = _blank_answer(part, status if not answered else ANSWER_UNANSWERED)
     seat.update({key: raw[key] for key in ("operation_id", "outcome_id", "usage_ref") if raw.get(key)})
+    seat.pop("owner_pause_preparing", None)  # the producer's word that no reviewer was sent (a Pause before launch)
+    seat.update({"owner_pause_preparing": True} if (raw.get("usage") or {}).get("owner_pause_preparing") else {})
     seat.update(status=status,
                 parts_answered=[p for p in seat["parts"] if seat["answers"][p]["status"] == ANSWER_RESPONDED],
                 usd=raw.get("cost_usd"),  # reported money and operation completion are separate facts
@@ -1013,8 +1015,6 @@ def _apply_raw(seat: Dict[str, Any], raw: Dict[str, Any]) -> None:
     seat.update({key: raw[key] for key in TYPED_FAILURE_FACT_KEYS if key in raw})
     if not answered and not seat_open(seat) and not seat.get("reported_cause"):
         # Keep only the producer's words in the row that outlives the side files.
-        from ouroboros.review_records import review_failure_facts
-
         cause = review_failure_facts({**raw, "status": status, "failure_code": "x"})["reported_cause"]
         if cause:
             seat["reported_cause"] = cause
