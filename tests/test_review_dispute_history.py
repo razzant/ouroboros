@@ -1517,7 +1517,7 @@ def test_a_seat_reads_other_checkouts_rounds_whole_when_its_own_window_holds_the
         assert "THE OTHER CHECKOUT'S WHOLE LETTER" in text and "another checkout's round" not in text
     else:
         assert "THE OTHER CHECKOUT'S WHOLE LETTER" not in text and "another checkout's round" in text, len(text)
-        assert ("does not fit this seat's window" if window == "unfit" else "window is not evidenced") in text
+        assert ("does not fit this seat's input limit" if window == "unfit" else "window is not evidenced") in text
 
 
 def test_a_seat_entry_is_named_in_the_index_only_where_the_shown_row_holds_it_and_shared_bytes_stay_exact(tmp_path):

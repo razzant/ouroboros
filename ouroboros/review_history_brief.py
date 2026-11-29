@@ -83,11 +83,13 @@ _HISTORY_WORDS = {
     # reach) is told so, never handed a reader it cannot call (BIBLE P1).
     "not_readable": "not readable by this seat: the words that decide are verbatim in the index below",
     # Why a seat reads other checkouts' rounds shortened (A2_REWORK 12, Fable D5: whole unless it cannot hold them).
+    # "Input limit", not "window": a packet seat's limit can be the review prompt budget below its window (Fable RA3).
     "shortened_unfit": "\nOther checkouts' rounds above are shortened because the whole reading does not fit this "
-                       "seat's window: their decisions are verbatim in the index, their letters behind their sources.\n",
+                       "seat's input limit: their decisions are verbatim in the index, their letters behind their "
+                       "sources.\n",
     "shortened_packet": "\nOther checkouts' rounds above are shortened because the whole reading does not fit the "
-                        "smallest window among this packet's seats (one prompt serves them all): their decisions are "
-                        "verbatim in the index, their letters named with this seat's reader.\n",
+                        "smallest input limit among this packet's seats (one prompt serves them all): their decisions "
+                        "are verbatim in the index, their letters named with this seat's reader.\n",
     "shortened_unknown": "\nOther checkouts' rounds above are shortened because this seat's window is not evidenced "
                          "(the conservative reading): their decisions are verbatim in the index, their letters behind "
                          "their sources.\n",
@@ -295,4 +297,5 @@ def history_material() -> list:
                for named in (True, False) for relation in ("same_subject", "same_tree_other_subject", "changed", "⟨other⟩")
                for moved in ({"from": "⟨from⟩", "to": "⟨to⟩", "upstream_paths": 1}, {"from": "⟨from⟩", "unavailable": "⟨why⟩"})]
     anchors.append({"review_record_id": "⟨record⟩", "relation": "same_subject"})
-    return [*_HISTORY_WORDS.values(), render_comparison({"gap": "⟨gap⟩", "anchors": anchors, "not_compared": ["⟨record⟩"]})]
+    words = [text.format(view="⟨view⟩", briefs="⟨briefs⟩", index="⟨index⟩") for text in _HISTORY_WORDS.values()]
+    return [*words, render_comparison({"gap": "⟨gap⟩", "anchors": anchors, "not_compared": ["⟨record⟩"]})]  # as sent
