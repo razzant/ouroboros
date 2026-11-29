@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { initActivity } from '../modules/activity.js';
 import { initLogs } from '../modules/logs.js';
+import { summarizeLogEvent } from '../modules/log_events.js';
 import { initCosts } from '../modules/costs.js';
 import { initDashboard } from '../modules/dashboard.js';
 import { initStorage } from '../modules/storage.js';
@@ -757,14 +758,13 @@ test('Logs says what became of a stop in its own words and names a task by the n
         { work_id: 'aa5649a9', name: 'aa5649a9', episode: { task_id: 'aa5649a9-c1', live: true } }];
     initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' }, stateSnapshots: { latest: () => ({ works }) } });
     await settle();
-    const said = [];
     const emit = (data, index) => ws.emit('log', { data: { ts: `2026-11-26T13:26:${String(index).padStart(2, '0')}Z`, ...data } });
     const head = (node) => ['.log-name', '.log-task'].map((part) => node.querySelector(part).textContent);
     const stops = [
         [{ type: 'cancel_intent', event: 'requested', task_id: 'root-1' }, ['Stop requested', 'Release notes']],
         [{ type: 'cancel_intent', event: 'claimed', task_id: 'helper-1' }, ['Stop picked up', '']],
-        [{ type: 'cancel_intent', event: 'cascade_settle_deferred', task_id: 'aa5649a9-c1' }, ['Stop waiting to confirm everything it covers has stopped', '']],
-        [{ type: 'cancel_intent', event: 'settled', task_id: 'x1' }, ['Stop completed', '']],
+        [{ type: 'cancel_intent', event: 'cascade_settle_deferred', task_id: 'aa5649a9-c1' }, ['Stop pending until everything it covers has stopped', '']],
+        [{ type: 'cancel_intent', event: 'settled', outcome: 'cancelled', task_id: 'x1' }, ['Stop completed', '']],
         [{ type: 'cancel_intent', event: 'settle_refused', task_id: 'x2' }, ['Stop not completed: refused', '']],
         [{ type: 'cancel_intent', event: 'stop_policy_hardened', task_id: 'x3' }, ['Wrap up turned into Stop now', '']],
         [{ type: 'cancel_intent', event: 'scope_recorded', scope: 'cascade', task_id: 'x4' }, ['Stop covers its subagents too', '']],
@@ -783,11 +783,50 @@ test('Logs says what became of a stop in its own words and names a task by the n
         const id = data.task_id || data.root_task_id;
         assert.match(row.querySelector('.log-facts').textContent, new RegExp(`task ${id}$`), id);
         assert.ok(!row.querySelector('.log-head').textContent.includes(id), `${id} stays off the head`);
-        said.push(expected[0]);
     }
-    assert.equal(new Set(said).size, stops.length, 'never one label for all');
+    // Never one label for all: as many rows as records, each drawn with its own words.
+    assert.equal(rows.length, stops.length);
+    assert.equal(new Set(rows.map((node) => node.querySelector('.log-name').textContent)).size, rows.length);
     const snapshot = rows.find((node) => node.querySelector('.log-name').textContent.startsWith('Stop recorded'));
     assert.match(snapshot.querySelector('.log-facts').textContent, /some were already stopping/);
+});
+
+test('Logs calls a stop completed only when it cancelled its task: a settled record says its outcome, a failed read is no refused stop', async (t) => {
+    const { mount, routes, ws } = setup(t);
+    for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));
+    initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' } });
+    await settle();
+    // The records as ouroboros/cancel_intents.py writes them: settle_intent's outcomes, withdraw_intent's own (a Resume
+    // dispatched the worker first: the closure is withdrawn and the task keeps running), the watchdog's failed read.
+    const settled = (outcome, task) => ({ type: 'cancel_intent', event: 'settled', outcome, task_id: task, request_id: 'r', generation: 2 });
+    const records = [
+        [settled('cancelled', 'c1'), 'Stop completed', 'ok'],
+        [settled('already_settled', 'c2'), 'Stop closed: the task had already ended', 'info'],
+        [settled('not_found', 'c3'), 'Stop closed: nothing to stop was found', 'info'],
+        [{ ...settled('withdrawn', 'c4'), detail: 'no longer parked' }, 'Stop withdrawn: the task was not stopped', 'info'],
+        [settled('a_later_outcome', 'c5'), 'Stop closed: A later outcome', 'info'],
+        [{ type: 'cancel_intent', event: 'projection_corrupt_refused', op: 'active_intents_row',
+            error: 'malformed intent row(s): 940150a7aa11, 243eff70bb22' }, 'The stop records could not be read', 'warn'],
+        [{ type: 'cancel_intent', event: 'projection_corrupt_refused', op: 'claim_intent', task_id: 'c6',
+            error: 'projection file is malformed or is not an object' }, 'Stop refused: the stop records could not be read', 'warn'],
+        [{ type: 'cancel_intent', event: 'claim_released', task_id: 'c7', error: 'worker survived kill escalation' }, 'Stop handed back', 'warn'],
+    ];
+    assert.deepEqual(records.map(([evt]) => [summarizeLogEvent(evt).headline, summarizeLogEvent(evt).phase]),
+        records.map(([, words, phase]) => [words, phase]), 'only a cancellation is a completed stop');
+    records.forEach(([evt], index) => ws.emit('log', { data: { ts: `2026-11-26T13:27:${String(index).padStart(2, '0')}Z`, ...evt } }));
+    await settle();
+    const rows = mount.querySelector('#log-entries').children;
+    const row = (words) => rows.find((node) => node.querySelector('.log-name').textContent === words);
+    assert.equal(rows.filter((node) => node.querySelector('.log-name').textContent === 'Stop completed').length, 1);
+    // A refusal's diagnostic (its ids inside) waits for the opened row; a release's reason is its line.
+    const read = row('The stop records could not be read');
+    assert.equal(read.querySelector('.log-line').hidden, true, 'closed, the diagnostic is not on the line');
+    assert.ok(!read.querySelector('.log-head').textContent.includes('940150a7aa11'), 'its ids stay off the closed head');
+    read.open = true;
+    mount.querySelector('#log-entries').dispatchEvent({ type: 'toggle', target: read });
+    assert.deepEqual([read.querySelector('.log-line').hidden, read.querySelector('.log-words').textContent],
+        [false, 'malformed intent row(s): 940150a7aa11, 243eff70bb22'], 'opened, it reads whole');
+    assert.equal(row('Stop handed back').querySelector('.log-words').textContent, 'worker survived kill escalation');
 });
 
 test('Logs catches unavailable and malformed sources while retaining later live events', async (t) => {

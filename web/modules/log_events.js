@@ -825,8 +825,10 @@ export function summarizeLogEvent(evt) {
 
 function summarizeHostLogEvent(evt, t, view, about, tool) {
     if (t === 'cancel_intent' || t === 'task_cancel_subtree_snapshot') {  // what became of a stop, in its own words
-        const stop = stopRecordView(evt);
-        return { ...view(stop.phase, stop.headline, { body: shortText(evt.error || '', 260), meta: stop.meta }), subject: stop.subject };
+        // A record's reason is its line; a refusal's diagnostic (the host's own, ids inside) is said where it opens.
+        const stop = stopRecordView(evt), error = String(evt.error || '');
+        return { ...view(stop.phase, stop.headline, { body: stop.diagnosed ? '' : shortText(error, 260), full: stop.diagnosed ? error : '',
+            meta: stop.meta }), subject: stop.subject };
     }
     if (t === 'startup_verification') {
         return view(Number(evt.issues_count || 0) > 0 ? 'warn' : 'ok', 'Startup verification', {

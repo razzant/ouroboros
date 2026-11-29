@@ -462,9 +462,8 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
         parts.title.hidden = !name && !task && !count;
         setText(parts.failureWord, failure);
         parts.failure.hidden = !failure;
-        wordsOfNode.set(node, { words, whole });
+        wordsOfNode.set(node, { words, whole, failure: Boolean(failure) });
         showWords(node);
-        parts.line.hidden = !words && !failure;
         // The sentence keeps the supervising agent's route and billing beside the executor's, as the card's Coordinator row says them.
         const coordinator = coordinatorLine({ ...execution?.coordinator, provenance: execution?.coordinatorProvenance });
         const detail = [execution?.title, coordinator && `Coordinator: ${coordinator}`].filter(Boolean).join('. ');
@@ -480,10 +479,13 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
         if (parts.omitted) { setText(parts.omitted, omitted); parts.omitted.hidden = !omitted; }
     }
 
-    // Open, an event's words are whole: the CSS clamp lets go, and words its view cut read in full.
+    // Open, an event's words are whole: the CSS clamp lets go, and words its view cut, or kept for its opened row alone
+    // (a refusal's diagnostic), read in full.
     function showWords(node) {
-        const { words = '', whole = '' } = wordsOfNode.get(node) || {};
-        setText(partsOf.get(node).words, node.open && whole ? whole : words);
+        const { words = '', whole = '', failure = false } = wordsOfNode.get(node) || {};
+        const parts = partsOf.get(node), said = node.open && whole ? whole : words;
+        setText(parts.words, said);
+        parts.line.hidden = !said && !failure;
     }
 
     function renderStandalone(entry) {

@@ -92,8 +92,9 @@ export function ownerStopEnding(record = {}) {
 }
 
 // What became of a stop, one record of the cancel ledger at a time (ouroboros/cancel_intents.py `event`, its row in the
-// supervisor log): each in its own words, never one label for all; a refusal says what was refused. [phase, English];
-// a record this client does not know keeps its own name. The control words stay English operands, as above.
+// supervisor log): each in its own words, never one label for all; a refusal says what was refused. [phase, English,
+// diagnosed: its `error` is the host's own diagnostic, ids inside, for its opened row]; a record this client does not
+// know keeps its own name. The control words stay English operands, as above.
 const STOP_RECORDS = {
     requested: ['info', 'Stop requested'],
     already_settled: ['info', 'Stop requested after the task had ended'],
@@ -101,17 +102,29 @@ const STOP_RECORDS = {
     claim_refused: ['warn', 'Stop not picked up: refused'],
     claim_released: ['warn', 'Stop handed back'],
     claim_release_refused: ['warn', 'Stop not handed back: refused'],
-    cascade_settle_deferred: ['info', 'Stop waiting to confirm everything it covers has stopped'],
-    settled: ['ok', 'Stop completed'],
+    cascade_settle_deferred: ['info', 'Stop pending until everything it covers has stopped'],
     settle_refused: ['warn', 'Stop not completed: refused'],
     finalize_control_drained: ['info', 'The task got the request to wrap up'],
     scope_narrow_refused: ['warn', 'Narrower stop refused: its subagents stop too'],
-    retry_lineage_refused: ['warn', 'Stop refused: which attempt to stop could not be read'],
-    projection_corrupt_refused: ['warn', 'Stop refused: the stop records could not be read'],
+    retry_lineage_refused: ['warn', 'Stop refused: which attempt to stop could not be read', true],
+    projection_corrupt_refused: ['warn', 'Stop refused: the stop records could not be read', true],
 };
+// A settled record says its outcome (cancel_intents.py SETTLED_*, and withdraw_intent's own): only a cancellation
+// completed the stop. A withdrawn closure stopped nothing; an outcome this client does not know is said by its name.
+const SETTLED_OUTCOMES = {
+    cancelled: ['ok', 'Stop completed'],
+    already_settled: ['info', 'Stop closed: the task had already ended'],
+    not_found: ['info', 'Stop closed: nothing to stop was found'],
+    withdrawn: ['info', 'Stop withdrawn: the task was not stopped'],
+};
+// The watchdog's own read of the stop records (cancel_intents.active_intents, its `op`) refuses no stop: it failed.
+const STOP_RECORD_READS = new Set(['active_intents', 'active_intents_row']);
+const UNREAD_STOP_RECORDS = ['warn', 'The stop records could not be read', true];
+const own = (table, key) => (Object.hasOwn(table, key) ? table[key] : null);
 
-/** A stop record's row in Logs, `{ phase, headline, meta, subject }`: `subject` is the task it is about (a subtree
- *  snapshot's is its root, `root_task_id`, read for this row alone). Its ids stay in its record. */
+/** A stop record's row in Logs, `{ phase, headline, meta, subject, diagnosed }`: `subject` is the task it is about (a
+ *  subtree snapshot's is its root, `root_task_id`, read for this row alone); `diagnosed`, whether its `error` is the
+ *  host's diagnostic, said where the row opens. Its ids stay in its record. */
 export function stopRecordView(evt = {}) {
     if ((evt.type || evt.event) === 'task_cancel_subtree_snapshot') {
         const n = Number.isSafeInteger(evt.descendant_count) ? evt.descendant_count
@@ -122,11 +135,15 @@ export function stopRecordView(evt = {}) {
                     : fmt('Stop recorded for a task and its {count} subagents', { count: n, n }),
             meta: [evt.resweep ? tr('logs.stop.snapshot_again', 'some were already stopping') : ''] };
     }
-    const event = String(evt.event || '');
-    const known = Object.hasOwn(STOP_RECORDS, event) ? STOP_RECORDS[event] : null;
+    const event = String(evt.event || ''), outcome = String(evt.outcome || '');
+    const read = event === 'projection_corrupt_refused' && STOP_RECORD_READS.has(String(evt.op || ''));
+    const known = event === 'settled' ? own(SETTLED_OUTCOMES, outcome) : read ? UNREAD_STOP_RECORDS : own(STOP_RECORDS, event);
+    const code = event === 'settled' ? `settled_${outcome}` : read ? 'records_unread' : event;
     const headline = event === 'stop_policy_hardened' ? fmt('{wrap} turned into {stop}', { wrap: 'Wrap up', stop: 'Stop now' })
         : event === 'scope_recorded' ? (evt.scope === 'cascade' ? tr('logs.stop.scope_cascade', 'Stop covers its subagents too')
             : tr('logs.stop.scope_single', 'Stop covers this task alone'))
-            : known ? tr(`logs.stop.${event}`, known[1]) : fmt('Stop record: {event}', { event: machineWords(event || 'unknown') });
-    return { phase: known?.[0] || 'info', subject: String(evt.task_id || ''), headline, meta: [] };
+            : known ? tr(`logs.stop.${code}`, known[1])
+                : event === 'settled' ? fmt('Stop closed: {outcome}', { outcome: machineWords(outcome || 'unknown') })
+                    : fmt('Stop record: {event}', { event: machineWords(event || 'unknown') });
+    return { phase: known?.[0] || 'info', subject: String(evt.task_id || ''), headline, meta: [], diagnosed: Boolean(known?.[2]) };
 }
