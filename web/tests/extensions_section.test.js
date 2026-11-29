@@ -455,6 +455,33 @@ test('a link between Extensions views owes its own return; a rail row just repla
     assert.equal(w.layers.returnPage(), null);
 });
 
+test('a view left before its last scroll event came returns where it stood; a box shown at 0 after the section was away is no place', async t => {
+    const w = sectionWorld(t, { wide: true });
+    await w.section.open('browse', { map: true }); await settle();
+    const shell = w.section.page.querySelector('.extensions-shell');
+    const scroller = w.section.page.querySelector('.skills-scroll');
+    const row = async (id) => {
+        await w.section.page.querySelector('[data-extensions-rail]').fire('click', { target: w.section.page.querySelector(`[data-extensions-open="${id}"]`) });
+        await settle();
+    };
+    scroller.scrollTop = 1684;
+    await shell.fire('scroll', { target: scroller });
+    // Moved on, and Sources chosen before the engine reported the move (its scroll event comes with the next frame).
+    scroller.scrollTop = 2020;
+    await row('sources');
+    assert.deepEqual(w.current(), ['sources']);
+    assert.equal(scroller.scrollTop, 0, 'Sources stands at its own place');
+    await row('browse');
+    assert.equal(scroller.scrollTop, 2020, 'Browse comes back where the reader left it, not where its last event said');
+
+    // While the section is away WebKit shows the shared scroller at 0: arriving on another view does not keep that 0.
+    await w.showPage('chat', { map: true }); await settle();
+    scroller.scrollTop = 0;
+    await w.section.open('sources', { map: true }); await settle();
+    await row('browse');
+    assert.equal(scroller.scrollTop, 2020, 'Browse keeps the place it was left at');
+});
+
 for (const wide of [false, true]) {
     test(`revisiting Extensions via Settings’ door preserves retained levels and keeps local Back over Settings (wide=${wide})`, async t => {
         const w = sectionWorld(t, { wide, draft: true });
