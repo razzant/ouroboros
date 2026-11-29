@@ -133,8 +133,8 @@ export function tunePermissionRows(rows, settings, row = (id) => rows.find((each
     const supervisor = row('permissions:supervisor');
     const second = row('permissions:second-check');
     supervisor.meta = settings ? facts.supervisor : '';
-    // The state in one phrase; what makes an agent ready and what no replay measured wait behind its More, which a
-    // read changes only with the deployment (and so with the row's control): the page is not drawn again for it.
+    // The state in one phrase; what makes an agent ready and what no replay measured wait behind its More, drawn
+    // wherever the second check can run and shown with each read's words in place (paintSecondCheckMore).
     second.meta = settings ? facts.secondCheck : '';
     second.more = facts.secondCheckMore;
     // An organization's Supervisor is said, never offered for change: its two rows lead nowhere.
@@ -153,9 +153,21 @@ export function tunePermissionRows(rows, settings, row = (id) => rows.find((each
     return rows;
 }
 
+/** Second check's More (settings_controls.js draws it right after the door) says what a read says, in place: hidden
+ *  until a settings document says the second check can run here (under an organization's Supervisor it cannot, and a
+ *  failed read says neither), and worded by each read, so the page is not drawn again for it. */
+function paintSecondCheckMore(container, words) {
+    const more = rowNode(container, 'permissions:second-check')?.nextElementSibling;
+    if (!more?.classList.contains('settings-row-more')) return;
+    more.hidden = !words;
+    const copy = more.querySelector('.settings-row-copy');
+    if (words && copy.textContent !== words) copy.textContent = words;
+}
+
 const mountPermissions = rowsPage('permissions', {
     ids: () => rowsOf('permissions').map((row) => row.id),
     tune: tunePermissionRows,
+    bind: (container) => { paintSecondCheckMore(container, ''); },  // drawn hidden: the paint of a read shows it
     draw: (row) => {
         const rows = (...ids) => ids.map((id) => settingsRow(row(id))).join('');
         return lead('What Ouroboros may change, and who looks before and after.')
@@ -176,6 +188,7 @@ const mountPermissions = rowsPage('permissions', {
         // An organization's checker records a walk whenever a route of its own lacks a credential, its own answer included.
         container.querySelector('[data-safety-spares]').hidden = facts.fixed;
         container.querySelector('[data-safety-organization-rules]').hidden = !facts.organizationRules;
+        paintSecondCheckMore(container, settings ? facts.secondCheckMore : '');
     },
     shown: (container) => { void refreshSafetySkipCounter(container); },
 });

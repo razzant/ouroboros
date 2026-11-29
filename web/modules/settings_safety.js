@@ -61,7 +61,8 @@ export function safetyFacts(settings = {}) {
     }
     const recheck = recheckFromSettings(settings);
     return { fixed: false, supervisor: own ? modelName(own) : 'The Light model', secondCheck: secondCheckWords(recheck, settings),
-        // Said wherever the second check can run, the default Off and a roster not read yet included.
+        // Said wherever the second check can run, the default Off and an unreadable roster included; the page shows it
+        // once a settings document says where it runs (settings_ui.js paintSecondCheckMore).
         secondCheckMore: recheck.measured ? SECOND_CHECK_NEEDS : `${SECOND_CHECK_NEEDS} ${UNMEASURED}`,
         exits: safetyExitsNote(deployment), organizationRules: Boolean(deployment?.organization_rules) };
 }

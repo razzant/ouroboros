@@ -310,6 +310,55 @@ test('Second check says its state in one phrase; what makes an agent ready and w
     assert.equal(page.row('permissions:supervisor').nextElementSibling, door);
 });
 
+test('Second check\'s More waits for a read: none after a failed one, shown in place by a later one, none under an organization\'s Supervisor', async (t) => {
+    forgetSettingRows();
+    forgetUnsavedRules();
+    const env = setup(t);
+    const server = fakeServer(env.routes, { OUROBOROS_SUBAGENTS: { enabled: true, items: [] } });
+    const held = holdReads(env.routes);
+    const container = new NodeStub();
+    const handle = settingsPageFor('permissions').mount(container, { path: 'permissions', row: '', ctx: { readSettings, openSettings() {}, ask: async () => true } });
+    t.after(() => handle.unmount());
+    const door = () => container.querySelectorAll('[data-setting-row]').find((node) => node.dataset.settingRow === 'permissions:second-check');
+    const more = () => (door().nextElementSibling?.classList.contains('settings-row-more') ? door().nextElementSibling : null);
+    const read = async (status, event = 'ouro:settings-updated') => {
+        held.status = status;
+        held.next();
+        env.window.dispatchEvent(new CustomEvent(event, { detail: { path: 'permissions', source: 'settings-row', page: 'permissions' } }));
+        await settle();
+        held.gate.resolve();
+        await settle();
+    };
+    // Shown with nothing read, and its read fails: the door, no state, and no guidance meant for one kind of install.
+    await read(503, 'ouro:settings-page-shown');
+    assert.deepEqual([door().querySelector('[data-setting-meta]').textContent, more()?.hidden], ['', true]);
+    const skips = container.querySelector('[data-safety-skips]');
+    const drawn = door();
+    assert.equal(skips.textContent, 'No safety checks let through in the last 24 h.');
+    // A later read finds an ordinary install: the More is shown on the drawn page, which keeps its door and counters.
+    const words = 'An agent is ready to re-check when it is enabled and runs an API model with Packet delivery. '
+        + 'Not measured yet: no replay of real checks exists.';
+    await read(200);
+    assert.deepEqual([door() === drawn, container.querySelector('[data-safety-skips]') === skips, skips.textContent],
+        [true, true, 'No safety checks let through in the last 24 h.']);
+    assert.deepEqual([door().querySelector('[data-setting-meta]').textContent, more().hidden, more().querySelector('.settings-row-copy').textContent],
+        ['Off. No agent is ready to re-check flagged actions.', false, words]);
+    // Each read says its own words there: a paragraph drawn from an earlier read is replaced in place.
+    more().querySelector('.settings-row-copy').textContent = 'From an earlier read.';
+    await read(200);
+    assert.deepEqual([door() === drawn, more().querySelector('.settings-row-copy').textContent], [true, words]);
+    // A read that finds an organization's Supervisor: the row is a fact, and nothing waits behind a More.
+    const ordinary = server.document;
+    server.document = () => {
+        const document = ordinary();
+        document._meta.policy_state.deployment = { access_max: 'pro', min_coverage: 'full', checker: { model: 'anthropic@safety::checker' } };
+        return document;
+    };
+    await read(200);
+    assert.deepEqual([door().querySelector('[data-setting-meta]').textContent, door().matches('[data-setting-door]'), more()],
+        ['None. Your organization’s Supervisor decides alone.', false, null]);
+});
+
 const settingsPageSource = () => fs.readFileSync(new URL('../modules/settings_ui.js', import.meta.url), 'utf8')
     + fs.readFileSync(new URL('../modules/settings_safety.js', import.meta.url), 'utf8');
 
