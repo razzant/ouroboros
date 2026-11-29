@@ -144,7 +144,9 @@ def payload_for(target, messages, tools, reasoning_effort, max_tokens, tool_choi
     from ouroboros.llm_attempt import bound_reply_allowance
     from ouroboros.llm_messages import split_local_system_prefix
     from ouroboros.openai_chat_dispatch import sanitize_function_tools
-    messages = split_local_system_prefix(messages)[0]  # a local server: its cache resumes at message boundaries
+    messages, moved = split_local_system_prefix(messages)  # a local server: its cache resumes at message boundaries
+    if moved:  # the per-call target carries the shape into usage (``llm_ollama._result``)
+        target["wire_layout"] = {"local_stable_prefix": True, "moved_blocks": moved}
     logical = {"model": target["resolved_model"], "messages": messages, "max_tokens": max_tokens}
     if tools and tool_choice != "none":
         if tool_choice != "auto":

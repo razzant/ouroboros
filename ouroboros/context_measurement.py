@@ -124,7 +124,12 @@ def estimate_context_prompt_tokens(
     reasoning_effort: str = "",
     chars: bool = False,
 ) -> int:
-    """Estimate the complete inspectable context shape with bounded images (``chars``: its JSON characters)."""
+    """Estimate the complete inspectable context shape with bounded images (``chars``: its JSON characters).
+
+    The built-in model sends a declared leading system message as one system message and a notice
+    (``llm_messages.split_local_system_prefix``), and so may a compatible connection to the person's own
+    server; its address is not read here, so a compatible route counts both shapes and a public gateway
+    is priced that notice high."""
     from ouroboros.anthropic_native_custody import (
         context_custody_proxy,
         custody_private_key,
@@ -170,18 +175,27 @@ def estimate_context_prompt_tokens(
     # Do not strip same-named keys inside native payloads or user/tool arguments.
     hidden = {HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, *ROW_ONLY_HOST_KEYS, REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY,
               TOOL_RESULT_RECORD_KEY, STABLE_PREFIX_BLOCKS_KEY, DISPLAY_KEY}
-    messages = [{key: value for key, value in message.items() if key not in hidden} for message in messages]
-    messages = [{**message, "content": [
-        {key: value for key, value in block.items() if key not in HOST_ONLY_MESSAGE_KEYS}
-        if isinstance(block, dict) else block for block in message["content"]]}
-        if isinstance(message.get("content"), list) else message for message in messages]
+
+    def visible(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        rows = [{key: value for key, value in message.items() if key not in hidden} for message in rows]
+        return [{**message, "content": [
+            {key: value for key, value in block.items() if key not in HOST_ONLY_MESSAGE_KEYS}
+            if isinstance(block, dict) else block for block in message["content"]]}
+            if isinstance(message.get("content"), list) else message for message in rows]
 
     def serialized(projected_messages: Any, projected_tools: Any) -> str:
         text = _compact_json({"messages": project(projected_messages, envelope=True), "tools": projected_tools})
         counted("request_serializations", key=hash(text))
         return text
 
-    longest = max(len(serialized(*shape)) for shape in _request_shapes(messages, tools, provider, reasoning_effort))
+    shapes = _request_shapes(visible(messages), tools, provider, reasoning_effort)
+    if provider in ("local", "openai-compatible"):  # projected from the declarations the visible copy drops
+        from ouroboros.llm_messages import split_local_system_prefix
+
+        local, moved = split_local_system_prefix(messages)
+        if moved:
+            shapes = ((visible(local), shapes[0][1]),) if provider == "local" else (*shapes, (visible(local), shapes[0][1]))
+    longest = max(len(serialized(*shape)) for shape in shapes)
     return longest if chars else max(1, (longest + 3) // 4)
 
 

@@ -199,7 +199,7 @@ def _system_blocks(core: Any, governance: Tuple[Any, ...], story: str = "", room
     # handbook's chapter map at the head of B, spending no breakpoint; a compact mode's D is a direct requirement
     # (A' keeps its map). The mode picks the connections map's form in B. Never create an empty cache boundary.
     # B declares what of it other works share (``SHARED_HEAD_KEY``): its head, and its story when that is whole.
-    # C declares its own head (``STABLE_HEAD_KEY``): knowledge and design maps, unchanged until memory is written.
+    # C declares its head (``STABLE_HEAD_KEY``): overview, knowledge, a project's journal and workpad, DESIGN map.
     addressed = addressed or {}
     common, *handbook = render_governance(governance, addressed)
     semi = render_sections(core.semi_stable_sections, core.semi_stable_text, addressed)
@@ -218,20 +218,26 @@ def _system_blocks(core: Any, governance: Tuple[Any, ...], story: str = "", room
     if trace is not None:
         trace((common, handbook, (semi, connections), story, head, room, dynamic, stable, changing))
     tail = {"type": "text", "text": changing}
-    if head and len(changing) > len(head):
+    if head.strip() and len(changing) > len(head):
         from ouroboros.llm_messages import STABLE_HEAD_KEY
 
-        tail[STABLE_HEAD_KEY] = {"chars": len(head) + 2}
+        tail[STABLE_HEAD_KEY] = {"chars": len(head)}
     return blocks + [tail]
 
 
 def reheaded(block: Dict[str, Any], head: str, new_head: str) -> Dict[str, Any]:
-    """The changing block with its leading ``head`` replaced by ``new_head``; its declared head moves with it."""
+    """The changing block with its leading ``head`` replaced by ``new_head``; its declared head moves with it.
+    An empty new head takes the blank line that joined it and the declaration away; nothing then stays apart."""
     from ouroboros.llm_messages import STABLE_HEAD_KEY
 
-    changed = {**block, "text": new_head + block["text"][len(head):]}
-    if isinstance(changed.get(STABLE_HEAD_KEY), dict):
-        changed[STABLE_HEAD_KEY] = {**changed[STABLE_HEAD_KEY], "chars": len(new_head) + 2}
+    after = block["text"][len(head):]
+    if head and not new_head:
+        after = after.removeprefix("\n\n")
+    changed = {**block, "text": new_head + after}
+    if isinstance(changed.get(STABLE_HEAD_KEY), dict) and new_head.strip() and len(changed["text"]) > len(new_head):
+        changed[STABLE_HEAD_KEY] = {**changed[STABLE_HEAD_KEY], "chars": len(new_head)}
+    else:
+        changed.pop(STABLE_HEAD_KEY, None)
     return changed
 
 

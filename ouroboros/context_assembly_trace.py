@@ -234,13 +234,14 @@ def _text_block(content, index, path):
 
 
 def _layout_carriers(candidate, row):
-    """Only route-owned coordinates: a source repeated later in chat is not a witness."""
+    """Only route-owned coordinates: a source repeated later in chat is not a witness. Each carrier is
+    ``(path, text, offset, rest)``: ``text[offset:]``, then ``rest`` when C's head and rest were sent apart."""
     from ouroboros.llm_messages import HOST_CONTEXT_NOTICE_BEFORE_TASK, HOST_CONTEXT_NOTICE_AFTER_TASK
 
     index = row['block']
     for key in ('system', 'instructions'):
         for path, text in _text_block(candidate.get(key), index, f'$.{key}'):
-            yield path, text, 0
+            yield path, text, 0, None
     for key in ('messages', 'input'):
         messages = candidate.get(key)
         if not isinstance(messages, list) or not messages or not isinstance(messages[0], dict):
@@ -248,7 +249,8 @@ def _layout_carriers(candidate, row):
         role = ('system', 'developer') if key == 'input' else ('system',)
         if messages[0].get('role') in role:
             for path, text in _text_block(messages[0].get('content'), index, f'$.{key}[0].content'):
-                yield path, text, 0
+                yield path, text, 0, None
+            yield from _local_carriers(messages, key, row)
         if not index or index >= len(messages):
             continue
         current = messages[index]
@@ -256,7 +258,7 @@ def _layout_carriers(candidate, row):
             continue
         if isinstance(current, dict) and current.get('role') in role:
             for path, text in _text_block(current.get('content'), 0, f'$.{key}[{index}].content'):
-                yield path, text, 0
+                yield path, text, 0, None
         if row['changing']:
             for pos, notice_role, prefix in ((index, 'user', HOST_CONTEXT_NOTICE_BEFORE_TASK),
                                              (index + 1, 'developer', HOST_CONTEXT_NOTICE_AFTER_TASK)):
@@ -265,7 +267,32 @@ def _layout_carriers(candidate, row):
                 marker = '[SYSTEM NOTICE]\n' + prefix + '\n\n'
                 for path, text in _text_block(notice.get('content'), 0, f'$.{key}[{pos}].content'):
                     if text.startswith(marker):
-                        yield path, text, len(marker)
+                        yield path, text, len(marker), None
+
+
+_HEAD_JOIN = '\n\n'  # what joins C's head to its rest (``section_floor._system_blocks``); a local send keeps neither copy
+
+
+def _local_carriers(messages, key, row):
+    """C in a local server's send (``llm_messages.split_local_system_prefix``): whole after its notice marker in the
+    second item, or its head ending the first item's last text (a block, or a lane's fold of them) and its rest after
+    that marker."""
+    from ouroboros.llm_messages import HOST_CONTEXT_NOTICE_LOCAL
+
+    notice = messages[1] if len(messages) > 1 and isinstance(messages[1], dict) else None
+    if not row['changing'] or notice is None or notice.get('role') != 'user':
+        return
+    marker = '[SYSTEM NOTICE]\n' + HOST_CONTEXT_NOTICE_LOCAL + '\n\n'
+    for rest_path, rest in _text_block(notice.get('content'), 0, f'$.{key}[1].content'):
+        if not rest.startswith(marker):
+            continue
+        yield rest_path, rest, len(marker), None
+        head_chars = row['carrier_chars'] - len(_HEAD_JOIN) - (len(rest) - len(marker))
+        content = messages[0].get('content')
+        last = len(content) - 1 if isinstance(content, list) else 0
+        for path, text in _text_block(content, last, f'$.{key}[0].content'):
+            if 0 < head_chars <= len(text):
+                yield path, text, len(text) - head_chars, (rest_path, rest, len(marker))
 
 
 def verified_layout(candidate, witnesses):
@@ -275,21 +302,23 @@ def verified_layout(candidate, witnesses):
         if row.get('source_kind') != 'system_block':
             continue
         matches = set()
-        for path, text, offset in _layout_carriers(candidate, row):
-            if len(text) - offset != row['carrier_chars']:
+        for path, text, offset, rest in _layout_carriers(candidate, row):
+            tail = '' if rest is None else _HEAD_JOIN + rest[1][rest[2]:]
+            if len(text) - offset + len(tail) != row['carrier_chars']:
                 continue
-            key = id(text), offset
+            key = id(text), offset, None if rest is None else id(rest[1])
             if key not in measured:
-                measured[key] = digest(text[offset:])
+                measured[key] = digest(text[offset:] + tail)
             if measured[key] == row['carrier_sha256']:
-                matches.add((path, offset))
-        path, offset = next(iter(matches)) if len(matches) == 1 else (None, 0)
+                matches.add((path, offset, len(text), None if rest is None else (rest[0], rest[2], len(rest[1]))))
+        path, offset, end, rest = next(iter(matches)) if len(matches) == 1 else (None, 0, 0, None)
         block = {key: row[key] for key in ('block', 'groups', 'groups_omitted')}
         block['chars'] = row['carrier_chars']
-        if path is not None and path not in bound_paths:
-            bound_paths.add(path)
-            block.update(status='located', prepared_text={'path': path, 'start_char': offset,
-                                                          'end_char': offset + row['carrier_chars']})
+        if path is not None and path not in bound_paths and (rest is None or rest[0] not in bound_paths):
+            bound_paths.update((path, *(() if rest is None else (rest[0],))))
+            block.update(status='located', prepared_text={'path': path, 'start_char': offset, 'end_char': end})
+            if rest is not None:  # C's rest, after the local notice's marker
+                block['continued_text'] = {'path': rest[0], 'start_char': rest[1], 'end_char': rest[2]}
         else:
             block['status'] = 'position_unverified'
         blocks.append(block)
@@ -305,6 +334,7 @@ def prepared_inventory(candidate, layout, contributions=(), *, verified_ranges=(
     fields = ('messages', 'input', 'system', 'instructions', 'tools', 'functions')
     roles = ('system', 'developer', 'user', 'assistant', 'tool', 'function')
     paths = [block['prepared_text']['path'] for block in layout if block['status'] == 'located']
+    paths.extend(block['continued_text']['path'] for block in layout if 'continued_text' in block)
     paths.extend(row['prepared_text']['path'] for row in verified_ranges if 'prepared_text' in row)
     paths.extend(row['path'] for row in contributions if row.get('status') == 'located')
     result = {'other_fields': sum(key not in fields for key in candidate), 'fields': []}

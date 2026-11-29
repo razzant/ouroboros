@@ -64,6 +64,44 @@ def test_assembled_sources_survive_split_and_unverified_placement_is_named(tmp_p
             assert offset == len(text)
 
 
+def test_a_local_send_locates_c_across_the_system_and_the_notice():
+    """A local server's send (``split_local_system_prefix``) carries C's head at the end of the one system item and
+    its rest after the notice marker: every lane's layout locates C there, both ranges rejoined by the blank line
+    that joined them; a C with no head is located after the marker whole."""
+    from ouroboros.context_assembly_trace import prepared_inventory, verified_layout
+    from ouroboros.llm import LLMClient
+    from ouroboros.llm_messages import split_local_system_prefix
+    from ouroboros.llm_ollama_wire import native_messages
+
+    for head in ((HostSection('knowledge_index', 'Knowledge'),), ()):
+        core = ContextCore(base_prompt='Guide', bible_md='Constitution', architecture_md='Map text',
+                           development_md='Handbook', semi_stable_text='', dynamic_text='', user_content_json='null',
+                           docs_need_development=True, semi_stable_sections=(HostSection('identity', 'Identity text'),),
+                           dynamic_head_sections=head, dynamic_sections=(HostSection('recent_tools', 'Tools ran'),))
+        governance = _governance_blocks(None, core, mode='max')
+        layout = []
+        blocks = _system_blocks(core, governance, 'Story', 'This room', 'max', trace=lambda live: layout.extend(
+            layout_witnesses(core, governance, {}, (), live, story_whole=True, room_pieces=[])))
+        canonical = [{'role': 'system', 'content': blocks, STABLE_PREFIX_BLOCKS_KEY: len(blocks) - 1},
+                     {'role': 'user', 'content': 'My input'}]
+        local = split_local_system_prefix(canonical)[0]
+        lanes = {'/v1': local, 'Ollama': native_messages(local),
+                 'built-in': LLMClient.__new__(LLMClient)._build_local_candidate(canonical, None, 512, 'auto')[1]['messages']}
+        for lane, messages in lanes.items():
+            found = verified_layout({'messages': messages}, layout)
+            assert [block['status'] for block in found][-1] == 'located', (lane, head, found)
+            span, rest = found[-1]['prepared_text'], found[-1].get('continued_text')
+            sent = [message['content'] if isinstance(message['content'], str) else None for message in messages]
+            if lane == '/v1':
+                assert [block['status'] for block in found] == ['located'] * 4, found
+                sent[0] = messages[0]['content'][-1]['text']
+            first = sent[0][span['start_char']:span['end_char']] if head else sent[1][span['start_char']:span['end_char']]
+            joined = first + ('\n\n' + sent[1][rest['start_char']:rest['end_char']] if head else '')
+            assert joined == blocks[-1]['text'] and (rest is not None) is bool(head), (lane, head)
+            inventory = prepared_inventory({'messages': messages}, found)
+            assert inventory['fields'][0]['items_with_origin'] == (2 if lane == '/v1' or head else 1), (lane, inventory)
+
+
 def test_projection_witness_is_bound_to_the_selected_blocks_and_declared_append():
     core = ContextCore(base_prompt='Guide', bible_md='Constitution', architecture_md='Map text',
                        development_md='Handbook', semi_stable_text='', dynamic_text='', user_content_json='null',

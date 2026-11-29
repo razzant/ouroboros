@@ -190,7 +190,7 @@ class _LocalLaneMixin:
         ``base_url`` names the endpoint the SDK will actually reach. When given, the
         candidate's serving facts are bound to that endpoint: a count from a manager
         listening elsewhere stays uncertain rather than describing another server."""
-        messages = split_local_system_prefix(self._normalize_system_message_placement(messages))[0]  # before the count
+        messages, moved = split_local_system_prefix(self._normalize_system_message_placement(messages))  # before the count
         clean_messages = self._strip_openrouter_roundtrip_metadata(
             self._copy_messages_with_cache_policy(
                 messages, allow_message_cache_control=False, flatten_tool_content_blocks=True,
@@ -235,6 +235,8 @@ class _LocalLaneMixin:
                   "window_instance_id": str(evidence.get("process_id") or "")}
         if base_url:
             target["local_dispatch_base_url"] = str(base_url)
+        if moved:
+            target["wire_layout"] = {"local_stable_prefix": True, "moved_blocks": moved}
         return target, kwargs
 
     def _finalize_local_candidate(self, target: Dict[str, Any], payload: Dict[str, Any],
@@ -361,7 +363,7 @@ class _LocalLaneMixin:
 
         resp_dict = resp.model_dump()
         usage = dict(resp_dict.get("usage") or {})
-        for host_key in ("stream_receipt", "response_finish_reason", LATER_OUTPUT_LIMIT_USAGE_KEY):
+        for host_key in ("stream_receipt", "response_finish_reason", LATER_OUTPUT_LIMIT_USAGE_KEY, "wire_layout"):
             usage.pop(host_key, None)  # host-owned facts (the choice's own finish below), never a usage extension
         choices = resp_dict.get("choices") or [{}]
         msg = (choices[0] if choices else {}).get("message") or {}
@@ -387,6 +389,8 @@ class _LocalLaneMixin:
         # returned usage alone could not attribute the call.
         usage["provider"] = "local"
         usage["resolved_model"] = "local-model"
+        if isinstance(local_target.get("wire_layout"), dict):  # the shape this candidate took (``_build_local_candidate``)
+            usage["wire_layout"] = dict(local_target["wire_layout"])
         # The provider's own cut marker: consolidation refuses a truncated
         # summary by usage.response_finish_reason on every lane, this one too.
         first_choice = choices[0] if choices and isinstance(choices[0], dict) else {}

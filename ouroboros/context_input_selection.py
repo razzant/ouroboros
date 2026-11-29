@@ -112,12 +112,13 @@ def helper_owner_rows_in_system(ctx, messages, system=None) -> dict[str, str]:
     def folded_matches(folded, composed):
         """Whether a string system row is this lane's own fold of the composed text blocks.
 
-        One join is the local lane's (``llm_local``: a blank line between blocks); the other is
-        the no-separator fold of a lane that flattens block lists into text. A lane that
-        reorders, trims or adds to the blocks matches neither, and ordinary delivery stays.
+        The joins are the built-in lane's (``llm_local``: a blank line between blocks), native
+        Ollama's (``llm_ollama_wire._content_rows``: one newline) and the no-separator fold of a
+        lane that flattens block lists into text. A lane that reorders, trims or adds to the
+        blocks matches none, and ordinary delivery stays.
         """
         texts = block_texts(composed)
-        return bool(texts) and folded in {"\n\n".join(texts), "".join(texts)}
+        return bool(texts) and folded in {"\n\n".join(texts), "\n".join(texts), "".join(texts)}
 
     def split_matches(composed, rows):
         """Whether the sealed rows are the OpenAI-family ``before_task`` split of the composed message.

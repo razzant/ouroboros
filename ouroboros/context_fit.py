@@ -753,7 +753,8 @@ def _request_rows(system_content: List[Dict[str, Any]], user_content_json: str, 
                   current_messages: Optional[List[Dict[str, Any]]] = None, *, room_data: str = "") -> List[Dict[str, Any]]:
     tail = (_request_tail(current_messages) if current_messages is not None else
             [{"role": "user", "content": json.loads(user_content_json)}, *json.loads(supplementary_messages_json)])
-    return [{"role": "system", "content": system_content}, *with_program_history(tail, room_data)]
+    from ouroboros.llm_messages import STABLE_PREFIX_BLOCKS_KEY as declared  # as the send declares it: a local lane splits
+    return [{"role": "system", "content": system_content, declared: max(1, len(system_content) - 1)}, *with_program_history(tail, room_data)]
 
 
 def _request_tokens(system_content: List[Dict[str, Any]], user_content_json: str, *,
@@ -1296,7 +1297,6 @@ def _prefer_first_contact(core, preferred, normal, forms, target, tool_schemas, 
     The note names the planned connection, even if a later route keeps the shown view. Unchanged returns ``normal``."""
     from ouroboros.context_measurement import BOOK_NOTE_KEY
     from ouroboros.context_window import text_chat_rows
-    from ouroboros.llm_messages import STABLE_PREFIX_BLOCKS_KEY
     from ouroboros.llm_openai_compatible import _OpenAICompatibleLaneMixin, project_route_system
     from ouroboros.tool_policy import select_tool_schemas
 
@@ -1305,7 +1305,6 @@ def _prefer_first_contact(core, preferred, normal, forms, target, tool_schemas, 
         rows = _request_rows(system, core.user_content_json, core.supplementary_messages_json, room_data=data)
         if not text_chat_rows(rows):
             return 0
-        rows[0][STABLE_PREFIX_BLOCKS_KEY] = max(1, len(system) - 1)
         schemas = list(select_tool_schemas(tool_schemas or [], context_mode=mode).schemas)
         return bounded_prompt_tokens_for_payload({"messages": project_route_system(dict(target), rows),
                                                   "tools": schemas}, 0) if schemas else 0

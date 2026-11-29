@@ -5,14 +5,15 @@ boundaries. Main's leading system message used to end with the changing block (r
 counters), so every turn re-read the whole request (S18: 51-56 thousand tokens, 43-56 s on a 9B).
 On a local route the send copy (``llm_messages.split_local_system_prefix``) is ONE system message of the
 declared stable blocks and the changing block's head (``STABLE_HEAD_KEY``), then ONE ``[SYSTEM NOTICE]``
-user message with the rest, verbatim, before the task; cloud routes keep their bytes. The real request
-of two turns is built by ``context.build_llm_messages`` and sent through each local lane's own sender.
+user message with the rest, verbatim, before the task; cloud routes keep their bytes. The real starts of
+two turns are built by ``context.build_context_fit_plan`` and sent through each local lane's own sender.
 """
 from __future__ import annotations
 
 import copy
 import json
 import pathlib
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -29,7 +30,9 @@ from tests.test_physical_candidate_capture import _scope, data_root as _data_roo
 data_root = _data_root
 TEMPLATE = pathlib.Path(__file__).parent / "fixtures" / "local_reasoning" / "llama-b12421-qwen35-9b-chat-template.jinja"
 NOTICE = "[SYSTEM NOTICE]\n" + HOST_CONTEXT_NOTICE_LOCAL + "\n\n"
+WHEN = ("2026-11-28T18:47:40Z", "2026-11-28T18:52:10Z")
 SAID = ("Привет!", "Сколько будет 17×23? Ответь одним числом.")
+DESIGN = "# Design\n\n## Design bible: fixture\n\n" + "One rule kept whole. " * 60 + "\n\n## Appearance\n\nThe rest.\n"
 
 
 @pytest.fixture(autouse=True)
@@ -39,29 +42,63 @@ def _offline(monkeypatch):
     monkeypatch.setattr("ouroboros.pricing._fetch_live_rows", lambda *_a, **_kw: {})
 
 
-def _turns(tmp_path, monkeypatch):
-    """Two real Main requests of one installation: what a turn changes (clock, task id, room, a counter) differs."""
+def _plans(tmp_path, monkeypatch, *, mode="max", window=1_000_000, required=False):
+    """Two real Main starts of one installation: what a turn changes (clock, task id, room, a counter) differs.
+    ``required``: the task directly requires the handbook and the repo has a design bible, the head's one step."""
     from ouroboros import context
     from tests._memory_inventory_shared import append, msg
     from tests.test_cache_optimization import _make_env_and_memory
 
     env, memory = _make_env_and_memory(tmp_path)
+    if required:
+        (pathlib.Path(env.repo_dir) / "docs" / "DESIGN.md").write_text(DESIGN, encoding="utf-8")
     monkeypatch.setattr(context, "build_health_invariants", lambda *_a, **_kw: "")
-    monkeypatch.setattr(context, "_record_memory_view", lambda *_a, **_kw: {})
     monkeypatch.setattr("ouroboros.context_runtime_facts.disk_view", lambda *_a, **_kw: {})
-    monkeypatch.setenv("OUROBOROS_CONTEXT_MODE", "max")
-    evidence = SimpleNamespace(route_fp="local-prefix", status="asserted", stale=False, window_tokens=1_000_000)
-    turns = []
-    for number, (when, said) in enumerate(zip(("2026-11-28T18:47:40Z", "2026-11-28T18:52:10Z"), SAID), start=1):
+    evidence = SimpleNamespace(route_fp="local-prefix", status="asserted", stale=False, window_tokens=window)
+    plans = []
+    for number, (when, said) in enumerate(zip(WHEN, SAID), start=1):
         append(memory.drive_root / "logs" / "chat.jsonl", msg(when.replace("Z", "+00:00"), said,
                                                                client_message_id=f"m{number}"))
         monkeypatch.setattr(context, "utc_now_iso", lambda when=when: when)
         monkeypatch.setattr(context, "_queue_context_fact", lambda _task, number=number: {"note": f"{number} queued."})
-        task = {"id": f"turn-{number}", "type": "task", "chat_id": 1, "text": said}
-        messages, _ = context.build_llm_messages(env, memory, task, tool_schemas=TOOLS, route_resolver=lambda *_a, **_kw: (
-            {"model": "fixture", "provider": "test"}, evidence))
-        turns.append(messages)
-    return turns
+        task = {"id": f"turn-{number}", "type": "task", "chat_id": 1, "text": said,
+                **({"task_contract": {"context_requires_development": True}} if required else {})}
+        plans.append(context.build_context_fit_plan(env, memory, task, preferred_mode=mode, tool_schemas=TOOLS,
+                                                    route_resolver=lambda *_a, **_kw: ({"model": "fixture", "provider": "test"},
+                                                                                       evidence)))
+    return plans
+
+
+def _turns(tmp_path, monkeypatch, **options):
+    return [plan.messages_for(plan.initial_mode) for plan in _plans(tmp_path, monkeypatch, **options)]
+
+
+def _send(monkeypatch, install_http, data_root, requests):
+    """Every request through every local lane's own sender: ``{lane: [(the wire's messages, usage), ...]}``."""
+    from ouroboros import send_clock as sc, usage_accounting as ua
+
+    sent, llama, bodies = {}, LlamaCppHTTP(), []
+
+    def server(request):
+        if request.method == "POST" and request.url.path == "/v1/chat/completions":
+            bodies.append(json.loads(request.content))
+        return llama(request)
+
+    client, ollama = LLMClient(), OllamaHTTP()
+    for lane, handler, base_url, posts in (("llama.cpp /v1", server, "http://127.0.0.1:18080/v1", bodies),
+                                           ("Ollama /api/chat", ollama, "http://127.0.0.1:11434/v1", ollama.posts)):
+        install_http(handler)
+        _compatible_target(monkeypatch, base_url)
+        usages = [client.chat(copy.deepcopy(rows), "openai-compatible::mock-model", tools=TOOLS, reasoning_effort="high",
+                              max_tokens=64, no_proxy=True)[1] for rows in requests]
+        sent[lane] = [(body["messages"], usage) for body, usage in zip(posts, usages, strict=True)]
+    local, usages = _local_lane(data_root, monkeypatch), []
+    for rows in requests:
+        with ua.usage_scope(_scope(data_root)), ua.bind_physical_attempt_context(_nano(16_384)), \
+                sc.MainSendClock(None).bound():
+            usages.append(local["client"]._chat_local(copy.deepcopy(rows), None, max_tokens=4096, tool_choice="auto")[1])
+    sent["built-in"] = [(body["messages"], usage) for body, usage in zip(local["sent"], usages, strict=True)]
+    return sent
 
 
 def _text(content):
@@ -69,70 +106,60 @@ def _text(content):
 
 
 def _assert_local_layout(canonical, wire, said):
-    """One system message first; the notice next; everything the canonical system said, in order, verbatim."""
+    """One system message first, ending with C's head; the notice next; everything the canonical system said, in order
+    and verbatim, but the blank line that joined C's head to its rest."""
     roles = [row["role"] for row in wire]
     assert roles.count("system") == 1 and roles[:2] == ["system", "user"], roles
     stable = [block["text"] for block in canonical[0]["content"][:canonical[0][STABLE_PREFIX_BLOCKS_KEY]]]
     changing = canonical[0]["content"][-1]
     head = changing["text"][:changing[STABLE_HEAD_KEY]["chars"]]
+    assert head.strip() and changing["text"][len(head):].startswith("\n\n## This room (")
     system, notice = _text(wire[0]["content"]), _text(wire[1]["content"])
     position = 0
     for text in (*stable, head):
         position = system.index(text, position) + len(text)
-    assert system.endswith(head) and notice == NOTICE + changing["text"][len(head):]
-    assert notice[len(NOTICE):].startswith("## This room (")
+    assert system.endswith(head) and not system.endswith("\n")
+    assert notice == NOTICE + changing["text"][len(head) + 2:] and notice[len(NOTICE):].startswith("## This room (")
     assert said in _text(wire[-1]["content"]) and wire[-1]["role"] == "user"
 
 
 def test_two_turns_keep_the_leading_system_byte_identical_on_every_local_lane(tmp_path, monkeypatch, install_http,
                                                                                data_root):
-    """A turn's clock, task id, room and counter change only what follows the leading system message:
-    on base the changing block sat inside it and every turn sent a different ``messages[0]``."""
+    """A turn's clock, task id, room and counter change only what follows the leading system message: on base the
+    changing block sat inside it and every turn sent a different ``messages[0]``. Each lane says so in its usage."""
     turns = _turns(tmp_path, monkeypatch)
     canonical = [rows[0]["content"][-1]["text"] for rows in turns]
     assert canonical[0] != canonical[1] and SAID[1] in canonical[1].partition("## This room (")[2]
     assert "turn-2" in canonical[1] and "2 queued." in canonical[1] and "18:52:10" in canonical[1]
-
-    llama = LlamaCppHTTP()
-    bodies = []
-
-    def server(request):
-        if request.method == "POST" and request.url.path == "/v1/chat/completions":
-            bodies.append(json.loads(request.content))
-        return llama(request)
-
-    install_http(server)
-    _compatible_target(monkeypatch, "http://127.0.0.1:18080/v1")
-    client = LLMClient()
-    usages = [client.chat(copy.deepcopy(rows), "openai-compatible::mock-model", tools=TOOLS, reasoning_effort="high",
-                          max_tokens=64, no_proxy=True)[1] for rows in turns]
-
-    ollama = OllamaHTTP()
-    install_http(ollama)
-    _compatible_target(monkeypatch, "http://127.0.0.1:11434/v1")
-    for rows in turns:
-        client.chat(copy.deepcopy(rows), "openai-compatible::mock-model", tools=TOOLS, reasoning_effort="high",
-                    max_tokens=64, no_proxy=True)
-
-    lane = _local_lane(data_root, monkeypatch)
-    from ouroboros import send_clock as sc, usage_accounting as ua
-    for rows in turns:
-        with ua.usage_scope(_scope(data_root)), ua.bind_physical_attempt_context(_nano(16_384)), \
-                sc.MainSendClock(None).bound():
-            lane["client"]._chat_local(copy.deepcopy(rows), None, max_tokens=4096, tool_choice="auto")
-
-    lanes = (("llama.cpp /v1", [body["messages"] for body in bodies]),
-             ("Ollama /api/chat", [body["messages"] for body in ollama.posts]),
-             ("built-in", [body["messages"] for body in lane["sent"]]))
-    for name, wires in lanes:
-        assert len(wires) == 2, name
-        first, second = (json.dumps(wire[0], ensure_ascii=False, sort_keys=True) for wire in wires)
-        assert first == second, f"{name}: messages[0] changed between turns"
-    for name, wires in lanes:
-        for rows, wire, said in zip(turns, wires, SAID):
+    sent = _send(monkeypatch, install_http, data_root, turns)
+    for lane, pairs in sent.items():
+        first, second = (json.dumps(wire[0], ensure_ascii=False, sort_keys=True) for wire, _usage in pairs)
+        assert first == second, f"{lane}: messages[0] changed between turns"
+    for lane, pairs in sent.items():
+        for rows, (wire, usage), said in zip(turns, pairs, SAID):
             _assert_local_layout(rows, wire, said)
-        assert wires[0][1] != wires[1][1], name  # the room and facts moved, they did not vanish
-    assert [usage["wire_layout"] for usage in usages] == [{"local_stable_prefix": True, "moved_blocks": 1}] * 2
+            assert usage["wire_layout"] == {"local_stable_prefix": True, "moved_blocks": 1}, lane
+        assert pairs[0][0][1] != pairs[1][0][1], lane  # the room and facts moved, they did not vanish
+
+
+def test_nano_on_an_80k_window_keeps_messages_0_through_a_book_map_step(tmp_path, monkeypatch, install_http, data_root):
+    """Nano at 80 000 with a required handbook: the start and the view after its design bible yields to the map
+    (``memory_floor.step_book_map`` rewrites C's head, ``section_floor.reheaded``) each keep ``messages[0]``
+    byte-identical between two turns on every local lane."""
+    from ouroboros import memory_floor
+
+    plans = _plans(tmp_path, monkeypatch, mode="nano", window=80_000, required=True)
+    assert [plan.initial_mode for plan in plans] == ["nano", "nano"]
+    stepped = [memory_floor.step_book_map(plan, "nano") for plan in plans]
+    assert all(plan is not None for plan in stepped)
+    starts, steps = ([plan.messages_for("nano") for plan in group] for group in (plans, stepped))
+    assert [rows[0]["content"][-1]["text"] != start[0]["content"][-1]["text"] for rows, start in zip(steps, starts)] == [True] * 2
+    for requests in (starts, steps):
+        for lane, pairs in _send(monkeypatch, install_http, data_root, requests).items():
+            first, second = (json.dumps(wire[0], ensure_ascii=False, sort_keys=True) for wire, _usage in pairs)
+            assert first == second, f"{lane}: messages[0] changed between Nano turns"
+            for rows, (wire, _usage), said in zip(requests, pairs, SAID):
+                _assert_local_layout(rows, wire, said)
 
 
 def test_cloud_routes_send_the_bytes_they_sent_before_the_head_declaration(tmp_path, monkeypatch, subtests):
@@ -168,11 +195,8 @@ def test_cloud_routes_send_the_bytes_they_sent_before_the_head_declaration(tmp_p
     assert codex[0] == codex[1] and HOST_CONTEXT_NOTICE_LOCAL not in json.dumps(codex[0], ensure_ascii=False)
 
 
-def test_the_qwen35_template_renders_both_turns_alike_up_to_the_first_user_message(tmp_path, monkeypatch):
-    """The stand's own GGUF template (llama.cpp b12421, Qwen3.5-9B): the projection renders without an exception
-    and two turns share every token before the first user message, where the server checkpoints; the
-    canonical layout diverges inside the system message, and the OpenAI split's second system item is refused."""
-    jinja2 = pytest.importorskip("jinja2")
+def _qwen35():
+    jinja2 = pytest.importorskip("jinja2")  # a dev dependency; the app's own commit gate may lack it
     from jinja2.sandbox import ImmutableSandboxedEnvironment
 
     def raise_exception(message):
@@ -183,17 +207,40 @@ def test_the_qwen35_template_renders_both_turns_alike_up_to_the_first_user_messa
     template = environment.from_string(TEMPLATE.read_text(encoding="utf-8"))
 
     def render(messages):
-        return template.render(messages=messages, tools=TOOLS, add_generation_prompt=True)
+        # llama.cpp parses a call's JSON arguments before its template runs; the native rows already hold objects.
+        rows = [{**row, "tool_calls": [{**call, "function": {**call["function"], "arguments": json.loads(
+            call["function"]["arguments"])}} if isinstance(call["function"].get("arguments"), str) else call
+            for call in row["tool_calls"]]} if row.get("tool_calls") else row for row in messages]
+        return template.render(messages=rows, tools=TOOLS, add_generation_prompt=True)
 
+    return jinja2, render
+
+
+def test_the_qwen35_template_renders_every_lanes_payload_for_two_turns_and_a_tool_round(tmp_path, monkeypatch,
+                                                                                       install_http, data_root):
+    """The stand's own GGUF template (llama.cpp b12421, Qwen3.5-9B) over what each local lane actually sent, for two
+    turns and the tool round after each: no exception; every request renders alike up to the first user message,
+    where the server checkpoints; a round extends its turn's first request. The canonical layout diverges inside the
+    system message, and the OpenAI split's second system item is refused."""
+    from ouroboros.context_fit import seal_task_transcript
+
+    jinja2, render = _qwen35()
     turns = _turns(tmp_path, monkeypatch)
-    projected = [render(split_local_system_prefix(rows)[0]) for rows in turns]
+    rounds = []
+    for rows in turns:
+        call = {"id": "call-1", "type": "function", "function": {"name": "get_value", "arguments": '{"name": "x"}'}}
+        later = [*copy.deepcopy(rows), {"role": "assistant", "content": "", "tool_calls": [call]},
+                 {"role": "tool", "tool_call_id": "call-1", "name": "get_value", "content": "42"}]
+        seal_task_transcript(later)
+        rounds.append(later)
     user = "<|im_start|>user\n"
-    first = projected[0].index(user)
-    assert first == projected[1].index(user)
-    assert projected[0][:first + len(user + NOTICE)] == projected[1][:first + len(user + NOTICE)]
-    assert projected[0][first:].startswith(user + NOTICE + "## This room (")
-    assert SAID[1] in projected[1][projected[1].rindex(user):]
-
+    for lane, pairs in _send(monkeypatch, install_http, data_root, [*turns, *rounds]).items():
+        rendered = [render(wire) for wire, _usage in pairs]
+        first = rendered[0].index(user)
+        assert {text[:first + len(user + NOTICE)] for text in rendered} == {rendered[0][:first + len(user + NOTICE)]}, lane
+        assert rendered[0][first:].startswith(user + NOTICE + "## This room (") and SAID[1] in rendered[1], lane
+        assert rendered[2].startswith(rendered[0]) and rendered[3].startswith(rendered[1]), lane
+        assert "<tool_response>\n42\n</tool_response>" in rendered[3], lane
     canonical = [render(rows) for rows in turns]
     shared = next(i for i, (a, b) in enumerate(zip(*canonical)) if a != b)
     assert shared < canonical[0].index(user), "the canonical layout diverges before any checkpoint"
@@ -216,9 +263,68 @@ def test_the_built_in_model_counts_the_copy_it_sends(tmp_path, monkeypatch, data
     assert sent["messages"][-1] == {"role": "user", "content": clock.notes[0]}
 
 
+@pytest.mark.parametrize("target,local", [
+    ({"provider": "local"}, True),  # the built-in model
+    ({"provider": "openai-compatible", "base_url": "http://127.0.0.1:8080/v1"}, True),
+    ({"provider": "openai-compatible", "base_url": "http://ollama:11434/v1"}, True),
+    ({"provider": "openai-compatible", "base_url": "http://100.100.10.20:8080/v1"}, True),  # a Tailscale node
+    ({"provider": "openai-compatible", "base_url": "https://gpu-box.tail1234.ts.net/v1"}, True),  # its MagicDNS name
+    ({"provider": "openai-compatible", "base_url": "http://100.128.0.1:8080/v1"}, False),  # past 100.64.0.0/10
+    ({"provider": "openai-compatible", "base_url": "https://ts.net.example.com/v1"}, False),
+    ({"provider": "openai-compatible", "base_url": "https://compat.invalid/v1"}, False),
+    ({"provider": "openrouter", "base_url": "http://127.0.0.1:8080/v1"}, False),
+])
+def test_a_local_server_is_the_built_in_model_or_the_persons_own_address(target, local):
+    """``local_server_route`` also counts the built-in model and a tailnet node, for the layout alone: discovery
+    and the root readers keep ``server_window.private_host``, which a tailnet address does not pass."""
+    from ouroboros.llm_openai_compatible import local_server_route, project_route_system
+    from ouroboros.server_window import private_host
+
+    stable = {"type": "text", "text": "governance", "cache_control": {"type": "ephemeral"}}
+    rows = [{"role": "system", "content": [stable, {"type": "text", "text": "## This room\n\nrow"}],
+             STABLE_PREFIX_BLOCKS_KEY: 1}, {"role": "user", "content": "task"}]
+    assert local_server_route(target) is local
+    projected = project_route_system(dict(target), copy.deepcopy(rows))
+    assert (projected[1]["content"] == NOTICE + "## This room\n\nrow") is local
+    assert not private_host("http://100.100.10.20:8080/v1") and not private_host("https://gpu-box.tail1234.ts.net/v1")
+
+
+def test_the_estimate_prices_the_local_notice_at_the_window_edge(tmp_path, monkeypatch):
+    """The fit counts what a local server is sent (``estimate_context_prompt_tokens``): at the window where a cloud
+    route's request just fits, the built-in model's and a compatible server's same request misses by the notice."""
+    from ouroboros.context_anchor import InputAnchor
+    from ouroboros.context_fit import estimate_context_prompt_tokens, measure_main_fit
+    from tests._context_fit_fixtures import _plan
+
+    rows = _turns(tmp_path, monkeypatch)[0]
+    local = estimate_context_prompt_tokens(split_local_system_prefix(rows)[0], TOOLS)
+    sizes = {provider: estimate_context_prompt_tokens(rows, TOOLS, provider=provider)
+             for provider in ("anthropic", "deepseek", "local", "openai-compatible")}
+    assert sizes == {"anthropic": sizes["deepseek"], "deepseek": sizes["deepseek"], "local": local, "openai-compatible": local}
+    assert local - sizes["deepseek"] >= len(NOTICE) // 4 - 8
+
+    anchor = InputAnchor(input_tokens=1_000_000, estimate_tokens=1_000_000, round=1)  # this conversation's density 1.0
+
+    def deficit(provider, window):
+        plan = replace(_plan(preferred="max", window=window), provider=provider)
+        measured = measure_main_fit(plan, rows, TOOLS, anchor=anchor, profile="owner_max", rendered_mode="max",
+                                    round_id="edge:round:1").measurement
+        return measured, measured.capacity_deficit_tokens or 0
+
+    low, high = sizes["deepseek"], sizes["deepseek"] + 400_000
+    while low < high:  # the smallest window that holds the cloud route's request
+        middle = (low + high) // 2
+        low, high = (low, middle) if deficit("deepseek", middle)[1] == 0 else (middle + 1, high)
+    assert deficit("deepseek", high)[1] == 0 and deficit("deepseek", high - 1)[1] > 0
+    for provider in ("local", "openai-compatible"):
+        assert deficit(provider, high)[1] == local - sizes["deepseek"], provider
+
+
 def test_the_projection_leaves_every_other_shape_alone():
     """Undeclared, string or single-block systems and a second leading system pass unchanged; without a declared
-    head the whole changing block moves; a whitespace head is not a head."""
+    head the whole changing block moves; a whitespace head is not a head; an emptied head leaves nothing apart."""
+    from ouroboros.section_floor import reheaded
+
     stable = {"type": "text", "text": "governance", "cache_control": {"type": "ephemeral"}}
     task = {"role": "user", "content": "task"}
 
@@ -237,12 +343,15 @@ def test_the_projection_leaves_every_other_shape_alone():
                      task]
     blank = {"type": "text", "text": "  \n\n## This room", STABLE_HEAD_KEY: {"chars": 3}}
     assert split_local_system_prefix(declared(blank))[0][1]["content"] == NOTICE + blank["text"]
-    changing = {"type": "text", "text": "maps\n\n## This room", STABLE_HEAD_KEY: {"chars": 6}}
+    changing = {"type": "text", "text": "maps\n\n## This room", STABLE_HEAD_KEY: {"chars": 4}}
     split = split_local_system_prefix(declared(changing))[0]
-    assert split[0]["content"] == [stable, {"type": "text", "text": "maps\n\n"}]
+    assert split[0]["content"] == [stable, {"type": "text", "text": "maps"}]
     assert split[1]["content"] == NOTICE + "## This room" and split[2] == task
-    from ouroboros.section_floor import reheaded  # a yielded head (a book map's step) keeps its boundary true
-
-    narrowed = reheaded(changing, "maps", "map index, shorter")
-    assert narrowed["text"] == "map index, shorter\n\n## This room" and changing["text"] == "maps\n\n## This room"
-    assert split_local_system_prefix(declared(narrowed))[0][0]["content"][-1]["text"] == "map index, shorter\n\n"
+    narrowed = reheaded(changing, "maps", "map index, shorter")  # a yielded head (a book map's step)
+    assert narrowed == {"type": "text", "text": "map index, shorter\n\n## This room", STABLE_HEAD_KEY: {"chars": 18}}
+    assert split_local_system_prefix(declared(narrowed))[0][0]["content"][-1]["text"] == "map index, shorter"
+    emptied = reheaded(changing, "maps", "")
+    assert emptied == {"type": "text", "text": "## This room"} and changing["text"] == "maps\n\n## This room"
+    assert split_local_system_prefix(declared(emptied))[0][:2] == [{"role": "system", "content": [stable]},
+                                                                   {"role": "user", "content": NOTICE + "## This room"}]
+    assert STABLE_HEAD_KEY not in reheaded({"type": "text", "text": "maps", STABLE_HEAD_KEY: {"chars": 4}}, "maps", "m")

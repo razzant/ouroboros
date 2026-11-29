@@ -34,9 +34,10 @@ STABLE_PREFIX_BLOCKS_KEY = "_stable_prefix_blocks"
 # cut differently still agree on them; ``story_whole`` says this work's story was not cut at all
 # (``memory_view.story_is_whole``). Host-only, like the count.
 SHARED_HEAD_KEY = "_shared_head"
-# The same declaration on the changing block: its ``chars`` leading characters hold only its head (knowledge and
-# design maps, with the newlines that join the room), which changes when memory is written, never with a turn's room,
-# clock or counters. Read by the local-server projection (``split_local_system_prefix``); host-only, like the count.
+# The same declaration on the changing block: its ``chars`` leading characters are its head, a blank line joining the
+# rest (``section_floor._system_blocks``): the overview with its revision line, the knowledge index, in a project's room
+# its journal tail and workpad, the DESIGN map. It changes when one of them is written, never with a turn's room, clock
+# or counters. Read by the local-server projection (``split_local_system_prefix``); host-only, like the count.
 STABLE_HEAD_KEY = "_stable_head"
 # A reply's display projection, ``{"text", "reasoning"}``, where its history bytes hold both
 # (``llm_local.stamp_display``, the one reader of a local server's reasoning grammar). Progress and salvage read it;
@@ -218,7 +219,7 @@ def split_local_system_prefix(messages: List[Dict[str, Any]]) -> tuple[List[Dict
     if (isinstance(chars, int) and not isinstance(chars, bool) and 0 < chars < len(tail[0])
             and tail[0][:chars].strip()):
         kept.append({"type": "text", "text": tail[0][:chars]})
-        tail[0] = tail[0][chars:]
+        tail[0] = tail[0][chars:].removeprefix("\n\n")  # the blank line that joined them belongs to neither
     moved = [text for text in tail if text.strip()]
     if not moved:
         return messages, 0
