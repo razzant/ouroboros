@@ -763,6 +763,15 @@ def test_the_body_map_yields_before_an_optional_excerpt_and_the_excerpt_only_whe
     lowered = _plan(core, lost, "max")
     assert lowered.initial_mode == "low" and [row["section_id"] for row in _host_facts(lowered)] == ["body_map"]
     assert excerpt.full_text in _text(lowered) and _below_a_telling(lowered, "low") == 0
+    # Beside a near-empty memory the Map's own test never presses (nothing there can go below a telling): the
+    # excerpt's own turn takes the Map's parts first, never the excerpt's map beside the whole Map.
+    spare = booked(_core(tmp_path / "spare", head=[excerpt], snapshot=syn.snapshot()), tmp_path / "spare", body="Its mechanism. " * 12)
+    lost, held = 12_000, 200_000
+    while held - lost > 1:
+        middle = (lost + held) // 2
+        lost, held = (lost, middle) if not _host_facts(_plan(spare, middle, preferred)) else (middle, held)
+    near = _plan(spare, held - 1, preferred)  # the first window that cannot hold both whole
+    assert [row["section_id"] for row in _host_facts(near)] == ["body_map"] and excerpt.full_text in _text(near)
 
 
 def test_a_reader_of_the_manuals_alone_keeps_the_excerpt_whole_where_the_maps_parts_make_its_room(tmp_path, preferred="low"):

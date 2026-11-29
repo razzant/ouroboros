@@ -222,6 +222,12 @@ def test_the_packets_own_room_settles_what_the_inline_share_selected(governance_
     tight = settled_by_fit(roomy, size(roomy), whole - 1, size)
     assert tight.selected_inline == first.selected_inline and size(tight) <= whole - 1
     assert state(tight)[section][0] == "navigation" and "left out" in state(tight)[section][1]
+    # The share's own unit returns before one it had refused, though that one was considered first: a share that
+    # holds the smaller section and not the protocol, in a rendering one token past a room for either of them alone.
+    mid = next(g for g in map(governed, range(0, 400_000, 250)) if [path for path, _cost in g.share_admitted] == [section])
+    assert [path for path, _cost in mid.left_out] == [protocol]
+    own = settled_by_fit(mid, one + 1, one, size)
+    assert ARCH_TEXT in own.selected_inline and RELEASE_SYNC_TEXT not in own.selected_inline
     # A packet's seat is told on its own wire which matched addresses it was not given, and only then.
     from ouroboros.tools.governance_context import PACKET_LEFT_OUT, RETRIEVING_DELIVERY
 
