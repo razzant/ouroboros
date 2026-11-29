@@ -1,0 +1,138 @@
+"""The advisory checks of physical facts on the finished screen (devtools/ui_physical_checks.py; #4383, owner decision
+27.11.2026): each check says clean, warn or not_run with its reason and its facts, an unavailable page is not_run and
+never clean, and the run exits 0 whatever it finds. No browser starts here: the line check is judged from measurements
+in the shape the page's script returns, and the scale check reads sheets written for the case."""
+from __future__ import annotations
+
+import builtins
+import json
+import pathlib
+
+import devtools.ui_physical_checks as checks
+
+
+def _web(tmp_path: pathlib.Path, css: str) -> pathlib.Path:
+    web = tmp_path / "web"
+    web.mkdir(exist_ok=True)
+    (web / "page.css").write_text(css, encoding="utf-8")
+    return web
+
+
+def _debt(tmp_path: pathlib.Path, entries: list) -> pathlib.Path:
+    path = tmp_path / "debt.json"
+    path.write_text(json.dumps({"about": "test", "entries": entries}), encoding="utf-8")
+    return path
+
+
+def test_a_value_is_off_the_scale_only_when_it_carries_a_literal_length_or_an_unknown_weight():
+    on = [("padding", "0 var(--space-3)"), ("gap", "calc(var(--space-2) * 2)"), ("margin", "0"), ("margin", "0px auto"),
+          ("border-radius", "50%"), ("border-radius", "var(--radius-inner)"), ("box-shadow", "none"),
+          ("box-shadow", "var(--elev-rest)"), ("padding", "var(--x, 12px)"), ("font-weight", "600"),
+          ("font-weight", "var(--w)"), ("font-weight", "normal")]
+    off = [("padding", "10px 12px"), ("gap", "calc(var(--space-2) + 2px)"), ("margin-inline", "-11px"),
+           ("border-radius", "6px"), ("box-shadow", "0 0 0 2px var(--focus-ring)"), ("padding", "0.5em"),
+           ("font-weight", "700"), ("font-weight", "bold"), ("padding-top", "12px !important")]
+    assert [value for prop, value in on if checks.off_scale(prop, value)] == []
+    assert [value for prop, value in off if not checks.off_scale(prop, value)] == []
+
+
+def test_the_scale_check_warns_on_a_literal_beyond_the_recorded_debt_with_its_place(tmp_path):
+    web = _web(tmp_path, "/* padding: 99px */\n.a { padding: 10px 12px; }\n.b {\n  gap: var(--space-2);\n  border-radius: 6px;\n}\n")
+    debt = _debt(tmp_path, [["web/page.css", "padding", "10px 12px", 1]])
+    found = checks.check_scale(web, debt)
+    assert found["status"] == "warn", found
+    assert found["observations"] == [{"sheet": "web/page.css", "property": "border-radius", "value": "6px", "lines": [5],
+                                      "recorded": 0, "now": 1}], "a comment is no declaration; the recorded literal is no news"
+    # The same sheet with that literal recorded: clean, nothing to say.
+    clean = checks.check_scale(web, _debt(tmp_path, [["web/page.css", "padding", "10px 12px", 1],
+                                                     ["web/page.css", "border-radius", "6px", 1]]))
+    assert (clean["status"], clean["observations"]) == ("clean", [])
+
+
+def test_a_debt_larger_than_the_sheets_is_reported_so_the_list_can_shrink(tmp_path):
+    web = _web(tmp_path, ".a { padding: 10px; }\n")
+    found = checks.check_scale(web, _debt(tmp_path, [["web/page.css", "padding", "10px", 3], ["web/gone.css", "gap", "6px", 1]]))
+    assert found["status"] == "clean" and "--write-debt" in found["reason"], found
+    assert [(row["sheet"], row["recorded"], row["now"]) for row in found["observations"]] == [
+        ("web/gone.css", 1, 0), ("web/page.css", 3, 1)]
+
+
+def test_without_a_readable_debt_the_scale_check_is_not_run_never_clean(tmp_path):
+    web = _web(tmp_path, ".a { padding: 0; }\n")
+    for debt in (tmp_path / "missing.json", _debt(tmp_path, None)):
+        found = checks.check_scale(web, debt)
+        assert found["status"] == "not_run" and "--write-debt" in found["reason"], found
+
+
+def test_write_debt_records_todays_literals_and_the_next_run_is_clean(tmp_path):
+    web = _web(tmp_path, ".a { padding: 10px; margin: 0 4px; font-weight: 700; }\n.b { padding: 10px; }\n")
+    debt = tmp_path / "debt.json"
+    assert checks.main(["--write-debt", "--web", str(web), "--debt", str(debt)]) == 0
+    assert json.loads(debt.read_text(encoding="utf-8"))["entries"] == [
+        ["web/page.css", "font-weight", "700", 1], ["web/page.css", "margin", "0 4px", 1], ["web/page.css", "padding", "10px", 2]]
+    assert checks.check_scale(web, debt)["status"] == "clean"
+
+
+def _band(deltas, source="the window: --window-chrome-mid", device_px=0.5):
+    return {"band": "page header", "source": source, "line": 33.0, "devicePx": device_px,
+            "controls": [{"control": f"control {i}", "box": [10.0 * i, 18.0, 40.0, 30.0], "delta": delta}
+                         for i, delta in enumerate(deltas)]}
+
+
+def test_the_line_check_warns_on_a_centre_more_than_a_device_pixel_off_and_names_it():
+    measured = [{"page": "files", "viewport": "1280x860 chromium", "bands": [_band([0.0, -0.5, 0.25])]},
+                {"page": "circles", "viewport": "1280x860 chromium", "bands": [_band([0.0, 4.5])]}]
+    found = checks.judge_band(measured)
+    assert found["status"] == "warn", found
+    off = [row for row in found["observations"] if row.get("off")]
+    assert [(row["page"], row["control"], row["delta"]) for row in off] == [("circles", "control 1", 4.5)]
+    assert off[0]["source"] == "the window: --window-chrome-mid"
+    # Every band measured stays in the report with its line: one page's line beside another's is for the reader.
+    assert [(row["page"], row["line"], row["controls"]) for row in found["observations"] if "controls" in row] == [
+        ("files", 33.0, 3), ("circles", 33.0, 2)]
+    # Within a device pixel everywhere (half a CSS px at a scale of two): clean, with the count of what was measured.
+    good = checks.judge_band(measured[:1])
+    assert good["status"] == "clean" and good["reason"].startswith("3 control(s) in 1 band(s) on 1 page view(s)"), good
+    # The same half pixel on a scale-one screen is within its one device pixel as well; 1.25 is not.
+    assert checks.judge_band([{"page": "p", "viewport": "v", "bands": [_band([1.0], device_px=1.0)]}])["status"] == "clean"
+    assert checks.judge_band([{"page": "p", "viewport": "v", "bands": [_band([1.25], device_px=1.0)]}])["status"] == "warn"
+
+
+def test_nothing_drawn_or_nothing_to_draw_is_not_run_with_its_reason(monkeypatch):
+    assert checks.judge_band([{"page": "files", "viewport": "v", "bands": [_band([])]}])["status"] == "not_run"
+    assert checks.judge_band([])["status"] == "not_run"
+    no_page = checks.run_top_band("")
+    assert no_page["status"] == "not_run" and "--url" in no_page["reason"], no_page
+    real_import = builtins.__import__
+
+    def without_playwright(name, *args, **kwargs):
+        if name.startswith("playwright"):
+            raise ImportError("No module named 'playwright'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", without_playwright)
+    no_browser = checks.run_top_band("http://127.0.0.1:9")
+    assert no_browser["status"] == "not_run" and "Playwright is not installed" in no_browser["reason"], no_browser
+
+
+def test_the_cover_check_waits_for_the_books_line_on_what_may_cover_what():
+    found = checks.check_floating_cover()
+    assert (found["check"], found["status"], found["observations"]) == ("floating_cover", "not_run", [])
+    assert "docs/DESIGN.md" in found["reason"]
+
+
+def test_the_run_reports_every_check_and_exits_zero_on_warn_and_not_run(tmp_path, capsys):
+    web = _web(tmp_path, ".a { padding: 13px; }\n")
+    out = tmp_path / "report.json"
+    assert checks.main(["--web", str(web), "--debt", str(_debt(tmp_path, [])), "--out", str(out)]) == 0
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert data["advisory"] is True
+    assert data["summary"] == {"top_band_line": "not_run", "scale": "warn", "floating_cover": "not_run"}
+    assert "scale: warn" in capsys.readouterr().err
+
+
+def test_the_shells_attributes_can_be_written_into_a_page_served_without_it():
+    script = checks.chrome_script((66.0, 79.0, 25.5))
+    assert "dataset.windowChrome = 'integrated'" in script
+    assert "'--window-chrome-top', '66.0px'" in script and "'--window-chrome-mid', '25.5px'" in script
+    assert "--window-chrome-mid" not in checks.chrome_script((66.0, 79.0)), "no centre when the window reports none"
