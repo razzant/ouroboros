@@ -1,6 +1,6 @@
 """The owned llama-cpp-python server: an input-measurement route, a replayed tool call rendered with object
-arguments when a model's chat template fails on the JSON text the OpenAI wire carries (Qwen3.8's does), and what
-its managed launch reads first: the runtime probe, the GPU layers it serves and its environment."""
+arguments when a model's chat template fails on the JSON text the OpenAI wire carries (Qwen3.8's does), and the
+environment its managed launch starts with (last-position logits only)."""
 
 import hashlib
 import inspect
@@ -8,12 +8,6 @@ import json
 import os
 from collections.abc import Mapping
 from typing import Any
-
-# What the server imports at start (``main`` runs ``llama_cpp.server``), and whether that build reports a GPU it can
-# offload layers to (Metal, CUDA) as ``gpu_offload=1``; a build without the query prints nothing and still passes.
-RUNTIME_PROBE = ("import llama_cpp, llama_cpp.server.app\n"
-                 "try: print('gpu_offload=%d' % bool(llama_cpp.llama_supports_gpu_offload()))\n"
-                 "except Exception: pass")
 
 
 def input_fingerprint(payload: dict) -> str:
@@ -92,26 +86,6 @@ def with_last_position_logits(environ: Mapping[str, str]) -> dict:
     if named & {"logits_all", "draft_model"} or "CONFIG_FILE" in environ:
         return dict(environ)
     return {**environ, "LOGITS_ALL": "false"}
-
-
-def served_gpu_layers(configured: int, probe_output: Any) -> int:
-    """The ``--n_gpu_layers`` a managed launch passes. -1, the shipped default, offloads every layer only where the
-    runtime probe printed ``gpu_offload=1``; a build that reports no GPU or says nothing (an older build, a failed
-    query) keeps the processor launch it always had (0). Any other saved number, 0 included, is the owner's and
-    launches as written (Qwen3.5-9B Q8_0 on Apple Silicon, 2026-11-28: first token after 177.3 s on the processor,
-    1.49 s on Metal)."""
-    reported = "gpu_offload=1" in str(probe_output or "").split()
-    return 0 if configured == -1 and not reported else configured
-
-
-def gpu_startup_hint(served: int) -> str:
-    """What a launch that offloaded layers adds when its server exits while starting: GPU memory may not have held
-    them, and 0 runs the model on the processor. Nothing relaunches it on the processor by itself."""
-    if not served:
-        return ""
-    layers = "every layer" if served < 0 else f"{served} layer{'' if served == 1 else 's'}"
-    return (f" The server was loading {layers} onto the GPU. If GPU memory ran out, set Layers on the GPU to 0 in "
-            "Settings → Models → Local model and start again: the model then runs on the processor.")
 
 
 def install_object_tool_arguments() -> None:

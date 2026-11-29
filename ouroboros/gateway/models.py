@@ -799,7 +799,7 @@ async def api_local_model_start(request: Request) -> JSONResponse:
         source = body.get("source", "").strip()
         filename = body.get("filename", "").strip()
         port = int(body.get("port", 8766))
-        n_gpu_layers = int(body.get("n_gpu_layers", -1))
+        n_gpu_layers = -1 if body.get("n_gpu_layers") in (None, "") else int(body["n_gpu_layers"])  # blank: Auto
         n_ctx = int(body.get("n_ctx", 0))
         chat_format = body.get("chat_format", "").strip()
 
@@ -840,7 +840,7 @@ async def api_local_model_start(request: Request) -> JSONResponse:
         model_path = await asyncio.to_thread(mgr.download_model, source, filename)
 
         mgr.start_server(model_path, port=port, n_gpu_layers=n_gpu_layers, n_ctx=n_ctx,
-                         chat_format=chat_format, source=source, filename=filename)
+                         chat_format=chat_format, source=source, filename=filename, runtime_checked=True)
         return JSONResponse({"status": "starting", "model_path": model_path})
     except Exception as e:
         return json_exception(e)

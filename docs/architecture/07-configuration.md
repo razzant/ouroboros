@@ -185,7 +185,7 @@ One row per key (`settings_defaults.py`). `unset`-default rows (plus `Env-only` 
 | LOCAL_MODEL_SOURCE | "" | HF repo or path |
 | LOCAL_MODEL_FILENAME | "" | GGUF filename (split first shard expanded) |
 | LOCAL_MODEL_CONTEXT_LENGTH | 65536 | Context window |
-| LOCAL_MODEL_N_GPU_LAYERS | -1 | -1: all on a usable GPU |
+| LOCAL_MODEL_N_GPU_LAYERS | -1 | GPU offload layers |
 | USE_LOCAL_MAIN | false | Route Main locally |
 | USE_LOCAL_HEAVY | false | Migration input only, unrouted |
 | USE_LOCAL_LIGHT | false | Route Light locally |

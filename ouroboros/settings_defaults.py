@@ -328,7 +328,7 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     "LOCAL_MODEL_SOURCE": "",
     "LOCAL_MODEL_FILENAME": "",
     "LOCAL_MODEL_PORT": 8766,
-    # -1: every layer where the runtime reports a GPU, else the processor (local_model_server.served_gpu_layers).
+    # -1: every layer where the runtime reports a GPU, else the processor (local_model_launch.served_gpu_layers).
     "LOCAL_MODEL_N_GPU_LAYERS": -1,
     "LOCAL_MODEL_CONTEXT_LENGTH": 65536,
     "LOCAL_MODEL_CHAT_FORMAT": "",

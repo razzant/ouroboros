@@ -769,7 +769,8 @@ def validate_setup_payload(data: dict, current_settings: dict) -> Tuple[dict, st
 
     try:
         local_context_length = int(data.get("LOCAL_MODEL_CONTEXT_LENGTH") or SETTINGS_DEFAULTS["LOCAL_MODEL_CONTEXT_LENGTH"])
-        local_gpu_layers = int(data.get("LOCAL_MODEL_N_GPU_LAYERS") if data.get("LOCAL_MODEL_N_GPU_LAYERS") is not None
+        raw_gpu_layers = data.get("LOCAL_MODEL_N_GPU_LAYERS")  # a blank field is the default, a typo an error
+        local_gpu_layers = int(raw_gpu_layers if raw_gpu_layers not in (None, "")
                                else SETTINGS_DEFAULTS["LOCAL_MODEL_N_GPU_LAYERS"])
     except (TypeError, ValueError):
         return {}, "Local model context length and GPU layers must be integers."

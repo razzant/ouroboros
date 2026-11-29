@@ -464,7 +464,8 @@ def test_autostart_guard_admits_only_a_configured_source(offline_manager, monkey
     if source.strip():
         download.assert_called_once_with("fixture/source", "fixture.gguf")
         start.assert_called_once_with("/models/fixture.gguf", port=9123, n_gpu_layers=7, n_ctx=8192,
-                                      chat_format="chatml", source="fixture/source", filename="fixture.gguf")
+                                      chat_format="chatml", source="fixture/source", filename="fixture.gguf",
+                                      runtime_checked=True)  # its own check_runtime just passed
         assert "LOCAL_MODEL_SOURCE is empty" not in caplog.text
     else:
         download.assert_not_called()

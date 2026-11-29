@@ -58,7 +58,7 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
             ['local-source', 'localSource', 'Model Source', 'unsloth/Qwen3.5-9B-GGUF or /absolute/path/model.gguf', 'Use either a HuggingFace repo ID or a local absolute GGUF path.', 'field field-full'],
             ['local-filename', 'localFilename', 'GGUF Filename', 'Qwen3.5-9B-Q4_K_M.gguf', 'Required only for HuggingFace repo IDs. Leave empty when the source is a direct filesystem path.', 'field field-full'],
             ['local-context', 'localContextLength', 'Context Length', '', '', 'field', 'number', '2048', '1024'],
-            ['local-gpu-layers', 'localGpuLayers', 'GPU Layers', '', '', 'field', 'number', '', '1'],
+            ['local-gpu-layers', 'localGpuLayers', 'GPU Layers', '', '-1: every layer on the GPU when the runtime finds one. 0: the processor only.', 'field', 'number', '', '1'],
             ['local-chat-format', 'localChatFormat', 'Chat Format', 'Leave empty for auto-detect', '', 'field field-full'],
         ];
         const MODEL_DEFAULTS = bootstrap.modelDefaults || {};
@@ -562,7 +562,7 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
             source: trim(state.localSource),
             filename: trim(state.localFilename),
             port: 8766,
-            n_gpu_layers: parseInt(state.localGpuLayers, 10),
+            n_gpu_layers: Number.isNaN(parseInt(state.localGpuLayers, 10)) ? -1 : parseInt(state.localGpuLayers, 10),
             n_ctx: parseInt(state.localContextLength, 10) || 65536,
             chat_format: trim(state.localChatFormat),
         };

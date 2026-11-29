@@ -12,7 +12,8 @@ import threading
 import time
 from typing import Any, Callable, Dict, Optional
 
-from ouroboros.local_model_server import RUNTIME_PROBE, gpu_startup_hint, served_gpu_layers, with_last_position_logits
+from ouroboros.local_model_launch import GPU_PROBE, exit_words, local_model_settings, served_gpu_layers
+from ouroboros.local_model_server import with_last_position_logits
 from ouroboros.platform_layer import (
     IS_MACOS, terminate_process_tree, kill_process_tree,
     subprocess_new_group_kwargs, subprocess_hidden_kwargs,
@@ -52,21 +53,8 @@ def local_artifact_key(source: str = "", filename: str = "", *, model_path: str 
     return f"hf:{source}:{resolved}"
 
 
-def local_model_settings(values: dict) -> dict:
-    """Effective launch values, shared by execution and saved/applied comparison."""
-    from ouroboros.settings_defaults import SETTINGS_DEFAULTS
-
-    default = int(SETTINGS_DEFAULTS["LOCAL_MODEL_CONTEXT_LENGTH"])
-    context = int(values.get("LOCAL_MODEL_CONTEXT_LENGTH", default))
-    return {
-        "LOCAL_MODEL_SOURCE": str(values.get("LOCAL_MODEL_SOURCE") or "").strip(),
-        "LOCAL_MODEL_FILENAME": str(values.get("LOCAL_MODEL_FILENAME") or "").strip(),
-        "LOCAL_MODEL_PORT": int(values.get("LOCAL_MODEL_PORT", _LOCAL_MODEL_DEFAULT_PORT)),
-        "LOCAL_MODEL_N_GPU_LAYERS": int(values.get("LOCAL_MODEL_N_GPU_LAYERS",
-                                                   SETTINGS_DEFAULTS["LOCAL_MODEL_N_GPU_LAYERS"])),
-        "LOCAL_MODEL_CONTEXT_LENGTH": context if context > 0 else default,
-        "LOCAL_MODEL_CHAT_FORMAT": str(values.get("LOCAL_MODEL_CHAT_FORMAT") or "").strip(),
-    }
+# What the owned server imports at start (``local_model_server`` runs ``llama_cpp.server``).
+RUNTIME_PROBE = "import llama_cpp, llama_cpp.server.app"
 
 def _get_install_command() -> list:
     """Return the llama-cpp-python pip install command."""
@@ -100,10 +88,10 @@ def _with_hidden_subprocess(kwargs: Dict[str, Any]) -> Dict[str, Any]:
     return kwargs
 
 
-def _run_runtime_probe() -> subprocess.CompletedProcess:
-    """The server application's import probe, shared by the runtime check and start_server."""
+def _run_runtime_probe(script: str = RUNTIME_PROBE) -> subprocess.CompletedProcess:
+    """The server application's import probe, shared by the runtime check and start_server; ``GPU_PROBE`` too."""
     return subprocess.run(
-        [sys.executable, "-c", RUNTIME_PROBE],
+        [sys.executable, "-c", script],
         **_with_hidden_subprocess({"capture_output": True, "text": True, "timeout": 15}),
     )
 
@@ -150,11 +138,13 @@ class LocalModelManager:
         self._serving_context_length: int = 0
         self._measurement_route: bool = False
         self._served_gpu_layers: int = 0  # the --n_gpu_layers the current launch passed
+        self._gpu_note: str = ""  # why that launch keeps a requested -1 on the processor
         self._model_name: str = ""
         self._launch_settings: dict = {}
         self._applied_settings: dict = {}
         self._download_progress: float = 0.0
         self._stderr_buf: bytes = b""
+        self._stderr_thread: Optional[threading.Thread] = None
         # Runtime (llama-cpp-python) install state
         self._runtime_status: str = "unknown"  # unknown | ok | missing | installing | install_ok | install_error
         self._runtime_install_log: str = ""
@@ -165,11 +155,25 @@ class LocalModelManager:
         self._stopping: set = set()  # children a stop detached and still awaits: Panic's request reaches them
 
     def get_status(self) -> str:
-        if self._proc is not None and self._proc.poll() is not None:
-            self._status = "error"
-            self._error = f"Server exited with code {self._proc.returncode}"
-            self._proc = None
+        proc = self._proc
+        if proc is not None and proc.poll() is not None:
+            self._record_process_exit(proc)
         return self._status
+
+    def _record_process_exit(self, proc: Optional[subprocess.Popen]) -> None:
+        """The one record of an exited server, whichever observer sees it first (a status read or the start's health
+        wait): its code, the log its drain read to the end, and for a start the words of ``exit_words``. A stop or a
+        new start already replaced the process when ``proc`` is no longer the manager's; nothing is written then."""
+        drain = self._stderr_thread
+        if drain is not None and drain is not threading.current_thread():
+            drain.join(timeout=0.5)  # the drain keeps the log only once it reads the end of the pipe
+        with self._lock:
+            if self._proc is not proc:
+                return
+            log_text = self._stderr_buf.decode("utf-8", errors="replace")
+            self._error = exit_words(getattr(proc, "returncode", "?"), log_text, self._served_gpu_layers,
+                                     starting=self._status == "loading")
+            self._status, self._proc = "error", None
 
     @property
     def port(self) -> int:
@@ -188,6 +192,7 @@ class LocalModelManager:
             "context_length": self._context_length,
             "port": self._port,
             "download_progress": self._download_progress,
+            "gpu": {"layers": self._served_gpu_layers, "note": self._gpu_note},
             "runtime_status": self._runtime_status,
             "runtime_install_log": self._runtime_install_log[-500:] if self._runtime_install_log else "",
         }
@@ -195,8 +200,8 @@ class LocalModelManager:
     def settings_application(self, settings: dict) -> dict:
         """A ready owned process applies its captured inputs; other states do not."""
         desired = local_model_settings(settings)
+        status = self.get_status()  # read before the lock: an exited server's record takes it itself
         with self._lock:
-            status = self.get_status()
             applied = dict(self._applied_settings) if status == "ready" else {}
         pending = sorted(key for key in desired if key in applied and desired[key] != applied[key])
         unknown = sorted(set(desired) - set(applied)) if status == "ready" else []
@@ -486,8 +491,9 @@ class LocalModelManager:
         chat_format: str = "",
         source: str | None = None,
         filename: str | None = None,
+        runtime_checked: bool = False,
     ) -> None:
-        """Start the server; rechecks runtime as a safety net before Popen."""
+        """Start the server; rechecks the runtime before Popen unless its caller just did (``runtime_checked``)."""
         with self._lock:
             if self._panic_requested:
                 raise RuntimeError("Local model startup cancelled by Panic")
@@ -513,12 +519,12 @@ class LocalModelManager:
             self._measurement_route = True
 
             try:
-                probe = _run_runtime_probe()
+                probe = None if runtime_checked else _run_runtime_probe()
             except Exception as exc:
                 self._status = "error"
                 self._error = f"Failed to verify llama-cpp-python installation: {exc}"
                 raise RuntimeError(self._error) from exc
-            if probe.returncode != 0:
+            if probe is not None and probe.returncode != 0:
                 self._status = "error"
                 details = (probe.stderr or probe.stdout or "").strip()
                 hint = _get_runtime_hint()
@@ -528,7 +534,10 @@ class LocalModelManager:
                 raise RuntimeError(self._error)
 
             # The applied settings keep the configured value; the command line carries what this runtime can serve.
-            self._served_gpu_layers = served_gpu_layers(n_gpu_layers, getattr(probe, "stdout", None))
+            self._served_gpu_layers, self._gpu_note = served_gpu_layers(
+                n_gpu_layers, lambda: _run_runtime_probe(GPU_PROBE))
+            if self._gpu_note:
+                log.warning("Local model runs on the processor: %s", self._gpu_note)
             cmd = [
                 sys.executable, "-m", "ouroboros.local_model_server",
                 "--model", model_path,
@@ -572,9 +581,10 @@ class LocalModelManager:
                 raise RuntimeError(self._error)
 
             self._stderr_buf = b""
-            threading.Thread(
+            self._stderr_thread = threading.Thread(
                 target=self._drain_stderr, daemon=True, name="local-model-stderr"
-            ).start()
+            )
+            self._stderr_thread.start()
 
         threading.Thread(
             target=self._wait_for_healthy, daemon=True, name="local-model-health"
@@ -585,29 +595,17 @@ class LocalModelManager:
         proc = self._proc
         if proc is None or proc.stderr is None:
             return
-        self._stderr_buf = _read_tail(proc.stderr, 2048)
+        self._stderr_buf = _read_tail(proc.stderr, 4096)
 
     def _wait_for_healthy(self, timeout: float = 300.0) -> None:
         """Poll the local server until healthy or timed out."""
-        proc, served = self._proc, self._served_gpu_layers
+        proc = self._proc
         start = time.time()
         while time.time() - start < timeout:
             if self._proc is not proc:
                 return
-            if self._proc is None or self._proc.poll() is not None:
-                self._status = "error"
-                rc = self._proc.returncode if self._proc else "?"
-                stderr_tail = ""
-                if self._stderr_buf:
-                    try:
-                        stderr_tail = self._stderr_buf.decode("utf-8", errors="replace")[-500:]
-                    except Exception:
-                        pass
-                self._error = f"Server process exited during startup (code {rc})"
-                if stderr_tail:
-                    self._error += f": {stderr_tail}"
-                self._error += gpu_startup_hint(served)  # names the processor launch; never retries one itself
-                self._proc = None
+            if proc is None or proc.poll() is not None:
+                self._record_process_exit(proc)  # a status read may have recorded it first: one record either way
                 return
             try:
                 health = self.health_check()
@@ -628,7 +626,7 @@ class LocalModelManager:
                             log.warning("Local model service binding unavailable; health remains ready", exc_info=True)
                         self._status = "ready"
                         self._applied_settings = dict(self._launch_settings)
-                        self._context_length = health.get("context_length", 0)
+                        self._context_length = health.get("context_length") or self._serving_context_length
                         self._model_name = health.get("model_name", "")
                     log.info(
                         "Local model server ready (ctx=%d, model=%s)",
@@ -679,6 +677,7 @@ class LocalModelManager:
 
             self._serving_context_length = 0
             self._measurement_route = False
+            self._served_gpu_layers, self._gpu_note = 0, ""
             self._model_name = ""
             self._stderr_buf = b""
 

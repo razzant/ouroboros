@@ -402,7 +402,7 @@ export const ROWS = [
         aliases: ['Context Length'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'LOCAL_MODEL_N_GPU_LAYERS', keys: ['LOCAL_MODEL_N_GPU_LAYERS'], page: 'models/local', fold: true,
-        name: 'Layers on the GPU', meta: '-1 puts every layer there.', more: '',
+        name: 'Layers on the GPU', meta: '-1 puts every layer there when the runtime finds a GPU; 0 keeps the model on the processor.', more: '',
         control: { kind: 'number', min: -1 },
         aliases: ['GPU Layers (-1 = all)', 'GPU Layers'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },

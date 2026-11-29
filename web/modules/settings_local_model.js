@@ -25,12 +25,29 @@ export function applyLocalModelPolicy(root, fixed) {
     if (note) note.hidden = !fixed;
 }
 
+/** Where a ready model computes, from the status's `gpu` (`layers` it was started with, `note` on why -1 stayed off). */
+function gpuWords(gpu) {
+    const layers = Number(gpu?.layers);
+    if (!gpu || !Number.isInteger(layers)) return '';
+    if (layers < 0) return ' · on the GPU';
+    if (layers > 0) return ` · ${layers} layer${layers === 1 ? '' : 's'} on the GPU`;
+    return ` · on the processor${gpu.note ? `: ${gpu.note}` : ''}`;
+}
+
+/** The GPU layers Start sends for the field's text: a cleared or malformed field is -1, the default (every layer where
+ *  the runtime finds a GPU), never `null`. */
+export function launchGpuLayers(text) {
+    const layers = parseInt(text, 10);
+    return Number.isNaN(layers) ? -1 : layers;
+}
+
 /** The local model's state in words: `{ text, tone }` from one status answer. */
 export function localModelStatusWords(d = {}) {
     const status = String(d.status || 'offline');
     const installing = d.runtime_status === 'installing';
     let text = status.charAt(0).toUpperCase() + status.slice(1);
     if (status === 'ready' && d.context_length) text += ` · context ${d.context_length}`;
+    if (status === 'ready') text += gpuWords(d.gpu);
     if (status === 'downloading' && d.download_progress != null) text += ` · ${Math.round(d.download_progress * 100)}%`;
     if (installing) text = 'Installing the local runtime…';
     if (d.runtime_status === 'install_ok') text += ' · runtime installed';
@@ -79,7 +96,7 @@ function mountLocalModel(container, { path, ctx }) {
     const typed = (key) => String(container.querySelector(`[data-setting-row="${key}"] [data-setting-control]`)?.value ?? '').trim();
     const launchBody = () => ({
         source: typed('LOCAL_MODEL_SOURCE'), filename: typed('LOCAL_MODEL_FILENAME'), port: parseInt(typed('LOCAL_MODEL_PORT'), 10) || 8766,
-        n_gpu_layers: parseInt(typed('LOCAL_MODEL_N_GPU_LAYERS'), 10), n_ctx: parseInt(typed('LOCAL_MODEL_CONTEXT_LENGTH'), 10) || 65536,
+        n_gpu_layers: launchGpuLayers(typed('LOCAL_MODEL_N_GPU_LAYERS')), n_ctx: parseInt(typed('LOCAL_MODEL_CONTEXT_LENGTH'), 10) || 65536,
         chat_format: typed('LOCAL_MODEL_CHAT_FORMAT'),
     });
 

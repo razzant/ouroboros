@@ -13,7 +13,7 @@ import { GENERIC_HARNESS_MARK, HARNESS_MARKS } from '../modules/harness_presenta
 import { modelCatalog } from '../modules/model_catalog_store.js';
 import { MODEL_PROCESSING_PREFERENCES_KEY } from '../modules/route_editor_primitives.js';
 import { forgetSettingRows, outcomeLine, readSettings } from '../modules/settings_controls.js';
-import { localModelStatusWords } from '../modules/settings_local_model.js';
+import { launchGpuLayers, localModelStatusWords } from '../modules/settings_local_model.js';
 import { settingsPageFor } from '../modules/settings_pages.js';
 import { HAND_WRITTEN, ROWS, rowById, rowsOf } from '../modules/settings_rows.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
@@ -1317,6 +1317,19 @@ test('a saved local-model setting says it applies when the local model is restar
     assert.doesNotMatch(readFileSync(new URL('../modules/settings_local_model.js', import.meta.url), 'utf8'), /Restart (now|Ouroboros)|restart_required|['"]restart['"]/);
     assert.deepEqual(localModelStatusWords({ status: 'ready', context_length: 16384 }), { text: 'Ready · context 16384', tone: 'ok' });
     assert.deepEqual(localModelStatusWords({ status: 'error', error: 'no such file' }), { text: 'Error · no such file', tone: 'danger' });
+});
+
+test('the local model says where it computes, and a cleared GPU layers field starts with -1', () => {
+    const words = (gpu, status = 'ready') => localModelStatusWords({ status, context_length: 65536, gpu }).text;
+    assert.equal(words({ layers: -1, note: '' }), 'Ready · context 65536 · on the GPU');
+    assert.equal(words({ layers: 12, note: '' }), 'Ready · context 65536 · 12 layers on the GPU');
+    assert.equal(words({ layers: 0, note: '' }), 'Ready · context 65536 · on the processor');
+    assert.equal(words({ layers: 0, note: 'this runtime reports no GPU' }),
+        'Ready · context 65536 · on the processor: this runtime reports no GPU');
+    assert.equal(words(undefined), 'Ready · context 65536', 'an older core reports no gpu: nothing is claimed');
+    assert.equal(words({ layers: -1, note: '' }, 'loading'), 'Loading');
+    assert.deepEqual(['', ' ', 'many', '-1', '0', '12'].map(launchGpuLayers), [-1, -1, -1, -1, 0, 12]);
+    assert.match(rowById('LOCAL_MODEL_N_GPU_LAYERS').meta, /-1 puts every layer there when the runtime finds a GPU; 0 keeps the model on the processor/);
 });
 
 test('an empty Safety Supervisor shows what the runtime gives it along Safety → Light → Main: the model, the account, the tier', async (t) => {
