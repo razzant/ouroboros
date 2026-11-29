@@ -395,11 +395,13 @@ def test_confirmation_keeps_the_signature_line_read_under_the_header(quiz_lab, b
 
 
 # What a settled card leaves between its last drawn part and its time line (the held box, when one still stands, is no
-# part), beside the time line's own margin: no empty chin is a gap of that margin alone.
+# part), beside what always lies there: the card's own bottom edge (padding, border, margin) and the time line's margin.
+# No empty chin is a gap of those alone.
 CHIN = """card => {
-    const time = card.closest('.chat-bubble').querySelector('.msg-time');
+    const time = card.closest('.chat-bubble').querySelector('.msg-time'), edge = getComputedStyle(card);
     const parts = [...card.children].filter(n => n.getClientRects().length && !n.classList.contains('chat-settle-slot'));
-    return {slot: !!card.querySelector('.chat-settle-slot'), margin: parseFloat(getComputedStyle(time).marginTop),
+    return {slot: !!card.querySelector('.chat-settle-slot'), margin: parseFloat(getComputedStyle(time).marginTop)
+            + parseFloat(edge.paddingBottom) + parseFloat(edge.borderBottomWidth) + parseFloat(edge.marginBottom),
         gap: time.getBoundingClientRect().top - parts[parts.length - 1].getBoundingClientRect().bottom};
 }"""
 # Until the card's held box is gone, each frame: the top of `observed`, the box's height and its running transitions.
