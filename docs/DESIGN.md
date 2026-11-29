@@ -186,6 +186,47 @@ gradient behind content or on an object, and no glows, textures, outlines or neu
   style.css "Airy dopamine", written once for both themes. A page maps its own
   elements onto these roles and adds no recipe.
 
+## How to build a screen
+
+A screen is the shared parts in one order. Each step names the rule that owns it, so building a screen and reviewing
+one walk the same path; its quantities are records in the style sheets (below), never numbers in this book.
+
+1. **Header.** The one header (`web/modules/page_header.js`, §10 "Page header"): Back named by where it leads, the
+   place's name and status, its actions at the end, all on the band's line (in the macOS window, the lights' row). A
+   page has no caption line.
+2. **Body.** A place with pages is one section list (§10 "A section with pages"). Every control comes from the register
+   of parts in `web/ui.css` (principle 8); a part that cannot do the job changes there, every consumer named.
+3. **First row and edges.** The first row starts under the band (in the macOS window under the lights' row, §10 "Page
+   header"; in a room it clears the bar, "A room's edges"). Content passes under the one edge where more waits (§10
+   "One edge"), except the Widgets board, crisp, and a room's feed, unmasked; a long description folds on the shared
+   edge, its door outside the fold (principle 9).
+4. **States.** Each place draws its reading, empty, partial and failed states in its own words, at the counts and the
+   longest names real installations reach; what is unknown is said, never drawn as zero (principles 5 and 7).
+5. **Messages.** News is the toast, a place's state stays in the place, a decision is its question card or dialog (§4,
+   the channel table beside the notices rule).
+6. **Frames.** A visible change is looked at before and after on the flows it touches (CONTRIBUTING's evidence); a
+   frame nobody looked at verifies nothing. `devtools/ui_physical_checks.py` measures the band's line and the scale on
+   the finished screen; it judges nothing and blocks nothing.
+
+### Quantities
+
+Each quantity is one record in a style sheet; the book names its role and points to the record.
+
+| Role | Record |
+| --- | --- |
+| Type sizes · line heights | `--type-*` · `--line-*` (`web/ui.css`) |
+| Ink: primary, secondary, meta, disabled | `--text-primary`, `--text-secondary`, `--text-meta`, `--text-disabled` (`web/ui.css`) |
+| Spacing | `--space-*` (`web/ui.css`) |
+| Corner radii by role | `--radius-object`, `--radius-inner`, `--radius-sheet`, `--pill-radius` (`web/ui.css`) |
+| Rest and float shadows | `--elev-rest`, `--elev-float` (`web/ui.css`) |
+| Glass over content · the veil behind a sheet | `--glass` · `--scrim-filter` (`web/ui.css`) |
+| An edge: its curve, its default length, a room edge's two blur steps | `--edge-curve`, `--edge-length`, `--edge-blur-soft`, `--edge-blur-deep` (`web/ui.css`) |
+| Control heights · a finger's reach | `--control-h`, `--control-h-sm`, `--control-h-float` · `--touch-target-min` (`web/ui.css`) |
+| A page band's row and inset | `--page-header-row-h`, `--page-header-padding-x` (`web/ui.css`) |
+| The macOS window's band: the lights' centre, its row, the clearance past the lights | `--window-chrome-mid`, `--window-chrome-row`, `--window-chrome-clearance` (`web/style.css`) |
+| A check box's glyph | `--checkbox-size`, `--checkbox-radius` (`web/ui.css`) |
+| Motion | `--motion-tone`, `--motion-open`, `--motion-close`, `--motion-fade`, `--ease-sheet` (`web/ui.css`) |
+
 ## Appearance
 
 **Settings → Appearance → Light / Dark / System**: new clients start on System;
@@ -795,6 +836,17 @@ place may end by itself, but where the line is its fact's only home (a setting's
 needed restart stays until the row's next result, an edit or leaving its page. A current fact ends with its fact; unread ends when the message
 is shown; a retained record (Updates, history, `Input saved`) lives with its record, with
 no timer. Older toasts and statuses are checked against this when touched.
+
+Beside the toast for news, the other channels:
+
+| What happened | Where it is said | What ends it |
+| --- | --- | --- |
+| An action succeeded and its result shows anyway (saved, copied) | A short mark at the element, or nothing | Itself |
+| An action failed and can be tried again | A line where the action lives, with its retry; the words stay in their field | The next result, an edit, a cancel or leaving the page |
+| The owner must decide | The question card in the feed, or a dialog; a notice may remind of it, never replace it | The answer |
+| A state of a room (starting, reconnecting, a list still being read) | Its status in the room's header, its details in the work list | The state passing |
+| An event that explains what follows (a setting changed elsewhere, a work stopped) | A System row in the feed | It stays in the history |
+| The program retries by itself | One phrase in the status while the person has something to wait for; otherwise nothing | Success, or the move to failed |
 
 Activity rows separate schedule lifecycle (`active`, `disabled`, `consumed once ·
 history`, `withdrawn`, `deletion pending · work in flight`) from actions
