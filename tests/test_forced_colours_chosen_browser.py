@@ -5,9 +5,9 @@ takes the system highlight as its edge.
 
 Read by paint, so a rule's spelling, grouping or order neither fools nor trips it: each part is shot, then shot again
 with every underline switched off, and a part whose pixels change is underlined. The sidebar and Settings are the real
-SPA; the tabs, segments, model suggestions and a composer strip come from the product's own renderers on its page. Both engines, under Playwright's emulation
-of the forced-colors media feature (a real High Contrast palette is not run). Uses the static-server/API fixture; never
-starts the runtime or reads live data.
+SPA; the tabs, segments, model suggestions and a composer strip come from the product's own renderers on its page.
+Both engines, under Playwright's emulation of the forced-colors media feature (a real High Contrast palette is not
+run). Uses the static-server/API fixture; never starts the runtime or reads live data.
 """
 from __future__ import annotations
 
@@ -139,10 +139,12 @@ def test_the_chosen_place_underlines_its_name_and_nothing_beside_it(forced_ui):
         # While a restart waits the chosen option says so beside its label (settings_controls.js paints the words).
         page.locator(f'{access} .settings-choice[aria-checked="true"] [data-setting-mark]').evaluate(
             "node => { node.textContent = 'After restart'; }")
-        expect(page, [("the chosen label", f'{access} .settings-choice[aria-checked="true"] .settings-choice-label', None),
-                      ("its badge", f'{access} .settings-choice[aria-checked="true"] .settings-choice-mark', None),
-                      ("its note", f'{access} .settings-choice[aria-checked="true"] .settings-choice-note', None),
-                      ("another label", f'{access} .settings-choice[aria-checked="false"] .settings-choice-label', None)],
+        chosen = f'{access} .settings-choice[aria-checked="true"]'
+        other = f'{access} .settings-choice[aria-checked="false"]'
+        expect(page, [("the chosen label", f"{chosen} .settings-choice-label", None),
+                      ("its badge", f"{chosen} .settings-choice-mark", None),
+                      ("its note", f"{chosen} .settings-choice-note", None),
+                      ("another label", f"{other} .settings-choice-label", None)],
                {"the chosen label"})
     finally:
         setup_browser.capture(page, f"forced-chosen-place-{forced_ui['engine']}")
@@ -153,7 +155,8 @@ CONTROLS = """async () => {
     const host = document.createElement('div');
     host.id = 'forced-controls';
     // Over the room, under the popover layer (ui.css --z-popover), where the model list opens outside this host.
-    host.style.cssText = 'position:fixed;inset:0;z-index:calc(var(--z-popover) - 1);overflow:auto;padding:16px;background:var(--bg-primary)';
+    host.style.cssText = 'position:fixed;inset:0;z-index:calc(var(--z-popover) - 1);overflow:auto;padding:16px;'
+        + 'background:var(--bg-primary)';
     document.body.append(host);
     const header = await import('/static/modules/page_header.js');
     host.insertAdjacentHTML('beforeend', header.renderTabStrip({dataAttr: 'data-probe-tab', active: 'overview',
