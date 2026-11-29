@@ -138,15 +138,21 @@ def triad_fit_note() -> str:
 
 def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
                      diff_text: str, changed: str, target_repo, ctx=None,
-                     subject=None, slots: Optional[list] = None, compact_diff=None, calibrated=None) -> tuple:
+                     subject=None, slots: Optional[list] = None, compact_diff=None, calibrated=None,
+                     quorum=None, limits=None) -> tuple:
     """The api pack's guaranteed-fit ladder (P3 one-pass): drop only evidence
     duplicated by the complete staged diff — full snapshots first, then unchanged
     diff context. Each api slot's limit uses its REAL window from Capability
     Evidence (a hardcoded 1M treated a 200K reviewer as 1M-capable and lost its
     whole review to a deterministic prompt-too-long 400), with sub-1M windows
     scaling their reserves so a small-window slot gets a fit-sized pack, not a
-    zero limit; the shared prompt is sized to the review QUORUM — the same SSOT
-    plan review uses — so one small slot degrades its OWN seat rather than
+    zero limit. The one prompt every packet seat shares is fit to the SMALLEST
+    seat's limit through every rung, the settlement and the admission (Astra
+    RA4D), so each seat holds it whenever the ladder can make it fit; when nothing
+    fits that seat, no cut is kept for nobody's gain (Fable ND1): the ladder starts
+    again from the whole reading (``assemble.reset``) sized to the review QUORUM —
+    the same SSOT plan review uses — and the seats below the irreducible packet
+    are disclosed at the measured boundary, each degrading its OWN seat rather than
     blocking the gate for the whole panel. Session rows are not constrained by
     this pack at all (5.2/5.7): they retrieve with their own tools.
     ``compact_diff`` is a frozen subject's own -U0 rendering (a zero-argument
@@ -188,12 +194,13 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
     # buys no second cold-density probe for the same route).
     slot_limits = None if calibrated is not None else {key: _slot_input_limit(index) for index, key in enumerate(keys)}
     input_limit = calibrated if calibrated is not None else _rv._quorum_input_token_limit(keys, slot_limits)
+    quorum, limits = quorum or input_limit, slot_limits or limits or {}
+    input_limit = min([*slot_limits.values(), input_limit]) if slot_limits else input_limit  # the smallest seat's
     rung = (current_files_section, diff_text)  # the rendering the ladder is on: what a settled selection is measured in
     prompt, stable_prefix_len = assemble(*rung)
-    # One prompt serves every packet seat: other checkouts' rounds go short first, before any subject evidence (the
-    # owner's words, task evidence, files, diff), when the prompt exceeds the SMALLEST seat's own input limit.
-    smallest = min(slot_limits.values()) if slot_limits else input_limit
-    if smallest and estimate_tokens(prompt) > smallest and getattr(assemble, "shorten_history", None):
+    # Other checkouts' rounds go short first, before any subject evidence (the owner's words, task evidence, files,
+    # diff); a pass that still fits nobody starts again whole (below).
+    if input_limit and estimate_tokens(prompt) > input_limit and getattr(assemble, "shorten_history", None):
         assemble.shorten_history("shortened_unfit" if len(api_models) == 1 else "shortened_packet")
         prompt, stable_prefix_len = assemble(*rung)
     if input_limit and estimate_tokens(prompt) > input_limit and getattr(assemble, "compact_optional_evidence", None):
@@ -227,8 +234,9 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
             api_models[:] = [slot.model for slot in slots]
             bindings = [reviewer_window_binding(slot) for slot in slots]
         if "measured" in outcomes or route_changed:
-            slot_limits = {key: _slot_input_limit(index) for index, key in enumerate(keys)}
-            input_limit = _rv._quorum_input_token_limit(keys, slot_limits)
+            limits = slot_limits = {key: _slot_input_limit(index) for index, key in enumerate(keys)}
+            quorum = _rv._quorum_input_token_limit(keys, slot_limits)
+            input_limit = min([*slot_limits.values(), quorum])
     if input_limit and estimate_tokens(prompt) > input_limit:
         fit_note = triad_fit_note()
         rung = (fit_note, diff_text)
@@ -255,7 +263,8 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
         assemble.fallback()  # the governance selection that fit before (``GovernanceContext.fallback``), once
         assemble.fallback = None
         return fit_triad_prompt(api_models, assemble, current_files_section, diff_text, changed, target_repo, ctx=ctx,
-                                subject=subject, slots=slots, compact_diff=compact_diff, calibrated=input_limit)
+                                subject=subject, slots=slots, compact_diff=compact_diff, calibrated=input_limit,
+                                quorum=quorum, limits=limits)
     if input_limit and getattr(assemble, "settle", None):
         # The inline share was provisional; this rendering's own size settles it (``settled_by_fit``, #4419).
         from ouroboros.tools.governance_context import settled_by_fit
@@ -267,6 +276,20 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
         assemble.settle(settled_by_fit(assemble.governance(), prompt_tokens, input_limit, measure))
         prompt, stable_prefix_len = assemble(*rung)
         prompt_tokens = estimate_tokens(prompt)
+    if input_limit and prompt_tokens > input_limit and input_limit < quorum:
+        # The smallest seat holds no rendering the ladder can make: its cuts serve nobody. Start again whole (where the
+        # assembler can), sized to the quorum, and disclose the seats below this irreducible packet at its boundary.
+        below = [f"{key} ({cap} tokens)" for key, cap in limits.items() if cap < prompt_tokens]
+        if getattr(assemble, "reset", None):
+            assemble.reset()
+        prompt, stable_prefix_len, error = fit_triad_prompt(
+            api_models, assemble, current_files_section, diff_text, changed, target_repo, ctx=ctx, subject=subject,
+            slots=slots, compact_diff=compact_diff, calibrated=quorum, quorum=quorum, limits=limits)
+        if not error and isinstance(getattr(ctx, "_review_degraded_reasons", None), list):
+            ctx._review_degraded_reasons.append(
+                f"triad_packet_seat_irreducible: the smallest this packet can be is {prompt_tokens} tokens, above the "
+                f"input limit of {', '.join(below) or 'its smallest seat'}; the quorum-sized packet is sent instead")
+        return prompt, stable_prefix_len, error
     if not input_limit or prompt_tokens > input_limit:
         # The split imperative is structurally impossible for a managed
         # resolution — its terminal REPLACES the clause (never appends the

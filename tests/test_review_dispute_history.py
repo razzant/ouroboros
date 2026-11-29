@@ -1731,35 +1731,51 @@ def test_the_authors_selected_account_names_its_source_by_the_seats_own_reader(s
                             "task_id": "task-1"}
 
 
-@pytest.mark.parametrize("windows,shortened", [((1_000_000, 1_000_000), None), ((1_000_000, 60_000), "shortened_packet"),
-                                               ((60_000,), "shortened_unfit")], ids=["roomy", "mixed", "small"])
-def test_the_packet_ladder_shortens_other_checkouts_first_and_sizes_for_its_smallest_seat(monkeypatch, windows,
-                                                                                          shortened):
-    """Carbon RA3-F2 and Astra RA3 (one history for packet seats with different windows), both directions: one
-    prompt serves every packet seat, so other checkouts' rounds go short when the prompt exceeds the SMALLEST seat's
-    own input limit (said so), and before the owner's words or the task evidence are compacted; seats that all hold
-    the whole reading keep it and lose nothing."""
+ROOMY, SMALL = 1_000_000, 60_000  # input limits 566,341 and 27,272 tokens by the ladder's own formula
+
+
+@pytest.mark.parametrize("windows,short,cut,named,final", [
+    ((ROOMY, ROOMY), 20_000, 0, [], 200_000),
+    ((ROOMY, SMALL), 20_000, 0, [("shorten", "shortened_packet")], 20_000),
+    ((SMALL,), 20_000, 0, [("shorten", "shortened_unfit")], 20_000),
+    ((ROOMY, ROOMY, SMALL), 30_000, 10_000, [("shorten", "shortened_packet"), ("compact", "")], 20_000),
+    ((ROOMY, ROOMY, SMALL), 180_000, 0, [("shorten", "shortened_packet"), ("compact", ""), ("reset", "")], 200_000),
+], ids=["roomy", "mixed", "small", "carried through", "fits nobody"])
+def test_the_packet_ladder_shortens_other_checkouts_first_and_sizes_for_its_smallest_seat(monkeypatch, windows, short,
+                                                                                          cut, named, final):
+    """Carbon RA3-F2, Astra RA3 and RA4D, Fable RA4D ND1, both directions: one prompt serves every packet seat, so
+    other checkouts' rounds go short first (said so) when the prompt exceeds the SMALLEST seat's input limit, before
+    the owner's words or the task evidence are compacted; that limit is carried through every later rung, so a
+    compaction that brings the packet within the small seat runs although the quorum held it before. When nothing
+    the ladder does fits the small seat, no cut is kept for nobody's gain: it starts again whole, sized to the
+    quorum. Seats that all hold the whole reading keep it and lose nothing."""
     from ouroboros.review_records import ReviewSlot
     from ouroboros.tools import review as review_tool
     from ouroboros.tools.review_admission import fit_triad_prompt
 
     models = [f"fake/m{i}" for i in range(len(windows))]
     monkeypatch.setattr(review_tool, "reviewer_context_window", lambda model, **_k: windows[models.index(model)])
-    calls, state = [], {"history": "whole"}
+    calls, state = [], {"history": "whole", "compact": False}
 
     def assemble(files, diff):
-        calls.append(("assemble", state["history"]))
-        return ("x" * (4 * (200_000 if state["history"] == "whole" else 20_000)), 0)
+        size = 200_000 if state["history"] == "whole" else short
+        return ("x" * (4 * (size - (cut if state["compact"] else 0))), 0)
 
     def shorten(reason):
         calls.append(("shorten", reason))
         state["history"], assemble.shorten_history = "short", None
-    assemble.shorten_history = shorten
-    assemble.compact_optional_evidence = lambda: calls.append(("compact", ""))
+
+    def compact():
+        calls.append(("compact", ""))
+        state["compact"] = True
+
+    def reset():
+        calls.append(("reset", ""))
+        state.update(history="whole", compact=False)
+        assemble.shorten_history = shorten
+    assemble.shorten_history, assemble.compact_optional_evidence, assemble.reset = shorten, compact, reset
     slots = [ReviewSlot(slot_id=f"s{i}", model=m) for i, m in enumerate(models)]
-    prompt, _stable, error = fit_triad_prompt(models, assemble, "files", "diff", "changed", ".", slots=slots)
-    named = [c for c in calls if c[0] in ("shorten", "compact")]
-    if shortened is None:
-        assert named == [] and len(prompt) == 4 * 200_000 and not error
-    else:
-        assert named == [("shorten", shortened)] and len(prompt) == 4 * 20_000 and not error  # nothing else compacted
+    prompt, _stable, error = fit_triad_prompt(models, assemble, "files", "diff", "changed", ".", slots=slots,
+                                              compact_diff=lambda: "")
+    assert [c for c in calls if c[0] in ("shorten", "compact", "reset")] == named and not error
+    assert len(prompt) == 4 * final

@@ -769,6 +769,14 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
         nonlocal governance
         governance = candidate
     _assemble_prompt.governance, _assemble_prompt.settle = (lambda: governance), _settle
+    initial = (governance, review_history_section)
+
+    def _reset():  # the ladder again from the whole reading: a pass that fit no seat keeps none of its cuts
+        nonlocal governance, review_history_section, task_evidence_compact, words_section
+        (governance, review_history_section), task_evidence_compact, words_section = initial, False, full_words
+        _assemble_prompt.shorten_history = _shorten_history if history["choice"] else None
+        _assemble_prompt.fallback = _fallback if getattr(governance, "fallback", None) else None
+    _assemble_prompt.reset = _reset
 
     # P3 stays one-pass. The api pack, its fit ladder and the fixed_overflow
     # gate exist ONLY for the api rows (5.2/5.7): a retrieving row reads with
