@@ -27,13 +27,13 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
     // returning: the claim of a ↓ still waiting for the present to be read (drawn busy on ↓).
     let approximate = false, dragging = '', claimed = null, scrolls = 0, arriving = null, returning = null, relayout = false;
     let owedShift = 0, owedArmed = false, owedScrolls = -1;
-    // Rest: no finger on the page, no feed scrollbar held, no animation a downward gesture still owes, and, since the
-    // reader's last gesture (either way), two frames without a scroll. Geometry nothing waits on (a settled form's height,
-    // a retired Main copy) changes only then (`whenResting`): under a finger or a moving feed its write would move the
-    // passage or stop the motion.
-    let touching = false, moving = false, restArmed = false, restRunning = false;
+    // Rest: no finger on the page, no primary button held on what the feed shows, no feed scrollbar held, no animation a
+    // downward gesture still owes, and, since the reader's last gesture (either way), two frames without a scroll.
+    // Geometry nothing waits on (a settled form's height, a retired Main copy) changes only then (`whenResting`): under a
+    // finger, a held press or a moving feed its write would move the passage or stop the motion.
+    let touching = false, pressing = false, moving = false, restArmed = false, restRunning = false;
     const restTasks = new Set();
-    const resting = () => !touching && !moving && dragging !== 'held' && dragging !== 'owed';
+    const resting = () => !touching && !pressing && !moving && dragging !== 'held' && dragging !== 'owed';
     const runRest = () => {
         if (restRunning || !restTasks.size || !alive() || !visible() || intent || !resting()) return;
         restRunning = true;
@@ -393,6 +393,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                     // Released, a feed scrollbar drag decides by where it is; an animated gesture's `'owed'` state
                     // outlives touch `pointercancel`/`pointerup` until its scrolls rest (`owedEnd`).
                     held = null;
+                    if (pressing) { pressing = false; restAgain(); }  // released or cancelled, the rest looks again
                     if (dragging === 'held') {
                         state.stick = feed.scrollHeight > feed.clientHeight && state.nearBottom();
                         dragging = 'released'; releasedBox = feedBox(); placed = null; dragDecided = true;
@@ -403,6 +404,9 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                 if (event.type === 'pointerdown') {
                     pressed = feed.contains(event.target) ? event.target : null;
                     held = pressed !== feed ? pressed : null;
+                    // A primary button held on what the feed shows (text being selected, a box's own scrollbar) holds
+                    // the rest as a still finger does.
+                    pressing = Boolean(held) && event.button === 0;
                     if (event.target === feed) { state.cancel(); state.stick = false; state.ownMove = true; dragging = 'held'; }
                     else if (dragging !== 'owed') dragging = '';
                     return; // a scrollbar drag owns position, not archive traversal

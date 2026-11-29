@@ -1558,6 +1558,37 @@ test('geometry nothing waits on changes at rest: no finger, no held scrollbar, n
     assert.equal(ran.length, 5, 'a room away changes nothing of its geometry');
 });
 
+test('a primary button held on what the feed shows holds the rest until released or cancelled; another button does not', t => {
+    const f = fixture(t);
+    f.ready(); f.reading.position(); f.frame(); f.frame();
+    f.reading.bindGestures(() => {});
+    const ran = [], text = { inFeed: true };
+    f.reading.whenResting(() => { ran.push('press'); });
+    f.gesture({ type: 'pointerdown', button: 0, target: text });
+    assert.equal(f.reading.resting, false, 'the mouse held on the text read (selecting it, say)');
+    for (let i = 0; i < 4; i++) f.frame();
+    assert.deepEqual(ran, [], 'nothing changes under it');
+    f.gesture({ type: 'pointerup', button: 0, target: text });
+    assert.equal(f.reading.resting, true);
+    f.frame(); f.frame();
+    assert.deepEqual(ran, ['press'], 'released, the next two quiet frames run it');
+    f.reading.whenResting(() => { ran.push('cancelled'); });
+    f.gesture({ type: 'pointerdown', button: 0, target: text });
+    f.frame(); f.frame();
+    f.gesture({ type: 'pointercancel', target: text });
+    f.frame(); f.frame();
+    assert.deepEqual(ran, ['press', 'cancelled'], 'a press the engine cancels (a drag it took over) lets it go too');
+    f.reading.whenResting(() => { ran.push('menu'); });
+    f.gesture({ type: 'pointerdown', button: 2, target: text });
+    f.frame(); f.frame();
+    assert.deepEqual(ran.at(-1), 'menu', 'another button (a context menu) holds nothing');
+    f.gesture({ type: 'pointerup', button: 2, target: text });
+    f.reading.whenResting(() => { ran.push('outside'); });
+    f.gesture({ type: 'pointerdown', button: 0, target: {} });
+    f.frame(); f.frame();
+    assert.deepEqual(ran.at(-1), 'outside', 'nor does a press outside the feed');
+});
+
 test('a node changes unseen only when nothing of it shows in the read band and its change moves no line that does', () => {
     const feed = { scrollTop: 1000, scrollHeight: 3000, clientHeight: 600, clientWidth: 400, offsetHeight: 600,
         contains: () => true, getBoundingClientRect: () => ({ top: 0, bottom: 600, height: 600 }) };
