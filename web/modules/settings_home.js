@@ -252,10 +252,11 @@ export function homeAnswers(facts = {}) {
 const fold = (text) => String(text ?? '').normalize('NFKC').toLocaleLowerCase().trim();
 
 /** Everything search can find, each with the words it answers to: the home's rows and the doors to pages no home row
- *  opens, every settings row (its name, meta, aliases, keys and its page's title) and the forms skills registered. */
+ *  opens, every settings row (its name, meta, aliases, keys and its page's title, a title the page had included) and
+ *  the forms skills registered. */
 export function searchEntries({ rows = ROWS, handWritten = HAND_WRITTEN, home = HOME_ROWS, doors = SEARCH_DOORS, forms = skillForms(), title = settingsTitle } = {}) {
     const entries = [...home, ...doors].map((row) => ({ id: row.id, name: row.name, where: '', to: row.to, row: '', glyph: row.glyph,
-        words: [row.name, ...(row.aliases || [])] }));
+        words: [row.name, ...(row.was || []), ...(row.aliases || [])] }));
     // A row of a page of Extensions (MCP servers, Skill sources) says where it lives now and is a door there.
     const extensions = { installed: 'Skills', tools: 'MCP servers', sources: 'Sources' };
     for (const row of [...rows, ...handWritten]) {
@@ -263,7 +264,7 @@ export function searchEntries({ rows = ROWS, handWritten = HAND_WRITTEN, home = 
         const where = first ? `Extensions › ${row.page === first ? extensions[first] : `${extensions[first]} › ${title(row.page)}`}` : title(row.page);
         entries.push({ id: row.id, name: row.name || row.id, where, to: first ? `skills:${row.page}` : row.page, row: row.id,
             glyph: first ? (first === 'tools' ? 'plug' : 'skills') : home.find((door) => door.to === String(row.page).split('/')[0])?.glyph || 'settings',
-            words: [row.name, row.meta, ...(row.aliases || []), ...(row.keys || []), row.id, where] });
+            words: [row.name, row.meta, ...(row.aliases || []), ...(row.keys || []), row.id, where, ...(home.find((door) => door.to === row.page)?.was || [])] });
     }
     for (const form of forms) {
         for (const section of form.sections) {
