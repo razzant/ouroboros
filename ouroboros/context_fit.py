@@ -21,14 +21,13 @@ from types import SimpleNamespace
 from typing import Any, Iterable, Callable, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros.context_measurement import (
-    ContextProfile as ContextProfile, MeasurementBasis as MeasurementBasis,
     MainFitMeasurement as MainFitMeasurement, MainFitDisposition as MainFitDisposition,
     measure_main_fit as measure_main_fit, reclaim_low_water_margin as reclaim_low_water_margin,
     bounded_prompt_tokens_for_payload as bounded_prompt_tokens_for_payload,
     effort_lengthens_request as effort_lengthens_request, estimate_context_prompt_tokens as estimate_context_prompt_tokens,
     messages_carry_native_images as messages_carry_native_images, payload_prompt_rows as payload_prompt_rows,
     tool_schema_tokens as tool_schema_tokens, FIRST_CONTACT_START as FIRST_CONTACT_START, _custom_ladder,
-    BOOK_NOTE_KEY, required_book_addition, _physical_context_for_fit as _physical_context_for_fit,
+    BOOK_NOTE_KEY, required_book_addition, _physical_context_for_fit as _physical_context_for_fit, density_model as density_model,
 )
 
 from ouroboros.context_layout import reference_doc_sections, whole_development_book
@@ -507,14 +506,14 @@ def _route_calibration_ratio(
     *, view_kind: str = "", local: Any = None,
 ) -> float:
     """Fresh comparable-input exact-route/model witness, never an orphan maximum. ``None`` reads the canonical host
-    evidence root (one observation store); ``local``: a start's whole request, which a cold local route's instance
-    counts first (``context_measurement.cold_start_witness``)."""
+    evidence root (one observation store); ``local``: a start's request forms, whose sent frame a cold local route's
+    instance counts first, in the local lane's own bucket (``context_measurement.cold_start_witness``)."""
     try:
         from ouroboros.capability_evidence import canonical_evidence_root, resolve_main_token_density
         from ouroboros.context_measurement import cold_start_witness
 
         root = drive_root if drive_root is not None else canonical_evidence_root()
-        cold_start_witness(root, route_fp, model, view_kind, local, estimate_tokens)
+        model = cold_start_witness(root, route_fp, model, view_kind, local, estimate_tokens)
         return float(resolve_main_token_density(root, route_fp, model, estimate_tokens=estimate_tokens,
                                                view_kind=view_kind)[0])
     except Exception:
@@ -1238,9 +1237,10 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
     return contents, mode
 
 
-def _whole_request(core, governance, mode, current_messages=None):
+def _whole_request(core, governance, mode, current_messages=None, texts=None):
     """Uncut selected request for a route's comparable density witness, before any floor step: the request with
-    one-letter memory texts and the characters the whole story and room add beyond those letters."""
+    one-letter memory texts (``texts``: the story and room to stand there instead) and the characters the whole
+    story and room add beyond those letters."""
     from ouroboros.memory_view import room_chars, snapshot_from_json, story_chars
     from ouroboros.memory_floor import program_history_head
 
@@ -1248,7 +1248,7 @@ def _whole_request(core, governance, mode, current_messages=None):
     story, room = (story_chars(snapshot), room_chars(snapshot)) if snapshot else (0, 0)
     form = "low" if core.compact_reference_docs or mode == "nano" else mode
     blocks = governance[form] if governance is not None else _governance_blocks(None, core, mode=form)
-    messages = _request_rows(_system_blocks(core, blocks, "s" if story else "", "r" if room else "", mode),
+    messages = _request_rows(_system_blocks(core, blocks, *(texts or ("s" if story else "", "r" if room else "")), mode),
                              core.user_content_json, core.supplementary_messages_json, current_messages,
                              room_data=program_history_head(snapshot))
     return messages, story + room - bool(story) - bool(room)
@@ -1394,8 +1394,10 @@ def build_context_fit_plan(
         tool_schemas = saved_schemas
         nano_base = tuple(schema["function"]["name"] for schema in tool_schemas)
     rows, memory_chars = _whole_request(core, governance, preferred, current_messages)
-    schemas = list(select_tool_schemas(tool_schemas or [], context_mode=preferred, schema_names=nano_base,
-                                       standing=nano_base is None).schemas)
+    forms = SimpleNamespace(core=core, preferred=preferred, effort=reasoning_effort,  # this start's, a cold local count's too
+                            rows=lambda mode, texts: _whole_request(core, governance, mode, current_messages, texts)[0],
+                            schemas=lambda mode: list(select_tool_schemas(tool_schemas or [], context_mode=mode, schema_names=nano_base, standing=nano_base is None).schemas))
+    schemas = forms.schemas(preferred)
     counted("request_forms")
     levels, sized = start_room(view_task, role), {}
 
@@ -1421,7 +1423,7 @@ def build_context_fit_plan(
                                                              reasoning_effort=reasoning_effort, chars=True)
         sendable = min(max(1, (sized[provider] + memory_chars + 3) // 4), window_record.usable or math.inf)
         ratio = 1.0 if window_basis == "estimator" else _route_calibration_ratio(None, str(evidence.route_fp or ""),
-            str(route["model"] or ""), sendable, view_kind=view_kind, local=(route, rows, schemas, sized[provider]))
+            str(route["model"] or ""), sendable, view_kind=view_kind, local=(route, forms, window_record.usable))
         limits = tuple((limit.tokens, limit.kind) if limit else None for limit in (window_record.input, window_record.total))
         return SimpleNamespace(route=route, evidence=evidence, output_reserve=output_reserve, working_reserve=working_reserve,
                                window_basis=window_basis, bound=bound, window_record=window_record, ratio=ratio,

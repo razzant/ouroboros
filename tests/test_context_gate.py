@@ -34,7 +34,10 @@ def test_workflow_filters_cover_the_lane_and_request_builders():
                  "ouroboros/held_notes.py", "ouroboros/skill_catalogue.py", "ouroboros/reference_books.py",
                  "ouroboros/subagent_runtime.py", "ouroboros/send_clock.py", "ouroboros/context_layout.py",
                  "ouroboros/capability_evidence.py", "scripts/nano_reference_capacity.py",
-                 "scripts/nano_reference_requirements.txt"):
+                 "scripts/nano_reference_requirements.txt",
+                 # the Web frame it measures and the pinned instruction it installs (review 29.11)
+                 "ouroboros/client_surface.py", "ouroboros/contracts/skill_manifest.py", "ouroboros/skill_loader.py",
+                 "ouroboros/server_routing_context.py", "ouroboros/queue_observation.py"):
         assert any(fnmatchcase(path, pattern) for pattern in paths), path
     assert not any(fnmatchcase("web/styles.css", pattern) for pattern in paths)
     # Owner, 27.11.2026: a pull request that changes only a live call's files runs the gate too; nothing wider.
@@ -47,18 +50,21 @@ def test_workflow_filters_cover_the_lane_and_request_builders():
     assert not any(fnmatchcase("skills/weather/plugin.py", pattern) for pattern in paths)
     assert text.startswith("# Owner exception, 2026-11-15:") and "Second exception, 2026-11-27:" in text
     assert workflow["permissions"] == {"contents": "read"}
-    jobs = list(workflow["jobs"].values())
-    assert len(jobs) == 1 and jobs[0]["runs-on"] == "ubuntu-latest"
-    assert int(jobs[0]["timeout-minutes"]) == 12
-    assert "secrets." not in text and "persist-credentials: false" in text
-    assert "python scripts/context_gate.py" in text
-    assert "--workers 2" in text
-    # The Nano capacity lane: pinned public tokenizer wheels by hash, its own step; the battery still runs if it fails.
-    assert "python scripts/nano_reference_capacity.py --cache" in text and "--fetch" in text
-    assert "--require-hashes" in text and "--no-deps" in text
-    steps = jobs[0]["steps"]
-    battery = next(step for step in steps if "context_gate.py" in step.get("run", ""))
-    assert battery["if"] == "${{ !cancelled() && steps.environment.outcome == 'success' }}"
+    jobs = workflow["jobs"]
+    assert set(jobs) == {"capacity", "context"} and {job["runs-on"] for job in jobs.values()} == {"ubuntu-latest"}
+    # Each its own budget, in parallel: the battery's twelve minutes never spend the capacity lane's ten.
+    assert {name: int(job["timeout-minutes"]) for name, job in jobs.items()} == {"capacity": 10, "context": 12}
+    assert not any("needs" in job for job in jobs.values())
+    assert "secrets." not in text and text.count("persist-credentials: false") == 2
+
+    def runs(job):
+        return "\n".join(step.get("run", "") for step in jobs[job]["steps"])
+
+    assert "python scripts/context_gate.py" in runs("context") and "--workers 2" in runs("context")
+    assert "nano_reference_capacity" not in runs("context") and "context_gate.py" not in runs("capacity")
+    # The Nano capacity lane: pinned public tokenizer wheels by hash.
+    assert "python scripts/nano_reference_capacity.py --cache" in runs("capacity") and "--fetch" in runs("capacity")
+    assert "--require-hashes" in runs("capacity") and "--no-deps" in runs("capacity")
     general = yaml.load((ROOT / ".github/workflows/ci.yml").read_text(), Loader=yaml.BaseLoader)
     assert "pull_request" not in general["on"] and set(general["on"]["push"]) == {"tags"}
 

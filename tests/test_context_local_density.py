@@ -1,12 +1,15 @@
 """Local Main's configured route owns witnesses stored as the wire model local-model."""
+from contextlib import nullcontext
 from dataclasses import replace
+import json
 import math
 from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import capability_evidence as ce, config, context, loop
+from ouroboros import capability_evidence as ce, config, context, context_fit, context_measurement, loop
 from ouroboros.context_fit import build_context_fit_plan
+from scripts.nano_reference_capacity import abracadabra
 from tests._memory_view_context import world
 from tests.test_context_comparable_density import _witness
 
@@ -99,16 +102,76 @@ def _exact(tokens, window=2_000_000):
     return measure
 
 
+def _start(env, core, task, route_fp, *, mode="nano", window=80_000, model=MODEL, provider="local"):
+    evidence = SimpleNamespace(route_fp=route_fp, status="confirmed", stale=False, window_tokens=window,
+                               source="published_server_arguments", source_id="local")
+
+    def route(*_a, **_kw):
+        return {"model": model, "provider": provider, "use_local": provider == "local"}, evidence
+
+    return lambda: build_context_fit_plan(env, core, task, preferred_mode=mode, route_resolver=route, tool_schemas=[])
+
+
 def _cold_plan(tmp_path, route_fp, provider="local"):
     env, memory, _rooms = world(tmp_path / "world")
     task = {"type": "task", "text": "Привет, мир. " * 2_000, "id": "cold-local", "chat_id": 1}
     core = context._capture_context_core(env, memory, task, None, None)
-    evidence = SimpleNamespace(route_fp=route_fp, status="confirmed", stale=False, window_tokens=80_000,
-                               source="published_server_arguments", source_id="local")
-    def route(*_a, **_kw):
-        return {"model": MODEL, "provider": provider, "use_local": provider == "local"}, evidence
+    return _start(env, core, task, route_fp, provider=provider)
 
-    return lambda: build_context_fit_plan(env, core, task, preferred_mode="nano", route_resolver=route, tool_schemas=[])
+
+def _seeded(tmp_path, *, mark_lines=0, notes=0):
+    """A captured English start whose memory is mostly an active mark and the room's chronicle notes, gibberish
+    that is two-thirds Cyrillic and JSON; the last line of each, whose presence shows the whole text was sent."""
+    from ouroboros.chronicle_store import ChronicleStore
+
+    env, memory, _rooms = world(tmp_path / "world")
+    task = {"type": "task", "text": "Hello, world. " * 2_000, "id": "cold-local", "chat_id": 1}
+    context._capture_context_core(env, memory, task, None, None)  # the first capture activates the chronicle
+    store, lines = ChronicleStore(memory.drive_root), []
+    author = {"kind": "mind", "task_id": "fixture", "focus": {"role": "root", "task_id": "fixture"}}
+    if mark_lines:
+        target = store.write_note(room_id="1", task_id="fixture", text="Synthetic mark target.", author=author)
+        mark = abracadabra("Nano mark", mark_lines)
+        assert store.mark({"node_id": target.record["id"]}, mark, author, room_id="1", scope="global").ok
+        lines.append(mark.splitlines()[-1])
+    for i in range(notes):
+        note = abracadabra(f"Nano chronicle {i:02d}", 30)
+        assert store.write_note(room_id="1", task_id="fixture", text=note, author=author).ok
+        lines.append(note.splitlines()[-1])
+    return env, context._capture_context_core(env, memory, task, None, None), task, lines
+
+
+def _flat(messages):
+    return "".join(row["content"] if isinstance(row["content"], str) else
+                   "".join(part.get("text", "") for part in row["content"] if isinstance(part, dict))
+                   for row in messages)
+
+
+def _cyrillic_dense(counted):
+    """A tokenizer that spends a token on two Cyrillic letters and on four other characters (chars/4 under-counts)."""
+    def tokens(payload):
+        counted.append(payload)
+        text = _flat(payload["messages"])
+        return (len(text) + sum("а" <= ch <= "я" or "А" <= ch <= "Я" or ch in "ёЁ" for ch in text)) // 4
+    return tokens
+
+
+def _uniform(counted, density=1.5):
+    """A tokenizer at one density over the fit estimator's own characters."""
+    def tokens(payload):
+        counted.append(payload)
+        chars = context.estimate_context_prompt_tokens(payload["messages"], payload.get("tools") or [],
+                                                       provider="local", chars=True)
+        return math.ceil(chars / 4 * density)
+    return tokens
+
+
+def _forms(text, *, preferred="nano"):
+    """A start's request forms (``context_fit.build_context_fit_plan``) with no memory view."""
+    def rows(_mode, texts):
+        return [{"role": "system", "content": text + "".join(texts)}, {"role": "user", "content": "work"}]
+    return SimpleNamespace(core=SimpleNamespace(memory_view_json=""), preferred=preferred, effort="", rows=rows,
+                           schemas=lambda _mode: [])
 
 
 def _start_witnesses(root):
@@ -170,7 +233,8 @@ def test_an_uncut_request_over_the_window_is_still_counted(routes, monkeypatch, 
 
     local, _remote, _foreign = routes
     _instance(monkeypatch, _exact(lambda payload: 90_000, window=80_000), window=80_000)
-    rows = [{"role": "system", "content": "Память " * 40_000}, {"role": "user", "content": "work"}]
+    forms = _forms("Память " * 40_000)
+    rows = forms.rows("nano", ("", ""))
     chars = context.estimate_context_prompt_tokens(rows, [], provider="local", chars=True)
     nano = PhysicalAttemptContext(profile="owner_nano", rendered_mode="nano", measurement_basis="cold_estimate",
         route_fp=local, round_id="r:1", target_total_tokens=85_000, capacity_total_tokens=80_000,
@@ -178,6 +242,207 @@ def test_an_uncut_request_over_the_window_is_still_counted(routes, monkeypatch, 
     with ua.bind_physical_attempt_context(nano):
         with pytest.raises(LocalContextTooLargeError):  # the same candidate a send would refuse before any dispatch
             LLMClient()._prepared_local_candidate(rows, [], 65_536, "auto", None, "")
-        context_measurement.cold_start_witness(tmp_path, local, MODEL, "owner_turn", ({"provider": "local"}, rows, [], chars))
+        assert context_measurement.cold_start_witness(tmp_path, local, MODEL, "owner_turn",
+                                                      ({"provider": "local"}, forms, 80_000), (chars + 3) // 4) == "local-model"
     [witness] = _start_witnesses(tmp_path)
     assert witness["prompt_tokens"] == 90_000 and witness["prompt_chars"] == (chars + 3) // 4 * 4
+
+
+@pytest.mark.parametrize("memory", [{"mark_lines": 150}, {"mark_lines": 600}, {"notes": 20},
+                                    {"mark_lines": 300, "notes": 10}], ids=["mark", "large-mark", "chronicle", "both"])
+def test_a_cold_count_carries_the_marks_and_chronicle_the_start_sends(routes, monkeypatch, tmp_path, memory):
+    """Memory mostly in an active mark and the chronicle is counted, not a one-letter marker in its place: the
+    density then sizes what Nano sends (28.11: a mark-heavy start chose 75,701 Qwen tokens and was refused)."""
+    local, _remote, _foreign = routes
+    counted = []
+    _instance(monkeypatch, _exact(_cyrillic_dense(counted)))
+    env, core, task, lines = _seeded(tmp_path, **memory)
+    plan = _start(env, core, task, local)()
+    [payload] = counted
+    assert all(line in _flat(payload["messages"]) for line in lines)
+    sent = _cyrillic_dense([])({"messages": plan.messages_for("nano")})
+    assert plan.projected_tokens_with_tools("nano", [], provider="local") >= sent * 0.97
+
+
+@pytest.mark.parametrize("density", [1.5, 1.2], ids=["same-density", "other-density"])
+def test_a_witness_too_small_for_what_the_start_sends_leaves_it_to_a_count(routes, monkeypatch, tmp_path, density):
+    """The witness is looked up at the size the start consumes, with its memory: one comparable only with the
+    request without memory neither spares the count nor stays the start's density."""
+    local, _remote, _foreign = routes
+    counted = []
+    _instance(monkeypatch, _exact(_uniform(counted)))
+    env, core, task, _lines = _seeded(tmp_path, mark_lines=600)
+    rows, memory_chars = context_fit._whole_request(core, None, "nano")
+    frame = context.estimate_context_prompt_tokens(rows, [], provider="local", chars=True) // 4
+    assert frame * 2 < frame + memory_chars // 4  # comparable with the frame alone, not with what is sent
+    ce.record_token_density(tmp_path, "local-model", prompt_chars=frame * 4, prompt_tokens=int(frame * density),
+                            route_fp=local, basis=ce.MAIN_DENSITY_BASIS, view_kind="owner_turn")
+    plan = _start(env, core, task, local)()
+    assert plan.view_kind == "owner_turn" and len(counted) == 1
+    assert plan.projection("nano").calibration_ratio == pytest.approx(1.5, rel=0.01)
+    assert _start(env, core, task, local)().projection("nano").calibration_ratio == pytest.approx(1.5, rel=0.01)
+    assert len(counted) == 1  # warm at that size now
+
+
+def test_a_warm_route_is_neither_counted_again_nor_overwritten(routes, monkeypatch, tmp_path):
+    local, _remote, _foreign = routes
+    counted = []
+    _instance(monkeypatch, _exact(_uniform(counted)))
+    env, core, task, _lines = _seeded(tmp_path, mark_lines=300)
+    rows, memory_chars = context_fit._whole_request(core, None, "nano")
+    frame = context.estimate_context_prompt_tokens(rows, [], provider="local", chars=True) // 4
+    assert memory_chars // 4 < frame  # the frame alone is within twice what is sent
+    size = frame * 2 + memory_chars // 8  # comparable with what the start sends, not with the frame alone
+    ce.record_token_density(tmp_path, "local-model", prompt_chars=size * 4, prompt_tokens=int(size * 1.6),
+                            route_fp=local, basis=ce.MAIN_DENSITY_BASIS, view_kind="owner_turn")
+    before = ce._read(tmp_path)["token_density"]
+    plan = _start(env, core, task, local)()
+    assert not counted and plan.projection("nano").calibration_ratio == pytest.approx(1.6, rel=0.001)
+    assert ce._read(tmp_path)["token_density"] == before
+
+
+@pytest.mark.parametrize("older", [False, True], ids=["cold", "older-smaller-witness"])
+def test_a_cold_max_start_counts_the_lower_frame_it_can_send(routes, monkeypatch, tmp_path, older):
+    """On 80k a Max book does not fit: the count is of the Low frame the walk sends, never the book. A smaller
+    witness of the same density, which the write throttle used to take for this size, keeps no newer one out."""
+    local, _remote, _foreign = routes
+    book = "## Fixture Max book\n\n" + "An unsendable chapter. " * 70_000
+    sections = context_fit.reference_doc_sections
+
+    def with_book(env, *, context_mode, **kwargs):
+        parts, development = sections(env, context_mode=context_mode, **kwargs)
+        return ([*parts, book] if context_mode == "max" else parts), development
+
+    monkeypatch.setattr(context_fit, "reference_doc_sections", with_book)
+    counted, asked = [], []
+    _instance(monkeypatch, _exact(_uniform(counted)))
+    calibrate = context_fit._route_calibration_ratio
+
+    def spy(root, route_fp, model, estimate_tokens, **kwargs):  # the size the start's density multiplies
+        asked.append(estimate_tokens)
+        return calibrate(root, route_fp, model, estimate_tokens, **kwargs)
+
+    monkeypatch.setattr(context_fit, "_route_calibration_ratio", spy)
+    env, core, task, _lines = _seeded(tmp_path)
+    if older:  # its size is learned on another route first: smaller than half the sendable, within twice the sample
+        first = ce.route_fingerprint(provider="local", base_url="http://127.0.0.1:2/v1", model=MODEL)
+        _start(env, core, task, first, mode="max")()
+        [sample] = [pair["prompt_chars"] // 4 for pair in _start_witnesses(tmp_path) if pair["route_fp"] == first]
+        size = (sample // 2 + asked[0] // 2) // 2 + 1
+        assert sample // 2 < size < asked[0] / 2
+        ce.record_token_density(tmp_path, "local-model", prompt_chars=size * 4, prompt_tokens=int(size * 1.5),
+                                route_fp=local, basis=ce.MAIN_DENSITY_BASIS, view_kind="owner_turn")
+        counted.clear()
+    plan = _start(env, core, task, local, mode="max")()
+    [payload] = counted
+    assert "An unsendable chapter" not in _flat(payload["messages"])
+    assert plan.projection("max").calibration_ratio == pytest.approx(1.5, rel=0.01)
+
+
+@pytest.mark.parametrize("configured", ["google/gemini-4-hydrogen", "claudexor::codex=gpt-6.2-astra"])
+def test_local_main_never_writes_the_configured_models_density(routes, monkeypatch, tmp_path, configured):
+    """A local route keeps the configured cloud model's name; its count is the built-in lane's own witness, so
+    that model's Main and review densities stay what they were."""
+    from ouroboros.provider_models import normalize_model_identity
+
+    local, _remote, _foreign = routes
+    counted = []
+    _instance(monkeypatch, _exact(_uniform(counted)))
+    env, core, task, _lines = _seeded(tmp_path)
+    plan = _start(env, core, task, local, model=configured)()
+    assert len(counted) == 1 and plan.projection("nano").calibration_ratio == pytest.approx(1.5, rel=0.01)
+    assert set(ce._read(tmp_path)["token_density"]) == {"local-model"}
+    assert ce.resolve_review_token_density(tmp_path, configured)[1] == "cold_conservative"
+    engine = ce.route_fingerprint(provider="claudexor", base_url="", model=configured)
+    assert ce.resolve_main_token_density(tmp_path, engine, normalize_model_identity(configured),
+                                         view_kind="owner_turn")[1] == "cold_estimate"
+
+
+def test_a_local_start_after_claudexor_main_is_still_counted(routes, monkeypatch, tmp_path):
+    """Claudexor's model bucket serves its own accounts, never the local server that inherits the model's name."""
+    from ouroboros.provider_models import normalize_model_identity
+
+    local, _remote, _foreign = routes
+    configured = "claudexor::codex=gpt-6.2-astra"
+    env, core, task, _lines = _seeded(tmp_path)
+    rows, memory_chars = context_fit._whole_request(core, None, "nano")
+    size = context.estimate_context_prompt_tokens(rows, [], provider="local", chars=True) // 4 + memory_chars // 4
+    engine = ce.route_fingerprint(provider="claudexor", base_url="", model=configured)
+    ce.record_token_density(tmp_path, normalize_model_identity(configured), prompt_chars=size * 4,
+                            prompt_tokens=size * 2, route_fp=engine, basis=ce.MAIN_DENSITY_BASIS, view_kind="owner_turn")
+    counted = []
+    _instance(monkeypatch, _exact(_uniform(counted)))
+    plan = _start(env, core, task, local, model=configured)()
+    assert len(counted) == 1 and plan.projection("nano").calibration_ratio == pytest.approx(1.5, rel=0.01)
+
+
+def test_a_local_anchor_witness_is_the_lanes_own(routes, monkeypatch, tmp_path):
+    from ouroboros.context_anchor import record_input_anchor
+    from tests.test_context_anchor import _plan, _settled
+
+    local, _remote, _foreign = routes
+    monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
+    configured = "google/gemini-4-hydrogen"
+    plan = replace(_plan(model=configured, provider="local", window=80_000), route_fp=local, account_pin="")
+    record_input_anchor(_settled({}, prompt=30_000, estimate=20_000, provider="local"), plan, round_idx=7,
+                        estimate_tokens=20_000)
+    assert set(ce._read(tmp_path)["token_density"]) == {"local-model"}
+    assert ce.resolve_review_token_density(tmp_path, configured)[1] == "cold_conservative"
+
+
+def test_a_start_with_images_is_not_counted(routes, monkeypatch, tmp_path):
+    """The server counts an image's placeholder, the estimator its bounded proxy: no witness pairs the two."""
+    local, _remote, _foreign = routes
+    asked = []
+    _instance(monkeypatch, _exact(_uniform(asked)))
+    env, core, task, _lines = _seeded(tmp_path)
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+    core = replace(core, user_content_json=json.dumps([{"type": "text", "text": json.loads(core.user_content_json)},
+                                                       image]))
+    plan = _start(env, core, task, local)()
+    assert not asked and not _start_witnesses(tmp_path) and plan.projection("nano").calibration_ratio == 1.0
+
+
+@pytest.mark.parametrize("chars,counts", [(4_000, 0), (24_000, 1)])
+def test_a_request_too_small_to_be_recorded_is_never_counted(routes, monkeypatch, tmp_path, chars, counts):
+    """``record_token_density`` keeps no witness under ``_TOKEN_DENSITY_MIN_CHARS``: every start would ask again."""
+    local, _remote, _foreign = routes
+    asked = []
+    _instance(monkeypatch, _exact(_uniform(asked)))
+    forms = _forms("x" * chars)
+    sendable = context.estimate_context_prompt_tokens(forms.rows("nano", ("", "")), [], provider="local")
+    context_measurement.cold_start_witness(tmp_path, local, MODEL, "owner_turn",
+                                           ({"provider": "local"}, forms, 71_808), sendable)
+    assert len(asked) == counts and len(_start_witnesses(tmp_path)) == counts
+
+
+def test_a_cold_count_leaves_no_priced_helper_candidate(routes, monkeypatch, tmp_path):
+    from ouroboros import llm_helper_window
+
+    local, _remote, _foreign = routes
+    counted = []
+    _instance(monkeypatch, _exact(_uniform(counted)))
+    env, core, task, _lines = _seeded(tmp_path)
+    _start(env, core, task, local)()
+    assert len(counted) == 1 and llm_helper_window._PRICED.get() == (None, None)
+
+
+@pytest.mark.parametrize("busy", [True, False], ids=["slot-busy", "slot-free"])
+def test_an_owner_chosen_slot_is_tried_once_and_never_shared_with_a_generation(routes, monkeypatch, tmp_path, busy):
+    """With the owner's number of requests the count bypassed the queue and opened beside a generation, into the
+    count's short timeout: now it takes a free slot for itself, and a busy one leaves the start cold at once."""
+    from ouroboros import model_concurrency
+
+    local, _remote, _foreign = routes
+    monkeypatch.setattr(model_concurrency, "_chosen_cap", lambda: 1)
+    counted = []
+    _instance(monkeypatch, _exact(_uniform(counted)))
+    env, core, task, _lines = _seeded(tmp_path)
+    queue = model_concurrency.built_in_route()
+    with model_concurrency.model_call_slot(queue["usage_model"], True, route=queue) if busy else nullcontext():
+        plan = _start(env, core, task, local)()
+    assert len(counted) == (0 if busy else 1)
+    assert plan.projection("nano").calibration_ratio == (1.0 if busy else pytest.approx(1.5, rel=0.01))
+    with model_concurrency.model_call_slot(queue["usage_model"], True, route=queue,
+                                           deadline_ts=__import__("time").time() + 5):
+        pass  # the count's slot was released

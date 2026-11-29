@@ -50,7 +50,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES
 from ouroboros.context_fit import DENSITY_VIEW_KINDS, MinimumViewUnfit, RouteQuestion, _frame_choices, route_window
-from ouroboros.context_measurement import tool_schema_tokens
+from ouroboros.context_measurement import density_model, tool_schema_tokens
 from ouroboros.context_view_facts import _largest_first, refusal_route
 from ouroboros.contracts.task_contract import task_input_sources
 from ouroboros.memory_view import json_chars
@@ -145,7 +145,8 @@ def _lowest_density(task: Mapping[str, Any], route: Mapping[str, Any], evidence:
     # The witness view the fit reads (``context_fit.build_context_fit_plan``).
     meta = task.get("task_metadata") if isinstance(task.get("task_metadata"), dict) else {}
     role = view_role({**task, "metadata": task.get("metadata") or meta})
-    return lowest_main_token_density(canonical_evidence_root(), str(evidence.route_fp or ""), str(route.get("model") or ""),
+    return lowest_main_token_density(canonical_evidence_root(), str(evidence.route_fp or ""),
+                                     density_model(route.get("provider"), route.get("model")),
                                      view_kind=DENSITY_VIEW_KINDS.get(role, role))
 
 

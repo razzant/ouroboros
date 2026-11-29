@@ -116,46 +116,120 @@ def messages_carry_native_images(messages: Any) -> bool:
     return False
 
 
-def cold_start_witness(root: Any, route_fp: str, model: str, view_kind: str, request: Any,
-                       sendable: Optional[int] = None) -> None:
-    """A cold local start's density, from its own serving instance before any view is chosen.
+#: The built-in lane's usage model (``llm_local``): the bucket its settled witnesses take (``observe_token_density``).
+#: A local route still carries the configured cloud model's name, whose bucket a review or Claudexor Main reads.
+LOCAL_DENSITY_MODEL = "local-model"
 
-    ``request`` is a start's ``(route, rows, schemas, chars)``: its uncut request with one-letter memory texts and
-    the fit estimator's characters of it; ``sendable`` the estimate its density then multiplies. A local route with
-    no fresh witness counts those rows once on the instance (bounded, non-generating; a busy slot or a server that
-    cannot count leaves the start cold, as before) and records the count as the route's ordinary witness, so the
-    start's walk and its round size forms at this tokenizer's density rather than chars/4, which under-counts
-    Cyrillic, code and JSON (owner 15.11 and 28.11: the minimum Nano view is priced by an exact count on this
-    computer). An uncut request over the window is still counted exactly; a witness the resolver could not compare
-    with ``sendable`` (more than twice apart) is not asked for."""
-    if not request or str((request[0] or {}).get("provider") or "") != "local" or not route_fp:
-        return
-    from ouroboros.capability_evidence import MAIN_DENSITY_BASIS, record_token_density, resolve_main_token_density
 
-    _route, rows, schemas, chars = request
-    estimate = max(1, (int(chars) + 3) // 4)
-    if sendable and not sendable / 2 <= estimate <= sendable * 2:
+def density_model(provider: Any, model: Any) -> str:
+    """The witness bucket a route's density is recorded and resolved in: the local lane's own, else the model's."""
+    return LOCAL_DENSITY_MODEL if str(provider or "") == "local" else str(model or "")
+
+
+def cold_start_witness(root: Any, route_fp: str, model: str, view_kind: str, local: Any = None,
+                       sendable: Optional[int] = None) -> str:
+    """The witness bucket a start resolves ``route_fp`` in, after a cold local start's one count of what it sends.
+
+    ``local`` is a start's ``(route, forms, usable)``: ``forms.rows(mode, texts)`` renders its uncut request in a
+    mode (``texts``: the story and room the memory view stands in, one-letter markers without), ``forms.schemas(mode)``
+    its tools, ``forms.core`` its capture, ``forms.preferred`` and ``forms.effort`` its mode and effort; ``sendable``
+    the size the start's density then multiplies. A local route's density is the built-in lane's own, never the
+    configured cloud model's. With no fresh witness at that size the instance counts, once and without generating
+    (a busy slot or a server that cannot count leaves the start cold, as before), the frame the walk will send: the
+    preferred mode, or the next lower one whose request without memory the window holds, with its story and room up
+    to ``sendable`` (chars/4 under-counts Cyrillic, code and JSON; owner 15.11 and 28.11: the minimum Nano view is
+    priced by an exact count on this computer). The count becomes the route's ordinary witness at that size. Nothing
+    is asked for a request with images (the server counts their placeholders), for one too small to be recorded or
+    too small for the resolver to compare with ``sendable``, or while an owner's finite slot is busy."""
+    route, forms, usable = local or ({}, None, None)
+    if str((route or {}).get("provider") or "") != "local":
+        return model
+    try:
+        _count_cold_start(root, route_fp, view_kind, forms, usable, sendable)
+    except Exception:  # a count is advice: the start keeps its estimate
+        pass
+    return LOCAL_DENSITY_MODEL
+
+
+def _count_cold_start(root, route_fp, view_kind, forms, usable, sendable) -> None:
+    from ouroboros.capability_evidence import (
+        _TOKEN_DENSITY_MIN_CHARS, MAIN_DENSITY_BASIS, record_token_density, resolve_main_token_density,
+    )
+
+    if not route_fp or forms is None or not sendable or sendable * 4 < _TOKEN_DENSITY_MIN_CHARS:
+        return  # an observation this small is never recorded, so every start would ask again
+    resolved = resolve_main_token_density(root, route_fp, LOCAL_DENSITY_MODEL, estimate_tokens=sendable,
+                                          view_kind=view_kind)
+    if resolved[1] != "cold_estimate":
+        return  # warm at the size the start consumes
+    sample = _cold_start_sample(forms, usable, sendable)
+    if sample is None or messages_carry_native_images(sample[0]) or sample[2] < _TOKEN_DENSITY_MIN_CHARS:
         return
-    if resolve_main_token_density(root, route_fp, model, estimate_tokens=estimate, view_kind=view_kind)[1] != "cold_estimate":
-        return
+    rows, schemas, chars = sample
+    if not sendable / 2 <= (chars + 3) // 4 <= sendable * 2:
+        return  # a witness the resolver could not compare at ``sendable`` would be asked for on every start
+    exact = _instance_count(rows, schemas)
+    if exact > 0:  # ``covers``: an older witness of another size keeps no newer one out
+        record_token_density(root, LOCAL_DENSITY_MODEL, prompt_chars=(chars + 3) // 4 * 4, prompt_tokens=exact,
+                             source="local_start_count", route_fp=route_fp, basis=MAIN_DENSITY_BASIS,
+                             view_kind=view_kind, covers=int(sendable))
+
+
+def _cold_start_sample(forms, usable, sendable):
+    """``(rows, schemas, chars)``: the highest mode from the preferred whose request without memory ``usable`` holds
+    (a book it cannot send is never counted), its story and room rendered up to ``sendable``; None when none fits."""
+    modes = ("max", "low", "nano")
+    for mode in modes[modes.index(forms.preferred) if forms.preferred in modes else 0:]:
+        schemas = forms.schemas(mode)
+        frame = estimate_context_prompt_tokens(forms.rows(mode, ("", "")), schemas, provider="local",
+                                               reasoning_effort=forms.effort, chars=True)
+        if usable is None or (frame + 3) // 4 <= usable:
+            break
+    else:
+        return None
+    story, room = "", ""
+    budget = int(sendable) * 4 - frame
+    if budget > 0 and getattr(forms.core, "memory_view_json", ""):
+        from ouroboros.memory_view import render_room, render_story, snapshot_from_json
+
+        snapshot = snapshot_from_json(forms.core.memory_view_json)
+        room = render_room(snapshot)[:budget]  # the marks and the room first, then the story
+        story = render_story(snapshot)[:max(0, budget - len(room))]
+    rows = forms.rows(mode, (story, room))
+    return rows, schemas, estimate_context_prompt_tokens(rows, schemas, provider="local",
+                                                         reasoning_effort=forms.effort, chars=True)
+
+
+def _instance_count(rows, schemas) -> int:
+    """The serving instance's exact count of these rows, or 0. The helper price a count outside a Main attempt binds
+    stays in its own context copy (``llm_helper_window._PRICED``); an owner's finite slot is tried once, never waited
+    for, so no count opens beside a generation and its timeout."""
+    import contextvars
+
     from ouroboros.context_budget import LocalContextTooLargeError
     from ouroboros.llm import LLMClient
     from ouroboros.loop_llm_call import MAIN_LOOP_MAX_TOKENS
+    from ouroboros.model_concurrency import _attempt_measurement_slot, _chosen_cap, built_in_route
     from ouroboros.send_clock import MainSendClock
 
-    try:
+    def count() -> int:
         with MainSendClock(None).bound():  # a planning count stamps no clock line of a Main call
             target, _candidate = LLMClient()._prepared_local_candidate(rows, schemas, MAIN_LOOP_MAX_TOKENS, "auto", None, "")
         measured = target.get("local_input_measurement") or {}
-        exact = int(measured.get("input_tokens") or 0) if measured.get("input_is_exact") else 0
-    except LocalContextTooLargeError as refused:
-        exact = int((refused.refused_candidate or {}).get("input_tokens") or 0)
-    if exact > 0:
-        from ouroboros.provider_models import normalize_model_identity
+        return int(measured.get("input_tokens") or 0) if measured.get("input_is_exact") else 0
 
-        record_token_density(root, normalize_model_identity(model), prompt_chars=estimate * 4, prompt_tokens=exact,
-                             source="local_start_count", route_fp=route_fp, basis=MAIN_DENSITY_BASIS,
-                             view_kind=view_kind)
+    cap, queue = _chosen_cap(), built_in_route()  # the queue its generations stand in
+    finite = cap is not None and cap > 0  # ``measurement_slot`` leaves an owner's number outside the queue
+    held = _attempt_measurement_slot(queue["usage_model"], queue) if finite else None
+    if finite and held is None:
+        return 0
+    try:
+        return contextvars.copy_context().run(count)
+    except LocalContextTooLargeError as refused:  # an uncut request over the window was still counted exactly
+        return int((refused.refused_candidate or {}).get("input_tokens") or 0)
+    finally:
+        if held is not None:
+            held.close()
 
 
 def estimate_context_prompt_tokens(
@@ -388,7 +462,8 @@ def measure_main_fit(
     density, basis = ((1.0, "cold_estimate") if plan.window_basis == "estimator" else
                       (float(refused_density), "refused_input") if refused_density else
                      (float(anchor.density), "fresh_route_usage") if anchor is not None else
-                      resolve_main_token_density(canonical_evidence_root(), plan.route_fp, plan.model,
+                      resolve_main_token_density(canonical_evidence_root(), plan.route_fp,
+                                                 density_model(plan.provider, plan.model),
                                                  estimate_tokens=raw_input, view_kind=plan.view_kind))
     # The anchor carries its accepted U: a send's image preparation stays counted, never priced twice.
     estimated_input = anchor.measure(raw_input) if anchored else int(math.ceil(raw_input * density))

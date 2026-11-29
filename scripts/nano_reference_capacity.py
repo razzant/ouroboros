@@ -8,14 +8,19 @@ up to M(W) = W - R - K(W) - F - X with work K(W) = max(15000, ceil(3W/16)) and t
 This instrument builds a queued Web Main start with the real context capture and the shipped start planner
 (its own estimates and density; nothing here chooses forms), prepares the local candidate the local lane would
 send, and counts it with each pinned public tokenizer and chat template. Exact spans of the prepared candidate are
-ablated to price the frame F (no memory, no work), the memory S and the work. Profiles: fresh memory; mature
-gibberish (Cyrillic, Latin, JSON) just under M(W), where the knowledge index must yield to its outline; and memory
-over M(W), a negative control the lane must see as a start that does not fit. It neither connects to a model nor
-qualifies any serving tokenizer or window; the report holds numbers and hashes, never prompt text. The pinned
-public anti-slop text is a count-only fixture of the frame, not an installed or admitted skill.
+ablated to price the frame F (no memory, no work), the memory S and the work, once each seeded producer is found
+whole in it (the knowledge index as its outline). Profiles: fresh memory; mature gibberish (Cyrillic, Latin, JSON)
+just under M(W), where the knowledge index must yield to its outline; the owner's 20 000 of memory held in an
+active mark beside the room's chronicle; and memory over M(W), a negative control the lane must see as a start
+that does not fit. It neither connects to a model nor qualifies any serving tokenizer or window; the report holds
+numbers and hashes, never prompt text. The pinned public anti-slop text is installed as an enabled, reviewed Hub
+skill of the synthetic profile, so the product draws its card and body: a count-only fixture, never run.
 
-Use --cache with the pinned inputs below; --fetch retrieves only missing pins. Exit 0: every check holds;
-1: a check failed (what Nano would lose is named); 2: the instrument could not run.
+Pinned inputs: MODELS (tokenizer and chat template of each model at a revision, by size and SHA-256), the Hub
+anti-slop file (SKILL_PIN) and the tokenizer wheels by hash in scripts/nano_reference_requirements.txt. Locally:
+`pip install --no-deps --require-hashes --target W -r scripts/nano_reference_requirements.txt`, then
+`PYTHONPATH=W python scripts/nano_reference_capacity.py --cache DIR --fetch`; --fetch retrieves only missing pins.
+Exit 0: every check holds; 1: a check failed (what Nano would lose is named); 2: the instrument could not run.
 """
 from __future__ import annotations
 
@@ -27,7 +32,6 @@ import os
 import socket
 import sys
 import tempfile
-from contextlib import ExitStack
 from importlib.metadata import version
 from pathlib import Path
 from types import SimpleNamespace
@@ -100,6 +104,12 @@ def read_pin(path, pin, url, fetch):
     return data
 
 
+def tojson(value, ensure_ascii=False, indent=None, separators=None, sort_keys=False):
+    """Hugging Face's chat-template ``tojson`` (transformers v5.5.0 utils/chat_template_utils.py L442-452). Jinja's own
+    filter HTML-escapes the tool JSON: 50 467 Qwen tokens for a 12-schema request against the reference's 49 833."""
+    return json.dumps(value, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
+
+
 def reference_counter(assets, bos):
     """``count(messages, tools)``: the pinned template's prompt with the pinned tokenizer, no special tokens added."""
     from jinja2.sandbox import ImmutableSandboxedEnvironment
@@ -113,7 +123,7 @@ def reference_counter(assets, bos):
         raise ValueError(text)
 
     env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
-    env.policies["json.dumps_kwargs"] = {"ensure_ascii": False}
+    env.filters["tojson"] = tojson
     env.globals["raise_exception"] = raise_exception
     template = env.from_string(assets["chat_template.jinja"].decode())
     tokenizer = Tokenizer.from_str(assets["tokenizer.json"].decode())
@@ -132,7 +142,7 @@ def reference_counter(assets, bos):
 
 
 def reference_instruction(raw):
-    """The pinned public anti-slop instruction, shaped as a discovered, reviewed, enabled skill of the frame."""
+    """The pinned public anti-slop file, checked as the always-on instruction it is: its bytes, installed as is."""
     from ouroboros.contracts.skill_manifest import parse_skill_manifest_text
 
     manifest = parse_skill_manifest_text(raw.decode())
@@ -141,55 +151,25 @@ def reference_instruction(raw):
         raise ValueError("the pinned anti-slop file is not the expected always-on instruction")
     if sha(manifest.body.encode()) != ANTI_SLOP_BODY_SHA256:
         raise ValueError("the parsed anti-slop body differs from the pinned public instruction")
-    return instruction_skill(manifest)
+    return raw
 
 
-def instruction_skill(manifest):
-    """A parsed instruction manifest as the discovery seam hands a reviewed, enabled skill to the context build."""
-    review = SimpleNamespace(gate_for=lambda _digest: {"executable_review": True})
-    return SimpleNamespace(name=manifest.name, location="ouroboroshub", manifest=manifest, enabled=True,
-                           manifest_file="SKILL.md", content_hash="count-only-fixture", review=review)
+def install_instruction(drive, raw):
+    """Install ``raw`` as an enabled, reviewed Hub skill of the synthetic profile through the loader's own state
+    writers, so the ordinary discovery finds it and the product's renderers draw its catalog card, read hint and
+    always-on body. A count-only fixture: nothing here runs it or calls a reviewer."""
+    from ouroboros.skill_loader import SkillReviewState, discover_skills, load_skill, save_enabled, save_review_state
 
-
-def instruction_projection(scope, instruction):
-    """Supply the fixed instruction at its two producer seams, before the planner sizes anything."""
-    import re
-
-    from ouroboros import context_sections, skill_catalogue
-    from ouroboros.section_floor import HostSection
-    from ouroboros.utils import truncate_review_artifact
-
-    manifest = instruction.manifest
-    live_section = skill_catalogue.always_in_context_section
-    live_catalogue = context_sections._installed_skills_section
-
-    def field(value):
-        value = re.sub(r"\s+", " ", str(value or "")).strip().replace("|", "\\|").replace("#", "＃")
-        return truncate_review_artifact(value, 260).replace("\n", " ")
-
-    row = f"- {instruction.name} (instruction, v{manifest.version}, count-only fixture): {field(manifest.description)}"
-    stanza = "\n".join((row, f"  Trigger: {field(manifest.when_to_use) or 'Not specified.'}",
-                        f"  Instructions: bucket={instruction.location!r}, skill_name={instruction.name!r}, path='SKILL.md'",
-                        "  Context: always; its text is in the Always-in-context skills section."))
-
-    def section(skills):
-        if getattr(skills, "error", None) or any(skill.name == instruction.name for skill in skills):
-            raise ValueError("reference instruction: conflicted or unreadable synthetic catalogue")
-        return live_section([*skills, instruction])
-
-    def catalogue(*args, **kwargs):
-        original = live_catalogue(*args, **kwargs)
-
-        def add(text):
-            head = "No skills are installed."
-            return text.replace(head, stanza, 1) if head in text else text + "\n" + stanza
-
-        return HostSection(original.section_id, add(original.full_text),
-                           None if original.operative_view is None else add(original.operative_view), original.reader)
-
-    scope.enter_context(patch.object(skill_catalogue, "always_in_context_section", section))
-    scope.enter_context(patch.object(context_sections, "_installed_skills_section", catalogue))
-    return stanza
+    folder = Path(drive) / "skills" / "ouroboroshub" / "anti-slop"
+    folder.mkdir(parents=True)
+    (folder / "SKILL.md").write_bytes(raw)
+    loaded = load_skill(folder, Path(drive))
+    save_enabled(Path(drive), loaded.name, True, actor="nano-reference")
+    save_review_state(Path(drive), loaded.name, SkillReviewState(status="pass", content_hash=loaded.content_hash))
+    found = [skill for skill in discover_skills(Path(drive)) if skill.name == loaded.name]
+    if len(found) != 1 or not found[0].enabled or not found[0].review.gate_for(found[0].content_hash)["executable_review"]:
+        raise ValueError("the reference instruction is not discovered as an enabled, admitted skill")
+    return found[0]
 
 
 _CYRILLIC = "абвгдежзийклмнопрстуфхцчшщыьэюя"
@@ -253,8 +233,15 @@ def mature_sizes(identity_lines: int) -> dict:
     return {"identity": identity_lines, "scratchpad": 48, "overview": 54, "mark": 24, "rules": 36, "notes": 48}
 
 
+def marked_sizes(mark_lines: int) -> dict:
+    """The same producers with the memory moved into an active mark beside the room's chronicle notes (a cold start
+    whose memory renders in the room: 28.11, the count that left it out chose 75 701 Qwen tokens and was refused)."""
+    return {**mature_sizes(24), "mark": mark_lines, "chronicle": 4}
+
+
 def seed_memory(memory, sizes: dict) -> dict:
-    """Populate the six budgeted producers with fictitious bytes through their ordinary writers; return markers."""
+    """Populate the six budgeted producers (and ``chronicle`` notes of the room) with fictitious bytes through their
+    ordinary writers; return each producer's text, the knowledge index as its notes' addresses."""
     from ouroboros.chronicle_store import ChronicleStore
     from ouroboros.knowledge import resolve_knowledge_address, write_knowledge_note
 
@@ -284,7 +271,29 @@ def seed_memory(memory, sizes: dict) -> dict:
     if not target.ok or not store.mark({"node_id": target.record["id"]}, texts["mark"], author,
                                        room_id="1", scope="global").ok:
         raise ValueError("could not seed the mature profile's active mark")
-    return {**{key: text.splitlines()[0] for key, text in texts.items()}, "knowledge_index": "nano-fixture-note-00"}
+    for i in range(sizes.get("chronicle", 0)):
+        if not store.write_note(room_id="1", task_id="fixture", text=abracadabra(f"Nano chronicle {i:02d}", 30),
+                                author=author).ok:
+            raise ValueError("could not seed the room's chronicle")
+    return {"identity": texts["identity"], "scratchpad": texts["scratchpad"], "shared_understanding": texts["overview"],
+            "marks": texts["mark"], "knowledge_index": [f"nano-fixture-note-{i:02d}" for i in range(sizes["notes"])]}
+
+
+def whole_in_order(text, sent):
+    """Every line of ``text`` stands in ``sent``, in its order (a renderer may indent or prefix a line)."""
+    at = 0
+    for line in filter(None, (line.strip() for line in text.splitlines())):
+        at = sent.find(line, at)
+        if at < 0:
+            return False
+        at += len(line)
+    return True
+
+
+def missing_parts(seeded, sent):
+    """The seeded producers that do not stand whole in the sent request; the index names every note, outline or not."""
+    return [name for name, text in seeded.items()
+            if not (all(address in sent for address in text) if name == "knowledge_index" else whole_in_order(text, sent))]
 
 
 def remove_span(rows, text, *, role, index=None):
@@ -303,7 +312,7 @@ def remove_span(rows, text, *, role, index=None):
     return [*rows[:position], {**row, "content": content}, *rows[position + 1:]], position
 
 
-def memory_spans(observed, instruction_present):
+def memory_spans(observed):
     """The rendered text of each budgeted producer in the planner's own selected Nano projection."""
     core, addressed, marks = observed["core"], observed["addressed"], observed["marks"]
     sections = {part.section_id: part for part in (*core.semi_stable_sections, *core.dynamic_head_sections,
@@ -330,7 +339,7 @@ def capture_start(text, model, count, source, *, present, sizes):
 
     The tokenizer serves the whole start, as one installation's model does: a cold start counts its uncut request
     on the instance (``context_measurement.cold_start_witness``), so each model plans on its own profile and evidence."""
-    from ouroboros import config, context, context_fit, local_model, memory_view, send_clock
+    from ouroboros import config, context, context_fit, context_health, local_model, memory_view, send_clock
     from ouroboros import usage_accounting as ua
     from ouroboros.agent import Env
     from ouroboros.client_surface import normalize_client_surface
@@ -354,8 +363,12 @@ def capture_start(text, model, count, source, *, present, sizes):
     env = Env(repo_dir=ROOT, drive_root=drive)
     memory = Memory(drive_root=drive, repo_dir=ROOT)
     memory.ensure_files()
-    markers = seed_memory(memory, sizes) if sizes else {}
+    if present:
+        install_instruction(drive, source["instruction"])
+    seeded = seed_memory(memory, sizes) if sizes else {}
     rules = abracadabra("Nano rules", sizes["rules"]) if sizes else ""
+    if rules:
+        seeded["owner_rules"] = rules
     snapshot = load_queue_document(drive)
     router = SimpleNamespace(DRIVE_ROOT=drive, RUNNING={}, PENDING=[])
     roots = RootSnapshot(gap="queue_snapshot_unreadable") if snapshot.get("_snapshot_invalid") else addressable_roots(router)
@@ -407,7 +420,7 @@ def capture_start(text, model, count, source, *, present, sizes):
     physical = PhysicalAttemptContext(profile="owner_nano", rendered_mode="nano", measurement_basis="cold_estimate",
         route_fp="nano-reference", round_id="nano-reference:round:1", target_total_tokens=OWNER_NANO_TARGET_TOKENS,
         capacity_total_tokens=WINDOW, context_target_miss=False, automatic_pass_used=False)
-    results = {"names": names, "markers": markers, "rules": rules}
+    results = {"names": names, "seeded": seeded, "rules": rules, "present": present}
     with (patch.object(config, "DATA_DIR", drive),
           patch.object(context, "utc_now_iso", return_value=WHEN.isoformat()),
           patch("ouroboros.memory.utc_now_iso", return_value=WHEN.isoformat()),
@@ -417,8 +430,9 @@ def capture_start(text, model, count, source, *, present, sizes):
           patch.object(LLMClient, "_get_local_client", side_effect=ValueError("generation forbidden")),
           patch.object(context_fit, "capture_system_projection", track),
           patch.object(memory_view, "_marks_text", remember_marks),
-          patch.dict(os.environ, {OWNER_RULES_KEY: rules}), ExitStack() as scope):
-        stanza = instruction_projection(scope, source["instruction"]) if present else ""
+          # A fixed process-health observation: another installation's server on this machine changes no count.
+          patch.object(context_health, "_stray_server_note", lambda *_args: ""),
+          patch.dict(os.environ, {OWNER_RULES_KEY: rules})):
         observed["owner_rules"] = owner_rules_section()
         try:
             plan = context.build_context_fit_plan(env, memory, task, preferred_mode="nano", ctx=ctx,
@@ -433,7 +447,10 @@ def capture_start(text, model, count, source, *, present, sizes):
         rows = plan.messages_for("nano")
         if "\n\n".join(block["text"] for block in rows[0]["content"] if block.get("type") == "text") != observed["system"]:
             raise ValueError("the planner's Nano rows differ from its captured Nano projection")
-        results.update(plan=plan, observed=observed, stanza=stanza, prepared={})
+        cards = (observed["system"].count("\n- anti-slop (instruction"), observed["system"].count("### anti-slop (version"))
+        if cards != ((1, 1) if present else (0, 0)):
+            raise ValueError(f"the instruction's catalog card and always-on body rendered {cards} times")
+        results.update(plan=plan, observed=observed, prepared={})
         with ua.bind_physical_attempt_context(physical), send_clock.MainSendClock(send_clock.SendClockPolicy("UTC")).bound():
             try:
                 target, candidate = LLMClient(api_key="unused")._prepared_local_candidate(
@@ -494,8 +511,13 @@ def decompose(count, tokens, start, model, text, *, grow=False):
     if count(rows, tools) != prepared["input_tokens"]:
         raise ValueError("the local lane's exact count differs from the reference count of the same candidate")
     observed = start["observed"]
-    spans = memory_spans(observed, bool(start["stanza"]))
+    spans = memory_spans(observed)
     system_index = next(i for i, row in enumerate(rows) if row["role"] == "system")
+    missing = missing_parts(start["seeded"], rows[system_index]["content"])  # before their size is believed
+    w = prepared["input_tokens"]
+    if not any(row["role"] == "user" and text in row["content"] for row in rows):  # the planner gave the work a source
+        return {"W": w, "work": 0, "work_moved": True, "memory_parts_missing": missing, "reply_room": WINDOW - w,
+                "request_sha256": sha(json.dumps(rows, ensure_ascii=False).encode())}
     wb = rows
     for name in MEMORY_PARTS:
         if name in spans:
@@ -506,7 +528,7 @@ def decompose(count, tokens, start, model, text, *, grow=False):
         raise ValueError("the work ablation would remove the clock row")
     if rows[-1]["role"] != "user" or not rows[-1]["content"].startswith("[") or text in rows[-1]["content"]:
         raise ValueError("the prepared candidate does not end with one stamped clock row")
-    w, w_work, w_memory = prepared["input_tokens"], count(w0, tools), count(wb, tools)
+    w_work, w_memory = count(w0, tools), count(wb, tools)
     frame, parts = measure_governance(count, b0, tools, governance_parts(observed), grow=grow)
     sections = {part.section_id: part for part in observed["core"].dynamic_head_sections}
     index = sections.get("knowledge_index")
@@ -516,6 +538,7 @@ def decompose(count, tokens, start, model, text, *, grow=False):
     outline = memory if index_form != "whole" else memory - tokens(spans["knowledge_index"]) + tokens(index_outline(observed))
     projection = start["plan"].nano_projection
     return {"W": w, "work": w - w_work, "memory": memory, "memory_outline": outline, "F": frame,
+            "memory_parts_missing": missing,
             "governance": sum(parts.values()), "governance_parts": parts, "reply_room": WINDOW - w,
             "max_tokens": prepared["max_tokens"], "index_form": index_form,
             "index_whole_tokens": tokens(index.full_text) if index is not None else 0,
@@ -548,10 +571,17 @@ def frame_problems(row, model, *, ratchet=True):
 
 
 def fit_problems(row, *, outline_required=False):
-    """(б, в) The start keeps the whole work, its reply floor, and lets the index yield first."""
+    """(б, в) The start keeps its seeded memory and the work whole and its reply floor, letting the index yield first."""
     if row.get("refused"):
-        return [f"the start does not fit: {row['refused']} (exact input {row.get('W')})"]
+        numbers = row.get("refusal") or {"exact input": row.get("W")}
+        return [f"the start does not fit: {row['refused']} ({', '.join(f'{k} {v}' for k, v in numbers.items())})"]
     errors = []
+    if row.get("memory_parts_missing"):
+        errors.append(f"memory parts not whole in the start: {', '.join(row['memory_parts_missing'])}; "
+                      f"Nano would lose them")
+    if row.get("work_moved"):
+        return [*errors, f"the start moved the work to a source instead of keeping {work_floor(WINDOW)} of it whole "
+                         f"(exact input {row['W']})"]
     if row["work"] < work_floor(WINDOW):
         errors.append(f"work kept whole is under {work_floor(WINDOW)}: {row['work']}")
     if row["W"] + REPLY_FLOOR > WINDOW:
@@ -584,34 +614,57 @@ def run_profile(label, counters, text, instruction, *, sizes, present=True, grow
     return rows
 
 
-def fill_to_limit(counters, text, instruction, model, *, over=0, probe=None, probe_lines=60):
-    """The mature profile: identity lines whose outline-form memory S sits in MATURE_BAND under M(W), or ``over``
-    above it for the negative control. One fitting probe (``probe``: an earlier one of the same profile) prices the
-    frame and the other producers; the identity alone then grows, by its own exact count, so the start at that size
-    is judged by the planner's own choice.
+PROBE_FACTS = ("refused", "refusal", "F", "memory", "memory_outline", "index_form", "W")
+
+
+def fill_to_limit(counters, text, instruction, model, *, over=0, probe=None, probe_lines=60, sizes=mature_sizes,
+                  part="identity", cap=None):
+    """A profile at the limit: lines of ``part`` (identity, or the mark of ``marked_sizes``) whose outline-form
+    memory S sits in MATURE_BAND under M(W), or under ``cap`` when that is lower (the owner's 20 000), or ``over``
+    above M(W) for the negative control. One fitting probe
+    (``probe``: an earlier one of the same profile) prices the frame and the other producers; ``part`` alone then
+    grows, by its own exact count as it renders, so the start at that size is judged by the planner's own choice.
+    A probe that does not fit is the result, its facts copied into the search: the report keeps its numbers.
 
     M(W) uses the probe's frame: the start's optional book maps yield under pressure, so the frame the guarantee
     rests on is the one measured beside a mature memory, not the fresh start's."""
-    _count, tokens = counters[model]
-    probe = probe or run_profile(f"{model}-probe", {model: counters[model]}, text, instruction,
-                                 sizes=mature_sizes(probe_lines))[model]
-    if probe.get("refused"):
-        return probe, None, {"probe": probe, "row": probe}
+    from ouroboros.memory_view_legacy import indented
 
-    def identity(lines):
-        return tokens(abracadabra("Nano identity", lines))
+    _count, tokens = counters[model]
+    probe = probe or run_profile(f"{model}-{part}-probe", {model: counters[model]}, text, instruction,
+                                 sizes=sizes(probe_lines))[model]
+    facts = {key: probe.get(key) for key in PROBE_FACTS if probe.get(key) is not None}
+    if probe.get("refused"):
+        return dict(probe), None, {"probe": facts, "probe_lines": probe_lines, "row": probe}
+
+    def grown(lines):  # a mark's lines stand indented under its entry
+        text = abracadabra(f"Nano {part}", lines)
+        return tokens(indented(text) if part == "mark" else text)
 
     limit = memory_limit(WINDOW, probe["F"])
-    rest = probe["memory_outline"] - identity(probe_lines)
-    goal = limit + over if over else limit - MATURE_BAND // 2
+    rest = probe["memory_outline"] - grown(probe_lines)
+    goal = limit + over if over else min(limit, cap or limit) - MATURE_BAND // 2
     lines = probe_lines
-    while rest + identity(lines + 1) <= goal or (over and rest + identity(lines) < goal):
+    while rest + grown(lines + 1) <= goal or (over and rest + grown(lines) < goal):
         lines += 1
-    row = run_profile(f"{model}-{lines}", {model: counters[model]}, text, instruction, sizes=mature_sizes(lines))[model]
-    row.update(identity_lines=lines, memory_expected=rest + identity(lines), M=limit if row.get("F") is None
-               else memory_limit(WINDOW, row["F"]))
-    return row, lines, {"probe": {key: probe.get(key) for key in ("F", "memory", "memory_outline", "index_form", "W")},
-                        "probe_lines": probe_lines, "probe_M": limit, "row": probe}
+    row = run_profile(f"{model}-{part}-{lines}", {model: counters[model]}, text, instruction, sizes=sizes(lines))[model]
+    measured = limit if row.get("F") is None else memory_limit(WINDOW, row["F"])
+    row.update({f"{part}_lines": lines, "memory_expected": rest + grown(lines), "M": measured,
+                "target": min(measured, cap or measured)})
+    return row, lines, {"probe": facts, "probe_lines": probe_lines, "probe_M": limit, "row": probe}
+
+
+def limit_problems(row, lines, model, label):
+    """A profile at the limit fits like any start, folds its index to the outline and lands in MATURE_BAND under its
+    target (M, or the owner's 20 000 below it)."""
+    if lines is None:
+        return [f"{label}/{model}: no fitting probe to price the frame: {row.get('refused')} {row.get('refusal') or ''}"]
+    errors = [f"{label}/{model}: {e}" for e in fit_problems(row, outline_required=True)]
+    top = row.get("target", row.get("M"))
+    if row.get("memory") is not None and not top - MATURE_BAND <= row["memory"] <= top:
+        errors.append(f"{label}/{model}: memory {row['memory']} did not land within {MATURE_BAND} under {top} "
+                      f"(M={row['M']})")
+    return errors
 
 
 def main():
@@ -657,30 +710,34 @@ def main():
             probe = trials.pop("row")
             mature["search"] = trials
             report["profiles"].setdefault("mature", {})[model] = mature
-            if lines is None:
-                errors.append(f"mature/{model}: no fitting probe to price the frame ({mature.get('refused')})")
-                continue
-            errors += [f"mature/{model}: {e}" for e in fit_problems(mature, outline_required=True)]
-            if mature.get("memory") is not None and not mature["M"] - MATURE_BAND <= mature["memory"] <= mature["M"]:
-                errors.append(f"mature/{model}: memory {mature['memory']} did not land within {MATURE_BAND} under "
-                              f"M={mature['M']}")
-            framed = mature if mature.get("F") is not None else probe
-            if grow:  # the same start with SYSTEM grown past its allowance, priced the same way
-                framed = run_profile(f"{model}-growth", {model: counters[model]}, text, instruction,
-                                     sizes=mature_sizes(trials["probe_lines"]), grow=True)[model]
-                mature["growth_control"] = {key: framed.get(key) for key in ("F", "governance", "governance_parts")}
-            if framed.get("governance") is not None:
-                errors += [f"mature/{model}: {e}" for e in frame_problems(framed, model)]
-            # (г) The same profile with its memory over M(W): its start must not fit, and the lane must see it.
-            overflow, _, search = fill_to_limit(counters, text, instruction, model, over=OVERFLOW_MARGIN, probe=probe)
+            errors += limit_problems(mature, lines, model, "mature")
+            if lines is not None:
+                framed = mature if mature.get("F") is not None else probe
+                if grow:  # the same start with SYSTEM grown past its allowance, priced the same way
+                    framed = run_profile(f"{model}-growth", {model: counters[model]}, text, instruction,
+                                         sizes=mature_sizes(trials["probe_lines"]), grow=True)[model]
+                    mature["growth_control"] = {key: framed.get(key) for key in ("F", "governance", "governance_parts")}
+                if framed.get("governance") is not None:
+                    errors += [f"mature/{model}: {e}" for e in frame_problems(framed, model)]
+                # (г) The same profile with its memory over M(W): its start must not fit, and the lane must see it.
+                overflow, _, search = fill_to_limit(counters, text, instruction, model, over=OVERFLOW_MARGIN,
+                                                    probe=probe)
+                search.pop("row")
+                overflow["search"] = search
+                report["profiles"].setdefault("overflow", {})[model] = overflow
+                problems = fit_problems(overflow)
+                if args.negative_control == "overflow":
+                    errors += [f"overflow/{model}: {e}" for e in problems]
+                elif not problems:
+                    errors.append(f"overflow/{model}: memory over M(W) still started; the lane cannot see an overflow")
+            # (д) The owner's 20 000 of memory in an active mark beside the room's chronicle: a cold count must see
+            # the room. Its frame holds the chronicle, so the governance ratchet stays the mature profile's.
+            marked, lines, search = fill_to_limit(counters, text, instruction, model, sizes=marked_sizes, part="mark",
+                                                  cap=MEMORY_CHOICE)
             search.pop("row")
-            overflow["search"] = search
-            report["profiles"].setdefault("overflow", {})[model] = overflow
-            problems = fit_problems(overflow)
-            if args.negative_control == "overflow":
-                errors += [f"overflow/{model}: {e}" for e in problems]
-            elif not problems:
-                errors.append(f"overflow/{model}: memory over M(W) still started; the lane cannot see an overflow")
+            marked["search"] = search
+            report["profiles"].setdefault("marked", {})[model] = marked
+            errors += limit_problems(marked, lines, model, "marked")
         print(json.dumps(report, indent=2, ensure_ascii=False, default=str))
         if errors:
             print("Nano capacity lane failed:\n- " + "\n- ".join(errors), file=sys.stderr)

@@ -138,7 +138,7 @@ def _light_fit(binding: Mapping[str, Any]) -> Tuple[Optional[int], Callable[[str
     """
     try:
         from ouroboros.context_window import resolve_window
-        from ouroboros.context_fit import (_route_calibration_ratio, estimate_context_prompt_tokens,
+        from ouroboros.context_fit import (_route_calibration_ratio, density_model, estimate_context_prompt_tokens,
                                            resolve_context_fit_route)
         from ouroboros.provider_models import provider_for_model
 
@@ -146,7 +146,7 @@ def _light_fit(binding: Mapping[str, Any]) -> Tuple[Optional[int], Callable[[str
                 "credential_profile_id": binding.get("model_account_override"), "model_route": None}
         route, evidence = resolve_context_fit_route(
             task, allow_fetch=bool(binding["use_local"]) or provider_for_model(binding["model"]) == "claudexor")
-        density = _route_calibration_ratio(None, evidence.route_fp, route["model"])
+        density = _route_calibration_ratio(None, evidence.route_fp, density_model(route.get("provider"), route["model"]))
         from ouroboros.response_limits import ResponseLimit
         reserve = ResponseLimit(**(getattr(evidence, "response_limit", {}) or {})).ceiling(ANSWER_RESERVE_TOKENS)
         if binding["use_local"]:

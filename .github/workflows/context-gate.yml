@@ -10,11 +10,17 @@ on:
       - 'ouroboros/loop*.py'
       - 'ouroboros/memory*.py'
       # The Nano start's producers and planner inputs (capacity lane): marks, story, knowledge, held notes,
-      # always-on skills, book maps, catalogs, the clock row and the route a start resolves.
+      # always-on skills and their manifests, book maps, catalogs, the Web turn's metadata, the clock row and the
+      # route a start resolves.
       - 'ouroboros/chronicle*.py'
       - 'ouroboros/knowledge*.py'
       - 'ouroboros/held_notes.py'
       - 'ouroboros/skill_catalogue.py'
+      - 'ouroboros/skill_loader.py'
+      - 'ouroboros/contracts/skill_manifest.py'
+      - 'ouroboros/client_surface.py'
+      - 'ouroboros/server_routing_context.py'
+      - 'ouroboros/queue_observation.py'
       - 'ouroboros/reference_books.py'
       - 'ouroboros/subagent_runtime.py'
       - 'ouroboros/send_clock.py'
@@ -130,6 +136,22 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The capacity lane has its own budget: the battery's twelve minutes never spend it (55-74 s on a Mac, 28.11).
+  capacity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-python-env
+      - name: Nano capacity at 80k (pinned Qwen and Gemma tokenizers, no generation)
+        shell: bash
+        run: |
+          python -m pip --isolated --disable-pip-version-check install --no-deps --require-hashes \
+            --target "$RUNNER_TEMP/nano-reference-wheels" -r scripts/nano_reference_requirements.txt
+          TMPDIR="$RUNNER_TEMP" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$RUNNER_TEMP/nano-reference-wheels" \
+            python scripts/nano_reference_capacity.py --cache "$RUNNER_TEMP/nano-reference-assets" --fetch
   context:
     runs-on: ubuntu-latest
     timeout-minutes: 12
@@ -138,15 +160,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-python-env
-        id: environment
-      - name: Nano capacity at 80k (pinned Qwen and Gemma tokenizers, no generation)
-        shell: bash
-        run: |
-          python -m pip --isolated --disable-pip-version-check install --no-deps --require-hashes \
-            --target "$RUNNER_TEMP/nano-reference-wheels" -r scripts/nano_reference_requirements.txt
-          TMPDIR="$RUNNER_TEMP" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$RUNNER_TEMP/nano-reference-wheels" \
-            python scripts/nano_reference_capacity.py --cache "$RUNNER_TEMP/nano-reference-assets" --fetch
       - name: Refusals, serving windows, reply budgets and first contact
-        if: ${{ !cancelled() && steps.environment.outcome == 'success' }}
         shell: bash
         run: TMPDIR="$RUNNER_TEMP" PYTHONDONTWRITEBYTECODE=1 python scripts/context_gate.py --workers 2 --evidence-dir "$RUNNER_TEMP/context-gate"
