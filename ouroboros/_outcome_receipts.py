@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from ouroboros.shell_parse import canonical_command_text
+from ouroboros.shell_parse import canonical_command_text, verify_run_kind
 from ouroboros.utils import json_dumps_utf8, truncate_review_artifact
 
 # How many observed paths one reviewer projection carries inline. The bound stays;
@@ -135,6 +135,18 @@ def review_run_ledger_status(
     if failed and not superseded and review_runs_only_awaited([run]):
         return "not_evaluated", False  # reviewers had not answered yet: a gap, never a failed verification
     return ("superseded" if superseded else ("failed" if failed else "ok")), superseded
+
+
+def result_changes(calls: List[Any], effects: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The effects that changed the result for the finish door. After an executed check, a registration whose records
+    all hold bytes its own command left unchanged (``registered_bytes_unchanged``) is no change (owner 29.11, Q10 = A):
+    the bytes it records stood before it. Disclosed residual: a file edited by an undeclared command between that check
+    and the registration counts as unchanged by the registering command and stays unexamined."""
+    first = next((index for index, call in enumerate(calls) if isinstance(call, dict) and not call.get("is_error")
+                  and call.get("tool") == "verify_and_record"
+                  and verify_run_kind(call.get("args") if isinstance(call.get("args"), dict) else {})), None)
+    return [effect for effect in effects
+            if not (effect.get("registered_bytes_unchanged") and first is not None and first < effect["index"])]
 
 
 def plan_review_awaiting(*records: Any) -> bool:

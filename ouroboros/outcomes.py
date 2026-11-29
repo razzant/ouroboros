@@ -286,20 +286,20 @@ def _merge_objective_warning(objective: Dict[str, Any], code: str) -> None:
 
 
 def result_unexamined(llm_trace: Dict[str, Any]) -> bool:
-    """Whether nothing examined this result since it last changed: the turn has reviewable effects
-    and, after the last of them, no executed check ran (``verify_and_record`` of a run kind, any
-    verdict: its author saw the outcome) and no result review was asked for (a call the ceiling or a
-    continuation refused at $0 asks for nothing) or bound. A reviewed
-    commit as the last effect passed its change review. The finish-door notice and the
-    ``receipt_absent`` record read this one fact (P7; audit 11.11, item 18). Typed calls only,
-    never message content (P5)."""
-    effects = reviewable_effect_projection(llm_trace)
+    """Whether nothing examined this result since it last changed: the turn has reviewable effects and, after the
+    last one that changed it (``_outcome_receipts.result_changes``), no executed check ran (``verify_and_record`` of a
+    run kind, any verdict: its author saw the outcome) and no result review was asked for (a call the ceiling or a
+    continuation refused at $0 asks for nothing) or bound. A reviewed commit as the last effect passed its change
+    review. The finish-door notice and the ``receipt_absent`` record read this one fact (P7; audit 11.11, item 18).
+    Typed calls only, never message content (P5)."""
+    calls = llm_trace.get("tool_calls") or []
+    effects = _outcome_receipts.result_changes(calls, reviewable_effect_projection(llm_trace))
     if not effects:
         return False
     last = effects[-1]
     if last["tool"] in _EFFECT_COMMIT_TOOLS:
         return False
-    for call in (llm_trace.get("tool_calls") or [])[last["index"] + 1:]:
+    for call in calls[last["index"] + 1:]:
         if not isinstance(call, dict) or call.get("is_error"):
             continue
         args = call.get("args") if isinstance(call.get("args"), dict) else {}
@@ -486,6 +486,7 @@ def reviewable_effect_projection(llm_trace: Dict[str, Any], *, observed_only: bo
                 "status": str(call.get("status") or "ok"),
                 "result": call.get("result"),
                 "artifact_registered": artifact,
+                "registered_bytes_unchanged": artifact and meta.get("registered_bytes_unchanged") is True,
             })
     return effects
 

@@ -456,6 +456,7 @@ def _run_shell(
             # reach the spawn-error handler and overwrite its measured facts.
             undeclared_user_outputs, audit_error = [], type(exc).__name__
         undeclared_note = undeclared_outputs_note(undeclared_user_outputs)
+        registration: Dict[str, bool] = {}  # ``registered_bytes_unchanged``: what the finish door reads (owner 29.11, Q10)
         artifact_note, artifact_failed, artifact_registered = _register_process_outputs(
             ctx,
             outputs,
@@ -465,6 +466,7 @@ def _run_shell(
             before_outputs=before_outputs,
             binding=binding,
             output_context=output_context,
+            facts=registration,
         )
         artifact_note += f"\n- output baseline unavailable before the run ({baseline_problem}): a registered output may predate it" if baseline_problem and artifact_note else ""
         audit_note = ""
@@ -508,7 +510,7 @@ def _run_shell(
         text = autocorrect_note + f"{_describe_returncode(0, cwd=work_dir, binding=binding)}\n{_format_process_output(res.stdout or '', res.stderr or '')}{artifact_note}{audit_note}{scratch_note}{executor_note}"
         text += f"\n\n{undeclared_note}" if undeclared_note else ""  # after its output and other notes: a cut view keeps a result's tail
         code = "ARTIFACT_OUTPUT_UNDECLARED" if undeclared_note else "SHELL_REGEX_AUTO_CORRECTED" if regex_autocorrected else "OK"
-        result = _masked_green_disclosure(ctx, _publish_process_result(ctx, code, text, exit_code=0, artifact_registered=bool(artifact_registered and not artifact_failed), shell_regex_auto_corrected=regex_autocorrected, meta={**process_meta, **undeclared_outputs_meta(undeclared_user_outputs)}), cmd)
+        result = _masked_green_disclosure(ctx, _publish_process_result(ctx, code, text, exit_code=0, artifact_registered=bool(artifact_registered and not artifact_failed), shell_regex_auto_corrected=regex_autocorrected, meta={**process_meta, **undeclared_outputs_meta(undeclared_user_outputs), **registration}), cmd)
         return _disclose_output_audit_failure(ctx, result, audit_error)
     except OwnerPauseRefused as exc:
         return _publish_tool_result(ctx, launch_refusal_result(exc))

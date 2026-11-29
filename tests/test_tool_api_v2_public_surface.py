@@ -958,6 +958,8 @@ def test_run_command_unchanged_output_is_captured_once_then_cosmetic(tmp_path, m
     # declaration registers the canonical capture of the bytes as found.
     assert first.code == "OK" and first.meta.get("artifact_registered") is True, first.text
     assert "ARTIFACT_OUTPUTS" in first.text and "(existing output, captured as found)" in first.text
+    # The finish door's fact (owner 29.11, Q10 = A): every record holds bytes this command left unchanged.
+    assert first.meta.get("registered_bytes_unchanged") is True, first.meta
     assert (data / "task_results" / "artifacts" / "task1" / "personal_notes.txt").read_text(encoding="utf-8") == "old"
     # C2 (v6.36.0): a repeat with that capture current is a cosmetic note, not a blocking
     # ARTIFACT_OUTPUT_ERROR (a missing output still blocks — sibling test). round-5: it must
@@ -968,6 +970,9 @@ def test_run_command_unchanged_output_is_captured_once_then_cosmetic(tmp_path, m
             in repeat.text)
     assert "ARTIFACT_OUTPUT_NOTE" in repeat.text and "ARTIFACT_OUTPUTS" not in repeat.text
     assert [row["name"] for row in collect_task_artifact_records(data, "task1")] == ["personal_notes.txt"]
+    changed = registry.execute_result("run_command", {**args, "cmd": [
+        "python3", "-c", "from pathlib import Path; Path('personal_notes.txt').write_text('new')"]})
+    assert changed.meta.get("artifact_registered") is True and "registered_bytes_unchanged" not in changed.meta, changed.meta
 
 
 def test_run_command_outputs_missing_is_semantic_failure(tmp_path, monkeypatch):

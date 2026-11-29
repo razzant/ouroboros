@@ -565,18 +565,22 @@ def _register_process_outputs(
     output_context: DockerOutputContext | None = None,
     changed_only: bool = False,
     reports: list[dict] | None = None,
+    facts: dict | None = None,
 ) -> tuple[str, bool, bool]:
     """Capture declared command outputs in the task artifact store; the third value is True only
     when this call created or repaired a canonical record (``artifact_registered``). ``changed_only``
     is a failed command's view: only an output this run demonstrably created or changed (against its
     pre-run baseline) is its partial result; a missing, unchanged or unbaselined one is only noted.
-    Optional ``reports`` receives one capture observation per declaration, with only admitted records."""
+    Optional ``reports`` receives one capture observation per declaration, with only admitted records.
+    Optional ``facts`` receives ``registered_bytes_unchanged`` when the call registered records and every
+    one holds a file whose digest this command left unchanged (a directory's stat baseline proves no bytes)."""
 
     if not outputs:
         return "", False, False
     notes: list[str] = []
     failed = False
     registered = False  # at least one canonical artifact record was actually created or repaired
+    fresh = False  # a registered record holds bytes this command produced or changed, or bytes no digest pins
     for raw_item in outputs:
         text = str(raw_item or "").strip()
         report = {"requested": text, "status": "failed", "records": []}
@@ -641,7 +645,7 @@ def _register_process_outputs(
                 failed = True
                 continue
             if record:
-                registered = True
+                registered, fresh = True, fresh or not unchanged
                 report.update(status="saved", records=[record])
                 notes.append(
                     f"registered output {source} -> artifact_store:{record.get('name')} "
@@ -701,7 +705,7 @@ def _register_process_outputs(
                 failed = True
                 continue
             if records:
-                registered = True
+                registered = fresh = True
                 report.update(status="partial" if skipped_members else "saved", records=records)
                 names = ", ".join(str(record.get("name") or "") for record in records)
                 notes.append(f"registered directory output {source} -> artifact_store:{names}")
@@ -713,6 +717,8 @@ def _register_process_outputs(
             failed = True
     if not notes:
         return "", False, False
+    if facts is not None and registered and not fresh:
+        facts["registered_bytes_unchanged"] = True
     # Only canonical registration gets ARTIFACT_OUTPUTS; cosmetic unchanged-output
     # notes use ARTIFACT_OUTPUT_NOTE and cannot forge artifact_registered recovery.
     if failed:
