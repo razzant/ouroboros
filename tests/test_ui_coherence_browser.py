@@ -160,6 +160,100 @@ def test_chat_header_decoration_does_not_clip_its_shade_and_system_actions_keep_
     page.locator("#page-chat .cx-chip").click()
 
 
+# A wide room reads in one column (DESIGN "A wide room reads in one column"; owner 27.11: "one width for the conversation",
+# variant A, 29.11 margins at the sides, the dialogue in the centre). Read from the objects, never the formula: the bar's first
+# capsule and last control, Ouroboros's cards, the owner's messages and the composer field share the column's edges.
+COLUMN_ROWS = [row for i in range(8) for row in (
+    {"role": "user", "text": f"Question {i}: " + "an owner's line long enough to fill its bubble to the cap " * 4,
+     "ts": f"2026-11-29T10:{i:02}:00Z"},
+    {"role": "assistant", "text": f"Answer {i}. " + "A passage of reading that runs on past a single line. " * 9,
+     "ts": f"2026-11-29T10:{i:02}:30Z"})]
+ROOM_COLUMN = """() => {
+    const box = (n) => n.getBoundingClientRect(), shown = (n) => n.getClientRects().length > 0;
+    const room = box(document.getElementById('page-chat')), feed = document.getElementById('chat-messages');
+    const bar = document.querySelector('.chat-page-header'), title = bar.querySelector('.app-page-title-row');
+    const ends = [...bar.querySelectorAll('button, summary')]
+        .filter((n) => shown(n) && !title.contains(n) && !n.closest('.rw-shade-anchor')).map((n) => box(n).right);
+    const rows = (voice) => [...feed.querySelectorAll(`.chat-bubble.${voice}`)].filter(shown).map(box);
+    const field = box(document.querySelector('#chat-input-area .chat-field'));
+    const s = getComputedStyle(bar);
+    return {left: room.left, right: room.right, feed: [box(feed).left, box(feed).right], start: box(title).left,
+        end: Math.max(...ends), ouroboros: Math.min(...rows('assistant').map((b) => b.left)),
+        owner: Math.max(...rows('user').map((b) => b.right)), field: [field.left, field.right],
+        lane: feed.offsetWidth - feed.clientWidth, pad: [s.paddingLeft, s.paddingRight],
+        edges: [...document.querySelectorAll('#page-chat :is(.chat-page-header, #chat-input-area) > .room-edge')]
+            .filter(shown).map((n) => [box(n).left, box(n).right])};
+}"""
+
+
+def settle_room(page):
+    """The room's geometry pass (chat.js) runs a frame after a resize; its scrollbar lane is then on the room."""
+    page.wait_for_timeout(250)
+    page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 50))))")
+    return page.evaluate(ROOM_COLUMN)
+
+
+def assert_one_column(m, inset):
+    """The column's edges are the field's; every part of the room keeps to them, the feed and edges to the room."""
+    start, end = m["field"]
+    for name, x in (("the bar's first capsule", m["start"]), ("Ouroboros's cards", m["ouroboros"])):
+        assert abs(x - start) <= 1, (name, "starts at the column's start", m)
+    for name, x in (("the bar's last control", m["end"]), ("the owner's messages", m["owner"])):
+        assert abs(x - end) <= 1, (name, "ends at the column's end", m)
+    if inset is None:  # wide: one column of --room-reading-width, centred in the room
+        assert abs(end - start - 960) <= 1 and abs((start - m["left"]) - (m["right"] - end)) <= 1, ("centred", m)
+    else:  # not wider than the column: the ordinary inset, the scrollbar inside it
+        assert abs(start - m["left"] - inset) <= 1 and abs(m["right"] - end - inset) <= 1, ("the ordinary inset", m)
+    assert abs(m["feed"][0] - m["left"]) <= 1 and abs(m["feed"][1] - m["right"]) <= 1, ("the feed spans the room", m)
+    assert m["edges"] and all(abs(a - m["left"]) <= 1 and abs(b - m["right"]) <= 1 for a, b in m["edges"]), m
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])  # headless Chromium hides scrollbars; WebKit draws 6px
+def test_a_wide_room_reads_in_one_column_and_a_narrow_one_keeps_its_inset(request, monkeypatch, engine):
+    monkeypatch.setenv("OUROBOROS_UI_BROWSER_ENGINE", engine)
+    ui = request.getfixturevalue("subscription_ui")
+    page = ui["page"]
+    page.set_viewport_size({"width": 1800, "height": 900})
+    page.route("**/api/chat/history*", lambda route: route.fulfill(content_type="application/json", body=json.dumps(
+        {"profile_scope": setup_browser.PREVIEW_SCOPE, "messages": COLUMN_ROWS, "progress": []})))
+    # A host still starting: the room's status capsule opens its list (the sentence of what runs) on a wide bar too.
+    page.route("**/api/state", lambda route: route.fulfill(json={
+        "supervisor_ready": False, "active_chat_activities": [], "projects": []}))
+    open_app(ui)
+    page.wait_for_selector("#chat-messages .chat-bubble.assistant")
+    wide = settle_room(page)
+    assert_one_column(wide, None)
+    assert wide["start"] - wide["left"] > 200, ("the margins are the room's, not a narrow inset", wide)
+    # The margins are the feed's: a wheel over one scrolls the conversation.
+    feed = page.locator("#chat-messages")
+    top = feed.evaluate("el => { el.scrollTop = el.scrollHeight; return el.scrollTop; }")
+    page.mouse.move((wide["left"] + wide["start"]) / 2, 450)
+    page.mouse.wheel(0, -400)
+    page.wait_for_function("(top) => document.getElementById('chat-messages').scrollTop < top", arg=top)
+    # What hangs under the bar ends where its contents end: the search sheet and the work list.
+    page.keyboard.press("ControlOrMeta+f")
+    page.wait_for_selector("#page-chat .chat-find:not([hidden])")
+    sheet = page.locator("#page-chat .chat-find").bounding_box()
+    assert abs(sheet["x"] + sheet["width"] - wide["end"]) <= 1 and sheet["x"] >= wide["start"] - 1, (sheet, wide)
+    page.keyboard.press("Escape")
+    page.locator("#page-chat .rw-trigger").click()
+    page.wait_for_function("""() => { const s = document.querySelector('#page-chat .rw-shade:not(.cx-shade)');
+        return Boolean(s) && !s.hidden && !(s.getAnimations?.() || []).some((a) => a.playState === 'running'); }""")
+    shade = page.locator("#page-chat .rw-shade:not(.cx-shade)").bounding_box()
+    assert abs(shade["x"] - wide["start"]) <= 1.5 and abs(shade["x"] + shade["width"] - wide["end"]) <= 1.5, (shade, wide)
+    setup_browser.capture(page, f"room-column-wide-{engine}")
+    page.keyboard.press("Escape")
+    # Not wider than the column: the shared ordinary inset, 16px on a desk with the scrollbar inside it, 12px on a phone.
+    page.set_viewport_size({"width": 900, "height": 700})
+    assert_one_column(settle_room(page), 16)
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.wait_for_function("document.documentElement.dataset.layout === 'stack'")
+    assert_one_column(settle_room(page), 12)
+    # Telegram's shared row keeps its reserves for Telegram's own controls.
+    page.evaluate("document.documentElement.dataset.telegramFullscreen = 'active'")
+    assert settle_room(page)["pad"] == ["104px", "102px"]
+
+
 def test_scroll_fade_tracks_edges_late_content_and_stops_after_disposal(subscription_ui):
     page = open_app(subscription_ui)
     # A flat, high-contrast strip makes the mask's painted alpha measurable. This uses the shipped CSS and binder,

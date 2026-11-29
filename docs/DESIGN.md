@@ -1388,6 +1388,12 @@ preference when it opens and on every reconnect; there is no file watcher.
 - **A narrow chat column gives every bubble its full width.** A column of
   620px or less — a phone or a narrow Project panel alike — drops the
   wide-screen gutters; the column, not the viewport, decides.
+- **A wide room reads in one column.** Where a room is wider than its reading
+  column (`--room-reading-width`), the column stands centred in it: the bar's
+  contents, the conversation and the composer share its edges — Ouroboros
+  starts at one edge, the owner's message ends at the other — while the feed
+  still scrolls across the whole room and the room's edges span it. A room no
+  wider than the column keeps the ordinary inset.
 - **Task summaries outrank Details.** Activity: `--type-body`; collapsed rows:
   `--type-meta`/`--text-secondary`; expanded: `--type-body`/`--text-primary`.
   Details never exceed summary size; inline labels stay semibold at row size.
@@ -2249,8 +2255,9 @@ Room closure, Escape, Back and Panic close the sheet (`message_share.js`).
 
 Cmd+F on a Mac (Ctrl+F stays the field's), Ctrl+F elsewhere, searches the saved messages of the room in front: Main, or
 the Project over it; elsewhere, and in a dialog or menu, the key stays the page's. A finger opens it from "+" → Search
-this chat. One sheet floats under the room's bar at its trailing edge (the bar's width on a phone) in the menus'
-material: the field with its count, ↑ newer, ↓ older and ×, then the matches newest first, each its author, time and a
+this chat. One sheet floats under the room's bar, its trailing edge the bar's (the column's in a wide room; the bar's
+width on a phone), in the menus' material: the field with its count, ↑ newer, ↓ older and ×, then the matches newest
+first, each its author, time and a
 snippet with the words in the crimson word. Its corner is the composer field's sheet radius: half its height around the
 field alone, a capsule; matches or a note (searching, a failure, how far it read) make a card with the same corner,
 never an oval. Words match as shown: through bold and links, never a link's hidden address or a diagram's or chart's
