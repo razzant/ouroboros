@@ -110,6 +110,8 @@ QUESTION_GEOMETRY = """() => {
         capsule: box(capsule), capsuleName: capsule.getAttribute('aria-label'), cardRight: box(card).right,
         head: box(head), centres: [...head.querySelectorAll('.chat-quiz-chip, .chat-quiz-status, .chat-quiz-close')].map(el => box(el).cy),
         headOrder: [...head.children].map(el => el.className),
+        announcement: (() => { const el = head.querySelector(':scope > .chat-quiz-sending-announcement'), s = getComputedStyle(el);
+            return {w: box(el).w, h: box(el).h, position: s.position, clip: s.clipPath, role: el.getAttribute('role')}; })(),
         toQuestion: box(card.querySelector('.chat-quiz-question')).y - box(bubble).y,
         frame: box(frame), wrapper: box(wrapper), send: box(wrapper.querySelector('.chat-quiz-send')),
         field: frame.getAttribute('aria-label'),
@@ -162,8 +164,14 @@ def test_question_card_voice_line_one_row_head_answer_frame_and_foot(engine_ui, 
         assert facts['voice'] == ['sender', 'chat-live-project-card-btn'], facts
         assert round(facts['capsule']['h']) == 28 and facts['capsule']['right'] <= facts['cardRight'] + 0.5, facts
         assert facts['capsuleName'] == f"Open this question in {PROJECT['name']}", 'the accessible name stays whole'
-        # Head: `[Question] ● status … ×`, one row, every item on one centre line.
-        assert facts['headOrder'] == ['chat-quiz-chip', 'chat-quiz-status', 'chat-quiz-head-end'], facts
+        # Head: `[Question] ● status … ×`, one row, every item on one centre line. Its fourth child is the live
+        # announcement a sending answer speaks through (DESIGN "Quiz card": "Its live announcement adds no line."):
+        # out of the row's flow and clipped to nothing, so the row draws only the three.
+        assert facts['headOrder'] == ['chat-quiz-chip', 'chat-quiz-status', 'chat-quiz-head-end',
+                                      'chat-quiz-sending-announcement'], facts
+        spoken = facts['announcement']
+        assert spoken['role'] == 'status' and spoken['position'] == 'absolute', facts
+        assert spoken['w'] <= 1 and spoken['h'] <= 1 and spoken['clip'] not in ('', 'none'), facts
         assert round(facts['head']['h']) == 28 and max(facts['centres']) - min(facts['centres']) <= 1, facts
         assert facts['toQuestion'] <= 92, 'two lines, not four, before the question'
         # Answer: the visible field owns its frame; Send is a separate trailing action row below it.
@@ -241,16 +249,19 @@ SETTLED_FACTS = """(card) => {
     parts.forEach((part) => part.remove());
     const without = box(chosen).height;
     places.reverse().forEach(([part, parent, next]) => parent.insertBefore(part, next));
+    // Where the drawn word's middle stands against the chosen card's top edge (inside its border).
+    const edge = line ? box(cue).top + line / 2 - box(chosen).top - parseFloat(getComputedStyle(chosen).borderTopWidth) : null;
     return {status: card.querySelector('.chat-quiz-status-text').textContent, head: Math.round(box(head).height),
-        spread: Math.max(...centres) - Math.min(...centres), parts: parts.length, kept, without, line,
-        gap: parseFloat(getComputedStyle(chosen).rowGap), shown: cue.getClientRects().length > 0};
+        spread: Math.max(...centres) - Math.min(...centres), parts: parts.length, kept, without, line, edge,
+        shown: cue.getClientRects().length > 0};
 }"""
 
 
 @pytest.mark.parametrize('theme', ['light', 'dark'])
 def test_a_settled_question_names_the_owners_choice_and_keeps_its_anatomy(engine_ui, theme):
-    # The owner's recorded answer says `Your choice` in its accessible name in both themes; on dark the word also shows
-    # inside the chosen card as exactly one more line, on white it takes no room. The head keeps its one row.
+    # The owner's recorded answer says `Your choice` in its accessible name in both themes; on dark the word also shows,
+    # as a tab on the chosen card's top edge moving no line (DESIGN "Quiz card"), on white it is not drawn. Neither
+    # takes room in the card. The head keeps its one row.
     page = _open(engine_ui, 956, 801, theme, _seed_settled)
     try:
         card = page.locator('#chat-messages .chat-quiz-card[data-quiz-id="q-settled"]')
@@ -262,9 +273,10 @@ def test_a_settled_question_names_the_owners_choice_and_keeps_its_anatomy(engine
         assert chosen.count() == 1 and other.count() == 1 and facts['parts'] == 2, facts
         assert chosen.aria_snapshot().count('Your choice') == 1 and 'Your choice' not in other.aria_snapshot()
         if theme == 'dark':
-            assert facts['shown'] and abs(facts['kept'] - facts['without'] - facts['line'] - facts['gap']) <= 0.5, facts
+            assert facts['shown'] and facts['line'] > 0 and abs(facts['edge']) <= 0.5, facts
         else:
-            assert not facts['shown'] and facts['kept'] == facts['without'], facts
+            assert not facts['shown'] and facts['edge'] is None, facts
+        assert facts['kept'] == facts['without'], facts
         setup_browser.capture(page, f'question-settled-{engine_ui["engine"]}-{theme}')
     finally:
         page.close()
