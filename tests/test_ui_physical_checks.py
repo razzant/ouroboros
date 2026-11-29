@@ -31,12 +31,22 @@ def test_a_value_is_off_the_scale_only_when_it_carries_a_literal_length_or_an_un
     on = [("padding", "0 var(--space-3)"), ("gap", "calc(var(--space-2) * 2)"), ("margin", "0"), ("margin", "0px auto"),
           ("border-radius", "50%"), ("border-radius", "var(--radius-inner)"), ("box-shadow", "none"),
           ("box-shadow", "var(--elev-rest)"), ("padding", "var(--x, 12px)"), ("font-weight", "600"),
-          ("font-weight", "var(--w)"), ("font-weight", "normal")]
+          ("font-weight", "var(--w)"), ("font-weight", "normal"), ("padding", "calc(4vh + var(--inset-top)) 0"),
+          ("box-shadow", "var(--elev-float), 0 0 0 100vmax var(--scrim)"), ("backdrop-filter", "var(--glass)"),
+          ("-webkit-backdrop-filter", "none"), ("filter", "brightness(.95)")]
     off = [("padding", "10px 12px"), ("gap", "calc(var(--space-2) + 2px)"), ("margin-inline", "-11px"),
            ("border-radius", "6px"), ("box-shadow", "0 0 0 2px var(--focus-ring)"), ("padding", "0.5em"),
-           ("font-weight", "700"), ("font-weight", "bold"), ("padding-top", "12px !important")]
+           ("font-weight", "700"), ("font-weight", "bold"), ("padding-top", "12px !important"), ("border-radius", "2ch"),
+           ("gap", "1lh"), ("margin", "0 1pt"), ("backdrop-filter", "blur(10px)"), ("filter", "drop-shadow(0 1px 2px #000)")]
     assert [value for prop, value in on if checks.off_scale(prop, value)] == []
     assert [value for prop, value in off if not checks.off_scale(prop, value)] == []
+
+
+def test_only_declarations_are_read_never_a_feature_querys_condition(tmp_path):
+    css = ("@supports not ((backdrop-filter: blur(1px)) or (gap: 3px)) {\n  .a {\n    backdrop-filter: blur(1px);\n  }\n}\n"
+           ".b {\n  gap:\n    3px;\n}\n")
+    found = checks.scale_literals([_web(tmp_path, css) / "page.css"], tmp_path)
+    assert found == {("web/page.css", "backdrop-filter", "blur(1px)"): [3], ("web/page.css", "gap", "3px"): [7]}
 
 
 def test_the_scale_check_warns_on_a_literal_beyond_the_recorded_debt_with_its_place(tmp_path):
@@ -46,10 +56,11 @@ def test_the_scale_check_warns_on_a_literal_beyond_the_recorded_debt_with_its_pl
     assert found["status"] == "warn", found
     assert found["observations"] == [{"sheet": "web/page.css", "property": "border-radius", "value": "6px", "lines": [5],
                                       "recorded": 0, "now": 1}], "a comment is no declaration; the recorded literal is no news"
-    # The same sheet with that literal recorded: clean, nothing to say.
+    # The same sheet with that literal recorded: clean, nothing to say but what was read and what was taken as given.
     clean = checks.check_scale(web, _debt(tmp_path, [["web/page.css", "padding", "10px 12px", 1],
                                                      ["web/page.css", "border-radius", "6px", 1]]))
     assert (clean["status"], clean["observations"]) == ("clean", [])
+    assert "1 sheet(s) read" in clean["reason"] and "var()" in clean["reason"], clean
 
 
 def test_a_debt_larger_than_the_sheets_is_reported_so_the_list_can_shrink(tmp_path):

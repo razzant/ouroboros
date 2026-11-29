@@ -1,5 +1,5 @@
 {
- "about": "Box shadows, radii, font weights and spacing declared outside the scale in the first-party sheets, as devtools/ui_physical_checks.py found them: [sheet, property, value, declarations]. The list only shrinks; rewrite it with --write-debt when a literal leaves or an accepted one enters.",
+ "about": "Box shadows, blur, radii, font weights and spacing declared outside the scale in the first-party sheets, as devtools/ui_physical_checks.py found them: [sheet, property, value, declarations]. The list only shrinks; rewrite it with --write-debt when a literal leaves or an accepted one enters.",
  "entries": [
   ["web/consciousness.css", "gap", "2px", 5],
   ["web/consciousness.css", "gap", "6px", 1],

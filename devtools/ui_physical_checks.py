@@ -17,14 +17,15 @@ Playwright, no browser, no page given) the browser check says ``not_run`` and wh
    a page no sidebar row opens (Extensions, behind a Settings door) is named as not walked, and an open Project panel
    or a page's inner levels are not opened. The window-chrome browser tests keep their own guarantee for Main and Find
    a project; this walks every page the sidebar offers, at each viewport given.
-2. ``scale``: box shadows, corner radii, font weights and spacing in the first-party sheets come from the scale: a
-   token (or a calc of tokens), zero, a percentage or a keyword, and the weights 400, 500 and 600. Today's literals
-   outside it are the recorded debt (``ui_scale_debt.json``: per sheet, property and value, how many declarations
-   carry it). The debt only shrinks: a literal beyond the record warns with its places; a record larger than the
-   sheets is reported, to be rewritten with ``--write-debt`` (which is also how a literal someone accepts enters it:
-   never by itself). With no sheet to read the check is ``not_run`` and ``--write-debt`` refuses, leaving the record
-   as it is. Type sizes, the edge's curve and blur, and the floating objects' material have their own tests and are
-   not read here.
+2. ``scale``: box shadows, corner radii, font weights, spacing, and the blur and shadows of filters in the first-party
+   sheets come from the scale: a token (or a calc of tokens), zero, a percentage or a length relative to the window, a
+   keyword, and the weights 400, 500 and 600. A value written through ``var()`` is taken as the scale: the custom
+   property's own definition is not followed, and the report says so. Today's literals outside it are the recorded
+   debt (``ui_scale_debt.json``: per sheet, property and value, how many declarations carry it). The debt only
+   shrinks: a literal beyond the record warns with its places; a record larger than the sheets is reported, to be
+   rewritten with ``--write-debt`` (which is also how a literal someone accepts enters it: never by itself). With no
+   sheet to read the check is ``not_run`` and ``--write-debt`` refuses, leaving the record as it is. Type sizes, the
+   edge's curve, and the floating objects' named material have their own tests and are not read here.
 3. ``floating_cover``: toasts and floating buttons lying on other controls. ``not_run`` until docs/DESIGN.md says in
    one line what may cover what (a menu or a sheet covers what it owns on purpose); the measurement starts with it.
 
@@ -61,10 +62,12 @@ def result(check: str, status: str, reason: str, observations: Iterable[dict] = 
 
 # ---- 2. the scale ----------------------------------------------------------------------------------------------------
 
-_DECLARATION = re.compile(r"(?<![\w-])(box-shadow|border(?:-[a-z]+)*-radius|font-weight|padding(?:-[a-z]+)*"
-                          r"|margin(?:-[a-z]+)*|gap|row-gap|column-gap)\s*:\s*([^;{}]+)")
+# A declaration starts a rule's body or follows another one: a feature query's condition is not one.
+_DECLARATION = re.compile(r"(?<=[{;}])\s*(box-shadow|border(?:-[a-z]+)*-radius|font-weight|padding(?:-[a-z]+)*"
+                          r"|margin(?:-[a-z]+)*|gap|row-gap|column-gap|(?:-webkit-)?(?:backdrop-)?filter)\s*:\s*([^;{}]+)")
 _VAR = re.compile(r"var\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)")
-_LENGTH = re.compile(r"(?<![\w.#-])(-?(?:\d+\.?\d*|\.\d+))(?:px|rem|em)\b")
+# Absolute and font-relative lengths; a length relative to the window or a container counts as a percentage does.
+_LENGTH = re.compile(r"(?<![\w.#-])(-?(?:\d+\.?\d*|\.\d+))(?:px|rem|em|ex|ch|rlh|lh|cap|ic|pt|pc|cm|mm|in|q)\b")
 _WEIGHTS = {"400", "500", "600", "normal", "inherit", "initial", "unset", "revert"}
 
 
@@ -94,7 +97,7 @@ def scale_literals(sheets: Iterable[pathlib.Path], root: pathlib.Path) -> dict[t
         for match in _DECLARATION.finditer(text):
             prop, value = match.group(1), _value(match.group(2))
             if off_scale(prop, value):
-                found.setdefault((sheet, prop, value), []).append(text.count("\n", 0, match.start()) + 1)
+                found.setdefault((sheet, prop, value), []).append(text.count("\n", 0, match.start(1)) + 1)
     return found
 
 
@@ -110,7 +113,7 @@ def read_debt(path: pathlib.Path) -> Counter | None:
 def write_debt(path: pathlib.Path, literals: dict[tuple[str, str, str], list[int]]) -> int:
     """One entry a line, sorted, so a change of the debt reads as the lines it adds or drops."""
     entries = [[sheet, prop, value, len(lines)] for (sheet, prop, value), lines in sorted(literals.items())]
-    about = ("Box shadows, radii, font weights and spacing declared outside the scale in the first-party sheets, as "
+    about = ("Box shadows, blur, radii, font weights and spacing declared outside the scale in the first-party sheets, as "
              "devtools/ui_physical_checks.py found them: [sheet, property, value, declarations]. The list only "
              "shrinks; rewrite it with --write-debt when a literal leaves or an accepted one enters.")
     rows = ",\n  ".join(json.dumps(entry, ensure_ascii=False) for entry in entries)
@@ -134,9 +137,10 @@ def check_scale(web: pathlib.Path = WEB, debt_path: pathlib.Path = DEBT_PATH) ->
                "now": now[(sheet, prop, value)], "shrunk": True}
               for sheet, prop, value in sorted(debt) if now[(sheet, prop, value)] < debt[(sheet, prop, value)]]
     note = f"; the record is larger than the sheets in {len(shrunk)} place(s): rewrite it with --write-debt" if shrunk else ""
+    read = f"; {len(sheets)} sheet(s) read, a value through var() taken as the scale without following its definition"
     if grown:
-        return result("scale", WARN, f"{len(grown)} literal(s) outside the scale beyond the recorded debt{note}", grown + shrunk)
-    return result("scale", CLEAN, f"no literal outside the scale beyond the recorded debt{note}", shrunk)
+        return result("scale", WARN, f"{len(grown)} literal(s) outside the scale beyond the recorded debt{note}{read}", grown + shrunk)
+    return result("scale", CLEAN, f"no literal outside the scale beyond the recorded debt{note}{read}", shrunk)
 
 
 # ---- 1. the top band's line --------------------------------------------------------------------------------------------
