@@ -428,6 +428,39 @@ def _declarations(source: str, selector: str) -> dict[str, str]:
     return found
 
 
+def _top_level(text: str, separators: str) -> list[str]:
+    """``text`` cut at each separator that stands outside parentheses (a selector list at its commas, a selector at
+    its combinators), the pieces stripped and the empty ones left out."""
+    pieces, depth, start = [], 0, 0
+    for at, char in enumerate(text):
+        depth += (char == "(") - (char == ")")
+        if depth == 0 and char in separators:
+            pieces.append(text[start:at])
+            start = at + 1
+    return [piece.strip() for piece in pieces + [text[start:]] if piece.strip()]
+
+
+# The voice's full colour on Ouroboros's card: its token, or the card's restatement of it (in the dark theme the card
+# token is the voice's own colour).
+LOUD_VOICE = re.compile(r"var\(--voice-ouroboros(?:-card)?\)")
+NOT_ARGUMENT = re.compile(r":not\((?:[^()]|\([^()]*\))*\)")
+
+
+def _loud_cards(source: str) -> list[str]:
+    """The selectors that paint Ouroboros's card in the voice's full colour (a background or the card's named fill)
+    where the card itself is not asked to be chosen: its compound names the card and no .active outside a :not()."""
+    loud = []
+    for selector_list, body in RULE.findall(source):
+        if not any(LOUD_VOICE.search(value) for name, value in re.findall(r"([\w-]+)\s*:\s*([^;]+)", body)
+                   if name.startswith("background") or name == "--nav-ouro-fill"):
+            continue
+        for selector in (" ".join(each.split()) for each in _top_level(selector_list, ",")):
+            card = NOT_ARGUMENT.sub("", _top_level(selector, " >+~")[-1])
+            if re.search(r"\.nav-ouro(?![\w-])", card) and not re.search(r"\.active(?![\w-])", card):
+                loud.append(selector)
+    return loud
+
+
 def test_mains_card_is_chosen_only_where_main_is_and_rests_in_its_note_tint() -> None:
     """One chosen place in the sidebar (owner 27.11.2026): Main's card takes the strong crimson only while Main is where
     you are, and everywhere else (a Project, a section in front) rests in its voice's calm note tint, which a hover
@@ -441,10 +474,15 @@ def test_mains_card_is_chosen_only_where_main_is_and_rests_in_its_note_tint() ->
     assert hover.get("--nav-ouro-fill") == "var(--voice-ouroboros-note-hover)"
     assert hover.get("background") == "var(--nav-ouro-fill)"
     assert _declarations(source, ".nav-ouro-ava > .nav-ava-mark").get("box-shadow") == "0 0 0 2px var(--nav-ouro-fill)"
-    loud = [selector for selector_list, body in RULE.findall(source) for selector in selector_list.split(",")
-            if ".nav-ouro" in selector and ".active" not in selector
-            and re.search(r"(?:background|--nav-ouro-fill)\s*:[^;]*var\(--voice-ouroboros\)", body)]
+    loud = _loud_cards(source)
     assert not loud, f"a card that is not chosen is painted in the voice's full colour: {loud}"
+    # Both ways, on sheets of their own: a resting card in the voice's colour is caught, a :not(.active) included and
+    # the card token too; the chosen card's own fill and another element's paint are not.
+    assert _loud_cards(".nav-ouro:not(.active) { background: var(--voice-ouroboros); }") == [".nav-ouro:not(.active)"]
+    assert _loud_cards("@media (hover: hover) { .x, .nav-row.nav-ouro:hover { --nav-ouro-fill: var(--voice-ouroboros-card) } }") \
+        == [".nav-row.nav-ouro:hover"]
+    assert _loud_cards(":root .nav-ouro.active { --nav-ouro-fill: var(--voice-ouroboros); }") == []
+    assert _loud_cards(".nav-ouro-text, .nav-ouro .nav-ouro-ava { background: var(--voice-ouroboros); }") == []
 
 
 def test_the_cards_quiet_label_keeps_its_words_in_a_narrow_sidebar() -> None:
