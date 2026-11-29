@@ -5781,6 +5781,10 @@ textarea.chat-input::placeholder { color: var(--text-meta); opacity: 1; }
     outline: 2px solid var(--focus-accent-border);
     outline-offset: -2px;
 }
+/* Forced colours drop the thumb under the chosen mode: its word is underlined instead (owner 27.11.2026). */
+@media (forced-colors: active) {
+    :is(.chat-context-mode, .chat-subagents-mode) .chat-seg[aria-checked="true"] > .chat-seg-text { text-decoration: underline; }
+}
 @media (hover: hover) {
     :is(.chat-context-mode, .chat-subagents-mode) .chat-seg:not([aria-checked="true"]):not([data-disabled="true"]):hover {
         color: var(--text-primary);

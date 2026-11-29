@@ -1752,6 +1752,10 @@ textarea[placeholder]:where(:placeholder-shown) { overflow-x: hidden; }
        alone, never the count beside it (owner 27.11.2026). */
     :is(.app-tab:is(.active, .is-active), .theme-choice[aria-checked="true"], .ui-segment:is(.active, [aria-checked="true"])),
     .filter-chip.active > .filter-chip-label { text-decoration: underline; }
+    /* A list's option drops its wash as well, the one the keyboard is on among model suggestions or the chosen source:
+       its name is underlined, never the price beside it. */
+    .ui-model-option[aria-selected="true"]:not(.ui-model-option-priced),
+    .ui-model-option-priced[aria-selected="true"] > .ui-model-option-name { text-decoration: underline; }
 }
 /* Beside its page a section's chosen row underlines its name, never its answer (a list alone marks no row). */
 @container sectionplace (min-width: 40rem) {

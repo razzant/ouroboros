@@ -5,7 +5,7 @@ takes the system highlight as its edge.
 
 Read by paint, so a rule's spelling, grouping or order neither fools nor trips it: each part is shot, then shot again
 with every underline switched off, and a part whose pixels change is underlined. The sidebar and Settings are the real
-SPA; the tabs and segments come from the product's own renderers on its page. Both engines, under Playwright's emulation
+SPA; the tabs, segments, model suggestions and a composer strip come from the product's own renderers on its page. Both engines, under Playwright's emulation
 of the forced-colors media feature (a real High Contrast palette is not run). Uses the static-server/API fixture; never
 starts the runtime or reads live data.
 """
@@ -66,7 +66,8 @@ def underlined(page, parts):
 def expect(page, parts, chosen):
     """Assert that exactly the parts named in ``chosen`` are underlined."""
     found = underlined(page, parts)
-    assert found == {name: name in chosen for name, _selector, _words in parts}, found
+    wrong = {name: "underlined" if drawn else "plain" for name, drawn in found.items() if drawn != (name in chosen)}
+    assert not wrong, wrong
 
 
 EDGE = """(selector) => {
@@ -151,7 +152,8 @@ def test_the_chosen_place_underlines_its_name_and_nothing_beside_it(forced_ui):
 CONTROLS = """async () => {
     const host = document.createElement('div');
     host.id = 'forced-controls';
-    host.style.cssText = 'position:fixed;inset:0;z-index:9999;overflow:auto;padding:16px;background:var(--bg-primary)';
+    // Over the room, under the popover layer (ui.css --z-popover), where the model list opens outside this host.
+    host.style.cssText = 'position:fixed;inset:0;z-index:calc(var(--z-popover) - 1);overflow:auto;padding:16px;background:var(--bg-primary)';
     document.body.append(host);
     const header = await import('/static/modules/page_header.js');
     host.insertAdjacentHTML('beforeend', header.renderTabStrip({dataAttr: 'data-probe-tab', active: 'overview',
@@ -165,13 +167,29 @@ CONTROLS = """async () => {
     host.insertAdjacentHTML('beforeend', '<div class="theme-choice-group" role="radiogroup">'
         + '<button type="button" class="theme-choice" role="radio" aria-checked="true">Light</button>'
         + '<button type="button" class="theme-choice" role="radio" aria-checked="false">Dark</button></div>');
+    // The composer's Subagents strip, open, Auto chosen (the Context strip is the same .chat-seg).
+    const subagents = await import('/static/modules/composer_subagents.js');
+    const choice = subagents.createSubagentsChoice({});
+    const capsule = document.createElement('div');
+    capsule.className = 'chat-capsule chat-subagents-mode';
+    capsule.append(choice.strip);
+    host.append(capsule);
+    choice.paint(subagents.subagentsView('auto'));
+    // Model suggestions, one with its price and one without; last, so the open list covers nothing measured.
+    const picker = await import('/static/modules/model_chooser.js');
+    host.insertAdjacentHTML('beforeend', picker.modelChooserHtml('aria-label="Model"', '', 'probe-models',
+        [{value: 'Model A', meta: '$1 / $2'}, 'Model B']));
+    picker.bindModelChooser(host.querySelector('[data-model-chooser]'));
+    host.style.paddingBottom = '200px';
     return true;
 }"""
 
 
 def test_a_chosen_tab_segment_or_choice_underlines_its_words_alone(forced_ui):
-    """The product's own tab strip, segment strip and setup's appearance choices on its page: the chosen one's words are
-    underlined, never the count pill beside a tab's words, and the others are not."""
+    """The product's own tab strip, segment strip, setup's appearance choices, the composer's mode strip and model
+    suggestions on its page: the chosen one's words are underlined (among suggestions, the one the keyboard is on, which
+    Enter takes), never the count pill beside a tab's words or the price beside a model's name, and the others are
+    not."""
     page = forced_ui["new_page"](viewport={"width": 900, "height": 700})
     try:
         page.goto(forced_ui["url"] + "/")
@@ -179,14 +197,29 @@ def test_a_chosen_tab_segment_or_choice_underlines_its_words_alone(forced_ui):
         forced(page)
         page.evaluate(CONTROLS)
         settle(page)
-        expect(page, [("the chosen tab", '[data-probe-tab="overview"]', "Overview"),
-                      ("its count", "#probe-pill", None),
-                      ("another tab", '[data-probe-tab="history"]', "History"),
-                      ("the chosen segment", '[data-effort-value="low"]', None),
-                      ("another segment", '[data-effort-value="high"]', None),
-                      ("the chosen appearance", '.theme-choice[aria-checked="true"]', None),
-                      ("another appearance", '.theme-choice[aria-checked="false"]', None)],
-               {"the chosen tab", "the chosen segment", "the chosen appearance"})
+        # Scoped to this overlay: the app's own composer behind it holds strips and segments of the same classes.
+        on = "#forced-controls"
+        expect(page, [("the chosen tab", f'{on} [data-probe-tab="overview"]', "Overview"),
+                      ("its count", f"{on} #probe-pill", None),
+                      ("another tab", f'{on} [data-probe-tab="history"]', "History"),
+                      ("the chosen segment", f'{on} [data-effort-value="low"]', None),
+                      ("another segment", f'{on} [data-effort-value="high"]', None),
+                      ("the chosen appearance", f'{on} .theme-choice[aria-checked="true"]', None),
+                      ("another appearance", f'{on} .theme-choice[aria-checked="false"]', None),
+                      ("the chosen mode", f'{on} .chat-seg[aria-checked="true"] .chat-seg-text', None),
+                      ("another mode", f'{on} .chat-seg[aria-checked="false"] .chat-seg-text', None)],
+               {"the chosen tab", "the chosen segment", "the chosen appearance", "the chosen mode"})
+        # The keyboard walks the suggestions; the option it is on is the one Enter takes.
+        page.locator(f"{on} [data-model-chooser]").focus()
+        page.keyboard.press("ArrowDown")
+        page.wait_for_selector('#probe-models [aria-selected="true"]')
+        priced, plain = '#probe-models [data-model-value="Model A"]', '#probe-models [data-model-value="Model B"]'
+        suggestions = [("a priced model's name", f"{priced} .ui-model-option-name", None),
+                       ("its price", f"{priced} .ui-model-option-meta", None), ("a plain model", plain, None)]
+        expect(page, suggestions, {"a priced model's name"})
+        page.keyboard.press("ArrowDown")
+        page.wait_for_selector(f'{plain}[aria-selected="true"]')
+        expect(page, suggestions, {"a plain model"})
     finally:
         setup_browser.capture(page, f"forced-chosen-controls-{forced_ui['engine']}")
         page.close()
