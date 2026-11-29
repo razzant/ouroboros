@@ -257,7 +257,8 @@ def marks_in_force(ctx: Any, task_id: str) -> Tuple[str, List[Dict[str, Any]]]:
 def _runtime_path(mark: Any) -> str:
     """A late review's full source as a path in the runtime data, which a reviewing seat with file tools opens: the
     writer's own ``read_file`` reader on the runtime data, else a task source's place in its task's artifact store
-    (``headless.ARTIFACTS_DIR``); ``""`` for any other source, whose place the ask does not claim."""
+    (``headless.ARTIFACTS_DIR``), whatever reader its writer named; ``""`` for any other source, whose place the ask
+    does not claim."""
     from ouroboros.headless import ARTIFACTS_DIR
 
     mark = mark if isinstance(mark, dict) else {}
@@ -266,7 +267,7 @@ def _runtime_path(mark: Any) -> str:
     args = read.get("arguments") if isinstance(read, dict) and isinstance(read.get("arguments"), dict) else {}
     if isinstance(read, dict) and read.get("tool") == "read_file" and args.get("root") == "runtime_data" and args.get("path"):
         return str(args["path"])
-    if target.get("kind") != "task_source" or target.get("root") != "artifact_store" or read is not None:
+    if target.get("kind") != "task_source" or target.get("root") != "artifact_store":
         return ""
     task_id, path = str(target.get("task_id") or ""), str(target.get("path") or "")
     return f"{ARTIFACTS_DIR.as_posix()}/{task_id}/{path}" if task_id and path else ""

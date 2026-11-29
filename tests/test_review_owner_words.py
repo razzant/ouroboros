@@ -15,6 +15,7 @@ Every rule is checked in both directions.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from types import SimpleNamespace
 
@@ -408,10 +409,11 @@ def test_the_result_review_reads_the_marks_in_force_with_author_and_date_and_nam
     ledger = "state/review_ledger/rl-20261129T100000-aaaaaaaaaaaa.json"  # a source that names its own reader
     (harness.drive / ledger).parent.mkdir(parents=True, exist_ok=True)
     (harness.drive / ledger).write_bytes(b'{"seats": "all"}')
+    ledger_sha = hashlib.sha256(b'{"seats": "all"}').hexdigest()
     noted = publish_late_review(harness.drive, {
         "surface": "change_review", "task_id": "done-3", "publication_id": "change-late:done-3", "room_id": "1",
         "settled_at": "2026-10-16T05:00:00+00:00", "subject": {"record_id": "rl-1"}, "lines": ["A later seat disagreed."],
-        "source_ref": {"kind": "review_ledger_record", "path": ledger, "sha256": "ef" * 32},
+        "source_ref": {"kind": "review_ledger_record", "path": ledger, "sha256": ledger_sha},
         "source_read": {"tool": "read_file", "arguments": {"root": "runtime_data", "path": ledger}}})
     assert mine.ok and theirs.ok and elsewhere.ok and august.ok and incomplete.ok and late.status == "saved", late
     unplaced = publish_late_review(harness.drive, {
@@ -441,7 +443,7 @@ def test_the_result_review_reads_the_marks_in_force_with_author_and_date_and_nam
             and f"; full source {place} in the runtime data, sha256 {ref['sha256'][:12]}] Late " in advice)
     assert (harness.drive / place).read_bytes() == b'{"review": "the second seat"}'  # the printed path opens the source
     assert (f"- [mark {noted.mark_id} by host, kept since " in advice  # its writer's own runtime-data reader, as a path
-            and f"; full source {ledger} in the runtime data, sha256 {'ef' * 6}] Late " in advice)
+            and f"; full source {ledger} in the runtime data, sha256 {ledger_sha[:12]}] Late " in advice)
     assert f"- [mark {unplaced.mark_id} by host, kept since " in advice and f"; full source sha256 {'12' * 6}] Late " in advice
     assert "\n  - model/x: rejected it" in advice  # indented under its own line: never a heading of the ask
     assert "memory_read(" not in advice  # a reviewer is named no reader it cannot call
@@ -470,12 +472,14 @@ def test_the_result_review_reads_the_marks_in_force_with_author_and_date_and_nam
     late2 = publish_late_review(harness.drive, {
         "surface": "task_acceptance", "task_id": "done-2", "publication_id": "acceptance-late:done-2",
         "room_id": str(project_room), "settled_at": "2026-10-15T05:00:00+00:00", "subject": {"reviewed_revision": "delivered"},
-        "source_ref": ref2, "lines": ["Reviewers later found the Project's gap."]})
+        "source_ref": ref2, "source_read": ref2["read"], "lines": ["Reviewers later found the Project's gap."]})
     assert here.ok and late2.status == "saved", late2
     projected = _ask(bound)
     assert f"Readings: the marks in force at this ask (Project room {project_room} and the global ones)" in projected
     assert "The Project's own reading" in projected and f"Late review feedback (host) of Project room {project_room}: " in projected
     assert late2.mark_id in projected and late.mark_id not in projected  # its own room's late review, not Main's
+    # a task source keeps its runtime-data place even when its writer named the artifact-store reader
+    assert f"; full source task_results/artifacts/done-2/{ref2['path']} in the runtime data, sha256 " in projected
     assert f"; target node {note['node_id']}] A reading on a record" in projected
     assert f"; target source {file_ref['path']}] A reading on a retained file" in projected
     assert "at section one\n  section two] A reading on two sections" in projected  # a target's own line break, indented
