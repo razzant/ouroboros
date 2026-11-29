@@ -55,10 +55,9 @@ def _release_review_evidence_if_settled(ctx: ToolContext) -> None:
 
     if not _review_custody_pending(ctx):
         release_commit_review_session_view(getattr(ctx, "_commit_review_evidence", None) or {})
-        from ouroboros.tools.review_brief_coupling import release_history_views
+        from ouroboros.tools.review_brief_coupling import release_wave_copies
 
-        for manifest in (getattr(ctx, "_last_review_structured", {}) or {}).get("retrieving_manifests") or []:
-            release_history_views((manifest or {}).get("history_views"))  # a delegated seat's history copies too
+        release_wave_copies((getattr(ctx, "_last_review_structured", {}) or {}).get("retrieving_manifests"))  # seats' copies
 
 
 def _fingerprint_staged_diff(repo_dir: pathlib.Path) -> Dict[str, Any]:

@@ -427,6 +427,7 @@ def _build_preflight_staged(target_repo: str, fallback: str = "") -> str:
 # The api pack's guaranteed-fit ladder lives with the rest of the pre-dispatch
 # assembly machinery; the module-level name stays importable and patchable here.
 from ouroboros.tools.review_admission import fit_triad_prompt as _fit_triad_prompt
+from ouroboros.tools.review_brief_coupling import release_wave_copies as _release_wave_copies
 
 
 def _triad_governance_usable_window(api_models: list, api_slots: list) -> int:
@@ -770,7 +771,6 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
         governance = candidate
     _assemble_prompt.governance, _assemble_prompt.settle = (lambda: governance), _settle
     initial = (governance, review_history_section)
-
     def _reset():  # the ladder again from the whole reading: a pass that fit no seat keeps none of its cuts
         nonlocal governance, review_history_section, task_evidence_compact, words_section
         (governance, review_history_section), task_evidence_compact, words_section = initial, False, full_words
@@ -841,10 +841,7 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
         owner_words=owner_words, task_evidence=task_evidence, preflight_execution=execution, diff_pulse=pulse,
         review_words=words)
     if brief_failure is not None:
-        from ouroboros.tools.review_brief_coupling import release_history_views
-
-        for manifest in retrieving_manifests:  # nothing is sent: the copies already made for earlier seats go
-            release_history_views(manifest.get("history_views"))
+        _release_wave_copies(retrieving_manifests)  # nothing is sent: the copies made for earlier seats go
         failed_slot, exc = brief_failure
         ctx._last_review_block_reason = "infra_failure"
         _handle_review_block_or_warning(

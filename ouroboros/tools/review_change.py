@@ -1220,10 +1220,9 @@ def run_review_change(ctx: ToolContext, **args: Any) -> Dict[str, Any]:
                 forensic["degraded_reasons"] = [*forensic["degraded_reasons"], *unfrozen]
                 retention.update(_checkout_custody(ctx, forensic))
                 if not _checkout_custody(ctx, forensic):  # settled here: its delegated seats' history copies go
-                    from ouroboros.tools.review_brief_coupling import release_history_views
+                    from ouroboros.tools.review_brief_coupling import release_wave_copies
 
-                    for manifest in (forensic.get("structured") or {}).get("retrieving_manifests") or []:
-                        release_history_views(manifest.get("history_views"))
+                    release_wave_copies((forensic.get("structured") or {}).get("retrieving_manifests"))
                 from ouroboros import review_pause
 
                 kind = request.surface if request.surface in SINGLE_QUESTION else "change"

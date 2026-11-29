@@ -236,6 +236,12 @@ def history_views(repo_dir: pathlib.Path, stored: Sequence[dict], holder: str = 
             if item.get("session_relative_path")]
 
 
+def release_wave_copies(manifests: Sequence[dict]) -> None:
+    """Every delegated history copy a wave's retrieving manifests name, let go (``release_history_views``)."""
+    for manifest in manifests or ():
+        release_history_views((manifest or {}).get("history_views"))
+
+
 def release_history_views(views: Sequence[dict]) -> None:
     """A wave's settlement (or its failed preparation) lets go of its project copies: each copy leaves only with its
     last holder, so an operation still reading the same letter keeps it (Astra RA5F F10)."""
