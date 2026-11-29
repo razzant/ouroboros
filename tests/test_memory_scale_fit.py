@@ -119,12 +119,21 @@ def test_the_mature_fixture_starts_at_the_ordinary_builder_where_the_window_hold
     mature install's synthetic-schema lower bound at the ordinary builder; Gemini's real call path is priced in
     ``tests/test_live_call_start_fit.py``. OpenAI's measured window holds the mature install's start at the
     ordinary builder in the owner's Nano (whose own 85k memory target may still fold memory and say so: a later change)."""
-    from ouroboros import context, llm
+    from ouroboros import capability_evidence as ce, config, context, llm
 
     skill, _model, facts = route
     monkeypatch.setattr(cf, 'main_output_reserve_tokens', lambda **_kw: 16_384)
     monkeypatch.setattr(llm.LLMClient, 'chat', lambda *_a, **_kw: pytest.fail('no model call'))
-    env, memory = scale.env_on(scale.installed(tmp_path, 'mature'))
+    drive = scale.installed(tmp_path, 'mature')
+    # The start's runtime section reads its install's data root (reviewer and delegation records, queue, budget): an
+    # install's root is its drive. Left on the test session's root, records an earlier test in the same worker wrote
+    # (53 reviewer slots: about 200 tokens) moved Gemini's margin of about 110 tokens below zero on a first try.
+    monkeypatch.setattr(config, 'DATA_DIR', drive)
+    monkeypatch.setattr(ce, 'canonical_evidence_root', lambda: drive)
+    # The drive path is printed in the start several times (about one estimator token per character): the margin is
+    # 109 tokens at a 64-character path and 70 at 103 (measured 2026-11-29); a temp root this long would eat it.
+    assert len(str(drive)) <= 150, ('temp root too long for the Gemini margin', str(drive))
+    env, memory = scale.env_on(drive)
     plan = context.build_context_fit_plan(env, memory, {'id': 'mature-start', 'type': 'task', 'chat_id': 1, 'text': 'hi',
                                                         '_is_direct_chat': True}, preferred_mode='nano',
                                           tool_schemas=scale.tools(), nano_base=('list_available_tools', 'enable_tools'),
