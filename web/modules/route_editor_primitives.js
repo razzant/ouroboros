@@ -920,6 +920,9 @@ export function selectHtml(attrs, groups, selected) {
     return `<select class="ui-control" ${attrs}>${options}</select>`;
 }
 
+/** The options of a drawn select (`selectHtml`), to repaint one already on the page: its attributes and listeners stay. */
+export const optionsOf = (html) => html.slice(html.indexOf('>') + 1, html.lastIndexOf('</select>'));
+
 export function effortSelectHtml(attrs, selected, surfaceDefault = 'the chat range', defaultLabel = 'Auto (chat range)') {
     const options = [
         { value: '', label: defaultLabel },

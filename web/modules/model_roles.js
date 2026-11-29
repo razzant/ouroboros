@@ -13,7 +13,7 @@ import { HAND_WRITTEN, rowById, rowsOf } from './settings_rows.js';
 import { setResult } from './ui_primitives.js';
 import { accountRows, bindStatusSurface, claudexorStatus } from './claudexor_status_store.js';
 import { parseModelSource, composeModelSource, catalogEntryIdentity, apiConnections, configuredApiProviders, indexProfilesByHarness,
-    profileOptionsFor, routeChoiceGroups, selectHtml, mintStableId, unavailableConnectionState, API_CHOICE_PREFIX,
+    profileOptionsFor, routeChoiceGroups, selectHtml, optionsOf, mintStableId, unavailableConnectionState, API_CHOICE_PREFIX,
     DEFAULT_API_PROVIDER, PROCESSING_PREFERENCE_KEY, MODEL_PROCESSING_PREFERENCES_KEY, MODEL_ACCOUNTS_KEY, PROCESSING_CHOICES,
     processingSelectHtml, processingIntentLabel, catalogModelOptions, catalogRouteModelOption, routeCatalogPick, modelPriceWords, withoutPrice, tierPriced,
     KEY_PROBLEM_WORDS, PRICE_UNKNOWN, routeKeyProblem, keyProblemLine, apiProviderLabel } from './route_editor_primitives.js';
@@ -562,19 +562,17 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
                 row.windowIdentity = windowIdentity;
             }
             const source = node.querySelector('[data-model-role-source]');
-            const sourceHtml = selectHtml('', sourceGroupsFor(row, {
+            const options = optionsOf(selectHtml('', sourceGroupsFor(row, {
                 catalogKnown: (sources?.read_state ?? catalog.sources_read_state) === 'ok', accountsKnown: store.accountsKnown,
                 hasConfiguredAccounts: accountRows(store.snapshot || {}).length > 0,
-            }), sourceChoice(row.source));
-            const options = sourceHtml.slice(sourceHtml.indexOf('>') + 1, sourceHtml.lastIndexOf('</select>'));
+            }), sourceChoice(row.source)));
             if (source.innerHTML !== options) source.innerHTML = options;
             const account = node.querySelector('[data-model-role-account]');
             account.hidden = !sourceId(row);
             const accountField = node.querySelector('[data-model-role-account-field]');
             if (accountField) accountField.hidden = account.hidden;
             const credentialHarness = descriptors().find((entry) => entry.id === sourceId(row))?.credentialHarness || '';
-            const accountHtml = selectHtml('', [{ options: profileOptionsFor(profiles[credentialHarness], row.account, { accountsKnown: store.accountsKnown && Boolean(credentialHarness), labelled: Boolean(only) }) }], row.account);
-            const accountOptions = accountHtml.slice(accountHtml.indexOf('>') + 1, accountHtml.lastIndexOf('</select>'));
+            const accountOptions = optionsOf(selectHtml('', [{ options: profileOptionsFor(profiles[credentialHarness], row.account, { accountsKnown: store.accountsKnown && Boolean(credentialHarness), labelled: Boolean(only) }) }], row.account));
             if (account.innerHTML !== accountOptions) account.innerHTML = accountOptions;
             updateModelChooser(node.querySelector('[data-model-role-model]'), catalogModelOptions(itemsFor(row).map(item =>
                 catalogRouteModelOption(withoutPrice(item, { tiered: tieredProcessing(row), media: row.slot.slot === 'vision' })))),
@@ -593,8 +591,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
                 field.hidden = hidden;
                 node.querySelector('[data-processing-summary]').textContent = processingIntentLabel(row.processing_preference, effectiveTier);
                 // A role's page offers what its route says; the whole list of roles keeps each role's tiers as they are.
-                const html = processingSelectHtml('', row.processing_preference, { choices: tierOptions(row, only ? tiers : null) });
-                const options = html.slice(html.indexOf('>') + 1, html.lastIndexOf('</select>'));
+                const options = optionsOf(processingSelectHtml('', row.processing_preference, { choices: tierOptions(row, only ? tiers : null) }));
                 if (drawnTiers.get(select) !== options) { drawnTiers.set(select, options); select.innerHTML = options; }
                 // The tier the role runs on, its own or the one it inherits, as its route says it (and its price by key).
                 const note = node.querySelector('[data-processing-capability]');

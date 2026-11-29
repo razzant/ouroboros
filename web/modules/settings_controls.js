@@ -4,7 +4,7 @@ import { saveCheckerSettings, saveSafetyLevel, saveSafetyRules } from './conscio
 import { isDoorId, settingsDoorName } from './settings_pages.js';
 import { rowById } from './settings_rows.js';
 import { errorWords, escapeHtmlAttr, setResult, setRowMeta } from './ui_primitives.js';
-import { API_CHOICE_PREFIX, connectionParts, parseModelSource, routeChoiceGroups, selectHtml } from './route_editor_primitives.js';
+import { API_CHOICE_PREFIX, connectionParts, optionsOf, parseModelSource, routeChoiceGroups, selectHtml } from './route_editor_primitives.js';
 
 /** Read the complete custom-key draft, including blank and removed rows. No paint. */
 export function readCustomSecretDraft(root) {
@@ -1008,8 +1008,7 @@ export function syncSearchKey(source, field, select, keys = {}) {
     const [group] = routeChoiceGroups({ ...keys, currentChoice: key ? choice : '', includeSessions: false,
         includeSubscriptions: false, providers: (keys.providers || []).filter(({ id }) => connectionParts(id).kind === 'deepseek') });
     if (!key) group.options.unshift({ value: 'saved', label: 'Saved choice (not readable)' });
-    const html = selectHtml('', [group], choice);
-    const options = html.slice(html.indexOf('>') + 1, html.lastIndexOf('</select>'));
+    const options = optionsOf(selectHtml('', [group], choice));
     if (searchKeyOptionsShown.get(select) !== options) {
         searchKeyOptionsShown.set(select, options);
         select.innerHTML = options;
