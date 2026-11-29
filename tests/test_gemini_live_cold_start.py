@@ -210,3 +210,24 @@ def test_a_start_priced_at_the_cold_density_writes_a_valid_usage_row(host_world,
             'candidate_context_sha256': request.candidate_context_sha256,
             'candidate_context_size_bytes': request.candidate_context_size_bytes,
             'physical_context': asdict(request.physical_context)}, 1)
+
+
+@pytest.mark.parametrize('prompt,text,audio,held', [(107_753, 105_995, 222, 107_753), (320_899, 105_995, 222, 0)])
+def test_held_input_is_the_engines_prompt_count_when_the_split_is_smaller(host_world, packages, monkeypatch,
+                                                                          prompt, text, audio, held):
+    """GWREV1B Carbon F3 / Opus F4: on every G13/G14 turn the modality split is 1,536-1,666 under promptTokenCount
+    (G14's first receipt: 107,753 against 105,995 + 222), so the held input is the larger; density still learns from
+    the text split; an aggregate above the plausibility ceiling still counts for nothing."""
+    from types import SimpleNamespace
+    from ouroboros import capability_evidence as ce, live_context_view
+    host, _ = gemini_host(host_world)
+    host._engine_input_tokens = 131_072
+    learned = []
+    monkeypatch.setattr(ce, 'record_token_density', lambda *a, **kw: learned.append(kw['prompt_tokens']))
+    host._physical_context = SimpleNamespace(measurement_density=1.0)
+    host._held_input = host._growth = 0
+    host._selected_raw_estimate = host._density_input = 90_868
+    live_context_view.record_response_context(host, 'g14', {'text_input_tokens': text, 'audio_input_tokens': audio},
+        {'promptTokenCount': prompt, 'promptTokensDetails': [
+            {'modality': 'TEXT', 'tokenCount': text}, {'modality': 'AUDIO', 'tokenCount': audio}]}, 'completed')
+    assert host._held_input == held and learned == ([text] if held else [])

@@ -201,7 +201,7 @@ def record_response_context(host, key, usage, raw_usage, status):
     if facts.basis == 'estimator':
         measured = host._selected_raw_estimate + max(0, host._text_estimate() - host._selected_text_estimate)
     elif supported and any(value is not None for value in axes) and all(value is None or type(value) is int and value >= 0 for value in axes):
-        measured = sum(value or 0 for value in axes)
+        measured = total  # the engine's own prompt count when its modality split leaves framing out (G14: 1.5k)
     if measured:
         if host._held_input:
             host._growth = max(host._growth, measured - host._held_input)
