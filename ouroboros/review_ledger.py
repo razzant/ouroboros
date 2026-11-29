@@ -469,8 +469,7 @@ def _rotate_index_if_needed(drive_root: Any) -> None:
             return
     except OSError:
         return
-    keep: List[Dict[str, Any]] = []
-    archive: List[Dict[str, Any]] = []
+    keep, archive = [], []  # rows that stay hot, rows archived
     for row in iter_jsonl_objects(hot):  # objects only (``dict_only``)
         record = load_record(drive_root, str(row.get("record_id") or "")) if row.get("heavy_stripped") else row
         (archive if record is not None and record_sources_resolvable(drive_root, record) else keep).append(row)
@@ -487,12 +486,12 @@ def archived_segments_exist(drive_root: Any) -> bool:
     return bool(_index_segments(drive_root))
 
 
-def index_stamp(drive_root: Any) -> tuple:
+def index_stamp(drive_root: Any, gap_reasons: set[str] | None = None) -> tuple:
     """The identity of the index's current bytes: ``(name, mtime_ns, size)`` of the hot index and of every
-    archived segment (a directory listing and stats, no row read); a written row or a rotation changes it,
-    so a reader may memoize one parse of the index under it."""
+    archived segment (a directory listing and stats, no row read); a written row or a rotation changes it, so a
+    reader may memoize one parse of the index under it, never under a failed listing (``gap_reasons`` names it)."""
     stamps = []
-    for path in [index_path(drive_root), *_index_segments(drive_root)]:
+    for path in [index_path(drive_root), *_index_segments(drive_root, gap_reasons)]:
         try:
             stat = path.stat()
             stamps.append((path.name, stat.st_mtime_ns, stat.st_size))
@@ -516,12 +515,13 @@ def _index_rows(drive_root: Any, *, task_id: str = "", surface: str = "", limit:
     seen: Dict[str, int] = {}
     out: List[Dict[str, Any]] = []
     for path in [index_path(drive_root)] + ([] if hot_only else [*reversed(_index_segments(drive_root, gap_reasons))]):
-        try:  # with ``gap_reasons`` an unreadable segment is its reason beside the readable ones, else the caller's
-            rows = list(iter_jsonl_objects(path, gap_reasons=gap_reasons))
+        rows: List[Dict[str, Any]] = []
+        try:  # with ``gap_reasons`` an unreadable segment is its reason beside the rows read (in it too), else the caller's
+            rows.extend(iter_jsonl_objects(path, gap_reasons=gap_reasons))
         except OSError:
             if gap_reasons is None:
                 raise
-            rows = gap_reasons.add("unreadable_segment") or []
+            gap_reasons.add("unreadable_segment")
         for row in reversed(rows):
             record_id, revision = str(row.get("record_id") or ""), row.get("revision") or 0
             if ((task_id and task_id not in (row.get("task_id"), row.get("root_task_id"))) or (exact_task and row.get(

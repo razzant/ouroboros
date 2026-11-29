@@ -902,6 +902,81 @@ def test_a_damaged_index_row_is_a_stated_gap_of_cold_discovery_and_a_task_withou
     assert resident._resident_view(accounts)["status"] == "source_unavailable"  # the cold gap is not withdrawn
 
 
+def test_a_cold_reading_that_could_not_list_or_open_a_segment_is_read_again_and_keeps_what_it_read(tmp_path):
+    """Fable RA3 F4 and Astra RA3, both directions. A reading memoized on a healthy hot index is not the answer while
+    the archive cannot be listed (a restored archive is a stated gap, never "complete" without it); a segment that
+    failed to open once is read again at the next reading, nothing written in between; a segment that fails after
+    its first rows were read keeps those rows beside the gap. Healthy readings stay memoized and whole."""
+    import os
+    from unittest.mock import patch
+
+    from ouroboros import review_ledger as ledger
+    from ouroboros.review_history import review_dispute_history
+    from tests.test_review_ledger import BOTH, _facts, _raw
+
+    hot = ledger.index_path(tmp_path)
+
+    def written(text, task="task-1"):  # a record bound to what its wave was shown, so a whole reading is complete
+        rid = ledger.write_record(tmp_path, ledger.build_commit_gate_record(
+            _facts([_raw("s1", "m1", parts=BOTH, raw_text=text)], task_id=task), drive_root=tmp_path))["record_id"]
+        ledger.revise_record(tmp_path, rid, lambda r: {**r, "brief": {**(r.get("brief") or {}), "dispute_input": {
+            "previous_records": [], "presented_records": [], "gaps": []}}})
+        return rid
+
+    def archived(text):
+        rid, rows = written(text), hot.read_text(encoding="utf-8")
+        hot.write_text("", encoding="utf-8")
+        return rid, rows
+    (first, first_rows), (second, second_rows) = archived("First archived answer"), archived("Second archived answer")
+    hot_rid = written("Hot answer")
+    segment = hot.with_name("index.20261101T000000.jsonl")
+
+    def cold():
+        history = review_dispute_history(drive_root=tmp_path, repo_root=None, task_id="task-1", discover=True)
+        return ({r["review_record_id"] for r in history["rounds"]}, history["status"],
+                [g["reason"] for g in history["gaps"] if "index" in g["reason"]])
+    assert cold() == ({hot_rid}, "complete", [])  # warm: no archive yet
+    segment.write_text(first_rows + second_rows, encoding="utf-8")  # restored beside an unchanged hot index
+    listed, opened = os.scandir, Path.open
+
+    def unlisted(path="."):
+        if Path(path) == ledger.ledger_dir(tmp_path):
+            raise PermissionError("listing not permitted")
+        return listed(path)
+    with patch.object(os, "scandir", unlisted):
+        found, status, reasons = cold()
+    assert (found, status) == ({hot_rid}, "source_unavailable") and "unlistable_archive" in reasons[0]
+    whole = ({first, second, hot_rid}, "complete", [])
+    assert cold() == whole and cold() == whole  # listed again: whole, and memoized
+    failures = iter([PermissionError("segment unreadable for a moment")])
+
+    def once(self, *args, **kwargs):
+        if self == segment and (failure := next(failures, None)) is not None:
+            raise failure
+        return opened(self, *args, **kwargs)
+    with patch.object(Path, "open", once):
+        written("Another task's answer", task="other")  # a new stamp: the segment is read again
+        found, status, reasons = cold()
+        assert (found, status) == ({hot_rid}, "source_unavailable") and "unreadable_segment" in reasons[0]
+        assert cold() == whole  # nothing written since: the file opens now and is read again
+
+    class Torn:  # the segment's first row reads, then the read fails
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def __iter__(self):
+            yield first_rows.encode("utf-8").splitlines(keepends=True)[0]
+            raise OSError("read failed inside the segment")
+    written("A third task's answer", task="other")  # a new stamp again
+    with patch.object(Path, "open", lambda self, *a, **k: Torn() if self == segment else opened(self, *a, **k)):
+        found, status, reasons = cold()
+    assert (found, status) == ({first, hot_rid}, "source_unavailable") and "unreadable_segment" in reasons[0]
+    assert cold() == whole
+
+
 def test_a_continue_successor_reviews_with_the_rounds_of_the_roots_it_continues(tmp_path, monkeypatch):
     """Fable D2, both directions: a root dies of context overflow and its Continue successor reviews the same
     checkout. The dispute follows the chain the paid pool follows (``continuation_ancestry``): the successor's cold

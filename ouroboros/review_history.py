@@ -85,24 +85,28 @@ def task_record_ids(drive_root: Any, task_id: str) -> tuple[list, set]:
     """Every review record of this exact task in the ledger index, hot and rotated segments, oldest first, and the
     parse gaps of the segments read (``utils.iter_jsonl_objects``: a damaged row can hide a record named only there):
     one pass over the index (never the first page, never ``recent_records``, which also matches descendants),
-    memoized with its gaps under ``review_ledger.index_stamp`` so the readers of one round share it and a partial
-    read is never taken for a complete one. A missing index of a task without reviews is plain emptiness. A cold build
-    finds here a record whose attempt row is gone; an ordinary update names its producing record instead."""
+    memoized with its parse gaps under ``review_ledger.index_stamp`` so the readers of one round share it and a
+    partial read is never taken for a complete one. A reading that could not list the archive or open a segment (or
+    whose stamp could not) is never memoized: it is read again, so a transient failure heals at the next reading
+    (Fable RA3 F4, Astra RA3). A missing index of a task without reviews is plain emptiness. A cold build finds here a
+    record whose attempt row is gone; an ordinary update names its producing record instead."""
     from ouroboros import review_ledger
 
     if drive_root is None or not task_id:
         return [], set()
-    key, stamp = (str(drive_root), task_id), review_ledger.index_stamp(drive_root)
+    listing: set = set()  # a stamp taken while the archive cannot be listed names none of it
+    key, stamp = (str(drive_root), task_id), review_ledger.index_stamp(drive_root, listing)
     held = _TASK_RECORDS.get(key)
-    if held is not None and held[0] == stamp:
+    if held is not None and held[0] == stamp and not listing:
         return list(held[1]), set(held[2])
     reasons: set = set()
     ids = [str(row["record_id"]) for row in reversed(review_ledger._index_rows(
         drive_root, task_id=task_id, exact_task=True, gap_reasons=reasons))
         if str(row.get("surface") or "") not in _PLAN_SURFACES]
-    while len(_TASK_RECORDS) >= _TASK_RECORDS_HELD:
-        _TASK_RECORDS.pop(next(iter(_TASK_RECORDS)))
-    _TASK_RECORDS[key] = (stamp, tuple(ids), frozenset(reasons))
+    if not listing and not reasons & {"unreadable_segment", "unlistable_archive"}:
+        while len(_TASK_RECORDS) >= _TASK_RECORDS_HELD:
+            _TASK_RECORDS.pop(next(iter(_TASK_RECORDS)))
+        _TASK_RECORDS[key] = (stamp, tuple(ids), frozenset(reasons))
     return ids, reasons
 
 
