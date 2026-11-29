@@ -230,12 +230,13 @@ def _fixture_js(lines: int, word: str = "fixture") -> bytes:
 MEASURED_DELIVERY = [
     (900, 0, 131_072, "full"),
     (150, 220, 100_000, "diff"),
-    (150, 279, 100_000, "diff"),     # the last size that holds all the inline share selected (that target: 305, then refused)
-    (150, 280, 100_000, "diff"),     # one line more: the design bible gives way to its principles, nothing is refused
+    (150, 280, 100_000, "diff"),     # the last size that holds all the inline share selected (that target: 305, then refused)
+    (150, 281, 100_000, "diff"),     # one line more: the design bible gives way to its principles, nothing is refused
     (150, 400, 100_000, "diff"),     # the units return in the share's own order: the protocol first, no design form after it
-    (150, 583, 100_000, "diff"),     # the last size this window reviews at all: every reviewer's rules, the whole diff,
-                                     # and the line naming the protocol as left out (its price moved this from 586)
-    (150, 584, 100_000, "refused"),  # the irreducible packet: the control that keeps the boundary honest
+    (150, 584, 100_000, "diff"),     # the last size this window reviews at all: every reviewer's rules, the whole diff,
+                                     # and the line naming the protocol as left out (its price moved this from 586
+                                     # to 583; the target's shorter DESIGN.md and chapters gave one line back)
+    (150, 585, 100_000, "refused"),  # the irreducible packet: the control that keeps the boundary honest
     (286, 0, 100_000, "full"),       # the last whole-source size at this window (that target: 311)
     (312, 0, 100_000, "diff"),
     (900, 0, 256_000, "full"),       # roomy control
@@ -244,13 +245,13 @@ _RULES = ["docs/CHECKLISTS.md#Shared Contract Ownership", "docs/architecture/10-
 _PROTOCOL = "docs/development/05-review-and-commit-protocol.md"
 # The governance units (``## <address>`` in the packet, in its order) at the sizes where the selection gives way.
 SELECTED = {
-    (150, 279): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
-    (150, 280): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
+    (150, 280): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
+    (150, 281): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
     (150, 400): [*_RULES, _PROTOCOL],
-    (150, 583): _RULES,
+    (150, 584): _RULES,
 }
 # What a packet's seat is told of a matched unit it was not given (``governance_context.PACKET_LEFT_OUT``).
-LEFT_OUT = {(150, 279): None, (150, 400): None, (150, 583): _PROTOCOL, (900, 0): None}
+LEFT_OUT = {(150, 280): None, (150, 400): None, (150, 584): _PROTOCOL, (900, 0): None}
 
 
 def _unit_holds_its_source(root: pathlib.Path, text: str, address: str) -> bool:
