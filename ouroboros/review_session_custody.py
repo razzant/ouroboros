@@ -340,10 +340,6 @@ def join_recorded_review_continuation(gateway: Any, root: Any, entry: Any, detai
     if successor is None or not landed:
         raise ReviewRouteUnavailable("Review successor start remains pending in custody",
                                      code="review_continuation_checkpoint_unwritable")
-    if getattr(gateway, "stages_workspace", False):  # the same seam as ``recover``: its permission, no second POST
-        from ouroboros.remote_stops import grant_found
-
-        grant_found(gateway, token, successor.run_id)
     if successor.run_id in seen or successor.continuation_of != entry.run_id:
         return None
     return _legacy_capture(root, entry, invocation, successor, checking)
@@ -944,19 +940,19 @@ def stopped_review_failure(gateway: Any, run_id: str, detail: Dict[str, Any], su
 
 def failed_start_seat_evidence(custody_drive: Any, task_id: str, operation_id: str, exc: BaseException,
                                checking: Dict[str, Any], invocation_id: str, *, unrequested: bool,
-                               posted: bool, remote_unrun: bool = False) -> Dict[str, Any]:
-    """Keep the failure, capture an observed terminal as ever, and release only this attempt's proven unused copy.
-
-    Before START_REQUESTED, its allocation suffices. After it, the exact durable refusal and the copy's binding
-    must agree. A handoff alone proves nothing; ``remote_unrun`` is the fresh remote gateway's no-start proof.
-    """
+                               posted: bool) -> Dict[str, Any]:
+    """A writable seat's evidence once its start failed, never raising: the attempt's own typed failure stays its
+    outcome. An observed terminal is captured as ever. The copy this attempt made (``checking['allocation']``) is
+    captured, then released unless kept, only on the CURRENT attempt's proof that its start never ran: no
+    START_REQUESTED write (``unrequested``), or ``_start_never_ran``. Every other failure keeps the copy: an entered
+    POST whatever the engine answered (a 4xx too), which may hold an accepted command (``accepted_after_refusal``)."""
     from ouroboros.review_checking import terminal_seat_evidence
 
     if checking.get("legacy_capture_gap"):  # a bound legacy successor without its copy: never the old receipt
         return dict(checking["legacy_capture_gap"])
     try:
         proven = unrequested or _start_never_ran(custody_drive, task_id, operation_id, checking, invocation_id,
-                                                 possibly_accepted=posted and not remote_unrun)
+                                                 posted=posted)
         return terminal_seat_evidence(custody_drive, task_id, operation_id, getattr(exc, "checking_terminal_detail", None),
                                       unsent=checking.get("allocation") if proven else None)
     except Exception as error:  # e.g. an unreadable install identity at the release: the copy stays for the prune
@@ -965,14 +961,16 @@ def failed_start_seat_evidence(custody_drive: Any, task_id: str, operation_id: s
 
 
 def _start_never_ran(custody_drive: Any, task_id: str, operation_id: str, checking: Dict[str, Any],
-                     invocation_id: str, *, possibly_accepted: bool) -> bool:
-    """Verify ``failed_definite`` without a run for this task, operation, copy and reviewed root.
-
-    A possible acceptance or pending, started, legacy, absent or unreadable custody never releases the copy.
-    """
+                     invocation_id: str, *, posted: bool) -> bool:
+    """This attempt's own recorded start provably never ran: its POST was never entered (``posted`` false: a launch
+    fence or any refusal after the START_REQUESTED write attempt), and ``invocation_id`` now reads back
+    ``failed_definite``, with no run, for this task, operation, copy and reviewed root. An entered POST proves
+    nothing whatever the engine answered: a typed body may be synthesized from a non-JSON one, and an accepted
+    command can end before execution and answer its start with a 4xx. A pending fate (the one a replay may still
+    send), a started one (a late STARTED keeps precedence), a legacy, absent or unreadable one prove nothing too."""
     from ouroboros import delegate_custody as custody
 
-    if not invocation_id or possibly_accepted:
+    if not invocation_id or posted:
         return False
     try:
         record = custody.invocation_record(custody_drive, invocation_id) or {}
@@ -985,38 +983,3 @@ def _start_never_ran(custody_drive: Any, task_id: str, operation_id: str, checki
             and bool(bound.get("execution_root"))
             and (request.get("execution") or {}).get("workspaceRoot") == bound["execution_root"]
             and (request.get("scope") or {}).get("root") == bound.get("target_root"))
-
-
-def settle_unbound_review_start(custody: Any, custody_drive: Any, state: Dict[str, Any], invocation_id: str, *,
-                                definite: bool, remote_unrun: bool, retire: Callable[..., Any], **facts: Any) -> bool:
-    """A review start that bound no run: ``retire`` (``_retire_orphaned_review_registration``) records its fate, then
-    its pending token goes only with a proven nonstart. A remote one (``remote_unrun``) releases it only when what
-    closed its invocation is this seat's own START_FAILED (``_own_closure``): a neighbour's closure (a sweep's, another
-    writer's) or an unconfirmed write keeps the token, as any unknown start. Returns that proof: the seat's copy follows it."""
-    try:
-        retire(definite_refusal=definite, invocation_id=invocation_id, **facts)
-        if remote_unrun:
-            definite = _own_closure(custody, custody_drive, invocation_id, facts)
-    except Exception:
-        definite = definite and not remote_unrun  # retain the token if its remote closure was not confirmed
-        log.warning("Review start cleanup failed for %s", invocation_id, exc_info=True)
-    if definite:
-        state.pop("pending_invocation_id", None)
-    elif invocation_id:
-        state["pending_invocation_id"] = invocation_id
-    return definite
-
-
-def _own_closure(custody: Any, custody_drive: Any, invocation_id: str, facts: Dict[str, Any]) -> bool:
-    """Whether this seat's own definite START_FAILED closed ``invocation_id``: its fate reads ``failed_definite``
-    without a run, and the closing failure custody kept (``custody_refused``) names this seat, reason and send."""
-    from ouroboros import store
-
-    record = custody.invocation_record(custody_drive, invocation_id) or {}
-    with store.open_store(custody_drive, write=False) as txn:
-        failure = (txn.get_row("custody_refused", invocation_id) or {}).get("failure") or {}
-    return (record.get("state") == "failed_definite" and not record.get("run_id") and not failure.get("run_id")
-            and failure.get("type") == custody.START_FAILED and failure.get("definite") is True
-            and failure.get("invocation_id") == invocation_id
-            and all(failure.get(key, "") == facts.get(key, "") for key in ("reason", "task_id", "surface", "slot_id"))
-            and bool(failure.get("start_sent")) is bool(facts.get("start_sent")))

@@ -922,20 +922,10 @@ def _circle_string(value: Any, field: str) -> str:
     return value.strip()
 
 
-def _validate_place_model(model: str) -> None:
-    if not model:
-        return
-    from ouroboros.remote_recipients import place_model_refusal
-    code, message = place_model_refusal(model)
-    if code:
-        raise PlaceError(code, "model", message)
-
-
 def create_circle(drive_root: Any, *, name: str, text: str = "", model: str = "", author: str) -> dict:
     """A new circle at the end of the order; its words, when given, are ``author``'s."""
     _author(author)
     words, model, made = _circle_string(text, "text"), _circle_string(model, "model"), {}
-    _validate_place_model(model)
 
     def mutate(current: dict) -> dict:
         circles, revision = list(current.get("circles", ())), current["revision"] + 1
@@ -970,7 +960,6 @@ def edit_circle(drive_root: Any, circle_id: str, *, author: str, expected_revisi
             raise PlaceError("circle_revision_conflict", "revision", f"Current revision: {old['revision']}")
         row = {**old, **({"name": _circle_name(name, circles, circle_id)} if name is not None else {})}
         if model is not None:
-            _validate_place_model(model)
             row["model"] = model
         if words is not None and (words != old["text"] or (words and old["text_author"] not in (*OWNER_VOICE, author))):
             row.update(text=words, text_author=author if words else "", text_at=utc_now_iso() if words else "")
@@ -1036,8 +1025,6 @@ def _change_place(old: Place | None, action: str, author: str, values: dict) -> 
             raise PlaceError("place_invalid_string", field)
         if field == "state" and value.strip() == STATE_ACTIVE and author != AUTHOR_OWNER:
             raise PlaceError("place_activation_owner_only", "state")
-        if field == "model":
-            _validate_place_model(value.strip())
         return replace(old, **{field: value.strip()})
     if action == "set_wakes":
         facts = values.get("wakes")

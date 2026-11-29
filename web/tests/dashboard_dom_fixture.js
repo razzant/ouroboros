@@ -123,12 +123,7 @@ export class NodeStub {
         if (!this.events.has(type)) this.events.set(type, []);
         this.events.get(type).push(fn);
     }
-    // As in a browser, a listener removed while its event is dispatched (a repaint disposing its controls) is not called.
-    async fire(type, event = {}) {
-        for (const fn of this.events.get(type) || []) {
-            if (this.events.get(type)?.includes(fn)) await fn({ currentTarget: this, ...event });
-        }
-    }
+    async fire(type, event = {}) { for (const fn of this.events.get(type) || []) await fn({ currentTarget: this, ...event }); }
     dispatchEvent(event) { for (const fn of this.events.get(event.type) || []) fn(event); }
     removeEventListener(type, fn) { this.events.set(type, (this.events.get(type) || []).filter((listener) => listener !== fn)); }
 }

@@ -593,13 +593,6 @@ class BackgroundConsciousness:
                 self._set_state(OWN_WAKE_STATE_KEY, self._own_wake)
                 self._last_wake_task_id, self._last_wake_outcome, self._last_error = str(task["id"]), "running", ""
                 stopped_before_binding = self._stopped  # a Stop that found no wake to address yet
-            try:
-                from ouroboros.remote_recipients import STARTED_KEY, started_recipient
-                from ouroboros.route_choice import following_route
-                if stamped := started_recipient(*following_route("consciousness"), scope="consciousness", task_id=str(task["id"])):
-                    task.setdefault("metadata", {})[STARTED_KEY] = stamped
-            except Exception:
-                log.warning("Remote start stamp unreadable for consciousness wake %s", task.get("id"), exc_info=True)
             task["_wake_prepare"] = dict(preparation)
             from supervisor.panic_choice import worker_view
             if chosen_view := worker_view():

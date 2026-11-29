@@ -67,6 +67,7 @@ def test_main_close_wakes_same_author_without_approval_and_reconnects_second_cli
     import asyncio
     from playwright.async_api import async_playwright, expect
     from ouroboros.owner_quiz import OWNER_CLOSE_REASON
+    from tests.test_quiz_reading_position_browser import SCROLL_QUIZ_OUT_OF_VIEW, seed_reading_above_quiz
 
     destination = _controls_evidence(tmp_path, "main-close-reconnect" if interrupt_second_client else "main-close-two-clients")
     data_root = tmp_path / "instance" / "data"
@@ -93,6 +94,7 @@ def test_main_close_wakes_same_author_without_approval_and_reconnects_second_cli
 
     async def journey(server, oracle, project):
         page = second = None
+        seed_reading_above_quiz(data_root)
         async with async_playwright() as pw:
             browser = await pw.chromium.launch()
             first_context = await browser.new_context(viewport={"width": 1100, "height": 900}, reduced_motion="reduce")
@@ -165,15 +167,18 @@ def test_main_close_wakes_same_author_without_approval_and_reconnects_second_cli
                     sent = response.request.post_data_json
                     assert sent == {"request_id": sent["request_id"], "decision_id": f"quiz:{task_id}:{quiz_id}",
                                     "action": "close", "reason": ""}, sent
-                    # The copy reads the closure for five seconds, then only the Main copy goes.
+                    # Closure keeps the visible receipt readable; only the off-screen Main copy goes.
                     await expect(card.locator('.chat-quiz-status-text')).to_have_text("Question closed", timeout=30000)
                     shown = await page.evaluate("performance.now()")
                     await expect(card.locator('.chat-quiz-closed-reason')).to_have_text(reason)
                     await expect(card.locator('.chat-quiz-close, .chat-quiz-comment')).to_have_count(0)
                     await _controls_capture_async(page, destination, "main-closed-result")
+                    await page.wait_for_function("shown => performance.now() - shown >= 5500", arg=shown)
+                    await expect(card.locator('.chat-quiz-status-text')).to_have_text("Question closed", timeout=1000)
+                    assert await card.evaluate(SCROLL_QUIZ_OUT_OF_VIEW)
                     await expect(card).to_have_count(0, timeout=15000)
                     receipt["closed_copy_ms"] = await page.evaluate("performance.now()") - shown
-                    assert 4000 <= receipt["closed_copy_ms"] <= 8000, receipt["closed_copy_ms"]
+                    assert receipt["closed_copy_ms"] >= 5500, receipt["closed_copy_ms"]
                     final = await asyncio.to_thread(wait_durable_result, oracle, task_id, timeout=90)
                     receipt["final"] = final
                     block = final["owner_quiz"][quiz_id]
@@ -190,6 +195,8 @@ def test_main_close_wakes_same_author_without_approval_and_reconnects_second_cli
                     await _controls_project_closed_async(page)
                     await _controls_capture_async(page, destination, "main-closed")
 
+                    if await stale.count():
+                        assert await stale.evaluate(SCROLL_QUIZ_OUT_OF_VIEW)
                     if interrupt_second_client:
                         network["offline"] = False
                         await second_context.set_offline(False)

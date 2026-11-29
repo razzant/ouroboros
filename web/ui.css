@@ -1543,7 +1543,6 @@ html[data-layout="stack"] .section-rail { padding-inline: 12px; }
     line-height: var(--line-meta);
 }
 .ui-field-inline { flex-direction: row; align-items: center; flex-wrap: wrap; }
-.recipient-engine, .recipient-checker { min-inline-size: 0; overflow-wrap: anywhere; }
 /* A box or radio and its words: the words wrap beside the box, which sits on their first line (--checkbox-line). */
 label.ui-field-inline:has(> :is(input.ui-radio, input.ui-checkbox)) {
     display: grid;

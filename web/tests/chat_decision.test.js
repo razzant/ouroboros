@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { NodeStub, countPropertyWrites, fixture, frameBubble, turn, WS_MSG } from './chat_decision_fixture.js';
+import { NodeStub, countPropertyWrites, fixture, frameBubble, layOut, laidOutFeed, turn, WS_MSG } from './chat_decision_fixture.js';
 import { questionPresentation } from '../modules/question_presentation.js';
 // The head's shared status mark (web/modules/status_mark.js): [shape, hue, hidden].
 const markOf = (card) => { const mark = card.querySelector('.chat-quiz-mark'); return [mark.dataset.shape, mark.dataset.hue, mark.hidden]; };
@@ -1668,5 +1668,72 @@ test('a known secret allow and its reader snapshot outlive older replies, task-d
         assert.match(rows(reopened, '.chat-secret-outcome-line'), /Granted SYNTH_PRIMARY to demo/);
         assert.match(rows(reopened, '.chat-secret-reader'), /was allowed to read SYNTH_OTHER/);
         assert.equal(reopened.querySelector('.chat-secret-actions'), null);
+    } finally { fx.restore(); }
+});
+
+// The room's reading owner as chat_decision.js sees it (chat_reading_position.js): rest tasks and what shows.
+function restingOwner() {
+    const tasks = new Set(), shown = new Set();
+    const owner = { shown, tasks, unseen: (node) => !shown.has(node),
+        whenResting(task) { tasks.add(task); return () => tasks.delete(task); },
+        rest() { for (const task of [...tasks]) { tasks.delete(task); if (task() === false) tasks.add(task); } } };
+    return owner;
+}
+
+test('a routed message shows its receipt at once in the picker\'s box, which opens unseen at rest', () => {
+    const owner = restingOwner();
+    const writes = [];
+    const fx = fixture({ reading: () => owner, onDomWrite: (mutate, options) => { writes.push(options); return mutate(); } });
+    try {
+        const bubble = routingBubble();
+        assert.equal(fx.decision.renderRoutingDecision(bubble, ROUTING_ANNOTATION), true);
+        const card = layOut(bubble.querySelector('.chat-routing-card'), 200, 400.25, laidOutFeed());
+        const settled = { status: 'delivered', action: 'steer_task', target: 't1', target_label: 'Fix CI' };
+        assert.equal(fx.decision.renderRoutingDecision(bubble, settled), true);
+        const slot = bubble.querySelector('.chat-settle-slot');
+        assert.deepEqual([card.isConnected, slot.style.props.get('--settle-slot-block')], [false, '200.25px'],
+            'the picker goes at once; its box stays, measured');
+        assert.match(slot.querySelector('.msg-routing-annotation').textContent, /Steered task/, 'the receipt is at once, in it');
+        assert.equal(fx.decision.renderRoutingDecision(bubble, settled), false, 'a repeated receipt holds nothing twice');
+        assert.equal(owner.tasks.size, 1);
+        owner.shown.add(slot);
+        owner.rest();
+        assert.deepEqual([slot.isConnected, owner.tasks.size], [true, 1], 'shown, it holds');
+        owner.shown.clear();
+        writes.length = 0;
+        owner.rest();
+        assert.deepEqual([slot.isConnected, owner.tasks.size, writes.length], [false, 0, 1], 'unseen, it opens in one viewport write');
+        assert.ok(bubble.querySelector('.msg-routing-annotation').parentNode === bubble, 'the receipt in the bubble\'s own flow');
+        // A picker the host asks for again stands at once: the earlier receipt's box opens with it.
+        fx.decision.renderRoutingDecision(bubble, ROUTING_ANNOTATION);
+        layOut(bubble.querySelector('.chat-routing-card'), 200, 400, laidOutFeed());
+        fx.decision.renderRoutingDecision(bubble, settled);
+        const held = bubble.querySelector('.chat-settle-slot');
+        fx.decision.renderRoutingDecision(bubble, ROUTING_ANNOTATION);
+        assert.deepEqual([held.isConnected, owner.tasks.size, Boolean(bubble.querySelector('.chat-routing-card'))], [false, 0, true]);
+    } finally { fx.restore(); }
+});
+
+const text = (root, name) => root.querySelector(`.${name}`)?.textContent;
+
+test('settling with nothing to leave holds nothing; a held waiting line\'s box is released with its card', () => {
+    const owner = restingOwner();
+    const fx = fixture({ reading: () => owner });
+    try {
+        const plain = fx.decision.buildQuizCard({ ...WS_MSG, quiz_id: 'plain', options: [], state: 'unknown' });
+        fx.decision.applyQuizStateFrame(plain, { task_id: WS_MSG.task_id, quiz_id: 'plain', state: 'answered', comment: 'Words.' });
+        assert.deepEqual([plain.querySelector('.chat-settle-slot'), owner.tasks.size, text(plain, 'chat-quiz-answer')],
+            [null, 0, "Owner's answer: Words."], 'no field or waiting line went: the record is written in the flow');
+        const card = fx.decision.buildQuizCard({ ...WS_MSG, options: [], state: 'unknown', wait_for_answer: true });
+        layOut(card.querySelector('.chat-quiz-wait'), 300, 340, laidOutFeed());
+        const frame = { task_id: WS_MSG.task_id, quiz_id: WS_MSG.quiz_id, state: 'answered', comment: 'First line.\n'.repeat(35) };
+        fx.decision.applyQuizStateFrame(card, frame);
+        fx.decision.applyQuizStateFrame(card, frame);
+        const slot = card.querySelector('.chat-settle-slot');
+        assert.deepEqual([card.querySelector('.chat-quiz-wait'), slot.style.props.get('--settle-slot-block'), owner.tasks.size],
+            [null, '40px', 1], 'the waiting line\'s box holds the record; a repeated settlement holds nothing twice');
+        assert.equal(text(slot, 'chat-quiz-answer'), "Owner's answer: " + frame.comment);
+        fx.decision.releaseViews(card);
+        assert.equal(owner.tasks.size, 0);
     } finally { fx.restore(); }
 });

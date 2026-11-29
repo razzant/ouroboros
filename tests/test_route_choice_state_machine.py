@@ -138,16 +138,11 @@ def test_following_work_and_its_nanny_move_once_per_change_while_an_api_child_ke
     nanny_tools, nanny = _turn(tmp_path, nanny_metadata)
     assert nanny.task_model_override is None and nanny.route_choice == route_choice.following("main")
     assert nanny.active_model == C and nanny.primary_route["role"] == "subagent:session-leaf"
-    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option, task_model_binding
-
-    accounts = {MODEL_ACCOUNTS_KEY: json.dumps({"main": "pinned-account"})}
-    for next_main, expected_pin in (("claudexor::codex=gpt-5.6-sol", "pinned-account"), (D, "")):
-        save_owner(_document(next_main, **accounts))
-        binding, notice = _round(nanny_tools, nanny, messages)
-        assert binding == (next_main, False) and "Main changed in Settings" in notice
-        assert model_role_option(MODEL_ACCOUNTS_KEY, "main") == "pinned-account"
-        assert task_model_binding({"task_metadata": nanny.task_metadata}) == ("subagent:session-leaf", expected_pin)
-        assert _round(nanny_tools, nanny, messages) == ((next_main, False), "")
+    save_owner(_document(D, OUROBOROS_MODEL_ACCOUNTS=json.dumps({"main": "pinned-account"})))
+    binding, notice = _round(nanny_tools, nanny, messages)
+    assert binding == (D, False) and "Main changed in Settings" in notice
+    from ouroboros.model_slots import task_model_binding
+    assert task_model_binding({"task_metadata": nanny.task_metadata}) == ("subagent:session-leaf", "pinned-account")
 
     tools3, ctx3, _state = _resume(tmp_path, ctx, messages)  # a cold resume rejoins the current Main with one notice
     assert ctx3.active_model == C and ctx3.route_choice == route_choice.following("main")

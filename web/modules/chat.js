@@ -284,7 +284,7 @@ export function createChatInstance({
         enhanceMarkdown: enhanceMountedMarkdown,
         showToast,
         fetchDetail: fetchTaskDetailStrict,
-        onDomWrite: withStableViewport,
+        onDomWrite: withStableViewport, reading: () => reading,
         isMain, chatId, projectId,
         insertMessageNode,
         onQuestionsChanged: mainWaiting?.refresh,
@@ -610,7 +610,7 @@ export function createChatInstance({
     // Text fitting changes layout a frame later; a follower lands again.
     const offRefit = onRefit((els) => { if (reading.stick && els.some((el) => messagesDiv.contains(el))) reading.reflow(); });
     const reading = createChatReadingPosition({
-        feed: messagesDiv, alive: () => !destroyed,
+        feed: messagesDiv, alive: () => !destroyed, band,
         afterWrite: () => { rowSleep.flush(); roomWork?.update(); }, activity: () => { _hasNewActivity = true; },
         updateButton: updateScrollButton,
         visible: () => !destroyed && isInstanceVisible(),

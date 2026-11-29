@@ -138,6 +138,22 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         return record;
     }
 
+    // A message a whole census no longer names asks nothing more: its controls are already inert (paint, unavailable),
+    // and it leaves at a rest where that moves no line read (reading.unseen), as a settled question's Main copy does.
+    function retireAction(id, record) {
+        const go = () => { waits.forget(id); record.bubble.remove(); records.delete(id); };
+        const rest = reading();
+        if (!rest) { go(); return; }
+        record.leaving ||= rest.whenResting(() => {
+            if (records.get(id) !== record || !record.leaving) return true;
+            if (!rest.unseen(record.bubble)) return false;
+            record.leaving = null;
+            mutate(() => { go(); return true; });
+            update();
+            return true;
+        });
+    }
+
     const canResume = record => connected && record.available && records.get(record.groupId) === record
         && record.row.can_resume === true && record.row.pause_cause !== 'owner' && !record.expired;
 
@@ -237,7 +253,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
     function targets() {
         const list = questions.filter(stillWaits).map(row => ({ kind: 'question', row, at: Date.parse(row.ts || '') || 0 }));
         // A card that only offers Close (its deadline passed) needs nothing from the owner: it is never counted as waiting.
-        for (const [id, record] of records) if (record.ownerMove !== false) list.push({ kind: 'action', id, row: record.row, at: Number(record.bubble.dataset.ts) || 0 });
+        for (const [id, record] of records) if (record.ownerMove !== false && !record.leaving) list.push({ kind: 'action', id, row: record.row, at: Number(record.bubble.dataset.ts) || 0 });
         const stopped = panic.target();  // the Panic choice is one action, however many works it names
         if (stopped) list.push({ kind: 'panic', id: '', row: {}, at: stopped.at });
         return list.sort((a, b) => a.at - b.at || identity(a).localeCompare(identity(b)));
@@ -323,7 +339,11 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
                 owner().appendQuestionPointer?.(target.row, fresh.has(rowKey(target.row)) ? { canonical: true } : { stale: true });
                 node = nodeOf(target);
             }
-            else { await revealQuestion(target.row.task_id, target.row.quiz_id, { focus: 'question' }); node = nodeOf(target); }
+            else {
+                // revealQuestion owns the cancellable landing. The card can have appeared meanwhile,
+                // which does not give this pill a second claim after the reader cancelled it.
+                await revealQuestion(target.row.task_id, target.row.quiz_id, { focus: 'question', atHead: true });
+            }
         }
         if (node) land(node, resumeDoor(target));
         requestAnimationFrame(update);
@@ -381,6 +401,8 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
                         resumeReason: !action.project_id ? member?.because?.[0] : null,
                         wakeRoom: wake?.taskId === id ? wake.words : '', wakeReason: wake?.taskId === id ? wake.reason : '' };
                     const record = recordFor(row);
+                    record.leaving?.();
+                    record.leaving = null;
                     record.available = true;
                     paint(record, row);
                 }
@@ -388,8 +410,8 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
                     // The choice's message names this work: its card leaves on this read alone, whatever this read
                     // says of the rest of the attention list.
                     if (panicCovered.has(id)) { waits.forget(id); record.bubble.remove(); records.delete(id); continue; }
-                    if (actionsComplete) { waits.forget(id); record.bubble.remove(); records.delete(id); }
-                    else { record.available = false; paint(record, record.row); }
+                    record.available = false; paint(record, record.row);
+                    if (actionsComplete) retireAction(id, record);
                 }
                 return true;
             });
@@ -411,7 +433,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         destroy() {
             panic.destroy();
             waits.destroy();
-            for (const record of records.values()) record.bubble.remove();
+            for (const record of records.values()) { record.leaving?.(); record.bubble.remove(); }
             records.clear();
             pill.remove();
         },

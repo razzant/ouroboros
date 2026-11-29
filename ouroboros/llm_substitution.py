@@ -103,14 +103,10 @@ def _identity(route: Any) -> dict:
 
 def plan_account(plan: Any, target: dict, role: str) -> dict:
     """The account an Auto plan of this route and role rests on: its exact account-bound record of the same source
-    and model with a known, fresh window, on the same engine (a plan built for another engine's route, the owned one
-    or a named remote one, names none of this engine's accounts). A pool bound, an unknown window and a profile
-    without its fingerprint qualify nothing (``{}``)."""
-    from ouroboros.provider_models import claudexor_engine
-
+    and model with a known, fresh window. A pool bound, an unknown window and a profile without its fingerprint
+    qualify nothing (``{}``)."""
     route = _identity(getattr(plan, "model_route", None))
     if (not route or getattr(plan, "provider", "") != "claudexor" or getattr(plan, "account_pin", "")
-            or claudexor_engine(str(getattr(plan, "model", "") or "")) != str(target.get("connection") or "")
             or str(getattr(plan, "model_role", "") or "") != str(role or "")
             or not getattr(plan, "window_witness_bound", False) or getattr(plan, "stale", True)
             or getattr(plan, "status", "") != "confirmed"
@@ -130,7 +126,6 @@ def send_account(target: dict, messages: list, parameters: dict, *, plan: Any = 
     preferred by nothing (read here; ``consume`` spends it, which only a dispatch does), nor after a redo or re-ask
     (``_no_account_preference``); a correlated retry is built without this function and names no account.
     A preferred profile without a fingerprint stays advice; only a complete route is an identity.
-    A role's pin is read for the route sent (``model_role_option`` with ``model``): a pin is its engine's own.
     """
     from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
 
@@ -138,8 +133,7 @@ def send_account(target: dict, messages: list, parameters: dict, *, plan: Any = 
     if override is not None and not isinstance(override, str):
         raise ValueError("model_account_override must be a profile name, empty Auto, or None")
     role = parameters.get("model_role", "")
-    pin = override.strip() if override is not None else model_role_option(MODEL_ACCOUNTS_KEY, role,
-                                                                           model=target.get("usage_model"))
+    pin = override.strip() if override is not None else model_role_option(MODEL_ACCOUNTS_KEY, role)
     failed = (take_failed_account_preference if consume else failed_account_preference)(target, parameters)
     answered = next((route for route in (((message.get("nativeContinuation") or {}).get("route") or {})
                                          for message in reversed(messages) if isinstance(message, dict))
@@ -203,7 +197,7 @@ def same_route_refusal(accumulated_usage: dict) -> bool:
                 and displaced.get("llm_call_id") == acting["llm_call_id"])
             or (walk.get("trailing_skip") and reached.get("failure_code") == "content_filter"
                 and acting.get("llm_call_id") and reached.get("llm_call_id") == acting["llm_call_id"])
-            or capability_refused(accumulated_usage))
+            or capability_refused(accumulated_usage) or unsent_policy_refusal(accumulated_usage))
 
 
 def capability_refused(accumulated_usage: dict) -> bool:
@@ -211,6 +205,13 @@ def capability_refused(accumulated_usage: dict) -> bool:
     fallback's (``_acting_route_failure``, left by a walk with no answer), is an engine capability refusal."""
     failure = accumulated_usage.get("_acting_route_failure") or accumulated_usage.get("_last_llm_failure") or {}
     return str(failure.get("provider_code") or "") == "model_capability_refused"
+
+
+def unsent_policy_refusal(accumulated_usage: dict) -> bool:
+    """The acting route's own current failure (read as ``capability_refused`` reads it) is a typed policy refusal that
+    sent nothing (``credential_refusal.CredentialMissing``): a salvage send on that route is refused the same way."""
+    failure = accumulated_usage.get("_acting_route_failure") or accumulated_usage.get("_last_llm_failure") or {}
+    return failure.get("failure_code") == "provider_policy_refusal" and failure.get("provider_not_dispatched") is True
 
 
 def stamp_substitutions(accumulated_usage: dict, error: Any) -> None:

@@ -594,8 +594,7 @@ def resolve_context_fit_route(
     target = route.get("_resolved_target") or {}
     window = route.get("bound_role_window") if target.get("requested_load_window") is not None else None
     if window is None:
-        window = int(model_role_option(MODEL_CONTEXT_WINDOWS_KEY, route["model_role"],
-                                       settings=settings, model=route["model"]))
+        window = int(model_role_option(MODEL_CONTEXT_WINDOWS_KEY, route["model_role"], settings=settings))
     return route, with_role_window(evidence, window)
 
 

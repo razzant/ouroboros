@@ -327,7 +327,6 @@ test('showing the list reads no status, starts no daemon and calls no provider; 
     assert.deepEqual(world.all('[data-provider-rows]')[0].children.map((head) => head.dataset.entryId), ['codex', 'claude', 'cursor', 'agy']);
     assert.match(world.find('[data-provider-rows]').textContent, /Not checked/);
     assert.equal(world.find('[data-accounts-check]').hidden, false);
-    // Claudexor engines have their own page (settings_computers.js): this list reads nothing of them.
     assert.deepEqual([...new Set(world.state.calls.map((call) => `${call.method} ${call.path}`))].sort(),
         ['GET /api/claudexor/maintenance/harnesses', 'GET /api/extensions', 'GET /api/settings'],
         'only the settings document, the skills and the programs are read');

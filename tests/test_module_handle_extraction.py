@@ -273,7 +273,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     # control_subagent_spec/control_task_results leaves carry no handle reads
     # and stay off this table (D08 control-leaf precedent).
     "ouroboros/delegate_custody_reconcile.py": ("ouroboros/delegate_custody.py", "_custody", frozenset({
-        "CANCEL_CONFIRMED", "RECONCILED", "RunCustody", "START_FAILED", "_reconcile_one", "admitted_store_id",
+        "RECONCILED", "RunCustody", "START_FAILED", "_reconcile_one", "admitted_store_id",
         "cancel_and_verify", "close_absent_run", "daemon_says_absent", "emit",
         "is_terminal", "names_another_run", "output_disposition", "pending_invocations",
         "record_containment_fault", "record_settled_unread",
@@ -465,6 +465,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         "_FORCED_BEST_EFFORT_TAIL",
         "_append_or_merge_user_content",
         "_append_or_merge_user_message", "_current_delivery_candidate",
+        "_live_delivery_candidate",
         "_emit_checkpoint_event", "_finalize_forced_services",
         "_forced_fallback_result", "_forced_final_answer",
         "_handle_forced_finalization", "_last_assistant_text", "_owner_marked_content",

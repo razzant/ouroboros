@@ -22,7 +22,6 @@ from tests._delegated_transport_shared import (  # noqa: F401  (autouse fixture 
     (True, "cancelled", "confirmed", False),
     (True, "running", "requested", True),
     (False, "running", "failed", True),
-    ("true", "running", "failed", True),
 ])
 def test_cancel_never_claims_more_than_a_terminal_receipt_proves(
     tmp_path, monkeypatch, accepted, state, expected, may_be_live,

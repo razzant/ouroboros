@@ -172,7 +172,7 @@ def test_a_lost_capture_row_heals_from_the_saved_result_when_the_checkout_is_gon
 
 # --------------------------------------------------------------------------- no changes
 
-@pytest.mark.parametrize("case", ["nothing", "head_moved", "pending_continuation", "returned"])
+@pytest.mark.parametrize("case", ["nothing", "head_moved", "pending_continuation"])
 def test_an_empty_result_closes_itself_only_when_nothing_else_happened(tmp_path, monkeypatch, case):
     target, ctx, handle = _CaptureFixture()._provisioned(tmp_path, monkeypatch)
     copy, drive = pathlib.Path(handle.path), custody.custody_root(ctx)
@@ -186,17 +186,6 @@ def test_an_empty_result_closes_itself_only_when_nothing_else_happened(tmp_path,
         assert custody.emit(drive, custody.START_REQUESTED, {
             "invocation_id": "inv-next", "task_id": "t-nanny", "continuation_of": entry.run_id,
             "capture_id": "inv-next", "snapshot_id": handle.snapshot_id, "request": {"prompt": "continue"}})
-    elif case == "returned":  # a remote run's ignored output kept in its capture is part of its result
-        from ouroboros import remote_returns
-
-        monkeypatch.setattr(remote_returns, "_hold_path",
-                            lambda invocation, root=None: tmp_path / "holds" / f"{invocation}.json")
-        kept = custody.delegated_capture_dir(drive, entry.task_id, custody.capture_key(entry))
-        (kept / remote_returns.RETURNED_DIRNAME / "out").mkdir(parents=True)
-        (kept / remote_returns.RETURNED_DIRNAME / "out" / "report.md").write_bytes(b"the run's report\n")
-        back = {"state": "returned", "returned": ["out/report.md"], "settled": ["out/report.md"], "unreturned": [],
-                "kept_by_rule": []}
-        assert remote_returns.keep_manifest(kept, back, "", "inv-returned") == back
     try:
         capture = _capture_terminal_patch(ctx, entry)
         assert capture["status"] == "ready_no_changes", capture
@@ -212,11 +201,6 @@ def test_an_empty_result_closes_itself_only_when_nothing_else_happened(tmp_path,
             assert capture["checkout_released"] is True and not copy.exists()
         if case == "head_moved":
             assert capture["head_moved"]["baseline"] == handle.baseline_sha != capture["head_moved"]["current"]
-        if case == "returned":  # the same block names the kept file, and its reader opens those very bytes
-            shown = capture["returned_outputs"]
-            assert shown["count"] == 1 and [row["path"] for row in shown["files"]] == ["out/report.md"]
-            assert shown["files"][0]["sha256"] == hashlib.sha256(b"the run's report\n").hexdigest()
-            assert pathlib.Path(shown["files"][0]["artifact"]).read_bytes() == b"the run's report\n"
         if case == "evidence":
             assert [row["path"] for row in capture["named_evidence"]["files"]] == [".review-evidence/check.log"]
     finally:
