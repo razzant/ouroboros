@@ -15,7 +15,8 @@ SMALL = ("memory_read knowledge_read knowledge_list journal_read workpad_read re
 
 def test_rejected_large_catalog_does_not_follow_a_smaller_request(host_world):
     from ouroboros.realtime_setup import measure_session_wire
-    from skills.live_conversation.driver import _Call, session_options
+    from skills.live_conversation.driver import _Call
+    from skills.live_conversation.call_setup import session_options
 
     host = host_world.host
     def names(schemas):

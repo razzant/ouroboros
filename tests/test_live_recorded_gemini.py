@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from ouroboros import call_protocol as cp, call_peers
 from ouroboros.gateway.call_ws import serve_peer
 from ouroboros.tool_call_log import invocation_scope
-from skills.live_conversation import attention, driver
+from skills.live_conversation import attention, call_setup, driver
 from tests._live_stack_page import Page, jpeg
 from tests.test_gemini_live_boundaries import gemini as gemini, make_session
 from tests.test_live_conversation_driver import Host, Batch, until
@@ -38,7 +38,7 @@ def test_recorded_unfinished_captions_release_share_and_named_look_at_quiet(gemi
         host = Host()
         host.model = gemini.CATALOG.models[0]
         host.hub = call_peers.LiveCallHub(cp.CallSpec('wire-replay', 1, 'gemini', 'gemini'))
-        tools = {t.name: t for t in driver.call_tools(None)}
+        tools = {t.name: t for t in call_setup.call_tools(None)}
         host.schemas = [{'type': 'function', 'function': {'name': t.name, 'description': t.description,
                         'parameters': dict(t.parameters)}} for t in tools.values()]
         session, wire = make_session(gemini, tools=host.schemas)

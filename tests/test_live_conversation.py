@@ -180,7 +180,7 @@ def test_real_books_call_uses_ordinary_owner_mode_and_window_ladder(host_world):
     from ouroboros.contracts.live_conversation import LiveOptions
     from ouroboros.loop_model_call import _main_context_profile
     from ouroboros.tool_policy import initial_tool_schemas
-    from skills.live_conversation.driver import CALL_INSTRUCTIONS, languages_opening_sentence
+    from skills.live_conversation.call_setup import CALL_INSTRUCTIONS, languages_opening_sentence
 
     host = host_world.host
     original = host.plan
