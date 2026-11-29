@@ -1943,10 +1943,13 @@ test('the Dashboard lists Activity first and opens on it, and Activity and Logs 
     const { mount, window } = setup(t);
     const content = new NodeStub(); content.id = 'content'; mount.appendChild(content);
     window.CSS = { supports: () => true };
-    const open = (state) => initDashboard({ state: { activePage: 'dashboard', ...state } });
+    const open = (state, more = {}) => initDashboard({ state: { activePage: 'dashboard', ...state }, ...more });
     const tabs = (dashboard) => dashboard.page.querySelector('.dashboard-tabs').querySelectorAll('[data-dashboard-tab]');
     const chosen = (dashboard) => tabs(dashboard).find((row) => row.getAttribute('aria-selected') === 'true').dataset.dashboardTab;
     const said = (dashboard) => Object.fromEntries(tabs(dashboard).map((row) => [row.dataset.dashboardTab, row.querySelector('[data-dashboard-answer]').textContent]));
+    // The overlay walks a row's words unless they are marked as already said in the install's language (data-i18n-fmt).
+    const marked = (dashboard) => tabs(dashboard).filter((row) => row.querySelector('[data-dashboard-answer]').dataset.i18nFmt)
+        .map((row) => row.dataset.dashboardTab);
     // Nothing chosen yet in this window: the first page, what runs now, with the log under it.
     const fresh = open({});
     assert.deepEqual(tabs(fresh).slice(0, 2).map((row) => row.dataset.dashboardTab), ['activity', 'logs']);
@@ -1955,29 +1958,36 @@ test('the Dashboard lists Activity first and opens on it, and Activity and Logs 
     assert.deepEqual([words.activity, words.logs], ['Running, queued and scheduled work', 'Recorded events and errors'],
         'a page whose row knows no answer says what it holds');
     assert.deepEqual([words.costs, words.storage], ['', ''], 'a page with neither an answer known nor a purpose says nothing');
-    assert.ok(tabs(fresh).every((row) => row.querySelector('[data-dashboard-answer]').hasAttribute('data-i18n-fmt')),
-        'the painted words are already in the install\'s language: the overlay leaves them alone');
+    assert.deepEqual(marked(fresh), ['activity', 'logs'], 'a purpose is said through tr(): the overlay leaves it alone');
     fresh.activateTab('logs');
     assert.equal(chosen(fresh), 'logs', 'an explicit destination wins');
     fresh.destroy();
     const kept = open({ dashboardActiveSubtab: 'logs' });
     assert.equal(chosen(kept), 'logs', 'a page chosen earlier in this window wins');
     kept.destroy();
+    // A row that knows its answer (Costs, from the app's state) shows the producer's English words, which the overlay
+    // translates as it did before purposes existed: its words are not marked.
+    const known = open({}, { stateSnapshots: { latest: () => ({ accounting: { available: false } }) } });
+    assert.equal(said(known).costs, 'Unavailable');
+    assert.deepEqual(marked(known), ['activity', 'logs'], 'an answer stays the overlay\'s to translate');
+    known.destroy();
     // Another language: the two purposes come from the install's memory by their codes, as a closed table's words. The
-    // memory is switched with no document (the stub has no root element for the overlay).
+    // memory is switched with no document (the stub has no root element for the overlay), and the switch's event follows.
     const language = (payload) => {
         const doc = globalThis.document;
         globalThis.document = undefined;
         try { applyPayload(payload); } finally { globalThis.document = doc; }
     };
     setMissTransport(() => Promise.resolve(null));
+    const shown = open({});  // drawn before the memory answers, as at boot, or open while the language changes
     language({ language: 'ru', english: false, revision: 1, entries: {
         [`${CODE_PREFIX}dashboard.purpose.activity`]: { text: 'Работа: идёт, ждёт, по расписанию' },
         [`${CODE_PREFIX}dashboard.purpose.logs`]: { text: 'События и ошибки' } } });
     t.after(() => language({ language: 'en', english: true }));
-    const translated = open({});
-    assert.deepEqual([said(translated).activity, said(translated).logs], ['Работа: идёт, ждёт, по расписанию', 'События и ошибки']);
-    translated.destroy();
+    window.dispatchEvent(new CustomEvent('ouro:language-changed'));
+    assert.deepEqual([said(shown).activity, said(shown).logs], ['Работа: идёт, ждёт, по расписанию', 'События и ошибки'],
+        'the open Dashboard says its purposes again in the new language');
+    shown.destroy();
 });
 
 test('reopening the selected Dashboard row announces its page after the one-column list gives way', async (t) => {

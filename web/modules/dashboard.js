@@ -47,7 +47,7 @@ function rowHtml({ value, label }, active) {
         + ` aria-controls="dashboard-panel-${value}" aria-selected="${active}" tabindex="${active ? 0 : -1}" data-dashboard-tab="${value}">`
         + `<span class="section-row-glyph" aria-hidden="true">${fluentIcon(ROW_GLYPHS[value], 18)}</span>`
         + `<span class="section-row-words"><span class="section-row-title">${escape(label)}</span>`
-        + `<span class="section-row-answer" data-dashboard-answer data-i18n-fmt="dashboard.answer"></span></span>`
+        + `<span class="section-row-answer" data-dashboard-answer></span></span>`
         + `<span class="section-row-end" aria-hidden="true">${statusMarkHtml('dashboard-row-mark')}${IN_ICON}</span></button>`;
 }
 
@@ -235,7 +235,8 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
 
     // What a row says: the answer the Settings home gives its row for the same page, from the app's last state
     // snapshot and whatever the home has read; with nothing known, what the page holds (its purpose, translated as a
-    // closed table's words), else nothing (its row is one line).
+    // closed table's words), else nothing (its row is one line). An answer's English is the overlay's to translate, as
+    // the producers write it; a purpose is said through tr() already, so the overlay leaves it alone.
     function paintAnswers() {
         const seen = homeFactsSeen();
         const facts = { ...seen, state: stateSnapshots?.latest?.() || seen.state };
@@ -245,7 +246,8 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
             const tab = row.dataset.dashboardTab;
             const answer = answers[`dashboard:${tab}`];
             const words = row.querySelector('[data-dashboard-answer]');
-            const purpose = DASHBOARD_TABS.find((each) => each.value === tab)?.purpose;
+            const purpose = answer?.text ? '' : DASHBOARD_TABS.find((each) => each.value === tab)?.purpose;
+            if (purpose) words.dataset.i18nFmt = `dashboard.purpose.${tab}`; else delete words.dataset.i18nFmt;
             const text = answer?.text || (purpose ? tr(`dashboard.purpose.${tab}`, purpose) : '');
             if (words.textContent !== text) words.textContent = text;
             paintStatusMark(row.querySelector('.dashboard-row-mark'), answer?.owner ? { shape: 'dot', hue: 'owner' } : {});
@@ -289,6 +291,9 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
     window.addEventListener('ouro:page-shown', onPageShown);
     window.addEventListener('ouro:dashboard-subtab-shown', onShownTab);
     window.addEventListener('ouro:settings-page-shown', onShownTab);
+    // The memory arrives after the first paint (the boot read) or changes: the purposes, which the overlay leaves to
+    // tr(), are said again at once.
+    window.addEventListener('ouro:language-changed', onShownTab);
     // Costs reads its own limits at a reconnect, as its page is drawn (costs.js): the list may hold it selected and undrawn.
     const offReconnect = ws?.on?.('open', (event) => {
         if (event?.previouslyConnected && state.activePage === 'dashboard' && !document.hidden && state.dashboardActiveSubtab !== 'costs'
@@ -375,6 +380,7 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
             window.removeEventListener('ouro:page-shown', onPageShown);
             window.removeEventListener('ouro:dashboard-subtab-shown', onShownTab);
             window.removeEventListener('ouro:settings-page-shown', onShownTab);
+            window.removeEventListener('ouro:language-changed', onShownTab);
         },
     };
 }
