@@ -171,14 +171,70 @@ test('health is a status sentence: read, reading, couldn’t be read with Try ag
     assert.equal(sourceHealthHtml(source('builtin'), { state: 'ready' }), '', 'built-in skills ship with the app: nothing is read');
 });
 
-test('a row without the catalog read uses its own state; a count is said only for a list that was read', (t) => {
+test('a count is a fact of a list read for this source: never 0 from an unread one, and "count not read" said once', (t) => {
     t.mock.timers.enable({ apis: ['Date'], now: FIXTURE_NOW });
-    const own = renderSourceRow(source('my-folder'));
-    assert.match(text(own), /~\/ouroboros-skills · 0 skills · read 10 min ago/, 'a read folder with no skills has 0, a fact');
+    // The Sources list says the folder was read, but no catalogue read has answered for it here: its count is unknown.
+    const own = text(renderSourceRow(source('my-folder')));
+    assert.match(own, /~\/ouroboros-skills · count not read · read 10 min ago$/);
+    assert.doesNotMatch(own, /\d+ skills?/, 'a ready source without its own list is never 0');
+    // Its catalogue read answered, empty: 0 is a fact; answered with one, 1.
+    assert.match(text(renderSourceRow(source('my-folder'), { items: [], health: health('my-folder') })), /~\/ouroboros-skills · 0 skills · read 10 min ago$/);
+    assert.match(text(renderSourceRow(source('my-folder'), { items: items('my-folder'), health: health('my-folder') })), /· 1 skill · read/);
+    // A health sentence that already says the list is unread is the one thing said: no count, no second "not read".
     const unread = renderSourceRow({ ...source('ouroboros'), state: 'reading', last_read_at: '' });
-    assert.doesNotMatch(text(unread), /skills ·/, 'before the first read the count is unknown, never 0');
+    assert.doesNotMatch(text(unread), /skills ·|count not read/);
     assert.match(unread, /data-work/);
-    assert.doesNotMatch(text(renderSourceRow(source('builtin'), { items: items('builtin') })), /read/);
+    const failed = text(renderSourceRow(source('ouroboros'), { items: [], health: { state: 'error', error: 'repository not found' } }));
+    assert.match(failed, /couldn’t be read: repository not found Try again$/);
+    assert.doesNotMatch(failed, /skills ·|count not read|0 skills/);
+    assert.match(text(renderSourceRow(source('ouroboros'))), /· count not read · read 12 min ago$/);
+    assert.doesNotMatch(text(renderSourceRow({ ...source('ouroboros'), state: undefined })), /count not read/, '"not read yet" says it');
+    // A list kept behind a failed refresh keeps its count, beside the age it is from.
+    assert.match(text(renderSourceRow(source('ouroboros-community'), { items: items('ouroboros-community'), health: health('ouroboros-community') })),
+        /4 skills by 4 authors · couldn’t be read: .* — showing the list from 2 h ago Try again$/);
+    // A source searched on demand has no total.
+    assert.doesNotMatch(text(renderSourceRow(source('clawhub'), { items: [], health: health('clawhub') })), /skills ·|count not read/);
+});
+
+test('Built in counts the built-in skills installed here, never the catalogue\'s offer; unread, its count is not read', () => {
+    const builtin = (options) => text(renderSourceRow(source('builtin'), options));
+    assert.match(builtin({ items: items('builtin'), health: health('builtin'), installed: 11 }), /11 installed$/);
+    assert.doesNotMatch(builtin({ items: items('builtin'), health: health('builtin'), installed: 11 }), /\d+ skills?|count not read| read /);
+    assert.match(builtin({ installed: 0 }), /0 installed$/, 'none installed is a fact too');
+    assert.match(builtin({ items: items('builtin'), health: health('builtin') }), /count not read$/);
+    assert.doesNotMatch(builtin({ items: items('builtin'), health: health('builtin') }), /\d+ skills?|not read yet| read \d/);
+});
+
+test('Sources counts each row from its own read list and Built in from the whole installed list, as reads arrive', async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: FIXTURE_NOW });
+    const { mount } = setup(t);
+    let catalog = async () => { throw new Error('no answer'); };
+    let installed = null;
+    const view = createSkillSources({ pane: mount, host: { sources: async () => SOURCES, sourceSnapshot: () => ({ rows: SOURCES }),
+        catalog: () => catalog(), installedSkills: () => installed } });
+    const facts = (id) => mount.querySelector(`[data-source-row="${id}"]`).querySelector('.skills-source-facts').textContent.replace(/\s+/g, ' ').trim();
+    try {
+        await view.show({});
+        // The catalogue read failed: no row is 0; each says once that its count is not read, or its read failure says it.
+        for (const id of ['builtin', 'ouroboros', 'ouroboros-community', 'my-folder']) assert.doesNotMatch(facts(id), /\d+ skills?|installed/, id);
+        for (const id of ['builtin', 'ouroboros', 'my-folder']) assert.equal(facts(id).match(/count not read/g)?.length, 1, id);
+        assert.match(facts('ouroboros-community'), /^github\.com\/razzant\/OuroborosHub at main · couldn’t be read: GitHub didn/);
+        assert.doesNotMatch(facts('ouroboros-community'), /count not read/);
+        // The installed list arrives: Built in counts its built-in rows (a queued install is not one yet).
+        installed = [{ name: 'telegram', source: 'native' }, { name: 'mine', source: 'external' },
+            { name: 'calendar', source: 'native', lifecycle_virtual: true }];
+        view.repaint();
+        assert.equal(facts('builtin'), '1 installed');
+        // The catalogue answers: each other row counts its own list, an empty one 0; Built in keeps the installed count.
+        const answered = { ...CATALOG, items: CATALOG.items.filter((item) => item.source_id !== 'my-folder') };
+        catalog = async () => answered;
+        await view.show({});
+        assert.match(facts('ouroboros'), /at main · 4 skills · read 12 min ago$/);
+        assert.match(facts('my-folder'), /0 skills · read 10 min ago$/);
+        assert.equal(facts('builtin'), '1 installed');
+    } finally {
+        view.destroy();
+    }
 });
 
 test('the trust cards say what each choice costs: review sends files to review models, trust hands out keys', () => {

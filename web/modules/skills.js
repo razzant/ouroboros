@@ -680,6 +680,7 @@ export function initSkills(ctx = {}) {
         }
         retirePendingSheet(skills);
         browse?.repaintStates();
+        if (visible && activeTab === 'sources') sourcesView.repaint();  // Built in counts the installed list
         schedulePoll();
     }
 
