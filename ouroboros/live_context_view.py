@@ -200,7 +200,8 @@ def record_response_context(host, key, usage, raw_usage, status):
     measured = 0
     if facts.basis == 'estimator':
         measured = host._selected_raw_estimate + max(0, host._text_estimate() - host._selected_text_estimate)
-    elif supported and any(value is not None for value in axes) and all(value is None or type(value) is int and value >= 0 for value in axes):
+    elif supported and total and all(value is None or type(value) is int and value >= 0 for value in axes):
+        # A validated native total is held with or without a modality split; only text evidence teaches density.
         measured = total  # the engine's own prompt count when its modality split leaves framing out (G14: 1.5k)
     if measured:
         if host._held_input:

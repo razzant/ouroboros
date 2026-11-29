@@ -274,3 +274,25 @@ def test_a_first_start_meets_what_a_route_at_density_one_meets(host_world, packa
         assert cold[1] + 10_000 <= 118_000 and bool(cold[3]) is (size + 10_000 > 118_000), cold  # the ordinary ladder
     else:
         assert 'measured whole' in cold[4], cold
+
+
+@pytest.mark.parametrize('prompt,held', [(129_500, 129_500), (131_073, 0)])
+def test_a_native_prompt_total_without_a_modality_split_is_held(host_world, packages, monkeypatch, prompt, held):
+    """GWREV3 Astra 3: the adapter accepts a native receipt that carries promptTokenCount without promptTokensDetails;
+    a plausible total (within the engine's documented input) is held input and asks for a fresh fit, while the
+    over-ceiling sibling counts for nothing and no density is learned without explicit text evidence."""
+    import asyncio
+    from ouroboros import capability_evidence as ce, live_context_view
+    host, provider = gemini_host(host_world)
+    session, request, _ = first_send(host, provider, 99_900)
+    host._physical_context = request.physical_context
+    host._history_at_receipt = host._history_estimate()
+    host._session_opened = True
+    learned = []
+    monkeypatch.setattr(ce, 'record_token_density', lambda *a, **kw: learned.append(kw))
+    events = asyncio.run(session.convert({'usageMetadata': {'promptTokenCount': prompt, 'responseTokenCount': 16},
+                                          'serverContent': {'turnComplete': True}}))
+    done = next(event.data for event in events if event.kind == 'response_done')
+    live_context_view.record_response_context(host, done['response_id'], done['usage'], done['raw_usage'], done['status'])
+    assert not any(value for key, value in done['usage'].items() if key.endswith('_input_tokens')), done['usage']
+    assert host._held_input == held and host.renewal_due() is bool(held) and not learned, (host._held_input, learned)
