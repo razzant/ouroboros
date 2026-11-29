@@ -75,22 +75,27 @@ def body_binding(source: Mapping[str, Any], field: str, value: Any) -> dict | No
     return {"kind": BODY_KIND, "source_ref": ref, "field": field, "content_sha256": _sha(value)}
 
 
-def repeated_bodies(waves: Sequence[Any], bodies: Sequence[dict], sent: set, known: set) -> list[dict]:
-    """The bodies a record shown now owes in its own name: a seat's answer or the author's rebuttal whose bytes an
-    earlier carrier holds (``same_content_as``) while that carrier's body is neither resident nor sent (``known``: a
-    cut took it). The new reviewer or author gets its own attributed copy, never the cut one's (Astra RA4D, G6)."""
+def repeated_bodies(waves: Sequence[Any], bodies: Sequence[dict], sent: set, known: set,
+                    fresh: set = frozenset()) -> list[dict]:
+    """The bodies a record shown now (``sent``), or a decision new in its part (``fresh``: record and source digest, a
+    late reviewer's letter), owes in its own name: a seat's answer or the author's rebuttal whose bytes an earlier
+    carrier holds (``same_content_as``) while that carrier's body is neither resident nor sent (``known``: a cut took
+    it). The new reviewer or author gets its own attributed copy, never the cut one's (Astra RA4D G6, RA5F F8)."""
     first = {}
     for body in bodies:
         first.setdefault((body["binding"].get("source_ref") or {}).get("sha256"), body)
     owed = []
     for at, wave in enumerate(waves):
-        if not isinstance(wave, Mapping) or wave.get("review_record_id") not in sent:
+        if not isinstance(wave, Mapping) or (wave.get("review_record_id") not in sent and not any(
+                record == wave.get("review_record_id") for record, _sha_ in fresh)):
             continue
         for path, carrier in [*((["reviewers", j, "response"], seat.get("response")) for j, seat in enumerate(
                 wave.get("reviewers") or []) if isinstance(seat, Mapping)), (["author_rebuttal"], wave.get("author_rebuttal"))]:
             if not isinstance(carrier, Mapping) or "same_content_as" not in carrier:
                 continue
             ref = (carrier.get("source") or {}).get("ref") or {}
+            if wave.get("review_record_id") not in sent and (wave.get("review_record_id"), ref.get("sha256")) not in fresh:
+                continue  # only the late letter itself, not the record's other carriers
             shared = first.get(ref.get("sha256"))
             bound = shared and _sha(shared["binding"]) not in known and body_binding({"source_ref": ref}, "text",
                                                                                          shared["value"])

@@ -1635,6 +1635,19 @@ def test_a_new_author_or_reviewer_repeating_a_cut_letter_gets_its_own_attributed
                 if b["binding"]["source_ref"]["path"] == first["ref"]["path"])
     paths = sent([view._body_message(held, TASK)])  # the earlier letter resident: its words are in view
     assert reply["ref"]["path"] not in paths and rebuttal["ref"]["path"] not in paths
+    # Astra RA5F F8: rec-4 shown while its seat was pending; the seat's late answer repeats the cut letter, and the
+    # next ordinary notice (naming nothing) brings that answer under rec-4's own binding, the cut one staying cut.
+    pending = deepcopy(state["history"])
+    pending["rounds"][-1]["reviewers"][0]["response"] = {"source": {**reply, "status": "pending"}}
+    pending["decision_rows"] = [row for row in pending["decision_rows"]
+                                if not (row["review_record_id"] == "rec-4" and row.get("seat_id") == "seat0")]
+    late, state["history"] = state["history"], view.canonical_decision_projection({**pending, "decision_rows": [
+        {k: v for k, v in row.items() if k != "decision_ref"} for row in pending["decision_rows"]]})
+    update()  # rec-4's part while its seat is pending
+    state["history"] = late
+    paths = [r[view.REVIEW_HISTORY_MESSAGE_KEY]["binding"]["source_ref"]["path"] for r in view.review_context_updates(
+        ctx, families={"commit": ""}, messages=messages) if view.REVIEW_HISTORY_MESSAGE_KEY in r]
+    assert reply["ref"]["path"] in paths and first["ref"]["path"] not in paths, paths
 
 
 def test_a_hand_over_reads_by_name_the_records_an_old_row_holds_that_no_attempt_binds(tmp_path):

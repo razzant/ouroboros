@@ -1099,7 +1099,7 @@ def review_context_updates(ctx: Any, *, families: Mapping[str, str] | None = Non
                                        or (owner, body["binding"]["source_ref"].get("sha256")) in fresh):
                 updates.append(_body_message(body, task))  # a fresh decision brings its own record's body only
                 known.add(ident)
-        updates += [_body_message(body, task) for body in repeated_bodies(waves, view["bodies"], sent, known)]
+        updates += [_body_message(body, task) for body in repeated_bodies(waves, view["bodies"], sent, known, fresh)]
     return updates
 
 
