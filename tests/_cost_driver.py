@@ -1251,6 +1251,13 @@ def run(spec: Dict[str, Any]) -> Dict[str, Any]:
                     result["errors"].append("the boot coordinator did not finish")
                 _mark(result, "coordinator")
                 result["B1c"] = _summary(meter, "B1c")
+            # The delegated runs' boot custody is the generation's first custody pass (their reconcile, then the
+            # disclosure backfill: server_maintenance._run_periodic_custody_sweep), which tick 1 starts. The supervisor
+            # is held before that tick, so the boot is completed here, under a tag of its own, before any law is read.
+            from ouroboros import server_maintenance
+
+            tagged("boot_pass", lambda: (server_maintenance._reconcile_delegated_runs(server_maintenance._live_task_ids),
+                                         server_maintenance._backfill_terminal_disclosures()))
             # The one-time archive import runs in the maintenance child on a real install; the
             # boundaries below measure the steady state after it (a room page, an owner message).
             token = BOUNDARY.set("import")
