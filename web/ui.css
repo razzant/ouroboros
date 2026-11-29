@@ -1796,6 +1796,23 @@ textarea[placeholder]:where(:placeholder-shown) { overflow-x: hidden; }
 .ui-switch input[aria-busy="true"] { cursor: progress; }
 .ui-switch input[aria-busy="true"] + .ui-switch-track { opacity: var(--control-disabled-opacity); }
 .ui-switch input[aria-busy="true"]:checked + .ui-switch-track { background: var(--green); }
+/* Forced colours: the track and thumb are drawn, so they take the system's colours as a drawn box does: off, a Canvas
+   track with a CanvasText edge and thumb; on, a Highlight track with a HighlightText thumb (a write in flight keeps its
+   value's colour); one that cannot be used now, a GrayText edge and thumb. Either position shows on any palette, and
+   the focus ring is the system's too. */
+@media (forced-colors: active) {
+    .ui-switch .ui-switch-track { forced-color-adjust: none; background: Canvas; box-shadow: inset 0 0 0 1px CanvasText; }
+    .ui-switch input:disabled + .ui-switch-track { background: Canvas; }
+    .ui-switch .ui-switch-thumb { background: CanvasText; box-shadow: none; }
+    .ui-switch input:checked + .ui-switch-track { background: Highlight; box-shadow: none; }
+    .ui-switch input:checked + .ui-switch-track .ui-switch-thumb { background: HighlightText; }
+    .ui-switch.is-locked input + .ui-switch-track,
+    .ui-switch input:disabled:not([aria-busy="true"]) + .ui-switch-track { background: Canvas; box-shadow: inset 0 0 0 1px GrayText; }
+    .ui-switch.is-locked input + .ui-switch-track .ui-switch-thumb,
+    .ui-switch input:disabled:not([aria-busy="true"]) + .ui-switch-track .ui-switch-thumb { background: GrayText; }
+    .ui-switch input[aria-busy="true"]:checked + .ui-switch-track { background: Highlight; }
+    .ui-switch input:focus-visible + .ui-switch-track { outline-color: CanvasText; }
+}
 /* A switch that says its own words beside it (a list's own filter: Official only, Hidden files): one label holds both,
    so a press on the words turns it too; the words stay quiet, in the secondary ink at the body size. Under a finger the
    label is the touch minimum tall, so the switch's reach is its own and never covers a neighbour (the filter above a
