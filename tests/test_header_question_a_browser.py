@@ -1095,8 +1095,8 @@ def test_a_sections_first_card_stands_on_its_lists_first_row_and_an_answer_takes
     """Owner 27.11.2026, where the rail is narrowest (240 px): a first-level page of Settings and of Extensions and every
     Dashboard page start with their first card, level with the list's first row, in the Mac window and in a plain browser,
     with no caption line over it; a row's answer takes a second line instead of an ellipsis and stops there, a long
-    unbroken name wraps, and the row's mark stands over its ↗ in one column; the Dashboard opens on Activity, whose
-    words about what it holds read whole."""
+    unbroken name wraps, and the row's mark stands over its ↗ in one column, a mark alone on the same axis; the
+    Dashboard opens on Activity, whose words about what it holds read whole."""
     page = _open(engine_ui, 1230, 838)
     frames = '() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))'
     try:
@@ -1113,6 +1113,7 @@ def test_a_sections_first_card_stands_on_its_lists_first_row_and_an_answer_takes
         words = {name: page.evaluate(ROW_WORDS, [door, text, True])
                  for name, text in (('short', '3 skills'), ('two', TWO_LINES), ('many', MANY_LINES), ('unbroken', UNBROKEN))}
         bare = page.evaluate(ROW_WORDS, [door, '3 skills', False])
+        alone = page.evaluate(ROW_WORDS, ['#page-settings [data-settings-open="accounts"]', '3 keys', True])  # a mark, no ↗
         _goto(page, 'dashboard')
         first = page.evaluate("""() => [...document.querySelectorAll('#page-dashboard .dashboard-tabs [data-dashboard-tab]')].map((row) => {
             const answer = row.querySelector('.section-row-answer');
@@ -1129,8 +1130,8 @@ def test_a_sections_first_card_stands_on_its_lists_first_row_and_an_answer_takes
         page.evaluate(frames)
         starts['extensions/tools'] = page.evaluate(SECTION_START, 'skills')
         extensions = page.evaluate(ROW_WORDS, ['#page-skills [data-extensions-open="installed"]', TWO_LINES, False])
-        print(json.dumps({'starts': starts, 'words': words, 'bare': bare, 'dashboard': [first, dashboard], 'extensions': extensions,
-                          'band': band, 'engine': engine_ui['engine']}))
+        print(json.dumps({'starts': starts, 'words': words, 'bare': bare, 'alone': alone, 'dashboard': [first, dashboard],
+                          'extensions': extensions, 'band': band, 'engine': engine_ui['engine']}))
         for where, start in starts.items():
             assert abs(start['start'] - start['row']) < 0.5, (where, start)
             assert start['card'] is None or abs(start['card'] - start['row']) < 0.5, (where, start)
@@ -1146,6 +1147,8 @@ def test_a_sections_first_card_stands_on_its_lists_first_row_and_an_answer_takes
         mark, arrow = words['short']['end']
         assert abs(mark['cx'] - arrow['cx']) < 1 and mark['bottom'] <= arrow['top'] + 0.5, words['short']
         assert len(bare['end']) == 1, bare  # no mark: the ↗ alone
+        # A mark alone (a row that stays in Settings) stands on that same axis, so the list's marks stand in one column.
+        assert len(alone['end']) == 1 and abs(alone['end'][0]['cx'] - arrow['cx']) < 1, (alone, words['short'])
         # The Dashboard opens on Activity, first, then Logs; both say whole what they hold.
         assert [(row['tab'], row['chosen']) for row in first[:2]] == [('activity', True), ('logs', False)], first
         assert [row['words'] for row in first[:2]] == ['Running, queued and scheduled work', 'Recorded events and errors'], first

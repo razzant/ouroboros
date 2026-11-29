@@ -1411,8 +1411,10 @@ html[data-layout="stack"] .section-rail { padding-inline: 12px; }
         line-clamp: 2;
         overflow: hidden;
     }
+    /* An end that shows something is as wide as its glyph (the 14 px chevron or ↗), so a mark alone stands on the same
+       axis as the list's ↗. */
     .section-shell:is([data-section-view="page"], [data-section-view="auto"]) .section-row[data-section-out] .section-row-end,
-    .section-shell:is([data-section-view="page"], [data-section-view="auto"]) .section-row-end:has(> .status-mark:not([hidden])) { margin-inline-start: var(--space-1); }
+    .section-shell:is([data-section-view="page"], [data-section-view="auto"]) .section-row-end:has(> .status-mark:not([hidden])) { min-inline-size: 14px; margin-inline-start: var(--space-1); }
     .section-shell:is([data-section-view="page"], [data-section-view="auto"]) .section-row:not([data-section-out]) .section-row-end > svg { display: none; }
 }
 
