@@ -125,7 +125,30 @@ def test_in_the_macos_window_every_control_stands_on_the_lights_centre():
     assert low["status"] == "warn" and _off(low) == [("files", "Refresh", 7.5), ("files", "Create file", 7.5)], low
 
 
-def test_a_browser_compares_each_bands_controls_with_its_leading_control():
+def test_a_row_without_room_for_its_controls_stands_them_on_its_middle_from_the_windows_top():
+    # A large Interface size: twice the lights' centre (20) is under a control; the row keeps a control's height (30).
+    large = {"mid": 10.0, "row": 30.0}
+    floored = _view(_band([_control("Refresh", 0), _control("Create file", 0)]),
+                    _band([_control("Find", 0, 32), _control("New project", 0, 32)], "sidebar head"), window=large)
+    search = _view(_band([_control("Search settings", 0, 32)]), page="settings", window=large)  # its label's capsule
+    found = checks.judge_band([floored, search])
+    assert found["status"] == "clean", found
+    assert sorted(row["line"] for row in found["observations"]) == [15.0, 16.0, 16.0]
+    assert all("lies higher" in row["source"] and row["window"] == 10.0 for row in found["observations"]), found
+    # A narrow window at 125 %: the stack layout's row holds its 44px controls; a room's 30px capsules share its middle.
+    narrow = {"mid": 16.0, "row": 44.0}
+    room = _view(_band([_control("Waiting", 7), _control("Panic", 7)], "room bar"), page="chat", window=narrow)
+    circles = _view(_band([_control("Open navigation", 0, 44), _control("New circle", 7)]), page="circles", window=narrow)
+    assert checks.judge_band([room, circles])["status"] == "clean"
+    # The floor never hides a control off it.
+    shifted = _view(_band([_control("Refresh", 0), _control("Create file", 4)]), window=large)
+    assert _off(checks.judge_band([shifted])) == [("files", "Create file", 4.0)]
+
+
+def test_an_older_shell_and_a_browser_compare_each_bands_controls_with_its_leading_control():
+    older = {"mid": None, "row": 66.0}  # an older shell reports no centre: its stack row is centred at 28, not 33
+    found = checks.judge_band([_view(_band([_control("Open navigation", 6, 44), _control("New circle", 13)]), window=older)])
+    assert found["status"] == "clean" and found["observations"][0]["source"] == "the leading control: the window reports no centre"
     browser = checks.judge_band([_view(_band([_control("Refresh", 18), _control("Create file", 22)]))])
     assert browser["status"] == "warn" and _off(browser) == [("files", "Create file", 4.0)], browser
     assert browser["observations"][0]["source"] == "the leading control: no window line"
@@ -138,6 +161,18 @@ def test_a_sidebar_head_the_product_keeps_off_the_windows_row_is_compared_within
         assert found["status"] == "clean" and found["observations"][0]["source"] == checks.OFF_ROW[own], found
         apart = [_control("Find", 59, 32), _control("New project", 70, 32)]
         assert _off(checks.judge_band([_view(_band(apart, "sidebar head", own), window=MAC)])) == [("files", "New project", 11.0)]
+
+
+def test_in_telegrams_fullscreen_a_rooms_bar_stands_on_telegrams_row():
+    row = {"top": 24.0, "height": 44.0}  # the status bar's inset, then Telegram's row of Back and its menu
+    on = _view(_band([_control("Waiting", 31), _control("Panic", 31)], "room bar"), page="chat", telegram=row)
+    found = checks.judge_band([on])
+    assert found["status"] == "clean" and found["observations"][0]["line"] == 46.0, found
+    moved = _view(_band([_control("Waiting", 71), _control("Panic", 71)], "room bar"), page="chat", telegram=row)
+    assert _off(checks.judge_band([moved])) == [("chat", "Waiting", 40.0), ("chat", "Panic", 40.0)]
+    # A page's header there is not Telegram's row: its controls are compared with its leading control.
+    page = checks.judge_band([_view(_band([_control("Open navigation", 24, 44), _control("New circle", 24, 44)]), telegram=row)])
+    assert page["observations"][0]["source"] == "the leading control: no window line"
 
 
 def test_a_centre_more_than_one_device_pixel_off_warns_and_names_the_control():

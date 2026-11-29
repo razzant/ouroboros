@@ -7,14 +7,16 @@ Playwright, no browser, no page given) the browser check says ``not_run`` and wh
 
 1. ``top_band_line``: the visible controls of a page's top band stand on one line. A band's controls are every control
    its header holds (in the macOS window the sidebar's first row too), by structure, so a control that left the line is
-   measured, never dropped. In the macOS window that is the line the window reports (the shell's
-   ``--window-chrome-mid``, else the middle of the band it reports as ``--window-chrome-row``); where the window reports
-   none (a browser, Telegram, a phone) each band's controls are compared with its leading control. A centre more than
-   one device pixel off is reported with the control, its box and the delta. A band with one control and no line to
-   stand on compares nothing; a page that does not open makes the walk incomplete (``not_run`` unless something already
-   stands off); a page no sidebar row opens (Extensions, behind a Settings door) is named as not walked, and an open
-   Project panel or a page's inner levels are not opened. The window-chrome browser tests keep their own guarantee for
-   Main and Find a project; this walks every page the sidebar offers, at each viewport given.
+   measured, never dropped. In the macOS window the line is the one the window reports (the shell's
+   ``--window-chrome-mid``), lower only where the row has no room for its controls (a large Interface size, a narrow
+   window: the row starts at the window's top and holds its tallest control); a shell that reports no centre, a
+   browser and a phone compare each band's controls with its leading control, and in Telegram's fullscreen a room's bar
+   stands on Telegram's row. A centre more than one device pixel off is reported with the control, its box and the
+   delta; the reported centre stays beside each band's line. A band with one control and no line to stand on compares
+   nothing; a page that does not open makes the walk incomplete (``not_run`` unless something already stands off);
+   a page no sidebar row opens (Extensions, behind a Settings door) is named as not walked, and an open Project panel
+   or a page's inner levels are not opened. The window-chrome browser tests keep their own guarantee for Main and Find
+   a project; this walks every page the sidebar offers, at each viewport given.
 2. ``scale``: box shadows, corner radii, font weights and spacing in the first-party sheets come from the scale: a
    token (or a calc of tokens), zero, a percentage or a keyword, and the weights 400, 500 and 600. Today's literals
    outside it are the recorded debt (``ui_scale_debt.json``: per sheet, property and value, how many declarations
@@ -139,12 +141,12 @@ def check_scale(web: pathlib.Path = WEB, debt_path: pathlib.Path = DEBT_PATH) ->
 
 # ---- 1. the top band's line --------------------------------------------------------------------------------------------
 
-# One page as drawn, read-only: what its line comes from (the macOS window's reported centre and the row it keeps),
-# then each band (a page header; in the macOS window the sidebar's first row, Find a project and +) with every visible
-# control it holds. Controls belong to a band by structure, never by where they stand, so one that left the line is
-# still measured. An input inside its label is the label's box, the capsule the person sees. The sidebar's row says
-# when the product keeps it off the window's row: the head scrolls with its list (a short window), or Find a project
-# starts under the lights (they keep their row, the field wraps under it).
+# One page as drawn, read-only: what its line comes from (the macOS window's reported centre and the row it keeps,
+# Telegram's row in its fullscreen), then each band (a page header; in the macOS window the sidebar's first row, Find a
+# project and +) with every visible control it holds. Controls belong to a band by structure, never by where they
+# stand, so one that left the line is still measured. An input inside its label is the label's box, the capsule the
+# person sees. The sidebar's row says when the product keeps it off the window's row: the head scrolls with its list
+# (a short window), or Find a project starts under the lights (they keep their row, the field wraps under it).
 BAND_JS = r"""() => {
   const root = document.documentElement, integrated = root.dataset.windowChrome === 'integrated';
   const round = (v) => Math.round(v * 100) / 100;
@@ -175,8 +177,10 @@ BAND_JS = r"""() => {
       : find && root.dataset.layout !== 'stack' && root.getAttribute('dir') !== 'rtl'
         && find.getBoundingClientRect().left < length('var(--window-chrome-start, 0px)') ? 'wrapped' : '']);
   }
+  const telegram = root.dataset.telegramFullscreen === 'active' && root.dataset.layout === 'stack';
   return { devicePx: round(1 / (window.devicePixelRatio || 1)),
     window: integrated ? { mid: Number.isFinite(mid) ? mid : null, row: length('var(--window-chrome-row, 0px)') } : null,
+    telegram: telegram ? { top: length('var(--tg-row-top, 0px)'), height: length('var(--tg-row-h, 0px)') } : null,
     bands: bands.map(([node, band, own]) => ({ band, own, controls: [...node.querySelectorAll(CONTROLS)].filter(shown)
       .filter((n) => !n.parentElement.closest(CONTROLS)).map((n) => {
         const label = n.matches('input, select') ? n.closest('label') : null;
@@ -222,18 +226,25 @@ OFF_ROW = {"crowd": "the leading control: the column's head scrolls with its lis
 
 def band_line(view: dict, band: dict) -> tuple[float | None, str]:
     """Where a band's controls stand (CSS px from the page's top) and where that line comes from; None when a band
-    without a line to stand on holds one control, which nothing can be compared with. In the macOS window the line is
-    the window's (the lights' centre it reports, else the middle of its band); elsewhere the band's controls stand on
-    its leading control's line."""
-    controls, window = band["controls"], view.get("window")
-    if window and not band.get("own"):
-        if window.get("mid") is not None:
-            return window["mid"], "the window: --window-chrome-mid"
-        return window["row"] / 2, "the window's band: it reports no centre"
+    without a line to stand on holds one control, which nothing can be compared with. The macOS window's line is the
+    lights' centre, lowered only where the row has no room for its controls: a row starts at the window's top and is
+    never shorter than its tallest control nor than the row the window keeps (``--window-chrome-row``). Telegram's
+    fullscreen row holds a room's bar the same way. Elsewhere, and where the window reports no centre (an older shell),
+    the band's controls stand on its leading control's line."""
+    controls, window, telegram = band["controls"], view.get("window"), view.get("telegram")
+    tallest = max(control["box"][3] for control in controls)
+    if window and window.get("mid") is not None and not band.get("own"):
+        line = max(window["mid"], window["row"] / 2, tallest / 2)
+        return line, ("the window: --window-chrome-mid" if line == window["mid"]
+                      else f"the window's row, as tall as its controls need: the lights' centre {window['mid']} lies higher")
+    if telegram and band["band"] == "room bar":
+        return telegram["top"] + max(telegram["height"], tallest) / 2, "Telegram's row under the status bar"
     if len(controls) < 2:
         return None, ""
     first = controls[0]["box"]
-    return first[1] + first[3] / 2, OFF_ROW.get(band.get("own") or "") or "the leading control: no window line"
+    source = OFF_ROW.get(band.get("own") or "") or (
+        "the leading control: the window reports no centre" if window else "the leading control: no window line")
+    return first[1] + first[3] / 2, source
 
 
 def judge_band(measured: list[dict] | None, unavailable: str = "") -> dict:
