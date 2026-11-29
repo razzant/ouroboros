@@ -550,6 +550,14 @@ def test_a_refused_successor_on_a_calibrated_route_gets_no_cold_advice(host_worl
     assert "no comparable measurement" not in details and "estimated tokens" not in details, details
 
 
+@pytest.mark.parametrize("action,reason", [("end_first", "finished"), ("stop_first", "owner_stop")])
+def test_the_owner_ends_or_stops_while_a_successor_is_still_preparing(host_world, gemini, monkeypatch, action, reason):
+    """Ordered owner rows (GWREV6 Sol 3.3): the owner's End, or the task's Stop, arrives while the successor's image write
+    is still pending. The owner's ending is the call's, and both leases close."""
+    actual, _, _ = _two_sockets(host_world, gemini, monkeypatch, action)
+    assert actual == reason
+
+
 
 def test_the_refusal_of_a_first_fit_before_publication_names_that_fits_size(host_world, gemini, monkeypatch):
     """GWREV5 Astra 3.3: a real first fit's acknowledged image write ends input_refused before its view is published;
