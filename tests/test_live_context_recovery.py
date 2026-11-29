@@ -213,6 +213,11 @@ def test_speculative_capacity_failure_is_not_ready_and_retries_only_changed_view
         assert not call.renewing and call.session is not None
         call.request_renewal()
         assert len(attempts) == 1 and call.preparing is None
+        host._context_changed()  # a row that only grew the history: nothing a successor could shed
+        call.request_renewal()
+        await asyncio.sleep(0)
+        assert len(attempts) == 1
+        host.messages.append({'role': 'assistant', 'content': 'A completed answer makes an older exchange cuttable.'})
         host._context_changed()
         call.request_renewal()
         await asyncio.sleep(0)
