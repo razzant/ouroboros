@@ -1,8 +1,10 @@
-"""A Gemini route's first (cold) start and what its receipts teach. Before any answered call the host does not know
-this engine's tokens per estimated token, so a first start is admitted like on any other engine: by the ordinary
-estimate at density 1.0 against the declared window (owner 29.11.2026: no pre-emptive cold pricing). The first
-receipts are held (up to the engine's documented input), teach the density and ask for a fresh fit; the adapter's
-numbers are pinned."""
+"""A Gemini route's first (cold) start and what its receipts do. Before a comparable usable receipt the host does not
+know this engine's tokens per estimated token, so a first start is admitted like on any other engine: by the ordinary
+estimate at density 1.0 against the declared window (owner 29.11.2026: no pre-emptive cold pricing). Three separate
+effects of a receipt are tested: it becomes held input when it is one plausible prompt (up to the engine's documented
+input, with or without a modality split); it calibrates the route's density only from an explicit text split paired
+with the start's estimate; and it asks for a fresh fit only when held input plus growth and reserve crosses the
+window. The adapter's numbers are pinned."""
 import math
 
 import pytest

@@ -83,8 +83,8 @@ on the route is answered. A start whose real size passes the eviction trigger ma
 lose turns of its first exchange: a usable first receipt asks for a fresh fit and
 the handoff waits for a quiet boundary, by when early turns may already be gone. If
 the room cannot shed to the window at the learned density, that fit is refused, the
-call stays on its first connection, and later calls on the route are refused before
-connecting, with the measured need.
+call stays on its first connection, and a later call whose view still does not fit at
+a usable, comparable density is refused before connecting, with the measured need.
 Every completed response reports modality usage, cached input and thinking units
 where Gemini supplies them, with raw evidence and status. Sparse modality lists
 prove omitted zeroes when their counts cover the reported total, or for an input
