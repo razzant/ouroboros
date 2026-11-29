@@ -1771,21 +1771,25 @@ def test_the_authors_selected_account_names_its_source_by_the_seats_own_reader(s
 ROOMY, SMALL = 1_000_000, 60_000  # input limits 566,341 and 27,272 tokens by the ladder's own formula
 
 
-@pytest.mark.parametrize("windows,short,cut,named,final", [
-    ((ROOMY, ROOMY), 20_000, 0, [], 200_000),
-    ((ROOMY, SMALL), 20_000, 0, [("shorten", "shortened_packet")], 20_000),
-    ((SMALL,), 20_000, 0, [("shorten", "shortened_unfit")], 20_000),
-    ((ROOMY, ROOMY, SMALL), 30_000, 10_000, [("shorten", "shortened_packet"), ("compact", "")], 20_000),
-    ((ROOMY, ROOMY, SMALL), 180_000, 0, [("shorten", "shortened_packet"), ("compact", ""), ("reset", "")], 200_000),
-], ids=["roomy", "mixed", "small", "carried through", "fits nobody"])
+@pytest.mark.parametrize("windows,short,cut,named,final,exceeded", [
+    ((ROOMY, ROOMY), 20_000, 0, [], 200_000, []),
+    ((ROOMY, SMALL), 20_000, 0, [("shorten", "shortened_packet")], 20_000, []),
+    ((SMALL,), 20_000, 0, [("shorten", "shortened_unfit")], 20_000, []),
+    ((ROOMY, ROOMY, SMALL), 30_000, 10_000, [("shorten", "shortened_packet"), ("reset", "")], 200_000, ["s2"]),
+    ((ROOMY, ROOMY, SMALL), 180_000, 0, [("shorten", "shortened_packet"), ("reset", "")], 200_000, ["s2"]),
+    ((ROOMY, ROOMY, 5_000), 20_000, 0, [("shorten", "shortened_packet"), ("reset", "")], 200_000, ["s2"]),
+    ((ROOMY, ROOMY, 200_000, 32_000), 80_000, 0, [("shorten", "shortened_packet")], 80_000, ["s3"]),
+], ids=["roomy", "mixed", "small", "subject rungs at the quorum", "fits nobody", "zero limit", "middle tier"])
 def test_the_packet_ladder_shortens_other_checkouts_first_and_sizes_for_its_smallest_seat(monkeypatch, windows, short,
-                                                                                          cut, named, final):
-    """Carbon RA3-F2, Astra RA3 and RA4D, Fable RA4D ND1, both directions: one prompt serves every packet seat, so
-    other checkouts' rounds go short first (said so) when the prompt exceeds the SMALLEST seat's input limit, before
-    the owner's words or the task evidence are compacted; that limit is carried through every later rung, so a
-    compaction that brings the packet within the small seat runs although the quorum held it before. When nothing
-    the ladder does fits the small seat, no cut is kept for nobody's gain: it starts again whole, sized to the
-    quorum. Seats that all hold the whole reading keep it and lose nothing."""
+                                                                                          cut, named, final, exceeded):
+    """Carbon RA3-F2, Astra RA3-RA5F, Fable RA4D ND1 and RA5F NF1-NF3, the lead's RA5F decision, both directions: one
+    prompt serves every packet seat, so other checkouts' rounds go short first (said so) when that lets a seat hold
+    the packet the whole reading did not fit (a middle tier too), or when the quorum needs it, before the owner's
+    words or task evidence are compacted; otherwise the shortening is undone. Every subject rung and the admission
+    keep the quorum's rule: a small seat (a zero limit included) never compacts the panel's evidence or blocks a
+    viable quorum, and every seat the packet finally sent exceeds is named. Seats that hold the whole keep it."""
+    from types import SimpleNamespace
+
     from ouroboros.review_records import ReviewSlot
     from ouroboros.tools import review as review_tool
     from ouroboros.tools.review_admission import fit_triad_prompt
@@ -1812,7 +1816,10 @@ def test_the_packet_ladder_shortens_other_checkouts_first_and_sizes_for_its_smal
         assemble.shorten_history = shorten
     assemble.shorten_history, assemble.compact_optional_evidence, assemble.reset = shorten, compact, reset
     slots = [ReviewSlot(slot_id=f"s{i}", model=m) for i, m in enumerate(models)]
-    prompt, _stable, error = fit_triad_prompt(models, assemble, "files", "diff", "changed", ".", slots=slots,
+    ctx = SimpleNamespace(_review_degraded_reasons=[])
+    prompt, _stable, error = fit_triad_prompt(models, assemble, "files", "diff", "changed", ".", ctx=ctx, slots=slots,
                                               compact_diff=lambda: "")
     assert [c for c in calls if c[0] in ("shorten", "compact", "reset")] == named and not error
     assert len(prompt) == 4 * final
+    notes = " ".join(ctx._review_degraded_reasons)
+    assert [f"s{i}" for i in range(len(windows)) if f"s{i} (" in notes] == exceeded, notes
