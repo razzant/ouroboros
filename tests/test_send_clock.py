@@ -404,7 +404,7 @@ def test_a_routing_act_recorded_during_the_turn_rides_the_next_real_request(main
     """Through the real Main round and Claudexor lane: the receipts note is part of the one
     candidate measured, priced, sealed and sent, before that send's clock line."""
     from ouroboros import loop
-    from ouroboros.loop_model_call import ROUTING_RECEIPTS_HEADER
+    from ouroboros.routing_wait import ROUTING_RECEIPTS_HEADER
     from ouroboros.project_dialogue import append_chat_annotation
     from tests.test_llm_claudexor import ledger
 
@@ -437,7 +437,7 @@ def test_a_wakes_own_unconfirmed_promote_reports_its_admission_on_the_next_real_
     writes no annotation at all. The turn kept the exact ids, so the canonical admission,
     once recorded, rides the next real request; another attempt's admission confirms nothing."""
     from ouroboros import loop
-    from ouroboros.loop_model_call import ROUTING_RECEIPTS_HEADER
+    from ouroboros.routing_wait import ROUTING_RECEIPTS_HEADER
     from ouroboros.task_results import write_task_result
     from tests.test_subscription_main_wait import _without_context_facts
 
