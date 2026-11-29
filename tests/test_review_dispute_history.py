@@ -1,4 +1,5 @@
 """Both parts of the existing review brief preserve supplied dispute facts."""
+import hashlib
 import json
 from copy import deepcopy
 from pathlib import Path
@@ -1091,6 +1092,51 @@ def test_a_rejoin_names_only_what_its_dispatched_seats_were_given_and_keeps_its_
         "previous_records": [late], "gaps": []}}})  # a link written after the paid wave was dispatched
     again = rejoin("pinned", unretained)
     assert [r.get("review_record_id") for r in again["rounds"]] == [earlier] and again["status"] == "source_unavailable"
+
+
+@pytest.mark.parametrize("delegated", [False, True], ids=["native", "delegated"])
+def test_a_rejoin_counts_the_ledgers_dispatch_fact_and_the_whole_brief_a_paged_landing_names(tmp_path, delegated):
+    """Astra RA3, both directions. A seat whose row is error-shaped but whose physical operation never started
+    (``operation_state=not_dispatched``) is no paid seat, as the ledger's own verdict says; the seat that ran is. A
+    paged landing is a pointer: the paid seat was given the complete brief it names, so the rejoin is complete only
+    while those exact bytes open (named beside the landing), and a removed page is a gap naming its seat, never
+    "complete" on the landing's digest alone. Either transport's landing resolves to the same stored brief."""
+    from types import SimpleNamespace
+
+    from ouroboros import review_ledger as ledger
+    from ouroboros.artifacts import store_actor_source_bytes, task_artifact_dir_path
+    from ouroboros.review_history import prepare_history
+    from ouroboros.tools.review_brief_coupling import COMPLETE_BRIEF_SOURCE, paged_review_text
+    from tests.test_review_ledger import _facts, _plan, _raw
+
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    whole = "THE WHOLE BRIEF, ITS EARLIER ROUNDS IN IT — " * 400
+    page = store_actor_source_bytes(tmp_path, "paged", category="context_checkpoints", source_id=COMPLETE_BRIEF_SOURCE,
+                                    data=whole.encode("utf-8"), extension="txt")
+    view = {**page, "session_relative_path": f".review-drive/paged/{page['sha256']}.txt"}
+    landing = paged_review_text(whole, view, label="review brief", delegated=delegated) + "ANSWER FORMAT"
+    facts = _facts([_raw("ran", "m"), _raw("deadline", "n", status="error", operation_state="not_dispatched")],
+                   task_id="paged", rows=[_plan("ran", "m", brief_sha="sha-paged"), _plan("deadline", "n")])
+    facts["structured"]["brief_texts"] = {**facts["structured"]["brief_texts"], "sha-paged": landing}
+    rid = ledger.write_record(tmp_path, ledger.build_wave_record(facts, surface="change", drive_root=tmp_path))["record_id"]
+    ledger.revise_record(tmp_path, rid, lambda r: {**r, "subject": {**r["subject"], "root": str(repo)}, "brief": {
+        **r["brief"], "dispute_input": {"previous_records": [], "presented_records": [], "gaps": []}}})
+    assert ledger.row_verdict(ledger.load_record(tmp_path, rid)["rows"][1]) == ledger.VERDICT_NOT_DISPATCHED
+
+    def rejoin():
+        return prepare_history(SimpleNamespace(task_id="paged", drive_root=tmp_path, repo_dir=repo,
+                                               _current_review_record_id=rid, _review_reconcile_only=True), None, "")
+
+    paid = rejoin()
+    assert [b["seat_id"] for b in paid["paid_briefs"]] == ["ran"] and paid["status"] == "complete" and not paid["gaps"]
+    [brief] = paid["paid_briefs"]
+    assert brief["complete_brief"]["sha256"] == page["sha256"] != hashlib.sha256(landing.encode("utf-8")).hexdigest()
+    assert brief["complete_brief"]["path"] == page["path"] and brief["complete_brief"]["size"] == len(whole.encode())
+    (task_artifact_dir_path(tmp_path, "paged") / page["path"]).unlink()  # the landing stays byte-exact
+    gone = rejoin()
+    assert gone["status"] == "source_unavailable" and not gone.get("paid_briefs")
+    assert [g["source"].get("seat_id") for g in gone["gaps"] if g["source"].get("seat_id")] == ["ran"]
 
 
 @pytest.mark.parametrize("retrieves", [False, True], ids=["packet", "retrieving"])

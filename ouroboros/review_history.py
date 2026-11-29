@@ -377,18 +377,26 @@ def _paid_view(drive: Any, rid: str, inputs: dict, supplied: Any, *, root: Any, 
     except (OSError, ValueError) as exc:
         record = {}
         gaps.append(_gap(f"the paid wave's record could not be read ({type(exc).__name__})", record_id=rid))
-    from ouroboros.review_ledger import read_source
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.evidence_packs import handle_info
+    from ouroboros.review_ledger import VERDICT_NOT_DISPATCHED, read_source, row_verdict
+    from ouroboros.tools.review_brief_coupling import paged_brief_page
 
-    briefs = []
+    briefs, owner = [], str(record.get("task_id") or task)
     for row in record.get("rows") or []:
-        if row.get("status") in {"not_dispatched", "skipped"}:
-            continue  # a seat never sent was given no brief and is no paid seat, whatever was prepared for it
+        if row.get("status") == "skipped" or row_verdict(row) == VERDICT_NOT_DISPATCHED:
+            continue  # the ledger's physical fact (an error-shaped row too): a seat never sent is no paid seat
         prompt = next((s for s in row.get("source_refs") or [] if isinstance(s, dict) and s.get("role") == "prompt"), None)
-        try:  # a retained brief is the paid wave's only once its exact bytes open
+        try:  # a retained brief is the paid wave's only once its exact bytes open, and a paged one's whole brief too
             if prompt is None or prompt.get("status") != "retained":
                 raise ValueError("the brief this paid seat was given is not retained")
-            read_source(drive, str(record.get("task_id") or task), prompt)
-            briefs.append({"seat_id": row.get("seat_id"), "parts": row.get("parts"), "source": copy.deepcopy(prompt)})
+            page = paged_brief_page(read_source(drive, owner, prompt).decode("utf-8", "replace"))
+            if page is not None:  # the landing is a pointer: the seat was given the complete brief it names
+                if (info := handle_info(drive, owner, page["path"])) is None:
+                    raise FileNotFoundError(f"the complete brief its landing names ({page['path']}) is gone")
+                read_actor_source_bytes(drive, owner, page := {**page, "size": info["size"]})
+            briefs.append({"seat_id": row.get("seat_id"), "parts": row.get("parts"), "source": copy.deepcopy(prompt),
+                           **({"complete_brief": page} if page else {})})
         except (OSError, KeyError, TypeError, ValueError) as exc:
             gaps.append(_gap(f"the brief this paid seat was given cannot be read ({exc})", record_id=rid,
                              seat_id=row.get("seat_id")))

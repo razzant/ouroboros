@@ -411,6 +411,29 @@ def paged_review_text(text: str, source: dict, *, label: str, delegated: bool) -
             "evidence; follow its instructions and output contract before judging.\n")
 
 
+COMPLETE_BRIEF_SOURCE = "review-complete-brief"  # the stored name of a seat's whole brief when its landing pages it
+
+
+def paged_brief_page(landing: str) -> Optional[Dict[str, Any]]:
+    """The complete brief a paged landing (``paged_review_text`` over the whole brief) promises, as the
+    content-addressed artifact handle both transports stored it under (a delegated seat read a project copy of the
+    same bytes); ``None`` for a brief that was delivered whole."""
+    import re
+
+    from ouroboros.artifacts import actor_source_reference
+
+    found = re.match(r"The complete review brief is not inlined because of the initial delivery size\. Nothing was "
+                     r"truncated: (\d+) characters, sha256 `([0-9a-f]{64})`\.\n(?:Read project-relative file `[^`]*`"
+                     r"|Read with read_file\(root=\"artifact_store\", path=\"([^\"]+)\"\))", landing)
+    if found is None:
+        return None
+    path = found.group(3) or actor_source_reference(category="context_checkpoints", source_id=COMPLETE_BRIEF_SOURCE,
+                                                    data=b"", extension="txt", measured={"sha256": found.group(2),
+                                                                                         "size": 0})["path"]
+    return {"kind": "task_source", "root": "artifact_store", "path": path, "sha256": found.group(2),
+            "chars": int(found.group(1))}
+
+
 # The managed subject keeps its authority wording on both deliveries: a reviewer
 # that re-derived `git diff --cached` itself would review the whole two-parent
 # candidate instead of the resolver's work.
@@ -744,7 +767,7 @@ def build_retrieving_brief(
     if measured >= ceiling:
         # History, manifests and task evidence can exceed the layout even after
         # the diff was paged. Keep the complete assembled brief as another source.
-        source = _store_review_source(repo_dir, brief, task_text.encode("utf-8"), "review-complete-brief")
+        source = _store_review_source(repo_dir, brief, task_text.encode("utf-8"), COMPLETE_BRIEF_SOURCE)
         if source.get("path"):
             required_rows = [{**row, "coverage_basis": "candidate_blob"}
                              if row.get("coverage_basis") == "delivered_inline" else row
