@@ -374,10 +374,12 @@ def measure_session_wire(host, plan, messages, schemas, factory, options, *, _ro
         raw = max(canonical, estimate_context_prompt_tokens([session.wire]))
         ratio, basis = _session_density(host, plan, raw)
         cold, assumed = getattr(session, 'cold_token_density', None), None  # the engine's highest measured density
-        if (basis == 'cold_estimate' and cold and facts.accepted_input_tokens
-                and math.ceil(raw * cold) > facts.accepted_input_tokens):
-            # Before any receipt the route's density is unknown: a start the engine would refuse at its own measured
-            # density is priced at it, so the fit steps down or refuses before any socket instead of the engine.
+        if (basis == 'cold_estimate' and cold and facts.conversation_window_tokens
+                and math.ceil(raw * cold) > facts.conversation_window_tokens):
+            # Before any receipt the route's density is unknown: a start whose size at the engine's highest measured
+            # density passes the declared window is priced at it, so a cut start lands inside the window (never above
+            # the engine's eviction trigger) and the rest steps down or refuses before any socket. A calibrated fit
+            # holds a start to window - reserve at its own density, so this withholds at most ~1.2k units more.
             ratio, assumed = cold, cold
         measured, book = math.ceil(raw * ratio), math.ceil(raw_book * ratio)
         working = max(facts.working_reserve_tokens or plan.output_reserve_tokens, bound or 0)

@@ -22,7 +22,7 @@ def gemini_host(host_world):
 
 
 @pytest.mark.parametrize('replies,engine_would_refuse', [(330, True), (150, False)])
-def test_a_cold_start_is_never_admitted_above_what_the_engine_accepts(host_world, packages, replies, engine_would_refuse):
+def test_a_cold_start_is_never_admitted_above_the_declared_window_at_the_cold_density(host_world, packages, replies, engine_would_refuse):
     from ouroboros.contracts.live_conversation import LiveOptions
     from ouroboros.realtime_setup import session_candidate
     host, provider = gemini_host(host_world)
@@ -32,7 +32,8 @@ def test_a_cold_start_is_never_admitted_above_what_the_engine_accepts(host_world
     _, request, evidence = session_candidate(host, provider['session'], LiveOptions())
     facts, density = host.model.facts, 1.29  # the adapter's cold_token_density
     raw = request.prompt_tokens_bounded_estimate
-    assert raw * density <= facts.accepted_input_tokens, (raw, evidence['fit'])
+    # GWREV1B Carbon F1 / Neon: a cut cold start must not begin above the eviction trigger (raw 99,801 x 1.29 did).
+    assert raw * density <= facts.conversation_window_tokens, (raw, evidence['fit']['measurement']['raw_input_tokens'])
     assert request.prompt_tokens_estimate + request.working_reserve_tokens <= facts.conversation_window_tokens
     stepped = any(row.get('rung') == 'physical_cut' for row in evidence.get('recovery', ()))
     assert stepped is engine_would_refuse, evidence.get('recovery')
@@ -153,32 +154,39 @@ def test_a_refused_start_says_what_density_it_assumed(host_world, packages, monk
     assert ('measured whole' in details) is (basis != 'assumed'), details
 
 
-@pytest.mark.parametrize('size', [87_000, 95_000])
-def test_an_owner_depth_first_send_is_admitted_whole_at_the_cold_estimate(host_world, packages, size):
-    """A true first send of about 87,000 and 95,000 estimator units (an owner-depth room) is admitted whole at 1.0,
-    no recovery (GWREV1 Opus M5: a rule against window - reserve would price these at 1.29 and cut them)."""
+def first_send(host, provider, size):
+    """A true first send whose sealed estimate is exactly ``size``: the first send adopts its own plan and rows, so
+    the size is calibrated against that adopted view and the start is fitted again (still unopened)."""
+    from ouroboros.contracts.live_conversation import LiveOptions
     from ouroboros.realtime_setup import session_candidate
-    host, provider = gemini_host(host_world)
-    _, request, evidence = session_candidate(host, provider['session'], padded(host, provider, size))
-    measurement = evidence['fit']['measurement']
-    assert abs(measurement['raw_input_tokens'] - size) < 1_000, measurement['raw_input_tokens']
-    assert measurement['estimated_input_tokens'] == measurement['raw_input_tokens'] == request.prompt_tokens_estimate
-    assert measurement['measurement_basis'] == 'cold_estimate' and not evidence.get('recovery'), evidence.get('recovery')
+    session_candidate(host, provider['session'], LiveOptions())
+    return session_candidate(host, provider['session'], padded(host, provider, size))
 
 
-@pytest.mark.parametrize('raw,assumed', [(100_046, False), (100_047, True)])
-def test_the_cold_rule_prices_only_a_start_the_engine_would_not_accept(host_world, packages, raw, assumed):
-    """The boundary is the accepted input: 100,046 x 1.29 = 129,060 is priced at 1.0, 100,047 at 1.29 (Neon M2: no
-    cold density prices both at 1.0)."""
-    from ouroboros.realtime_setup import measure_session_wire
+@pytest.mark.parametrize('size', [87_000, 90_868, 91_472])
+def test_an_owner_depth_first_send_is_admitted_whole_at_the_cold_estimate(host_world, packages, size):
+    """The owner's band (about 87,000 units; G13/G14 90,868) and the boundary 91,472 (x 1.29 = 117,999 inside the
+    118,000 window) start whole at 1.0, no recovery (GWREV1 Opus M5: a rule against window - reserve refuses from
+    83,720)."""
     host, provider = gemini_host(host_world)
-    options = padded(host, provider, raw)
-    evidence = measure_session_wire(host, host.plan, host.messages, host.schemas, provider['session'], options,
-                                    _room_fact=False)[2]
+    _, request, evidence = first_send(host, provider, size)
     measurement = evidence['fit']['measurement']
-    assert (measurement['raw_input_tokens'], measurement['measurement_basis']) == (raw, 'cold_estimate')
-    assert evidence.get('assumed_density') == (1.29 if assumed else None)
-    assert measurement['estimated_input_tokens'] == (math.ceil(raw * 1.29) if assumed else raw)
+    raw = measurement['raw_input_tokens']
+    assert raw == measurement['estimated_input_tokens'] == request.prompt_tokens_estimate
+    assert raw == size if size == 91_472 else abs(raw - size) <= 2, raw  # the boundary exactly, the band to a unit
+    assert measurement['measurement_basis'] == 'cold_estimate' and 'assumed_density' not in evidence
+    assert not evidence.get('recovery'), evidence.get('recovery')
+
+
+def test_one_unit_past_the_boundary_is_priced_at_the_cold_density_and_lands_inside_the_window(host_world, packages):
+    """91,473 x 1.29 = 118,001 passes the declared window: priced at 1.29 first, then stepped down to a start whose
+    size at 1.29 is inside the window (Neon M2: without a cold density it would start whole at 1.0)."""
+    host, provider = gemini_host(host_world)
+    _, request, evidence = first_send(host, provider, 91_473)
+    recovery = evidence.get('recovery') or []
+    assert recovery and recovery[0]['before_tokens'] == math.ceil(91_473 * 1.29), recovery
+    assert request.prompt_tokens_bounded_estimate * 1.29 <= host.model.facts.conversation_window_tokens
+
 
 
 def test_a_start_priced_at_the_cold_density_writes_a_valid_usage_row(host_world, packages):

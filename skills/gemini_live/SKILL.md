@@ -72,8 +72,10 @@ stand on two sessions (2026-11-27). 129,060 is recorded as accepted input; the
 documented 131,072 provider-token input limit is a separate quantity.
 Before any receipt the host prices this route at 1.0 provider tokens per estimator
 unit; the session declares `cold_token_density` 1.29 (the highest measured, 1.21-1.29),
-and a start whose estimate at it passes the accepted 129,060 is stepped down or
-refused before any socket, never sent for the engine to refuse.
+and a start whose estimate at it passes the declared 118,000 window is priced at it:
+cut to a start inside the window (below the eviction trigger) or refused before any
+socket. A calibrated fit holds a start to 108,000 at its own density, so this
+withholds at most about 1.2k estimator units, on the first call only.
 Every completed response reports modality usage, cached input and thinking units
 where Gemini supplies them, with raw evidence and status. Sparse modality lists
 prove omitted zeroes when their counts cover the reported total, or for an input
