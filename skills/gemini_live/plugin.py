@@ -57,8 +57,8 @@ VOICES = tuple(CatalogVoice(name, f"{name} \u2014 {style}") for name, style in (
 COMPRESSION_TRIGGER_TOKENS = 128_000
 COMPRESSION_TARGET_TOKENS = 118_000
 # The declared window sits a reserve under the trigger, never at it (a call admitted at the trigger would start on
-# the eviction line): setups up to 108,000 provider tokens, 20,000 of growth (about nine minutes of conversation)
-# before the trigger on a calibrated route. One five-minute call kept the spoken fact from 105k to 115k; setups at
+# the eviction line): setups up to 108,000 provider tokens; the host asks for a quiet fresh fit once held input
+# passes 108,000, and the engine's own eviction is 20,000 of growth (about nine minutes of conversation) away. One five-minute call kept the spoken fact from 105k to 115k; setups at
 # 118.8-120.6k provider tokens kept it in two of three calls, so the reserve is needed.
 FACTS = RouteFacts(conversation_window_tokens=118_000, accepted_input_tokens=129_060, working_reserve_tokens=10_000,
                    basis='provider',
@@ -219,8 +219,8 @@ def layout(selected, options):
 
 class GeminiSession(JsonSession):
     silent_context_updates = True
-    # Provider tokens per host estimator unit, the highest measured on this engine (1.21-1.29 over seven spoken
-    # sessions of memory-shaped text, 27.11.2026). Before any receipt teaches the route's density the host prices at
+    # Provider tokens per host estimator unit, the highest measured on this engine (1.166-1.29: 1.21-1.29 over seven
+    # spoken sessions of memory-shaped text, 27.11.2026; 1.166-1.185 on the mature recall calls G13/G14). Before any receipt teaches the route's density the host prices at
     # 1.0; a start whose estimate times this density passes the declared window is priced at it (cut or refused).
     cold_token_density = 1.29
     acknowledged = False  # setupComplete read on this connection

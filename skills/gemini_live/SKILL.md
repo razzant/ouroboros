@@ -23,8 +23,9 @@ shows earlier audio gone without a compression that explains it), or a
 tool-catalog change, asks the host for a fresh refit after pending work
 finishes. The latest unexplained drop is the learned span; there is no fixed
 span. Context-window compression is on as a provider safety net above the declared
-window: its trigger (128,000) and sliding target (118,000) are this adapter's own
-wire constants, measured 2026-11-27. The host also owns usage-driven
+window: its trigger (128,000, measured 2026-11-27) and sliding target (118,000, the
+trigger minus the reserve: a choice, not a measurement) are this adapter's own wire
+constants. The host also owns usage-driven
 total-window renewals; both use the same quiet boundary. Idle time alone does
 not renew. GoAway asks for server-side resumption.
 Session resumption is enabled; handle updates reach the feature, and transport
@@ -51,8 +52,9 @@ Late output captions retain their audio item's identity; generation completion
 alone cannot release that caption barrier. Extended thinking finalizes received
 text at turnComplete/IDLE; later transcription tails emit a full replacement
 final for the same item, including across resumption. A local schema change wakes the
-receiver without cancelling its socket read. Expiry with pending work ends
-explicitly; Stop retains any known unfinished text as a partial transcript.
+receiver without cancelling its socket read. At an announced expiry, pending work
+keeps the old connection until a quiet moment or the engine's own close (then resumed
+from its handle); Stop retains any known unfinished text as a partial transcript.
 Call instructions follow the host system text. Language hints, voice, pauses,
 interruptions and optional Google search follow LiveOptions. Recognition
 languages (`languageCodes`) are set only in a fresh session's setup: a list
@@ -72,7 +74,7 @@ at 118.8-120.6k kept it in two of three calls, and the extended-thinking numbers
 stand on two sessions (2026-11-27). 129,060 is recorded as accepted input; the
 documented 131,072 provider-token input limit is a separate quantity.
 Before any receipt the host prices this route at 1.0 provider tokens per estimator
-unit; the session declares `cold_token_density` 1.29 (the highest measured, 1.21-1.29),
+unit; the session declares `cold_token_density` 1.29 (the highest of the measured 1.166-1.29),
 and a start whose estimate at it passes the declared 118,000 window is priced at it:
 cut to a start inside the window (below the eviction trigger) or refused before any
 socket. A calibrated fit holds a start to 108,000 at its own density, so this
