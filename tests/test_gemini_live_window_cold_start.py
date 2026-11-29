@@ -1,7 +1,8 @@
-"""#4415 Gemini half, review finding (Opus F1): before any receipt a Gemini route's density is unknown and the host
-prices at 1.0, while 1.21-1.29 provider tokens per estimator unit were measured (27.11.2026). A start the engine would
-refuse (its estimate at the engine's measured density passes the accepted 129,060) is not admitted; a start the size
-of the owner's (about 87,000 units) still is."""
+"""The Gemini cold start: before any receipt a route's density is unknown and the host prices at 1.0, while 1.166-1.29
+provider tokens per estimator unit were measured (27-28.11.2026). A start whose estimate at 1.29 passes the declared
+118,000 window steps down at 1.0 to 91,472 units; one that cannot shed that far starts at 1.0 when its estimate at
+1.29 is within the accepted 129,060 and is refused above it. Owner-depth starts (87,000; 90,868) start whole. Also
+the receipts a cold start holds, the density it learns and the adapter's numbers."""
 import math
 
 import pytest
@@ -149,8 +150,10 @@ def test_a_refused_start_says_what_density_it_assumed(host_world, packages, monk
     details = realtime_setup.session_refusal_notice(host)['notice']['details']
     raw = measurement['raw_input_tokens']
     assumed = (f"priced at 1.29 provider tokens per estimated token, the highest density measured on this engine, "
-               f"because this route has no usage receipt yet: its estimate is {raw:,} tokens (characters / 4), "
-               f"{raw:,} at a density of 1.0. The engine was not contacted.")
+               f"because this route has no usage receipt yet: its estimate is {raw:,} tokens (characters / 4), above "
+               "the 129,060 this engine was shown to accept at that density; the route learns its own density only "
+               "from a call it answers. The engine was not contacted.")
+    assert basis != 'assumed' or details.count(f'{raw:,}') == 1, details  # GWREV2 Opus N6: the estimate once
     assert (assumed in details) is (basis == 'assumed'), details
     assert ('measured whole' in details) is (basis != 'assumed'), details
 
@@ -186,6 +189,7 @@ def test_one_unit_past_the_boundary_is_priced_at_the_cold_density_and_lands_insi
     _, request, evidence = first_send(host, provider, 91_473)
     recovery = evidence.get('recovery') or []
     assert recovery and recovery[0]['before_tokens'] == math.ceil(91_473 * 1.29), recovery
+    assert recovery[0].get('before_assumed_density') == 1.29, recovery  # GWREV2 Opus N4: which pricing 'before' is
     assert request.prompt_tokens_bounded_estimate * 1.29 <= host.model.facts.conversation_window_tokens
 
 

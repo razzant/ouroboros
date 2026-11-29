@@ -209,14 +209,17 @@ def session_refusal_notice(host):
     measurement = (refusal.get("fit") or {}).get("measurement") or {}
     if host._session_opened or measurement.get("capacity_total_tokens") is None:
         return None
+    accepted = (refusal.get("route_facts") or {}).get("accepted_input_tokens")
+    line = (f"the {accepted:,} this engine was shown to accept" if accepted
+            else f"the {measurement['capacity_total_tokens']:,}-token window")
     return capacity_notice(getattr(host.turn, "engine", "") or host.turn.native_model, refusal.get("route_facts") or {},
         model=host.turn.native_model, stage="session_candidate",
         need=measurement["estimated_input_tokens"], measured=True, reserve=measurement["response_reserve_tokens"],
         window=measurement["capacity_total_tokens"], extra=str(refusal.get("detail") or ""), limit=measurement.get("window"),
         assumed=(f"priced at {refusal.get('assumed_density')} provider tokens per estimated token, the highest "
                  "density measured on this engine, because this route has no usage receipt yet: its estimate is "
-                 f"{measurement['raw_input_tokens']:,} tokens (characters / 4), {measurement['raw_input_tokens']:,} at a "
-                 "density of 1.0. The engine was not contacted.")
+                 f"{measurement['raw_input_tokens']:,} tokens (characters / 4), above {line} at that density; the "
+                 "route learns its own density only from a call it answers. The engine was not contacted.")
         if refusal.get("assumed_density") else "")
 
 
@@ -378,9 +381,10 @@ def measure_session_wire(host, plan, messages, schemas, factory, options, *, _ro
         line = cold_line or facts.conversation_window_tokens
         if basis == 'cold_estimate' and cold and line and math.ceil(raw * cold) > line:
             # Before any receipt the route's density is unknown: a start whose size at the engine's highest measured
-            # density passes the declared window is priced at it, so a cut start lands inside the window (never above
-            # the engine's eviction trigger) and the rest steps down or refuses before any socket. A calibrated fit
-            # holds a start to window - reserve at its own density, so this withholds at most ~1.2k units more.
+            # density passes the line (the declared window) is priced at it, and session_candidate steps it down at
+            # 1.0 to floor(window / density), below the engine's eviction trigger. One that cannot shed that far is
+            # measured against what the engine was shown to accept (``cold_line``): within it, it starts at 1.0 and
+            # its first receipt refits it; above it, it is refused before any socket.
             ratio, assumed = cold, cold
         measured, book = math.ceil(raw * ratio), math.ceil(raw_book * ratio)
         working = max(facts.working_reserve_tokens or plan.output_reserve_tokens, bound or 0)
@@ -667,7 +671,7 @@ def session_candidate(host, factory, options, *, observation_fp=None):
                 goal = max(0, -ordinary_free)
                 if not goal:
                     continue
-            before = measured
+            before, before_assumed = measured, assumed
             if rung == "floor":
                 floor_attempted = True
                 # The same memory + book walk as text, after exposed tool bodies.
@@ -699,11 +703,12 @@ def session_candidate(host, factory, options, *, observation_fp=None):
                                  + _reply_room(rebound, next_measurement, reserve))
                     if next_free <= ordinary_free or top_up and main_context_fit_refusal(trial) is not None:
                         break
-                    receipts.append({'rung': rung, 'before_tokens': before, 'after_tokens': after})
+                    receipts.append({'rung': rung, 'before_tokens': before, 'after_tokens': after,
+                                     **({'before_assumed_density': before_assumed} if before_assumed else {})})
                     plan, current, schemas, told = rebound, candidate, selected, trial_told
                     schema_mode = rebound.initial_mode
                     physical_window, sent_rows = next_window, trial_rows
-                    ordinary_free, before = next_free, after
+                    ordinary_free, before, before_assumed = next_free, after, next_fit.get('assumed_density')
                     raw, ratio = next_measurement['raw_input_tokens'], next_measurement['measurement_density']
                     goal = (raw - line if assumed_only and next_fit.get('assumed_density')
                             else max(0, return_room - ordinary_free))
@@ -730,7 +735,8 @@ def session_candidate(host, factory, options, *, observation_fp=None):
                     replacing_host_kinds=('ouroboros_context_facts',))
             after = measure(current)
             if after < measured:
-                receipts.append({'rung': rung, 'before_tokens': measured, 'after_tokens': after})
+                receipts.append({'rung': rung, 'before_tokens': measured, 'after_tokens': after,
+                                 **({'before_assumed_density': assumed} if assumed else {})})
             continue
         if room_facts:
             room_facts = False  # refusal evidence names no unpublished prior-view reader
