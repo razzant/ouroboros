@@ -44,10 +44,11 @@ test('rows render from the registry, in order, with the label verbatim and the i
     assert.deepEqual(ids, ['circles', 'files', 'widgets', 'dashboard', 'settings']);
     const main = renderNavRow(pageById('chat'));
     // Main's place is this Ouroboros's own card (owner 12.11, fifth round): its picture instead of the chat icon, with
-    // the picture's own dot for the owner's move in Main or a Project (owner 15.11, 6A; a mark of its own class, there
-    // from the first paint and hidden at rest), its name with the place's label, Main's count and its room's one
-    // status mark (app.js paints it, at rest hidden), the mark's words for readers, which the interface language's
-    // overlay leaves to their own translation, and under them the line of what Main is doing now.
+    // the picture's own dot for a Project's wait for the owner (owner 15.11, 6A; Main's own wait is its room's mark,
+    // owner 27.11.2026; a mark of its own class, there from the first paint and hidden at rest), its name with the
+    // place's label, Main's count and its room's one status mark (app.js paints it, at rest hidden), the mark's words
+    // for readers, which the interface language's overlay leaves to their own translation, and under them the line of
+    // what Main is doing now.
     assert.match(main, /^<button class="nav-row nav-row-main nav-ouro" type="button" data-nav-page="chat" title="Main Ouroboros chat">/);
     assert.equal(main, '<button class="nav-row nav-row-main nav-ouro" type="button" data-nav-page="chat" title="Main Ouroboros chat">'
         + `<span class="nav-ouro-ava" aria-hidden="true">${statusMarkHtml('nav-ava-mark')}</span>`

@@ -1059,6 +1059,107 @@ def test_dashboard_heading_stays_put_on_every_page(engine_ui, band):
         page.close()
 
 
+# Where a section's two columns start: the list's first row (its rail at the top) and the open page's first card.
+SECTION_START = """(place) => {
+    const root = document.querySelector(`#page-${place}`), rail = root.querySelector('.section-rail');
+    const shown = (el) => Boolean(el) && el.getClientRects().length > 0 && el.getBoundingClientRect().height > 0;
+    rail.scrollTop = 0;
+    const row = [...rail.querySelectorAll('.section-row')].find(shown);
+    const pane = [...root.querySelectorAll('.settings-page, .dashboard-panel:not([hidden]) > .dashboard-body')].find(shown);
+    const card = pane.scrollTop < 1 ? [...pane.querySelectorAll('.ui-card')].find(shown) : null;
+    const lead = [...pane.querySelectorAll('.settings-page-lead')].find(shown);
+    return {row: row.getBoundingClientRect().top, start: pane.getBoundingClientRect().top + parseFloat(getComputedStyle(pane).paddingTop),
+        card: card ? card.getBoundingClientRect().top : null, lead: lead ? lead.textContent.trim() : null};
+}"""
+# A row's answer given these words (and the owner's mark when asked): its lines, whether its words are cut, and the
+# boxes its end shows (mark, ↗), measured at once.
+ROW_WORDS = """([selector, words, mark]) => {
+    const row = document.querySelector(selector), answer = row.querySelector('.section-row-answer');
+    answer.textContent = words;
+    const dot = row.querySelector('.status-mark');
+    if (mark) Object.assign(dot.dataset, {shape: 'dot', hue: 'owner'});
+    dot.hidden = !mark;
+    const box = (el) => { const r = el.getBoundingClientRect(); return {cx: r.x + r.width / 2, top: r.top, bottom: r.bottom}; };
+    return {lines: Math.round(answer.getBoundingClientRect().height / parseFloat(getComputedStyle(answer).lineHeight)),
+        cut: answer.scrollHeight > answer.clientHeight + 1, wide: answer.scrollWidth > answer.clientWidth + 1,
+        end: [...row.querySelector('.section-row-end').children].filter((el) => el.getClientRects().length > 0).map(box),
+        height: row.getBoundingClientRect().height};
+}"""
+TWO_LINES = '99 skills · 10 of 12 MCP servers on · 1 needs sign-in'
+MANY_LINES = ' · '.join(['Also on its own and in places'] * 4)
+# A long name with no break opportunity at all (no space, slash or hyphen, as a digest): only overflow-wrap wraps it.
+UNBROKEN = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+
+
+@pytest.mark.parametrize('band', [66, 0], ids=['mac-band', 'browser'])
+def test_a_sections_first_card_stands_on_its_lists_first_row_and_an_answer_takes_a_second_line(engine_ui, band):
+    """Owner 27.11.2026, where the rail is narrowest (240 px): a first-level page of Settings and of Extensions and every
+    Dashboard page start with their first card, level with the list's first row, in the Mac window and in a plain browser,
+    with no caption line over it; a row's answer takes a second line instead of an ellipsis and stops there, a long
+    unbroken name wraps, and the row's mark stands over its ↗ in one column, a mark alone on the same axis; the
+    Dashboard opens on Activity, whose words about what it holds read whole."""
+    page = _open(engine_ui, 1230, 838)
+    frames = '() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))'
+    try:
+        if band:
+            _band(page, band)
+        _goto(page, 'settings')
+        starts = {}
+        for path in ('models', 'accounts', 'permissions', 'agents', 'rules', 'notifications', 'computer'):
+            page.locator(f'#page-settings [data-settings-open="{path}"]').click()
+            page.locator(f'#page-settings [data-settings-page="{path}"]').wait_for(state='visible')
+            page.evaluate(frames)
+            starts[f'settings/{path}'] = page.evaluate(SECTION_START, 'settings')
+        door = '#page-settings [data-settings-open="page:skills"]'  # a door out: its end holds the ↗
+        words = {name: page.evaluate(ROW_WORDS, [door, text, True])
+                 for name, text in (('short', '3 skills'), ('two', TWO_LINES), ('many', MANY_LINES), ('unbroken', UNBROKEN))}
+        bare = page.evaluate(ROW_WORDS, [door, '3 skills', False])
+        alone = page.evaluate(ROW_WORDS, ['#page-settings [data-settings-open="accounts"]', '3 keys', True])  # a mark, no ↗
+        _goto(page, 'dashboard')
+        first = page.evaluate("""() => [...document.querySelectorAll('#page-dashboard .dashboard-tabs [data-dashboard-tab]')].map((row) => {
+            const answer = row.querySelector('.section-row-answer');
+            return {tab: row.dataset.dashboardTab, chosen: row.getAttribute('aria-selected') === 'true', words: answer.textContent,
+                cut: answer.scrollHeight > answer.clientHeight + 1}; })""")
+        for tab in [row['tab'] for row in first]:
+            page.locator(f'#page-dashboard [data-dashboard-tab="{tab}"]').click()
+            page.evaluate(frames)
+            starts[f'dashboard/{tab}'] = page.evaluate(SECTION_START, 'dashboard')
+        dashboard = page.evaluate(ROW_WORDS, ['#page-dashboard [data-dashboard-tab="costs"]', MANY_LINES, True])
+        _goto(page, 'skills')
+        page.locator('#page-skills [data-extensions-open="tools"]').click()
+        page.locator('#page-skills [data-settings-page="tools"]').wait_for(state='visible')
+        page.evaluate(frames)
+        starts['extensions/tools'] = page.evaluate(SECTION_START, 'skills')
+        extensions = page.evaluate(ROW_WORDS, ['#page-skills [data-extensions-open="installed"]', TWO_LINES, False])
+        print(json.dumps({'starts': starts, 'words': words, 'bare': bare, 'alone': alone, 'dashboard': [first, dashboard],
+                          'extensions': extensions, 'band': band, 'engine': engine_ui['engine']}))
+        for where, start in starts.items():
+            assert abs(start['start'] - start['row']) < 0.5, (where, start)
+            # Every page starts with its first card; only Logs' reading list may stand scrolled to its newest entry.
+            assert start['card'] is not None or where == 'dashboard/logs', (where, start)
+            assert start['card'] is None or abs(start['card'] - start['row']) < 0.5, (where, start)
+            assert start['lead'] is None, (where, start)  # a first-level page has no caption line over its first card
+        # The answer: a second line instead of an ellipsis, never a third; a short one keeps the row compact.
+        assert words['short']['lines'] == 1 and not words['short']['cut'], words
+        assert words['two']['lines'] == 2 and not words['two']['cut'], words
+        assert words['many']['lines'] == 2 and words['many']['cut'], words
+        assert words['unbroken']['lines'] <= 2 and not words['unbroken']['wide'], words
+        assert words['two']['height'] > words['short']['height'] == bare['height'], words  # a row grows only with words
+        assert dashboard['lines'] == 2 and extensions['lines'] == 2 and not extensions['cut'], (dashboard, extensions)
+        # The end is one column: the mark over the ↗, on one centre line.
+        mark, arrow = words['short']['end']
+        assert abs(mark['cx'] - arrow['cx']) < 1 and mark['bottom'] <= arrow['top'] + 0.5, words['short']
+        assert len(bare['end']) == 1, bare  # no mark: the ↗ alone
+        # A mark alone (a row that stays in Settings) stands on that same axis, so the list's marks stand in one column.
+        assert len(alone['end']) == 1 and abs(alone['end'][0]['cx'] - arrow['cx']) < 1, (alone, words['short'])
+        # The Dashboard opens on Activity, first, then Logs; both say whole what they hold.
+        assert [(row['tab'], row['chosen']) for row in first[:2]] == [('activity', True), ('logs', False)], first
+        assert [row['words'] for row in first[:2]] == ['Running, queued and scheduled work', 'Recorded events and errors'], first
+        assert not any(row['cut'] for row in first), first
+    finally:
+        page.close()
+
+
 def test_widgets_named_row_in_a_browser_keeps_a_clearance_under_its_name(engine_ui):
     """Without the macOS band Widgets' row is as low as its name needs plus a step of the spacing scale (owner
     27.11.2026 named the place; its cards are not cut against the name's descenders)."""

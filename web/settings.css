@@ -45,8 +45,9 @@ html[data-layout="stack"] .settings-page { padding-inline: 12px; }
 @container sectionplace (min-width: 40rem) {
     #page-settings:is([data-settings-depth="0"], [data-settings-depth="1"]) > .app-page-header:not([data-return]) { position: absolute; inset: 0 0 auto; z-index: 2; }
     #page-settings:is([data-settings-depth="0"], [data-settings-depth="1"]) > .app-page-header:not([data-return]) + .settings-shell > .settings-home { margin-top: var(--page-header-row-h); }
-    #page-settings:is([data-settings-depth="0"], [data-settings-depth="1"]) > .app-page-header:not([data-return]) + .settings-shell .settings-page { padding-top: calc(var(--page-header-row-h) + var(--space-2)); }
-    .settings-shell[data-section-view="page"] .settings-page { padding-inline-start: var(--space-4); }
+    /* A page's first card stands on the line of the list's first row (ui.css --section-top), under the band. */
+    #page-settings:is([data-settings-depth="0"], [data-settings-depth="1"]) > .app-page-header:not([data-return]) + .settings-shell .settings-page { padding-top: calc(var(--page-header-row-h) + var(--section-top)); }
+    .settings-shell[data-section-view="page"] .settings-page { padding-top: var(--section-top); padding-inline-start: var(--space-4); }
     .settings-shell[data-section-view="page"] > .settings-home .settings-overview { margin-block-end: var(--space-3); }
     .settings-shell[data-section-view="page"] .settings-door-glyph.settings-overview-glyph { width: 20px; height: 20px; margin-inline-end: var(--space-2); }
 }
@@ -96,8 +97,9 @@ html[data-layout="stack"] #page-settings .settings-lead-col { gap: var(--space-2
     .settings-page[data-settings-arrive="in"] { animation-name: settings-page-fade; }
 }
 
-/* A page's body: one lead sentence if it has one (.settings-page-lead, first in its body), then objects of rows. Its
-   name is the header's. */
+/* A page's body: objects of rows, its name the header's. A first-level page starts with its first card; a deeper level
+   or a page's state (a key no longer saved, a server's live state, an agent's identity) may lead with one sentence
+   (.settings-page-lead, first in its body). */
 .settings-page-body { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
 .settings-page-lead {
     margin: 0;
@@ -205,7 +207,7 @@ html[data-layout="stack"] .settings-search { height: 44px; }
     -webkit-appearance: none;
     appearance: none;
 }
-.settings-search > input::placeholder { color: var(--text-disabled); }
+.settings-search > input::placeholder { color: var(--text-meta); opacity: 1; }
 .settings-search > input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
 .settings-search:focus-within { box-shadow: inset 0 0 0 1px var(--focus-accent-border), 0 0 0 3px var(--focus-accent-ring), var(--elev-rest); }
 
@@ -1229,7 +1231,11 @@ html[data-layout="stack"] .settings-search { height: 44px; }
 .mcp-headers-fields .settings-section-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); flex-wrap: wrap; }
 .mcp-headers-fields h4 { margin: 0; font-size: var(--type-body); font-weight: 600; color: var(--text-primary); }
 .mcp-headers-fields p { margin: 0; }
-.mcp-header-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) auto; gap: var(--space-2); min-width: 0; }
+/* The rows share one set of columns, so each field stands under the same field of the row above whatever the row's
+   action says (Remove, or the wider Discard row of a row not saved yet); without subgrid each row keeps its own. */
+.mcp-header-rows { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) auto; gap: var(--space-2); min-width: 0; }
+.mcp-header-row { display: grid; grid-column: 1 / -1; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) auto; gap: var(--space-2); min-width: 0; }
+@supports (grid-template-columns: subgrid) { .mcp-header-row { grid-template-columns: subgrid; } }
 .mcp-header-row > button { justify-self: start; align-self: center; }
 .mcp-header-row .form-field, .mcp-header-row .secret-input-row { min-width: 0; }
 .mcp-import-entry { display: flex; flex-direction: column; gap: var(--space-1); overflow-wrap: anywhere; }
@@ -1479,6 +1485,11 @@ button.settings-row:focus-visible { outline: 2px solid var(--focus-accent-border
 .settings-choice-name { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: var(--type-body); font-weight: 600; line-height: var(--line-title); }
 .settings-choice-note { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .settings-choice:is([aria-checked="true"], [aria-pressed="true"]) .settings-choice-note { color: inherit; }
+/* Forced colours drop the chosen fill: the chosen choice underlines its label, never the badge beside it (After restart,
+   Now) or its note (owner 27.11.2026). */
+@media (forced-colors: active) {
+    .settings-choice:is([aria-checked="true"], [aria-pressed="true"]) .settings-choice-label { text-decoration: underline; }
+}
 .settings-choice-mark {
     padding: 1px var(--space-2);
     border-radius: 999px;

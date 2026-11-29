@@ -342,20 +342,29 @@ test("a named work with a focus line: the summary carries its name and focus, an
     assert.equal(second(null), null, 'at rest: no line');
     assert.equal(nodes['.nav-ouro-work'].textContent, '');
 
-    // The card's picture says the owner's move for Main and the Projects the feed can show: its own dot (never the
-    // mark of Main's room), the card's words for readers and its tooltip. Without such a wait all three rest.
+    // The card's picture says another chat's wait, a Project the feed can show: its own dot (never the mark of Main's
+    // room), the card's words for readers and its tooltip. Main's own wait is its room's mark at the card's end alone,
+    // one mark for one request (owner 27.11.2026); the tooltip still says something waits. Without a wait all rest.
     const picture = () => [nodes['.nav-ava-mark'].hidden ? 'none' : `${nodes['.nav-ava-mark'].dataset.shape}/${nodes['.nav-ava-mark'].dataset.hue}`,
         nodes['.nav-row-words'].textContent, context.navMainRow.title];
+    const own = () => (nodes['.nav-mark'].hidden ? 'none' : nodes['.nav-mark'].dataset.hue);
     assert.deepEqual(picture(), ['none', '', 'Main Ouroboros chat']);
-    context.projectActivityIndex = { aggregate: { owner: true } };
+    context.projectActivityIndex = { aggregate: { owner: true } };  // a Project alone waits
     second(summary);
     assert.deepEqual(picture(), ['dot/owner', ` · ${summary.label} · Something in a project waits for you`,
         'Main Ouroboros chat · something waits for you']);
     assert.equal(nodes['.nav-mark'].dataset.hue, 'ink', "Main's own mark keeps Main's room");
-    context.projectActivityIndex = { aggregate: { owner: false } };
+    context.projectActivityIndex = { aggregate: { owner: false } };  // Main alone waits
     second({ ...summary, owner: true });
-    assert.deepEqual(picture(), ['dot/owner', ` · ${summary.label}`, 'Main Ouroboros chat · something waits for you']);
-    assert.equal(nodes['.nav-mark'].dataset.hue, 'owner');
+    assert.deepEqual(picture(), ['none', ` · ${summary.label}`, 'Main Ouroboros chat · something waits for you'],
+        "Main's own request is one mark, its room's");
+    assert.equal(own(), 'owner');
+    context.projectActivityIndex = { aggregate: { owner: true } };  // both wait: two requests, two marks
+    second({ ...summary, owner: true });
+    assert.deepEqual(picture(), ['dot/owner', ` · ${summary.label} · Something in a project waits for you`,
+        'Main Ouroboros chat · something waits for you']);
+    assert.equal(own(), 'owner');
+    context.projectActivityIndex = { aggregate: { owner: false } };
     second(null);
     assert.deepEqual(picture(), ['none', '', 'Main Ouroboros chat']);
 });

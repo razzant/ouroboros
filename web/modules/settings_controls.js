@@ -4,7 +4,7 @@ import { saveCheckerSettings, saveSafetyLevel, saveSafetyRules } from './conscio
 import { isDoorId, settingsDoorName } from './settings_pages.js';
 import { rowById } from './settings_rows.js';
 import { errorWords, escapeHtmlAttr, setResult, setRowMeta } from './ui_primitives.js';
-import { API_CHOICE_PREFIX, connectionParts, parseModelSource, routeChoiceGroups, selectHtml } from './route_editor_primitives.js';
+import { API_CHOICE_PREFIX, connectionParts, optionsOf, parseModelSource, routeChoiceGroups, selectHtml } from './route_editor_primitives.js';
 
 /** Read the complete custom-key draft, including blank and removed rows. No paint. */
 export function readCustomSecretDraft(root) {
@@ -200,7 +200,7 @@ function contractOf(from) {
 }
 const controlOf = (row) => ({ ...contractOf(row.control?.from), ...row.control });
 const isTyped = (row) => ['number', 'text', 'secret', 'pair'].includes(row.control?.kind);
-const truthy = (value) => value === true || /^(true|1|yes|on)$/i.test(String(value ?? '').trim());
+export const truthy = (value) => value === true || /^(true|1|yes|on)$/i.test(String(value ?? '').trim());
 const isUnlimited = (value) => String(value ?? '').trim().toLowerCase() === 'unlimited';
 
 function currentValue(row, settings = lastSettings) {
@@ -695,7 +695,7 @@ function controlHtml(row, control, ctx) {
     // Options that each need a line of meaning: one under another, a radio group; the chosen one is `aria-checked`.
     case 'choices': return `<div class="settings-choices" role="radiogroup" ${named}>${options.map((option) =>
         `<button type="button" class="settings-choice" role="radio" aria-checked="false" data-setting-value="${escapeHtmlAttr(option.value)}">`
-        + `<span class="settings-choice-name">${escapeHtmlAttr(option.label ?? option.value)}<span class="settings-choice-mark" data-setting-mark></span></span>`
+        + `<span class="settings-choice-name"><span class="settings-choice-label">${escapeHtmlAttr(option.label ?? option.value)}</span><span class="settings-choice-mark" data-setting-mark></span></span>`
         + `<span class="settings-choice-note">${escapeHtmlAttr(option.note || '')}</span></button>`).join('')}</div>`;
     case 'door': return `${ctx.doorValue?.(row) || ''}${doorSign(control.to)}`;  // a door may say its value before its sign
     default: return ctx.custom?.(row) || '';
@@ -1009,8 +1009,7 @@ export function syncSearchKey(source, field, select, keys = {}) {
     const [group] = routeChoiceGroups({ ...keys, currentChoice: key ? choice : '', includeSessions: false,
         includeSubscriptions: false, providers: (keys.providers || []).filter(({ id }) => connectionParts(id).kind === 'deepseek') });
     if (!key) group.options.unshift({ value: 'saved', label: 'Saved choice (not readable)' });
-    const html = selectHtml('', [group], choice);
-    const options = html.slice(html.indexOf('>') + 1, html.lastIndexOf('</select>'));
+    const options = optionsOf(selectHtml('', [group], choice));
     if (searchKeyOptionsShown.get(select) !== options) {
         searchKeyOptionsShown.set(select, options);
         select.innerHTML = options;
