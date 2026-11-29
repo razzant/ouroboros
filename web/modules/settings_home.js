@@ -180,7 +180,7 @@ function updateWords(update) {
 }
 
 const START_WORDS = { on: 'Starts at sign-in', off: 'Starts by hand', other_copy: 'Another copy starts at sign-in', disabled_by_os: 'Start at sign-in is off in the system' };
-/** This computer: how it starts where the host says so (the desktop app); on a host that does not (a browser, a
+/** Host computer: how it starts where the host says so (the desktop app); on a host that does not (a browser, a
  *  server), who can open it, as the settings read reports what listens now. */
 function computerWords(autostart, settings) {
     if (START_WORDS[autostart?.state]) return fmt(START_WORDS[autostart.state]);

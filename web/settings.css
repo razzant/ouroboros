@@ -1244,7 +1244,7 @@ html[data-layout="stack"] .settings-search { height: 44px; }
     .mcp-header-row:where(:not(#page-settings *, #page-skills *)) { grid-template-columns: minmax(0, 1fr); }
 }
 
-/* About (This computer › About): a centred block in its card, its name at the page size and the versions as one meta line. */
+/* About (Host computer › About): a centred block in its card, its name at the page size and the versions as one meta line. */
 .about-body { display: flex; flex-direction: column; align-items: center; gap: var(--space-4); padding-block: var(--space-4); text-align: center; }
 .about-logo { width: 96px; height: 96px; border-radius: var(--radius-object); object-fit: cover; }
 .about-title { margin: 0; color: var(--text-primary); font-size: var(--type-page); line-height: var(--line-title); font-weight: 600; }

@@ -154,7 +154,7 @@ export const ROWS = [
         meta: 'Chosen in a reply’s menu: Read aloud, then its voice.', more: '',
         control: { kind: 'door', to: 'main:context' }, aliases: ['voice', 'text to speech'], writer: '', codec: '', confirm: '', hiddenWhen: '' },
 
-    // This computer: the host's two switches (settings_autostart.js), who can reach it, and doors to its two pages.
+    // Host computer: the host's two switches (settings_autostart.js), who can reach it, and doors to its two pages.
     { id: 'computer:autostart', keys: [], page: 'computer', fold: false, name: 'Start when I sign in', meta: '', more: '',
         control: { kind: 'custom', as: 'switch' }, aliases: ['Start on sign-in', 'autostart', 'startup'], writer: 'host', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OUROBOROS_DESKTOP_KEEP_RUNNING', keys: ['OUROBOROS_DESKTOP_KEEP_RUNNING'], page: 'computer', fold: false,
@@ -538,7 +538,7 @@ export const HOME_ROWS = [
     { id: 'home:voice', group: 'Interface', name: 'Voice and calls', to: 'voice', glyph: 'mic', aliases: ['Calls', 'Dictation'], reads: [] },
     { id: 'home:updates', group: 'System', name: 'Updates', to: 'dashboard:updates', glyph: 'refresh', aliases: ['Update channel'] },
     { id: 'home:storage', group: 'System', name: 'Storage', to: 'dashboard:storage', glyph: 'drive', aliases: ['Cleanup', 'GC Retention'] },
-    { id: 'home:computer', group: 'System', name: 'This computer', to: 'computer', glyph: 'monitor', aliases: ['Advanced', 'About', 'Network', 'Startup'], reads: ['settings', 'autostart'] },
+    { id: 'home:computer', group: 'System', name: 'Host computer', to: 'computer', glyph: 'monitor', aliases: ['This computer', 'Advanced', 'About', 'Network', 'Startup'], reads: ['settings', 'autostart'] },
 ];
 
 // Doors search offers to pages no home row opens (settings_home.js searchEntries): the list of the forms skills

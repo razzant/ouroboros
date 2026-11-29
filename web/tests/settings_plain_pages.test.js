@@ -1,5 +1,5 @@
 // The plain pages of Settings (settings_ui.js; docs/DESIGN.md "Settings"): Permissions and checks, Your rules,
-// Appearance, Notifications, Voice and calls, This computer with its Advanced and About. Their rows as data
+// Appearance, Notifications, Voice and calls, Host computer with its Advanced and About. Their rows as data
 // (settings_rows.js), the `choices` control they add to the row helper (settings_controls.js), and each page mounted
 // the way the shell mounts it, against a fake settings server that answers like the server with its receipt.
 import assert from 'node:assert/strict';
@@ -480,7 +480,7 @@ test('Voice and calls says the saved choices and opens the form of whoever regis
     assert.doesNotMatch(settingsPageSource(), /live_conversation|skill\/[a-z]/, 'no skill id is written in the page');
 });
 
-test('This computer: the host\'s two switches, who can reach it with the password in the opening write, and doors to its pages', async (t) => {
+test('Host computer: the host\'s two switches, who can reach it with the password in the opening write, and doors to its pages', async (t) => {
     const page = await open(t, 'computer');
     assert.deepEqual(page.container.querySelectorAll('[data-setting-row]').map((row) => row.dataset.settingRow), ['computer:autostart',
         'OUROBOROS_DESKTOP_KEEP_RUNNING', 'OUROBOROS_SERVER_HOST', 'OUROBOROS_NETWORK_PASSWORD', 'computer:address', 'computer:advanced', 'computer:about']);
@@ -731,7 +731,7 @@ test('the home opens every one of these pages by the path its row names', () => 
         assert.ok(HOME_ROWS.some((row) => row.to === path), path);
         assert.equal(settingsPageFor(path).prefix, path);
     }
-    assert.equal(settingsPageFor('computer/advanced').prefix, 'computer/advanced', 'the longest prefix serves a page under This computer');
+    assert.equal(settingsPageFor('computer/advanced').prefix, 'computer/advanced', 'the longest prefix serves a page under Host computer');
 });
 
 test('a switch a page draws by hand is stamped as a switch, so a narrow row keeps it at its end', async (t) => {

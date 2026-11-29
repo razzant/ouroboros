@@ -1,5 +1,5 @@
 /** The plain pages of Settings (docs/DESIGN.md "Settings"; the shell in settings.js draws each page's title and Back):
- * Permissions and checks, Your rules, Appearance, Notifications, Voice and calls, This computer with its Advanced and
+ * Permissions and checks, Your rules, Appearance, Notifications, Voice and calls, Host computer with its Advanced and
  * About. A page is cards of rows. A row is described in settings_rows.js and drawn and written by settings_controls.js,
  * so it saves itself and says what happened; a row whose control belongs to another module (the theme, the interface
  * size, the notifier, the host's two switches, the language) is drawn here on the same frame and keeps that module's
@@ -298,7 +298,7 @@ function mountVoice(container, { ctx }) {
     } };
 }
 
-/* ---- This computer ------------------------------------------------------------------------------------------------- */
+/* ---- Host computer ------------------------------------------------------------------------------------------------- */
 
 const HOST_KEY = 'OUROBOROS_SERVER_HOST';
 const PASSWORD_KEY = 'OUROBOROS_NETWORK_PASSWORD';
@@ -427,7 +427,7 @@ const mountComputer = rowsPage('computer', {
     },
 });
 
-/* This computer › Advanced: what an installation rarely changes. */
+/* Host computer › Advanced: what an installation rarely changes. */
 
 // What the core serves at its own address right now (`served_ui` on /api/state),
 // beside the saved choice that applies at the next restart; a refused choice
@@ -468,7 +468,7 @@ const mountAdvanced = rowsPage('computer/advanced', {
     shown: (container, again) => { apiClient.state().then((state) => { servedUi = state?.served_ui || null; again(); }, () => {}); },
 });
 
-/* This computer › About: the version and what Ouroboros is; Reset all data in its fold. */
+/* Host computer › About: the version and what Ouroboros is; Reset all data in its fold. */
 function mountAbout(container) {
     const custom = () => '<button type="button" class="btn btn-danger btn-sm" data-reset-all>Reset all data…</button>';
     container.innerHTML = `<section class="ui-card settings-card"><div class="about-body">
@@ -583,7 +583,7 @@ registerSettingsPage('rules', { title: 'Your rules', mount: mountRulesPage });
 registerSettingsPage('appearance', { title: 'Appearance', mount: mountAppearance });
 registerSettingsPage('notifications', { title: 'Notifications', mount: mountNotifications });
 registerSettingsPage('voice', { title: 'Voice and calls', mount: mountVoice });
-registerSettingsPage('computer', { title: 'This computer', mount: mountComputer });
+registerSettingsPage('computer', { title: 'Host computer', mount: mountComputer });
 registerSettingsPage('computer/advanced', { title: 'Advanced', mount: mountAdvanced });
 registerSettingsPage('computer/about', { title: 'About', mount: mountAbout });
 
@@ -618,14 +618,14 @@ export async function resetAllData({ onAccepted } = {}) {
             await openConfirmDialog({
                 title: 'Reset requested',
                 body: 'Ouroboros is restarting. Nothing is cleared until its work has stopped; '
-                    + 'the result will appear in Settings → This computer → About.',
+                    + 'the result will appear in Settings → Host computer → About.',
                 alert: true,
             });
             return true;
         } else {
             await openConfirmDialog({
                 title: res.ok ? 'Reset could not be confirmed' : 'Reset did not start',
-                body: data.error || 'Check the result in Settings → This computer → About before trying again.',
+                body: data.error || 'Check the result in Settings → Host computer → About before trying again.',
                 alert: true,
             });
         }
