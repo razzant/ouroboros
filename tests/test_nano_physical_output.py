@@ -208,6 +208,23 @@ def test_a_catalog_maximum_raises_no_openrouter_route_whose_routing_may_pick_ano
     assert main_wire_ceiling(MAIN_REPLY_CEILING_TOKENS, catalog, context, {"provider": "openrouter"}, sealed) == C
 
 
+def test_the_send_seam_reads_the_routing_its_candidate_carries(monkeypatch):
+    """#4522 review wave 3 (Fable A1): ``bound_reply_allowance`` hands the candidate's own provider object to the proof,
+    so a recovery rung's pin on a default-routed OpenRouter route keeps the reserve while the unpinned send is raised."""
+    from ouroboros import response_limits
+    from ouroboros.response_limits import ResponseLimit
+
+    monkeypatch.setattr(response_limits, "response_limit_for_target", lambda _target: ResponseLimit(
+        131_072, "confirmed", "OpenRouter top_provider.max_completion_tokens"))
+    target = {"provider": "openrouter", "model": "z-ai/glm-5.3-flash"}
+    body = {"model": target["model"], "messages": [{"role": "user", "content": "short"}],
+            "max_tokens": MAIN_REPLY_CEILING_TOKENS}
+    with ua.bind_physical_attempt_context(_proven(1_048_576)):
+        assert llm_attempt.bound_reply_allowance(target, body)["max_tokens"] == MAIN_REPLY_CEILING_TOKENS
+        pinned = {**body, "extra_body": {"provider": {"only": ["baseten"], "allow_fallbacks": False}}}
+        assert llm_attempt.bound_reply_allowance(target, pinned)["max_tokens"] == C
+
+
 def test_a_request_above_the_reserve_without_a_main_context_keeps_its_own_allowance(transport):
     """A helper's own ceiling (deep self-review asks 100,000) is not the Main rule's: nothing lowers it to the reserve."""
     _root, client, sent = transport
