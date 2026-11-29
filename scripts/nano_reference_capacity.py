@@ -75,6 +75,7 @@ GOVERNANCE_BASELINE = {"qwen35": 17_972, "gemma4": 18_346}
 GOVERNANCE_LIMIT = {model: (base * 105 + 99) // 100 for model, base in GOVERNANCE_BASELINE.items()}
 GOVERNANCE_PARTS = ("system", "bible", "body_map")
 MEMORY_PARTS = ("identity", "scratchpad", "shared_understanding", "marks", "owner_rules", "knowledge_index")
+PROBE_FACTS = ("refused", "refusal", "F", "memory", "memory_outline", "index_form", "W")
 # How close under the promised M the mature profiles land, and how far over this frame's M(W) the negative control starts.
 MATURE_BAND = 600
 OVERFLOW_MARGIN = 1_500
@@ -95,15 +96,15 @@ def memory_limit(window: int, frame: int, extra: int = 0) -> int:
 
 FRAME_LIMIT = WINDOW - REPLY_FLOOR - work_floor(WINDOW) - MEMORY_CHOICE  # 36 808: the frame that leaves 20 000
 PROMISED_M = memory_limit(WINDOW, FRAME_LIMIT)  # 20 000: the memory promised beside a frame at its allowance
-# A fresh install's first-round frame F by part, without this machine's strings (``machine_free``); r7: 29.11.2026,
-# ouroboros 8fd4f19d, three runs. It may grow by FRAME_TOLERANCE (their spread rounded up to 50, at most 150); a
+# A fresh install's first-round frame F by part, without this machine's strings (``machine_free``); r9: 29.11.2026,
+# ouroboros 1697e038, three runs. It may grow by FRAME_TOLERANCE (their spread rounded up to 50, at most 150); a
 # change growing it more takes the tokens from M(W) and re-measures these numbers, date and commit, in its PR.
 FRAME_PARTS = ("governance", "round_facts", "notices", "extension_tools", "rest")
 FRAME_REFERENCE = {
-    "qwen35": {"F": 35_486, "governance": 18_151, "round_facts": 553, "notices": 54, "extension_tools": 323,
-               "rest": 16_405},
-    "gemma4": {"F": 36_370, "governance": 18_531, "round_facts": 590, "notices": 60, "extension_tools": 450,
-               "rest": 16_739},
+    "qwen35": {"F": 35_267, "governance": 17_990, "round_facts": 554, "notices": 54, "extension_tools": 323,
+               "rest": 16_346},
+    "gemma4": {"F": 36_121, "governance": 18_339, "round_facts": 591, "notices": 60, "extension_tools": 450,
+               "rest": 16_681},
 }
 FRAME_TOLERANCE = 50
 
@@ -757,14 +758,16 @@ def frame_ratchet_problems(row, model):
     if row.get("F") is None or (frame := row["F"] - parts.get("machine", 0)) <= reference["F"] + FRAME_TOLERANCE:
         return []
     named = ", ".join(f"{name} {parts.get(name)} ({parts.get(name, 0) - reference[name]:+d})" for name in FRAME_PARTS)
+    paste = ", ".join(f'"{name}": {parts.get(name, 0):_}' for name in FRAME_PARTS)
     return [f"the first round's frame grew past its reference: F {frame} > {reference['F']} + {FRAME_TOLERANCE} "
-            f"without this machine's {parts.get('machine', 0)} (by part: {named}); M(W) shrinks by as much"]
+            f"without this machine's {parts.get('machine', 0)} (by part: {named}); M(W) shrinks by as much\n  To "
+            f"accept it (growth comes out of M(W)), re-measure FRAME_REFERENCE in scripts/nano_reference_capacity.py: "
+            f'three runs, their date and base commit in its comment; this run: "{model}": {{"F": {frame:_}, {paste}}}']
 
 
 def limit_note(label, model, row):
     """A frame larger than 36 808 leaves less than the promised 20 000: said, never an error (r5)."""
-    tested = row.get("M_test")
-    return None if tested is None or tested >= PROMISED_M else (
+    return None if (tested := row.get("M_test")) is None or tested >= PROMISED_M else (
         f"M(80 000) = {tested:,} на {model}: рамка больше 36 808 на {PROMISED_M - tested:,} "
         f"({label})".replace(",", " "))
 
@@ -859,9 +862,6 @@ def second_problems(row):
         errors.append(f"the second start counted {counts} after a cold count of {second.get('cold_count')}: one exact "
                       f"count of what it sends was expected, without a cold recount")
     return errors + [f"the second start: {e}" for e in fit_problems(second)]
-
-
-PROBE_FACTS = ("refused", "refusal", "F", "memory", "memory_outline", "index_form", "W")
 
 
 def fill_to_limit(counters, text, instruction, model, *, over=0, probe=None, probe_lines=60, sizes=mature_sizes,

@@ -1,4 +1,5 @@
 """The Nano capacity lane's instrument, without tokenizer wheels or a model (the lane itself runs in context-gate)."""
+import ast
 import copy
 import io
 import json
@@ -122,6 +123,11 @@ def test_a_fresh_first_round_frame_may_grow_only_by_its_tolerance(grown, expecte
     errors = reference.frame_ratchet_problems({"F": base["F"] + grown + machine, "frame_parts": parts}, "qwen35")
     assert len(errors) == expected
     assert all(f"round_facts {parts['round_facts']} (+{grown})" in error and "M(W)" in error for error in errors)
+    for error in errors:  # r9: how to accept it, with this run's entry ready to paste into FRAME_REFERENCE
+        hint, entry = error.split("\n  ")[1].split("; this run: ")
+        assert "re-measure FRAME_REFERENCE in scripts/nano_reference_capacity.py: three runs" in hint
+        [(model, numbers)] = ast.literal_eval("{" + entry + "}").items()
+        assert model == "qwen35" and numbers["F"] == base["F"] + grown == sum(numbers[n] for n in reference.FRAME_PARTS)
 
 
 def test_the_machine_part_is_this_machines_own_strings_and_nothing_else():
