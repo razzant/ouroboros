@@ -219,10 +219,6 @@ def layout(selected, options):
 
 class GeminiSession(JsonSession):
     silent_context_updates = True
-    # Provider tokens per host estimator unit, the highest measured on this engine (1.166-1.29: 1.21-1.29 over seven
-    # spoken sessions of memory-shaped text, 27.11.2026; 1.166-1.185 on the mature recall calls G13/G14). Before any receipt teaches the route's density the host prices at
-    # 1.0; a start whose estimate times this density passes the declared window is priced at it (cut or refused).
-    cold_token_density = 1.29
     acknowledged = False  # setupComplete read on this connection
     # The engine's documented input (131,072 provider tokens for both selections, read 2026-10-21): the most one prompt
     # can be, so a receipt up to it is held input and a larger one is an aggregate of passes.

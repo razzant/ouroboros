@@ -150,13 +150,12 @@ def _limit_credit(limit):
 
 
 def capacity_notice(engine, facts, *, stage, need, measured, reserve, window, fixed=None, parts=(), extra="", model="",
-                    limit=None, assumed=""):
+                    limit=None):
     """The one System line a call that could not start for lack of room leaves, with its step and Details.
 
     ``engine`` is the engine's name as the call's opening row says it; ``model`` the model id, named in Details.
     ``limit`` is the window in effect as its projection names it (source, basis, date): the catalogue is credited only
     with its own declared number; any other number is credited to ``limit``'s source, or said to be unrecorded.
-    ``assumed`` replaces "measured whole" when the need is priced at an assumed density, saying which and why.
 
     ``need`` is the input this room needs (a lower bound when ``measured`` is false: memory was not priced); what the
     engine takes is the window minus the reserve, in the same units. ``facts`` are the route's ``RouteFacts`` (or
@@ -177,8 +176,8 @@ def capacity_notice(engine, facts, *, stage, need, measured, reserve, window, fi
              + (f"declares {declared:,} ({credit})." if declared is not None else "declares no window."),
              f"Reserve for the reply and the call's working room: {reserve:,} tokens.",
              f"The selected model takes {takes:,} tokens of input on this route today: the window minus the reserve.",
-             (f"{needs}: {need:,} tokens" + (f" (fixed part {fixed:,}, memory {need - fixed:,})." if fixed is not None
-              else f", {assumed}" if assumed else ", measured whole with the call's instructions and tools.")) if measured else
+             (f"{needs}: {need:,} tokens" + (f" (fixed part {fixed:,}, memory {need - fixed:,})."
+              if fixed is not None else ", measured whole with the call's instructions and tools.")) if measured else
              f"{needs}: at least {need:,} tokens (the parts below); memory beyond them was not measured."]
     if parts:
         lines.append("Parts, largest first (estimated tokens): " + "; ".join(f"{name} {size:,}" for name, size in parts) + ".")
@@ -209,18 +208,10 @@ def session_refusal_notice(host):
     measurement = (refusal.get("fit") or {}).get("measurement") or {}
     if host._session_opened or measurement.get("capacity_total_tokens") is None:
         return None
-    accepted = (refusal.get("route_facts") or {}).get("accepted_input_tokens")
-    line = (f"the {accepted:,} this engine was shown to accept" if accepted
-            else f"the {measurement['capacity_total_tokens']:,}-token window")
     return capacity_notice(getattr(host.turn, "engine", "") or host.turn.native_model, refusal.get("route_facts") or {},
         model=host.turn.native_model, stage="session_candidate",
         need=measurement["estimated_input_tokens"], measured=True, reserve=measurement["response_reserve_tokens"],
-        window=measurement["capacity_total_tokens"], extra=str(refusal.get("detail") or ""), limit=measurement.get("window"),
-        assumed=(f"priced at {refusal.get('assumed_density')} provider tokens per estimated token, the highest "
-                 "density measured on this engine, because this route has no usage receipt yet: its estimate is "
-                 f"{measurement['raw_input_tokens']:,} tokens (characters / 4), above {line} at that density; the "
-                 "route learns its own density only from a call it answers. The engine was not contacted.")
-        if refusal.get("assumed_density") else "")
+        window=measurement["capacity_total_tokens"], extra=str(refusal.get("detail") or ""), limit=measurement.get("window"))
 
 
 _REFUSED_INPUT = {True: "The call could not start on {engine}: the engine accepted the call's setup, then refused its "
@@ -310,13 +301,12 @@ def _session_density(host, plan, estimate):
 
 
 def measure_session_wire(host, plan, messages, schemas, factory, options, *, _room_fact=True, fresh=None,
-                         canonical_rows=None, opening_allowance_tokens=None, cold_line=None):
+                         canonical_rows=None, opening_allowance_tokens=None):
     """Seal and price one complete candidate, without selecting a view or opening a socket.
 
     Admission and authored-view receipts use this same envelope measurement.
     A provider session's constructor builds the wire. Only its host-owned open starts I/O or claims resume state.
     Catch-up prices the allowance already sent in setup, not what a new setup could negotiate.
-    ``cold_line`` is the size the cold rule holds a start under (default: the declared window).
     """
     import math
     from dataclasses import asdict, replace
@@ -345,14 +335,14 @@ def measure_session_wire(host, plan, messages, schemas, factory, options, *, _ro
         from ouroboros.context_view_facts import largest_parts, memory_facts
         from types import SimpleNamespace
         _, _, measured, _ = measure_session_wire(host, plan, messages, schemas, factory, options, _room_fact=False,
-                                                 opening_allowance_tokens=opening_allowance_tokens, cold_line=cold_line)
+                                                 opening_allowance_tokens=opening_allowance_tokens)
         parts = largest_parts(SimpleNamespace(messages=messages, tool_schemas=schemas,
             accumulated_usage={'_context_measurement_density': measured['fit']['measurement']['measurement_density']},
             context_fit_plan=plan, active_effort=host.effort), measured=True)
         rows = [*messages, room_fact(measured['fit']['measurement'], parts, source=source,
             memory=memory_facts(plan, plan.initial_mode, messages))]
         session, request, evidence, window = measure_session_wire(host, plan, rows, schemas, factory, options,
-            _room_fact=False, opening_allowance_tokens=opening_allowance_tokens, cold_line=cold_line)
+            _room_fact=False, opening_allowance_tokens=opening_allowance_tokens)
         if canonical_rows is not None:
             canonical_rows[:] = rows
         return session, request, evidence, window
@@ -377,15 +367,6 @@ def measure_session_wire(host, plan, messages, schemas, factory, options, *, _ro
             raise RealtimeSetupError("output_bound", "provider output bound must be positive or unknown")
         raw = max(canonical, estimate_context_prompt_tokens([session.wire]))
         ratio, basis = _session_density(host, plan, raw)
-        cold, assumed = getattr(session, 'cold_token_density', None), None  # the engine's highest measured density
-        line = cold_line or facts.conversation_window_tokens
-        if basis == 'cold_estimate' and cold and line and math.ceil(raw * cold) > line:
-            # Before any receipt the route's density is unknown: a start whose size at the engine's highest measured
-            # density passes the line (the declared window) is priced at it, and session_candidate steps it down at
-            # 1.0 to floor(window / density), below the engine's eviction trigger. One that cannot shed that far is
-            # measured against what the engine was shown to accept (``cold_line``): within it, it starts at 1.0 and
-            # its first receipt refits it; above it, it is refused before any socket.
-            ratio, assumed = cold, cold
         measured, book = math.ceil(raw * ratio), math.ceil(raw_book * ratio)
         working = max(facts.working_reserve_tokens or plan.output_reserve_tokens, bound or 0)
         request = AttemptRequest(model=host.turn.model, provider=host.turn.route.accounting_provider,
@@ -400,7 +381,7 @@ def measure_session_wire(host, plan, messages, schemas, factory, options, *, _ro
             owner_nano=plan.preferred_mode == 'nano', input_tokens=measured - book,
             raw_input_tokens=raw - raw_book, window_record=window)
             if window.usable is not None else allowance)
-        return item, session, request, window, raw, ratio, basis, assumed, measured, book, reserve, reply
+        return item, session, request, window, raw, ratio, basis, measured, book, reserve, reply
 
     price_reply = (plan.initial_mode == 'nano' and opening_allowance_tokens is None
                    and resolve_window(plan, plan.output_reserve_tokens, root=host.ctx.drive_root,
@@ -427,7 +408,7 @@ def measure_session_wire(host, plan, messages, schemas, factory, options, *, _ro
             result = measure(floor)
     else:
         result = measure(selected.output_allowance_tokens)
-    selected, session, request, window, raw, ratio, basis, assumed, measured, book, reserve, _ = result
+    selected, session, request, window, raw, ratio, basis, measured, book, reserve, _ = result
     wire = canonical_json(session.wire)
     capacity = window.total_equivalent if window.usable is not None else None
     deficit = max(0, measured + reserve - capacity) if capacity is not None else None
@@ -448,11 +429,11 @@ def measure_session_wire(host, plan, messages, schemas, factory, options, *, _ro
         candidate_context_sha256=selected.sha256, candidate_context_size_bytes=len(selected.messages_json.encode()))
     evidence = {"fit": asdict(fit), "route_facts": asdict(facts), "tool_count": len(schemas),
                 "input_sha256": request.candidate_context_sha256, "wire_sha256": request.candidate_raw_sha256,
-                "units": facts.basis, **({"assumed_density": assumed} if assumed else {})}
+                "units": facts.basis}
     return session, request, evidence, window
 
 
-def _publish_room_reader(host, plan, prior, rows, schemas, factory, options, evidence, cold_line=None):
+def _publish_room_reader(host, plan, prior, rows, schemas, factory, options, evidence):
     """Publish the exact reader only for the selected send."""
     from ouroboros.context_source_view import fresh_room_rows
     from ouroboros.context_budget import bound_host_row
@@ -463,8 +444,7 @@ def _publish_room_reader(host, plan, prior, rows, schemas, factory, options, evi
     _, placeholder = fresh_room_rows(current, drive_root=host.ctx.drive_root, task_id=host.ctx.task_id)
     _, reader = fresh_room_rows(current, drive_root=host.ctx.drive_root, task_id=host.ctx.task_id, persist=True)
     rows[-1] = bound_host_row('ouroboros_context_facts', rows[-1]['content'].replace(placeholder, reader))
-    session, request, sealed, window = measure_session_wire(host, plan, rows, schemas, factory, options, _room_fact=False,
-                                                            cold_line=cold_line)
+    session, request, sealed, window = measure_session_wire(host, plan, rows, schemas, factory, options, _room_fact=False)
     room = evidence['work_room']
     remaining = (window.usable - sealed['fit']['measurement']['estimated_input_tokens']
                  if window.usable is not None else None)
@@ -596,13 +576,11 @@ def session_candidate(host, factory, options, *, observation_fp=None):
     room_attempted = False
     room_facts = not options.resume_handle
     return_room, floor_attempted = 0, False
-    cold_line = None  # the declared window; the accepted input once nothing is left to shed
     while True:
         rows = [*current, *extra]
         sent_rows = list(current)
         session, request, evidence, physical_window = measure_session_wire(
-            host, plan, current, schemas, factory, options, canonical_rows=sent_rows, _room_fact=room_facts,
-            cold_line=cold_line)
+            host, plan, current, schemas, factory, options, canonical_rows=sent_rows, _room_fact=room_facts)
         measurement = evidence['fit']['measurement']
         measured, raw = measurement['estimated_input_tokens'], measurement['raw_input_tokens']
         ratio = measurement['measurement_density']
@@ -631,27 +609,20 @@ def session_candidate(host, factory, options, *, observation_fp=None):
             evidence['work_room'].update(reason='start_room_shortfall', detail=detail)
             if not any(row.get('_host_context_kind') == 'context_start_room' for row in current):
                 notice = bound_host_row('context_start_room', detail)
-                _, with_notice, _, _ = measure_session_wire(host, plan, [*current, notice], schemas, factory, options,
-                                                            _room_fact=room_facts, cold_line=cold_line)
+                _, with_notice, _, _ = measure_session_wire(host, plan, [*current, notice], schemas, factory, options, _room_fact=room_facts)
                 if main_context_fit_refusal(with_notice) is None:
                     current.append(notice)
                     continue
         book = measurement['required_book_tokens']
         book_only = bool(refusal and book and 0 < -refusal['free_tokens'] <= book)
-        ordinary_free = available + book + _reply_room(plan, measurement, reserve) if available is not None else None
-        # Refused only because the density is assumed (it fits at 1.0): step down to the cold rule's own line at 1.0,
-        # with no slack priced at the assumed density (the start room at that line already exceeds the slack's goal).
-        assumed = evidence.get('assumed_density')
-        line = math.floor((cold_line or window) / assumed) if assumed else 0
-        assumed_only = bool(refusal and line and ordinary_free is not None and ordinary_free + measured - raw >= 0)
-        if refusal and not book_only and not return_room and not assumed_only:
+        if refusal and not book_only and not return_room:
             return_room = reclaim_low_water_margin(None, physical_window.boundary)
+        ordinary_free = available + book + _reply_room(plan, measurement, reserve) if available is not None else None
         top_up = (refusal is None and not start_work and not floor_attempted
                   and ordinary_free is not None and ordinary_free < return_room)
         if refusal is None and not top_up:
             if room_facts:
-                published = _publish_room_reader(host, plan, current, sent_rows, schemas, factory, options, evidence,
-                                                 cold_line)
+                published = _publish_room_reader(host, plan, current, sent_rows, schemas, factory, options, evidence)
                 session, request, evidence, physical_window = published
             if schema_mode != host._schemas_mode or schemas != host.schemas:
                 host._reselect_tools(schema_mode, selected=schemas)
@@ -663,15 +634,14 @@ def session_candidate(host, factory, options, *, observation_fp=None):
         rung = None if book_only else "floor" if top_up else next(steps, None)
         if rung is not None:
             def measure(candidate):
-                return measure_session_wire(host, plan, candidate, schemas, factory, options, _room_fact=room_facts,
-                                            cold_line=cold_line)[2]['fit']['measurement']['estimated_input_tokens']
+                return measure_session_wire(host, plan, candidate, schemas, factory, options, _room_fact=room_facts)[2]['fit']['measurement']['estimated_input_tokens']
             usable += book  # transcript and memory recovery cannot pay for a directly required handbook
-            goal = raw - line if assumed_only else max(0, return_room - ordinary_free)
+            goal = max(0, return_room - ordinary_free)
             if rung == "bodies" and not start_work:  # visible bodies pay only the physical excess
                 goal = max(0, -ordinary_free)
                 if not goal:
                     continue
-            before, before_assumed = measured, assumed
+            before = measured
             if rung == "floor":
                 floor_attempted = True
                 # The same memory + book walk as text, after exposed tool bodies.
@@ -683,8 +653,7 @@ def session_candidate(host, factory, options, *, observation_fp=None):
                     basis = replace(plan, window_record=physical_window, working_reserve_tokens=reserve) if running else plan
                     room = min(return_room, goal)
                     rebound = basis.reproject_for_route(window_tokens=physical_window.total_equivalent if running else window,
-                        known_window=known, ratio=1.0 if assumed_only else ratio,
-                        output_reserve=physical_window.reserve if running else plan.output_reserve_tokens,
+                        known_window=known, ratio=ratio, output_reserve=physical_window.reserve if running else plan.output_reserve_tokens,
                         tool_schemas=schemas, start_mode=plan.initial_mode,
                         current_messages=[*(sent_rows if running else current), *extra], refused_tokens=goal - room,
                         slack_tokens=room, measured_input_tokens=raw, start_work=False, telling_floor=bool(ordered),
@@ -696,22 +665,20 @@ def session_candidate(host, factory, options, *, observation_fp=None):
                     candidate, selected, trial_told = project(rebound)
                     trial_rows = list(candidate)
                     _, trial, next_fit, next_window = measure_session_wire(host, rebound, candidate, selected,
-                        factory, options, canonical_rows=trial_rows, _room_fact=room_facts, cold_line=cold_line)
+                        factory, options, canonical_rows=trial_rows, _room_fact=room_facts)
                     next_measurement = next_fit['fit']['measurement']
                     after = next_measurement['estimated_input_tokens']
                     next_free = (next_window.usable - after + next_measurement['required_book_tokens']
                                  + _reply_room(rebound, next_measurement, reserve))
                     if next_free <= ordinary_free or top_up and main_context_fit_refusal(trial) is not None:
                         break
-                    receipts.append({'rung': rung, 'before_tokens': before, 'after_tokens': after,
-                                     **({'before_assumed_density': before_assumed} if before_assumed else {})})
+                    receipts.append({'rung': rung, 'before_tokens': before, 'after_tokens': after})
                     plan, current, schemas, told = rebound, candidate, selected, trial_told
                     schema_mode = rebound.initial_mode
                     physical_window, sent_rows = next_window, trial_rows
-                    ordinary_free, before, before_assumed = next_free, after, next_fit.get('assumed_density')
+                    ordinary_free, before = next_free, after
                     raw, ratio = next_measurement['raw_input_tokens'], next_measurement['measurement_density']
-                    goal = (raw - line if assumed_only and next_fit.get('assumed_density')
-                            else max(0, return_room - ordinary_free))
+                    goal = max(0, return_room - ordinary_free)
                     if not goal or ordinary_free >= 0 and (not running or after > physical_window.usable):
                         break
                 continue
@@ -735,16 +702,10 @@ def session_candidate(host, factory, options, *, observation_fp=None):
                     replacing_host_kinds=('ouroboros_context_facts',))
             after = measure(current)
             if after < measured:
-                receipts.append({'rung': rung, 'before_tokens': measured, 'after_tokens': after,
-                                 **({'before_assumed_density': assumed} if assumed else {})})
+                receipts.append({'rung': rung, 'before_tokens': measured, 'after_tokens': after})
             continue
         if room_facts:
             room_facts = False  # refusal evidence names no unpublished prior-view reader
-            continue
-        if evidence.get('assumed_density') and cold_line is None and facts.accepted_input_tokens:
-            # Nothing is left to shed and only the assumed density refuses: a start the engine was shown to accept even
-            # at that density starts at 1.0, and its first receipt refits it (a cold route learns only from a call).
-            cold_line, room_facts = facts.accepted_input_tokens, not options.resume_handle
             continue
         from ouroboros.observability import persist_physical_candidate
         detail = CONTEXT_CAPACITY_DETAIL

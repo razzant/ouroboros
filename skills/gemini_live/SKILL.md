@@ -73,16 +73,6 @@ provider-token window with a 10,000 reserve (setups to about 108,000), under the
 at 118.8-120.6k kept it in two of three calls, and the extended-thinking numbers
 stand on two sessions (2026-11-27). 129,060 is recorded as accepted input; the
 documented 131,072 provider-token input limit is a separate quantity.
-Before any receipt the host prices this route at 1.0 provider tokens per estimator
-unit; the session declares `cold_token_density` 1.29 (the highest of the measured 1.166-1.29),
-and a start whose estimate at it passes the declared 118,000 window steps down at 1.0,
-with no further slack, to 91,472 units (118,000 / 1.29: rows cut or memory folded with
-addresses, below the eviction trigger). A start that cannot shed that far starts at
-1.0 when its estimate at 1.29 is within the accepted 129,060 (its first receipt refits
-it at the learned density) and is refused before any socket above that. Against a
-calibrated fit (108,000 at its own density) this withholds up to about 1.2k units at
-the measured densities and more for lighter text (about 6-9k at 1.075-1.10), on the
-route's first call only.
 Every completed response reports modality usage, cached input and thinking units
 where Gemini supplies them, with raw evidence and status. Sparse modality lists
 prove omitted zeroes when their counts cover the reported total, or for an input
