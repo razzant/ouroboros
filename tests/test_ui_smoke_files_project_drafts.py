@@ -709,6 +709,59 @@ def test_files_opens_on_the_folders_own_entries_with_its_hidden_ones_after_them(
     _capture(page, f"files-{engine}-hidden-switch-phone")
 
 
+# The filter's row: whether Hidden files wrapped under the filter, the field's height against the touch minimum, the
+# switch's reach (its input) against the filter's box, a point just inside the filter's bottom edge above the switch,
+# the words' centre and the switch's state.
+TOOLBAR_REACH = """() => {
+    const filter = document.querySelector('#files-search'), input = document.querySelector('#files-hidden');
+    const field = input.closest('.ui-switch-field'), words = field.lastElementChild.getBoundingClientRect();
+    const [f, l, r] = [filter, field, input].map((node) => node.getBoundingClientRect());
+    return {coarse: matchMedia('(pointer: coarse)').matches, wrapped: l.top >= f.bottom, field: l.height,
+            minimum: parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--touch-target-min')),
+            reachTop: r.top, filterBottom: f.bottom, filterEdge: [r.left + r.width / 2, f.bottom - 2],
+            words: [words.left + words.width / 2, words.top + words.height / 2], on: input.checked,
+            focus: document.activeElement?.id || null};
+}"""
+
+
+def test_hidden_files_under_a_finger_is_a_target_of_its_own_and_leaves_the_filter_whole(files_ui):
+    """Hidden files (owner decision 27.11.2026, #4372 item 2) under a finger: where the filter's row wraps (a tablet's
+    list column beside the preview), the switch's row is the touch minimum tall and its reach stays inside it, so a tap
+    just inside the filter's bottom edge is the filter's and a tap on the words turns the switch (DESIGN "Touch and
+    containment": a row that wraps gives its controls the minimum as their own height). A mouse keeps one row."""
+    ui, engine = files_ui, files_ui["engine"]
+    tablet = ui["new_page"](viewport={"width": 1180, "height": 820}, has_touch=True)
+    _files_gateway(tablet)
+    tablet.goto(ui["url"] + "/")
+    tablet.wait_for_selector("#page-chat")
+    tablet.evaluate("() => document.querySelector('[data-nav-page=\"files\"]').click()")
+    tablet.wait_for_selector("#page-files.active .files-entry")
+    # The band's height reaches the filter's row through its own observer (files.js): measured once it has.
+    tablet.wait_for_function("() => parseFloat(document.querySelector('#page-files').style.getPropertyValue('--files-band-h')) > 0")
+    tablet.evaluate(FRAMES)
+    seen = tablet.evaluate(TOOLBAR_REACH)
+    assert seen["coarse"] and seen["wrapped"], ("the list column beside the preview puts Hidden files on the next line", seen)
+    assert seen["field"] >= seen["minimum"], ("the wrapped row is a finger's target of its own", seen)
+    assert seen["reachTop"] >= seen["filterBottom"], ("the switch's reach starts below the filter", seen)
+    tablet.touchscreen.tap(*seen["filterEdge"])
+    edge = tablet.evaluate(TOOLBAR_REACH)
+    assert edge["on"] is seen["on"] and edge["focus"] == "files-search", ("the filter's own bottom edge is the filter's", edge)
+    tablet.touchscreen.tap(*seen["words"])
+    assert tablet.evaluate(TOOLBAR_REACH)["on"] is not seen["on"], "a tap on the words turns the switch"
+    _capture(tablet, f"files-{engine}-hidden-switch-tablet")
+
+    desk = ui["new_page"](viewport={"width": 1280, "height": 800})
+    _files_gateway(desk)
+    desk.goto(ui["url"] + "/")
+    desk.wait_for_selector("#page-chat")
+    desk.click('[data-nav-page="files"]')
+    desk.wait_for_selector("#page-files.active .files-entry")
+    desk.wait_for_function("() => parseFloat(document.querySelector('#page-files').style.getPropertyValue('--files-band-h')) > 0")
+    desk.evaluate(FRAMES)
+    seen = desk.evaluate(TOOLBAR_REACH)
+    assert not seen["coarse"] and not seen["wrapped"], ("a mouse keeps the filter and the switch in one row", seen)
+
+
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_project_sources_keep_selected_target(direct_server_with_data, engine):  # noqa: F811
     pytest.importorskip("playwright.sync_api")

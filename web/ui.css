@@ -1797,8 +1797,13 @@ textarea[placeholder]:where(:placeholder-shown) { overflow-x: hidden; }
 .ui-switch input[aria-busy="true"] + .ui-switch-track { opacity: var(--control-disabled-opacity); }
 .ui-switch input[aria-busy="true"]:checked + .ui-switch-track { background: var(--green); }
 /* A switch that says its own words beside it (a list's own filter: Official only, Hidden files): one label holds both,
-   so a press on the words turns it too; the words stay quiet, in the secondary ink at the body size. */
+   so a press on the words turns it too; the words stay quiet, in the secondary ink at the body size. Under a finger the
+   label is the touch minimum tall, so the switch's reach is its own and never covers a neighbour (the filter above a
+   wrapped row). */
 .ui-switch-field { display: inline-flex; align-items: center; gap: var(--space-2); color: var(--text-secondary); font-size: var(--type-body); cursor: pointer; }
+@media (pointer: coarse) {
+    .ui-switch-field { min-height: var(--touch-target-min); }
+}
 .ui-status:empty { display: none; }
 @media (max-width: 640px), (pointer: coarse) {
     .ui-control { font-size: var(--type-section); }
