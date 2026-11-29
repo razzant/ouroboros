@@ -458,7 +458,7 @@ export function keptStopToast(receipt, name) {
     }
 }
 
-export function initActivity({ mount, ws, state = null, openDashboardTab = null } = {}) {
+export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
     if (!mount) return { refresh: () => {} };
     let busy = false;
     // The switch's preview is being read (seconds on a large install): a repaint meanwhile keeps saying so.
@@ -976,9 +976,14 @@ export function initActivity({ mount, ws, state = null, openDashboardTab = null 
         }
     });
 
-    // Its row chosen, or the Dashboard brought into view on it with a box for it (a visit sends no tab event, as Costs' return).
+    // Its row chosen or the Dashboard shown (a visit sends no tab event, as Costs' return): once the navigation settles, as
+    // a jump names its page right after the visit, Activity reads if its panel has a box (it is the page in front; one
+    // column's list draws none). A jump's two events read once.
+    let settling = false;
     const shown = (event) => {
-        if (event?.detail?.tab === 'activity' || (event?.detail?.page === 'dashboard' && state?.dashboardActiveSubtab === 'activity' && mount.getClientRects().length)) refresh();
+        if (settling || (event?.detail?.tab !== 'activity' && event?.detail?.page !== 'dashboard')) return;
+        settling = true;
+        queueMicrotask(() => { settling = false; if (mount.getClientRects().length) refresh(); });
     };
     const visits = ['ouro:dashboard-subtab-shown', 'ouro:page-shown'];
     visits.forEach((type) => window.addEventListener(type, shown));

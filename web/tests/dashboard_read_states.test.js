@@ -53,33 +53,56 @@ test('Activity task list waits for migration and refreshes itself after publicat
     assert.equal(calls.filter(url => url === queueUrl).length, 4, 'destroy cancels migration retries');
 });
 
-test('Activity, the Dashboard\'s first page, reads when the Dashboard comes into view on it, and only then', async (t) => {
+test('Activity, the Dashboard\'s first page, reads once it is in view after a navigation settles, and only then', async (t) => {
     const { mount, routes, ws, window, calls } = setup(t);
     emptyActivity(routes);
-    const state = { activePage: 'dashboard', dashboardActiveSubtab: 'activity' };
-    const activity = initActivity({ mount, ws, state });
+    const content = new NodeStub(); content.id = 'content'; mount.appendChild(content);
+    const state = { activePage: 'chat', dashboardActiveSubtab: 'activity' };
+    const dashboard = initDashboard({ state });
+    const panel = dashboard.page.querySelector('#dashboard-panel-activity');
+    // Its panel has a box while the Dashboard is the page shown on it, beside the list (two panes) or opened as a level.
+    let twoPanes = true;
+    panel.getClientRects = () => (state.activePage === 'dashboard' && !panel.hidden
+        && (twoPanes || dashboard.page.dataset.sectionView === 'page') ? [{ width: 1 }] : []);
+    const activity = initActivity({ mount: panel, ws, state });  // the app's context, as app.js passes it
     const reads = () => calls.filter((url) => url === queueUrl).length;
-    const placeShown = async (page) => {
+    const settled = async () => { for (let i = 0; i < 8; i += 1) await settle(); };
+    // One navigation as the shell commits it (app.js commitPage): the place is announced, then a jump names its page.
+    const go = async (page, tab = '') => {
+        state.activePage = page;
         window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page } }));
-        for (let i = 0; i < 8; i += 1) await settle();
+        if (tab) dashboard.activateTab(tab);
+        await settled();
     };
-    // A visit with no tab event (the owner opens the Dashboard, or comes back to it): the open page reads.
-    await placeShown('dashboard');
-    assert.equal(reads(), 1);
-    assert.match(section(mount, 'queue').textContent, /Nothing running or queued/);
-    // Another place, another chosen page, or a page with no box (one column's list): nothing is read.
+    await go('dashboard', 'activity');
+    assert.equal(reads(), 1, 'a jump to Activity, already the page it opens on, reads once for its two events');
+    assert.match(section(panel, 'queue').textContent, /Nothing running or queued/);
+    await go('settings');
+    await go('dashboard');
+    assert.equal(reads(), 2, 'a visit with no tab event (the Dashboard pressed, or returned to) reads the page in front');
+    await go('settings');
+    await go('dashboard', 'costs');
+    assert.equal(reads(), 2, 'a jump to Costs reads nothing for the Activity it passed on the way');
+    await go('settings');
+    await go('dashboard');
     window.dispatchEvent(new CustomEvent('ouro:page-shown'));  // an event with no detail says nothing either
-    await placeShown('chat');
-    state.dashboardActiveSubtab = 'logs';
-    await placeShown('dashboard');
-    state.dashboardActiveSubtab = 'activity';
-    mount.getClientRects = () => [];
-    await placeShown('dashboard');
-    assert.equal(reads(), 1);
+    await settled();
+    assert.equal(reads(), 2, 'Costs chosen earlier: a visit reads nothing for Activity');
+    // One column: the list stands alone, and a page has a box only once its row is pressed.
+    twoPanes = false;
+    const strip = dashboard.page.querySelector('[role="tablist"]');
+    await strip.fire('keydown', { target: dashboard.page.querySelector('#dashboard-tab-costs'), key: 'Home', preventDefault() {} });
+    await settled();
+    assert.equal(state.dashboardActiveSubtab, 'activity');
+    assert.equal(reads(), 2, 'Home selects Activity on one column\'s list without drawing it: nothing is read');
+    await strip.fire('click', { target: dashboard.page.querySelector('#dashboard-tab-activity') });
+    await settled();
+    assert.equal(reads(), 3, 'pressed, its page opens and reads once');
     activity.destroy();
-    delete mount.getClientRects;
-    await placeShown('dashboard');
-    assert.equal(reads(), 1, 'a destroyed page hears nothing');
+    await go('settings');
+    await go('dashboard', 'activity');
+    assert.equal(reads(), 3, 'a destroyed page hears nothing');
+    dashboard.destroy();
 });
 
 test('Activity names known non-Project scope waits without implying a Project', async (t) => {
