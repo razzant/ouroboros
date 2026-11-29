@@ -336,3 +336,25 @@ def test_a_measured_refusal_keeps_its_slack(tmp_path, monkeypatch, host_world):
     print('L33_ASKED', asked, evidence.get('recovery'), flush=True)
     assert ratio == 1.17 and abs(slack * 1.17 - 14_750) <= 1.17, asked
     assert abs(saving['nano'] - slack - (math.ceil(95_000 * 1.17) - 108_000) / 1.17) <= 2, asked
+
+
+def test_the_documented_input_reaches_the_host_when_a_connection_publishes(host_world, packages):
+    """GWREV2 Neon F1: every connection fits on its own view, so receipts during a call see the engine's documented
+    input; but publishing the view left the host without it, and a receipt recorded on the host afterwards fell back to
+    the accepted 129,060 and held nothing at 129,500."""
+    import copy
+    from types import SimpleNamespace
+    from ouroboros import live_context_view
+    from ouroboros.live_connections import publish
+    from ouroboros.realtime_setup import session_candidate
+    host, provider = gemini_host(host_world)
+    assert host._engine_input_tokens is None  # declared before any adoption
+    view = copy.copy(host)
+    view.ctx = copy.copy(host.ctx)
+    session_candidate(view, provider['session'], LiveOptions())
+    publish(host, view)
+    assert host._engine_input_tokens == 131_072
+    host._physical_context, host._held_input, host._growth = SimpleNamespace(measurement_density=1.0), 0, 0
+    live_context_view.record_response_context(host, 'late', {'text_input_tokens': 129_021, 'audio_input_tokens': 479},
+                                              {'promptTokenCount': 129_500}, 'completed')
+    assert host._held_input == 129_500

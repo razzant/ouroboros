@@ -429,7 +429,7 @@ class ConversationHost:
         self._selected_text_estimate = self._selected_raw_estimate = 0
         self._session_instructions = ""
         self._response_text_estimates = {}
-        self._density_input = 0
+        self._density_input, self._engine_input_tokens = 0, None
         self._connection_accounting = False
         self._session_opened = False
         self._connection_quote = None

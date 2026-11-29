@@ -23,7 +23,7 @@ from ouroboros.realtime_session import joined
 CURRENT = ContextVar('live_connection', default=None)
 FIELDS = ('plan', '_physical_context', '_renewal_window', '_renewal_facts', '_held_input', '_growth',
           '_history_at_receipt', '_serving_history_at_receipt', '_selected_text_estimate', '_selected_raw_estimate', '_session_instructions',
-          '_density_input', '_connection_quote', '_connection_accounting', '_meter_watermark', 'connection_number',
+          '_density_input', '_engine_input_tokens', '_connection_quote', '_connection_accounting', '_meter_watermark', 'connection_number',
           '_view_session_factory', '_view_session_options', '_prepared_view', '_schemas_mode',
           '_history_tokens', '_history_cached_version', '_fitted_frame_rows')
 
