@@ -276,7 +276,7 @@ def prepare_directory_execution(ctx, gateway, target_root, authority, strategy, 
             validate_workspace_root(target_root, system_repo_dir=ctx.repo_dir, drive_root=custody.custody_root(ctx))
         except ValueError as exc:
             if not investigation:
-                if hint := child_source_hint(exc):
+                if hint := child_source_hint(exc, operation="delegated"):
                     raise WorkspaceRootError(f"{exc}{hint}") from exc
                 raise
             raise ValueError(f"{exc}; an evidence-only investigation has no private copy for this folder, "

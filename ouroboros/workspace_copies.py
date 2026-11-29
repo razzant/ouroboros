@@ -107,6 +107,109 @@ def admitted_copy_metadata(write_root: str, data_dir: Any = None) -> dict:
     raise ValueError("provisioned isolated child has no task-owned registry binding")
 
 
+# Records folder -> (its generation, the data root's folds, the drive layouts its records' sources lie in).
+_HELD_LAYOUTS: dict = {}
+
+
+def _folds(path: Any) -> set:
+    """``path``'s folder parts case-folded, as resolved and as its volume keeps it (``workspace_admission.kept_path``):
+    the geometry admission compares folders by (``folders_overlap``)."""
+    from ouroboros.workspace_admission import kept_path
+
+    resolved = Path(path).resolve(strict=False)
+    return {tuple(part.casefold() for part in form.parts) for form in (resolved, kept_path(resolved))}
+
+
+def _layout(folds: set, root: set) -> str:
+    """The data root's child drive layout a path (its ``_folds``) lies in, case-folded: ``task_drives/<id>``, or
+    ``state/headless_tasks/<id>/data`` for anything under ``state/headless_tasks/<id>``, the whole folder settlement
+    removes with that drive; else ``""``."""
+    for form in folds:
+        for prefix in root:
+            rest = form[len(prefix):] if form[:len(prefix)] == prefix else ()
+            if len(rest) >= 2 and rest[0] == "task_drives":
+                return f"task_drives/{rest[1]}"
+            if len(rest) >= 3 and rest[:2] == ("state", "headless_tasks"):
+                return f"state/headless_tasks/{rest[2]}/data"
+    return ""
+
+
+def _generation(data_dir: Any, folder: Path) -> Any:
+    """The copy records' cheap identity, taken before they are read: the records folder's ``stat`` (a record or its
+    lock file written, replaced or removed, the folder's mode changed), ``"absent"`` before the first copy, or ``None``
+    while that is unknown: a legacy registry awaits its import (``private_copy_read``) or a ``stat`` failed."""
+    from ouroboros.subagent_worktrees import _legacy_registry_path
+
+    try:
+        if _legacy_registry_path(data_dir).is_file():
+            return None
+        st = folder.stat()
+    except FileNotFoundError:
+        return "absent"
+    except OSError:
+        return None
+    return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, st.st_mode
+
+
+def held_layouts(data_dir: Any = None, *, fresh: bool = True) -> tuple | None:
+    """``(the data root's folds, the drive layouts a private copy's source lies in)``, or ``None`` while that is
+    unknown. A record's source is its checkout (``repo_dir``: the child's patch returns there, and Git may run or read
+    objects through it, a submodule's configured worktree or a shared clone's pool), its Git store (``git_dir``: the
+    copy's link, branch and pins) and a delegated run's target (``target_root``). A complete reading, whoever took it,
+    stands while the records' generation (``_generation``) does; every writer replaces a record whole, which moves it,
+    so a record made unreadable in place (its mode changed, not rewritten) is seen when the folder next changes.
+    ``fresh=False`` (a retirement's last check, under the queue lock) reads no record: a changed or missing reading is
+    ``None``. An unknown answer is never kept: the records folder cannot be listed, a legacy registry awaits its import,
+    or a record cannot be read now. A record corrupt for good names nothing: its copy is already kept and reported, and
+    no remover reads it. A delegated row whose checkout and pins are both released depends on no drive. A work-domain
+    path is never resolved by the service (``work_domain.settle``) and never lies in its data root."""
+    from ouroboros import private_copy_read, work_domain
+    from ouroboros.subagent_worktrees import _data_dir, _parse_record, _records_dir
+
+    folder = _records_dir(data_dir)
+    key = str(folder)
+    cached, generation = _HELD_LAYOUTS.get(key), _generation(data_dir, folder)
+    if cached and generation is not None and cached[0] == generation:
+        return cached[1:]
+    _HELD_LAYOUTS.pop(key, None)  # an unknown or changed answer leaves no older reading behind
+    if generation is None or not fresh:
+        return None
+    read = private_copy_read.read_records(data_dir)
+    if read.unlistable or read.import_pending:
+        return None
+    rows = list(read.rows)
+    for name in sorted(read.unreadable):  # once more: a record unreadable now is unknown, one corrupt for good is not
+        try:
+            row = _parse_record(folder / name)
+        except ValueError:
+            continue
+        except OSError:
+            return None
+        if row is not None:
+            rows.append(row)
+    root = _folds(_data_dir(data_dir))
+    paths = {str(value) for row in rows if not (row.get("checkout_released") and row.get("pins_released"))
+             for value in (row.get("repo_dir"), row.get("git_dir"), row.get("target_root")) if value}
+    layouts = frozenset(filter(None, (_layout(_folds(path), root) for path in paths if not work_domain.is_work(path))))
+    _HELD_LAYOUTS[key] = (generation, root, layouts)
+    return root, layouts
+
+
+def copy_source_hold(data_dir: Any, drive: Any, *, fresh: bool = True) -> str:
+    """``copy_source_in_use`` while a private copy's source lies in the drive layout ``drive`` (a worktree child copied
+    a repository in this work's task drive, ``held_layouts``), ``copy_records_unreadable`` while that is unknown,
+    ``copy_records_changed`` when ``fresh=False`` finds no reading that still stands, else ``""``. A worktree copy's
+    checkout is linked into its source's Git store: a drive deleted under a live copy would leave it a copy no retention
+    pass, Free group or discard can judge again (PERSISTENCE ``state/private_copies``), so the drive outlives every copy
+    of it and goes on its next eligible settlement turn after the last one retires."""
+    held = held_layouts(data_dir, fresh=fresh)
+    if held is None:
+        return "copy_records_unreadable" if fresh else "copy_records_changed"
+    root, layouts = held
+    key = _layout(_folds(drive), root)
+    return "copy_source_in_use" if key and key in layouts else ""
+
+
 def copy_apply_refusal(ctx: Any, target: Path, touched: list[str]) -> str:
     """Recheck the parent's existing write rights; selecting a copy grants none.
 
