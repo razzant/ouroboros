@@ -1262,6 +1262,26 @@ def test_a_whole_checkout_row_leaves_only_when_the_parts_after_it_represent_ever
         assert (old not in seed) is retired, name
 
 
+def test_two_old_rows_of_equal_text_on_two_checkouts_are_each_covered_only_by_their_own_checkouts_parts():
+    """Astra RA4D (G8), both directions and both orders: two whole-checkout rows from before parts whose text is
+    identical but whose envelopes bind different checkouts hold different facts (a round without a checkout of its
+    own belongs to the row's); the parts of one checkout cover that row alone, whichever row is read first."""
+    legacy = commit_history()
+    legacy["rounds"].append({"attempt": 1, "commit_message": "legacy", "subject": {"snapshot_hash": "l" * 64},
+                             "critical": [{"item": "x", "reason": "OPEN LEGACY FINDING"}], "advisory": []})
+    named = deepcopy(legacy)  # the parts name the legacy round's checkout: /repo
+    named["rounds"][-1]["subject"]["checkout"] = "/repo"
+    a = _old_row(legacy)
+    b = {**deepcopy(a), view.REVIEW_CONTEXT_INDEX_KEY: {**a[view.REVIEW_CONTEXT_INDEX_KEY], "checkout": "/other"}}
+    assert a["content"] == b["content"] and view._review_index_identity(b) == ("commit", "/other")
+    head = [{"role": "system", "content": "core"}, {"role": "user", "content": "assignment"}]
+    for first, second in ((a, b), (b, a)):
+        resident._FACTS.clear()  # a process that reads them now
+        transcript = [*head, first, second, {"role": "assistant", "content": "a reply"}, *_parts(named)]
+        obsolete = resident.obsolete_review_index_positions(transcript)
+        assert (transcript.index(a) in obsolete, transcript.index(b) in obsolete) == (True, False)
+
+
 def test_an_ordinary_turn_sends_what_the_old_row_contradicts_and_a_fold_never_doubles_it(tmp_path, monkeypatch):
     """Astra RA2, repair 3 both ways. Beside a whole-checkout row from before parts, the first ordinary update sends
     the accounts when their own state differs from the row's (a gap repaired, an obligation resolved, a new gap) and

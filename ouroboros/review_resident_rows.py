@@ -333,17 +333,22 @@ def _record_line(what: Any, rid: str) -> Any:
     return head + surface + ", " + rest.partition(", ")[2]
 
 
-_FACTS: dict = {}  # visible sha256 -> ``row_facts``: a bound row's text never changes, so its facts are read once
+_FACTS: dict = {}  # (visible sha256, bound checkout) -> ``row_facts``: a bound row's text never changes, read once
 _FACTS_HELD = 512
 
 
 def _row_facts(row: Mapping[str, Any]) -> dict | None:
-    """``row_facts`` of a valid resident row, memoized by its visible hash; None when its view cannot be read."""
-    key = row[REVIEW_CONTEXT_INDEX_KEY]["visible_sha256"]
+    """``row_facts`` of a valid resident row, memoized by its visible hash and the checkout its envelope binds (two
+    old rows of equal text on two checkouts are two sets of facts, Astra RA4D); None when its view cannot be read."""
+    try:
+        identity = _review_index_identity(dict(row))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+    checkout = identity[1] if identity and _whole_checkout(identity) else None
+    key = (row[REVIEW_CONTEXT_INDEX_KEY]["visible_sha256"], checkout)
     if key not in _FACTS:
         try:
-            identity = _review_index_identity(dict(row))
-            facts = row_facts(_resident_view(row), identity[1] if identity and _whole_checkout(identity) else None)
+            facts = row_facts(_resident_view(row), checkout)
         except (ValueError, KeyError, TypeError, AttributeError):
             return None
         while len(_FACTS) >= _FACTS_HELD:
