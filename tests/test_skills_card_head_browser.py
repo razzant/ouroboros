@@ -302,6 +302,12 @@ def test_switch_and_menu_close_the_name_line_and_a_purpose_folds_only_when_it_ov
         assert whole.is_visible() and LONG in whole.inner_text(), "Details holds the whole purpose a fold cuts"
         assert no_overflow(page)
         capture(page, browser_name, width, "card-head")
+        # A later listing clears the purpose: the card loses it, and the open Details keeps none of its old words.
+        skills.set_skills([_row("weather", ""), _row("notes", "Keeps short notes.")])
+        refresh(page)
+        assert weather.locator(".skills-card-purpose").count() == 0
+        assert whole.is_hidden() and whole.evaluate("row => row.textContent.includes('forecast')") is False, \
+            "Details drops a purpose the skill no longer has"
     finally:
         if skills:
             skills.close(browser)

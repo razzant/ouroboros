@@ -955,17 +955,19 @@ export function renderInstalledSkillCard(skill, reviewingSkills = new Set(), rep
 }
 
 /** The installed purposes fold to two lines only where their words overflow (the shared edge, data-fold-clipped), and
- *  only then Details holds the whole purpose (its words are never there twice otherwise): every measure first, then every
+ *  only then Details holds the whole purpose (its words are never there twice otherwise); a card whose purpose a later
+ *  listing cleared empties that row too. A queued install (no Details) is never folded. Every measure first, then every
  *  mark, so a pass costs one layout. */
 export function foldInstalledPurposes(list) {
-    const purposes = [...list.querySelectorAll('.skills-card-purpose')];
-    const cut = purposes.map((node) => node.scrollHeight > node.clientHeight + 1);
-    purposes.forEach((node, index) => {
-        node.toggleAttribute('data-fold-clipped', cut[index]);
-        const whole = node.closest('.skills-card')?.querySelector('[data-skill-detail-purpose]');
+    const cards = [...list.querySelectorAll('.skills-installed-card')].filter((card) => !card.hasAttribute('data-lifecycle-virtual'));
+    const purposes = cards.map((card) => card.querySelector('.skills-card-purpose'));
+    const cut = purposes.map((node) => Boolean(node) && node.scrollHeight > node.clientHeight + 1);
+    cards.forEach((card, index) => {
+        purposes[index]?.toggleAttribute('data-fold-clipped', cut[index]);
+        const whole = card.querySelector('[data-skill-detail-purpose]');
         if (!whole) return;
         whole.hidden = !cut[index];
-        const words = whole.querySelector('.skills-detail-value'), text = cut[index] ? node.textContent : '';
+        const words = whole.querySelector('.skills-detail-value'), text = cut[index] ? purposes[index].textContent : '';
         if (words && words.textContent !== text) words.textContent = text;
     });
 }

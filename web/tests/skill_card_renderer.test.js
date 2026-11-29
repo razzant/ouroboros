@@ -345,19 +345,28 @@ test('the head\'s first line holds the name, the chip and then the switch and â‹
 });
 
 test('a purpose folds on the shared edge only when its words overflow, and Details shows it whole only then', () => {
-    const card = (scrollHeight, clientHeight, clipped = false) => {
+    // A list of installed cards as a page holds them: each card its purpose (or none) and its Details row.
+    const card = ({ scrollHeight = 0, clientHeight = 0, clipped = false, purpose = true, queued = false } = {}) => {
         const words = { textContent: clipped ? 'Long words.' : '' };
-        const row = { hidden: !clipped, querySelector: () => words };
-        const node = { scrollHeight, clientHeight, textContent: 'Long words.', attrs: new Set(clipped ? ['data-fold-clipped'] : []),
+        const row = queued ? null : { hidden: !clipped, querySelector: () => words };
+        const element = { hasAttribute: (name) => queued && name === 'data-lifecycle-virtual',
+            querySelector: (selector) => (selector === '.skills-card-purpose' ? node : selector === '[data-skill-detail-purpose]' ? row : null) };
+        const node = purpose ? { scrollHeight, clientHeight, textContent: 'Long words.', attrs: new Set(clipped ? ['data-fold-clipped'] : []),
             toggleAttribute(name, on) { if (on) this.attrs.add(name); else this.attrs.delete(name); },
-            closest: (selector) => (selector === '.skills-card' ? { querySelector: () => row } : null) };
-        return { node, row, words };
+            closest: (selector) => (['.skills-card', '.skills-installed-card'].includes(selector) ? element : null) } : null;
+        return { element, node, row, words };
     };
-    const long = card(72, 48), short = card(24, 48), shrunk = card(48, 48, true);
-    foldInstalledPurposes({ querySelectorAll: () => [long.node, short.node, shrunk.node] });
+    const long = card({ scrollHeight: 72, clientHeight: 48 }), short = card({ scrollHeight: 24, clientHeight: 48 });
+    const shrunk = card({ scrollHeight: 48, clientHeight: 48, clipped: true });
+    const cleared = card({ purpose: false, clipped: true }), queued = card({ scrollHeight: 72, clientHeight: 48, queued: true });
+    const cards = [long, short, shrunk, cleared, queued];
+    foldInstalledPurposes({ querySelectorAll: (selector) => (selector.includes('skills-card-purpose')
+        ? cards.filter((one) => one.node).map((one) => one.node) : cards.map((one) => one.element)) });
     assert.ok(long.node.attrs.has('data-fold-clipped') && !long.row.hidden && long.words.textContent === 'Long words.', 'cut: faded, whole in Details');
     assert.ok(!short.node.attrs.has('data-fold-clipped') && short.row.hidden && short.words.textContent === '', 'whole already: no fade, no repeat');
     assert.ok(!shrunk.node.attrs.has('data-fold-clipped') && shrunk.row.hidden && shrunk.words.textContent === '', 'a wider card that fits it drops both');
+    assert.ok(cleared.row.hidden && cleared.words.textContent === '', 'a purpose the listing cleared leaves Details with its words');
+    assert.ok(!queued.node.attrs.has('data-fold-clipped'), 'a queued install keeps its words whole, unfolded');
 });
 
 test('a locked Publish says why under itself; Open Settings stands only where the verdict names the key to set', () => {
