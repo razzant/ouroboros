@@ -107,7 +107,7 @@ def report_session(core, tools, *, root, scratch, window, reserve, mode, provide
     from ouroboros.live_conversation import ConversationHost
     from ouroboros.memory_view import snapshot_from_json
     from ouroboros.tool_policy import initial_tool_schemas
-    from skills.live_conversation.driver import INITIAL_TOOLS, call_tools, session_options
+    from skills.live_conversation.call_setup import INITIAL_TOOLS, call_tools, session_options
 
     transport, model, route, output, factory = session_inputs(provider, window, reserve, root)
     evidence = declared_evidence(window, reserve, asdict(model.facts), output)

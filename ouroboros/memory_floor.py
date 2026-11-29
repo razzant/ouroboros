@@ -224,13 +224,14 @@ def floor_allowances(*, window_tokens: Optional[int], output_reserve_tokens: Opt
             "budget": budget}
 
 
-def max_room_fact(snapshot: Optional[mv.MemoryViewSnapshot], core: Any, books: Iterable[str], *, story: int, fixed: int,
+def max_room_fact(snapshot: Optional[mv.MemoryViewSnapshot], core: Any, governance: Iterable[str], *, story: int, fixed: int,
                   schemas: int, window: int, reserve: int, work: int, ratio: float, allowance: Optional[int],
                   addressed: Optional[Mapping[str, str]] = None) -> Optional[Dict[str, Any]]:
-    """The Max room of one start, the host's measure in the owner's Max frame with whole books.
+    """The Max room of one start, the host's measure in the owner's Max frame with the Body Map whole.
 
     ``story`` is its tokens. ``allowance`` is the memory room that frame leaves (``None``: an unknown window, no fact).
-    ``floor_need`` is the books, core, my knowledge (its index, shared understanding, a project's journal), source
+    ``governance`` is that frame's governance blocks as sent: beyond my core they hold the Body Map.
+    ``floor_need`` is the Body Map, core, my knowledge (its index, shared understanding, a project's journal), source
     registry, scratchpad and held note heads, runtime facts (Health, recent activity, drive state too), the skills (their
     lines and always-in-context bodies) and subagents, the connections map Max shows, assignment, reply reserve and work
     room; ``zero_need`` adds the tool schemas, ``need`` my memory in its ordinary forms (task lines collapsed, nothing
@@ -255,7 +256,7 @@ def max_room_fact(snapshot: Optional[mv.MemoryViewSnapshot], core: Any, books: I
     mine = {"knowledge": view_tokens(core.dynamic_head_text) - design, "design bible": design,
             "source registry": sent(core.dynamic_sections, "registry"),
             "scratchpad": sent(core.dynamic_sections, "scratchpad"), "held note heads": sent(core.dynamic_sections, "held_note:")}
-    parts = {"books": max(0, sum(map(view_tokens, books)) - base),
+    parts = {"body map": max(0, sum(map(view_tokens, governance)) - base),
              "core": max(0, base + view_tokens(core.semi_stable_text) - stable),
              "runtime facts": max(0, view_tokens(core.dynamic_text) - skills - sum(  # the changing block's other sections
                  mine[name] for name in ("source registry", "scratchpad", "held note heads"))),
@@ -276,15 +277,16 @@ def max_room_fact(snapshot: Optional[mv.MemoryViewSnapshot], core: Any, books: I
 
 
 def max_room_lost(fact: Mapping[str, Any]) -> bool:
-    """Max cannot hold whole books here: my memory, even in its shortest telling of the whole horizon
-    (``telling_level``), does not fit beside them and the work's room (``telling_need``; ``need`` before it existed)."""
+    """Max does not hold here (BIBLE P1): the Body Map, my memory even in its shortest telling of the whole horizon
+    (``telling_level``) and the work's room do not fit the window (``telling_need``; ``need`` before it existed).
+    That work runs in Low, temporarily, for the window (``TEMPORARY_LOW``)."""
     return fact.get("telling_need", fact["need"]) > fact["window"]
 
 
 def with_max_room(facts: Mapping[str, Any], fact: Optional[Mapping[str, Any]], mode: str,
                   required_book: int = 0) -> Dict[str, Any]:
-    """The view facts with the start's settled Max room: ``held`` when Max kept whole books (``cuts``: the steps past
-    F1 it took); ``route`` when the books, core, assignment, reply reserve and work room alone exceed the window
+    """The view facts with the start's settled Max room: ``held`` when Max held (``cuts``: the steps past
+    F1 it took); ``route`` when the Body Map, core, assignment, reply reserve and work room alone exceed the window
     (a disclosed fact of the route); else ``crowded`` (memory or tool schemas took the room). ``headroom`` or
     ``short`` compare the whole need with the window. A held Max also counts the ``required_book`` it carries beyond
     the measured view (calibrated tokens); the choices above were made without it."""
@@ -303,16 +305,19 @@ def with_max_room(facts: Mapping[str, Any], fact: Optional[Mapping[str, Any]], m
 
 def crowded_by_memory(fact: Optional[Mapping[str, Any]]) -> bool:
     """A settled Max room (``with_max_room``) that memory lowered to Low: ``crowded`` while everything but memory
-    (books, core, assignment, tool schemas, reply reserve and work room: ``zero_need``) fits the window, so folding
-    memory can give a later start its books back. A route, or tool schemas that tip a start alone, are not memory's."""
+    (the Body Map, core, assignment, tool schemas, reply reserve and work room: ``zero_need``) fits the window, so
+    folding memory can give a later start its Max back. A route, or tool schemas that tip a start alone, are not memory's."""
     return (isinstance(fact, Mapping) and fact.get("cause") == "crowded" and isinstance(fact.get("zero_need"), int)
             and isinstance(fact.get("window"), int) and fact["zero_need"] <= fact["window"])
 
 
 REQUIRED_BOOK_WHOLE = " (this task's directly required handbook stays whole)"
-# An owner's Max whose whole books did not fit runs in Low, temporarily, for the window, and is named Low wherever its
-# mode is shown, while my human's choice stays Max (owner 21.11.2026). Its rendered key is ``low`` and its profile
-# ``task_local_low``; the owner's own Low has ``preferred_mode`` low.
+# An owner's Max that cannot hold the Body Map, my shortest tellings and the work's room runs in Low, temporarily, for
+# the window, and is named Low wherever its mode is shown, while my human's choice stays Max (owner 21.11.2026; the
+# books left that gate on 25.11.2026 and nothing else did). There the Map is whole while that frame holds my tellings
+# beside it and takes its parts and addresses before any of my memory goes below a telling, and only the window cuts
+# my memory. Its rendered key is ``low`` and its profile ``task_local_low``; the owner's own Low has
+# ``preferred_mode`` low.
 TEMPORARY_LOW = "Low, temporarily, for the window"
 # What the owner's Low target may take (``render_view_for_mode``, owner 15.11.2026, 3A): other conversations and my
 # story down to my telling; this room and my human's words not at all. The rest only the window's own start bound takes.
@@ -321,18 +326,18 @@ LOWERED_CAUSES = ("memory", "request", "route")  # ``lowered_cause``
 # Whose each part of a start's measure is (``measure_text``): core, the assignment and any other part stand alone.
 WHOSE = (("mine", ("knowledge", "source registry", "scratchpad", "held note heads")),
          ("what the request itself carries", ("connections", "runtime facts", "skills and subagents")),
-         ("my human's", ("books", "design bible")))
+         ("my human's", ("body map", "books", "design bible")))  # ``books``: a measure recorded before 26.11.2026
 
 
 def gate_need(fact: Mapping[str, Any]) -> int:
-    """What the books gate weighed (``max_room_lost``): whole books, my memory at the gate's level (my shortest telling
+    """What the Max gate weighed (``max_room_lost``): the Body Map, my memory at the gate's level (my shortest telling
     of the whole horizon, ``telling_level``), the work's room and the reply reserve; the ordinary need where no telling
     was priced, the gate then weighing that."""
     return fact.get("telling_need", fact["need"])
 
 
 def lowered_cause(fact: Mapping[str, Any]) -> str:
-    """Why a Max room lost its whole books, by its own numbers: ``route`` when the books, core, assignment, reply reserve
+    """Why a Max room did not hold, by its own numbers: ``route`` when the Body Map, core, assignment, reply reserve
     and work room exceed the window with no memory and no tool schemas (``floor_need``), ``request`` when what the request
     itself carries tips that over (``zero_need``), else ``memory``. A measure, not blame."""
     return ("route" if fact["floor_need"] > fact["window"] else "request" if fact["zero_need"] > fact["window"]
@@ -347,7 +352,7 @@ def lowered_need(fact: Mapping[str, Any]) -> Tuple[str, int]:
 
 def start_cause(facts: Optional[Mapping[str, Any]]) -> str:
     """Why a start fit's own projection (its ``memory_facts``) is below the owner's mode: ``""`` without a mode
-    switch (``floor.mode_switch``); for an owner's Max whose whole books did not fit, its Max room's ``memory``,
+    switch (``floor.mode_switch``); for an owner's Max that did not hold, its Max room's ``memory``,
     ``request`` or ``route`` (``lowered_cause``); any other narrowing by the window (Low to Nano) is ``window``."""
     facts = facts or {}
     if not (facts.get("floor") or {}).get("mode_switch"):
@@ -404,7 +409,7 @@ def addressed_text(steps: Mapping[str, Any]) -> str:
 def measure_text(fact: Mapping[str, Any], *, parts: bool = False, pages: Optional[Mapping[str, Any]] = None,
                  composition: str = "") -> str:
     """The host's measure of one start in the provable parts; the mind judges what they mean: the gate's need
-    (``gate_need``: whole books, my memory at the gate's level, the work's room, the reply reserve) against the window,
+    (``gate_need``: the Body Map, my memory at the gate's level, the work's room, the reply reserve) against the window,
     the ordinary need (my memory with no shortened form) under that name and the need with no memory; with ``parts``
     the measure by whose part it is (``WHOSE``), else the tool schemas and the need without them too; ``composition``
     names my memory at the gate's level by kind (``context_view_facts.telling_parts``). ``pages``
@@ -417,7 +422,7 @@ def measure_text(fact: Mapping[str, Any], *, parts: bool = False, pages: Optiona
         text += f"; tool schemas {fact['schemas']:,}; without them {fact['floor_need']:,}"
     if parts:
         named, grouped = dict(fact["parts"]), {name for _whose, names in WHOSE for name in names}
-        kinds = f" ({composition})" if composition and fact.get("telling") else ""  # what keeps the books out, by kind
+        kinds = f" ({composition})" if composition and fact.get("telling") else ""  # what Max could not hold, by kind
         listed = {"mine": [f"my memory at the gate's level {fact.get('telling', fact['story'] + fact['room']):,}{kinds}"],
                   "what the request itself carries": [f"tool schemas {fact['schemas']:,}"], "my human's": []}
         for whose, names in WHOSE:
@@ -434,20 +439,27 @@ def measure_text(fact: Mapping[str, Any], *, parts: bool = False, pages: Optiona
             f"Max room of {fact['allowance']:,}")
 
 
-_LOWERED_WORDS = {"memory": "Whole books, my memory at the gate's level and the work's room need",
-                  "request": "With no memory, whole books, what the request itself carries and the work's room need",
-                  "route": ("With no memory and no tool schemas, whole books beside the rest of this start (my core, the "
+_LOWERED_WORDS = {"memory": "The body map, my memory at the gate's level and the work's room need",
+                  "request": "With no memory, the body map, what the request itself carries and the work's room need",
+                  "route": ("With no memory and no tool schemas, the body map beside the rest of this start (my core, the "
                             "host's sections and the assignment) and the work's room need")}
 
 
+FIRST_CONTACT_ROOM = {"cause": "first_contact"}  # a Max room no window lowered: a refused first send did
+
+
 def lowered_line(mode: str, lowered_from: str, fact: Optional[Mapping[str, Any]] = None) -> str:
-    """Why a start left the owner's mode, in measured parts: facts only, never an instruction or a possibility."""
+    """Why a start left the owner's mode, in measured parts: facts only, never an instruction or a possibility; the
+    window only where it is the cause (a Low a refused first send took names that refusal: ``FIRST_CONTACT_ROOM``)."""
     if mode != "low":
         return (f"The window cannot hold {lowered_from.capitalize()} with even the shortest view of my memory; "
                 f"this task runs in {mode.capitalize()}.")
     head = f"{TEMPORARY_LOW}; my human's mode is {lowered_from.capitalize()}."
+    if fact and fact.get("cause") == FIRST_CONTACT_ROOM["cause"]:
+        return (f"{head} An earlier, larger request was refused on this connection and the refusal stated no window: "
+                "this first send carries the body map at its parts and addresses and my memory as that mode holds it.")
     if not fact:
-        return f"{head} The whole books did not fit beside my memory and the work's room."
+        return f"{head} The body map, my memory in its shortest tellings and the work's room did not fit the window."
     cause, need = lowered_need(fact)
     short = need - fact["window"]
     route = (", a disclosed fact of this route: folding my memory or dropping tool schemas cannot make room here"
@@ -462,7 +474,7 @@ def required_book_note(*, lowered: bool, book_tokens: int, free: Optional[int], 
     1.11.2026): a Low its room lowered keeps that book whole, and a work room left short at planning is a fact,
     never a veto, without a present-tense remaining count that later map yields would make stale.
     ``book_tokens`` and ``free`` are calibrated; ``free`` is None when nothing measured the start's room."""
-    lines = ["This task's directly required handbook stays whole beside these chapter maps."] if lowered else []
+    lines = ["This task's directly required handbook stays whole beside the body map."] if lowered else []
     if free is not None and free < work:
         lines.append(f"Start room at planning was smaller than the {work:,} tokens requested: "
                      f"this task's directly required handbook takes {book_tokens:,} tokens.")
@@ -476,7 +488,7 @@ def fit_required_book(shown, *, book, fixed, ratio, reserve, output_reserve, win
     A cold return preserves the read view for rebind; refuse early only if the book itself exceeds its admitted room.
 
     Each retry takes the next yield from ``optional_map`` (optional attachments, then an unread integrating Low
-    start's book maps) until none remains or the fixed price stops shrinking. The book does not set the reply
+    start's Body Map) until none remains or the fixed price stops shrinking. The book does not set the reply
     allowance. Return the last frame's costs for a refusal; without a memory snapshot there is no floor receipt.
     """
     room, room_data = shown.model_parts(opening_address) if shown.level is not None else ("", "")
@@ -591,8 +603,8 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
             counted_groups.add(ident)
     current = measure(level(taken))
     current = restore(snapshot, table, taken, added, target, current, level, measure, view_tokens)
-    # A Max view floored at my tellings keeps my human's words while its books are whole: when the window cannot
-    # hold it, the books go to chapter maps first (the next frame), and only there may the window take them (4A).
+    # A Max view floored at my tellings keeps my human's words while the Body Map is whole: when the window cannot
+    # hold it, the Map steps down to its parts first (the next frame), and only there may the window take them (4A).
     physical = None if floor is not None and floor_bound is None else allowances.get("physical")
     for step, ident, _whole, _short in uncovered:
         if physical is None or current <= physical:
@@ -631,7 +643,7 @@ def ordinary_level(snapshot, stages_of=ORDINARY_STAGES):
 
 
 def telling_level(snapshot):
-    """My shortest telling of the whole horizon: what a Max start prices beside whole books (``max_room_lost``)."""
+    """My shortest telling of the whole horizon: what a Max start prices beside the Body Map (``max_room_lost``)."""
     return ordinary_level(snapshot, TELLING_STAGES)
 
 
@@ -919,7 +931,7 @@ def render_view_for_mode(snapshot: mv.MemoryViewSnapshot, *, mode: str, owner_mo
     if supplied, without taking another emergency form or uncovering owner words.
     A level is priced from the snapshot's pieces, never by drawing it; ``measure_text(story_chars, room_chars)`` prices
     the two memory texts of a whole request (by default their own tokens).
-    ``request_limit`` is a measured running input goal after crediting host forms and books. The optional
+    ``request_limit`` is a measured running input goal after crediting host forms. The optional
     ``start_saving`` is separate advice: it folds to tellings only, after the ordinary view was chosen.
     ``prices``: one fit's memo (``context_fit._view_projections`` owns it, never a later fit): a level's floor note and
     the sizes its start-room line weighs are priced once there, keyed by what they read; None prices each anew.
@@ -993,7 +1005,7 @@ def render_view_for_mode(snapshot: mv.MemoryViewSnapshot, *, mode: str, owner_mo
         level = fit_memory_view(snapshot, {}, kept=level or walk['kept'], measure=measure, floor=ORDINARY_STAGES, saving=math.inf)
     elif shortest and level is None:  # A saving no form can pay takes every form in walk order; no physical bound
         # stops it before owner rows. The physical judgment of host forms never stops at a Max start's telling floor:
-        # what the window cannot hold beside the books is the books' own step (``context_fit``), not an outline's.
+        # what the window cannot hold beside the Body Map is the Map's own step (``context_fit``), not an outline's.
         level = fit_memory_view(snapshot, {**allowances, "physical": None}, saving=math.inf,
                                 **{**walk, **({} if binds else {"floor": None, "keeps": frozenset()})})
     elif level is None:
@@ -1039,7 +1051,7 @@ def view_receipt(snapshot: mv.MemoryViewSnapshot, story: str, room: str, facts: 
 # Host producers before the whole-or-outline sections, then the memory walk, all under the same
 # start budget. Running views narrow only under physical pressure or a refusal.
 HOST_STEPS = ("runtime", "review_pool", "review_continuity", "installed_skills", "drive_state",
-              "world", "subagents", "architecture_map", "development_map", "return_facts_words")
+              "world", "subagents", "body_map", "return_facts_words")
 # Optional reference sections keep their whole excerpt beside my shortest tellings until physical pressure.
 OPTIONAL_STEPS = ("design_bible",)
 
@@ -1057,13 +1069,36 @@ def optional_excerpt_fits(bound, refused, before, measure, tellings):
     return (bound is None or price <= bound) and (refused <= 0 or measure(*before) - price >= refused)
 
 
-def untold_forms(snapshot, level):
+def untold_forms(snapshot, level, told=ORDINARY_STAGES):
     """The forms of a walk's ``level`` outside the ordinary stages, each of which keeps my telling in view: they cut what
     I have not told (the end of a reply of mine F2, a page to its opening F5). Only Nano's number, which governs all my
-    memory, takes them without the window."""
+    memory, takes them without the window. With ``TELLING_STAGES``: the forms below my shortest telling of the whole
+    horizon, the level the Max gate prices (an opening, an address, a range or a count)."""
     stages = _elements(snapshot).stages
-    return frozenset((step, ident) for step, ids in level.addressed for ident in ids
-                     if stages[step, ident] not in ORDINARY_STAGES)
+    return frozenset((step, ident) for step, ids in level.addressed for ident in ids if stages[step, ident] not in told)
+
+
+def map_test(told, mode, budget, *, start, walk):
+    """One frame's ``maps_told`` (``_host_steps``), the Body Map's one test (BIBLE P1). A view already sent keeps the
+    Map while the window holds my tellings beside it (a measured recount tries them against its goal first,
+    ``context_fit._view_projections``). A start keeps it while my tellings fit its bound with the work's room (and,
+    in the owner's own Nano, that target: ``budget``), or while the window holds them and its own ``walk`` beside the
+    whole Map takes no form below a telling (nothing in memory needs the room); else the answer names what would
+    take one first: False the window, ``mode`` that budget."""
+    budget = budget if mode == "nano" else None
+
+    def stays(forms):
+        if not start:
+            return told(forms, False)
+        if told(forms, True, budget):
+            return True
+        if told(forms, False):  # the window holds my tellings: does this start's own walk keep every item at one?
+            shown = walk(forms)
+            if shown.level is None or not untold_forms(shown.snapshot, shown.level, TELLING_STAGES):
+                return True
+        return bool(budget) and told(forms, True) and mode
+    return stays
+
 
 # Host forms only the window's own start bound takes: my WORLD map stays whole while that bound holds the request with
 # memory at its shortest forms, whatever soft frame the start has (memory audit 15.11.2026, F7); when the bound cannot
@@ -1071,58 +1106,18 @@ def untold_forms(snapshot, level):
 WINDOW_ONLY = ("world",)
 # The facts beside my human's word (``return_facts``) and the people's newest words beside them (``return_facts_words``,
 # owner 18.11.2026, 1A): they stand while the window's start bound holds the request with memory at my shortest telling
-# and the books as the frame holds them, whatever a target or a selected Low asks; past it the words step first to their
-# readers, then the facts to their totals, before the books or a telling would (owner 15.11.2026, 4A: steps 3 and 4).
+# and the Body Map as the frame holds it, whatever a target or a selected Low asks; past it the Map takes its parts
+# (``_host_steps.map_first``), then the words step to their readers, then the facts to their totals, before a telling
+# would (owner 15.11.2026, 4A: steps 3 and 4; the Map before them as the chapter maps were, 28.11.2026).
 TELLING_SPARED = ("return_facts", "return_facts_words")
-# The two books' detailed maps of a Low frame (``context_layout.book_map_section``). An integrating focus's unread Low
-# start spares them like ``TELLING_SPARED`` (#3649, the owner's "keep both maps whole"), against the window alone: no
-# target or desired work room shortens them; a cold return keeps the chapter lists it held, retaining the current
-# full map when a chapter changed (``replay_book_maps``). A directly required handbook's first request that cannot go out takes them in this
-# order, its own map first, after the optional maps (owner 23.11.2026, 1; ``yield_for_book``).
-BOOK_MAPS = ("development_map", "architecture_map")
-
-
-def _held_note_steps(sections, receipts, fits, *, form="summary"):
-    """The last host forms to yield: the captured heads in address order, one at a time until ``fits``, a head only a
-    link holds (``carried_by``) before every claimed one.
-
-    In a map frame each steps to its authored summary beside its exact reader, once the physical window has left no
-    index or registry it could still outline and the request with memory at its shortest forms still exceeds the
-    heads' bound (``_host_steps``); there a claimed head without a summary stays whole, while a carried one whose
-    summary form saves no room (or that has none) keeps only its exact reader where that is shorter, so it still
-    yields first; a head shorter than its reader form stays whole. At the emergency floor only the exact reader
-    remains. A head whose reader the actor cannot open has no shorter form at either step: it stays whole.
-    """
-    from ouroboros.held_notes import HeldNoteSection
-
-    addressed = section_views(sections, receipts)
-    positions = {row["section_id"]: index for index, row in enumerate(receipts)}
-    entries = [part for part in sections if isinstance(part, HeldNoteSection)]
-    # At the emergency floor a resident summary already kept its meaning: spend the label's small saving last.
-    entries.sort(key=lambda part: (form == "reader" and part.section_id in positions
-                                   and part.summary_is_resident(addressed), not part.carried_by))
-    saved = 0
-    for part in entries:
-        position = positions.get(part.section_id)
-        if position is not None and (form != "reader" or receipts[position].get("held_note_form") != "summary"):
-            continue
-        row = part.window_receipt(form)
-        short = part.view_for_receipt(row, addressed)
-        if form == "summary" and part.carried_by and not part.summary_saves(addressed):  # its reader yields first
-            row = part.window_receipt("reader")
-            short = part.view_for_receipt(row, addressed)
-        current = addressed.get(part.section_id, part.full_text)
-        if short is None or (delta := view_tokens(current) - view_tokens(short)) <= 0:
-            continue
-        if fits(addressed):
-            break
-        addressed[part.section_id] = short
-        if position is None:
-            receipts.append({**row, "tokens_saved": delta})
-        else:
-            receipts[position] = {**row, "tokens_saved": receipts[position]["tokens_saved"] + delta}
-        saved += delta
-    return saved
+# The resident Body Map where a frame may step it down to its parts and addresses (``context_layout.body_map_section``:
+# every frame but the owner's Max, which holds it whole). One order in every frame below Max (BIBLE P1; ``map_test``):
+# whole wherever every memory item of that frame stands at a telling or better beside it, at its parts before the
+# frame's limit would put any item below one; never for a target, a desired work room or a requested saving that my
+# memory at its tellings can pay (#3649, the owner's "keep both maps whole"). A cold return keeps the parts list it
+# held, retaining the current full Map when a chapter changed (``replay_book_maps``). A directly required handbook's
+# first request that cannot go out takes it after the optional maps (owner 23.11.2026, 1; ``yield_for_book``).
+BOOK_MAPS = ("body_map",)
 
 
 def _host_steps(sections, previous, *, measure, window, reserve, ratio, saving, root, task_id, allowance=None,
@@ -1153,14 +1148,17 @@ def _host_steps(sections, previous, *, measure, window, reserve, ratio, saving, 
     steps for the window unpriced and the saving stays unpaid.
     Every frame begins from what was shown (``previous``) and pays what that frame
     still owes (``context_fit._view_projections``): steps an abandoned Max trial took
-    never reach Low, and books that paid a deficit leave no host step to pay it again.
+    never reach Low, and a Map that paid a deficit leaves no host step to pay it again.
     A ``WINDOW_ONLY`` section steps only while the request with memory at its shortest forms (``shortest``) exceeds
     ``window_bound``, the window's own start bound: neither an owner's target nor the start's own room shortens it.
     A ``TELLING_SPARED`` section steps only while the window cannot hold the request with memory at my shortest telling
-    and the books as the frame holds them (``told``: ``max_room_lost``'s own test), so before the books or a telling.
-    Given ``maps_told`` (an integrating Low start's own test, which asks no work room), ``BOOK_MAPS`` are spared so too;
-    ``listed``, the chapter lists a cold return's accepted view showed (``replay_book_maps``), stand as shown.
-    Held heads yield last (``_held_note_steps``). A map frame that holds them passes ``held_least(addressed,
+    and the Body Map as the frame holds it (``told``: ``max_room_lost``'s own test), so before the Map or a telling.
+    ``BOOK_MAPS`` answer to ``maps_told(addressed)``, the frame's one test of the Map in every focus (``map_test``):
+    True whole, False the window's step, a mode's name that mode's own budget's (the receipt's ``start_room``). The
+    Map also yields before ``TELLING_SPARED`` and ``OPTIONAL_STEPS`` sections (``map_first``), which are priced again
+    beside its parts and step only where even those leave them no room;
+    ``listed``, the parts list a cold return's accepted view showed (``replay_book_maps``), stands as shown.
+    Held heads yield last (``held_notes.head_steps``). A map frame that holds them passes ``held_least(addressed,
     physical)``, the request beside these host forms with memory at its shortest forms (``shortest``'s measure, for a
     view already sent too), and ``held_bound``, the window's own bound for a head: a start's keeps its work room, a
     view already sent has the window less its reply reserve. The indexes and the registry answer to the physical
@@ -1175,7 +1173,7 @@ def _host_steps(sections, previous, *, measure, window, reserve, ratio, saving, 
     new losses for the excerpt. If this fits the window but the whole-excerpt walk needs extra untold forms for the
     target, the map is the budget's (``start_room``), not the window's.
     """
-    from ouroboros.held_notes import HeldNoteSection
+    from ouroboros.held_notes import HeldNoteSection, head_steps
 
     receipts = [*previous, *listed]
     physical = floor_allowances(window_tokens=window or None, output_reserve_tokens=reserve,
@@ -1185,7 +1183,7 @@ def _host_steps(sections, previous, *, measure, window, reserve, ratio, saving, 
         if held_least is not None and physical is not None and not outline_left:
             def fits(forms):  # as the request stands first: memory is priced at its shortest forms only past the bound
                 return (measure is not None and measure(forms) <= held_bound) or held_least(forms, physical) <= held_bound
-            remaining = max(0, remaining - _held_note_steps(sections, receipts, fits))
+            remaining = max(0, remaining - head_steps(sections, receipts, fits))
         return receipts, remaining
 
     def keeps(part, addressed):  # True whole, False the window's map, else the budget's (``start_room``)
@@ -1202,20 +1200,37 @@ def _host_steps(sections, previous, *, measure, window, reserve, ratio, saving, 
             return False
         return budget_mode if cuts - untold_forms(mapped.snapshot, mapped.level) else True
 
-    if measure is None or not window or not root or not task_id:
+    rooted = bool(root and task_id)  # this actor reads a retained text back; else only the Map's own source reader
+
+    def map_first(addressed, start_room):
+        """The Map yields before my human's and people's returned words, the facts beside them and an optional excerpt:
+        where one of them would step beside the whole Map, the Map takes its parts and that section is priced again
+        beside them. Tokens the Map's step saved, 0 where it had none to take (no such test, no reader, already taken)."""
+        return sum(_address_optional(part, receipts, addressed, root=root, task_id=task_id, retain=retain, start_room=start_room)
+                   for part in sections if maps_told and part.section_id in BOOK_MAPS and part.section_id not in addressed
+                   and (rooted or part.reader))
+
+    if measure is None or not window or not rooted:
         if optional_fits is not None:  # the only reference forms reachable without a measured window or a reader
             addressed = section_views(sections, receipts)
-            for part in sections:
-                if part.section_id in OPTIONAL_STEPS and part.section_id not in addressed:
-                    if (whole := keeps(part, addressed)) is not True:
-                        saving = max(0, saving - _address_optional(part, receipts, addressed, root=root, task_id=task_id,
-                                                                   retain=retain, start_room=whole or False))
-        return finish(saving)
+            # With no window fact the Map answers its own test first: only the owner's target presses there.
+            for part in sorted(sections, key=lambda p: p.section_id not in BOOK_MAPS):
+                mapped = part.section_id in BOOK_MAPS and maps_told and not window and (rooted or part.reader)
+                if part.section_id in addressed or not (part.section_id in OPTIONAL_STEPS or mapped):
+                    continue
+                whole = maps_told(addressed) if mapped else keeps(part, addressed)
+                if whole is not True and not mapped and measure and map_first(addressed, whole or False):
+                    whole = keeps(part, addressed)
+                if whole is not True:
+                    saving = max(0, saving - _address_optional(part, receipts, addressed, root=root, task_id=task_id,
+                                                               retain=retain, start_room=whole or False))
+        if measure is None or not window:
+            return finish(saving)
     addressed = section_views(sections, receipts)
     candidates = [part for part in sections if part.section_id not in addressed
                   and part.section_id not in PROTECTED and not isinstance(part, HeldNoteSection)
-                  and part.operative_view is not None
-                  and len(part.operative_view) < len(part.full_text)]
+                  and part.operative_view is not None and len(part.operative_view) < len(part.full_text)
+                  and (rooted or part.section_id in BOOK_MAPS and part.reader)]
     if not candidates:
         return finish(saving)
     # No step reaches a shorter form (a pointer follows the operative view) and memory only adds to a request.
@@ -1223,6 +1238,7 @@ def _host_steps(sections, previous, *, measure, window, reserve, ratio, saving, 
                                   for part in candidates}}) if bare else None
     if least is not None and least > physical:  # every price this walk could take exceeds the window
         measure = shortest = lambda _addressed, *_physical: least
+        maps_told = maps_told and (lambda _addressed: False)  # the Map steps for it unpriced too
     initial = current = measure(addressed)
     bound = allowance if allowance is not None else physical
     if (bound is None or current <= bound) and saving == 0:
@@ -1239,8 +1255,12 @@ def _host_steps(sections, previous, *, measure, window, reserve, ratio, saving, 
         if (bound is None or current <= bound) and initial - current >= saving:
             break
         if part.section_id in OPTIONAL_STEPS and optional_fits is not None:
-            if (whole := keeps(part, addressed)) is not True and _address_optional(
-                    part, receipts, addressed, root=root, task_id=task_id, retain=retain, start_room=whole or False):
+            shown = len(receipts)
+            if (whole := keeps(part, addressed)) is not True and map_first(addressed, whole or False):
+                whole = keeps(part, addressed)
+            if whole is not True:
+                _address_optional(part, receipts, addressed, root=root, task_id=task_id, retain=retain, start_room=whole or False)
+            if len(receipts) > shown:
                 current, fits = measure(addressed), None
             continue
         if fits is None:
@@ -1255,33 +1275,28 @@ def _host_steps(sections, previous, *, measure, window, reserve, ratio, saving, 
         if part.section_id in WINDOW_ONLY and window_bound is not None and sent_least <= window_bound:
             continue  # the window's start bound holds it beside memory's shortest forms: no soft frame shortens it
         test = maps_told if mapped else told
-        if telling and (test(addressed) if test else window_bound is None or current <= window_bound):
-            continue  # the window holds it beside my shortest telling and the books: neither yields to it
-        try:
-            row = (retain or retain_section)(part, root=root, task_id=task_id)
-        except (OSError, ValueError):
-            log.warning("Host section capture unavailable; keeping %s whole", part.section_id, exc_info=True)
-            continue
+        whole = telling and (test(addressed) if test else window_bound is None or current <= window_bound)
+        if part.section_id in TELLING_SPARED and not whole and map_first(addressed, False):  # the Map yields first
+            current, fits = measure(addressed), None
+            whole = test(addressed) if test else window_bound is None or current <= window_bound
+        if whole is True:
+            continue  # the frame holds it beside my shortest telling (the Map: beside every item at one): it stays
         start_room = ((not spared and budget_mode or True) if soft and fits else False) \
-            if not telling else False  # spared: the window's own room; told: the window's fact
-        short = relocated_text(part, row["reader"], start_room=start_room)
-        saved = view_tokens(part.full_text) - view_tokens(short)
-        if saved <= 0:
-            continue
-        addressed[part.section_id] = short
-        receipts.append({**row, "tokens_saved": saved, **({"start_room": start_room} if start_room else {})})
-        current, fits = measure(addressed), None
+            if not telling else whole  # spared: the window's own room; told: the window's fact, or the Map's budget
+        if _address_optional(part, receipts, addressed, root=root, task_id=task_id, retain=retain, start_room=start_room):
+            current, fits = measure(addressed), None
     return finish(max(0, saving - (initial - current)), outline_left)
 
 
 def _address_optional(part, receipts, addressed, *, root, task_id, retain=None, start_room=False):
-    """Take one optional attachment (or a required handbook's book map) to its map, its full text retained behind a
-    pointer; for an actor with no reader (``root`` empty) only its heading stays, named unavailable to this actor
-    (``relocated_text``). ``start_room``: the mode whose own budget took it, as every host step it paid carries it;
-    else the window's. Returns tokens saved."""
+    """Take one host section to its shorter view, its full text retained behind a pointer; for an actor with no
+    reader of a retained text (``root`` empty) the Body Map is pointed at its own source (``HostSection.reader``) and
+    an optional attachment keeps only its heading, named unavailable to this actor (``relocated_text``).
+    ``start_room``: what the step paid when not the physical window (``_host_steps``). Returns tokens saved; 0 where
+    the capture failed (the section stays whole) or the shorter view saves nothing."""
     if part.operative_view is None or len(part.operative_view) >= len(part.full_text):
         return 0
-    row = {"section_id": part.section_id, "source_ref": None, "reader": ""}
+    row = {"section_id": part.section_id, "source_ref": None, "reader": part.reader if part.section_id in BOOK_MAPS else ""}
     if root and task_id:
         try:
             row = (retain or retain_section)(part, root=root, task_id=task_id)
@@ -1310,25 +1325,35 @@ def optional_for_book(sections, receipts, *, root, task_id, retain=None):
 def yield_for_book(sections, receipts, core, *, retain=None, maps=False):
     """A required handbook's first request that cannot go out: ``receipts`` with its next yield, or None when none is
     left. Every optional attachment takes its map first (``optional_for_book``); then, with ``maps`` (an unread
-    integrating Low start), one ``BOOK_MAPS`` map at its chapter list beside its retained full text, the book's own first
-    (owner 23.11.2026, 1). Memory, mode, schemas, reserves and the book stay as chosen."""
+    integrating Low start), the Body Map at its parts beside its retained full text (owner 23.11.2026, 1). Memory,
+    mode, schemas, reserves and the book stay as chosen."""
     root, task_id = core.section_root, core.section_task_id
     stepped = optional_for_book(sections, receipts, root=root, task_id=task_id, retain=retain)
     if len(stepped) > len(receipts):
         return stepped
-    addressed = section_views(sections, stepped)
-    for name in BOOK_MAPS if maps and root and task_id else ():  # a map steps only beside a reader of its full text
+    lowered = lowered_maps(sections, core, stepped, retain=retain) if maps else stepped
+    return lowered if len(lowered) > len(stepped) else None
+
+
+def lowered_maps(sections, core, receipts, *, retain=None):
+    """``receipts`` with the Body Map at its parts and addresses beside its retained full text: the step a measured
+    recount takes before any of my memory goes below a telling (BIBLE P1), all the ``books`` rung of a refusal has to
+    give, a refused first send's lowered frame, and a required handbook's last yield. A start's own frame decides
+    by ``map_test``. Unchanged where the Map has no shorter form here or this actor has neither a reader of a
+    retained text nor the Map's own source reader; a failed capture keeps the Map whole."""
+    root, task_id = core.section_root, core.section_task_id
+    stepped, addressed = list(receipts), section_views(sections, receipts)
+    for name in BOOK_MAPS:
         part = next((part for part in sections if part.section_id == name), None)
-        if part is not None and name not in addressed and _address_optional(
-                part, stepped, addressed, root=root, task_id=task_id, retain=retain):
-            return stepped
-    return None
+        if part is not None and name not in addressed and (root and task_id or part.reader):
+            _address_optional(part, stepped, addressed, root=root if task_id else "", task_id=task_id, retain=retain)
+    return stepped
 
 
 def replay_book_maps(sections, saved, core, *, retain=None):
-    """The chapter lists a cold return's Low projection or accepted Low view held (``held_notes.restored_capture``).
-    An unchanged map reuses its verified retained source without writing; when chapter text changed (or its handle is
-    absent here), the current full map is retained behind a fresh reader so the short list points to the current map."""
+    """The parts list a cold return's Low projection or accepted Low view held (``held_notes.restored_capture``).
+    An unchanged Map reuses its verified retained source without writing; when its text changed (or its handle is
+    absent here), the current full Map is retained behind a fresh reader so the short list points to the current Map."""
     from ouroboros.artifacts import read_actor_source_bytes
 
     root, task_id = core.section_root, core.section_task_id
@@ -1363,7 +1388,7 @@ def replay_book_maps(sections, saved, core, *, retain=None):
 def step_book_map(plan: Any, mode: str, *, maps: Optional[bool] = None) -> Optional[Any]:
     """``plan`` with its required handbook's next yield (``yield_for_book``) in ``mode``'s shown view, for an unread
     start whose first request cannot go out (Low takes optional maps then ``BOOK_MAPS`` when ``maps`` holds; Nano
-    takes only optional maps such as DESIGN, never ARCH/DEV); None where nothing is left, the frame holds no captured
+    takes only optional maps such as DESIGN, never the Body Map); None where nothing is left, the frame holds no captured
     core, or its shown view is not this capture's rendering. Only the yielded section's text changes: memory, its
     notes, mode, schemas and reserves stay as the start chose them."""
     from ouroboros.context_fit import _governance_blocks, _request_tokens
@@ -1371,7 +1396,7 @@ def step_book_map(plan: Any, mode: str, *, maps: Optional[bool] = None) -> Optio
 
     core = getattr(plan, "core", None)
     if (core is None or mode not in ("low", "nano") or getattr(plan, f"{mode}_projection", None) is None
-            or not core.required_book_tokens(mode)):
+            or not core.required_book_tokens()):
         return None
     shown = plan.projection(mode)
     governance = _governance_blocks(None, core, mode="low")
@@ -1499,7 +1524,7 @@ def counterfactual_starts(plan: Any, snapshots: Mapping[str, mv.MemoryViewSnapsh
             arms[name] = {"unmeasured": str(exc) if isinstance(exc, _UncapturedRescue) else type(exc).__name__}
             continue
         facts = contents[mode][1]
-        deferred = plan.provider == "local" and record.usable is not None and bool(core.required_book_tokens(mode))
+        deferred = plan.provider == "local" and record.usable is not None and bool(core.required_book_tokens())
         arms[name] = {"mode": mode, "max_room": facts.get("max_room"), "steps": dict((facts.get("floor") or {}).get(
             "steps") or {}), "host": [(row["section_id"], row["tokens_saved"]) for row in facts.get(
                 "host_sections_addressed", ())], **({"input": "rescued"} if rescued else {}),
@@ -1536,7 +1561,7 @@ def counterfactual_lines(fit: Mapping[str, Any]) -> List[str]:
     if not fit.get("measured"):
         return ["", head, "not measured: this task's plan does not hold " + "; ".join(fit.get("missing") or ()) + "."]
     f = fit["frame"]
-    started = ("Max with chapter maps by first-send preference" if f.get("maps") and f.get("advised") else
+    started = (f"{TEMPORARY_LOW} after a refusal recorded on its connection" if f.get("maps") and f.get("advised") else
                TEMPORARY_LOW if f.get("maps") else "Max, window not measured at the start" if f.get("unmeasured")
                else f["started"])
     lines = ["", head, (

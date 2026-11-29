@@ -8,7 +8,7 @@ from tests.test_live_conversation import packages as packages
 
 def test_loaded_feature_declares_the_frames_ordinary_tools(packages):
     from ouroboros.live_conversation import loaded_feature
-    from skills.live_conversation.driver import CALL_INSTRUCTIONS, INITIAL_TOOLS
+    from skills.live_conversation.call_setup import CALL_INSTRUCTIONS, INITIAL_TOOLS
 
     assert loaded_feature('live_conversation:call')['initial_tools'] == INITIAL_TOOLS
     assert set(INITIAL_TOOLS) == {'send_user_message', 'schedule_subagent', 'get_task_result'}
@@ -19,7 +19,7 @@ def test_first_nano_manifest_includes_frame_and_feature_tools_and_prices_them(ho
     from ouroboros.context_fit import tool_schema_tokens
     from ouroboros.live_conversation import ConversationHost
     from ouroboros.tool_policy import initial_tool_schemas
-    from skills.live_conversation.driver import INITIAL_TOOLS, call_tools, session_options
+    from skills.live_conversation.call_setup import INITIAL_TOOLS, call_tools, session_options
 
     state = host_world
     state.feature.update(initial_tools=INITIAL_TOOLS, call_tools=call_tools(state.env.drive_root / 'call-state'))

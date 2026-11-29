@@ -108,7 +108,7 @@ class LiveConversationTurn(RealtimeTurn):
         self.spec, self.engine = replace(spec, model=self.native_model), provider["catalog"].label  # its owner-facing name
         # The call's first owner-visible chat row: the cue plus one owner-facing "Engine:" sentence that the
         # room's call card shows as its engine line (owner's choice 27.10). The model's own senses reach it
-        # through the call instructions (skills/live_conversation/driver.py).
+        # through the call instructions (skills/live_conversation/call_setup.py).
         self.opening = (("This call is now live: the other side can hear you." if spec.opened_by == "skill"
                          else "The owner has just opened this call and can hear you now.")
                         + f" Engine: {self.engine}, {self.catalog_model.label or self.native_model}; "
