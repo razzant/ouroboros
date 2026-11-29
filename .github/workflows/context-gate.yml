@@ -170,8 +170,19 @@ jobs:
         run: |
           python -m pip --isolated --disable-pip-version-check install --no-deps --require-hashes \
             --target "$RUNNER_TEMP/nano-reference-wheels" -r scripts/nano_reference_requirements.txt
+          mkdir -p "$RUNNER_TEMP/nano-capacity-frame"
           TMPDIR="$RUNNER_TEMP" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$RUNNER_TEMP/nano-reference-wheels" \
-            python scripts/nano_reference_capacity.py --cache "$RUNNER_TEMP/nano-reference-assets" --fetch
+            python scripts/nano_reference_capacity.py --cache "$RUNNER_TEMP/nano-reference-assets" --fetch \
+            --dump "$RUNNER_TEMP/nano-capacity-frame"
+      # The fresh frame the ratchet counts, machine strings stood in, per tokenizer: compared with a local --dump (r10).
+      - name: Preserve the counted fresh frame
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nano-capacity-frame-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nano-capacity-frame/
+          if-no-files-found: warn
+          retention-days: 30
   context:
     runs-on: ubuntu-latest
     timeout-minutes: 12

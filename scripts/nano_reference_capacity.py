@@ -56,12 +56,10 @@ SKILL_PIN = (7_563, "bbad0fc036bd8235e43f4527713e9a06d5c978392b6ed022444a1339643
 MODELS = {
     "qwen35": ("Qwen/Qwen3.5-9B", "c202236235762e1c871ad0ccb60c8ee5ba337b9a", "", {
         "tokenizer.json": (12_807_982, "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42"),
-        "chat_template.jinja": (7_756, "a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715"),
-    }),
+        "chat_template.jinja": (7_756, "a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715")}),
     "gemma4": ("unsloth/gemma-4-12b-it", "55cdba0740a9765956f49501f689a66b098feda3", "<bos>", {
         "tokenizer.json": (32_169_626, "cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f"),
-        "chat_template.jinja": (18_924, "845f1ee48e39fc942fe190da9df6a1c5db229e17a96ea08966ad1c9274e73d1b"),
-    }),
+        "chat_template.jinja": (18_924, "845f1ee48e39fc942fe190da9df6a1c5db229e17a96ea08966ad1c9274e73d1b")}),
 }
 REFERENCE_DEPS = {"tokenizers": "0.23.3", "jinja2": "3.1.6", "markupsafe": "3.0.3"}
 WINDOW = 80_000
@@ -165,10 +163,10 @@ def reference_counter(assets, bos):
     def tokens(text):
         return len(tokenizer.encode(text, add_special_tokens=False).ids)
 
-    def count(messages, tools):
+    def count(messages, tools, text=False):  # text: the prompt itself, as the pinned template renders it (--dump)
         prompt = template.render(messages=messages, tools=tools or None, add_generation_prompt=True,
                                  enable_thinking=False, bos_token=bos, eos_token="")
-        return tokens(prompt)
+        return prompt if text else tokens(prompt)
 
     return count, tokens
 
@@ -530,8 +528,7 @@ def capture_start(text, model, count, source, *, present, sizes, installed=None)
     stub = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=answer)))
     results = {"names": names, "seeded": seeded, "rules": rules, "present": present, "builtins": builtins,
                "extension_tools": extension_tools}
-    with (patch.object(config, "DATA_DIR", drive),
-          patch.object(context, "utc_now_iso", return_value=WHEN.isoformat()),
+    with (patch.object(config, "DATA_DIR", drive), patch.object(context, "utc_now_iso", return_value=WHEN.isoformat()),
           patch("ouroboros.memory.utc_now_iso", return_value=WHEN.isoformat()),
           patch.object(send_clock, "_now", return_value=WHEN),
           patch.object(local_model, "local_dispatch_port", return_value=PORT),
@@ -687,7 +684,7 @@ def frame_parts(count, rows, tools, host_rows, extension_tools):
     return parts
 
 
-def decompose(count, tokens, start, model, text, *, grow=False):
+def decompose(count, tokens, start, model, text, *, grow=False, dump=None):
     """Exact counts of the prepared candidate and its ablations: W, W0 (no work), WB (no memory), F (neither)."""
     if start.get("refused"):  # before its plan: the planner's own numbers
         return {"refused": start["refused"], "refusal": start["refusal"]}
@@ -717,6 +714,8 @@ def decompose(count, tokens, start, model, text, *, grow=False):
         raise ValueError("the prepared candidate does not end with one stamped clock row")
     w_work, w_memory = count(w0, tools), count(wb, tools)
     frame, parts, framed = measure_governance(count, b0, tools, governance_parts(observed), grow=grow)
+    if dump:  # r10: F without this machine's strings, as counted, to compare what two machines count
+        dump.write_text(count(machine_free(b0), tools, text=True), encoding="utf-8")
     pieces = {"governance": sum(parts.values()),
               **frame_parts(count, framed, tools, start.get("host_rows") or {}, start.get("extension_tools") or ())}
     index = {part.section_id: part for part in observed["core"].dynamic_head_sections}.get("knowledge_index")
@@ -768,8 +767,7 @@ def frame_ratchet_problems(row, model):
 def limit_note(label, model, row):
     """A frame larger than 36 808 leaves less than the promised 20 000: said, never an error (r5)."""
     return None if (tested := row.get("M_test")) is None or tested >= PROMISED_M else (
-        f"M(80 000) = {tested:,} на {model}: рамка больше 36 808 на {PROMISED_M - tested:,} "
-        f"({label})".replace(",", " "))
+        f"M(80 000) = {tested:,} на {model}: рамка больше 36 808 на {PROMISED_M - tested:,} ({label})".replace(",", " "))
 
 
 def fit_problems(row, *, outline_required=False):
@@ -812,7 +810,7 @@ def round_facts(start):
     return {**facts, **({"reply_room": WINDOW - facts["W"]} if facts["W"] is not None else {})}
 
 
-def run_profile(label, counters, text, instruction, *, sizes, present=True, grow=False, again=False):
+def run_profile(label, counters, text, instruction, *, sizes, present=True, grow=False, again=False, dump=None):
     """Each model's profile in its own isolated installation; ``again``: a second start on it after the first."""
     from ouroboros.test_environment import isolated_environment
 
@@ -831,7 +829,7 @@ def run_profile(label, counters, text, instruction, *, sizes, present=True, grow
                 try:
                     start = capture_start(text, model, count, {"instruction": instruction}, present=present,
                                           sizes=sizes)
-                    row = decompose(count, tokens, start, model, text, grow=grow)
+                    row = decompose(count, tokens, start, model, text, grow=grow, dump=dump and dump / f"{model}.txt")
                     if not start.get("refused"):
                         row.update(round=round_facts(start), extension_tools=len(start["extension_tools"]))
                     if again and (start.get("prepared") or {}).get(model, {}).get("messages"):  # read as the first
@@ -915,6 +913,7 @@ def main():
     parser.add_argument("--fetch", action="store_true", help="GET missing pinned public inputs; default is offline")
     parser.add_argument("--negative-control", choices=("growth", "overflow"), help="prove the lane fails: grow "
                         "SYSTEM past its allowance, or judge the over-limit memory as an ordinary profile")
+    parser.add_argument("--dump", type=Path, help="an existing directory: the fresh F each tokenizer counts, as text")
     args = parser.parse_args()
     try:
         counters = {}
@@ -943,7 +942,8 @@ def main():
                   "anti_slop_hub_revision": HUB_REVISION, "reference_dependencies": REFERENCE_DEPS,
                   "work_sha256": sha(text.encode()), "profiles": {}}
         errors = []
-        fresh = report["profiles"]["fresh"] = run_profile("fresh", counters, text, instruction, sizes={}, again=True)
+        fresh = report["profiles"]["fresh"] = run_profile("fresh", counters, text, instruction, sizes={}, again=True,
+                                                          dump=args.dump)
         for model, row in fresh.items():
             errors += [f"fresh/{model}: {e}" for e in
                        fit_problems(row) + second_problems(row) + frame_ratchet_problems(row, model)]

@@ -91,6 +91,10 @@ def test_workflow_filters_cover_the_lane_and_request_builders():
     assert cache["with"]["path"] == "${{ runner.temp }}/nano-reference-assets"
     assert cache["with"]["key"] == "nano-reference-${{ hashFiles('scripts/nano_reference_capacity.py') }}"
     assert '--cache "$RUNNER_TEMP/nano-reference-assets"' in runs("capacity")
+    # The fresh frame the ratchet counts is kept whatever the lane decides, to compare two machines' counts (r10).
+    assert '--dump "$RUNNER_TEMP/nano-capacity-frame"' in runs("capacity")
+    [kept] = [step for step in jobs["capacity"]["steps"] if "actions/upload-artifact@" in step.get("uses", "")]
+    assert kept["if"] == "${{ always() }}" and kept["with"]["path"] == "${{ runner.temp }}/nano-capacity-frame/"
     general = yaml.load((ROOT / ".github/workflows/ci.yml").read_text(), Loader=yaml.BaseLoader)
     assert "pull_request" not in general["on"] and set(general["on"]["push"]) == {"tags"}
 

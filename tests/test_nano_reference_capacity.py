@@ -227,6 +227,21 @@ def _counter(seen):
 WORK = "Controlled work item.\n" * 40
 
 
+def test_dump_writes_the_fresh_frame_the_ratchet_counts(tmp_path):
+    """--dump (r10): each tokenizer's fresh F as its counter renders it, this machine's strings stood in, no work."""
+    def count(messages, tools, text=False):
+        rendered = json.dumps([messages, tools], ensure_ascii=False)
+        return rendered if text else len(rendered) // 3
+
+    row = reference.run_profile("wiring", {"fixture": (count, lambda text: len(text) // 3)}, WORK, FIXTURE_SKILL,
+                                sizes={}, dump=tmp_path)["fixture"]
+    [path] = tmp_path.iterdir()
+    dumped = path.read_text(encoding="utf-8")
+    assert path.name == "fixture.txt" and json.dumps(WORK)[1:-1] not in dumped
+    assert "/ouroboros/repo" in dumped and str(reference.ROOT) not in dumped
+    assert abs(len(dumped) // 3 - (row["F"] - row["frame_parts"]["machine"])) <= 2  # the text the ratchet counts
+
+
 @pytest.mark.parametrize("present", [False, True])
 def test_the_instrument_counts_the_planners_own_start(present):
     """A controlled counter checks the wiring on the real capture and planner; no claim about either HF tokenizer."""
