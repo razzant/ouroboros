@@ -9,6 +9,7 @@ import { normalizeConnector, normalizePlace, normalizePlacesResponse, normalizeP
 import { SILENT_CARD, WAKE_FACT_WORDS } from '../modules/consciousness_words.js';
 import { inheritedModelWords, placeChangeFor, placeSheetBodyHtml, placeSheetMetaText, openPlaceSheet, recentRooms } from '../modules/place_sheet.js';
 import { applyPayload, setMissTransport } from '../modules/i18n.js';
+import { buttonsIn } from './helpers/button_html.js';
 
 import { setup, NodeStub } from './dashboard_dom_fixture.js';
 import { FLUENT } from '../modules/fluent_glyphs.js';
@@ -51,12 +52,11 @@ test('readiness on and off use the projection; notes and account names stay auth
 test('a place\'s Save wears the save tone and its Remove the danger tone, as Settings\' do; adding stays neutral', () => {
     // DESIGN principle 4: green for save, red for danger; one verb, one tone wherever it stands (owner decision of 27.11.2026).
     const html = placeSheetBodyHtml(slack);
-    for (const act of ['save-description', 'save-folder', 'save-model']) {
-        assert.match(html, new RegExp(`class="btn btn-save btn-sm" data-place-act="${act}"`), act);
-    }
-    for (const act of ['remove-note', 'revoke']) assert.match(html, new RegExp(`class="btn btn-danger btn-sm" data-place-act="${act}"`), act);
-    assert.doesNotMatch(html, /class="btn btn-(?:default|ghost) btn-sm" data-place-act="(?:save-|remove-note|revoke)/);
-    assert.match(html, /class="btn btn-default btn-sm" data-place-act="add-note"/);
+    const tones = (act) => buttonsIn(html, `data-place-act="${act}"`).map(({ tone }) => tone);
+    for (const act of ['save-description', 'save-folder', 'save-model']) assert.deepEqual(tones(act), ['btn-save'], act);
+    assert.deepEqual(tones('remove-note'), ['btn-danger', 'btn-danger'], 'each note\'s Remove');
+    assert.deepEqual(tones('revoke'), ['btn-danger'], 'a confirmed account\'s Remove');
+    assert.deepEqual(tones('add-note'), ['btn-default']);
 });
 
 test('a confirmation saved without a name shows the provider name its senders here carry, else the id; a saved name stays', () => {

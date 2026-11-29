@@ -302,17 +302,14 @@ test('address changes are disclosed as origins only', () => {
 test('a header row added here and not saved yet is discarded; a saved header is removed', async () => {
     // Owner decision of 27.11.2026: removing a header field before it is saved is called Discard row.
     const server = saved();
-    const before = renderHeaderFields(server, 0);
-    assert.equal((before.match(/>Discard row</g) || []).length, 0, 'every saved row keeps Remove');
-    assert.equal((before.match(/class="btn btn-danger" data-mcp-header-remove aria-label="Remove header \d">Remove</g) || []).length, 4,
-        'a saved header is removed, in the danger tone every Remove of a saved thing wears');
+    const removal = (number) => ({ tone: 'btn-danger', words: 'Remove', name: `Remove header ${number}` });
+    // A saved header is removed, in the danger tone every Remove of a saved thing wears.
+    assert.deepEqual(buttonsIn(renderHeaderFields(server, 0), 'data-mcp-header-remove'), [1, 2, 3, 4].map(removal));
     const view = mount(server, 'docs');
     await view.addButton.emit('click');
-    const html = renderHeaderFields(server, 0);
-    assert.match(html, /class="btn btn-default" data-mcp-header-remove aria-label="Discard row: header 5">Discard row<\/button>/,
-        'the new row says what its press does, aloud too, and stays neutral: nothing saved is lost');
-    assert.equal((html.match(/>Remove</g) || []).length, 4, 'the saved rows still say Remove');
-    assert.doesNotMatch(html, /aria-label="Remove header 5"/);
+    // The new row says what its press does, aloud too, and stays neutral: nothing saved is lost.
+    assert.deepEqual(buttonsIn(renderHeaderFields(server, 0), 'data-mcp-header-remove'),
+        [...[1, 2, 3, 4].map(removal), { tone: 'btn-default', words: 'Discard row', name: 'Discard row: header 5' }]);
 });
 
 test('a header a Save stored is a saved one once read back, though its value was typed again meanwhile; one not read back stays a draft', async () => {

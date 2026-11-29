@@ -5,6 +5,7 @@ import { MAIN_FOLLOW_NOTE, composeModelSource, createModelRolesEditor, inheritTa
     modelSourceGroups, parseModelSource, sourceChoice, sourceFromChoice } from '../modules/model_roles.js';
 import { configuredApiProviders, routeChoiceGroups } from '../modules/route_editor_primitives.js';
 import { settingsTitle } from '../modules/settings_home.js';
+import { toneOf } from './helpers/button_html.js';
 
 const { contract } = JSON.parse(readFileSync(new URL('./fixtures/onboarding_bootstrap.json', import.meta.url), 'utf8'));
 
@@ -863,7 +864,7 @@ test('in the whole list of roles a lone fallback keeps Remove alone; with two th
     editor.load({ OUROBOROS_MODEL: 'openai::main', OUROBOROS_MODEL_FALLBACKS: 'openai::reserve' }, contract);
     assert.equal(fallbacks().querySelectorAll('[data-model-up], [data-model-down]').length, 0, 'nothing to move past');
     assert.equal(fallbacks().querySelectorAll('[data-model-remove]').length, 1);
-    assert.equal(fallbacks().querySelector('[data-model-remove]').className, 'btn btn-danger', 'Remove wears the danger tone it wears on every list');
+    assert.equal(toneOf(fallbacks().querySelector('[data-model-remove]')), 'btn-danger', 'Remove wears the danger tone it wears on every list');
     editor.load({ OUROBOROS_MODEL: 'openai::main', OUROBOROS_MODEL_FALLBACKS: 'openai::reserve, openai::second' }, contract);
     const [up, down] = [fallbacks().querySelectorAll('[data-model-up]'), fallbacks().querySelectorAll('[data-model-down]')];
     assert.deepEqual([up.length, down.length], [2, 2]);

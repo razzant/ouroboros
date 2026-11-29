@@ -17,6 +17,7 @@ import { localModelStatusWords } from '../modules/settings_local_model.js';
 import { settingsPageFor } from '../modules/settings_pages.js';
 import { HAND_WRITTEN, ROWS, rowById, rowsOf } from '../modules/settings_rows.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
+import { toneOf } from './helpers/button_html.js';
 
 const { contract } = JSON.parse(readFileSync(new URL('./fixtures/onboarding_bootstrap.json', import.meta.url), 'utf8'));
 const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => structuredClone(data) });
@@ -149,7 +150,7 @@ test('an MCP entry that cannot be read keeps its Remove, in the danger tone ever
     const page = await open(t, 'tools', { values: { MCP_SERVERS: [...SERVERS, 'not a server'] } });
     const invalid = page.container.querySelector('[data-mcp-invalid="2"]');
     assert.match(invalid.textContent, /Entry 3 cannot be read/);
-    assert.equal(inside(invalid, '[data-mcp-invalid-remove]').className, 'btn btn-danger btn-sm');
+    assert.equal(toneOf(inside(invalid, '[data-mcp-invalid-remove]')), 'btn-danger');
     assert.deepEqual(page.container.querySelectorAll('[data-entry-id]').map((node) => node.dataset.entryId), ['slack', 'files'],
         'the readable servers keep their heads');
 });
@@ -1170,13 +1171,13 @@ test('a lone fallback keeps its chevron and Remove; the order arrows come with a
     assert.deepEqual([moves('fallback/1').length, moves('fallback/2').length], [2, 2], 'two fallbacks have an order to change');
     assert.deepEqual([moves('fallback/1')[0].disabled, moves('fallback/2')[1].disabled], [true, true], 'the ends of the order stay put');
     // Remove is the danger tone the other lists' Remove wears (DESIGN principle 4: red for danger).
-    assert.equal(remove('fallback/1').className, 'btn btn-danger btn-sm');
+    assert.equal(toneOf(remove('fallback/1')), 'btn-danger');
     // 2 → 1: the one left has nothing to move past; its head keeps the chevron that opens its page, and Remove.
     await page.press(remove('fallback/2'));
     assert.equal(page.server.values.OUROBOROS_MODEL_FALLBACKS, 'anthropic::claude-a');
     assert.equal(moves('fallback/1').length, 0);
     assert.ok(inside(head(page.container, 'fallback/1'), '.settings-row-chevron'), 'its door stays');
-    assert.equal(remove('fallback/1').className, 'btn btn-danger btn-sm');
+    assert.equal(toneOf(remove('fallback/1')), 'btn-danger');
     // A second saved elsewhere (its own page, another device): the arrows return.
     page.server.values.OUROBOROS_MODEL_FALLBACKS = 'anthropic::claude-a, openai::gpt-b';
     page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models' } });
