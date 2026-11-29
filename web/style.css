@@ -5249,10 +5249,9 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
 .ui-popup .voice-menu-item[aria-checked="true"] { background: var(--accent-12); }
 .voice-menu-item[aria-checked="true"] .voice-menu-name { color: var(--accent-light); }
 .voice-menu-name { font-weight: 500; }
-.voice-menu-line, .voice-menu-note { color: var(--text-meta); font-size: var(--type-meta); }
+.voice-menu-line { color: var(--text-meta); font-size: var(--type-meta); }
 .voice-menu-hint { color: var(--accent-light); font-size: var(--type-meta); font-weight: 600; }
 .voice-menu-head { padding: var(--space-2) var(--space-3) var(--space-1); color: var(--text-meta); font-size: var(--type-meta); font-weight: 500; }
-.voice-menu-note { padding: 0 var(--space-3) var(--space-2); }
 .chat-composer-chips {
     display: flex;
     flex: 1 1 0;

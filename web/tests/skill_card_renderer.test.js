@@ -332,6 +332,34 @@ test('Publish follows the host verdict: task_start_allowed decides, a missing to
     assert.doesNotMatch(renderInstalledSkillCard(skill({ source: 'native' })), /skills-submit-hub/);
 });
 
+test('a locked Publish says why under itself; Open Settings stands only where the verdict names the key to set', () => {
+    const missing = { visible: true, task_start_allowed: false, disabled: true, state: 'hard_block',
+        reason: 'Configure GITHUB_TOKEN in Settings → Accounts and keys', needs_key: 'GITHUB_TOKEN' };
+    const locked = renderInstalledSkillCard(skill({ submit_hub: missing }));
+    // Still aria-disabled, never disabled: a later verdict unlocks the same open menu in place.
+    assert.match(locked, /skills-submit-hub"[^>]*aria-disabled="true" aria-describedby="skill-publish-reason-demo">Publish…<\/button><p class="ui-menu-note" role="none" id="skill-publish-reason-demo" data-submit-note>Configure GITHUB_TOKEN in Settings → Accounts and keys<\/p><button type="button" role="menuitem" class="skills-menu-item" data-skill="demo" data-skill-action="open_secrets" data-keys="GITHUB_TOKEN" data-submit-remedy aria-describedby="skill-publish-reason-demo">Open Settings<\/button>/);
+    assert.doesNotMatch(locked, /skills-submit-hub"[^>]* disabled[ >]/);
+    // The same words without a typed key (here a host that refuses for another reason) offer no Open Settings.
+    const other = renderInstalledSkillCard(skill({ submit_hub: { ...missing, needs_key: '' } }));
+    assert.match(other, /data-submit-note>Configure GITHUB_TOKEN/);
+    assert.doesNotMatch(other, /data-submit-remedy|Open Settings/, 'a remedy is never read out of the reason');
+    // An admitted Publish with an advisory reason and a hidden one say nothing under the item.
+    const admitted = renderInstalledSkillCard(skill({ submit_hub: { visible: true, task_start_allowed: true, disabled: false,
+        reason: 'Open Publish to check the current bytes before publication', needs_key: '' } }));
+    assert.doesNotMatch(admitted, /data-submit-note|data-submit-remedy|aria-describedby="skill-publish-reason/);
+    assert.doesNotMatch(renderInstalledSkillCard(skill({ submit_hub: { ...missing, visible: false } })), /skills-submit-hub|data-submit-note/);
+    // The page's own token fact for a listing without a verdict: a missing token is the same typed key, an unknown one none.
+    const legacy = renderInstalledSkillCard(skill(), new Set(), new Set(), {}, { githubTokenConfigured: false });
+    assert.match(legacy, /data-submit-note>Publishing needs a GitHub token: Settings › Accounts and keys › GitHub\.<\/p><button[^>]*data-keys="GITHUB_TOKEN" data-submit-remedy/);
+    const unknown = renderInstalledSkillCard(skill(), new Set(), new Set(), {}, { githubTokenConfigured: null });
+    assert.match(unknown, /data-submit-note>GitHub token status unavailable\. Refresh to retry\.<\/p>/);
+    assert.doesNotMatch(unknown, /data-submit-remedy/);
+    // Each card's reason has its own id: two skills' menus never point at one note.
+    const ids = [skill({ submit_hub: missing }), skill({ name: 'other', submit_hub: missing })]
+        .map((row) => /id="(skill-publish-reason-[^"]+)"/.exec(renderInstalledSkillCard(row))[1]);
+    assert.deepEqual(ids, ['skill-publish-reason-demo', 'skill-publish-reason-other']);
+});
+
 test('Details keep the record: review sentence and verdict, what it can use, the install record and live state', () => {
     const weather = renderInstalledSkillCard(row('weather'), new Set(), new Set(), LISTING.live);
     assert.match(weather, /Installed without review on 20 Sept? because you trust Ouroboros\./, 'the locale’s own month abbreviation');

@@ -789,12 +789,23 @@ function submitHubReady(skill, githubTokenConfigured) {
     }
     const visible = ['external', 'self_authored', 'user_repo', 'ouroboroshub', 'clawhub'].includes(sourceTag(skill));
     if (!visible) return { visible: false, disabled: true, reason: '' };
-    if (githubTokenConfigured !== true) return { visible: true, disabled: true, reason: githubTokenConfigured === false
-        ? 'Publishing needs a GitHub token: Settings › Accounts and keys › GitHub.' : 'GitHub token status unavailable. Refresh to retry.' };
+    if (githubTokenConfigured === false) return { visible: true, disabled: true, needs_key: 'GITHUB_TOKEN',
+        reason: 'Publishing needs a GitHub token: Settings › Accounts and keys › GitHub.' };
+    if (githubTokenConfigured !== true) return { visible: true, disabled: true, reason: 'GitHub token status unavailable. Refresh to retry.' };
     return { visible: true, publication_ready: false, task_start_allowed: true, disabled: false, reason: '' };
 }
 
-function menuHtml(skill, { reviewing, repairing, submit, settings = false }) {
+/** A locked Publish keeps aria-disabled (a later verdict may unlock it in place) and its reason stands under it; Open
+ *  Settings follows only where the verdict names the key to set (`needs_key`), never read out of the reason's words. */
+function publishHtml(skill, submit, reasonId) {
+    const why = submit.disabled && submit.reason;
+    const described = why ? ` aria-describedby="${reasonId}"` : '';
+    return `<button type="button" role="menuitem" class="skills-menu-item skills-submit-hub" ${actionAttrs(skill.name, 'submit_hub')} data-submit-disabled="${submit.disabled ? 'true' : 'false'}" data-submit-reason="${escapeHtml(submit.reason || '')}" data-submit-state="${escapeHtml(submit.state || '')}" data-publication-ready="${submit.publication_ready === true ? 'true' : 'false'}" aria-disabled="${submit.disabled ? 'true' : 'false'}"${described}>Publish…</button>`
+        + (why ? `<p class="ui-menu-note" role="none" id="${reasonId}" data-submit-note>${escapeHtml(submit.reason)}</p>` : '')
+        + (why && submit.needs_key ? `<button type="button" role="menuitem" class="skills-menu-item" ${actionAttrs(skill.name, 'open_secrets', `data-keys="${escapeHtml(submit.needs_key)}" data-submit-remedy${described}`)}>Open Settings</button>` : '');
+}
+
+function menuHtml(skill, { reviewing, repairing, submit, settings = false, reasonId = '' }) {
     const name = escapeHtml(skill.name);
     const items = [];
     items.push(`<button type="button" role="menuitem" class="skills-menu-item" ${actionAttrs(skill.name, 'open_detail')}>Details…</button>`);
@@ -809,9 +820,7 @@ function menuHtml(skill, { reviewing, repairing, submit, settings = false }) {
     if (!repairing && preflightFailedStale(skill) && !preflightFailed(skill) && repairableSource(skill)) {
         items.push(`<button type="button" role="menuitem" class="skills-menu-item skills-repair-stale" data-skill="${name}" data-skill-action="repair">Ask Ouroboros to fix</button>`);
     }
-    if (submit.visible) {
-        items.push(`<button type="button" role="menuitem" class="skills-menu-item skills-submit-hub" ${actionAttrs(skill.name, 'submit_hub')} data-submit-disabled="${submit.disabled ? 'true' : 'false'}" data-submit-reason="${escapeHtml(submit.reason || '')}" data-submit-state="${escapeHtml(submit.state || '')}" data-publication-ready="${submit.publication_ready === true ? 'true' : 'false'}" aria-disabled="${submit.disabled ? 'true' : 'false'}">Publish…</button>`);
-    }
+    if (submit.visible) items.push(publishHtml(skill, submit, reasonId));
     // The host names the removal it offers (listing `removal`, the rule both removers admit by); the card renders exactly that.
     if (administered(skill)) {
         // The administrator's package (required, or delivered for an execution domain): nothing here removes it.
@@ -884,7 +893,8 @@ export function renderInstalledSkillCard(skill, reviewingSkills = new Set(), rep
     const toggleOn = skill.lifecycle_kind === 'disable' && lifecyclePending ? false
         : (skill.lifecycle_kind === 'enable' && lifecyclePending ? true : skill.enabled);
     const toggleLocked = Boolean(lockReason) || lifecyclePending;
-    const trayId = `skill-trays-${safeRowKey || safeName.replace(/[^A-Za-z0-9_-]/g, '_')}`;
+    const idStem = safeRowKey || safeName.replace(/[^A-Za-z0-9_-]/g, '_');
+    const trayId = `skill-trays-${idStem}`;
     const toggle = skill.lifecycle_virtual ? '' : `<label class="ui-switch ${toggleLocked ? 'is-locked' : ''}">
         <input type="checkbox" class="skills-toggle" role="switch" data-skill="${safeName}" ${toggleOn ? 'checked' : ''} ${toggleLocked ? 'disabled' : ''} aria-checked="${toggleOn ? 'true' : 'false'}" aria-label="${escapeHtml(skill.name)}${lifecyclePending ? ` (${escapeHtml(lifecyclePendingLabel(skill.lifecycle_kind))})` : ''}"${model.trays.length ? ` aria-describedby="${trayId}"` : ''}>
         <span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span>
@@ -935,7 +945,7 @@ export function renderInstalledSkillCard(skill, reviewingSkills = new Set(), rep
                 <div class="skills-card-who">${installedWhoHtml(skill, model)}${signInMetaHtml(skill.name, options.signIn)}</div>
                 ${countsAsYoursText(skill) ? `<p class="skills-card-facts">${escapeHtml(countsAsYoursText(skill))}</p>` : ''}
             </div>
-            <div class="skills-card-toggle"><span class="skills-card-status">${model.chip}</span>${toggle}${skill.lifecycle_virtual ? '' : menuHtml(skill, { reviewing, repairing, submit, settings: model.settings })}</div>
+            <div class="skills-card-toggle"><span class="skills-card-status">${model.chip}</span>${toggle}${skill.lifecycle_virtual ? '' : menuHtml(skill, { reviewing, repairing, submit, settings: model.settings, reasonId: `skill-publish-reason-${idStem}` })}</div>
         </header>
         ${details}
         <div class="skills-card-trays" id="${trayId}" data-skill-trays>${model.trays.join('')}${widgetsButton}</div>
@@ -1016,5 +1026,22 @@ export function patchInstalledSkillEnrichment(card, skill, reviewing, repairing,
         }
     }
     const publish = menu.querySelector('.skills-submit-hub'), nextPublish = next.querySelector('.skills-submit-hub');
-    if (publish && nextPublish) attributes(publish, nextPublish, true);
+    if (!publish || !nextPublish) return;
+    attributes(publish, nextPublish, true);
+    let after = publish;
+    for (const selector of ['[data-submit-note]', '[data-submit-remedy]']) {
+        const target = menu.querySelector(selector), source = next.querySelector(selector);
+        if (target && source) {
+            attributes(target, source);
+            if (target.textContent !== source.textContent) target.textContent = source.textContent;
+            after = target;
+        } else if (source) {
+            after.after(source);
+            after = source;
+        } else if (target) {
+            // A focused Open Settings that the verdict no longer offers hands the caret to Publish, unlocked by then.
+            if (target.contains(target.ownerDocument.activeElement)) publish.focus();
+            target.remove();
+        }
+    }
 }

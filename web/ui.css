@@ -962,9 +962,10 @@ html[data-layout="stack"] { --card-pad: var(--space-4) 18px; }
      chip is the status; it lies flat, since a shadow says pressable. The two older names keep their own geometry.
    - .ui-status .settings-inline-status .wizard-runtime-status — a status sentence, .ui-status[data-tone]: a dot and
      words in the tone's ink, never a fill.
-   - .ui-popup .ui-popup-body .danger .files-context-item-danger — the floating sheet of a menu, a listbox or a popover: one backed
-     material on the float shadow, placed by ui_interactions.js and mounted outside clipping. A role chooses its
-     layout, never its paint; a menu's row keeps only its domain's meaning (danger).
+   - .ui-popup .ui-popup-body .ui-menu-note .danger .files-context-item-danger — the floating sheet of a menu, a listbox or a
+     popover: one backed material on the float shadow, placed by ui_interactions.js and mounted outside clipping. A role
+     chooses its layout, never its paint; a menu's row keeps only its domain's meaning (danger); a note says in meta words
+     what a row cannot do or why, wrapping at the width the rows give the menu.
    - .ui-modal-backdrop .ui-modal .ui-modal-head .ui-modal-body .ui-modal-actions — the shared dialog
      (confirm_dialog.js and the dialogs drawn on these classes): one veil, one backed box clear of the bars, a head, a
      scrolling body and a foot that is a primary slot. A dialog's own class sets its width and its body (the secret
@@ -1920,6 +1921,9 @@ textarea[placeholder]:where(:placeholder-shown) { overflow-x: hidden; }
 .ui-popup [role^="menuitem"]:disabled,
 .ui-popup [role^="menuitem"][aria-disabled="true"] { color: var(--text-disabled); background: transparent; cursor: default; }
 .ui-popup [role^="menuitem"]:is(.danger, .files-context-item-danger) { color: var(--status-error-fg); }
+/* A note asks no width of its own (contain), so the menu stays as wide as its rows and the words wrap under them. */
+.ui-menu-note { margin: 0; padding: 0 var(--space-3) var(--space-2); color: var(--text-meta); font-size: var(--type-meta);
+    line-height: var(--line-meta); overflow-wrap: anywhere; contain: inline-size; }
 
 .ui-control[aria-invalid="true"] { border-color: var(--status-error-word, var(--status-error-border)); }
 .ui-field-help[data-tone="error"] { color: var(--status-error-fg); }

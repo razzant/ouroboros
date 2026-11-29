@@ -655,6 +655,7 @@ export function initSkills(ctx = {}) {
                     } else {
                         patchInstalledSkillEnrichment(card, skill, reviewingSkills, repairingSkills, snapshot.live, options(),
                             activeMenu?.card === card ? activeMenu.popover : card);
+                        if (activeMenu?.card === card) activeMenu.binding.reposition();  // a reason that came or went
                     }
                     cards.delete(key);
                 } else {
@@ -1184,8 +1185,10 @@ export function initSkills(ctx = {}) {
             return false;
         }
         if (action === 'open_secrets') {
-            // Accounts and keys reveals the row of the first key the button names (a stored key's row is its name).
-            void ctx.openSettings?.('accounts', { row: String(options.keys || '').split(',')[0].trim() });
+            // Accounts and keys reveals the row of the first key the button names (a stored key's row is its name). Back
+            // returns to the pressed control, or for a menu's item to that menu's ⋮ (WebKit focuses no pressed button).
+            const opener = options.node?.closest('.skills-card-menu')?.querySelector('[data-skill-menu-trigger]') || options.node;
+            void ctx.openSettings?.('accounts', { row: String(options.keys || '').split(',')[0].trim(), opener });
             return false;
         }
         // The skill's own form stays with the skill: a level over Skills; Back returns to its card, to the pressed control
@@ -1284,6 +1287,8 @@ export function initSkills(ctx = {}) {
     // ---- event wiring ---------------------------------------------------------------------------
     const onClick = async (event) => {
         if (routeExternalLink(event)) return;
+        // A locked row (Publish…) is read, not run: its reason stands under it and the menu stays open.
+        if (event.target.closest('.skills-menu-item[aria-disabled="true"]')) return;
         if (event.target.closest('.skills-menu-item')) closeMenus({ restoreFocus: true });
         const mark = event.target.closest('[data-official-mark]');
         if (mark) {
@@ -1306,10 +1311,6 @@ export function initSkills(ctx = {}) {
         if (!actionTarget || actionTarget.disabled || actionTarget.closest('#skills-pane-browse, #skills-pane-sources')) return;
         const name = actionTarget.dataset.skill;
         const action = actionTarget.dataset.skillAction;
-        if (action === 'submit_hub' && actionTarget.dataset.submitDisabled === 'true') {
-            showToast(`${name}: ${actionTarget.dataset.submitReason || 'publishing is not available now'}`, 'warn');
-            return;
-        }
         // Disabling a focused button drops focus to the page in Chromium; the keyboard owner gets it back below.
         const hadFocus = document.activeElement === actionTarget;
         actionTarget.disabled = true;
