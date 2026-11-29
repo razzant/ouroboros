@@ -11,7 +11,7 @@
  */
 import { escapeHtmlAttr, escapeHtmlText as escapeHtml, formatMsgTime, observedTerminalDate, terminalTimeNote } from './utils.js';
 import { isTerminalTaskDetail, reasonCodesNote, taskDoneIsTerminal, taskPresentation, taskReasonCodes, taskReasonDetail, taskTerminalPhase } from './log_events.js';
-import { fmt } from './i18n.js';
+import { fmt, tr } from './i18n.js';
 import { outcomeTone } from './task_phase_chip.js';
 import { attemptOf, ownsClosingSentence } from './settled_card.js';
 
@@ -21,11 +21,26 @@ export function admittedSuccessor(row) {
 }
 
 /** Fold one row's facts into a task's episode: when its attempt started, when and how it ended. */
+/** A name without the host's own "Continue: " prefixes, however many (project_naming.without_continue, its twin). */
+const withoutContinue = (name) => String(name || '').replace(/^\s*(?:Continue: *)+/, '').trim();
+
+/** A queued or live run's name on a row, never the host's own "Continue: " prefix: a continuation is named as its work
+ *  is (the census's newest name, else the one its admission stamped), any other run by its own name. A continuation of
+ *  a work nobody named yet says so: the host names such a work by its own id, as its typed facts show (the work's name
+ *  is its `work_id`), never a guess from the shape of a name. */
+export function continuedRunName(task, work = null) {
+    const stamped = task?.metadata?.continuation;
+    const facts = stamped && typeof stamped === 'object' ? stamped : {};
+    const continued = Boolean(facts.work_id) || Boolean(work?.work_id && work.episode?.task_id && work.episode.task_id !== work.work_id);
+    const shown = withoutContinue((continued && (work?.name || facts.work_name)) || task?.suggested_name || task?.title);
+    const workId = String(work?.work_id || facts.work_id || '');
+    return continued && workId && shown === workId ? tr('activity.continued_unnamed', 'Continued task, not named yet') : shown;
+}
+
 // The subject inside the host's own "Continue: <subject>" title; "" for any other name.
 function continuedSubject(name) {
-    const text = String(name || '');
-    const subject = text.replace(/^(?:Continue: *)+/, '').trim();
-    return subject !== text.trim() ? subject : '';
+    const subject = withoutContinue(name);
+    return subject !== String(name || '').trim() ? subject : '';
 }
 
 export function noteEpisodeFacts(previous = {}, row = {}) {

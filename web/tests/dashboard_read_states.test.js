@@ -91,6 +91,34 @@ test('Activity names a run as its card does, keeps the whole order behind Detail
     assert.equal(section(mount, 'queue').querySelector('.activity-row').querySelector('details').hasAttribute('open'), true, 'an open Details stays open');
 });
 
+test('Activity names a continued run by its work and a nameless one as such, by typed facts; days read as days; the word task goes', async (t) => {
+    const { mount, routes, ws } = setup(t);
+    emptyActivity(routes);
+    // A continuation's typed facts (its admission's stamp); a work nobody named carries its own id as its name.
+    const continued = (id, workId, workName) => ({ id, root_task_id: id, title: `Continue: ${workName}`, suggested_name: `Continue: ${workName}`,
+        metadata: { continuation: { predecessor_task_id: `${workId}-p`, work_id: workId, work_name: workName } } });
+    routes.set(queueUrl, response({ queue: {
+        running: [{ id: 'cont-named', type: 'task', runtime_sec: 325680, task: continued('cont-named', 'w1', 'Release notes') }],
+        pending: [{ id: 'cont-unnamed', type: 'task', task: continued('cont-unnamed', 'aa5649a9', 'aa5649a9') },
+            // An older row without the stamp: its census work (a later episode named by its work's id) says so.
+            { id: 'cont-census', type: 'task', task: { id: 'cont-census', root_task_id: 'cont-census', title: 'Continue: bb11cc22' } },
+            // A name that merely looks like an id is an author's name and stays.
+            { id: 'hex-named', type: 'task', task: { id: 'hex-named', root_task_id: 'hex-named', suggested_name: 'a3f9c2d1' } },
+            { id: 'review-1', type: 'review', task: { id: 'review-1', root_task_id: 'review-1', suggested_name: 'Review the change' } }] } }));
+    routes.set(backgroundUrl, response({ bg_consciousness_enabled: false, active_chat_activities: [], active_chat_activities_complete: true,
+        works: [{ ...projectedWork('bb11cc22', 'queued'), name: 'bb11cc22', episode: { task_id: 'cont-census', live: true } },
+            { ...projectedWork('hex-named', 'queued'), name: 'a3f9c2d1' }] }));
+    await initActivity({ mount, ws }).refresh();
+    const name = (id) => rowOf(mount, id).querySelector('.activity-name').textContent;
+    const sub = (id) => rowOf(mount, id).querySelector('.activity-sub').textContent;
+    assert.deepEqual(['cont-named', 'cont-unnamed', 'cont-census', 'hex-named', 'review-1'].map(name),
+        ['Release notes', 'Continued task, not named yet', 'Continued task, not named yet', 'a3f9c2d1', 'Review the change']);
+    assert.doesNotMatch(section(mount, 'queue').textContent, /Continue: /, 'the mechanism\'s prefix is never a name');
+    assert.match(sub('cont-named'), / · 3 d 18 h$/, 'a run of days reads in days and hours');
+    assert.doesNotMatch(section(mount, 'queue').textContent, /· task\b/, 'the generic type says nothing');
+    assert.match(sub('review-1'), / · review$/, 'a type that says something stays');
+});
+
 test('Activity failed reads stay unknown; independent successful empty state stays empty', async (t) => {
     const { mount, routes, ws } = setup(t);
     emptyActivity(routes);
@@ -424,7 +452,7 @@ test('Activity unites live direct turns with queue identities and preserves queu
     const rows = queue.querySelectorAll('.activity-row');
     assert.equal(rows.length, 3, 'partial positive census adds exactly the missing direct identity');
     // The list reads by state: what works now first, then paused work collapsed under its count.
-    assert.match(rows[0].textContent, /Queue title[\s\S]*Working · task · 9s/);
+    assert.match(rows[0].textContent, /Queue title[\s\S]*Working · 9s/);
     const paused = queue.querySelector('details[data-open-key="paused"]');
     assert.equal(paused.querySelector('summary').textContent, 'Paused (1)');
     assert.equal(paused.hasAttribute('open'), true, 'open until the owner folds it: Resume stays one press away');
@@ -1066,13 +1094,13 @@ test('Activity shows a row\'s own known outcome first and its unfinished finaliz
     assert.deepEqual(chip(rowOf(mount, 'failed-root')), { text: 'Failed', phase: 'error',
         label: 'Task status: Failed, Finalizing…', secondary: 'Finalizing…' });
     assert.doesNotMatch(rowOf(mount, 'failed-root').textContent, /running/, 'the outcome replaces the occupancy word');
-    assert.match(rowOf(mount, 'failed-root').textContent, /· task · 9s/);
+    assert.match(rowOf(mount, 'failed-root').textContent, / · 9s/);
     assert.deepEqual(chip(rowOf(mount, 'done-root')).text + chip(rowOf(mount, 'done-root')).secondary, 'DoneFinalizing…');
     assert.deepEqual(chip(rowOf(mount, 'warn-root')), { text: 'Done with warnings', phase: 'warn',
         label: 'Task status: Done with warnings', secondary: '' });
     assert.equal(chip(rowOf(mount, 'cancelled-root')).text, 'Stopped');
     // No known outcome: the queue's own words, exactly as before.
-    for (const [id, word] of [['live-root', /Working · task · 9s/], ['queued-root', /Queued work[\s\S]*Queued · task/]]) {
+    for (const [id, word] of [['live-root', /Working · 9s/], ['queued-root', /Queued work[\s\S]*Queued/]]) {
         assert.equal(chip(rowOf(mount, id)), null, id);
         assert.match(rowOf(mount, id).textContent, word);
     }
@@ -1254,19 +1282,19 @@ test('A retried row says only what the read of its current attempt says, and kee
     // Done · Finalizing… nor that Paused is the running attempt's state. Each row says it is unconfirmed beside the
     // running attempt's own time and ranks by the queue, so no Paused group forms.
     for (const id of ['old-thinking', 'old-ending', 'old-paused']) {
-        assert.equal(sub(id), 'Activity unconfirmed · task · 9s', id);
+        assert.equal(sub(id), 'Activity unconfirmed · 9s', id);
         assert.equal(chip(rowOf(mount, id)), null, id);
     }
     assert.equal(section(mount, 'queue').querySelector('details[data-open-key="paused"]'), null);
     // Both reads name one attempt: the census's word or outcome and the queue's time stand together.
-    assert.equal(sub('agreed'), 'Thinking · task · 9s');
+    assert.equal(sub('agreed'), 'Thinking · 9s');
     const kept = chip(rowOf(mount, 'kept-ending'));
     assert.deepEqual([kept.text, kept.secondary], ['Done', 'Finalizing…']);
-    assert.match(sub('kept-ending'), / · task · 9s/);
+    assert.match(sub('kept-ending'), / · 9s/);
     // The census already speaks for attempt 2 while the queue still times attempt 1: the word stays, the time goes.
-    assert.equal(sub('ahead'), 'Thinking · task');
+    assert.equal(sub('ahead'), 'Thinking');
     // A legacy member has no attempt witness: keep its own phase without joining a clock or borrowing the root's attempt.
-    assert.equal(sub('helper'), 'Thinking · task');
+    assert.equal(sub('helper'), 'Thinking');
     assert.deepEqual(control('helper'), [undefined, undefined, undefined, 'Stop…']);
     // Every control keeps its target and rights: each running root's Stop, the paused row's Resume.
     for (const id of ['old-thinking', 'old-ending', 'kept-ending', 'ahead']) assert.deepEqual(control(id), control('agreed'), id);

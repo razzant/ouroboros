@@ -31,6 +31,7 @@ import { normalizeConsciousness } from './consciousness_api.js';
 import { switchActionWords, switchReadingWords, turnConsciousness } from './consciousness_switch.js';
 import { autonomyOf } from './consciousness_autonomy.js';
 import { allowanceText } from './consciousness_words.js';
+import { continuedRunName as runName } from './task_episodes.js';
 
 function esc(value) {
     return String(value ?? '').replace(/[&<>"']/g, (c) => (
@@ -40,13 +41,14 @@ function esc(value) {
 
 const getJson = (url) => fetchJson(url, { cache: 'no-store' });
 
-/** How long a task has run, in words (DESIGN §6: quantities in human words): «45s» below a minute, then «9 min»,
- * «1 h 30 min»; never «1700s». A duration the row does not carry is '' — unknown is never «0s». */
+/** How long a task has run, in words (DESIGN §6): «45s», «9 min», «1 h 30 min», from a whole day «3 d 18 h»; never
+ * «1700s» or «90 h 28 min». A duration the row does not carry is '' — unknown is never «0s». */
 export function elapsedWords(seconds) {
     const value = Number(seconds);
     if (seconds === null || seconds === '' || !Number.isFinite(value)) return '';
     const total = Math.max(0, Math.round(value));
     if (total < 60) return `${total}s`;
+    if (total >= 86400) return fmt(total % 86400 < 3600 ? '{days} d' : '{days} d {hours} h', { days: Math.floor(total / 86400), hours: Math.floor(total % 86400 / 3600) });
     const minutes = Math.round(total / 60);
     if (minutes < 60) return fmt('{n} min', { n: minutes });
     const hours = Math.floor(minutes / 60);
@@ -107,7 +109,7 @@ function lateWorkHtml(a, late, work = null) {
     const when = iso ? ` <time datetime="${esc(iso)}" title="${esc(iso)}">${esc(whenLabel(iso))}</time>` : '';
     const line = work ? workLine(work) : '';
     // The state leads: a narrow row's ellipsis may cut the time, never what waits.
-    return { name: esc(late.title || 'Answered task'),
+    return { name: esc(runName({ suggested_name: late.title }, work) || 'Answered task'),
         sub: `${expired ? `${esc(deadlineExpiredWord())} · ` : ''}Remaining work ${lateState(a, work)} · answer delivered${when}${line ? ` · ${esc(line)}` : ''}` };
 }
 
@@ -149,7 +151,7 @@ export function liveActivityRowHtml(a, nowMs = Date.now(), slot = null, resume =
     const outcome = own && truth ? { ...own, secondary: truth.word } : own;
     const presence = a.kind === 'presence';
     // A Presence turn or tail-only row says its work's name; another census row uses its producer's suggested_name.
-    const named = !late && (presence || tailOnly ? work?.name : String(a.suggested_name || '').trim());
+    const named = !late && runName({ suggested_name: presence || tailOnly ? work?.name : a.suggested_name }, work);
     const line = presence && work ? workLine(work) : truth?.secondary || '';
     const said = (text) => `<span data-i18n-skip>${esc(text)}</span>`;
     const target = tailOnly ? work.episode.task_id : a.activity_id;
@@ -533,15 +535,15 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
             const t = (q && q.task) || {};
             const ownId = String(q.id || t.id || '');
             const id = esc(ownId);
+            const ownWork = workOfEpisode(census, ownId);
             // A Presence turn's words are its correspondent's, never its name: its saved work says its work's name.
-            // Any other run is named as its card is (the producer's suggested_name), never by its whole order.
-            const named = t._presence_turn ? presenceWorkName(census, ownId) : String(t.suggested_name || t.title || '').trim();
+            // Any other run is named as its card is (its suggested_name; a continuation, its work's), never by its order.
+            const named = t._presence_turn ? presenceWorkName(census, ownId) : runName(t, ownWork);
             const label = esc(named || (t._presence_turn ? 'Live turn' : q.type || ownId || 'task'));
             // The queue and census are independent reads. Compare the same task's attempts; a helper's witness
             // comes from its own member state, not its root. If they cannot be joined, keep the known phase by itself.
             // Names, orders and control targets still address the task, not its attempt.
             const censusRow = ownId ? phases.get(ownId) : undefined;
-            const ownWork = workOfEpisode(census, ownId);
             const member = ownWork ? null : memberState(census, ownId);
             const projected = ownWork || member;
             const censusAttempt = censusRow?.task_attempt ?? member?.queue_attempt;
@@ -568,7 +570,7 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
             const waiting = hideQueueFacts ? null : t._budget_pause_hold;
             const heldFacts = shown?.confirmed !== false && shown?.because?.[0]?.code === 'earlier_work_unconfirmed'
                 && waiting?.reason === 'continuation_writer_unsettled' && !waiting.selected ? heldWorkFacts(waiting.blockers) : '';
-            const meta = `${outcome ? phaseSlot(outcome) : `${stateMark(view)}${esc(kindLabel)}`}${secondary ? ` · ${esc(secondary)}` : ''}${heldFacts ? ` · ${esc(heldFacts)}` : ''}${q.type ? ` · ${esc(q.type)}` : ''}${rt}`;
+            const meta = `${outcome ? phaseSlot(outcome) : `${stateMark(view)}${esc(kindLabel)}`}${secondary ? ` · ${esc(secondary)}` : ''}${heldFacts ? ` · ${esc(heldFacts)}` : ''}${q.type && q.type !== 'task' ? ` · ${esc(q.type)}` : ''}${rt}`;
             const hold = hideQueueFacts ? null : t.project_admission_hold;
             const projectWait = hold?.label ? ` · ${esc(hold.label)}: ${esc(hold.detail || hold.reason)}` : '';
             // The trigger says what the press offers: a root's work controls, else the card-state set (click handler).

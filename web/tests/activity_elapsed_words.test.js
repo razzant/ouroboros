@@ -15,6 +15,16 @@ test('a running time reads in words: seconds below a minute, then minutes, then 
     assert.equal(elapsedWords(-5), '0s', 'a clock that ran backwards is not a negative duration');
 });
 
+test('from a whole day a running time reads in days and whole hours, never 90 h 28 min', () => {
+    const day = 86400;
+    for (const [seconds, words] of [
+        [day - 1, '24 h'], [day, '1 d'], [day + 59 * 60, '1 d'], [day + 3600, '1 d 1 h'],
+        [325680, '3 d 18 h'], [324472.34, '3 d 18 h'], [601267.8, '6 d 23 h'], [755964.04, '8 d 17 h'], [2 * day, '2 d'],
+    ]) assert.equal(elapsedWords(seconds), words, `${seconds} s`);
+    // A day is a whole one: just under it the clock still reads in hours, as its minutes round.
+    assert.notEqual(elapsedWords(day - 1), '1 d');
+});
+
 test('a duration the row does not carry is no words, never 0s', () => {
     for (const missing of [null, undefined, '', 'abc', NaN, Infinity]) assert.equal(elapsedWords(missing), '', String(missing));
 });
