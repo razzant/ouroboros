@@ -765,3 +765,20 @@ test('on a core that lists all models together, Read again reads that list, then
     assert.doesNotMatch(page.status(), /lists all models together/);
     assert.equal(page.retry().hidden, true);
 });
+
+test('in the whole list of roles a lone fallback keeps Remove alone; with two the order arrows return with their ends held', async (t) => {
+    const { Stub, world } = await import('./helpers/settings_dom.js');
+    const { env } = world(t);
+    const host = new Stub(); host.id = 'roles'; env.document.body.append(host);
+    const editor = createModelRolesEditor({ hostId: 'roles', doc: env.document, showContext: false, store: { snapshot: {}, accountsKnown: true } });
+    t.after(() => editor.destroy());
+    const fallbacks = () => host.querySelectorAll('[data-model-role-group="fallback"]')[0];
+    editor.load({ OUROBOROS_MODEL: 'openai::main', OUROBOROS_MODEL_FALLBACKS: 'openai::reserve' }, contract);
+    assert.equal(fallbacks().querySelectorAll('[data-model-up], [data-model-down]').length, 0, 'nothing to move past');
+    assert.equal(fallbacks().querySelectorAll('[data-model-remove]').length, 1);
+    assert.equal(fallbacks().querySelector('[data-model-remove]').className, 'btn btn-danger', 'Remove wears the danger tone it wears on every list');
+    editor.load({ OUROBOROS_MODEL: 'openai::main', OUROBOROS_MODEL_FALLBACKS: 'openai::reserve, openai::second' }, contract);
+    const [up, down] = [fallbacks().querySelectorAll('[data-model-up]'), fallbacks().querySelectorAll('[data-model-down]')];
+    assert.deepEqual([up.length, down.length], [2, 2]);
+    assert.deepEqual([up[0].disabled, up[1].disabled, down[0].disabled, down[1].disabled], [true, false, false, true]);
+});

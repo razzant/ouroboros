@@ -200,7 +200,7 @@ function contractOf(from) {
 }
 const controlOf = (row) => ({ ...contractOf(row.control?.from), ...row.control });
 const isTyped = (row) => ['number', 'text', 'secret', 'pair'].includes(row.control?.kind);
-const truthy = (value) => value === true || /^(true|1|yes|on)$/i.test(String(value ?? '').trim());
+export const truthy = (value) => value === true || /^(true|1|yes|on)$/i.test(String(value ?? '').trim());
 const isUnlimited = (value) => String(value ?? '').trim().toLowerCase() === 'unlimited';
 
 function currentValue(row, settings = lastSettings) {

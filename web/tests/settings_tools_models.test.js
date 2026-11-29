@@ -145,6 +145,15 @@ test('the MCP servers list: the client switch is a plain row, each server is a h
     assert.deepEqual(page.opened, ['tools/slack', 'tools/new']);
 });
 
+test('an MCP entry that cannot be read keeps its Remove, in the danger tone every Remove of a saved thing wears', async (t) => {
+    const page = await open(t, 'tools', { values: { MCP_SERVERS: [...SERVERS, 'not a server'] } });
+    const invalid = page.container.querySelector('[data-mcp-invalid="2"]');
+    assert.match(invalid.textContent, /Entry 3 cannot be read/);
+    assert.equal(inside(invalid, '[data-mcp-invalid-remove]').className, 'btn btn-danger btn-sm');
+    assert.deepEqual(page.container.querySelectorAll('[data-entry-id]').map((node) => node.dataset.entryId), ['slack', 'files'],
+        'the readable servers keep their heads');
+});
+
 test('a server\'s switch writes one entry from a fresh read with its token, and a stale list is refused and shown again', async (t) => {
     const page = await open(t, 'tools');
     const reads = page.server.reads;
@@ -1152,6 +1161,34 @@ test('the fallbacks\' order and removal are written on the list: the order throu
     assert.match(page.asked[0].title, /Remove fallback 3, gpt-b\?/);
     assert.equal(page.server.values.OUROBOROS_MODEL_FALLBACKS, 'moonshotai/kimi, anthropic::claude-a');
     assert.match(page.container.querySelector('[data-entry-result]').textContent, /^Removed/);
+});
+
+test('a lone fallback keeps its chevron and Remove; the order arrows come with a second and go with it', async (t) => {
+    const page = await open(t, 'models', { values: { OUROBOROS_MODEL_FALLBACKS: 'anthropic::claude-a, moonshotai/kimi' } });
+    const moves = (id) => head(page.container, id).querySelectorAll('[data-fallback-move]');
+    const remove = (id) => inside(head(page.container, id), '[data-fallback-remove]');
+    assert.deepEqual([moves('fallback/1').length, moves('fallback/2').length], [2, 2], 'two fallbacks have an order to change');
+    assert.deepEqual([moves('fallback/1')[0].disabled, moves('fallback/2')[1].disabled], [true, true], 'the ends of the order stay put');
+    // Remove is the danger tone the other lists' Remove wears (DESIGN principle 4: red for danger).
+    assert.equal(remove('fallback/1').className, 'btn btn-danger btn-sm');
+    // 2 → 1: the one left has nothing to move past; its head keeps the chevron that opens its page, and Remove.
+    await page.press(remove('fallback/2'));
+    assert.equal(page.server.values.OUROBOROS_MODEL_FALLBACKS, 'anthropic::claude-a');
+    assert.equal(moves('fallback/1').length, 0);
+    assert.ok(inside(head(page.container, 'fallback/1'), '.settings-row-chevron'), 'its door stays');
+    assert.equal(remove('fallback/1').className, 'btn btn-danger btn-sm');
+    // A second saved elsewhere (its own page, another device): the arrows return.
+    page.server.values.OUROBOROS_MODEL_FALLBACKS = 'anthropic::claude-a, openai::gpt-b';
+    page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models' } });
+    await settle();
+    assert.deepEqual([moves('fallback/1').length, moves('fallback/2').length], [2, 2]);
+    // 1 → 0: the add action takes the caret.
+    page.server.values.OUROBOROS_MODEL_FALLBACKS = 'anthropic::claude-a';
+    page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models' } });
+    await settle();
+    await page.press(remove('fallback/1'));
+    assert.equal(page.server.values.OUROBOROS_MODEL_FALLBACKS, '');
+    assert.equal(page.document.activeElement, page.container.querySelector('[data-fallback-add]'));
 });
 
 test('how images reach a model stands right under Vision model, one row each with its own writer, found by its old names', async (t) => {

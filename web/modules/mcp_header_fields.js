@@ -200,6 +200,8 @@ export function headerImportFacts(server) {
 
 export function renderHeaderFields(server, index) {
     const state = rowsFor(server);
+    // A row added here and not saved yet is discarded (Discard row, neutral); a saved header is removed (Remove deletes it,
+    // in the danger tone every Remove of a saved thing wears).
     const rows = state.rows.map((row, number) => `
         <div class="mcp-header-row" data-mcp-header-row="${number}">
             <div class="form-field ui-field">
@@ -216,7 +218,8 @@ export function renderHeaderFields(server, index) {
                     <button type="button" class="btn btn-default" data-mcp-header-clear>Clear</button>
                 </div>
             </div>
-            <button type="button" class="btn btn-default" data-mcp-header-remove aria-label="Remove header ${number + 1}">Remove</button>
+            ${row.source === 'new' ? `<button type="button" class="btn btn-default" data-mcp-header-remove aria-label="Discard row: header ${number + 1}">Discard row</button>`
+        : `<button type="button" class="btn btn-danger" data-mcp-header-remove aria-label="Remove header ${number + 1}">Remove</button>`}
         </div>`).join('');
     return `<section class="mcp-headers-fields">
         <div class="settings-section-head"><h4>HTTP headers</h4><button type="button" class="btn btn-default" data-mcp-header-add ${state.unreadable ? 'disabled' : ''}>Add header</button></div>

@@ -216,6 +216,12 @@ test('setup renders one card per provider with its Default row, and an added row
     assert.match(draft, /placeholder="e\.g\. Claude credits"/);
     // Values are escaped where they are written.
     assert.match(connectionRowHtml(PROVIDER_CARDS[0], { uid: 'x', label: '<b>"x"</b>' }), /value="&lt;b&gt;&quot;x&quot;&lt;\/b&gt;"/);
+    // Remove wears the danger tone every Remove of a saved thing wears (DESIGN principle 4); Test and Disable stay neutral.
+    for (const html of [row, draft, connectionRowHtml(PROVIDER_CARDS[0])]) {
+        assert.match(html, /<button type="button" class="btn btn-danger" data-connection-remove>Remove<\/button>/);
+        assert.match(html, /class="btn btn-default" data-connection-test/);
+        assert.match(html, /class="btn btn-default" data-connection-toggle/);
+    }
 });
 
 test('a row says what is true of its key now: status, use, and who provides it', () => {

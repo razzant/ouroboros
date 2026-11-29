@@ -557,6 +557,8 @@
     --text-disabled: var(--user-sender);
     --text-muted: var(--text-disabled);
 }
+/* The owner's own note in a place's sheet: its Remove keeps the danger hue in an ink that reads on his deep blue. */
+:root:not([data-theme="light"]) .place-note.is-owner { --status-error-fg: #ffc2c6; }
 /* Code stays on the room's neutral material inside either voice. */
 .md-code-block { --tone-quiet-hover: var(--menu-item-hover); }
 

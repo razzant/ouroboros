@@ -48,6 +48,17 @@ test('readiness on and off use the projection; notes and account names stay auth
     assert.match(placeSheetBodyHtml(slack), /data-i18n-authored>U01ANTON</);
 });
 
+test('a place\'s Save wears the save tone and its Remove the danger tone, as Settings\' do; adding stays neutral', () => {
+    // DESIGN principle 4: green for save, red for danger; one verb, one tone wherever it stands (owner decision of 27.11.2026).
+    const html = placeSheetBodyHtml(slack);
+    for (const act of ['save-description', 'save-folder', 'save-model']) {
+        assert.match(html, new RegExp(`class="btn btn-save btn-sm" data-place-act="${act}"`), act);
+    }
+    for (const act of ['remove-note', 'revoke']) assert.match(html, new RegExp(`class="btn btn-danger btn-sm" data-place-act="${act}"`), act);
+    assert.doesNotMatch(html, /class="btn btn-(?:default|ghost) btn-sm" data-place-act="(?:save-|remove-note|revoke)/);
+    assert.match(html, /class="btn btn-default btn-sm" data-place-act="add-note"/);
+});
+
 test('a confirmation saved without a name shows the provider name its senders here carry, else the id; a saved name stays', () => {
     const confirmed = (label) => ({ actorId: '144346271', label, confirmedAt: '2026-11-07T13:09:35Z', accountId: '9143838397' });
     const seen = [{ actorId: '144346271', label: 'razzant' }];

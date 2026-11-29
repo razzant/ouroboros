@@ -1086,7 +1086,7 @@ function paintList() {
         : keptHeads + mcpServers.map((server, index) => (isServer(server) && pageId(server) ? headHtml(server)
             : `<div class="ui-row settings-row" data-mcp-invalid="${index}"><p class="ui-row-title">Entry ${index + 1} cannot be read</p>
                 <p class="ui-row-meta"><span>It is kept as it is until you remove it.</span></p>
-                <div class="ui-row-actions"><button type="button" class="btn btn-default btn-sm" data-mcp-invalid-remove>Remove</button></div></div>`)).join('');
+                <div class="ui-row-actions"><button type="button" class="btn btn-danger btn-sm" data-mcp-invalid-remove>Remove</button></div></div>`)).join('');
     if (view.heads === heads) return;
     const list = view.el.querySelector('[data-tools-list]');
     const doc = list.ownerDocument;

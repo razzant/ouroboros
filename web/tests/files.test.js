@@ -21,6 +21,9 @@ test('Files keeps location and actions in the band, with the filter first in its
     assert.equal(band.contains(page.querySelector('#files-search')), false);
     assert.equal(page.querySelector('#files-search').getAttribute('type'), 'search', 'Escape can clear a filter before Back');
     assert.equal(page.querySelector('[data-files-back]'), null, 'a preview uses the shell slot too');
+    // A file's Save is the save tone Settings' Save wears (DESIGN principle 4: green for save), never the primary crimson.
+    assert.equal(page.querySelector('#files-save').className, 'btn btn-save');
+    assert.equal(page.querySelector('#files-discard').className, 'btn btn-ghost');
     const css = readFileSync(new URL('../style.css', import.meta.url), 'utf8');
     assert.match(css, /\.files-layout \{[^}]*position: absolute;[^}]*inset: 0;/);
     const sidebar = css.match(/\.files-sidebar \{([^}]+)\}/)[1];
