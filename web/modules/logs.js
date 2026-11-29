@@ -1,9 +1,9 @@
-import { escapeHtml, escapeHtmlAttr, formatMsgTime, machineWords } from './utils.js';
+import { escapeHtml, escapeHtmlAttr, formatMsgTime, machineWords, plainActivityText } from './utils.js';
 import { apiFetch } from './api_client.js';
 import { setInlineStatus } from './ui_helpers.js';
 import { coordinatorLine, harnessIdentityMarkup } from './harness_presentation.js';
 import { executorChip } from './executor_card_facts.js';
-import { plainActivityText, selectionInside as selectionWithin } from './chat_activity.js';
+import { selectionInside as selectionWithin } from './chat_activity.js';
 import {
     ERROR_LOG_PHASES as FAILED_PHASES,
     LOG_CATEGORIES,
@@ -43,7 +43,7 @@ const GAP_WORDS = { malformed_jsonl: 'malformed line', incomplete_live_line: 'un
 const timeOf = (ts) => formatMsgTime(ts) || { short: '', exact: '' };
 // A task's id is a fact of its event, said whole where the event opens; its head says what happened (owner 27.11.2026).
 const taskFact = (id) => (id ? fmt('task {id}', { id: String(id) }) : '');
-// Words an author wrote (narration, an executor's message) read as text, without Markdown's marks (chat_activity.js).
+// Words an author wrote (narration, an executor's message) read as text, without Markdown's marks (utils.js).
 const wordsOf = (view, text) => (view.markdown && text ? plainActivityText(text) : text);
 // A task card's words: its latest event's name, else its words; a failure's: its own words, else its name (a failed
 // ending's name is its chip). Each card keeps the event that said them, so a language change says them again.

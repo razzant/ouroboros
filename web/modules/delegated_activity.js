@@ -29,7 +29,7 @@
 // downloads open with the row's own Expand; problems and unread ranges stay
 // visible. The row is host progress: it never claims the card title or collapsed
 // line (promote/human false). Consecutive silent rows of one run read as one row.
-import { escapeHtmlAttr, escapeHtmlText as escapeHtml, renderMarkdown } from './utils.js';
+import { escapeHtmlAttr, escapeHtmlText as escapeHtml, plainActivityText, renderMarkdown } from './utils.js';
 import { taskSourceDownloadUrl } from './api_client.js';
 import { fmt, tr } from './i18n.js';
 
@@ -580,8 +580,10 @@ export function delegatedActivityBodyHtml(view, { expanded = false } = {}) {
 
 // A problem an executor reported as a typed envelope (`{"type": …, "message": …}`, the whole text of its typed problem
 // part) says its message; any other text stays as written. Only a problem part is read so: a message is authored words.
+// Text that cannot open a JSON object (none at all, plain words) is not parsed.
 function problemMessage(text) {
     const raw = String(text || '');
+    if (!raw.trimStart().startsWith('{')) return raw;
     try {
         const envelope = JSON.parse(raw);
         const message = envelope && typeof envelope === 'object' && typeof envelope.type === 'string' ? envelope.message : null;
@@ -592,7 +594,7 @@ function problemMessage(text) {
 /** The summarizer's view of one observation frame, or null for any other frame. Logs reads it without the journal's
  *  sequence numbers (`seq: false`; "since seq N"): the event's record keeps them. Its Logs line (`logBody`) says a
  *  problem's message and how many technical events in owner words; its whole text (`logFull`) keeps each problem as
- *  written and the kinds' count line. */
+ *  written and the kinds' count line. Both are plain text: only the messages, authored words, lose Markdown's marks. */
 export function delegatedActivityView(evt, { seq = true } = {}) {
     const activity = delegatedActivityOf(evt);
     const type = evt?.type || evt?.event || '';
@@ -605,14 +607,15 @@ export function delegatedActivityView(evt, { seq = true } = {}) {
     const technical = Number(view.technical?.count || 0);
     const technicalWords = technical === 1 ? tr('logs.delegated.one_technical', '1 technical event')
         : technical ? fmt('{count} technical events', { count: technical, n: technical }) : '';
+    const said = messages.map((text) => plainActivityText(text));
     const run = String(activity.run_id);
     return {
         phase: 'working',
         headline: delegatedHeadline(view),
         body: messages[0] || problems[0] || counts || gaps[0] || '',
         fullBody: [...messages, counts, ...gaps].filter(Boolean).join('\n\n'),
-        logBody: messages[0] || problemMessage(problems[0]) || technicalWords || gaps[0] || '',
-        logFull: [...messages, ...problems, counts, ...gaps].filter(Boolean).join('\n\n'),
+        logBody: said[0] || problemMessage(problems[0]) || technicalWords || gaps[0] || '',
+        logFull: [...said, ...problems, counts, ...gaps].filter(Boolean).join('\n\n'),
         activityPreview: '',
         visible: true,
         promote: false,

@@ -90,6 +90,32 @@ test('Logs says a typed problem by its message and technical events by their cou
     assert.equal(view([], { technical: { count: 1, labels: [['Read', 1]], seqs: [[1, 1]] } }).logBody, '1 technical event');
 });
 
+test('Logs keeps a problem as its executor wrote it and reads only an executor\'s message without Markdown\'s marks', () => {
+    // A tool's own error text keeps its backticks, globs, links and tildes, on the line and in the whole text.
+    const marked = '{"type":"TOOL_ERROR","message":"cannot open `foo.py` or *bar* (see [docs](http://example.com) ~~old~~)"}';
+    const words = 'cannot open `foo.py` or *bar* (see [docs](http://example.com) ~~old~~)';
+    const problem = frame(activity(0, 3, [{ kind: 'problem', actor: 'claude/a01', label: 'Read', text: marked, seq: 2 },
+        { kind: 'problem', actor: 'claude/a01', label: 'Bash', text: 'glob *test* failed in `src/`', seq: 3 }]));
+    const logged = summarizeLogEvent(problem);
+    assert.equal(logged.markdown, false, 'the Logs row is plain text already');
+    assert.equal(logged.body, words);
+    assert.ok(logged.full.includes(marked) && logged.full.includes('glob *test* failed in `src/`'), logged.full);
+    // An executor's message is authored prose: its marks go, on the line and in the whole text, beside a problem as written.
+    const mixed = summarizeLogEvent(frame(activity(0, 3, [{ kind: 'message', actor: 'a', text: 'Checking the **Telegram** `consumer`.', seq: 1, last_seq: 1 },
+        { kind: 'problem', actor: 'a', label: 'Bash', text: 'exit 1: `npm test` failed', seq: 2 }])));
+    assert.equal(mixed.body, 'Checking the Telegram consumer.');
+    assert.deepEqual(mixed.full.split('\n\n'), ['Checking the Telegram consumer.', 'exit 1: `npm test` failed']);
+    // A quiet frame (no message, no problem) parses nothing: there is no envelope to read.
+    const parse = JSON.parse;
+    let parsed = 0;
+    JSON.parse = (...args) => { parsed += 1; return parse(...args); };
+    try {
+        summarizeLogEvent(frame(activity(0, 3, [], { technical: { count: 2, labels: [['Read', 2]], seqs: [[1, 2]] } })));
+        summarizeLogEvent(frame(activity(0, 3, [{ kind: 'problem', actor: 'a', label: 'Bash', text: 'exit 1: 2 failed', seq: 2 }])));
+    } finally { JSON.parse = parse; }
+    assert.equal(parsed, 0, 'no text that cannot open a JSON object is parsed');
+});
+
 test('messages lead, thinking sits behind one labelled disclosure, problems, counts and the source stay reachable', () => {
     const view = delegatedLineView({ activity: burst });
     const html = delegatedActivityBodyHtml(view);

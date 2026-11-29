@@ -853,6 +853,27 @@ test('Logs keeps the other task\'s id off a closed card: a message sent, a messa
     }
 });
 
+test('Logs shows an executor\'s problem as it wrote it: on the closed card and in its opened row', async (t) => {
+    const { mount, routes, ws } = setup(t);
+    for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));
+    initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' } });
+    await settle();
+    const envelope = '{"type":"TOOL_ERROR","message":"cannot open `foo.py` or *bar* [docs](http://example.com)"}';
+    ws.emit('log', { data: { type: 'send_message', is_progress: true, task_id: 'run-1', ts: '2026-11-26T13:00:01Z', delegated_activity: {
+        run_id: 'r1', after_seq: 0, through_seq: 2, source: { kind: 'run_events', read_through: 2 },
+        parts: [{ kind: 'problem', actor: 'claude/a01', label: 'Read', text: envelope, seq: 2 }], technical: { count: 0, labels: [], seqs: [] }, gaps: [] } } });
+    await settle();
+    const entries = mount.querySelector('#log-entries');
+    const card = entries.children.find((node) => node.dataset.taskGroup === 'run-1');
+    assert.equal(card.querySelector('.log-words').textContent, 'cannot open `foo.py` or *bar* [docs](http://example.com)');
+    card.open = true;
+    entries.dispatchEvent({ type: 'toggle', target: card });
+    const row = card.querySelector('.log-task-timeline').children[0];
+    row.open = true;
+    entries.dispatchEvent({ type: 'toggle', target: row });
+    assert.ok(row.querySelector('.log-words').textContent.includes(envelope), 'opened, the envelope as written');
+});
+
 test('Logs says its rows again in a language chosen, or a translation that arrives, after they were drawn', async (t) => {
     const { mount, routes, ws, window } = setup(t);
     for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));

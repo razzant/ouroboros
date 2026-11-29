@@ -584,8 +584,8 @@ export function summarizeLogEvent(evt) {
         // its executor said (or its count of technical events) is the words; who said it (an attempt's id), the run,
         // its range, its journal's sequence numbers and its source stay in its record.
         const delegated = delegatedActivityView(evt, { seq: false });
-        if (delegated) {  // its line in owner words; the raw problem, the kinds and the gaps in its whole text
-            return view('progress', '', { body: delegated.logBody || 'Progress update', markdown: true,
+        if (delegated) {  // its line in owner words; the raw problem, the kinds and the gaps in its whole text, plain text
+            return view('progress', '', { body: delegated.logBody || 'Progress update',
                 full: delegated.logFull === delegated.logBody ? '' : delegated.logFull });
         }
         // A host note loses only the opening its producer marks it with (host_notice_text.js), as in a chat's timeline.
