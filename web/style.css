@@ -566,11 +566,14 @@ html[data-layout="docked"] #primary-sidebar {
     min-height: var(--window-chrome-row);
     padding-block: min(10px, max(0px, calc((var(--window-chrome-row) - var(--control-h-float)) / 2)));
 }
-:root[data-window-chrome="integrated"][data-layout="stack"] .project-panel-bar { padding-left: max(14px, var(--window-chrome-clearance)); }
 :root[data-window-chrome="integrated"][data-layout="stack"] #primary-sidebar {
     --sidebar-top: max(calc(var(--chrome-inset) + var(--inset-top)), calc(var(--space-2) + var(--window-chrome-row)));
 }
-:root[data-window-chrome="integrated"][data-layout="stack"] .app-page-header { padding-left: max(12px, var(--window-chrome-clearance)); }
+/* Every header there starts past the lights; a room's bar keeps its room's inset beyond them (a Project's bar is a
+   page header too). */
+:root[data-window-chrome="integrated"][data-layout="stack"] .app-page-header {
+    padding-left: max(var(--room-gutter, 12px), var(--window-chrome-clearance));
+}
 /* A narrow window's (stack layout's) header row stands on the lights' line too: its 44px controls centred on their
    centre, the row as tall as that needs; a shell without the centre keeps the 56px row centred at 28 as before. */
 /* There the row (the press shield, the window's handle) is never shorter than that header's controls. */
@@ -588,13 +591,13 @@ html[data-layout="docked"] #primary-sidebar {
    does not inherit, so the panel mirrors its width for its bar. */
 :root[data-window-chrome="integrated"][data-layout="docked"][dir="rtl"] :is(.chat-page-header, #content > .page > .app-page-header),
 :root[data-window-chrome="integrated"][data-layout="docked"][data-pointer="coarse"][dir="rtl"] .project-panel-bar {
-    padding-left: max(var(--page-header-padding-x), var(--window-chrome-clearance));
+    padding-left: max(var(--room-gutter, var(--page-header-padding-x)), var(--window-chrome-clearance));
 }
 :root[data-window-chrome="integrated"][data-layout="docked"][dir="rtl"] .project-panel {
     --panel-w: var(--drag-width, var(--project-panel-width));
 }
 :root[data-window-chrome="integrated"][data-layout="docked"]:not([data-pointer="coarse"])[dir="rtl"] .project-panel-bar {
-    padding-left: max(14px, calc(var(--window-chrome-clearance)
+    padding-left: max(var(--room-gutter, var(--space-4)), calc(var(--window-chrome-clearance)
         - max(0px, var(--app-width) - var(--sidebar-effective-width) - var(--panel-w))));
 }
 
@@ -1931,8 +1934,9 @@ html[data-layout="docked"] .app-page-lead .files-crumb-sep { flex: none; font-si
     pointer-events: auto;
 }
 
-/* Search in a chat (DESIGN "Search in a chat", chat_search.js): one sheet floating under the room's bar at its
-   trailing edge, over moving content, so it wears the menus' material (--popup-float, the float shadow). Its corner is
+/* Search in a chat (DESIGN "Search in a chat", chat_search.js): one sheet floating under the room's bar at its right
+   end, the column's edge in a wide room (in RTL too, clear of the notices at the inline end; the bar's width on a
+   phone), over moving content, so it wears the menus' material (--popup-float, the float shadow). Its corner is
    the composer field's: the sheet radius, half the height of the field alone in it, so the field alone is a capsule
    and a sheet grown by matches or a note is a card with the same corner, never an oval; the field inside is concentric
    (the sheet radius less the sheet's inset). Its field row is built as Find a project's is (the words' row has no
@@ -1943,13 +1947,13 @@ html[data-layout="docked"] .app-page-lead .files-crumb-sep { flex: none; font-si
 .chat-find {
     position: absolute;
     top: calc(var(--chat-header-bar, 56px) + var(--space-1));
-    right: var(--page-header-padding-x);
+    right: var(--room-gutter, var(--page-header-padding-x));
     z-index: var(--z-page-header);
     box-sizing: border-box;
     display: flex;
     flex-direction: column;
     gap: var(--space-1);
-    width: min(440px, calc(100% - 2 * var(--page-header-padding-x)));
+    width: min(440px, calc(100% - 2 * var(--room-gutter, var(--page-header-padding-x))));
     padding: var(--space-1);
     border-radius: var(--radius-sheet);
     background: var(--popup-float);
@@ -1960,8 +1964,8 @@ html[data-layout="docked"] .app-page-lead .files-crumb-sep { flex: none; font-si
 }
 .chat-find[hidden] { display: none; }
 html[data-layout="stack"] .chat-find {
-    left: var(--space-3);
-    right: var(--space-3);
+    left: var(--room-gutter, var(--space-3));
+    right: var(--room-gutter, var(--space-3));
     width: auto;
 }
 .chat-find-bar {
@@ -2354,6 +2358,24 @@ html[data-layout="stack"] .chat-find {
     line-height: 1.5;
 }
 
+/* A wide room reads in one column (DESIGN "A wide room reads in one column"): the bar's contents, the conversation and
+   the composer share one inset, the room's ordinary one or, past --room-reading-width, the one that centres the column
+   in the room (100% is the room's width wherever the inset is used, never the window's). The feed still spans the room,
+   scrolling in the margins with its scrollbar at the room's edge inside the inset: WebKit and Chromium draw it at the
+   feed's inline end (measured, in both directions), where its rows give back the lane chat.js measures
+   (--chat-feed-lane, none where scrollbars overlay the page). A phone's Main keeps the stack's smaller inset, and a lane
+   wider than Main's inset (a classic 15-17 px bar) widens it to the lane and a little air; a Project's adds the lane,
+   so its focus corners keep their gutter beside the scrollbar (§3 Focus). */
+:is(#page-chat, .project-panel, .chat-instance-panel) {
+    --room-gutter: max(var(--room-inset, var(--space-4)), calc(var(--space-1) + var(--chat-feed-lane, 0px)),
+        calc((100% - var(--room-reading-width)) / 2));
+}
+html[data-layout="stack"] #page-chat {
+    --room-inset: var(--space-3);
+}
+:is(.project-panel, .chat-instance-panel) {
+    --room-inset: calc(var(--space-4) + var(--chat-feed-lane, 0px));
+}
 
 #chat-messages,
 .chat-messages {
@@ -2361,7 +2383,8 @@ html[data-layout="stack"] .chat-find {
     min-height: 0;
     overflow-y: auto;
     overflow-x: hidden;
-    padding: 20px;
+    /* A feed mounted outside a room (the card gallery's stand) keeps the ordinary inset. */
+    padding-inline: var(--room-gutter, var(--space-4)) calc(var(--room-gutter, var(--space-4)) - var(--chat-feed-lane, 0px));
     /* The room's bar, its edge and its note, and while its search is open what the sheet covers below them (chat_reply.js). */
     padding-top: calc(var(--chat-top-reserve, var(--chat-header-reserve, 56px)) + var(--chat-find-reserve, 0px));
     padding-bottom: 0;
@@ -2531,7 +2554,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     border: 1px solid transparent;
     box-shadow: var(--elev-rest);
     align-self: flex-end;
-    margin-left: 20%;
+    margin-inline-start: 20%;
 }
 
 .chat-bubble.assistant {
@@ -4996,6 +5019,9 @@ html[data-layout="stack"] .app-page-header {
     padding-top: calc(var(--chrome-inset) + var(--inset-top));
     column-gap: var(--space-2);
 }
+/* A room's bar takes the room's inset in either layout (above, "A wide room reads in one column"); Telegram's shared
+   row and the macOS lights keep their own clearance, their rules winning. */
+html[data-layout] :is(.chat-page-header, .project-panel-bar) { padding-inline: var(--room-gutter, var(--page-header-padding-x)); }
 /* A page's row, and the drawer's rail (its ×) and head, stand at the bands' one inset, as on a desk (DESIGN "Page
    header"): 18px below a browser's top, or just under the system's band where the screen has one. A room keeps its
    own top, Telegram its row, a macOS window the traffic lights' line. */
@@ -5020,7 +5046,7 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
     flex-direction: column;
     gap: 4px;
     --composer-air: 24px;  /* above the capsule row: the room's bottom edge clears at its end */
-    padding: var(--composer-air) 14px max(16px, var(--inset-bottom));
+    padding: var(--composer-air) var(--room-gutter, var(--space-4)) max(16px, var(--inset-bottom));
     align-items: stretch;
     position: absolute;
     bottom: 0;
@@ -7171,7 +7197,8 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 .dashboard-shell:not(.section-shell) { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
 .dashboard-row-mark[hidden] { display: none; }
 @container sectionplace (min-width: 40rem) {
-    .dashboard-shell .dashboard-body { padding-inline-start: var(--space-4); }
+    /* Beside the list a page's first card stands on the line of the list's first row (ui.css --section-top). */
+    .dashboard-shell .dashboard-body { padding-top: var(--section-top); padding-inline-start: var(--space-4); }
     /* An automatic page beside the list is shown by ui.css's shared rule, which draws a pane as a grid: the Dashboard's
        pane stays the flex column its panels fill (below), as on a chosen page. */
     .dashboard-shell[data-section-view="auto"] > .dashboard-panels { display: flex; }
@@ -10087,7 +10114,6 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
     flex-wrap: nowrap;
     align-items: center;
     justify-content: space-between;
-    padding: 10px 14px;
     border-bottom: none;
     background: transparent;
     pointer-events: none;
@@ -10157,7 +10183,7 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
     justify-content: flex-end;
     align-items: center;
     flex: 0 0 auto;
-    padding: 8px 14px 0;
+    padding: 8px var(--room-gutter, var(--space-4)) 0;
 }
 
 .project-panel .chat-panel-statusbar {
@@ -10168,8 +10194,7 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
     flex: 1;
     overflow-y: auto;
     min-height: 0;
-    padding: 8px 14px;
-    padding-bottom: 0;
+    padding-top: 8px;
 }
 .project-panel .chat-instance-panel .chat-messages {
     padding-top: calc(var(--chat-feed-reserve, var(--chat-top-reserve, var(--chat-header-reserve, 56px))) + var(--chat-find-reserve, 0px));
@@ -10214,14 +10239,6 @@ html:not([data-telegram-fullscreen]) body.keyboard-open .project-panel .chat-pan
    reserve; preserve the panel's own reserve on narrow screens as well. */
 .chat-instance-panel .chat-messages::after {
     flex-basis: calc(var(--chat-input-reserve, 108px) - 8px);
-}
-
-/* Shared dock contract (v6.71.0): the panel composer docks exactly like the
-   main chat one — the base .chat-input-area rule supplies position:absolute
-   (anchored to the position:relative panel), the SAME room edge (chat.js
-   mounts it in every composer area) and the pointer-events pass-through. */
-.chat-instance-panel .chat-input-area {
-    padding: var(--composer-air) 14px max(16px, var(--inset-bottom));
 }
 
 /* Docked, the panel lies beside Main at its own width (its handle resizes it apart from the sidebar's), over the

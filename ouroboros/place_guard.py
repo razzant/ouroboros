@@ -328,7 +328,7 @@ def dispatch_refusal(ctx: Any, name: str, args: Mapping[str, Any], *, ext_tool: 
         return ""
     if is_observe_origin(_metadata(ctx)) and not (effect.declared and effect.effect == EFFECT_READ):
         return (_PREFIX + f"Advises permits only declared reads from connectors and MCP; {name!r} may change "
-                "something outside. Use a declared read tool, or change Consciousness to Acts or Evolves.")
+                "something outside. Use a declared read tool, or change Consciousness to Acts or Changes itself.")
     if effect.effect == EFFECT_READ:
         return ""
     for reach in call.reaches.values():

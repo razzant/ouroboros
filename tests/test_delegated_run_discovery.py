@@ -387,6 +387,7 @@ def test_existing_read_rules_run_first_and_the_default_read_never_opens_the_sour
 
 def test_a_retry_reader_stages_into_its_own_store_and_the_starter_receipt_names_it(tmp_path, monkeypatch):
     from ouroboros.delegate_terminal import _audit_task_custody, record_terminal_reconciliation
+    from ouroboros.task_results import load_task_result
     from ouroboros.tools import delegate
     from tests.test_delegate_retry_consumers import (
         TerminalGateway,
@@ -418,7 +419,13 @@ def test_a_retry_reader_stages_into_its_own_store_and_the_starter_receipt_names_
     assert staged["task_id"] == "retry-b" and staged["sha256"] == artifact["sha256"]
     assert staged["read"]["arguments"]["root"] == "artifact_store"
     assert pathlib.Path(staged["read"]["arguments"]["path"]) == pathlib.Path(artifact["path"])
-    assert record_terminal_reconciliation(data, "retry-a", audit)
+    # The retry's wait already published the superseded starter's receipt (#4474),
+    # so recording the same audit again changes nothing.
+    stored = load_task_result(data, "retry-a")["delegate_terminal_reconciliation"]
+    published = next(row["staged_output"] for row in stored["terminal_runs"] if row["run_id"] == held.run_id)
+    assert published["task_id"] == "retry-b" and published["sha256"] == artifact["sha256"]
+    assert not record_terminal_reconciliation(data, "retry-a", audit)
+    assert load_task_result(data, "retry-a")["delegate_terminal_reconciliation"] == stored
 
     summary = json.loads(call(ctx, "get_task_result", task_id="retry-a", view="summary").text)
     facts = summary["delegated_custody"]

@@ -194,7 +194,7 @@ test('setup renders one card per provider with its Default row, and an added row
         [{ name: 'one', grants: { requested_keys: [...PROVIDER_SECRET_KEYS, 'GITHUB_TOKEN', 'SLACK_TOKEN'] } }]).map((row) => row.id);
     for (const key of PROVIDER_SECRET_KEYS) assert.ok(!others.includes(key), key);
     assert.deepEqual(others, ['GITHUB_TOKEN', 'GITHUB_REPO', 'SLACK_TOKEN', 'TEAM_HOOK']);
-    // The network password has one control, a row beside the choice it guards (This computer), not a field here.
+    // The network password has one control, a row beside the choice it guards (Host computer), not a field here.
     assert.doesNotMatch(others.join(' ') + html, /OUROBOROS_NETWORK_PASSWORD/);
     assert.deepEqual([rowById('OUROBOROS_NETWORK_PASSWORD').page, rowById('OUROBOROS_SERVER_HOST').page], ['computer', 'computer']);
 
