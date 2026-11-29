@@ -728,10 +728,13 @@ export function createChatDecision({
     function openSlot(slot) {
         slots.get(slot)?.();
         slots.delete(slot);
-        const owner = slot.parentElement, focused = slot.contains(document.activeElement);
+        // Moving a part out of the slot blurs what it holds: focus in a part (a Reply landed on the owner's words) comes
+        // back to it; on the slot itself, the keyboard stop that goes, it moves to the card's question.
+        const owner = slot.parentElement, active = document.activeElement, focused = slot.contains(active);
         for (const part of [...slot.children]) slot.before(part);
         slot.remove();
-        if (focused) owner?.querySelector('.chat-quiz-question')?.focus?.({ preventScroll: true });
+        if (focused) (active !== slot && active?.isConnected ? active : owner?.querySelector('.chat-quiz-question'))
+            ?.focus?.({ preventScroll: true });
     }
     const dropSlots = (root) => { for (const [slot, cancel] of slots) if (!root || root.contains(slot)) { cancel(); slots.delete(slot); } };
     // The next drawn node after `node` in the feed: what keeps its place when the slot changes above the read band.

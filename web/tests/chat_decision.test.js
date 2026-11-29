@@ -1869,3 +1869,32 @@ test('shown at rest, a held box closes to its record and opens once its own moti
         assert.equal(late.isConnected, false, 'unseen at rest it opens');
     } finally { fx.restore(); }
 });
+
+test('a held box that opens hands focus back to the part it held; focused itself, its going focuses the question', () => {
+    const owner = restingOwner();
+    const fx = fixture({ reading: () => owner });
+    const feed = laidOutFeed();
+    // Answered while it shows, with words and no choice: the words carry the answer row's address (a Reply lands there).
+    const held = (quizId) => {
+        const card = fx.decision.buildQuizCard({ ...WS_MSG, quiz_id: quizId, options: [], state: 'unknown', wait_for_answer: true });
+        layOut(card.querySelector('.chat-quiz-wait'), 300, 340, feed);
+        fx.decision.applyQuizStateFrame(card, { task_id: WS_MSG.task_id, quiz_id: quizId, state: 'answered', comment: 'neither',
+            answer_row_address: ANSWER_ROW });
+        const slot = card.querySelector('.chat-settle-slot');
+        return [card, Object.assign(slot, { parentElement: card })];
+    };
+    try {
+        const [card, slot] = held('focus-words');
+        const words = slot.querySelector('.chat-quiz-answer');
+        assert.equal(words.dataset.rowAddress, ANSWER_ROW);
+        words.focus();  // a Reply's landing on the owner's words, in the held box
+        owner.rest();  // unseen at rest, the box opens
+        assert.deepEqual([slot.isConnected, words.parentNode === card, globalThis.document.activeElement === words], [false, true, true],
+            'the words, back in the card\'s flow, keep the focus');
+        const [other, box] = held('focus-box');
+        box.focus();  // the box's own keyboard stop while its record scrolled
+        owner.rest();
+        assert.deepEqual([box.isConnected, globalThis.document.activeElement === other.querySelector('.chat-quiz-question')], [false, true],
+            'the stop goes with the box: focus stays in the card, on its question');
+    } finally { fx.restore(); }
+});
