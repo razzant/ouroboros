@@ -87,6 +87,16 @@ OWNER_LOW_TARGET_TOKENS = 250_000
 OWNER_NANO_TARGET_TOKENS = 85_000
 NANO_MIN_HEADROOM_TOKENS = 8_192
 
+# Main's reply has two numbers (#4392). MAIN_REPLY_RESERVE_TOKENS is what Low and Max keep free for the reply when they
+# size the input (the owner's full Low reserve of 2026-10-03) and the most a Main reply asks for without proof of more.
+# MAIN_REPLY_CEILING_TOKENS is the most it ever asks for: a reply grows past the reserve only on a route whose maximum
+# output is stated and fresh and only into room its known total window leaves (``main_reply_ceiling``,
+# ``reply_allowance_tokens``), so the input keeps today's room on every window. Reasoning that consumed 65,536 tokens
+# left whole tasks without an answer (FrontierHarness, 28.11.2026); the ceiling is that benchmark's per-request
+# maximum and keeps route maxima of up to 943,718 from being reserved whole.
+MAIN_REPLY_RESERVE_TOKENS = 65_536
+MAIN_REPLY_CEILING_TOKENS = 131_072
+
 # The owner's return-after-fold slack (L33 2=A): a recovery pass after a size refusal
 # sheds the measured excess plus ceil(boundary / RECLAIM_LOW_WATER_DIVISOR), so the
 # next round's ordinary growth does not meet the same wall at once
@@ -129,19 +139,19 @@ def context_mode_limits(mode: str, owner_mode: str, output_reserve_tokens: int, 
     """``(owner target, reply reserve)`` of a rendered mode.
 
     A target binds only the mode the owner selected: task-local Low and a mode the
-    window lowered keep the window alone. Nano's reserve is the reply floor R of
-    ``reply_allowance_tokens`` (its headroom, never above the caller's ceiling), so
-    the memory floor and the mode selection use the same R as the send.
+    window lowered keep the window alone. The reserve is the reply floor R of
+    ``reply_allowance_tokens`` for the same ceiling (Nano's headroom, Low's and Max's
+    ``MAIN_REPLY_RESERVE_TOKENS``, never above the caller's ceiling), so the memory
+    floor, the mode selection and the send use one R.
     """
     target = {"low": OWNER_LOW_TARGET_TOKENS, "nano": OWNER_NANO_TARGET_TOKENS}.get(mode) if mode == owner_mode else None
-    reserve = min(NANO_MIN_HEADROOM_TOKENS, output_reserve_tokens) if mode == "nano" else output_reserve_tokens
-    return target, max(reserve, working_reserve_tokens or 0)
+    return target, max(_reply_floor(output_reserve_tokens, mode == "nano")[1], working_reserve_tokens or 0)
 
 
 def _reply_floor(caller_max_tokens: int, nano: bool) -> Tuple[int, int]:
     """``(C, R)``: the caller's ceiling and the reply floor of the rendered mode."""
     ceiling = max(0, int(caller_max_tokens))
-    return ceiling, min(NANO_MIN_HEADROOM_TOKENS, ceiling) if nano else ceiling
+    return ceiling, min(NANO_MIN_HEADROOM_TOKENS if nano else MAIN_REPLY_RESERVE_TOKENS, ceiling)
 
 
 def reply_allowance_tokens(
@@ -152,15 +162,17 @@ def reply_allowance_tokens(
     """The one reply allowance of a prepared Main candidate (the wire ``max_tokens``).
 
     ``C`` is the caller's ceiling, ``R`` the reply floor (``NANO_MIN_HEADROOM_TOKENS``
-    in a rendered Nano, ``C`` in Low and Max, so those always get ``C``). Under a known
-    window ``W`` the reply gets what the window leaves after the input: an
+    in a rendered Nano, ``MAIN_REPLY_RESERVE_TOKENS`` in Low and Max, never above ``C``,
+    so Low and Max get ``C`` up to that reserve). Under a known window ``W`` the reply
+    gets what the window leaves after the input: an
     approximate count admits by the larger of the calibrated and the raw estimate
     and leaves a slack of ``W / RECLAIM_LOW_WATER_DIVISOR`` for estimate error; an
     exact count (the local server's tokenizer) needs no slack and may raise an
     over-cautious estimate. Without a window the owner's Nano target stands in for
     it. A known input-only limit leaves the entire reply ceiling; when both limits are
-    known only the total sizes the reply. Continuous in the input, never below ``R``, never above ``C``: a ceiling below
-    the floor (a local lane's 2,048 or quarter window) is never raised.
+    known only the total sizes the reply. A Main ceiling above the reserve reaches this rule only with
+    the facts ``main_reply_ceiling`` asks for. Continuous in the input, never below ``R``, never above ``C``: a ceiling
+    below the floor (a local lane's 2,048 or quarter window) is never raised.
     """
     ceiling, floor = _reply_floor(caller_max_tokens, nano)
     if window_record is not None:
@@ -176,6 +188,24 @@ def reply_allowance_tokens(
     if owner_nano:
         return min(ceiling, max(floor, OWNER_NANO_TARGET_TOKENS - int(input_tokens)))
     return ceiling
+
+
+def main_reply_ceiling(reserve: int, proven_maximum: int, total_known: bool) -> int:
+    """The most a Main request asks for (#4392): its route's ``reserve`` (``MAIN_REPLY_RESERVE_TOKENS`` or less), or up
+    to a proven route maximum (a fresh stated one: metadata or the owner's acknowledgement), never above
+    ``MAIN_REPLY_CEILING_TOKENS``, and only inside a known total window, where ``reply_allowance_tokens`` follows the
+    room the input left. A caller withholds the proof where its own facts say the reserve's room must stay as it was."""
+    if int(proven_maximum or 0) > 0 and total_known:
+        return max(int(reserve), min(MAIN_REPLY_CEILING_TOKENS, int(proven_maximum)))
+    return int(reserve)
+
+
+def main_reply_may_grow(*, required_book_tokens: int, hinted_start: bool, measurement_basis: str) -> bool:
+    """Whether a Main request may use a proven ceiling above its reserve. A directly required handbook keeps the reply
+    its candidate had without the book (Nano admission charges both); a fresh chat's hinted start keeps the reply its
+    start scope was learned with (``context_window.first_contact_scope``); a cold estimate (chars/4 under-counts code
+    and Cyrillic) does not measure the room a larger reply would take."""
+    return not required_book_tokens and not hinted_start and measurement_basis != "cold_estimate"
 
 
 def exact_reply_shortfall(*, caller_max_tokens: int, nano: bool, input_tokens: int, window_tokens: Optional[int]) -> bool:
