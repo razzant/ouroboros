@@ -220,21 +220,23 @@ def _history_reader(repo_dir: pathlib.Path, brief: BriefInputs) -> Any:
 
 def _history_unfit(brief: BriefInputs, complete: str) -> str:
     """Why this seat reads other checkouts' rounds shortened, "" when it holds the whole reading: the complete brief
-    with every round whole (its diff inline) and the reply reserve within the seat's own evidenced window. A
-    delegated harness evidences no window, and neither does a sizing fallback: the conservative reading, said so."""
-    from ouroboros.review_history_brief import window_evidenced
-    from ouroboros.reviewer_window import window_scaled_reserves
+    as delivered (its diff paged where the builder pages it) within the seat's usable input, read through the
+    canonical resolver the seat is sized with (``scope_window``, a delegated route's own acknowledgment included;
+    ``reviewer_input_limit`` charges the reply reserve to a total window only). "Unknown" only where no number exists
+    (BIBLE P1: absent evidence is unknown, not denied)."""
+    from ouroboros.reviewer_window import reviewer_input_limit, window_scaled_reserves
     from ouroboros.tools.review_multi_model import _review_output_budget
     from ouroboros.tools.scope_window import scope_window
 
-    window = None if brief.delegated else scope_window(brief.model, **{
+    window = scope_window(brief.model, session=brief.delegated, **{
         "model_role": f"reviewer:{brief.slot_id}" if brief.slot_id else "",
         "credential_profile_id": brief.session_profile or None, "use_local": brief.use_local})
-    if window is None or not window_evidenced(window):
+    sized = window.sizing_window(0)
+    if not int(sized):
         return "shortened_unknown"
-    reserve, _margin = window_scaled_reserves(window.window_tokens, output_reserve=_review_output_budget(),
-                                              tokenizer_margin=50_000)
-    return "" if len(complete) // _CHARS_PER_ESTIMATED_TOKEN + reserve <= int(window.window_tokens) else "shortened_unfit"
+    reserve, margin = window_scaled_reserves(int(sized), output_reserve=_review_output_budget(), tokenizer_margin=50_000)
+    usable = reviewer_input_limit(sized, reserve) - margin
+    return "" if len(complete) // _CHARS_PER_ESTIMATED_TOKEN <= usable else "shortened_unfit"
 
 
 def _first_send_chars(repo_dir: pathlib.Path, brief: BriefInputs, brief_text: str,
@@ -699,10 +701,7 @@ def build_retrieving_brief(
         ) if PART_COUPLING in parts else ""
         return "\n\n".join(p for p in (part1, part2, answer_format) if p.strip()), part1, part2
 
-    if choice["choice"] and (reason := _history_unfit(brief, _assemble(_diff_slot(brief, header, body, ""))[0])):
-        history_section = shortened(choice, reason)
-    delivery: Dict[str, Any] = {"diff_chars": len(body), "history": "shortened" if choice["choice"] and
-                                history_section != choice["whole"] else "whole"}
+    delivery: Dict[str, Any] = {"diff_chars": len(body)}
     if unavailable:
         diff_slot = _retrieval_slot(brief, unavailable)
         delivery.update(diff_delivery="retrieved_by_reviewer", diff_reason=unavailable)
@@ -733,6 +732,11 @@ def build_retrieving_brief(
                 delivery.update(diff_paging="unavailable",
                                 diff_paging_reason=str(source.get("error") or "no_source_root"))
     task_text, part1, part2 = _assemble(diff_slot)
+    # Whole unless the delivery as decided (the diff paged where it must be) exceeds this seat's usable input.
+    if choice["choice"] and (reason := _history_unfit(brief, task_text)):
+        history_section = shortened(choice, reason)
+        task_text, part1, part2 = _assemble(diff_slot)
+    delivery["history"] = "shortened" if choice["choice"] and history_section != choice["whole"] else "whole"
     measured = _first_send_chars(repo_dir, brief, task_text, required_ref if required_rows is not None else None)
     from ouroboros.review_native_episode import native_landing_at
 

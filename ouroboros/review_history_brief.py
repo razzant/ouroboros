@@ -85,6 +85,9 @@ _HISTORY_WORDS = {
     # Why a seat reads other checkouts' rounds shortened (A2_REWORK 12, Fable D5: whole unless it cannot hold them).
     "shortened_unfit": "\nOther checkouts' rounds above are shortened because the whole reading does not fit this "
                        "seat's window: their decisions are verbatim in the index, their letters behind their sources.\n",
+    "shortened_packet": "\nOther checkouts' rounds above are shortened because the whole reading does not fit the "
+                        "smallest window among this packet's seats (one prompt serves them all): their decisions are "
+                        "verbatim in the index, their letters named with this seat's reader.\n",
     "shortened_unknown": "\nOther checkouts' rounds above are shortened because this seat's window is not evidenced "
                          "(the conservative reading): their decisions are verbatim in the index, their letters behind "
                          "their sources.\n",

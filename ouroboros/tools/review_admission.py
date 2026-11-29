@@ -185,12 +185,13 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
     # buys no second cold-density probe for the same route).
     slot_limits = None if calibrated is not None else {key: _slot_input_limit(index) for index, key in enumerate(keys)}
     input_limit = calibrated if calibrated is not None else _rv._quorum_input_token_limit(keys, slot_limits)
-    from ouroboros.review_history_brief import window_evidenced
-    from ouroboros.reviewer_window import resolve_reviewer_window
-    if getattr(assemble, "shorten_history", None) and not all(window_evidenced(resolve_reviewer_window(
-            model, **binding)) for model, binding in zip(api_models, bindings)):
-        assemble.shorten_history("shortened_unknown")  # an unevidenced window: the conservative history, said so
     prompt, stable_prefix_len = assemble(current_files_section, diff_text)
+    # One prompt serves every packet seat: other checkouts' rounds go short first, before any subject evidence (the
+    # owner's words, task evidence, files, diff), when the prompt exceeds the SMALLEST seat's own input limit.
+    smallest = min(slot_limits.values()) if slot_limits else input_limit
+    if smallest and estimate_tokens(prompt) > smallest and getattr(assemble, "shorten_history", None):
+        assemble.shorten_history("shortened_unfit" if len(api_models) == 1 else "shortened_packet")
+        prompt, stable_prefix_len = assemble(current_files_section, diff_text)
     if input_limit and estimate_tokens(prompt) > input_limit and getattr(assemble, "compact_optional_evidence", None):
         assemble.compact_optional_evidence()
         prompt, stable_prefix_len = assemble(current_files_section, diff_text)
@@ -224,9 +225,6 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
         if "measured" in outcomes or route_changed:
             slot_limits = {key: _slot_input_limit(index) for index, key in enumerate(keys)}
             input_limit = _rv._quorum_input_token_limit(keys, slot_limits)
-    if input_limit and estimate_tokens(prompt) > input_limit and getattr(assemble, "shorten_history", None):
-        assemble.shorten_history("shortened_unfit")  # other checkouts' rounds go short before any subject evidence
-        prompt, stable_prefix_len = assemble(current_files_section, diff_text)
     if input_limit and estimate_tokens(prompt) > input_limit:
         fit_note = triad_fit_note()
         prompt, stable_prefix_len = assemble(fit_note, diff_text)
