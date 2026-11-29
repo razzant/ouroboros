@@ -332,7 +332,7 @@ def test_serving_delivery_prices_its_body_even_after_an_authored_view_shrank(hos
     assert asyncio.run(host.delivery_fits(rows, tuple(host.schemas))) is not large
 
 
-def test_changed_view_gets_fresh_fit_before_old_socket_refuses_deferred_result(host_world, record_property):
+def test_changed_view_gets_fresh_fit_after_the_old_socket_took_the_deferred_result(host_world, record_property):
     from ouroboros.contracts.realtime import RealtimeSetupError
     from skills.live_conversation.driver import _Call
     from tests._context_source_fixtures import _tool
@@ -370,9 +370,13 @@ def test_changed_view_gets_fresh_fit_before_old_socket_refuses_deferred_result(h
         assert not await host.delivery_fits(outputs,tuple(host.schemas))
         try:
             await call.check_preparation()
+            assert call.request_renewal() is False, 'what is owed goes out before another attempt'
+            sent=[];session.send=lambda command: asyncio.sleep(0,sent.append(command))
+            await call.release_serving()  # the old socket takes the result: an estimate never refuses it
+            assert len(sent)==1 and not call.deferred_tool_outputs
             call.request_renewal()
             await asyncio.sleep(0)
-            assert len(attempts)==2
+            assert len(attempts)==2, 'the changed view then gets its fresh fit'
         finally: await call.close_preparation()
     asyncio.run(host.session(consume,LiveOptions()))
 

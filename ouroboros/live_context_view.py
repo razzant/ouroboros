@@ -120,6 +120,22 @@ def renewal_due(host):
     return need > window if host.state.get('serving_policy') else need >= window
 
 
+def refit_snapshot(host):
+    """What a fresh fit could do differently after one was refused: an authored view waiting, the declarations, the
+    usable window, and the newest act (a completed exchange makes the one before it spendable by the physical cut). A
+    caption or arriving mail alone moves none of them. Computed once per history revision, so a poll costs nothing."""
+    version = getattr(host, '_history_version', 0)
+    cached = getattr(host, '_refit_snapshot', None)
+    if cached is not None and cached[0] == version:
+        return cached[1]
+    messages = host.messages
+    act = next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get('role') in ('assistant', 'tool')), -1)
+    window = host._renewal_window
+    snapshot = (pending_context_view(host), len(host.schemas), window.usable if window is not None else None, act)
+    host._refit_snapshot = (version, snapshot)
+    return snapshot
+
+
 def serving_delivery_fits(host, rows, schemas):
     room = serving_delivery_room(host, rows, schemas)
     return room is None or room >= 0
@@ -270,10 +286,13 @@ def project_call_tool_results(host, ctx, results, messages, schemas, fit_candida
     saved = getattr(host, '_tool_delivery_fallbacks', None)
     if saved is None:
         saved = host._tool_delivery_fallbacks = {}
+    projected = False
     for result, view in zip(results, views):
         if view.get('result_partial'):
             saved[result['tool_call_id']] = result, view
-    host.state['refit'] = True
+            projected = True
+    if projected:  # a saved range waits for a fresh fit to hold the whole; nothing projected asks for none
+        host.state['refit'] = True
     return results  # receipts and the next fitted rows carry the complete effect, never a second execution
 
 

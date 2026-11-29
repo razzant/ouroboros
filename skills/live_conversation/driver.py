@@ -102,6 +102,10 @@ class _Call:
         self.preparing_options = None
         self.language_policy = None
         self.failed_preparation_revision = None
+        # The structure the refused candidate was built from (host.refit_snapshot); a fit is asked again only when it
+        # changes, and only after what is owed was released (release_first).
+        self.failed_preparation_snapshot = self.preparing_snapshot = None
+        self.release_first = False
         # What waits for a connection, in order: one connection-owned worker sends it (delivery).
         self.deferred_tool_outputs = []
         self.pending_context_rows = []
@@ -432,9 +436,10 @@ class _Call:
             record(phase)
 
     def request_renewal(self, *, resuming=False, within=None):
-        if (not resuming and self.failed_preparation_revision is not None
-                and self.failed_preparation_revision == getattr(self.host, '_history_version', 0)):
-            return False  # only a changed canonical view earns another speculative fit
+        if not resuming and self.failed_preparation_revision is not None and (
+                self.failed_preparation_revision == getattr(self.host, '_history_version', 0) or self.release_first
+                or self.failed_preparation_snapshot is not None and self.failed_preparation_snapshot == self.snapshot()):
+            return False  # only a successor that could be smaller, or a route that could hold more, earns another fit
         if not self.renewing:
             self.timing("requested")
         # A fresh fit wins over a requested resume while the transport is live.
@@ -446,6 +451,7 @@ class _Call:
             if (prepare is not None and self.preparing is None
                     and getattr(self.session, 'silent_context_updates', False)):
                 self.preparing_revision = getattr(self.host, "_history_version", 0)
+                self.preparing_snapshot = self.snapshot()
                 self.preparing_options = session_options(self.host, '')
                 self.preparing = asyncio.create_task(prepare(self.preparing_options))
         if within is not None:
@@ -507,6 +513,7 @@ class _Call:
         # The failed preparation stays visible until the rollback is recorded: "no preparation" must not read as a
         # ready successor and retire the serving socket meanwhile.
         self.failed_preparation_revision = revision if revision is not None else self.preparing_revision
+        self.failed_preparation_snapshot = self.preparing_snapshot
         self.renewing = self.resume = False
         self.renewal_deadline = None
         note, restore = None, getattr(self.host, 'restore_serving_catalog', None)
@@ -528,12 +535,19 @@ class _Call:
             else:
                 self.pending_context_rows.append(note)
         current = getattr(self.host, "_history_version", None)
-        if note is None and revision is not None and current is not None and revision != current:
-            self.request_renewal()  # the changed view gets its fit before the old socket can refuse
+        if (note is None and self.preparing_snapshot is None and revision is not None and current is not None
+                and revision != current):
+            self.request_renewal()  # a host without a structural snapshot: the changed view gets its fit first
             return
         self.host.state.pop('refit', None)
         self.tool_refit.clear()
+        self.release_first = self.preparing_snapshot is not None and bool(  # what is owed goes out first
+            self.deferred_tool_outputs or self.pending_context_rows or self.pending_offers)
         self.delivery_due.set()
+
+    def snapshot(self):
+        take = getattr(self.host, 'refit_snapshot', None)
+        return take() if take is not None else None
 
     def serving_catalog(self):
         if self.delivered_catalog is None:
@@ -570,6 +584,12 @@ class _Call:
             self.delivering = False
 
     async def release_serving(self):
+        try:
+            await self.release_owed()
+        finally:
+            self.release_first = False  # what was owed has had its pass; a fit may be asked again
+
+    async def release_owed(self):
         # Only delivery() runs this. Obligations leave custody only after a successful fitting delivery. A refit obligation
         # withholds them from this retiring connection, and a refusal counts only if no fresh fit is coming to hold them.
         while self.deferred_tool_outputs and not self.tool_refit.is_set():

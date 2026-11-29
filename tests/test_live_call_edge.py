@@ -190,3 +190,70 @@ def test_a_refused_refit_at_the_edge_leaves_everything_owed_to_the_serving_conne
             assert list(wire.outputs) == ['edge-lang']
         assert run.result[1]['execution_status'] == 'ok', run.result
     asyncio.run(scenario())
+
+
+def test_a_history_that_only_grew_gets_no_second_fit_and_a_newly_cuttable_exchange_does(host_world):
+    """After a refused speculative fit, the owner's further words and a typed room row change nothing a successor
+    could shed: no second fit. A completed answer makes the older exchange spendable by the physical cut: one more."""
+    from dataclasses import replace
+    from ouroboros.contracts.realtime import RealtimeSetupError
+    from ouroboros.contracts.live_conversation import LiveOptions
+    from skills.live_conversation.driver import _Call
+    host = host_world.host
+    host.model = replace(host.model, facts=replace(host.model.facts,
+                         conversation_window_tokens=50000, working_reserve_tokens=10000))
+    async def consume(session):
+        await host.caption('owner', 'Exact old owner words. ' * 10000, 'large-old-turn')
+        call = _Call(host)
+        call.session = session
+        prepare, attempts = host.prepare_session, []
+        async def counted(options):
+            attempts.append(host._history_version)
+            return await prepare(options)
+        host.prepare_session = counted
+        call.request_renewal()
+        await asyncio.gather(call.preparing, return_exceptions=True)
+        assert isinstance(call.preparing.exception(), RealtimeSetupError)
+        await call.check_preparation()
+        await host.caption('owner', 'More owner words in the same long turn.', 'still-speaking')
+        await host.observe_context({'role': 'user', 'content': 'A typed room row arriving meanwhile.'})
+        assert call.request_renewal() is False and len(attempts) == 1, 'a history that only grew'
+        await host.caption('ouroboros', 'The serving voice answered.', 'middle-answer', completed=True)
+        call.request_renewal()
+        await asyncio.sleep(0)
+        try:
+            assert len(attempts) == 2, 'a completed exchange makes the older one spendable'
+        finally:
+            await call.close_preparation()
+    asyncio.run(host.session(consume, LiveOptions()))
+
+
+def test_a_result_the_projector_left_whole_asks_no_refit_and_a_refused_catalogue_still_rolls_back(host_world):
+    """Past the window a small result is shown whole (nothing projected): it must not arm a refit. A refused tool
+    proposal rolls back even when an unrelated typed row moved the history revision since."""
+    import copy
+    from dataclasses import replace
+    from ouroboros.contracts.live_conversation import LiveOptions
+    from ouroboros.live_tool_lane import restore_serving_catalog
+    host = host_world.host
+    host.model = replace(host.model, facts=replace(host.model.facts,
+                         conversation_window_tokens=50000, working_reserve_tokens=10000))
+    async def consume(session):
+        host.state['serving_policy'] = True
+        host._held_input = 50015
+        host._history_at_receipt = host._history_estimate()
+        host._serving_history_at_receipt = host._serving_history_estimate()
+        call = {'id': 'small', 'type': 'function', 'function': {'name': 'list_available_tools',
+                                                                    'arguments': '{"namespace": "no_such_namespace"}'}}
+        await host.tool_batch([call])
+        assert not host.state.get('refit') and not getattr(host, '_tool_delivery_fallbacks', {})
+        delivered = copy.deepcopy(list(host.schemas))
+        proposed = [*delivered, {'type': 'function', 'function': {'name': 'later_tool', 'description': 'x',
+                                                                  'parameters': {'type': 'object'}}}]
+        host.schemas[:] = proposed
+        revision = host._history_version
+        await host.observe_context({'role': 'user', 'content': 'An unrelated typed row.'})
+        assert host._history_version != revision
+        note = await restore_serving_catalog(host, proposed, delivered, revision)
+        assert note is not None and host.schemas == delivered and 'later_tool' in note['content']
+    asyncio.run(host.session(consume, LiveOptions()))

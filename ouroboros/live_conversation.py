@@ -762,6 +762,10 @@ class ConversationHost:
         from ouroboros.live_context_view import renewal_due
         return renewal_due(self)
 
+    def refit_snapshot(self):
+        from ouroboros.live_context_view import refit_snapshot
+        return refit_snapshot(self)
+
     def context_view_pending(self):
         from ouroboros.live_context_view import pending_context_view
         return not self.tool_jobs and pending_context_view(self)
