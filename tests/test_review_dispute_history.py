@@ -659,6 +659,11 @@ def test_one_task_on_two_checkouts_and_another_repository_is_one_dispute_and_a_s
     assert inputs[second]["previous_records"] == [] and inputs[second]["presented_records"] == [core]
     assert inputs[third]["previous_records"] == [] and inputs[third]["presented_records"] == [core, second]
     assert inputs[second].get("comparison") is None  # no automatic diff against another checkout's record
+    from ouroboros.tools.review_change import get_tools
+    [tool] = [entry for entry in get_tools() if entry.name == "review_change"]
+    promise = tool.schema["parameters"]["properties"]["review_rebuttal"]["description"]
+    assert "Every later code review" in promise and "a result review takes its own" in promise  # Astra RA2: a
+    # result panel reads its own rebuttal, never this one, and the tool no longer promises it every panel
     [named] = inputs[third]["comparison"]["anchors"]
     assert (named["review_record_id"], named["named"]) == (sibling, True) and "findings" not in named
 
