@@ -25,8 +25,10 @@ import pytest
 
 import ouroboros.loop_tool_execution as lte
 from ouroboros import loop
+from ouroboros.late_tool_results import late_hint
 from ouroboros.observability import call_manifest_path
 from ouroboros.task_results import load_task_result, write_task_result
+from ouroboros.tool_call_log import worker_phrase
 from ouroboros.tools.registry import ToolEntry
 from tests.test_configured_session_restore import InputReached
 
@@ -157,7 +159,8 @@ def test_the_next_round_of_the_running_task_carries_one_exact_locator(tmp_path, 
 
         def timeout_after_settlement(*args, **kwargs):
             slow.release.set()
-            _settled(logs)
+            # The wait end snapshots the worker's own completion (``_worker_done``).
+            kwargs["invocation"]["_worker_future"].result(timeout=15)
             return real(*args, **kwargs)
 
         monkeypatch.setattr(lte, "_make_timeout_result", timeout_after_settlement)
@@ -182,14 +185,79 @@ def test_the_next_round_of_the_running_task_carries_one_exact_locator(tmp_path, 
     (note,) = _locators(seen)
     assert f"call_id={ref['call_id']!r}" in note and f"manifest_sha256={ref['sha256']!r}" in note
     assert f"task_id={TASK!r}" in note and "provider call call-late" in note and "slow_probe" in note
+    assert "afterwards" not in note, "the note claims no settlement order"
     assert all(len(_locators(messages)) == 1 for messages in rounds[rounds.index(seen):]), "announced once"
     assert slow.calls == 1, "the handler ran once; nothing re-ran it"
     same_id = [row["content"] for row in rounds[-1] if row.get("role") == "tool" and row.get("tool_call_id") == "call-late"]
     assert len(same_id) == 2 and "TOOL_TIMEOUT" in same_id[0], "the recorded timeout is never rewritten"
     assert "FAST_RESULT" in same_id[1] and SENTINEL not in same_id[1], "the reused id keeps its own result"
+    # What the model read at the wait end: what was seen then, and the later address only as a possibility.
+    assert (hint := late_hint(None, settled)) and same_id[0].endswith(hint)
+    assert (worker_phrase({"worker_at": "settled as its wait ended"}) in same_id[0]) is settle_first, "what was seen"
     timeout_rows = [row for row in _rows(logs) if row["type"] == "tool_call_timeout"]
     assert [row["invocation_id"] for row in timeout_rows] == [settled["invocation_id"]]
     assert _late_text(registry._ctx, TASK, ref) == BODY and BODY.index(SENTINEL) > 2000
+
+
+@pytest.mark.parametrize("why", ["unsaved-wait-end-record", "live-call-round"])
+def test_the_wait_end_names_no_late_address_where_no_turn_can_get_one(tmp_path, monkeypatch, why):
+    """Without a saved wait-end record nothing pairs a later result (it is never watched, so no round announces it,
+    even if the result is saved); a live call's tool round runs no per-round delivery. Neither wait end names a later
+    address, and the answer, the trace and the wait-end row still say one same thing."""
+    slow = Slow()
+    registry = _loop_registry(tmp_path, monkeypatch, slow=slow)
+    logs = tmp_path / "logs"
+    if why == "unsaved-wait-end-record":
+        real = lte.persist_call
+
+        def refuse_the_wait_end(*args, **kwargs):
+            if kwargs.get("call_type") == "tool_timeout":
+                raise OSError("disk full")
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(lte, "persist_call", refuse_the_wait_end)
+    else:
+        registry._ctx._live_tool_step = f"{TASK}:call-tools:1"  # as ``live_tool_lane`` marks its rounds
+    trace = _handled(registry, logs, ("slow_probe", "call-late"))
+    slow.release.set()  # the wait has ended: the worker settles before any assertion could strand it
+    _settled(logs)
+    [entry], [waited] = trace["tool_calls"], [row for row in _rows(logs) if row["type"] == "tool_call_timeout"]
+    assert (hint := late_hint(None, waited)) and hint not in entry["result"], "no later address named"
+    assert entry["result"] == waited["result_preview"] and "TOOL_TIMEOUT" in entry["result"]
+    if why == "unsaved-wait-end-record":
+        assert "late_watch" not in entry and _round(registry, trace, logs) == [], "and none can follow"
+        # The wait end is one answer everywhere: typed text, the text the model reads
+        # and the persisted row agree, and no row names a result address.
+        direct = lte._make_timeout_result(
+            "slow_probe", "call-x", False,
+            {"id": "call-x", "type": "function", "function": {"name": "slow_probe", "arguments": "{}"}},
+            logs, 1, task_id=TASK, tools=registry,
+            invocation={"invocation_id": "b" * 32, "task_attempt": 1})
+        logged = [row for row in _rows(logs) if row["type"] == "tool_call_timeout"][-1]
+        assert direct["tool_result"].text == direct["result"] == logged["result_preview"]
+        assert hint not in direct["result"] and direct["result_meta"]["status"] == "timeout"
+        assert waited["result_ref"] is None and logged["result_ref"] is None
+
+
+@pytest.mark.parametrize("arguments, readable", [
+    ("{}", True), ("", True), ("{\"a\": 1}", True), ("\"text\"", True), ("not-json", False), ("  ", False), ({"a": 1}, False)])
+def test_a_wait_end_names_a_later_result_only_where_a_reader_can_get_one(tmp_path, arguments, readable):
+    """A call whose arguments dispatch cannot parse settles as a tool_arg_error under its own record id —
+    no later turn is handed that address, so its wait end names none. A readable (also empty) argument
+    keeps the possibility (a valid empty object or string is no error); the text read is the text saved."""
+    from types import SimpleNamespace
+
+    result = lte._make_timeout_result(
+        "probe", "call-x", False,
+        {"id": "call-x", "type": "function", "function": {"name": "probe", "arguments": arguments}},
+        tmp_path / "logs", 1, task_id="late-task", tools=SimpleNamespace(_ctx=None),
+        invocation={"invocation_id": "a" * 32, "task_attempt": 1})
+    hint = late_hint(None, {"invocation_id": "a" * 32})
+    assert hint
+    assert (hint in result["result"]) is readable, result["result"]
+    assert result["result"] == result["tool_result"].text and "TOOL_TIMEOUT" in result["result"]
+    if isinstance(arguments, dict):  # raw non-string arguments: json.loads raises TypeError, the timeout still stands
+        assert result["args_for_log"] == {} and result["result"].startswith("⚠️ TOOL_TIMEOUT (probe)")
 
 
 def test_the_reader_admits_only_the_bound_late_settlement(tmp_path, monkeypatch):

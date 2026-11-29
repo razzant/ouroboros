@@ -14,6 +14,7 @@ import os
 import pathlib
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import replace
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from ouroboros import budget_pause
@@ -21,7 +22,7 @@ from ouroboros.tool_custody import submit_tool_future
 from ouroboros.config import NESTED_SETTLEMENT_MARGIN_SEC, load_settings
 from ouroboros.deadline_utils import deadline_clamped_timeout_sec
 from ouroboros.extension_late_result import acknowledge_inline_result, local_finish_call
-from ouroboros.late_tool_results import late_watch_fields, record_call_id
+from ouroboros.late_tool_results import late_hint, late_watch_fields, record_call_id
 from ouroboros.observability import new_call_id, persist_call
 from ouroboros.tool_call_log import (
     CALL_STARTED, CALL_SETTLED, CALL_WAIT_ENDED, append_call_row, append_failed, claim_settlement, elapsed_ms,
@@ -812,9 +813,9 @@ def tool_timeout_text(fn_name: str, timeout_sec: float, reset_msg: str = "") -> 
     would be two contracts for one host fact.
     """
     return (
-        f"⚠️ TOOL_TIMEOUT ({fn_name}): exceeded {timeout_sec}s limit. "
-        f"The tool is still running in background but control is returned to you. "
-        f"{reset_msg}Try a different approach or inform the user{' about the issue' if not reset_msg else ''}."
+        f"⚠️ TOOL_TIMEOUT ({fn_name}): no answer within {timeout_sec}s, so control is returned to you. {reset_msg}"
+        "The call's outcome is unknown: an effect may already have happened, or may happen later. "
+        "Before repeating a call that changes something, check what the original did (a plain read needs no check)."
     )
 
 
@@ -860,63 +861,62 @@ def _make_timeout_result(
     """Create and log a timeout result: the caller's wait ENDED (#1316). The worker
     may still settle; its ``tool_call`` row is a separate fact in either order.
     ``live`` (the call's stamped live frame) also receives the same row live."""
-    args_for_log = {}
+    position = worker_position(invocation)  # P1: where the abandoned worker stands
+    wait_text = tool_timeout_text(fn_name, timeout_sec, reset_msg) + worker_phrase(position)
+    args_for_log, hint = {}, ""
     raw_args: Dict[str, Any] = {}
     try:
         args = json.loads(tc["function"]["arguments"] or "{}")
+        hint = late_hint(getattr(tools, "_ctx", None), invocation)  # only for arguments dispatch can parse too
         raw_args = args if isinstance(args, dict) else {}
         args_for_log = sanitize_tool_args_for_log(fn_name, raw_args)
     except Exception:
         pass
-
-    position = worker_position(invocation)  # P1: where the abandoned worker stands
-    result = tool_timeout_text(fn_name, timeout_sec, reset_msg) + worker_phrase(position)
     tool_result = ToolResult(
         status="timeout",
         code="TOOL_TIMEOUT",
-        text=result,
+        text=wait_text + hint,
         meta={"timeout_sec": timeout_sec},
     )
-    result_meta = _typed_result_metadata(fn_name, result, True, tool_result)
+    result_meta = _typed_result_metadata(fn_name, tool_result.text, True, tool_result)
     trace_ref = {}
     corr = dict(correlation or {})
-    frozen = {key: invocation[key] for key in ("invocation_id", "task_attempt") if invocation and key in invocation}
+    shared = {  # what both saved records say about the call
+        "execution_id": corr.get("execution_id"),
+        "round_id": corr.get("round_id"),
+        "parent_call_id": corr.get("llm_call_id"),
+        "tool_call_id": tool_call_id,
+        "tool": fn_name,
+        "timeout_sec": timeout_sec,
+        **{key: invocation[key] for key in ("invocation_id", "task_attempt") if invocation and key in invocation},
+    }
     try:
         trace_ref = persist_call(
             pathlib.Path(drive_logs).parent,
             task_id=task_id,
-            call_id=record_call_id(f"tool_timeout_{fn_name}", str(frozen.get("invocation_id") or "")),
+            call_id=record_call_id(f"tool_timeout_{fn_name}", str(shared.get("invocation_id") or "")),
             call_type="tool_timeout",
             payload={
-                "tool": fn_name,
-                "tool_call_id": tool_call_id,
-                "parent_call_id": corr.get("llm_call_id"),
-                "execution_id": corr.get("execution_id"),
-                "round_id": corr.get("round_id"),
-                "timeout_sec": timeout_sec,
+                **shared,
                 "args": raw_args,
                 "args_redacted_preview": args_for_log,
-                "result": result,
+                "result": tool_result.text,
                 "result_meta": result_meta,
-                **frozen, **position,
+                **position,
             },
             manifest={
-                "execution_id": corr.get("execution_id"),
-                "round_id": corr.get("round_id"),
-                "parent_call_id": corr.get("llm_call_id"),
-                "tool_call_id": tool_call_id,
-                "tool": fn_name,
-                **frozen,
+                **shared,
                 "status": "timeout",
-                "timeout_sec": timeout_sec,
                 "tool_code": tool_result.code,
-                "error_preview": truncate_for_log(sanitize_tool_result_for_log(result), 600),
+                "error_preview": truncate_for_log(sanitize_tool_result_for_log(tool_result.text), 600),
             },
         )
     except Exception:
         log.debug("Failed to persist tool timeout observability payload", exc_info=True)
 
     result_ref = trace_ref.get("manifest_ref") if trace_ref else None
+    if hint and not result_ref:  # no saved wait-end record, so no later result can be paired: name no address
+        tool_result = replace(tool_result, text=wait_text)
     append_jsonl(drive_logs / "events.jsonl", _with_correlation({
         "ts": utc_now_iso(), "type": "tool_timeout",
         "task_id": task_id,
@@ -929,7 +929,7 @@ def _make_timeout_result(
     row = _with_correlation({
         **(live or {}), "ts": utc_now_iso(), "type": CALL_WAIT_ENDED, "tool": fn_name, "task_id": task_id,
         "args": args_for_log, "timeout_sec": timeout_sec, "waited_ms": elapsed_ms(invocation),
-        "result_preview": result, "result_ref": result_ref, **invocation_fields(invocation),
+        "result_preview": tool_result.text, "result_ref": result_ref, **invocation_fields(invocation),
         **start_log_field(invocation), **{k: v for k, v in position.items() if k != "worker_stack"},
     }, corr, tool_call_id=tool_call_id)
     wait_log = _append_tool_log(tools, drive_logs, dict(row))
@@ -939,7 +939,7 @@ def _make_timeout_result(
     return {
         "tool_call_id": tool_call_id,
         "fn_name": fn_name,
-        "result": result,
+        "result": tool_result.text,
         "is_error": True,
         "args_for_log": args_for_log,
         "is_code_tool": is_code_tool,
