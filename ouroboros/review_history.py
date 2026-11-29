@@ -209,7 +209,7 @@ def _checkout(record: dict) -> str:
 def review_dispute_history(history: Any = (), *, drive_root: Any, repo_root: Any, task_id: str,
                            previous_records: list | None = None, exclude_record_id: str = "",
                            attempts_root: Any = None, include_records: Any = (), discover: bool = False,
-                           series_root: Any = None, series_surface: str = "change") -> dict:
+                           series_root: Any = None, series_surface: str = "change", follow_links: bool = True) -> dict:
     """One shared projection/index for packet, native, session and retrieving briefs and the author's view.
 
     ``repo_root=None`` is the task's one dispute (the task and the roots it continues, ``_member_tasks``): every
@@ -217,7 +217,7 @@ def review_dispute_history(history: Any = (), *, drive_root: Any, repo_root: Any
     the records ``include_records`` names (a producer's own record, the records already resident) and, with
     ``discover``, every record of this exact task in the ledger index (``task_record_ids``); each record keeps its
     own subject. A ``repo_root`` reads that checkout's series alone. ``previous_records`` pins a saved packet's
-    inputs. A record is current until a later record of its series (``_series_class``: code reviews one another,
+    inputs, with the records each links to unless ``follow_links`` is off (an exhaustive presented list). A record is current until a later record of its series (``_series_class``: code reviews one another,
     any other kind its own) names it in ``previous_records``: seeing a record demotes nothing, and a result, skill
     or system record shown beside a code dispute is attributed background no code record makes historical. Links
     survive heavy-payload retirement; a legacy missing link remains a gap beside whatever the attempt still knows.
@@ -282,7 +282,7 @@ def review_dispute_history(history: Any = (), *, drive_root: Any, repo_root: Any
             prior = ((record.get("brief") or {}).get("dispute_input") or {}).get("previous_records") or []
             visiting.add(rid)
             stack.append((rid, True))
-            stack.extend((p, False) for p in reversed(prior))
+            stack.extend((p, False) for p in reversed(prior) if follow_links)
         except (ImportError, OSError, KeyError, TypeError, ValueError) as exc:
             gaps.append(_gap(str(exc), record_id=rid))
             done.add(rid)
@@ -379,24 +379,51 @@ def _paid_view(drive: Any, rid: str, inputs: dict, supplied: Any, *, root: Any, 
     except (OSError, ValueError) as exc:
         record = {}
         gaps.append(_gap(f"the paid wave's record could not be read ({type(exc).__name__})", record_id=rid))
+    from ouroboros.review_ledger import read_source
+
     briefs = []
     for row in record.get("rows") or []:
+        if row.get("status") in {"not_dispatched", "skipped"}:
+            continue  # a seat never sent was given no brief and is no paid seat, whatever was prepared for it
         prompt = next((s for s in row.get("source_refs") or [] if isinstance(s, dict) and s.get("role") == "prompt"), None)
-        if prompt is not None and prompt.get("status") == "retained":
+        try:  # a retained brief is the paid wave's only once its exact bytes open
+            if prompt is None or prompt.get("status") != "retained":
+                raise ValueError("the brief this paid seat was given is not retained")
+            read_source(drive, str(record.get("task_id") or task), prompt)
             briefs.append({"seat_id": row.get("seat_id"), "parts": row.get("parts"), "source": copy.deepcopy(prompt)})
-        elif row.get("status") not in {"not_dispatched", "skipped"}:
-            gaps.append(_gap("the brief this paid seat was given is not retained", record_id=rid, seat_id=row.get("seat_id")))
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            gaps.append(_gap(f"the brief this paid seat was given cannot be read ({exc})", record_id=rid,
+                             seat_id=row.get("seat_id")))
     if briefs:
         return {"kind": "review_dispute_history", "status": "source_unavailable" if gaps else "complete", "rounds": [],
                 "decision_rows": [], "gaps": gaps, "record_heads": [], "paid_briefs": briefs}
     gaps.append(_gap("this paid wave's briefs are not retained: its earlier rounds are read again as recorded now",
                      record_id=rid))
-    presented = inputs.get("presented_records")
+    presented = inputs.get("presented_records")  # the exhaustive list of what was shown: never widened by links
     history = review_dispute_history(supplied, drive_root=drive, repo_root=None if isinstance(presented, list) else root,
                                      task_id=task, attempts_root=own, previous_records=presented if isinstance(
-                                         presented, list) else inputs.get("previous_records", []))
+                                         presented, list) else inputs.get("previous_records", []),
+                                     follow_links=not isinstance(presented, list))
     history["gaps"].extend(gaps)
     return history
+
+
+def wave_preparation(ctx: Any, frozen: Any, supplied: Any = (), *, drive: Any, own: Any, task: str,
+                     surface: str = "change", exclude: str = "") -> dict:
+    """A new wave's reading of the task's one dispute, bound to nothing: every record found cold with both data
+    folders (the canonical ledger ``drive`` and the task's ``own``, where its commit gate writes), ``series_heads`` of
+    the frozen subject's own checkout and the Git comparison against them and the author's named review (code
+    alone). The gate binds it (``prepare_history``); the public brief renders it as it is (Astra RA2: the cold public
+    brief lost the task folder's attempt and the comparison), without a tool context (``ctx`` None)."""
+    from types import SimpleNamespace
+
+    ctx = SimpleNamespace(drive_root=drive, task_id=task) if ctx is None else ctx
+    root = frozen.spec.root if frozen is not None else getattr(ctx, "repo_dir", None)
+    history = review_dispute_history(supplied, drive_root=drive, repo_root=None, task_id=task, exclude_record_id=exclude,
+                                     attempts_root=own, discover=True, series_root=root, series_surface=surface)
+    comparison = subject_comparison(ctx, frozen, history.get("series_heads", []) if _series_class(surface) == "code"
+                                    else [], named=str(getattr(ctx, "_review_since", "") or ""))
+    return {**history, **({"comparison": comparison} if comparison else {})}
 
 
 def prepare_history(ctx: Any, frozen: Any, rebuttal: str) -> dict:
@@ -437,9 +464,8 @@ def prepare_history(ctx: Any, frozen: Any, rebuttal: str) -> dict:
     supplied = getattr(ctx, "_review_history", ())
     surface = {"commit_reviewed": "commit_gate", "review_result": "result", "review_skill": "skill"}.get(
         tool, str(getattr(getattr(frozen, "spec", None), "surface", "") or "change"))  # the kind this wave records
-    if inputs is None:  # a new wave: the task's whole dispute, found cold
-        history = review_dispute_history(supplied, drive_root=drive, repo_root=None, task_id=task, exclude_record_id=rid,
-                                         attempts_root=own, discover=True, series_root=root, series_surface=surface)
+    if inputs is None:  # a new wave: the task's whole dispute, found cold, with its comparison
+        history = wave_preparation(ctx, frozen, supplied, drive=drive, own=own, task=task, surface=surface, exclude=rid)
     else:  # a rejoin: what its seats were given, from their retained briefs
         history = _paid_view(drive, rid, inputs, supplied, root=root, task=task, own=own)
     heads, presented = history.pop("series_heads", []), history.pop("presented_records", [])
@@ -447,10 +473,8 @@ def prepare_history(ctx: Any, frozen: Any, rebuttal: str) -> dict:
         source = retain_text_source(drive, task, record_id=rid or str(getattr(ctx, "_current_review_retry_key", "") or "preparation"),
                                     seat_id="author", role="rebuttal", text=rebuttal)
         inputs = {"previous_records": heads, "presented_records": presented, "rebuttal": source, "gaps": []}
-        comparison = subject_comparison(ctx, frozen, heads if _series_class(surface) == "code" else [],
-                                        named=str(getattr(ctx, "_review_since", "") or ""))  # a Git delta: code alone
-        if comparison:
-            inputs["comparison"] = comparison
+        if history.get("comparison"):
+            inputs["comparison"] = history["comparison"]
         if source.get("status") == "unavailable":
             inputs["gaps"].append(_gap("author rebuttal retention failed", source_ref=source))
         if number and task and root:

@@ -1042,13 +1042,59 @@ def test_a_continue_successor_opens_its_roots_sources_and_attempts_through_their
     assert rid not in str(short["rounds"]) and rid in str(again["rounds"])  # read again once the hop reads
 
 
+def test_a_rejoin_names_only_what_its_dispatched_seats_were_given_and_keeps_its_presented_list(tmp_path):
+    """Astra RA2 repair 6, both directions. A retained paid brief belongs to the rejoin only once its exact bytes
+    open: a removed source is a gap naming its seat, never "complete". A seat prepared but never dispatched is no paid
+    seat, whatever brief was prepared for it, and names no gap. A wave whose briefs are not retained reads again only
+    the records it presented, never one a later link reaches."""
+    from types import SimpleNamespace
+
+    from ouroboros import review_ledger as ledger
+    from ouroboros.review_history import prepare_history
+    from tests.test_review_ledger import _facts, _plan, _raw
+
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+
+    def wave(task, raws, rows=None, presented=()):
+        rid = ledger.write_record(tmp_path, ledger.build_wave_record(_facts(raws, task_id=task, **(
+            {"rows": rows} if rows else {})), surface="change", drive_root=tmp_path))["record_id"]
+        ledger.revise_record(tmp_path, rid, lambda r: {**r, "subject": {**r["subject"], "root": str(repo)}, "brief": {
+            **r["brief"], "dispute_input": {"previous_records": list(presented), "presented_records": list(presented),
+                                            "gaps": []}}})
+        return rid
+
+    def rejoin(task, rid):
+        return prepare_history(SimpleNamespace(task_id=task, drive_root=tmp_path, repo_dir=repo,
+                                               _current_review_record_id=rid, _review_reconcile_only=True), None, "")
+
+    mixed = wave("mixed", [_raw("ran", "m")], rows=[_plan("ran", "m"), _plan("never-sent", "n", parts=("change", "coupling"))])
+    paid = rejoin("mixed", mixed)
+    assert [b["seat_id"] for b in paid["paid_briefs"]] == ["ran"] and paid["status"] == "complete"
+    prompt = next(s for s in ledger.load_record(tmp_path, mixed)["rows"][0]["source_refs"] if s["role"] == "prompt")
+    (tmp_path / "task_results" / "artifacts" / "mixed" / prompt["ref"]["path"]).unlink()
+    gone = rejoin("mixed", mixed)
+    assert gone["status"] == "source_unavailable" and not gone.get("paid_briefs")
+    assert any(g["source"].get("seat_id") == "ran" for g in gone["gaps"])
+    earlier = wave("pinned", [_raw("s", "m", raw_text="PAID FRONTIER HAD THIS RECORD")])
+    late = wave("pinned", [_raw("s", "m", raw_text="NOT IN THE PAID FRONTIER")])
+    unretained = wave("pinned", [_raw("s", "m")], presented=[earlier])
+    ledger.revise_record(tmp_path, unretained, lambda r: {**r, "rows": [{**seat, "source_refs": [
+        s for s in seat["source_refs"] if s.get("role") != "prompt"]} for seat in r["rows"]]})
+    ledger.revise_record(tmp_path, earlier, lambda r: {**r, "brief": {**r["brief"], "dispute_input": {
+        "previous_records": [late], "gaps": []}}})  # a link written after the paid wave was dispatched
+    again = rejoin("pinned", unretained)
+    assert [r.get("review_record_id") for r in again["rounds"]] == [earlier] and again["status"] == "source_unavailable"
+
+
 @pytest.mark.parametrize("retrieves", [False, True], ids=["packet", "retrieving"])
 def test_the_public_brief_finds_a_ledger_only_record_cold_and_passes_a_prepared_history_intact(
         staged_body, tmp_path, monkeypatch, retrieves):
     """Astra R7, both directions, for a packet and a retrieving seat. Built cold (no prepared history), the public
     two-part brief reads the task's dispute as the gate prepares a new wave: a record whose attempt row is gone, found
-    only in the ledger index, reaches the seat. Given a prepared history (a paid frontier), it passes intact: a record
-    written after that preparation stays out."""
+    only in the ledger index, reaches the seat, with the paid commit attempt on the task's own data folder
+    (``attempts_root``) and the comparison against the checkout's series (Astra RA2: one cold preparer). Given a
+    prepared history (a paid frontier), it passes intact: a record written after that preparation stays out."""
     from types import SimpleNamespace
 
     from ouroboros import capability_evidence, reviewer_window
@@ -1078,9 +1124,16 @@ def test_the_public_brief_finds_a_ledger_only_record_cold_and_passes_a_prepared_
     def brief(history):
         return build_two_part_brief(frozen, {"slot_id": "fresh", "model": "fake/reviewer", "route": "api_chat",
                                              "retrieves": retrieves}, drive_root=drive, task_id="public-task",
-                                    review_history=history)["system"]
+                                    review_history=history, attempts_root=own)["system"]
+    from ouroboros.review_state import AdvisoryReviewState, CommitAttemptRecord, make_repo_key, save_state
+    own, state = tmp_path / "own", AdvisoryReviewState()
+    state.attempts = [CommitAttemptRecord(ts="2026-10-09T01:00:00Z", commit_message="legacy", status="reviewed",
+                                          repo_key=make_repo_key(root), task_id="public-task", root_task_id="public-task",
+                                          attempt=1, paid=True, critical_findings=[{"item": "c", "reason": "OWN FOLDER FINDING"}])]
+    save_state(own, state)
     record("LEDGER ONLY FINDING")  # no attempt row anywhere: only the index names it
-    assert "LEDGER ONLY FINDING" in brief([])
+    cold = brief([])
+    assert "LEDGER ONLY FINDING" in cold and "OWN FOLDER FINDING" in cold and "Change since earlier reviews" in cold
     ctx = SimpleNamespace(drive_root=drive, task_id="public-task", repo_dir=root, _current_review_record_id="",
                           _current_review_attempt_number=0, _current_review_tool_name="review_change")
     prepared = prepare_history(ctx, None, "")
@@ -1091,10 +1144,12 @@ def test_the_public_brief_finds_a_ledger_only_record_cold_and_passes_a_prepared_
 
 
 def test_a_seats_parsed_answer_is_said_once_and_raw_only_commentary_stays_whole(tmp_path):
-    """Astra R10, both directions, through the real parser. A seat's raw answer whose every string and number its
-    parsed answer holds is the same words twice: the round names its exact reader instead and the index keeps the
-    operative words, which a seat without tools reads in its own brief. A raw answer with a field the parser drops,
-    or with prose around its JSON, stays whole. Rounds are named by their record, not "Round ?"."""
+    """Astra R10 / RA2, Carbon C4, both directions, through the real parser. An entry of a seat's raw answer that its
+    parsed answer holds verbatim (every key, equal value) is the same words twice: the round names it in the index
+    (``{"in_index": item}``) with the exact reader, and the index keeps the operative words, which a seat without
+    tools reads in its own brief. A PASS row the record does not keep, an entry with a field the parser drops (a
+    boolean, a value already said elsewhere) and prose around the JSON stay whole. Rounds are named by their record,
+    not "Round ?"."""
     import json
 
     from ouroboros import review_ledger as ledger
@@ -1111,8 +1166,10 @@ def test_a_seats_parsed_answer_is_said_once_and_raw_only_commentary_stays_whole(
                     **({"answers": answers} if answers else {"answers": None}))
 
     finding = {"item": "parser", "verdict": "FAIL", "severity": "critical", "reason": "THE PARSED REASON STANDS"}
-    raws = [seat("s1", json.dumps({"change": [finding]})),
-            seat("s2", json.dumps({"change": [{**finding, "reason": "SECOND REASON", "file": "ouroboros/dropped.py"}]})),
+    passed = {"item": "naming", "verdict": "PASS", "severity": "advisory", "reason": "A PASS ROW ONLY THE LETTER KEEPS"}
+    raws = [seat("s1", json.dumps({"change": [finding, passed]})),
+            seat("s2", json.dumps({"change": [{**finding, "reason": "SECOND REASON", "file": "ouroboros/dropped.py",
+                                               "independently_verified": False, "alternate_evidence": "critical"}]})),
             seat("s3", "COMMENTARY AROUND THE JSON\n```json\n" + json.dumps({"change": [finding]}) + "\n```")]
     rid = ledger.write_record(tmp_path, ledger.build_commit_gate_record(_facts(raws, task_id="words-task"),
                                                                         drive_root=tmp_path))["record_id"]
@@ -1121,8 +1178,9 @@ def test_a_seats_parsed_answer_is_said_once_and_raw_only_commentary_stays_whole(
             and r["status"]["response_status"] == "responded"} >= {("s1", "change"), ("s2", "change")}
     text = render_review_history(history, drive_root=None, repo_root=None)
     assert text.count("THE PARSED REASON STANDS") == 2  # s1's words once, in the index; s3's raw stays whole
-    assert "COMMENTARY AROUND THE JSON" in text and "ouroboros/dropped.py" in text
-    assert text.count('"same_words_as"') == 1 and f"### Round {rid}" in text and "### Round ?" not in text
+    assert "COMMENTARY AROUND THE JSON" in text and "ouroboros/dropped.py" in text and "A PASS ROW ONLY THE LETTER" in text
+    assert "independently_verified" in text and "alternate_evidence" in text  # a dropped field stays with its key
+    assert text.count('\\"in_index\\": \\"parser\\"') == 1 and f"### Round {rid}" in text and "### Round ?" not in text
     index = json.loads(text.split("### Recorded review dispute index", 1)[1].split("```json\n", 1)[1].split("\n```", 1)[0])
     [s1] = [r for r in index["decision_rows"] if r.get("seat_id") == "s1" and r.get("part") == "change"]
     assert s1["status"]["recorded_verdict"] == "FAIL" and s1["reason"]["findings"][0]["reason"] == finding["reason"]
@@ -1183,3 +1241,70 @@ def test_a_brief_gives_whole_rounds_for_its_checkout_and_the_named_review_and_a_
     assert row["remark"] == note["remark"] and row["reason"] == note["reason"]  # the note replaces the critic's words
     assert row["status"]["recorded_verdict"] == "FAIL" and row["history_role"] == "current"
     assert row["source"] == current["row"]["source"] and row["authored_view"]["authorship"] == "actor"
+
+
+def test_every_seat_reads_its_own_checkouts_rounds_whole_on_an_isolated_subject(tmp_path, monkeypatch):
+    """Astra RA2, through a real review_change on an isolated worktree subject (the seats read a disposable checking
+    directory): the prior-rounds section's own checkout is the subject's recorded root for every transport, so the
+    packet, the native and the delegated retrieving seat each read a previous letter of that checkout whole, never
+    as another checkout's round, and each reads the author's new rebuttal."""
+    from ouroboros import review_ledger as ledger
+    from ouroboros.tools.review_change import run_review_change
+    from tests.test_review_change_end_to_end import _brief_text, _foreign_project
+    from tests.test_review_ledger import _facts, _raw
+
+    ctx, project = _foreign_project(tmp_path, monkeypatch)
+    monkeypatch.setenv("OUROBOROS_REVIEW_MAX_CYCLES", "15")
+    marker, rebuttal = "PREVIOUS UNPARSED LETTER FROM THIS SAME CHECKOUT", "THE AUTHOR'S NEW REBUTTAL WORDS"
+    facts = _facts([_raw("old-reviewer", "m", parts=("change",), raw_text=marker)], task_id=ctx.task_id)
+    rid = ledger.write_record(ctx.drive_root, ledger.build_wave_record(facts, surface="change", drive_root=ctx.drive_root))["record_id"]
+    ledger.revise_record(ctx.drive_root, rid, lambda r: {**r, "subject": {**r["subject"], "root": str(project)}, "brief": {
+        **r["brief"], "dispute_input": {"previous_records": [], "gaps": []}}})
+    (project / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    briefs, sends = [], []
+    _recording_seam(monkeypatch, briefs, sends)
+    code = run_review_change(ctx, subject="worktree", goal="Review the change", scope="app.py", review_rebuttal=rebuttal)
+    assert code.get("aggregate") == "PASS" and code["subject"].get("checkout") != code["subject"].get("root")
+    assert len(briefs) == 3
+    for brief in briefs:
+        text = _brief_text(brief)
+        assert rid in text and marker in text and rebuttal in text, brief["slot_id"]
+        assert "another checkout's round" not in text, brief["slot_id"]
+
+
+def test_a_brief_keeps_one_inline_copy_of_shared_words_and_a_pending_round_of_another_checkout_whole(tmp_path):
+    """Astra RA2, both directions. Two seats on two checkouts answered the same raw-only bytes (the ledger keeps one
+    text and names the other copy ``same_content_as``): a brief for the second checkout, which gives the first's
+    round as another checkout's, writes the words back into its own whole round, so they stay inline exactly once. A
+    pending round of another checkout, no settled decision of it in the index, stays whole (its subject and premise),
+    and an abbreviated round names its record's reader."""
+    from ouroboros import review_ledger as ledger
+    from ouroboros.review_history import review_dispute_history
+    from ouroboros.review_history_brief import render_review_history
+    from tests.test_review_ledger import _facts, _raw
+
+    first, second, third = (tmp_path / name for name in ("first", "second", "third"))
+    same = "THE SAME INDEPENDENT RAW-ONLY WORDS, NO JSON HERE"
+
+    def record(root, raws=None, rid=None):
+        rid = rid or ledger.write_record(tmp_path, ledger.build_wave_record(_facts(raws, task_id="task-1"), surface="change",
+                                                                             drive_root=tmp_path))["record_id"]
+        ledger.revise_record(tmp_path, rid, lambda r: {**r, "subject": {**r["subject"], "root": str(root)}, "brief": {
+            **r["brief"], "goal": "PENDING PREMISE" if root == third else r["brief"].get("goal"),
+            "dispute_input": {"previous_records": [], "gaps": []}}})
+        return rid
+
+    one = record(first, [_raw("a", "m", parts=("change",), raw_text=same)])
+    two = record(second, [_raw("b", "m", parts=("change",), raw_text=same)])
+    raws = [_raw(slot, "m", "pending", operation_state="in_flight", late_result_pending=True) for slot in ("p1", "p2")]
+    pending = record(third, rid=ledger.write_record(tmp_path, ledger.build_wave_record(
+        _facts(raws, pending=True, task_id="task-1"), surface="change", drive_root=tmp_path))["record_id"])
+    history = review_dispute_history(drive_root=tmp_path, repo_root=None, task_id="task-1", discover=True)
+    assert {"same_content_as"} <= set(history["rounds"][1]["reviewers"][0]["response"])  # the ledger kept one text
+    text = render_review_history(history, drive_root=None, repo_root=second, task_id="task-1")
+    assert text.count(same) == 1 and one in text and two in text
+    assert "PENDING PREMISE" in text and str(third) in text and pending in text  # whole: nothing of it in the index
+    assert '"read": {"arguments": {"ids": ["' + one + '"]' in text or one in text.split("another checkout's round")[0]
+    from ouroboros.review_history_brief import _rounds_in_brief, history_material
+    [short] = [w for w in _rounds_in_brief(history["rounds"], second, set(), {one}) if w.get("review_record_id") == one]
+    assert short["round"] in history_material()  # the words the seats read are review-contract material (Astra RA2)

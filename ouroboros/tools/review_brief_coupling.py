@@ -159,6 +159,9 @@ class BriefInputs:
     # store lives under (`policy["native_data_root"]`).
     task_id: str = ""
     source_root: str = ""
+    # The subject's own checkout (``frozen.spec.root``): the prior-rounds section's "own checkout", never the
+    # disposable checking directory ``repo_dir`` the frozen trees are read in (Astra RA2).
+    history_root: Any = None
 
 
 # ---------------------------------------------------------------------------
@@ -573,7 +576,7 @@ def build_retrieving_brief(
     scope_section = build_scope_section(intent.scope)
     rebuttal_section = build_rebuttal_section(intent.review_rebuttal)
     history_section = review_history_brief(intent.review_history, drive_root=brief.drive_root,
-                                           repo_root=repo_dir, task_id=brief.task_id)
+                                           repo_root=brief.history_root or repo_dir, task_id=brief.task_id)
     coupling_history_section = build_coupling_history_section(intent.coupling_history)
 
     bound = first_send_bound(brief)

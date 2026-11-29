@@ -73,67 +73,100 @@ _HISTORY_WORDS = {
             "rounds in it, is retained and read by its source:\n\n```json\n{briefs}\n```\n",
     "index": "\n### Recorded review dispute index\n\nA subject a review record repeats is written once in "
              "`record_subjects` (by `review_record_id`); a decision's `remark_field` names the field of its own "
-             "`reason` that is its remark.\n\n```json\n{index}\n```\n",
+             "`reason` that is its remark. In a round above, a seat's answer entry written `{{\"in_index\": item}}` "
+             "is that seat's decision row below, verbatim; `read` opens the whole original.\n\n```json\n{index}\n```\n",
+    "other_checkout": "another checkout's round: its decisions are verbatim in the index below, its whole text "
+                      "behind their sources and the record's reader `read`",
 }
 
 
-def _scalars(value: Any) -> set:
-    """Every string and number a JSON value holds (booleans and nulls are structure here)."""
-    if isinstance(value, dict):
-        return set().union(*(_scalars(item) for item in value.values())) if value else set()
-    if isinstance(value, list):
-        return set().union(*(_scalars(item) for item in value)) if value else set()
-    if isinstance(value, bool) or value is None:
-        return set()
-    return {json.dumps(value, ensure_ascii=False)}
+def _said_in(entry: Any, findings: list) -> bool:
+    """A raw entry the index holds verbatim: every key of it, with an equal value, in one parsed finding of the same
+    seat and part (a key the parser drops, a value it normalizes, keeps the entry whole)."""
+    from ouroboros.review_resident_rows import _same_json
+
+    return isinstance(entry, dict) and bool(entry) and any(
+        isinstance(found, dict) and all(key in found and _same_json(value, found[key]) for key, value in entry.items())
+        for found in findings)
 
 
 def _seat_words_once(rounds: list, rows: list, task_id: str = "") -> list:
-    """The rounds a brief carries, each seat's raw answer said once (Astra R10): a source-bound answer whose every
-    string and number its parsed parts (the decision rows' ``reason``) hold is the same words twice, so the round
-    names its exact reader instead and the index keeps the operative words, readable by a seat without tools. Raw-only
-    commentary (prose around the JSON, a field the parser drops) keeps the answer whole, as does an unbound one."""
+    """The rounds a brief carries, each seat's raw answer said once (Astra R10, RA2): in a source-bound answer that
+    is whole JSON, an entry its parsed answer holds verbatim (``_said_in``, per part) is named there instead
+    (``{"in_index": item}``), so the index keeps the operative words, readable by a seat without tools; every other
+    entry, field and value (PASS rows, a field the parser drops, prose around the JSON) stays inline, and ``read``
+    names the exact original."""
     from ouroboros.review_history_view import _decision_ref, _reader
     from ouroboros.triad_review import _whole_json
 
     parsed: dict = {}
     for row in rows:
-        if isinstance(row, dict) and row.get("decision_kind") == "review_part":
-            parsed.setdefault((row.get("review_record_id"), row.get("seat_id")), []).append(row.get("reason"))
+        if isinstance(row, dict) and row.get("decision_kind") == "review_part" and isinstance(row.get("reason"), dict):
+            parsed.setdefault((row.get("review_record_id"), row.get("seat_id"), row.get("part")), []).extend(
+                row["reason"].get("findings") or [])
     shown = copy.deepcopy(rounds)
     for wave in shown:
         for seat in wave.get("reviewers") or [] if isinstance(wave, dict) else []:
             response = seat.get("response") if isinstance(seat, dict) else None
             text = response.get("text") if isinstance(response, dict) else None
             ref = _decision_ref((response or {}).get("source"))
-            reasons = parsed.get((wave.get("review_record_id"), seat.get("seat_id")))
-            value = _whole_json(text) if isinstance(text, str) and ref and reasons else None
-            if value is not None and _scalars(value) and _scalars(value) <= _scalars(reasons):
-                response.pop("text")
-                response["same_words_as"] = "this seat's decision rows in the index below"
-                response["read"] = _reader(response.get("source") or {}, ref, task_id)
+            value = _whole_json(text) if isinstance(text, str) and ref else None
+            parts = value if isinstance(value, dict) else {(seat.get("parts") or ["change"])[0]: value}
+            said = 0
+            for part, entries in parts.items():
+                findings = parsed.get((wave.get("review_record_id"), seat.get("seat_id"), part), [])
+                if isinstance(entries, list) and findings:
+                    parts[part] = [{"in_index": e.get("item")} if _said_in(e, findings) else e for e in entries]
+                    said += sum(_said_in(e, findings) for e in entries)
+            if said:
+                response["text"] = json.dumps(parts if isinstance(value, dict) else next(iter(parts.values())),
+                                              ensure_ascii=False)
+                response["entries_in_index"], response["read"] = said, _reader(response.get("source") or {}, ref,
+                                                                               task_id)
     return shown
 
 
-def _rounds_in_brief(rounds: list, repo_root: Any, named: set) -> list:
-    """Whole rounds for the brief's own checkout and the review the author named; every other round of the task is
-    its record, standing and the author's answer, its decisions verbatim in the index and its whole text behind their
-    sources and the record's reader (Fable D5: a C11-sized dispute's letters exceed a counted seat's window; the
-    decision list is what every seat reads whole). A round of no checkout or record (legacy) stays whole."""
+def _carriers(wave: Any) -> list:
+    """A round's retained texts: each seat's answer and the author's rebuttal."""
+    if not isinstance(wave, dict):
+        return []
+    return [*(seat["response"] for seat in wave.get("reviewers") or []
+              if isinstance(seat, dict) and isinstance(seat.get("response"), dict)),
+            *([wave["author_rebuttal"]] if isinstance(wave.get("author_rebuttal"), dict) else [])]
+
+
+def _rounds_in_brief(rounds: list, repo_root: Any, named: set, decided: set = frozenset()) -> list:
+    """Whole rounds for the brief's own checkout and the review the author named; every other round of the task with
+    settled decisions in the index (``decided``) is its record, standing, the author's answer and the record's reader, its
+    decisions verbatim in the index and its whole text behind their sources (Fable D5: a C11-sized dispute's letters
+    exceed a counted seat's window; the decision list is what every seat reads whole). A round of no checkout or
+    record (legacy), or with no settled decision in the index (a pending round), stays whole. A text a kept round names as the same
+    bytes as another's (``same_content_as``) is written back where that other round no longer shows it, so no paid
+    letter or rebuttal is left without one inline copy (Astra RA2)."""
     if repo_root is None:
         return rounds
     own, shown = checkout_key(repo_root), []
+    from ouroboros.review_history_view import _decision_ref
+
+    texts = {(_decision_ref(c.get("source")) or {}).get("sha256"): c["text"]
+             for wave in rounds for c in _carriers(wave) if "text" in c}
     for wave in rounds:
         rid, root = (wave.get("review_record_id"), (wave.get("subject") or {}).get("root")) if isinstance(wave, dict) else (None, None)
-        if not rid or not root or rid in named or checkout_key(root) == own:
+        if not rid or not root or rid in named or rid not in decided or checkout_key(root) == own:
             shown.append(wave)
             continue
         verdict = wave.get("verdict")
         shown.append({"review_record_id": rid, "surface": wave.get("surface"), "state": wave.get("state"),
                       "verdict": verdict.get("aggregate") if isinstance(verdict, dict) else verdict,
                       **({"author_rebuttal": wave["author_rebuttal"]} if wave.get("author_rebuttal") else {}),
-                      "round": "another checkout's round: its decisions are verbatim in the index below, its whole "
-                               "text behind their sources"})
+                      "round": _HISTORY_WORDS["other_checkout"], "read": {"tool": "query_data", "arguments": {
+                          "op": "json", "kind": "review_ledger", "ids": [rid]}}})
+    inline = {(_decision_ref(c.get("source")) or {}).get("sha256") for wave in shown for c in _carriers(wave) if "text" in c}
+    for carrier in (c for wave in shown for c in _carriers(wave) if "same_content_as" in c and "text" not in c):
+        sha = (_decision_ref(carrier.get("source")) or {}).get("sha256")
+        if sha not in inline and sha in texts:
+            carrier["text"] = texts[sha]
+            inline.add(sha)
     return shown
 
 
@@ -155,8 +188,10 @@ def render_review_history(history: Any, *, drive_root: Any, repo_root: Any, task
         dispute = selected_review_history(dispute, drive_root=drive_root, task_id=task_id)["history"]
     from ouroboros.tools.review_helpers import build_review_history_section
     named = {a.get("review_record_id") for a in (comparison or {}).get("anchors") or [] if a.get("named")}
+    decided = {row.get("review_record_id") for row in dispute["decision_rows"]  # a settled decision, not an open one
+               if isinstance(row, dict) and row.get("history_role") != "open"}
     section = build_review_history_section(_rounds_in_brief(_seat_words_once(dispute["rounds"], parsed, task_id), repo_root,
-                                                            named))
+                                                            named, decided))
     if dispute.get("paid_briefs"):
         section += _HISTORY_WORDS["paid"].format(briefs=json.dumps(dispute["paid_briefs"], ensure_ascii=False,
                                                                    sort_keys=True))

@@ -567,7 +567,7 @@ def retrieving_brief_for_seat(*, review_root: Any, governance_root: Any, path_su
                               intent: Any, parts: Sequence[str], delegated: bool, model: str, slot_id: str,
                               session_profile: str = "", use_local: Optional[bool] = None,
                               task_evidence_section: str = "", drive_root: Any = None, task_id: str = "",
-                              source_root: str = "", review_words: Any = None) -> Tuple[str, dict]:
+                              source_root: str = "", review_words: Any = None, history_root: Any = None) -> Tuple[str, dict]:
     """ONE retrieving seat's two-part brief and its manifest, from the subject's
     frozen trees: the touched paths, the candidate tree identity and the
     change-relative required-source manifest are computed here, the text by
@@ -591,7 +591,7 @@ def retrieving_brief_for_seat(*, review_root: Any, governance_root: Any, path_su
         touched_manifest=touched_manifest(repo_dir, touched), touched_paths=tuple(path for _s, path in touched),
         layer=layer, checklist_section=checklist_section, parts=tuple(parts), delegated=delegated, model=model,
         slot_id=slot_id, session_profile=session_profile, use_local=use_local, task_id=task_id, source_root=source_root,
-    ))
+        history_root=history_root))
 
 
 BRIEF_PREPARATION_FAILED_EVENT = "review_brief_preparation_failed"
@@ -664,7 +664,8 @@ def prepare_retrieving_seats(ctx: Any, row_plan: dict, models: list, row_routes:
                 session_profile=str(row_plan["session_profiles"][i] or ""), use_local=row_plan["use_local"][i],
                 drive_root=getattr(ctx, "budget_drive_root", None) or getattr(ctx, "drive_root", None),
                 task_id=str(getattr(ctx, "task_id", "") or "") or "commit_review",
-                source_root=source_root_for(ctx, task_evidence), review_words=review_words)
+                source_root=source_root_for(ctx, task_evidence), review_words=review_words,
+                history_root=frozen.spec.root if frozen is not None else target_repo)
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
             from ouroboros.llm_claudexor import propagate_model_error
             propagate_model_error(exc)
@@ -695,7 +696,7 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
                          coupling_history: Sequence[dict] = (), owner_words: str = "",
                          task_evidence_section: str = "", drive_root: Any = None, task_id: str = "",
                          source_root: str = "", coupling_only: bool = False,
-                         preflight_execution: Optional[dict] = None) -> dict:
+                         preflight_execution: Optional[dict] = None, attempts_root: Any = None) -> dict:
     """The brief ONE seat would receive for a frozen subject — pure over the
     subject, callable outside the gate (step R).
 
@@ -722,7 +723,7 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
     )
     from ouroboros.tools.review_multi_model import TRIAD_USER_TURN, triad_api_messages
     from ouroboros.review_records import ReviewSlot
-    from ouroboros.review_history import review_dispute_history
+    from ouroboros.review_history import wave_preparation
 
     def _field(name: str, default: Any = "") -> Any:
         if isinstance(seat, dict):
@@ -743,10 +744,11 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
     goal_section = build_goal_section(goal_text, scope, commit_message, owner_words, execution, pulse)
     scope_section = build_scope_section(scope)
     rebuttal_section = build_rebuttal_section(review_rebuttal)
-    # The task's one dispute, found as the gate prepares a new wave (cold: the ledger index too); a prepared or paid
-    # history passes as it was given.
-    review_history = review_dispute_history(review_history, drive_root=drive_root, repo_root=None, task_id=task_id,
-                                            discover=True)
+    # The task's one dispute, found as the gate prepares a new wave (cold: the ledger index and the task's own folder
+    # ``attempts_root``, its comparison computed); a prepared or paid history passes as it was given.
+    if not (isinstance(review_history, dict) and review_history.get("kind") == "review_dispute_history"):
+        review_history = wave_preparation(None, frozen_subject, review_history, drive=drive_root, own=attempts_root,
+                                          task=task_id, surface=str(frozen_subject.spec.surface or "change"))
     history_section = review_history_brief(review_history, drive_root=drive_root,
                                            repo_root=frozen_subject.spec.root, task_id=task_id)
     model, slot_id = str(_field("model") or ""), str(_field("slot_id") or "")
@@ -767,7 +769,8 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
             checklist_section=checklist_section, commit_message=commit_message, intent=intent, parts=parts,
             delegated=delegated, model=model, slot_id=slot_id, session_profile=str(_field("session_profile") or ""),
             use_local=_field("use_local", None), task_evidence_section=task_evidence_section, drive_root=drive_root,
-            task_id=task_id, source_root=source_root, review_words=frozen_subject.review_words)
+            task_id=task_id, source_root=source_root, review_words=frozen_subject.review_words,
+            history_root=frozen_subject.spec.root)
         return {"system": text, "user": TRIAD_USER_TURN, "parts": list(parts), "sha": manifest["sha"],
                 "delivery": "retrieving", "manifest": manifest, "stable_prefix_len": 0}
     # A packet seat: the assembled change evidence, fit to the seat's window.
