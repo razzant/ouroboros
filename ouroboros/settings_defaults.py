@@ -330,7 +330,8 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     "LOCAL_MODEL_PORT": 8766,
     # -1: every layer where the runtime reports a GPU, else the processor (local_model_launch.served_gpu_layers).
     "LOCAL_MODEL_N_GPU_LAYERS": -1,
-    "LOCAL_MODEL_CONTEXT_LENGTH": 65536,
+    # 80,000: the memory guard keeps 20,000 for memory beside work and the reply (owner, 29.11.2026).
+    "LOCAL_MODEL_CONTEXT_LENGTH": 80000,
     "LOCAL_MODEL_CHAT_FORMAT": "",
     "USE_LOCAL_MAIN": False,
     "USE_LOCAL_HEAVY": False,

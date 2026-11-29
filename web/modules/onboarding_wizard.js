@@ -360,7 +360,7 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         if (!presetId) {
             state.localSource = '';
             state.localFilename = '';
-            state.localContextLength = 65536;
+            state.localContextLength = 80000;
             state.localGpuLayers = -1;
             state.localChatFormat = '';
             state.localRoutingMode = 'cloud';
@@ -563,7 +563,7 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
             filename: trim(state.localFilename),
             port: 8766,
             n_gpu_layers: Number.isNaN(parseInt(state.localGpuLayers, 10)) ? -1 : parseInt(state.localGpuLayers, 10),
-            n_ctx: parseInt(state.localContextLength, 10) || 65536,
+            n_ctx: parseInt(state.localContextLength, 10) || 80000,
             chat_format: trim(state.localChatFormat),
         };
     }

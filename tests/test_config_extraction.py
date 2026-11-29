@@ -82,6 +82,12 @@ _ADDED_OWNERS = {
     "model_cap_value": settings_scales,
     "_UNCHOSEN_SAVED": settings_scales,
     "unchosen_saved_document": settings_scales,
+    # The built-in model's launch numbers every save once wrote (0 on the GPU, a 65,536 window) read once as absent
+    # (owner, 29.11.2026): their markers, the table and the shared test of an unmarked shipped value.
+    "LOCAL_GPU_FORMAT_KEY": settings_scales,
+    "LOCAL_CONTEXT_FORMAT_KEY": settings_scales,
+    "_UNCHOSEN_LAUNCH": settings_scales,
+    "_unmarked_saved": settings_scales,
     # An explicit root starting effort is validated against the effort scale it names.
     "requested_effort": settings_scales,
     # The lane-era global review effort, frozen as the legacy skill-review fingerprint literal.

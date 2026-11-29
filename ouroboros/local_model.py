@@ -12,8 +12,8 @@ import threading
 import time
 from typing import Any, Callable, Dict, Optional
 
-from ouroboros.local_model_launch import GPU_PROBE, exit_words, local_model_settings, served_gpu_layers
-from ouroboros.local_model_server import with_last_position_logits
+from ouroboros.local_model_launch import (GPU_PROBE, exit_words, local_model_settings, on_processor, processor_note,
+                                          served_gpu_layers, server_popen_kwargs)
 from ouroboros.platform_layer import (
     IS_MACOS, terminate_process_tree, kill_process_tree,
     subprocess_new_group_kwargs, subprocess_hidden_kwargs,
@@ -139,6 +139,7 @@ class LocalModelManager:
         self._measurement_route: bool = False
         self._served_gpu_layers: int = 0  # the --n_gpu_layers the current launch passed
         self._gpu_note: str = ""  # why that launch keeps a requested -1 on the processor
+        self._launch_cmd: list = []  # the command line of that launch, for its one processor start
         self._model_name: str = ""
         self._launch_settings: dict = {}
         self._applied_settings: dict = {}
@@ -161,19 +162,33 @@ class LocalModelManager:
         return self._status
 
     def _record_process_exit(self, proc: Optional[subprocess.Popen]) -> None:
-        """The one record of an exited server, whichever observer sees it first (a status read or the start's health
-        wait): its code, the log its drain read to the end, and for a start the words of ``exit_words``. A stop or a
-        new start already replaced the process when ``proc`` is no longer the manager's; nothing is written then."""
-        drain = self._stderr_thread
-        if drain is not None and drain is not threading.current_thread():
+        """The one record of an exited server, written only while ``proc`` is still the manager's (after a stop or a
+        newer start nothing is): its code, the log its own drain read, for a start the words of ``exit_words``. Only a
+        start waits for that drain (0.5 s at most); a later end, read on the event loop, keeps the log already read.
+        An Auto start whose GPU start ended starts once more on the processor, its reason in ``gpu.note``."""
+        with self._lock:
+            if proc is None or self._proc is not proc:
+                return
+            drain, starting = self._stderr_thread, self._status == "loading"
+        if starting and drain is not None:
             drain.join(timeout=0.5)  # the drain keeps the log only once it reads the end of the pipe
         with self._lock:
             if self._proc is not proc:
                 return
-            log_text = self._stderr_buf.decode("utf-8", errors="replace")
-            self._error = exit_words(getattr(proc, "returncode", "?"), log_text, self._served_gpu_layers,
-                                     starting=self._status == "loading")
+            code, log_text = getattr(proc, "returncode", "?"), self._stderr_buf.decode("utf-8", "replace")
+            self._error = exit_words(code, log_text, self._served_gpu_layers, starting=starting)
             self._status, self._proc = "error", None
+            if not starting or not self._served_gpu_layers or self._panic_requested or self._launch_settings.get(
+                    "LOCAL_MODEL_N_GPU_LAYERS") != -1:
+                return  # an owner's number, a processor start, a Panic: the error stands
+            self._status, self._error, self._served_gpu_layers = "loading", None, 0
+            self._gpu_note = processor_note(code, log_text)
+            log.warning("Local model GPU start ended; starting on the processor: %s", self._gpu_note)
+            try:
+                proc = self._spawn(on_processor(self._launch_cmd))
+            except RuntimeError:
+                return
+        self._watch(proc)
 
     @property
     def port(self) -> int:
@@ -548,63 +563,50 @@ class LocalModelManager:
                 cmd.extend(["--chat_format", chat_format])
             cmd.extend(["--n_ctx", str(effective_ctx)])
 
-            log.info("Starting local model server: %s", " ".join(cmd))
+            proc = self._spawn(cmd)
+        self._watch(proc)
 
-            try:
-                _popen_kwargs = {
-                    "stdout": subprocess.DEVNULL,
-                    "stderr": subprocess.PIPE,
-                    "stdin": subprocess.DEVNULL,
-                    "env": with_last_position_logits({**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, (
-                        str(pathlib.Path(__file__).resolve().parent.parent), os.environ.get("PYTHONPATH", ""))))}),
-                    **subprocess_new_group_kwargs(),
-                }
-                self._proc = subprocess.Popen(cmd, **_with_hidden_subprocess(_popen_kwargs))
-                if self._panic_requested:
-                    self.panic_stop(request_only=True)
-                try:
-                    from ouroboros.config import DATA_DIR
-                    from ouroboros.process_custody import record_process
+    def _spawn(self, cmd: list) -> subprocess.Popen:
+        """Start the server ``cmd`` names and its stderr drain, published together; the caller holds the lock."""
+        log.info("Starting local model server: %s", " ".join(cmd))
+        try:
+            self._proc = proc = subprocess.Popen(cmd, **_with_hidden_subprocess(server_popen_kwargs()))
+        except FileNotFoundError:
+            self._status = "error"
+            self._error = "Python executable not found. Cannot start local model server."
+            raise RuntimeError(self._error)
+        if self._panic_requested:
+            self.panic_stop(request_only=True)
+        try:  # the session's custody row; one that cannot be written never stops the start
+            from ouroboros.config import DATA_DIR
+            from ouroboros.process_custody import record_process
+            record_process(pathlib.Path(DATA_DIR), pid=proc.pid, cmd=cmd, purpose="local_model_server", scope="session")
+        except Exception:
+            log.debug("local model custody record failed", exc_info=True)
+        self._launch_cmd, self._stderr_buf = cmd, b""
+        self._stderr_thread = threading.Thread(target=self._drain_stderr, args=(proc,), daemon=True,
+                                               name="local-model-stderr")
+        self._stderr_thread.start()
+        return proc
 
-                    record_process(
-                        pathlib.Path(DATA_DIR),
-                        pid=self._proc.pid,
-                        cmd=cmd,
-                        purpose="local_model_server",
-                        scope="session",
-                    )
-                except Exception:
-                    log.debug("local model custody record failed", exc_info=True)
-            except FileNotFoundError:
-                self._status = "error"
-                self._error = "Python executable not found. Cannot start local model server."
-                raise RuntimeError(self._error)
+    def _watch(self, proc: subprocess.Popen) -> None:
+        threading.Thread(target=self._wait_for_healthy, kwargs={"proc": proc}, daemon=True,
+                         name="local-model-health").start()
 
-            self._stderr_buf = b""
-            self._stderr_thread = threading.Thread(
-                target=self._drain_stderr, daemon=True, name="local-model-stderr"
-            )
-            self._stderr_thread.start()
+    def _drain_stderr(self, proc: subprocess.Popen) -> None:
+        """Drain this process's stderr to avoid pipe deadlock; its tail is kept while it is still the manager's."""
+        tail = _read_tail(proc.stderr, 4096) if proc.stderr is not None else b""
+        with self._lock:
+            self._stderr_buf = tail if self._proc is proc else self._stderr_buf
 
-        threading.Thread(
-            target=self._wait_for_healthy, daemon=True, name="local-model-health"
-        ).start()
-
-    def _drain_stderr(self) -> None:
-        """Drain stderr to avoid pipe deadlock and retain a diagnostic tail."""
-        proc = self._proc
-        if proc is None or proc.stderr is None:
-            return
-        self._stderr_buf = _read_tail(proc.stderr, 4096)
-
-    def _wait_for_healthy(self, timeout: float = 300.0) -> None:
-        """Poll the local server until healthy or timed out."""
-        proc = self._proc
+    def _wait_for_healthy(self, timeout: float = 300.0, proc: Optional[subprocess.Popen] = None) -> None:
+        """Poll this launch's server (``proc``; the current one when omitted) until healthy or timed out."""
+        proc = self._proc if proc is None else proc
         start = time.time()
         while time.time() - start < timeout:
-            if self._proc is not proc:
-                return
-            if proc is None or proc.poll() is not None:
+            if proc is None or self._proc is not proc:
+                return  # stopped, replaced, or its end already recorded
+            if proc.poll() is not None:
                 self._record_process_exit(proc)  # a status read may have recorded it first: one record either way
                 return
             try:
@@ -637,11 +639,11 @@ class LocalModelManager:
                 pass
             time.sleep(2.0)
 
-        if self._proc is not proc:
-            return
-        self._status = "error"
-        self._error = f"Server failed to become healthy within {timeout}s"
-        log.error(self._error)
+        with self._lock:  # a stop's offline and a newer start keep their own state
+            if proc is None or self._proc is not proc:
+                return
+            self._status, self._error = "error", f"Server failed to become healthy within {timeout}s"
+        log.error("Server failed to become healthy within %ss", timeout)
 
     def panic_stop(self, *, request_only: bool = False) -> list:
         """Signal our captured children before manager locks or cleanup waits; release, never signal, an exited one."""

@@ -1,8 +1,11 @@
-"""What one launch of the built-in llama-cpp server is made of and what its end means, as pure decisions: the values a
-launch takes from settings, the GPU layers it serves, and the error a server that exited leaves."""
+"""What one launch of the built-in llama-cpp server is made of and what its end means: the values a launch takes from
+settings, the GPU layers it serves, how its process starts, and the error or processor start a server that exited
+leaves."""
 
 from __future__ import annotations
 
+import os
+import pathlib
 import re
 import subprocess
 from typing import Any, Callable, Tuple
@@ -68,17 +71,43 @@ def served_gpu_layers(configured: int, run_probe: Callable[[], Any]) -> Tuple[in
     return 0, "this runtime reports no GPU"
 
 
-def exit_words(returncode: Any, log: str, served: int, *, starting: bool) -> str:
+def exit_words(returncode: Any, log_text: str, served: int, *, starting: bool) -> str:
     """The error a server that exited leaves: its exit code and the end of its log. A start that offloaded layers and
     whose log reports a memory or GPU failure also says how to start with fewer layers or on the processor; any other
-    end keeps only its own words. Nothing relaunches it by itself."""
+    end keeps only its own words. Only an Auto start relaunches, once, on the processor (``processor_note``)."""
     words = (f"Server process exited during startup (code {returncode})" if starting
              else f"Server exited with code {returncode}")
-    if tail := log[-_SHOWN_LOG_CHARS:]:
+    if tail := log_text.strip()[-_SHOWN_LOG_CHARS:]:
         words += f": {tail}"
-    if starting and served and _DEVICE_FAILURE.search(log):
+    if starting and served and _DEVICE_FAILURE.search(log_text):
         layers = "every layer" if served < 0 else f"{served} layer{'' if served == 1 else 's'}"
         words += (f" The server was loading {layers} onto the GPU, and its log reports a memory or GPU failure. "
                   "Put fewer layers there, or 0 to run on the processor: Settings → Models → Local model → "
                   "More → Layers on the GPU, or GPU Layers during setup. Then start it again.")
     return words
+
+
+def processor_note(returncode: Any, log_text: str) -> str:
+    """Why an Auto start runs on the processor after its GPU start ended: the exit code and the log line that says
+    what failed (the memory or GPU failure it names, else its last line). Settings shows it after "on the processor"."""
+    lines = [line.strip() for line in log_text.splitlines() if line.strip()]
+    failure = next((line for line in reversed(lines) if _DEVICE_FAILURE.search(line)), lines[-1] if lines else "")
+    return f"the GPU start ended (code {returncode})" + (f": {failure[:200]}" if failure else "")
+
+
+def on_processor(cmd: list) -> list:
+    """The same launch with every layer on the processor."""
+    index = cmd.index("--n_gpu_layers") + 1
+    return [*cmd[:index], "0", *cmd[index + 1:]]
+
+
+def server_popen_kwargs() -> dict:
+    """How the managed server process starts: a process group of its own, stderr kept for its exit record, and in its
+    environment this tree's import path and the last-position logits default (``with_last_position_logits``)."""
+    from ouroboros.local_model_server import with_last_position_logits
+    from ouroboros.platform_layer import subprocess_new_group_kwargs
+
+    paths = (str(pathlib.Path(__file__).resolve().parent.parent), os.environ.get("PYTHONPATH", ""))
+    return {"stdout": subprocess.DEVNULL, "stderr": subprocess.PIPE, "stdin": subprocess.DEVNULL,
+            "env": with_last_position_logits({**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, paths))}),
+            **subprocess_new_group_kwargs()}

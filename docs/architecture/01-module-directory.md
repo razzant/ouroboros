@@ -216,7 +216,7 @@ ouroboros/ — agent core and shared runtime (§6)
   reasoning_artifacts.py — fail-closed sealed-vs-portable reasoning (`SIGNED_PORTABLE` decays until re-probed)
   merge_receipts.py — task-owned PR merge intent, readback, receipt (§6)
   upgrade_notices.py, notice_receipts.py — once-only owner notices with chat receipts (§7)
-  local_model.py, local_model_autostart.py, local_model_launch.py — llama-cpp loopback lifecycle/autostart, launch values and exit words (§3)
+  local_model.py, local_model_autostart.py, local_model_launch.py — llama-cpp loopback lifecycle/autostart (§3)
   mcp_client.py, mcp_discovery.py — MCP identity/masks/launch admission; manager-owned joinable listing/settle (§6 MCP)
   mcp_schema.py, mcp_catalog.py — literal-safe metadata; catalogs
   mcp_oauth.py, oauth_engine.py — MCP sign-in; shared OAuth engine

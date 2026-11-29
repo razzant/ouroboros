@@ -25,9 +25,9 @@ def auto_start_local_model(settings: dict) -> None:
                 "path/URL, or set USE_LOCAL_MAIN / USE_LOCAL_FALLBACK to false."
             )
             return
-        port = int(settings.get("LOCAL_MODEL_PORT", 8766))
-        n_gpu_layers = int(local_model_settings(settings)["LOCAL_MODEL_N_GPU_LAYERS"])
-        n_ctx = int(local_model_settings(settings)["LOCAL_MODEL_CONTEXT_LENGTH"])
+        launch = local_model_settings(settings)  # a blank or malformed number reads its default, as Start does
+        port, n_gpu_layers = launch["LOCAL_MODEL_PORT"], launch["LOCAL_MODEL_N_GPU_LAYERS"]
+        n_ctx = launch["LOCAL_MODEL_CONTEXT_LENGTH"]
         chat_format = str(settings.get("LOCAL_MODEL_CHAT_FORMAT", "")).strip()
 
         if not mgr.check_runtime():

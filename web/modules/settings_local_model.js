@@ -25,7 +25,8 @@ export function applyLocalModelPolicy(root, fixed) {
     if (note) note.hidden = !fixed;
 }
 
-/** Where a ready model computes, from the status's `gpu` (`layers` it was started with, `note` on why -1 stayed off). */
+/** Where a model computes, from the status's `gpu` (`layers` it was started with, `note` on why -1 runs on the
+ *  processor). */
 function gpuWords(gpu) {
     const layers = Number(gpu?.layers);
     if (!gpu || !Number.isInteger(layers)) return '';
@@ -47,7 +48,7 @@ export function localModelStatusWords(d = {}) {
     const installing = d.runtime_status === 'installing';
     let text = status.charAt(0).toUpperCase() + status.slice(1);
     if (status === 'ready' && d.context_length) text += ` · context ${d.context_length}`;
-    if (status === 'ready') text += gpuWords(d.gpu);
+    if (status === 'ready' || (status === 'loading' && d.gpu?.note)) text += gpuWords(d.gpu);  // why the processor
     if (status === 'downloading' && d.download_progress != null) text += ` · ${Math.round(d.download_progress * 100)}%`;
     if (installing) text = 'Installing the local runtime…';
     if (d.runtime_status === 'install_ok') text += ' · runtime installed';
@@ -96,7 +97,7 @@ function mountLocalModel(container, { path, ctx }) {
     const typed = (key) => String(container.querySelector(`[data-setting-row="${key}"] [data-setting-control]`)?.value ?? '').trim();
     const launchBody = () => ({
         source: typed('LOCAL_MODEL_SOURCE'), filename: typed('LOCAL_MODEL_FILENAME'), port: parseInt(typed('LOCAL_MODEL_PORT'), 10) || 8766,
-        n_gpu_layers: launchGpuLayers(typed('LOCAL_MODEL_N_GPU_LAYERS')), n_ctx: parseInt(typed('LOCAL_MODEL_CONTEXT_LENGTH'), 10) || 65536,
+        n_gpu_layers: launchGpuLayers(typed('LOCAL_MODEL_N_GPU_LAYERS')), n_ctx: parseInt(typed('LOCAL_MODEL_CONTEXT_LENGTH'), 10) || 80000,
         chat_format: typed('LOCAL_MODEL_CHAT_FORMAT'),
     });
 

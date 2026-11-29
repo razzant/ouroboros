@@ -1327,6 +1327,9 @@ test('the local model says where it computes, and a cleared GPU layers field sta
     assert.equal(words({ layers: 0, note: 'this runtime reports no GPU' }),
         'Ready · context 65536 · on the processor: this runtime reports no GPU');
     assert.equal(words(undefined), 'Ready · context 65536', 'an older core reports no gpu: nothing is claimed');
+    const reason = 'the GPU start ended (code 1): ggml_metal_buffer_init: error: failed to allocate buffer';
+    assert.equal(words({ layers: 0, note: reason }, 'loading'), `Loading · on the processor: ${reason}`,
+        'an Auto start that left the GPU says why while it loads on the processor');
     assert.equal(words({ layers: -1, note: '' }, 'loading'), 'Loading');
     assert.deepEqual(['', ' ', 'many', '-1', '0', '12'].map(launchGpuLayers), [-1, -1, -1, -1, 0, 12]);
     assert.match(rowById('LOCAL_MODEL_N_GPU_LAYERS').meta, /-1 puts every layer there when the runtime finds a GPU; 0 keeps the model on the processor/);
