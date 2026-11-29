@@ -67,13 +67,13 @@ REFERENCE_DEPS = {"tokenizers": "0.23.3", "jinja2": "3.1.6", "markupsafe": "3.0.
 WINDOW = 80_000
 REPLY_FLOOR = 8_192  # context_budget.NANO_MIN_HEADROOM_TOKENS; asserted at run time
 MEMORY_CHOICE = 20_000  # owner 16.11: "Память до 20 тысяч, работе не меньше 15"
-# SYSTEM, BIBLE and the two book maps of the Nano frame at the memory limit, measured by sequential prefix ablation.
+# SYSTEM, BIBLE and the Body Map (#4430: in place of the two book maps) of the Nano frame, by prefix ablation.
 # Fixed references, not recalibrated per change: growth beyond 5 % costs Nano its guarantee. Qwen's is #4432's
 # (limit 18 871, council 28.11); Gemma's is the same text in Gemma tokens, scaled by what both counted for the
 # same governance bytes at this lane's first base b0641b5b (18 524 / 18 146).
 GOVERNANCE_BASELINE = {"qwen35": 17_972, "gemma4": 18_346}
 GOVERNANCE_LIMIT = {model: (base * 105 + 99) // 100 for model, base in GOVERNANCE_BASELINE.items()}
-GOVERNANCE_PARTS = ("system", "bible", "architecture_map", "development_map")
+GOVERNANCE_PARTS = ("system", "bible", "body_map")
 MEMORY_PARTS = ("identity", "scratchpad", "shared_understanding", "marks", "owner_rules", "knowledge_index")
 # How close under the promised M the mature profiles land, and how far over this frame's M(W) the negative control starts.
 MATURE_BAND = 600
@@ -597,7 +597,7 @@ def system_text(rows):
 
 
 def governance_parts(observed):
-    """SYSTEM, BIBLE and the book maps as the Nano frame renders them, in their prefix order."""
+    """SYSTEM, BIBLE and the Body Map as the Nano frame renders them, in their prefix order."""
     parts = {}
     for section in observed["governance"][0]:
         label = getattr(section, "report_family", "") or section.section_id
@@ -744,10 +744,10 @@ def index_outline(observed):
 
 
 def frame_problems(row, model, *, ratchet=True):
-    """(а) SYSTEM, BIBLE and the book maps within their allowance; the rest of the frame is the reference's (r5)."""
+    """(а) SYSTEM, BIBLE and the Body Map within their allowance; the rest of the frame is the reference's (r5)."""
     limit = GOVERNANCE_LIMIT[model]
     return [] if not ratchet or row["governance"] <= limit else [
-        f"SYSTEM, BIBLE and book maps exceed their allowance: {row['governance']} > {limit} tokens; Nano loses its "
+        f"SYSTEM, BIBLE and the Body Map exceed their allowance: {row['governance']} > {limit} tokens; Nano loses its "
         f"guarantee of {MEMORY_CHOICE} memory tokens at {WINDOW}"]
 
 
@@ -867,7 +867,7 @@ PROBE_FACTS = ("refused", "refusal", "F", "memory", "memory_outline", "index_for
 def fill_to_limit(counters, text, instruction, model, *, over=0, probe=None, probe_lines=60, sizes=mature_sizes,
                   part="identity"):
     """A profile at the limit: lines of ``part`` (identity, or the mark of ``marked_sizes``) whose outline-form
-    memory sits in MATURE_BAND under M_test = min(PROMISED_M, M(W) of the probe's frame: book maps yield under
+    memory sits in MATURE_BAND under M_test = min(PROMISED_M, M(W) of the probe's frame: the Body Map yields under
     pressure), or ``over`` above that M(W) for the negative control. One fitting probe prices the frame and the other
     producers, then ``part`` alone grows by its own exact count; a probe that does not fit is the result."""
     from ouroboros.memory_view_legacy import indented
