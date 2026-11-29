@@ -181,9 +181,29 @@ def test_in_telegrams_fullscreen_a_rooms_bar_stands_on_telegrams_row():
     assert found["status"] == "clean" and found["observations"][0]["line"] == 46.0, found
     moved = _view(_band([_control("Waiting", 71), _control("Panic", 71)], "room bar"), page="chat", telegram=row)
     assert _off(checks.judge_band([moved])) == [("chat", "Waiting", 40.0), ("chat", "Panic", 40.0)]
-    # A page's header there is not Telegram's row: its controls are compared with its leading control.
+    # A page's header without a section's row of its own is compared with its leading control.
     page = checks.judge_band([_view(_band([_control("Open navigation", 24, 44), _control("New circle", 24, 44)]), telegram=row)])
     assert page["observations"][0]["source"] == "the leading control: no window line"
+
+
+def _section(controls, below=0):
+    view = _view(_band(controls), page="circles")
+    view["bands"][0].update(telegram_row={"top": 24.0}, below=below)  # the row's top: the status bar's inset
+    return view
+
+
+def test_a_sections_header_in_telegrams_fullscreen_stands_what_it_keeps_on_telegrams_row():
+    # 390 px: the row holds the drawer picture alone; the action stands under it by design, said and not compared.
+    narrow = checks.judge_band([_section([_control("Open navigation", 24, 44)], below=1)])
+    assert narrow["status"] == "clean" and narrow["observations"][0]["line"] == 46.0, narrow
+    assert "1 control(s) the layout keeps under Telegram's row" in narrow["reason"], narrow
+    assert _off(checks.judge_band([_section([_control("Open navigation", 32, 44)], below=1)])) == [
+        ("circles", "Open navigation", 8.0)]
+    # 500 px: the action ends the row beside the picture; either one off the row warns.
+    wide = [_control("Open navigation", 24, 44), _control("New circle", 24, 44, left=300)]
+    assert checks.judge_band([_section(wide)])["status"] == "clean"
+    moved = [_control("Open navigation", 24, 44), _control("New circle", 32, 44, left=300)]
+    assert _off(checks.judge_band([_section(moved)])) == [("circles", "New circle", 8.0)]
 
 
 def test_a_centre_more_than_one_device_pixel_off_warns_and_names_the_control():

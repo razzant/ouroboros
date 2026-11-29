@@ -10,13 +10,15 @@ Playwright, no browser, no page given) the browser check says ``not_run`` and wh
    measured, never dropped. In the macOS window the line is the one the window reports (the shell's
    ``--window-chrome-mid``), lower only where the row has no room for its controls (a large Interface size, a narrow
    window: the row starts at the window's top and holds its tallest control); a shell that reports no centre, a
-   browser and a phone compare each band's controls with its leading control, and in Telegram's fullscreen a room's bar
-   stands on Telegram's row. A centre more than one device pixel off is reported with the control, its box and the
-   delta; the reported centre stays beside each band's line. A band with one control and no line to stand on compares
-   nothing; a page that does not open makes the walk incomplete (``not_run`` unless something already stands off);
-   a page no sidebar row opens (Extensions, behind a Settings door) is named as not walked, and an open Project panel
-   or a page's inner levels are not opened. The window-chrome browser tests keep their own guarantee for Main and Find
-   a project; this walks every page the sidebar offers, at each viewport given.
+   browser and a phone compare each band's controls with its leading control. In Telegram's fullscreen a room's bar
+   stands on Telegram's row, and so do the drawer picture and the one action a section's header keeps there; what that
+   layout puts under the row (a narrow row's action, rails, other actions) is counted and said, not compared with the
+   row. A centre more than one device pixel off is reported with the control, its box and the delta; the reported
+   centre stays beside each band's line. A band with one control and no line to stand on compares nothing; a page that
+   does not open makes the walk incomplete (``not_run`` unless something already stands off); a page no sidebar row
+   opens (Extensions, behind a Settings door) is named as not walked, and an open Project panel or a page's inner
+   levels are not opened. The window-chrome browser tests keep their own guarantee for Main and Find a project; this
+   walks every page the sidebar offers, at each viewport given.
 2. ``scale``: box shadows, corner radii, font weights, spacing, and the blur and shadows of filters in the first-party
    sheets come from the scale: a token (or a calc of tokens), zero, a percentage or a length relative to the window, a
    keyword, and the weights 400, 500 and 600. A value written through ``var()`` is taken as the scale: the custom
@@ -150,14 +152,17 @@ def check_scale(web: pathlib.Path = WEB, debt_path: pathlib.Path = DEBT_PATH) ->
 # project and +) with every visible control it holds. Controls belong to a band by structure, never by where they
 # stand, so one that left the line is still measured. An input inside its label is the label's box, the capsule the
 # person sees. The sidebar's row says when the product keeps it off the window's row: the head scrolls with its list
-# (a short window), or Find a project starts under the lights (they keep their row, the field wraps under it).
+# (a short window), or Find a project starts under the lights (they keep their row, the field wraps under it). A
+# section's header in Telegram's fullscreen shares Telegram's row with its drawer picture (the leading slot) and the
+# one action the layout pins there; a narrow row puts that action under it, with the rails and other actions
+# (DESIGN "Telegram"): those are counted, not of the band.
 BAND_JS = r"""() => {
   const root = document.documentElement, integrated = root.dataset.windowChrome === 'integrated';
   const round = (v) => Math.round(v * 100) / 100;
-  const length = (value) => {
+  const length = (value, host = root) => {
     const probe = document.createElement('div');
     probe.style.cssText = `position:absolute;visibility:hidden;pointer-events:none;height:${value}`;
-    root.append(probe);
+    host.append(probe);
     const height = probe.getBoundingClientRect().height;
     probe.remove();
     return round(height);
@@ -172,25 +177,32 @@ BAND_JS = r"""() => {
   const name = (n) => (n.getAttribute('aria-label') || n.getAttribute('title') || n.textContent || n.getAttribute('placeholder')
     || n.tagName.toLowerCase()).trim().replace(/\s+/g, ' ').slice(0, 60);
   const mid = parseFloat(getComputedStyle(root).getPropertyValue('--window-chrome-mid'));
-  const bands = [...document.querySelectorAll('.page.active .page-header')].filter(shown)
-    .map((node) => [node, node.matches('.chat-page-header, .project-panel-bar') ? 'room bar' : 'page header', '']);
+  const fullscreen = root.dataset.telegramFullscreen === 'active';
+  const bands = [...document.querySelectorAll('.page.active .page-header')].filter(shown).map((node) => {
+    const room = node.matches('.chat-page-header, .project-panel-bar');
+    const section = fullscreen && !room && node.matches('#content > .page > .app-page-header');
+    return [node, room ? 'room bar' : 'page header', '', section ? { top: length('var(--telegram-row-top, 0px)', node) } : null];
+  });
   const sidebar = document.getElementById('primary-sidebar'), head = sidebar?.querySelector('.sidebar-head > .nav-projects-header');
   if (integrated && head && shown(head)) {
     const find = head.querySelector('.nav-projects-find');
     bands.push([head, 'sidebar head', sidebar.hasAttribute('data-bars-crowd') ? 'crowd'
       : find && root.dataset.layout !== 'stack' && root.getAttribute('dir') !== 'rtl'
-        && find.getBoundingClientRect().left < length('var(--window-chrome-start, 0px)') ? 'wrapped' : '']);
+        && find.getBoundingClientRect().left < length('var(--window-chrome-start, 0px)') ? 'wrapped' : '', null]);
   }
-  const telegram = root.dataset.telegramFullscreen === 'active' && root.dataset.layout === 'stack';
+  const telegram = fullscreen && root.dataset.layout === 'stack';
   return { devicePx: round(1 / (window.devicePixelRatio || 1)),
     window: integrated ? { mid: Number.isFinite(mid) ? mid : null, row: length('var(--window-chrome-row, 0px)') } : null,
     telegram: telegram ? { top: length('var(--tg-row-top, 0px)'), height: length('var(--tg-row-h, 0px)') } : null,
-    bands: bands.map(([node, band, own]) => ({ band, own, controls: [...node.querySelectorAll(CONTROLS)].filter(shown)
-      .filter((n) => !n.parentElement.closest(CONTROLS)).map((n) => {
+    bands: bands.map(([node, band, own, row]) => {
+      const all = [...node.querySelectorAll(CONTROLS)].filter(shown).filter((n) => !n.parentElement.closest(CONTROLS));
+      const kept = row ? all.filter((n) => node.contains(n.closest('.app-page-leading')) || getComputedStyle(n).position === 'absolute') : all;
+      return { band, own, ...(row ? { telegram_row: row, below: all.length - kept.length } : {}), controls: kept.map((n) => {
         const label = n.matches('input, select') ? n.closest('label') : null;
         const b = (label && node.contains(label) ? label : n).getBoundingClientRect();
         return { control: name(n), box: [b.left, b.top, b.width, b.height].map(round) };
-      }) })) };
+      }) };
+    }) };
 }"""
 
 # Settled: the fonts loaded and every finite animation done (live work's dots loop forever), then two frames for the
@@ -233,8 +245,9 @@ def band_line(view: dict, band: dict) -> tuple[float | None, str]:
     without a line to stand on holds one control, which nothing can be compared with. The macOS window's line is the
     lights' centre, lowered only where the row has no room for its controls: a row starts at the window's top and is
     never shorter than its tallest control nor than the row the window keeps (``--window-chrome-row``). Telegram's
-    fullscreen row holds a room's bar the same way. Elsewhere, and where the window reports no centre (an older shell),
-    the band's controls stand on its leading control's line."""
+    fullscreen row holds a room's bar the same way; a section's header keeps its drawer picture and its pinned action
+    on that row, at the row's top under the status bar. Elsewhere, and where the window reports no centre (an older
+    shell), the band's controls stand on its leading control's line."""
     controls, window, telegram = band["controls"], view.get("window"), view.get("telegram")
     tallest = max(control["box"][3] for control in controls)
     if window and window.get("mid") is not None and not band.get("own"):
@@ -243,6 +256,8 @@ def band_line(view: dict, band: dict) -> tuple[float | None, str]:
                       else f"the window's row, as tall as its controls need: the lights' centre {window['mid']} lies higher")
     if telegram and band["band"] == "room bar":
         return telegram["top"] + max(telegram["height"], tallest) / 2, "Telegram's row under the status bar"
+    if band.get("telegram_row"):
+        return band["telegram_row"]["top"] + tallest / 2, "Telegram's row: the controls a section keeps on it"
     if len(controls) < 2:
         return None, ""
     first = controls[0]["box"]
@@ -269,7 +284,8 @@ def judge_band(measured: list[dict] | None, unavailable: str = "") -> dict:
                 alone.append({**where, "controls": len(band["controls"]), "compared": "nothing to compare"})
                 continue
             row = {**where, "source": source, "line": round(line, 2)}
-            seen.append({**row, "controls": len(band["controls"]), **({"window": view["window"]["mid"]} if view.get("window") else {})})
+            seen.append({**row, "controls": len(band["controls"]), **({"window": view["window"]["mid"]} if view.get("window") else {}),
+                         **({"below": band["below"]} if band.get("below") else {})})
             for control in band["controls"]:
                 delta = round(control["box"][1] + control["box"][3] / 2 - line, 2)
                 if abs(delta) > view["devicePx"]:
@@ -278,7 +294,9 @@ def judge_band(measured: list[dict] | None, unavailable: str = "") -> dict:
     unwalked = [{"page": v["page"], "viewport": v["viewport"], "not_walked": v["not_walked"]} for v in views if v.get("not_walked")]
     walked = (f"{sum(row['controls'] for row in seen)} control(s) in {len(seen)} band(s) on "
               f"{len({(row['page'], row['viewport']) for row in seen})} page view(s)")
+    below = sum(band.get("below", 0) for view in views for band in view.get("bands", []))
     notes = "".join(f"; {note}" for note in (
+        below and f"{below} control(s) the layout keeps under Telegram's row are not of the band",
         alone and f"{len(alone)} band(s) without a line to stand on hold fewer than two controls: nothing to compare",
         missing and f"{len(missing)} page view(s) did not open",
         unwalked and f"not walked: {', '.join(sorted({row['page'] for row in unwalked}))} (no sidebar row opens it)") if note)
