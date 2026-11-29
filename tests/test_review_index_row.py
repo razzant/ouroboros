@@ -1525,6 +1525,10 @@ def test_a_body_a_cut_removed_comes_back_with_its_own_records_news_and_never_wit
         view.review_context_updates(ctx, families={"commit": ""}, messages=messages)]  # the part, no body
     state["history"] = _with_changed_author_decision(changed, record="rec-1")
     assert set(bodies({"commit": ""})) == {"rec-1"}  # a decision with new words: its body with its part
+    state["history"] = changed  # the same standing news beside an old whole row that showed rec-1 (Astra RA3)
+    beside = view.review_context_updates(ctx, families={"commit": ""}, messages=[_old_row(history)])
+    assert ("commit", "record:rec-1") in [view._review_index_identity(r) for r in beside]
+    assert not [r for r in beside if view.REVIEW_HISTORY_MESSAGE_KEY in r]  # its cut letters stay cut
 
 
 

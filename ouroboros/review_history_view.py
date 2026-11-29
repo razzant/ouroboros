@@ -36,7 +36,7 @@ from typing import Any, Callable, Mapping, Sequence
 from ouroboros.review_resident_rows import (BODY_KIND, REVIEW_CONTEXT_INDEX_KEY, _DECISION_KINDS, _FAMILY_KINDS,
                                             _binding, _bytes, _display_view, _foreign_group, _immutable_ref,
                                             _note_bindings, _resident_view, _review_index_identity, _row_facts,
-                                            _sha, _whole_checkout, change_parts, content_identity,
+                                            _sha, _union, _whole_checkout, change_parts, content_identity,
                                             obsolete_review_index_positions, part_standing, shown_by,
                                             standing_checkout_rows)
 from ouroboros.store import StoreError
@@ -1078,6 +1078,8 @@ def review_context_updates(ctx: Any, *, families: Mapping[str, str] | None = Non
         view = _project_for_context(ctx, history, None, selection)
         views.append((view, _change_rows(view["mandatory"], task)))
     older = [facts for i in standing_checkout_rows(messages) if (facts := _row_facts(messages[i])) is not None]
+    exposed = _union([facts for row in messages if (identity := _review_index_identity(row)) and _whole_checkout(
+        identity) and (facts := _row_facts(row)) is not None])  # what any old whole-checkout row has shown
     updates, named = [], {value for key, value in pending.items() if key.startswith("record:")}
     for view, rows in views:
         # A change body travels with its record's news: named here, or a decision new in its part (its words, not a
@@ -1093,11 +1095,13 @@ def review_context_updates(ctx: Any, *, families: Mapping[str, str] | None = Non
                            and shown_by(_row_facts(row) or {}, older, accounts=identity == ("commit", "accounts")))
             if due:
                 updates.append(row)
-                held = set((_row_facts(earlier) or {}).get("decisions", ())) if earlier is not None else set()
+                held = set((_row_facts(earlier) or {}).get("decisions", ())) if earlier is not None else set(
+                    exposed["decisions"])  # an old row's showing is a showing: a cut there stays cut (Astra RA3)
                 fresh |= set() if materialize else {(_decision_ref(r.get("source")) or {}).get("sha256") for r in view[
                     "mandatory"].get("decision_rows") or [] if isinstance(r, Mapping) and r.get("decision_ref") not in
                     held and identity[1] == "record:" + str(r.get("review_record_id"))}
-                news = identity == ("commit", "accounts") or earlier is None  # a record shown the first time
+                news = identity == ("commit", "accounts") or earlier is None and identity[1].removeprefix(
+                    "record:") not in exposed["records"]  # a record shown the first time
                 sent.add(identity[1].removeprefix("record:") if news and not materialize else None)
         waves = view["history"].get("rounds") or []
         for body in view["bodies"]:
