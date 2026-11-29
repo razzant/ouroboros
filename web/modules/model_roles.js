@@ -616,13 +616,13 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             const local = row.local || localSlot(row.slot.slot) || usesLocalSuffix(row.slot.slot, responseModel(row));
             // What the line says could not be read is what its Read again reads again, by the reader it came from. On a core
             // that lists all models together the sources and a key's list are views of its one general read (settings_catalog.js
-            // fetchScope): that read again, which reads every scope after it; a subscription's own list is a read of its own.
+            // fetchScope): that read again, then the views it backs; a subscription's own list is a read of its own.
             const failed = !local && !keyNote(row) && catalogReadRetryable(read), legacy = whole || !(supportsScopes?.(settings) ?? true);
             const general = whole || (legacy && sourcesFailed) || (failed && (!rowCatalog || (legacy && !sourceId(row))));
             const ownSources = sourcesFailed && !legacy;
             row.reads = [failed && rowCatalog && !(legacy && general) && (() => refreshRow(row, { force: true })),
                 readHostCatalog ? (ownSources || general) && (() => readHostCatalog({ sources: ownSources, catalog: general }))
-                    : ownSources ? () => catalogs.read('view=sources', { force: true }) : legacy && general && (() => refreshModelCatalog().then(() => refreshCatalogs()))].filter(Boolean);
+                    : ownSources ? () => catalogs.read('view=sources', { force: true }) : legacy && general && (() => refreshModelCatalog().then(() => refreshCatalogs({ force: 'unanswered' })))].filter(Boolean);
             node.querySelector('[data-model-role-retry]').hidden = !row.reads.length;
             const choosing = !local && Boolean(choiceNote(row)) && keyNote(row) === choiceNote(row);
             status.classList.toggle('ui-status', choosing);

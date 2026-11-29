@@ -126,7 +126,9 @@ export function modelSlotCatalogQuery(source, profile = '') {
 }
 
 /** The catalogs read by one editor. Only an answer for the same source/account can replace its evidence.
- * A superseding refresh or a discarded draft retires its in-flight reads. Nothing here publishes a whole catalog. */
+ * A superseding refresh or a discarded draft retires its in-flight reads. Nothing here publishes a whole catalog.
+ * `read(query, { force: 'unanswered' })` reads again only what has no answer of its own yet: a scope's own read that
+ * answered stays, while a view of the general list (an older core's) is always drawn from it anew. */
 export function createScopedModelCatalog({ fetchCatalog = fetchJson, onUpdate = () => {},
     supportsScopes = () => true, legacyCatalog = () => null } = {}) {
     const snapshots = new Map();
@@ -166,8 +168,11 @@ export function createScopedModelCatalog({ fetchCatalog = fetchJson, onUpdate = 
         read(query, { force = false, joinPending = false } = {}) {
             const key = String(query);
             const pending = requests.get(key);
-            if (pending && (!force || joinPending)) return pending.promise;
-            if (!force && snapshots.has(key)) return Promise.resolve(snapshots.get(key));
+            // For what is unanswered, a scope's own read that is out joins and one that answered stays; a view stays fresh.
+            const own = force === 'unanswered' && (supportsScopes() || new URLSearchParams(key).has('source_id'));
+            if (pending && (!force || joinPending || own)) return pending.promise;
+            const answered = own && catalogReadState(snapshots.get(key) ?? {}) === 'ok';
+            if ((!force || answered) && snapshots.has(key)) return Promise.resolve(snapshots.get(key));
             pending?.controller.abort();
             const controller = new AbortController();
             let timer;

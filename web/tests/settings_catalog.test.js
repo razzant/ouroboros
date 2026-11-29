@@ -53,6 +53,37 @@ test('a client on an older core uses only previously requested evidence for unsu
     catalog.dispose();
 });
 
+test('a read of what is unanswered keeps a scope\'s own answered or pending read and draws a view of the general list anew', async () => {
+    // The general list of a core that lists all models together came back: what it backs is drawn from it again, while an
+    // account's own list that answered stays, one already out is joined, and one that came short is read again.
+    const OWN = 'source_id=codex&credential_profile_id=work', SHORT = 'source_id=codex&credential_profile_id=home';
+    const calls = [], held = [], down = new Set([SHORT]);
+    let general = { items: [{ provider_id: 'openai', id: 'one', value: 'openai::one' }], model_sources: [] };
+    const catalog = createScopedModelCatalog({ supportsScopes: () => false, legacyCatalog: () => general,
+        fetchCatalog: (url) => { calls.push(url); return down.has(url.split('?')[1]) ? Promise.reject(new Error('quota reached'))
+            : held.length ? held.shift() : Promise.resolve({ items: [{ value: 'claudexor::codex=gpt-a' }] }); } });
+    await catalog.read(SHORT);
+    await catalog.read(OWN);
+    await catalog.read('provider_id=openai');
+    calls.length = 0;
+    down.clear();
+    general = { items: [{ provider_id: 'openai', id: 'two', value: 'openai::two' }], model_sources: [] };
+    assert.deepEqual((await catalog.read('provider_id=openai', { force: 'unanswered' })).items.map((item) => item.value), ['openai::two'],
+        'a view of the general list is drawn anew');
+    assert.equal((await catalog.read(OWN, { force: 'unanswered' })).read_state, 'ok');
+    assert.deepEqual(calls, [], 'an own list that answered is not asked again');
+    assert.equal((await catalog.read(SHORT, { force: 'unanswered' })).read_state, 'ok');
+    assert.deepEqual(calls, [`/api/model-catalog?${SHORT}`], 'one that came short is read again');
+    let answer;
+    held.push(new Promise((resolve) => { answer = resolve; }));
+    const out = catalog.read(OWN, { force: true });
+    assert.equal(catalog.read(OWN, { force: 'unanswered' }), out, 'one already out is joined');
+    answer({ items: [] });
+    await out;
+    assert.equal(calls.length, 2, 'a forced read still asks again');
+    catalog.dispose();
+});
+
 test('failed settlement reads stay retryable; successful receipts refresh once', async (t) => {
     const previousDocument = globalThis.document, previousFetch = globalThis.fetch;
     t.after(() => { globalThis.document = previousDocument; globalThis.fetch = previousFetch; });

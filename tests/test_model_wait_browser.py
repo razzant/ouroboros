@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 
@@ -197,6 +198,42 @@ def test_multiple_waits_toggle_and_exact_role_switch_wait_for_application(waitin
     stale = {**ui['rows']['light-wait'], 'state': 'waiting', 'revision': 1}
     ui['emit'](stale)
     assert light.count() == 0
+
+
+def test_read_again_of_the_general_list_leaves_the_waits_answered_account_list_alone(waiting_ui):
+    """On a core that lists all models together the window's general list failed, while the wait's own account list
+    answered: once the core answers, the picker's Read again reads the general list and what it backs, but never asks
+    that answered account list again, so a failure of such a needless request cannot replace a working line."""
+    ui, page = waiting_ui, waiting_ui['page']
+    ui['bootstrap']['contract']['scopedModelCatalogs'] = False
+    ui['backend'].update(catalog_status=503, catalog_response={'error': 'Fixture list unavailable.'})
+    page.evaluate("""async () => {
+        const url = performance.getEntriesByType('resource').map((entry) => entry.name)
+            .find((name) => new URL(name).pathname.endsWith('/settings_catalog.js'));
+        await (await import(url)).refreshModelCatalog();
+    }""")
+    ui['backend'].clear()
+    role = page.locator('[data-wait-id="light-wait"]')
+    role.locator('[data-wait-change]').click()
+    status, retry = role.locator('[data-model-role-status]'), role.locator('[data-model-role-retry]')
+    page.wait_for_function("() => document.querySelector('[data-wait-id=\"light-wait\"] [data-model-role-status]')?.textContent.includes('Uses your subscription')")
+    retry.wait_for(state='visible')
+    accounts = []
+
+    def account_list(route):
+        if parse_qs(urlparse(route.request.url).query).get('source_id'):
+            accounts.append(route.request.url)
+            route.fulfill(status=503, content_type='application/json', body=json.dumps({'error': 'Fixture account unavailable.'}))
+        else:
+            route.fallback()
+
+    page.route('**/api/model-catalog*', account_list)
+    with page.expect_request(lambda request: urlparse(request.url).path == '/api/model-catalog' and not urlparse(request.url).query):
+        retry.click()
+    retry.wait_for(state='hidden')
+    assert accounts == [], 'an answered account list is not asked again'
+    assert 'Uses your subscription' in status.inner_text()
+    assert not ui['controls'], 'reading again decides nothing for the task'
 
 
 def test_edit_focus_persist_choice_and_narrow_layout_survive_sibling_updates(waiting_ui):

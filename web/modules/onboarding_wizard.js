@@ -145,9 +145,11 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         },
         onFull(data) {
             adoptModelCatalog(data);
-            if (state.currentStep === 'models') refreshShownCatalogs();
+            let reread;  // the shown roles reading what this answer backs; a role's Read again settles once they have
+            if (state.currentStep === 'models') reread = refreshShownCatalogs();
             else rereadRoleCatalogs = true;
             refreshSummary();
+            return reread;
         },
         onReset() {
             modelRoles.resetCatalogs(); agentsStep?.resetCatalogs(); compatibleCatalogs = {};
@@ -246,9 +248,11 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         if (modelCatalog.read_state) agentsStep?.adoptCatalog(modelCatalog);
     }
 
+    // A role's own read that answered stays when the draft's list comes back (only what it backs, and what came short, is
+    // read again); accounts that changed are read anew.
     function refreshShownCatalogs(options = {}) {
-        void modelRoles.refreshCatalogs({ descriptors: false, subscriptionsOnly: Boolean(options.accounts) });
         agentsStep?.refreshCatalogs(options);
+        return modelRoles.refreshCatalogs({ descriptors: false, subscriptionsOnly: Boolean(options.accounts), force: options.accounts ? true : 'unanswered' });
     }
 
     function trim(value) {

@@ -912,7 +912,8 @@ def test_models_step_read_again_on_a_core_that_lists_all_models_together_asks_th
     """A core that lists all models together answers no scoped read: setup's sources and a key's list are views of the
     draft's one list. After that list failed, the owner types a model on a key's role; once the core answers, the role's
     own Read again (Models step, owner decision of 27.11.2026) asks the draft's list once through setup's discovery,
-    never the Settings reader, and the typed model stays."""
+    never the Settings reader; the typed model stays, and a keyboard press leaves the caret on the role's source picker
+    once the role has read the new list, never on the page."""
     ui, page = subscription_ui, subscription_ui['page']
     ui['bootstrap']['contract']['scopedModelCatalogs'] = False
     page.goto(ui['url'] + '/onboarding')
@@ -929,12 +930,66 @@ def test_models_step_read_again_on_a_core_that_lists_all_models_together_asks_th
     retry.wait_for(state='visible')
     ui['backend'].pop('catalog_status'), ui['backend'].pop('catalog_response')
     before = len(ui['reads'])
-    retry.click()
+    retry.focus()
+    retry.press('Enter')
     retry.wait_for(state='hidden')
+    page.wait_for_function("() => document.activeElement?.matches('[data-model-role=\"main\"] [data-source-picker]')")
     asked = [urlparse(url) for url in ui['reads'][before:]]
     assert [url.path for url in asked].count('/api/onboarding/model-catalog') == 1, ui['reads'][before:]
     assert not [url for url in asked if url.path == '/api/model-catalog' and not url.query], 'never the Settings reader'
     assert main.locator('[data-model-role-model]').input_value() == 'owner-typed-model'
+
+
+@pytest.mark.parametrize('answered', [True, False], ids=['answered-account', 'failed-account'])
+def test_models_step_read_again_reads_a_siblings_account_list_only_when_it_came_short(subscription_ui, answered):
+    """The draft's list comes back through Main's Read again on a core that lists all models together: Light's own account
+    list that answered is not asked again (a failure of that needless request would replace a working line), while one
+    that failed is read again once."""
+    ui, page = subscription_ui, subscription_ui['page']
+    ui['bootstrap']['contract']['scopedModelCatalogs'] = False
+    page.goto(ui['url'] + '/onboarding')
+    page.locator('[data-collapse="api-access"] > summary').click()
+    page.locator('#openai-key').fill('fixture-api-credential')
+    state = {'list_down': True, 'account_down': not answered}
+    accounts = []
+
+    def draft_list(route):
+        if state['list_down']:
+            route.fulfill(status=503, content_type='application/json', body=json.dumps({'error': 'Fixture list unavailable.'}))
+        else:
+            route.fallback()
+
+    def account_list(route):
+        if not parse_qs(urlparse(route.request.url).query).get('source_id'):
+            route.fallback()
+            return
+        accounts.append(route.request.url)
+        if state['account_down']:
+            route.fulfill(status=503, content_type='application/json', body=json.dumps({'error': 'Fixture account unavailable.'}))
+        else:
+            route.fallback()
+
+    page.route('**/api/onboarding/model-catalog', draft_list)
+    page.route('**/api/model-catalog*', account_list)
+    page.locator('#next-btn').click()
+    main, light = page.locator('[data-model-role="main"]'), page.locator('[data-model-role="light"]')
+    main.locator('[data-model-role-source]').select_option(label='OpenAI', force=True)
+    light.locator('[data-model-role-source]').select_option('subscription:codex', force=True)
+    light.locator('[data-model-role-model]').fill('gpt-test')
+    light.locator('[data-model-role-model]').press('Escape')
+    status = light.locator('[data-model-role-status]')
+    expect_line = 'Uses your subscription' if answered else 'Fixture account unavailable'
+    page.wait_for_function("words => document.querySelector('[data-model-role=\"light\"] [data-model-role-status]').textContent.includes(words)",
+                           arg=expect_line)
+    state.update(list_down=False, account_down=answered)  # an answered account would now fail, should it be asked
+    before = len(accounts)
+    retry = main.locator('[data-model-role-retry]')
+    with page.expect_request(lambda request: urlparse(request.url).path == '/api/onboarding/model-catalog'):
+        retry.click()
+    retry.wait_for(state='hidden')
+    page.wait_for_load_state('networkidle')
+    assert len(accounts) - before == (0 if answered else 1), accounts[before:]
+    assert 'Uses your subscription' in status.inner_text()
 
 
 @pytest.mark.parametrize('fresh_install', [False, True])

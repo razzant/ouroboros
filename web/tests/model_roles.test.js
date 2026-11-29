@@ -854,6 +854,27 @@ test('sources that failed are named where Read again stands: the source list poi
         'Model sources not read yet: press Read again in Models');
 });
 
+test('on a core that lists all models together, the general list read again leaves an account\'s answered list alone', async (t) => {
+    const { modelCatalog } = await import('../modules/model_catalog_store.js');
+    t.after(() => modelCatalog.adopt({ items: [], model_sources: [] }));
+    const settings = { ...OPENAI_ROLE, OUROBOROS_MODEL_LIGHT: 'claudexor::codex=gpt-6-astra', OUROBOROS_MODEL_ACCOUNTS: { light: 'work' } };
+    for (const answered of [true, false]) {
+        // The general list failed (Main's key reads a view of it); Light's own account list answered, or failed too.
+        modelCatalog.adopt({ read_state: 'transport', errors: [{ error: 'catalog timed out' }] });
+        const account = { down: !answered };
+        const page = await readsPage(t, settings, { only: false, slots: ['main', 'light'], supportsScopes: () => false,
+            legacyCatalog: () => modelCatalog.catalog(), answer: (url) => (url === WORK_READ && account.down ? new Error('quota reached') : CODEX_TIERS) });
+        page.env.document.addEventListener('settings-model-catalog:updated', (event) => modelCatalog.adopt(event.detail));
+        page.env.routes.set('/api/model-catalog', async () => ({ ok: true, status: 200, json: async () => ONE_LIST }));
+        const light = () => page.host.querySelectorAll('[data-model-role-status]')[1].textContent;
+        assert.equal(/Uses your subscription/.test(light()), answered);
+        account.down = false;
+        await page.press();  // Main's Read again: the general list, then what it backs
+        assert.deepEqual(page.reads, answered ? [] : [WORK_READ], answered ? 'an answered account list is not asked again' : 'a failed one is');
+        assert.match(light(), /Uses your subscription/);
+    }
+});
+
 test('in the whole list of roles a lone fallback keeps Remove alone; with two the order arrows return with their ends held', async (t) => {
     const { Stub, world } = await import('./helpers/settings_dom.js');
     const { env } = world(t);
