@@ -595,7 +595,9 @@ def test_a_providers_requested_total_holds_the_reply_once():
     openrouter = _ctx("This endpoint's maximum context length is 128000 tokens. However, you requested about 129782 "
                       "tokens (928 of text input, 854 of tool input, 128000 in the output). Please reduce the length "
                       "of either one, or use the \"middle-out\" transform to compress your prompt automatically.")
-    assert _target(openrouter, _fit(1, anchor=None, accepted=None, reply=20_000)) == 1_782 + 16_000
+    # A reply above the reserve is the host's own raise (#4392): its retry asks at most the reserve, so memory pays only
+    # what the input itself exceeds there (nothing here) beside the return-after-fold slack.
+    assert _target(openrouter, _fit(1, anchor=None, accepted=None, reply=20_000)) == 16_000
     assert _refused_size(openrouter) == 1_782
     parts = _ctx("This endpoint's maximum context length is 200000 tokens. However, you requested about 237000 tokens "
                  "(205000 of text input, 32000 in the output).")
@@ -616,6 +618,22 @@ def test_a_providers_requested_total_holds_the_reply_once():
     bare = _ctx("This endpoint's maximum context length is 400000 tokens. However, you requested about 410000 tokens")
     assert _target(bare, _fit(300_000, anchor=None, accepted=None, reply=20_000)) == 10_000 + 50_000
     assert _refused_size(bare) == 390_000
+
+
+def test_a_bare_requested_total_is_split_by_the_reply_its_own_request_sent():
+    """#4522 review (Carbon C1, Astra): the measurement may already plan the learned window's smaller reply, so a bare
+    total less that reply read the raised 131,072 as input; the refused attempt's own sent allowance splits it."""
+    rebound = _fit(1, anchor=None, accepted=None, reply=65_536)
+    raised = SimpleNamespace(max_completion_tokens=131_072, physical_context=SimpleNamespace(route_fp="r"))
+    bare = _ctx("This model's maximum context length is 200000 tokens. However, you requested 241072 tokens. Please "
+                "reduce the length of the messages.")
+    # 110,000 input fits beside the reserve: memory owes the slack alone, and the raised reply leaves no refused input
+    assert lmc._refusal_target(bare, rebound, raised) == (25_000, 25_000)
+    assert REFUSED_INPUTS_KEY not in bare.accumulated_usage
+    at_reserve = _ctx("This model's maximum context length is 200000 tokens. However, you requested 215536 tokens.")
+    sent = SimpleNamespace(max_completion_tokens=65_536, physical_context=SimpleNamespace(route_fp="r"))
+    assert _target(at_reserve, _fit(1, anchor=None, accepted=None, reply=20_000), sent) == 15_536 + 25_000
+    assert _refused_size(at_reserve) == 150_000
 
 
 def test_a_refusal_is_measured_on_the_bytes_it_refused_and_a_rebound_view_is_not_asked_twice():
