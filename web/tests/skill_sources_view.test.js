@@ -243,6 +243,33 @@ test('Sources counts each row from its own read list and Built in from the whole
     }
 });
 
+test('the first-start question names a count only from each hub row\'s own read list, never 0 from an unread one', async (t) => {
+    const { mount, document } = setup(t);
+    let catalog = async () => { throw new Error('no answer'); };
+    const view = createSkillSources({ pane: mount, host: { sources: async () => SOURCES, sourceSnapshot: () => ({ rows: SOURCES }),
+        catalog: () => catalog(), installedSkills: () => [] } });
+    const abouts = () => document.body.querySelectorAll('.skills-first-about').map((node) => node.textContent);
+    const later = () => document.body.querySelector('.ui-modal-backdrop').fire('click', { target: document.body.querySelector('[data-dialog-cancel]') });
+    try {
+        // The catalogue read failed: the question says what each hub offers without a number.
+        let asked = view.confirmFirstStart();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        assert.deepEqual(abouts(), ['Skills marked Official by the maintainer', 'Skills shared by other people']);
+        await later();
+        await asked;
+        // It answered: each row counts its own list.
+        catalog = async () => CATALOG;
+        asked = view.confirmFirstStart();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        assert.deepEqual(abouts(), [`${items('ouroboros').length} skills marked Official by the maintainer`,
+            `${items('ouroboros-community').length} skills shared by other people`]);
+        await later();
+        await asked;
+    } finally {
+        view.destroy();
+    }
+});
+
 test('the trust cards say what each choice costs: review sends files to review models, trust hands out keys', () => {
     const [review, trusted] = trustChoices();
     assert.equal(review.label, 'Review each skill before it runs');
