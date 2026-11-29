@@ -73,6 +73,12 @@ provider-token window with a 10,000 reserve (setups to about 108,000), under the
 at 118.8-120.6k kept it in two of three calls, and the extended-thinking numbers
 stand on two sessions (2026-11-27). 129,060 is recorded as accepted input; the
 documented 131,072 provider-token input limit is a separate quantity.
+Before a route's first answered call the host does not know this engine's tokens per
+estimated token (measured 1.17 to 1.29 on mature text), so a first start is admitted
+by the ordinary estimate at 1.0 against the declared window. A start whose real size
+passes the engine's input is refused by the engine after the setup and ends as the
+typed `input_refused`; one whose real size passes the eviction trigger may lose turns
+of its first exchange until the fresh fit its first receipt asks for at once.
 Every completed response reports modality usage, cached input and thinking units
 where Gemini supplies them, with raw evidence and status. Sparse modality lists
 prove omitted zeroes when their counts cover the reported total, or for an input
