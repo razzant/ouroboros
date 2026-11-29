@@ -1311,8 +1311,8 @@ def test_an_ordinary_turn_after_an_update_sends_only_what_changed_beside_the_old
     call = {"role": "assistant", "content": "", "tool_calls": [
         {"type": "function", "id": "review", "function": {"name": "review_change", "arguments": "{}"}}]}
     messages = [{"role": "system", "content": "Core"}, {"role": "user", "content": "Assignment"}, old, call]
-    known = [m for m in view.review_context_updates(ctx, families={"commit": ""}, messages=messages)
-             if view.REVIEW_HISTORY_MESSAGE_KEY in m]
+    known = [m for m in view.review_context_updates(ctx, families={"commit": ""}, messages=[])
+             if view.REVIEW_HISTORY_MESSAGE_KEY in m]  # every exact body the work already holds
     messages[3:3] = known  # the exact bodies the work already holds
     every = view._change_rows(view.split_review_history(changed)["mandatory"], TASK)
     rec3 = next(row for row in every if view._review_index_identity(row) == ("commit", "record:rec-3"))
@@ -1362,8 +1362,8 @@ def test_an_ordinary_turn_whose_window_cannot_hold_the_old_row_beside_its_news_h
         {"type": "function", "id": "review", "function": {"name": "review_change", "arguments": "{}"}}]}
     head = [{"role": "system", "content": "Core"}, {"role": "user", "content": "Assignment"}]
     messages = [*head, old, call]
-    known = [m for m in view.review_context_updates(ctx, families={"commit": ""}, messages=messages)
-             if view.REVIEW_HISTORY_MESSAGE_KEY in m]
+    known = [m for m in view.review_context_updates(ctx, families={"commit": ""}, messages=[])
+             if view.REVIEW_HISTORY_MESSAGE_KEY in m]  # every exact body the work already holds
     messages[2:2] = known
     reply = {"role": "tool", "tool_call_id": "review", "content": "Stored."}
     rec3 = next(row for row in _parts(changed) if view._review_index_identity(row) == ("commit", "record:rec-3"))
@@ -1371,7 +1371,8 @@ def test_an_ordinary_turn_whose_window_cannot_hold_the_old_row_beside_its_news_h
     window = max(measure([*messages, reply]), measure([*head, *known, *_parts(changed), call, reply])) + 400
     assert measure([*messages, reply, rec3]) > window  # the old row beside the news does not fit (the host
     # record naming what left is the 400 tokens' margin)
-    fresh = [m for m in known if "rec-3" in m["content"]] if notice == "generic" else []  # this turn's new letters
+    fresh = [m for m in known if "review-ledger-rec-3-seat0-response" in json.dumps(  # the letter of the decision
+        m[view.REVIEW_HISTORY_MESSAGE_KEY]["binding"])] if notice == "generic" else []  # whose words are new this turn
     messages[:] = [m for m in messages if m not in fresh]
     view.queue_review_history_context(ctx, family="commit", repo_root=repo,
                                       record_id="rec-3" if notice == "named" else "")
@@ -1556,3 +1557,29 @@ def test_a_hand_over_reads_by_name_the_records_an_old_row_holds_that_no_attempt_
     added = [view._review_index_identity(m) for m in handed[3:-1]]
     assert sorted(added[:-1]) == sorted(("commit", "record:" + rid) for rid in rids) and added[-1] == ("commit", "accounts")
     assert resident.obsolete_review_index_positions(handed) == (2,)
+
+
+def test_a_provable_checkout_hands_over_beside_one_that_must_stay(tmp_path, monkeypatch):
+    """Astra RA3 (an opaque neighbour), both directions: two whole-checkout rows from before parts stand; one holds a
+    producer field no part shows and must stay byte-exact, the other is provably covered. The covered one hands over
+    in the same candidate (its parts written, it leaves with the rewrite), the opaque one stays as it was and the
+    parts it shows stay unsent, so nothing is shown twice."""
+    from ouroboros import review_history
+
+    a, b = commit_history("a"), commit_history("b")
+    task_wide = view.canonical_decision_projection({**deepcopy(a), "rounds": [*a["rounds"], *b["rounds"]],
+        "decision_rows": [{k: v for k, v in r.items() if k != "decision_ref"} for r in [*a["decision_rows"], *b["decision_rows"]]],
+        "record_heads": [*a["record_heads"], *b["record_heads"]]})
+    monkeypatch.setattr(review_history, "review_dispute_history", lambda *a_, **k: deepcopy(task_wide))
+    monkeypatch.setattr(view, "_project_for_context", lambda c, h, o, s: view.project_review_history(h, operative_subject=o))
+    ctx = SimpleNamespace(task_id=TASK, drive_root=tmp_path, _pending_review_context={})
+    row_a = view._index_message(view.split_review_history(a)["mandatory"], "commit", "/a", task_id=TASK)
+    opaque = view._index_message(view.split_review_history({**b, "producer_checks": {"checked": False}})["mandatory"],
+                                 "commit", "/b", task_id=TASK)
+    messages = [{"role": "system", "content": "Core"}, {"role": "user", "content": "Assignment"}, row_a, opaque,
+                {"role": "assistant", "content": "A reply."}]
+    handed = view.materialize_change_parts(ctx, deepcopy(messages))
+    obsolete = set(resident.obsolete_review_index_positions(handed))
+    assert 2 in obsolete and opaque in handed and handed.index(opaque) not in obsolete  # A leaves, B stays exactly
+    written = [view._review_index_identity(m) for m in handed[3:] if m is not opaque and view.REVIEW_CONTEXT_INDEX_KEY in m]
+    assert ("commit", "record:a-1") in written and not any(i[1].startswith("record:b-") for i in written)

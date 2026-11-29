@@ -1157,24 +1157,30 @@ def materialize_change_parts(ctx: Any, messages: list, *, start: int = 0) -> lis
     rows after them do not yet show are written right after the last of them and after every earlier copy of the
     same parts (a record revised again since its last copy: the newest copy stands last), so each is represented
     (``obsolete_review_index_positions``) in this same candidate, before its fit check, and leaves with the
-    rewrite's other superseded host rows. A part an earlier row the rewrite does not admit shows stays unsent. All or
-    nothing: unless every admitted row is then represented, or when the producer cannot be read, ``messages`` is
-    returned as it is (BIBLE P1: the decision list never leaves before its replacement stands)."""
+    rewrite's other superseded host rows. A part an earlier row the rewrite does not admit shows stays unsent. Per
+    checkout: a row some fact of which no part holds stays byte-exact and the parts it shows stay unsent, while each
+    provable row hands over; none provable, or an unread producer, returns ``messages`` (BIBLE P1)."""
     admitted = [i for i in standing_checkout_rows(messages) if i >= start]
     if not admitted or not getattr(ctx, "task_id", ""):
         return messages
     held = {rid for i in admitted for rid in (_row_facts(messages[i]) or {}).get("records", ())}  # read by name
-    try:
+
+    def hand(moving: list) -> tuple:  # the rows in ``moving`` hand over; any other old row stays where it is
         rows = [row for row in review_context_updates(ctx, families={"commit": "", **{"record:" + rid: rid for rid in
-                sorted(held)}}, materialize=True, messages=[row for i, row in enumerate(messages) if i not in admitted])
+                sorted(held)}}, materialize=True, messages=[r for i, r in enumerate(messages) if i not in moving])
                 if _review_index_identity(row)]
+        written = {_review_index_identity(row) for row in rows}  # each after the last copy of its own identity too
+        at = 1 + max([moving[-1], *(i for i, row in enumerate(messages) if _review_index_identity(row) in written)])
+        candidate = [*messages[:at], *rows, *messages[at:]]
+        covered = set(obsolete_review_index_positions(candidate))
+        return candidate, [i for i in moving if i in covered], rows
+    try:
+        candidate, covered, rows = hand(admitted)
+        if rows and covered and len(covered) < len(admitted):  # each provable checkout hands over on its own (Astra
+            candidate, covered, rows = hand(covered)          # RA3): an opaque one stays byte-exact beside it
     except Exception:  # noqa: BLE001 -- an unread producer leaves every row as it stands
         return messages
-    written = {_review_index_identity(row) for row in rows}  # each after the last copy of its own identity too
-    at = 1 + max([admitted[-1], *(i for i, row in enumerate(messages) if _review_index_identity(row) in written)])
-    candidate = [*messages[:at], *rows, *messages[at:]]
-    covered = set(obsolete_review_index_positions(candidate))
-    return candidate if rows and all(i in covered for i in admitted) else messages
+    return candidate if rows and covered else messages
 
 
 def attachment_transfer_options(ctx: Any) -> dict:
@@ -1462,11 +1468,12 @@ def refresh_compacted_review_context(ctx: Any, candidate: list, *, selection: An
                    if (floor is None or i >= floor) and _whole_checkout(_review_index_identity(result[i]))}
         return [row for i, row in enumerate(result) if i not in covered]
 
-    # The rows before the floor stay; the rest hand over all or nothing (as ``materialize_change_parts``): when one of
-    # them stays unrepresented, every part an old row shows stays unsent, never doubling the display beside it.
+    # The rows before the floor stay; the rest hand over per checkout (as ``materialize_change_parts``): a row that
+    # stays unrepresented keeps the parts it shows unsent, never doubling the display beside it.
     result = fold([i for i in standing if floor is not None and i < floor])
-    shown = {id(row) for row in result}
-    return fold(standing) if any(id(candidate[i]) in shown for i in standing if floor is None or i >= floor) else result
+    shown = {id(row) for row in result}  # a row that stayed keeps the parts it shows unsent; the others still go
+    stayed = [i for i in standing if (floor is not None and i < floor) or id(candidate[i]) in shown]
+    return fold(stayed) if any(id(candidate[i]) in shown for i in standing if floor is None or i >= floor) else result
 
 
 def retain_transfer_only_checkpoint(ctx: Any, messages: list, receipt: dict) -> dict:
