@@ -521,8 +521,8 @@ async def capture_response(ctx, generation, response, name, deadline):
             raise
         except Exception as exc:
             raise DownloadError("The browser did not provide the complete response body.") from exc
-        if len(body) != length:
-            return None
+        if len(body) != length or (b"\xef\xbf\xbd" in body and _is_utf8(body)):
+            return None  # a replacement character in re-encoded text stands where other bytes of that length stood
         candidate = Candidate(None, tuple(reversed(redirect_targets(response.request))), status, content_type,
                               length, response.request)
         saved = await _within(deadline, asyncio.to_thread, retain, ctx, body, candidate, name, deadline, is_current)
@@ -534,6 +534,14 @@ async def capture_response(ctx, generation, response, name, deadline):
         return _failed(exc)
     finally:
         revoked.set()
+
+
+def _is_utf8(body):
+    try:
+        body.decode("utf-8")
+    except UnicodeDecodeError:
+        return False  # not text an engine wrote again: the bytes sent, whatever they hold
+    return True
 
 
 def _utf8_decoder(content_type):

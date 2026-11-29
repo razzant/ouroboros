@@ -586,7 +586,7 @@ def test_reader_denial_precedes_publication_and_keeps_existing_copy(tmp_path, mo
     assert published.read_bytes() == TEXT and published.stat().st_ino == before.st_ino
 
 
-def _navigate_shown(tmp_path, monkeypatch, headers, status=200, block='', wait_for=''):
+def _navigate_shown(tmp_path, monkeypatch, headers, status=200, block='', wait_for='', sent=TEXT):
     """Drive _navigate with a goto that succeeds: the engine showed the response instead of downloading it."""
     from tests._browser_fakes import close_generations, run_on
     from ouroboros.tools.tool_context import BrowserState
@@ -595,7 +595,7 @@ def _navigate_shown(tmp_path, monkeypatch, headers, status=200, block='', wait_f
 
     async def body():
         calls.append('body')
-        return TEXT
+        return sent
 
     response = SimpleNamespace(url=url, status=status, headers=headers, body=body,
                                request=SimpleNamespace(url=url, redirected_from=None))
@@ -681,6 +681,19 @@ def test_committed_attachment_retains_the_gotos_own_response(tmp_path, monkeypat
     assert (ref['sha256'], ref['size']) == (hashlib.sha256(TEXT).hexdigest(), len(TEXT))
     assert 'text/plain' in text and ref['sha256'] in text and f'Absolute path: {path}' in text
     assert ref['read'] == {'tool': 'read_file', 'arguments': {'root': 'artifact_store', 'path': str(path)}}
+
+
+@pytest.mark.parametrize('sent,outcome', [
+    # WebKit writes U+FFFD over bytes it could not decode: a four-byte character cut after its third byte keeps the length.
+    pytest.param('cut \ufffd end\n'.encode(), 'page', id='replacement-character-in-text'),
+    # Bytes that are not UTF-8 text came through undecoded, whatever three bytes they hold.
+    pytest.param(b'\x89PNG\xef\xbf\xbd\xff', 'download', id='the-same-three-bytes-in-binary'),
+])
+def test_a_shown_text_holding_a_replacement_character_stays_the_page(tmp_path, monkeypatch, sent, outcome):
+    headers = {**SHOWN_HEADERS, 'content-disposition': ATTACHED, 'content-length': str(len(sent))}
+    shown = _navigate_shown(tmp_path, monkeypatch, headers, sent=sent)
+    assert shown.kind == outcome and shown.calls == [('goto', shown.url), 'body'] and shown.decided == [[shown.url]]
+    assert [path.read_bytes() for path in own_sources(shown.root)] == ([sent] if outcome == 'download' else [])
 
 
 def test_a_shown_attachment_left_as_the_page_is_decided_again_after_a_wait(tmp_path, monkeypatch):
