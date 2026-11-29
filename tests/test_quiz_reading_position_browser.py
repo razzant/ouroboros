@@ -95,11 +95,20 @@ GESTURE = """([id, quiz, delta, steps, frame, inertia = 0, observed = null]) => 
     let i = 0;
     sample();
     fire('touchstart', 400);
+    const send = () => {
+        const socket = [...window.__testSockets].reverse().find(s => s.readyState === WebSocket.OPEN);
+        socket.dispatchEvent(new MessageEvent('message', {data: JSON.stringify(frame)}));
+    };
     const step = () => {
         if (i === 2 && frame) {
-            const socket = [...window.__testSockets].reverse().find(s => s.readyState === WebSocket.OPEN);
-            socket.dispatchEvent(new MessageEvent('message', {data: JSON.stringify(frame)}));
+            // A leg that records the answer only now (`__ouroRevealAnswer`, exposed by the test) sends its frame once
+            // the host's reads tell it, as the host records an answer before it says so.
+            if (window.__ouroRevealAnswer) { window.__ouroRevealAnswer().then(() => { send(); move(); }); return; }
+            send();
         }
+        move();
+    };
+    const move = () => {
         if (i < steps) {
             fire('touchmove', 400 - (i + 1) * delta);
             feed.scrollTop += delta;
@@ -255,7 +264,10 @@ def test_confirming_a_quiz_keeps_the_same_visible_row_during_scroll(quiz_lab, br
         _start_confirmation_leg(page, card, delta)
         if confirming:
             _screenshot(page, tmp_path, f'quiz-before-{name}')
-            source.update(quiz_state='answered', answered_index=1, comment=comment)
+            # The host's reads (the census, the task) learn the answer only as its frame is sent mid-gesture: the room's
+            # own state poll, landing earlier, would settle the card before the gesture (seen once on hosted WebKit).
+            page.expose_function('__ouroRevealAnswer', lambda: source.update(
+                quiz_state='answered', answered_index=1, comment=comment))
         traces.append(page.evaluate(GESTURE, [*args, frame if confirming else None]))
         if confirming:
             _screenshot(page, tmp_path, f'quiz-after-{name}')
