@@ -132,7 +132,7 @@ def test_the_mature_fixture_starts_at_the_ordinary_builder_where_the_window_hold
     monkeypatch.setattr(ce, 'canonical_evidence_root', lambda: drive)
     # The drive path is printed in the start several times (about one estimator token per character): the margin is
     # 109 tokens at a 64-character path and 70 at 103 (measured 2026-11-29); a temp root this long would eat it.
-    assert len(str(drive)) <= 150, ('temp root too long for the Gemini margin', str(drive))
+    assert skill != 'gemini_live' or len(str(drive)) <= 150, ('temp root too long for the Gemini margin', str(drive))
     env, memory = scale.env_on(drive)
     plan = context.build_context_fit_plan(env, memory, {'id': 'mature-start', 'type': 'task', 'chat_id': 1, 'text': 'hi',
                                                         '_is_direct_chat': True}, preferred_mode='nano',
