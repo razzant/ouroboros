@@ -765,6 +765,43 @@ def test_the_body_map_yields_before_an_optional_excerpt_and_the_excerpt_only_whe
     assert excerpt.full_text in _text(lowered) and _below_a_telling(lowered, "low") == 0
 
 
+def test_a_reader_of_the_manuals_alone_keeps_the_excerpt_whole_where_the_maps_parts_make_its_room(tmp_path, preferred="low"):
+    """The same order for an actor that reads the shipped manuals and no retained text (a Presence granted
+    ``read_file`` and no artifact-store read: ``section_root`` empty, the Map pointing at its own source), in a
+    measured window: the Map takes its parts before the owner-written excerpt loses its text; the excerpt keeps only
+    its heading, named unavailable, where even the parts leave it no room; both ride whole where the window holds them."""
+    excerpt = HostSection("design_bible", "## Design bible\n\n" + "A rule of the room. " * 1_200, "## Design bible (map)")
+    rooted = booked(_core(tmp_path, head=[excerpt], snapshot=_mature_memory(30, 60, 6)), tmp_path, body="Its mechanism. " * 12)
+    core = dataclasses.replace(rooted, section_root="")
+    unstepping = dataclasses.replace(core, body_map_parts="", dynamic_head_sections=capture_sections(
+        [excerpt.full_text], prefix="head"))
+    map_step = map_saving(core)
+    excerpt_step = memory_floor.view_tokens(excerpt.full_text) - memory_floor.view_tokens(excerpt.operative_view) - 100
+    assert map_step > 2_000 and excerpt_step > 2_000
+
+    def told(window):  # every memory item at a telling or better with the excerpt and the Map both whole
+        try:
+            plan = _plan(unstepping, window, preferred)
+        except fit.MinimumViewUnfit:
+            return False
+        return _below_a_telling(plan, plan.initial_mode) == 0
+
+    short, holds = 12_000, 200_000
+    assert not told(short) and told(holds)
+    while holds - short > 1:
+        middle = (short + holds) // 2
+        short, holds = (short, middle) if told(middle) else (middle, holds)
+    whole, first, both = (_plan(core, holds - gap, preferred) for gap in (0, map_step // 2, map_step + excerpt_step // 2))
+    assert not _host_facts(whole) and _map_form(whole) == "whole" and excerpt.full_text in _text(whole)
+    [row] = _host_facts(first)  # only the Map's step makes the room: the excerpt rides whole beside the parts
+    assert row["section_id"] == "body_map" and row["source_ref"] is None and row["reader"].startswith("read_file(root='system_repo'")
+    assert _map_form(first) == "parts" and excerpt.full_text in _text(first)
+    assert sorted(row["section_id"] for row in _host_facts(both)) == ["body_map", "design_bible"]
+    assert _map_form(both) == "parts" and excerpt.full_text not in _text(both) and "unavailable to this actor" in _text(both)
+    assert _below_a_telling(first, first.initial_mode) == _below_a_telling(both, both.initial_mode) == 0
+    assert not (tmp_path / "task_results/artifacts").exists()  # nothing is retained for an actor that cannot read it back
+
+
 @pytest.mark.parametrize("focus", ["root-max", "child-max", "root-low", "child-low", "root-nano"])
 def test_a_measured_recount_takes_the_body_map_to_its_parts_before_memory_goes_below_a_telling(tmp_path, focus):
     """A refusal or a re-count in the middle of a work, in every focus and mode (BIBLE P1): my tellings pay first and

@@ -1219,7 +1219,7 @@ def _host_steps(sections, previous, *, measure, window, reserve, ratio, saving, 
                 if part.section_id in addressed or not (part.section_id in OPTIONAL_STEPS or mapped):
                     continue
                 whole = maps_told(addressed) if mapped else keeps(part, addressed)
-                if whole is not True and not mapped and measure and not window and map_first(addressed, whole or False):
+                if whole is not True and not mapped and measure and map_first(addressed, whole or False):
                     whole = keeps(part, addressed)
                 if whole is not True:
                     saving = max(0, saving - _address_optional(part, receipts, addressed, root=root, task_id=task_id,
