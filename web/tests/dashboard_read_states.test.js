@@ -829,6 +829,28 @@ test('Logs calls a stop completed only when it cancelled its task: a settled rec
     assert.equal(row('Stop handed back').querySelector('.log-words').textContent, 'worker survived kill escalation');
 });
 
+test('Logs keeps the other task\'s id off a closed card: a message sent, a message received; the opened row says it', async (t) => {
+    const { mount, routes, ws } = setup(t);
+    for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));
+    initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' } });
+    await settle();
+    ws.emit('log', { data: { type: 'task_message_routed', task_id: 'author-1', target_task_id: 'recipient-0123', status: 'written', ts: '2026-11-26T13:00:00Z' } });
+    ws.emit('log', { data: { type: 'task_message_injected', task_id: 'receiver-1', source_task_id: 'sender-4567', provenance: 'independent_task',
+        text_preview: 'the notes are ready', ts: '2026-11-26T13:00:01Z' } });
+    await settle();
+    const entries = mount.querySelector('#log-entries');
+    for (const [card, other, words, fact] of [['author-1', 'recipient-0123', 'Message sent to another task', 'to task recipient-0123'],
+        ['receiver-1', 'sender-4567', 'Message from another task', 'from task sender-4567']]) {
+        const node = entries.children.find((each) => each.dataset.taskGroup === card);
+        assert.equal(node.querySelector('.log-words').textContent, words, card);
+        assert.ok(!node.querySelector('.log-head').textContent.includes(other), `${other} stays off the closed card`);
+        node.open = true;
+        entries.dispatchEvent({ type: 'toggle', target: node });
+        const row = node.querySelector('.log-task-timeline').children[0];
+        assert.ok(row.querySelector('.log-facts').textContent.includes(fact), fact);
+    }
+});
+
 test('Logs catches unavailable and malformed sources while retaining later live events', async (t) => {
     const { mount, routes, ws } = setup(t);
     routes.set(logUrl('events'), response(null));

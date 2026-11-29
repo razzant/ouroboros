@@ -2,6 +2,8 @@
 // (owner 5=A / 7A): the receiving task's timeline names the sender by value,
 // the sender's timeline shows the written/refused outcome with the host's
 // reason, and both file under the task family so the Logs task card groups them.
+// In Logs the other task's id is a fact of the opened row, never the line (owner
+// 27.11.2026: ids leave the collapsed line); the chat's live block keeps naming it.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
@@ -10,8 +12,9 @@ import { categorizeLogEvent, getLogTaskGroupId, isGroupedTaskEvent, summarizeCha
 test('a task message landing in a task names its sender in that task timeline', () => {
     const evt = { type: 'task_message_injected', task_id: 'receiver-1', source_task_id: 'sender-9', provenance: 'independent_task' };
     const view = summarizeLogEvent(evt);
-    assert.equal(view.headline, 'Message from task sender-9');
-    assert.ok(view.meta.includes('provenance independent_task'));
+    assert.equal(view.headline, 'Message from another task');
+    assert.ok(!view.headline.includes('sender-9'), 'the line never carries the sender\'s id');
+    assert.deepEqual(view.meta, ['from task sender-9', 'provenance independent_task'], 'its opened row names the sender by value');
     assert.equal(getLogTaskGroupId(evt), 'receiver-1');
     assert.equal(isGroupedTaskEvent(evt), true);
     assert.equal(categorizeLogEvent(evt, view), 'tasks');
@@ -20,17 +23,18 @@ test('a task message landing in a task names its sender in that task timeline', 
 test('a written task-authored message shows in the sender timeline with its target', () => {
     const evt = { type: 'task_message_routed', task_id: 'sender-9', target_task_id: 'receiver-1', status: 'written' };
     const view = summarizeLogEvent(evt);
-    assert.equal(view.headline, 'Message sent to task receiver-1');
+    assert.equal(view.headline, 'Message sent to another task');
     assert.equal(view.phase, 'info');
-    assert.match(view.headline, /receiver-1/, 'the headline names the target');
-    assert.ok(!view.meta.some((fact) => fact.includes('receiver-1')), 'the facts do not repeat its id');
+    assert.doesNotMatch(view.headline, /receiver-1/, 'the line never carries the target\'s id');
+    assert.deepEqual(view.meta, ['to task receiver-1', 'written'], 'its opened row names the target, apart from the sender');
     assert.equal(getLogTaskGroupId(evt), 'sender-9');
 });
 
 test('a refused task-authored message carries the host reason and warns', () => {
     const evt = { type: 'task_message_routed', task_id: 'sender-9', target_task_id: 'gone-2', status: 'refused', reason: 'target_finished' };
     const view = summarizeLogEvent(evt);
-    assert.equal(view.headline, 'Message to task gone-2 refused');
+    assert.equal(view.headline, 'Message to another task refused');
+    assert.equal(view.meta[0], 'to task gone-2');
     assert.equal(view.phase, 'warn');
     assert.equal(view.body, 'target_finished');
     assert.equal(categorizeLogEvent(evt, view), 'tasks');
@@ -59,5 +63,5 @@ test('a host message with no sending task says System, a task message keeps nami
     }
     const relayed = { type: 'task_message_injected', task_id: 'receiver-1', source_task_id: 'sender-9', provenance: 'system' };
     assert.equal(summarizeChatLiveEvent(relayed).headline, 'Message from task sender-9');
-    assert.equal(summarizeLogEvent(relayed).headline, 'Message from task sender-9');
+    assert.equal(summarizeLogEvent(relayed).headline, 'Message from another task');
 });

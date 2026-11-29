@@ -139,16 +139,17 @@ export function agentNoteSignature(evt) {
     return fmt('Agent note from {author}', { author: who });
 }
 
-/** The receiver's mailbox delivery names its program, host or task source by value on both surfaces.
- * The Logs tab keeps its ordinary labels in English; the live block localizes them. */
+/** The receiver's mailbox delivery names its program, host or task source. The live block names a task source by
+ * value and localizes its labels; the Logs tab says "another task" and leaves the task's id (`task`) to its opened
+ * row (owner 27.11.2026: ids leave the collapsed line). */
 export function taskMessagePresentation(evt, { localized = false } = {}) {
     const source = evt.source_task_id ? String(evt.source_task_id)
         : localized ? tr('task.progress.another_task', 'another task') : 'another task';
-    const note = agentNoteSignature(evt);
-    const headline = note || (hostTaskMessage(evt)
+    const note = agentNoteSignature(evt), host = hostTaskMessage(evt);
+    const headline = note || (host
         ? (localized ? tr('task.progress.system_message', 'System message') : 'System message')
-        : (localized ? fmt('Message from task {source}', { source }) : `Message from task ${source}`));
-    return { headline, senderKey: note || source };
+        : (localized ? fmt('Message from task {source}', { source }) : tr('logs.message.from_another_task', 'Message from another task')));
+    return { headline, senderKey: note || source, task: note || host ? '' : String(evt.source_task_id || '') };
 }
 
 /** A host notice's line, the one its server assembled for every reader (`notice.line`); '' for any other row. */

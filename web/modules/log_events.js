@@ -745,21 +745,22 @@ export function summarizeLogEvent(evt) {
     }
 
     if (t === 'task_message_injected') {
-        // Group by the receiving task; the meta field keeps the delivery's exact framing.
-        return view('info', taskMessagePresentation(evt).headline, {
+        // Group by the receiving task; its sender task's id and the delivery's exact framing are facts of the opened row.
+        const { headline, task } = taskMessagePresentation(evt);
+        return view('info', headline, {
             body: shortText(evt.text_preview, 200),
-            meta: [evt.provenance ? `provenance ${evt.provenance}` : ''],
+            meta: [task ? fmt('from task {id}', { id: task }) : '', evt.provenance ? `provenance ${evt.provenance}` : ''],
         });
     }
 
     if (t === 'task_message_routed') {
-        // The SENDER's row for a task-authored message (task_id is the author):
-        // written to the target's mailbox, or refused with the host's reason.
-        const target = evt.target_task_id ? String(evt.target_task_id) : 'task';
+        // The SENDER's row for a task-authored message (task_id is the author): written to another task's mailbox, or
+        // refused with the host's reason. The target's id is a fact of the opened row, never on the line (owner 27.11.2026).
         const written = String(evt.status || '') === 'written';
-        return view(written ? 'info' : 'warn', written ? `Message sent to task ${target}` : `Message to task ${target} refused`, {
+        return view(written ? 'info' : 'warn', written ? tr('logs.message.sent', 'Message sent to another task')
+            : tr('logs.message.refused', 'Message to another task refused'), {
             body: written ? '' : shortText(evt.reason, 160),
-            meta: [evt.status ? String(evt.status) : ''],
+            meta: [evt.target_task_id ? fmt('to task {id}', { id: String(evt.target_task_id) }) : '', evt.status ? String(evt.status) : ''],
         });
     }
 
