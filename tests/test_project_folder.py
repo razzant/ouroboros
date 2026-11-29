@@ -787,6 +787,45 @@ def test_a_no_folder_create_never_clears_a_folder_a_promoted_source_attached_mea
     assert _view(data, alone.json()["project"]["id"])["state"] == "none"
 
 
+@pytest.mark.parametrize("source", ["", "with_workspace"])
+def test_a_create_never_overwrites_a_folder_chosen_after_its_registration(client, data, tmp_path, monkeypatch, source):
+    """Astra 29.11.2026: the create route waits off the loop, so the owner's other tab can choose a Working folder
+    between the route's registration and its source stamp. That choice stands, its provenance and trust kept: a
+    source-less create fills only blanks and answers 200; a workspace create refuses its own stamp with 409."""
+    from ouroboros import project_folder, projects_registry
+    from ouroboros.project_facts import project_id_from_display_name
+
+    pid = project_id_from_display_name("Research")
+    attached = _folder(tmp_path, "attached")
+    armed = [True]
+    real_create, real_update = projects_registry.create_project, projects_registry.update_project
+
+    def choose_attached(drive_root, project_id):
+        armed[0] = False
+        view = project_folder.folder_view(drive_root, project_id, repo_dir=REPO)
+        chosen = project_folder.change_folder(drive_root, project_id, action="choose", expected=view["expected"],
+                                              actor="owner", repo_dir=REPO, path=str(attached))
+        assert chosen["status"] == "changed", chosen
+
+    def create(drive_root, project_id, **kwargs):
+        if armed[0] and "admission_basis" in kwargs:  # the workspace step re-reads the row the route registered
+            choose_attached(drive_root, project_id)
+        return real_create(drive_root, project_id, **kwargs)
+
+    def update(drive_root, project_id, **kwargs):
+        if armed[0] and "provenance" in kwargs:  # the route's own source stamp
+            choose_attached(drive_root, project_id)
+        return real_update(drive_root, project_id, **kwargs)
+
+    monkeypatch.setattr(projects_registry, "create_project", create)
+    monkeypatch.setattr(projects_registry, "update_project", update)
+    created = client.post("/api/projects", json={"name": "Research", **({source: True} if source else {})})
+    assert not armed[0], "the other tab's choice ran inside the route"
+    assert created.status_code == (409 if source else 200), created.text
+    row = projects_registry.get_project(data, pid)
+    assert (row["working_dir"], row["provenance"]) == (str(attached), "attached") and row["trusted_at"], row
+
+
 def test_the_folder_listing_types_live_in_the_folder_leaf_and_stay_importable_from_contracts():
     """The folder browser's listing (``GET /api/fs/dirs``), shared by the New Project picker and the folder dialog,
     lives in the folder contract leaf; ``gateway/contracts.py`` re-exports it, and the schema finds one type."""

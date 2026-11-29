@@ -337,27 +337,33 @@ async def api_projects_create(request: Request) -> JSONResponse:
                                    origin="owner_ui")
             if (attach_path or git_url or with_workspace or no_folder) and not entry.get("created"):
                 return _project_exists()  # registered since the check above: an existing row is never re-sourced here
-            source = provenance
-            if with_workspace and ensure_project_workspace(drive_root, entry["id"], repo_dir):
-                source = "genesis"  # the provisioning itself recorded the folder on the row
-            if not entry["created"] and source == "none":
+            if not entry["created"]:
                 # Source-less repeat create of an EXISTING project is a pure idempotent
                 # lookup: provenance/clone_url/trusted_at are ADDITIVE HISTORICAL FACTS
                 # (registry docstring + ARCHITECTURE) and must not be clobbered to
                 # "none" (triad r1 scope critical: a folder-bearing attached project
                 # would be relabeled provenance=none).
                 return JSONResponse({"project": entry})
-            trusted_at = utc_now_iso() if source in ("attached", "cloned") else str(entry.get("trusted_at") or "")
-            try:  # No folder binds the row this request registered: a folder attached since refuses it, never cleared
+            # A folder chosen while this worker runs (another tab, a promoted source=) stands: a stamp naming a
+            # source binds the row as this request left it and refuses if it moved; a source-less one fills blanks.
+            basis, source = project_admission_basis(entry["id"], entry), provenance
+            try:
+                if with_workspace:
+                    row = ensure_project_workspace(drive_root, entry["id"], repo_dir, return_project=True,
+                                                   admission_basis=basis)
+                    if row and str(row.get("working_dir") or "").strip():  # its provisioning recorded the folder
+                        basis, source = project_admission_basis(row["id"], row), "genesis"
+                guard = ({"admission_basis": basis} if source != "none" or no_folder
+                         else {"only_if_empty": ("provenance", "clone_url", "trusted_at")})
                 stamped = update_project(
-                    drive_root, entry["id"], provenance=source, clone_url=clone_url, trusted_at=trusted_at,
-                    lock_wait_sec=OWNER_EDIT_LOCK_WAIT_SEC,
-                    **({"no_folder": {"at": utc_now_iso(), "by": "owner"},
-                        "admission_basis": project_admission_basis(entry["id"], entry)} if no_folder else {}),
+                    drive_root, entry["id"], provenance=source, clone_url=clone_url,
+                    trusted_at=utc_now_iso() if source in ("attached", "cloned") else "",
+                    lock_wait_sec=OWNER_EDIT_LOCK_WAIT_SEC, **guard,
+                    **({"no_folder": {"at": utc_now_iso(), "by": "owner"}} if no_folder else {}),
                 )
             except ProjectAdmissionError as exc:
-                return JSONResponse({"error": f"project {entry['id']!r} changed while it was being created, so No "
-                                              "folder was not recorded; see its Working folder…",
+                return JSONResponse({"error": f"project {entry['id']!r} changed while it was being created, so its "
+                                              "folder choice was not recorded; see its Working folder…",
                                      "reason_code": exc.reason}, status_code=409)
             payload: dict = {"project": {**(stamped or entry), "created": entry["created"]}}
             if init_git_warnings:
