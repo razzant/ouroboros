@@ -94,7 +94,10 @@ def test_three_versions_recover_sources_and_author_facts_in_every_delivery(stage
         assert "Recorded review dispute index" in text
         index = text.split("### Recorded review dispute index\n\n", 1)[1].split("```json\n", 1)[1].split("\n```", 1)[0]
         indexes.append(json.loads(index))
-    assert all(index == indexes[0] for index in indexes)
+    def decisions(index):  # the same decisions for every delivery; each source names its own seat's reader (RA3)
+        return [{**row, "source": {k: v for k, v in row["source"].items() if k != "read"}}
+                if isinstance(row.get("source"), dict) else row for row in index["decision_rows"]]
+    assert all(decisions(index) == decisions(indexes[0]) for index in indexes)
     if surface == "commit":
         # The task's own resident index and its note options read the same attempt rows as the next wave's brief.
         from types import SimpleNamespace
