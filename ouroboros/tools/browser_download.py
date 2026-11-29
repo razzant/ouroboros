@@ -2,7 +2,9 @@
 
 Playwright has no Download-to-Request reference. Require the native goto
 transition and the aborted main-frame request; associate its terminal response
-with a unique download only while observed request activity permits it.
+with a unique download only while observed request activity permits it. An
+engine may instead commit an explicit attachment as a document (Linux WebKit
+downloads only types it cannot show); then goto's own response is the file.
 """
 from __future__ import annotations
 
@@ -458,12 +460,8 @@ async def capture_file(ctx, generation, observation, deadline, readonly, decide)
         if not is_current() or observation.candidate() != candidate:
             raise DownloadError("The download ownership changed before its receipt could be returned.")
         return "download", saved
-    except asyncio.TimeoutError:
-        return "download_failed", "⚠️ BROWSER_DOWNLOAD_FAILED: The download did not complete within the navigation timeout."
-    except DownloadError as exc:
-        return "download_failed", f"⚠️ BROWSER_DOWNLOAD_FAILED: {exc}"
-    except (OSError, artifacts.ArtifactIdentityError):
-        return "download_failed", "⚠️ BROWSER_DOWNLOAD_FAILED: A complete local copy could not be retained."
+    except (asyncio.TimeoutError, DownloadError, OSError, artifacts.ArtifactIdentityError) as exc:
+        return _failed(exc)
     finally:
         revoked.set()
         if candidate is not None:
@@ -475,6 +473,58 @@ async def capture_file(ctx, generation, observation, deadline, readonly, decide)
                 if observation.activity is not None:
                     observation.activity.resolved(candidate.request)
                 asyncio.create_task(_dispose(candidate.download, complete))
+
+
+def _failed(exc):
+    if isinstance(exc, asyncio.TimeoutError):
+        detail = "The download did not complete within the navigation timeout."
+    elif isinstance(exc, DownloadError):
+        detail = str(exc)
+    else:
+        detail = "A complete local copy could not be retained."
+    return "download_failed", f"⚠️ BROWSER_DOWNLOAD_FAILED: {detail}"
+
+
+def attachment_name(response):
+    """The file name when goto's own response is an explicit attachment (RFC 6266, any case), else None."""
+    disposition = getattr(response, "headers", {}).get("content-disposition") if response is not None else None
+    if disposition is None:
+        return None
+    headers = Message()
+    headers["Content-Disposition"] = disposition
+    if headers.get_content_disposition() != "attachment":
+        return None
+    return headers.get_filename() or PurePath(urlsplit(response.url).path).name
+
+
+async def capture_response(ctx, generation, response, name, deadline):
+    """Retain the body of an attachment the engine committed: goto's response, never a second request."""
+    revoked = threading.Event()
+
+    def is_current():
+        return ctx.browser_state is generation and not revoked.is_set()
+
+    try:
+        status, content_type, length = NavigationDownload._metadata(response)
+        if not 200 <= status < 300 or status == 206:
+            raise DownloadError(f"HTTP {status} did not provide a complete successful document.")
+        try:
+            body = await _within(deadline, response.body)
+        except asyncio.TimeoutError:
+            raise
+        except Exception as exc:
+            raise DownloadError("The browser did not provide the complete response body.") from exc
+        candidate = Candidate(None, tuple(reversed(redirect_targets(response.request))), status, content_type,
+                              length, response.request)
+        saved = await _within(deadline, asyncio.to_thread, retain, ctx, body, candidate, name, deadline, is_current)
+        remaining(deadline)
+        if not is_current():
+            raise DownloadError("The download ownership changed before its receipt could be returned.")
+        return "download", saved
+    except (asyncio.TimeoutError, DownloadError, OSError, artifacts.ArtifactIdentityError) as exc:
+        return _failed(exc)
+    finally:
+        revoked.set()
 
 
 def _utf8_decoder(content_type):
@@ -491,7 +541,7 @@ def _utf8_decoder(content_type):
 
 
 def retain(ctx, path, candidate, suggested_name, deadline, is_current):
-    """Transfer a completed browser file into system-owned source custody, once."""
+    """Transfer a completed browser file (a path, or a committed response's bytes) into source custody, once."""
     from ouroboros.tools.media import _OCR_PDF_MAX_BYTES
 
     task_id = task_id_for_artifacts(ctx)
@@ -529,7 +579,10 @@ def retain(ctx, path, candidate, suggested_name, deadline, is_current):
 
     def fill(sink):
         current()
-        artifacts.stream_artifact_file(path, Sink(sink))
+        if isinstance(path, bytes):
+            Sink(sink).write(path)
+        else:
+            artifacts.stream_artifact_file(path, Sink(sink))
         check_text(b"", final=True)
         current()
 
