@@ -463,7 +463,7 @@ export function keptStopToast(receipt, name) {
     }
 }
 
-export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
+export function initActivity({ mount, ws, state = null, openDashboardTab = null } = {}) {
     if (!mount) return { refresh: () => {} };
     let busy = false;
     // The switch's preview is being read (seconds on a large install): a repaint meanwhile keeps saying so.
@@ -981,10 +981,12 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
         }
     });
 
+    // Its row chosen, or the Dashboard brought into view on it with a box for it (a visit sends no tab event, as Costs' return).
     const shown = (event) => {
-        if (event?.detail?.tab === 'activity') refresh();
+        if (event?.detail?.tab === 'activity' || (event?.detail?.page === 'dashboard' && state?.dashboardActiveSubtab === 'activity' && mount.getClientRects().length)) refresh();
     };
-    window.addEventListener('ouro:dashboard-subtab-shown', shown);
+    const visits = ['ouro:dashboard-subtab-shown', 'ouro:page-shown'];
+    visits.forEach((type) => window.addEventListener(type, shown));
 
     return { refresh, destroy() {
         destroyed = true;
@@ -993,6 +995,6 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
         lastCloseOffers = new Map();
         lastExpiredIds = new Set();
         clearTimeout(migrationTimer);
-        window.removeEventListener('ouro:dashboard-subtab-shown', shown);
+        visits.forEach((type) => window.removeEventListener(type, shown));
     } };
 }

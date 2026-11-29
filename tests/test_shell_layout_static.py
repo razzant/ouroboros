@@ -213,3 +213,48 @@ def test_a_touch_window_keeps_a_sections_two_columns_in_one_header_row_and_an_em
     assert 'display: none' not in dashboard and 'position: absolute;' in dashboard and 'clip-path: inset(50%);' in dashboard, \
         "an empty two-pane band keeps the page's heading for readers"
     assert '#page-settings > .app-page-header .app-page-lead { display: flex;' in _read('web/settings.css')
+
+
+_RULE = re.compile(r"([^{}]+)\{([^{}]*)\}")
+
+
+def _bodies(css: str, part: str, *, last: bool = False) -> list[str]:
+    """The bodies of the plain rules in `css` whose selector names `part` (with `last`, ends with it)."""
+    return [m.group(2) for m in _RULE.finditer(css) if (m.group(1).strip().endswith(part) if last else part in m.group(1))]
+
+
+def _answer_takes_two_lines(two_panes: str) -> bool:
+    """Beside a page a row's answer wraps and stops at its second line: a two-line clamp, and no rule keeps one line."""
+    bodies = _bodies(two_panes, ".section-row-answer")
+    return any("-webkit-line-clamp: 2;" in body for body in bodies) and not any("nowrap" in body for body in bodies)
+
+
+def _end_is_one_column(sheet: str) -> bool:
+    """A row's end stacks its mark over its chevron or ↗, and no rule lays it out as a row."""
+    bodies = _bodies(sheet, ".section-row-end", last=True)
+    return any("flex-direction: column;" in body for body in bodies) and not any("flex-direction: row" in body for body in bodies)
+
+
+def test_a_sections_answer_takes_a_second_line_and_its_two_columns_start_on_one_line():
+    """Owner 27.11.2026: beside a page a section row's answer takes a second line instead of an ellipsis, never a third;
+    its end is one column, a mark over the chevron or ↗, at every width; and the rail's first row and the open page's
+    first card start on one line, the shared --section-top (Settings and Extensions in settings.css, the Dashboard in
+    style.css). The geometry itself: tests/test_header_question_a_browser.py."""
+    ui = _read("web/ui.css")
+    two = _block(ui, "@container sectionplace (min-width: 40rem) {")
+    assert _answer_takes_two_lines(two)
+    one_line = ('.section-shell:is([data-section-view="page"], [data-section-view="auto"]) .section-row-answer '
+                '{ overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }')
+    assert not _answer_takes_two_lines(re.sub(r"[^{}]*\.section-row-answer:not\(:empty\) \{[^{}]*\}", one_line, two, count=1)), \
+        "the one-line ellipsis this replaced fails the guard"
+    assert _end_is_one_column(ui)
+    assert not _end_is_one_column(ui.replace("display: flex; flex-direction: column; align-items: center;", "display: flex; align-items: center;"))
+    assert "--section-top: var(--space-3);" in _block(ui, ".section-place {")
+    assert "padding: var(--section-top) var(--page-header-padding-x) 56px;" in _block(ui, ".section-rail {")
+    rows = _block(two, '.section-shell:is([data-section-view="page"], [data-section-view="auto"]) > .section-rail .section-rows {')
+    assert "border: 0;" in rows, "no card edge moves the rail's first row off the line"
+    settings = _block(_read("web/settings.css"), "@container sectionplace (min-width: 40rem) {")
+    assert "padding-top: calc(var(--page-header-row-h) + var(--section-top));" in settings
+    assert '.settings-shell[data-section-view="page"] .settings-page { padding-top: var(--section-top);' in settings
+    dashboard = _block(_read("web/style.css"), ".dashboard-row-mark[hidden] { display: none; }\n@container sectionplace (min-width: 40rem) {")
+    assert ".dashboard-shell .dashboard-body { padding-top: var(--section-top);" in dashboard

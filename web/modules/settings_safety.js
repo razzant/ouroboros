@@ -136,8 +136,8 @@ export function rulesSaveWords(outcome, row = rowById(SAFETY_RULES_KEY)) {
 /** Your rules, as a page: the text, Save and its result. `mount(container, { ctx })` of settings_pages.js. */
 export function mountRulesPage(container, { ctx, save = commitSetting } = {}) {
     const row = rowById(SAFETY_RULES_KEY);
-    container.innerHTML = `<p class="settings-page-lead">Standing rules in your own words. Ouroboros reads them every time; the Safety Supervisor reads them before actions.</p>
-        <section class="ui-card settings-card" data-setting-row="${SAFETY_RULES_KEY}">
+    container.innerHTML = `<section class="ui-card settings-card" data-setting-row="${SAFETY_RULES_KEY}">
+            <p class="settings-card-lead">Standing rules in your own words. Ouroboros reads them every time; the Safety Supervisor reads them before actions.</p>
             <textarea id="settings-rules" class="ui-control settings-rules-text" rows="10" spellcheck="false" aria-label="Your rules"
                 aria-describedby="settings-rules-note settings-rules-result" data-setting-control></textarea>
             <div class="ui-action-row">

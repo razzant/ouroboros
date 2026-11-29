@@ -1,3 +1,4 @@
+import { tr } from './i18n.js';
 import { bindTabStrip, renderPageHeader } from './page_header.js';
 import { sectionHoldsTwoPanes } from './layout.js';
 import { fluentIcon } from './page_icons.js';
@@ -8,20 +9,22 @@ import { rowsOf } from './settings_rows.js';
 import { paintStatusMark, statusMarkHtml } from './status_mark.js';
 import { escapeHtmlAttr as escape, setRowMeta } from './ui_primitives.js';
 
-// By importance and expected use (docs/DESIGN.md §5): the log first and by default, then what
-// runs now, what Ouroboros does on its own (consciousness and its places) and what it costs, then
-// updates, the owner-measured Storage and Evolution (off by default).
+// By importance and expected use (docs/DESIGN.md §5): what runs now first and by default (owner 27.11.2026), then
+// the log, what Ouroboros does on its own (consciousness and its places) and what it costs, then
+// updates, the owner-measured Storage and Evolution (off by default). A page whose row knows no answer says under its
+// name what it holds (`purpose`), so Activity and Logs read apart.
 const DASHBOARD_TABS = [
-    { value: 'logs', label: 'Logs' },
-    { value: 'activity', label: 'Activity' },
+    { value: 'activity', label: 'Activity', purpose: 'Running, queued and scheduled work' },
+    { value: 'logs', label: 'Logs', purpose: 'Recorded events and errors' },
     { value: 'consciousness', label: 'Consciousness' },
     { value: 'costs', label: 'Costs' },
     { value: 'updates', label: 'Updates' },
     { value: 'storage', label: 'Storage' },
     { value: 'evolution', label: 'Evolution' },
 ];
-// Static guard markers: rowHtml emits data-dashboard-tab="logs",
-// data-dashboard-tab="activity", data-dashboard-tab="consciousness", data-dashboard-tab="costs",
+const FIRST_TAB = DASHBOARD_TABS[0].value;
+// Static guard markers: rowHtml emits data-dashboard-tab="activity",
+// data-dashboard-tab="logs", data-dashboard-tab="consciousness", data-dashboard-tab="costs",
 // data-dashboard-tab="updates", data-dashboard-tab="storage", and
 // data-dashboard-tab="evolution" from DASHBOARD_TABS at runtime.
 const LEVEL_LAYER = 'dashboard-level';
@@ -44,7 +47,7 @@ function rowHtml({ value, label }, active) {
         + ` aria-controls="dashboard-panel-${value}" aria-selected="${active}" tabindex="${active ? 0 : -1}" data-dashboard-tab="${value}">`
         + `<span class="section-row-glyph" aria-hidden="true">${fluentIcon(ROW_GLYPHS[value], 18)}</span>`
         + `<span class="section-row-words"><span class="section-row-title">${escape(label)}</span>`
-        + `<span class="section-row-answer" data-dashboard-answer></span></span>`
+        + `<span class="section-row-answer" data-dashboard-answer data-i18n-fmt="dashboard.answer"></span></span>`
         + `<span class="section-row-end" aria-hidden="true">${statusMarkHtml('dashboard-row-mark')}${IN_ICON}</span></button>`;
 }
 
@@ -146,14 +149,15 @@ export function focusSettingRow(panel, id) {
  * The Dashboard: a place with seven pages, drawn as Settings is (ui.css "The section list"). Its pages are the rows of
  * one list, a vertical tablist whose rows keep the `[data-dashboard-tab]` hooks; the open page is that row's panel.
  * The place's box decides the layout: from 40rem the list stands beside the open page (never an empty page: the one
- * last shown, Logs the first time), named by its chosen row; narrower, the Dashboard opens as
+ * last shown, Activity the first time), named by its chosen row; narrower, the Dashboard opens as
  * its list, and a pressed row opens its page as a level (`☰` gives way to Back, then the page's name, in one row),
  * one `page: true` layer, so Escape, the system's Back and Telegram's Back return to the list. A page opened from a
  * jump gets the shell's return (the round Back) instead. Each row says its
- * page's current answer where the Settings home already knows it (settings_home.js homeAnswers): no read starts here.
+ * page's current answer where the Settings home already knows it (settings_home.js homeAnswers): no read starts here;
+ * a page it knows nothing about says what it holds.
  */
 export function initDashboard({ state, ws, layers = null, openSettings = null, stateSnapshots = null }) {
-    const active = DASHBOARD_TABS.some((tab) => tab.value === state.dashboardActiveSubtab) ? state.dashboardActiveSubtab : 'logs';
+    const active = DASHBOARD_TABS.some((tab) => tab.value === state.dashboardActiveSubtab) ? state.dashboardActiveSubtab : FIRST_TAB;
     const page = document.createElement('div');
     page.id = 'page-dashboard';
     page.className = 'page app-page-glass section-place';
@@ -230,16 +234,19 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
     }
 
     // What a row says: the answer the Settings home gives its row for the same page, from the app's last state
-    // snapshot and whatever the home has read; a page with nothing known says nothing (its row is one line).
+    // snapshot and whatever the home has read; with nothing known, what the page holds (its purpose, translated as a
+    // closed table's words), else nothing (its row is one line).
     function paintAnswers() {
         const seen = homeFactsSeen();
         const facts = { ...seen, state: stateSnapshots?.latest?.() || seen.state };
         let answers = {};
         try { answers = homeAnswers(facts); } catch { /* a row keeps what it showed */ }
         rows.forEach((row) => {
-            const answer = answers[`dashboard:${row.dataset.dashboardTab}`];
+            const tab = row.dataset.dashboardTab;
+            const answer = answers[`dashboard:${tab}`];
             const words = row.querySelector('[data-dashboard-answer]');
-            const text = answer?.text || '';
+            const purpose = DASHBOARD_TABS.find((each) => each.value === tab)?.purpose;
+            const text = answer?.text || (purpose ? tr(`dashboard.purpose.${tab}`, purpose) : '');
             if (words.textContent !== text) words.textContent = text;
             paintStatusMark(row.querySelector('.dashboard-row-mark'), answer?.owner ? { shape: 'dot', hue: 'owner' } : {});
         });
@@ -313,7 +320,7 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
      *  the page is shown as a level, made visible before its row is revealed (a hidden pane scrolls and focuses
      *  nothing). */
     function showTab(tabName, { row = '', asLevel = false } = {}) {
-        const name = tabName || 'logs';
+        const name = tabName || FIRST_TAB;
         if (!tabStrip.select(name)) return false;
         const panel = panels.find((candidate) => candidate.dataset.dashboardPanel === name);
         // One change of the layer stack: a level that Back to Settings replaces at once is never pushed and removed

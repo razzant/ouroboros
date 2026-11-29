@@ -45,8 +45,9 @@ html[data-layout="stack"] .settings-page { padding-inline: 12px; }
 @container sectionplace (min-width: 40rem) {
     #page-settings:is([data-settings-depth="0"], [data-settings-depth="1"]) > .app-page-header:not([data-return]) { position: absolute; inset: 0 0 auto; z-index: 2; }
     #page-settings:is([data-settings-depth="0"], [data-settings-depth="1"]) > .app-page-header:not([data-return]) + .settings-shell > .settings-home { margin-top: var(--page-header-row-h); }
-    #page-settings:is([data-settings-depth="0"], [data-settings-depth="1"]) > .app-page-header:not([data-return]) + .settings-shell .settings-page { padding-top: calc(var(--page-header-row-h) + var(--space-2)); }
-    .settings-shell[data-section-view="page"] .settings-page { padding-inline-start: var(--space-4); }
+    /* A page's first card stands on the line of the list's first row (ui.css --section-top), under the band. */
+    #page-settings:is([data-settings-depth="0"], [data-settings-depth="1"]) > .app-page-header:not([data-return]) + .settings-shell .settings-page { padding-top: calc(var(--page-header-row-h) + var(--section-top)); }
+    .settings-shell[data-section-view="page"] .settings-page { padding-top: var(--section-top); padding-inline-start: var(--space-4); }
     .settings-shell[data-section-view="page"] > .settings-home .settings-overview { margin-block-end: var(--space-3); }
     .settings-shell[data-section-view="page"] .settings-door-glyph.settings-overview-glyph { width: 20px; height: 20px; margin-inline-end: var(--space-2); }
 }
@@ -96,8 +97,9 @@ html[data-layout="stack"] #page-settings .settings-lead-col { gap: var(--space-2
     .settings-page[data-settings-arrive="in"] { animation-name: settings-page-fade; }
 }
 
-/* A page's body: one lead sentence if it has one (.settings-page-lead, first in its body), then objects of rows. Its
-   name is the header's. */
+/* A page's body: objects of rows, its name the header's. A first-level page starts with its first card; a deeper level
+   or a page's state (a key no longer saved, a server's live state, an agent's identity) may lead with one sentence
+   (.settings-page-lead, first in its body). */
 .settings-page-body { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
 .settings-page-lead {
     margin: 0;

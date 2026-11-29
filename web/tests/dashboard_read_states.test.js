@@ -53,6 +53,35 @@ test('Activity task list waits for migration and refreshes itself after publicat
     assert.equal(calls.filter(url => url === queueUrl).length, 4, 'destroy cancels migration retries');
 });
 
+test('Activity, the Dashboard\'s first page, reads when the Dashboard comes into view on it, and only then', async (t) => {
+    const { mount, routes, ws, window, calls } = setup(t);
+    emptyActivity(routes);
+    const state = { activePage: 'dashboard', dashboardActiveSubtab: 'activity' };
+    const activity = initActivity({ mount, ws, state });
+    const reads = () => calls.filter((url) => url === queueUrl).length;
+    const placeShown = async (page) => {
+        window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page } }));
+        for (let i = 0; i < 8; i += 1) await settle();
+    };
+    // A visit with no tab event (the owner opens the Dashboard, or comes back to it): the open page reads.
+    await placeShown('dashboard');
+    assert.equal(reads(), 1);
+    assert.match(section(mount, 'queue').textContent, /Nothing running or queued/);
+    // Another place, another chosen page, or a page with no box (one column's list): nothing is read.
+    window.dispatchEvent(new CustomEvent('ouro:page-shown'));  // an event with no detail says nothing either
+    await placeShown('chat');
+    state.dashboardActiveSubtab = 'logs';
+    await placeShown('dashboard');
+    state.dashboardActiveSubtab = 'activity';
+    mount.getClientRects = () => [];
+    await placeShown('dashboard');
+    assert.equal(reads(), 1);
+    activity.destroy();
+    delete mount.getClientRects;
+    await placeShown('dashboard');
+    assert.equal(reads(), 1, 'a destroyed page hears nothing');
+});
+
 test('Activity names known non-Project scope waits without implying a Project', async (t) => {
     const { mount, routes, ws } = setup(t);
     emptyActivity(routes);
@@ -846,18 +875,19 @@ test('Dashboard binds stored, keyboard and programmatic selection to the same na
     assertSelected('updates');
     assert.equal(document.activeElement.id, 'dashboard-tab-updates');
     assert.deepEqual(changes, ['costs', 'updates'], 'one key gesture causes one domain load');
-    dashboard.activateTab('activity');
+    dashboard.activateTab('evolution');
+    assertSelected('evolution');
+    const evolution = dashboard.page.querySelector('#dashboard-tab-evolution');
+    // Home goes to the list's first row, Activity (owner 27.11.2026).
+    await strip.fire('keydown', { target: evolution, key: 'Home', preventDefault() {} });
     assertSelected('activity');
-    const activity = dashboard.page.querySelector('#dashboard-tab-activity');
-    await strip.fire('keydown', { target: activity, key: 'Home', preventDefault() {} });
-    assertSelected('logs');
     const count = changes.length;
     dashboard.activateTab('not-a-tab');
-    assertSelected('logs');
+    assertSelected('activity');
     assert.equal(changes.length, count);
     dashboard.destroy();
     await strip.fire('click', { target: costs });
-    assertSelected('logs');
+    assertSelected('activity');
 });
 
 test('Logs files a wake-up group under Consciousness with its label, from the origin fact on its frames', async (t) => {

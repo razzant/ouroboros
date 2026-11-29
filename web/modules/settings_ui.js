@@ -155,8 +155,7 @@ const mountPermissions = rowsPage('permissions', {
     tune: tunePermissionRows,
     draw: (row) => {
         const rows = (...ids) => ids.map((id) => settingsRow(row(id))).join('');
-        return lead('What Ouroboros may change, and who looks before and after.')
-            + card({ title: 'What it may change', rows: rows('OUROBOROS_RUNTIME_MODE') })
+        return card({ title: 'What it may change', rows: rows('OUROBOROS_RUNTIME_MODE') })
             + card({ title: 'Who watches its actions', lead: 'The Safety Supervisor is a second model that reads a step before it runs.',
                 rows: rows('OUROBOROS_SAFETY_MODE', 'OUROBOROS_CONSCIOUSNESS_SAFETY_MODE', 'permissions:rules', 'permissions:supervisor', 'permissions:second-check'),
                 after: note('data-safety-skips role="status"') + note('data-safety-spares role="status" hidden') + note('data-safety-exits hidden')
@@ -213,8 +212,7 @@ function mountNotifications(container, { ctx }) {
                 <button type="button" class="btn btn-default btn-sm" data-notify-preview>Preview tone</button></span>`
             : '<button type="button" class="btn btn-default btn-sm" data-notify-test>Send a test</button>');
     const rows = (...ids) => ids.map((id) => settingsRow(rowById(id), { custom })).join('');
-    container.innerHTML = lead('When Ouroboros calls you back to this device.')
-        + `<div class="settings-stack">${card({ rows: rows('notify:enabled') })
+    container.innerHTML = `<div class="settings-stack">${card({ rows: rows('notify:enabled') })
             + card({ title: 'Notify me about', held: true, rows: rows('notify:needs_answer', 'notify:task_done', 'notify:important', 'notify:main_reply') })
             + card({ title: 'How', held: true, rows: rows('notify:sound', 'notify:tone_volume', 'notify:show_text', 'notify:test') })}</div>`
         + `<div data-notify-doors>${card({ rows: rows('notify:places') })}</div>`;
@@ -385,8 +383,7 @@ const mountComputer = rowsPage('computer', {
         const custom = (each) => (each.id === 'computer:address' ? '<span class="settings-row-end" data-lan-address></span>'
             : switchHtml(each, each.id === 'computer:autostart' ? 'data-autostart-toggle' : 'data-background-toggle'));
         const rows = (...ids) => ids.map((id) => (id === PASSWORD_KEY ? secretRowHtml(row(id)) : settingsRow(row(id), { custom }))).join('');
-        return lead('The computer Ouroboros runs on.')
-            + card({ title: 'Start and background', attrs: 'data-autostart-settings hidden', rows: rows('computer:autostart', 'OUROBOROS_DESKTOP_KEEP_RUNNING'),
+        return card({ title: 'Start and background', attrs: 'data-autostart-settings hidden', rows: rows('computer:autostart', 'OUROBOROS_DESKTOP_KEEP_RUNNING'),
                 after: note('id="settings-autostart-note" data-autostart-shared-note role="status" aria-live="polite" hidden') })
             + card({ title: 'Who can reach it', rows: rows(HOST_KEY, PASSWORD_KEY, 'computer:address') })
             + card({ rows: rows('computer:advanced', 'computer:about') });

@@ -3651,7 +3651,7 @@ it opens it, never closes it.
 ### A navigation row
 
 **A row that leads somewhere is one row everywhere**: a glyph, the destination's name over its current answer in
-the meta ink, and an end in one column for its mark and a chevron, or ↗ where the row leaves for another section
+the meta ink (two lines at most in a rail), and an end in one column for its mark and a chevron, or ↗ where the row leaves for another section
 (`.section-row`). It has no body of its own and the whole row is its door (Doors and containers); chosen, it takes
 the soft crimson, its glyph and words that tone's ink. The sidebar's Project rows, Settings' and Dashboard's lists
 are this row; a list groups it under a quiet group name, on a phone one card of rows per group.
@@ -3659,10 +3659,11 @@ are this row; a list groups it under a quiet group name, on a phone one card of 
 ### A section with pages
 
 Settings, Dashboard and Extensions share a list and page layout. From a 40rem section box, the list is a rail
-(`--section-rail-w`) beside its page. The band holds list controls (Settings' search; on phones, in the list) and
+(`--section-rail-w`) beside its page, whose first card stands level with the rail's first row. The band holds list controls (Settings' search; on phones, in the list) and
 page controls. The chosen row names its page; the heading stays for readers, deeper levels keep their names, and a page reached by a
 jump from another place shows its name after the named Back.
 A page is always open: initially Models in Settings, Skills in Extensions; later the device's last choice.
+Dashboard lists Activity first, open until another page is chosen, and Logs second; both say under their names what they hold.
 Extensions holds Skills, MCP servers, Browse and Sources. Editors open over their lists; Sources’ Publish one jumps to Skills with Back.
 Narrower, the list stands under the section name and Ouroboros's picture, or the page under Back and its name.
 Choosing a row keeps the list's position; the page arrives on `--motion-fade`. Section pages are never tabs (§3).
