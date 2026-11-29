@@ -86,7 +86,8 @@ def test_a_folderless_roots_task_drive_copy_reaches_a_worktree_child_and_takes_i
     assert folder.resolve().is_relative_to(copies.resolve()) and not folder.resolve().is_relative_to(data.resolve())
     branches = ("for-each-ref", "--format=%(refname)", "refs/heads/subagent/")
     assert git(source, *branches) == b"refs/heads/subagent/child\n"
-    assert str(folder.resolve()).encode() in git(source, "worktree", "list", "--porcelain")
+    listed = folder.resolve().as_posix().encode()  # Git names worktrees with forward slashes on Windows too
+    assert listed in git(source, "worktree", "list", "--porcelain")
     (folder / "a.txt").write_bytes(b"base\nchild\n")
     publish_capture(data, task)
     root = ToolContext(repo_dir=system, drive_root=data, task_id="parent", project_id="folderless",
@@ -104,7 +105,7 @@ def test_a_folderless_roots_task_drive_copy_reaches_a_worktree_child_and_takes_i
     assert git(folder, "status", "--porcelain") == b" M a.txt\n"  # the copy's Git link still reads
     assert trees.remove_worktree(task_id="child") and not folder.exists()
     assert git(source, *branches) == b""
-    assert str(folder.resolve()).encode() not in git(source, "worktree", "list", "--porcelain")
+    assert listed not in git(source, "worktree", "list", "--porcelain")
     assert source_loan_probe(data)(drive) == ""
     gone = prune_task_drives(data, retention_days=0, live=lambda _task: False, rested=rested, rest=rest)
     assert [row["task_id"] for row in gone["pruned"]] == ["parent"] and not drive.exists()

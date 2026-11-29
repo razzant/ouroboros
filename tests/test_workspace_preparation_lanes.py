@@ -8,6 +8,7 @@ reservations, receipts and real copies held at their snapshot step.
 """
 from __future__ import annotations
 
+import os
 import pathlib
 import threading
 import time
@@ -290,7 +291,8 @@ def test_a_worktree_child_copies_from_its_works_own_task_drive_and_other_writers
     (tricky / "admin" / "commondir").write_text(f"{other / '.git'}\n", encoding="utf-8")
     (tricky / "wt").mkdir()
     (tricky / "wt" / ".git").write_text("gitdir: ../admin\n", encoding="utf-8")
-    assert "keeps its Git directory" in admit("self_worktree", str(tricky / "wt"))[3]
+    tricky_refusal = admit("self_worktree", str(tricky / "wt"))[3]  # Windows' root probe reads Git's answer in its
+    assert ("keeps its Git directory" if os.name != "nt" else "invalid external workspace") in tricky_refusal  # locale
     assert git(other, "for-each-ref", "--format=%(refname)", "refs/heads/subagent/") == b""
     elsewhere = admit("self_worktree", str(copy_), parent="other")[3]  # the same copy, another task's own drive
     assert ("overlap the Ouroboros data drive. In runtime data a worktree child copies only from this work's own task "
