@@ -150,7 +150,7 @@ def _free_cycle_gate(
     emit_review_cycles_exhausted(
         getattr(ctx, "event_queue", None), ctx.drive_root,
         surface="commit_gate", task_id=str(getattr(ctx, "task_id", "") or ""),
-        cycles_paid=int(ceiling["cycles_paid"]), cap=int(ceiling["cap"]),
+        cycles_paid=int(ceiling["cycles_paid"]), cap=int(ceiling["cap"]), allowance=ceiling.get("allowance"),
         enforcement=RECORDED_REVIEW_AUTHORITY, root_task_id=root_task_id, fingerprint=str(fp),
     )
     # The spent allowance is a free replay: the outcome returns for the author's explicit decision.
@@ -1393,7 +1393,8 @@ def get_tools() -> List[ToolEntry]:
         "continuation (review_reference + author_disposition). preflight_reviewer optionally buys ONE named row's early look at the worktree first (review_change surface=preflight): it informs, never "
         "gates, and its record never answers the panel; it spends the same paid allowance as the panel, so a new look is not bought when only the new panel's wave is left (recorded not_performed with its reason). Without it the commit records preflight not_performed, "
         "a fact rather than a bypass. Omitted reviewers mean the whole pool; outside Cyber Pro name at least one ticked reviewer "
-        "and give a reason when you name fewer than all; Cyber Pro composes freely. Unticked advisers never count."
+        "and give a reason when you name fewer than all; Cyber Pro composes freely. Unticked advisers never count. "
+        "Its review outcomes and read-only readbacks carry code_review_allowance: the work's one paid code-review count."
     )
     reviewed_commit_description = "Commit already-changed files of Ouroboros's own body (system_repo) through the unified reviewed commit workflow: " + reviewed_commit_contract
     legacy_commit_description = "Older name of commit_reviewed: commit changes to Ouroboros's own body through the same reviewed workflow. It runs " + reviewed_commit_contract
