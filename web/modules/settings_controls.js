@@ -709,14 +709,15 @@ export function settingsRow(row, ctx = {}) {
     const id = rowDomId(row);
     const name = escapeHtmlAttr(row.name);
     const meta = `<span id="${id}-meta" data-setting-meta>${escapeHtmlAttr(row.meta || '')}</span>`;
+    const more = row.more ? `<details class="ui-disclosure settings-row-more"><summary>More</summary><p class="settings-row-copy">${escapeHtmlAttr(row.more)}</p></details>` : '';
     // A wide control (a strip, a list, a longer field, a number that names "No limit", a row's own buttons) goes under
     // the words sooner than a door, a switch, a key's state or a short number (settings.css `[data-wide]`).
     const kind = control.as || control.kind || 'custom';
     const wide = !['door', 'switch', 'secret', 'choices'].includes(kind) && (kind !== 'number' || control.noLimit);
     const attrs = `class="ui-row settings-row" data-setting-row="${escapeHtmlAttr(row.id)}" data-kind="${escapeHtmlAttr(kind)}"${control.noLimit ? ' data-no-limit' : ''}${wide ? ' data-wide' : ''}${row.meta ? '' : ' data-no-meta'}`;
-    if (control.kind === 'door') {  // the whole row is the press: phrasing content only
+    if (control.kind === 'door') {  // the whole row is the press: phrasing content only, so its More stands under it
         return `<button type="button" ${attrs} data-setting-door${isDoorId(control.to) ? ` aria-label="${escapeHtmlAttr(settingsDoorName(row.name, control.to))}"` : ''}><span class="ui-row-title">${name}</span>`
-            + `<span class="ui-row-meta">${meta}</span><span class="ui-row-actions">${controlHtml(row, control, ctx)}</span></button>`;
+            + `<span class="ui-row-meta">${meta}</span><span class="ui-row-actions">${controlHtml(row, control, ctx)}</span></button>${more}`;
     }
     const labelled = ['number', 'text', 'secret', 'select'].includes(control.kind);
     return `<div ${attrs}>
@@ -724,7 +725,7 @@ export function settingsRow(row, ctx = {}) {
         <div class="ui-row-meta">${meta}</div>
         <div class="ui-row-actions">${controlHtml(row, control, ctx)}</div>
         <span class="ui-result settings-row-result" id="${id}-result" data-setting-result role="status" aria-live="polite"></span>
-        ${row.more ? `<details class="ui-disclosure settings-row-more"><summary>More</summary><p class="settings-row-copy">${escapeHtmlAttr(row.more)}</p></details>` : ''}
+        ${more}
     </div>`;
 }
 

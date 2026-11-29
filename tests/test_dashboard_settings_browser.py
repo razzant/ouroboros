@@ -578,7 +578,7 @@ def test_no_tab_scrolls_sideways_at_the_floor_and_a_three_way_choice_keeps_one_l
     # DESIGN:432–437: one line when its words fit; otherwise the strip wraps inside its row, never sideways.
     strip = page.evaluate(STRIP_MEASURE, ['OUROBOROS_CONSCIOUSNESS_AUTONOMY',
         '#page-dashboard [data-setting-row="OUROBOROS_CONSCIOUSNESS_AUTONOMY"] .ui-segment-group'])
-    assert [button['label'] for button in strip['buttons']] == ['Advises', 'Acts', 'Evolves']
+    assert [button['label'] for button in strip['buttons']] == ['Advises', 'Acts', 'Changes itself']
     if strip['needed'] <= strip['row']['right'] - strip['row']['left'] + 0.5:
         assert len({round(button['top']) for button in strip['buttons']}) == 1, strip
     assert all(button['lines'] == 1 and button['left'] >= strip['left']

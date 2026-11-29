@@ -25,7 +25,31 @@ def _built(tmp_path, monkeypatch, *, books=80_000, ratio=None, page_chars=0):
         ChronicleStore(memory.drive_root).ensure_activated()
         _page(memory.drive_root, "1", 10, 11, text="Story. " * (page_chars // 7))
     core = context._capture_context_core(env, memory, dict(_TASK), None, None)
-    core = dataclasses.replace(core, architecture_md=core.architecture_md + "\n\n" + "word " * (books // 5))
+    core = dataclasses.replace(core, body_map=core.body_map + "\n\n" + "word " * (books // 5))
+    if ratio is not None:
+        monkeypatch.setattr(context_fit, "_route_calibration_ratio", lambda *_a, **_kw: ratio)
+
+    def plan(window, *, status="asserted", preferred="max", tool_schemas=None):
+        evidence = SimpleNamespace(route_fp="r", status=status, stale=status != "asserted", window_tokens=window)
+        return context._build_context_fit_plan(env, core, dict(_TASK), preferred_mode=preferred, tool_schemas=tool_schemas,
+                                               route_resolver=lambda *_a, **_kw: ({"model": "m", "provider": "p"}, evidence))
+    return core, plan
+
+
+def _built_with_map_parts(tmp_path, monkeypatch, *, headings, body="", ratio=None):
+    """``_built`` whose pressure is a real Body Map (``_reference_book_fixtures.booked``): ``headings`` mechanisms of
+    ``body`` size the Map whole, which Max holds, while its parts and addresses stay short, the lawful step a frame
+    the window lowered takes (``memory_floor.lowered_maps``; the capture's reader is ``section_root``)."""
+    from types import SimpleNamespace
+
+    from ouroboros import context, context_fit
+    from tests._memory_view_context import world
+    from tests._reference_book_fixtures import booked
+
+    env, memory, _rooms = world(tmp_path)
+    core = booked(context._capture_context_core(env, memory, dict(_TASK), None, None), tmp_path,
+                  headings=headings, body=body)
+    assert core.section_root and core.section_task_id and len(core.body_map_parts) < len(core.body_map)
     if ratio is not None:
         monkeypatch.setattr(context_fit, "_route_calibration_ratio", lambda *_a, **_kw: ratio)
 
@@ -57,6 +81,23 @@ def _rebind(monkeypatch, root, plan, messages, *, window, ratio=1.0, status="ass
                                              tool_schemas=[])
     events = [json.loads(line) for line in (root / "logs" / "events.jsonl").read_text(encoding="utf-8").splitlines()]
     return rebound, mode, [e for e in events if e.get("checkpoint_kind") == "context_fit_route_rebound"][-1]
+
+
+def _round(tmp_path, plan, *, mode="low", words=0):
+    """A real round-call context on ``plan``: its own measurement, usage and transcript (``words`` of owner text)."""
+    from ouroboros import loop
+
+    tool_ctx = SimpleNamespace(messages=None, active_context_mode=mode, context_fit_plan=plan, task_metadata={},
+                               _context_overflow_retries=set(), _execution_trace={})
+    messages = [*plan.messages_for(mode), *([{"role": "user", "content": "word " * words}] if words else [])]
+    ctx = loop._RoundModelCallContext(
+        llm=SimpleNamespace(), messages=messages, tools=SimpleNamespace(_ctx=tool_ctx), context_fit_plan=plan,
+        active_model=plan.model, tool_schemas=[], active_effort="high", max_retries=1, drive_logs=tmp_path / "logs",
+        task_id="t", round_idx=1, event_queue=None, accumulated_usage={"execution_id": "e"}, task_type="task",
+        active_use_local=False, active_context_mode=mode, drive_root=tmp_path)
+    tool_ctx.messages = ctx.messages
+    (tmp_path / "logs").mkdir(exist_ok=True)
+    return ctx
 
 
 def _refusal_ctx(tmp_path, plan):

@@ -1,5 +1,6 @@
 """Shared evidence sections: the task contract and its effective claims, the
-host-attested verification receipts, and the owner's verbatim corpus.
+host-attested verification receipts, the owner's verbatim corpus and the marks
+in force at a result ask (the readings, and the room's late reviews kept apart).
 
 Each section carries its sources' own text and discloses omissions. Readers: result
 review (``tools.review_result``), delivery criteria (``loop_delivery``), owner
@@ -14,7 +15,7 @@ import hashlib
 import json
 import logging
 import pathlib
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 # The parent logger name is pinned on purpose: records moved with their code
 # keep the exact `%(name)s` every handler and reader saw before the split.
@@ -223,25 +224,111 @@ def _accept_receipt_exhibits(receipts: list) -> list:
     } for idx, r in enumerate(x for x in (receipts or []) if isinstance(x, dict))]
 
 
-def marks_in_force(ctx: Any, task_id: str) -> List[Dict[str, Any]]:
-    """The marks in force at a result ask, as a reviewer's readings beside the rows they target: the work's room
-    (Main's for a tree outside every Project) and the global ones, each with its ``id``, ``scope``, ``text``, its
-    author (``who``: ``chronicle_store.draft_signer`` for the mind, else the author's kind), its ``date`` and
-    whether the work under review set it itself (``own``). Raises what the store raised: the caller names it."""
-    from ouroboros.chronicle_store import ChronicleStore, draft_signer
+def marks_in_force(ctx: Any, task_id: str) -> Tuple[str, List[Dict[str, Any]]]:
+    """``(room, marks)``: the room a result ask reads (``"Main"``, also for a tree outside every Project, or
+    ``"Project room <chat id>"``) and the marks in force there and globally, beside the rows they target. A reading
+    has its ``id``, ``scope``, ``text``, author (``who``: ``chronicle_store.draft_signer`` for the mind, else the
+    author's kind), the day it was marked (``date``), its ``target`` as the marks block names it (a chat row's address
+    carries the row's own time, never the day the mark was placed; an incomplete one reads ``?``) and whether the work
+    under review set it itself (``own``). The host's late reviews of the room are no readings: each is the room view's
+    own entry (``late_review``: its source and sha) with its full source's ``path`` in the runtime data, kept apart as
+    advice. Raises what the store raised: the caller names it."""
+    from ouroboros.chronicle_store import ChronicleStore, draft_signer, is_late_review_mark
     from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
+    from ouroboros.memory_view_marks import late_review_entry, mark_entry
     from ouroboros.projects_registry import project_chat_for_task_tree
 
     meta, store = getattr(ctx, "task_metadata", None) or {}, ChronicleStore(ctx.drive_root)
-    room = project_chat_for_task_tree(ctx.drive_root, task_id, meta.get("parent_task_id"), meta.get("root_task_id"))
+    room = str(project_chat_for_task_tree(ctx.drive_root, task_id, meta.get("parent_task_id"), meta.get("root_task_id"))
+               or WEB_UI_CHAT_ID)
     readings = []
-    for mark in store.active_marks(str(room or WEB_UI_CHAT_ID)) if store.log_path.exists() else []:
+    for mark in store.active_marks(room) if store.log_path.exists() else []:
+        if is_late_review_mark(mark):  # its full source by the path a reading seat opens, not a reader it cannot call
+            readings.append({**late_review_entry(mark, str), "path": _runtime_path(mark)})
+            continue
         author = mark.get("author") if isinstance(mark.get("author"), dict) else {}
         readings.append({"id": mark.get("id"), "scope": mark.get("scope") or "room", "text": mark.get("text") or "",
                          "who": draft_signer(author) if author.get("kind") == "mind" else author.get("kind") or "not recorded",
                          "date": str(mark.get("ts") or "")[:10] or "date not recorded",
-                         "own": str(author.get("task_id") or "") == task_id})
-    return readings
+                         "target": mark_entry(mark, str)["target"], "own": str(author.get("task_id") or "") == task_id})
+    return ("Main" if room == str(WEB_UI_CHAT_ID) else f"Project room {room}"), readings
+
+
+def _runtime_path(mark: Any) -> str:
+    """A late review's full source as a path in the runtime data, which a reviewing seat with file tools opens: the
+    writer's own ``read_file`` reader on the runtime data, else a task source's place in its task's artifact store
+    (``headless.ARTIFACTS_DIR``), whatever reader its writer named; ``""`` for any other source, whose place the ask
+    does not claim."""
+    from ouroboros.headless import ARTIFACTS_DIR
+
+    mark = mark if isinstance(mark, dict) else {}
+    target = mark.get("target_ref") if isinstance(mark.get("target_ref"), dict) else {}
+    read = (mark.get("review") or {}).get("source_read") if isinstance(mark.get("review"), dict) else None
+    args = read.get("arguments") if isinstance(read, dict) and isinstance(read.get("arguments"), dict) else {}
+    if isinstance(read, dict) and read.get("tool") == "read_file" and args.get("root") == "runtime_data" and args.get("path"):
+        return str(args["path"])
+    if target.get("kind") != "task_source" or target.get("root") != "artifact_store":
+        return ""
+    task_id, path = str(target.get("task_id") or ""), str(target.get("path") or "")
+    return f"{ARTIFACTS_DIR.as_posix()}/{task_id}/{path}" if task_id and path else ""
+
+
+# How a result ask names the marks in force (``marks_in_force``): the readings, then the room's late reviews as advice.
+# A late review names its full source by its path in the runtime data, which a reviewing seat with file tools opens;
+# the room view's memory_read reader is a call no reviewing seat can make.
+_READINGS = {"head": "Readings: the marks in force at this ask ({room} and the global ones), each with its author, the "
+                     "day it was marked and its target.",
+             "reading": "- [mark {id} by {who}, marked {date}; {scope}{own}; target {target}] {text}",
+             "own": "; set by the work under review",
+             "late_head": "Late review feedback (host) of {room}: {intro}",
+             "late": "- [mark {id} by host, kept since {date}; full source {path} in the runtime data, sha256 {sha}] {text}",
+             "late_unplaced": "- [mark {id} by host, kept since {date}; full source sha256 {sha}] {text}",
+             "unreadable": "Readings: the marks in force could not be read here ({error})."}
+
+
+def _late_head(room: str) -> str:
+    from ouroboros.memory_view_marks import LATE_REVIEW_INTRO
+
+    return _READINGS["late_head"].format(room=room, intro=LATE_REVIEW_INTRO.format(who="the integrating mind releases it"))
+
+
+def _indented(text: Any) -> str:
+    """An entry's further lines (its target's or its text's) under its first, whatever line break they carry: never
+    a heading of the ask."""
+    return "\n  ".join(str(text or "").splitlines())
+
+
+def readings_lines(ctx: Any, task_id: str) -> List[str]:
+    """The result ask's lines for the marks in force: the readings under their own line, the room's late reviews
+    under the room view's advisory framing (``memory_view_marks.LATE_REVIEW_INTRO``), each head naming the room read;
+    none when nothing is in force, and one host line when the store is unreadable (the rest of what was asked
+    stands). A mark's further lines are indented under its own, as a row's words are (``words_block``)."""
+    try:
+        room, marks = marks_in_force(ctx, task_id) if getattr(ctx, "drive_root", None) else ("", [])
+    except Exception as exc:  # an unreadable store hides nothing else of what was asked
+        return [_READINGS["unreadable"].format(error=f"{type(exc).__name__}: {exc}")]
+    readings = [item for item in marks if "late_review" not in item]
+    late = [item for item in marks if "late_review" in item]
+    lines = [_READINGS["head"].format(room=room), *(_indented(_READINGS["reading"].format(
+        **{**item, "own": _READINGS["own"] if item["own"] else ""})) for item in readings)] if readings else []
+    return lines + ([_late_head(room), *(_indented(_READINGS["late" if item["path"] else "late_unplaced"].format(
+        id=item["id"], date=item["date"], path=item["path"], text=item["text"], sha=item["late_review"]["sha256"][:12]))
+        for item in late)] if late else [])
+
+
+def readings_words_material() -> List[str]:
+    """The result ask's own words for the marks in force over fixed placeholders, in every branch ``readings_lines``
+    writes (Main or a Project room, both scopes, a reading the work under review set or not, the late reviews, an
+    unreadable store): they belong to the result review's contract (``tools.review_result.result_contract_words``)."""
+    item = {"id": "⟨id⟩", "who": "⟨who⟩", "date": "⟨date⟩", "target": "⟨target⟩", "text": "⟨text⟩"}
+    rooms = ("Main", "Project room ⟨room⟩")
+    return [*(_READINGS["head"].format(room=room) for room in rooms),
+            *(_READINGS["reading"].format(**item, scope=scope, own=own)
+              for scope in ("room", "global") for own in ("", _READINGS["own"])),
+            *(_late_head(room) for room in rooms),
+            *(_READINGS[key].format(id="⟨id⟩", date="⟨date⟩", path="⟨path⟩", sha="⟨sha⟩", text="⟨text⟩")
+              for key in ("late", "late_unplaced")),
+            _READINGS["unreadable"].format(error="⟨error⟩")]
 
 
 def _accept_effective_claims(

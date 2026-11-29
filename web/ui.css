@@ -288,6 +288,9 @@
     --sidebar-max-width: 560px;
     /* A docked room holds the fully folded composer, a question count and Latest's reserved end on one line. */
     --room-min-width: 320px;
+    /* A wide room's reading column (DESIGN "A wide room reads in one column"): px like the type, so a line keeps its
+       characters; 960 keeps the left voice's 760px measure, its 80 %. */
+    --room-reading-width: 960px;
     --project-panel-width: clamp(340px, 36vw, 440px);
     /* One hover fill for an item in a popup menu or a picker list. Six menus
        used five different fills (0.04 / 0.06 / 0.08 / an accent tint / an

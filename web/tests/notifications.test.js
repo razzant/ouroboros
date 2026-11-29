@@ -348,7 +348,7 @@ test('the gate answers disabled, category-off, duplicate and text policy', () =>
 });
 
 test('the status line states what this client can actually do', () => {
-    assert.match(notifyStatusText({ enabled: false }), /off/);
+    assert.match(notifyStatusText({ enabled: false }), /^Off\. Turn it on/);
     assert.match(notifyStatusText({ enabled: true, supported: false }), /no system notifications/);
     assert.match(notifyStatusText({ enabled: true, supported: true, permission: 'denied' }), /denied/);
     assert.match(notifyStatusText({ enabled: true, supported: true, permission: 'default' }), /not been granted/);
@@ -364,7 +364,7 @@ test('attention status distinguishes native desktop attention from browser suppo
     assert.match(attentionStatusText(), /no native attention bridge/);
     // Off is said once, by the status line above; the attention line adds nothing then (U095).
     assert.equal(attentionStatusText({ enabled: false, nativeAttention: true }), '');
-    assert.match(notifyStatusText({ enabled: false, supported: true }), /^Notifications are off/);
+    assert.equal(notifyStatusText({ enabled: false, supported: true }), 'Off. Turn it on to get alerts on this device.');
 });
 
 function notifierFixture({ permission = 'granted', prefs = { ...ON, task_done: true } } = {}) {
@@ -738,7 +738,7 @@ test('settings controls paint current state and gate on the master switch', asyn
     assert.equal(inputs[0].checked, false);
     assert.equal(inputs[1].disabled, true, 'categories are inert while notifications are off');
     assert.equal(button.disabled, true);
-    assert.match(status.textContent, /off/);
+    assert.match(status.textContent, /^Off\. Turn it on/);
 
     await notifier.setPref('enabled', true);
     assert.equal(inputs[0].checked, true);

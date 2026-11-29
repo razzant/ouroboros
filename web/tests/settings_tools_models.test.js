@@ -1422,7 +1422,7 @@ test('an MCP no-send, a failed Test and a listing error keep their path, host an
         walk(root);
         return found;
     };
-    const words = 'Sign-in stopped before anything changed at the provider: the certificate presented for the provider comes from an authority this computer doesn’t trust. If you trust that authority, add its certificate under Extra certificate bundle in Settings → This computer → Advanced, then try again.';
+    const words = 'Sign-in stopped before anything changed at the provider: the certificate presented for the provider comes from an authority this computer doesn’t trust. If you trust that authority, add its certificate under Extra certificate bundle in Settings → Host computer → Advanced, then try again.';
     const detail = 'connecting to broker.synthetic.test: certificate verify failed: unable to get local issuer certificate';
     const unusable = 'OUROBOROS_EXTRA_CA_BUNDLE is not readable: /Users/synthetic-owner/bank-root.pem ([Errno 2] No such file or directory)';
     const path = 'tools/slack';
