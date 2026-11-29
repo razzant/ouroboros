@@ -1251,7 +1251,8 @@ export function createChatDecision({
             const picker = bubble.querySelector('.chat-routing-card');
             const outcome = paintAttachmentOutcome(bubble, annotation);
             if (!actionable) {
-                // The picker gives its box to the receipt (holdSlot) until a rest where opening it moves nothing read.
+                // The picker gives its box to the receipt (holdSlot): at a rest it opens where that moves nothing read,
+                // and shown it closes to the receipt first (closeSlot).
                 const slot = picker ? holdSlot(picker) : null;
                 picker?.remove();
                 const noted = renderRoutingAnnotation(bubble, annotation, chatId);
