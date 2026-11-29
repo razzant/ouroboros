@@ -154,7 +154,8 @@ def cold_start_witness(root: Any, route_fp: str, model: str, view_kind: str, loc
 
 def _count_cold_start(root, route_fp, view_kind, forms, usable, sendable) -> None:
     from ouroboros.capability_evidence import (
-        _TOKEN_DENSITY_MIN_CHARS, MAIN_DENSITY_BASIS, record_token_density, resolve_main_token_density,
+        _TOKEN_DENSITY_MIN_CHARS, LOCAL_START_SOURCE, MAIN_DENSITY_BASIS, record_token_density,
+        resolve_main_token_density,
     )
 
     if not route_fp or forms is None or not sendable or sendable * 4 < _TOKEN_DENSITY_MIN_CHARS:
@@ -172,7 +173,7 @@ def _count_cold_start(root, route_fp, view_kind, forms, usable, sendable) -> Non
     exact = _instance_count(rows, schemas)
     if exact > 0:  # ``covers``: an older witness of another size keeps no newer one out
         record_token_density(root, LOCAL_DENSITY_MODEL, prompt_chars=(chars + 3) // 4 * 4, prompt_tokens=exact,
-                             source="local_start_count", route_fp=route_fp, basis=MAIN_DENSITY_BASIS,
+                             source=LOCAL_START_SOURCE, route_fp=route_fp, basis=MAIN_DENSITY_BASIS,
                              view_kind=view_kind, covers=int(sendable))
 
 

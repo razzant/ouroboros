@@ -3,20 +3,23 @@
 
 The owner chose (15–16.11, 28.11) that the minimum Nano view fits the main model's window by construction:
 synthetic gibberish memory, two tokenizers, a failing check when SYSTEM or BIBLE outgrow their allowance, memory
-up to M(W) = W - R - K(W) - F - X with work K(W) = max(15000, ceil(3W/16)) and the reply floor R = 8192.
+up to M(W) = W - R - K(W) - F - X with work K(W) = max(15000, ceil(3W/16)) and the reply floor R = 8192. F is the
+first round's frame as measured: a fresh install's may not grow past its reference (FRAME_REFERENCE), by part.
 
-This instrument builds a queued Web Main start with the real context capture and the shipped start planner
-(its own estimates and density; nothing here chooses forms), prepares the local candidate the local lane would
-send, and counts it with each pinned public tokenizer and chat template. Exact spans of the prepared candidate are
-ablated to price the frame F (no memory, no work), the memory S and the work, once each seeded producer is found
-whole in it (the knowledge index as its outline). Every profile is a fresh install's: its default-on built-ins
-installed and turned on by their own installer. Profiles: fresh memory; mature gibberish (Cyrillic, Latin, JSON)
-just under the promised M = W - R - K(W) - 36 808 (20 000 at 80 000), where the knowledge index must yield to its
-outline; the same memory held in an active mark beside the room's chronicle; and memory over this frame's measured
-M(W), a negative control the lane must see as a start that does not fit. It neither connects to a model nor
-qualifies any serving tokenizer or window; the report holds numbers and hashes, never prompt text. The pinned
-public anti-slop text is installed as an enabled, reviewed Hub skill of the synthetic profile, so the product
-draws its card and body: a count-only fixture, never run.
+This instrument builds a queued Web Main start with the real context capture and the shipped start planner (its
+own estimates and density; nothing here chooses forms) and runs the product's own first Main round on it: the local
+lane counts the candidate exactly before dispatch, and a refusal there runs the round's refusal passes. A stub server
+answers with its count and generates nothing; the sent candidate is the start, counted with each pinned public
+tokenizer and chat template. Exact spans of it are ablated to price the frame F (no memory, no work), the memory S
+and the work, once each seeded producer is found whole in it (the knowledge index as its outline). Every profile is
+a fresh install's: default-on built-ins installed and turned on, their extensions loaded in this process so the tools
+they register stand in the start. A second start on the same installation must fit without a refusal. Profiles:
+fresh memory; mature gibberish (Cyrillic, Latin, JSON) just under M_test = min(20 000, M(W) of its measured frame)
+(less beside a frame over 36 808: said, not failed), where the knowledge index must yield to its outline; the same
+memory in an active mark beside the room's chronicle; and memory over this frame's measured M(W), a negative control
+the lane must see as a start that does not fit. It neither connects to a model nor qualifies any serving tokenizer
+or window; the report holds numbers and hashes, never prompt text. The pinned public anti-slop text is installed as
+an enabled, reviewed Hub skill of the synthetic profile, so the product draws its card and body: never run.
 
 Pinned inputs: MODELS (tokenizer and chat template of each model at a revision, by size and SHA-256) and the Hub
 anti-slop file (SKILL_PIN); --fetch retrieves a missing or mismatched one, retrying once. CI installs the wheels of
@@ -89,6 +92,17 @@ def memory_limit(window: int, frame: int, extra: int = 0) -> int:
 
 FRAME_LIMIT = WINDOW - REPLY_FLOOR - work_floor(WINDOW) - MEMORY_CHOICE  # 36 808: the frame that leaves 20 000
 PROMISED_M = memory_limit(WINDOW, FRAME_LIMIT)  # 20 000: the memory promised beside a frame at its allowance
+# A fresh install's first-round frame F by part, without this machine's strings (``machine_free``); r5: 29.11.2026,
+# product files of 92b54486, three runs. It may grow by FRAME_TOLERANCE (their spread rounded up to 50, at most 150);
+# a change growing it more takes the tokens from M(W) and re-measures these numbers, date and commit, in its PR.
+FRAME_PARTS = ("governance", "round_facts", "notices", "extension_tools", "rest")
+FRAME_REFERENCE = {
+    "qwen35": {"F": 35_477, "governance": 18_146, "round_facts": 553, "notices": 54, "extension_tools": 323,
+               "rest": 16_401},
+    "gemma4": {"F": 36_355, "governance": 18_524, "round_facts": 590, "notices": 60, "extension_tools": 450,
+               "rest": 16_731},
+}
+FRAME_TOLERANCE = 50
 
 
 def sha(data: bytes) -> str:
@@ -170,16 +184,29 @@ def reference_instruction(raw):
     return raw
 
 
+def unload_extensions():
+    """Unload every extension bundle this process holds (an earlier profile's) by the product's own unload."""
+    from ouroboros import extension_loader
+
+    for name in extension_loader.snapshot()["extensions"]:
+        extension_loader.unload_extension(name)
+
+
 def install_default_builtins(drive):
-    """This host's default-on built-ins, as a new install's starter gets them: ``install_builtin_skill`` asking to
-    turn on when ready, then the ordinary turn-on (its review, grant, conflict and dependency checks and the switch
-    it writes). Only their extension processes are not started, so no card names a tool a running one registers."""
-    from ouroboros import skill_lifecycle_actions
+    """This host's default-on built-ins as a new install's starter gets them: ``install_builtin_skill``, then the
+    ordinary turn-on (review, grants, dependencies, switch, extension load). Extensions load in this process, as the
+    product loads one without native or declared dependencies; a child-process catalog is refused (r4, item 5)."""
+    from ouroboros import extension_loader, extension_process_runner, skill_lifecycle_actions
+    from ouroboros.extension_liveness import is_extension_live
     from ouroboros.skill_builtin import default_on_names, install_builtin_skill
+
+    def no_child(*_args, **_kwargs):
+        raise RuntimeError("the reference run starts no extension process")
 
     seed, drive = ROOT / "skills", Path(drive)
     names = default_on_names(seed)
-    with patch.object(skill_lifecycle_actions, "_reconcile", lambda *_args, **_kwargs: {"action": None}):
+    unload_extensions()
+    with patch.object(extension_process_runner, "catalog_extension_surfaces", no_child):
         for name in names:
             installed = install_builtin_skill(name, drive_root=drive, seed_dir=seed, turn_on_when_ready=True,
                                               installed_by="owner", reason="starter skills")
@@ -187,7 +214,10 @@ def install_default_builtins(drive):
             if not installed.get("ok") or not turned.get("enabled"):
                 raise ValueError(f"default-on built-in {name} did not install and turn on: "
                                  f"{installed.get('error') or turned}")
-    return names
+    loaded = extension_loader.snapshot()
+    if dead := [name for name in names if name in loaded["extensions"] and not is_extension_live(name, drive)]:
+        raise ValueError(f"default-on extensions loaded but not live: {dead}")
+    return names, loaded["tools"]
 
 
 def install_instruction(drive, raw):
@@ -370,22 +400,52 @@ def memory_spans(observed):
     return {name: text for name, text in spans.items() if text}
 
 
-def capture_start(text, model, count, source, *, present, sizes):
-    """Build one ordinary Nano start on a fresh synthetic profile served by ``model`` and prepare its local candidate.
+def first_round(llm, registry, ctx, plan, tools, task, drive):
+    """This start's first Main round, the product's own (``loop._call_round_model``) set up as ``run_llm_loop`` sets
+    up a turn, its refusal passes included; returns the round context, the stub's answer and the passes' checkpoints."""
+    import queue
 
-    The tokenizer serves the whole start, as one installation's model does: a cold start counts its uncut request
-    on the instance (``context_measurement.cold_start_witness``), so each model plans on its own profile and evidence."""
+    from ouroboros import loop
+    from ouroboros.agent_dispatch import _initial_effort_for
+    from ouroboros.loop_messages import _initialize_owner_directives
+    from ouroboros.loop_model_call import _RoundModelCallContext
+
+    messages, usage = plan.messages_for(plan.initial_mode), {"_task_attempt": None}
+    ctx.context_fit_plan, ctx.active_context_mode = plan, plan.initial_mode
+    ctx._accumulated_usage, ctx.messages, ctx.task_id = usage, messages, task["id"]
+    loop._reset_turn_state(ctx)
+    _initialize_owner_directives(ctx, messages)
+    schemas, _extra = loop._setup_dynamic_tools(registry, list(tools), messages, context_mode=plan.initial_mode,
+                                                gateway=True)
+    logs, events = drive / "logs", queue.Queue()
+    logs.mkdir(parents=True, exist_ok=True)
+    call = _RoundModelCallContext(
+        llm=llm, messages=messages, tools=registry, context_fit_plan=plan, active_model=plan.model,
+        tool_schemas=schemas, active_effort=_initial_effort_for(task, "task"), max_retries=3, drive_logs=logs,
+        task_id=task["id"], round_idx=1, event_queue=events, accumulated_usage=usage, task_type="task",
+        active_use_local=True, active_context_mode=plan.initial_mode, drive_root=drive,
+        emit_progress=lambda *_args, **_kwargs: None)
+    message, _cost, _mode = loop._call_round_model(call)
+    kinds = []
+    while not events.empty():
+        event = events.get_nowait()
+        data = event.get("data") if isinstance(event, dict) and isinstance(event.get("data"), dict) else event
+        if isinstance(data, dict) and data.get("checkpoint_kind"):
+            kinds.append(data["checkpoint_kind"])
+    return call, message, kinds
+
+
+def capture_start(text, model, count, source, *, present, sizes, installed=None):
+    """One ordinary Nano start on a fresh synthetic profile served by ``model``, through its first Main round; a cold
+    start counts its uncut request on the instance (``cold_start_witness``). ``installed``: an earlier start's results
+    on this profile, whose installation, memory and evidence a second start reuses."""
     from ouroboros import config, context, context_fit, context_health, local_model, memory_view, send_clock
-    from ouroboros import usage_accounting as ua
     from ouroboros.agent import Env
     from ouroboros.client_surface import normalize_client_surface
-    from ouroboros.context_budget import OWNER_NANO_TARGET_TOKENS, LocalContextTooLargeError
     from ouroboros.context_fit import MinimumViewUnfit
     from ouroboros.llm import LLMClient
     from ouroboros.local_model_server import input_fingerprint
-    from ouroboros.loop_llm_call import MAIN_LOOP_MAX_TOKENS
     from ouroboros.memory import Memory
-    from ouroboros.physical_attempt_context import PhysicalAttemptContext
     from ouroboros.queue_observation import load_queue_document
     from ouroboros.safety_config import OWNER_RULES_KEY, owner_rules_section
     from ouroboros.server_routing_context import RootSnapshot, _decision_turn_metadata, addressable_roots
@@ -399,13 +459,17 @@ def capture_start(text, model, count, source, *, present, sizes):
     env = Env(repo_dir=ROOT, drive_root=drive)
     memory = Memory(drive_root=drive, repo_dir=ROOT)
     memory.ensure_files()
-    builtins = install_default_builtins(drive)
-    if present:
-        install_instruction(drive, source["instruction"])
-    seeded = seed_memory(memory, sizes) if sizes else {}
-    rules = abracadabra("Nano rules", sizes["rules"]) if sizes else ""
-    if rules:
-        seeded["owner_rules"] = rules
+    if installed is None:
+        builtins, extension_tools = install_default_builtins(drive)
+        if present:
+            install_instruction(drive, source["instruction"])
+        seeded = seed_memory(memory, sizes) if sizes else {}
+        rules = abracadabra("Nano rules", sizes["rules"]) if sizes else ""
+        if rules:
+            seeded["owner_rules"] = rules
+    else:
+        builtins, extension_tools = installed["builtins"], installed["extension_tools"]
+        seeded, rules = installed["seeded"], installed["rules"]
     snapshot = load_queue_document(drive)
     router = SimpleNamespace(DRIVE_ROOT=drive, RUNNING={}, PENDING=[])
     roots = RootSnapshot(gap="queue_snapshot_unreadable") if snapshot.get("_snapshot_invalid") else addressable_roots(router)
@@ -426,27 +490,37 @@ def capture_start(text, model, count, source, *, present, sizes):
         raise ValueError(f"ordinary Nano tool registry is incomplete: {sorted(missing)}")
     serving = {"context_window": WINDOW, "confirmed": True, "process_id": PID, "port": PORT,
                "source": "published_server_arguments"}
+    counted, sent = [], []
+
     def measure_input(payload, *, expected_port=None):
-        if expected_port != PORT:
+        if expected_port not in (None, PORT):  # None: the managed server's own instance, this synthetic one
             raise ValueError("reference count escaped its synthetic local binding")
         size = count(payload["messages"], payload.get("tools"))
+        counted.append(size)
         return {**serving, "supported": True, "input_is_exact": True, "input_tokens": size,
                 "native_input_sha256": input_fingerprint(payload), "output_limit_enforced": True,
                 "reasoning_included_in_limit": True}
+
+    def answer(**candidate):  # the stub server: a fixed text and its own count of what reached it, no generation
+        sent.append(json.loads(json.dumps(candidate, ensure_ascii=False)))
+        usage = {"prompt_tokens": count(candidate["messages"], candidate.get("tools")), "completion_tokens": 2}
+        reply = {"choices": [{"message": {"role": "assistant", "content": "Reference reply."}}], "usage": usage}
+        return SimpleNamespace(model_dump=lambda: json.loads(json.dumps(reply)))
 
     manager = SimpleNamespace(serving_context_evidence=lambda **_kw: serving, measure_prepared_input=measure_input)
     evidence = SimpleNamespace(route_fp="nano-reference", status="confirmed", stale=False, window_tokens=WINDOW,
                                source="published_server_arguments", window_instance_id=str(PID), provider="local")
     route = {"model": "local-model", "provider": "local", "use_local": True, "model_role": "main"}
-    observed = {"marks": set()}
+    observed, projections = {"marks": set()}, {}
     capture = context_fit.capture_system_projection
     render_marks = memory_view._marks_text
 
     def track(core, governance, story, room, mode, addressed, receipts, whole, **kwargs):
         system, facts = capture(core, governance, story, room, mode, addressed, receipts, whole, **kwargs)
-        if mode == "nano":
-            observed.update(core=core, governance=governance, addressed=dict(addressed), story=story, room=room,
-                            system="\n\n".join(block["text"] for block in system if block.get("type") == "text"))
+        if mode == "nano":  # every Nano projection, the refusal passes' too: the sent one is chosen below
+            text_ = "\n\n".join(block["text"] for block in system if block.get("type") == "text")
+            projections[text_] = {"core": core, "governance": governance, "addressed": dict(addressed),
+                                  "story": story, "room": room, "system": text_}
         return system, facts
 
     def remember_marks(*args, **kwargs):
@@ -454,23 +528,26 @@ def capture_start(text, model, count, source, *, present, sizes):
         observed["marks"].add(span)
         return span
 
-    physical = PhysicalAttemptContext(profile="owner_nano", rendered_mode="nano", measurement_basis="cold_estimate",
-        route_fp="nano-reference", round_id="nano-reference:round:1", target_total_tokens=OWNER_NANO_TARGET_TOKENS,
-        capacity_total_tokens=WINDOW, context_target_miss=False, automatic_pass_used=False)
-    results = {"names": names, "seeded": seeded, "rules": rules, "present": present, "builtins": builtins}
+    llm = LLMClient(api_key="unused")
+    stub = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=answer)))
+    results = {"names": names, "seeded": seeded, "rules": rules, "present": present, "builtins": builtins,
+               "extension_tools": extension_tools}
     with (patch.object(config, "DATA_DIR", drive),
           patch.object(context, "utc_now_iso", return_value=WHEN.isoformat()),
           patch("ouroboros.memory.utc_now_iso", return_value=WHEN.isoformat()),
           patch.object(send_clock, "_now", return_value=WHEN),
           patch.object(local_model, "local_dispatch_port", return_value=PORT),
           patch.object(local_model, "get_manager", return_value=manager),
-          patch.object(LLMClient, "_get_local_client", side_effect=ValueError("generation forbidden")),
+          patch.object(llm, "_get_local_client", lambda: stub),
           patch.object(context_fit, "capture_system_projection", track),
+          patch.object(context_fit, "resolve_context_fit_route", lambda *_a, **_kw: (route, evidence)),
           patch.object(memory_view, "_marks_text", remember_marks),
           # A fixed process-health observation: another installation's server on this machine changes no count.
           patch.object(context_health, "_stray_server_note", lambda *_args: ""),
-          patch.dict(os.environ, {OWNER_RULES_KEY: rules})):
+          # The synthetic server's port as an installation configures it: the round's dispatch reads the setting.
+          patch.dict(os.environ, {OWNER_RULES_KEY: rules, "LOCAL_MODEL_PORT": str(PORT)})):
         observed["owner_rules"] = owner_rules_section()
+        before_plan = len(counted)
         try:
             plan = context.build_context_fit_plan(env, memory, task, preferred_mode="nano", ctx=ctx,
                                                   tool_registry=registry, tool_schemas=tools,
@@ -479,31 +556,46 @@ def capture_start(text, model, count, source, *, present, sizes):
             return {**results, "refused": f"start_refused: {type(unfit).__name__}",
                     "refusal": {"estimated_input": unfit.estimated_input_tokens, "reserve": unfit.response_reserve_tokens,
                                 "window": unfit.window_tokens, "deficit": unfit.deficit_tokens}}
-        if plan.initial_mode != "nano" or "core" not in observed:
-            raise ValueError(f"the start did not select and render Nano ({plan.initial_mode!r})")
         rows = plan.messages_for("nano")
-        if "\n\n".join(block["text"] for block in rows[0]["content"] if block.get("type") == "text") != observed["system"]:
-            raise ValueError("the planner's Nano rows differ from its captured Nano projection")
-        cards = (observed["system"].count("\n- anti-slop (instruction"), observed["system"].count("### anti-slop (version"))
+        if plan.initial_mode != "nano" or system_text(rows) not in projections:
+            raise ValueError(f"the start did not select and render Nano ({plan.initial_mode!r})")
+        cold = counted[before_plan:]  # the cold start's count of its uncut request, when the route had no witness
+        call, message, passes = first_round(llm, registry, ctx, plan, tools, task, drive)
+        from ouroboros.capability_breakage import START_KIND
+        from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY as KIND
+        from ouroboros.context_view_facts import CONTEXT_FACTS_NAME
+
+        results["host_rows"] = {name: [row["content"] for row in call.messages if row.get(KIND) == kind]  # by maker
+                                for name, kind in (("notices", START_KIND), ("round_facts", CONTEXT_FACTS_NAME))}
+        round_facts = {"cold_count": cold[0] if cold else None, "counts": counted[len(cold) + before_plan:],
+                       "sent": len(sent), "passes": passes}
+        results.update(plan=call.context_fit_plan, round=round_facts, prepared={})
+        if not sent:
+            usage = call.accumulated_usage
+            results["prepared"][model] = {"refused": str(usage.get("_last_llm_error_kind") or "not_sent"),
+                                          "input_tokens": round_facts["counts"][-1] if round_facts["counts"] else None,
+                                          "messages": None}
+            return results
+        final = system_text(call.messages)
+        if final not in projections:
+            raise ValueError("the round's sent Nano view is none of the projections it captured")
+        observed.update(projections[final])
+        cards = (final.count("\n- anti-slop (instruction"), final.count("### anti-slop (version"))
         if cards != ((1, 1) if present else (0, 0)):
             raise ValueError(f"the instruction's catalog card and always-on body rendered {cards} times")
-        results.update(plan=plan, observed=observed, prepared={})
-        with ua.bind_physical_attempt_context(physical), send_clock.MainSendClock(send_clock.SendClockPolicy("UTC")).bound():
-            try:
-                target, candidate = LLMClient(api_key="unused")._prepared_local_candidate(
-                    rows, tools, MAIN_LOOP_MAX_TOKENS, "auto", None, "", queued=False,
-                    base_url=f"http://127.0.0.1:{PORT}/v1")
-            except LocalContextTooLargeError as refused:
-                facts = refused.refused_candidate or {}
-                results["prepared"][model] = {"refused": "exact_reply_shortfall",
-                                              "input_tokens": facts.get("input_tokens"), "messages": None}
-                return results
-        measured = target.get("local_input_measurement") or {}
-        if not measured.get("input_is_exact"):
-            raise ValueError("the local lane did not count the prepared candidate exactly")
+        candidate = sent[-1]
+        size = count(candidate["messages"], candidate.get("tools"))
+        if not round_facts["counts"] or round_facts["counts"][-1] != size:
+            raise ValueError("the local lane did not count the sent candidate exactly")
+        results.update(observed=observed)
         results["prepared"][model] = {"messages": candidate["messages"], "tools": candidate.get("tools") or [],
-                                      "input_tokens": measured["input_tokens"], "max_tokens": candidate.get("max_tokens")}
+                                      "input_tokens": size, "max_tokens": candidate.get("max_tokens")}
     return results
+
+
+def system_text(rows):
+    """The joined text blocks of a Main request's system row."""
+    return "\n\n".join(block["text"] for block in rows[0]["content"] if block.get("type") == "text")
 
 
 def governance_parts(observed):
@@ -536,7 +628,64 @@ def measure_governance(count, rows, tools, governance, grow=False):
         remaining = count(rows, tools)
         part_tokens[label] = previous - remaining
         previous = remaining
-    return total, part_tokens
+    return total, part_tokens, rows
+
+
+def machine_free(rows):
+    """The request with this machine's own strings (checkout and profile paths, git head and branch, platform, disk,
+    runtime versions; from its runtime facts) as fixed stand-ins, so frames compare across machines (CI is no Mac)."""
+    index = next(i for i, row in enumerate(rows) if row["role"] == "system")
+    lines = rows[index]["content"].split("\n")
+    at = next((i for i, line in enumerate(lines) if line.startswith('{"context_captured_at"')), None)
+    if at is None:
+        return rows
+    facts = json.loads(lines[at])
+    if json.dumps(facts, ensure_ascii=False, separators=(",", ":")) != lines[at]:
+        raise ValueError("the runtime facts row does not read back; its machine strings cannot be told apart")
+    found = [(str(Path(facts["drive_root"]).parent), "/ouroboros/profile"), (facts["repo_dir"], "/ouroboros/repo"),
+             (facts.get("git_head") or "", "0" * 40)]
+    facts.update(git_branch="main", storage={key: value if isinstance(value, str) else 0
+                                             for key, value in (facts.get("storage") or {}).items()})
+    facts["runtime_env"]["platform"] = "linux"
+    if "runtime" in (facts.get("vitals") or {}):
+        facts["vitals"]["runtime"] = "python, sqlite"
+    lines[at] = json.dumps(facts, ensure_ascii=False, separators=(",", ":"))
+    text = "\n".join(lines)
+    for value, stand_in in sorted(found, key=lambda pair: -len(pair[0])):
+        text = text.replace(value, stand_in) if value else text
+    return [*rows[:index], {**rows[index], "content": text}, *rows[index + 1:]]
+
+
+def frame_parts(count, rows, tools, host_rows, extension_tools):
+    """The frame after its governance prefix by part, each removed in turn so the parts add back to the whole: this
+    machine's own strings (``machine_free``, left out of the ratchet), the host notices (capability notice, the facts
+    row's closing subagents line), the round's facts row, the system lines naming an extension tool."""
+    parts, previous = {}, count(rows, tools)
+
+    def take(name, kept):
+        nonlocal rows, previous
+        rows, remaining = kept, count(kept, tools)
+        parts[name], previous = previous - remaining, remaining
+
+    take("machine", machine_free(rows))
+    facts, notices = set(host_rows.get("round_facts") or ()), set(host_rows.get("notices") or ())
+
+    def without_notices(row):
+        head, newline, tail = row["content"].rpartition("\n")
+        closing = row["content"] in facts and newline and tail.startswith("Subagents:")
+        return {**row, "content": head} if closing else row
+
+    take("notices", [without_notices(row) for row in rows if not (row["role"] == "user" and row["content"] in notices)])
+    take("round_facts", [row for row in rows if not (row["role"] == "user" and any(
+        row["content"] == fact or fact.startswith(row["content"] + "\n") for fact in facts))])
+
+    def unnamed(text):
+        return "\n".join(line for line in text.split("\n") if not any(name in line for name in extension_tools))
+
+    take("extension_tools", [{**row, "content": unnamed(row["content"])} if row["role"] == "system" else row
+                             for row in rows])
+    parts["rest"] = previous
+    return parts
 
 
 def decompose(count, tokens, start, model, text, *, grow=False):
@@ -566,7 +715,9 @@ def decompose(count, tokens, start, model, text, *, grow=False):
     if rows[-1]["role"] != "user" or not rows[-1]["content"].startswith("[") or text in rows[-1]["content"]:
         raise ValueError("the prepared candidate does not end with one stamped clock row")
     w_work, w_memory = count(w0, tools), count(wb, tools)
-    frame, parts = measure_governance(count, b0, tools, governance_parts(observed), grow=grow)
+    frame, parts, framed = measure_governance(count, b0, tools, governance_parts(observed), grow=grow)
+    pieces = {"governance": sum(parts.values()),
+              **frame_parts(count, framed, tools, start.get("host_rows") or {}, start.get("extension_tools") or ())}
     sections = {part.section_id: part for part in observed["core"].dynamic_head_sections}
     index = sections.get("knowledge_index")
     index_form = "absent" if index is None else "outline" if "knowledge_index" in observed["addressed"] else "whole"
@@ -576,7 +727,8 @@ def decompose(count, tokens, start, model, text, *, grow=False):
     projection = start["plan"].nano_projection
     return {"W": w, "work": w - w_work, "memory": memory, "memory_outline": outline, "F": frame,
             "memory_parts_missing": missing,
-            "governance": sum(parts.values()), "governance_parts": parts, "reply_room": WINDOW - w,
+            "governance": sum(parts.values()), "governance_parts": parts, "frame_parts": pieces,
+            "reply_room": WINDOW - w,
             "max_tokens": prepared["max_tokens"], "index_form": index_form,
             "index_whole_tokens": tokens(index.full_text) if index is not None else 0,
             "memory_part_tokens": {name: tokens(spans[name]) for name in MEMORY_PARTS if name in spans},
@@ -595,16 +747,29 @@ def index_outline(observed):
 
 
 def frame_problems(row, model, *, ratchet=True):
-    """(а) The frame and its governance: growth beyond the allowance costs Nano its 20 000 of memory."""
-    errors, limit = [], GOVERNANCE_LIMIT[model]
-    if ratchet and row["governance"] > limit:
-        errors.append(f"SYSTEM, BIBLE and book maps exceed their allowance: {row['governance']} > {limit} tokens; "
-                      f"Nano loses its guarantee of {MEMORY_CHOICE} memory tokens at {WINDOW}")
-    reserve = max(0, limit - row["governance"]) if ratchet else 0
-    if row["F"] + reserve > FRAME_LIMIT:
-        errors.append(f"frame F plus the unspent governance allowance exceeds {FRAME_LIMIT}: {row['F']} + {reserve}; "
-                      f"Nano would keep less than {MEMORY_CHOICE} memory tokens at {WINDOW}")
-    return errors
+    """(а) SYSTEM, BIBLE and the book maps within their allowance; the rest of the frame is the reference's (r5)."""
+    limit = GOVERNANCE_LIMIT[model]
+    return [] if not ratchet or row["governance"] <= limit else [
+        f"SYSTEM, BIBLE and book maps exceed their allowance: {row['governance']} > {limit} tokens; Nano loses its "
+        f"guarantee of {MEMORY_CHOICE} memory tokens at {WINDOW}"]
+
+
+def frame_ratchet_problems(row, model):
+    """(а) A fresh install's first-round frame against FRAME_REFERENCE, part by part: growth comes out of M(W)."""
+    reference, parts = FRAME_REFERENCE[model], row.get("frame_parts") or {}
+    if row.get("F") is None or (frame := row["F"] - parts.get("machine", 0)) <= reference["F"] + FRAME_TOLERANCE:
+        return []
+    named = ", ".join(f"{name} {parts.get(name)} ({parts.get(name, 0) - reference[name]:+d})" for name in FRAME_PARTS)
+    return [f"the first round's frame grew past its reference: F {frame} > {reference['F']} + {FRAME_TOLERANCE} "
+            f"without this machine's {parts.get('machine', 0)} (by part: {named}); M(W) shrinks by as much"]
+
+
+def limit_note(label, model, row):
+    """A frame larger than 36 808 leaves less than the promised 20 000: said, never an error (r5)."""
+    tested = row.get("M_test")
+    return None if tested is None or tested >= PROMISED_M else (
+        f"M(80 000) = {tested:,} на {model}: рамка больше 36 808 на {PROMISED_M - tested:,} "
+        f"({label})".replace(",", " "))
 
 
 def fit_problems(row, *, outline_required=False):
@@ -628,7 +793,18 @@ def fit_problems(row, *, outline_required=False):
     return errors
 
 
-def run_profile(label, counters, text, instruction, *, sizes, present=True, grow=False):
+def round_facts(start):
+    """A start's first round: exact counts (more than one: a refusal before dispatch, then the passes' retry)."""
+    facts = dict(start.get("round") or {})
+    prepared = next(iter(start.get("prepared", {}).values()), {})
+    counts = facts.get("counts") or []
+    facts.update(first_count=counts[0] if counts else None, refused_first=len(counts) > 1 or not facts.get("sent"),
+                 W=prepared.get("input_tokens"), max_tokens=prepared.get("max_tokens"))
+    return {**facts, **({"reply_room": WINDOW - facts["W"]} if facts["W"] is not None else {})}
+
+
+def run_profile(label, counters, text, instruction, *, sizes, present=True, grow=False, again=False):
+    """Each model's profile in its own isolated installation; ``again``: a second start on it after the first."""
     from ouroboros.test_environment import isolated_environment
 
     blocked = []
@@ -643,12 +819,38 @@ def run_profile(label, counters, text, instruction, *, sizes, present=True, grow
             isolated = isolated_environment(Path(scratch), ROOT)
             with (patch.dict(os.environ, isolated, clear=True), patch.object(socket.socket, "connect", no_connect),
                   patch.object(socket.socket, "connect_ex", no_connect)):
-                start = capture_start(text, model, count, {"instruction": instruction}, present=present, sizes=sizes)
-                if blocked:
-                    raise ValueError("reference profile tried to connect while assembling its request")
-                rows[model] = ({"refused": start["refused"], "refusal": start["refusal"]} if start.get("refused")
-                               else decompose(count, tokens, start, model, text, grow=grow))
+                try:
+                    start = capture_start(text, model, count, {"instruction": instruction}, present=present,
+                                          sizes=sizes)
+                    if start.get("refused"):
+                        row = {"refused": start["refused"], "refusal": start["refusal"]}
+                    else:
+                        row = decompose(count, tokens, start, model, text, grow=grow)
+                        row.update(round=round_facts(start), extension_tools=len(start["extension_tools"]))
+                    if again and not start.get("refused") and start["prepared"][model].get("messages"):
+                        row["second"] = round_facts(capture_start(text, model, count, {"instruction": instruction},
+                                                                  present=present, sizes=sizes, installed=start))
+                    if blocked:
+                        raise ValueError("reference profile tried to connect while assembling its request")
+                finally:
+                    unload_extensions()
+                rows[model] = row
     return rows
+
+
+def second_problems(row):
+    """(е) The second start plans with what the first one's send taught: it fits without a refusal before dispatch."""
+    second = row.get("second")
+    if second is None:
+        return []
+    if not second.get("sent"):
+        return [f"the second start sent nothing (exact counts {second.get('counts')})"]
+    if second["refused_first"]:
+        return [f"the second start was refused before dispatch again: exact input {second['first_count']} > "
+                f"{WINDOW - REPLY_FLOOR}; the first send taught its route nothing"]
+    if second["W"] + REPLY_FLOOR > WINDOW:
+        return [f"the second start leaves under {REPLY_FLOOR} for the reply: {second['W']}"]
+    return []
 
 
 PROBE_FACTS = ("refused", "refusal", "F", "memory", "memory_outline", "index_form", "W")
@@ -657,14 +859,9 @@ PROBE_FACTS = ("refused", "refusal", "F", "memory", "memory_outline", "index_for
 def fill_to_limit(counters, text, instruction, model, *, over=0, probe=None, probe_lines=60, sizes=mature_sizes,
                   part="identity"):
     """A profile at the limit: lines of ``part`` (identity, or the mark of ``marked_sizes``) whose outline-form
-    memory S sits in MATURE_BAND under the promised M (PROMISED_M, beside a frame at its allowance), or ``over``
-    above the measured M(W) of this frame for the negative control. One fitting probe (``probe``: an earlier one of
-    the same profile) prices the frame and the other producers; ``part`` alone then grows, by its own exact count as
-    it renders, so the start at that size is judged by the planner's own choice. A probe that does not fit (refused,
-    or its work moved to a source) is the result, its facts copied into the search: the report keeps its numbers.
-
-    The measured M(W) uses the probe's frame: the start's optional book maps yield under pressure, so the frame
-    beside a mature memory is the one measured, not the fresh start's."""
+    memory sits in MATURE_BAND under M_test = min(PROMISED_M, M(W) of the probe's frame: book maps yield under
+    pressure), or ``over`` above that M(W) for the negative control. One fitting probe prices the frame and the other
+    producers, then ``part`` alone grows by its own exact count; a probe that does not fit is the result."""
     from ouroboros.memory_view_legacy import indented
 
     _count, tokens = counters[model]
@@ -679,27 +876,28 @@ def fill_to_limit(counters, text, instruction, model, *, over=0, probe=None, pro
         return tokens(indented(text) if part == "mark" else text)
 
     limit = memory_limit(WINDOW, probe["F"])
+    tested = min(PROMISED_M, limit)  # M_test: the promise, or less beside a frame larger than 36 808 (r5)
     rest = probe["memory_outline"] - grown(probe_lines)
-    goal = limit + over if over else PROMISED_M - MATURE_BAND // 2
+    goal = limit + over if over else tested - MATURE_BAND // 2
     lines = probe_lines
     while rest + grown(lines + 1) <= goal or (over and rest + grown(lines) < goal):
         lines += 1
-    row = run_profile(f"{model}-{part}-{lines}", {model: counters[model]}, text, instruction, sizes=sizes(lines))[model]
+    row = run_profile(f"{model}-{part}-{lines}", {model: counters[model]}, text, instruction, sizes=sizes(lines),
+                      again=not over)[model]
     measured = limit if row.get("F") is None else memory_limit(WINDOW, row["F"])
     row.update({f"{part}_lines": lines, "memory_expected": rest + grown(lines), "M_measured": measured,
-                "M_promised": PROMISED_M, "target": limit + over if over else PROMISED_M})
+                "M_promised": PROMISED_M, "M_test": tested, "target": limit + over if over else tested})
     return row, lines, {"probe": facts, "probe_lines": probe_lines, "probe_M": limit, "row": probe}
 
 
 def limit_problems(row, lines, model, label):
-    """A profile at the promised M fits like any start, folds its index to the outline and lands in MATURE_BAND
-    under it."""
+    """A profile at M_test fits like any start, folds its index to the outline and lands in MATURE_BAND under it."""
     if lines is None:
         return [f"{label}/{model}: no fitting probe to price the frame: {'; '.join(fit_problems(row))}"]
     errors = [f"{label}/{model}: {e}" for e in fit_problems(row, outline_required=True)]
     if row.get("memory") is not None and not row["target"] - MATURE_BAND <= row["memory"] <= row["target"]:
-        errors.append(f"{label}/{model}: memory {row['memory']} did not land within {MATURE_BAND} under the promised "
-                      f"M={row['target']} (this frame's M={row['M_measured']})")
+        errors.append(f"{label}/{model}: memory {row['memory']} did not land within {MATURE_BAND} under M_test="
+                      f"{row['target']} (promised {PROMISED_M}, this frame's M={row['M_measured']})")
     return errors
 
 
@@ -730,6 +928,7 @@ def main():
         grow = args.negative_control == "growth"
         report = {"window": WINDOW, "reply_floor": REPLY_FLOOR, "work_floor": work_floor(WINDOW),
                   "memory_choice": MEMORY_CHOICE, "frame_limit": FRAME_LIMIT, "promised_memory": PROMISED_M,
+                  "frame_reference": FRAME_REFERENCE, "frame_tolerance": FRAME_TOLERANCE,
                   "governance_baseline": GOVERNANCE_BASELINE, "governance_limit": GOVERNANCE_LIMIT,
                   "models": {name: {"repo": repo, "revision": revision,
                                     "asset_sha256": {asset: pin[1] for asset, pin in pins.items()}}
@@ -737,16 +936,20 @@ def main():
                   "anti_slop_hub_revision": HUB_REVISION, "reference_dependencies": REFERENCE_DEPS,
                   "work_sha256": sha(text.encode()), "profiles": {}}
         errors = []
-        fresh = run_profile("fresh", counters, text, instruction, sizes={})
+        fresh = run_profile("fresh", counters, text, instruction, sizes={}, again=True)
         report["profiles"]["fresh"] = fresh
         for model, row in fresh.items():
-            errors += [f"fresh/{model}: {e}" for e in fit_problems(row)]
+            errors += [f"fresh/{model}: {e}" for e in
+                       fit_problems(row) + second_problems(row) + frame_ratchet_problems(row, model)]
+        notes = report["notes"] = []
         for model in counters:
             mature, lines, trials = fill_to_limit(counters, text, instruction, model)
             probe = trials.pop("row")
             mature["search"] = trials
             report["profiles"].setdefault("mature", {})[model] = mature
             errors += limit_problems(mature, lines, model, "mature")
+            errors += [f"mature/{model}: {e}" for e in second_problems(mature)]
+            notes += filter(None, [limit_note("mature", model, mature)])
             if lines is not None:
                 framed = mature if mature.get("F") is not None else probe
                 if grow:  # the same start with SYSTEM grown past its allowance, priced the same way
@@ -773,7 +976,11 @@ def main():
             marked["search"] = search
             report["profiles"].setdefault("marked", {})[model] = marked
             errors += limit_problems(marked, lines, model, "marked")
+            errors += [f"marked/{model}: {e}" for e in second_problems(marked)]
+            notes += filter(None, [limit_note("marked", model, marked)])
         print(json.dumps(report, indent=2, ensure_ascii=False, default=str))
+        if notes:
+            print("Nano capacity lane notes:\n- " + "\n- ".join(notes), file=sys.stderr)
         if errors:
             print("Nano capacity lane failed:\n- " + "\n- ".join(errors), file=sys.stderr)
             return 1

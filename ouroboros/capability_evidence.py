@@ -515,7 +515,8 @@ MAIN_DENSITY_BASIS = "bounded_proxy_v2"
 COLD_START_TOKEN_DENSITY = 1.65
 MEASURED_DENSITY_SAFETY_FACTOR = 1.05
 
-_DENSITY_MEMO: Dict[str, Tuple[float, str, int]] = {}
+_DENSITY_MEMO: Dict[str, Tuple[float, str, int, str]] = {}
+LOCAL_START_SOURCE = "local_start_count"  # a cold start's count (``cold_start_witness``) throttles only another one
 
 
 def _density_observation_seq(pair: Dict[str, Any]) -> int:
@@ -585,6 +586,7 @@ def record_token_density(
         and abs(density - memo[0]) <= _TOKEN_DENSITY_DRIFT_TOLERANCE * memo[0]
         and int(prompt_chars) / 2 <= memo[2] <= int(prompt_chars) * 2
         and (covers is None or covers / 2 <= memo[2] / 4 <= covers * 2)
+        and (memo[3] != LOCAL_START_SOURCE or source == LOCAL_START_SOURCE)
     ):
         return
     try:
@@ -618,8 +620,10 @@ def record_token_density(
                 and abs(density - known) <= _TOKEN_DENSITY_DRIFT_TOLERANCE * known
                 and int(prompt_chars) / 2 <= int(newest["prompt_chars"]) <= int(prompt_chars) * 2
                 and (covers is None or covers / 2 <= int(newest["prompt_chars"]) / 4 <= covers * 2)
+                and (newest.get("source") != LOCAL_START_SOURCE or source == LOCAL_START_SOURCE)
             ):
-                _DENSITY_MEMO[memo_key] = (known, str(newest.get("observed_at") or ""), int(newest["prompt_chars"]))
+                _DENSITY_MEMO[memo_key] = (known, str(newest.get("observed_at") or ""), int(newest["prompt_chars"]),
+                                           str(newest.get("source") or ""))
                 return
             observed_at = utc_now_iso()
             observation_seq = max(
@@ -656,7 +660,7 @@ def record_token_density(
             ][:_TOKEN_DENSITY_MAX_PAIRS - 1]
             store[fp] = {"pairs": [*other_views, densest, *newest_rest]}
             if _save(drive_root, data):
-                _DENSITY_MEMO[memo_key] = (density, observed_at, int(prompt_chars))
+                _DENSITY_MEMO[memo_key] = (density, observed_at, int(prompt_chars), str(source or ""))
     except Exception:
         log.debug("record_token_density failed", exc_info=True)
 

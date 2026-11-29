@@ -513,3 +513,30 @@ def test_local_light_calls_size_by_the_local_routes_measured_density(routes, mon
     _content, usage = consolidator._call_consolidation_llm(SimpleNamespace(chat=chat), text, "Probe")
     [fact] = usage["_consolidation_errors"]
     assert fact["kind"] == "context_overflow" and fact["measurement_density"] == pytest.approx(density)
+
+
+def test_a_cold_start_count_keeps_the_first_settled_send_beside_it(routes, tmp_path):
+    """A cold start's count of its uncut request throttles only another such count: the first settled send's own
+    witness is kept beside it and sizes the next start (r4: a second Qwen start at the promised memory was refused
+    before dispatch again, its sent 1.342 throttled as no drift from the cold 1.316)."""
+    local, _remote, _foreign = routes
+    COLD = "local_start_count"  # ``context_measurement.cold_start_witness``'s source
+
+    def record(chars, tokens, source):
+        ce.record_token_density(tmp_path, "local-model", prompt_chars=chars, prompt_tokens=tokens, source=source,
+                                route_fp=local, basis=ce.MAIN_DENSITY_BASIS, view_kind="owner_turn",
+                                covers=67_101 if source == COLD else None)
+
+    def sources():
+        return sorted(pair["source"] for pair in ce._read(tmp_path)["token_density"]["local-model"]["pairs"])
+
+    record(268_404, 88_304, COLD)
+    record(268_404, 88_390, COLD)  # another cold count within the tolerance: throttled as before
+    assert sources() == [COLD]
+    record(209_008, 70_105, "dispatch_usage")  # 1.342 against 1.316: inside the 5 % tolerance, a size within 2x
+    assert sources() == ["dispatch_usage", COLD]
+    record(209_008, 70_160, "dispatch_usage")  # a later send of no drift is throttled by the send
+    assert sources() == ["dispatch_usage", COLD]
+    ratio, basis = ce.resolve_main_token_density(tmp_path, local, "local-model", estimate_tokens=52_252,
+                                                 view_kind="owner_turn")
+    assert basis == "fresh_route_usage" and ratio == pytest.approx(70_105 / 52_252)

@@ -89,14 +89,62 @@ def test_a_start_fits_only_with_whole_work_its_reply_floor_and_the_outline_at_th
 @pytest.mark.parametrize("model,governance,frame,expected", [
     ("qwen35", 18_871, 36_808 - 0, 0),
     ("qwen35", 18_872, 34_800, 1),  # one token over the allowance: SYSTEM or BIBLE grew past it
-    ("qwen35", 18_100, 36_808 - 771 + 1, 1),  # the unspent allowance still has to fit the frame budget
-    ("gemma4", 19_264, 34_800, 0),
+    ("qwen35", 18_100, 36_808 - 771 + 1, 0),  # r5: 36 808 is the frame that leaves 20 000, not a threshold
+    ("gemma4", 19_264, 37_700, 0),
     ("gemma4", 19_265, 34_800, 1),
 ])
 def test_the_ratchet_names_the_lost_guarantee(model, governance, frame, expected):
     errors = reference.frame_problems(_row(governance=governance, F=frame), model)
     assert len(errors) == expected
     assert all("Nano" in error and "20000" in error for error in errors)
+
+
+def test_the_frame_reference_adds_up_and_its_tolerance_is_a_measured_spread():
+    for numbers in reference.FRAME_REFERENCE.values():
+        assert sum(numbers[name] for name in reference.FRAME_PARTS) == numbers["F"]
+    assert 50 <= reference.FRAME_TOLERANCE <= 150 and reference.FRAME_TOLERANCE % 50 == 0
+
+
+@pytest.mark.parametrize("machine", [0, 469])
+@pytest.mark.parametrize("grown,expected", [(0, 0), (reference.FRAME_TOLERANCE, 0), (reference.FRAME_TOLERANCE + 1, 1)])
+def test_a_fresh_first_round_frame_may_grow_only_by_its_tolerance(grown, expected, machine):
+    """r5: a fresh install's first-round frame is held to its measured reference; a growth past the tolerance names
+    each part's share of it, since every token comes out of M(W). This machine's own strings never count."""
+    base = reference.FRAME_REFERENCE["qwen35"]
+    parts = {name: base[name] for name in reference.FRAME_PARTS} | {"machine": machine}
+    parts["round_facts"] += grown
+    errors = reference.frame_ratchet_problems({"F": base["F"] + grown + machine, "frame_parts": parts}, "qwen35")
+    assert len(errors) == expected
+    assert all(f"round_facts {parts['round_facts']} (+{grown})" in error and "M(W)" in error for error in errors)
+
+
+def test_the_machine_part_is_this_machines_own_strings_and_nothing_else():
+    """Paths, git head and branch, platform, disk reading and runtime versions from the start's runtime facts become
+    fixed stand-ins everywhere in the system text; a facts row that does not read back is refused."""
+    facts = {"context_captured_at": "2026-01-01T00:00:00+00:00", "repo_dir": "/Users/someone/работа/ouroboros",
+             "drive_root": "/var/tmp/nano-reference-x1/data", "git_head": "ab" * 20, "git_branch": "feat/x",
+             "runtime_env": {"platform": "darwin"}, "storage": {"free_gb": 187.2, "disk_read_at": "now"},
+             "vitals": {"runtime": "python 3.10.20, sqlite 3.53.1"}}
+    line = json.dumps(facts, ensure_ascii=False, separators=(",", ":"))
+    system = (f"Head.\n## Identity (already loaded from `/var/tmp/nano-reference-x1/data/memory/identity.md`)\n"
+              f"Source: `/Users/someone/работа/ouroboros/docs/DESIGN.md`.\n{line}\nTail.")
+    rows = [{"role": "system", "content": system}, {"role": "user", "content": "Work /Users/someone stays."}]
+    [free_system, user] = reference.machine_free(rows)
+    assert user == rows[1] and "Head." in free_system["content"] and "Tail." in free_system["content"]
+    for gone in ("/Users/someone/работа", "/var/tmp/nano-reference-x1", "ab" * 20, "feat/x", "darwin", "187.2",
+                 "3.10.20"):
+        assert gone not in free_system["content"]
+    stands = json.loads(free_system["content"].split("\n")[3])
+    assert stands["repo_dir"] == "/ouroboros/repo" and stands["drive_root"] == "/ouroboros/profile/data"
+    assert "/ouroboros/profile/data/memory/identity.md" in free_system["content"]
+    with pytest.raises(ValueError, match="does not read back"):
+        reference.machine_free([{"role": "system", "content": line.replace(":", ": ", 1)}])
+
+
+def test_a_frame_over_36808_is_said_with_its_memory_limit_never_failed():
+    assert reference.limit_note("mature", "gemma4", {"M_test": 20_000}) is None
+    assert reference.limit_note("mature", "gemma4", {"M_test": 19_858}) == \
+        "M(80 000) = 19 858 на gemma4: рамка больше 36 808 на 142 (mature)"
 
 
 def test_gibberish_is_deterministic_mixed_and_grows_by_prefix():
@@ -157,6 +205,8 @@ def test_the_instrument_counts_the_planners_own_start(present):
     assert row["work"] > 0 and row["memory"] > 0 and row["F"] > 0 and row["index_form"] == "whole"
     assert set(row["governance_parts"]) == set(reference.GOVERNANCE_PARTS)
     assert abs(row["W"] - (row["F"] + row["memory"] + row["work"])) < 64  # the ablations add back up to the whole
+    assert set(row["frame_parts"]) == {*reference.FRAME_PARTS, "machine"}
+    assert sum(row["frame_parts"].values()) == row["F"]
     assert {"identity", "scratchpad", "knowledge_index", "owner_rules"} <= set(row["memory_part_tokens"])
     mature = reference.run_profile("wiring-mature", counters, WORK, FIXTURE_SKILL,
                                    sizes=reference.mature_sizes(12), present=present)["fixture"]
@@ -191,8 +241,11 @@ def _start(present, monkeypatch):
 
     with tempfile.TemporaryDirectory(prefix="nano-reference-test-") as scratch:
         with patch.dict(os.environ, isolated_environment(Path(scratch), reference.ROOT), clear=True):
-            return reference.capture_start(WORK, "fixture", _counter([])["fixture"][0], {"instruction": FIXTURE_SKILL},
-                                           present=present, sizes={})
+            try:
+                return reference.capture_start(WORK, "fixture", _counter([])["fixture"][0],
+                                               {"instruction": FIXTURE_SKILL}, present=present, sizes={})
+            finally:
+                reference.unload_extensions()
 
 
 def test_the_instruction_is_drawn_by_the_products_own_renderers(monkeypatch):
@@ -240,23 +293,27 @@ def test_a_probe_whose_work_moved_is_reported_with_its_numbers(monkeypatch):
     assert lines is None and "moved the work to a source" in error and "61487" in error
 
 
-def test_the_profiles_fill_to_the_promised_memory_whatever_frame_the_probe_measured(monkeypatch):
-    """M = W - R - K(W) - 36 808 (20 000 at 80 000), the memory promised beside a frame at its allowance; the negative
-    control still goes over this frame's own measured M(W) (Opus r1, K7)."""
+@pytest.mark.parametrize("frame", [30_000, 37_000])
+def test_the_profiles_fill_to_the_memory_their_measured_frame_leaves_up_to_the_promise(monkeypatch, frame):
+    """M_test = min(20 000, M(W) of the probe's frame) (r5): the promise beside a frame up to 36 808, what a larger one
+    leaves; the negative control still goes over this frame's own measured M(W) (Opus r1, K7)."""
     def tokens(text):
         return len(text) // 3
 
-    def profile(_label, _counters, _text, _instruction, *, sizes, present=True, grow=False):
+    def profile(_label, _counters, _text, _instruction, *, sizes, present=True, grow=False, again=False):
         memory = 9_000 + tokens(reference.abracadabra("Nano identity", sizes["identity"]))
-        return {"fixture": {"F": 30_000, "memory": memory, "memory_outline": memory, "work": 15_058,
-                            "W": 30_000 + memory + 15_058, "index_form": "outline", "memory_parts_missing": []}}
+        return {"fixture": {"F": frame, "memory": memory, "memory_outline": memory, "work": 15_058,
+                            "W": frame + memory + 15_058, "index_form": "outline", "memory_parts_missing": []}}
 
     monkeypatch.setattr(reference, "run_profile", profile)
     counters = {"fixture": (None, tokens)}
     row, lines, search = reference.fill_to_limit(counters, "work", FIXTURE_SKILL, "fixture")
-    assert reference.PROMISED_M == 20_000 and row["target"] == row["M_promised"] == 20_000
-    assert row["M_measured"] == 80_000 - 8_192 - 15_000 - 30_000
-    assert 20_000 - reference.MATURE_BAND <= row["memory"] <= 20_000 and not reference.limit_problems(row, lines, "f", "m")
+    measured = 80_000 - 8_192 - 15_000 - frame
+    assert reference.PROMISED_M == row["M_promised"] == 20_000 and row["M_measured"] == measured
+    assert row["target"] == row["M_test"] == min(20_000, measured)
+    assert row["M_test"] - reference.MATURE_BAND <= row["memory"] <= row["M_test"]
+    assert not reference.limit_problems(row, lines, "f", "m")
+    assert (reference.limit_note("mature", "fixture", row) is None) == (measured >= 20_000)
     over, _, _ = reference.fill_to_limit(counters, "work", FIXTURE_SKILL, "fixture", over=1_500, probe=search["row"])
     assert over["target"] == row["M_measured"] + 1_500 <= over["memory"]
 
@@ -307,10 +364,59 @@ def test_the_local_recipe_installs_the_reference_versions_unhashed():
 
 def test_a_reference_profile_is_a_fresh_install_with_its_default_on_builtins(monkeypatch):
     """Every profile carries the default-on built-ins a new install gets, installed and turned on by their own path,
-    so F prices the frame of a real fresh install (Opus r1, K1); their extensions run no process here."""
+    so F prices the frame of a real fresh install (Opus r1, K1); their extensions load in this process and the tools
+    they register stand in the start as on a running one (r4, item 5), with no extension process started."""
+    from ouroboros import extension_process_runner
     from ouroboros.skill_builtin import default_on_names
 
+    def no_child(*_args, **_kwargs):
+        raise AssertionError("an extension process was started")
+
+    monkeypatch.setattr(extension_process_runner, "catalog_extension_surfaces", no_child)
     start = _start(False, monkeypatch)
-    names = default_on_names(reference.ROOT / "skills")
+    names, system = default_on_names(reference.ROOT / "skills"), start["observed"]["system"]
     assert names and start["builtins"] == names
-    assert all(f"\n- {name} (" in start["observed"]["system"] for name in names)
+    assert all(f"\n- {name} (" in system for name in names)
+    assert all(tool in system for tool in start["extension_tools"])  # the Nano connections map names each
+
+
+def test_a_start_refused_before_dispatch_is_the_rounds_own_recovery(monkeypatch):
+    """The first exact count over the window refuses before dispatch; the product's own round runs its refusal passes
+    and their smaller retry is the start the lane decomposes (r4: the lane checks what the product does)."""
+    count, tokens = _counter([])["fixture"]
+    state = {"round": False, "inflated": False}
+    real = reference.first_round
+
+    def first_round(*args):
+        state["round"] = True
+        return real(*args)
+
+    def inflated(messages, tools):
+        if state["round"] and not state["inflated"]:  # the round's first count: the planner underestimated it
+            state["inflated"] = True
+            return reference.WINDOW
+        return count(messages, tools)
+
+    monkeypatch.setattr(reference, "first_round", first_round)
+    row = reference.run_profile("wiring-refused", {"fixture": (inflated, tokens)}, WORK, FIXTURE_SKILL,
+                                sizes=reference.mature_sizes(12), present=False)["fixture"]
+    rounds = row["round"]
+    assert not row.get("refused") and rounds["refused_first"] and rounds["sent"] == 1
+    assert rounds["counts"][0] == reference.WINDOW and rounds["counts"][-1] == row["W"] < reference.WINDOW
+    assert "context_memory_coarsened" in rounds["passes"]
+    assert row["memory_parts_missing"] == [] and not row.get("work_moved") and row["work"] > 0  # whole, the fixture's
+
+
+@pytest.mark.parametrize("second,expected", [
+    (None, []),
+    ({"sent": 1, "refused_first": False, "counts": [70_914], "first_count": 70_914, "W": 70_914}, []),
+    ({"sent": 1, "refused_first": True, "counts": [74_998, 70_293], "first_count": 74_998, "W": 70_293},
+     ["refused before dispatch again: exact input 74998"]),
+    ({"sent": 0, "refused_first": True, "counts": [71_946], "first_count": 71_946, "W": None},
+     ["the second start sent nothing"]),
+    ({"sent": 1, "refused_first": False, "counts": [71_809], "first_count": 71_809, "W": 71_809},
+     ["leaves under 8192 for the reply"]),
+])
+def test_a_second_start_plans_with_what_the_first_send_taught(second, expected):
+    errors = reference.second_problems({} if second is None else {"second": second})
+    assert len(errors) == len(expected) and all(word in error for word, error in zip(expected, errors))
