@@ -79,6 +79,55 @@ def test_a_locked_publish_says_why_in_its_open_menu_and_opens_settings_for_the_n
             skills.close(browser)
 
 
+# The read-aloud voice menu as its module draws it with no voice to list: the Automatic row and the note saying why.
+VOICE_MENU = """async () => {
+    const offers = [];
+    const registry = { register(entry) { offers.push(entry); return () => {}; }, changed() {} };
+    const speech = { readAloud: () => ({ available: true, key: 'device', impl: { voices: () => [] } }), list: () => [],
+        voiceId: () => '', chooseVoice() {}, choose() {}, onChange: () => () => {} };
+    const { registerReadAloud } = await import('/static/modules/read_aloud.js');
+    registerReadAloud({ speech, registry, win: window, doc: document });
+    const anchor = document.body.appendChild(document.createElement('button'));
+    offers.find((entry) => entry.key.endsWith('-voice')).run({}, { anchor });
+    return document.querySelector('.voice-menu:not([data-leaving])').outerHTML.length > 0;
+}"""
+
+# A menu's width with its note, then without it, and how many lines the note's words take.
+NOTE_WIDTH = """menu => {
+    const note = menu.querySelector('.ui-menu-note'), parent = note.parentNode, at = note.nextSibling;
+    const width = () => menu.getBoundingClientRect().width;
+    const shown = width(), lines = note.getBoundingClientRect().height / parseFloat(getComputedStyle(note).lineHeight);
+    note.remove();
+    const rows = width();
+    parent.insertBefore(note, at);
+    return {shown, rows, lines};
+}"""
+
+
+@pytest.mark.parametrize("browser_name,width", ENGINES)
+def test_a_menu_note_widens_a_voice_menu_and_wraps_under_a_skill_menus_rows(skills_browser, browser_name, width):
+    browser = getattr(skills_browser, browser_name).launch(headless=True)
+    skills = None
+    try:
+        page = browser.new_page(viewport={"width": width, "height": 900})
+        locked = {"visible": True, "publication_ready": False, "task_start_allowed": False, "disabled": True,
+                  "state": "hard_block", "reason": "Configure GITHUB_TOKEN in Settings → Accounts and keys", "needs_key": "GITHUB_TOKEN"}
+        skills = open_skills(page, extensions=[_row("weather", "Local forecast", submit_hub=locked)])
+        page.goto(URL, wait_until="domcontentloaded")
+        page.locator('.skills-card[data-skill="weather"] [data-skill-menu-trigger]').click()
+        skill_menu = page.locator("body > .skills-card-menu-dialog:not([data-leaving])").evaluate(NOTE_WIDTH)
+        # The skill's ⋮ is as wide as its rows: the reason asks no width and wraps under them.
+        assert abs(skill_menu["shown"] - skill_menu["rows"]) <= 1 and skill_menu["lines"] > 1.5, skill_menu
+        page.keyboard.press("Escape")
+        assert page.evaluate(VOICE_MENU)
+        voice = page.locator(".voice-menu:not([data-leaving])").evaluate(NOTE_WIDTH)
+        # A voice menu with no voice to list is mostly its note: its words widen it past its one row, on one line.
+        assert voice["shown"] > voice["rows"] + 1 and voice["lines"] < 1.5, voice
+    finally:
+        if skills:
+            skills.close(browser)
+
+
 @pytest.mark.parametrize("browser_name,width", ENGINES)
 def test_sources_counts_are_facts_of_a_read_list_and_built_in_counts_what_is_installed(skills_browser, browser_name, width):
     browser = getattr(skills_browser, browser_name).launch(headless=True)

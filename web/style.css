@@ -7801,6 +7801,8 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
 }
 /* Older WebViews isolate query containers; keep an open menu above siblings. */
 .skills-card:has(.skills-card-menu-dialog[open]) { position: relative; z-index: 1; }
+/* A skill's ⋮ is as wide as its rows: the reason under a locked Publish… asks no width of its own and wraps under them. */
+.skills-card-menu-dialog .ui-menu-note { contain: inline-size; }
 .skills-card[hidden] { display: none; }
 .skills-card-title { min-width: 0; display: grid; gap: var(--space-1); }
 /* An installed skill's first line is a row as in Agents at every width (DESIGN §6): the name and marks, the chip that
