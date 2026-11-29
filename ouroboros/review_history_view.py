@@ -1111,6 +1111,40 @@ def materialize_change_parts(ctx: Any, messages: list, *, start: int = 0) -> lis
     (``obsolete_review_index_positions``) in this same candidate, before its fit check, and leaves with the
     rewrite's other superseded host rows. A part an earlier row the rewrite does not admit shows stays unsent. All or
     nothing: unless every admitted row is then represented, or when the producer cannot be read, ``messages`` is
+def fitting_review_updates(ctx: Any, pending: Mapping[str, str], messages: list, fit: Any, schemas: Any,
+                           results: Sequence[dict] = ()) -> tuple[list, list]:
+    """An ordinary turn's review updates read after the transcript as it stands, its prefix kept (CHECKLISTS 24).
+    While whole-checkout rows from before parts stand and that transcript with this turn's results whole and the
+    updates does not fit the measured window (``fit``, the delivery's own measure: its input less a required book,
+    and the reply reserve, against the capacity), the envelope requires the rewrite their hand-over is: they hand
+    over here (``materialize_change_parts``) and leave as one host record, their exact rows retained
+    (``context_source_view.retire_host_rows``), when that envelope is smaller (Astra RA2: a 9,521-token union was
+    published over an 8,426-token window beside an 8,306-token replacement)."""
+    updates = review_context_updates(ctx, families=pending, messages=messages)
+    if fit is None or not standing_checkout_rows(messages):
+        return messages, updates
+    shown = [{"role": "tool", "tool_call_id": row.get("tool_call_id"), "content": str(row.get("result"))} for row in results]
+
+    def over(rows: list, news: list) -> int:  # tokens beyond the capacity, or None when the window is unknown
+        measured = fit([*rows, *shown, *news], list(schemas or []))
+        capacity = measured.get("capacity_total_tokens")
+        return None if not isinstance(capacity, int) else int(measured.get("estimated_input_tokens") or 0) - int(
+            measured.get("required_book_tokens") or 0) + int(measured.get("response_reserve_tokens") or 0) - capacity
+
+    excess, rows = over(messages, updates), list(messages)
+    handed = materialize_change_parts(ctx, rows) if excess is not None and excess > 0 else rows
+    if handed is rows:
+        return messages, updates
+    from ouroboros.context_source_view import retire_host_rows
+
+    covered = [i for i in obsolete_review_index_positions(handed) if _whole_checkout(_review_index_identity(handed[i]))]
+    rebuilt, facts = retire_host_rows(handed, covered, start=covered[0], cause="review_update_unfit", drive_root=getattr(
+        ctx, "budget_drive_root", None) or ctx.drive_root, task_id=str(ctx.task_id),
+        where="where this turn's review news and results did not fit beside them, their parts written instead")
+    again = review_context_updates(ctx, families=pending, messages=rebuilt) if facts is not None else []
+    return (rebuilt, again) if facts is not None and over(rebuilt, again) < excess else (messages, updates)
+
+
     returned as it is (BIBLE P1: the decision list never leaves before its replacement stands)."""
     admitted = [i for i in standing_checkout_rows(messages) if i >= start]
     if not admitted or not getattr(ctx, "task_id", ""):

@@ -1324,12 +1324,57 @@ def test_an_ordinary_turn_after_an_update_sends_only_what_changed_beside_the_old
     assert estimate_context_prompt_tokens(messages, []) <= window and ctx._pending_review_context == {}
 
 
+def test_an_ordinary_turn_whose_window_cannot_hold_the_old_row_beside_its_news_hands_it_over(tmp_path, monkeypatch):
+    """Astra RA2 (critical, repair 3): through the real tool-result publisher, a window that holds the old row with
+    the turn and the parts with the turn but not the old row with the changed record and the result. The envelope
+    requires the rewrite: the old row hands over in this candidate (checkpointed, one host record), the changed
+    decision reaches the author at once, the result is delivered whole and the published view fits (before: the
+    9,521-token union published over an 8,426-token window as ``minimum_view_unfit``)."""
+    from ouroboros import review_history
+    from ouroboros.context_fit import estimate_context_prompt_tokens
+    from ouroboros.loop_tool_execution import process_tool_results
+    from ouroboros.tools.registry import ToolContext
+    from tests._tool_result_delivery_shared import measured_fit
+
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    ctx = ToolContext(task_id=TASK, drive_root=tmp_path / "data", repo_dir=repo)
+    history = commit_history()
+    old, changed = _old_row(history), _with_changed_author_decision(history)
+    monkeypatch.setattr(review_history, "review_dispute_history", lambda *a, **k: deepcopy(changed))
+    monkeypatch.setattr(view, "_project_for_context", lambda c, h, o, s: view.project_review_history(h, operative_subject=o))
+    call = {"role": "assistant", "content": "", "tool_calls": [
+        {"type": "function", "id": "review", "function": {"name": "review_change", "arguments": "{}"}}]}
+    head = [{"role": "system", "content": "Core"}, {"role": "user", "content": "Assignment"}]
+    messages = [*head, old, call]
+    known = [m for m in view.review_context_updates(ctx, families={"commit": ""}, messages=messages)
+             if view.REVIEW_HISTORY_MESSAGE_KEY in m]
+    messages[2:2] = known
+    reply = {"role": "tool", "tool_call_id": "review", "content": "Stored."}
+    rec3 = next(row for row in _parts(changed) if view._review_index_identity(row) == ("commit", "record:rec-3"))
+    measure = lambda rows: estimate_context_prompt_tokens(rows, [])
+    window = max(measure([*messages, reply]), measure([*head, *known, *_parts(changed), call, reply])) + 400
+    assert measure([*messages, reply, rec3]) > window  # the old row beside the news does not fit (the host
+    # record naming what left is the 400 tokens' margin)
+    view.queue_review_history_context(ctx, family="commit", repo_root=repo, record_id="rec-3")
+    trace = {"tool_calls": []}
+    process_tool_results([{"fn_name": "review_change", "is_error": False, "tool_call_id": "review", "result": "Stored.",
+                           "args_for_log": {}, "trace_ref": {}}], messages, trace, lambda _text: None,
+                         SimpleNamespace(_ctx=ctx), fit_candidate=measured_fit(window=window), tool_schemas=[])
+    assert old not in messages and measure(messages) <= window and ctx._pending_review_context == {}
+    assert "REVISED AUTHOR DECISION" in str(messages) and messages[-1]["content"].startswith("Stored.")
+    assert not trace.get("tool_result_delivery")  # delivered whole, no unfit minimum view
+    assert ("commit", "accounts") in [view._review_index_identity(m) for m in messages]
+
+
 def test_a_rewrite_that_admits_the_old_row_hands_it_over_to_its_parts_in_one_candidate(tmp_path, monkeypatch):
     """Astra R5, the rewrite boundaries (a recovery pass, a renewal, a departure, a fold at or after its floor): the
     parts the old row and the rows after it do not yet show are written right after it, so it is superseded in this
     same candidate and leaves with the rewrite's superseded host rows (the recovery pass replaces it by one record,
     the parts stay). A rewrite that starts after the old row admits nothing; a producer that cannot be read, or one
-    whose dispute no longer shows a record the old row holds, changes nothing (all or nothing)."""
+    whose dispute no longer shows a record the old row holds, changes nothing (all or nothing). The recovery pass
+    that hands over itself (``hand_over``, every driver's host_copies rung) checkpoints and prices the request it
+    was given, never the union with the parts (Astra RA2: a 5,513-token request grew to 6,507 with a "saving")."""
     from ouroboros import review_history
     from ouroboros.context_source_view import _obsolete_host_rows, emergency_address_view
     from tests.test_context_reclaim_materializer import _request
@@ -1354,6 +1399,23 @@ def test_a_rewrite_that_admits_the_old_row_hands_it_over_to_its_parts_in_one_can
     assert receipt.status == "applied" and old not in rebuilt
     assert {view._review_index_identity(m) for m in rebuilt if view.REVIEW_CONTEXT_INDEX_KEY in m} == {
         ("commit", "record:rec-1"), ("commit", "record:rec-2"), ("commit", "record:rec-3"), ("commit", "accounts")}
+    from ouroboros import context_compaction
+    from ouroboros.context_fit import estimate_context_prompt_tokens
+    kept, persist = [], context_compaction._persist_reclaim_checkpoint
+    monkeypatch.setattr(context_compaction, "_persist_reclaim_checkpoint",
+                        lambda rows, *a, **k: kept.append(list(rows)) or persist(rows, *a, **k))
+    measure = lambda rows: estimate_context_prompt_tokens(rows, [])
+    rebuilt, receipt = emergency_address_view(messages, _request(messages, 1), rung="host_copies", drive_root=tmp_path,
+                                              task_id=TASK, measure_candidate=measure,
+                                              hand_over=lambda rows: view.materialize_change_parts(ctx, rows))
+    assert receipt.status == "applied" and old not in rebuilt and kept == [messages]
+    assert receipt.reclaimed_tokens == measure(messages) - measure(rebuilt) > 0
+    from ouroboros.context_renewal import renewal_view
+    seed, record = renewal_view(messages, observation=None, drive_root=tmp_path, task_id=TASK, measure=measure,
+                                hand_over=lambda rows: view.materialize_change_parts(ctx, rows))
+    raw = json.dumps(messages, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+    assert record is not None and old not in seed and record["host_rows"] >= 1  # host rows alone are progress
+    assert record["source"]["sha256"] == hashlib.sha256(raw).hexdigest()  # the record names the actual input
     assert view.materialize_change_parts(ctx, deepcopy(messages), start=3) == messages  # starts after it
     state["history"] = {**changed, "rounds": changed["rounds"][1:],  # rec-1 unreadable now: not representable
                         "decision_rows": [r for r in changed["decision_rows"] if r["review_record_id"] != "rec-1"]}

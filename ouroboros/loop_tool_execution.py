@@ -1468,9 +1468,9 @@ def process_tool_results(
                                        task_id_for_artifacts(ctx) if ctx is not None else "", notes)
     review_updates, review_pending = [], {}
     if ctx is not None and getattr(ctx, "_pending_review_context", None):
-        from ouroboros.review_history_view import review_context_updates
+        from ouroboros.review_history_view import fitting_review_updates as updates_for
         review_pending = dict(ctx._pending_review_context)
-        review_updates = review_context_updates(ctx, families=review_pending, messages=messages)
+        messages[:], review_updates = updates_for(ctx, review_pending, messages, fit_candidate, tool_schemas, results)
     from ouroboros.tools.owner_delivery import pending_owner_dialogue, acknowledge_owner_dialogue
     dialogue_updates = pending_owner_dialogue(ctx)
     # Eviction sees old + new images on one private candidate. Adopt that exact

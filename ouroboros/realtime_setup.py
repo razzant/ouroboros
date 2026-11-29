@@ -503,6 +503,7 @@ def session_candidate(host, factory, options, *, observation_fp=None):
     from ouroboros.context_budget import ContextReclaimRequest, REFUSAL_PASSES
     from ouroboros.context_compaction import context_reclaim_transcript_sha256
     from ouroboros.context_renewal import renewal_view, physical_window_cut
+    from ouroboros.review_history_view import materialize_change_parts
     from ouroboros.capability_breakage import _TOLD, write_start_notice
     from ouroboros.tools.tool_discovery import update_resident_notice
 
@@ -674,7 +675,8 @@ def session_candidate(host, factory, options, *, observation_fp=None):
                 current, receipt = emergency_address_view(current, reclaim, rung=rung,
                     observation=getattr(host.ctx, '_last_context_observation', None), measure_candidate=measure,
                     drive_root=host.ctx.drive_root, task_id=host.ctx.task_id, usable_input=usable,
-                    replacing_host_kinds=('ouroboros_context_facts',))
+                    replacing_host_kinds=('ouroboros_context_facts',),  # old review rows hand over as in text
+                    hand_over=lambda rows: materialize_change_parts(host.ctx, rows))
             after = measure(current)
             if after < measured:
                 receipts.append({'rung': rung, 'before_tokens': measured, 'after_tokens': after})

@@ -224,11 +224,9 @@ def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
     from ouroboros.review_history_view import materialize_change_parts
     # Whole-checkout review rows hand over to their parts here, so the seed keeps the parts and they leave; when
     # nothing renews, the cut works on what stands (never parts beside the rows they replace).
-    seed, record = renewal_view(materialize_change_parts(tools._ctx, list(messages)),
-                                observation=getattr(tools._ctx, "_last_context_observation", None),
+    seed, record = renewal_view(messages, observation=getattr(tools._ctx, "_last_context_observation", None),
                                 drive_root=root, task_id=limit_ctx.task_id, measure=measure, usable_input=usable,
-                                density=density)
-    seed = seed if record else messages
+                                density=density, hand_over=lambda rows: materialize_change_parts(tools._ctx, rows))
     if capacity is not None and measure(seed) - book + reserve > capacity:
         seed, cut = physical_window_cut(seed, drive_root=root, task_id=limit_ctx.task_id,
                                         measure=lambda rows: measure(rows) - book, usable=usable, density=density)
@@ -248,14 +246,20 @@ def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
     return True
 
 
-def renewal_view(messages, *, observation, drive_root, task_id, measure, usable_input=None, density=1.0):
+def renewal_view(messages, *, observation, drive_root, task_id, measure, usable_input=None, density=1.0,
+                 hand_over=None):
     """Pure selection plus exact custody; both drivers price their own final envelope.
 
-    No round flags, dispatch, publication or trace pruning belongs here.
+    No round flags, dispatch, publication or trace pruning belongs here. ``hand_over`` writes the parts that
+    supersede whole-checkout review rows before the seed is chosen (``materialize_change_parts``), so those rows
+    leave as host rows; the exact input, never that union, is what the record names and retains. Host rows alone
+    leaving is progress too when the seed is smaller.
     """
     from ouroboros.artifacts import actor_source_reference, store_actor_source_bytes
-    seed, left = renewal_seed(messages, usable_input=usable_input, density=density)
-    if not (left["tool_rows"] or left["covered_replies"] or left["restored_sources"] or left["projected_replies"]):
+    seed, left = renewal_seed(hand_over(list(messages)) if hand_over else messages, usable_input=usable_input,
+                              density=density)
+    if not any(left[key] for key in ("tool_rows", "covered_replies", "restored_sources", "projected_replies",
+                                     "host_rows")):
         return messages, None
     raw = json.dumps(messages, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
     args = dict(category="context_checkpoints", source_id=hashlib.sha256(raw).hexdigest(), data=raw, extension="json")
