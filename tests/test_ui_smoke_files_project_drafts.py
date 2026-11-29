@@ -762,6 +762,65 @@ def test_hidden_files_under_a_finger_is_a_target_of_its_own_and_leaves_the_filte
     assert not seen["coarse"] and not seen["wrapped"], ("a mouse keeps the filter and the switch in one row", seen)
 
 
+# The list's own sentence: its words, its ink beside the theme's meta ink, and its contrast on what is painted under it
+# (the backgrounds of its ancestors laid over the page's).
+LIST_NOTE = """() => {
+    const rgba = (value) => { const [r, g, b, a = 1] = value.match(/[\\d.]+/g).map(Number); return {r, g, b, a}; };
+    const over = (top, under) => ({r: top.r * top.a + under.r * (1 - top.a), g: top.g * top.a + under.g * (1 - top.a),
+                                   b: top.b * top.a + under.b * (1 - top.a), a: 1});
+    const lum = ({r, g, b}) => [r, g, b].map((v) => { v /= 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; })
+        .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
+    const probe = document.createElement('span'); probe.style.color = 'var(--text-meta)'; document.body.append(probe);
+    const meta = getComputedStyle(probe).color; probe.remove();
+    const note = document.querySelector('#files-list .files-empty');
+    if (!note) return {theme: document.documentElement.dataset.theme, text: null};
+    const layers = [];
+    for (let node = note; node; node = node.parentElement) layers.unshift(rgba(getComputedStyle(node).backgroundColor));
+    const light = document.documentElement.dataset.theme === 'light';
+    const under = layers.reduce((base, layer) => over(layer, base), light ? {r: 255, g: 255, b: 255, a: 1} : {r: 0, g: 0, b: 0, a: 1});
+    const text = over(rgba(getComputedStyle(note).color), under);
+    const [high, low] = [lum(text), lum(under)].sort((x, y) => y - x);
+    return {theme: document.documentElement.dataset.theme, text: note.textContent, ink: getComputedStyle(note).color, meta,
+            contrast: Math.round(((high + 0.05) / (low + 0.05)) * 100) / 100};
+}"""
+
+
+@pytest.mark.parametrize("scheme", ["dark", "light"])
+def test_what_the_list_says_in_place_of_rows_reads_in_the_meta_ink(files_ui, scheme):
+    """The list's own sentences (what Hidden files leaves out, owner decision 27.11.2026, #4372 item 2, and an empty
+    folder) read in the meta ink of either theme, at the reading contrast of 4.5:1 or more (DESIGN principle 5: air is
+    spacing, never paleness); the review measured the disabled ink there at 3.1:1 on the light theme."""
+    ui = files_ui
+    page = ui["new_page"](viewport={"width": 1280, "height": 800}, color_scheme=scheme)
+    _files_gateway(page)
+    folders = {".": [".cache/", ".zshrc", "Dots/", "Empty/"], "Dots": [".git/", ".env"], "Empty": []}
+
+    def listing(route):
+        path = parse_qs(urlparse(route.request.url).query).get("path", ["."])[0]
+        entries = [{"name": name.rstrip("/"), "path": name.rstrip("/") if path == "." else f"{path}/{name.rstrip('/')}",
+                    "type": "dir" if name.endswith("/") else "file", "size": 3} for name in folders.get(path, [])]
+        route.fulfill(json={"path": path, "parent_path": ".", "root_path": "/home/me", "display_path": "/home/me",
+                            "breadcrumb": [{"name": "/home/me", "path": "."}], "entries": entries})
+
+    page.route("**/api/files/list*", listing)
+    page.goto(ui["url"] + "/")
+    page.wait_for_selector("#page-chat")
+    page.click('[data-nav-page="files"]')
+    page.wait_for_selector("#page-files.active .files-entry")
+    page.locator(".ui-switch-field", has=page.locator("#files-hidden")).click()
+    page.fill("#files-search", "zsh")
+    seen = [page.evaluate(LIST_NOTE)]
+    page.fill("#files-search", "")
+    for folder in ("Dots", "Empty"):
+        page.locator(".files-entry").filter(has_text=folder).click()
+        page.wait_for_selector("#files-list .files-entry.parent-link")
+        seen.append(page.evaluate(LIST_NOTE))
+        page.locator(".files-entry.parent-link").click()
+        page.wait_for_selector("#files-list .files-entry.parent-link", state="detached")
+    assert [note["text"] for note in seen] == ["Only hidden files match.", "Only hidden files here.", "Folder is empty."], seen
+    assert all(note["theme"] == scheme and note["ink"] == note["meta"] and note["contrast"] >= 4.5 for note in seen), seen
+
+
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_project_sources_keep_selected_target(direct_server_with_data, engine):  # noqa: F811
     pytest.importorskip("playwright.sync_api")

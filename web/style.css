@@ -1446,9 +1446,11 @@ html[data-layout="stack"] .files-browser-header > .files-breadcrumb { flex-basis
     font-size: var(--type-meta);
 }
 
+/* The page's own sentences in the list and the preview (an empty folder, what Hidden files leaves out, nothing chosen)
+   read in the meta ink: quiet beside the names, still reading contrast (DESIGN principle 5). */
 .files-empty {
     padding: 18px 12px;
-    color: var(--text-muted);
+    color: var(--text-meta);
     font-size: var(--type-body);
 }
 
@@ -1511,10 +1513,10 @@ html[data-layout="stack"] .files-browser-header > .files-breadcrumb { flex-basis
     word-break: break-word;
 }
 /* The preview's own sentence (nothing chosen, no preview for this kind of file) reads in the system face. Nothing
-   chosen, it is the empty pane's one sentence and stands in its middle, in the meta ink, where no notice covers it. */
+   chosen, it is the empty pane's one sentence and stands in its middle, where no notice covers it. */
 .files-preview-content > .files-empty { padding: 0; font-family: var(--font-sans); white-space: normal; }
 .files-preview-content:has(> .files-choose) { display: grid; place-items: center; }
-.files-preview-content > .files-choose { color: var(--text-meta); text-align: center; }
+.files-preview-content > .files-choose { text-align: center; }
 
 .files-editor-shell {
     display: flex;
