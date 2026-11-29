@@ -651,7 +651,7 @@ test('a role alone on its page says why its catalogue could not be read, and its
 
 test('Read again reads again only what failed: the sources, the row\'s own catalogue, neither when both answered', async (t) => {
     const onlySources = await readsPage(t, MAIN_ON_CODEX, { answer: (url) => (url === SOURCES_READ ? new Error('offline') : CODEX_TIERS) });
-    assert.match(onlySources.status(), /^Subscription sources could not be read\./);
+    assert.match(onlySources.status(), /^Subscription sources could not be read: offline\. Uses your subscription\./, 'alone on its page it says why');
     await onlySources.press();
     assert.deepEqual(onlySources.reads, [SOURCES_READ]);
     const onlyRow = await readsPage(t, MAIN_ON_CODEX, { answer: (url) => (url === WORK_READ ? new Error('quota reached') : CODEX_TIERS) });
@@ -829,6 +829,28 @@ test('a host that supplies the list is asked for what came short: the sources on
     await own.press();
     assert.deepEqual(own.reads, [WORK_READ]);
     assert.ok(!own.env.calls.includes('/api/model-catalog'));
+});
+
+test('sources that failed are named where Read again stands: the source list points to it, a role alone on its page says why', async (t) => {
+    const optionsOf = (page) => page.host.querySelector('[data-model-role-source]').innerHTML;
+    // The descriptors failed while the key's own list answered (owner decision of 27.11.2026: retry where the field is).
+    const answer = (url) => (url === SOURCES_READ ? new Error('descriptor service timed out') : ONE_LIST);
+    const alone = await readsPage(t, OPENAI_ROLE, { answer });
+    assert.match(alone.status(), /^Subscription sources could not be read: descriptor service timed out\./);
+    assert.equal(alone.retry().hidden, false);
+    assert.match(optionsOf(alone), /Model sources could not be read: press Read again below/);
+    assert.doesNotMatch(optionsOf(alone), /in Models|not read yet/);
+    const listed = await readsPage(t, OPENAI_ROLE, { answer, only: false, slots: ['main'] });
+    assert.match(listed.status(), /^Subscription sources could not be read\. /, 'among the other roles the line stays short');
+    assert.doesNotMatch(listed.status(), /descriptor service/);
+    assert.match(optionsOf(listed), /Model sources could not be read: press Read again below/);
+    // Unread on a core that lists all models together: still unread, and the press is under the row.
+    const unread = await readsPage(t, OPENAI_ROLE, { answer: () => CODEX_TIERS, supportsScopes: () => false, legacyCatalog: () => null });
+    assert.match(optionsOf(unread), /Model sources not read yet: press Read again below/);
+    // An editor that draws no Read again of its own (Agents) keeps its pointer to the Models page.
+    assert.equal(modelSourceGroups({ catalogKnown: false })[0].options[0].label, 'Model sources not read yet: press Read again in Models');
+    assert.equal(modelSourceGroups({ catalogKnown: false, sourcesFailed: true })[0].options[0].label,
+        'Model sources not read yet: press Read again in Models');
 });
 
 test('in the whole list of roles a lone fallback keeps Remove alone; with two the order arrows return with their ends held', async (t) => {

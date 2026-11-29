@@ -6,7 +6,7 @@ import { SAFETY_MODEL_KEYS } from './consciousness_api.js';
 import { API_PROVIDER_LABELS, sourcePresentation } from './harness_presentation.js';
 import { sourceMark } from './model_source_mark.js';
 import { bindSourcePickers } from './source_picker.js';
-import { createScopedModelCatalog, modelSlotCatalogQuery, catalogReadNote, catalogReadRetryable, invalidateModelCatalogReads, mergeModelCatalog, refreshModelCatalog, watchAccountModelCatalog, withConnectionCatalogs } from './settings_catalog.js';
+import { createScopedModelCatalog, modelSlotCatalogQuery, catalogReadNote, catalogReadRetryable, invalidateModelCatalogReads, mergeModelCatalog, refreshModelCatalog, summarizeReadErrors, watchAccountModelCatalog, withConnectionCatalogs } from './settings_catalog.js';
 import { CODECS, CONFIRMS, bindSettingRows, commitSetting, doorSign, outcomeLine, setButtonBusy, settingsRow, searchModelAfterSourceSwitch, searchModelForKey, settingsReadMessage, settingsSnapshot, syncSearchKey, truthy, webSearchPreviewWords } from './settings_controls.js';
 import { registerSettingsPage } from './settings_pages.js';
 import { HAND_WRITTEN, rowById, rowsOf } from './settings_rows.js';
@@ -65,12 +65,12 @@ export function sourceFromChoice(choice) {
  *   `current` a stored row source.
  */
 export function modelSourceGroups({ sources = [], sourceDescriptors = sources, providers = [], connections = [], current = '', inheritLabel = 'Uses Main',
-    catalogKnown = false, accountsKnown = false, providerProfiles = {}, hasConfiguredAccounts = false, offerInherit = false } = {}) {
+    catalogKnown = false, accountsKnown = false, providerProfiles = {}, hasConfiguredAccounts = false, offerInherit = false, retryHere = false, sourcesFailed = false } = {}) {
     return [
         ...(current === 'inherit' || offerInherit ? [{ options: [{ value: 'inherit', label: inheritLabel }] }] : []),
         ...routeChoiceGroups({ modelSources: sources, sourceDescriptors, providers, connections, providerProfiles,
             currentChoice: current === 'inherit' ? '' : sourceChoice(current),
-            catalogKnown, accountsKnown, hasConfiguredAccounts, includeSessions: false }),
+            catalogKnown, accountsKnown, hasConfiguredAccounts, retryHere, sourcesFailed, includeSessions: false }),
     ];
 }
 
@@ -542,6 +542,8 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         if (!element || destroyed) return;
         const profiles = indexProfilesByHarness(store.snapshot);
         let asked = null;  // the one route whose own endpoints this pass asks for, once per model, after the paint
+        const whole = Boolean(sources?.errors?.some(error => error.code === 'scoped_catalog_unsupported'));
+        const sourcesFailed = !whole && ['failed', 'transport'].includes(sources?.read_state);
         for (const row of rows) {
             const node = element.querySelector(`[data-model-role="${row.id}"]`);
             if (!node) continue;
@@ -564,7 +566,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             const source = node.querySelector('[data-model-role-source]');
             const options = optionsOf(selectHtml('', sourceGroupsFor(row, {
                 catalogKnown: (sources?.read_state ?? catalog.sources_read_state) === 'ok', accountsKnown: store.accountsKnown,
-                hasConfiguredAccounts: accountRows(store.snapshot || {}).length > 0,
+                hasConfiguredAccounts: accountRows(store.snapshot || {}).length > 0, retryHere: whole || sourcesFailed, sourcesFailed,
             }), sourceChoice(row.source)));
             if (source.innerHTML !== options) source.innerHTML = options;
             const account = node.querySelector('[data-model-role-account]');
@@ -605,13 +607,12 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             const status = node.querySelector('[data-model-role-status]');
             const rowCatalog = catalogs.get(catalogKey(row));
             const read = rowCatalog || catalog;  // the read the line speaks of: the row's own, else the general one
-            // A subscription row, and any role alone on its page, says that read in full; an API row among the others keeps
-            // to the compact form, as does one a core that lists all models together has not read (its line says why once).
+            // In full: a subscription row's read, a role's alone on its page, and there why sources failed while its list answered.
+            // Compact: an API row's among the others, or one a core that lists all models together has not read (its line says so once).
             // An API row whose own catalog (OpenRouter's) states a price says it.
-            const whole = Boolean(sources?.errors?.some(error => error.code === 'scoped_catalog_unsupported'));
-            const sourcesFailed = !whole && ['failed', 'transport'].includes(sources?.read_state);
-            const sourceIssue = whole ? 'This core lists all models together. ' : sourcesFailed ? 'Subscription sources could not be read. ' : '';
             const note = catalogReadNote(read, { compact: !sourceId(row) && (!only || whole), retryHere: true });
+            const cause = only && !note && summarizeReadErrors(sources?.errors);
+            const sourceIssue = whole ? 'This core lists all models together. ' : sourcesFailed ? `Subscription sources could not be read${cause ? `: ${cause}` : ''}. ` : '';
             const local = row.local || localSlot(row.slot.slot) || usesLocalSuffix(row.slot.slot, responseModel(row));
             // What the line says could not be read is what its Read again reads again, by the reader it came from. On a core
             // that lists all models together the sources and a key's list are views of its one general read (settings_catalog.js

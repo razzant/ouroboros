@@ -721,6 +721,8 @@ function undiscoveredLabel(value, known) {
  * @param {string} [args.currentChoice] the saved choice, so it survives a read gap
  * @param {boolean} [args.catalogKnown] whether discovery actually answered
  * @param {boolean} [args.accountsKnown] whether the accounts store actually answered
+ * @param {boolean} [args.retryHere] the editor draws its own Read again for unread sources, under the row
+ * @param {boolean} [args.sourcesFailed] the sources' read failed (rather than not being read yet)
  * @param {boolean} [args.includeSessions] false where an agent session cannot be delivered
  * @param {boolean} [args.includeSubscriptions] false where a subscription model cannot be delivered
  * @param {object} [args.providerProfiles] setup-contract profiles, for a saved provider's label
@@ -728,7 +730,7 @@ function undiscoveredLabel(value, known) {
 export function routeChoiceGroups({
     harnesses = [], modelSources = [], sourceDescriptors = modelSources, providers = [], connections = [], currentChoice = '',
     catalogKnown = true, sourcesKnown = catalogKnown, accountsKnown = true, includeSessions = true,
-    includeSubscriptions = true, providerProfiles = {}, hasConfiguredAccounts = false,
+    includeSubscriptions = true, providerProfiles = {}, hasConfiguredAccounts = false, retryHere = false, sourcesFailed = false,
 } = {}) {
     const sessionValues = (harnesses || [])
         .filter((harness) => harness && harness.id)
@@ -777,7 +779,9 @@ export function routeChoiceGroups({
                     ? 'No model sources listed: press Read again in Models'
                     : 'No model sources listed: connect one in Accounts')
                 : sourcesKnown ? 'No model sources listed; accounts have not been checked'
-                    : 'Model sources not read yet: press Read again in Models' }] }] : []),
+                    : !retryHere ? 'Model sources not read yet: press Read again in Models'
+                        : sourcesFailed ? 'Model sources could not be read: press Read again below'
+                            : 'Model sources not read yet: press Read again below' }] }] : []),
         { label: 'API keys', options: apiValues },
         ...(includeSessions ? [sessionValues.length
             ? { label: 'Agents · sessions', options: sessionValues }
