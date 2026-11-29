@@ -478,7 +478,7 @@ def test_commit_reviewed_keeps_since_review_in_its_round_and_rejoins_with_the_fr
 def test_an_unreadable_review_state_is_a_named_gap_beside_the_supplied_history(tmp_path):
     """The prior-rounds section names an unreadable source as a gap in its index and still carries the history it
     was given; a readable state names no gap."""
-    from ouroboros.tools.review_helpers import review_history_brief
+    from ouroboros.review_history_brief import render_review_history as review_history_brief
 
     repo = tmp_path / "repo"
     (tmp_path / "state").mkdir()
