@@ -1159,6 +1159,16 @@ def test_the_dispute_counts_sends_as_the_paid_pool_does_and_names_a_kept_paid_wa
     shown = review_dispute_history(drive_root=tmp_path / "kept", repo_root=None, task_id="t")
     assert shown["status"] == "source_unavailable" and [(g["source"].get("attempt"), g["source"].get("started"))
                                                          for g in shown["gaps"]] == [(2, "2026-11-03T00:00:00Z")]
+    from ouroboros import review_ledger as ledger  # an unpaid record with the same retry key stands in for nothing
+    from tests.test_review_ledger import _facts, _raw
+
+    free = ledger.write_record(tmp_path / "kept", ledger.build_wave_record(_facts(
+        [_raw("s", "m", status="error", operation_state="not_dispatched")], task_id="t", retry_key="k3"),
+        surface="change", drive_root=tmp_path / "kept"))["record_id"]
+    again = review_dispute_history(drive_root=tmp_path / "kept", repo_root=None, task_id="t", include_records=[free])
+    assert [g["source"].get("attempt") for g in again["gaps"] if "accounting keeps" in g["reason"]] == [2]
+    preview = review_dispute_history([], drive_root=None, repo_root=None, task_id="")  # no store: nothing to reconcile
+    assert preview["status"] == "complete" and preview["gaps"] == []
 
 
 def test_a_rejoin_names_only_what_its_dispatched_seats_were_given_and_keeps_its_presented_list(tmp_path):

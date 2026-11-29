@@ -63,24 +63,27 @@ def _attempts(drive_root: Any, repo_root: Any, task_id: str, attempts_root: Any 
     return sorted(rows.values(), key=_attempt_order_key)
 
 
-def _unshown_paid_waves(drive_root: Any, tasks: Any, attempts: list, records: dict) -> list:
+def _unshown_paid_waves(drive_root: Any, tasks: Any, attempts: list) -> list:
     """Gaps for the paid code waves this work's canonical accounting keeps (``review_cycles.note_paid_code_wave``,
-    #4511) that no attempt row read here and no record found here carries (its own drive retired, its index row
-    lost): a witnessed paid round is an attributed gap, never an empty "complete" dispute (Astra RA4D). Each send
-    once; a task without such receipts gets none."""
+    #4511) that no attempt row read here carries, matched by the paid pool's physical send identity (checkout, tool,
+    task, attempt, start; ``review_cycles._code_waves``), never by a retry key, which an unpaid record or a second
+    wave can share (Astra RA5F F3, Carbon RA5F-F3b): a witnessed paid round is an attributed gap, never an empty
+    "complete" dispute. Each send once; a work without such receipts, or a preview with no store, gets none."""
     from ouroboros.review_state import _load_state_unlocked
 
+    if drive_root is None:
+        return []  # a stateless preview keeps no accounting to reconcile (Carbon RA5F-F3a, Astra F6)
     try:
         notes = _load_state_unlocked(pathlib.Path(drive_root), strict_attempt_authority=True).paid_code_waves
     except (OSError, TypeError, ValueError) as exc:
         return [_gap(f"this work's paid-wave accounting could not be read ({type(exc).__name__})")]
-    sends = {(row.task_id, row.attempt, row.review_retry_key, row.started_ts) for row in attempts}
-    keys = {str((record.get("fingerprints") or {}).get("retry_key") or "") for record in records.values()} - {""}
-    unshown = {(note.get("task_id"), note.get("attempt"), note.get("review_retry_key"), note.get("started_ts")): note
-               for note in notes if isinstance(note, dict) and note.get("task_id") in tasks}
-    return [_gap("a paid code review wave this work's accounting keeps has no round here: its attempt row and record "
-                 "could not be read", task_id=send[0], attempt=send[1], tool=note.get("tool_name"), started=send[3])
-            for send, note in unshown.items() if send not in sends and str(send[2] or "") not in keys]
+    send = lambda item, get: (get(item, "repo_key"), get(item, "tool_name"), get(item, "task_id"),  # noqa: E731
+                              get(item, "attempt"), get(item, "started_ts"))
+    sends = {send(row, getattr) for row in attempts}
+    unshown = {send(note, dict.get): note for note in notes if isinstance(note, dict) and note.get("task_id") in tasks}
+    return [_gap("a paid code review wave this work's accounting keeps is bound to no attempt row read here: its round "
+                 "may be missing here", task_id=key[2], attempt=key[3], tool=key[1], started=key[4])
+            for key in unshown if key not in sends]
 
 
 def _member_tasks(drive_root: Any, task_id: str, gaps: list | None = None) -> tuple:
@@ -319,7 +322,7 @@ def review_dispute_history(history: Any = (), *, drive_root: Any, repo_root: Any
             gaps.append(_gap(str(exc), record_id=rid))
             done.add(rid)
     if previous_records is None and repo_root is None:
-        gaps.extend(_unshown_paid_waves(drive_root, tasks, attempts, records))
+        gaps.extend(_unshown_paid_waves(drive_root, tasks, attempts))
     if previous_records is None:
         views = {view["review_record_id"]: view for view in rounds}
         for row in attempts:
