@@ -252,14 +252,14 @@ def renewal_view(messages, *, observation, drive_root, task_id, measure, usable_
 
     No round flags, dispatch, publication or trace pruning belongs here. ``hand_over`` writes the parts that
     supersede whole-checkout review rows before the seed is chosen (``materialize_change_parts``), so those rows
-    leave as host rows; the exact input, never that union, is what the record names and retains. Host rows alone
-    leaving is progress too when the seed is smaller.
+    leave as host rows; the exact input, never that union, is what the record names and retains. A hand-over that
+    wrote parts is progress by itself; other host rows alone are not (a renewal would only retire its own record).
     """
     from ouroboros.artifacts import actor_source_reference, store_actor_source_bytes
-    seed, left = renewal_seed(hand_over(list(messages)) if hand_over else messages, usable_input=usable_input,
-                              density=density)
-    if not any(left[key] for key in ("tool_rows", "covered_replies", "restored_sources", "projected_replies",
-                                     "host_rows")):
+    candidate = hand_over(list(messages)) if hand_over else messages
+    seed, left = renewal_seed(candidate, usable_input=usable_input, density=density)
+    if not (any(left[key] for key in ("tool_rows", "covered_replies", "restored_sources", "projected_replies"))
+            or len(candidate) > len(messages)):
         return messages, None
     raw = json.dumps(messages, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
     args = dict(category="context_checkpoints", source_id=hashlib.sha256(raw).hexdigest(), data=raw, extension="json")

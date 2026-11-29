@@ -1424,7 +1424,7 @@ def test_a_rewrite_that_admits_the_old_row_hands_it_over_to_its_parts_in_one_can
     seed, record = renewal_view(messages, observation=None, drive_root=tmp_path, task_id=TASK, measure=measure,
                                 hand_over=lambda rows: view.materialize_change_parts(ctx, rows))
     raw = json.dumps(messages, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
-    assert record is not None and old not in seed and record["host_rows"] >= 1  # host rows alone are progress
+    assert record is not None and old not in seed and record["host_rows"] >= 1  # the hand-over is progress
     assert record["source"]["sha256"] == hashlib.sha256(raw).hexdigest()  # the record names the actual input
     assert view.materialize_change_parts(ctx, deepcopy(messages), start=3) == messages  # starts after it
     state["history"] = {**changed, "rounds": changed["rounds"][1:],  # rec-1 unreadable now: not representable
