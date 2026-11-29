@@ -1087,7 +1087,8 @@ ROW_WORDS = """([selector, words, mark]) => {
 }"""
 TWO_LINES = '99 skills · 10 of 12 MCP servers on · 1 needs sign-in'
 MANY_LINES = ' · '.join(['Also on its own and in places'] * 4)
-UNBROKEN = 'anthropic/claude-opus-5-5-20261101-preview-thinking-maximum-context'
+# A long name with no break opportunity at all (no space, slash or hyphen, as a digest): only overflow-wrap wraps it.
+UNBROKEN = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
 
 
 @pytest.mark.parametrize('band', [66, 0], ids=['mac-band', 'browser'])
@@ -1134,6 +1135,8 @@ def test_a_sections_first_card_stands_on_its_lists_first_row_and_an_answer_takes
                           'extensions': extensions, 'band': band, 'engine': engine_ui['engine']}))
         for where, start in starts.items():
             assert abs(start['start'] - start['row']) < 0.5, (where, start)
+            # Every page starts with its first card; only Logs' reading list may stand scrolled to its newest entry.
+            assert start['card'] is not None or where == 'dashboard/logs', (where, start)
             assert start['card'] is None or abs(start['card'] - start['row']) < 0.5, (where, start)
             assert start['lead'] is None, (where, start)  # a first-level page has no caption line over its first card
         # The answer: a second line instead of an ellipsis, never a third; a short one keeps the row compact.
