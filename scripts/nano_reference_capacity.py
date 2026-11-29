@@ -40,6 +40,7 @@ import os
 import socket
 import sys
 import tempfile
+from contextlib import nullcontext
 from importlib.metadata import version
 from pathlib import Path
 from types import SimpleNamespace
@@ -114,7 +115,8 @@ def sha(data: bytes) -> str:
 def read_pin(path, pin, url, fetch, *, attempts=2):
     """The pinned bytes of ``path``; with ``fetch``, a missing or mismatched file is downloaded, retrying once."""
     size, digest = pin
-    data = path.read_bytes()[:size + 1] if path.exists() else None
+    with (path.open("rb") if path.exists() else nullcontext()) as cached:  # at most one byte past the pin is read
+        data = cached.read(size + 1) if cached else None
     if fetch and (data is None or len(data) != size or sha(data) != digest):
         for attempt in range(attempts):
             try:
@@ -716,8 +718,7 @@ def decompose(count, tokens, start, model, text, *, grow=False):
     frame, parts, framed = measure_governance(count, b0, tools, governance_parts(observed), grow=grow)
     pieces = {"governance": sum(parts.values()),
               **frame_parts(count, framed, tools, start.get("host_rows") or {}, start.get("extension_tools") or ())}
-    sections = {part.section_id: part for part in observed["core"].dynamic_head_sections}
-    index = sections.get("knowledge_index")
+    index = {part.section_id: part for part in observed["core"].dynamic_head_sections}.get("knowledge_index")
     index_form = "absent" if index is None else "outline" if "knowledge_index" in observed["addressed"] else "whole"
     memory = w - w_memory
     # S counts the index in its outline form (council 28.11, item 2): a whole index is its outline plus what it adds.
@@ -942,8 +943,7 @@ def main():
                   "anti_slop_hub_revision": HUB_REVISION, "reference_dependencies": REFERENCE_DEPS,
                   "work_sha256": sha(text.encode()), "profiles": {}}
         errors = []
-        fresh = run_profile("fresh", counters, text, instruction, sizes={}, again=True)
-        report["profiles"]["fresh"] = fresh
+        fresh = report["profiles"]["fresh"] = run_profile("fresh", counters, text, instruction, sizes={}, again=True)
         for model, row in fresh.items():
             errors += [f"fresh/{model}: {e}" for e in
                        fit_problems(row) + second_problems(row) + frame_ratchet_problems(row, model)]

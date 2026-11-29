@@ -380,6 +380,50 @@ def test_a_pinned_download_survives_one_failure_and_replaces_a_mismatched_copy(m
         reference.read_pin(path, pin, "", False)
 
 
+def test_an_oversized_cache_file_is_read_only_one_byte_past_its_pin(monkeypatch, tmp_path):
+    """r8 (Astra r3): a cached copy is read at most to one byte past its pinned size, so a huge or corrupt file never
+    loads whole before it is refused offline or replaced by --fetch (r6 read the whole file, then cut it)."""
+    data = b"pinned reference bytes"
+    pin, path = (len(data), reference.sha(data)), tmp_path / "asset.bin"
+    real_open, reads = Path.open, []
+
+    class Counted:  # the cached file's reads, by bytes asked and bytes returned
+        def __init__(self, handle):
+            self.handle = handle
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.handle.close()
+
+        def __getattr__(self, name):
+            return getattr(self.handle, name)
+
+        def read(self, size=-1):
+            chunk = self.handle.read(size)
+            reads.append((size, len(chunk)))
+            return chunk
+
+    def counted_open(self, mode="r", *args, **kwargs):
+        handle = real_open(self, mode, *args, **kwargs)
+        return Counted(handle) if self == path and "r" in mode else handle
+
+    monkeypatch.setattr(Path, "open", counted_open)
+    for fetch in (False, True):
+        path.write_bytes(b"x" * (len(data) * 10_000))  # a corrupt cache entry far past its pin
+        reads.clear()
+        monkeypatch.setattr(reference, "urlopen", lambda url, timeout: io.BytesIO(data))
+        if fetch:  # a size mismatch still downloads the pinned bytes and replaces the copy
+            assert reference.read_pin(path, pin, "https://example.invalid/a", True) == data
+            with real_open(path, "rb") as replaced:
+                assert replaced.read() == data
+        else:  # offline it is refused, never trusted
+            with pytest.raises(ValueError, match="expected 22 bytes"):
+                reference.read_pin(path, pin, "", False)
+        assert reads == [(len(data) + 1, len(data) + 1)]
+
+
 def test_the_local_recipe_installs_the_reference_versions_unhashed():
     """The hashed wheels are Linux x86_64 / Python 3.10 only (CI); locally the same versions install unhashed."""
     doc = reference.__doc__
