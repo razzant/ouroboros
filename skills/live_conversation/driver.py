@@ -269,7 +269,8 @@ class _Call:
         self.ever_attached = False
         self.peer_info = {}
         self.share_kinds = self.attention.kinds
-        self.renewing = self.resume = self.provider_closed = False
+        # A language call's unanswered update armed the switch: its batch's end requests it; poll, mail, offers wait.
+        self.renewing = self.resume = self.provider_closed = self.language_switch = False
         self.connection_resumed = False
         self.renewal_deadline = None
         self.input_rate = self.output_rate = 0
@@ -588,7 +589,8 @@ class _Call:
         fit_due = self.host.renewal_due() or self.renewing or self.host.state.get("refit")
         if fit_due or self.pending_context_rows or not self.connected.is_set():
             self.pending_context_rows.extend(rows)  # behind older mail, for the worker or the coming fit
-            if self.connected.is_set() and (not fit_due or self.request_renewal() is False):
+            if self.connected.is_set() and (
+                    not fit_due or not self.language_switch and self.request_renewal() is False):
                 self.delivery_due.set()
             return
         # Typed words go at once and only this write holds them. A failed or cancelled one returns them, the pointer still
@@ -652,7 +654,8 @@ class _Call:
             if self.session is session and getattr(session, "language_update_unanswered", False):
                 # Written and never answered: what waits behind it (this result included) is released only with this
                 # connection, so the withheld-result refit switches now and the old socket retires with its late echo.
-                self.host.state["refit"] = True
+                # Its batch's end requests the switch: a later language call in it may still change the list.
+                self.host.state["refit"] = self.language_switch = True
                 return RECONNECTING
             return None  # unsent, refused or replaced: the list goes the renewal way
         return asked.result()
@@ -1009,7 +1012,7 @@ class _Call:
             finally:
                 for _ in calls:
                     self.tool_queue.task_done()
-                self.tools_running = False
+                self.tools_running = self.language_switch = False
                 self.hub.send_activity("idle")
 
     async def write_admitted(self, output, conversation):
@@ -1322,7 +1325,7 @@ class _Call:
                     await self.rows.join()
                     if self.quiet() and await self.host.apply_context_view():
                         self.request_renewal()
-                if (self.host.renewal_due() or self.host.state.get("refit")
+                if (self.host.renewal_due() or self.host.state.get("refit") and not self.language_switch
                         or self.host.state.get("refit_after_answer") and self.quiet()):
                     self.request_renewal()
                 if self.renewing:
@@ -1438,7 +1441,7 @@ class _Call:
         if not self.pending_offers or not self.connected.is_set() or not self.quiet():
             return
         if self.host.renewal_due() or self.host.state.get("refit") or self.host.state.get("refit_after_answer"):
-            if self.request_renewal() is not False:
+            if self.language_switch or self.request_renewal() is not False:
                 return
             await self.guard_serving(self.pending_offers)
         self.attention.include_images(self.pending_offers)

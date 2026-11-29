@@ -102,6 +102,12 @@ function mainPage(t, { fetchImpl, observedQuestion = () => null, ...options } = 
         return bubble;
     };
     const calls = { sync: [], connect: [], inserted: [], stamps: [], mounted: [], authority: [], revealed: [], reading: 0 };
+    // The reading owner's rest (chat_reading_position.js): its tasks run on `rest()`; a node is unseen outside 60..560.
+    const rests = new Set();
+    const reading = { claim: () => { calls.reading += 1; }, stick: true,
+        whenResting: task => { rests.add(task); return () => rests.delete(task); },
+        unseen: node => { const rect = node.getBoundingClientRect(); return rect.bottom <= 60 || rect.top >= 560; } };
+    const rest = () => { for (const task of [...rests]) { rests.delete(task); if (task() === false) rests.add(task); } };
     // The question owner's surface the navigator uses (chat_decision.js), recorded.
     const owner = { syncCurrentQuestions: (...args) => calls.sync.push(args), setConnected: value => calls.connect.push(value),
         appendQuestionPointer: (row, authority) => { calls.mounted.push(row); calls.authority.push(authority); card(row); return true; },
@@ -109,7 +115,7 @@ function mainPage(t, { fetchImpl, observedQuestion = () => null, ...options } = 
     const waiting = createMainWaiting({ page, messagesDiv: feed, toolbar,
         insertMessageNode: node => { calls.inserted.push(node); return insert(node); },
         stampNodeTimestamp: (node, raw, opts) => { calls.stamps.push(raw); return stampNodeTimestamp(node, raw, opts); },
-        decision: () => owner, reading: () => ({ claim: () => { calls.reading += 1; }, stick: true }), ...options });
+        decision: () => owner, reading: () => reading, ...options });
     t.after(() => waiting.destroy());
     const pill = toolbar.children.at(-1);
     const shown = () => pill.hidden ? null : {
@@ -121,7 +127,7 @@ function mainPage(t, { fetchImpl, observedQuestion = () => null, ...options } = 
     const press = () => Promise.all(pill.listeners.get('click').map(fn => fn({ target: pill })));
     const actionNode = id => find(feed, node => node.dataset.ownerAction === id);
     const filler = ts => insert(message(ts));
-    return { env, page, feed, toolbar, waiting, pill, calls, card, filler, shown, scrollTo, press, actionNode };
+    return { env, page, feed, toolbar, waiting, pill, calls, card, filler, shown, scrollTo, press, actionNode, rest };
 }
 
 test('the pill is one of the composer pills: a button at the end of its row, hidden while nothing waits', t => {
@@ -497,6 +503,17 @@ test('a complete census removes a message whose task no longer waits; an incompl
     assert.deepEqual([main.actionNode('paused'), resume.disabled, control.disabled], [message, false, false]);
     assert.equal(main.calls.inserted.length, 1);
     main.waiting.snapshot(census());
+    // A complete census without the task: nothing waits any more, its controls are inert at once, and the message
+    // leaves only at a rest where nothing of it shows, never from under the reader.
+    assert.deepEqual([main.actionNode('paused'), resume.disabled, control.disabled, main.shown()], [message, true, true, null]);
+    main.rest();
+    assert.equal(main.actionNode('paused'), message, 'on screen it stays');
+    main.waiting.snapshot(census({ actions: [row] }));
+    main.feed.scrollTop = 300;  // read past it
+    main.rest();
+    assert.deepEqual([main.actionNode('paused'), resume.disabled], [message, false], 'named again, it stays and acts again');
+    main.waiting.snapshot(census());
+    main.rest();
     assert.equal(main.actionNode('paused'), null, 'a complete census without the task takes its message away');
     assert.equal(message.isConnected, false);
     assert.equal(main.shown(), null);
@@ -932,6 +949,10 @@ test('an off-window question mounts at its own date (Project) or opens through i
         revealed.push([taskId, quizId, options]);
         await turn();
         main.card(native);
+        const own = find(main.feed, node => node.dataset.quizId === 'q-native');
+        // The canonical reader owns the landing when the pill didn't find a mounted card.
+        main.feed.scrollTop += own.parentNode.getBoundingClientRect().top - 72;
+        own.children[0].focus();
         return true;
     } });
     main.filler('2020-01-01T08:00:00Z');
@@ -946,13 +967,32 @@ test('an off-window question mounts at its own date (Project) or opens through i
     assert.equal(main.feed.children.indexOf(copy.parentNode), 1, 'at its own date');
     assert.deepEqual([copy.parentNode.getBoundingClientRect().top, document.activeElement], [72, copy.children[0]]);
     await main.press();
-    assert.deepEqual([main.calls.mounted.length, revealed], [1, [['main-task', 'q-native', { focus: 'question' }]]],
+    assert.deepEqual([main.calls.mounted.length, revealed], [1, [['main-task', 'q-native', { focus: 'question', atHead: true }]]],
         'Main\'s own question opens through its canonical read, focusing the question rather than its answer field');
     const own = find(main.feed, node => node.dataset.quizId === 'q-native');
     assert.deepEqual([own.parentNode.getBoundingClientRect().top, document.activeElement], [72, own.children[0]]);
     await main.press();
     assert.deepEqual([main.calls.mounted.length, revealed.length], [1, 1], 'a copy already in the feed is only scrolled to');
     assert.equal(copy.parentNode.getBoundingClientRect().top, 72);
+});
+
+test('an independently mounted Main question does not renew a pill landing the reader cancelled', async t => {
+    const native = { task_id: 'main-task', quiz_id: 'q-native', chat_id: 1, native: true, quiz_state: 'open',
+        ts: '2020-01-01T11:00:00Z' };
+    const read = [];
+    const main = mainPage(t, { revealQuestion: () => new Promise(resolve => read.push(resolve)) });
+    main.filler('2020-01-01T08:00:00Z');
+    main.filler('2020-01-01T12:00:00Z');
+    main.waiting.snapshot(census({ questions: [native] }));
+    const pressed = main.press();
+    await turn();
+    assert.equal(read.length, 1);
+    main.card(native);
+    main.feed.scrollTop = 13;
+    const priorFocus = document.activeElement;
+    read[0](false);
+    await pressed;
+    assert.deepEqual([main.feed.scrollTop, document.activeElement], [13, priorFocus]);
 });
 
 test('the arrow points where the next target stands, or where it will mount by its time', t => {

@@ -475,6 +475,104 @@ def test_export_overwrites_the_last_closed_registration_in_both_set_files(tmp_pa
     assert current.removal_status(tmp_path, "p", facts) == before and before[0] == ""
 
 
+def test_closed_historical_window_cannot_reappear_from_its_export(tmp_path):
+    from ouroboros import delegate_workspace_hold as hold
+    from ouroboros.store_switch import _retire
+
+    ensure_current_store(tmp_path, with_children=False)
+    window = hold.HistoricalWindow("p")
+    with store.open_store(tmp_path, write=True) as txn:
+        window.read(txn, "/fixture/project", {"daemon_store_id": "s"}, {})
+    export_facts(tmp_path)
+    path = set_file_path(tmp_path, hold.HISTORICAL_WINDOWS)
+    assert set(json.loads(path.read_bytes())) == {"!p"}
+    _retire(tmp_path)
+    assert ensure_current_store(tmp_path, with_children=False)["status"] == "completed"
+    with store.open_store(tmp_path, write=True) as txn:
+        assert hold.close_window_in(txn, "p"), "the open window was recoverable"
+    export_facts(tmp_path)
+    assert json.loads(path.read_bytes()) == {}
+    _retire(tmp_path)
+    assert ensure_current_store(tmp_path, with_children=False)["status"] == "completed"
+    with store.open_store(tmp_path, write=False) as txn:
+        assert txn.set_rows(hold.HISTORICAL_WINDOWS) == {}
+
+
+@pytest.mark.parametrize("entry", ["boot", "first_touch"])
+def test_started_index_builds_once_and_indexes_old_writer_facts(tmp_path, monkeypatch, entry):
+    from ouroboros import delegate_workspace_hold as hold, store_hot_facts
+
+    ensure_current_store(tmp_path, with_children=False)
+    names = ("custody_started_order", "custody_started_unordered")
+    index = "SELECT group_concat(rootpage) FROM sqlite_master WHERE name IN (?,?)"
+    triggers = "SELECT name FROM sqlite_master WHERE type='trigger' AND name GLOB 'custody_unordered_*'"
+    with store.open_store(tmp_path, write=True) as txn:
+        assert txn.conn.execute(index, names).fetchone()[0].count(",") == 1, "first open has both indexes"
+        fresh_triggers = sorted(row[0] for row in txn.conn.execute(triggers))
+        assert len(fresh_triggers) == 3
+        for name in fresh_triggers:
+            txn.conn.execute(f"DROP TRIGGER {name}")
+        for name in names:
+            txn.conn.execute(f"DROP INDEX {name}")
+        txn.set_meta("schema_version", store_hot_facts.CUSTODY_START_VERSION - 1)
+        for rid, number in (("a", 2), ("b", 2), ("c", 3)):
+            txn.put_custody(rid, {"run_id": rid, "_invocation_started_ordinal": number}, state="closed")
+        job = {"state": "pending", "cursor": "earlier", "done": 4, "total": None}
+        txn.set_meta("job:hot_facts", job)
+        rows = txn.custody_raw_rows()
+    with pytest.raises(RuntimeError, match="abort publication"):
+        with store.open_store(tmp_path, write=True) as txn:
+            txn.set_meta("schema_version", store_hot_facts.CUSTODY_START_VERSION)
+            assert txn.conn.execute(index, names).fetchone()[0].count(",") == 1
+            assert sorted(row[0] for row in txn.conn.execute(triggers)) == fresh_triggers
+            raise RuntimeError("abort publication")
+    with store.open_store(tmp_path, write=False) as txn:
+        assert txn.meta("schema_version") == store_hot_facts.CUSTODY_START_VERSION - 1
+        assert txn.conn.execute(index, names).fetchone()[0] is None
+        assert not txn.conn.execute(triggers).fetchall()
+    real = store.Txn.set_meta
+    published = []
+
+    def track(txn, key, value):
+        if key == "schema_version":
+            published.append(value)
+        return real(txn, key, value)
+
+    monkeypatch.setattr(store.Txn, "set_meta", track)
+    if entry == "boot":
+        ensure_current_store(tmp_path, with_children=False)
+    else:
+        store_import.upgrade_current_schema(tmp_path)
+    with store.open_store(tmp_path, write=True) as txn:
+        pages = txn.conn.execute(index, names).fetchone()[0]
+        assert pages.count(",") == 1
+        assert txn.meta("job:hot_facts") == job
+        assert txn.custody_raw_rows() == rows
+        assert [row[1] for row in hold._start_page(txn, (2, "a"), 2)] == ["b", "c"]
+        # Old SQL writers don't supply a new fact or column. Only a change to their unordered source stamps it.
+        rev = store_hot_facts.CUSTODY_UNORDERED_REVISION
+        assert txn.meta(rev) is None
+        txn.put_custody("new", {"run_id": "new", "_invocation_started_ordinal": 4}, state="closed")
+        assert txn.meta(rev) is None
+        for rid, facts in (("older", "{}"), ("mine", '{"daemon_store_id":"s"}'), ("foreign", '{"daemon_store_id":"t"}')):
+            txn.conn.execute("INSERT INTO custody_runs(run_id,task_id,project_id,invocation_id,state,facts,updated_at) "
+                             "VALUES (?,'','','','closed',?,'')", (rid, facts))
+        assert [row[2] for row in hold._unordered(txn, {"daemon_store_id": "s"}, "q", 3)] == ["mine", "older"]
+        before = txn.meta(rev)
+        assert before
+        txn.conn.execute("UPDATE custody_runs SET facts=facts WHERE run_id='older'")
+        assert txn.meta(rev) == before
+        txn.conn.execute("UPDATE custody_runs SET facts=? WHERE run_id='older'", ('{"daemon_store_id":"s"}',))
+        changed = txn.meta(rev)
+        assert changed != before
+        txn.conn.execute("DELETE FROM custody_runs WHERE run_id='foreign'")
+        assert txn.meta(rev) != changed
+    store_import.upgrade_current_schema(tmp_path)
+    with store.open_store(tmp_path, write=False) as txn:
+        assert txn.conn.execute(index, names).fetchone()[0] == pages
+        assert published == [store_hot_facts.CUSTODY_START_VERSION]
+
+
 def test_fresh_import_applies_registration_closures_only_to_the_addressed_store(tmp_path):
     from ouroboros import delegate_custody as c, delegate_custody_current as current
 

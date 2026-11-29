@@ -1380,7 +1380,8 @@ def test_the_sdk_client_composes_each_path_before_the_base_query(asynchronous, k
 def test_only_a_private_compatible_address_with_a_query_takes_the_query_form():
     """The route whose metadata read keeps the query verbatim is the one whose send composes before it; an
     address without a query, a query only inside a fragment, a public host and every other route keep the SDK's
-    own class, keyed or keyless."""
+    own class, keyed or keyless. A keyed route here carries its key: without one it refuses typed
+    (``credential_refusal.require_key``, ``test_missing_credential_refusal.py``)."""
     import openai
 
     from ouroboros.net_transport import openai_client_class
@@ -1390,11 +1391,11 @@ def test_only_a_private_compatible_address_with_a_query_takes_the_query_form():
                                ("openai-compatible", "https://api.example.com/v1?route=1"),
                                ("openrouter", private + "?route=1"), ("deepseek", private + "?route=1")):
         for keyless in (False, True):
-            target = {"provider": provider, "base_url": base_url, "keyless": keyless, "api_key": ""}
+            target = {"provider": provider, "base_url": base_url, "keyless": keyless, "api_key": "" if keyless else "k"}
             classes = (openai_client_class(target), openai_client_class(target, async_client=True))
             assert (classes[0] is openai.OpenAI, classes[1] is openai.AsyncOpenAI) == (not keyless, not keyless), target
             assert not any(cls.__name__.startswith("Queried") for cls in classes), target
-    queried = openai_client_class({"provider": "openai-compatible", "base_url": private + "?route=1"})
+    queried = openai_client_class({"provider": "openai-compatible", "base_url": private + "?route=1", "api_key": "k"})
     assert issubclass(queried, openai.OpenAI) and queried.__name__ == "QueriedOpenAI"
 
 

@@ -76,3 +76,17 @@ def enable_start_registry(monkeypatch, gateway_class):
     for name in ("store_identity", "operations", "registered_root", "bound_registration", "release_registered",
                  "project_registration_receipt", "remove_project"):
         monkeypatch.setattr(gateway_class, name, getattr(StartRegistry, name), raising=False)
+
+
+def release(root, gateway, project_id, engine, *, registration_root="", lane="custody"):
+    """A bound release as the host sends one (``remove_custody_registration``, the historical walk): marked under a
+    short hold of the route's workspace lock (``mark_release``), sent once that lock went (``send_release``)."""
+    from ouroboros.delegate_registration_policy import _offered, mark_release, send_release
+    from ouroboros.delegate_workspace_hold import workspace_lock
+
+    offered = _offered(gateway, engine, registration_root)
+    with workspace_lock(root, engine):
+        done, pending = mark_release(root, gateway, project_id, engine, registration_root=registration_root,
+                                     lane=lane, offered=offered)
+    return done if done is not None else send_release(root, gateway, project_id, engine,
+                                                      registration_root=registration_root, lane=lane, pending=pending)
