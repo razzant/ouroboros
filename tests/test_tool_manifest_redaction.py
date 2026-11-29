@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros.loop_tool_execution import _execute_single_tool, _make_timeout_result
+from ouroboros.loop_tool_execution import _execute_single_tool, _make_timeout_result, tool_timeout_text
 from ouroboros.tools.tool_result import ToolResult
 from ouroboros.utils import sanitize_tool_result_for_log, truncate_for_log
 
@@ -22,8 +22,7 @@ def test_manifest_redacts_full_result_before_url_or_assignment_boundary(tmp_path
     before, after = ((" postgres://operator:", "@database.invalid/example\n") if shape == "url"
                      else (" password=", "LongerOpaqueSecret7890\n"))
     prefix = {"argument_error": "⚠️ TOOL_ARG_ERROR: Could not parse arguments for '",
-              "tool_error": "", "timeout": "⚠️ TOOL_TIMEOUT (probe): exceeded 5s limit. "
-              "The tool is still running in background but control is returned to you. "}[writer]
+              "tool_error": "", "timeout": tool_timeout_text("probe", 5, "\0").partition("\0")[0]}[writer]
     injected = "x" * (300 - len(prefix) - len(before) - len(canary)) + before + canary + after + "z" * 800
     tools = SimpleNamespace(CODE_TOOLS=set(), _ctx=SimpleNamespace(task_metadata={}),
         execute_result=lambda *_a: ToolResult(status="error", code="EXECUTOR_ERROR", text=injected))

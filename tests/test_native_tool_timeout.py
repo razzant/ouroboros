@@ -11,6 +11,7 @@ value the worker finally produces sources no receipt and no read coverage.
 """
 
 import threading
+import concurrent.futures
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
@@ -60,10 +61,11 @@ def _assignment(repo_dir):
 class _SlowRegistry:
     """The real inspection registry, with `read_file` held until released."""
 
-    def __init__(self, inner, release, *, hold_sec):
+    def __init__(self, inner, release, *, hold_sec, late=None):
         self._inner = inner
         self._release = release
         self._hold_sec = hold_sec
+        self._late = late  # raise this instead of returning, once released
         self.returned = threading.Event()
 
     def __getattr__(self, name):
@@ -77,17 +79,19 @@ class _SlowRegistry:
         # reader would: the episode must not credit that stamp to anything.
         self._inner._ctx.last_read_view = dict(_STAMP)
         self.returned.set()
+        if self._late is not None:
+            raise self._late
         from ouroboros.tools.tool_result import ToolResult
         return ToolResult(status="ok", code="OK", text=_LATE_BODY)
 
 
-def _install_registry(monkeypatch, *, hold_sec):
+def _install_registry(monkeypatch, *, hold_sec, late=None):
     """Give the next episode a registry whose `read_file` hangs until released."""
     release, holder = threading.Event(), {}
 
     def factory(root, drive_root, task_id=""):
         registry, ctx, schemas = _REAL_REGISTRY(root, drive_root, task_id)
-        holder["registry"], holder["ctx"] = _SlowRegistry(registry, release, hold_sec=hold_sec), ctx
+        holder["registry"], holder["ctx"] = _SlowRegistry(registry, release, hold_sec=hold_sec, late=late), ctx
         return holder["registry"], ctx, schemas
 
     monkeypatch.setattr(native_episode, "inspection_registry", factory)
@@ -137,8 +141,11 @@ def test_wedged_reviewer_tool_is_abandoned_and_the_episode_continues(repo, monke
     assert receipt["source_gap"] == "native_tool_abandoned"
     assert "start_line" not in receipt and "opened_path" not in receipt
     assert usage["native_source_gap"] == "native_tool_abandoned"
-    # The reviewer got the standard host text, not silence and not a verdict.
-    assert _tool_messages(llm)[0]["content"].startswith("⚠️ TOOL_TIMEOUT (read_file)")
+    # The reviewer got the standard host sentence, not silence and not a verdict. Nothing else rides on it: its
+    # abandoned call is never read again, so no later address is named to it.
+    content = _tool_messages(llm)[0]["content"]
+    bound = float(content.split("no answer within ")[1].split("s,")[0])
+    assert content == loop_tool_execution.tool_timeout_text("read_file", bound)
 
     release.set()
     assert holder["registry"].returned.wait(5), "the abandoned worker never settled"
@@ -197,7 +204,7 @@ def test_inherited_dispatch_deadline_narrows_the_tool_wait(repo, monkeypatch):
                 result = NativeToolRoundReviewExecutor(_assignment(repo), llm=llm).execute()
             receipt = result.usage["native_tool_receipts"][0]
             assert receipt["outcome"] == "error" and receipt["source_gap"] == "native_tool_abandoned"
-            bound = float(_tool_messages(llm)[0]["content"].split("exceeded ")[1].split("s limit")[0])
+            bound = float(_tool_messages(llm)[0]["content"].split("no answer within ")[1].split("s,")[0])
             # The episode prepares its registry after the inherited deadline starts.
             assert 0 <= bound <= 1.0 + 1e-9
         finally:
@@ -227,3 +234,52 @@ def test_abandoned_call_stops_the_episode_crediting_read_extents(repo, monkeypat
     assert receipts[1]["outcome"] == "executed"  # the second call DID return
     assert all("start_line" not in receipt for receipt in receipts)
     assert result.usage["native_source_gap"] == "native_tool_abandoned"
+
+
+@pytest.mark.parametrize("late", [None, "own-timeout"],
+                         ids=["settles-with-a-value", "settles-with-its-own-timeout"])
+def test_a_reader_finishing_between_expiry_and_the_check_keeps_the_host_answer(repo, monkeypatch, late):
+    """The wait's own end is the reviewer's answer even when the reader finishes in the gap
+    between expiry and the check: a done future is not the exception that ended the wait —
+    only the exact exception object is, and the host's is one the reader never raised."""
+    release, _holder = _install_registry(
+        monkeypatch, hold_sec=5.0,
+        late=TimeoutError("late reader timeout") if late else None)
+    monkeypatch.setattr(loop_tool_execution, "_get_tool_timeout", lambda *_a, **_k: 0.3)
+
+    def expired_after_the_reader_settled(future, timeout):
+        release.set()  # the reader finishes inside the gap between the host expiry and the check
+        settled = threading.Event()
+        future.add_done_callback(lambda _f: settled.set())
+        assert settled.wait(5), "the reader never settled inside the gap"
+        raise concurrent.futures.TimeoutError()  # the host wait's own end, never the reader's
+
+    monkeypatch.setattr("ouroboros.model_wait.future_result", expired_after_the_reader_settled)
+    llm = _reading_script()
+    result = NativeToolRoundReviewExecutor(_assignment(repo), llm=llm).execute()
+
+    assert result.raw_text == _VERDICT  # the episode continued past the raced call
+    receipt = result.usage["native_tool_receipts"][0]
+    assert receipt["outcome"] == "error" and receipt["source_gap"] == "native_tool_abandoned"
+    assert result.usage["native_source_gap"] == "native_tool_abandoned"
+    content = _tool_messages(llm)[0]["content"]
+    assert content == loop_tool_execution.tool_timeout_text("read_file", 0.3)
+    assert _LATE_BODY not in content and "⚠️ TimeoutError" not in content
+    assert "late reader timeout" not in content  # the reader's late outcome is never read
+
+
+def test_a_readers_own_timeout_inside_the_bound_is_its_own_error(repo, monkeypatch):
+    """A TimeoutError the reader itself raised, inside the bound, rides the ordinary
+    tool-error rail: an error receipt with the reader's own message, never the host's
+    abandonment sentence."""
+
+    release, _holder = _install_registry(monkeypatch, hold_sec=5.0, late=TimeoutError("its own child timed out"))
+    release.set()
+    monkeypatch.setattr(loop_tool_execution, "_get_tool_timeout", lambda *_a, **_k: 30)
+    llm = _reading_script()
+    result = NativeToolRoundReviewExecutor(_assignment(repo), llm=llm).execute()
+
+    receipt = result.usage["native_tool_receipts"][0]
+    assert receipt["outcome"] == "error" and "source_gap" not in receipt
+    assert result.usage["native_source_gap"] == ""
+    assert _tool_messages(llm)[0]["content"] == "⚠️ TimeoutError: its own child timed out"

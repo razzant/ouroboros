@@ -1,7 +1,9 @@
 """A timed-out tool call's own later settlement: its identity, its reader, its next-turn locator.
 
-When the loop's wait for a tool call ends (``tool_call_timeout``) the worker keeps running
-and may still settle. Its complete result is retained the ordinary way, by the worker's own
+When the loop's wait for a tool call ends (``tool_call_timeout``) the worker may finish before
+or after that moment (``worker_position`` is only a snapshot); a later turn gets an address only
+when the wait-end record and the result record both exist and pair. A settling worker's complete
+result is retained the ordinary way, by the worker's own
 ``tool_call`` manifest written before its Future resolves. Owner decision (27 Oct 2026,
 #1376, option A): the next turn the work is ALREADY authorized to take — the same running
 task's next round, its Resume, a retry restoring its trace, or a Continue successor — gets a
@@ -76,6 +78,16 @@ def late_watch_fields(exec_result: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         return {}
     return {"late_watch": {"task_id": str(getattr(ctx, "task_id", "") or ""), "invocation_id": invocation_id,
                            "task_attempt": exec_result.get("task_attempt")}}
+
+
+def late_hint(ctx: Any, invocation: Optional[Dict[str, Any]]) -> str:
+    """The wait-end sentence about a later settlement, for a call a later turn of this work can be handed: one with a
+    valid invocation id (as ``late_watch_fields`` requires) outside a live call's tool round, which delivers none.
+    It names a possibility and promises nothing (arrival starts no turn); the loop drops it when the wait-end record was not saved."""
+    invocation_id = str((invocation or {}).get("invocation_id") or "")
+    if getattr(ctx, "_live_tool_step", "") or not _INVOCATION.fullmatch(invocation_id):
+        return ""
+    return " If its result is saved, a later turn of this work may be given an address to read it."
 
 
 def _manifest_at(roots: Iterable[pathlib.Path], task_id: str, call_id: str,
@@ -285,15 +297,13 @@ def _walk_lineage(ctx: Any, llm_trace: Dict[str, Any]) -> None:
 
 
 def _note(rows: List[dict]) -> str:
-    many = len(rows) > 1
-    lines = [f"[LATE_TOOL_RESULT] {'These tool calls' if many else 'This tool call'} returned TOOL_TIMEOUT and "
-             f"settled afterwards. {'Each' if many else 'The'} timeout stands as recorded and nothing was run again; "
-             f"{'each' if many else 'the'} complete result is retained at its get_task_result source address:"]
+    lines = ["[LATE_TOOL_RESULT] Each call below returned TOOL_TIMEOUT, which stands as recorded; nothing was run "
+             "again, and the call's own complete result is retained at its get_task_result source address:"]
     for row in rows:
         outcome = "/".join(str(row[key]) for key in ("status", "tool_code") if row.get(key))
         lines.append(
             f"- {row['tool']} (provider call {row.get('tool_call_id')}, attempt {row.get('task_attempt')}, "
-            f"wait ended after {row.get('timeout_sec')}s; settled {row.get('settled_at') or 'at an unrecorded time'}"
+            f"wait ended after {row.get('timeout_sec')}s; result recorded {row.get('settled_at') or 'at an unrecorded time'}"
             f"{', ' + outcome if outcome else ''}): task_id={row['task_id']!r}, call_id={row['call_id']!r}, "
             f"manifest_sha256={row['manifest_sha256']!r}")
     return "\n".join(lines)
