@@ -61,7 +61,7 @@ def test_a_locked_publish_says_why_in_its_open_menu_and_opens_settings_for_the_n
         # A press on the locked row reads it: the menu stays, and no notice repeats what it already says.
         publish.click(force=True)
         assert menu.is_visible() and page.locator(".toast").count() == 0
-        assert menu.evaluate("menu => menu.querySelector('.ui-popup-body').scrollTop") == 0, "a reason already in view stays put"
+        assert menu.evaluate(EXPLANATION_IN_VIEW) == [True, True], "a tall menu keeps the whole explanation in view"
         # The keyboard passes over the locked row to Open Settings, which says the same reason.
         page.keyboard.press("Home")
         walked = []
@@ -104,10 +104,16 @@ def test_a_press_on_a_locked_publish_brings_its_reason_into_a_short_menus_view(s
         page.goto(URL, wait_until="domcontentloaded")
         page.locator('.skills-card[data-skill="weather"] [data-skill-menu-trigger]').click()
         menu = page.locator("body > .skills-card-menu-dialog:not([data-leaving])")
+        menu.evaluate("menu => Promise.all(menu.getAnimations({ subtree: true }).map((motion) => motion.finished))")  # grown in
         assert menu.evaluate(EXPLANATION_IN_VIEW) != [True, True], "the short menu opens with the explanation cut"
         menu.locator(".skills-submit-hub").click(force=True)
         assert menu.is_visible() and page.locator(".toast").count() == 0
         assert menu.evaluate(EXPLANATION_IN_VIEW) == [True, True], "the press brings the reason and Open Settings into view"
+        # Pressed again with the explanation in view, the menu stays where it is (a dispatched press: the driver's own
+        # scroll-into-view would move the menu for it).
+        offset = menu.evaluate("menu => menu.querySelector('.ui-popup-body').scrollTop")
+        menu.locator(".skills-submit-hub").dispatch_event("click")
+        assert menu.evaluate("menu => menu.querySelector('.ui-popup-body').scrollTop") == offset
     finally:
         if skills:
             skills.close(browser)
