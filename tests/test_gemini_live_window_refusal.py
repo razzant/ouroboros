@@ -702,3 +702,70 @@ def test_the_refusal_of_a_first_fit_names_that_fits_size(host_world, gemini, mon
     assert len(fits) == 1 and fits[0]["measurement_basis"] == "cold_estimate", fits
     details = metadata["host_notice_row"]["notice"]["details"]
     assert f"the start was {fits[0]['raw_input_tokens']:,} estimated tokens" in details, details
+
+
+def _refused_after_catchup(host_world, gemini, monkeypatch, tail_chars, witness=None):
+    """A prepared connection, an optional room row appended after its acknowledged setup (a successful catch-up), then
+    an engine 1007 the reader reads before any generation. Returns the opening's sealed measurement, the fit bound to
+    the refusal and the Details. ``witness``: one route density witness of that size, recorded before the fit."""
+    from ouroboros import capability_evidence as ce, realtime_setup as fit
+    from ouroboros.contracts.live_conversation import LiveOptions
+    from ouroboros.provider_models import normalize_model_identity
+    from tests._live_wire import Wire
+    host, wire = host_world.host, Wire()
+    host._session_opened = True
+    host.model = gemini.CATALOG.model("")
+    host.turn.native_model = host.model.id
+    monkeypatch.setattr(ce, "canonical_evidence_root", lambda: host.ctx.drive_root)
+    if witness:
+        candidate = fit.session_candidate
+
+        def witnessed(view, factory, options, *, observation_fp=None):
+            ce.record_token_density(view.ctx.drive_root, normalize_model_identity(view.turn.model),
+                route_fp=observation_fp, view_kind=view.plan.view_kind, basis=ce.MAIN_DENSITY_BASIS,
+                prompt_chars=witness * 4, prompt_tokens=round(witness * 1.17), source="live_text_usage")
+            return candidate(view, factory, options, observation_fp=observation_fp)
+        monkeypatch.setattr(fit, "session_candidate", witnessed)
+    monkeypatch.setitem(host_world.provider, "session", lambda choice, options, *, observe: gemini.GeminiSession(
+        choice, options, connect=wire.connect, observe=observe))
+
+    async def run():
+        lease = await host.prepare_session(LiveOptions())
+        opened = lease.view._prepared_view[0]["fit"]["measurement"]
+        if tail_chars:
+            await host.observe_context({"role": "user", "content": "x" * tail_chars})
+
+        async def consume(active):
+            wire.put(refused())
+            while True:
+                await active.receive()
+        try:
+            with pytest.raises(RealtimeSetupError) as raised:
+                await asyncio.wait_for(lease.run(consume), 8)
+            assert raised.value.code == "input_refused"
+            details = fit.ending_notice(host, "input_refused", str(raised.value),
+                                        raised.value.refused_fit)["notice"]["details"]
+            return (opened["raw_input_tokens"], opened["measurement_basis"]), raised.value.refused_fit, details
+        finally:
+            await lease.close()
+    return asyncio.run(run())
+
+
+@pytest.mark.parametrize("tail_chars", [0, 18_000])
+def test_a_refusal_after_a_catch_up_reports_the_openings_own_size(host_world, gemini, monkeypatch, tail_chars):
+    """GWREV7 Astra 3.2: a successful catch-up re-measures the lease's view (setup plus tail), so a refusal read after it
+    reported that later size as "the start". The opening's size and basis are sealed with its request and bound to
+    the refusal; with or without a tail the Details name the opening."""
+    opened, bound, details = _refused_after_catchup(host_world, gemini, monkeypatch, tail_chars)
+    assert bound == opened, (bound, opened)
+    assert f"the start was {opened[0]:,} estimated tokens" in details, details
+
+
+@pytest.mark.parametrize("witness", [5_100, 22_000])
+def test_a_catch_up_cannot_flip_the_calibration_advice(host_world, gemini, monkeypatch, witness):
+    """The same catch-up could move the size out of (5,100 witness) or into (22,000 witness) a comparable range and flip
+    the advice in opposite directions. The sealed basis is the opening's: measured with the 5,100 witness (no cold
+    advice), cold with the 22,000 one (cold advice)."""
+    opened, bound, details = _refused_after_catchup(host_world, gemini, monkeypatch, 18_000, witness)
+    assert bound == opened and opened[1] == ("fresh_route_usage" if witness == 5_100 else "cold_estimate"), opened
+    assert ("no comparable measurement" in details) is (witness == 22_000), details

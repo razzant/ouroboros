@@ -187,6 +187,8 @@ class PreparedConnection:
         view.observe('host', canonical_json({'type': 'call.prepared', **evidence, 'manifest_ref': receipt['manifest_ref']}))
         view._view_session_factory, view._view_session_options = self.provider['session'], self.options
         view._prepared_view = evidence, receipt['manifest_ref']
+        measured = evidence['fit']['measurement']  # the opening's own size and basis, sealed before any catch-up
+        self.sealed_fit = (measured['raw_input_tokens'], measured['measurement_basis'])
 
     async def _adopt(self):
         from ouroboros.capability_breakage import adopt_told
@@ -358,10 +360,9 @@ class PreparedConnection:
                     CURRENT.reset(token)
                 self.result.set_result(result)
         except BaseException as exc:
-            if (isinstance(exc, RealtimeSetupError) and exc.code == 'input_refused' and getattr(self, 'view', None)
-                    and not hasattr(exc, 'refused_fit')):  # bound once, by the lease whose connection refused
-                physical = getattr(self.view, '_physical_context', None)  # this connection's own fit, published or not
-                exc.refused_fit = (self.view._selected_raw_estimate, getattr(physical, 'measurement_basis', None))
+            if (isinstance(exc, RealtimeSetupError) and exc.code == 'input_refused'
+                    and getattr(self, 'sealed_fit', None) and not hasattr(exc, 'refused_fit')):
+                exc.refused_fit = self.sealed_fit  # bound once, by the lease whose connection refused
             if isinstance(exc, RealtimeSetupError) and exc.code == 'context_capacity':
                 exc.source_revision = getattr(self, 'source_revision', None)
                 exc.proposed_schemas = getattr(self, 'source_schemas', None)  # the refused proposal, compared by value
