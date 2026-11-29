@@ -1,7 +1,8 @@
 """The advisory checks of physical facts on the finished screen (devtools/ui_physical_checks.py; #4383, owner decision
 27.11.2026): each check says clean, warn or not_run with its reason and its facts, an unavailable page is not_run and
-never clean, and the run exits 0 whatever it finds. No browser starts here: the line check is judged from measurements
-in the shape the page's script returns, and the scale check reads sheets written for the case."""
+never clean, what was not measured is said, and the run exits 0 whatever it finds. No browser starts here: the line
+check is judged from measurements in the shape the page's script returns (its browser side is
+test_ui_physical_checks_browser.py), and the scale check reads sheets written for the case."""
 from __future__ import annotations
 
 import builtins
@@ -90,34 +91,94 @@ def test_write_debt_records_todays_literals_and_the_next_run_is_clean(tmp_path):
     assert checks.check_scale(web, debt)["status"] == "clean"
 
 
-def _band(deltas, source="the window: --window-chrome-mid", device_px=0.5):
-    return {"band": "page header", "source": source, "line": 33.0, "devicePx": device_px,
-            "controls": [{"control": f"control {i}", "box": [10.0 * i, 18.0, 40.0, 30.0], "delta": delta}
-                         for i, delta in enumerate(deltas)]}
+# ---- the line: measurements in the shape BAND_JS returns -------------------------------------------------------------
+
+def _control(name, top, height=30.0, left=0.0):
+    return {"control": name, "box": [left, top, 40.0, height]}
 
 
-def test_the_line_check_warns_on_a_centre_more_than_a_device_pixel_off_and_names_it():
-    measured = [{"page": "files", "viewport": "1280x860 chromium", "bands": [_band([0.0, -0.5, 0.25])]},
-                {"page": "circles", "viewport": "1280x860 chromium", "bands": [_band([0.0, 4.5])]}]
+def _view(*bands, page="files", window=None, telegram=None, device_px=0.5):
+    return {"page": page, "viewport": "v", "devicePx": device_px, "window": window, "telegram": telegram,
+            "bands": [{"band": band, "own": own, "controls": controls} for band, controls, own in bands]}
+
+
+def _band(controls, band="page header", own=""):
+    return band, controls, own
+
+
+def _off(found):
+    return [(row["page"], row["control"], row["delta"]) for row in found["observations"] if row.get("off")]
+
+
+MAC = {"mid": 25.5, "row": 51.0}  # the owner's window: the lights' centre and the row twice as tall
+
+
+def test_in_the_macos_window_every_control_stands_on_the_lights_centre():
+    aligned = _view(_band([_control("Find", 9.5, 32), _control("New project", 9.5, 32)], "sidebar head"),
+                    _band([_control("Refresh", 10.5), _control("Create file", 10.5)]), window=MAC)
+    found = checks.judge_band([aligned])
+    assert found["status"] == "clean" and found["reason"].startswith("4 control(s) in 2 band(s) on 1 page view(s)"), found
+    assert {(row["band"], row["line"], row["source"], row["window"]) for row in found["observations"]} == {
+        ("sidebar head", 25.5, "the window: --window-chrome-mid", 25.5), ("page header", 25.5, "the window: --window-chrome-mid", 25.5)}
+    # A header standing on the band's own middle (66 / 2), under the lights: the defect the window's line exists for.
+    low = checks.judge_band([_view(_band([_control("Refresh", 18), _control("Create file", 18)]), window=MAC)])
+    assert low["status"] == "warn" and _off(low) == [("files", "Refresh", 7.5), ("files", "Create file", 7.5)], low
+
+
+def test_a_browser_compares_each_bands_controls_with_its_leading_control():
+    browser = checks.judge_band([_view(_band([_control("Refresh", 18), _control("Create file", 22)]))])
+    assert browser["status"] == "warn" and _off(browser) == [("files", "Create file", 4.0)], browser
+    assert browser["observations"][0]["source"] == "the leading control: no window line"
+
+
+def test_a_sidebar_head_the_product_keeps_off_the_windows_row_is_compared_within_itself():
+    for own in ("crowd", "wrapped"):
+        head = [_control("Find", 59, 32), _control("New project", 59, 32)]
+        found = checks.judge_band([_view(_band(head, "sidebar head", own), window=MAC)])
+        assert found["status"] == "clean" and found["observations"][0]["source"] == checks.OFF_ROW[own], found
+        apart = [_control("Find", 59, 32), _control("New project", 70, 32)]
+        assert _off(checks.judge_band([_view(_band(apart, "sidebar head", own), window=MAC)])) == [("files", "New project", 11.0)]
+
+
+def test_a_centre_more_than_one_device_pixel_off_warns_and_names_the_control():
+    measured = [_view(_band([_control("a", 18.0), _control("b", 17.5), _control("c", 18.25)])),
+                _view(_band([_control("d", 18.0), _control("e", 22.5)]), page="circles")]
     found = checks.judge_band(measured)
-    assert found["status"] == "warn", found
-    off = [row for row in found["observations"] if row.get("off")]
-    assert [(row["page"], row["control"], row["delta"]) for row in off] == [("circles", "control 1", 4.5)]
-    assert off[0]["source"] == "the window: --window-chrome-mid"
+    assert found["status"] == "warn" and _off(found) == [("circles", "e", 4.5)], found
     # Every band measured stays in the report with its line: one page's line beside another's is for the reader.
-    assert [(row["page"], row["line"], row["controls"]) for row in found["observations"] if "controls" in row] == [
+    assert [(row["page"], row["line"], row["controls"]) for row in found["observations"] if "controls" in row and not row.get("off")] == [
         ("files", 33.0, 3), ("circles", 33.0, 2)]
-    # Within a device pixel everywhere (half a CSS px at a scale of two): clean, with the count of what was measured.
-    good = checks.judge_band(measured[:1])
-    assert good["status"] == "clean" and good["reason"].startswith("3 control(s) in 1 band(s) on 1 page view(s)"), good
-    # The same half pixel on a scale-one screen is within its one device pixel as well; 1.25 is not.
-    assert checks.judge_band([{"page": "p", "viewport": "v", "bands": [_band([1.0], device_px=1.0)]}])["status"] == "clean"
-    assert checks.judge_band([{"page": "p", "viewport": "v", "bands": [_band([1.25], device_px=1.0)]}])["status"] == "warn"
+    # Within a device pixel (half a CSS px at a scale of two): clean. On a scale-one screen 1.0 is within, 1.25 is not.
+    assert checks.judge_band(measured[:1])["status"] == "clean"
+    assert checks.judge_band([_view(_band([_control("a", 18.0), _control("b", 19.0)]), device_px=1.0)])["status"] == "clean"
+    assert checks.judge_band([_view(_band([_control("a", 18.0), _control("b", 19.25)]), device_px=1.0)])["status"] == "warn"
 
 
-def test_nothing_drawn_or_nothing_to_draw_is_not_run_with_its_reason(monkeypatch):
-    assert checks.judge_band([{"page": "files", "viewport": "v", "bands": [_band([])]}])["status"] == "not_run"
-    assert checks.judge_band([])["status"] == "not_run"
+def test_what_was_not_measured_is_said_and_never_reads_clean():
+    pair = _view(_band([_control("Refresh", 18), _control("Create file", 18)]))
+    single = _view(_band([_control("New circle", 18)]), page="circles")  # one control: nothing to compare it with
+    empty = _view(_band([]), page="widgets")
+    shut = {"page": "settings", "viewport": "v", "bands": [], "missing": "TimeoutError: Timeout 15000ms exceeded."}
+    door = {"page": "skills", "viewport": "v", "bands": [], "not_walked": "no sidebar row opens it"}
+    found = checks.judge_band([pair, single, empty, door])
+    assert found["status"] == "clean" and found["reason"].startswith("2 control(s) in 1 band(s) on 1 page view(s)"), found
+    assert "2 band(s) without a line" in found["reason"] and "not walked: skills" in found["reason"], found
+    assert [row["page"] for row in found["observations"] if row.get("compared")] == ["circles", "widgets"]
+    # A page that did not open: the walk is incomplete, not clean; with a control off its line, it warns.
+    incomplete = checks.judge_band([pair, shut])
+    assert incomplete["status"] == "not_run" and incomplete["reason"].startswith("incomplete:"), incomplete
+    assert {"page": "settings", "viewport": "v", "missing": shut["missing"]} in incomplete["observations"]
+    warned = checks.judge_band([_view(_band([_control("Refresh", 18), _control("Create file", 24)])), shut])
+    assert warned["status"] == "warn" and "1 page view(s) did not open" in warned["reason"], warned
+    # Nothing comparable at all, every page shut included, keeps each reason.
+    for views in ([single], [shut], [], [_view(_band([]))]):
+        nothing = checks.judge_band(views)
+        assert nothing["status"] == "not_run", nothing
+    assert checks.judge_band([shut, dict(shut, page="files")])["observations"] == [
+        {"page": "settings", "viewport": "v", "missing": shut["missing"]}, {"page": "files", "viewport": "v", "missing": shut["missing"]}]
+
+
+def test_nothing_to_draw_is_not_run_with_its_reason(monkeypatch):
     no_page = checks.run_top_band("")
     assert no_page["status"] == "not_run" and "--url" in no_page["reason"], no_page
     real_import = builtins.__import__

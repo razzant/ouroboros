@@ -5,12 +5,16 @@ judge nothing. Each answers ``clean``, ``warn`` or ``not_run`` with its reason a
 is 0 whatever they find: the report sits beside review and never gates a commit. Where a page cannot be drawn (no
 Playwright, no browser, no page given) the browser check says ``not_run`` and why, never ``clean``.
 
-1. ``top_band_line``: the visible controls of a page's top band stand on one line. In the macOS window that is the
-   line the window reports (the shell's ``--window-chrome-mid``, else the middle of the band it reports as
-   ``--window-chrome-row``), for every page header and the sidebar's head; where the window reports none (a browser,
-   Telegram, a phone) the controls of each header's first row stand on the line of its leading control. A centre more
-   than one device pixel off is reported with the control, its box and the delta. The window-chrome browser tests keep
-   their own guarantee for Main and Find a project; this walks every page the sidebar offers, at each viewport given.
+1. ``top_band_line``: the visible controls of a page's top band stand on one line. A band's controls are every control
+   its header holds (in the macOS window the sidebar's first row too), by structure, so a control that left the line is
+   measured, never dropped. In the macOS window that is the line the window reports (the shell's
+   ``--window-chrome-mid``, else the middle of the band it reports as ``--window-chrome-row``); where the window reports
+   none (a browser, Telegram, a phone) each band's controls are compared with its leading control. A centre more than
+   one device pixel off is reported with the control, its box and the delta. A band with one control and no line to
+   stand on compares nothing; a page that does not open makes the walk incomplete (``not_run`` unless something already
+   stands off); a page no sidebar row opens (Extensions, behind a Settings door) is named as not walked, and an open
+   Project panel or a page's inner levels are not opened. The window-chrome browser tests keep their own guarantee for
+   Main and Find a project; this walks every page the sidebar offers, at each viewport given.
 2. ``scale``: box shadows, corner radii, font weights and spacing in the first-party sheets come from the scale: a
    token (or a calc of tokens), zero, a percentage or a keyword, and the weights 400, 500 and 600. Today's literals
    outside it are the recorded debt (``ui_scale_debt.json``: per sheet, property and value, how many declarations
@@ -135,13 +139,23 @@ def check_scale(web: pathlib.Path = WEB, debt_path: pathlib.Path = DEBT_PATH) ->
 
 # ---- 1. the top band's line --------------------------------------------------------------------------------------------
 
-# One page as drawn: each band (a page header; in the macOS window the sidebar's head too), its reference line and
-# where the line comes from, and each visible control of its first row with its box and its centre's distance from
-# the line. Read-only.
+# One page as drawn, read-only: what its line comes from (the macOS window's reported centre and the row it keeps),
+# then each band (a page header; in the macOS window the sidebar's first row, Find a project and +) with every visible
+# control it holds. Controls belong to a band by structure, never by where they stand, so one that left the line is
+# still measured. An input inside its label is the label's box, the capsule the person sees. The sidebar's row says
+# when the product keeps it off the window's row: the head scrolls with its list (a short window), or Find a project
+# starts under the lights (they keep their row, the field wraps under it).
 BAND_JS = r"""() => {
   const root = document.documentElement, integrated = root.dataset.windowChrome === 'integrated';
-  const reported = parseFloat(getComputedStyle(root).getPropertyValue('--window-chrome-mid'));
   const round = (v) => Math.round(v * 100) / 100;
+  const length = (value) => {
+    const probe = document.createElement('div');
+    probe.style.cssText = `position:absolute;visibility:hidden;pointer-events:none;height:${value}`;
+    root.append(probe);
+    const height = probe.getBoundingClientRect().height;
+    probe.remove();
+    return round(height);
+  };
   const shown = (n) => {
     if (!n.getClientRects().length || n.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
     const b = n.getBoundingClientRect(), s = getComputedStyle(n);
@@ -151,27 +165,24 @@ BAND_JS = r"""() => {
   const CONTROLS = 'button, a[href], input:not([type="hidden"]), select, summary, [role="button"], [role="tab"], [role="switch"]';
   const name = (n) => (n.getAttribute('aria-label') || n.getAttribute('title') || n.textContent || n.getAttribute('placeholder')
     || n.tagName.toLowerCase()).trim().replace(/\s+/g, ' ').slice(0, 60);
-  const probe = document.createElement('div');
-  probe.style.cssText = 'position:absolute;visibility:hidden;pointer-events:none;height:var(--window-chrome-row, 0px)';
-  root.append(probe);
-  const windowRow = probe.getBoundingClientRect().height;
-  probe.remove();
-  const windowLine = integrated ? (Number.isFinite(reported) ? reported : windowRow / 2) : null;
-  const source = !integrated ? 'the leading control of the row: no window line (a browser, Telegram, a phone)'
-    : Number.isFinite(reported) ? 'the window: --window-chrome-mid' : "the window's band: it reports no centre";
-  const selector = integrated ? '.page.active .page-header, .sidebar-head' : '.page.active .page-header';
-  return [...document.querySelectorAll(selector)].filter(shown).map((band) => {
-    const controls = [...band.querySelectorAll(CONTROLS)].filter(shown).filter((n) => !n.parentElement.closest(CONTROLS))
-      .map((n) => { const b = n.getBoundingClientRect(); return { control: name(n), box: [b.left, b.top, b.width, b.height].map(round), centre: b.top + b.height / 2 }; });
-    const first = controls.length ? controls.reduce((a, c) => (c.box[1] < a.box[1] ? c : a)) : null;
-    const row = windowLine === null
-      ? controls.filter((c) => first && c.box[1] < first.box[1] + first.box[3] && c.box[1] + c.box[3] > first.box[1])
-      : controls.filter((c) => c.centre <= windowRow);
-    const line = windowLine === null ? (row[0] ? row[0].centre : null) : windowLine;
-    return { band: band.classList.contains('sidebar-head') ? 'sidebar head' : 'page header', source,
-      line: line === null ? null : round(line), devicePx: round(1 / (window.devicePixelRatio || 1)),
-      controls: row.map((c) => ({ control: c.control, box: c.box, delta: round(c.centre - line) })) };
-  });
+  const mid = parseFloat(getComputedStyle(root).getPropertyValue('--window-chrome-mid'));
+  const bands = [...document.querySelectorAll('.page.active .page-header')].filter(shown)
+    .map((node) => [node, node.matches('.chat-page-header, .project-panel-bar') ? 'room bar' : 'page header', '']);
+  const sidebar = document.getElementById('primary-sidebar'), head = sidebar?.querySelector('.sidebar-head > .nav-projects-header');
+  if (integrated && head && shown(head)) {
+    const find = head.querySelector('.nav-projects-find');
+    bands.push([head, 'sidebar head', sidebar.hasAttribute('data-bars-crowd') ? 'crowd'
+      : find && root.dataset.layout !== 'stack' && root.getAttribute('dir') !== 'rtl'
+        && find.getBoundingClientRect().left < length('var(--window-chrome-start, 0px)') ? 'wrapped' : '']);
+  }
+  return { devicePx: round(1 / (window.devicePixelRatio || 1)),
+    window: integrated ? { mid: Number.isFinite(mid) ? mid : null, row: length('var(--window-chrome-row, 0px)') } : null,
+    bands: bands.map(([node, band, own]) => ({ band, own, controls: [...node.querySelectorAll(CONTROLS)].filter(shown)
+      .filter((n) => !n.parentElement.closest(CONTROLS)).map((n) => {
+        const label = n.matches('input, select') ? n.closest('label') : null;
+        const b = (label && node.contains(label) ? label : n).getBoundingClientRect();
+        return { control: name(n), box: [b.left, b.top, b.width, b.height].map(round) };
+      }) })) };
 }"""
 
 # Settled: the fonts loaded and every finite animation done (live work's dots loop forever), then two frames for the
@@ -182,42 +193,88 @@ SETTLE_JS = """() => Promise.race([document.fonts.ready.then(() => Promise.all(d
     new Promise((done) => setTimeout(done, 5000))])"""
 
 
+PLACES_JS = "() => [...new Set([...document.querySelectorAll('[data-nav-page]')].map((n) => n.dataset.navPage))]"
+UNWALKED_JS = "(walked) => [...document.querySelectorAll('#content > .page[id^=\"page-\"]')].map((n) => n.id.slice(5)).filter((id) => !walked.includes(id))"
+
+
 def measure_pages(page: Any, viewport: str) -> list[dict]:
-    """Every page the sidebar offers, opened by its row in an already drawn UI, with its bands as BAND_JS reads them."""
+    """Every page the sidebar offers, opened by its row in an already drawn UI, as BAND_JS reads it; a page no row opens
+    (a place behind another's door) is listed as not walked."""
     measured = []
-    for place in page.evaluate("() => [...new Set([...document.querySelectorAll('[data-nav-page]')].map((n) => n.dataset.navPage))]"):
+    places = page.evaluate(PLACES_JS)
+    for place in places:
         page.evaluate("id => document.querySelector(`[data-nav-page=\"${id}\"]`).click()", place)
         try:
             page.wait_for_selector(f"#page-{place}.active", timeout=15_000)
         except Exception as exc:  # a page that does not show is a fact of the run, not of the line
-            measured.append({"page": place, "viewport": viewport, "bands": [], "missing": f"{type(exc).__name__}"})
+            reason = f"{type(exc).__name__}: {(str(exc).splitlines() or [''])[0][:160]}"
+            measured.append({"page": place, "viewport": viewport, "bands": [], "missing": reason})
             continue
         page.evaluate(SETTLE_JS)
-        measured.append({"page": place, "viewport": viewport, "bands": page.evaluate(BAND_JS)})
-    return measured
+        measured.append({"page": place, "viewport": viewport, **page.evaluate(BAND_JS)})
+    return measured + [{"page": place, "viewport": viewport, "bands": [], "not_walked": "no sidebar row opens it"}
+                       for place in page.evaluate(UNWALKED_JS, places)]
+
+
+OFF_ROW = {"crowd": "the leading control: the column's head scrolls with its list in a short window",
+           "wrapped": "the leading control: Find a project wrapped under the lights, which keep their row"}
+
+
+def band_line(view: dict, band: dict) -> tuple[float | None, str]:
+    """Where a band's controls stand (CSS px from the page's top) and where that line comes from; None when a band
+    without a line to stand on holds one control, which nothing can be compared with. In the macOS window the line is
+    the window's (the lights' centre it reports, else the middle of its band); elsewhere the band's controls stand on
+    its leading control's line."""
+    controls, window = band["controls"], view.get("window")
+    if window and not band.get("own"):
+        if window.get("mid") is not None:
+            return window["mid"], "the window: --window-chrome-mid"
+        return window["row"] / 2, "the window's band: it reports no centre"
+    if len(controls) < 2:
+        return None, ""
+    first = controls[0]["box"]
+    return first[1] + first[3] / 2, OFF_ROW.get(band.get("own") or "") or "the leading control: no window line"
 
 
 def judge_band(measured: list[dict] | None, unavailable: str = "") -> dict:
     """The line check from measurements: a centre more than one device pixel off its band's line warns. Every band
     measured is in the observations with its line and where the line comes from (a page's line beside another page's
-    is a fact for the reader, not a verdict here); a control off its line follows with its box and delta."""
+    is a fact for the reader, not a verdict here); a control off its line follows with its box and delta. What was not
+    measured is said: a band with nothing to compare, a page that did not open (the check is then incomplete, not_run,
+    unless something already stands off), a page no row opens."""
     if unavailable:
         return result("top_band_line", NOT_RUN, unavailable)
-    pages = measured or []
-    bands = [(page, band) for page in pages for band in page.get("bands", []) if band.get("controls")]
-    if not bands:
-        return result("top_band_line", NOT_RUN, "no top-band control was drawn on the pages walked")
-    def where(page: dict, band: dict) -> dict:
-        return {"page": page["page"], "viewport": page["viewport"], "band": band["band"], "source": band["source"], "line": band["line"]}
-
-    seen = [{**where(page, band), "controls": len(band["controls"])} for page, band in bands]
-    off = [{**where(page, band), **control, "off": True} for page, band in bands for control in band["controls"]
-           if abs(control["delta"]) > band["devicePx"]]
-    missing = [{"page": page["page"], "viewport": page["viewport"], "missing": page["missing"]} for page in pages if page.get("missing")]
-    walked = f"{sum(row['controls'] for row in seen)} control(s) in {len(seen)} band(s) on {len({(p['page'], p['viewport']) for p, _ in bands})} page view(s)"
+    views = measured or []
+    seen, off, alone = [], [], []
+    for view in views:
+        for band in view.get("bands", []):
+            where = {"page": view["page"], "viewport": view["viewport"], "band": band["band"]}
+            line, source = band_line(view, band) if band["controls"] else (None, "")
+            if line is None:
+                alone.append({**where, "controls": len(band["controls"]), "compared": "nothing to compare"})
+                continue
+            row = {**where, "source": source, "line": round(line, 2)}
+            seen.append({**row, "controls": len(band["controls"]), **({"window": view["window"]["mid"]} if view.get("window") else {})})
+            for control in band["controls"]:
+                delta = round(control["box"][1] + control["box"][3] / 2 - line, 2)
+                if abs(delta) > view["devicePx"]:
+                    off.append({**row, "control": control["control"], "box": control["box"], "delta": delta, "off": True})
+    missing = [{"page": v["page"], "viewport": v["viewport"], "missing": v["missing"]} for v in views if v.get("missing")]
+    unwalked = [{"page": v["page"], "viewport": v["viewport"], "not_walked": v["not_walked"]} for v in views if v.get("not_walked")]
+    walked = (f"{sum(row['controls'] for row in seen)} control(s) in {len(seen)} band(s) on "
+              f"{len({(row['page'], row['viewport']) for row in seen})} page view(s)")
+    notes = "".join(f"; {note}" for note in (
+        alone and f"{len(alone)} band(s) without a line to stand on hold fewer than two controls: nothing to compare",
+        missing and f"{len(missing)} page view(s) did not open",
+        unwalked and f"not walked: {', '.join(sorted({row['page'] for row in unwalked}))} (no sidebar row opens it)") if note)
+    facts = off + seen + alone + missing + unwalked
     if off:
-        return result("top_band_line", WARN, f"{len(off)} of {walked} stand off their band's line", off + seen + missing)
-    return result("top_band_line", CLEAN, f"{walked} stand on their band's line", seen + missing)
+        return result("top_band_line", WARN, f"{len(off)} of {walked} stand off their band's line{notes}", facts)
+    if not seen:
+        return result("top_band_line", NOT_RUN, f"no band with a line to measure on the pages walked{notes}", facts)
+    if missing:
+        return result("top_band_line", NOT_RUN, f"incomplete: {walked} stand on their band's line{notes}", facts)
+    return result("top_band_line", CLEAN, f"{walked} stand on their band's line{notes}", facts)
 
 
 def chrome_script(spec: tuple[float, ...]) -> str:
