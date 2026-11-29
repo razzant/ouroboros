@@ -491,7 +491,7 @@ TOOL_CODE_SPECS: Mapping[str, ToolCodeSpec] = MappingProxyType(
             "timeout",
             "timeout",
             "error",
-            "retry with a suitable bounded timeout",
+            "the outcome is unknown: check what the original call did before repeating it (a plain read needs no check)",
         ),
         "MCP_TIMEOUT": _code_spec(
             "timeout",
